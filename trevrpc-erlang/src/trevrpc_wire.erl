@@ -23,6 +23,7 @@
     encode_status/1,
     decode_status/1,
     kind_to_int/1,
+    method_names/1,
     kind_from_int/1
 ]).
 
@@ -215,6 +216,17 @@ encode_connection_metadata(Set) ->
         uint_field(1, maps:get(id, Set, 0)),
         metadata_field(2, maps:get(metadata, Set, #{}))
     ].
+
+%% @doc The service and method names of a method path,
+%% `/package.Service/Method', or empty ones for anything else.
+-spec method_names(binary()) -> {binary(), binary()}.
+method_names(<<$/, Path/binary>>) ->
+    case binary:split(Path, <<"/">>) of
+        [Service, Name] -> {Service, Name};
+        _ -> {<<>>, <<>>}
+    end;
+method_names(_Method) ->
+    {<<>>, <<>>}.
 
 %% @doc The wire value of an RPC kind.
 -spec kind_to_int(kind()) -> integer().

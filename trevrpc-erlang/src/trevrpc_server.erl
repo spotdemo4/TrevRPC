@@ -70,6 +70,11 @@
 %% interceptor()}, and {@link trevrpc_authorizer} for ready-made
 %% authorizers.
 %%
+%% With `telemetry' set to `true', every call emits the `telemetry' events
+%% of {@link trevrpc_telemetry}. They are off by default, as a server that
+%% nothing listens to should not pay for them: each call then builds and
+%% emits nothing.
+%%
 %% Every connection is owned by a `trevrpc_server_conn' process, which
 %% reads each stream's REQUEST, checks it and runs its handler in a call
 %% process of its own. That process can be stopped at any moment, which is
@@ -258,7 +263,8 @@
     misdirected_request_check => boolean(),
     validator => trevrpc_validator:validator(),
     authorizer => authorizer(),
-    interceptors => [interceptor()]
+    interceptors => [interceptor()],
+    telemetry => boolean()
 }.
 
 %% What each connection process needs, shared by all of them.
@@ -313,7 +319,9 @@
     %% server name are answered `421'.
     misdirected_request_check := boolean(),
     authorizer := authorizer() | undefined,
-    interceptors := [interceptor()]
+    interceptors := [interceptor()],
+    %% Whether calls emit their telemetry events.
+    telemetry := boolean()
 }.
 
 -record(state, {
@@ -384,6 +392,8 @@ init(Opts) ->
     _ = application:ensure_all_started(ssl),
     _ = application:ensure_all_started(h1),
     _ = application:ensure_all_started(h2),
+    %% Calls emit telemetry events, whose handlers live in its table.
+    _ = application:ensure_all_started(telemetry),
     maybe
         {ok, Credentials} ?= trevrpc_quic:credentials(Opts),
         {ok, Compression} ?= compression(Opts),
@@ -452,6 +462,8 @@ check_hooks(Opts) ->
     case Opts of
         #{authorizer := Authorizer} when not is_function(Authorizer, 1) ->
             {error, {invalid_option, authorizer}};
+        #{telemetry := Telemetry} when not is_boolean(Telemetry) ->
+            {error, {invalid_option, telemetry}};
         #{interceptors := Interceptors} when not is_list(Interceptors) ->
             {error, {invalid_option, interceptors}};
         #{interceptors := Interceptors} ->
@@ -766,7 +778,8 @@ config(Opts, Compression, Validators) ->
         h1_idle_timeout => maps:get(tls_handshake_timeout, Opts, ?TLS_HANDSHAKE_TIMEOUT),
         misdirected_request_check => maps:get(misdirected_request_check, Opts, true),
         authorizer => maps:get(authorizer, Opts, undefined),
-        interceptors => maps:get(interceptors, Opts, [])
+        interceptors => maps:get(interceptors, Opts, []),
+        telemetry => maps:get(telemetry, Opts, false)
     }.
 
 http_options(#{http := true} = Opts) ->
@@ -917,7 +930,7 @@ handle_info({'DOWN', Monitor, process, _Pid, _Reason}, #state{connections = Conn
 handle_info({'EXIT', Tcp, Reason}, #state{tcp = Tcp} = State) ->
     %% A server that silently stopped serving TCP would strand the clients
     %% QUIC cannot reach: stop it all instead.
-    logger:error("trevrpc: the TCP listener exited: ~p", [Reason]),
+    trevrpc_log:log(error, server, listener_exited, #{listener => tcp, reason => Reason}),
     {stop, {tcp_listener, Reason}, State#state{tcp = undefined}};
 handle_info({'EXIT', _From, normal}, State) ->
     {noreply, State};

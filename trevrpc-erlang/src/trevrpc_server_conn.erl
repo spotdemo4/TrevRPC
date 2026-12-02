@@ -34,12 +34,19 @@
 %% the race between a call that finishes and a deadline or cancellation
 %% that ends it: exactly one of them writes the call's end.
 %%
-%% The finish functions a call's interceptors registered are kept here
-%% too, as the call process sends each ({@link intercepted/5}), and run
-%% from here once, in a process of their own: with the status the call
-%% process reports after it wrote its STATUS ({@link finished/4}), or with
-%% the status of whatever else ended it, since a call process that was
-%% stopped cannot run them itself.
+%% This process alone reports an admitted call's start and end, so that
+%% each is reported once however the call ends: it emits the call's
+%% telemetry start when it admits it (see {@link trevrpc_telemetry}), and
+%% its stop when the call process ends: with the status the call process
+%% gave when it asked to write its end ({@link finish/4}), once it exits
+%% normally after writing it (or {@link unsent/3}'s, if the write failed),
+%% and otherwise with the status of whatever stopped it. Learning the end
+%% from the process's exit, which this process monitors anyway, costs a
+%% call no message of its own. Either way the finish
+%% functions the call's interceptors registered, which the call process
+%% sends here as it gets them ({@link intercepted/5}), then run once, in a
+%% process of their own, since a call process that was stopped cannot run
+%% them.
 %%
 %% A native QUIC connection, a QMux session and a WebTransport session keep
 %% the connection metadata sets their client offered, at most four, in an
@@ -51,8 +58,8 @@
 
 -behaviour(gen_server).
 
--export([start/2, start_qmux/3, start_http/3, serve_h3/4, shutdown/1, admit/4, finish/3, reserve/4]).
--export([intercepted/5, finished/4]).
+-export([start/2, start_qmux/3, start_http/3, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
+-export([reserve/4, intercepted/5, unsent/3]).
 -export([store_connection_metadata/3, connection_metadata/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -88,8 +95,16 @@
     %% The finish functions the call's interceptors registered, the last
     %% first, until they run, and what they get of the call's method.
     finishes = [] :: [trevrpc_server:finish()],
-    method :: map() | undefined
+    method :: map() | undefined,
+    %% The call's telemetry metadata, once admitted with telemetry, and how
+    %% it ended, as the call process said when it asked to write its end:
+    %% its status, and the bytes of its single request and response
+    %% messages.
+    call :: trevrpc_telemetry:meta() | undefined,
+    ended :: ended() | undefined
 }).
+
+-type ended() :: {trevrpc_status:status(), {non_neg_integer(), non_neg_integer()}}.
 
 -record(state, {
     %% The connection: native QUIC, or a QMux session once its socket came.
@@ -214,11 +229,12 @@ serve_h3(Pid, H3, Quic, ServerName) ->
 intercepted(Pid, Id, Ref, Finish, Method) ->
     gen_server:cast(Pid, {intercepted, Id, Ref, Finish, Method}).
 
-%% @doc Runs the finish functions of the call on stream `Id', which ended
-%% with `Status' once it wrote its end.
--spec finished(pid(), non_neg_integer(), reference(), trevrpc_status:status()) -> ok.
-finished(Pid, Id, Ref, Status) ->
-    gen_server:cast(Pid, {finished, Id, Ref, Status}).
+%% @doc Reports that the admitted call on stream `Id' could not write the
+%% end it gave {@link finish/4}: it ended cancelled, as its client did not
+%% get it.
+-spec unsent(pid(), non_neg_integer(), reference()) -> ok.
+unsent(Pid, Id, Ref) ->
+    gen_server:cast(Pid, {unsent, Id, Ref}).
 
 %% @doc Cancels every call, waits for their handlers up to the graceful
 %% shutdown timeout, then closes the connection.
@@ -265,8 +281,15 @@ reserve(Pid, Id, Ref, Cost) ->
 %% the stream; `cancelled' means the call was already ended for it.
 -spec finish(pid(), non_neg_integer(), reference()) -> ok | cancelled.
 finish(Pid, Id, Ref) ->
+    finish(Pid, Id, Ref, undefined).
+
+%% @doc {@link finish/3} for an admitted call that ends with `Ended': its
+%% status and the bytes of its single request and response messages, which
+%% its telemetry stop reports once it exits normally, having written them.
+-spec finish(pid(), non_neg_integer(), reference(), ended() | undefined) -> ok | cancelled.
+finish(Pid, Id, Ref, Ended) ->
     try
-        gen_server:call(Pid, {finish, Id, Ref}, infinity)
+        gen_server:call(Pid, {finish, Id, Ref, Ended}, infinity)
     catch
         exit:_ -> cancelled
     end.
@@ -364,13 +387,14 @@ handle_call({connection_metadata, Id}, _From, #state{metadata_sets = Table} = St
             _ -> error
         end,
     {reply, Reply, State};
-handle_call({finish, Id, Ref}, _From, #state{streams = Streams} = State) ->
+handle_call({finish, Id, Ref, Ended}, _From, #state{streams = Streams} = State) ->
     case Streams of
         #{Id := #entry{state = Running, ref = Ref} = Entry} when
             Running =:= starting; Running =:= running
         ->
             cancel_timer(Entry),
-            {reply, ok, release(Id, Entry#entry{state = finishing, timer = undefined}, State)};
+            Finishing = Entry#entry{state = finishing, timer = undefined, ended = Ended},
+            {reply, ok, release(Id, Finishing, State)};
         _ ->
             {reply, cancelled, State}
     end.
@@ -386,10 +410,11 @@ handle_cast({intercepted, Id, Ref, Finish, Method}, #state{streams = Streams} = 
         _ ->
             {noreply, State}
     end;
-handle_cast({finished, Id, Ref, Status}, #state{streams = Streams} = State) ->
+handle_cast({unsent, Id, Ref}, #state{streams = Streams} = State) ->
     case Streams of
-        #{Id := #entry{state = finishing, ref = Ref} = Entry} ->
-            {noreply, State#state{streams = Streams#{Id := run_finishes(Entry, Status)}}};
+        #{Id := #entry{state = finishing, ref = Ref, ended = {_, Bytes}} = Entry} ->
+            Unsent = {trevrpc_status:new(cancelled, <<"response stream closed">>), Bytes},
+            {noreply, State#state{streams = Streams#{Id := Entry#entry{ended = Unsent}}}};
         _ ->
             {noreply, State}
     end;
@@ -495,6 +520,18 @@ handle_info({'DOWN', Monitor, process, _Pid, Reason}, #state{monitors = Monitors
         error -> server_down(Monitor, State)
     end;
 handle_info(kill_calls, #state{streams = Streams} = State) ->
+    _ =
+        case map_size(Streams) of
+            0 ->
+                ok;
+            Left ->
+                trevrpc_log:log(error, server, shutdown_incomplete, #{
+                    calls => Left,
+                    graceful_shutdown_timeout => maps:get(
+                        graceful_shutdown_timeout, State#state.config
+                    )
+                })
+        end,
     _ = [exit(Pid, kill) || #entry{pid = Pid} <- maps:values(Streams)],
     %% A STATUS that a client which stopped reading still has not taken
     %% holds the connection no longer.
@@ -507,7 +544,7 @@ terminate(_Reason, #state{streams = Streams, sessions = Sessions} = State) ->
     %% Calls still in flight, as when the connection closes under them,
     %% give their slots in the server's request limit back.
     _ = maps:fold(fun release/3, State, Streams),
-    _ = [run_finishes(Entry, ended_status(State)) || Entry <- maps:values(Streams)],
+    _ = [report_end(Entry, ended_status(State)) || Entry <- maps:values(Streams)],
     %% Writers waiting for the send queue that outlive their call, as a
     %% call's datagram sender may, stop waiting.
     _ = [Pid ! {trevrpc_stream, Ref, closed} || {Pid, Ref} <- State#state.send_waiters],
@@ -599,6 +636,7 @@ full(#state{active = Active, config = #{max_streams_per_connection := Max}}) ->
 %% Starts the call of the stream that opened, which reads its REQUEST.
 open_stream(Id, #state{active = Active, config = Config} = State0) ->
     Ref = make_ref(),
+    Started = erlang:monotonic_time(),
     {Peer, State} = peer(State0),
     {Pid, Monitor} = trevrpc_server_call:start(#{
         transport => State#state.transport,
@@ -607,9 +645,10 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
         router => self(),
         config => Config,
         connection_metadata => State#state.metadata_sets,
-        peer => Peer
+        peer => Peer,
+        started => Started
     }),
-    Entry = #entry{ref = Ref, pid = Pid, monitor = Monitor, started = erlang:monotonic_time()},
+    Entry = #entry{ref = Ref, pid = Pid, monitor = Monitor, started = Started},
     State#state{
         streams = (State#state.streams)#{Id => Entry},
         monitors = (State#state.monitors)#{Monitor => Id},
@@ -663,9 +702,9 @@ misdirected(Id, Headers, #state{server_name = ServerName} = State) ->
     Authority = trevrpc_http:authority(Headers),
     case trevrpc_http:misdirected(Authority, ServerName) of
         true ->
-            logger:debug("trevrpc: answered 421 to a request for ~s on a connection for ~s", [
-                Authority, ServerName
-            ]),
+            trevrpc_log:log(debug, server, misdirected_request, #{
+                authority => Authority, server_name => ServerName
+            }),
             Message = <<"misdirected request: this connection serves ", ServerName/binary>>,
             refuse_http(Id, 421, refusal_headers([], State), Message, State),
             true;
@@ -810,9 +849,11 @@ upgrade(Id, Method, Target, Headers, #state{config = #{http_path := HttpPath} = 
                 {ok, Accept, Accepted} ->
                     accept_websocket(Id, Accept, Accepted, State);
                 {refuse, Status, Message, Refused} ->
-                    logger:warning("trevrpc: refused WebSocket upgrade from ~s with ~b: ~s", [
-                        trevrpc_http1:describe(Refused), Status, Message
-                    ]),
+                    trevrpc_log:log(debug, server, session_admission, (trevrpc_http1:fields(
+                        Refused
+                    ))#{
+                        transport => websocket, status => Status, message => Message
+                    }),
                     refuse_http(Id, Status, refusal_headers([], State), Message, State),
                     {noreply, State}
             end
@@ -834,24 +875,26 @@ accept_websocket(Id, Accept, Request, #state{transport = {h1, Conn}, config = Co
             }),
             case qmux:start({qmux_ssl, Socket}, server, self(), Opts) of
                 {ok, Session, Queue} ->
-                    logger:info("trevrpc: WebSocket session from ~s", [
-                        trevrpc_http1:describe(Request)
-                    ]),
+                    trevrpc_log:log(debug, server, session_upgrade_success, (trevrpc_http1:fields(
+                        Request
+                    ))#{
+                        transport => websocket
+                    }),
                     {noreply, State#state{
                         transport = {qmux, Session, Queue},
                         session_monitor = monitor(process, Session)
                     }};
                 {error, Reason} ->
-                    logger:warning("trevrpc: refused WebSocket session from ~s: ~p", [
-                        trevrpc_http1:describe(Request), Reason
-                    ]),
+                    trevrpc_log:log(debug, server, session_upgrade, (trevrpc_http1:fields(Request))#{
+                        transport => websocket, reason => Reason
+                    }),
                     ok = trevrpc_http1:refuse_session(Socket),
                     {stop, normal, State}
             end;
         {error, Reason} ->
-            logger:warning("trevrpc: WebSocket upgrade from ~s failed: ~p", [
-                trevrpc_http1:describe(Request), Reason
-            ]),
+            trevrpc_log:log(debug, server, session_upgrade, (trevrpc_http1:fields(Request))#{
+                transport => websocket, reason => trevrpc_log:shape(Reason)
+            }),
             {stop, normal, State}
     end.
 
@@ -1192,6 +1235,7 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
     Running = Entry#entry{
         state = running,
         admitted = true,
+        call = maps:get(telemetry, Admission),
         flow = Flow,
         timer = start_timer(Timeout, {deadline, Id}),
         reserved =
@@ -1200,6 +1244,7 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
                 false -> 0
             end
     },
+    trevrpc_telemetry:start(Running#entry.started, Running#entry.call),
     {reply, {ok, #{flow => Spec, stream_requests => Decode}}, State#state{
         streams = (State#state.streams)#{Id := Running}, flows = Registered
     }}.
@@ -1241,40 +1286,58 @@ call_down(Id, Reason, #state{streams = Streams} = State) ->
         #{Id := #entry{state = starting} = Entry} when Reason =:= normal ->
             %% Its stream went before its REQUEST did.
             maybe_close(remove(Id, release(Id, Entry, State)));
+        #{Id := #entry{state = finishing, ended = {Status, Bytes}} = Entry} when
+            Reason =:= normal
+        ->
+            %% A call that wrote its end, or failed to (unsent/3).
+            _ = report_end(Entry, Status, Bytes),
+            maybe_close(remove(Id, State));
         #{Id := #entry{state = finishing} = Entry} ->
-            %% A call stopped while it wrote its end, which it could not
-            %% report.
-            _ = run_finishes(Entry, ended_status(State)),
+            %% A call stopped while it wrote its end.
+            _ = report_end(Entry, ended_status(State)),
             maybe_close(remove(Id, State));
         #{Id := #entry{state = expiring, fin = Fin} = Entry} ->
             Status = trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>),
-            _ = run_finishes(Entry, Status),
+            _ = report_end(Entry, Status),
             maybe_close(remove(Id, lone_status(Id, Fin, Status, State)));
         #{Id := #entry{state = overflowing, fin = Fin} = Entry} ->
             Status = trevrpc_status:new(resource_exhausted, <<"requests read too slowly">>),
-            _ = run_finishes(Entry, Status),
+            _ = report_end(Entry, Status),
             maybe_close(remove(Id, lone_status(Id, Fin, Status, State)));
         #{Id := #entry{state = cancelling} = Entry} ->
-            _ = run_finishes(Entry, trevrpc_status:new(cancelled, <<"RPC cancelled">>)),
+            _ = report_end(Entry, trevrpc_status:new(cancelled, <<"RPC cancelled">>)),
             maybe_close(remove(Id, State));
         #{Id := #entry{state = shutdown} = Entry} ->
             cut_off(Id, State),
-            _ = run_finishes(Entry, shutdown_status()),
+            _ = report_end(Entry, shutdown_status()),
             maybe_close(remove(Id, State));
         #{Id := #entry{state = Running, fin = Fin} = Entry} when
             Running =:= starting; Running =:= running
         ->
             %% The call process failed outside its handler, which catches
             %% handler failures itself.
-            logger:error("trevrpc call process on stream ~b exited: ~p", [Id, Reason]),
+            trevrpc_log:log(error, server, internal_error, (exit_fields(Reason))#{
+                stream => Id, method => call_method(Entry)
+            }),
             cancel_timer(Entry),
             Status = trevrpc_status:new(internal, <<"internal server error">>),
-            _ = run_finishes(Entry, Status),
+            _ = report_end(Entry, Status),
             State1 = lone_status(Id, Fin, Status, release(Id, Entry, State)),
             maybe_close(remove(Id, State1));
         _ ->
             maybe_close(State)
     end.
+
+%% Reports the end of an admitted call, with `Status': its telemetry stop,
+%% if the server has telemetry, and its finish functions, if it has any.
+%% Its entry is forgotten right after, so this happens once. A call that
+%% was not admitted has neither, and reports itself.
+report_end(Entry, Status) ->
+    report_end(Entry, Status, {0, 0}).
+
+report_end(#entry{call = Meta, started = Started} = Entry, Status, Bytes) ->
+    trevrpc_telemetry:stop(Started, Meta, Status, Bytes),
+    run_finishes(Entry, Status).
 
 %% Runs the finish functions of a call that ended with `Status', once, in a
 %% process of their own, so that a slow or failing one cannot hold this
@@ -1292,10 +1355,22 @@ run_finish(Finish, #{method := Method} = Finished) ->
         Finish(Finished)
     catch
         Class:Reason:Stack ->
-            logger:error("trevrpc finish function of ~ts failed: ~p", [
-                Method, {Class, Reason, Stack}
-            ])
+            trevrpc_log:log(error, server, interceptor_panic, (trevrpc_log:exception(
+                Class, Reason, Stack
+            ))#{
+                method => Method, finish => true
+            })
     end.
+
+%% What a call process's exit reason says, without what it was raised on.
+exit_fields({Reason, [Frame | _] = Stack}) when is_tuple(Frame) ->
+    trevrpc_log:exception(error, Reason, Stack);
+exit_fields(Reason) ->
+    #{reason => trevrpc_log:shape(Reason)}.
+
+call_method(#entry{call = #{method := Method}}) -> Method;
+call_method(#entry{method = #{method := Method}}) -> Method;
+call_method(_Entry) -> undefined.
 
 %% The status of a call whose stream ended under it: the server's shutdown,
 %% or the client's or the connection's end.

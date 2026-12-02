@@ -5,8 +5,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
-%% The logger handler of hook_logs/0.
--export([log/2]).
+%% The logger handler of with_reports/1, and the telemetry handler of
+%% with_events/1.
+-export([log/2, event/4]).
 
 -define(UNARY, <<"/test.Hooks/Unary">>).
 -define(FAIL, <<"/test.Hooks/Fail">>).
@@ -17,6 +18,11 @@
 -define(UNKNOWN, <<"/test.Hooks/Unknown">>).
 -define(CRASH, <<"/test.Hooks/Crash">>).
 -define(BIG, <<"/test.Hooks/Big">>).
+-define(PANIC, <<"/test.Hooks/Panic">>).
+-define(GARBAGE, <<"/test.Hooks/Garbage">>).
+-define(TRAP, <<"/test.Hooks/Trap">>).
+-define(HOLD, <<"/test.Hooks/Hold">>).
+-define(HOLD_STREAM, <<"/test.Hooks/HoldStream">>).
 -define(TOKEN, <<"s3cret">>).
 
 %%% The server
@@ -57,11 +63,44 @@ routes() ->
                 {ok, <<>>}
             end
         },
+        %% Fails on what it got, which reports must not hold.
+        ?PANIC => #{
+            kind => unary, handler => fun(Request, _Call) -> error({badmatch, Request}) end
+        },
+        ?GARBAGE => #{kind => unary, handler => fun(Request, _Call) -> {weird, Request} end},
+        %% Traps exits, so shutdown's graceful timeout runs out on it, and
+        %% tells the test it does.
+        ?TRAP => #{
+            kind => unary,
+            handler => fun(_Request, Call) ->
+                process_flag(trap_exit, true),
+                #{<<"x-test">> := Pid} = trevrpc_call:metadata(Call),
+                binary_to_term(Pid) ! {trapping, self()},
+                timer:sleep(infinity),
+                {ok, <<>>}
+            end
+        },
         %% Answers with more than a client that does not read takes, so that
         %% writing its end blocks.
         ?BIG => #{
             kind => client_streaming,
             handler => fun(_Call) -> {ok, binary:copy(<<0>>, 1 bsl 21)} end
+        },
+        %% Hand their process to the test, then answer once it releases
+        %% them: one with a single response, one with a single request.
+        ?HOLD => #{
+            kind => client_streaming,
+            handler => fun(Call) ->
+                hold(Call),
+                {ok, <<"held">>}
+            end
+        },
+        ?HOLD_STREAM => #{
+            kind => server_streaming,
+            handler => fun(_Request, Call) ->
+                hold(Call),
+                ok
+            end
         },
         ?CONTEXT => #{
             kind => unary,
@@ -70,6 +109,13 @@ routes() ->
             end
         }
     }.
+
+hold(Call) ->
+    #{<<"x-test">> := Pid} = trevrpc_call:metadata(Call),
+    binary_to_term(Pid) ! {holding, self()},
+    receive
+        release -> ok
+    end.
 
 echo(Call) ->
     case trevrpc_call:recv(Call) of
@@ -203,6 +249,19 @@ hooks_test_() ->
             {"call process stopped from outside", fun crashed_call/0},
             {"call whose connection closes", fun closed_connection/0},
             {"call stopped while it writes its end", fun stopped_writing/0},
+            {"telemetry: a call", fun telemetry_call/0},
+            {"telemetry: an unknown method", fun telemetry_unknown/0},
+            {"telemetry: a call the authorizer rejects", fun telemetry_unauthorized/0},
+            {"telemetry: a call the admission refuses", fun telemetry_refused/0},
+            {"telemetry: a malformed REQUEST", fun telemetry_malformed/0},
+            {"telemetry: a call past its deadline", fun telemetry_deadline/0},
+            {"telemetry: a call whose deadline passes at once", fun telemetry_instant_deadline/0},
+            {"telemetry: a call stopped while it writes its end", fun telemetry_stopped_writing/0},
+            {"telemetry: a call whose connection closes", fun telemetry_closed_connection/0},
+            {"telemetry: a call whose client stops reading before its end", fun telemetry_unsent/0},
+            {"telemetry: off by default", fun telemetry_off/0},
+            {"reports: handler failures", fun handler_reports/0},
+            {"reports: an incomplete shutdown", fun shutdown_report/0},
             {"optimistic call refused and replayed", fun replayed/0}
         ]
     ].
@@ -477,14 +536,44 @@ admitted_first() ->
         ?assertMatch({error, #{code := unimplemented}}, unary(Channel, ?UNKNOWN))
     end).
 
-%% A hook gets the call's metadata, credentials included: what it raised or
-%% returned is logged without them.
-hook_logs() ->
+%% Runs Test with the runtime's reports at every level sent here, as
+%% {report, Phase, Report, Meta, Text}, and none to the default handler.
+with_reports(Test) ->
     Primary = logger:get_primary_config(),
     {ok, #{level := Default}} = logger:get_handler_config(default),
-    ok = logger:add_handler(?MODULE, ?MODULE, #{config => self(), level => all}),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{
+        config => self(),
+        level => all,
+        filters => [{trevrpc, {fun logger_filters:domain/2, {log, sub, [trevrpc]}}}],
+        filter_default => stop
+    }),
     ok = logger:update_handler_config(default, level, none),
-    ok = logger:set_primary_config(level, error),
+    ok = logger:set_primary_config(level, all),
+    try
+        Test()
+    after
+        ok = logger:remove_handler(?MODULE),
+        ok = logger:update_handler_config(default, level, Default),
+        ok = logger:set_primary_config(Primary)
+    end.
+
+log(#{level := Level, msg := {report, #{phase := Phase} = Report}, meta := Meta}, #{config := Pid}) ->
+    #{report_cb := Format} = Meta,
+    {Text, Args} = Format(Report),
+    Pid ! {report, Phase, Report, Meta#{level => Level}, lists:flatten(io_lib:format(Text, Args))};
+log(_Event, _Config) ->
+    ok.
+
+%% The next report of `Phase', skipping others.
+report(Phase) ->
+    receive
+        {report, Phase, Report, Meta, Text} -> {Report, Meta, Text}
+    after 5000 -> error({no_report, Phase})
+    end.
+
+%% A hook gets the call's metadata, credentials included: what it raised or
+%% returned is reported without them.
+hook_logs() ->
     Authorizer = fun(#{metadata := Metadata}) ->
         case Metadata of
             #{<<"x-mode">> := <<"match">>} ->
@@ -497,7 +586,7 @@ hook_logs() ->
         end
     end,
     Interceptor = fun(#{metadata := Metadata}) -> error({oops, Metadata}) end,
-    try
+    with_reports(fun() ->
         with_server(
             #{authorizer => Authorizer, interceptors => [Interceptor]},
             fun(#{channel := Channel}) ->
@@ -514,36 +603,27 @@ hook_logs() ->
                 ]
             end
         ),
-        Logs = [
-            receive
-                {hook_log, Text} -> Text
-            after 5000 -> timeout
-            end
-         || _ <- lists:seq(1, 3)
+        {Match, MatchMeta, MatchText} = report(authorizer_panic),
+        {Return, _, ReturnText} = report(invalid_response),
+        {Intercept, _, InterceptText} = report(interceptor_panic),
+        [
+            ?assertEqual(nomatch, string:find(Text, "s3cret"))
+         || Text <- [MatchText, ReturnText, InterceptText]
         ],
-        [?assertEqual(nomatch, string:find(Text, "s3cret")) || Text <- Logs],
-        [Match, Return, Intercept] = Logs,
-        ?assertNotEqual(nomatch, string:find(Match, "badmatch")),
-        ?assertNotEqual(nomatch, string:find(Match, "trevrpc_hooks_tests")),
-        ?assertNotEqual(nomatch, string:find(Return, "{weird,2}")),
-        ?assertNotEqual(nomatch, string:find(Intercept, "oops"))
-    after
-        ok = logger:remove_handler(?MODULE),
-        ok = logger:update_handler_config(default, level, Default),
-        ok = logger:set_primary_config(Primary)
-    end.
-
-log(#{msg := {Format, Args}}, #{config := Pid}) when is_list(Format) ->
-    Text = lists:flatten(io_lib:format(Format, Args)),
-    case
-        string:find(Text, "trevrpc authorizer") =/= nomatch orelse
-            string:find(Text, "trevrpc interceptor") =/= nomatch
-    of
-        true -> Pid ! {hook_log, Text};
-        false -> ok
-    end;
-log(_Event, _Config) ->
-    ok.
+        ?assertMatch(
+            #{
+                method := ?UNARY,
+                class := error,
+                reason := badmatch,
+                location := {trevrpc_hooks_tests, _, 1, _},
+                stack := [_ | _]
+            },
+            Match
+        ),
+        ?assertMatch(#{domain := [trevrpc, server], level := error}, MatchMeta),
+        ?assertMatch(#{source := authorizer, returned := {weird, 2}}, Return),
+        ?assertMatch(#{reason := oops}, Intercept)
+    end).
 
 %% A call process that something stopped from outside ends with `internal'.
 crashed_call() ->
@@ -590,6 +670,376 @@ stopped_writing() ->
         _ = intercepted(a),
         ok = trevrpc_server:stop(Server),
         ?assertMatch(#{status := #{code := unavailable}}, finished(a))
+    end).
+
+%%% Telemetry
+
+%% Runs Test with the server's call events sent here, as
+%% {telemetry, start | stop, Measurements, Metadata}.
+with_events(Test) ->
+    Id = make_ref(),
+    ok = telemetry:attach_many(
+        Id,
+        [[trevrpc, server, call, start], [trevrpc, server, call, stop]],
+        fun ?MODULE:event/4,
+        self()
+    ),
+    try
+        Test()
+    after
+        telemetry:detach(Id)
+    end.
+
+event([trevrpc, server, call, Event], Measurements, Metadata, Test) ->
+    Test ! {telemetry, Event, Measurements, Metadata}.
+
+%% A call's two events, checked to belong together.
+events() ->
+    {Measured, Meta} =
+        receive
+            {telemetry, start, M, Md} -> {M, Md}
+        after 5000 -> error(no_start)
+        end,
+    #{telemetry_span_context := Span} = Meta,
+    receive
+        {telemetry, stop, Stopped, #{telemetry_span_context := Span} = Ended} ->
+            ?assertEqual(Meta, maps:remove(status, Ended)),
+            ?assert(maps:get(duration, Stopped) >= 0),
+            {Measured, Meta, Stopped, maps:get(status, Ended)}
+    after 5000 -> error(no_stop)
+    end.
+
+%% No other event came.
+no_more_events() ->
+    receive
+        {telemetry, _, _, _} = Event -> error({unexpected, Event})
+    after 0 -> ok
+    end.
+
+telemetry_call() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
+            ?assertEqual({ok, <<"hi">>}, unary(Channel, ?UNARY)),
+            {Start, Meta, Stop, Status} = events(),
+            ?assertMatch(#{monotonic_time := _, system_time := _}, Start),
+            ?assertMatch(
+                #{
+                    method := ?UNARY,
+                    service := <<"test.Hooks">>,
+                    method_name := <<"Unary">>,
+                    kind := unary,
+                    registered := true,
+                    peer := {{127, 0, 0, 1}, _}
+                },
+                Meta
+            ),
+            ?assertMatch(#{request_body_len := 2, response_body_len := 2}, Stop),
+            ?assertMatch(#{code := ok}, Status),
+            no_more_events()
+        end)
+    end).
+
+telemetry_unknown() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
+            ?assertMatch({error, #{code := unimplemented}}, unary(Channel, ?UNKNOWN)),
+            {_, Meta, _, Status} = events(),
+            ?assertMatch(#{method := ?UNKNOWN, registered := false}, Meta),
+            ?assertMatch(#{code := unimplemented}, Status),
+            no_more_events()
+        end)
+    end).
+
+telemetry_unauthorized() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true, authorizer => trevrpc_authorizer:bearer(?TOKEN)}, fun(
+            #{channel := Channel}
+        ) ->
+            ?assertMatch({error, #{code := unauthenticated}}, unary(Channel, ?UNARY)),
+            {_, #{registered := true}, _, Status} = events(),
+            ?assertMatch(#{code := unauthenticated}, Status),
+            no_more_events()
+        end)
+    end).
+
+telemetry_refused() ->
+    Test = self(),
+    Authorizer = fun(#{metadata := Metadata}) ->
+        case Metadata of
+            #{<<"x-hold">> := _} ->
+                Test ! {holding, self()},
+                receive
+                    release -> ok
+                end;
+            #{} ->
+                ok
+        end
+    end,
+    with_events(fun() ->
+        Opts = #{telemetry => true, authorizer => Authorizer, max_concurrent_requests => 1},
+        with_server(Opts, fun(#{channel := Channel}) ->
+            spawn(fun() ->
+                Test ! {held, unary(Channel, ?UNARY, #{metadata => #{<<"x-hold">> => <<"1">>}})}
+            end),
+            Holder =
+                receive
+                    {holding, Pid} -> Pid
+                after 5000 -> error(not_holding)
+                end,
+            {telemetry, start, _, #{telemetry_span_context := Held}} =
+                receive
+                    {telemetry, start, _, _} = Started -> Started
+                end,
+            ?assertMatch({error, #{code := unavailable}}, unary(Channel, ?UNARY)),
+            {_, _, _, Status} = events(),
+            ?assertMatch(#{code := unavailable, message := <<"too many concurrent RPCs">>}, Status),
+            Holder ! release,
+            receive
+                {held, _} -> ok
+            end,
+            receive
+                {telemetry, stop, _, #{telemetry_span_context := Held, status := #{code := ok}}} ->
+                    ok
+            after 5000 -> error(no_stop)
+            end,
+            no_more_events()
+        end)
+    end).
+
+telemetry_malformed() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
+            ?assertMatch({error, #{code := invalid_argument}}, unary(Channel, <<"nope">>)),
+            {_, Meta, _, Status} = events(),
+            ?assertMatch(
+                #{method := <<"nope">>, service := <<>>, method_name := <<>>, registered := false},
+                Meta
+            ),
+            ?assertMatch(#{code := invalid_argument}, Status),
+            no_more_events()
+        end)
+    end).
+
+%% The connection emits the stop of a call it stopped, once.
+telemetry_deadline() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
+            {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 200}),
+            {_, #{kind := bidirectional_streaming}, Stop, Status} = events(),
+            ?assertMatch(#{code := deadline_exceeded}, Status),
+            ?assertMatch(#{request_body_len := 0, response_body_len := 0}, Stop),
+            ?assertMatch({error, #{code := deadline_exceeded}}, trevrpc_client:recv(Call)),
+            no_more_events()
+        end)
+    end).
+
+%% A deadline that passes as soon as the call is admitted still pairs its
+%% events: the connection emits both.
+telemetry_instant_deadline() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
+            [
+                begin
+                    {ok, _Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 1}),
+                    {_, _, _, Status} = events(),
+                    ?assertMatch(#{code := deadline_exceeded}, Status)
+                end
+             || _ <- lists:seq(1, 20)
+            ],
+            no_more_events()
+        end)
+    end).
+
+%% A call that the end of the graceful shutdown stops while it writes its
+%% end reports once, from the connection, with the shutdown's status, not
+%% the `ok' it gave in its finish request, which its client never got.
+telemetry_stopped_writing() ->
+    with_events(fun() ->
+        Opts = #{
+            telemetry => true,
+            graceful_shutdown_timeout => 200,
+            channel => #{max_frame_size => 65536}
+        },
+        with_server(Opts, fun(#{channel := Channel, server := Server}) ->
+            {ok, Call} = trevrpc_client:client_stream(Channel, ?BIG, #{timeout => 10000}),
+            ok = trevrpc_client:close_send(Call),
+            receive
+                {telemetry, start, _, _} = Started -> self() ! Started
+            after 5000 -> error(no_start)
+            end,
+            ok = trevrpc_server:stop(Server),
+            {_, _, _, Status} = events(),
+            ?assertMatch(#{code := unavailable}, Status),
+            no_more_events()
+        end)
+    end).
+
+%% A call whose connection closes under it reports once, from the
+%% connection's end.
+telemetry_closed_connection() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
+            {ok, _Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 5000}),
+            receive
+                {telemetry, start, _, _} = Started -> self() ! Started
+            after 5000 -> error(no_start)
+            end,
+            trevrpc_channel:close(Channel),
+            {_, _, _, Status} = events(),
+            ?assertMatch(#{code := cancelled}, Status),
+            no_more_events()
+        end)
+    end).
+
+%% A call whose client stops reading before the call writes its end
+%% reports `cancelled', with the bytes of its messages, from its stop event
+%% and to its finish functions: the write fails, and the call says so with
+%% unsent/3. The test holds the connection while the call asks it to finish
+%% and the client cancels, so that the write meets a stream that erlang_quic
+%% already reset. QMux drops such a write without an error, so this is
+%% native QUIC's alone.
+telemetry_unsent() ->
+    with_events(fun() ->
+        with_server(#{telemetry => true, interceptors => [recorder(a)]}, fun(
+            #{channel := Channel}
+        ) ->
+            Opts = #{metadata => #{<<"x-test">> => term_to_binary(self())}, timeout => 5000},
+            {ok, Upload} = trevrpc_client:client_stream(Channel, ?HOLD, Opts),
+            ok = trevrpc_client:close_send(Upload),
+            unsent(Upload, #{request_body_len => 0, response_body_len => 4}),
+            {ok, Download} = trevrpc_client:server_stream(Channel, ?HOLD_STREAM, <<"hi">>, Opts),
+            unsent(Download, #{request_body_len => 2, response_body_len => 0}),
+            nothing_more(),
+            no_more_events()
+        end)
+    end).
+
+unsent(Call, Bytes) ->
+    _ = intercepted(a),
+    Handler =
+        receive
+            {holding, Pid} -> Pid
+        after 5000 -> error(not_holding)
+        end,
+    {links, Links} = process_info(Handler, links),
+    [Conn] = [
+        P
+     || P <- Links,
+        is_pid(P),
+        proc_lib:translate_initial_call(P) =:= {trevrpc_server_conn, init, 1}
+    ],
+    ok = sys:suspend(Conn),
+    Handler ! release,
+    queued(Conn, fun
+        ({'$gen_call', _, {finish, _, _, _}}) -> true;
+        (_) -> false
+    end),
+    ok = trevrpc_client:cancel(Call),
+    queued(Conn, fun
+        ({quic, _, {stop_sending, _, _}}) -> true;
+        (_) -> false
+    end),
+    ok = sys:resume(Conn),
+    {_, _, Stop, Status} = events(),
+    Cancelled = #{code => cancelled, message => <<"response stream closed">>},
+    ?assertMatch(Cancelled, maps:with([code, message], Status)),
+    ?assertEqual(Bytes, maps:with([request_body_len, response_body_len], Stop)),
+    #{status := Finished} = finished(a),
+    ?assertMatch(Cancelled, maps:with([code, message], Finished)).
+
+%% Waits until the queue of `Pid', which is suspended, holds a message that
+%% `Match' takes.
+queued(Pid, Match) ->
+    queued(Pid, Match, 500).
+
+queued(_Pid, _Match, 0) ->
+    error(not_queued);
+queued(Pid, Match, Tries) ->
+    {messages, Messages} = process_info(Pid, messages),
+    case lists:any(Match, Messages) of
+        true ->
+            ok;
+        false ->
+            timer:sleep(10),
+            queued(Pid, Match, Tries - 1)
+    end.
+
+%% A server without telemetry emits no events, and still runs the finish
+%% functions of its interceptors, which the connection runs where it would
+%% have emitted the call's stop.
+telemetry_off() ->
+    with_events(fun() ->
+        with_server(#{interceptors => [recorder(a)]}, fun(#{channel := Channel}) ->
+            ?assertMatch({error, #{code := invalid_argument}}, unary(Channel, <<"nope">>)),
+            ?assertEqual({ok, <<"hi">>}, unary(Channel, ?UNARY)),
+            _ = intercepted(a),
+            ?assertMatch(#{method := ?UNARY, status := #{code := ok}}, finished(a)),
+            nothing_more(),
+            no_more_events()
+        end)
+    end).
+
+%%% Reports
+
+%% Text from the client cannot add lines to a text log.
+format_escapes_test() ->
+    {Format, Args} = trevrpc_log:format(#{
+        phase => misdirected_request,
+        authority => <<"evil\nINJECTED \\ ", 1, " "/utf8, 233/utf8>>,
+        raw => <<255, $\n>>
+    }),
+    Text = unicode:characters_to_binary(io_lib:format(Format, Args)),
+    ?assertEqual(nomatch, binary:match(Text, <<"\n">>)),
+    ?assertEqual(
+        <<"trevrpc misdirected_request: authority=evil\\nINJECTED \\\\ \\x01 ", 233/utf8,
+            " raw=<<\"", 255/utf8, "\\n\">>">>,
+        Text
+    ).
+
+handler_reports() ->
+    with_reports(fun() ->
+        with_server(#{}, fun(#{channel := Channel}) ->
+            Secret = #{metadata => #{<<"authorization">> => <<"Bearer s3cret">>}},
+            ?assertMatch({error, #{code := internal}}, unary(Channel, ?PANIC, Secret)),
+            ?assertMatch({error, #{code := internal}}, unary(Channel, ?FAIL)),
+            ?assertMatch({error, #{code := internal}}, unary(Channel, ?GARBAGE, Secret))
+        end),
+        {Panic, Meta, PanicText} = report(handler_panic),
+        ?assertMatch(#{domain := [trevrpc, server], level := error}, Meta),
+        ?assertMatch(
+            #{
+                method := ?PANIC,
+                class := error,
+                reason := badmatch,
+                location := {trevrpc_hooks_tests, _, 2, [_ | _]}
+            },
+            Panic
+        ),
+        ?assertEqual(nomatch, string:find(PanicText, "hi")),
+        {Internal, _, _} = report(internal_error),
+        ?assertMatch(#{method := ?FAIL, message := <<"database is down">>}, Internal),
+        {Garbage, _, GarbageText} = report(invalid_response),
+        ?assertMatch(#{method := ?GARBAGE, source := handler, returned := {weird, 2}}, Garbage),
+        ?assertEqual(nomatch, string:find(GarbageText, "s3cret"))
+    end).
+
+shutdown_report() ->
+    with_reports(fun() ->
+        with_server(#{graceful_shutdown_timeout => 100}, fun(
+            #{channel := Channel, server := Server}
+        ) ->
+            Test = self(),
+            Metadata = #{<<"x-test">> => term_to_binary(Test)},
+            spawn(fun() -> Test ! {result, unary(Channel, ?TRAP, #{metadata => Metadata})} end),
+            receive
+                {trapping, _} -> ok
+            after 5000 -> error(not_trapping)
+            end,
+            ok = trevrpc_server:stop(Server)
+        end),
+        {Report, Meta, _} = report(shutdown_incomplete),
+        ?assertMatch(#{calls := Calls} when Calls >= 1, Report),
+        ?assertMatch(#{level := error}, Meta)
     end).
 
 %%% Ready-made authorizers
@@ -645,6 +1095,7 @@ invalid_options_test_() ->
      || {Opts, Error} <- [
             {#{authorizer => fun() -> ok end}, {invalid_option, authorizer}},
             {#{interceptors => fun(_) -> ok end}, {invalid_option, interceptors}},
+            {#{telemetry => yes}, {invalid_option, telemetry}},
             {#{interceptors => [fun(_) -> ok end, nope]}, {invalid_option, interceptors}}
         ]
     ].
