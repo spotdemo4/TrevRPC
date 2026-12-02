@@ -62,6 +62,10 @@ func serverQUICConfig(base *quic.Config, options ServerOptions) *quic.Config {
 	config.EnableDatagrams = true
 	if options.EnableWebTransport {
 		config.EnableStreamResetPartialDelivery = true
+		// webtransport-go refuses connections without it: it returns the
+		// credit of each stream itself once it is done with the stream.
+		// Native connections on the same listener release theirs on accept.
+		config.RequireStreamCreditRelease = true
 	}
 	if !options.servesHTTP() {
 		// Only HTTP/3 needs the control and QPACK unidirectional streams.

@@ -140,8 +140,8 @@ cachePackages = [
     hash = 'sha256-WzAvasnCbPzIJSToutLtl8ZEYC2UFX/vawXZqmb8Kw0='
 
   [mod.'github.com/quic-go/webtransport-go']
-    version = 'v0.13.0'
-    hash = 'sha256-fl+X0Vy7SqCximk9bv63sr8KWdARxSgtQNV6K0d8Q2c='
+    version = 'v0.14.0'
+    hash = 'sha256-+GVaN2gTjbnevilxXtUt3P9hSAndoYXBEaV4mHbyz4o='
 
   [mod.'go.yaml.in/yaml/v3']
     version = 'v3.0.5'

@@ -42,8 +42,8 @@ func TestServerQUICConfigDerivesLimitsFromServerOptions(t *testing.T) {
 
 	options.EnableWebTransport = true
 	config = serverQUICConfig(nil, options)
-	if config.MaxIncomingUniStreams < 0 || !config.EnableDatagrams || !config.EnableStreamResetPartialDelivery {
-		t.Fatalf("WebTransport needs unidirectional streams, datagrams and partial reset delivery: %+v", config)
+	if config.MaxIncomingUniStreams < 0 || !config.EnableDatagrams || !config.EnableStreamResetPartialDelivery || !config.RequireStreamCreditRelease {
+		t.Fatalf("WebTransport needs unidirectional streams, datagrams, partial reset delivery and stream credit release: %+v", config)
 	}
 
 	options.ConnectionIdleTimeout = 0

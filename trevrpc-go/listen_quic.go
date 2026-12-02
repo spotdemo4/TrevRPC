@@ -87,6 +87,10 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 			if err != nil {
 				return nil, nil, err
 			}
+			// The listener may require credit release for WebTransport.
+			// Releasing on accept keeps the default for native streams:
+			// the peer gets the credit back once the stream completes.
+			stream.ReleaseStreamCredit()
 			draining := newDrainingStream(ctx, stream, stream.SetReadDeadline, func() { stream.CancelRead(streamErrorCancelled) })
 			draining.datagrams = datagrams
 			draining.connectionMetadata = connectionMetadata
