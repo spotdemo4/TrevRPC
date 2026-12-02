@@ -1,10 +1,12 @@
 name: android
 
 # The emulator and browser runs are the slowest and most expensive jobs, so they run weekly and on
-# demand rather than on every push.
+# demand rather than on every push. The emulator needs a quiet host, so the run finishes before the
+# daily update and vulnerable workflows of every repository start at 09:00 UTC and fill the runner
+# with Nix builds until early afternoon (#771).
 on:
   schedule:
-    - cron: "0 10 * * 0" # every Sunday at 10:00 UTC
+    - cron: "0 3 * * 0" # every Sunday at 03:00 UTC
   workflow_dispatch:
 
 # A manual run waits for a run already in progress.
