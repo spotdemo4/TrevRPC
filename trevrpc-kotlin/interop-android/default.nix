@@ -6,7 +6,6 @@
   jdk25,
   lib,
   licenseFile,
-  makeWrapper,
   openssl,
   protobuf,
   python3,
@@ -17,7 +16,7 @@
   zstdGolden,
 }:
 stdenvNoCC.mkDerivation (final: {
-  pname = "trevrpc-kotlin-interop-android";
+  pname = "trevrpc-kotlin-interop-android-apks";
   version = "1.13.0";
 
   src = lib.fileset.toSource {
@@ -38,7 +37,6 @@ stdenvNoCC.mkDerivation (final: {
     androidSdk
     gradle_9
     jdk25
-    makeWrapper
     openssl
     protobuf
     python3
@@ -86,28 +84,17 @@ stdenvNoCC.mkDerivation (final: {
     export ANDROID_SDK_ROOT=$ANDROID_HOME
   '';
 
+  # run.py stays next to the APKs, and the runner package wraps it with the emulator SDK.
   installPhase = ''
     runHook preInstall
     share=$out/share/trevrpc-kotlin/interop-android
-    mkdir -p $out/bin "$share"
+    mkdir -p "$share"
     cp interop-android/build/outputs/apk/debug/interop-android-debug.apk "$share/app.apk"
     cp interop-android/build/outputs/apk/androidTest/debug/interop-android-debug-androidTest.apk \
       "$share/test.apk"
     cp interop-android/run.py "$share/run.py"
     # run.py imports the shared harness from ../../interop, as in the checkout.
     install -Dm644 ../interop/harness.py $out/share/interop/harness.py
-    makeWrapper ${python3}/bin/python3 $out/bin/trevrpc-interop-android \
-      --add-flags "-I $share/run.py" \
-      --add-flags "--app-apk $share/app.apk" \
-      --add-flags "--test-apk $share/test.apk" \
-      --set ANDROID_HOME ${androidSdk}/libexec/android-sdk \
-      --set ANDROID_SDK_ROOT ${androidSdk}/libexec/android-sdk \
-      --prefix PATH : ${
-        lib.makeBinPath [
-          androidSdk
-          openssl
-        ]
-      }
     runHook postInstall
   '';
 
@@ -122,19 +109,20 @@ stdenvNoCC.mkDerivation (final: {
     runHook preInstallCheck
     test -f $out/share/trevrpc-kotlin/interop-android/app.apk
     test -f $out/share/trevrpc-kotlin/interop-android/test.apk
-    $out/bin/trevrpc-interop-android --help >/dev/null
+    python3 -I $out/share/trevrpc-kotlin/interop-android/run.py --help >/dev/null
     runHook postInstallCheck
   '';
 
   meta = {
-    description = "Runs the TrevRPC interop scenarios from an Android emulator over Cronet HTTP/3";
+    description = "TrevRPC Android interop app and instrumented test APKs";
     license = lib.licenses.mit;
+    # aapt2 comes from the SDK's build tools, and the runner that installs the APKs needs an x86_64
+    # emulator.
     platforms = [ "x86_64-linux" ];
     sourceProvenance = with lib.sourceTypes; [
       fromSource
       binaryBytecode
       binaryNativeCode
     ];
-    mainProgram = "trevrpc-interop-android";
   };
 })

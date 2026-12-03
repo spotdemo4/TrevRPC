@@ -60,15 +60,26 @@ let
       defaultJava = jdk25;
     }).wrapped;
 
-  # SDK for the Android interop build, with the emulator and its x86_64 system image; also used by
-  # `nix run .#update-kotlin-deps`.
+  # SDK for compiling the Android interop app, for the dev shell and for
+  # `nix run .#update-kotlin-deps`: the platform and build tools the Gradle build needs. The app has
+  # no native code, so it leaves out CMake, which androidenv adds by default on x86_64.
   androidSdk =
     (androidenv.composeAndroidPackages {
-      platformVersions = [
-        "33"
-        "37.0"
-      ];
+      platformVersions = [ "37.0" ];
       buildToolsVersions = [ "37.0.0" ];
+      includeCmake = false;
+    }).androidsdk;
+
+  # SDK that the interop runner boots its emulator from: adb, avdmanager, the emulator and the one
+  # system image run.py uses (DEFAULT_SYSTEM_IMAGE). androidenv adds a system image for every
+  # platform version, so this lists only the image's. Each image unpacks to about 8 GB without
+  # printing anything, which `nix flake check` would redo after every nixpkgs update, so only the
+  # runner (and so only the android workflow) depends on this SDK.
+  androidEmulatorSdk =
+    (androidenv.composeAndroidPackages {
+      platformVersions = [ "33" ];
+      buildToolsVersions = [ ];
+      includeCmake = false;
       includeEmulator = true;
       # 37.2.13 segfaults (exit -11) in SwiftShader rendering around the CA-install reboots.
       emulatorVersion = "37.2.12";
@@ -77,18 +88,8 @@ let
       abiVersions = [ "x86_64" ];
     }).androidsdk;
 
-  # SDK for the dev shell: only what compiling the interop app needs. It leaves out the emulator and
-  # its system images, which are large and only run on x86_64-linux.
-  androidSdkMinimal =
-    (androidenv.composeAndroidPackages {
-      platformVersions = [ "37.0" ];
-      buildToolsVersions = [ "37.0.0" ];
-      includeEmulator = false;
-      includeSystemImages = false;
-    }).androidsdk;
-
-  # The emulator needs KVM and an x86_64 host; meta.platforms restricts it to x86_64-linux.
-  interopAndroid = callPackage ./interop-android {
+  # The interop app and its instrumented test, which the flake check builds.
+  interopAndroidApks = callPackage ./interop-android {
     inherit
       interopHarness
       interopProto
@@ -100,12 +101,23 @@ let
     inherit androidSdk;
     gradle_9 = gradle9;
   };
+
+  # The runner, which installs the APKs on an emulator. The emulator needs KVM and an x86_64 host;
+  # meta.platforms restricts it to x86_64-linux.
+  interopAndroid = callPackage ./interop-android/runner.nix {
+    inherit androidEmulatorSdk interopAndroidApks;
+  };
 in
 stdenvNoCC.mkDerivation (final: {
   pname = "trevrpc-kotlin";
   version = "1.13.0";
   passthru = {
-    inherit androidSdk androidSdkMinimal interopAndroid;
+    inherit
+      androidEmulatorSdk
+      androidSdk
+      interopAndroid
+      interopAndroidApks
+      ;
   };
 
   src = lib.fileset.toSource {

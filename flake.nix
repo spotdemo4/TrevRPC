@@ -82,7 +82,7 @@
               # kotlin / android
               jdk25
               gradle_9
-              self.packages.${system}.trevrpc-kotlin.androidSdkMinimal
+              self.packages.${system}.trevrpc-kotlin.androidSdk
               kotlin-lsp
               ktlint
 
@@ -254,7 +254,7 @@
                 -PtrevrpcAndroidInterop=true \
                 updateGradleDependencyState
 
-              update_script=$(nix build .#trevrpc-kotlin.interopAndroid.mitmCache.updateScript --no-link --print-out-paths)
+              update_script=$(nix build .#trevrpc-kotlin.interopAndroidApks.mitmCache.updateScript --no-link --print-out-paths)
               USE_BWRAP=0 "$update_script"
             '';
           };

@@ -16,6 +16,8 @@
     '';
   };
 
-  # The Android interop harness, which the android workflow runs on an emulator.
-  interop-android = self.packages.${stdenv.hostPlatform.system}.trevrpc-kotlin.interopAndroid;
+  # The Android interop app and test APKs, which the android workflow runs on an emulator. The check
+  # leaves out the runner, whose emulator SDK has a system image that takes minutes to unpack after
+  # every nixpkgs update.
+  interop-android = self.packages.${stdenv.hostPlatform.system}.trevrpc-kotlin.interopAndroidApks;
 }
