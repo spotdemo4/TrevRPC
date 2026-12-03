@@ -15,12 +15,11 @@ client also has a TCP fallback for networks that block UDP.
 | Kotlin (Cronet, Android) | HTTP/3            | HTTP/2              | Go, Rust, Erlang |
 | JavaScript (Safari)      | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 
-The Erlang runtime ([#477](https://trev.zip/llc/TrevRPC/issues/477)) serves native QUIC, QMux
-over TLS, WebTransport, QMux over WebSocket and the HTTP mapping over HTTP/3 and HTTP/2, and calls
-native QUIC and QMux over TLS, so far. It takes part in what it implements; see
-[Partial runtimes](#partial-runtimes). Browsers reach it over every lane, the app lanes'
-page coming from its HTTP fallback, and the Android client over HTTP/3 and HTTP/2. Its server runs
-every scenario, `validation` included, with `trevrpc_protovalidate`.
+The Erlang runtime serves native QUIC, QMux over TLS, WebTransport, QMux over WebSocket and the
+HTTP mapping over HTTP/3 and HTTP/2, and calls native QUIC and QMux over TLS, as the Go and Rust
+runtimes do. Browsers reach it over every lane, the app lanes' page coming from its HTTP fallback,
+and the Android client over HTTP/3 and HTTP/2. Its server runs every scenario, `validation`
+included, with `trevrpc_protovalidate`.
 
 The Python client ([#666](https://trev.zip/llc/TrevRPC/issues/666)) calls native QUIC and QMux over
 TLS, falling back from one to the other, and runs every scenario.

@@ -71,14 +71,14 @@ messages as QUIC datagrams.
 Servers are written in Go, Rust, or Erlang. Clients prefer QUIC and fall back to TCP for networks that block UDP
 and browsers without WebTransport.
 
-| runtime                                                       | server                                                    | client       | client fallback                     |
-| ------------------------------------------------------------- | --------------------------------------------------------- | ------------ | ----------------------------------- |
-| [Go](trevrpc-go)                                              | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [Rust](trevrpc-rust)                                          | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [JavaScript](trevrpc-js) (browser)                            | —                                                         | WebTransport | QMux over WebSocket                 |
-| [Kotlin](trevrpc-kotlin) (Android)                            | —                                                         | HTTP/3       | HTTP/2 (Cronet's built-in fallback) |
-| [Erlang](trevrpc-erlang) (in progress), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [Python](trevrpc-py) (asyncio)                                | —                                                         | native QUIC  | QMux over TLS                       |
+| runtime                                         | server                                                    | client       | client fallback                     |
+| ----------------------------------------------- | --------------------------------------------------------- | ------------ | ----------------------------------- |
+| [Go](trevrpc-go)                                | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
+| [Rust](trevrpc-rust)                            | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
+| [JavaScript](trevrpc-js) (browser)              | —                                                         | WebTransport | QMux over WebSocket                 |
+| [Kotlin](trevrpc-kotlin) (Android)              | —                                                         | HTTP/3       | HTTP/2 (Cronet's built-in fallback) |
+| [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
+| [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS                       |
 
 The browser client is supported on Chromium, Firefox, and Safari with the Go, Rust, and Erlang servers. See
 [TCP fallback](https://trev.zip/llc/TrevRPC/wiki/TCP-Fallback) for how the fallbacks are served and chosen.
