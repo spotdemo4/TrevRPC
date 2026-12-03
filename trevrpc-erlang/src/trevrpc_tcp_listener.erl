@@ -4,6 +4,14 @@
 %% it serves browsers or an HTTP fallback, `http/1.1' (or no ALPN at all) is
 %% HTTP/1.1, where a WebSocket upgrade carries QMux.
 %%
+%% With `acme => true', `acme-tls/1' is offered last, for the TLS-ALPN-01
+%% challenge of an ACME certificate authority (RFC 8737): a handshake whose
+%% client offers it and none of the others asks the credentials, which then
+%% must be a resolver, for the challenge certificate, and the connection is
+%% closed once the handshake completed, as the certificate authority needs
+%% nothing more. QUIC never offers it, as certificate authorities validate
+%% that challenge over TCP only.
+%%
 %% Each connection's handshake runs in a process of its own, bounded by the
 %% handshake timeout, so a slow client holds up no other. At most
 %% `max_handshakes' run at once: past that, connections wait in the kernel's
@@ -15,6 +23,8 @@
 -export([start_link/3, port/1, stop/1]).
 
 -export_type([accept/0]).
+
+-define(ACME_ALPN, <<"acme-tls/1">>).
 
 %% What serves each protocol: `qmux' takes over the socket of each QMux
 %% connection, as its controlling process, once its handshake completed,
@@ -30,7 +40,8 @@
 %% @doc Starts listening on `port' at `ip' with the TLS `Credentials', linked
 %% to the caller, with at most `max_handshakes' handshakes of at most
 %% `handshake_timeout' milliseconds at once, serving what `Accept' has.
-%% Credentials that rotate are asked for the certificate of each handshake.
+%% A resolver is asked for the certificate of each handshake, once its
+%% ClientHello arrived.
 -spec start_link(map(), trevrpc_quic:credentials(), accept()) -> {ok, pid()} | {error, term()}.
 start_link(Opts, Credentials, Accept) ->
     Self = self(),
@@ -63,6 +74,19 @@ stop(Listener) ->
     end.
 
 init(Parent, Opts, Credentials, Accept) ->
+    Served =
+        [trevrpc:qmux_alpn()] ++
+            [<<"h2">> || is_map_key(h2, Accept)] ++ [<<"http/1.1">> || is_map_key(http1, Accept)],
+    Acme = maps:get(acme, Opts, false),
+    %% A resolver presents the certificate of each handshake, which pauses
+    %% after its ClientHello for it, so the socket listens with none. The
+    %% pause is a listen option, for ssl:handshake/2: ssl:handshake/3 with
+    %% it returns no socket in ssl 11.7.9 (#811).
+    CertsKeys =
+        case trevrpc_quic:static_credentials(Credentials) of
+            #{cert := _} = Certificate -> [certs_keys(Certificate)];
+            #{} -> [{handshake, hello}]
+        end,
     Listen = [
         binary,
         {active, false},
@@ -71,18 +95,16 @@ init(Parent, Opts, Credentials, Accept) ->
         {backlog, 1024},
         {ip, maps:get(ip, Opts, {0, 0, 0, 0})},
         {versions, ['tlsv1.3', 'tlsv1.2']},
-        {alpn_preferred_protocols, [
-            trevrpc:qmux_alpn()
-            | [<<"h2">> || is_map_key(h2, Accept)] ++ [<<"http/1.1">> || is_map_key(http1, Accept)]
-        ]},
-        certs_keys(trevrpc_quic:current_credentials(Credentials))
-        | trevrpc_socket:user_timeout(maps:get(user_timeout, Opts, infinity))
+        {alpn_preferred_protocols, Served ++ [?ACME_ALPN || Acme]}
+        | CertsKeys ++ trevrpc_socket:user_timeout(maps:get(user_timeout, Opts, infinity))
     ],
     case ssl:listen(maps:get(port, Opts, 0), Listen) of
         {ok, Socket} ->
             process_flag(trap_exit, true),
             Limits = {maps:get(handshake_timeout, Opts), maps:get(max_handshakes, Opts)},
-            Handshake = {Credentials, Accept},
+            Handshake = #{
+                credentials => Credentials, accept => Accept, served => Served, acme => Acme
+            },
             Acceptor = proc_lib:spawn_link(fun() -> accept_loop(Socket, Handshake, Limits, 0) end),
             Parent ! {self(), {ok, self()}},
             loop(Socket, Acceptor);
@@ -160,9 +182,9 @@ handshake(Socket, Handshake, Timeout) ->
         ok
     end.
 
-handshake_owned(Socket, {Credentials, Accept}, Timeout) ->
+handshake_owned(Socket, #{accept := Accept} = Handshake, Timeout) ->
     Peer = peer(Socket),
-    case tls_handshake(Socket, Credentials, Timeout) of
+    case tls_handshake(Socket, Handshake, Timeout) of
         {ok, Tls} ->
             Qmux = trevrpc:qmux_alpn(),
             Protocol =
@@ -170,10 +192,15 @@ handshake_owned(Socket, {Credentials, Accept}, Timeout) ->
                     {ok, Qmux} -> qmux;
                     {ok, <<"h2">>} -> h2;
                     {ok, <<"http/1.1">>} -> http1;
+                    {ok, ?ACME_ALPN} -> acme;
                     {error, protocol_not_negotiated} -> http1;
                     Other0 -> Other0
                 end,
             case Accept of
+                _ when Protocol =:= acme ->
+                    %% The certificate authority validated the certificate in
+                    %% the handshake.
+                    ssl:close(Tls);
                 #{Protocol := Serve} ->
                     case Serve(Tls) of
                         ok ->
@@ -197,16 +224,56 @@ handshake_owned(Socket, {Credentials, Accept}, Timeout) ->
             ok
     end.
 
-%% Credentials that rotate supply the certificate of each handshake, in
-%% place of the one the socket listened with.
-tls_handshake(Socket, Credentials, Timeout) when is_function(Credentials, 0) ->
-    try certs_keys(Credentials()) of
-        CertsKeys -> ssl:handshake(Socket, [CertsKeys], Timeout)
-    catch
-        exit:Reason -> {error, {no_certificate, Reason}}
+%% A resolver gets what the ClientHello tells of the certificate the client
+%% wants, and supplies it: the handshake pauses after the ClientHello for
+%% that, all of it within `Timeout'.
+tls_handshake(Socket, #{credentials := Resolver} = Handshake, Timeout) when
+    is_function(Resolver, 1)
+->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    Left = fun() -> max(0, Deadline - erlang:monotonic_time(millisecond)) end,
+    case ssl:handshake(Socket, Timeout) of
+        {ok, Paused, Extensions} ->
+            Hello = client_hello(Extensions, Handshake),
+            case trevrpc_quic:resolve(Resolver, Hello, Left()) of
+                {ok, Certificate} ->
+                    ssl:handshake_continue(Paused, [certs_keys(Certificate)], Left());
+                {error, Reason} ->
+                    _ = ssl:handshake_cancel(Paused),
+                    {error, {no_certificate, Reason}}
+            end;
+        {ok, _Connected} ->
+            {error, not_paused};
+        {error, _} = Error ->
+            Error
     end;
-tls_handshake(Socket, _Credentials, Timeout) ->
+tls_handshake(Socket, _Handshake, Timeout) ->
     ssl:handshake(Socket, Timeout).
+
+%% A client that offers `acme-tls/1' and none of the protocols served
+%% negotiates `acme-tls/1', which comes last: that is the TLS-ALPN-01
+%% challenge.
+client_hello(Extensions, #{served := Served, acme := Acme}) ->
+    ServerName =
+        case maps:get(sni, Extensions, undefined) of
+            [_ | _] = Name -> unicode:characters_to_binary(Name);
+            _ -> undefined
+        end,
+    Offered =
+        case maps:get(alpn, Extensions, undefined) of
+            <<Encoded/binary>> -> protocols(Encoded);
+            _ -> []
+        end,
+    #{
+        server_name => ServerName,
+        transport => tcp,
+        acme_challenge =>
+            Acme andalso lists:member(?ACME_ALPN, Offered) andalso Offered -- Served =:= Offered
+    }.
+
+%% The protocol names of an ALPN extension, each with its length before it.
+protocols(<<Length, Protocol:Length/binary, Rest/binary>>) -> [Protocol | protocols(Rest)];
+protocols(_) -> [].
 
 name(qmux) -> "QMux";
 name(h2) -> "HTTP/2";

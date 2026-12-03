@@ -50,6 +50,32 @@
 %% instead of passing the request to the fallback. Both responses allow any
 %% origin to read them.
 %%
+%% With `certificate => Resolver', every QUIC and TCP handshake asks
+%% `Resolver' for its certificate, as Go's `GetCertificate' does, so a
+%% certificate that renews, or one per server name, is served from the next
+%% handshake on: an ACME client's, for one. It gets a {@link tls_hello()}:
+%% the server name (SNI) the client sent, if any, the transport, and
+%% whether the handshake is the TLS-ALPN-01 challenge of an ACME
+%% certificate authority. It returns `{ok, #{cert, key}}', with a
+%% `cert_chain' if the certificate has one, as the `cert', `key' and
+%% `cert_chain' options take them, or `{error, Reason}', which fails the
+%% handshake, as when it has no certificate yet; one that crashes or
+%% returns anything else fails it too, and is logged as an error. It runs
+%% in a process of its own, once per handshake, so it must return quickly:
+%% from what it holds, not from a certificate authority. One that takes
+%% longer than `tls_handshake_timeout' (over TCP, what is left of it after
+%% the ClientHello) is killed, which fails the handshake and is logged as
+%% an error, so that a resolver that stalls cannot hold the TCP listener's
+%% handshake slots. It excludes the other TLS credentials.
+%%
+%% With `acme_tls_alpn => true', which takes a `certificate' resolver and
+%% the TCP listener, the TCP listener also offers `acme-tls/1', for the
+%% TLS-ALPN-01 challenge (RFC 8737): a handshake that offers it and none of
+%% the protocols served is one, which asks the resolver with
+%% `acme_challenge => true' for the challenge certificate, and the
+%% connection is closed once the handshake completed. QUIC never offers it,
+%% as certificate authorities validate that challenge over TCP only.
+%%
 %% An HTTP request whose host is another name than the TLS server name (SNI)
 %% its client sent for the connection is answered `421 Misdirected Request',
 %% over every HTTP version and whatever its path, before admission, RPCs,
@@ -107,6 +133,7 @@
 
 -export_type([options/0, routes/0, route/0, handler/0, result/0, config/0]).
 -export_type([authorizer/0, interceptor/0, finish/0, call_info/0, finished/0]).
+-export_type([certificate_resolver/0, tls_hello/0]).
 
 %% A handler's outcome. `ok' (streaming responses) and `{ok, Response}'
 %% (single responses) end the call with OK; `{error, Status}' with that
@@ -237,6 +264,28 @@
     unreliable => trevrpc_datagram:unreliable()
 }.
 
+%% What a TLS handshake tells of the certificate it wants: the server name
+%% (SNI) the client sent, if any, the transport, and whether it is the
+%% TLS-ALPN-01 challenge of an ACME certificate authority, which offers
+%% only `acme-tls/1' (RFC 8737), over TCP.
+-type tls_hello() :: #{
+    server_name := binary() | undefined,
+    transport := quic | tcp,
+    acme_challenge := boolean()
+}.
+
+%% Returns the certificate a handshake presents, which may have a chain but
+%% needs none, or why it has none, which fails the handshake.
+-type certificate_resolver() :: fun(
+    (tls_hello()) ->
+        {ok, #{
+            cert := public_key:der_encoded(),
+            key := term(),
+            cert_chain => [public_key:der_encoded()]
+        }}
+        | {error, term()}
+).
+
 %% Method paths (`/package.Service/Method') to their routes.
 -type routes() :: #{binary() => route()}.
 
@@ -250,6 +299,8 @@
     certfile => file:filename_all(),
     keyfile => file:filename_all(),
     development_certificate => trevrpc_dev_certificate:certificate(),
+    certificate => certificate_resolver(),
+    acme_tls_alpn => boolean(),
     tcp => boolean(),
     tcp_port => inet:port_number(),
     tls_handshake_timeout => pos_integer(),
@@ -505,6 +556,16 @@ check_listeners(Opts) ->
     case Opts of
         #{quic_listeners := N} when not is_integer(N); N < 1 ->
             {error, {invalid_option, quic_listeners}};
+        #{acme_tls_alpn := Enabled} when not is_boolean(Enabled) ->
+            {error, {invalid_option, acme_tls_alpn}};
+        %% Only a resolver can present the challenge certificate, and only
+        %% the TCP listener can be asked for it.
+        #{acme_tls_alpn := true, certificate := _, tcp := false} ->
+            {error, {invalid_option, acme_tls_alpn}};
+        #{acme_tls_alpn := true, certificate := _} ->
+            ok;
+        #{acme_tls_alpn := true} ->
+            {error, {invalid_option, acme_tls_alpn}};
         #{} ->
             ok
     end.
@@ -603,7 +664,7 @@ listen(Opts, Credentials, Compression, Validators) ->
             QuicOpts0#{extra_socket_opts => [{ip, maps:get(ip, Opts, {0, 0, 0, 0})}]},
             webtransport_quic(Config)
         ),
-        quic_handlers(Start, Credentials, Config)
+        quic_handlers(Start, Credentials, handshake_timeout(Opts), Config)
     ),
     IP = maps:get(ip, Opts, {0, 0, 0, 0}),
     Listeners = trevrpc_quic:listeners(maps:get(quic_listeners, Opts, default)),
@@ -693,16 +754,21 @@ webtransport_quic(#{webtransport := _}) ->
 %% HTTP, WebTransport or the fallback, a connection that negotiated `h3' is
 %% HTTP/3, whose `quic_h3' process the owner hands the connection to in the
 %% ALPN hook, which runs in the connection's process.
-quic_handlers(Start, Credentials, #{
+quic_handlers(Start, Credentials, Timeout, #{
     http := undefined, webtransport := undefined, fallback := undefined
-}) when is_function(Credentials, 0) ->
-    %% Each handshake presents the certificate of its time.
-    #{connection_handler => Start, sni_callback => fun(_ServerName) -> {ok, Credentials()} end};
-quic_handlers(Start, _Credentials, #{
+}) when is_function(Credentials, 1) ->
+    %% Each handshake presents the certificate the resolver gives it.
+    #{
+        connection_handler => Start,
+        sni_callback => fun(ServerName) ->
+            trevrpc_quic:resolve(Credentials, quic_hello(ServerName), Timeout)
+        end
+    };
+quic_handlers(Start, _Credentials, _Timeout, #{
     http := undefined, webtransport := undefined, fallback := undefined
 }) ->
     #{connection_handler => Start};
-quic_handlers(Start, Credentials, Config) ->
+quic_handlers(Start, Credentials, Timeout, Config) ->
     #{
         alpn => [trevrpc:alpn(), ?H3],
         %% The control and QPACK streams of HTTP/3, and room for the
@@ -719,7 +785,7 @@ quic_handlers(Start, Credentials, Config) ->
         %% presents the server's certificate as without it.
         sni_callback => fun(ServerName) ->
             _ = put(?SERVER_NAME_KEY, ServerName),
-            {ok, trevrpc_quic:current_credentials(Credentials)}
+            trevrpc_quic:resolve(Credentials, quic_hello(ServerName), Timeout)
         end,
         alpn_handler => fun
             (Conn, ?H3, Owner) ->
@@ -732,6 +798,15 @@ quic_handlers(Start, Credentials, Config) ->
                 {ok, Owner}
         end
     }.
+
+handshake_timeout(Opts) ->
+    maps:get(tls_handshake_timeout, Opts, ?TLS_HANDSHAKE_TIMEOUT).
+
+%% What a QUIC handshake tells a resolver: erlang_quic gives the SNI hook
+%% the server name alone. Certificate authorities never send the ACME
+%% challenge over QUIC.
+quic_hello(ServerName) ->
+    #{server_name => ServerName, transport => quic, acme_challenge => false}.
 
 %% Starts HTTP/3 on the QUIC connection `Conn', whose events go to `Owner'
 %% from now on. With WebTransport, they go through the connection's stream
@@ -851,7 +926,7 @@ config(Opts, Compression, Validators) ->
         %% An HTTP/1.1 client has the TLS handshake timeout to send a
         %% request's head, after the handshake or the request before, as
         %% from the Rust server.
-        h1_idle_timeout => maps:get(tls_handshake_timeout, Opts, ?TLS_HANDSHAKE_TIMEOUT),
+        h1_idle_timeout => handshake_timeout(Opts),
         misdirected_request_check => maps:get(misdirected_request_check, Opts, true),
         authorizer => maps:get(authorizer, Opts, undefined),
         interceptors => maps:get(interceptors, Opts, []),
@@ -914,8 +989,9 @@ tcp_listener_options(Opts, UdpPort) ->
         user_timeout => maps:get(
             tcp_user_timeout, Opts, maps:get(connection_idle_timeout, Opts, 30000)
         ),
-        handshake_timeout => maps:get(tls_handshake_timeout, Opts, ?TLS_HANDSHAKE_TIMEOUT),
-        max_handshakes => maps:get(max_tls_handshakes, Opts, 256)
+        handshake_timeout => handshake_timeout(Opts),
+        max_handshakes => maps:get(max_tls_handshakes, Opts, 256),
+        acme => maps:get(acme_tls_alpn, Opts, false)
     }.
 
 %% QMux sessions get the windows and limits of QUIC connections, and
@@ -926,7 +1002,7 @@ qmux_options(Opts) ->
     #{
         %% The QMux handshake follows the TLS one under the same bound, and a
         %% client that stops reading is lost after the idle timeout.
-        handshake_timeout => maps:get(tls_handshake_timeout, Opts, ?TLS_HANDSHAKE_TIMEOUT),
+        handshake_timeout => handshake_timeout(Opts),
         send_timeout =>
             case Idle of
                 infinity -> 30000;

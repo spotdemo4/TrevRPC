@@ -108,6 +108,38 @@ pub fn interceptor(
   intercept: fn(CallInfo) -> Result(Option(fn(Finished) -> Nil), Status),
 ) -> Interceptor
 
+/// What a TLS handshake tells of the certificate it wants: the server name
+/// (SNI) the client sent, if any, the transport, and whether it is the
+/// TLS-ALPN-01 challenge of an ACME certificate authority, which only the
+/// TCP listener sees, with `acme_tls_alpn` on.
+pub type Hello {
+  Hello(
+    server_name: Option(String),
+    transport: HandshakeTransport,
+    acme_challenge: Bool,
+  )
+}
+
+/// The transport of a handshake: QUIC on the UDP port, or TLS on the TCP
+/// listener.
+pub type HandshakeTransport {
+  Quic
+  Tcp
+}
+
+/// A certificate, with its chain, and its key, as a `certificate` resolver
+/// returns them.
+pub type Certificate
+
+/// A certificate from PEM: the certificate, with its chain after it, and
+/// its unencrypted key, which must be the certificate's. Decode it once, not
+/// in the resolver.
+@external(erlang, "trevrpc_gleam_ffi", "certificate_from_pem")
+pub fn certificate_from_pem(
+  cert: String,
+  key: String,
+) -> Result(Certificate, String)
+
 pub type Config {
   Config(
     /// The UDP port, 0 for any free one.
@@ -124,6 +156,20 @@ pub type Config {
     /// TrevRPC's whenever the server speaks HTTP: without a development
     /// certificate it answers `404` rather than going to `http_fallback`.
     development_certificate: Option(DevelopmentCertificate),
+    /// Returns the certificate of each QUIC and TCP handshake, in place of
+    /// `cert_file` and `key_file`, which must then be empty, so that a
+    /// certificate that renews, or one per server name, is served from the
+    /// next handshake on: an ACME client's, for one. `Error(Nil)` fails the
+    /// handshake, as when there is no certificate yet. It runs once per
+    /// handshake, so it must return what it holds: one that takes longer
+    /// than the TLS handshake timeout is stopped, and the handshake fails.
+    /// See `trevrpc_server` for the details.
+    certificate: Option(fn(Hello) -> Result(Certificate, Nil)),
+    /// Whether the TCP listener also answers the TLS-ALPN-01 challenge of an
+    /// ACME certificate authority (`acme-tls/1`, RFC 8737), which asks the
+    /// `certificate` resolver, then required, for the challenge
+    /// certificate.
+    acme_tls_alpn: Bool,
     routes: List(Route),
     /// Whether to listen on TCP for QMux over TLS, by default on the UDP
     /// port's number.
@@ -189,6 +235,8 @@ pub fn config(
     cert_file:,
     key_file:,
     development_certificate: None,
+    certificate: None,
+    acme_tls_alpn: False,
     routes:,
     tcp: True,
     tcp_port: None,

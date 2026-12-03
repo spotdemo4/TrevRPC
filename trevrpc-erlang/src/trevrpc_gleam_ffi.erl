@@ -9,6 +9,7 @@
 -export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
+-export([certificate_from_pem/2]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
 -export([http_reply/4, http_stream_reply/3, http_stream_body/3]).
@@ -46,9 +47,9 @@
 -type validator() :: fun((binary()) -> option(fun((term(), binary()) -> result(nil)))).
 -type kind() :: unary | server_streaming | client_streaming | bidirectional_streaming.
 -type server_config() ::
-    {config, inet:port_number(), binary(), binary(), option(pid()),
-        [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()), boolean(),
-        boolean(), [binary()], option(trevrpc_http_request:handler()), boolean(),
+    {config, inet:port_number(), binary(), binary(), option(pid()), option(gleam_resolver()),
+        boolean(), [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()),
+        boolean(), boolean(), [binary()], option(trevrpc_http_request:handler()), boolean(),
         option(pos_integer()), option(pos_integer()), option(pos_integer()),
         option(non_neg_integer()), option(pos_integer()), option(validator()),
         option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
@@ -56,6 +57,11 @@
 -type call_info() :: {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata()}.
 -type finished() :: {finished, binary(), binary(), binary(), status(), non_neg_integer()}.
 -type gleam_authorizer() :: fun((call_info()) -> result(nil)).
+-type gleam_resolver() ::
+    fun(
+        ({hello, option(binary()), quic | tcp, boolean()}) ->
+            {ok, trevrpc_quic:certificate()} | {error, nil}
+    ).
 -type gleam_interceptor() ::
     fun((call_info()) -> {ok, option(fun((finished()) -> nil))} | {error, status()}).
 
@@ -241,19 +247,26 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 
 -spec start(server_config()) -> {ok, pid()} | {error, binary()}.
 start(
-    {config, Port, CertFile, KeyFile, DevCertificate, Routes, Tcp, TcpPort, Http, WebTransport,
-        Origins, Fallback, MisdirectedCheck, MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle,
-        Validator, Authorizer, Interceptors, Telemetry}
+    {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Routes, Tcp, TcpPort,
+        Http, WebTransport, Origins, Fallback, MisdirectedCheck, MaxFrame, MaxStreams, MaxRequests,
+        Grace, StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
+    Files = CertFile =/= <<>> orelse KeyFile =/= <<>>,
     Credentials =
-        case DevCertificate of
-            none ->
+        case {DevCertificate, Resolver} of
+            {none, none} ->
                 {ok, #{certfile => CertFile, keyfile => KeyFile}};
-            {some, Certificate} when CertFile =:= <<>>, KeyFile =:= <<>> ->
+            {{some, _}, {some, _}} ->
+                {error,
+                    <<"a development certificate and a certificate resolver exclude each other">>};
+            _ when Files ->
+                {error,
+                    <<"cert_file and key_file must be empty with a development certificate or a certificate resolver">>};
+            {{some, Certificate}, none} ->
                 {ok, #{development_certificate => Certificate}};
-            {some, _} ->
-                {error, <<"cert_file and key_file must be empty with a development certificate">>}
+            {none, {some, Resolve}} ->
+                {ok, #{certificate => resolver(Resolve)}}
         end,
     case [Path || {Path, _} <- Routes] -- lists:usort([Path || {Path, _} <- Routes]) of
         _ when Invalid =/= [] ->
@@ -271,6 +284,7 @@ start(
                     webtransport => WebTransport,
                     webtransport_admission => trevrpc_admission:same_origin(Origins),
                     misdirected_request_check => MisdirectedCheck,
+                    acme_tls_alpn => AcmeTlsAlpn,
                     interceptors => Interceptors,
                     telemetry => Telemetry
                 },
@@ -356,6 +370,36 @@ rate_limit_start({options, Policies, Default, Key, Ipv6Prefix, MaxBuckets}) ->
 
 rate_policy({policy, Requests, Window}) ->
     #{requests => Requests, window => Window}.
+
+%%% Certificates
+
+%% A Gleam resolver as the server takes it: it gets a `Hello' and returns a
+%% certificate the FFI made, or `Error(Nil)'.
+resolver(Resolve) ->
+    fun(#{server_name := ServerName, transport := Transport, acme_challenge := Challenge}) ->
+        Name =
+            case ServerName of
+                undefined -> none;
+                _ -> {some, ServerName}
+            end,
+        case Resolve({hello, Name, Transport, Challenge}) of
+            {ok, Certificate} -> {ok, Certificate};
+            {error, nil} -> {error, no_certificate}
+        end
+    end.
+
+-spec certificate_from_pem(binary(), binary()) ->
+    {ok, trevrpc_quic:certificate()} | {error, binary()}.
+certificate_from_pem(CertPem, KeyPem) ->
+    case trevrpc_quic:pem_certificate(CertPem, KeyPem) of
+        {ok, Certificate} -> {ok, Certificate};
+        {error, {no_certificate, pem}} -> {error, <<"no certificate in the PEM">>};
+        {error, {no_private_key, pem}} -> {error, <<"no private key in the PEM">>};
+        {error, {encrypted_private_key, pem}} -> {error, <<"the private key is encrypted">>};
+        {error, {invalid_private_key, pem}} -> {error, <<"the private key cannot be decoded">>};
+        {error, invalid_certificate} -> {error, <<"the certificate cannot be decoded">>};
+        {error, key_mismatch} -> {error, <<"the private key is not the certificate's">>}
+    end.
 
 %%% Development certificates
 

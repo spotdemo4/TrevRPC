@@ -2,7 +2,7 @@
 //// protoc-gen-trevrpc-gleam generates from test/proto: every kind of call,
 //// over native QUIC and QMux over TLS, statuses, metadata, datagrams,
 //// deadlines, cancellation, the failures the binding reports, the HTTP
-//// fallback, and development certificates.
+//// fallback, development certificates, and certificate resolvers.
 
 import gleam/bit_array
 import gleam/bytes_tree
@@ -177,6 +177,9 @@ fn remove(dir: String) -> Nil
 /// path and the directory's.
 @external(erlang, "trevrpc_test_ffi", "write_temporary")
 fn write_temporary(contents: String) -> #(String, String)
+
+@external(erlang, "trevrpc_test_ffi", "read_text")
+fn read_text(path: String) -> String
 
 @external(erlang, "trevrpc_test_ffi", "sleep")
 fn sleep(milliseconds: Int) -> Nil
@@ -1476,11 +1479,100 @@ pub fn development_certificate_errors_test() {
     ),
   )
   |> should.equal(Error(
-    "cert_file and key_file must be empty with a development certificate",
+    "cert_file and key_file must be empty with a development certificate or a certificate resolver",
   ))
   dev_certificate.stop(certificate)
   // One that is not running.
   server.start(server.development_config(0, certificate, []))
   |> should.equal(Error("{invalid_option,development_certificate}"))
+  remove(dir)
+}
+
+// Certificate resolvers
+
+/// Each handshake asks the resolver for its certificate, by server name,
+/// over native QUIC and QMux over TLS.
+pub fn certificate_resolver_test() {
+  let #(cert_file, key_file, dir) = credentials()
+  let assert Ok(certificate) =
+    server.certificate_from_pem(read_text(cert_file), read_text(key_file))
+  let routes = greeter_trevrpc.routes(handlers())
+  let assert Ok(srv) =
+    server.start(
+      server.Config(
+        ..server.config(0, "", "", routes),
+        certificate: Some(fn(hello) {
+          case hello {
+            server.Hello(
+              server_name: Some("localhost"),
+              transport: _,
+              acme_challenge: False,
+            ) -> Ok(certificate)
+            _ -> Error(Nil)
+          }
+        }),
+        acme_tls_alpn: True,
+      ),
+    )
+  let assert Ok(port) = server.port(srv)
+  let assert Ok(tcp_port) = server.tcp_port(srv)
+  [channel.Quic, channel.Tcp]
+  |> list.each(fn(transport) {
+    let config =
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        tcp_port: Some(tcp_port),
+        transport:,
+        server_name: Some("localhost"),
+        ca_file: Some(cert_file),
+      )
+    let assert Ok(ch) = channel.connect(config, 10_000)
+    let assert Ok(reply) =
+      greeter_trevrpc.say_hello(ch, hello("alice"), client.options())
+    reply.message |> should.equal(HelloReply(message: "hello alice", index: 0))
+    channel.close(ch)
+  })
+  server.stop(srv)
+  remove(dir)
+}
+
+pub fn certificate_resolver_errors_test() {
+  server.certificate_from_pem("", "")
+  |> should.equal(Error("no certificate in the PEM"))
+  let #(cert_file, key_file, dir) = credentials()
+  server.certificate_from_pem(read_text(cert_file), "")
+  |> should.equal(Error("no private key in the PEM"))
+  let #(_, other_key_file, other_dir) = credentials()
+  server.certificate_from_pem(read_text(cert_file), read_text(other_key_file))
+  |> should.equal(Error("the private key is not the certificate's"))
+  remove(other_dir)
+  let resolver = Some(fn(_) { Error(Nil) })
+  server.start(
+    server.Config(
+      ..server.config(0, cert_file, key_file, []),
+      certificate: resolver,
+    ),
+  )
+  |> should.equal(Error(
+    "cert_file and key_file must be empty with a development certificate or a certificate resolver",
+  ))
+  let assert Ok(development) = dev_certificate.start()
+  server.start(
+    server.Config(
+      ..server.development_config(0, development, []),
+      certificate: resolver,
+    ),
+  )
+  |> should.equal(Error(
+    "a development certificate and a certificate resolver exclude each other",
+  ))
+  dev_certificate.stop(development)
+  server.start(
+    server.Config(
+      ..server.config(0, cert_file, key_file, []),
+      acme_tls_alpn: True,
+    ),
+  )
+  |> should.equal(Error("{invalid_option,acme_tls_alpn}"))
   remove(dir)
 }

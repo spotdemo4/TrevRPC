@@ -14,8 +14,9 @@
 
 -export([
     credentials/1,
-    current_credentials/1,
+    resolve/3,
     static_credentials/1,
+    pem_certificate/2,
     read_certificates/1,
     stream_window/1,
     connection_window/2,
@@ -31,9 +32,9 @@
     cert := public_key:der_encoded(), key := term(), cert_chain := [public_key:der_encoded()]
 }.
 
-%% The certificate every handshake presents, or what returns the one each
-%% handshake presents, for one that rotates.
--type credentials() :: certificate() | fun(() -> certificate()).
+%% The certificate every handshake presents, or what each handshake asks
+%% for its own.
+-type credentials() :: certificate() | trevrpc_server:certificate_resolver().
 
 -define(MAX_CONNECTION_WINDOW, 16777216).
 -define(MAX_FRAME_HEADER, 16).
@@ -52,15 +53,31 @@
 %% @doc The certificate, chain and key for TLS, from `cert', `cert_chain'
 %% and `key' (DER certificates and a decoded key), or from `certfile' and
 %% `keyfile' (PEM files; the certificate file may hold the chain after the
-%% certificate), or from a `development_certificate', which excludes the
-%% others, as the hashes it publishes would not match another certificate.
+%% certificate); or what each handshake asks for its own, a `certificate'
+%% resolver or a `development_certificate'. Those two exclude the others,
+%% and each other.
 -spec credentials(map()) -> {ok, credentials()} | {error, term()}.
+credentials(#{certificate := Resolver} = Opts) ->
+    Others = maps:with(
+        [cert, cert_chain, key, certfile, keyfile, development_certificate], Opts
+    ),
+    case is_function(Resolver, 1) andalso map_size(Others) =:= 0 of
+        true -> {ok, Resolver};
+        false -> {error, {invalid_option, certificate}}
+    end;
 credentials(#{development_certificate := Certificate} = Opts) ->
     Others = maps:with([cert, cert_chain, key, certfile, keyfile], Opts),
     Current = fun() -> trevrpc_dev_certificate:credentials(Certificate) end,
+    Resolver = fun(_Hello) ->
+        try Current() of
+            Credentials -> {ok, Credentials}
+        catch
+            exit:_ -> {error, development_certificate_stopped}
+        end
+    end,
     %% One that is not running fails the start rather than every handshake.
     try (is_pid(Certificate) orelse is_atom(Certificate)) andalso Current() of
-        #{} when map_size(Others) =:= 0 -> {ok, Current};
+        #{} when map_size(Others) =:= 0 -> {ok, Resolver};
         _ -> {error, {invalid_option, development_certificate}}
     catch
         exit:_ -> {error, {invalid_option, development_certificate}}
@@ -76,40 +93,194 @@ credentials(#{certfile := CertFile, keyfile := KeyFile}) ->
 credentials(_Opts) ->
     {error, no_certificate}.
 
-%% @doc The certificate a handshake presents now.
--spec current_credentials(credentials()) -> certificate().
-current_credentials(Credentials) when is_function(Credentials, 0) -> Credentials();
-current_credentials(Credentials) -> Credentials.
+%% @doc The certificate a handshake presents. A resolver runs in a process
+%% of its own, killed after `Timeout' milliseconds, so that one that
+%% stalls holds a handshake no longer than the handshake timeout would. One
+%% that runs out of time, crashes, exits, or returns anything else than a
+%% certificate or an error is a bug, which is logged as an error; any of
+%% them fails the handshake, and none takes the caller down.
+-spec resolve(credentials(), trevrpc_server:tls_hello(), timeout()) ->
+    {ok, certificate()} | {error, term()}.
+resolve(Resolver, Hello, Timeout) when is_function(Resolver, 1) ->
+    Caller = self(),
+    {Pid, Ref} = spawn_monitor(fun() -> supervise(Caller, Resolver, Hello) end),
+    receive
+        {Pid, Result} ->
+            true = demonitor(Ref, [flush]),
+            Result;
+        {'DOWN', Ref, process, Pid, Reason} ->
+            {error, {certificate_failed, Reason}}
+    after Timeout ->
+        %% The helper kills the resolver, which a kill of the helper would
+        %% reach only as a link signal, which a resolver that traps exits
+        %% survives.
+        exit(Pid, shutdown),
+        %% Nothing it sent can come after its 'DOWN'.
+        receive
+            {'DOWN', Ref, process, Pid, _} -> ok
+        end,
+        receive
+            {Pid, _} -> ok
+        after 0 -> ok
+        end,
+        trevrpc_log:log(error, server, certificate_timeout, #{timeout => Timeout}),
+        {error, certificate_timeout}
+    end;
+resolve(Certificate, _Hello, _Timeout) ->
+    {ok, Certificate}.
+
+%% Runs the resolver in a linked process, which it kills, which no resolver
+%% can trap, when the caller stops it on a timeout or goes down: the caller
+%% is not linked, so that a resolver that exits, or is killed, cannot take
+%% it down.
+supervise(Caller, Resolver, Hello) ->
+    process_flag(trap_exit, true),
+    CallerRef = monitor(process, Caller),
+    Self = self(),
+    Worker = spawn_link(fun() -> Self ! {self(), run_resolver(Resolver, Hello)} end),
+    receive
+        {Worker, Result} ->
+            Caller ! {Self, Result};
+        {'EXIT', Worker, Reason} ->
+            trevrpc_log:log(
+                error, server, certificate_panic, trevrpc_log:exception(exit, Reason, [])
+            ),
+            Caller ! {Self, {error, certificate_panic}};
+        {'DOWN', CallerRef, process, Caller, _} ->
+            exit(Worker, kill);
+        {'EXIT', Caller, _} ->
+            exit(Worker, kill)
+    end.
+
+run_resolver(Resolver, Hello) ->
+    try Resolver(Hello) of
+        {ok, #{cert := Cert, key := Key} = Certificate} = Result when is_binary(Cert) ->
+            Chain = maps:get(cert_chain, Certificate, []),
+            case
+                is_private_key(Key) andalso is_list(Chain) andalso lists:all(fun is_binary/1, Chain)
+            of
+                true -> {ok, #{cert => Cert, key => Key, cert_chain => Chain}};
+                false -> invalid_certificate(Result)
+            end;
+        {error, Reason} ->
+            {error, Reason};
+        Other ->
+            invalid_certificate(Other)
+    catch
+        Class:Reason:Stack ->
+            trevrpc_log:log(
+                error, server, certificate_panic, trevrpc_log:exception(Class, Reason, Stack)
+            ),
+            {error, certificate_panic}
+    end.
+
+%% A decoded private key, such as an `#'ECPrivateKey'{}': one that encodes,
+%% as the TCP listener encodes it for ssl.
+is_private_key(Key) when is_tuple(Key), tuple_size(Key) > 1, is_atom(element(1, Key)) ->
+    try public_key:der_encode(element(1, Key), Key) of
+        _ -> true
+    catch
+        error:_ -> false
+    end;
+is_private_key(_Key) ->
+    false.
+
+%% Logs a certificate that a resolver returned which cannot be presented,
+%% a bug, and fails its handshake.
+-spec invalid_certificate(term()) -> {error, invalid_certificate}.
+invalid_certificate(Result) ->
+    trevrpc_log:log(error, server, invalid_certificate, #{result => trevrpc_log:shape(Result)}),
+    {error, invalid_certificate}.
 
 %% @doc The certificate every handshake presents, or none when each one
 %% asks for its own.
 -spec static_credentials(credentials()) -> certificate() | #{}.
-static_credentials(Credentials) when is_function(Credentials, 0) -> #{};
+static_credentials(Credentials) when is_function(Credentials, 1) -> #{};
 static_credentials(Credentials) -> Credentials.
 
 %% @doc The certificates of a PEM file, in order.
 -spec read_certificates(file:filename_all()) ->
     {ok, [public_key:der_encoded(), ...]} | {error, term()}.
 read_certificates(Path) ->
-    case read_pem(Path) of
-        {ok, Entries} ->
-            case [Der || {'Certificate', Der, not_encrypted} <- Entries] of
-                [] -> {error, {no_certificate, Path}};
-                Certs -> {ok, Certs}
-            end;
-        Error ->
-            Error
+    maybe
+        {ok, Entries} ?= read_pem(Path),
+        {ok, _} ?= certificates(Entries, Path)
     end.
 
 read_key(Path) ->
-    case read_pem(Path) of
-        {ok, Entries} ->
-            case [Entry || {Type, _, not_encrypted} = Entry <- Entries, is_key(Type)] of
-                [Entry | _] -> {ok, public_key:pem_entry_decode(Entry)};
-                [] -> {error, {no_private_key, Path}}
+    maybe
+        {ok, Entries} ?= read_pem(Path),
+        {ok, _} ?= key(Entries, Path)
+    end.
+
+%% @doc A certificate from PEM: the certificate, with its chain after it,
+%% and its key, as a resolver returns them. The key must be unencrypted,
+%% and the certificate's.
+-spec pem_certificate(iodata(), iodata()) -> {ok, certificate()} | {error, term()}.
+pem_certificate(CertPem, KeyPem) ->
+    maybe
+        {ok, [Cert | Chain]} ?= certificates(pem_decode(CertPem), pem),
+        {ok, Key} ?= key(pem_decode(KeyPem), pem),
+        ok ?= key_matches(Cert, Key),
+        {ok, #{cert => Cert, key => Key, cert_chain => Chain}}
+    end.
+
+%% Whether `Key' is the private key of the certificate `Der', for EC and RSA
+%% keys, by their kind and public parts; other keys are taken as they are.
+key_matches(Der, Key) ->
+    try public_key:pkix_decode_cert(Der, otp) of
+        {'OTPCertificate', Tbs, _, _} ->
+            {'OTPSubjectPublicKeyInfo', _Algorithm, Public} = element(8, Tbs),
+            Matches =
+                case {Key, Public} of
+                    {{'ECPrivateKey', _, _, _, Point, _}, {'ECPoint', Other}} ->
+                        not is_binary(Point) orelse Point =:= Other;
+                    {
+                        {'RSAPrivateKey', _, Modulus, Exponent, _, _, _, _, _, _, _},
+                        {'RSAPublicKey', OtherModulus, OtherExponent}
+                    } ->
+                        {Modulus, Exponent} =:= {OtherModulus, OtherExponent};
+                    %% An EC or RSA key for a certificate of another kind.
+                    {{'ECPrivateKey', _, _, _, _, _}, _} ->
+                        false;
+                    {{'RSAPrivateKey', _, _, _, _, _, _, _, _, _, _}, _} ->
+                        false;
+                    _ ->
+                        true
+                end,
+            case Matches of
+                true -> ok;
+                false -> {error, key_mismatch}
+            end
+    catch
+        error:_ -> {error, invalid_certificate}
+    end.
+
+pem_decode(Pem) ->
+    try
+        public_key:pem_decode(iolist_to_binary(Pem))
+    catch
+        error:_ -> []
+    end.
+
+certificates(Entries, Source) ->
+    case [Der || {'Certificate', Der, not_encrypted} <- Entries] of
+        [] -> {error, {no_certificate, Source}};
+        Certs -> {ok, Certs}
+    end.
+
+key(Entries, Source) ->
+    case [Entry || {Type, _, _} = Entry <- Entries, is_key(Type)] of
+        [{_, _, not_encrypted} = Entry | _] ->
+            try
+                {ok, public_key:pem_entry_decode(Entry)}
+            catch
+                error:_ -> {error, {invalid_private_key, Source}}
             end;
-        Error ->
-            Error
+        [_ | _] ->
+            {error, {encrypted_private_key, Source}};
+        [] ->
+            {error, {no_private_key, Source}}
     end.
 
 read_pem(Path) ->
