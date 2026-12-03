@@ -59,8 +59,8 @@ func startBenchServer(t *testing.T, extra ...string) (certFile string, ports lis
 
 // benchStarvedRetries is how many more times benchRetryingStarved runs a bench
 // that completed no operation in its measured window. Keep it in step with
-// RETRIES in bench/run.py, the baseline smoke tests and the Rust self-interop
-// tests.
+// RETRIES in bench/run.py, the baseline smoke tests, the Rust self-interop
+// tests and the Erlang bench tests.
 const benchStarvedRetries = 2
 
 // benchSlots bounds how many benches run at once, whatever -parallel allows.

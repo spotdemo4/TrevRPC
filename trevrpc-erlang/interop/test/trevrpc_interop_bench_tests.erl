@@ -21,6 +21,11 @@
 -define(RATE, 200).
 -define(DURATION, 0.5).
 -define(WARMUP, 0.1).
+%% How many times measured/1 runs a bench that completes no operation in its
+%% window, in all: 1 + RETRIES in bench/run.py. Keep RETRIES in step with
+%% run.py, the baseline smoke tests, the trevrpc-interop bench tests and the
+%% Rust self-interop tests.
+-define(ATTEMPTS, 3).
 
 bench_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun(Env) ->
@@ -67,27 +72,107 @@ setup() ->
     {ok, Server} = trevrpc_interop:start_server(#{"cert" => CertFile, "key" => KeyFile}),
     {ok, Port} = trevrpc_server:port(Server),
     {ok, TcpPort} = trevrpc_server:tcp_port(Server),
-    #{
-        server => Server,
-        dir => Dir,
-        flags => #{
-            "addr" => "127.0.0.1:" ++ integer_to_list(Port),
-            "tcp-addr" => "127.0.0.1:" ++ integer_to_list(TcpPort),
-            "ca" => CertFile,
-            "concurrency" => integer_to_list(?CONCURRENCY),
-            "messages" => "5",
-            "rate" => integer_to_list(?RATE),
-            "duration" => float_to_list(?DURATION, [short]),
-            "warmup" => float_to_list(?WARMUP, [short])
-        }
-    }.
+    Flags = #{
+        "addr" => "127.0.0.1:" ++ integer_to_list(Port),
+        "tcp-addr" => "127.0.0.1:" ++ integer_to_list(TcpPort),
+        "ca" => CertFile,
+        "concurrency" => integer_to_list(?CONCURRENCY),
+        "messages" => "5",
+        "rate" => integer_to_list(?RATE),
+        "duration" => float_to_list(?DURATION, [short]),
+        "warmup" => float_to_list(?WARMUP, [short])
+    },
+    %% The VM's first connections and calls load the code and start the
+    %% crypto they use. On a loaded machine that outlasts the warmup and the
+    %% window: on 2 cores with 16 CPU hogs, the first bench took 1.1 s to
+    %% connect and its first call 0.3 s. A short bench over each transport
+    %% runs them before the tests, whatever it measures.
+    lists:foreach(
+        fun(Transport) ->
+            _ = trevrpc_interop_bench:bench(Flags#{
+                "transport" => Transport,
+                "scenario" => "unary",
+                "warmup" => "0",
+                "duration" => "0.1"
+            })
+        end,
+        ["quic", "tcp"]
+    ),
+    #{server => Server, dir => Dir, flags => Flags}.
 
 cleanup(#{server := Server, dir := Dir}) ->
     ok = trevrpc_server:stop(Server),
     ok = file:del_dir_r(Dir).
 
+%% Runs the bench the flags describe and returns its result. As run.py does
+%% (see bench/README.md), a run in which no operation completed inside the
+%% window runs again, up to ATTEMPTS runs in all: on a machine busy with
+%% other work, the VM can stall for longer than a call has in a window this
+%% short. Every other error fails at once, naming the run.
+measured(Flags) ->
+    measured(fun trevrpc_interop_bench:bench/1, Flags, 1).
+
+measured(Bench, Flags, Attempt) ->
+    Run = maps:with(["transport", "scenario"], Flags),
+    case Bench(Flags) of
+        {ok, Result} ->
+            Result;
+        {error, {unmeasured, Message}} when Attempt < ?ATTEMPTS ->
+            io:format(standard_error, "~p: run ~b of ~b: ~ts; running it again~n", [
+                Run, Attempt, ?ATTEMPTS, Message
+            ]),
+            measured(Bench, Flags, Attempt + 1);
+        {error, {Reason, Message}} ->
+            error({bench_failed, Run, Attempt, Reason, unicode:characters_to_list(Message)})
+    end.
+
+%% measured/3 runs a bench again only while it measured nothing, and at
+%% most ATTEMPTS times; any other error ends it at once.
+measured_test_() ->
+    Flags = #{"transport" => "scripted", "scenario" => "retries", "addr" => "x"},
+    Run = #{"transport" => "scripted", "scenario" => "retries"},
+    %% A bench that returns each of Results in turn, and counts its runs.
+    Scripted = fun(Results) ->
+        Runs = counters:new(1, []),
+        Bench = fun(Got) ->
+            ?assertEqual(Flags, Got),
+            counters:add(Runs, 1, 1),
+            lists:nth(counters:get(Runs, 1), Results)
+        end,
+        {Bench, fun() -> counters:get(Runs, 1) end}
+    end,
+    Unmeasured = {error, {unmeasured, ["no operation", " completed"]}},
+    [
+        {"a measured run is the result", fun() ->
+            {Bench, Runs} = Scripted([{ok, #{ops => 1}}]),
+            ?assertEqual(#{ops => 1}, measured(Bench, Flags, 1)),
+            ?assertEqual(1, Runs())
+        end},
+        {"runs that measured nothing run again", fun() ->
+            {Bench, Runs} = Scripted([Unmeasured, Unmeasured, {ok, #{ops => 1}}]),
+            ?assertEqual(#{ops => 1}, measured(Bench, Flags, 1)),
+            ?assertEqual(?ATTEMPTS, Runs())
+        end},
+        {"the last run that measured nothing fails, naming the run", fun() ->
+            {Bench, Runs} = Scripted([Unmeasured, Unmeasured, Unmeasured, {ok, #{}}]),
+            ?assertError(
+                {bench_failed, Run, ?ATTEMPTS, unmeasured, "no operation completed"},
+                measured(Bench, Flags, 1)
+            ),
+            ?assertEqual(?ATTEMPTS, Runs())
+        end},
+        {"a run that could not connect fails at once", fun() ->
+            {Bench, Runs} = Scripted([{error, {unconnected, "could not connect"}}, {ok, #{}}]),
+            ?assertError(
+                {bench_failed, Run, 1, unconnected, "could not connect"},
+                measured(Bench, Flags, 1)
+            ),
+            ?assertEqual(1, Runs())
+        end}
+    ].
+
 scenario(#{flags := Flags}, Transport, Scenario) ->
-    {ok, Result} = trevrpc_interop_bench:bench(Flags#{
+    Result = measured(Flags#{
         "transport" => Transport, "scenario" => Scenario
     }),
     #{ops := Ops, msgs := Messages, errors := Errors, lost := Lost} = Result,
@@ -120,7 +205,7 @@ paced(#{msgs := Messages, lost := Lost, rate := Rate}) ->
 options(#{flags := Flags}) ->
     [
         begin
-            {ok, Result} = trevrpc_interop_bench:bench(Flags#{
+            Result = measured(Flags#{
                 "transport" => Transport,
                 "scenario" => Scenario,
                 "payload" => "records",
@@ -148,7 +233,7 @@ options(#{flags := Flags}) ->
 connection_metadata(#{flags := Flags}) ->
     [
         begin
-            {ok, Result} = trevrpc_interop_bench:bench(Flags#{
+            Result = measured(Flags#{
                 "transport" => Transport,
                 "scenario" => "unary",
                 "metadata-size" => "1024",
@@ -175,7 +260,7 @@ refusals(#{flags := Flags}) ->
 extras_off(#{flags := Flags}) ->
     [
         begin
-            {ok, Result} = trevrpc_interop_bench:bench(Flags#{
+            Result = measured(Flags#{
                 "transport" => "quic",
                 "scenario" => Scenario,
                 "slow-us" => "0",
@@ -192,10 +277,10 @@ extras_off(#{flags := Flags}) ->
 slow(#{flags := Flags}) ->
     [
         begin
-            {ok, All} = trevrpc_interop_bench:bench(Flags#{
+            All = measured(Flags#{
                 "transport" => "quic", "scenario" => Scenario, "slow-us" => "1"
             }),
-            {ok, None} = trevrpc_interop_bench:bench(Flags#{
+            None = measured(Flags#{
                 "transport" => "quic", "scenario" => Scenario, "slow-us" => "1000000000"
             }),
             ?assertEqual(maps:get(Counted, All), maps:get(slow, All)),
@@ -212,7 +297,7 @@ timeline_buckets(#{flags := Flags}) ->
     lists:foreach(
         fun({BucketMs, Expected}) ->
             Before = erlang:system_time(microsecond),
-            {ok, Result} = trevrpc_interop_bench:bench(Flags#{
+            Result = measured(Flags#{
                 "transport" => "quic",
                 "scenario" => "unary",
                 "timeline-ms" => integer_to_list(BucketMs)
@@ -246,7 +331,7 @@ timeline_messages(#{flags := Flags}) ->
     Scheduled = ?CONCURRENCY * (round((?WARMUP + ?DURATION) * ?RATE) + 1),
     [
         begin
-            {ok, Result} = trevrpc_interop_bench:bench(Flags#{
+            Result = measured(Flags#{
                 "transport" => Transport,
                 "scenario" => Scenario,
                 "timeline-ms" => "100",

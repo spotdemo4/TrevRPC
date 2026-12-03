@@ -130,8 +130,8 @@ func (s *testServer) stop(t *testing.T) {
 
 // benchStarvedRetries is how many more times benchLine runs a bench that
 // completed no operation inside its measured window. Keep it in step with
-// RETRIES in run.py, the trevrpc-interop bench tests and the Rust self-interop
-// tests.
+// RETRIES in run.py, the trevrpc-interop bench tests, the Rust self-interop
+// tests and the Erlang bench tests.
 const benchStarvedRetries = 2
 
 // benchSlots bounds how many benches run at once, whatever -parallel allows.

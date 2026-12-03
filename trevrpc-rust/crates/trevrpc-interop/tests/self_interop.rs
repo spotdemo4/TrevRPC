@@ -176,6 +176,8 @@ impl Server {
     /// the code under test, unlike every other failure, which is returned at once. A bench that
     /// never completes an operation still fails: every attempt reports the same error.
     fn bench(&self, flags: &[&str]) -> Output {
+        // Keep it in step with RETRIES in bench/run.py, the baseline smoke tests, the
+        // trevrpc-interop bench tests and the Erlang bench tests.
         const RETRIES: usize = 2;
         let run = || {
             let _slot = BENCH_SLOTS.take();

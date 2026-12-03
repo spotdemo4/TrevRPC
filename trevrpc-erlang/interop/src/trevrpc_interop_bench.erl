@@ -74,7 +74,7 @@ run(Flags) ->
         {ok, Result} ->
             io:put_chars([json:encode(Result), $\n]),
             0;
-        {error, Message} ->
+        {error, {_Reason, Message}} ->
             %% On one line: run.py retries a client whose last line says it
             %% could not connect or completed no operation.
             io:format(standard_error, "bench: ~ts~n", [Message]),
@@ -82,8 +82,11 @@ run(Flags) ->
     end.
 
 %% @doc Runs the scenario the flags describe and returns the result line's
-%% fields, or why it measured nothing. Bad flags throw `{usage, Message}'.
--spec bench(#{string() => string()}) -> {ok, map()} | {error, unicode:chardata()}.
+%% fields, or why it measured nothing: `unconnected' if it could not connect,
+%% `unmeasured' if no operation completed inside the window, each with the
+%% message the client prints. Bad flags throw `{usage, Message}'.
+-spec bench(#{string() => string()}) ->
+    {ok, map()} | {error, {unconnected | unmeasured, unicode:chardata()}}.
 bench(Flags) ->
     Config = config(Flags),
     case connect(Config) of
@@ -94,7 +97,7 @@ bench(Flags) ->
                 lists:foreach(fun trevrpc_channel:close/1, Channels)
             end;
         {error, #{code := Code, message := Message}} ->
-            {error, io_lib:format("could not connect: ~s: ~ts", [Code, Message])}
+            {error, {unconnected, io_lib:format("could not connect: ~s: ~ts", [Code, Message])}}
     end.
 
 %%% Configuration
@@ -804,9 +807,12 @@ summarize(Config, Window, Transport, Tallies) ->
     case length(Latencies) of
         0 ->
             {error,
-                io_lib:format("no operation completed in the ~ss measured window (~b failed)", [
-                    float_to_list(Seconds, [short]), Errors
-                ])};
+                {unmeasured,
+                    io_lib:format(
+                        "no operation completed in the ~ss measured window (~b failed)", [
+                            float_to_list(Seconds, [short]), Errors
+                        ]
+                    )}};
         Ops ->
             Sorted = list_to_tuple(Latencies),
             Result = #{

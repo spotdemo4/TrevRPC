@@ -120,7 +120,8 @@ COMPRESSED_SCENARIOS = ("unary", "client-stream", "bidi")
 # launching it again when it does not start in time.
 DEADLINE_SLACK = 80
 # How many more times a run that completed no operation in its measured window, or did not
-# connect, runs; see `Runner.run_once`.
+# connect, runs; see `Runner.run_once`. Keep it in step with the baseline smoke tests, the
+# trevrpc-interop bench tests, the Rust self-interop tests and the Erlang bench tests.
 RETRIES = 2
 # What every bench client prints as its last line when no operation completed in its measured
 # window, whether its calls failed or ran past the window: the baselines report a window whose
