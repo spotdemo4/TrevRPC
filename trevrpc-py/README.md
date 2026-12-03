@@ -119,6 +119,10 @@ channel = trevrpc.Channel(
 
 `channel.transport` says which one the current connection uses (`"quic"` or `"qmux"`).
 
+Native QUIC reads its UDP socket with `loop.add_reader`, which asyncio's selector event loop and
+uvloop provide. On an event loop without it, such as the proactor loop that is the default on
+Windows, QUIC fails to connect, so `"auto"` uses QMux over TLS.
+
 ## Datagrams
 
 On native QUIC, the messages of directions the schema marks `unreliable_requests` or
@@ -162,3 +166,10 @@ stream compression.
 Streaming calls read at most 32 messages or 1 MiB ahead of the caller, and writes wait for the
 transport, so a slow side holds the other back through QUIC flow control. Leaving an `async for`
 early does not end the call: use the call as an `async with` block, or call `aclose()`.
+
+Below the read-ahead, a call holds at most one frame of unread data, since a message is read whole:
+`max_frame_size` plus 16 bytes. The bound is per call, not per connection, so a connection holds
+up to that much for each open call, which the server's stream limit caps (often 100 or 128: up to
+512 MiB at the default 4 MiB). A connection-wide limit would hold back data that some call needs
+to finish its message, and stall every call on the connection. Lower `max_frame_size` to lower the
+bound.

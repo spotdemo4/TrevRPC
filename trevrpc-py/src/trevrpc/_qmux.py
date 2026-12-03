@@ -3,8 +3,12 @@ TrevRPC's fallback for networks that block UDP.
 
 Records carry QUIC frames behind a `Size` prefix. Each endpoint's first frame is
 QX_TRANSPORT_PARAMETERS. The session keeps the same bounds as the QUIC transport: a write waits
-until the stream's unsent bytes drop below `_SEND_LOW_WATER`, and receive credit follows what the
-stream's reader has taken, so a slow reader holds the peer at the stream window.
+until the stream's unsent bytes drop below `_SEND_LOW_WATER`, and stream receive credit follows what
+the stream's reader has taken, so a slow reader holds the peer at the stream window. Connection
+credit is returned as data arrives, since frames still arriving on many streams at once would
+otherwise fill the connection window with parts that no reader can take. Unread bytes are thus
+bounded per stream, by its window of one frame and its header, as over QUIC: open calls x
+(`max_frame_size` + `MAX_FRAME_HEADER_SIZE`), where the server's stream limit caps the open calls.
 
 Only bidirectional streams are used. A client lets the server open none; the server role exists for
 tests, which serve TrevRPC over it. Datagrams are refused, so unreliable methods stay on the stream.
@@ -656,7 +660,7 @@ class QMuxSession:
         if state is None:
             return
         state.held -= size
-        self._consumed(state, size)
+        self._stream_consumed(state, size)
 
     def reset_send(self, stream: Stream) -> None:
         state = self._states.get(stream.id)
@@ -698,11 +702,16 @@ class QMuxSession:
         if not state.read_cancelled:
             state.read_cancelled = True
             held, state.held = state.held, 0
-            self._consumed(state, held)
+            self._stream_consumed(state, held)
         self._maybe_forget(state)
 
     def _consumed(self, state: _StreamState, size: int) -> None:
-        """Returns `size` received bytes of the stream as credit to the peer."""
+        """Returns `size` received bytes of the stream as stream and connection credit."""
+        self._stream_consumed(state, size)
+        self._connection_consumed(size)
+
+    def _stream_consumed(self, state: _StreamState, size: int) -> None:
+        """Returns `size` received bytes of the stream as stream credit to the peer."""
         if size <= 0:
             return
         state.recv_consumed += size
@@ -719,6 +728,11 @@ class QMuxSession:
             state.recv_max = state.recv_consumed + window
             self._stream_credit.add(state.stream.id)
             self._wake.set()
+
+    def _connection_consumed(self, size: int) -> None:
+        """Returns `size` received bytes as connection credit to the peer."""
+        if size <= 0:
+            return
         self._conn_consumed += size
         if self._conn_recv_max - self._conn_consumed <= self._conn_recv_window // 2:
             self._conn_recv_max = self._conn_consumed + self._conn_recv_window
@@ -906,6 +920,7 @@ class QMuxSession:
             self._maybe_forget(state)
             return
         state.held += len(frame.data)
+        self._connection_consumed(len(frame.data))
         state.stream.on_data(frame.data, frame.fin)
 
     def _on_reset_stream(self, frame: Frame) -> None:

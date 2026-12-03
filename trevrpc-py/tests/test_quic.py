@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """Calls over native QUIC against the test server in server.py."""
 
 from __future__ import annotations
@@ -5,18 +6,28 @@ from __future__ import annotations
 import asyncio
 import gc
 import socket
+import ssl
+import tempfile
 import unittest
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
 from typing import Unpack
 from unittest import mock
 
 import trevrpc
+from aioquic._buffer import Buffer
+from aioquic.quic import events
+from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
+from aioquic.quic.packet import QuicFrameType, QuicStreamFrame
+from aioquic.quic.packet_builder import QuicDeliveryState
+from aioquic.quic.recovery import QuicPacketPacer
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodKind, TrevRpcError
-from trevrpc._quic import QuicTransport
+from trevrpc._quic import _RECEIVE_BATCH, ALPN, QuicTransport, _CreditConnection, _Pacer
 from trevrpc._stream import Stream
 
-from .server import FLOOD_MESSAGE, HANG_GUARD, WAIT, TestServer, start_server
+from .server import FLOOD_MESSAGE, HANG_GUARD, WAIT, TestServer, _certificate, start_server
 
 
 def _method(name: str, kind: MethodKind) -> Method[StringValue, StringValue]:
@@ -79,9 +90,7 @@ class QuicTest(unittest.IsolatedAsyncioTestCase):
 
     def send_when_stopped(
         self, call: trevrpc.BidiStreamingCall[StringValue, StringValue]
-    ) -> tuple[
-        list[asyncio.Task[None]], mock._patch[object]  # pyright: ignore[reportPrivateUsage]
-    ]:
+    ) -> tuple[list[asyncio.Task[None]], mock._patch[object]]:
         """Patches streams to send on `call` the moment the server's STOP_SENDING arrives, before
         the call reads anything that came with it."""
         sends: list[asyncio.Task[None]] = []
@@ -300,7 +309,7 @@ class FailureTest(QuicTest):
 
     async def test_reconnects_after_the_connection_closes(self) -> None:
         await self.channel.unary(UNARY, s("a"))
-        connection = self.channel._connection  # pyright: ignore[reportPrivateUsage]
+        connection = self.channel._connection
         assert connection is not None
         self.server.connections[0].close()
         await asyncio.wait_for(connection.closed, WAIT)
@@ -338,6 +347,22 @@ class FlowControlTest(QuicTest):
                 await stream.recv()
             await self.server.changed.wait_until(lambda: protocol.sent(call.stream_id) > sent)
 
+    async def test_frames_arriving_together_on_many_streams_all_arrive(self) -> None:
+        """Responses that pass the connection window together all arrive: the parts of frames
+        still arriving hold back only their own streams, never the whole connection."""
+        frame = 64 * 1024
+        value = "x" * (frame * 3 // 4)
+        # The connection window down to one frame, which is what QMux has anyway.
+        with mock.patch("trevrpc._quic._CONNECTION_WINDOW", frame):
+            channel = self.new_channel(max_frame_size=frame)
+            try:
+                replies = await asyncio.wait_for(
+                    asyncio.gather(*(channel.unary(UNARY, s(value)) for _ in range(16))), WAIT
+                )
+            finally:
+                await channel.close()
+        self.assertEqual([len(r.value) for r in replies], [len(value)] * 16)
+
 
 class StreamLimitTest(QuicTest):
     async def start_server(self) -> TestServer:
@@ -356,7 +381,7 @@ class StreamLimitTest(QuicTest):
 class ByteCountTest(QuicTest):
     async def test_the_connection_counts_the_udp_payload_it_sends_and_receives(self) -> None:
         await self.channel.unary(UNARY, s("hello"))
-        connection = self.channel._connection  # pyright: ignore[reportPrivateUsage]
+        connection = self.channel._connection
         assert isinstance(connection, QuicTransport)
         sent, received = connection.bytes_sent, connection.bytes_received
         # At least the client's 1200-byte Initial and the server's handshake.
@@ -420,7 +445,7 @@ class RaceTest(QuicTest):
         )
         self.addAsyncCleanup(channel.close)
         await channel.unary(UNARY, s("a"))
-        connection = channel._connection  # pyright: ignore[reportPrivateUsage]
+        connection = channel._connection
         assert connection is not None
         self.server.connections[-1].close()
         await asyncio.wait_for(connection.closed, WAIT)
@@ -441,6 +466,255 @@ class RaceTest(QuicTest):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind(("127.0.0.1", 0))
             return sock.getsockname()[1]
+
+
+class _FakeBuilder:
+    """Collects the frames `_write_stream_limits` writes."""
+
+    def __init__(self) -> None:
+        self.frames: list[tuple[int, int, int]] = []
+        self.quic_logger_frames: list[object] = []
+        self._buffers: list[tuple[int, Buffer]] = []
+
+    def start_frame(
+        self, frame_type: int, capacity: int, handler: object, handler_args: object
+    ) -> Buffer:
+        del handler, handler_args
+        buffer = Buffer(capacity=capacity)
+        self._buffers.append((frame_type, buffer))
+        return buffer
+
+    def take(self) -> list[tuple[int, int, int]]:
+        """Each frame's type, stream ID and limit, since the last call."""
+        frames: list[tuple[int, int, int]] = []
+        for frame_type, buffer in self._buffers:
+            buffer.seek(0)
+            frames.append((frame_type, buffer.pull_uint_var(), buffer.pull_uint_var()))
+        self._buffers.clear()
+        return frames
+
+
+class CreditConnectionTest(unittest.TestCase):
+    """`_CreditConnection` looks at a stream for credit only when its reader released bytes or a
+    MAX_STREAM_DATA frame was lost."""
+
+    def setUp(self) -> None:
+        self.quic = _CreditConnection(
+            configuration=QuicConfiguration(is_client=True, max_stream_data=1000),
+            stream_window=1000,
+        )
+        self.stream = self.quic._get_or_create_stream_for_send(0)
+        self.builder = _FakeBuilder()
+
+    def deliver(self, size: int) -> None:
+        receiver = self.stream.receiver
+        receiver.handle_frame(QuicStreamFrame(data=b"x" * size, offset=receiver.starting_offset()))
+        self.quic.hold(0, size)
+
+    def write_limits(self) -> list[tuple[int, int, int]]:
+        self.quic._write_stream_limits(self.builder, mock.Mock(), self.stream)  # pyright: ignore[reportArgumentType]
+        return self.builder.take()
+
+    def test_held_bytes_raise_no_credit_until_released(self) -> None:
+        self.deliver(800)
+        self.assertEqual(self.write_limits(), [])
+        self.quic.release(0, 800)
+        self.assertEqual(self.write_limits(), [(QuicFrameType.MAX_STREAM_DATA, 0, 1800)])
+        self.assertEqual(self.write_limits(), [])
+
+    def test_a_release_leaving_over_half_the_window_raises_nothing(self) -> None:
+        self.deliver(400)
+        self.quic.release(0, 400)
+        self.assertEqual(self.write_limits(), [])
+
+    def test_a_lost_limit_is_sent_again(self) -> None:
+        self.deliver(800)
+        self.quic.release(0, 800)
+        self.assertEqual(self.write_limits(), [(QuicFrameType.MAX_STREAM_DATA, 0, 1800)])
+        self.quic._on_max_stream_data_delivery(QuicDeliveryState.LOST, self.stream)
+        self.assertEqual(self.write_limits(), [(QuicFrameType.MAX_STREAM_DATA, 0, 1800)])
+        self.quic._on_max_stream_data_delivery(QuicDeliveryState.ACKED, self.stream)
+        self.assertEqual(self.write_limits(), [])
+
+    def test_a_forgotten_stream_is_not_looked_at(self) -> None:
+        self.deliver(800)
+        self.quic.release(0, 800)
+        self.quic.forget(0)
+        self.assertEqual(self.write_limits(), [])
+
+
+_CLIENT = ("127.0.0.1", 50000)
+_SERVER = ("127.0.0.1", 4433)
+
+
+class PacketWalkTest(unittest.TestCase):
+    """`_CreditConnection` ends aioquic's walk over the streams with data at a full packet, and
+    starts the next packet, against an aioquic server in memory."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        cert, key = _certificate(Path(directory.name))
+        server_configuration = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+        server_configuration.load_cert_chain(str(cert), str(key))  # pyright: ignore[reportUnknownMemberType]
+        client_configuration = QuicConfiguration(
+            is_client=True, alpn_protocols=[ALPN], server_name="localhost"
+        )
+        client_configuration.verify_mode = ssl.CERT_NONE
+        self.client = _CreditConnection(
+            configuration=client_configuration,
+            stream_window=client_configuration.max_stream_data,
+        )
+        self.server = QuicConnection(
+            configuration=server_configuration,
+            original_destination_connection_id=self.client.original_destination_connection_id,
+        )
+        self.now = 0.0
+        self.sent = 0
+        self.received: dict[int, bytearray] = {}
+        self.ended: set[int] = set()
+        self.client.connect(_SERVER, now=self.now)
+        self.exchange(lambda: self.client._handshake_confirmed)
+
+    def exchange(self, done: Callable[[], bool]) -> None:
+        """Moves datagrams both ways, 10 ms apart, until `done()`."""
+        for _ in range(500):
+            if done():
+                return
+            for data, _ in self.client.datagrams_to_send(now=self.now):
+                self.sent += 1
+                self.server.receive_datagram(data, _CLIENT, now=self.now)
+            for data, _ in self.server.datagrams_to_send(now=self.now):
+                self.client.receive_datagram(data, _SERVER, now=self.now)
+            while (event := self.server.next_event()) is not None:
+                if isinstance(event, events.StreamDataReceived):
+                    self.received.setdefault(event.stream_id, bytearray()).extend(event.data)
+                    if event.end_stream:
+                        self.ended.add(event.stream_id)
+            while self.client.next_event() is not None:
+                pass
+            self.now += 0.01
+            for connection in (self.client, self.server):
+                timer = connection.get_timer()
+                if timer is not None and timer <= self.now:
+                    connection.handle_timer(now=self.now)
+        self.fail("the exchange did not finish")
+
+    def test_streams_sharing_packets_all_arrive_and_full_packets_end_the_walk(self) -> None:
+        sent: dict[int, bytes] = {}
+        for index in range(16):
+            stream_id = self.client.get_next_available_stream_id()
+            sent[stream_id] = bytes([index]) * 5000
+            self.client.send_stream_data(stream_id, sent[stream_id], end_stream=True)
+        original = _CreditConnection._write_stream_frame
+        self.sent = 0
+        with mock.patch.object(
+            _CreditConnection, "_write_stream_frame", autospec=True, side_effect=original
+        ) as walk:
+            self.exchange(lambda: self.ended == set(sent))
+        self.assertEqual({k: bytes(v) for k, v in self.received.items()}, sent)
+        # aioquic alone offers every packet to each stream with data left, here 1,163 times for 70
+        # datagrams. Ending the walk at a full packet visits about two streams per packet, plus
+        # one scan of every stream when the congestion window leaves no room for a packet.
+        self.assertLess(walk.call_count, 4 * self.sent)
+
+
+class PacerTest(unittest.TestCase):
+    def test_the_connection_paces_with_it(self) -> None:
+        quic = _CreditConnection(
+            configuration=QuicConfiguration(is_client=True), stream_window=1000
+        )
+        self.assertIsInstance(quic._loss._pacer, _Pacer)
+
+    def test_bursts_cover_two_timer_ticks(self) -> None:
+        """At 1 GB/s, aioquic's 16-packet bursts would last 19 microseconds, far under the
+        millisecond the event loop may oversleep."""
+        pacer = _Pacer(max_datagram_size=1200)
+        pacer.update_rate(congestion_window=1_000_000, smoothed_rtt=0.001)
+        self.assertGreaterEqual(pacer.bucket_max, 0.002)
+
+    def test_slow_rates_keep_aioquics_bursts(self) -> None:
+        pacer, plain = _Pacer(max_datagram_size=1200), QuicPacketPacer(max_datagram_size=1200)
+        for each in (pacer, plain):
+            each.update_rate(congestion_window=12_000, smoothed_rtt=1.0)
+        self.assertEqual(pacer.bucket_max, plain.bucket_max)
+
+
+class SocketTest(unittest.IsolatedAsyncioTestCase):
+    """The connection's UDP socket: datagrams read in batches, sends queued while it is full."""
+
+    async def asyncSetUp(self) -> None:
+        self.peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.peer.bind(("127.0.0.1", 0))
+        self.addCleanup(self.peer.close)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        sock.connect(self.peer.getsockname())
+        self.peer.connect(sock.getsockname())
+        self.transport = QuicTransport(
+            QuicConfiguration(is_client=True), sock, self.peer.getsockname(), max_frame_size=1024
+        )
+        self.addCleanup(self.transport._close_socket)
+
+    def test_ready_datagrams_are_handled_before_one_send(self) -> None:
+        transport = self.transport
+        for index in range(_RECEIVE_BATCH + 3):
+            self.peer.send(bytes([index % 256]) * 10)
+        with (
+            mock.patch.object(transport._quic, "receive_datagram") as receive,
+            mock.patch.object(transport, "_process_events") as process,
+            mock.patch.object(transport, "_transmit") as transmit,
+        ):
+            transport._read_ready()
+            self.assertEqual(receive.call_count, _RECEIVE_BATCH)
+            self.assertEqual((process.call_count, transmit.call_count), (1, 1))
+            transport._read_ready()
+            self.assertEqual(receive.call_count, _RECEIVE_BATCH + 3)
+            self.assertEqual((process.call_count, transmit.call_count), (2, 2))
+            # Nothing ready: nothing to handle or send.
+            transport._read_ready()
+            self.assertEqual((process.call_count, transmit.call_count), (2, 2))
+        self.assertEqual(transport.bytes_received, 10 * (_RECEIVE_BATCH + 3))
+
+    async def test_sends_wait_in_order_while_the_socket_is_full(self) -> None:
+        transport = self.transport
+        sock = transport._sock
+        assert sock is not None
+        full = mock.Mock()
+        full.fileno.return_value = sock.fileno()
+        full.send.side_effect = BlockingIOError
+        transport._sock = full
+        transport._send(b"one")
+        transport._send(b"two")
+        # The second send queues behind the first instead of trying the socket.
+        self.assertEqual(full.send.call_count, 1)
+        # The socket has room again: the writer callback flushes the queue.
+        transport._sock = sock
+        loop = asyncio.get_running_loop()
+        self.peer.setblocking(False)
+        for expected in (b"one", b"two"):
+            self.assertEqual(await asyncio.wait_for(loop.sock_recv(self.peer, 16), WAIT), expected)
+        transport._send(b"three")
+        self.assertEqual(await asyncio.wait_for(loop.sock_recv(self.peer, 16), WAIT), b"three")
+
+    async def test_an_event_loop_that_cannot_watch_sockets_is_unavailable(self) -> None:
+        loop = asyncio.get_running_loop()
+        with (
+            mock.patch.object(loop, "add_reader", side_effect=NotImplementedError),
+            self.assertRaises(TrevRpcError) as caught,
+        ):
+            await QuicTransport.connect(
+                "127.0.0.1",
+                self.peer.getsockname()[1],
+                server_name="localhost",
+                cafile=None,
+                cadata=None,
+                verify=False,
+                max_frame_size=1024,
+                idle_timeout=1,
+            )
+        self.assertEqual(caught.exception.code, Code.UNAVAILABLE)
+        self.assertIn("event loop", caught.exception.message)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,19 @@
-"""Native QUIC: one aioquic connection per channel, driven from an asyncio datagram endpoint.
+"""Native QUIC: one aioquic connection per channel, driven from a UDP socket of its own.
 
 aioquic's own asyncio streams neither pause writers nor hold back the peer, so this module drives
 `QuicConnection` itself and keeps every stream's memory bounded:
 
 - Writes wait until the stream's unsent bytes drop below `_SEND_LOW_WATER`, so a peer that stops
   reading blocks the writer at its own flow-control credit plus one frame.
-- Receive credit follows what the call has read. `_CreditConnection` keeps aioquic from counting
-  data it delivered as consumed until the call's frame reader takes it, so a slow reader holds the
-  peer at the stream's window.
+- Stream receive credit follows what the call has read. `_CreditConnection` keeps aioquic from
+  counting data it delivered as consumed until the call's frame reader takes it, so a slow reader
+  holds the peer at the stream's window. Connection credit is returned as data arrives: a frame
+  can only be read whole, so holding it for frames still arriving on many streams at once would
+  stall every one of them once their parts fill the connection window. Unread bytes are bounded
+  per call, by one frame and its header, not per connection: open calls x (`max_frame_size` +
+  `MAX_FRAME_HEADER_SIZE`), where the server's stream limit caps the open calls (aioquic's
+  default is 128, so 512 MiB at the default 4 MiB frame size). A connection-wide cap would have to
+  hold back credit that some call is waiting for, which is the stall above.
 """
 
 from __future__ import annotations
@@ -15,12 +21,16 @@ from __future__ import annotations
 import asyncio
 import socket
 import ssl
+from collections import deque
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.connection import QuicConnection
+from aioquic.quic.connection import MAX_STREAM_DATA_FRAME_CAPACITY, QuicConnection
 from aioquic.quic.exceptions import ConnectionStateError, DatagramFrameCapacityError
+from aioquic.quic.packet import QuicFrameType
+from aioquic.quic.packet_builder import QuicDeliveryState
+from aioquic.quic.recovery import QuicPacketPacer
 
 from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
@@ -31,6 +41,7 @@ from ._stream import CANCEL_CODE, Stream
 from ._varint import decode_varint
 
 if TYPE_CHECKING:
+    from aioquic.quic.connection import QuicNetworkPath
     from aioquic.quic.packet_builder import QuicPacketBuilder
     from aioquic.quic.recovery import QuicPacketSpace
     from aioquic.quic.stream import QuicStream
@@ -44,30 +55,81 @@ _SEND_LOW_WATER = 64 * 1024
 _CONNECTION_WINDOW = 16 * 1024 * 1024
 """The initial connection receive window, which aioquic grows while data is read quickly."""
 
+_RECEIVE_BATCH = 64
+"""The most datagrams read from the socket before the connection handles them and sends."""
+
+_MAX_UDP_PAYLOAD = 65535
+"""The largest UDP payload."""
+
+_RECEIVE_BUFFER = 4 * 1024 * 1024
+"""The socket receive buffer asked for, which holds datagrams while the loop is busy; the kernel
+caps it at `net.core.rmem_max`."""
+
+
+_MAX_STREAM_FRAME_OVERHEAD = 3 + 2 * 8
+"""The most a STREAM frame takes besides its data, as aioquic writes it: its type, a two-byte
+length, and varints of the stream ID and the offset."""
+
+_TIMER_GRANULARITY = 0.001
+"""How late the event loop's timers may fire: epoll waits in whole milliseconds."""
+
+
+class _Pacer(QuicPacketPacer):
+    """aioquic's pacer, with bursts of at least two timer ticks of sending.
+
+    aioquic bursts at most 16 packets, but the event loop wakes the connection up to a millisecond
+    late, so the pacer would hold the connection to about 16 packets per millisecond. Like quic-go,
+    which never paces in steps under a millisecond, this lets a burst cover two milliseconds at
+    the pacing rate; the congestion window still bounds what is in flight.
+    """
+
+    @override
+    def update_rate(self, congestion_window: int, smoothed_rtt: float) -> None:
+        super().update_rate(congestion_window, smoothed_rtt)
+        self.bucket_max = max(self.bucket_max, 2 * _TIMER_GRANULARITY)
+
+
+def _grow_receive_buffer(sock: socket.socket) -> None:
+    try:
+        if sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < _RECEIVE_BUFFER:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _RECEIVE_BUFFER)
+    except OSError:
+        pass
+
+
+class _PacketFull(Exception):
+    """Ends aioquic's walk over the streams for a packet that has no room left for stream data."""
+
 
 class _CreditConnection(QuicConnection):
-    """A `QuicConnection` whose receive credit follows what the application has read.
+    """A `QuicConnection` whose stream receive credit follows what the application has read.
 
     aioquic counts stream data as consumed once it hands it over in a `StreamDataReceived`
-    event, and grows windows from that. The bytes a stream holds unread are subtracted from the
-    connection's consumed count, and from the stream's delivered offset while its limits are
-    written, until `release` gives them back. Stream windows never grow past their initial size,
-    which `stream_window` sets to one frame and its header, the most a call buffers.
+    event, and grows windows from that. Here every byte delivered is held until `release` gives it
+    back, and a stream's window stays at its initial size, which `stream_window` sets to one frame
+    and its header, the most a call buffers. The connection's credit is aioquic's own.
 
-    This relies on aioquic 1.9's private flow-control state (`_local_max_data_consumed`,
-    `_write_stream_limits` and the receiver's `_buffer_start`), which the version bounds in
-    pyproject.toml pin, and `test_quic` checks.
+    aioquic builds every packet by walking all streams, which this keeps cheap: only a stream that
+    released bytes or lost a MAX_STREAM_DATA frame is looked at for credit, and the walk over the
+    streams with data to send ends once the packet is full.
+
+    This relies on aioquic 1.9's private methods and state (`_write_application`,
+    `_write_stream_limits`, `_write_stream_frame`, `_on_max_stream_data_delivery` and the recovery's
+    `_pacer`), which the version bounds in pyproject.toml pin, and `test_quic` checks.
     """
 
     def __init__(self, *, configuration: QuicConfiguration, stream_window: int) -> None:
         super().__init__(configuration=configuration)
+        self._loss._pacer = _Pacer(max_datagram_size=self._max_datagram_size)  # pyright: ignore[reportPrivateUsage]
         self._held: dict[int, int] = {}
+        self._credit_due: set[int] = set()
+        """Streams whose credit may need a MAX_STREAM_DATA frame."""
+        self._stream_window = stream_window
         self._half_window = stream_window // 2
 
     def hold(self, stream_id: int, size: int) -> None:
         """Counts `size` delivered bytes of a stream as not yet read."""
         self._held[stream_id] = self._held.get(stream_id, 0) + size
-        self._local_max_data_consumed -= size
 
     def release(self, stream_id: int, size: int) -> None:
         """Counts `size` held bytes of a stream as read."""
@@ -76,11 +138,13 @@ class _CreditConnection(QuicConnection):
             self._held[stream_id] = held
         else:
             self._held.pop(stream_id, None)
-        self._local_max_data_consumed += size
+        if stream_id in self._streams:
+            self._credit_due.add(stream_id)
 
     def forget(self, stream_id: int) -> None:
         """Counts every held byte of a stream as read, for a stream nobody will read again."""
-        self._local_max_data_consumed += self._held.pop(stream_id, 0)
+        self._held.pop(stream_id, None)
+        self._credit_due.discard(stream_id)
 
     def unsent(self, stream_id: int) -> int:
         """The stream's bytes written but not sent yet, or 0 for a stream aioquic forgot."""
@@ -94,36 +158,93 @@ class _CreditConnection(QuicConnection):
     def _write_stream_limits(
         self, builder: QuicPacketBuilder, space: QuicPacketSpace, stream: QuicStream
     ) -> None:
-        # aioquic doubles the window from this when it raises the limit, so it never passes the
-        # initial window.
-        stream.max_stream_data_local_window = min(
-            stream.max_stream_data_local_window, self._half_window
-        )
-        held = self._held.get(stream.stream_id, 0) if stream.stream_id is not None else 0
-        if not held:
-            super()._write_stream_limits(builder, space, stream)
+        # aioquic's, with the window fixed and the bytes the stream holds unread not consumed.
+        # aioquic calls this for every stream in every packet it builds.
+        stream_id = stream.stream_id
+        if stream_id not in self._credit_due:
             return
         receiver = stream.receiver
-        receiver._buffer_start -= held  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
-        try:
-            super()._write_stream_limits(builder, space, stream)
-        finally:
-            receiver._buffer_start += held  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+        limit = stream.max_stream_data_local
+        if receiver.final_size is not None or not limit:
+            # The peer needs no more credit (RFC 9000 section 13.3).
+            self._credit_due.discard(stream_id)  # pyright: ignore[reportArgumentType]
+            return
+        consumed = receiver.starting_offset() - self._held.get(stream_id, 0)  # pyright: ignore[reportArgumentType]
+        if limit - consumed <= self._half_window:
+            limit = stream.max_stream_data_local = consumed + self._stream_window
+        if stream.max_stream_data_local_sent == limit:
+            self._credit_due.discard(stream_id)  # pyright: ignore[reportArgumentType]
+            return
+        buf = builder.start_frame(
+            QuicFrameType.MAX_STREAM_DATA,
+            capacity=MAX_STREAM_DATA_FRAME_CAPACITY,
+            handler=self._on_max_stream_data_delivery,
+            handler_args=(stream,),
+        )
+        buf.push_uint_var(stream_id)  # pyright: ignore[reportArgumentType]
+        buf.push_uint_var(limit)
+        stream.max_stream_data_local_sent = limit
+        self._credit_due.discard(stream_id)  # pyright: ignore[reportArgumentType]
+
+    @override
+    def _on_max_stream_data_delivery(self, delivery: QuicDeliveryState, stream: QuicStream) -> None:
+        super()._on_max_stream_data_delivery(delivery, stream)
+        if delivery != QuicDeliveryState.ACKED and stream.stream_id is not None:
+            # Lost: aioquic sends it again from `_write_stream_limits`.
+            self._credit_due.add(stream.stream_id)
+
+    @override
+    def _write_stream_frame(
+        self,
+        builder: QuicPacketBuilder,
+        space: QuicPacketSpace,
+        stream: QuicStream,
+        max_offset: int,
+    ) -> int:
+        # aioquic offers each packet to every stream with data to send, even once the packet is
+        # full: end the walk instead, and let `_write_application` start the next packet.
+        if builder.remaining_flight_space <= _MAX_STREAM_FRAME_OVERHEAD:
+            if not builder.packet_is_empty:
+                raise _PacketFull
+            return 0
+        return super()._write_stream_frame(builder, space, stream, max_offset)
+
+    @override
+    def _write_application(
+        self, builder: QuicPacketBuilder, network_path: QuicNetworkPath, now: float
+    ) -> None:
+        while True:
+            try:
+                super()._write_application(builder, network_path, now)
+            except _PacketFull:
+                # What aioquic does after each packet it fills, before it starts the next one.
+                self._loss._pacer.update_after_send(now=now)  # pyright: ignore[reportPrivateUsage]
+                continue
+            return
 
 
-class QuicTransport(asyncio.DatagramProtocol):
-    """A client QUIC connection and its streams."""
+class QuicTransport:
+    """A client QUIC connection and its streams, on a connected UDP socket of its own."""
 
     kind: Literal["quic"] = "quic"
 
-    def __init__(self, configuration: QuicConfiguration, *, max_frame_size: int) -> None:
+    def __init__(
+        self,
+        configuration: QuicConfiguration,
+        sock: socket.socket,
+        address: tuple[str, int],
+        *,
+        max_frame_size: int,
+    ) -> None:
         loop = asyncio.get_running_loop()
         self._loop = loop
         self.max_frame_size = max_frame_size
         self._quic = _CreditConnection(
             configuration=configuration, stream_window=configuration.max_stream_data
         )
-        self._transport: asyncio.DatagramTransport | None = None
+        self._sock: socket.socket | None = sock
+        self._address = address
+        self._send_queue: deque[bytes] = deque()
         self._streams: dict[int, Stream] = {}
         self._handshake: asyncio.Future[None] = loop.create_future()
         self._timer: asyncio.TimerHandle | None = None
@@ -185,12 +306,24 @@ class QuicTransport(asyncio.DatagramProtocol):
             raise TrevRpcError(Code.UNAVAILABLE, f"transport unavailable: no address for {host}")
         family, _, _, _, sockaddr = infos[0]
         address = cast("tuple[str, int]", sockaddr[:2])
-        transport, protocol = await loop.create_datagram_endpoint(
-            lambda: cls(configuration, max_frame_size=max_frame_size),
-            remote_addr=address,
-            family=family,
-        )
-        del transport
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            sock.setblocking(False)
+            _grow_receive_buffer(sock)
+            sock.connect(sockaddr)
+            protocol = cls(configuration, sock, address, max_frame_size=max_frame_size)
+        except BaseException:
+            sock.close()
+            raise
+        try:
+            loop.add_reader(sock.fileno(), protocol._read_ready)
+        except NotImplementedError:
+            sock.close()
+            raise TrevRpcError(
+                Code.UNAVAILABLE,
+                "transport unavailable: native QUIC needs an event loop that watches sockets, "
+                "such as asyncio's selector event loop",
+            ) from None
         try:
             await protocol.handshake(address)
         except BaseException:
@@ -203,30 +336,73 @@ class QuicTransport(asyncio.DatagramProtocol):
         self._transmit()
         await asyncio.shield(self._handshake)
 
-    # asyncio.DatagramProtocol
+    # The socket
 
-    @override
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self._transport = cast("asyncio.DatagramTransport", transport)
+    def _read_ready(self) -> None:
+        """Reads every datagram that is ready, up to `_RECEIVE_BATCH`, before handling the events
+        they raise and sending once: building packets walks every stream, so doing it once per
+        received datagram would cost O(streams) per packet."""
+        sock = self._sock
+        if sock is None:
+            return
+        quic = self._quic
+        loop = self._loop
+        address = self._address
+        received = 0
+        for _ in range(_RECEIVE_BATCH):
+            try:
+                data = sock.recv(_MAX_UDP_PAYLOAD)
+            except BlockingIOError, InterruptedError:
+                break
+            except OSError:
+                # ICMP errors, such as an unreachable port, are left to QUIC's own timeouts: a
+                # later datagram may still get through.
+                continue
+            received += len(data)
+            quic.receive_datagram(data, address, now=loop.time())
+        if received:
+            self.bytes_received += received
+            self._process_events()
+            self._transmit()
 
-    @override
-    def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
-        self.bytes_received += len(data)
-        self._quic.receive_datagram(data, addr, now=self._loop.time())
-        self._process_events()
-        self._transmit()
+    def _send(self, data: bytes) -> None:
+        if self._send_queue:
+            self._send_queue.append(data)
+            return
+        sock = self._sock
+        assert sock is not None
+        try:
+            sock.send(data)
+        except BlockingIOError, InterruptedError:
+            self._send_queue.append(data)
+            self._loop.add_writer(sock.fileno(), self._write_ready)
+        except OSError:
+            # Like a lost packet, which QUIC recovers from.
+            pass
 
-    @override
-    def error_received(self, exc: Exception) -> None:
-        # ICMP errors, such as an unreachable port, are left to QUIC's own timeouts: a later
-        # datagram may still get through.
-        pass
+    def _write_ready(self) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        queue = self._send_queue
+        while queue:
+            try:
+                sock.send(queue[0])
+            except BlockingIOError, InterruptedError:
+                return
+            except OSError:
+                pass
+            queue.popleft()
+        self._loop.remove_writer(sock.fileno())
 
-    @override
-    def connection_lost(self, exc: Exception | None) -> None:
-        self._terminated(
-            TrevRpcError(Code.UNAVAILABLE, f"transport unavailable: {exc or 'closed'}")
-        )
+    def _close_socket(self) -> None:
+        sock, self._sock = self._sock, None
+        if sock is None:
+            return
+        self._send_queue.clear()
+        self._loop.remove_reader(sock.fileno())
+        self._loop.remove_writer(sock.fileno())
+        sock.close()
 
     # Connection
 
@@ -340,8 +516,7 @@ class QuicTransport(asyncio.DatagramProtocol):
         self._flows.clear()
         for stream in streams:
             stream.on_connection_error(error)
-        if self._transport is not None:
-            self._transport.close()
+        self._close_socket()
         if not self.closed.done():
             self.closed.set_result(None)
 
@@ -354,13 +529,12 @@ class QuicTransport(asyncio.DatagramProtocol):
 
     def _transmit(self) -> None:
         self._transmit_scheduled = False
-        transport = self._transport
-        if transport is None or self.error is not None:
+        if self._sock is None or self.error is not None:
             return
         now = self._loop.time()
         for data, _ in self._quic.datagrams_to_send(now=now):
             self.bytes_sent += len(data)
-            transport.sendto(data)
+            self._send(data)
         if self._blocked:
             for stream in list(self._blocked):
                 if self._quic.unsent(stream.id) <= _SEND_LOW_WATER:
