@@ -24,6 +24,7 @@
 let
   adapterPackage = lib.importJSON (directory + "/package.json");
   packageLock = lib.importJSON (directory + "/package-lock.json");
+  peerTrevrpc = adapterPackage.peerDependencies."@trevrpc/trevrpc-js" or null;
   # The adapter's directory within the repository.
   path = lib.removePrefix "./" (lib.path.removePrefix ../. directory);
   # The adapter links the trevrpc-js in this checkout as `file:..`. Its lock records the link but
@@ -85,12 +86,14 @@ buildNpmPackage (final: {
   nativeBuildInputs = [ protobuf ];
 
   # Links trevrpc-js from this checkout, with the production dependencies of its built package; the
-  # tests import it both through the link and, for its test server, by relative path. The versions
-  # are compared here rather than in an assert, which would make the flake's package set refer to
-  # itself.
+  # tests import it both through the link and, for its test server, by relative path. The adapter
+  # has a version of its own, so what is checked is that its published peer dependency asks for the
+  # trevrpc-js it is built and tested against, which bumper keeps up to date when trevrpc-js
+  # releases. That is checked here rather than in an assert, which would make the flake's package
+  # set refer to itself.
   preBuild = ''
-    ${lib.optionalString (adapterPackage.version != trevrpc-js.version) (
-      throw "${adapterPackage.name} ${adapterPackage.version} must have the version of trevrpc-js ${trevrpc-js.version}"
+    ${lib.optionalString (peerTrevrpc != "^${trevrpc-js.version}") (
+      throw "${adapterPackage.name} must have the peer dependency \"@trevrpc/trevrpc-js\": \"^${trevrpc-js.version}\", not ${builtins.toJSON peerTrevrpc}"
     )}
     chmod -R u+w ..
     ln -s ${trevrpcModule}/node_modules ../node_modules
