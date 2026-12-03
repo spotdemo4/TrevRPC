@@ -6,7 +6,8 @@
 -export([connect/2, close/1, set_connection_metadata/2]).
 -export([unary/4, server_stream/4, client_stream/3, bidi/3]).
 -export([send/2, close_send/1, recv/1, recv_within/2, close_and_recv/1, headers/1, cancel/1]).
--export([route/3, start/1, port/1, tcp_port/1, stop/1]).
+-export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
+-export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
 -export([http_reply/4, http_stream_reply/3, http_stream_body/3]).
@@ -41,7 +42,7 @@
         boolean(), option(inet:port_number()), boolean(), boolean(), [binary()],
         option(trevrpc_http_request:handler()), boolean(), option(pos_integer()),
         option(pos_integer()), option(pos_integer()), option(non_neg_integer()),
-        option(validator()), option(gleam_authorizer()), [gleam_interceptor()], boolean()}.
+        option(validator()), option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() :: {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata()}.
 -type finished() :: {finished, binary(), binary(), binary(), status(), non_neg_integer()}.
@@ -246,7 +247,7 @@ start(
                     webtransport => WebTransport,
                     webtransport_admission => trevrpc_admission:same_origin(Origins),
                     misdirected_request_check => MisdirectedCheck,
-                    interceptors => [interceptor(Interceptor) || Interceptor <- Interceptors],
+                    interceptors => Interceptors,
                     telemetry => Telemetry
                 },
                 [
@@ -271,7 +272,9 @@ start(
             {error, <<"two routes for ", Path/binary>>}
     end.
 
-%% A Gleam authorizer and interceptor as the server takes them.
+%% A Gleam authorizer and interceptor as the server takes them. A Gleam
+%% `Interceptor' is the server's own, so that ready-made ones, such as the
+%% rate limit's, see the whole call.
 -spec authorizer(gleam_authorizer()) -> trevrpc_server:authorizer().
 authorizer(Authorizer) ->
     fun(Info) ->
@@ -293,6 +296,53 @@ interceptor(Interceptor) ->
 
 call_info(#{method := Method, service := Service, method_name := Name, metadata := Metadata}) ->
     {call_info, Method, Service, Name, Metadata}.
+
+%%% Rate limits
+
+-type rate_policy() :: {policy, integer(), integer()}.
+-type rate_options() ::
+    {options, [{binary(), rate_policy()}], option(rate_policy()),
+        option(fun((call_info()) -> binary())), integer(), integer()}.
+
+-spec rate_limit_start(rate_options()) -> {ok, pid()} | {error, binary()}.
+rate_limit_start({options, Policies, Default, Key, Ipv6Prefix, MaxBuckets}) ->
+    Methods = [Method || {Method, _} <- Policies],
+    case Methods -- lists:usort(Methods) of
+        [] ->
+            Options = options(
+                #{
+                    policies => #{Method => rate_policy(Policy) || {Method, Policy} <- Policies},
+                    ipv6_prefix => Ipv6Prefix,
+                    max_buckets => MaxBuckets
+                },
+                [
+                    {default, map_option(Default, fun rate_policy/1)},
+                    {key, map_option(Key, fun(K) -> fun(Info) -> K(call_info(Info)) end end)}
+                ]
+            ),
+            %% Linked, as a server is.
+            case trevrpc_rate_limit:start_link(Options) of
+                {ok, Limiter} -> {ok, Limiter};
+                {error, Reason} -> {error, format(Reason)}
+            end;
+        [Method | _] ->
+            {error, <<"two policies for ", Method/binary>>}
+    end.
+
+rate_policy({policy, Requests, Window}) ->
+    #{requests => Requests, window => Window}.
+
+-spec rate_limit_interceptor(pid()) -> trevrpc_server:interceptor().
+rate_limit_interceptor(Limiter) ->
+    trevrpc_rate_limit:interceptor(Limiter).
+
+-spec rate_limit_stop(pid()) -> nil.
+rate_limit_stop(Limiter) ->
+    try trevrpc_rate_limit:stop(Limiter) of
+        ok -> nil
+    catch
+        exit:_ -> nil
+    end.
 
 finished(#{method := Method, service := Service, method_name := Name} = Finished) ->
     #{status := Status, elapsed := Elapsed} = Finished,

@@ -262,7 +262,9 @@ hooks_test_() ->
             {"telemetry: off by default", fun telemetry_off/0},
             {"reports: handler failures", fun handler_reports/0},
             {"reports: an incomplete shutdown", fun shutdown_report/0},
-            {"optimistic call refused and replayed", fun replayed/0}
+            {"optimistic call refused and replayed", fun replayed/0},
+            {"rate limit over QUIC", fun() -> rate_limited(quic) end},
+            {"rate limit over QMux", fun() -> rate_limited(tcp) end}
         ]
     ].
 
@@ -535,6 +537,40 @@ admitted_first() ->
         end,
         ?assertMatch({error, #{code := unimplemented}}, unary(Channel, ?UNKNOWN))
     end).
+
+%% A call the rate limit rejects reaches the client with the delay to
+%% retry after, and the limit counts the client by its address.
+rate_limited(Transport) ->
+    {ok, Limiter} = trevrpc_rate_limit:start_link(#{
+        policies => #{?UNARY => #{requests => 2, window => 60000}}
+    }),
+    Opts = #{interceptors => [trevrpc_rate_limit:interceptor(Limiter), recorder(a)]},
+    try
+        with_server(Transport, Opts, fun(#{channel := Channel}) ->
+            ?assertEqual({ok, <<"hi">>}, unary(Channel, ?UNARY)),
+            ?assertEqual({ok, <<"hi">>}, unary(Channel, ?UNARY)),
+            _ = [intercepted(a) || _ <- [1, 2]],
+            _ = [finished(a) || _ <- [1, 2]],
+            {error, Status} = unary(Channel, ?UNARY),
+            ?assertMatch(
+                #{
+                    code := resource_exhausted,
+                    message := <<"rate limit exceeded: 2 requests per 60s">>
+                },
+                Status
+            ),
+            {ok, Delay} = trevrpc_status:retry_delay(Status),
+            ?assert(Delay > 25000 andalso Delay =< 30000),
+            %% Later interceptors do not see it, and other methods are not
+            %% limited.
+            nothing_more(),
+            ?assertMatch({ok, _}, unary(Channel, ?CONTEXT)),
+            ?assertMatch(#{method := ?CONTEXT}, intercepted(a)),
+            ?assertMatch(#{method := ?CONTEXT}, finished(a))
+        end)
+    after
+        trevrpc_rate_limit:stop(Limiter)
+    end.
 
 %% Runs Test with the runtime's reports at every level sent here, as
 %% {report, Phase, Report, Meta, Text}, and none to the default handler.

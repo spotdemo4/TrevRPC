@@ -22,6 +22,7 @@ import trevrpc/client
 import trevrpc/handler
 import trevrpc/http_request
 import trevrpc/metadata
+import trevrpc/rate_limit
 import trevrpc/schema
 import trevrpc/server
 import trevrpc/status
@@ -1041,7 +1042,7 @@ pub fn authorizer_interceptors_test() {
     server.Config(
       ..server.config(0, cert, key, greeter_trevrpc.routes(handlers())),
       authorizer: Some(authorizer),
-      interceptors: [interceptor],
+      interceptors: [server.interceptor(interceptor)],
     )
   let assert Ok(srv) = server.start(config)
   let assert Ok(port) = server.port(srv)
@@ -1080,6 +1081,137 @@ pub fn authorizer_interceptors_test() {
   failed.message |> should.equal("no thanks")
   channel.close(ch)
   server.stop(srv)
+  remove(dir)
+}
+
+/// A server's rate limit rejects the calls beyond a method's policy with
+/// the delay to retry after, and leaves the other interceptors alone.
+pub fn rate_limit_test() {
+  let #(cert, key, dir) = credentials()
+  let test_inbox = inbox()
+  let assert Ok(limit) =
+    rate_limit.start(
+      rate_limit.Options(..rate_limit.options(), policies: [
+        #("/greet.v1.Greeter/SayHello", rate_limit.Policy(2, 60_000)),
+      ]),
+    )
+  let interceptor =
+    server.interceptor(fn(info: server.CallInfo) {
+      send(test_inbox, #("intercepted", info.method_name))
+      Ok(None)
+    })
+  let config =
+    server.Config(
+      ..server.config(0, cert, key, greeter_trevrpc.routes(handlers())),
+      interceptors: [rate_limit.interceptor(limit), interceptor],
+    )
+  let assert Ok(srv) = server.start(config)
+  let assert Ok(port) = server.port(srv)
+  let assert Ok(ch) =
+    channel.connect(
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        transport: channel.Quic,
+        server_name: Some("localhost"),
+        ca_file: Some(cert),
+      ),
+      10_000,
+    )
+  let assert Ok(_) =
+    greeter_trevrpc.say_hello(ch, hello("ada"), client.options())
+  let assert Ok(_) =
+    greeter_trevrpc.say_hello(ch, hello("ada"), client.options())
+  let assert Ok(#("intercepted", "SayHello")) = receive_within(5000)
+  let assert Ok(#("intercepted", "SayHello")) = receive_within(5000)
+  let assert Error(limited) =
+    greeter_trevrpc.say_hello(ch, hello("ada"), client.options())
+  limited.code |> should.equal(status.ResourceExhausted)
+  limited.message
+  |> should.equal("rate limit exceeded: 2 requests per 60s")
+  let assert Ok(delay) = status.retry_delay(limited)
+  { delay > 25_000 && delay <= 30_000 } |> should.be_true
+  // The interceptor after it did not see the call.
+  let assert Error(Nil) = receive_within(100)
+  channel.close(ch)
+  server.stop(srv)
+  rate_limit.stop(limit)
+  rate_limit.stop(limit)
+  remove(dir)
+}
+
+/// A rate limit's options that cannot work fail its start.
+pub fn rate_limit_options_test() {
+  let policy = rate_limit.Policy(1, 1000)
+  let assert Error(_) =
+    rate_limit.start(
+      rate_limit.Options(..rate_limit.options(), policies: [
+        #("Login", policy),
+      ]),
+    )
+  let assert Error(_) =
+    rate_limit.start(
+      rate_limit.Options(
+        ..rate_limit.options(),
+        default: Some(rate_limit.Policy(0, 1000)),
+      ),
+    )
+  let assert Error(_) =
+    rate_limit.start(rate_limit.Options(..rate_limit.options(), ipv6_prefix: 0))
+  let assert Error(_) =
+    rate_limit.start(rate_limit.Options(..rate_limit.options(), max_buckets: 0))
+  rate_limit.start(
+    rate_limit.Options(..rate_limit.options(), policies: [
+      #("/a.B/C", policy),
+      #("/a.B/C", policy),
+    ]),
+  )
+  |> should.equal(Error("two policies for /a.B/C"))
+}
+
+/// A rate limit's key names the client in place of its address.
+pub fn rate_limit_key_test() {
+  let #(cert, key, dir) = credentials()
+  let assert Ok(limit) =
+    rate_limit.start(
+      rate_limit.Options(
+        ..rate_limit.options(),
+        default: Some(rate_limit.Policy(1, 60_000)),
+        key: Some(fn(info: server.CallInfo) {
+          metadata.get(info.metadata, "x-user") |> result.unwrap("anonymous")
+        }),
+      ),
+    )
+  let config =
+    server.Config(
+      ..server.config(0, cert, key, greeter_trevrpc.routes(handlers())),
+      interceptors: [rate_limit.interceptor(limit)],
+    )
+  let assert Ok(srv) = server.start(config)
+  let assert Ok(port) = server.port(srv)
+  let assert Ok(ch) =
+    channel.connect(
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        transport: channel.Quic,
+        server_name: Some("localhost"),
+        ca_file: Some(cert),
+      ),
+      10_000,
+    )
+  let as_user = fn(user) {
+    client.Options(
+      ..client.options(),
+      metadata: metadata.from_list([#("x-user", user)]),
+    )
+  }
+  let assert Ok(_) = greeter_trevrpc.say_hello(ch, hello("a"), as_user("ada"))
+  let assert Error(limited) =
+    greeter_trevrpc.say_hello(ch, hello("a"), as_user("ada"))
+  limited.code |> should.equal(status.ResourceExhausted)
+  let assert Ok(_) = greeter_trevrpc.say_hello(ch, hello("a"), as_user("bob"))
+  channel.close(ch)
+  server.stop(srv)
+  rate_limit.stop(limit)
   remove(dir)
 }
 

@@ -93,13 +93,19 @@ pub type Authorizer =
   fn(CallInfo) -> Result(Nil, Status)
 
 /// Runs before the handler of every call that was authorized and whose
-/// method the server has, once per handler invocation: `Ok(Some(finish))`
+/// method the server has, once per handler invocation: `interceptor` makes
+/// one from a function, and `trevrpc/rate_limit` has a ready-made one.
+pub type Interceptor
+
+/// An interceptor that runs `intercept` for each call: `Ok(Some(finish))`
 /// registers a function the server calls once with how the call ended,
 /// however it ended, in a process of its own, `Ok(None)` none, and
 /// `Error(status)` ends the call instead, without running the handler or
 /// later interceptors, whose earlier ones still finish.
-pub type Interceptor =
-  fn(CallInfo) -> Result(Option(fn(Finished) -> Nil), Status)
+@external(erlang, "trevrpc_gleam_ffi", "interceptor")
+pub fn interceptor(
+  intercept: fn(CallInfo) -> Result(Option(fn(Finished) -> Nil), Status),
+) -> Interceptor
 
 pub type Config {
   Config(
