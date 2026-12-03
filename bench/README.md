@@ -248,6 +248,84 @@ one table per profile, and each JSON record carries the profile as `netem`.
   roughly 1 MB/s, 64 workers sending 25 messages of 1 KiB a second queue until
   every echo is late, over TCP as well.
 
+### Real networks
+
+The `access` and `coverage` profiles come from published measurements. Now
+and then, check them against real networks: run their cells over real Wi-Fi
+and cellular, then again under the matching profile with its delay set to the
+round trip you measured, and see whether the emulated results land where the
+real ones do. Real networks change with the time of day, the place and other
+people's traffic, so this checks the profiles and gates nothing. Runs from
+different days or places can't be compared with each other.
+
+Until the Android client can run benchmarks (#795), use the Go client from a
+laptop. On Wi-Fi, connect the laptop to the access point. On cellular, tether
+it to a phone over USB, not the phone's Wi-Fi hotspot, which would put a Wi-Fi
+link in front of the cellular one. Some plans throttle tethered traffic apart
+from the phone's own, so note the plan.
+
+1. Serve from a public host close to the client, so that the path beyond the
+   access network adds little, with a certificate for the host's name. The
+   Go server serves QUIC and QMux on the same port number, over UDP and TCP,
+   so open both. It runs until its stdin reaches EOF, so under `nohup`,
+   systemd or `ssh -f`, where stdin is closed or `/dev/null`, it would stop
+   at once; feed it a stdin that stays open:
+
+   ```sh
+   GO_INTEROP=$(nix build --no-link --print-out-paths .#trevrpc-go-interop)/bin/trevrpc-interop-go
+   sleep infinity | $GO_INTEROP server --cert fullchain.pem --key privkey.pem --host 0.0.0.0 --port 4433
+   ```
+
+2. From the client, measure the idle round trip, with nothing else using the
+   network: the minimum of `ping -c 200 -i 0.2 HOST` is the base round trip
+   `R`. Note the access network: the Wi-Fi standard and signal strength, or the
+   cellular technology (LTE, 5G NSA or SA) and the RSRP the phone shows. On
+   cellular, also measure what each direction carries, for example with
+   `iperf3 -c HOST` and `iperf3 -c HOST -R` against `iperf3 -s` on the host.
+
+3. Run the profile's cells at least three times each, at different times. For
+   `access`, that's every scenario of the table at 1 KiB (64 bytes and
+   `--rate 25` for the paced ones, `paced` over QUIC only), 64 workers,
+   `--messages 10`, a 20 s window after 3 s of warmup, over both transports.
+   Pass `--ca` a CA bundle that holds the certificate's issuer, such as the
+   system's. For `unary`, `bidi` and the paced scenarios, also pass
+   `--slow-us` as twice `R` in microseconds, as `run.py` does; it leaves it
+   out for the streaming scenarios, whose calls take as long as their
+   messages need. With `R` = 34 ms:
+
+   ```sh
+   $GO_INTEROP bench --addr HOST:4433 --tcp-addr HOST:4433 \
+     --ca /etc/ssl/certs/ca-certificates.crt --server-name HOST --transport quic \
+     --scenario unary --size 1024 --concurrency 64 --messages 10 \
+     --duration 20 --warmup 3 --slow-us 68000
+   ```
+
+   Where the signal is poor, run the `coverage` cells the same way, with 1
+   and 4 workers.
+
+4. Run the same cells under the profile, with its `delay` set to `R / 2`,
+   which each direction adds. For cellular, also set each direction's `rate`
+   to what it carried. An explicit `--netem` replaces the table's profiles,
+   and naming only the Go server and client leaves out the others:
+
+   ```sh
+   nix run .#trevrpc-bench -- --table access --repeat 3 \
+     --server go=$GO_INTEROP --client go=$GO_INTEROP \
+     --netem 'delay 17ms rate 100mbit limit 1000 slot distribution pareto 0.2ms 1ms episode 4s every 10s slot distribution pareto 10ms 60ms'
+   ```
+
+5. For each cell, compare the messages per second, the p50, p90 and p99, and
+   `late%`, computed the same way on both sides. A real run prints one JSON
+   object: the percentiles are in `latency_us`, and `late%` is
+   `slow / ops × 100`, or for the paced scenarios
+   `(slow + lost) / (msgs + lost) × 100`, as `run.py` computes it. For the
+   emulated side, read the cell's record in `results.jsonl` in the runner's
+   output directory, which is the run with the median messages per second of
+   its repeats: the summary table has no p90. If a profile's numbers fall
+   outside the range of the real runs by more than the real runs differ from
+   each other, file an issue with both sets of results, the access network,
+   where and when the runs were made, and `R`.
+
 ## Browsers
 
 `--browser chromium` (or `firefox`) runs a browser's lanes through
