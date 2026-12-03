@@ -883,6 +883,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
                     await self._settled.wait()
                     continue
                 generation = self._generation
+                kept = not compression.settled
                 frame = compression.encode(payload)
                 flow = self._flow
                 if flow is not None and flow.send(frame):
@@ -890,6 +891,11 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 try:
                     await stream.write(frame)
                 except TrevRpcError as error:
+                    if kept and stream.stopped_by_peer:
+                        # A server that refuses the call may also stop its request stream, and
+                        # the STOP_SENDING can arrive before the refusal: whether the replay
+                        # carries this request is known once the call is accepted or refused.
+                        await self._settled.wait()
                     if self._generation != generation:
                         # The refused call's stream: the replay carries this request.
                         await self._stream_ready()

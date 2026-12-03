@@ -29,6 +29,9 @@ message's frame type. Methods for compression:
 
 - `/test.Echo/Refuse` is `ClientStream` registered without stream compression: it refuses
   optimistic calls.
+- `/test.Echo/StopRefuse` is `Refuse`, except that it stops the request stream of an optimistic
+  call at dispatch and refuses it once `TestServer.refuse_now` is set: the STOP_SENDING comes
+  first.
 - `/test.Echo/AnswerLater` is `ClientStream`, holding its ANSWER until `TestServer.answer_later`
   is set.
 - `/test.Echo/NoAnswer` is `ClientStream` that sends HEADERS first and never answers.
@@ -119,6 +122,7 @@ TOO_LARGE_ZSTD = bytes.fromhex("e0010040000001000000")  # declares 4 MiB + 1 byt
 UNASKED_STREAM = bytes.fromhex(
     "404700300c020072440f15b037070d68b79c3112489a6c69c9831d33539f4c558931077d0238d2d2cdc1870c42bf6dee7d3e659f5ade8c5e850a94f92c24967aa3352983e98d0400"
 )
+_REFUSE = ("Refuse", "StopRefuse")
 _REFUSE_LATER = ("BoundedEcho", "RefuseLater", "AnswerEarly", "StopEarly")
 _EARLY = ("AnswerEarly", "StopEarly")
 REFUSAL = encode_frame(FrameType.STATUS, _varint_field(1, 8) + _varint_field(4, 1))
@@ -310,13 +314,13 @@ class ServerCall:
         return (
             self.stream_compression != 0
             and self.kind in (1, 3)
-            and self.name != "Refuse"
+            and self.name not in _REFUSE
             and self.name not in _REFUSE_LATER
         )
 
     def opening(self) -> bytes:
         """What the server sends at dispatch: a refusal, an ANSWER, or nothing."""
-        if self.stream_compression == 2 and self.name == "Refuse":
+        if self.stream_compression == 2 and self.name in _REFUSE:
             self.refused = True
             return REFUSAL
         if self.stream_compression == 2 and self.name in _REFUSE_LATER:
@@ -463,7 +467,14 @@ async def _handle(
                 for i in range(int(value)):
                     wire.send(call.message(str(i)))
                 wire.send(_status_frame(), end=True)
-            case "ClientStream" | "Refuse" | "RefuseLater" | "AnswerLater" | "NoAnswer":
+            case (
+                "ClientStream"
+                | "Refuse"
+                | "StopRefuse"
+                | "RefuseLater"
+                | "AnswerLater"
+                | "NoAnswer"
+            ):
                 if call.name == "AnswerLater":
                     await server.answer_later.wait()
                     wire.send(call.answer())
@@ -585,6 +596,10 @@ def _dispatch(
     opening = call.opening()
     if call.refusing:
         return
+    if call.refused and call.name == "StopRefuse":
+        wire.stop(0)
+        asyncio.get_running_loop().create_task(_refuse_when_told(server, wire, opening))
+        return
     if call.refused:
         # A lone STATUS; the rest of the request stream is discarded.
         wire.send(opening, end=True)
@@ -592,6 +607,12 @@ def _dispatch(
     if opening:
         wire.send(opening)
     asyncio.get_running_loop().create_task(_handle(server, call, wire, queue))
+
+
+async def _refuse_when_told(server: TestServer, wire: _Wire, refusal: bytes) -> None:
+    await server.refuse_now.wait()
+    with contextlib.suppress(Exception):
+        wire.send(refusal, end=True)
 
 
 def _receive(

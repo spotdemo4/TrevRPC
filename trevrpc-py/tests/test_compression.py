@@ -48,6 +48,7 @@ STREAM_BIDI = method("Bidi", MethodKind.BIDI_STREAMING, MethodCompression.STREAM
 STREAM_CLIENT = method("ClientStream", MethodKind.CLIENT_STREAMING, MethodCompression.STREAM)
 STREAM_SERVER = method("ServerStream", MethodKind.SERVER_STREAMING, MethodCompression.STREAM)
 REFUSE = method("Refuse", MethodKind.CLIENT_STREAMING, MethodCompression.STREAM)
+STOP_REFUSE = method("StopRefuse", MethodKind.CLIENT_STREAMING, MethodCompression.STREAM)
 ANSWER_LATER = method("AnswerLater", MethodKind.CLIENT_STREAMING, MethodCompression.STREAM)
 NO_ANSWER = method("NoAnswer", MethodKind.CLIENT_STREAMING, MethodCompression.STREAM)
 BOUNDED_ECHO = method("BoundedEcho", MethodKind.BIDI_STREAMING, MethodCompression.STREAM)
@@ -416,6 +417,53 @@ class ReplayTest(CompressionTest):
         refused, replay = server.calls
         self.assertTrue(refused.refused)
         self.assertEqual(len(replay.request_frames), len(values))
+
+    async def test_a_send_stopped_before_the_refusal_succeeds_through_the_replay(self) -> None:
+        """A server that refuses a call may stop its request stream too, and the STOP_SENDING can
+        arrive first: a send that sees it waits for the refusal, and the replay carries it."""
+        values = [StringValue(value=record(i)) for i in range(4)]
+        on_stop_sending = Stream.on_stop_sending
+        stopped = asyncio.Event()
+
+        def watched(stream: Stream, code: int) -> None:
+            on_stop_sending(stream, code)
+            stopped.set()
+
+        lanes: tuple[tuple[trevrpc.TransportPolicy, int], ...] = (
+            ("quic", self.server.port),
+            ("tcp", self.server.tcp_port),
+        )
+        for transport, port in lanes:
+            with (
+                self.subTest(transport=transport),
+                mock.patch.object(Stream, "on_stop_sending", watched),
+            ):
+                self.server.refuse_now.clear()
+                stopped.clear()
+                calls = len(self.server.calls)
+                channel = trevrpc.Channel(
+                    f"127.0.0.1:{port}",
+                    ca=self.server.ca,
+                    server_name="localhost",
+                    transport=transport,
+                )
+                self.addAsyncCleanup(channel.close)
+                call = channel.client_stream(STOP_REFUSE)
+                await call.send(values[0])
+                await asyncio.wait_for(stopped.wait(), WAIT)
+                # Runs until its write fails and it waits for the refusal.
+                sending = asyncio.create_task(call.send(values[1]), eager_start=True)
+                self.assertFalse(sending.done())
+                self.server.refuse_now.set()
+                await asyncio.wait_for(sending, WAIT)
+                for value in values[2:]:
+                    await call.send(value)
+                response = await asyncio.wait_for(call.close_and_recv(), WAIT)
+                self.assertEqual(response.value, "".join(v.value for v in values))
+                refused, replay = self.server.calls[calls:]
+                self.assertTrue(refused.refused)
+                self.assertEqual(replay.stream_compression, StreamCompression.ENABLED)
+                self.assertEqual(replay.request_frames, [M] * len(values))
 
     async def early_channel(self) -> trevrpc.Channel:
         server = await start_server(qmux_stream_window=16 * 1024)
