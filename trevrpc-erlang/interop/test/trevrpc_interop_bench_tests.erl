@@ -5,6 +5,7 @@
 -module(trevrpc_interop_bench_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("trevrpc_interop/src/trevrpc_interop_bench.hrl").
 
 -define(SCENARIOS, [
     "unary",
@@ -19,6 +20,7 @@
 -define(CONCURRENCY, 2).
 -define(RATE, 200).
 -define(DURATION, 0.5).
+-define(WARMUP, 0.1).
 
 bench_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun(Env) ->
@@ -76,7 +78,7 @@ setup() ->
             "messages" => "5",
             "rate" => integer_to_list(?RATE),
             "duration" => float_to_list(?DURATION, [short]),
-            "warmup" => "0.1"
+            "warmup" => float_to_list(?WARMUP, [short])
         }
     }.
 
@@ -221,18 +223,27 @@ timeline_buckets(#{flags := Flags}) ->
             ?assertEqual(Expected, length(Counts)),
             ?assert(lists:all(fun(Count) -> is_integer(Count) andalso Count >= 0 end, Counts)),
             %% The warmup is 0.1 s; the connection takes some time more.
-            ?assert(Start >= Before + 100000),
+            ?assert(Start >= Before + round(?WARMUP * 1000000)),
             ?assert(Start =< After - round(?DURATION * 1000000)),
             ?assertNot(is_map_key(slow, Result))
         end,
         [{100, 5}, {300, 2}, {500, 1}, {1000, 1}, {7, 72}]
     ).
 
-%% Every interval of a window of back-to-back operations, and of paced
-%% messages, delivers some, and the intervals add up to the window's messages,
-%% give or take the operations that started before the window and the paced
-%% messages that arrived after it.
+%% The intervals add up to the window's messages, give or take what crosses
+%% its edges. A worker runs one operation at a time, so at most one of its
+%% operations started before the window and finished inside it, which only
+%% the timeline counts, and at most one finished exactly at its end, which
+%% only the window counts. Paced messages cross the edges as many at a time
+%% as are in flight there, which depends on how long the round trip and the
+%% workers' scheduling take, and is unbounded on a loaded machine; but an
+%% echo that arrives inside the window is of a message sent before its end,
+%% so the timeline holds at most what the workers scheduled from the start
+%% of the warmup to the end of the window. paced_tally_test/0 checks the
+%% paced accounting exactly. How the messages spread over the intervals is
+%% up to the scheduler too, so any interval may be empty.
 timeline_messages(#{flags := Flags}) ->
+    Scheduled = ?CONCURRENCY * (round((?WARMUP + ?DURATION) * ?RATE) + 1),
     [
         begin
             {ok, Result} = trevrpc_interop_bench:bench(Flags#{
@@ -243,17 +254,71 @@ timeline_messages(#{flags := Flags}) ->
             }),
             #{msgs := Messages, timeline := #{msgs := Counts}} = Result,
             ?assertEqual(5, length(Counts)),
-            ?assert(lists:all(fun(Count) -> Count > 0 end, Counts)),
-            Slack = ?CONCURRENCY * (maps:get(messages, Extra) + 1),
-            ?assert(abs(lists:sum(Counts) - Messages) =< Slack)
+            %% A server-stream operation carries five messages (--messages).
+            {Low, High} =
+                case Scenario of
+                    "unary" -> {Messages - ?CONCURRENCY, Messages + ?CONCURRENCY};
+                    "server-stream" -> {Messages - ?CONCURRENCY * 5, Messages + ?CONCURRENCY * 5};
+                    "paced" -> {0, Scheduled}
+                end,
+            ?assertMatch(
+                {_, _, Sum, L, H} when Sum >= L andalso Sum =< H,
+                {Transport, Scenario, lists:sum(Counts), Low, High}
+            )
         end
-     || Transport <- ["quic", "tcp"],
-        {Scenario, Extra} <- [
-            {"unary", #{messages => 1}},
-            {"server-stream", #{messages => 5}},
-            {"paced", #{messages => 2}}
-        ]
+     || Transport <- ["quic", "tcp"], Scenario <- ["unary", "server-stream", "paced"]
     ].
+
+%% A paced worker's tally on made-up timestamps, with a message every 10 ms
+%% from 0 and a window from 100 ms to 200 ms in buckets of 50 ms. The window
+%% counts the messages scheduled inside it, whenever their echoes arrive in
+%% time; the timeline counts the echoes that arrive in time inside it,
+%% whenever their messages were scheduled. The two differ by the messages in
+%% flight at the window's edges, as many as the round trip and the worker's
+%% delays hold, which is why the bench run above cannot bound the difference.
+paced_tally_test() ->
+    Ms = fun(N) -> N * 1000000 end,
+    Window = #window{
+        start = Ms(100),
+        'end' = Ms(200),
+        deadline = 0,
+        start_unix_us = 0,
+        slow_ns = Ms(20),
+        bucket_ns = Ms(50)
+    },
+    Schedule = #{base => 0, interval => Ms(10), total => 26},
+    %% Message number => {sent, echo arrived}, in ms.
+    Messages = #{
+        %% Before the window, echoed before it: in neither.
+        8 => {80, 99},
+        %% Before the window, echoed inside it: in the timeline only.
+        9 => {90, 105},
+        %% Inside the window and echoed inside it: in both.
+        10 => {100, 101},
+        %% Inside the window, sent late: its round trip runs from its send.
+        14 => {141, 160},
+        %% Echoed later than PACED_DEADLINE after its send: lost.
+        15 => {150, 750},
+        %% Echoed after the window, PACED_DEADLINE after its send: in the
+        %% window only, and slow.
+        17 => {170, 670},
+        %% Inside the window, echoed after it: in the window only.
+        19 => {195, 230},
+        %% Scheduled at the window's end: in neither.
+        20 => {200, 201}
+    },
+    %% 16 was sent and never echoed; 11, 12, 13 and 18 were never sent.
+    Sent = maps:merge(
+        #{16 => Ms(160)}, maps:map(fun(_, {At, _}) -> Ms(At) end, Messages)
+    ),
+    Echoed = maps:map(fun(_, {_, Arrived}) -> Ms(Arrived) end, Messages),
+    Tally = trevrpc_interop_bench:paced_tally(Window, Schedule, Sent, Echoed, 3),
+    ?assertEqual(4, Tally#tally.messages),
+    ?assertEqual(6, Tally#tally.lost),
+    ?assertEqual(3, Tally#tally.errors),
+    ?assertEqual(lists:sort([Ms(1), Ms(19), Ms(500), Ms(35)]), lists:sort(Tally#tally.latencies)),
+    ?assertEqual(2, Tally#tally.slow),
+    ?assertEqual(#{0 => 2, 1 => 1}, Tally#tally.timeline).
 
 extras_refusals(#{flags := Flags}) ->
     ?assertThrow(

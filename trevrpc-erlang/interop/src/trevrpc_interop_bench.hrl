@@ -1,0 +1,28 @@
+%% The records trevrpc_interop_bench measures with, shared with its tests,
+%% which check the paced scenarios' accounting on made-up timestamps.
+
+%% What one worker measured: latencies in nanoseconds, how many of them
+%% exceed --slow-us, and the messages delivered in each bucket of the
+%% timeline, by the bucket's index (empty buckets are absent).
+-record(tally, {
+    latencies = [] :: [non_neg_integer()],
+    messages = 0 :: non_neg_integer(),
+    lost = 0 :: non_neg_integer(),
+    errors = 0 :: non_neg_integer(),
+    slow = 0 :: non_neg_integer(),
+    timeline = #{} :: #{non_neg_integer() => pos_integer()}
+}).
+
+%% The window every worker measures, in erlang:monotonic_time(nanosecond)
+%% units, and the deadline of every call, in millisecond units. `start_unix_us'
+%% is the start by the wall clock, in microseconds since the Unix epoch;
+%% `slow_ns' and `bucket_ns' are --slow-us and --timeline-ms in nanoseconds,
+%% 0 when off.
+-record(window, {
+    start :: integer(),
+    'end' :: integer(),
+    deadline :: integer(),
+    start_unix_us :: integer(),
+    slow_ns :: non_neg_integer(),
+    bucket_ns :: non_neg_integer()
+}).

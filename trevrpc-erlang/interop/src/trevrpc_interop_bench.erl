@@ -11,6 +11,12 @@
 
 -export([run/1, bench/1]).
 
+-ifdef(TEST).
+-export([paced_tally/5]).
+-endif.
+
+-include("trevrpc_interop_bench.hrl").
+
 -define(ECHO, trevrpc_interop_v1_echo).
 -define(COMPRESSED_ECHO, trevrpc_interop_v1_compressed_echo).
 -define(UNRELIABLE_ECHO, trevrpc_interop_v1_unreliable_echo).
@@ -59,32 +65,6 @@
     validation :: string(),
     slow_us :: non_neg_integer(),
     timeline_ms :: non_neg_integer()
-}).
-
-%% What one worker measured: latencies in nanoseconds, how many of them
-%% exceed --slow-us, and the messages delivered in each bucket of the
-%% timeline, by the bucket's index (empty buckets are absent).
--record(tally, {
-    latencies = [] :: [non_neg_integer()],
-    messages = 0 :: non_neg_integer(),
-    lost = 0 :: non_neg_integer(),
-    errors = 0 :: non_neg_integer(),
-    slow = 0 :: non_neg_integer(),
-    timeline = #{} :: #{non_neg_integer() => pos_integer()}
-}).
-
-%% The window every worker measures, in erlang:monotonic_time(nanosecond)
-%% units, and the deadline of every call, in millisecond units. `start_unix_us'
-%% is the start by the wall clock, in microseconds since the Unix epoch;
-%% `slow_ns' and `bucket_ns' are --slow-us and --timeline-ms in nanoseconds,
-%% 0 when off.
--record(window, {
-    start :: integer(),
-    'end' :: integer(),
-    deadline :: integer(),
-    start_unix_us :: integer(),
-    slow_ns :: non_neg_integer(),
-    bucket_ns :: non_neg_integer()
 }).
 
 %% @doc Runs the bench client and returns its exit status.
@@ -604,7 +584,7 @@ received(#{}) ->
 %% reads the echoes in between. Each message scheduled inside the window is
 %% one operation: delivered, with the time from its send to its echo, if the
 %% echo arrives within PACED_DEADLINE of the send, and lost otherwise.
-paced(Config, Channel, Payload, #window{start = Start, 'end' = End} = Window) ->
+paced(Config, Channel, Payload, #window{'end' = End} = Window) ->
     Interval = max(1, trunc(?SECOND / Config#config.rate)),
     Base = erlang:monotonic_time(nanosecond),
     Total = (End + ?PACED_DEADLINE - Base) div Interval + 1,
@@ -617,6 +597,17 @@ paced(Config, Channel, Payload, #window{start = Start, 'end' = End} = Window) ->
     {Sent, Echoed, Errors} = paced_streams(
         Open, options(Config, Window), Schedule, Window, Payload, 0, #{}, #{}, 0
     ),
+    paced_tally(Window, Schedule, Sent, Echoed, Errors).
+
+%% A paced worker's tally, from when each message was sent and when its
+%% first echo arrived.
+paced_tally(
+    #window{start = Start, 'end' = End} = Window,
+    #{base := Base, interval := Interval, total := Total},
+    Sent,
+    Echoed,
+    Errors
+) ->
     lists:foldl(
         fun(Index, Tally) ->
             Scheduled = Base + Index * Interval,
