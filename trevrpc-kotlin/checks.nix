@@ -20,4 +20,7 @@
   # leaves out the runner, whose emulator SDK has a system image that takes minutes to unpack after
   # every nixpkgs update.
   interop-android = self.packages.${stdenv.hostPlatform.system}.trevrpc-kotlin.interopAndroidApks;
+
+  # The load benchmark's Android client: the same APKs, wrapped with adb.
+  bench-android = self.packages.${stdenv.hostPlatform.system}.trevrpc-kotlin.benchAndroid;
 }

@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -52,6 +53,8 @@ ADB_SCAN_MAX_PORT = "5553"
 ADB_SERVER_START_TIMEOUT = 10
 TEST_PACKAGE = "zip.trev.trevrpc.interop.android.test"
 TEST_RUNNER = "androidx.test.runner.AndroidJUnitRunner"
+# The test APK also holds the load benchmark's client (bench.py), so the runner names its class.
+SCENARIO_CLASS = "zip.trev.trevrpc.interop.EchoScenarioTest"
 DEFAULT_SYSTEM_IMAGE = "system-images;android-33;google_apis;x86_64"
 CA_DIRECTORY = "/system/etc/security/cacerts"
 # A cold boot takes about 20 s on an idle host, but CI runners that share their CPUs took up to
@@ -545,6 +548,8 @@ _CODE = re.compile(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)$")
 _SCENARIO = re.compile(r"\[(.+)\]$")
 # Status codes of a finished test case; the others are failures: -1 error, -2 failure, -3 ignored.
 _STARTED, _OK, _ASSUMPTION = 1, 0, -4
+# The status code of what a test reports with `sendStatus`, as androidx.benchmark reports results.
+REPORT = 2
 # How the instrumented test skips a scenario its server does not list: a failed assumption.
 _ASSUMPTION_FAILURE = "org.junit.AssumptionViolatedException: "
 
@@ -559,6 +564,8 @@ class Outcomes:
     skips none. A run passes once a scenario passed and every other was skipped that way."""
 
     scenarios: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    # What the tests reported with status code REPORT, by key.
+    reports: dict[str, str] = field(default_factory=dict[str, str])
     skipped: set[str] = field(default_factory=set[str])
     problems: list[str] = field(default_factory=list[str])
     started: set[str] = field(default_factory=set[str])
@@ -634,6 +641,9 @@ def parse_instrumentation(text: str) -> Outcomes:
 
 
 def _finish_block(outcomes: Outcomes, block: dict[str, str], code: int) -> None:
+    if code == REPORT:
+        outcomes.reports.update(block)
+        return
     test = block.get("test")
     if test is None:
         return
@@ -655,38 +665,60 @@ def _finish_block(outcomes: Outcomes, block: dict[str, str], code: int) -> None:
 
 
 def instrumentation_arguments(port: int, transport: str, scenarios: list[str] | None) -> list[str]:
-    """The `am instrument -e` arguments of the instrumented test: the server's address and
-    transport, and the scenarios it supports, when it lists them."""
-    arguments = ["-e", "host", EMULATOR_HOST, "-e", "port", str(port), "-e", "transport", transport]
+    """The `am instrument -e` arguments of the instrumented test: its class, the server's address
+    and transport, and the scenarios it supports, when it lists them."""
+    arguments = ["-e", "class", SCENARIO_CLASS]
+    arguments += [
+        "-e",
+        "host",
+        EMULATOR_HOST,
+        "-e",
+        "port",
+        str(port),
+        "-e",
+        "transport",
+        transport,
+    ]
     if scenarios is not None:
         arguments += ["-e", "scenarios", ",".join(scenarios)]
     return arguments
 
 
+def instrument(
+    adb: list[str], arguments: list[str], timeout: float, env: dict[str, str] | None = None
+) -> str:
+    """Runs the instrumented test with `am instrument -w -r ARGUMENTS` through ADB, the adb command
+    that reaches the device, and returns its output. A run that outlasts TIMEOUT seconds ends with
+    a shortMsg that says so, as a crash does, which parse_instrumentation reports."""
+    command = [
+        *adb, "shell", "am", "instrument", "-w", "-r",
+        *(shlex.quote(argument) for argument in arguments),
+        f"{TEST_PACKAGE}/{TEST_RUNNER}",
+    ]  # fmt: skip
+    try:
+        result = subprocess.run(
+            command, text=True, capture_output=True, timeout=timeout, env=env, check=False
+        )
+    except subprocess.TimeoutExpired as error:
+        return (
+            _decode(error.stdout)
+            + _decode(error.stderr)
+            + f"\nINSTRUMENTATION_RESULT: shortMsg=timed out after {timeout:g}s\n"
+        )
+    except OSError as error:
+        raise RunnerError(f"could not run {shlex.join(command)}: {error}") from error
+    return result.stdout + result.stderr
+
+
 def run_instrumentation(
     emulator: Emulator, port: int, transport: str, scenarios: list[str] | None, output: Path
 ) -> Outcomes:
-    command = emulator.adb_command(
-        "shell", "am", "instrument", "-w", "-r",
-        *instrumentation_arguments(port, transport, scenarios),
-        f"{TEST_PACKAGE}/{TEST_RUNNER}",
-    )  # fmt: skip
-    try:
-        result = subprocess.run(
-            command,
-            text=True,
-            capture_output=True,
-            timeout=INSTRUMENTATION_TIMEOUT,
-            env=emulator.env,
-            check=False,
-        )
-        text = result.stdout + result.stderr
-    except subprocess.TimeoutExpired as error:
-        text = (
-            _decode(error.stdout)
-            + _decode(error.stderr)
-            + f"\nINSTRUMENTATION_RESULT: shortMsg=timed out after {INSTRUMENTATION_TIMEOUT}s\n"
-        )
+    text = instrument(
+        emulator.adb_command(),
+        instrumentation_arguments(port, transport, scenarios),
+        INSTRUMENTATION_TIMEOUT,
+        emulator.env,
+    )
     _ = (output / "instrumentation.log").write_text(text, encoding="utf-8")
     return parse_instrumentation(text)
 

@@ -6,7 +6,8 @@ clients by name: `go` and `rust` run against their own server only, `python`, wh
 against the Go server, and the baseline's clients are `grpc` and `connect`. Browsers are clients
 named after themselves, such as `chromium`, whose TrevRPC lanes run against every TrevRPC server
 and whose fetch lanes run against `connect`. The Erlang runtime, which the packaged runner leaves
-out, is `erlang` when named on the command line.
+out, is `erlang` when named on the command line, and the Android client, which runs on a device
+against a `--remote` server, is `android`, with the Go server as its home server.
 """
 
 from __future__ import annotations
@@ -50,14 +51,28 @@ class Table:
         return self.keep(cell) and not refused(cell)
 
 
+# The scenarios the Android client runs (trevrpc-kotlin/interop-android/bench.py): Cronet has no
+# datagrams, so unreliable-paced would be paced again.
+ANDROID_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced")
+
+
 def refused(cell: Cell) -> bool:
     """The cells a client refuses, which no table runs: the Erlang client has no validation
-    scenarios yet (see README.md)."""
-    return cell.client == "erlang" and cell.validation is not None
+    scenarios yet, and the Android client runs only ANDROID_SCENARIOS, over one connection,
+    without compression (see README.md)."""
+    if cell.client == "erlang":
+        return cell.validation is not None
+    if cell.client == "android":
+        return (
+            cell.scenario not in ANDROID_SCENARIOS
+            or cell.compression != "none"
+            or cell.connections != 1
+        )
+    return False
 
 
 # The server a client runs against when its runtime has none.
-HOME_SERVERS = {"python": "go"}
+HOME_SERVERS = {"python": "go", "android": "go"}
 
 
 def own_server(cell: Cell) -> bool:

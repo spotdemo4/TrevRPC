@@ -107,6 +107,11 @@ let
   interopAndroid = callPackage ./interop-android/runner.nix {
     inherit androidEmulatorSdk interopAndroidApks;
   };
+
+  # The load benchmark's Android client, which runs on a device that adb reaches.
+  benchAndroid = callPackage ./interop-android/bench.nix {
+    inherit interopAndroidApks;
+  };
 in
 stdenvNoCC.mkDerivation (final: {
   pname = "trevrpc-kotlin";
@@ -115,6 +120,7 @@ stdenvNoCC.mkDerivation (final: {
     inherit
       androidEmulatorSdk
       androidSdk
+      benchAndroid
       interopAndroid
       interopAndroidApks
       ;

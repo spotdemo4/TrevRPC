@@ -9,6 +9,8 @@ grpc-go and connect-go baselines and the browsers' lanes; see README.md.
            [--payload repeat|records] [--compressions LIST]
            [--duration SECONDS] [--warmup SECONDS] [--messages N] [--rates LIST]
            [--validations LIST] [--repeat N] [--tolerance PERCENT] [--netem PROFILE...] [--out DIR]
+    run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
+           --client NAME=CMD... [--table NAME] [the matrix options above, but --netem]
 """
 
 from __future__ import annotations
@@ -355,15 +357,22 @@ def number_field(container: dict[str, object], name: str, default: float | None 
     return float(value)
 
 
-def parse_result(client: str, server: str, line: str, netem: str | None = None) -> Result:
+def parse_result(
+    client: str,
+    server: str,
+    line: str,
+    netem: str | None = None,
+    tags: Mapping[str, object] | None = None,
+) -> Result:
     """Parses a client's JSON result line, raising ValueError if it is not a valid result. The
-    record is tagged with the client, the server, and the netem profile, if any."""
+    record is tagged with the client, the server, the netem profile, if any, and `tags`."""
     value = cast(object, json.loads(line))  # JSONDecodeError is a ValueError
     if not isinstance(value, dict):
         raise ValueError("not a JSON object")
     record: dict[str, object] = {"client": client, "server": server}
     if netem is not None:
         record["netem"] = netem
+    record.update(tags or {})
     record.update(cast(dict[str, object], value))
     latency = record.get("latency_us")
     if not isinstance(latency, dict):
@@ -539,6 +548,26 @@ def train_dictionary(directory: Path) -> Path:
 
 
 @dataclass(frozen=True)
+class Remote:
+    """A server that runs elsewhere, from `--remote NAME=HOST:PORT`: the cells run against it
+    under NAME, over QUIC at HOST:PORT and over the TCP fallbacks at the same port number on TCP,
+    as the Go server serves them."""
+
+    name: str
+    address: str
+    host: str
+
+
+def remote_server(value: str) -> Remote:
+    """Parses a `NAME=HOST:PORT` argument, as an argparse type; HOST may be `[IPV6]`."""
+    name, separator, address = value.partition("=")
+    host, colon, port = address.rpartition(":")
+    if not (separator and name and colon and host and port.isdigit() and 1 <= int(port) <= 65535):
+        raise argparse.ArgumentTypeError(f"expected NAME=HOST:PORT, got {value!r}")
+    return Remote(name, address, host.removeprefix("[").removesuffix("]"))
+
+
+@dataclass(frozen=True)
 class Attempt:
     """One run of a cell."""
 
@@ -565,14 +594,27 @@ class Runner:
     server: Server | None
     # The emulated link, with --netem.
     link: netem.Link | None
+    # A real link's round trip in seconds, measured beforehand, with --remote.
+    round_trip: float | None
+    # What every record carries besides its result, such as the remote server's address.
+    tags: dict[str, object]
 
-    def __init__(self, matrix: Matrix, out: Path, link: netem.Link | None = None) -> None:
+    def __init__(
+        self,
+        matrix: Matrix,
+        out: Path,
+        link: netem.Link | None = None,
+        round_trip: float | None = None,
+        tags: dict[str, object] | None = None,
+    ) -> None:
         self.matrix = matrix
         self.out = out
         self.results = []
         self.failures = []
         self.server = None
         self.link = link
+        self.round_trip = round_trip
+        self.tags = tags or {}
 
     def run_matrix(
         self,
@@ -600,7 +642,7 @@ class Runner:
                 mode += ["--metadata-scope", cell.metadata_scope]
             if cell.connections != 1:
                 mode += ["--connections", str(cell.connections)]
-            mode += link_flags(netem, cell.scenario)
+            mode += link_flags(netem, cell.scenario, self.round_trip)
             suffix = "" if cell.compression == "none" else f"-{cell.compression}"
             rate = "" if cell.rate is None else f"-r{cell.rate}"
             validation = "" if cell.validation is None else f"-{cell.validation}"
@@ -704,7 +746,7 @@ class Runner:
                 return Attempt(log, offset, None, f"{reason}: {last}", "did not connect")
             return Attempt(log, offset, None, reason)
         try:
-            result = with_outages(parse_result(client, server, line, netem), outages)
+            result = with_outages(parse_result(client, server, line, netem, self.tags), outages)
         except ValueError as error:
             return Attempt(log, offset, None, f"printed an invalid result ({error}): {line}")
         if result.errors != 0:
@@ -738,17 +780,17 @@ class Runner:
             self.failures.append(failure)
 
 
-def link_flags(profile: str | None, scenario: str) -> list[str]:
-    """The client flags an emulated link asks for: the threshold of a late operation, twice the
-    link's round trip, for the scenarios whose operation is one round trip, and timelines when
-    it has outages or pauses."""
-    if profile is None:
-        return []
+def link_flags(profile: str | None, scenario: str, round_trip: float | None = None) -> list[str]:
+    """The client flags a link asks for: the threshold of a late operation, twice the link's
+    round trip, for the scenarios whose operation is one round trip, and timelines when it has
+    outages or pauses. The round trip is the emulated profile's, or else `round_trip`, a real
+    link's in seconds, measured beforehand; a real link has no outages that the runner knows of."""
     flags: list[str] = []
-    round_trip = netem.round_trip(profile)
+    if profile is not None:
+        round_trip = netem.round_trip(profile)
     if round_trip is not None and scenario in ROUND_TRIP_SCENARIOS:
         flags += ["--slow-us", str(round(LATE_ROUND_TRIPS * round_trip * 1e6))]
-    if netem.parse(profile).interrupted:
+    if profile is not None and netem.parse(profile).interrupted:
         flags += ["--timeline-ms", str(TIMELINE_MS)]
     return flags
 
@@ -825,6 +867,16 @@ def percent(value: str) -> float:
     return parsed
 
 
+def milliseconds(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"expected milliseconds: {value!r}") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError(f"expected positive milliseconds: {value!r}")
+    return parsed
+
+
 def seconds(value: str) -> float:
     try:
         parsed = float(value)
@@ -863,6 +915,35 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="a browser whose lanes run: TrevRPC against every server, and connect-web, "
         "gRPC-Web and plain JSON against the baseline's Connect server, through "
         "trevrpc-interop-browser",
+    )
+    _ = parser.add_argument(
+        "--remote",
+        type=remote_server,
+        metavar="NAME=HOST:PORT",
+        help="run the clients against a server that already runs elsewhere, over the real "
+        "network, instead of starting --server: QUIC at HOST:PORT and its TCP fallbacks at the "
+        "same port on TCP, as the Go server serves them; NAME is the server's name in the "
+        "results and tables, such as go",
+    )
+    _ = parser.add_argument(
+        "--ca",
+        type=Path,
+        metavar="FILE",
+        help="with --remote, a CA bundle that holds the issuer of the server's certificate, "
+        "such as the system's",
+    )
+    _ = parser.add_argument(
+        "--server-name",
+        metavar="NAME",
+        help="with --remote, the name the server's certificate is for (default: HOST)",
+    )
+    _ = parser.add_argument(
+        "--round-trip-ms",
+        type=milliseconds,
+        metavar="MS",
+        help="with --remote, the idle round trip to the server, measured beforehand: the "
+        "scenarios whose operation is one round trip count operations that take longer than "
+        "twice it as late, as over an emulated link",
     )
     _ = parser.add_argument("--scenarios", type=comma_list, default=list(SCENARIOS))
     _ = parser.add_argument("--sizes", type=int_list, default=[64])
@@ -951,11 +1032,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     # --netem appends, so a table's profiles apply only when the command line names none.
     table_netem = cast(list[str], options.pop("netem", []))
     parser.set_defaults(**options)
-    args = parse_with_defaults(parser, argv, ("server", "client", "baseline", "browser"))
-    if not args.netem:
-        args.netem = table_netem
-    if (not args.server or not (args.client or args.browser)) and args.baseline is None:
-        parser.error("need at least one --server and one --client or --browser, or --baseline")
+    args = parse_with_defaults(parser, argv, ("server", "client", "baseline", "browser", "remote"))
+    if args.remote is not None:
+        check_remote(parser, args)
+    else:
+        if args.ca is not None or args.server_name is not None or args.round_trip_ms is not None:
+            parser.error("--ca, --server-name and --round-trip-ms go with --remote")
+        if not args.netem:
+            args.netem = table_netem
+        if (not args.server or not (args.client or args.browser)) and args.baseline is None:
+            parser.error("need at least one --server and one --client or --browser, or --baseline")
     if unknown := set(args.metadata_scopes) - {"call", "connection"}:
         parser.error(f"unknown metadata scopes: {', '.join(sorted(unknown))}")
     if unknown := set(args.validations) - set(VALIDATIONS):
@@ -965,6 +1051,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.payload == "repeat" and set(args.compressions) != {"none"}:
         parser.error("compression modes other than none need --payload records")
     return args
+
+
+def check_remote(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Exits with a usage error unless the options make a run against a --remote server: it
+    replaces the servers the runner starts, runs over the real network, and the server holds no
+    dictionary the runner trained."""
+    if args.server or args.baseline is not None or args.browser:
+        parser.error("--remote replaces --server, --baseline and --browser")
+    if args.netem:
+        parser.error("--remote runs over the real network, without --netem")
+    if not args.client:
+        parser.error("--remote needs at least one --client")
+    if args.ca is None:
+        parser.error("--remote needs --ca")
+    if dictionary := set(args.compressions) & set(DICTIONARY_COMPRESSIONS):
+        parser.error(f"--remote runs no dictionary modes: {', '.join(sorted(dictionary))}")
 
 
 def build_matrix(args: argparse.Namespace, dictionary: Path | None = None) -> Matrix:
@@ -989,7 +1091,32 @@ def build_matrix(args: argparse.Namespace, dictionary: Path | None = None) -> Ma
     )
 
 
+def execute_remote(args: argparse.Namespace, out: Path) -> Runner:
+    """Runs every client over every native transport against the --remote server. Each record
+    carries the server's address as `remote`, and with --round-trip-ms that too."""
+    remote: Remote = args.remote
+    clients: list[NamedCommand] = args.client
+    round_trip_ms: float | None = args.round_trip_ms
+    tags: dict[str, object] = {"remote": remote.address}
+    if round_trip_ms is not None:
+        tags["round_trip_ms"] = round_trip_ms
+    round_trip = None if round_trip_ms is None else round_trip_ms / 1000
+    runner = Runner(build_matrix(args), out, round_trip=round_trip, tags=tags)
+    _ = (out / "results.jsonl").write_text("", encoding="utf-8")
+    tls = ["--ca", str(args.ca), "--server-name", args.server_name or remote.host]
+    transports = {
+        "quic": ["--addr", remote.address, *tls],
+        "tcp": ["--addr", remote.address, "--tcp-addr", remote.address, *tls],
+    }
+    for client in clients:
+        for transport, flags in transports.items():
+            runner.run_matrix(client.name, remote.name, client.command, transport, flags, None)
+    return runner
+
+
 def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
+    if args.remote is not None:
+        return execute_remote(args, out)
     servers: list[NamedCommand] = args.server
     clients: list[NamedCommand] = args.client
     baseline: list[str] | None = args.baseline

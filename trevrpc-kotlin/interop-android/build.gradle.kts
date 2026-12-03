@@ -190,6 +190,9 @@ android {
 
     // The scenarios read the interop dictionary from the compression golden vectors.
     sourceSets.getByName("androidTest").resources.srcDir(rootProject.layout.projectDirectory.dir("../testdata"))
+
+    // The load benchmark's measuring is plain Kotlin, tested on the host.
+    testOptions.unitTests.all { it.useJUnitPlatform() }
 }
 
 val generateInteropClient =
@@ -228,6 +231,11 @@ dependencies {
 
     androidTestImplementation(libs.android.test.junit)
     androidTestImplementation(libs.android.test.runner)
+
+    testImplementation(platform(libs.junit.bom))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testImplementation(libs.coroutines.test)
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 tasks.register("resolveAndLockAll") {

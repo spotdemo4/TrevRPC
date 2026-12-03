@@ -25,6 +25,8 @@ bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline CMD] [--brows
              [--compressions LIST] [--duration SECONDS] [--warmup SECONDS]
              [--messages N] [--rates LIST] [--validations LIST] [--repeat N]
              [--tolerance PERCENT] [--netem PROFILE...] [--out DIR]
+bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
+             --client NAME=CMD... [--table NAME] [matrix options as above, but --netem]
 ```
 
 The packaged `trevrpc-bench` runs the packaged Go and Rust servers and clients,
@@ -80,7 +82,8 @@ flags still override them. The tables are in [`tables.py`](tables.py):
 They refer to the packaged servers and clients
 by name (`go`, `rust`, `python`, the baseline's `grpc` and `connect`, and `chromium`) and
 run each native TrevRPC client against its own runtime's server only, and the Python
-client against the Go server. Nothing in CI gates on these numbers: the flake
+client against the Go server. The Android client, `android` when named, also runs against
+the Go server, and only the cells it runs. Nothing in CI gates on these numbers: the flake
 check runs a very short matrix only to keep the tool working.
 
 ## Compression
@@ -270,15 +273,20 @@ real ones do. Real networks change with the time of day, the place and other
 people's traffic, so this checks the profiles and gates nothing. Runs from
 different days or places can't be compared with each other.
 
-Until the Android client can run benchmarks (#795), use the Go client from a
-laptop. On Wi-Fi, connect the laptop to the access point. On cellular, tether
-it to a phone over USB, not the phone's Wi-Fi hotspot, which would put a Wi-Fi
-link in front of the cellular one. Some plans throttle tethered traffic apart
-from the phone's own, so note the plan.
+Run the real cells from a phone with the Android client,
+`trevrpc-bench-android` (`.#trevrpc-kotlin.benchAndroid`, built on x86_64
+Linux), which calls through Cronet as an app does. On Wi-Fi, connect the phone
+to the access point; on cellular, turn its Wi-Fi off. Without a phone, run the
+Go client from a laptop: on Wi-Fi, connect the laptop to the access point; on
+cellular, tether it to a phone over USB, not the phone's Wi-Fi hotspot, which
+would put a Wi-Fi link in front of the cellular one. That measures the
+network, but not what an app sees through Cronet, and some plans throttle
+tethered traffic apart from the phone's own, so note the plan.
 
 1. Serve from a public host close to the client, so that the path beyond the
-   access network adds little, with a certificate for the host's name. The
-   Go server serves QUIC and QMux on the same port number, over UDP and TCP,
+   access network adds little, with a certificate for the host's name that
+   the phone trusts without root, such as one from ACME. The Go server serves
+   QUIC and QMux, HTTP/3 and HTTP/2 on the same port number, over UDP and TCP,
    so open both. It runs until its stdin reaches EOF, so under `nohup`,
    systemd or `ssh -f`, where stdin is closed or `/dev/null`, it would stop
    at once; feed it a stdin that stays open:
@@ -289,31 +297,40 @@ from the phone's own, so note the plan.
    ```
 
 2. From the client, measure the idle round trip, with nothing else using the
-   network: the minimum of `ping -c 200 -i 0.2 HOST` is the base round trip
-   `R`. Note the access network: the Wi-Fi standard and signal strength, or the
-   cellular technology (LTE, 5G NSA or SA) and the RSRP the phone shows. On
-   cellular, also measure what each direction carries, for example with
-   `iperf3 -c HOST` and `iperf3 -c HOST -R` against `iperf3 -s` on the host.
+   network: the minimum of `ping -c 200 -i 0.2 HOST`, on a phone through
+   `adb shell`, is the base round trip `R`. Note the access network: the
+   Wi-Fi standard and signal strength, or the cellular technology (LTE, 5G NSA
+   or SA) and the RSRP the phone shows. On cellular, also measure what each
+   direction carries, for example with `iperf3 -c HOST` and `iperf3 -c HOST -R`
+   against `iperf3 -s` on the host, from a laptop tethered to the phone.
 
-3. Run the profile's cells at least three times each, at different times. For
-   `access`, that's every scenario of the table at 1 KiB (64 bytes and
-   `--rate 25` for the paced ones, `paced` over QUIC only), 64 workers,
-   `--messages 10`, a 20 s window after 3 s of warmup, over both transports.
-   Pass `--ca` a CA bundle that holds the certificate's issuer, such as the
-   system's. For `unary`, `bidi` and the paced scenarios, also pass
-   `--slow-us` as twice `R` in microseconds, as `run.py` does; it leaves it
-   out for the streaming scenarios, whose calls take as long as their
-   messages need. With `R` = 34 ms:
+3. Run the profile's cells against the server with `--remote`, which replaces
+   the servers the runner would start, at least three times, at different
+   times, each into an `--out` of its own. Pass `--ca` a CA bundle that holds
+   the certificate's issuer, such as the system's (the Android client takes
+   it but trusts what the phone trusts), and `--round-trip-ms` `R`, from which
+   the runner counts late operations as it does over an emulated link. Connect
+   the phone over USB with USB debugging on (`ANDROID_SERIAL` picks one of
+   several devices), keep its screen on, and install the client's APKs first,
+   which takes longer than a cell may the first time. With `R` = 34 ms:
 
    ```sh
-   $GO_INTEROP bench --addr HOST:4433 --tcp-addr HOST:4433 \
-     --ca /etc/ssl/certs/ca-certificates.crt --server-name HOST --transport quic \
-     --scenario unary --size 1024 --concurrency 64 --messages 10 \
-     --duration 20 --warmup 3 --slow-us 68000
+   ANDROID=$(nix build --no-link --print-out-paths .#trevrpc-kotlin.benchAndroid)/bin/trevrpc-bench-android
+   adb shell svc power stayon usb
+   $ANDROID install
+   nix run .#trevrpc-bench -- --table access --remote go=HOST:4433 \
+     --ca /etc/ssl/certs/ca-certificates.crt --round-trip-ms 34 \
+     --client android=$ANDROID --out real-wifi-1
    ```
 
-   Where the signal is poor, run the `coverage` cells the same way, with 1
-   and 4 workers.
+   For the Go client, name `--client go=$GO_INTEROP` instead, or as well. The
+   Android client runs every scenario of the table but `unreliable-paced`
+   (Cronet has no datagrams), over HTTP/3 for `quic` and over HTTP/2 with
+   QUIC off for `tcp`, which its records name `http3` and `http2`. Before each
+   run it checks that Cronet calls over the protocol asked for, since Cronet
+   falls back to HTTP/2 silently where UDP is blocked; if not, the cell fails
+   as one that could not connect. Where the signal is poor, run
+   `--table coverage` the same way.
 
 4. Run the same cells under the profile, with its `delay` set to `R / 2`,
    which each direction adds. For cellular, also set each direction's `rate`
@@ -326,17 +343,19 @@ from the phone's own, so note the plan.
      --netem 'delay 17ms rate 100mbit limit 1000 slot distribution pareto 0.2ms 1ms episode 4s every 10s slot distribution pareto 10ms 60ms'
    ```
 
+   The emulated side runs the Go client: the Android client runs on a device
+   that cannot reach the runner's emulated link, so a comparison of the two
+   mixes Cronet's behavior with quic-go's.
+
 5. For each cell, compare the messages per second, the p50, p90 and p99, and
-   `late%`, computed the same way on both sides. A real run prints one JSON
-   object: the percentiles are in `latency_us`, and `late%` is
-   `slow / ops × 100`, or for the paced scenarios
-   `(slow + lost) / (msgs + lost) × 100`, as `run.py` computes it. For the
-   emulated side, read the cell's record in `results.jsonl` in the runner's
-   output directory, which is the run with the median messages per second of
-   its repeats: the summary table has no p90. If a profile's numbers fall
-   outside the range of the real runs by more than the real runs differ from
-   each other, file an issue with both sets of results, the access network,
-   where and when the runs were made, and `R`.
+   `late%`. Both sides write `results.jsonl` in their `--out` directory, whose
+   records have the percentiles in `latency_us`, and print the summary table,
+   which has `late%` but no p90. A real run's records also carry the server's
+   address as `remote` and `R` as `round_trip_ms`; an emulated cell's record is
+   the run with the median messages per second of its repeats. If a profile's
+   numbers fall outside the range of the real runs by more than the real runs
+   differ from each other, file an issue with both sets of results, the access
+   network, where and when the runs were made, and `R`.
 
 ## Browsers
 
@@ -424,6 +443,15 @@ for the whole run.
   Python, so its cells measure what one Python thread carries. Its QUIC
   connections count their UDP payload bytes for `wire_B/msg`; over QMux it
   reports none, like the other QMux clients.
+- The Android client, `trevrpc-bench-android` from `trevrpc-kotlin`, runs the
+  cell on a phone or emulator that adb reaches, over Cronet: `--transport quic`
+  is HTTP/3 and `tcp` HTTP/2 with QUIC off. It needs a server whose
+  certificate the device trusts, so it runs against `--remote` servers (see
+  [Real networks](#real-networks)), and connects to `--server-name`, which
+  must be the host of the address. It runs `unary`, `server-stream`,
+  `client-stream`, `bidi` and `paced` over one connection with the `repeat`
+  payload and no compression, refuses other cells with exit status 2, and
+  reports no `wire_B/msg`.
 - `--size` (default 64) is the length of `EchoRequest.message` in bytes.
 - `--concurrency` (default 1) is the number of workers, each with exactly one
   call or stream in flight.
@@ -561,7 +589,8 @@ non-zero if it could not connect or measure:
 }
 ```
 
-- `transport` is `quic`, `qmux`, `grpc`, or `connect`.
+- `transport` is `quic`, `qmux`, `grpc`, or `connect`, or for the Android
+  client `http3` or `http2`.
 - `connections` echoes `--connections`; a result without it counts as 1.
 - `payload` and `compression` echo `--payload` and `--compression`, and
   `metadata_scope` echoes `--metadata-scope`; a result without it counts as

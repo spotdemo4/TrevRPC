@@ -1,0 +1,334 @@
+package zip.trev.trevrpc.interop.bench
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import trevrpc.interop.v1.EchoClient
+import trevrpc.interop.v1.Interop.EchoRequest
+import trevrpc.interop.v1.Interop.EchoResponse
+import java.util.concurrent.atomic.AtomicLongArray
+import kotlin.math.roundToLong
+import kotlin.time.Duration.Companion.milliseconds
+
+/** How long after its send a paced message's echo may arrive and still count as delivered. */
+val PACED_DEADLINE = 500.milliseconds
+
+/**
+ * The calls of the `Echo` service the scenarios make, as the generated `EchoClient` makes them, with
+ * the options of every call applied.
+ */
+interface EchoCalls {
+    suspend fun unary(request: EchoRequest): EchoResponse
+
+    fun serverStream(request: EchoRequest): Flow<EchoResponse>
+
+    suspend fun clientStream(requests: Flow<EchoRequest>): EchoResponse
+
+    fun bidi(requests: Flow<EchoRequest>): Flow<EchoResponse>
+}
+
+/** The calls of a generated client, as an app makes them. */
+fun EchoClient.calls(): EchoCalls {
+    val client = this
+    return object : EchoCalls {
+        override suspend fun unary(request: EchoRequest) = client.unary(request)
+
+        override fun serverStream(request: EchoRequest) = client.serverStream(request)
+
+        override suspend fun clientStream(requests: Flow<EchoRequest>) = client.clientStream(requests)
+
+        override fun bidi(requests: Flow<EchoRequest>) = client.bidi(requests)
+    }
+}
+
+/**
+ * One workload per worker for [config]'s scenario. The payload is `size` times the letter x, the
+ * same in every request. A bidi worker keeps its stream open across operations, under [scope].
+ */
+fun workloads(
+    config: BenchConfig,
+    echo: EchoCalls,
+    scope: CoroutineScope,
+    clock: BenchClock,
+): List<Workload> {
+    val message = "x".repeat(config.size)
+    return List(config.concurrency) {
+        if (config.paced) {
+            PacedWorkload(echo::bidi, message, (1e9 / config.rate).roundToLong(), clock)
+        } else {
+            val operation =
+                when (config.scenario) {
+                    "unary" -> UnaryOperation(echo, message)
+                    "server-stream" -> ServerStreamOperation(echo, message, config.messages)
+                    "client-stream" -> ClientStreamOperation(echo, message, config.messages)
+                    "bidi" -> BidiOperation(echo::bidi, message, scope)
+                    else -> throw IllegalArgumentException("no operation for ${config.scenario}")
+                }
+            OperationLoop(operation, clock)
+        }
+    }
+}
+
+private fun request(
+    message: String,
+    count: Int = 0,
+): EchoRequest =
+    EchoRequest
+        .newBuilder()
+        .setMessage(message)
+        .setCount(count)
+        .build()
+
+private fun expectLength(
+    response: EchoResponse,
+    message: String,
+) {
+    if (response.message.length != message.length) {
+        throw BenchException("response has ${response.message.length} bytes, want ${message.length}")
+    }
+}
+
+/** `Unary {message}`. */
+class UnaryOperation(
+    private val echo: EchoCalls,
+    private val message: String,
+) : Operation {
+    private val request = request(message)
+
+    override suspend fun run(): Int {
+        expectLength(echo.unary(request), message)
+        return 1
+    }
+}
+
+/** `ServerStream {message, count}`, reading every response. */
+class ServerStreamOperation(
+    private val echo: EchoCalls,
+    private val message: String,
+    private val count: Int,
+) : Operation {
+    private val request = request(message, count)
+
+    override suspend fun run(): Int {
+        var received = 0
+        echo.serverStream(request).collect { response ->
+            expectLength(response, message)
+            received++
+        }
+        if (received != count) throw BenchException("received $received responses, want $count")
+        return received
+    }
+}
+
+/** `ClientStream` sending [count] requests, then reading the response. */
+class ClientStreamOperation(
+    private val echo: EchoCalls,
+    private val message: String,
+    private val count: Int,
+) : Operation {
+    private val request = request(message)
+    private val requests = flow { repeat(count) { emit(request) } }
+
+    override suspend fun run(): Int {
+        val response = echo.clientStream(requests)
+        val bytes = count.toLong() * message.length
+        if (response.index != count || response.message.length.toLong() != bytes) {
+            throw BenchException(
+                "response covers ${response.index} messages and ${response.message.length} bytes, want $count and $bytes",
+            )
+        }
+        return count
+    }
+}
+
+/**
+ * A `Bidi` call kept open across operations: its requests go into [requests], and its responses,
+ * or how it ended, come out of [responses]. It runs under [scope] but never fails it.
+ */
+private class OpenBidi(
+    scope: CoroutineScope,
+    bidi: (Flow<EchoRequest>) -> Flow<EchoResponse>,
+) {
+    val requests = Channel<EchoRequest>(Channel.UNLIMITED)
+    val responses = Channel<EchoResponse>(Channel.UNLIMITED)
+    private val job: Job =
+        scope.launch {
+            try {
+                bidi(requests.consumeAsFlow()).collect { responses.send(it) }
+                responses.close()
+            } catch (error: Exception) {
+                responses.close(error)
+            }
+        }
+
+    /** The next response; throws how the call failed, or [BenchException] if it ended. */
+    suspend fun receive(): EchoResponse {
+        val result = responses.receiveCatching()
+        result.exceptionOrNull()?.let { throw it }
+        return result.getOrNull() ?: throw BenchException("the stream ended before the echo")
+    }
+
+    suspend fun close() {
+        requests.close()
+        job.cancelAndJoin()
+    }
+}
+
+/** One round trip on a `Bidi` stream that the worker keeps open, opened again after a failure. */
+class BidiOperation(
+    private val bidi: (Flow<EchoRequest>) -> Flow<EchoResponse>,
+    private val message: String,
+    private val scope: CoroutineScope,
+) : Operation {
+    private val request = request(message)
+    private var call: OpenBidi? = null
+
+    override suspend fun run(): Int {
+        val open = call ?: OpenBidi(scope, bidi).also { call = it }
+        try {
+            open.requests.send(request)
+            expectLength(open.receive(), message)
+        } catch (error: Throwable) {
+            withContext(NonCancellable) { close() }
+            throw error
+        }
+        return 1
+    }
+
+    override suspend fun close() {
+        val open = call ?: return
+        call = null
+        open.close()
+    }
+}
+
+/** The number in decimal and a space in place of the start of the payload, as bench/README.md says. */
+fun pacedMessage(
+    sequence: Int,
+    payload: String,
+): String {
+    val prefix = "$sequence "
+    return if (payload.length <= prefix.length) prefix else prefix + payload.substring(prefix.length)
+}
+
+/** The number a paced message starts with, or null if it starts with none. */
+fun pacedSequence(message: String): Int? {
+    val space = message.indexOf(' ')
+    if (space <= 0) return null
+    val digits = message.substring(0, space)
+    return if (digits.all { it in '0'..'9' }) digits.toIntOrNull() else null
+}
+
+/**
+ * Keeps one `Bidi` stream open and sends a request asking for one echo every [intervalNanos], on
+ * schedule from the start of the warmup until [PACED_DEADLINE] after the end of the window,
+ * reading the echoes as they arrive. Each message scheduled inside the window is one operation:
+ * delivered, with the time from its send to its echo, if the echo arrives within [PACED_DEADLINE]
+ * of the send, and lost otherwise. A stream that fails, or that the server ends before the last
+ * message is sent, counts one error and is opened again; the messages whose time passed in between
+ * are lost, not sent late.
+ */
+class PacedWorkload(
+    private val bidi: (Flow<EchoRequest>) -> Flow<EchoResponse>,
+    private val payload: String,
+    private val intervalNanos: Long,
+    private val clock: BenchClock,
+) : Workload {
+    private val deadline = PACED_DEADLINE.inWholeNanoseconds
+
+    override suspend fun work(
+        tally: Tally,
+        window: Window,
+    ) {
+        val base = clock.nanoTime()
+        val run = PacedRun(base, ((window.end + deadline - base) / intervalNanos).toInt() + 1)
+        try {
+            while (run.next < run.total) {
+                try {
+                    stream(tally, run)
+                    break
+                } catch (error: Exception) {
+                    if (!isOperationFailure(error)) throw error
+                    if (window.contains(clock.nanoTime())) tally.errors++
+                    delay(ERROR_BACKOFF)
+                    run.next = maxOf(run.next, ((clock.nanoTime() - base) / intervalNanos).toInt() + 1)
+                }
+            }
+        } finally {
+            // Also when the run cancels a stream that outlives the grace period: the echoes that
+            // came back in time still count, and the rest are lost.
+            for (index in 0 until run.total) {
+                val scheduled = base + index * intervalNanos
+                if (scheduled < window.start || scheduled >= window.end) continue
+                val rtt = run.rtts[index]
+                if (rtt in 0..deadline) {
+                    tally.latencies.add(rtt)
+                    tally.messages++
+                } else {
+                    tally.lost++
+                }
+            }
+        }
+    }
+
+    /** The messages of one worker: when each was sent, and how long its echo took, or [UNSET]. */
+    private class PacedRun(
+        val base: Long,
+        val total: Int,
+    ) {
+        val sent = AtomicLongArray(total).apply { for (index in 0 until total) set(index, UNSET) }
+        val rtts = AtomicLongArray(total).apply { for (index in 0 until total) set(index, UNSET) }
+
+        /** The next message to send. */
+        @Volatile
+        var next = 0
+    }
+
+    private suspend fun stream(
+        tally: Tally,
+        run: PacedRun,
+    ) = coroutineScope {
+        val requests = Channel<EchoRequest>(Channel.UNLIMITED)
+        val receiver =
+            launch {
+                bidi(requests.consumeAsFlow()).collect { response ->
+                    val arrived = clock.nanoTime()
+                    val sequence = pacedSequence(response.message)
+                    if (sequence == null || sequence >= run.total) {
+                        throw BenchException("echo \"${response.message.take(20)}\" carries no number")
+                    }
+                    val sentAt = run.sent[sequence]
+                    if (sentAt == UNSET) throw BenchException("echo of message $sequence, which was not sent")
+                    if (run.rtts[sequence] == UNSET) {
+                        val rtt = arrived - sentAt
+                        run.rtts[sequence] = rtt
+                        if (rtt <= deadline) tally.delivered(arrived, 1)
+                    }
+                }
+            }
+        while (run.next < run.total) {
+            clock.sleepUntil(run.base + run.next * intervalNanos)
+            if (!receiver.isActive) break
+            val request = request(pacedMessage(run.next, payload), count = 1)
+            run.sent[run.next] = clock.nanoTime()
+            run.next++
+            requests.send(request)
+        }
+        requests.close()
+        receiver.join()
+        if (run.next < run.total) throw BenchException("the stream ended before message ${run.next} was sent")
+    }
+
+    private companion object {
+        const val UNSET = Long.MIN_VALUE
+    }
+}

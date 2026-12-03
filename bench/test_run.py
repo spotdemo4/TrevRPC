@@ -1,8 +1,10 @@
 """Unit tests for the benchmark runner. Run with `python3 -I -m unittest discover -s bench`."""
 
+import ast
 import contextlib
 import io
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import cast
 
 import run
+import tables
 
 RESULT = {
     "scenario": "unary",
@@ -564,6 +567,136 @@ def timeline(start: float, msgs: list[int], bucket_ms: int = 100) -> dict[str, o
     return {"start_unix_us": round(start * 1e6), "bucket_ms": bucket_ms, "msgs": msgs}
 
 
+FAKE_CLIENT = """\
+import json, sys
+argv = sys.argv[1:]
+with open(sys.argv[0] + ".log", "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+flag = lambda name: argv[argv.index(name) + 1]
+transport = {"quic": "http3", "tcp": "http2"}[flag("--transport")]
+result = {RESULT}
+print(json.dumps({**result, "scenario": flag("--scenario"), "transport": transport,
+                  "size": int(flag("--size")), "concurrency": int(flag("--concurrency"))}))
+"""
+
+
+class RemoteTest(unittest.TestCase):
+    def test_runs_the_clients_against_the_remote_server(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = root / "client.py"
+            _ = client.write_text(FAKE_CLIENT.replace("{RESULT}", repr(RESULT)), encoding="utf-8")
+            args = run.parse_args(
+                ["--table", "access", "--remote", "go=bench.example.com:4433",
+                 "--ca", "/etc/ssl/certs/ca-certificates.crt", "--round-trip-ms", "34",
+                 "--client", f"android={shutil.which('python3')} -I {client}"]
+            )  # fmt: skip
+            self.assertEqual([], args.netem)
+
+            runner = run.execute(args, root, root)
+            calls = [
+                cast(list[str], json.loads(line))
+                for line in (root / "client.py.log").read_text().splitlines()
+            ]
+            records = [
+                json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()
+            ]
+
+        self.assertEqual([], runner.failures)
+        # The lossy cells the Android client runs: four scenarios at 1 KiB over both transports,
+        # and paced over QUIC; it refuses unreliable-paced.
+        cells = sorted((call[call.index("--scenario") + 1], call[call.index("--transport") + 1])
+                       for call in calls)  # fmt: skip
+        self.assertEqual(
+            sorted([(scenario, transport) for scenario in ("unary", "bidi", "server-stream",
+                    "client-stream") for transport in ("quic", "tcp")] + [("paced", "quic")]),
+            cells,
+        )  # fmt: skip
+        tcp = next(call for call in calls if "tcp" in call)
+        self.assertEqual(
+            ["bench", "--addr", "bench.example.com:4433", "--tcp-addr", "bench.example.com:4433",
+             "--ca", "/etc/ssl/certs/ca-certificates.crt", "--server-name", "bench.example.com"],
+            tcp[:9],
+        )  # fmt: skip
+        # Round trips are late after twice the measured round trip; streaming calls never are.
+        for call in calls:
+            scenario = call[call.index("--scenario") + 1]
+            late = ["--slow-us", "68000"]
+            self.assertEqual(scenario in ("unary", "bidi", "paced"), "--slow-us" in call, call)
+            if "--slow-us" in call:
+                self.assertEqual(late, call[call.index("--slow-us") :][:2])
+            self.assertNotIn("--timeline-ms", call)
+        self.assertEqual(9, len(records))
+        self.assertEqual(
+            {("android", "go", "bench.example.com:4433", 34.0)},
+            {(r["client"], r["server"], r["remote"], r["round_trip_ms"]) for r in records},
+        )
+
+    def test_remote_needs_a_client_and_a_ca_and_no_servers(self) -> None:
+        remote = ["--remote", "go=bench.example.com:4433", "--ca", "ca.pem"]
+        for argv in (
+            ["--remote", "go=bench.example.com:4433", "--client", "go=go"],
+            [*remote],
+            [*remote, "--client", "go=go", "--server", "go=go"],
+            [*remote, "--client", "go=go", "--browser", "chromium"],
+            [*remote, "--client", "go=go", "--netem", "delay 10ms"],
+            [*remote, "--client", "go=go", "--payload", "records", "--compressions", "dictionary"],
+            ["--remote", "go=bench.example.com", "--ca", "ca.pem", "--client", "go=go"],
+            ["--server", "go=go", "--client", "go=go", "--ca", "ca.pem"],
+            ["--server", "go=go", "--client", "go=go", "--round-trip-ms", "34"],
+        ):
+            with (
+                self.subTest(argv=argv),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                _ = run.parse_args(argv)
+
+    def test_remote_addresses_take_ipv6_hosts(self) -> None:
+        remote = run.remote_server("go=[2001:db8::1]:4433")
+
+        self.assertEqual(run.Remote("go", "[2001:db8::1]:4433", "2001:db8::1"), remote)
+
+
+class AndroidClientTest(unittest.TestCase):
+    """The Android client lists the scenarios it runs in its host script and its instrumented test
+    too, which no runner imports; the tables must skip exactly the others."""
+
+    ROOT = Path(__file__).resolve().parents[1] / "trevrpc-kotlin" / "interop-android"
+
+    def host_scenarios(self) -> tuple[str, ...]:
+        tree = ast.parse((self.ROOT / "bench.py").read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "SCENARIOS" for target in node.targets
+            ):
+                return cast(tuple[str, ...], ast.literal_eval(node.value))
+        raise AssertionError("bench.py has no SCENARIOS")
+
+    def device_scenarios(self) -> tuple[str, ...]:
+        config = self.ROOT / "src/main/kotlin/zip/trev/trevrpc/interop/bench/BenchConfig.kt"
+        match = re.search(r"val BENCH_SCENARIOS = listOf\(([^)]*)\)", config.read_text("utf-8"))
+        if match is None:
+            raise AssertionError("BenchConfig.kt has no BENCH_SCENARIOS")
+        return tuple(re.findall(r'"([^"]+)"', match.group(1)))
+
+    def test_tables_run_the_scenarios_the_android_client_runs(self) -> None:
+        self.assertEqual(tables.ANDROID_SCENARIOS, self.host_scenarios())
+        self.assertEqual(tables.ANDROID_SCENARIOS, self.device_scenarios())
+
+    def test_tables_skip_compression_and_connections_for_android(self) -> None:
+        cell = tables.Cell(
+            client="android", server="go", transport="quic", scenario="unary",
+            compression="none", size=64, metadata_size=0, metadata_scope="call",
+            concurrency=4, connections=1, rate=None, validation=None, netem=None,
+        )  # fmt: skip
+
+        self.assertFalse(tables.refused(cell))
+        self.assertTrue(tables.refused(replace(cell, scenario="unreliable-paced")))
+        self.assertTrue(tables.refused(replace(cell, compression="stream")))
+        self.assertTrue(tables.refused(replace(cell, connections=2)))
+
+
 class TailTest(unittest.TestCase):
     def test_a_link_asks_for_late_counts_and_timelines_with_outages(self) -> None:
         self.assertEqual([], run.link_flags(None, "unary"))
@@ -573,6 +706,10 @@ class TailTest(unittest.TestCase):
             ["--slow-us", "140000", "--timeline-ms", "50"], run.link_flags(outages, "paced")
         )
         self.assertEqual([], run.link_flags("rate 10mbit", "unary"))
+        # A real link's round trip, measured beforehand, when there is no emulated one.
+        self.assertEqual(["--slow-us", "68000"], run.link_flags(None, "unary", 0.034))
+        self.assertEqual([], run.link_flags(None, "client-stream", 0.034))
+        self.assertEqual(["--slow-us", "40000"], run.link_flags("delay 10ms", "bidi", 0.034))
         # A streaming call takes as long as its messages need, so it is never late.
         self.assertEqual(["--timeline-ms", "50"], run.link_flags(outages, "server-stream"))
 

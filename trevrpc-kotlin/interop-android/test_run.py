@@ -159,6 +159,25 @@ class ParseInstrumentationTest(unittest.TestCase):
             outcomes.lines(),
         )
 
+    def test_keeps_reports_apart_from_test_statuses(self) -> None:
+        text = textwrap.dedent(
+            """\
+            INSTRUMENTATION_STATUS: test=bench
+            INSTRUMENTATION_STATUS_CODE: 1
+            INSTRUMENTATION_STATUS: trevrpc-bench={"ops":1}
+            INSTRUMENTATION_STATUS_CODE: 2
+            INSTRUMENTATION_STATUS: test=bench
+            INSTRUMENTATION_STATUS_CODE: 0
+            INSTRUMENTATION_CODE: -1
+            """
+        )
+
+        outcomes = run.parse_instrumentation(text)
+
+        self.assertEqual({"trevrpc-bench": '{"ops":1}'}, outcomes.reports)
+        self.assertEqual(["ok bench"], outcomes.lines())
+        self.assertTrue(outcomes.passed)
+
     def test_truncated_output_is_a_failure(self) -> None:
         outcomes = run.parse_instrumentation(
             "INSTRUMENTATION_STATUS: test=scenario[unary]\nINSTRUMENTATION_STATUS_CODE: 0\n"
@@ -169,7 +188,8 @@ class ParseInstrumentationTest(unittest.TestCase):
 
 class InstrumentationArgumentsTest(unittest.TestCase):
     def test_passes_the_scenarios_a_server_lists(self) -> None:
-        server = ["-e", "host", run.EMULATOR_HOST, "-e", "port", "4433", "-e", "transport", "http3"]
+        server = ["-e", "class", run.SCENARIO_CLASS, "-e", "host", run.EMULATOR_HOST]
+        server += ["-e", "port", "4433", "-e", "transport", "http3"]
 
         self.assertEqual(server, run.instrumentation_arguments(4433, "http3", None))
         self.assertEqual(

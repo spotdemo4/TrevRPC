@@ -507,11 +507,14 @@
                 ./interop
                 ./bench
                 ./trevrpc-erlang
+                # The bench tests check that the tables skip what the Android client refuses.
+                ./trevrpc-kotlin/interop-android/bench.py
               ];
               filter = file: file.hasExt "py";
-              # The interop runner takes its compression dictionary from these, and erlang_deps's tests
-              # render the runtime's locks.
+              # The interop runner takes its compression dictionary from these, erlang_deps's tests
+              # render the runtime's locks, and the bench tests read the Android client's scenarios.
               include = [
+                ./trevrpc-kotlin/interop-android/src/main/kotlin/zip/trev/trevrpc/interop/bench/BenchConfig.kt
                 ./testdata/zstd-golden-vectors.txt
                 ./trevrpc-erlang/rebar.lock
                 ./trevrpc-erlang/interop/rebar.lock
