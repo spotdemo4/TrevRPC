@@ -103,7 +103,7 @@ listener_and_channel_sockets_test() ->
                 },
                 trevrpc_test_tls:credentials(),
                 #{
-                    qmux => fun(Socket) ->
+                    qmux => fun(Socket, _Peer) ->
                         Self ! {accepted, ssl_user_timeout_of(Socket)},
                         ok
                     end

@@ -52,8 +52,8 @@
 -type server_config() ::
     {config, inet:port_number(), binary(), binary(), option(pid()), option(gleam_resolver()),
         boolean(), [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()),
-        boolean(), boolean(), [binary()], option(trevrpc_http_request:handler()), boolean(),
-        boolean(), option(pos_integer()), option(pos_integer()), option(pos_integer()),
+        [binary()], boolean(), boolean(), [binary()], option(trevrpc_http_request:handler()),
+        boolean(), boolean(), option(pos_integer()), option(pos_integer()), option(pos_integer()),
         option(non_neg_integer()), option(pos_integer()), option(validator()),
         option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
@@ -251,8 +251,9 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 -spec start(server_config()) -> {ok, pid()} | {error, binary()}.
 start(
     {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Routes, Tcp, TcpPort,
-        Http, WebTransport, Origins, Fallback, MisdirectedCheck, ValidateAll, MaxFrame, MaxStreams,
-        MaxRequests, Grace, StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
+        TrustedProxies, Http, WebTransport, Origins, Fallback, MisdirectedCheck, ValidateAll,
+        MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle, Validator, Authorizer, Interceptors,
+        Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
     Files = CertFile =/= <<>> orelse KeyFile =/= <<>>,
@@ -283,6 +284,7 @@ start(
                     port => Port,
                     routes => maps:from_list(Routes),
                     tcp => Tcp,
+                    trusted_tcp_proxies => TrustedProxies,
                     http => Http,
                     webtransport => WebTransport,
                     webtransport_admission => trevrpc_admission:same_origin(Origins),

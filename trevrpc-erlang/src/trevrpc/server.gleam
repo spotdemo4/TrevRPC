@@ -185,6 +185,13 @@ pub type Config {
     /// port's number.
     tcp: Bool,
     tcp_port: Option(Int),
+    /// The networks, in CIDR notation (`"10.0.0.0/8"`), of TCP load
+    /// balancers that forward connections with a PROXY protocol header,
+    /// version 1 or 2, in front of the TLS handshake. A connection from one
+    /// of them must begin with the header, whose client becomes the call's
+    /// peer; one from anywhere else is never read for a header. None by
+    /// default. See `trevrpc_server` for the details.
+    trusted_tcp_proxies: List(String),
     /// Whether to serve the HTTP mapping, over HTTP/3 and HTTP/2, which
     /// the Android client uses.
     http: Bool,
@@ -257,6 +264,7 @@ pub fn config(
     routes:,
     tcp: True,
     tcp_port: None,
+    trusted_tcp_proxies: [],
     http: False,
     webtransport: False,
     webtransport_origins: [],

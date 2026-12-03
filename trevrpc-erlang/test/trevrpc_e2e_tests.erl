@@ -2914,6 +2914,226 @@ relayed_call(Relay, Credentials) ->
     end,
     trevrpc_test_relay:seen(Relay).
 
+%%% PROXY protocol
+
+proxy_protocol_test_() ->
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(quic),
+            trevrpc_test_tls:credentials()
+        end,
+        fun(Credentials) ->
+            V6 = <<16#2001:16, 16#db8:16, 0:80, 7:16, 0:128, 50000:16, 443:16>>,
+            [
+                {"a version 1 header names the client of a QMux connection", fun() ->
+                    proxied_peer(
+                        Credentials,
+                        {<<"PROXY TCP4 192.0.2.1 127.0.0.1 51234 443\r\n">>, apart},
+                        {{192, 0, 2, 1}, 51234}
+                    )
+                end},
+                {"a version 1 header and the ClientHello in one segment", fun() ->
+                    proxied_peer(
+                        Credentials,
+                        {<<"PROXY TCP4 192.0.2.1 127.0.0.1 51234 443\r\n">>, together},
+                        {{192, 0, 2, 1}, 51234}
+                    )
+                end},
+                {"a version 2 header names an IPv6 client", fun() ->
+                    proxied_peer(
+                        Credentials,
+                        {proxy_v2(1, 16#21, V6), together},
+                        {{16#2001, 16#db8, 0, 0, 0, 0, 0, 7}, 50000}
+                    )
+                end},
+                {"a LOCAL header leaves the proxy's address", fun() ->
+                    proxied_peer(Credentials, {proxy_v2(0, 0, <<>>), apart}, proxy)
+                end},
+                {"a header names the client of an HTTP/2 request", fun() ->
+                    proxied_http_peer(Credentials)
+                end},
+                {"a trusted proxy's connection without a header is closed", fun() ->
+                    missing_proxy_header(Credentials)
+                end},
+                {"other peers are never read for a header", fun() ->
+                    untrusted_peer(Credentials)
+                end},
+                fun() -> trusted_tcp_proxies_checked(Credentials) end
+            ]
+        end}.
+
+proxy_v2(Command, Family, Block) ->
+    <<"\r\n\r\n\0\r\nQUIT\n", 2:4, Command:4, Family, (byte_size(Block)):16, Block/binary>>.
+
+%% An authorizer that sends the test each call's peer.
+peer_reporter() ->
+    Test = self(),
+    fun(#{peer := Peer}) ->
+        Test ! {peer, Peer},
+        ok
+    end.
+
+reported_peer() ->
+    receive
+        {peer, Peer} -> Peer
+    after 5000 -> error(no_peer)
+    end.
+
+%% A QMux call through a proxy that sends `Header' gets the client `Peer'
+%% the header names, or with `proxy' the proxy's own address.
+proxied_peer(Credentials, Header, Peer) ->
+    Server = start_server(Credentials, #{
+        trusted_tcp_proxies => [<<"127.0.0.0/8">>], authorizer => peer_reporter()
+    }),
+    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
+    Proxy = tcp_proxy(TcpPort, Header),
+    Channel = tcp_channel(Server, tcp_proxy_port(Proxy), Credentials),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch({ok, <<"hello">>, _}, trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{})),
+        case Peer of
+            proxy -> ?assertMatch({{127, 0, 0, 1}, _}, reported_peer());
+            _ -> ?assertEqual(Peer, reported_peer())
+        end
+    after
+        trevrpc_channel:close(Channel),
+        tcp_proxy_stop(Proxy),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The HTTP fallback, over HTTP/2, gets the client the header names too.
+proxied_http_peer(Credentials) ->
+    Test = self(),
+    Fallback = fun(Request) -> Test ! {peer, trevrpc_http_request:peer(Request)} end,
+    Server = start_server(Credentials, #{
+        trusted_tcp_proxies => [{{127, 0, 0, 0}, 8}], http_fallback => Fallback
+    }),
+    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
+    Proxy = tcp_proxy(TcpPort, {<<"PROXY TCP4 198.51.100.9 127.0.0.1 40000 443\r\n">>, apart}),
+    Client = trevrpc_test_http:connect(h2, tcp_proxy_port(Proxy)),
+    try
+        {Status, _, _} = trevrpc_test_http:exchange(
+            Client, trevrpc_test_http:request(<<"GET">>, <<"/">>, []), <<>>
+        ),
+        ?assertEqual(204, Status),
+        ?assertEqual({{198, 51, 100, 9}, 40000}, reported_peer())
+    after
+        trevrpc_test_http:close(Client),
+        tcp_proxy_stop(Proxy),
+        trevrpc_server:stop(Server)
+    end.
+
+%% A connection from a trusted network that starts with a TLS handshake
+%% rather than a header never connects.
+missing_proxy_header(Credentials) ->
+    Server = start_server(Credentials, #{trusted_tcp_proxies => [<<"127.0.0.1/32">>]}),
+    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
+    Channel = tcp_channel(Server, TcpPort, Credentials),
+    try
+        ?assertMatch(
+            {error, #{code := unavailable}}, trevrpc_channel:wait_until_ready(Channel, 1000)
+        )
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
+
+%% A connection from outside the trusted networks is served as it is, with
+%% its own address.
+untrusted_peer(Credentials) ->
+    Server = start_server(Credentials, #{
+        trusted_tcp_proxies => [<<"10.0.0.0/8">>, <<"::1/128">>], authorizer => peer_reporter()
+    }),
+    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
+    Channel = tcp_channel(Server, TcpPort, Credentials),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch({ok, <<"hello">>, _}, trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{})),
+        ?assertMatch({{127, 0, 0, 1}, _}, reported_peer())
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
+
+trusted_tcp_proxies_checked(Credentials) ->
+    _ = [
+        ?assertEqual(
+            {error, {invalid_option, trusted_tcp_proxies}},
+            trevrpc_server:start(#{
+                cert => maps:get(cert, Credentials),
+                key => maps:get(key, Credentials),
+                routes => routes(),
+                trusted_tcp_proxies => Value
+            })
+        )
+     || Value <- [<<"10.0.0.0/8">>, [<<"10.0.0.0">>], [{{10, 0, 0, 0}, 33}], [{10, 0, 0, 0}]]
+    ],
+    ok.
+
+%% A QMux channel to the server through the TCP port `TcpPort'.
+tcp_channel(Server, TcpPort, Credentials) ->
+    {ok, Channel} = trevrpc_channel:start(#{
+        host => {127, 0, 0, 1},
+        port => port(Server),
+        tcp_port => TcpPort,
+        transport => tcp,
+        server_name => "localhost",
+        cacerts => maps:get(cacerts, Credentials)
+    }),
+    Channel.
+
+%% A TCP load balancer in front of the server's TCP port `TcpPort' that
+%% starts each connection it forwards with `Header': `apart' sends it on its
+%% own as soon as it connects, and `together' sends it with the client's
+%% first bytes, its TLS ClientHello, in one segment, which the server reads
+%% past the header in one go.
+tcp_proxy(TcpPort, Header) ->
+    Test = self(),
+    Pid = spawn(fun() ->
+        {ok, Listen} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {active, false}]),
+        {ok, Port} = inet:port(Listen),
+        Test ! {self(), Port},
+        tcp_proxy_accept(Listen, TcpPort, Header)
+    end),
+    receive
+        {Pid, Port} -> {Pid, Port}
+    after 5000 -> error(tcp_proxy_start)
+    end.
+
+tcp_proxy_port({_Pid, Port}) ->
+    Port.
+
+%% The proxy's process owns every socket, and the pipes are linked to it,
+%% so they all go with it.
+tcp_proxy_stop({Pid, _Port}) ->
+    exit(Pid, kill),
+    ok.
+
+tcp_proxy_accept(Listen, TcpPort, {Header, Mode} = Proxy) ->
+    {ok, Client} = gen_tcp:accept(Listen),
+    {ok, Server} = gen_tcp:connect({127, 0, 0, 1}, TcpPort, [binary, {active, false}]),
+    ok =
+        case Mode of
+            apart ->
+                gen_tcp:send(Server, Header);
+            together ->
+                {ok, Hello} = gen_tcp:recv(Client, 0, 5000),
+                gen_tcp:send(Server, <<Header/binary, Hello/binary>>)
+        end,
+    _ = spawn_link(fun() -> tcp_pipe(Client, Server) end),
+    _ = spawn_link(fun() -> tcp_pipe(Server, Client) end),
+    tcp_proxy_accept(Listen, TcpPort, Proxy).
+
+tcp_pipe(From, To) ->
+    case gen_tcp:recv(From, 0) of
+        {ok, Data} ->
+            _ = gen_tcp:send(To, Data),
+            tcp_pipe(From, To);
+        {error, _} ->
+            _ = gen_tcp:shutdown(To, write),
+            ok
+    end.
+
 %%% Stopping
 
 stop_test_() ->

@@ -61,7 +61,7 @@
 
 -include("trevrpc_call.hrl").
 
--export([start/2, start_qmux/3, start_http/3, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
+-export([start/2, start_qmux/4, start_http/4, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
 -export([reserve/4, intercepted/5, unsent/3]).
 -export([store_connection_metadata/3, connection_metadata/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -170,15 +170,15 @@
 start(Conn, Config) ->
     gen_server:start(?MODULE, {{quic, Conn}, Config}, []).
 
-%% @doc Starts the owner of a QMux session over the TLS connection `Socket',
-%% whose handshake completed, with the server's session options and `Opts'
-%% (how its records travel: see {@link qmux:options()}).
-%% The caller must be the socket's controlling process; the session takes
-%% it over.
--spec start_qmux(ssl:sslsocket(), map(), trevrpc_server:config()) ->
+%% @doc Starts the owner of a QMux session over the TLS connection `Socket'
+%% from the client `Peer', whose handshake completed, with the server's
+%% session options and `Opts' (how its records travel: see {@link
+%% qmux:options()}). The caller must be the socket's controlling process;
+%% the session takes it over.
+-spec start_qmux(ssl:sslsocket(), trevrpc_tcp_listener:peer(), map(), trevrpc_server:config()) ->
     {ok, pid()} | {error, term()}.
-start_qmux(Socket, Opts, Config) ->
-    case gen_server:start(?MODULE, {undefined, Config}, []) of
+start_qmux(Socket, Peer, Opts, Config) ->
+    case gen_server:start(?MODULE, {undefined, Config, Peer}, []) of
         {ok, Pid} ->
             case ssl:controlling_process(Socket, Pid) of
                 ok ->
@@ -193,18 +193,14 @@ start_qmux(Socket, Opts, Config) ->
     end.
 
 %% @doc Starts the owner of an HTTP/2 or HTTP/1.1 connection over the TLS
-%% connection `Socket', whose handshake completed. The caller must be the
-%% socket's controlling process; the HTTP connection takes it over.
--spec start_http(h2 | h1, ssl:sslsocket(), trevrpc_server:config()) ->
+%% connection `Socket' from the client `Peer', whose handshake completed.
+%% The caller must be the socket's controlling process; the HTTP connection
+%% takes it over.
+-spec start_http(h2 | h1, ssl:sslsocket(), trevrpc_tcp_listener:peer(), trevrpc_server:config()) ->
     {ok, pid()} | {error, term()}.
-start_http(Kind, Socket, Config) ->
-    case gen_server:start(?MODULE, {undefined, Config}, []) of
+start_http(Kind, Socket, Peer, Config) ->
+    case gen_server:start(?MODULE, {undefined, Config, Peer}, []) of
         {ok, Pid} ->
-            Peer =
-                case ssl:peername(Socket) of
-                    {ok, Address} -> Address;
-                    {error, _} -> unknown
-                end,
             ServerName =
                 case ssl:connection_information(Socket, [sni_hostname]) of
                     {ok, [{sni_hostname, Name}]} -> Name;
@@ -212,7 +208,7 @@ start_http(Kind, Socket, Config) ->
                 end,
             case ssl:controlling_process(Socket, Pid) of
                 ok ->
-                    gen_server:cast(Pid, {Kind, Socket, Peer, ServerName}),
+                    gen_server:cast(Pid, {Kind, Socket, ServerName}),
                     {ok, Pid};
                 {error, _} = Error ->
                     exit(Pid, kill),
@@ -431,12 +427,7 @@ handle_cast({unsent, Id, Ref}, #state{streams = Streams} = State) ->
         _ ->
             {noreply, State}
     end;
-handle_cast({qmux, Socket, Opts}, #state{config = Config} = State0) ->
-    State =
-        case ssl:peername(Socket) of
-            {ok, Peer} -> State0#state{peer = Peer};
-            {error, _} -> State0#state{peer = unknown}
-        end,
+handle_cast({qmux, Socket, Opts}, #state{config = Config} = State) ->
     case qmux:start({qmux_ssl, Socket}, server, self(), maps:merge(maps:get(qmux, Config), Opts)) of
         {ok, Session, Queue} ->
             {noreply, State#state{
@@ -445,14 +436,13 @@ handle_cast({qmux, Socket, Opts}, #state{config = Config} = State0) ->
         {error, _Reason} ->
             {stop, normal, State}
     end;
-handle_cast({Kind, Socket, Peer, ServerName}, #state{config = Config} = State) when
+handle_cast({Kind, Socket, ServerName}, #state{config = Config} = State) when
     Kind =:= h2; Kind =:= h1
 ->
     case start_http_connection(Kind, Socket, Config) of
         {ok, Conn} ->
             {noreply, State#state{
                 transport = arm_idle({Kind, Conn}, Config),
-                peer = Peer,
                 server_name = checked_server_name(ServerName, State),
                 active_at = erlang:monotonic_time(millisecond)
             }};

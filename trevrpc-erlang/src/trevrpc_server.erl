@@ -89,6 +89,23 @@
 %% limits. Unlike the Go and Rust servers, the server cannot ask only once
 %% attempts arrive faster than a rate, which erlang_quic does not support.
 %%
+%% With `trusted_tcp_proxies', the networks of TCP load balancers that pass
+%% TLS through (`{Address, PrefixLength}', or CIDR notation as
+%% `<<"10.0.0.0/8">>'), a TCP connection from one of them must begin with a
+%% PROXY protocol header, version 1 or 2, before its TLS handshake and
+%% within its timeout. The client the header names is the connection's
+%% peer: in {@link call_info()}, admission requests and the HTTP fallback's
+%% requests. A version 2 `LOCAL' header, as health checks send, a version 1
+%% `UNKNOWN' one, or one for another address family than TCP over IPv4 or
+%% IPv6 leaves the load balancer's own address. A connection without a
+%% valid header is closed and logged as `proxy_header_failed', at warning
+%% level. Connections from anywhere else are never read for a header, so
+%% clients cannot claim another address. IPv4 networks also match the
+%% IPv4-mapped peers of a dual-stack socket. There are none by default.
+%% Unlike the Go and Rust servers, the server reads no header from UDP load
+%% balancers, as erlang_quic reads the UDP socket itself, so QUIC
+%% connections through one report its address.
+%%
 %% An HTTP request whose host is another name than the TLS server name (SNI)
 %% its client sent for the connection is answered `421 Misdirected Request',
 %% over every HTTP version and whatever its path, before admission, RPCs,
@@ -316,6 +333,7 @@
     acme_tls_alpn => boolean(),
     tcp => boolean(),
     tcp_port => inet:port_number(),
+    trusted_tcp_proxies => [trevrpc_proxy_protocol:prefix()],
     tls_handshake_timeout => pos_integer(),
     max_tls_handshakes => pos_integer(),
     max_frame_size => pos_integer(),
@@ -572,6 +590,15 @@ check_listeners(Opts) ->
             {error, {invalid_option, quic_listeners}};
         #{validate_all_addresses := Enabled} when not is_boolean(Enabled) ->
             {error, {invalid_option, validate_all_addresses}};
+        #{} ->
+            case trevrpc_proxy_protocol:prefixes(maps:get(trusted_tcp_proxies, Opts, [])) of
+                {ok, _} -> check_acme(Opts);
+                error -> {error, {invalid_option, trusted_tcp_proxies}}
+            end
+    end.
+
+check_acme(Opts) ->
+    case Opts of
         #{acme_tls_alpn := Enabled} when not is_boolean(Enabled) ->
             {error, {invalid_option, acme_tls_alpn}};
         %% Only a resolver can present the challenge certificate, and only
@@ -882,8 +909,8 @@ listen_tcp(
     %% Each serves a connection whose TLS handshake completed, which counts
     %% against the server's connections from then on.
     Serve = fun(Start) ->
-        fun(Socket) ->
-            case admit(fun() -> Start(Socket) end, Config, Counters, MaxConnections) of
+        fun(Socket, Peer) ->
+            case admit(fun() -> Start(Socket, Peer) end, Config, Counters, MaxConnections) of
                 {ok, _Pid} -> ok;
                 {error, _} = Error -> Error
             end
@@ -893,14 +920,24 @@ listen_tcp(
     %% HTTP/2 carries the HTTP mapping and the fallback, HTTP/1.1 the
     %% WebSocket sessions and the fallback.
     Accept = maps:from_list(
-        [{qmux, Serve(fun(Socket) -> trevrpc_server_conn:start_qmux(Socket, #{}, Config) end)}] ++
+        [
+            {qmux,
+                Serve(fun(Socket, Peer) ->
+                    trevrpc_server_conn:start_qmux(Socket, Peer, #{}, Config)
+                end)}
+        ] ++
             [
-                {h2, Serve(fun(Socket) -> trevrpc_server_conn:start_http(h2, Socket, Config) end)}
+                {h2,
+                    Serve(fun(Socket, Peer) ->
+                        trevrpc_server_conn:start_http(h2, Socket, Peer, Config)
+                    end)}
              || Mapping =/= undefined orelse Fallback =/= undefined
             ] ++
             [
                 {http1,
-                    Serve(fun(Socket) -> trevrpc_server_conn:start_http(h1, Socket, Config) end)}
+                    Serve(fun(Socket, Peer) ->
+                        trevrpc_server_conn:start_http(h1, Socket, Peer, Config)
+                    end)}
              || Browsers =/= undefined orelse Fallback =/= undefined
             ]
     ),
@@ -1018,8 +1055,14 @@ tcp_listener_options(Opts, UdpPort) ->
         ),
         handshake_timeout => handshake_timeout(Opts),
         max_handshakes => maps:get(max_tls_handshakes, Opts, 256),
-        acme => maps:get(acme_tls_alpn, Opts, false)
+        acme => maps:get(acme_tls_alpn, Opts, false),
+        trusted_proxies => trusted_tcp_proxies(Opts)
     }.
+
+%% check_listeners/1 checked them.
+trusted_tcp_proxies(Opts) ->
+    {ok, Trusted} = trevrpc_proxy_protocol:prefixes(maps:get(trusted_tcp_proxies, Opts, [])),
+    Trusted.
 
 %% QMux sessions get the windows and limits of QUIC connections, and
 %% keep-alives at half the idle timeout.

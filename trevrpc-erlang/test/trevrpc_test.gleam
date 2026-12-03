@@ -342,6 +342,40 @@ pub fn validate_all_addresses_test() {
   })
 }
 
+/// A TCP connection from a trusted proxy must start with a PROXY header,
+/// which a client's does not; one from elsewhere is served as it is.
+pub fn trusted_tcp_proxies_test() {
+  let #(cert, key, dir) = credentials()
+  let base = server.config(0, cert, key, greeter_trevrpc.routes(handlers()))
+  let assert Error(_) =
+    server.start(server.Config(..base, trusted_tcp_proxies: ["10.0.0.0/33"]))
+  [#(["127.0.0.0/8"], False), #(["10.0.0.0/8"], True)]
+  |> list.each(fn(case_) {
+    let #(trusted, served) = case_
+    let assert Ok(srv) =
+      server.start(server.Config(..base, trusted_tcp_proxies: trusted))
+    let assert Ok(port) = server.port(srv)
+    let assert Ok(tcp_port) = server.tcp_port(srv)
+    let config =
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        tcp_port: Some(tcp_port),
+        transport: channel.Tcp,
+        server_name: Some("localhost"),
+        ca_file: Some(cert),
+      )
+    case channel.connect(config, 1000) {
+      Ok(ch) -> {
+        served |> should.be_true
+        channel.close(ch)
+      }
+      Error(_) -> served |> should.be_false
+    }
+    server.stop(srv)
+  })
+  remove(dir)
+}
+
 /// A UDP relay to a QUIC server: see trevrpc_test_relay.
 type Relay
 
