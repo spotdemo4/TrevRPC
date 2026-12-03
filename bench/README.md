@@ -25,6 +25,7 @@ bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline CMD] [--brows
              [--compressions LIST] [--duration SECONDS] [--warmup SECONDS]
              [--messages N] [--rates LIST] [--validations LIST] [--repeat N]
              [--tolerance PERCENT] [--netem PROFILE...] [--out DIR]
+bench/run.py ... --client android=CMD --android-emulator
 bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
              --client NAME=CMD... [--table NAME] [matrix options as above, but --netem]
 ```
@@ -153,6 +154,10 @@ network namespaces (Linux only, without root) whose loopback link applies
 runs the matrix once per profile against the same servers. The summary prints
 one table per profile, and each JSON record carries the profile as `netem`.
 
+- Only what goes to and from the servers' ports, over IPv4 or IPv6, crosses
+  the emulated link: everything else on the namespace's loopback, such as
+  adb's traffic to an [Android emulator](#android-emulator), or a browser
+  loading its page, goes past it.
 - Every packet crosses the link once, in either direction, so `delay 10ms`
   is a 20 ms round trip and `loss 1%` drops 1% of the packets each way.
 - `loss 1%` drops packets independently, which real links rarely do: Wi-Fi
@@ -182,8 +187,8 @@ one table per profile, and each JSON record carries the profile as `netem`.
 - Three timed sections, anywhere in a profile, act for `DURATION` out of each
   `PERIOD`, the first starting half a period after the client does; those
   that would end after the measured window are left out:
-  - `outage DURATION every PERIOD` drops every packet in both directions, as
-    when a laptop roams between access points: `outage 400ms every 5s`.
+  - `outage DURATION every PERIOD` drops every packet to and from the servers,
+    as when a laptop roams between access points: `outage 400ms every 5s`.
   - `pause DURATION every PERIOD` holds every packet in both directions and
     lets them go when it ends, as a cellular handover does when the network
     forwards what the old cell held to the new one: `pause 170ms every 5s`.
@@ -262,6 +267,41 @@ one table per profile, and each JSON record carries the profile as `netem`.
   `concurrency × rate × size` well under what one connection carries: at
   roughly 1 MB/s, 64 workers sending 25 messages of 1 KiB a second queue until
   every echo is late, over TCP as well.
+
+### Android emulator
+
+`--android-emulator` boots an Android emulator for the client named
+`android`, inside the namespace of `--netem`, so that the Android client runs
+over the emulated link like the others. It runs the client's command with
+`emulator`, which `trevrpc-bench-android` from
+`.#trevrpc-kotlin.benchAndroidEmulator` has (x86_64 Linux with KVM; the
+emulator SDK and its system image take about 8 GB):
+
+```sh
+EMULATOR=$(nix build --no-link --print-out-paths .#trevrpc-kotlin.benchAndroidEmulator)/bin/trevrpc-bench-android
+nix run .#trevrpc-bench -- --table access \
+  --server go=$GO_INTEROP --client go=$GO_INTEROP --client android=$EMULATOR --android-emulator
+```
+
+- The emulator boots once per run of the runner, before the servers start:
+  a cold boot, two reboots to trust the runner's certificate, which is then
+  also valid for `10.0.2.2`, the emulator's alias for its host, and installing
+  the client's APKs. That takes a few minutes, and the scratch directory needs
+  6 GiB free. Its logs go to `DIR/android-emulator` and its command's stderr to
+  `DIR/emulator-android.log`.
+- The command prints the environment the client runs with: the emulator's adb
+  server and serial, and the alias, which the client dials in place of
+  `127.0.0.1`. It runs until its stdin reaches EOF, as a server does, then
+  shuts the emulator down.
+- The client calls over HTTP/3 and HTTP/2, so it gets the server's `http3` and
+  `http2` ports, and skips the transport whose port the server does not
+  report.
+- adb's traffic to the emulator stays off the emulated link, so it costs the
+  link nothing and runs at loopback speed even at the `coverage` profile's
+  38 kbit/s.
+- The emulator adds its own path: QEMU's user-mode networking, which carries
+  the guest's packets over sockets on the host, and a guest on a software GPU.
+  So the emulated Android numbers measure the emulator as well as Cronet.
 
 ### Real networks
 
@@ -343,9 +383,11 @@ tethered traffic apart from the phone's own, so note the plan.
      --netem 'delay 17ms rate 100mbit limit 1000 slot distribution pareto 0.2ms 1ms episode 4s every 10s slot distribution pareto 10ms 60ms'
    ```
 
-   The emulated side runs the Go client: the Android client runs on a device
-   that cannot reach the runner's emulated link, so a comparison of the two
-   mixes Cronet's behavior with quic-go's.
+   Name the Android client too, on an emulator the runner boots inside its
+   namespace (see [Android emulator](#android-emulator)), so that Cronet is
+   compared with Cronet: the Go client alone would mix Cronet's behavior with
+   quic-go's. The emulator adds its own path, so compare the Go client's
+   numbers on both sides too.
 
 5. For each cell, compare the messages per second, the p50, p90 and p99, and
    `late%`. Both sides write `results.jsonl` in their `--out` directory, whose
@@ -447,8 +489,9 @@ for the whole run.
   cell on a phone or emulator that adb reaches, over Cronet: `--transport quic`
   is HTTP/3 and `tcp` HTTP/2 with QUIC off. It needs a server whose
   certificate the device trusts, so it runs against `--remote` servers (see
-  [Real networks](#real-networks)), and connects to `--server-name`, which
-  must be the host of the address. It runs `unary`, `server-stream`,
+  [Real networks](#real-networks)), where it connects to `--server-name`,
+  which must be the host of the address, or on an emulator the runner boots
+  (see [Android emulator](#android-emulator)). It runs `unary`, `server-stream`,
   `client-stream`, `bidi` and `paced` over one connection with the `repeat`
   payload and no compression, refuses other cells with exit status 2, and
   reports no `wire_B/msg`.

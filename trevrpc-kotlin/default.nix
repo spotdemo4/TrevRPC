@@ -112,6 +112,12 @@ let
   benchAndroid = callPackage ./interop-android/bench.nix {
     inherit interopAndroidApks;
   };
+
+  # The same client, which can also boot an emulator for bench/run.py --android-emulator. Like
+  # the runner, it brings the emulator SDK and its system image, so the flake check leaves it out.
+  benchAndroidEmulator = callPackage ./interop-android/bench.nix {
+    inherit androidEmulatorSdk interopAndroidApks;
+  };
 in
 stdenvNoCC.mkDerivation (final: {
   pname = "trevrpc-kotlin";
@@ -121,6 +127,7 @@ stdenvNoCC.mkDerivation (final: {
       androidEmulatorSdk
       androidSdk
       benchAndroid
+      benchAndroidEmulator
       interopAndroid
       interopAndroidApks
       ;

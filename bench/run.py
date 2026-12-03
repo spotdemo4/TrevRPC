@@ -40,10 +40,12 @@ import netem
 import payload
 import tables
 from harness import (
+    Certificate,
     Failure,
     NamedCommand,
     RunnerError,
     Server,
+    Service,
     comma_list,
     command_line,
     failure_details,
@@ -101,6 +103,14 @@ FETCH_PORTS = {
     "json": "connect",
     "json-h3": "connect_h3",
 }
+# The client --android-emulator boots an emulator for. Booting takes a cold boot and two reboots
+# to trust the runner's certificate, and on a busy host each took minutes (see the Android interop
+# runner), then installing the client's APKs; shutting it down waits up to 30 s for the emulator.
+ANDROID_CLIENT = "android"
+EMULATOR_TIMEOUT = 900
+EMULATOR_SHUTDOWN_TIMEOUT = 90
+# Where an Android emulator reaches its host's loopback, and so the servers.
+EMULATOR_HOST = "10.0.2.2"
 # The command that runs a browser's lanes, from the trevrpc-js package.
 BROWSER_COMMAND = ["trevrpc-interop-browser"]
 BROWSERS = ("chromium", "firefox")
@@ -598,6 +608,9 @@ class Runner:
     round_trip: float | None
     # What every record carries besides its result, such as the remote server's address.
     tags: dict[str, object]
+    # The environment each client runs with on top of the runner's, by name: the Android
+    # client's emulator's.
+    client_env: dict[str, dict[str, str]]
 
     def __init__(
         self,
@@ -615,6 +628,7 @@ class Runner:
         self.link = link
         self.round_trip = round_trip
         self.tags = tags or {}
+        self.client_env = {}
 
     def run_matrix(
         self,
@@ -730,7 +744,11 @@ class Runner:
         offset = 0 if self.server is None else self.server.log_size()
         with log.open("w", encoding="utf-8") as stderr, self.outages(netem) as outages:
             completed = run_with_deadline(
-                command, self.matrix.deadline, stdout=subprocess.PIPE, stderr=stderr
+                command,
+                self.matrix.deadline,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                env={**os.environ, **self.client_env.get(client, {})},
             )
         line = completed.stdout.strip()
         if completed.returncode is None:
@@ -774,9 +792,11 @@ class Runner:
             details += server_details(self.server, offset)
         self.failures.append(Failure(cell, details))
 
-    def stop(self, server: Server) -> None:
+    def stop(self, service: Service, timeout: float | None = None) -> None:
+        """Stops a server, or the Android client's emulator, keeping its failure if it did not
+        exit cleanly."""
         self.server = None
-        if (failure := stop_server(server)) is not None:
+        if (failure := stop_server(service, timeout)) is not None:
             self.failures.append(failure)
 
 
@@ -793,6 +813,43 @@ def link_flags(profile: str | None, scenario: str, round_trip: float | None = No
     if profile is not None and netem.parse(profile).interrupted:
         flags += ["--timeline-ms", str(TIMELINE_MS)]
     return flags
+
+
+def native_transports(server: Server, client: str, tls: list[str]) -> list[tuple[str, list[str]]]:
+    """The flags that point a client at the server over each native transport. A TrevRPC client
+    needs the native QUIC and QMux ports, and a server that leaves one out fails the run. The
+    Android client calls over HTTP/3 for quic and HTTP/2 for tcp, so it gets those ports, which
+    only the Go server is sure to serve on the native ones, and skips the transport whose port the
+    server does not report."""
+    if client != ANDROID_CLIENT:
+        native = f"127.0.0.1:{server.port('native')}"
+        qmux = f"127.0.0.1:{server.port('qmux')}"
+        return [
+            ("quic", ["--addr", native, *tls]),
+            ("tcp", ["--addr", native, "--tcp-addr", qmux, *tls]),
+        ]
+    http3, http2 = (
+        None if server.missing(name) else f"127.0.0.1:{server.port(name)}"
+        for name in ("http3", "http2")
+    )
+    found: list[tuple[str, list[str]]] = []
+    for transport, port, address in (("quic", "http3", http3), ("tcp", "http2", http2)):
+        if address is None:
+            print(
+                f"skipping {client} over {transport} against {server.name}: the server does not "
+                f"serve {port}",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        # The client requires --addr even over tcp, where it calls --tcp-addr only.
+        flags = [
+            "--addr",
+            http3 or address,
+            *(["--tcp-addr", address] if transport == "tcp" else []),
+        ]
+        found.append((transport, [*flags, *tls]))
+    return found
 
 
 def browser_lanes(server: Server, cert_hash: str) -> dict[str, list[str]]:
@@ -917,6 +974,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "trevrpc-interop-browser",
     )
     _ = parser.add_argument(
+        "--android-emulator",
+        action="store_true",
+        help=f"boot an Android emulator for the client named {ANDROID_CLIENT}, with its command, "
+        "inside the namespace of --netem if any, so that it runs over the emulated link",
+    )
+    _ = parser.add_argument(
         "--remote",
         type=remote_server,
         metavar="NAME=HOST:PORT",
@@ -1033,7 +1096,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     table_netem = cast(list[str], options.pop("netem", []))
     parser.set_defaults(**options)
     args = parse_with_defaults(parser, argv, ("server", "client", "baseline", "browser", "remote"))
+    if args.android_emulator and not any(client.name == ANDROID_CLIENT for client in args.client):
+        parser.error(f"--android-emulator needs --client {ANDROID_CLIENT}=CMD")
     if args.remote is not None:
+        if args.android_emulator:
+            parser.error("--android-emulator runs against the servers the runner starts")
         check_remote(parser, args)
     else:
         if args.ca is not None or args.server_name is not None or args.round_trip_ms is not None:
@@ -1091,6 +1158,57 @@ def build_matrix(args: argparse.Namespace, dictionary: Path | None = None) -> Ma
     )
 
 
+class AndroidEmulator(Service):
+    """The Android client's emulator: `CMD emulator --ca CERT --work-dir DIR --output DIR`, from
+    the client's own command, boots an emulator inside the runner's namespace that trusts the
+    runner's certificate, installs the client's APKs, prints `{"env": {NAME: VALUE, ...}}`, and
+    runs until its stdin reaches EOF. The client runs with that environment, which tells it which
+    emulator to use and at which address the emulator reaches the servers. Its stderr lands in
+    OUT/emulator-android.log, and the emulator's own logs in OUT/android-emulator."""
+
+    env: dict[str, str]
+
+    def __init__(self, command: list[str], certificate: Certificate, work: Path, out: Path):
+        output = out / "android-emulator"
+        output.mkdir(exist_ok=True)
+        argv = [
+            *command, "emulator", "--ca", str(certificate.cert),
+            "--work-dir", str(work / "android-emulator"), "--output", str(output),
+        ]  # fmt: skip
+        super().__init__(
+            "emulator", ANDROID_CLIENT, argv, out / "emulator-android.log", EMULATOR_TIMEOUT
+        )
+        try:
+            self.env = emulator_env(self.line)
+        except BaseException:
+            _ = self.stop(EMULATOR_SHUTDOWN_TIMEOUT)
+            raise
+
+
+def emulator_env(line: str) -> dict[str, str]:
+    """The environment in the emulator's line, `{"env": {NAME: VALUE, ...}}`."""
+    try:
+        value = cast(object, json.loads(line))
+    except json.JSONDecodeError as error:
+        raise RunnerError(f"the Android emulator's line is not JSON: {line!r}") from error
+    env = cast(dict[str, object], value).get("env") if isinstance(value, dict) else None
+    if not isinstance(env, dict) or not all(
+        isinstance(name, str) and isinstance(setting, str)
+        for name, setting in cast(dict[object, object], env).items()
+    ):
+        raise RunnerError(f"the Android emulator's line has no environment of strings: {line!r}")
+    return cast(dict[str, str], env)
+
+
+def start_emulator(
+    clients: list[NamedCommand], certificate: Certificate, work: Path, out: Path
+) -> AndroidEmulator:
+    """Boots the emulator of the client named ANDROID_CLIENT, with its command."""
+    android = next(client for client in clients if client.name == ANDROID_CLIENT)
+    print("booting the Android client's emulator", file=sys.stderr, flush=True)
+    return AndroidEmulator(android.command, certificate, work, out)
+
+
 def execute_remote(args: argparse.Namespace, out: Path) -> Runner:
     """Runs every client over every native transport against the --remote server. Each record
     carries the server's address as `remote`, and with --round-trip-ms that too."""
@@ -1133,83 +1251,92 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
     profiles: list[str | None] = [*args.netem] or [None]
     if link is not None:
         link.configure(args.netem)
-    certificate = generate_certificate(work)
+    # The Android client's emulator reaches the servers at its alias for the host.
+    certificate = generate_certificate(work, (EMULATOR_HOST,) if args.android_emulator else ())
     _ = (out / "results.jsonl").write_text("", encoding="utf-8")
     tls = ["--ca", str(certificate.cert), "--server-name", "localhost"]
     # WebTransport trusts the certificate by its hash; fetch over HTTP/3 by its public key.
     cert_hash = hashlib.sha256(certificate.der()).hexdigest()
 
-    server_arguments = [] if dictionary is None else ["--dictionary", str(dictionary)]
-    for spec in servers:
-        server = Server(spec.name, spec.command, certificate, out, server_arguments)
-        runner.server = server
-        try:
-            if link is not None:
-                link.serve(server.ports.values())
-            native = f"127.0.0.1:{server.port('native')}"
-            qmux = f"127.0.0.1:{server.port('qmux')}"
-            transports = {
-                "quic": ["--addr", native, *tls],
-                "tcp": ["--addr", native, "--tcp-addr", qmux, *tls],
-            }
-            for profile in profiles:
-                for client in clients:
-                    for transport, flags in transports.items():
-                        runner.run_matrix(
-                            client.name, spec.name, client.command, transport, flags, profile
-                        )
-                lanes = browser_lanes(server, cert_hash)
-                for browser in browsers:
-                    for transport in TREVRPC_BROWSER_TRANSPORTS:
-                        if transport not in lanes:
-                            print(
-                                f"skipping {browser} over {transport} against {spec.name}: "
-                                f"the server does not serve {transport}",
-                                file=sys.stderr,
-                                flush=True,
+    emulator = start_emulator(clients, certificate, work, out) if args.android_emulator else None
+    if emulator is not None:
+        runner.client_env[ANDROID_CLIENT] = emulator.env
+    try:
+        server_arguments = [] if dictionary is None else ["--dictionary", str(dictionary)]
+        for spec in servers:
+            server = Server(spec.name, spec.command, certificate, out, server_arguments)
+            runner.server = server
+            try:
+                if link is not None:
+                    link.serve(server.ports.values())
+                for profile in profiles:
+                    for client in clients:
+                        for transport, flags in native_transports(server, client.name, tls):
+                            runner.run_matrix(
+                                client.name, spec.name, client.command, transport, flags, profile
                             )
-                            continue
-                        runner.run_matrix(
-                            browser,
-                            spec.name,
-                            BROWSER_COMMAND,
-                            transport,
-                            ["--browser", browser, *lanes[transport]],
-                            profile,
-                        )
-        finally:
-            runner.stop(server)
+                    lanes = browser_lanes(server, cert_hash)
+                    for browser in browsers:
+                        for transport in TREVRPC_BROWSER_TRANSPORTS:
+                            if transport not in lanes:
+                                print(
+                                    f"skipping {browser} over {transport} against {spec.name}: "
+                                    f"the server does not serve {transport}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                continue
+                            runner.run_matrix(
+                                browser,
+                                spec.name,
+                                BROWSER_COMMAND,
+                                transport,
+                                ["--browser", browser, *lanes[transport]],
+                                profile,
+                            )
+            finally:
+                runner.stop(server)
 
-    if baseline is not None:
-        server = Server("baseline", baseline, certificate, out)
-        runner.server = server
-        try:
-            if link is not None:
-                link.serve(server.ports.values())
-            for profile in profiles:
-                for transport in BASELINE_TRANSPORTS:
-                    address = f"127.0.0.1:{server.port(transport)}"
-                    runner.run_matrix(
-                        transport,
-                        transport,
-                        baseline,
-                        transport,
-                        ["--addr", address, *tls],
-                        profile,
-                    )
-                for browser in browsers:
-                    for transport in FETCH_TRANSPORTS:
-                        url = f"https://127.0.0.1:{server.port(FETCH_PORTS[transport])}"
+        if baseline is not None:
+            server = Server("baseline", baseline, certificate, out)
+            runner.server = server
+            try:
+                if link is not None:
+                    link.serve(server.ports.values())
+                for profile in profiles:
+                    for transport in BASELINE_TRANSPORTS:
+                        address = f"127.0.0.1:{server.port(transport)}"
                         runner.run_matrix(
-                            browser,
-                            "connect",
-                            BROWSER_COMMAND,
                             transport,
-                            ["--browser", browser, "--url", url, "--cert", str(certificate.cert)],
+                            transport,
+                            baseline,
+                            transport,
+                            ["--addr", address, *tls],
                             profile,
                         )
-        finally:
-            runner.stop(server)
+                    for browser in browsers:
+                        for transport in FETCH_TRANSPORTS:
+                            url = f"https://127.0.0.1:{server.port(FETCH_PORTS[transport])}"
+                            runner.run_matrix(
+                                browser,
+                                "connect",
+                                BROWSER_COMMAND,
+                                transport,
+                                [
+                                    "--browser",
+                                    browser,
+                                    "--url",
+                                    url,
+                                    "--cert",
+                                    str(certificate.cert),
+                                ],
+                                profile,
+                            )
+            finally:
+                runner.stop(server)
+    finally:
+        if emulator is not None:
+            runner.stop(emulator, EMULATOR_SHUTDOWN_TIMEOUT)
     return runner
 
 

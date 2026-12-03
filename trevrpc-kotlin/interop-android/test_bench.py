@@ -1,7 +1,10 @@
 """Unit tests for the Android bench client's host side. Run with `python3 -I -m unittest`."""
 
+from __future__ import annotations
+
 import contextlib
 import io
+import json
 import os
 import stat
 import tempfile
@@ -9,6 +12,7 @@ import textwrap
 import unittest
 from collections.abc import Generator
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 import run
@@ -114,6 +118,114 @@ class CellTest(unittest.TestCase):
 
         self.assertEqual(2, status)
         self.assertIn("does not run the unreliable-paced scenario", stderr.getvalue())
+
+
+class AliasTest(unittest.TestCase):
+    def test_an_emulator_dials_its_alias_for_the_host(self) -> None:
+        args = bench.parse_args(
+            bench_args("--addr", "127.0.0.1:4433", "--server-name", "localhost")
+        )
+
+        with mock.patch.dict(os.environ, {bench.HOST_VARIABLE: "10.0.2.2"}):
+            cell = bench.cell(args)
+
+        self.assertEqual(("10.0.2.2", 4433), (cell.host, cell.port))
+
+    def test_without_an_alias_the_server_name_must_be_the_host(self) -> None:
+        args = bench.parse_args(
+            bench_args("--addr", "127.0.0.1:4433", "--server-name", "localhost")
+        )
+
+        with mock.patch.dict(os.environ), self.assertRaises(bench.Refused):
+            os.environ.pop(bench.HOST_VARIABLE, None)
+            _ = bench.cell(args)
+
+
+class FakeEmulator:
+    """Stands in for run.Emulator: records what it was asked to do."""
+
+    instances: ClassVar[list[FakeEmulator]] = []
+
+    def __init__(self, work_dir: Path, output: Path, system_image: str) -> None:
+        self.arguments = (work_dir, output, system_image)
+        self.serial = "emulator-5554"
+        self.env = {"ANDROID_ADB_SERVER_PORT": "41234"}
+        self.prepared: Path | None = None
+        self.stopped = False
+        self.process = mock.Mock()
+        self.process.poll.return_value = 0
+        FakeEmulator.instances.append(self)
+
+    def prepare(self, ca: Path, work_dir: Path) -> None:
+        self.prepared = ca
+
+    def adb_command(self, *arguments: str) -> list[str]:
+        return ["adb", "-s", self.serial, *arguments]
+
+    def shutdown(self) -> None:
+        self.stopped = True
+
+
+class EmulatorTest(unittest.TestCase):
+    def run_emulator(self, root: Path, stdin: str = "") -> tuple[int, str, str, list[object]]:
+        installs: list[object] = []
+
+        def record(*call: object) -> None:
+            installs.append(call)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ["--app-apk", "app.apk", "--test-apk", "test.apk", "emulator",
+                "--ca", str(root / "cert.pem"), "--work-dir", str(root / "work"),
+                "--output", str(root / "out")]  # fmt: skip
+        FakeEmulator.instances.clear()
+        with (
+            mock.patch.object(bench, "Emulator", FakeEmulator),
+            mock.patch.object(bench, "require_commands"),
+            mock.patch.object(bench, "require_free_space"),
+            mock.patch.object(bench, "ensure_installed", record),
+            mock.patch("sys.stdin", io.StringIO(stdin)),
+            mock.patch("signal.signal"),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            status = bench.main(argv)
+        return status, stdout.getvalue(), stderr.getvalue(), installs
+
+    def test_reports_the_environment_that_names_the_emulator_until_stdin_closes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status, stdout, _, installs = self.run_emulator(root)
+
+        self.assertEqual(0, status)
+        self.assertEqual(
+            {"env": {"ANDROID_ADB_SERVER_PORT": "41234", "ANDROID_SERIAL": "emulator-5554",
+                     bench.HOST_VARIABLE: "10.0.2.2"}},
+            json.loads(stdout),
+        )  # fmt: skip
+        emulator = FakeEmulator.instances[0]
+        self.assertEqual(root / "cert.pem", emulator.prepared)
+        self.assertEqual(run.DEFAULT_SYSTEM_IMAGE, emulator.arguments[2])
+        self.assertTrue(emulator.stopped)
+        # The APKs go to the emulator, through its own adb server.
+        self.assertEqual(
+            [(["adb", "-s", "emulator-5554"], Path("app.apk"), Path("test.apk"),
+              {"ANDROID_ADB_SERVER_PORT": "41234"})],
+            installs,
+        )  # fmt: skip
+
+    def test_a_failed_boot_says_why_and_shuts_the_emulator_down(self) -> None:
+        def fail(_self: FakeEmulator, _ca: Path, _work_dir: Path) -> None:
+            raise run.RunnerError("emulator did not boot within 300s")
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(FakeEmulator, "prepare", fail),
+        ):
+            status, stdout, stderr, _ = self.run_emulator(Path(directory))
+
+        self.assertEqual((1, ""), (status, stdout))
+        self.assertIn("emulator did not boot within 300s", stderr)
+        self.assertTrue(FakeEmulator.instances[0].stopped)
 
 
 class OutcomeTest(unittest.TestCase):

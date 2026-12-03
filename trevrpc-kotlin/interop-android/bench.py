@@ -2,6 +2,7 @@
 """The load benchmark's Android client: runs one cell from a phone or emulator over Cronet.
 
     trevrpc-bench-android install
+    trevrpc-bench-android emulator --ca <cert.pem> --work-dir DIR --output DIR [--system-image ID]
     trevrpc-bench-android bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
                                 [--server-name HOST] --transport quic|tcp --scenario <name>
                                 [--size BYTES] [--concurrency N] [--duration SECONDS]
@@ -25,6 +26,15 @@ paced again: Cronet has no datagrams), one connection, the repeat payload and no
 refuses other cells with exit status 2. It reports no `wire_bytes_per_msg`: Cronet exposes no
 connection byte counts.
 
+`emulator` boots an emulator for bench/run.py --android-emulator, inside the runner's network
+namespace, so that the client runs over the emulated link: it trusts `--ca` (which takes root and
+two reboots), installs the APKs, prints `{"env": {NAME: VALUE, ...}}` and runs until its stdin
+reaches EOF, then shuts the emulator down. The runner runs this client with that environment:
+adb's `ANDROID_ADB_SERVER_PORT` and `ANDROID_SERIAL`, which name the emulator, and HOST_VARIABLE,
+the emulator's alias for its host's loopback, which the client then dials in place of the
+address's host, without checking it against `--server-name`: the certificate must be valid for
+the alias. It needs the emulator SDK and KVM, which `trevrpc-kotlin.benchAndroidEmulator` brings.
+
 When the cell fails, the last line of stderr says why, as for every bench client: `could not
 connect` when the server did not answer, or not over the transport asked for, and `no operation
 completed` when no operation finished in the window.
@@ -34,8 +44,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
+import os
 import shutil
+import signal
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,12 +59,19 @@ from typing import cast
 sys.path.append(str(Path(__file__).resolve().parent))
 
 from run import (
+    DEFAULT_SYSTEM_IMAGE,
+    EMULATOR_HOST,
+    EMULATOR_TOOLS,
     TEST_PACKAGE,
+    Emulator,
     Outcomes,
     RunnerError,
+    collect_logcat,
     instrument,
     parse_instrumentation,
     probe,
+    require_commands,
+    require_free_space,
     run_checked,
 )
 
@@ -85,6 +105,8 @@ INSTRUMENTATION_SLACK = 40
 # The prefix of the reason of a failure that BenchTest checked for, which the reason leaves out.
 BENCH_EXCEPTION = "zip.trev.trevrpc.interop.bench.BenchException: "
 MAX_METADATA_SIZE = 8 * 1024
+# The host at which the device reaches the address's host, which the client dials in its place.
+HOST_VARIABLE = "TREVRPC_BENCH_ANDROID_HOST"
 
 
 def note(message: str) -> None:
@@ -165,7 +187,9 @@ def cell(args: argparse.Namespace) -> Cell:
     host, port = split_address(
         args.tcp_addr if args.transport == "tcp" and args.tcp_addr else args.addr
     )
-    if args.server_name is not None and args.server_name != host:
+    if alias := os.environ.get(HOST_VARIABLE):
+        host = alias
+    elif args.server_name is not None and args.server_name != host:
         raise Refused(
             f"the Android client connects to the server name, so the address must name it: "
             f"--server-name {args.server_name}, address host {host}"
@@ -208,23 +232,69 @@ def digest(*files: Path) -> str:
     return " ".join(hashlib.sha256(file.read_bytes()).hexdigest() for file in files)
 
 
-def ensure_installed(adb: list[str], app_apk: Path, test_apk: Path) -> None:
-    """Installs the APKs unless the device already has these two, which INSTALLED records."""
-    state = probe([*adb, "get-state"])
+def ensure_installed(
+    adb: list[str], app_apk: Path, test_apk: Path, env: dict[str, str] | None = None
+) -> None:
+    """Installs the APKs unless the device already has these two, which INSTALLED records. ADB
+    runs with `env`, by default this process's environment."""
+    state = probe([*adb, "get-state"], env)
     if state != "device":
-        devices = probe([*adb, "devices"]) or "adb devices failed"
+        devices = probe([*adb, "devices"], env) or "adb devices failed"
         raise RunnerError(f"no device for adb to use (set ANDROID_SERIAL to pick one):\n{devices}")
     wanted = digest(app_apk, test_apk)
     installed = all(
-        (probe([*adb, "shell", "pm", "path", package]) or "").startswith("package:")
+        (probe([*adb, "shell", "pm", "path", package], env) or "").startswith("package:")
         for package in (APP_PACKAGE, TEST_PACKAGE)
     )
-    if installed and probe([*adb, "shell", "cat", INSTALLED]) == wanted:
+    if installed and probe([*adb, "shell", "cat", INSTALLED], env) == wanted:
         return
     note("installing the interop app and its test APK")
     for apk in (app_apk, test_apk):
-        _ = run_checked([*adb, "install", "-r", str(apk)], timeout=INSTALL_TIMEOUT)
-    _ = run_checked([*adb, "shell", f"echo '{wanted}' > {INSTALLED}"])
+        _ = run_checked([*adb, "install", "-r", str(apk)], timeout=INSTALL_TIMEOUT, env=env)
+    _ = run_checked([*adb, "shell", f"echo '{wanted}' > {INSTALLED}"], env=env)
+
+
+def _stop(signal_number: int, _frame: object) -> None:
+    """Turns a signal to stop into an exception, so the emulator still shuts down."""
+    raise SystemExit(128 + signal_number)
+
+
+def run_emulator(args: argparse.Namespace) -> int:
+    """The `emulator` subcommand: boots an emulator that trusts `--ca`, installs the APKs,
+    prints the environment that names it, and runs until stdin reaches EOF."""
+    for signal_number in (signal.SIGTERM, signal.SIGQUIT, signal.SIGHUP):
+        _ = signal.signal(signal_number, _stop)
+    work_dir, output = cast(Path, args.work_dir), cast(Path, args.output)
+    emulator: Emulator | None = None
+    try:
+        require_commands(*EMULATOR_TOOLS)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        output.mkdir(parents=True, exist_ok=True)
+        require_free_space(work_dir)
+        emulator = Emulator(work_dir, output, cast(str, args.system_image))
+        emulator.prepare(cast(Path, args.ca), work_dir)
+        ensure_installed(
+            emulator.adb_command(),
+            cast(Path, args.app_apk),
+            cast(Path, args.test_apk),
+            emulator.env,
+        )
+        env = {
+            "ANDROID_ADB_SERVER_PORT": emulator.env["ANDROID_ADB_SERVER_PORT"],
+            "ANDROID_SERIAL": str(emulator.serial),
+            HOST_VARIABLE: EMULATOR_HOST,
+        }
+        print(json.dumps({"env": env}), flush=True)
+        _ = sys.stdin.read()
+        return 0
+    except RunnerError as error:
+        print(f"trevrpc-bench-android: {error}", file=sys.stderr)
+        return 1
+    finally:
+        if emulator is not None:
+            if emulator.process.poll() is None:
+                collect_logcat(emulator, output)
+            emulator.shutdown()
 
 
 def outcome(text: str) -> tuple[str | None, str | None]:
@@ -250,6 +320,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     _ = parser.add_argument("--test-apk", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     _ = commands.add_parser("install", help="install the APKs unless the device has them")
+    emulator = commands.add_parser(
+        "emulator", help="boot an emulator for bench/run.py --android-emulator"
+    )
+    _ = emulator.add_argument("--ca", type=Path, required=True, help="the CA it trusts")
+    _ = emulator.add_argument(
+        "--work-dir", type=Path, required=True, help="scratch directory for the AVD (6 GiB)"
+    )
+    _ = emulator.add_argument("--output", type=Path, required=True, help="for the emulator's logs")
+    _ = emulator.add_argument("--system-image", default=DEFAULT_SYSTEM_IMAGE)
     bench = commands.add_parser("bench", help="run one load-benchmark cell against a server")
     _ = bench.add_argument("--addr", required=True)
     _ = bench.add_argument("--tcp-addr")
@@ -277,6 +356,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    if args.command == "emulator":
+        return run_emulator(args)
     try:
         bench = None if args.command == "install" else cell(args)
     except Refused as error:

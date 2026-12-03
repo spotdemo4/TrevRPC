@@ -42,9 +42,9 @@ const BenchBundle = new URL("../build/interop/bench.js", import.meta.url);
 /**
  * How long the page may take to open, and the room on top of the warmup and the window for
  * connecting and for the last operations. Opening covers every launch attempt, and under an
- * emulated lossy link the page loads over it too, and one connection that loses its first packets
- * backs off for seconds. Together they stay within the 80 seconds run.py allows on top of the
- * warmup and the window.
+ * emulated lossy link, a connection to the server that loses its first packets backs off for
+ * seconds. Together they stay within the 80 seconds run.py allows on top of the warmup and the
+ * window.
  */
 const SetupTimeoutMs = LaunchAttempts * LaunchTimeoutMs + 20_000;
 const SlackMs = 15_000;

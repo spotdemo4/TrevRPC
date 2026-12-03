@@ -34,7 +34,7 @@ export async function buildInterop() {
     codecs: true,
   });
 
-  // The bench page also loads over the benchmark's emulated links, so it is minified.
+  // The bench page is minified, which keeps it small to load and parse.
   for (const [page, minify] of [
     ["page", false],
     ["bench-page", true],

@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 import netem
@@ -289,9 +290,11 @@ class CommandTest(unittest.TestCase):
         )
 
     def test_segments_frames_to_the_mtu(self) -> None:
-        link, tbf = netem.link_commands()
+        link, ipv4, ipv6, tbf = netem.link_commands()
 
         self.assertEqual(["ip", "link", "set", "lo", "mtu", "1500", "up"], link)
+        self.assertEqual(["ip", "address", "add", "192.0.2.1/32", "dev", "lo"], ipv4)
+        self.assertEqual(["ip", "address", "add", "2001:db8::1/128", "dev", "lo"], ipv6)
         self.assertEqual(["root", "handle", "1:", "tbf"], tbf[5:9])
         self.assertEqual("1514", tbf[tbf.index("burst") + 1])
 
@@ -299,9 +302,9 @@ class CommandTest(unittest.TestCase):
         prio, *_ = netem.tree_commands(netem.parse("delay 10ms"), [])
 
         self.assertEqual(["add", "dev", "lo", "parent", "1:1", "handle", "10:"], prio[2:9])
-        self.assertEqual(["prio", "bands", "2"], prio[9:12])
-        # Everything goes to the first band unless a filter says otherwise.
-        self.assertEqual(["priomap", *["0"] * 16], prio[12:])
+        self.assertEqual(["prio", "bands", "3"], prio[9:12])
+        # Everything goes to the third band, past the netems, unless a filter says otherwise.
+        self.assertEqual(["priomap", *["2"] * 16], prio[12:])
 
     def test_profile_follows_the_default_limit_so_its_own_limit_wins(self) -> None:
         _, up, down = netem.tree_commands(netem.parse("delay 10ms limit 50 down rate 1mbit"), [])
@@ -312,12 +315,15 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(
             ["limit", "1000000", "delay", "10ms", "limit", "50", "rate", "1mbit"], down[10:]
         )
-        # A split profile filters the server ports it is given.
+        # Every profile filters the server ports it is given.
         self.assertEqual(
-            [netem.direction_command(4433)],
+            netem.direction_commands(4433, split=True),
             netem.tree_commands(netem.parse("delay 1ms up rate 1mbit"), [4433])[3:],
         )
-        self.assertEqual([], netem.tree_commands(netem.parse("delay 1ms"), [4433])[3:])
+        self.assertEqual(
+            netem.direction_commands(4433, split=False),
+            netem.tree_commands(netem.parse("delay 1ms"), [4433])[3:],
+        )
 
     def test_a_trace_puts_a_shaper_under_each_netem(self) -> None:
         commands = netem.tree_commands(netem.parse("delay 1ms trace lte up limit 450"), [4433])
@@ -329,7 +335,7 @@ class CommandTest(unittest.TestCase):
              netem.shaper_command("add", "down", netem.TRACE_IDLE_RATE)],
             commands[1:5],
         )  # fmt: skip
-        self.assertEqual([netem.direction_command(4433)], commands[9:])
+        self.assertEqual(netem.direction_commands(4433, split=True), commands[9:])
         # Each shaper queues what its netem has delayed.
         self.assertEqual(["parent", "20:1", "handle", "22:", "tbf"], commands[3][5:10])
         self.assertEqual(["parent", "30:1", "handle", "32:", "tbf"], commands[4][5:10])
@@ -349,15 +355,36 @@ class CommandTest(unittest.TestCase):
             commands[5:],
         )  # fmt: skip
 
-    def test_direction_filter_matches_the_source_port_whatever_the_protocol(self) -> None:
-        command = netem.direction_command(4433)
+    def test_direction_filters_match_the_server_port_whatever_the_protocol(self) -> None:
+        received, received6, sent, sent6 = netem.direction_commands(4433, split=True)
 
-        self.assertEqual(["protocol", "ip", "prio", "2", "u32"], command[7:12])
-        self.assertEqual(["match", "ip", "sport", "4433", "0xffff", "flowid", "10:2"], command[12:])
+        self.assertEqual(["protocol", "ip", "prio", "3", "u32"], received[7:12])
+        self.assertEqual(
+            ["match", "ip", "dport", "4433", "0xffff", "flowid", "10:1"], received[12:]
+        )
+        self.assertEqual(["match", "ip", "sport", "4433", "0xffff", "flowid", "10:2"], sent[12:])
+        # IPv6 at a priority of its own, since tc keeps one protocol to a priority.
+        self.assertEqual(["protocol", "ipv6", "prio", "4", "u32"], received6[7:12])
+        self.assertEqual(
+            ["match", "ip6", "dport", "4433", "0xffff", "flowid", "10:1"], received6[12:]
+        )
+        self.assertEqual(["match", "ip6", "sport", "4433", "0xffff", "flowid", "10:2"], sent6[12:])
+        # Without directions, what the server sends shares the upstream band's queue.
+        *_, shared, shared6 = netem.direction_commands(4433, split=False)
+        self.assertEqual(["flowid", "10:1"], shared[-2:])
+        self.assertEqual(["flowid", "10:1"], shared6[-2:])
 
-    def test_outage_drops_everything_ahead_of_the_direction_filters(self) -> None:
-        self.assertEqual(["prio", "1", "matchall", "action", "drop"], netem.OUTAGE_START[9:])
-        self.assertEqual(["prio", "1"], netem.OUTAGE_END[-2:])
+    def test_outage_drops_server_traffic_ahead_of_the_direction_filters(self) -> None:
+        self.assertEqual(
+            [["ip", "prio", "1", "u32", "match", "ip", "dport", "4433", "0xffff", "action", "drop"],
+             ["ipv6", "prio", "2", "u32", "match", "ip6", "dport", "4433", "0xffff", "action",
+              "drop"],
+             ["ip", "prio", "1", "u32", "match", "ip", "sport", "4433", "0xffff", "action", "drop"],
+             ["ipv6", "prio", "2", "u32", "match", "ip6", "sport", "4433", "0xffff", "action",
+              "drop"]],
+            [command[8:] for command in netem.outage_start([4433])],
+        )  # fmt: skip
+        self.assertEqual([["prio", "1"], ["prio", "2"]], [end[-2:] for end in netem.OUTAGE_END])
 
 
 class LinkTest(unittest.TestCase):
@@ -376,7 +403,9 @@ class LinkTest(unittest.TestCase):
             [*netem.link_commands(),
              *netem.tree_commands(netem.parse("delay 1ms"), []),
              netem.REMOVE_TREE,
-             *netem.tree_commands(netem.parse("delay 2ms"), [])],
+             *netem.tree_commands(netem.parse("delay 2ms"), []),
+             *netem.direction_commands(netem.PROBE_PORT, split=False),
+             *netem.delete_filters_commands(netem.DIRECTION_PRIORITIES)],
             self.commands,
         )  # fmt: skip
 
@@ -396,10 +425,10 @@ class LinkTest(unittest.TestCase):
             ["delay 1ms up rate 1mbit", "delay 1ms down rate 1mbit outage 1s every 5s"]
         )
 
-        delete = netem.delete_filters_command(netem.DIRECTION_PRIORITY)
+        delete = netem.delete_filters_commands(netem.DIRECTION_PRIORITIES)
         self.assertEqual(
-            [netem.direction_command(netem.PROBE_PORT), delete,
-             netem.OUTAGE_START, netem.OUTAGE_END],
+            [*netem.direction_commands(netem.PROBE_PORT, split=True), *delete,
+             *netem.outage_start([netem.PROBE_PORT]), *netem.OUTAGE_END],
             self.filters(),
         )  # fmt: skip
         self.assertEqual([[]], self.reserved)
@@ -445,18 +474,25 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(netem.PAUSE_END[0], changes[13])
         self.assertEqual(16, len(changes))
 
-    def test_configure_tries_no_filter_for_shared_profiles(self) -> None:
+    def test_configure_tries_the_shared_filters_for_shared_profiles(self) -> None:
         self.link.configure(["delay 1ms rate 1mbit"])
 
-        self.assertEqual([], self.filters())
-        self.assertEqual([], self.reserved)
+        delete = netem.delete_filters_commands(netem.DIRECTION_PRIORITIES)
+        self.assertEqual(
+            [*netem.direction_commands(netem.PROBE_PORT, split=False), *delete], self.filters()
+        )
+        self.assertEqual([[]], self.reserved)
 
-    def test_a_shared_profile_adds_no_filter(self) -> None:
+    def test_a_shared_profile_sends_both_directions_to_one_band(self) -> None:
         self.link.serve([4433, 4434])
         self.link.apply("delay 10ms rate 20mbit")
 
         self.assertEqual([[4433, 4434]], self.reserved)
-        self.assertEqual([], self.filters())
+        self.assertEqual(
+            [*netem.direction_commands(4433, split=False),
+             *netem.direction_commands(4434, split=False)],
+            self.filters(),
+        )  # fmt: skip
 
     def test_a_split_profile_filters_each_server_port_once(self) -> None:
         self.link.serve([4434, 4433, 4434])
@@ -464,8 +500,10 @@ class LinkTest(unittest.TestCase):
 
         self.assertEqual([[4433, 4434]], self.reserved)
         self.assertEqual(
-            [netem.direction_command(4433), netem.direction_command(4434)], self.filters()
-        )
+            [*netem.direction_commands(4433, split=True),
+             *netem.direction_commands(4434, split=True)],
+            self.filters(),
+        )  # fmt: skip
 
     def test_a_new_server_s_ports_filter_from_the_next_build(self) -> None:
         self.link.serve([4433])
@@ -522,18 +560,20 @@ class LinkTest(unittest.TestCase):
         started = threading.Event()
         commands: list[list[str]] = []
         profile = "delay 1ms outage 9ms every 20ms"
-        tree = netem.tree_commands(netem.parse(profile), [])
+        tree = netem.tree_commands(netem.parse(profile), [4433])
+        outage = netem.outage_start([4433])
 
         def run(command: list[str]) -> None:
             commands.append(command)
-            if command == netem.OUTAGE_START:
+            if command == outage[-1]:
                 started.set()
 
         link = netem.Link(run, lambda _ports: None)
+        link.serve([4433])
         with link.impairments(profile, 0.02) as times:
             self.assertTrue(started.wait(5))
 
-        self.assertEqual([*tree, netem.OUTAGE_START, netem.OUTAGE_END], commands)
+        self.assertEqual([*tree, *outage, *netem.OUTAGE_END], commands)
         # The outage that ran, by the wall clock.
         self.assertEqual(1, len(times))
         self.assertLessEqual(times[0][0], times[0][1])
@@ -580,11 +620,12 @@ class LinkTest(unittest.TestCase):
         called = threading.Event()
 
         def run(command: list[str]) -> None:
-            if command == netem.OUTAGE_START:
+            if command == netem.outage_start([4433])[0]:
                 called.set()
                 raise RunnerError(f"{command[1]} failed")
 
         link = netem.Link(run, lambda _ports: None)
+        link.serve([4433])
         with (
             self.assertRaises(RunnerError),
             link.impairments("delay 1ms outage 1ms every 2ms", 1.0),
@@ -660,36 +701,108 @@ def namespace_probe(traces: str) -> dict[str, float]:
     return found
 
 
+def bypass_probe() -> dict[str, float | None]:
+    """Runs inside new user and network namespaces, as the runner does: says how long a packet
+    takes to a server's port and between two other sockets, over IPv4 and IPv6, on a link with a
+    100 ms delay each way, before and during an outage from 2 s to 4 s. It probes the outage once
+    the link has added its filters, and says whether it had ended by the time it was done."""
+    families = {"ipv4": (socket.AF_INET, "127.0.0.1"), "ipv6": (socket.AF_INET6, "::1")}
+    profile = "delay 100ms outage 2s every 4s"
+    started, ended = threading.Event(), threading.Event()
+    # How many drop filters the outage adds, once the servers' ports are known, and how many it
+    # has: the outage has started once it has added them all, in whatever order.
+    drops = {"expected": -1, "added": 0}
+
+    def run(command: list[str]) -> None:
+        netem.run_tc(command)
+        if command[-2:] == ["action", "drop"]:
+            drops["added"] += 1
+            if drops["added"] == drops["expected"]:
+                started.set()
+        elif command == netem.OUTAGE_END[-1]:
+            ended.set()
+
+    link = netem.Link(run)
+    # Configuring brings the loopback link up, which binding ::1 needs, and tries the outage's
+    # filters and end once.
+    link.configure([profile])
+    ended.clear()
+    drops["added"] = 0
+    sockets: dict[str, socket.socket] = {}
+    for name, (family, host) in families.items():
+        for role in ("served", "other", "client"):
+            sockets[f"{role}_{name}"] = socket.socket(family, socket.SOCK_DGRAM)
+            if role != "client":
+                sockets[f"{role}_{name}"].bind((host, 0))
+    ports = [sockets[f"served_{name}"].getsockname()[1] for name in families]
+    drops["expected"] = len(netem.outage_start(ports))
+    link.serve(ports)
+
+    def trip(name: str, role: str, timeout: float) -> float | None:
+        target = sockets[f"{role}_{name}"]
+        target.settimeout(timeout)
+        sent = time.monotonic()
+        _ = sockets[f"client_{name}"].sendto(b"probe", target.getsockname())
+        try:
+            _ = target.recv(64)
+        except TimeoutError:
+            return None
+        return time.monotonic() - sent
+
+    found: dict[str, float | None] = {}
+    # Whether getaddrinfo with AI_ADDRCONFIG resolves loopback addresses of both families.
+    for name, (family, host) in families.items():
+        try:
+            _ = socket.getaddrinfo(host, 80, family, socket.SOCK_STREAM, 0, socket.AI_ADDRCONFIG)
+            found[f"addrconfig_{name}"] = 1.0
+        except OSError:
+            found[f"addrconfig_{name}"] = None
+    with link.impairments(profile, 5.0):
+        for name in families:
+            for role in ("served", "other"):
+                found[f"{role}_{name}"] = trip(name, role, 1.0)
+        found["outage_started"] = 1.0 if started.wait(10) else None
+        for name in families:
+            for role in ("served", "other"):
+                found[f"{role}_{name}_outage"] = trip(name, role, 0.3)
+        found["outage_ended_early"] = 1.0 if ended.is_set() else None
+    return found
+
+
+def run_in_namespace(test: unittest.TestCase, call: str, *arguments: str) -> object:
+    """Runs `test_netem.CALL(*ARGUMENTS)` in new user and network namespaces, with the runner's
+    command, and returns what it returns; skips the test, saying why, where the host cannot
+    create them or has no tc."""
+    for tool in ("unshare", "tc"):
+        if shutil.which(tool) is None:
+            test.skipTest(f"no {tool} to build the link with")
+    here = Path(__file__).resolve().parent
+    code = (
+        "import json, sys; sys.path[:0] = sys.argv[1:3]; import test_netem; "
+        f"print(json.dumps(test_netem.{call}(*sys.argv[3:])))"
+    )
+    command = netem.namespace_command(
+        Path("-c"), [code, str(here), str(here.parent / "interop"), *arguments]
+    )
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+    if completed.returncode != 0 and "unshare:" in completed.stderr:
+        test.skipTest(f"cannot create namespaces: {completed.stderr.strip()}")
+    test.assertEqual(0, completed.returncode, completed.stderr)
+    return cast(object, json.loads(completed.stdout))
+
+
 class NamespaceTest(unittest.TestCase):
     """The link in new user and network namespaces, as the runner builds it. Skips, saying why,
     where the host cannot create them or has no tc."""
 
     def test_the_link_replays_a_trace_on_a_fresh_queue(self) -> None:
-        for tool in ("unshare", "tc"):
-            if shutil.which(tool) is None:
-                self.skipTest(f"no {tool} to build the link with")
         with tempfile.TemporaryDirectory() as directory:
             traces = Path(directory)
             # The traces repeat every 2 s: from 1000 ms to 2000 ms, an opportunity each.
             _ = (traces / "rise.up").write_text("\n".join(map(str, range(1000, 2001))))
             for name in ("rise.down", "steady.up", "steady.down"):
                 _ = (traces / name).write_text("1\n")
-            here = Path(__file__).resolve().parent
-            code = (
-                "import json, sys; sys.path[:0] = sys.argv[1:3]; import test_netem; "
-                "print(json.dumps(test_netem.namespace_probe(sys.argv[3])))"
-            )
-            # The runner's command, with the probe's code for its script.
-            command = netem.namespace_command(
-                Path("-c"), [code, str(here), str(here.parent / "interop"), directory]
-            )
-            completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=60, check=False
-            )
-        if completed.returncode != 0 and "unshare:" in completed.stderr:
-            self.skipTest(f"cannot create namespaces: {completed.stderr.strip()}")
-        self.assertEqual(0, completed.returncode, completed.stderr)
-        found = json.loads(completed.stdout)
+            found = cast(dict[str, float], run_in_namespace(self, "namespace_probe", directory))
 
         # The probe waits for the rise at 1 s, then for 40 frames at 12 Mbit/s, 40 ms. Had its
         # time been fixed as it arrived, at the 120 kbit/s netem would give, it would take 4 s.
@@ -701,6 +814,25 @@ class NamespaceTest(unittest.TestCase):
         # A frame is the payload and 42 bytes of UDP, IP and Ethernet headers.
         drain = 100 * (PAYLOAD + 42) * 8 / (1000 * netem.TRACE_OPPORTUNITY * 8)
         self.assertGreater(found["steady_last"], 0.05 + 0.9 * drain)
+
+    def test_only_server_traffic_crosses_the_emulated_link(self) -> None:
+        found = cast(dict[str, float | None], run_in_namespace(self, "bypass_probe"))
+
+        for name in ("ipv4", "ipv6"):
+            with self.subTest(name=name):
+                # What resolves loopback addresses with AI_ADDRCONFIG, as the emulator's modem
+                # does, finds them.
+                self.assertIsNotNone(found[f"addrconfig_{name}"])
+                served, other = found[f"served_{name}"], found[f"other_{name}"]
+                self.assertIsNotNone(served)
+                self.assertGreaterEqual(served or 0, 0.1)
+                self.assertIsNotNone(other)
+                self.assertLess(other or 1, 0.05)
+                # An outage drops what goes to the server, and nothing else.
+                self.assertIsNone(found[f"served_{name}_outage"])
+                self.assertIsNotNone(found[f"other_{name}_outage"])
+        self.assertIsNotNone(found["outage_started"])
+        self.assertIsNone(found["outage_ended_early"])
 
 
 if __name__ == "__main__":

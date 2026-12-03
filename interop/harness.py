@@ -123,10 +123,11 @@ def run_with_deadline(
     *,
     stdout: IO[str] | int | None = None,
     stderr: IO[str] | int | None = None,
+    env: dict[str, str] | None = None,
 ) -> Completed:
     """Runs a command in a new process group and stops the group when the deadline passes.
 
-    stdout is captured only when it is subprocess.PIPE.
+    stdout is captured only when it is subprocess.PIPE. `env` replaces the environment.
     """
     try:
         process = subprocess.Popen(
@@ -136,6 +137,7 @@ def run_with_deadline(
             stderr=stderr,
             text=True,
             start_new_session=True,
+            env=env,
         )
     except OSError as error:
         raise RunnerError(f"could not run {shlex.join(command)}: {error}") from error
@@ -239,15 +241,17 @@ class Certificate:
         return ssl.PEM_cert_to_DER_cert(self.cert.read_text(encoding="ascii"))
 
 
-def generate_certificate(directory: Path) -> Certificate:
-    """Writes a self-signed ECDSA P-256 certificate for localhost and 127.0.0.1, valid 10 days."""
+def generate_certificate(directory: Path, addresses: tuple[str, ...] = ()) -> Certificate:
+    """Writes a self-signed ECDSA P-256 certificate for localhost, 127.0.0.1 and `addresses`,
+    such as an Android emulator's alias for the host, valid 10 days."""
     certificate = Certificate(directory / "cert.pem", directory / "key.pem")
+    names = ",".join(["DNS:localhost", "IP:127.0.0.1", *(f"IP:{address}" for address in addresses)])
     _ = run_checked(
         [
             "openssl", "req", "-x509",
             "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
             "-days", "10", "-subj", "/CN=localhost",
-            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-addext", f"subjectAltName={names}",
             "-addext", "basicConstraints=critical,CA:FALSE",
             "-addext", "extendedKeyUsage=serverAuth",
             "-keyout", str(certificate.key), "-out", str(certificate.cert),
@@ -297,39 +301,31 @@ def parse_readiness(line: str) -> Readiness:
     return Readiness(ports, scenarios)
 
 
-class Server:
-    """A running `CMD server --cert --key ARG...`, which prints its ports as one JSON line and
-    runs until its stdin reaches EOF.
+class Service:
+    """A running command that prints one JSON line once it is ready and runs until its stdin
+    reaches EOF, such as an interop server. Its stderr lands in `log`, and `line` is what it
+    printed."""
 
-    Its ports land in OUT/server-NAME.ports and its stderr in OUT/server-NAME.log.
-    """
-
+    kind: str
     name: str
     log: Path
-    ports: dict[str, int]
-    # The scenarios the server supports, or None for every scenario.
-    scenarios: list[str] | None
+    line: str
     process: subprocess.Popen[str]
 
     def __init__(
         self,
+        kind: str,
         name: str,
-        command: list[str],
-        certificate: Certificate,
-        out: Path,
-        arguments: list[str] | None = None,
+        argv: list[str],
+        log: Path,
+        timeout: float,
+        reports: str = "that it is ready",
     ) -> None:
+        """Starts ARGV and waits up to TIMEOUT seconds for its line; `reports` says what the line
+        reports, for the error when it does not come."""
+        self.kind = kind
         self.name = name
-        self.log = out / f"server-{name}.log"
-        argv = [
-            *command,
-            "server",
-            "--cert",
-            str(certificate.cert),
-            "--key",
-            str(certificate.key),
-            *(arguments or []),
-        ]
+        self.log = log
         with self.log.open("w", encoding="utf-8") as stderr:
             try:
                 self.process = subprocess.Popen(
@@ -341,61 +337,48 @@ class Server:
                     start_new_session=True,
                 )
             except OSError as error:
-                raise RunnerError(f"could not start server {shlex.join(argv)}: {error}") from error
-        # A thread reads the readiness line, then drains stdout so the server never blocks on it.
+                raise RunnerError(f"could not start {kind} {shlex.join(argv)}: {error}") from error
+        # A thread reads the line, then drains stdout so the command never blocks on it.
         lines: queue.Queue[str] = queue.Queue()
         stdout = cast(IO[str], self.process.stdout)
         threading.Thread(target=_drain, args=(stdout, lines), daemon=True).start()
         try:
             try:
-                line = lines.get(timeout=SERVER_TIMEOUT).strip()
+                line = lines.get(timeout=timeout).strip()
             except queue.Empty:
                 raise RunnerError(
-                    f"server {name} did not report its ports within {SERVER_TIMEOUT}s"
-                    + self._log_tail()
+                    f"{kind} {name} did not report {reports} within {timeout:g}s" + self._log_tail()
                 ) from None
             if not line:
-                status = self.process.wait(timeout=SERVER_TIMEOUT)
+                status = self.process.wait(timeout=timeout)
                 raise RunnerError(
-                    f"server {name} exited with {status} before reporting its ports"
+                    f"{kind} {name} exited with {status} before reporting {reports}"
                     + self._log_tail()
                 )
-            readiness = parse_readiness(line)
-            self.ports = readiness.ports
-            self.scenarios = readiness.scenarios
         except BaseException:
             _ = self.stop()
             raise
-        _ = (out / f"server-{name}.ports").write_text(line + "\n", encoding="utf-8")
+        self.line = line
 
-    def port(self, name: str) -> int:
-        try:
-            return self.ports[name]
-        except KeyError:
-            raise RunnerError(f"server {self.name} did not report a {name!r} port") from None
+    def stop(self, timeout: float | None = None) -> str | None:
+        """Closes stdin and waits for the command to exit, by default for SHUTDOWN_TIMEOUT.
+        After that, it sends SIGQUIT, on which a Go server logs every goroutine's stack, and
+        kills the command DUMP_GRACE later.
 
-    def missing(self, *names: str) -> list[str]:
-        """The transports among `names` the server does not serve."""
-        return [name for name in names if name not in self.ports]
-
-    def stop(self) -> str | None:
-        """Closes stdin and waits for the server to exit. After SHUTDOWN_TIMEOUT, it sends
-        SIGQUIT, on which a Go server logs every goroutine's stack, and kills the server
-        DUMP_GRACE later.
-
-        Returns a description of the problem unless the server exited cleanly by itself.
+        Returns a description of the problem unless the command exited cleanly by itself.
         """
+        timeout = SHUTDOWN_TIMEOUT if timeout is None else timeout
         if self.process.stdin is not None:
             with contextlib.suppress(OSError):
                 self.process.stdin.close()
         problem = None
         try:
-            status = self.process.wait(timeout=SHUTDOWN_TIMEOUT)
+            status = self.process.wait(timeout=timeout)
             if status != 0:
-                problem = f"server {self.name} exited with {status}; see {self.log}"
+                problem = f"{self.kind} {self.name} exited with {status}; see {self.log}"
         except subprocess.TimeoutExpired:
             problem = (
-                f"server {self.name} did not exit within {SHUTDOWN_TIMEOUT}s; "
+                f"{self.kind} {self.name} did not exit within {timeout:g}s; "
                 "sent SIGQUIT and killed it"
             )
             with contextlib.suppress(ProcessLookupError):
@@ -406,14 +389,14 @@ class Server:
         return problem
 
     def log_size(self) -> int:
-        """How many bytes the server has logged so far, for log_since."""
+        """How many bytes the command has logged so far, for log_since."""
         try:
             return self.log.stat().st_size
         except OSError:
             return 0
 
     def log_since(self, offset: int) -> list[str]:
-        """The non-empty lines the server logged after log_size returned OFFSET."""
+        """The non-empty lines the command logged after log_size returned OFFSET."""
         try:
             with self.log.open("rb") as log:
                 _ = log.seek(offset)
@@ -427,17 +410,69 @@ class Server:
         return "; log:\n" + "\n".join(lines[-40:]) if lines else ""
 
 
+class Server(Service):
+    """A running `CMD server --cert --key ARG...`, which prints its ports as one JSON line and
+    runs until its stdin reaches EOF.
+
+    Its ports land in OUT/server-NAME.ports and its stderr in OUT/server-NAME.log.
+    """
+
+    ports: dict[str, int]
+    # The scenarios the server supports, or None for every scenario.
+    scenarios: list[str] | None
+
+    def __init__(
+        self,
+        name: str,
+        command: list[str],
+        certificate: Certificate,
+        out: Path,
+        arguments: list[str] | None = None,
+    ) -> None:
+        argv = [
+            *command,
+            "server",
+            "--cert",
+            str(certificate.cert),
+            "--key",
+            str(certificate.key),
+            *(arguments or []),
+        ]
+        super().__init__(
+            "server", name, argv, out / f"server-{name}.log", SERVER_TIMEOUT, "its ports"
+        )
+        try:
+            readiness = parse_readiness(self.line)
+        except BaseException:
+            _ = self.stop()
+            raise
+        self.ports = readiness.ports
+        self.scenarios = readiness.scenarios
+        _ = (out / f"server-{name}.ports").write_text(self.line + "\n", encoding="utf-8")
+
+    def port(self, name: str) -> int:
+        try:
+            return self.ports[name]
+        except KeyError:
+            raise RunnerError(f"server {self.name} did not report a {name!r} port") from None
+
+    def missing(self, *names: str) -> list[str]:
+        """The transports among `names` the server does not serve."""
+        return [name for name in names if name not in self.ports]
+
+
 def server_details(server: Server, offset: int, limit: int = FAILURE_LINES) -> list[str]:
     """The last `limit` lines the server logged while a cell ran, from the log_size OFFSET
     taken before it, to add to the cell's failure."""
     return [f"server {server.name}: {line}" for line in server.log_since(offset)[-limit:]]
 
 
-def stop_server(server: Server) -> Failure | None:
-    """Stops the server. Unless it exited cleanly by itself, it prints why and the end of the
-    server's log, which holds a Go server's goroutines if it hung, and returns the failure, with
-    the last lines of the log, for the closing summary."""
-    problem = server.stop()
+def stop_server(server: Service, timeout: float | None = None) -> Failure | None:
+    """Stops the server, or another service, waiting up to `timeout` (by default
+    SHUTDOWN_TIMEOUT). Unless it exited cleanly by itself, it prints why and the end of its log,
+    which holds a Go server's goroutines if it hung, and returns the failure, with the last lines
+    of the log, for the closing summary."""
+    problem = server.stop(timeout)
     if problem is None:
         return None
     lines = server.log_since(0)
@@ -446,7 +481,7 @@ def stop_server(server: Server) -> Failure | None:
         print(f"--- {server.log}, at most its last {SERVER_LOG_LINES} lines", file=sys.stderr)
         print("\n".join(lines[-SERVER_LOG_LINES:]), file=sys.stderr)
         print(f"--- end of {server.log}", file=sys.stderr, flush=True)
-    return Failure(f"server-{server.name}", [problem, *lines[-FAILURE_LINES:]])
+    return Failure(f"{server.kind}-{server.name}", [problem, *lines[-FAILURE_LINES:]])
 
 
 def _drain(stdout: IO[str], lines: queue.Queue[str]) -> None:

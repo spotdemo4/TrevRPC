@@ -799,10 +799,28 @@ def parse_args(argv: list[str]) -> Options:
     )
 
 
-def execute(args: Options) -> Outcomes:
-    for tool in ("adb", "avdmanager", "emulator", "openssl"):
+def require_free_space(work_dir: Path) -> None:
+    """Fails unless WORK_DIR has room for an AVD."""
+    free = shutil.disk_usage(work_dir).free
+    if free < MIN_FREE_BYTES:
+        raise RunnerError(
+            f"{work_dir} has {free} bytes free, at least {MIN_FREE_BYTES} are required"
+        )
+
+
+def require_commands(*tools: str) -> None:
+    """Fails unless every tool is on PATH."""
+    for tool in tools:
         if shutil.which(tool) is None:
             raise RunnerError(f"required command not found: {tool}")
+
+
+# What booting an emulator that trusts a CA takes.
+EMULATOR_TOOLS = ("adb", "avdmanager", "emulator", "openssl")
+
+
+def execute(args: Options) -> Outcomes:
+    require_commands(*EMULATOR_TOOLS)
     for apk in (args.app_apk, args.test_apk):
         if not apk.is_file():
             raise RunnerError(f"APK does not exist: {apk}")
@@ -810,11 +828,7 @@ def execute(args: Options) -> Outcomes:
         raise RunnerError("--work-dir must differ from --output")
     args.output.mkdir(parents=True, exist_ok=True)
     args.work_dir.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(args.work_dir).free
-    if free < MIN_FREE_BYTES:
-        raise RunnerError(
-            f"{args.work_dir} has {free} bytes free, at least {MIN_FREE_BYTES} are required"
-        )
+    require_free_space(args.work_dir)
     note(host_load())
 
     certificates = generate_certificates(args.work_dir / "certificates")

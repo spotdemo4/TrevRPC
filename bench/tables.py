@@ -7,7 +7,8 @@ against the Go server, and the baseline's clients are `grpc` and `connect`. Brow
 named after themselves, such as `chromium`, whose TrevRPC lanes run against every TrevRPC server
 and whose fetch lanes run against `connect`. The Erlang runtime, which the packaged runner leaves
 out, is `erlang` when named on the command line, and the Android client, which runs on a device
-against a `--remote` server, is `android`, with the Go server as its home server.
+against a `--remote` server or on an emulator the runner boots, is `android`, with the Go server
+as its home server.
 """
 
 from __future__ import annotations

@@ -10,15 +10,18 @@ drops anything. Without it netem would drop whole super-packets: up to 64 KB of 
 stack's whole batch of datagrams, as one "packet". Its rate is far above what loopback reaches, so
 it segments without shaping.
 
-Under the tbf, a prio qdisc has two bands, each with its own netem: band 1 (UP_NETEM) and band 2
-(DOWN_NETEM). Every packet goes to band 1 unless a filter sends it to band 2. A profile that
-names no direction has no filters, so both directions share band 1's queue and rate, as on a
-shared medium such as Wi-Fi. One that does gets a filter per server port, which sends what the
-servers send to band 2, so each direction has its own queue, as on a cellular link. An outage
-adds a filter ahead of those that drops every packet. A profile with pauses puts a plug qdisc under
-each netem, which holds every packet while it is blocked and lets them go when released. A profile
-with a trace puts a tbf under each netem, the shaper, whose rate the trace steps, and a plug under
-each shaper, which stays released; see `changes`.
+Under the tbf, a prio qdisc has three bands: band 1 (UP_NETEM) and band 2 (DOWN_NETEM), each with
+its own netem, and band 3, which has none. Only what goes to and from the servers' ports is the
+emulated link: filters on each server port, for IPv4 and IPv6, send what the servers receive to
+band 1, and every other packet goes to band 3, past the netems, such as adb's traffic to an
+emulator, or a browser loading its page. A profile that names no direction sends what the servers
+send to band 1 too, so both directions share its queue and rate, as on a shared medium such as
+Wi-Fi. One that does sends it to band 2, so each direction has its own queue, as on a cellular
+link. An outage adds filters ahead of those that drop what goes to and from the servers' ports.
+A profile with pauses puts a plug qdisc under each netem, which holds every packet while it is
+blocked and lets them go when released. A profile with a trace puts a tbf under each netem, the
+shaper, whose rate the trace steps, and a plug under each shaper, which stays released; see
+`changes`.
 
 The runner builds the profile's qdiscs anew before each run of a client, so that no run starts
 behind the queue, or at the rate, that the one before left.
@@ -66,6 +69,11 @@ NAMESPACE_VARIABLE = "TREVRPC_BENCH_NETNS"
 MTU = 1500
 # An MTU-sized IP packet plus its Ethernet header: the largest frame tbf passes unsegmented.
 FRAME_BYTES = MTU + 14
+# getaddrinfo with AI_ADDRCONFIG resolves nothing of a family that has no address but loopback
+# ones, even `::1` or `127.0.0.1`, so in a namespace that has only loopback it fails: the Android
+# emulator's modem could not reach `::1`, and its mobile data never came up. The loopback link gets
+# one documentation address of each family (RFC 5737, RFC 3849), which nothing sends to.
+ADDRCONFIG_ADDRESSES = ("192.0.2.1/32", "2001:db8::1/128")
 # netem's default queue of 1000 packets overflows from delay alone at loopback rates, which would
 # add loss nobody asked for. A `limit` in a profile comes later on the command line and wins.
 NETEM_LIMIT = 1_000_000
@@ -73,6 +81,9 @@ NETEM_LIMIT = 1_000_000
 # trace, and the plug under each shaper, or each netem with a pause.
 PRIO = "10:"
 UP_BAND, DOWN_BAND = "10:1", "10:2"
+# The band past the netems, which the prio qdisc's priomap sends every packet to that no filter
+# claims: its index among the bands, from 0.
+BYPASS_BAND_INDEX = "2"
 UP_SHAPER, DOWN_SHAPER = "22:", "32:"
 UP_NETEM, DOWN_NETEM = "20:", "30:"
 UP_PLUG, DOWN_PLUG = "21:", "31:"
@@ -93,8 +104,13 @@ TRACE_IDLE_RATE = 1000
 # What the shaper's own queue may hold, in bytes, which no packet reaches: the netem above it
 # counts the packets its children hold against its `limit`, which so bounds the direction's queue.
 SHAPER_LIMIT = 100_000_000
-# Filter priorities on the prio qdisc: the outage's drop-everything filter comes first.
-OUTAGE_PRIORITY, DIRECTION_PRIORITY = "1", "2"
+# The filters' protocols, each with how a u32 filter matches its ports: IPv4 and IPv6 (whose
+# header u32 takes to have no extensions, as TCP and UDP packets on loopback do).
+PROTOCOLS = {"ip": "ip", "ipv6": "ip6"}
+# Filter priorities on the prio qdisc, one for each protocol, since tc keeps one protocol to a
+# priority: the outage's drop filters come first.
+OUTAGE_PRIORITIES = {"ip": "1", "ipv6": "2"}
+DIRECTION_PRIORITIES = {"ip": "3", "ipv6": "4"}
 # The port of the direction filter configure adds and deletes to check that tc can add one.
 PROBE_PORT = 1
 # Ports the kernel never picks for a client's socket, so no client sends from a server's port.
@@ -402,9 +418,11 @@ def enter_namespace(script: Path, argv: list[str], environment: dict[str, str]) 
 
 
 def link_commands() -> list[list[str]]:
-    """Brings up the namespace's loopback link with an Ethernet MTU and the segmenting tbf."""
+    """Brings up the namespace's loopback link with an Ethernet MTU and the segmenting tbf, and
+    gives it an address of each family that is not a loopback one (see ADDRCONFIG_ADDRESSES)."""
     return [
         ["ip", "link", "set", "lo", "mtu", str(MTU), "up"],
+        *(["ip", "address", "add", address, "dev", "lo"] for address in ADDRCONFIG_ADDRESSES),
         [
             "tc", "qdisc", "add", "dev", "lo", "root", "handle", "1:",
             "tbf", "rate", "100gbit", "burst", str(FRAME_BYTES), "limit", "100mb",
@@ -446,14 +464,14 @@ def plug_command(direction: str, action: str) -> list[str]:
 
 
 def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
-    """Builds the profile's qdiscs under the tbf: the prio qdisc, each band's netem with the
+    """Builds the profile's qdiscs under the tbf: the prio qdisc, each netem band's netem with the
     profile's arguments for its direction, a shaper under each netem if the profile has a trace,
-    a released plug under each shaper, or under each netem if the profile pauses, and, if the
-    profile splits the directions, a filter for each server port. A shaper holds what comes
-    until the trace's first step sets its rate, as the client starts."""
+    a released plug under each shaper, or under each netem if the profile pauses, and the filters
+    of each server port. A shaper holds what comes until the trace's first step sets its rate, as
+    the client starts."""
     prio = [
         "tc", "qdisc", "add", "dev", "lo", "parent", "1:1", "handle", PRIO,
-        "prio", "bands", "2", "priomap", *["0"] * 16,
+        "prio", "bands", "3", "priomap", *[BYPASS_BAND_INDEX] * 16,
     ]  # fmt: skip
     netems = [netem_command("add", "up", netem.up), netem_command("add", "down", netem.down)]
     shaped = netem.trace is not None
@@ -475,7 +493,7 @@ def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
                 ],
                 plug_command(direction, "release_indefinite"),
             ]  # fmt: skip
-    filters = [direction_command(port) for port in ports] if netem.split else []
+    filters = [command for port in ports for command in direction_commands(port, netem.split)]
     return [prio, *netems, *shapers, *plugs, *filters]
 
 
@@ -485,24 +503,50 @@ def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
 REMOVE_TREE = ["tc", "qdisc", "del", "dev", "lo", "parent", "1:1", "handle", PRIO]
 
 
-def direction_command(port: int) -> list[str]:
-    """Sends what a server sends from `port`, over TCP or UDP, to the downstream band."""
+def port_filters(
+    port: int, end: str, priorities: dict[str, str], target: list[str]
+) -> list[list[str]]:
+    """Filters on what goes from (`end` sport) or to (dport) `port`, over TCP or UDP, IPv4 or
+    IPv6, with `target`: a flowid or an action."""
     return [
-        "tc", "filter", "add", "dev", "lo", "parent", PRIO, "protocol", "ip",
-        "prio", DIRECTION_PRIORITY, "u32", "match", "ip", "sport", str(port), "0xffff",
-        "flowid", DOWN_BAND,
+        [
+            "tc", "filter", "add", "dev", "lo", "parent", PRIO, "protocol", protocol,
+            "prio", priorities[protocol], "u32", "match", match, end, str(port), "0xffff", *target,
+        ]
+        for protocol, match in PROTOCOLS.items()
     ]  # fmt: skip
 
 
-def delete_filters_command(priority: str) -> list[str]:
-    return ["tc", "filter", "del", "dev", "lo", "parent", PRIO, "prio", priority]
+def direction_commands(port: int, split: bool) -> list[list[str]]:
+    """Sends what a server receives on `port` to the upstream band, and what it sends from it to
+    the downstream band if the profile splits the directions, or else to the upstream one too."""
+    return [
+        *port_filters(port, "dport", DIRECTION_PRIORITIES, ["flowid", UP_BAND]),
+        *port_filters(
+            port, "sport", DIRECTION_PRIORITIES, ["flowid", DOWN_BAND if split else UP_BAND]
+        ),
+    ]
 
 
-OUTAGE_START = [
-    "tc", "filter", "add", "dev", "lo", "parent", PRIO, "protocol", "all",
-    "prio", OUTAGE_PRIORITY, "matchall", "action", "drop",
-]  # fmt: skip
-OUTAGE_END = delete_filters_command(OUTAGE_PRIORITY)
+def delete_filters_commands(priorities: dict[str, str]) -> list[list[str]]:
+    """Deletes the filters of every protocol's priority."""
+    return [
+        ["tc", "filter", "del", "dev", "lo", "parent", PRIO, "prio", priority]
+        for priority in priorities.values()
+    ]
+
+
+def outage_start(ports: Iterable[int]) -> list[list[str]]:
+    """Drops what goes to and from the servers' ports, ahead of the direction filters."""
+    return [
+        command
+        for port in ports
+        for end in ("dport", "sport")
+        for command in port_filters(port, end, OUTAGE_PRIORITIES, ["action", "drop"])
+    ]
+
+
+OUTAGE_END = delete_filters_commands(OUTAGE_PRIORITIES)
 PAUSE_START = [plug_command("up", "block"), plug_command("down", "block")]
 PAUSE_END = [plug_command("up", "release_indefinite"), plug_command("down", "release_indefinite")]
 
@@ -522,10 +566,11 @@ class Change:
     interruption: bool = False
 
 
-def changes(netem: Profile, until: float) -> list[Change]:
+def changes(netem: Profile, until: float, ports: Iterable[int] = ()) -> list[Change]:
     """What happens to the link while a client runs, in order: each outage, pause and episode
     that ends by `until`, and each change of the trace's rates, from the client's start to
-    `until`. At the same instant, endings come first.
+    `until`. Outages drop what goes to and from the servers' `ports`. At the same instant,
+    endings come first.
 
     A trace's rates go to the shapers rather than the netems. netem gives a packet its time to
     leave when it arrives, after the packets queued ahead of it, by the rate of that moment: what
@@ -547,7 +592,7 @@ def changes(netem: Profile, until: float) -> list[Change]:
             found.append(Change(up, finish, ends=key, interruption=interruption))
             key += 1
 
-    timed(netem.outage, [OUTAGE_START], [OUTAGE_END], True)
+    timed(netem.outage, outage_start(ports), OUTAGE_END, True)
     timed(netem.pause, PAUSE_START, PAUSE_END, True)
     timed(
         netem.episode,
@@ -634,17 +679,18 @@ class Link:
                 for command in probe.commands:
                     self._run(list(command))
         # No server has started, so the last profile's qdiscs have no direction filter yet.
-        if any(netem.split for netem in parsed):
-            self._reserve([])
-            self._run(direction_command(PROBE_PORT))
-            self._run(delete_filters_command(DIRECTION_PRIORITY))
+        self._reserve([])
+        for command in direction_commands(PROBE_PORT, any(netem.split for netem in parsed)):
+            self._run(command)
+        for command in delete_filters_commands(DIRECTION_PRIORITIES):
+            self._run(command)
         if any(netem.outage is not None for netem in parsed):
-            self._run(OUTAGE_START)
-            self._run(OUTAGE_END)
+            for command in [*outage_start([PROBE_PORT]), *OUTAGE_END]:
+                self._run(command)
 
     def serve(self, ports: Iterable[int]) -> None:
-        """Points the direction filters at a newly started server's ports, from the next build of
-        a profile's qdiscs on."""
+        """Points the direction filters, and outages, at a newly started server's ports, from the
+        next build of a profile's qdiscs on."""
         self._ports = sorted(set(ports))
         self._reserve(self._ports)
 
@@ -669,7 +715,7 @@ class Link:
 
         Building anew drops what the run before left queued and the rate its trace ended at, so
         each run starts on the same link, whatever ran before it."""
-        planned = changes(parse(netem), until)
+        planned = changes(parse(netem), until, self._ports)
         self.apply(netem)
         times: list[tuple[float, float]] = []
         if not planned:

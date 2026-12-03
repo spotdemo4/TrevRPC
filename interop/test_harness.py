@@ -226,6 +226,43 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(["before"], server.log_since(0)[:1])
 
 
+class ServiceTest(unittest.TestCase):
+    def test_a_service_reports_its_line_and_stops_on_eof(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            command = fake_server(root, "echo '{\"env\": {}}'", "cat >/dev/null")
+
+            service = harness.Service("emulator", "android", command, root / "log", 5)
+
+            self.assertEqual('{"env": {}}', service.line)
+            self.assertIsNone(service.stop())
+
+    def test_a_service_that_never_reports_is_stopped_and_named(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            command = fake_server(root, "echo booting >&2", "sleep 10")
+
+            with (
+                mock.patch.object(harness, "SHUTDOWN_TIMEOUT", 0.2),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaisesRegex(
+                    harness.RunnerError,
+                    "emulator android did not report that it is ready within 0.2s(.|\n)*booting",
+                ),
+            ):
+                _ = harness.Service("emulator", "android", command, root / "log", 0.2)
+
+    def test_a_certificate_covers_the_addresses_it_is_given(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            certificate = harness.generate_certificate(Path(temporary), ("10.0.2.2",))
+            text = harness.run_checked(
+                ["openssl", "x509", "-noout", "-ext", "subjectAltName", "-in",
+                 str(certificate.cert)]
+            )  # fmt: skip
+
+        self.assertIn("DNS:localhost, IP Address:127.0.0.1, IP Address:10.0.2.2", text)
+
+
 class FailureSummaryTest(unittest.TestCase):
     def test_keeps_what_explains_a_failure_and_drops_passing_scenarios(self) -> None:
         log = "\n".join(

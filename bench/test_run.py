@@ -6,6 +6,7 @@ import io
 import json
 import re
 import shutil
+import ssl
 import tempfile
 import unittest
 from dataclasses import replace
@@ -656,6 +657,119 @@ class RemoteTest(unittest.TestCase):
         remote = run.remote_server("go=[2001:db8::1]:4433")
 
         self.assertEqual(run.Remote("go", "[2001:db8::1]:4433", "2001:db8::1"), remote)
+
+
+FAKE_ANDROID = """\
+import json, os, sys
+argv = sys.argv[1:]
+with open(sys.argv[0] + ".log", "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+if argv[0] == "emulator":
+    print(json.dumps({"env": {"TREVRPC_TEST_EMULATOR": "emulator-5554"}}), flush=True)
+    sys.stdin.read()
+    sys.exit(0)
+flag = lambda name: argv[argv.index(name) + 1]
+transport = {"quic": "http3", "tcp": "http2"}[flag("--transport")]
+result = {RESULT}
+print(json.dumps({**result, "scenario": flag("--scenario"), "transport": transport,
+                  "emulator": os.environ.get("TREVRPC_TEST_EMULATOR")}))
+"""
+
+FAKE_SERVER = """\
+import json, sys
+print(json.dumps({"native": 1001, "qmux": 1002, "http3": 1003, "http2": 1004}), flush=True)
+sys.stdin.read()
+"""
+
+
+class PortsServer(run.Server):
+    """A Server named fake that reports only these ports."""
+
+    def __init__(self, ports: dict[str, int]) -> None:  # pyright: ignore[reportMissingSuperCall]
+        self.name = "fake"
+        self.ports = ports
+
+
+class AndroidEmulatorTest(unittest.TestCase):
+    def test_the_android_client_runs_on_the_emulator_its_command_boots(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            android, server = root / "android.py", root / "server.py"
+            _ = android.write_text(FAKE_ANDROID.replace("{RESULT}", repr(RESULT)), "utf-8")
+            _ = server.write_text(FAKE_SERVER, encoding="utf-8")
+            python = shutil.which("python3")
+            args = run.parse_args(
+                ["--server", f"go={python} -I {server}",
+                 "--client", f"android={python} -I {android}", "--android-emulator",
+                 "--scenarios", "unary", "--sizes", "64",
+                 "--concurrency", "1", "--duration", "0.1", "--warmup", "0"]
+            )  # fmt: skip
+            with contextlib.redirect_stderr(io.StringIO()):
+                runner = run.execute(args, root, root)
+            calls = [
+                cast(list[str], json.loads(line))
+                for line in (root / "android.py.log").read_text().splitlines()
+            ]
+            records = [
+                json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()
+            ]
+            certificate = (root / "cert.pem").read_bytes()
+
+        self.assertEqual([], runner.failures)
+        boot = calls[0]
+        self.assertEqual(["emulator", "--ca", str(root / "cert.pem")], boot[:3])
+        self.assertEqual(["--output", str(root / "android-emulator")], boot[5:])
+        # The client calls over HTTP/3 and HTTP/2, at the ports the server serves them on.
+        quic, tcp = calls[1], calls[2]
+        self.assertEqual(["--addr", "127.0.0.1:1003"], quic[1:3])
+        self.assertEqual(["--tcp-addr", "127.0.0.1:1004"], tcp[3:5])
+        self.assertEqual(["emulator-5554"] * 2, [record["emulator"] for record in records])
+        # The certificate is valid for the emulator's alias for the host.
+        der = ssl.PEM_cert_to_DER_cert(certificate.decode())
+        self.assertIn(bytes([10, 0, 2, 2]), der)
+
+    def test_only_the_android_transport_whose_port_is_missing_is_skipped(self) -> None:
+        tls = ["--ca", "cert.pem"]
+        server = PortsServer({"native": 1, "qmux": 2, "http3": 3})
+
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(
+                [("quic", ["--addr", "127.0.0.1:3", *tls])],
+                run.native_transports(server, "android", tls),
+            )
+        self.assertIn("skipping android over tcp against fake: the server does not serve http2",
+                      stderr.getvalue())  # fmt: skip
+        only_http2 = PortsServer({"native": 1, "qmux": 2, "http2": 4})
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                [("tcp", ["--addr", "127.0.0.1:4", "--tcp-addr", "127.0.0.1:4", *tls])],
+                run.native_transports(only_http2, "android", tls),
+            )
+
+    def test_a_server_without_a_native_port_fails_the_run_for_the_other_clients(self) -> None:
+        server = PortsServer({"native": 1, "http3": 3, "http2": 4})
+
+        with self.assertRaisesRegex(run.RunnerError, "did not report a 'qmux' port"):
+            _ = run.native_transports(server, "go", [])
+
+    def test_the_emulator_needs_the_android_client_and_local_servers(self) -> None:
+        for argv in (
+            ["--server", "go=go", "--client", "go=go", "--android-emulator"],
+            ["--remote", "go=bench.example.com:4433", "--ca", "ca.pem",
+             "--client", "android=android", "--android-emulator"],
+        ):  # fmt: skip
+            with (
+                self.subTest(argv=argv),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                _ = run.parse_args(argv)
+
+    def test_an_emulator_that_reports_no_environment_fails(self) -> None:
+        self.assertEqual({"A": "b"}, run.emulator_env('{"env": {"A": "b"}}'))
+        for line in ("ready", "[]", '{"env": {"A": 1}}', '{"serial": "emulator-5554"}'):
+            with self.subTest(line=line), self.assertRaises(run.RunnerError):
+                _ = run.emulator_env(line)
 
 
 class AndroidClientTest(unittest.TestCase):
