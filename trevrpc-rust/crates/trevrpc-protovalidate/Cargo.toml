@@ -7,7 +7,6 @@ description = "buf.validate request validation for TrevRPC servers"
 readme = "README.md"
 repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
-license-file = "../../../LICENSE"
 keywords = ["trevrpc", "protovalidate", "validation", "protobuf", "rpc"]
 categories = ["network-programming", "encoding"]
 # The Nix package of the source, and tests that read the repository's protos.

@@ -7,7 +7,6 @@ description = "Protobuf over QUIC, HTTP/3 & WebTransport"
 readme = "README.md"
 repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
-license-file = "../LICENSE"
 keywords = ["quic", "rpc", "protobuf", "webtransport", "http3"]
 categories = ["network-programming"]
 # The files in tests/ are modules of one test binary, tests/integration.rs.
@@ -270,6 +269,10 @@ zstd-safe = { version = "8.2", default-features = false, features = ["std", "exp
 [dev-dependencies]
 divan = "0.1.21"
 rcgen = "0.14"
+# Held for web-transport-quinn 0.14.0, which asks for any 0.23 but does not build with 0.23.4: that
+# release made default_provider() return the provider instead of a Result. Drop this once a
+# web-transport-quinn release fixes it (https://github.com/moq-dev/web-transport/issues/607).
+rind-rustls = "=0.23.3"
 # The ACME client of the TLS-ALPN-01 test, which gets a certificate from Pebble.
 rustls-acme = { version = "0.15.4", default-features = false, features = ["ring"] }
 tokio = { version = "1.48.0", features = [

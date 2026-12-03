@@ -3203,6 +3203,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rcgen 0.14.10",
+ "rind-rustls",
  "ring",
  "rustls-acme",
  "socket2",

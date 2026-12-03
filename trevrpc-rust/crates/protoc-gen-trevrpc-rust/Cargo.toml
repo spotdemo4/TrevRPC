@@ -7,7 +7,6 @@ description = "Buf/protoc plugin for TrevRPC service code generation"
 readme = "../../README.md"
 repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
-license-file = "../../../LICENSE"
 
 [lints]
 workspace = true

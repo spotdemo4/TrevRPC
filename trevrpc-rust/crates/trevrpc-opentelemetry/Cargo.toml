@@ -7,7 +7,6 @@ description = "OpenTelemetry metrics and tracing for TrevRPC servers and clients
 readme = "README.md"
 repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
-license-file = "../../../LICENSE"
 keywords = ["trevrpc", "opentelemetry", "tracing", "metrics", "rpc"]
 categories = ["network-programming", "development-tools::debugging"]
 # The Nix package of the source, and tests that share the workspace's test support.
