@@ -299,6 +299,69 @@ pub fn unary_test() {
   reply.message |> should.equal(HelloReply(message: "hello alice", index: 0))
 }
 
+/// `validate_all_addresses` reaches the server: with it, a QUIC client's
+/// first connection gets a Retry, through which the call goes, and without
+/// it an Initial. trevrpc_e2e_tests tests the Retry and the tokens.
+pub fn validate_all_addresses_test() {
+  [#(True, Retry), #(False, Initial)]
+  |> list.each(fn(case_) {
+    let #(validate, want) = case_
+    let #(cert, key, dir) = credentials()
+    let assert Ok(srv) =
+      server.start(
+        server.Config(
+          ..server.config(0, cert, key, greeter_trevrpc.routes(handlers())),
+          validate_all_addresses: validate,
+        ),
+      )
+    let assert Ok(port) = server.port(srv)
+    let relay = relay_start(port)
+    relay_watch(relay)
+    let config =
+      channel.Config(
+        ..channel.config("127.0.0.1", relay_port(relay)),
+        transport: channel.Quic,
+        server_name: Some("localhost"),
+        ca_file: Some(cert),
+        max_quic_connections: Some(1),
+      )
+    let assert Ok(ch) = channel.connect(config, 10_000)
+    let assert Ok(reply) =
+      greeter_trevrpc.say_hello(ch, hello("dave"), client.options())
+    reply.message |> should.equal(HelloReply(message: "hello dave", index: 0))
+    channel.close(ch)
+    relay_seen(relay) |> should.equal(want)
+    relay_stop(relay)
+    server.stop(srv)
+    remove(dir)
+  })
+}
+
+/// A UDP relay to a QUIC server: see trevrpc_test_relay.
+type Relay
+
+/// The first Initial or Retry packet a relay saw the server send.
+type Packet {
+  Retry
+  Initial
+  NoPacket
+}
+
+@external(erlang, "trevrpc_test_relay", "start")
+fn relay_start(server_port: Int) -> Relay
+
+@external(erlang, "trevrpc_test_relay", "port")
+fn relay_port(relay: Relay) -> Int
+
+@external(erlang, "trevrpc_test_relay", "watch")
+fn relay_watch(relay: Relay) -> Nil
+
+@external(erlang, "trevrpc_test_relay", "seen")
+fn relay_seen(relay: Relay) -> Packet
+
+@external(erlang, "trevrpc_test_relay", "stop")
+fn relay_stop(relay: Relay) -> Nil
+
 /// Methods named as the modules the generated code imports from trevrpc:
 /// the generated code still reaches the modules.
 pub fn module_names_test() {

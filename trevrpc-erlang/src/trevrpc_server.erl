@@ -76,6 +76,19 @@
 %% connection is closed once the handshake completed. QUIC never offers it,
 %% as certificate authorities validate that challenge over TCP only.
 %%
+%% With `validate_all_addresses => true', every connection attempt over
+%% QUIC from an address QUIC has not validated must first prove it: the
+%% UDP socket answers its Initial packet with a Retry, and keeps no state
+%% for the connection until the client sends it back with the Retry's
+%% token, which costs the client a round trip. This protects against a
+%% flood of handshakes from spoofed addresses. A client that kept the
+%% address validation token (NEW_TOKEN) of an earlier connection to the
+%% address skips the round trip. It is off by default. Once a connection
+%% has completed its handshake, its address is proven either way, so the
+%% client's address in {@link call_info()} is a sound key for per-client
+%% limits. Unlike the Go and Rust servers, the server cannot ask only once
+%% attempts arrive faster than a rate, which erlang_quic does not support.
+%%
 %% An HTTP request whose host is another name than the TLS server name (SNI)
 %% its client sent for the connection is answered `421 Misdirected Request',
 %% over every HTTP version and whatever its path, before admission, RPCs,
@@ -308,6 +321,7 @@
     max_frame_size => pos_integer(),
     max_connections => pos_integer(),
     quic_listeners => pos_integer(),
+    validate_all_addresses => boolean(),
     max_streams_per_connection => pos_integer(),
     max_concurrent_requests => pos_integer(),
     max_stream_messages => pos_integer() | infinity,
@@ -556,6 +570,8 @@ check_listeners(Opts) ->
     case Opts of
         #{quic_listeners := N} when not is_integer(N); N < 1 ->
             {error, {invalid_option, quic_listeners}};
+        #{validate_all_addresses := Enabled} when not is_boolean(Enabled) ->
+            {error, {invalid_option, validate_all_addresses}};
         #{acme_tls_alpn := Enabled} when not is_boolean(Enabled) ->
             {error, {invalid_option, acme_tls_alpn}};
         %% Only a resolver can present the challenge certificate, and only
@@ -661,7 +677,10 @@ listen(Opts, Credentials, Compression, Validators) ->
     ),
     QuicOpts = maps:merge(
         maps:merge(
-            QuicOpts0#{extra_socket_opts => [{ip, maps:get(ip, Opts, {0, 0, 0, 0})}]},
+            QuicOpts0#{
+                extra_socket_opts => [{ip, maps:get(ip, Opts, {0, 0, 0, 0})}],
+                address_validation => address_validation(Opts)
+            },
             webtransport_quic(Config)
         ),
         quic_handlers(Start, Credentials, handshake_timeout(Opts), Config)
@@ -682,6 +701,14 @@ listen(Opts, Credentials, Compression, Validators) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+%% erlang_quic's policy for Initial packets without a valid address
+%% validation token: `always' answers each with a Retry. The tokens that
+%% Retry and NEW_TOKEN frames carry are keyed with the listener's stateless
+%% reset secret, which the listeners of a pool share, so a token one of
+%% them issued is accepted by the others.
+address_validation(#{validate_all_addresses := true}) -> always;
+address_validation(#{}) -> never.
 
 %% Starts `Listeners' QUIC listeners on `Port' (see
 %% trevrpc_quic:listeners/1). erlang_quic's pool binds every listener to the

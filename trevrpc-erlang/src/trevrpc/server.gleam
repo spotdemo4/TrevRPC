@@ -197,6 +197,13 @@ pub type Config {
     /// their own. Turn it off behind a proxy that terminates TLS and sends a
     /// server name of its own. See `trevrpc_server` for the details.
     misdirected_request_check: Bool,
+    /// Whether every QUIC connection attempt from an address QUIC has not
+    /// validated must first prove it with a Retry packet, before the server
+    /// keeps any state for the connection, which costs the client a round
+    /// trip, against a flood of handshakes from spoofed addresses. A client
+    /// that kept the address validation token of an earlier connection
+    /// skips it. Off by default.
+    validate_all_addresses: Bool,
     max_frame_size: Option(Int),
     max_streams_per_connection: Option(Int),
     max_concurrent_requests: Option(Int),
@@ -245,6 +252,7 @@ pub fn config(
     webtransport_origins: [],
     http_fallback: None,
     misdirected_request_check: True,
+    validate_all_addresses: False,
     max_frame_size: None,
     max_streams_per_connection: None,
     max_concurrent_requests: None,

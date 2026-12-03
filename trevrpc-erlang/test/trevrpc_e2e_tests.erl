@@ -2806,6 +2806,114 @@ listeners_checked(Credentials) ->
     ],
     ok.
 
+%%% Address validation
+
+address_validation_test_() ->
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(quic),
+            trevrpc_test_tls:credentials()
+        end,
+        fun(Credentials) ->
+            [
+                {timeout, 30, fun() -> retries_unvalidated_addresses(Credentials) end},
+                {timeout, 60, fun() -> tokens_across_listeners(Credentials) end},
+                {timeout, 30, fun() -> no_retry_by_default(Credentials) end},
+                fun() -> address_validation_checked(Credentials) end
+            ]
+        end}.
+
+%% With `validate_all_addresses', the server answers a client's first
+%% Initial with a Retry, and the call goes through once the client sent it
+%% back with the Retry's token. The next connection carries the NEW_TOKEN
+%% token the first one got, which skips the Retry.
+retries_unvalidated_addresses(Credentials) ->
+    Server = start_server(Credentials, #{validate_all_addresses => true}),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    try
+        ?assertEqual(retry, relayed_call(Relay, Credentials)),
+        ?assertEqual(initial, relayed_call(Relay, Credentials))
+    after
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% A NEW_TOKEN token from one listener of the pool is accepted by the
+%% others, and from another port of the address it was issued to: each
+%% connection after the first comes from a new port, which the kernel
+%% hashes to any of the listeners, and skips the Retry. With 3 listeners,
+%% the 8 connections all land on the first one's listener in 1 run of
+%% 6561.
+tokens_across_listeners(Credentials) ->
+    Server = start_server(Credentials, #{validate_all_addresses => true, quic_listeners => 3}),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    try
+        ?assertEqual(retry, relayed_call(Relay, Credentials)),
+        _ = [
+            begin
+                ok = trevrpc_test_relay:rebind(Relay),
+                ?assertEqual(initial, relayed_call(Relay, Credentials))
+            end
+         || _ <- lists:seq(1, 8)
+        ],
+        ok
+    after
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+no_retry_by_default(Credentials) ->
+    Server = start_server(Credentials, #{}),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    try
+        ?assertEqual(initial, relayed_call(Relay, Credentials))
+    after
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+address_validation_checked(Credentials) ->
+    _ = [
+        ?assertEqual(
+            {error, {invalid_option, validate_all_addresses}},
+            trevrpc_server:start(#{
+                cert => maps:get(cert, Credentials),
+                key => maps:get(key, Credentials),
+                routes => routes(),
+                validate_all_addresses => Value
+            })
+        )
+     || Value <- [always, 1, <<"true">>]
+    ],
+    ok.
+
+port(Server) ->
+    {ok, Port} = trevrpc_server:port(Server),
+    Port.
+
+%% Makes a unary call on a channel of its own through `Relay', and returns
+%% the type of the first Initial or Retry packet the server sent it.
+relayed_call(Relay, Credentials) ->
+    ok = trevrpc_test_relay:watch(Relay),
+    {ok, Channel} = trevrpc_channel:start(#{
+        host => {127, 0, 0, 1},
+        port => trevrpc_test_relay:port(Relay),
+        transport => quic,
+        server_name => "localhost",
+        cacerts => maps:get(cacerts, Credentials),
+        max_quic_connections => 1
+    }),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch(
+            {ok, <<"hello">>, _},
+            trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => 5000})
+        )
+    after
+        trevrpc_channel:close(Channel)
+    end,
+    trevrpc_test_relay:seen(Relay).
+
 %%% Stopping
 
 stop_test_() ->
