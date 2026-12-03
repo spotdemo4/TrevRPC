@@ -17,7 +17,7 @@
 }:
 stdenvNoCC.mkDerivation (final: {
   pname = "trevrpc-kotlin-interop-android-apks";
-  version = "1.13.0";
+  version = "1.14.0";
 
   src = lib.fileset.toSource {
     root = ../../.;

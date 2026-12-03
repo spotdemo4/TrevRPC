@@ -4,7 +4,7 @@
 # Gleam module and the Erlang that Gleam compiles it to, so rebar3 and mix
 # build it without Gleam. Gleam builds and tests it; there is no rebar.config.
 name = "trevrpc_opentelemetry"
-version = "0.0.1"
+version = "0.1.0"
 description = "OpenTelemetry tracing, metrics and propagation for TrevRPC"
 licences = ["MIT"]
 target = "erlang"

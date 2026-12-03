@@ -15,7 +15,7 @@ let
 in
 stdenv.mkDerivation (final: {
   pname = "protoc-gen-trevrpc-gleam";
-  version = "1.13.0";
+  version = "1.14.0";
 
   # The plugin, protoc-gen-trevrpc-erlang, and trevrpc/options.proto and
   # buf/validate/validate.proto, which the tests' protos import.

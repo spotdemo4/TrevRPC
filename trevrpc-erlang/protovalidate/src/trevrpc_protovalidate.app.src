@@ -1,6 +1,6 @@
 {application, trevrpc_protovalidate, [
     {description, "protovalidate request validation with CEL rules for TrevRPC"},
-    {vsn, "0.0.1"},
+    {vsn, "0.1.0"},
     {registered, []},
     {applications, [kernel, stdlib, trevrpc, protovalidate, cel_expr]},
     {env, []},

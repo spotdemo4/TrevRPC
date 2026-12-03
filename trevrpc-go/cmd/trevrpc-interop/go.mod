@@ -6,8 +6,8 @@ require (
 	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20260825204119-511051f7f437.2
 	github.com/quic-go/quic-go v0.66.0
 	google.golang.org/protobuf v1.36.12
-	trev.zip/llc/trevrpc/trevrpc-go v1.13.0
-	trev.zip/llc/trevrpc/trevrpc-go/protovalidatetrevrpc v1.13.0
+	trev.zip/llc/trevrpc/trevrpc-go v1.14.0
+	trev.zip/llc/trevrpc/trevrpc-go/protovalidatetrevrpc v1.13.1
 )
 
 require (

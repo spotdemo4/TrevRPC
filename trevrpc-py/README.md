@@ -8,8 +8,8 @@ QMux over TLS on the server's TCP listener where UDP is blocked, on messages gen
 Python 3.14.
 
 > **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version
-> are compatible with each other: `trevrpc-rust` 1.13.0 works with `trevrpc-go` 1.13.0, `trevrpc-js` 1.13.0,
-> `trevrpc-kotlin` 1.13.0, `trevrpc-erlang` 1.13.0, and `trevrpc-py` 1.13.0. Compatibility across different versions
+> are compatible with each other: `trevrpc-rust` 1.14.0 works with `trevrpc-go` 1.14.0, `trevrpc-js` 1.14.0,
+> `trevrpc-kotlin` 1.14.0, `trevrpc-erlang` 1.14.0, and `trevrpc-py` 1.14.0. Compatibility across different versions
 > isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations have versions of their own.
 
 See the [Python Guide](https://trev.zip/llc/TrevRPC/wiki/Python-Guide) for the whole API and its

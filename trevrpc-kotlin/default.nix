@@ -121,7 +121,7 @@ let
 in
 stdenvNoCC.mkDerivation (final: {
   pname = "trevrpc-kotlin";
-  version = "1.13.0";
+  version = "1.14.0";
   passthru = {
     inherit
       androidEmulatorSdk
