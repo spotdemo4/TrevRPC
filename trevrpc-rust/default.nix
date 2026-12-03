@@ -14,7 +14,7 @@
 }:
 mkRustPackage (final: {
   pname = "trevrpc-rust";
-  version = "1.14.0";
+  version = "1.14.1";
 
   src = lib.fileset.toSource {
     root = ../.;

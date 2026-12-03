@@ -26,7 +26,7 @@ let
 in
 (buildRebar3 (final: {
   name = "trevrpc_protovalidate";
-  version = "0.1.0";
+  version = "0.1.1";
 
   # The package plus buf/validate/validate.proto, which its tests' protos import.
   src = lib.fileset.toSource {

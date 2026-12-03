@@ -9,7 +9,7 @@
 }:
 callPackage ./module.nix { } rec {
   pname = "trevrpc-go";
-  version = "1.14.0";
+  version = "1.14.1";
 
   directory = ./.;
   # The module itself, including the QMux module its go.mod replaces with

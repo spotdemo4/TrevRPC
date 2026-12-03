@@ -18,7 +18,7 @@ packages = [
   { name = "qmux", version = "1.13.0", build_tools = ["gleam"], requirements = [], source = "local", path = "../qmux" },
   { name = "quic", version = "3.3.2", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "83675BFE6281ABB6F0A68D208B8890EBD072E1D1110E80EFB0794BFDB53B2FAB" },
   { name = "telemetry", version = "1.4.3", build_tools = ["rebar3"], requirements = [], otp_app = "telemetry", source = "hex", outer_checksum = "17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4" },
-  { name = "trevrpc", version = "1.14.0", build_tools = ["gleam"], requirements = ["erlang_h1", "erlang_ws", "gleam_stdlib", "h2", "qmux", "quic", "telemetry", "webtransport"], source = "local", path = ".." },
+  { name = "trevrpc", version = "1.14.1", build_tools = ["gleam"], requirements = ["erlang_h1", "erlang_ws", "gleam_stdlib", "h2", "qmux", "quic", "telemetry", "webtransport"], source = "local", path = ".." },
   { name = "webtransport", version = "0.5.14", build_tools = ["rebar3"], requirements = ["h2", "quic"], otp_app = "webtransport", source = "hex", outer_checksum = "EB6AEF7E31CCA4D5F0262DF0D83FA1F5ACF124F7D4E914D48E7F7DF2660F0056" },
 ]
 

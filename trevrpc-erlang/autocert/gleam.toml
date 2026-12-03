@@ -5,7 +5,7 @@
 # that Gleam compiles it to, so rebar3 and mix build it without Gleam. Gleam
 # builds and tests it; there is no rebar.config.
 name = "autocert"
-version = "0.1.0"
+version = "0.1.1"
 description = "ACME certificates through TLS-ALPN-01 for TLS servers on the BEAM"
 licences = ["MIT"]
 target = "erlang"

@@ -29,8 +29,8 @@ messages as QUIC datagrams.
 
 > [!NOTE]
 > The TrevRPC runtimes and code generators share one version, and runtimes of the same version are compatible with
-> each other: `trevrpc-rust` 1.14.0 works with `trevrpc-go` 1.14.0, `trevrpc-js` 1.14.0, `trevrpc-kotlin` 1.14.0,
-> `trevrpc-erlang` 1.14.0, and `trevrpc-py` 1.14.0. Compatibility across different versions isn't guaranteed yet;
+> each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1, `trevrpc-kotlin` 1.14.1,
+> `trevrpc-erlang` 1.14.1, and `trevrpc-py` 1.14.1. Compatibility across different versions isn't guaranteed yet;
 > that's a milestone for 2.0. The QMux packages and the integrations (OpenTelemetry, protovalidate, Effect) have
 > versions of their own. TrevRPC speaks its own protocol and is not wire-compatible with gRPC, gRPC-Web, or Connect.
 > See [current limitations](https://trev.zip/llc/TrevRPC/wiki/Current-Limitations).

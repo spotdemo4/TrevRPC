@@ -62,7 +62,7 @@ val minimumKotlinVersion =
     libs.versions.minimum.kotlin
         .get()
 
-version = "1.14.0"
+version = "1.14.1"
 providers.gradleProperty("trevrpcVersion").orNull?.let { version = it }
 providers.environmentVariable("TREVRPC_VERSION").orNull?.let { version = it }
 

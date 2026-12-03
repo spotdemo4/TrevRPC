@@ -91,7 +91,7 @@ wheels = [
 
 [[package]]
 name = "protoc-gen-trevrpc-py"
-version = "1.14.0"
+version = "1.14.1"
 source = { editable = "." }
 dependencies = [
     { name = "protobuf-py" },

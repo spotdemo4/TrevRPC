@@ -1,6 +1,6 @@
 {application, trevrpc_interop, [
     {description, "TrevRPC cross-runtime interop executable"},
-    {vsn, "1.14.0"},
+    {vsn, "1.14.1"},
     {registered, []},
     {applications, [kernel, stdlib, trevrpc, trevrpc_protovalidate]},
     {env, []},

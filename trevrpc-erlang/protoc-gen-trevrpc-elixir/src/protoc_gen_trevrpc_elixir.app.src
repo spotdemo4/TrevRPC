@@ -1,6 +1,6 @@
 {application, protoc_gen_trevrpc_elixir, [
     {description, "protoc plugin generating Elixir code for TrevRPC services"},
-    {vsn, "1.14.0"},
+    {vsn, "1.14.1"},
     {registered, []},
     {applications, [kernel, stdlib, gpb, protoc_gen_trevrpc_erlang]},
     {env, []},
