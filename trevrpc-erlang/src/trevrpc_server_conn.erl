@@ -701,18 +701,30 @@ store_metadata(Id, Set, #state{metadata_sets = Table0, metadata_ids = Ids0} = St
 
 %% A request for another name than the connection's is answered `421'
 %% before anything else. TrevRPC claims the HTTP path while it serves the
-%% HTTP mapping or browsers; every other request goes to the fallback,
+%% HTTP mapping or browsers, and the development certificate's hashes
+%% whenever it serves HTTP; every other request goes to the fallback,
 %% CONNECTs included, as on the Go server.
-http_request(Id, Method, Target, Headers, #state{config = #{http_path := HttpPath}} = State) ->
+http_request(Id, Method, Target, Headers, #state{config = Config} = State) ->
+    #{http_path := HttpPath, certificate_hashes := {HashesPath, Certificate}} = Config,
     case misdirected(Id, Headers, State) of
         true ->
             State;
         false ->
             case trevrpc_http:path(Target) of
                 HttpPath -> claimed(Id, Method, Target, Headers, State);
+                HashesPath -> certificate_hashes(Id, Method, Certificate, State);
                 _ -> unclaimed(Id, Method, Target, Headers, State)
             end
     end.
+
+%% Answers a request for the development certificate's hashes, or `404'
+%% without one, at once: it takes no stream slot, as the answer is written
+%% whole.
+certificate_hashes(Id, Method, Certificate, #state{transport = Transport} = State) ->
+    {Status, Headers, Body} = trevrpc_dev_certificate:hashes_response(Certificate, Method),
+    _ = trevrpc_transport:respond(Transport, Id, Status, response_headers(Headers, State), Body),
+    stop_request(Transport, Id),
+    State.
 
 %% Answers `421' to a request whose host is another name than the TLS server
 %% name of its connection, and says whether it did.
@@ -996,12 +1008,17 @@ http_options(#state{transport = {h3, _, _}, config = #{http := Http}}) ->
 http_options(#state{config = #{http := Http}}) ->
     Http.
 
-refusal_headers(Extra, #state{transport = {h3, _, _}}) ->
-    trevrpc_http:refusal_headers(Extra, #{});
-refusal_headers(Extra, #state{config = #{alt_svc := undefined}}) ->
-    trevrpc_http:refusal_headers(Extra, #{});
-refusal_headers(Extra, #state{config = #{alt_svc := AltSvc}}) ->
-    trevrpc_http:refusal_headers(Extra, #{alt_svc => AltSvc}).
+refusal_headers(Extra, State) ->
+    response_headers(trevrpc_http:refusal_headers(Extra, #{}), State).
+
+%% HTTP/2 and HTTP/1.1 responses advertise HTTP/3, while the server
+%% advertises it.
+response_headers(Headers, #state{transport = {h3, _, _}}) ->
+    Headers;
+response_headers(Headers, #state{config = #{alt_svc := undefined}}) ->
+    Headers;
+response_headers(Headers, #state{config = #{alt_svc := AltSvc}}) ->
+    Headers ++ [{<<"alt-svc">>, AltSvc}].
 
 %% Accepts the call: the stream's data comes here from now on, credited as
 %% it is read, and the call starts once its REQUEST arrived.

@@ -1,8 +1,8 @@
 //// A Gleam server and client on loopback, through the code
 //// protoc-gen-trevrpc-gleam generates from test/proto: every kind of call,
 //// over native QUIC and QMux over TLS, statuses, metadata, datagrams,
-//// deadlines, cancellation, the failures the binding reports, and the HTTP
-//// fallback.
+//// deadlines, cancellation, the failures the binding reports, the HTTP
+//// fallback, and development certificates.
 
 import gleam/bit_array
 import gleam/bytes_tree
@@ -19,6 +19,7 @@ import greet/v1/greeter_trevrpc
 import trevrpc/bearer
 import trevrpc/channel
 import trevrpc/client
+import trevrpc/dev_certificate
 import trevrpc/handler
 import trevrpc/http_request
 import trevrpc/metadata
@@ -171,6 +172,11 @@ fn credentials() -> #(String, String, String)
 
 @external(erlang, "trevrpc_test_ffi", "remove")
 fn remove(dir: String) -> Nil
+
+/// Writes `contents` to a file in a new directory, and returns the file's
+/// path and the directory's.
+@external(erlang, "trevrpc_test_ffi", "write_temporary")
+fn write_temporary(contents: String) -> #(String, String)
 
 @external(erlang, "trevrpc_test_ffi", "sleep")
 fn sleep(milliseconds: Int) -> Nil
@@ -1345,4 +1351,136 @@ pub fn response_limits_test() {
   let assert Error(error) = client.recv(call)
   error.code |> should.equal(status.Unavailable)
   error.message |> should.equal("response stream idle timeout")
+}
+
+// Development certificates
+
+/// A server that presents a development certificate serves clients that
+/// trust its PEM, over native QUIC and QMux over TLS.
+pub fn development_certificate_call_test() {
+  let assert Ok(certificate) = dev_certificate.start()
+  let routes = greeter_trevrpc.routes(handlers())
+  let assert Ok(srv) =
+    server.start(server.development_config(0, certificate, routes))
+  let assert Ok(port) = server.port(srv)
+  let assert Ok(tcp_port) = server.tcp_port(srv)
+  let pem = dev_certificate.pem(certificate)
+  string.split(pem, "-----BEGIN CERTIFICATE-----")
+  |> list.length
+  |> should.equal(3)
+  let #(ca_file, dir) = write_temporary(pem)
+  [channel.Quic, channel.Tcp]
+  |> list.each(fn(transport) {
+    let config =
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        tcp_port: Some(tcp_port),
+        transport:,
+        server_name: Some("localhost"),
+        ca_file: Some(ca_file),
+      )
+    let assert Ok(ch) = channel.connect(config, 10_000)
+    let assert Ok(reply) =
+      greeter_trevrpc.say_hello(ch, hello("alice"), client.options())
+    reply.message |> should.equal(HelloReply(message: "hello alice", index: 0))
+    channel.close(ch)
+  })
+  server.stop(srv)
+  dev_certificate.stop(certificate)
+  dev_certificate.stop(certificate)
+  remove(dir)
+}
+
+/// The hashes as the server and `dev_certificate.handler` publish them.
+fn hashes_json(
+  certificate: dev_certificate.DevelopmentCertificate,
+) -> BitArray {
+  let entries =
+    dev_certificate.hashes(certificate)
+    |> list.map(fn(hash) {
+      "{\"algorithm\":\"sha-256\",\"value\":\""
+      <> string.lowercase(bit_array.base16_encode(hash))
+      <> "\"}"
+    })
+  bit_array.from_string("[" <> string.join(entries, ",") <> "]")
+}
+
+/// A server with a development certificate answers its hashes path itself,
+/// over every HTTP version, and a fallback can publish them elsewhere.
+pub fn development_certificate_hashes_test() {
+  let assert Ok(certificate) = dev_certificate.start()
+  dev_certificate.hashes(certificate) |> list.length |> should.equal(2)
+  let publish = dev_certificate.handler(certificate)
+  let assert Ok(srv) =
+    server.start(
+      server.Config(
+        ..server.development_config(0, certificate, []),
+        http_fallback: Some(fn(request) {
+          case http_request.path(request) {
+            "/hashes" -> publish(request)
+            _ -> fallback(request)
+          }
+        }),
+      ),
+    )
+  let assert Ok(port) = server.port(srv)
+  let assert Ok(tcp_port) = server.tcp_port(srv)
+  [#(H3, port), #(H2, tcp_port), #(H1, tcp_port)]
+  |> list.each(fn(client) {
+    let #(version, port) = client
+    ["/trevrpc/certificate-hashes", "/hashes"]
+    |> list.each(fn(path) {
+      let #(status, headers, body) =
+        http_exchange(version, port, "GET", path, [], <<>>)
+      status |> should.equal(200)
+      list.key_find(headers, "access-control-allow-origin")
+      |> should.equal(Ok("*"))
+      body |> should.equal(hashes_json(certificate))
+    })
+  })
+  server.stop(srv)
+  dev_certificate.stop(certificate)
+}
+
+/// Without a development certificate the hashes path answers 404, rather
+/// than going to the fallback.
+pub fn development_certificate_not_found_test() {
+  use port, tcp_port <- with_fallback()
+  [#(H3, port), #(H2, tcp_port), #(H1, tcp_port)]
+  |> list.each(fn(client) {
+    let #(version, port) = client
+    let #(status, headers, _) =
+      http_exchange(
+        version,
+        port,
+        "GET",
+        "/trevrpc/certificate-hashes",
+        [],
+        <<>>,
+      )
+    status |> should.equal(404)
+    list.key_find(headers, "access-control-allow-origin")
+    |> should.equal(Ok("*"))
+  })
+}
+
+pub fn development_certificate_errors_test() {
+  dev_certificate.start_for_hosts([""]) |> result.is_error |> should.be_true
+  let assert Ok(certificate) =
+    dev_certificate.start_for_hosts(["localhost", "127.0.0.1"])
+  let #(cert, key, dir) = credentials()
+  server.start(
+    server.Config(
+      ..server.config(0, cert, key, []),
+      development_certificate: Some(certificate),
+    ),
+  )
+  |> should.equal(Error(
+    "cert_file and key_file must be empty with a development certificate",
+  ))
+  dev_certificate.stop(certificate)
+  // One that is not running.
+  server.start(server.development_config(0, certificate, []))
+  |> should.equal(Error("{invalid_option,development_certificate}"))
+  remove(dir)
 }

@@ -30,7 +30,8 @@
 %% @doc Starts listening on `port' at `ip' with the TLS `Credentials', linked
 %% to the caller, with at most `max_handshakes' handshakes of at most
 %% `handshake_timeout' milliseconds at once, serving what `Accept' has.
--spec start_link(map(), map(), accept()) -> {ok, pid()} | {error, term()}.
+%% Credentials that rotate are asked for the certificate of each handshake.
+-spec start_link(map(), trevrpc_quic:credentials(), accept()) -> {ok, pid()} | {error, term()}.
 start_link(Opts, Credentials, Accept) ->
     Self = self(),
     Pid = proc_lib:spawn_link(fun() -> init(Self, Opts, Credentials, Accept) end),
@@ -61,8 +62,7 @@ stop(Listener) ->
         {'DOWN', Monitor, process, Listener, _Reason} -> ok
     end.
 
-init(Parent, Opts, #{cert := Cert, key := Key} = Credentials, Accept) ->
-    KeyType = element(1, Key),
+init(Parent, Opts, Credentials, Accept) ->
     Listen = [
         binary,
         {active, false},
@@ -75,19 +75,15 @@ init(Parent, Opts, #{cert := Cert, key := Key} = Credentials, Accept) ->
             trevrpc:qmux_alpn()
             | [<<"h2">> || is_map_key(h2, Accept)] ++ [<<"http/1.1">> || is_map_key(http1, Accept)]
         ]},
-        {certs_keys, [
-            #{
-                cert => [Cert | maps:get(cert_chain, Credentials, [])],
-                key => {KeyType, public_key:der_encode(KeyType, Key)}
-            }
-        ]}
+        certs_keys(trevrpc_quic:current_credentials(Credentials))
         | trevrpc_socket:user_timeout(maps:get(user_timeout, Opts, infinity))
     ],
     case ssl:listen(maps:get(port, Opts, 0), Listen) of
         {ok, Socket} ->
             process_flag(trap_exit, true),
             Limits = {maps:get(handshake_timeout, Opts), maps:get(max_handshakes, Opts)},
-            Acceptor = proc_lib:spawn_link(fun() -> accept_loop(Socket, Accept, Limits, 0) end),
+            Handshake = {Credentials, Accept},
+            Acceptor = proc_lib:spawn_link(fun() -> accept_loop(Socket, Handshake, Limits, 0) end),
             Parent ! {self(), {ok, self()}},
             loop(Socket, Acceptor);
         {error, _} = Error ->
@@ -110,6 +106,15 @@ loop(Socket, Acceptor) ->
             exit(Reason)
     end.
 
+certs_keys(#{cert := Cert, key := Key} = Credentials) ->
+    KeyType = element(1, Key),
+    {certs_keys, [
+        #{
+            cert => [Cert | maps:get(cert_chain, Credentials, [])],
+            key => {KeyType, public_key:der_encode(KeyType, Key)}
+        }
+    ]}.
+
 port_of(Socket) ->
     case ssl:sockname(Socket) of
         {ok, {_Ip, Port}} -> {ok, Port};
@@ -117,14 +122,14 @@ port_of(Socket) ->
     end.
 
 %% InFlight counts the handshake processes alive, each monitored.
-accept_loop(Listen, Accept, {_Timeout, Max} = Limits, InFlight) when InFlight >= Max ->
+accept_loop(Listen, Handshake, {_Timeout, Max} = Limits, InFlight) when InFlight >= Max ->
     receive
-        {'DOWN', _, process, _, _} -> accept_loop(Listen, Accept, Limits, InFlight - 1)
+        {'DOWN', _, process, _, _} -> accept_loop(Listen, Handshake, Limits, InFlight - 1)
     end;
-accept_loop(Listen, Accept, {Timeout, _Max} = Limits, InFlight) ->
+accept_loop(Listen, Handshake, {Timeout, _Max} = Limits, InFlight) ->
     case ssl:transport_accept(Listen) of
         {ok, Socket} ->
-            {Pid, _Monitor} = spawn_monitor(fun() -> handshake(Socket, Accept, Timeout) end),
+            {Pid, _Monitor} = spawn_monitor(fun() -> handshake(Socket, Handshake, Timeout) end),
             _ =
                 case ssl:controlling_process(Socket, Pid) of
                     ok ->
@@ -133,11 +138,11 @@ accept_loop(Listen, Accept, {Timeout, _Max} = Limits, InFlight) ->
                         exit(Pid, kill),
                         ssl:close(Socket)
                 end,
-            accept_loop(Listen, Accept, Limits, finished(InFlight + 1));
+            accept_loop(Listen, Handshake, Limits, finished(InFlight + 1));
         {error, closed} ->
             ok;
         {error, _Reason} ->
-            accept_loop(Listen, Accept, Limits, finished(InFlight))
+            accept_loop(Listen, Handshake, Limits, finished(InFlight))
     end.
 
 %% Counts off the handshakes that ended.
@@ -147,17 +152,17 @@ finished(InFlight) ->
     after 0 -> InFlight
     end.
 
-handshake(Socket, Accept, Timeout) ->
+handshake(Socket, Handshake, Timeout) ->
     receive
-        go -> handshake_owned(Socket, Accept, Timeout)
+        go -> handshake_owned(Socket, Handshake, Timeout)
     after Timeout ->
         %% The acceptor never handed the socket over.
         ok
     end.
 
-handshake_owned(Socket, Accept, Timeout) ->
+handshake_owned(Socket, {Credentials, Accept}, Timeout) ->
     Peer = peer(Socket),
-    case ssl:handshake(Socket, Timeout) of
+    case tls_handshake(Socket, Credentials, Timeout) of
         {ok, Tls} ->
             Qmux = trevrpc:qmux_alpn(),
             Protocol =
@@ -191,6 +196,17 @@ handshake_owned(Socket, Accept, Timeout) ->
             _ = ssl:close(Socket),
             ok
     end.
+
+%% Credentials that rotate supply the certificate of each handshake, in
+%% place of the one the socket listened with.
+tls_handshake(Socket, Credentials, Timeout) when is_function(Credentials, 0) ->
+    try certs_keys(Credentials()) of
+        CertsKeys -> ssl:handshake(Socket, [CertsKeys], Timeout)
+    catch
+        exit:Reason -> {error, {no_certificate, Reason}}
+    end;
+tls_handshake(Socket, _Credentials, Timeout) ->
+    ssl:handshake(Socket, Timeout).
 
 name(qmux) -> "QMux";
 name(h2) -> "HTTP/2";

@@ -14,6 +14,8 @@
 
 -export([
     credentials/1,
+    current_credentials/1,
+    static_credentials/1,
     read_certificates/1,
     stream_window/1,
     connection_window/2,
@@ -21,6 +23,17 @@
     listeners/1,
     qmux_parameters/4
 ]).
+
+-export_type([credentials/0, certificate/0]).
+
+%% A certificate, its chain and its key, as erlang_quic takes them.
+-type certificate() :: #{
+    cert := public_key:der_encoded(), key := term(), cert_chain := [public_key:der_encoded()]
+}.
+
+%% The certificate every handshake presents, or what returns the one each
+%% handshake presents, for one that rotates.
+-type credentials() :: certificate() | fun(() -> certificate()).
 
 -define(MAX_CONNECTION_WINDOW, 16777216).
 -define(MAX_FRAME_HEADER, 16).
@@ -39,8 +52,19 @@
 %% @doc The certificate, chain and key for TLS, from `cert', `cert_chain'
 %% and `key' (DER certificates and a decoded key), or from `certfile' and
 %% `keyfile' (PEM files; the certificate file may hold the chain after the
-%% certificate).
--spec credentials(map()) -> {ok, map()} | {error, term()}.
+%% certificate), or from a `development_certificate', which excludes the
+%% others, as the hashes it publishes would not match another certificate.
+-spec credentials(map()) -> {ok, credentials()} | {error, term()}.
+credentials(#{development_certificate := Certificate} = Opts) ->
+    Others = maps:with([cert, cert_chain, key, certfile, keyfile], Opts),
+    Current = fun() -> trevrpc_dev_certificate:credentials(Certificate) end,
+    %% One that is not running fails the start rather than every handshake.
+    try (is_pid(Certificate) orelse is_atom(Certificate)) andalso Current() of
+        #{} when map_size(Others) =:= 0 -> {ok, Current};
+        _ -> {error, {invalid_option, development_certificate}}
+    catch
+        exit:_ -> {error, {invalid_option, development_certificate}}
+    end;
 credentials(#{cert := Cert, key := Key} = Opts) ->
     {ok, #{cert => Cert, key => Key, cert_chain => maps:get(cert_chain, Opts, [])}};
 credentials(#{certfile := CertFile, keyfile := KeyFile}) ->
@@ -51,6 +75,17 @@ credentials(#{certfile := CertFile, keyfile := KeyFile}) ->
     end;
 credentials(_Opts) ->
     {error, no_certificate}.
+
+%% @doc The certificate a handshake presents now.
+-spec current_credentials(credentials()) -> certificate().
+current_credentials(Credentials) when is_function(Credentials, 0) -> Credentials();
+current_credentials(Credentials) -> Credentials.
+
+%% @doc The certificate every handshake presents, or none when each one
+%% asks for its own.
+-spec static_credentials(credentials()) -> certificate() | #{}.
+static_credentials(Credentials) when is_function(Credentials, 0) -> #{};
+static_credentials(Credentials) -> Credentials.
 
 %% @doc The certificates of a PEM file, in order.
 -spec read_certificates(file:filename_all()) ->

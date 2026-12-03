@@ -5,6 +5,7 @@
 
 -export([run_tests/0]).
 -export([credentials/0, remove/1, sleep/1, register_self/1, is_alive/1, monitor/1, wait_down/2]).
+-export([write_temporary/1]).
 -export([quietly/1]).
 -export([inbox/0, send/2, receive_within/1]).
 -export([http_exchange/6, http_status_for/4, http_unfinished/3, http_upload_in_two/5]).
@@ -17,17 +18,29 @@ run_tests() ->
         error -> erlang:halt(1)
     end.
 
+%% `Contents' in a file of a new directory: the file's path and the
+%% directory's.
+write_temporary(Contents) ->
+    Dir = temporary_directory(),
+    File = filename:join(Dir, "file"),
+    ok = file:write_file(File, Contents),
+    {list_to_binary(File), list_to_binary(Dir)}.
+
+temporary_directory() ->
+    Dir = filename:join(
+        os:getenv("TMPDIR", "/tmp"),
+        "trevrpc_test_" ++ integer_to_list(erlang:unique_integer([positive]))
+    ),
+    ok = filelib:ensure_path(Dir),
+    Dir.
+
 %% The certificate's and key's files, and the directory that holds them.
 credentials() ->
     San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
     #{cert := Cert, key := Key} = public_key:pkix_test_root_cert("localhost", [
         {key, {namedCurve, secp256r1}}, {digest, sha256}, {extensions, [San]}
     ]),
-    Dir = filename:join(
-        os:getenv("TMPDIR", "/tmp"),
-        "trevrpc_test_" ++ integer_to_list(erlang:unique_integer([positive]))
-    ),
-    ok = filelib:ensure_path(Dir),
+    Dir = temporary_directory(),
     CertFile = filename:join(Dir, "cert.pem"),
     KeyFile = filename:join(Dir, "key.pem"),
     ok = file:write_file(CertFile, public_key:pem_encode([{'Certificate', Cert, not_encrypted}])),

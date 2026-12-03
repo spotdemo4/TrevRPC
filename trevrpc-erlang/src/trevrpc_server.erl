@@ -37,6 +37,19 @@
 %% setting a fallback serves those HTTP versions even with both off. HTTP/2
 %% and HTTP/1.1 responses advertise HTTP/3 through `Alt-Svc'.
 %%
+%% With `development_certificate => Certificate' (see {@link
+%% trevrpc_dev_certificate}), the server presents that rotating self-signed
+%% certificate over QUIC and TCP, in place of `cert' or `certfile', which it
+%% excludes, as the hashes it publishes would not match another
+%% certificate. It answers `GET' and `HEAD' requests for its HTTP path
+%% followed by `/certificate-hashes' with the certificate's hashes as JSON,
+%% over every HTTP version it speaks, for the JavaScript client's
+%% `fetchServerCertificateHashes' option. That path is claimed whenever the
+%% server speaks HTTP: without a development certificate it answers `404',
+%% which tells the client that the browser trusts the certificate already,
+%% instead of passing the request to the fallback. Both responses allow any
+%% origin to read them.
+%%
 %% An HTTP request whose host is another name than the TLS server name (SNI)
 %% its client sent for the connection is answered `421 Misdirected Request',
 %% over every HTTP version and whatever its path, before admission, RPCs,
@@ -46,7 +59,8 @@
 %% by SNI then sends to the right server. The port, a trailing dot and case
 %% do not count, and a connection without SNI, as a client opens to an IP
 %% address, or a request for an IP address is always served; an SNI that
-%% is an IP address counts as none. Each `421' is logged at debug level.
+%% is an IP address counts as none. Each `421' is logged at debug level,
+%% and comes before the certificate hashes too.
 %% `misdirected_request_check => false' serves every host, as a server
 %% whose clients reach it through a proxy that terminates TLS and sends a
 %% server name of its own needs.
@@ -235,6 +249,7 @@
     key => term(),
     certfile => file:filename_all(),
     keyfile => file:filename_all(),
+    development_certificate => trevrpc_dev_certificate:certificate(),
     tcp => boolean(),
     tcp_port => inet:port_number(),
     tls_handshake_timeout => pos_integer(),
@@ -315,6 +330,9 @@
     http_path := binary() | undefined,
     %% The handler of the requests TrevRPC does not claim.
     fallback := trevrpc_http_request:handler() | undefined,
+    %% The path of the development certificate's hashes, which TrevRPC
+    %% claims whenever it serves HTTP, and the certificate, if any.
+    certificate_hashes := {binary(), trevrpc_dev_certificate:certificate() | undefined},
     %% The `Alt-Svc' value HTTP/2 and HTTP/1.1 responses advertise HTTP/3
     %% with, while HTTP/2 is served.
     alt_svc := binary() | undefined,
@@ -578,7 +596,7 @@ listen(Opts, Credentials, Compression, Validators) ->
             4 * Streams,
             maps:get(connection_idle_timeout, Opts, 30000)
         ),
-        Credentials
+        trevrpc_quic:static_credentials(Credentials)
     ),
     QuicOpts = maps:merge(
         maps:merge(
@@ -675,6 +693,11 @@ webtransport_quic(#{webtransport := _}) ->
 %% HTTP, WebTransport or the fallback, a connection that negotiated `h3' is
 %% HTTP/3, whose `quic_h3' process the owner hands the connection to in the
 %% ALPN hook, which runs in the connection's process.
+quic_handlers(Start, Credentials, #{
+    http := undefined, webtransport := undefined, fallback := undefined
+}) when is_function(Credentials, 0) ->
+    %% Each handshake presents the certificate of its time.
+    #{connection_handler => Start, sni_callback => fun(_ServerName) -> {ok, Credentials()} end};
 quic_handlers(Start, _Credentials, #{
     http := undefined, webtransport := undefined, fallback := undefined
 }) ->
@@ -696,7 +719,7 @@ quic_handlers(Start, Credentials, Config) ->
         %% presents the server's certificate as without it.
         sni_callback => fun(ServerName) ->
             _ = put(?SERVER_NAME_KEY, ServerName),
-            {ok, Credentials}
+            {ok, trevrpc_quic:current_credentials(Credentials)}
         end,
         alpn_handler => fun
             (Conn, ?H3, Owner) ->
@@ -818,6 +841,10 @@ config(Opts, Compression, Validators) ->
                 #{} -> undefined
             end,
         fallback => maps:get(http_fallback, Opts, undefined),
+        certificate_hashes => {
+            trevrpc_dev_certificate:hashes_path(maps:get(http_path, Opts, ?HTTP_PATH)),
+            maps:get(development_certificate, Opts, undefined)
+        },
         alt_svc => undefined,
         idle_timeout => maps:get(connection_idle_timeout, Opts, 30000),
         h1 => h1_options(Opts),

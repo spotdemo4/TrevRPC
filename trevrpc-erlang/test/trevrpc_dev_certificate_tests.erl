@@ -1,0 +1,545 @@
+%% The development certificate: its rotation, what it certifies, the hashes
+%% a server publishes over HTTP/3, HTTP/2 and HTTP/1.1, and a server that
+%% presents it over QUIC and TCP to clients that trust its PEM. The cases
+%% mirror the Go and Rust development certificate tests.
+-module(trevrpc_dev_certificate_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+%% The certificate records, whose fields public_key leaves untyped.
+-compile(nowarn_untyped_record).
+-include_lib("public_key/include/public_key.hrl").
+
+-import(trevrpc_test_http, [close/1, exchange/3, request/3, header/2]).
+
+-define(UNARY, <<"/test.Echo/Unary">>).
+-define(DAY, 86400).
+-define(PERIOD, (6 * ?DAY)).
+%% The test clock's start, in seconds of system time.
+-define(START, (20000 * ?DAY)).
+-define(HASHES, <<"/trevrpc/certificate-hashes">>).
+
+%%% Rotation
+
+%% A development certificate whose clock the test sets: it reads the
+%% atomics ref `Clock'.
+start_at(Opts) ->
+    Clock = atomics:new(1, [{signed, true}]),
+    ok = atomics:put(Clock, 1, ?START),
+    {ok, Certificate} = trevrpc_dev_certificate:start_link(Opts#{
+        clock => fun() -> atomics:get(Clock, 1) end
+    }),
+    {Certificate, Clock}.
+
+presented_hash(Certificate) ->
+    #{cert := Der} = trevrpc_dev_certificate:credentials(Certificate),
+    crypto:hash(sha256, Der).
+
+rotates_to_the_advertised_next_certificate_test() ->
+    {Certificate, Clock} = start_at(#{}),
+    [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+    ?assertNotEqual(Current, Next),
+    ?assertEqual(Current, presented_hash(Certificate)),
+
+    ok = atomics:put(Clock, 1, ?START + ?PERIOD - 1),
+    ?assertEqual(Current, presented_hash(Certificate)),
+
+    ok = atomics:put(Clock, 1, ?START + ?PERIOD),
+    ?assertEqual(Next, presented_hash(Certificate)),
+    [Second, Third] = trevrpc_dev_certificate:hashes(Certificate),
+    ?assertEqual(Next, Second),
+    ?assertNotEqual(Current, Third),
+    ?assertNotEqual(Next, Third),
+    ok = trevrpc_dev_certificate:stop(Certificate).
+
+starts_afresh_after_both_periods_test() ->
+    {Certificate, Clock} = start_at(#{}),
+    [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+    ok = atomics:put(Clock, 1, ?START + 3 * ?PERIOD),
+    Hash = presented_hash(Certificate),
+    ?assertNotEqual(Current, Hash),
+    ?assertNotEqual(Next, Hash),
+    %% Presented from the clock's time for a period.
+    ok = atomics:put(Clock, 1, ?START + 4 * ?PERIOD - 1),
+    ?assertEqual(Hash, presented_hash(Certificate)),
+    ok = atomics:put(Clock, 1, ?START + 4 * ?PERIOD),
+    ?assertNotEqual(Hash, presented_hash(Certificate)),
+    ok = trevrpc_dev_certificate:stop(Certificate).
+
+%% Each certificate is valid from an hour before it is first presented, for
+%% 13 days: within the 14 days browsers allow, and for a week after the
+%% next one replaces it.
+validity_test() ->
+    {Certificate, Clock} = start_at(#{}),
+    {NotBefore, NotAfter} = validity(Certificate),
+    ?assertEqual(?START - 3600, NotBefore),
+    ?assertEqual(13 * ?DAY, NotAfter - NotBefore),
+    ?assert(NotAfter - NotBefore =< 14 * ?DAY),
+    ?assert(?START + ?PERIOD < NotAfter),
+    ok = atomics:put(Clock, 1, ?START + ?PERIOD),
+    ?assertEqual(
+        {?START + ?PERIOD - 3600, ?START + ?PERIOD - 3600 + 13 * ?DAY}, validity(Certificate)
+    ),
+    ok = trevrpc_dev_certificate:stop(Certificate).
+
+%% Dates from 2050 are GeneralizedTime (RFC 5280 Section 4.1.2.5).
+validity_after_2049_test() ->
+    Start = calendar:datetime_to_gregorian_seconds({{2050, 1, 1}, {0, 0, 0}}) - 62167219200,
+    {ok, Certificate} = trevrpc_dev_certificate:start_link(#{clock => fun() -> Start end}),
+    #{cert := Der} = trevrpc_dev_certificate:credentials(Certificate),
+    #'OTPTBSCertificate'{validity = #'Validity'{notBefore = NotBefore, notAfter = NotAfter}} = tbs(
+        Der
+    ),
+    ?assertEqual({utcTime, "491231230000Z"}, NotBefore),
+    ?assertEqual({generalTime, "20500113230000Z"}, NotAfter),
+    ok = trevrpc_dev_certificate:stop(Certificate).
+
+validity(Certificate) ->
+    #{cert := Der} = trevrpc_dev_certificate:credentials(Certificate),
+    #'OTPTBSCertificate'{validity = #'Validity'{notBefore = NotBefore, notAfter = NotAfter}} = tbs(
+        Der
+    ),
+    {seconds(NotBefore), seconds(NotAfter)}.
+
+seconds(Time) ->
+    pubkey_cert:time_str_2_gregorian_sec(Time) - 62167219200.
+
+%%% What it certifies
+
+%% A self-signed ECDSA P-256 server certificate for the default names, with
+%% no subject and no CA rights, as Go and Rust generate.
+defaults_test() ->
+    {ok, Certificate} = trevrpc_dev_certificate:start_link(),
+    #{cert := Der, key := Key, cert_chain := []} = trevrpc_dev_certificate:credentials(Certificate),
+    ?assertMatch(#'ECPrivateKey'{parameters = {namedCurve, ?secp256r1}}, Key),
+    ?assert(public_key:pkix_is_self_signed(Der)),
+    ?assertEqual(
+        [{dNSName, "localhost"}, {iPAddress, <<127, 0, 0, 1>>}, {iPAddress, <<1:128>>}],
+        extension(Der, ?'id-ce-subjectAltName')
+    ),
+    ?assertEqual([digitalSignature], extension(Der, ?'id-ce-keyUsage')),
+    ?assertEqual([?'id-kp-serverAuth'], extension(Der, ?'id-ce-extKeyUsage')),
+    ?assertEqual(undefined, extension(Der, ?'id-ce-basicConstraints')),
+    ?assertMatch(#'OTPTBSCertificate'{subject = {rdnSequence, []}}, tbs(Der)),
+    ?assert(public_key:pkix_verify_hostname(Der, [{dns_id, "localhost"}])),
+    ?assert(public_key:pkix_verify_hostname(Der, [{ip, {127, 0, 0, 1}}])),
+    ?assert(public_key:pkix_verify_hostname(Der, [{ip, {0, 0, 0, 0, 0, 0, 0, 1}}])),
+    ?assertNot(public_key:pkix_verify_hostname(Der, [{dns_id, "example.com"}])),
+    ok = trevrpc_dev_certificate:stop(Certificate).
+
+%% Names that parse as IP addresses become IP address names, and the
+%% defaults stand in for none.
+hosts_test() ->
+    {ok, Certificate} = trevrpc_dev_certificate:start_link(#{
+        hosts => [<<"dev.example">>, "192.0.2.1", "2001:db8::2"]
+    }),
+    #{cert := Der} = trevrpc_dev_certificate:credentials(Certificate),
+    ?assertEqual(
+        [
+            {dNSName, "dev.example"},
+            {iPAddress, <<192, 0, 2, 1>>},
+            {iPAddress, <<16#20010db8:32, 2:96>>}
+        ],
+        extension(Der, ?'id-ce-subjectAltName')
+    ),
+    ok = trevrpc_dev_certificate:stop(Certificate),
+    {ok, Defaults} = trevrpc_dev_certificate:start_link(#{hosts => []}),
+    #{cert := DefaultDer} = trevrpc_dev_certificate:credentials(Defaults),
+    ?assertMatch([{dNSName, "localhost"} | _], extension(DefaultDer, ?'id-ce-subjectAltName')),
+    ok = trevrpc_dev_certificate:stop(Defaults).
+
+%% The PEM holds the current and the next certificate, whose hashes are the
+%% published ones.
+pem_test() ->
+    {ok, Certificate} = trevrpc_dev_certificate:start_link(),
+    Ders = [Der || {'Certificate', Der, not_encrypted} <- pem_decode(Certificate)],
+    ?assertEqual(
+        trevrpc_dev_certificate:hashes(Certificate), [crypto:hash(sha256, Der) || Der <- Ders]
+    ),
+    ok = trevrpc_dev_certificate:stop(Certificate).
+
+registered_name_test() ->
+    {ok, Pid} = trevrpc_dev_certificate:start_link(#{name => trevrpc_dev_certificate_test}),
+    ?assertEqual(
+        trevrpc_dev_certificate:hashes(Pid),
+        trevrpc_dev_certificate:hashes(trevrpc_dev_certificate_test)
+    ),
+    ok = trevrpc_dev_certificate:stop(trevrpc_dev_certificate_test).
+
+invalid_options_test() ->
+    ?assertEqual(
+        {error, {invalid_option, hosts}},
+        trevrpc_dev_certificate:start_link(#{hosts => "localhost"})
+    ),
+    ?assertEqual(
+        {error, {invalid_option, hosts}}, trevrpc_dev_certificate:start_link(#{hosts => [42]})
+    ),
+    ?assertEqual(
+        {error, {invalid_option, hosts}}, trevrpc_dev_certificate:start_link(#{hosts => [""]})
+    ),
+    ?assertEqual(
+        {error, {invalid_option, name}}, trevrpc_dev_certificate:start_link(#{name => "name"})
+    ),
+    ?assertEqual(
+        {error, {invalid_option, port}}, trevrpc_dev_certificate:start_link(#{port => 1})
+    ),
+    ?assertEqual(
+        {error, {invalid_option, options}}, trevrpc_dev_certificate:start_link([])
+    ).
+
+tbs(Der) ->
+    #'OTPCertificate'{tbsCertificate = Tbs} = public_key:pkix_decode_cert(Der, otp),
+    Tbs.
+
+extension(Der, Id) ->
+    #'OTPTBSCertificate'{extensions = Extensions} = tbs(Der),
+    case lists:keyfind(Id, #'Extension'.extnID, Extensions) of
+        #'Extension'{extnValue = Value} -> Value;
+        false -> undefined
+    end.
+
+pem_decode(Certificate) ->
+    public_key:pem_decode(trevrpc_dev_certificate:pem(Certificate)).
+
+%%% Hashes
+
+hashes_json_test() ->
+    {ok, Certificate} = trevrpc_dev_certificate:start_link(),
+    [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+    {200, Headers, Body} = trevrpc_dev_certificate:hashes_response(Certificate, <<"GET">>),
+    ?assertEqual(<<"application/json">>, header(<<"content-type">>, Headers)),
+    ?assertEqual(<<"no-store">>, header(<<"cache-control">>, Headers)),
+    ?assertEqual(<<"*">>, header(<<"access-control-allow-origin">>, Headers)),
+    ?assertEqual(hashes_json(Current, Next), Body),
+    ?assertMatch(
+        {200, [_ | _], <<>>}, trevrpc_dev_certificate:hashes_response(Certificate, <<"HEAD">>)
+    ),
+    {405, Refused, _} = trevrpc_dev_certificate:hashes_response(Certificate, <<"POST">>),
+    ?assertEqual(<<"GET, HEAD">>, header(<<"allow">>, Refused)),
+    ?assertEqual(<<"*">>, header(<<"access-control-allow-origin">>, Refused)),
+    ok = trevrpc_dev_certificate:stop(Certificate),
+    %% One that is gone cannot answer.
+    ?assertMatch({500, _, _}, trevrpc_dev_certificate:hashes_response(Certificate, <<"GET">>)).
+
+hashes_path_test() ->
+    ?assertEqual(?HASHES, trevrpc_dev_certificate:hashes_path(<<"/trevrpc">>)),
+    ?assertEqual(?HASHES, trevrpc_dev_certificate:hashes_path(<<"/trevrpc/">>)),
+    ?assertEqual(<<"/certificate-hashes">>, trevrpc_dev_certificate:hashes_path(<<"/">>)).
+
+hashes_json(Current, Next) ->
+    iolist_to_binary([
+        <<"[{\"algorithm\":\"sha-256\",\"value\":\"">>,
+        binary:encode_hex(Current, lowercase),
+        <<"\"},{\"algorithm\":\"sha-256\",\"value\":\"">>,
+        binary:encode_hex(Next, lowercase),
+        <<"\"}]">>
+    ]).
+
+%%% A server that presents it
+
+server_test_() ->
+    {setup, fun setup/0, fun cleanup/1, fun(Env) ->
+        [
+            {"calls over native QUIC trust the PEM", fun() -> call_test(quic, Env) end},
+            {"calls over QMux over TLS trust the PEM", fun() -> call_test(tcp, Env) end},
+            {"each handshake presents the certificate of its time", fun() ->
+                rotation_test(Env)
+            end}
+        ] ++
+            [
+                {
+                    lists:flatten(io_lib:format("~s over ~s", [Name, Version])),
+                    fun() -> Test(Version, Env) end
+                }
+             || {Name, Test} <- [
+                    {"the hashes are published", fun published_test/2},
+                    {"the hashes path is claimed without a certificate", fun not_found_test/2},
+                    {"a fallback alone publishes the hashes", fun fallback_only_test/2},
+                    {"a fallback handler publishes the hashes", fun handler_test/2},
+                    {"a request for another name than the connection's gets 421",
+                        fun misdirected_test/2}
+                ],
+                Version <- [h3, h2, h1]
+            ] ++
+            [
+                {"it excludes other certificates", fun() -> exclusive_test(Env) end},
+                {"it must be running", fun() -> not_running_test(Env) end},
+                {"one that stopped fails handshakes, not the server", fun() ->
+                    stopped_test(Env)
+                end}
+            ]
+    end}.
+
+setup() ->
+    {ok, _} = application:ensure_all_started(trevrpc),
+    {ok, _} = application:ensure_all_started(h1),
+    logger:set_primary_config(level, none),
+    %% Not linked to the process eunit's setup runs in.
+    {ok, Certificate} = trevrpc_dev_certificate:start(),
+    #{certificate => Certificate}.
+
+cleanup(#{certificate := Certificate}) ->
+    ok = trevrpc_dev_certificate:stop(Certificate),
+    logger:set_primary_config(level, notice).
+
+start_server(Opts) ->
+    {ok, Server} = trevrpc_server:start(
+        maps:merge(
+            #{
+                ip => {127, 0, 0, 1},
+                routes => #{
+                    ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
+                },
+                http_fallback => fun(Req) ->
+                    trevrpc_http_request:reply(Req, 200, [], <<"fallback">>)
+                end
+            },
+            Opts
+        )
+    ),
+    Server.
+
+call_test(Transport, #{certificate := Certificate}) ->
+    Server = start_server(#{development_certificate => Certificate, webtransport => true}),
+    {ok, Port} = trevrpc_server:port(Server),
+    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
+    CaCerts = [Der || {'Certificate', Der, not_encrypted} <- pem_decode(Certificate)],
+    Hosts = [{{127, 0, 0, 1}, #{}}, {{127, 0, 0, 1}, #{server_name => "localhost"}}],
+    try
+        lists:foreach(
+            fun({Host, Extra}) ->
+                {ok, Channel} = trevrpc_channel:start(Extra#{
+                    host => Host,
+                    port => Port,
+                    tcp_port => TcpPort,
+                    transport => Transport,
+                    cacerts => CaCerts
+                }),
+                try
+                    ?assertEqual(ok, trevrpc_channel:wait_until_ready(Channel, 10000)),
+                    ?assertMatch(
+                        {ok, <<"hello">>, _},
+                        trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => 10000})
+                    )
+                after
+                    trevrpc_channel:close(Channel)
+                end
+            end,
+            Hosts
+        )
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+rotation_test(_Env) ->
+    {Certificate, Clock} = start_at(#{}),
+    %% One that serves HTTP, whose SNI hook also keeps the server name, and
+    %% one that serves native QUIC only.
+    Http = start_server(#{development_certificate => Certificate}),
+    {ok, Native} = trevrpc_server:start(#{
+        ip => {127, 0, 0, 1},
+        development_certificate => Certificate,
+        tcp => false,
+        routes => #{}
+    }),
+    {ok, HttpPort} = trevrpc_server:port(Http),
+    {ok, TcpPort} = trevrpc_server:tcp_port(Http),
+    {ok, NativePort} = trevrpc_server:port(Native),
+    try
+        [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+        ?assertEqual(Current, quic_hash(HttpPort)),
+        ?assertEqual(Current, quic_hash(NativePort)),
+        ?assertEqual(Current, tcp_hash(TcpPort)),
+        ok = atomics:add(Clock, 1, ?PERIOD),
+        ?assertEqual(Next, quic_hash(HttpPort)),
+        ?assertEqual(Next, quic_hash(NativePort)),
+        ?assertEqual(Next, tcp_hash(TcpPort))
+    after
+        trevrpc_server:stop(Http),
+        trevrpc_server:stop(Native),
+        trevrpc_dev_certificate:stop(Certificate)
+    end.
+
+%% The hash of the certificate a handshake over QUIC or TCP presents.
+quic_hash(Port) ->
+    {ok, Conn} = quic:connect(
+        "127.0.0.1", Port, #{verify => false, alpn => [trevrpc:alpn()]}, self()
+    ),
+    receive
+        {quic, Conn, {connected, _}} -> ok
+    after 10000 -> error(not_connected)
+    end,
+    {ok, Der} = quic:peercert(Conn),
+    quic:close(Conn),
+    crypto:hash(sha256, Der).
+
+tcp_hash(Port) ->
+    {ok, Socket} = ssl:connect(
+        {127, 0, 0, 1},
+        Port,
+        [{verify, verify_none}, {alpn_advertised_protocols, [trevrpc:qmux_alpn()]}],
+        10000
+    ),
+    {ok, Der} = ssl:peercert(Socket),
+    ssl:close(Socket),
+    crypto:hash(sha256, Der).
+
+published_test(Version, #{certificate := Certificate}) ->
+    Server = start_server(#{
+        development_certificate => Certificate, http => true, http_path => <<"/api/rpc/">>
+    }),
+    try
+        Client = connect(Version, Server),
+        [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+        {200, Headers, Body} = exchange(
+            Client, request(<<"GET">>, <<"/api/rpc/certificate-hashes">>, []), <<>>
+        ),
+        ?assertEqual(hashes_json(Current, Next), Body),
+        ?assertEqual(<<"application/json">>, header(<<"content-type">>, Headers)),
+        ?assertEqual(<<"no-store">>, header(<<"cache-control">>, Headers)),
+        ?assertEqual(<<"*">>, header(<<"access-control-allow-origin">>, Headers)),
+        %% A query does not change the path.
+        ?assertMatch(
+            {200, _, Body},
+            exchange(Client, request(<<"GET">>, <<"/api/rpc/certificate-hashes?t=1">>, []), <<>>)
+        ),
+        {405, Refused, _} = exchange(
+            Client, request(<<"POST">>, <<"/api/rpc/certificate-hashes">>, []), <<"x">>
+        ),
+        ?assertEqual(<<"GET, HEAD">>, header(<<"allow">>, Refused)),
+        %% Other paths stay the fallback's.
+        ?assertMatch(
+            {200, _, <<"fallback">>},
+            exchange(Client, request(<<"GET">>, ?HASHES, []), <<>>)
+        ),
+        close(Client)
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+not_found_test(Version, #{certificate := Certificate}) ->
+    #{cert := Cert, key := Key} = trevrpc_dev_certificate:credentials(Certificate),
+    Server = start_server(#{cert => Cert, key => Key, webtransport => true}),
+    try
+        Client = connect(Version, Server),
+        {404, Headers, _} = exchange(Client, request(<<"GET">>, ?HASHES, []), <<>>),
+        ?assertEqual(<<"*">>, header(<<"access-control-allow-origin">>, Headers)),
+        close(Client)
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+%% A server that serves HTTP only for its fallback still claims the hashes
+%% path, under the default HTTP path.
+fallback_only_test(Version, #{certificate := Certificate}) ->
+    Server = start_server(#{development_certificate => Certificate}),
+    try
+        Client = connect(Version, Server),
+        [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+        {200, _, Body} = exchange(Client, request(<<"GET">>, ?HASHES, []), <<>>),
+        ?assertEqual(hashes_json(Current, Next), Body),
+        ?assertMatch(
+            {200, _, <<"fallback">>}, exchange(Client, request(<<"GET">>, <<"/trevrpc">>, []), <<>>)
+        ),
+        close(Client)
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+handler_test(Version, #{certificate := Certificate}) ->
+    #{cert := Cert, key := Key} = trevrpc_dev_certificate:credentials(Certificate),
+    Hashes = trevrpc_dev_certificate:handler(Certificate),
+    Server = start_server(#{
+        cert => Cert,
+        key => Key,
+        http_fallback => fun(Req) ->
+            case trevrpc_http_request:path(Req) of
+                <<"/hashes">> -> Hashes(Req);
+                _ -> trevrpc_http_request:reply(Req, 404, [], <<>>)
+            end
+        end
+    }),
+    try
+        Client = connect(Version, Server),
+        [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+        {200, Headers, Body} = exchange(Client, request(<<"GET">>, <<"/hashes">>, []), <<>>),
+        ?assertEqual(hashes_json(Current, Next), Body),
+        ?assertEqual(<<"*">>, header(<<"access-control-allow-origin">>, Headers)),
+        close(Client)
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+misdirected_test(Version, #{certificate := Certificate}) ->
+    Server = start_server(#{development_certificate => Certificate}),
+    try
+        {ok, Port} = port(Version, Server),
+        Client = trevrpc_test_http:connect(Version, Port, "localhost"),
+        Headers = [
+            {<<":method">>, <<"GET">>},
+            {<<":scheme">>, <<"https">>},
+            {<<":authority">>, <<"other.example">>},
+            {<<":path">>, ?HASHES}
+        ],
+        ?assertMatch({421, _, _}, exchange(Client, Headers, <<>>)),
+        close(Client)
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+exclusive_test(#{certificate := Certificate}) ->
+    #{cert := Cert, key := Key} = trevrpc_dev_certificate:credentials(Certificate),
+    Routes = #{},
+    lists:foreach(
+        fun(Others) ->
+            ?assertEqual(
+                {error, {invalid_option, development_certificate}},
+                trevrpc_server:start(Others#{
+                    development_certificate => Certificate, routes => Routes
+                })
+            )
+        end,
+        [#{cert => Cert, key => Key}, #{certfile => "cert.pem", keyfile => "key.pem"}]
+    ),
+    ?assertEqual(
+        {error, {invalid_option, development_certificate}},
+        trevrpc_server:start(#{development_certificate => "certificate", routes => Routes})
+    ).
+
+not_running_test(_Env) ->
+    {Certificate, _Clock} = start_at(#{}),
+    ok = trevrpc_dev_certificate:stop(Certificate),
+    ?assertEqual(
+        {error, {invalid_option, development_certificate}},
+        trevrpc_server:start(#{development_certificate => Certificate, routes => #{}})
+    ).
+
+stopped_test(_Env) ->
+    {ok, Certificate} = trevrpc_dev_certificate:start(),
+    Server = start_server(#{development_certificate => Certificate}),
+    {ok, Port} = trevrpc_server:port(Server),
+    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
+    try
+        ok = trevrpc_dev_certificate:stop(Certificate),
+        ?assertMatch(
+            {error, _},
+            ssl:connect({127, 0, 0, 1}, TcpPort, [{verify, verify_none}], 10000)
+        ),
+        {ok, Conn} = quic:connect(
+            "127.0.0.1", Port, #{verify => false, alpn => [trevrpc:alpn()]}, self()
+        ),
+        receive
+            {quic, Conn, {connected, _}} -> error(connected);
+            {quic, Conn, {closed, _}} -> ok
+        after 10000 -> error(not_closed)
+        end,
+        ?assertMatch({ok, Port}, trevrpc_server:port(Server))
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+connect(Version, Server) ->
+    {ok, Port} = port(Version, Server),
+    trevrpc_test_http:connect(Version, Port).
+
+port(h3, Server) -> trevrpc_server:port(Server);
+port(_Version, Server) -> trevrpc_server:tcp_port(Server).

@@ -8,6 +8,7 @@
 -export([send/2, close_send/1, recv/1, recv_within/2, close_and_recv/1, headers/1, cancel/1]).
 -export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
+-export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
 -export([http_reply/4, http_stream_reply/3, http_stream_body/3]).
@@ -45,12 +46,12 @@
 -type validator() :: fun((binary()) -> option(fun((term(), binary()) -> result(nil)))).
 -type kind() :: unary | server_streaming | client_streaming | bidirectional_streaming.
 -type server_config() ::
-    {config, inet:port_number(), binary(), binary(), [{binary(), trevrpc_server:route()}],
-        boolean(), option(inet:port_number()), boolean(), boolean(), [binary()],
-        option(trevrpc_http_request:handler()), boolean(), option(pos_integer()),
-        option(pos_integer()), option(pos_integer()), option(non_neg_integer()),
-        option(pos_integer()), option(validator()), option(gleam_authorizer()),
-        [trevrpc_server:interceptor()], boolean()}.
+    {config, inet:port_number(), binary(), binary(), option(pid()),
+        [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()), boolean(),
+        boolean(), [binary()], option(trevrpc_http_request:handler()), boolean(),
+        option(pos_integer()), option(pos_integer()), option(pos_integer()),
+        option(non_neg_integer()), option(pos_integer()), option(validator()),
+        option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() :: {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata()}.
 -type finished() :: {finished, binary(), binary(), binary(), status(), non_neg_integer()}.
@@ -240,20 +241,30 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 
 -spec start(server_config()) -> {ok, pid()} | {error, binary()}.
 start(
-    {config, Port, CertFile, KeyFile, Routes, Tcp, TcpPort, Http, WebTransport, Origins, Fallback,
-        MisdirectedCheck, MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle, Validator,
-        Authorizer, Interceptors, Telemetry}
+    {config, Port, CertFile, KeyFile, DevCertificate, Routes, Tcp, TcpPort, Http, WebTransport,
+        Origins, Fallback, MisdirectedCheck, MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle,
+        Validator, Authorizer, Interceptors, Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
+    Credentials =
+        case DevCertificate of
+            none ->
+                {ok, #{certfile => CertFile, keyfile => KeyFile}};
+            {some, Certificate} when CertFile =:= <<>>, KeyFile =:= <<>> ->
+                {ok, #{development_certificate => Certificate}};
+            {some, _} ->
+                {error, <<"cert_file and key_file must be empty with a development certificate">>}
+        end,
     case [Path || {Path, _} <- Routes] -- lists:usort([Path || {Path, _} <- Routes]) of
         _ when Invalid =/= [] ->
             {error, <<"not an origin: ", (hd(Invalid))/binary>>};
+        _ when element(1, Credentials) =:= error ->
+            Credentials;
         [] ->
+            {ok, CredentialOpts} = Credentials,
             Opts = options(
-                #{
+                CredentialOpts#{
                     port => Port,
-                    certfile => CertFile,
-                    keyfile => KeyFile,
                     routes => maps:from_list(Routes),
                     tcp => Tcp,
                     http => Http,
@@ -345,6 +356,32 @@ rate_limit_start({options, Policies, Default, Key, Ipv6Prefix, MaxBuckets}) ->
 
 rate_policy({policy, Requests, Window}) ->
     #{requests => Requests, window => Window}.
+
+%%% Development certificates
+
+-spec dev_certificate_start([binary()]) -> {ok, pid()} | {error, binary()}.
+dev_certificate_start(Hosts) ->
+    case trevrpc_dev_certificate:start_link(#{hosts => Hosts}) of
+        {ok, Certificate} -> {ok, Certificate};
+        {error, Reason} -> {error, format(Reason)};
+        ignore -> {error, <<"ignore">>}
+    end.
+
+-spec dev_certificate_handler(pid()) -> fun((trevrpc_http_request:req()) -> nil).
+dev_certificate_handler(Certificate) ->
+    Handler = trevrpc_dev_certificate:handler(Certificate),
+    fun(Req) ->
+        _ = Handler(Req),
+        nil
+    end.
+
+-spec dev_certificate_stop(pid()) -> nil.
+dev_certificate_stop(Certificate) ->
+    try trevrpc_dev_certificate:stop(Certificate) of
+        ok -> nil
+    catch
+        exit:_ -> nil
+    end.
 
 -spec rate_limit_interceptor(pid()) -> trevrpc_server:interceptor().
 rate_limit_interceptor(Limiter) ->

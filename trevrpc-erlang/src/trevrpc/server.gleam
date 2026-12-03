@@ -2,7 +2,8 @@
 //// whose networks block UDP, and optionally the HTTP that TrevRPC does not
 //// claim, such as a web application's pages, from the same port.
 
-import gleam/option.{type Option, None}
+import gleam/option.{type Option, None, Some}
+import trevrpc/dev_certificate.{type DevelopmentCertificate}
 import trevrpc/handler.{type Call}
 import trevrpc/http_request.{type Request}
 import trevrpc/metadata.{type Metadata}
@@ -111,9 +112,18 @@ pub type Config {
   Config(
     /// The UDP port, 0 for any free one.
     port: Int,
-    /// PEM files of the certificate, with its chain, and its key.
+    /// PEM files of the certificate, with its chain, and its key. Both are
+    /// empty with a development certificate.
     cert_file: String,
     key_file: String,
+    /// The rotating self-signed certificate of a local development server
+    /// (see `trevrpc/dev_certificate`), in place of `cert_file` and
+    /// `key_file`. The server presents it, and answers requests for
+    /// `/trevrpc/certificate-hashes` with its hashes, for the JavaScript
+    /// client's `fetchServerCertificateHashes` option. That path is
+    /// TrevRPC's whenever the server speaks HTTP: without a development
+    /// certificate it answers `404` rather than going to `http_fallback`.
+    development_certificate: Option(DevelopmentCertificate),
     routes: List(Route),
     /// Whether to listen on TCP for QMux over TLS, by default on the UDP
     /// port's number.
@@ -178,6 +188,7 @@ pub fn config(
     port:,
     cert_file:,
     key_file:,
+    development_certificate: None,
     routes:,
     tcp: True,
     tcp_port: None,
@@ -195,6 +206,19 @@ pub fn config(
     authorizer: None,
     interceptors: [],
     telemetry: False,
+  )
+}
+
+/// A server on `port` that presents a development certificate, with these
+/// routes, every other option at its default.
+pub fn development_config(
+  port: Int,
+  certificate: DevelopmentCertificate,
+  routes: List(Route),
+) -> Config {
+  Config(
+    ..config(port, "", "", routes),
+    development_certificate: Some(certificate),
   )
 }
 
