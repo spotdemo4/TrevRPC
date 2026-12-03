@@ -43,6 +43,13 @@ jobs:
       # gleam publish over rebar3 too, go out after trevrpc, which their path dependencies become
       # Hex requirements on. autocert, which only has gleam.toml and depends on none of them, goes
       # out with gleam publish too.
+      #
+      # hex.pm holds a release published with an API key as a staged release until an owner
+      # approves it on the dashboard. HEXPM_STAGED_TIMEOUT makes flake-release wait for that
+      # approval, printing the approval link, before it verifies and publishes the packages that
+      # depend on the staged one, instead of skipping them and failing the run. The timeout is
+      # counted from when each release is staged, and a staged release with no dependents in the
+      # run doesn't wait.
       - name: Release to Forgejo and hex.pm
         run: flake-release
         env:
@@ -50,6 +57,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           HEXPM_TOKEN: ${{ secrets.HEXPM_TOKEN }}
+          HEXPM_STAGED_TIMEOUT: 30m
           DELETE_OLD_RELEASE_ARTIFACTS: 2
           PACKAGES: |
             packages.x86_64-linux.trevrpc-erlang-qmux
