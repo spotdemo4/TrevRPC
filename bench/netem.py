@@ -16,7 +16,12 @@ names no direction has no filters, so both directions share band 1's queue and r
 shared medium such as Wi-Fi. One that does gets a filter per server port, which sends what the
 servers send to band 2, so each direction has its own queue, as on a cellular link. An outage
 adds a filter ahead of those that drops every packet. A profile with pauses puts a plug qdisc under
-each netem, which holds every packet while it is blocked and lets them go when released.
+each netem, which holds every packet while it is blocked and lets them go when released. A profile
+with a trace puts a tbf under each netem, the shaper, whose rate the trace steps, and a plug under
+each shaper, which stays released; see `changes`.
+
+The runner builds the profile's qdiscs anew before each run of a client, so that no run starts
+behind the queue, or at the rate, that the one before left.
 
 A profile is netem's arguments, as on a tc command line, optionally followed by sections:
 
@@ -30,12 +35,15 @@ timed sections start half a period after the client does: `outage` drops every p
 holds them, and `episode` adds its arguments to both directions' for its duration, by changing the
 netems in place, which keeps the packets they hold. `trace` steps each direction's rate through a
 recorded trace of a link's capacity, NAME.up and NAME.down in TRACES_VARIABLE's directory, in the
-format of Mahimahi's traces, from OFFSET into it (its start by default) when the client starts.
+format of Mahimahi's traces, from OFFSET into it (its start by default) when the client starts. A
+trace sets the rates, so its profile has no `rate` of its own, and uses the plugs, so it cannot go
+with a pause.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import math
 import os
@@ -61,23 +69,30 @@ FRAME_BYTES = MTU + 14
 # netem's default queue of 1000 packets overflows from delay alone at loopback rates, which would
 # add loss nobody asked for. A `limit` in a profile comes later on the command line and wins.
 NETEM_LIMIT = 1_000_000
-# The prio qdisc under the tbf, its bands, the netem in each, and the plug under each netem.
+# The prio qdisc under the tbf, its bands, the netem in each, the shaper under each netem with a
+# trace, and the plug under each shaper, or each netem with a pause.
 PRIO = "10:"
 UP_BAND, DOWN_BAND = "10:1", "10:2"
+UP_SHAPER, DOWN_SHAPER = "22:", "32:"
 UP_NETEM, DOWN_NETEM = "20:", "30:"
 UP_PLUG, DOWN_PLUG = "21:", "31:"
 # What a plug may hold while blocked, in bytes: far more than any profile's queue.
 PLUG_LIMIT = 100_000_000
 # The directory of the traces a profile's `trace` names.
 TRACES_VARIABLE = "TREVRPC_BENCH_TRACES"
-# How often a trace's rate changes, in seconds, and the floor of its rates in bits per second.
-# netem times a packet when it arrives, at the rate of that moment, so a packet that arrives while
-# the trace's rate is near zero would be held long after it rises; at the floor an MTU-sized
-# packet waits at most one step.
+# How often a trace's rate may change, in seconds.
 TRACE_STEP = 0.1
-TRACE_FLOOR = math.ceil(MTU * 8 / TRACE_STEP)
-# What a trace's delivery opportunity carries, in bytes, as in Mahimahi.
-TRACE_OPPORTUNITY = 1500
+STEP_MILLISECONDS = round(TRACE_STEP * 1000)
+# What a trace's delivery opportunity carries, in bytes: in Mahimahi, an MTU-sized IP packet; here
+# the frame it travels in, since qdiscs count the Ethernet header.
+TRACE_OPPORTUNITY = FRAME_BYTES
+# The shaper's rate, in bits per second, where the trace has no opportunity: the lowest tc's tbf
+# takes with a bucket of one frame. A step carries 12.5 bytes at it, and a frame takes 12 s, so
+# only the frame each change puts in the bucket gets through.
+TRACE_IDLE_RATE = 1000
+# What the shaper's own queue may hold, in bytes, which no packet reaches: the netem above it
+# counts the packets its children hold against its `limit`, which so bounds the direction's queue.
+SHAPER_LIMIT = 100_000_000
 # Filter priorities on the prio qdisc: the outage's drop-everything filter comes first.
 OUTAGE_PRIORITY, DIRECTION_PRIORITY = "1", "2"
 # The port of the direction filter configure adds and deletes to check that tc can add one.
@@ -250,6 +265,10 @@ def parse(value: str) -> Profile:
         raise ValueError(f"an episode may only change {option} where the profile sets it")
     if trace is not None and episode_arguments:
         raise ValueError("a trace and an episode would both change the netems")
+    if trace is not None and "rate" in sticky_options(up) | sticky_options(down):
+        raise ValueError("a trace sets the rates, so its profile has no rate")
+    if trace is not None and "pause" in timed:
+        raise ValueError("a trace and a pause would both use the plugs")
     return Profile(
         up=up,
         down=down,
@@ -296,12 +315,43 @@ class Trace:
         cycles, rest = divmod(millisecond, self.period)
         return cycles * self.before[-1] + self.before[rest]
 
-    def rate(self, step: int) -> int:
-        """The rate, in bits per second, of the trace's `step`th TRACE_STEP from its start, no
-        lower than TRACE_FLOOR."""
-        width = round(TRACE_STEP * 1000)
-        count = self.opportunities(step * width, (step + 1) * width - 1)
-        return max(count * TRACE_OPPORTUNITY * 8 * 1000 // width, TRACE_FLOOR)
+    def step(self, step: int) -> int:
+        """How many opportunities the trace's `step`th TRACE_STEP from its start has."""
+        return self.opportunities(step * STEP_MILLISECONDS, (step + 1) * STEP_MILLISECONDS - 1)
+
+    def rates(self, first: int, steps: int) -> list[tuple[int, int]]:
+        """The shaper's rates over `steps` steps from the trace's step `first`, as (step from
+        `first`, bits per second), one for each run of steps with as many opportunities: what
+        stays the same is left as it is.
+
+        Changing a tbf fills its bucket, one frame here, which goes out on top of what its new
+        rate lets through, so each run's rate leaves that frame out: a run of n steps of c
+        opportunities carries c * n of them, unless c is 0, when it carries the one frame."""
+        found: list[tuple[int, int]] = []
+        counts = [self.step(first + index) for index in range(steps)]
+        start = 0
+        for count, run in itertools.groupby(counts):
+            length = sum(1 for _ in run)
+            carried = (count * length - 1) * TRACE_OPPORTUNITY * 8 * 1000
+            rate = max(carried // (length * STEP_MILLISECONDS), TRACE_IDLE_RATE)
+            found.append((start, rate))
+            start += length
+        return found
+
+
+def load_trace(path: Path) -> Trace:
+    """The trace at `path`, read once while it stays the same: a runner replays it in every run
+    of every client."""
+    try:
+        status = path.stat()
+    except OSError as error:
+        raise RunnerError(f"cannot read the trace {path}: {error}") from error
+    return _load_trace(path, status.st_mtime_ns, status.st_size)
+
+
+@functools.cache
+def _load_trace(path: Path, _mtime_ns: int, _size: int) -> Trace:
+    return Trace(path)
 
 
 def trace_path(name: str, direction: str) -> Path:
@@ -371,41 +421,67 @@ def netem_command(verb: str, direction: str, arguments: Sequence[str]) -> list[s
     ]  # fmt: skip
 
 
+def shaper_command(verb: str, direction: str, rate: int) -> list[str]:
+    """Adds or changes the shaper of a direction, `up` or `down`, under its netem, at `rate` bits
+    per second, with a bucket of one frame: tbf lets a packet go once the rate has covered it,
+    by the rate at that time, so a new rate applies to the packets queued in it too, where netem
+    keeps the time it gave each packet when it arrived. Under the netem, it queues what the
+    netem has delayed, so the time a packet waits in it adds to the delay."""
+    netem, handle = (UP_NETEM, UP_SHAPER) if direction == "up" else (DOWN_NETEM, DOWN_SHAPER)
+    return [
+        "tc", "qdisc", verb, "dev", "lo", "parent", class_of(netem), "handle", handle,
+        "tbf", "rate", f"{rate}bit", "burst", str(FRAME_BYTES), "limit", str(SHAPER_LIMIT),
+    ]  # fmt: skip
+
+
+def class_of(handle: str) -> str:
+    """The class of a qdisc that has one child, such as netem, tbf: its handle's first minor."""
+    return handle.removesuffix(":") + ":1"
+
+
 def plug_command(direction: str, action: str) -> list[str]:
-    """Blocks (`block`) or releases (`release_indefinite`) the plug under a direction's netem."""
+    """Blocks (`block`) or releases (`release_indefinite`) the plug of a direction."""
     handle = UP_PLUG if direction == "up" else DOWN_PLUG
     return ["tc", "qdisc", "change", "dev", "lo", "handle", handle, "plug", action]
 
 
 def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
     """Builds the profile's qdiscs under the tbf: the prio qdisc, each band's netem with the
-    profile's arguments for its direction, a released plug under each netem if the profile
-    pauses, and, if the profile splits the directions, a filter for each server port."""
+    profile's arguments for its direction, a shaper under each netem if the profile has a trace,
+    a released plug under each shaper, or under each netem if the profile pauses, and, if the
+    profile splits the directions, a filter for each server port. A shaper holds what comes
+    until the trace's first step sets its rate, as the client starts."""
     prio = [
         "tc", "qdisc", "add", "dev", "lo", "parent", "1:1", "handle", PRIO,
         "prio", "bands", "2", "priomap", *["0"] * 16,
     ]  # fmt: skip
     netems = [netem_command("add", "up", netem.up), netem_command("add", "down", netem.down)]
+    shaped = netem.trace is not None
+    shapers = (
+        [shaper_command("add", direction, TRACE_IDLE_RATE) for direction in ("up", "down")]
+        if shaped
+        else []
+    )
     plugs: list[list[str]] = []
-    if netem.pause is not None:
+    if netem.pause is not None or shaped:
         for direction, parent, handle in (
-            ("up", UP_NETEM, UP_PLUG),
-            ("down", DOWN_NETEM, DOWN_PLUG),
+            ("up", UP_SHAPER if shaped else UP_NETEM, UP_PLUG),
+            ("down", DOWN_SHAPER if shaped else DOWN_NETEM, DOWN_PLUG),
         ):
             plugs += [
                 [
-                    "tc", "qdisc", "add", "dev", "lo", "parent", parent.removesuffix(":") + ":1",
+                    "tc", "qdisc", "add", "dev", "lo", "parent", class_of(parent),
                     "handle", handle, "plug", "limit", str(PLUG_LIMIT),
                 ],
                 plug_command(direction, "release_indefinite"),
             ]  # fmt: skip
     filters = [direction_command(port) for port in ports] if netem.split else []
-    return [prio, *netems, *plugs, *filters]
+    return [prio, *netems, *shapers, *plugs, *filters]
 
 
-# Removes the prio qdisc with its netems and filters. A profile's qdiscs are built anew rather
-# than changed, since changing a netem keeps every option the new arguments leave out: a rate
-# or a slot would carry over to a profile that has none.
+# Removes the prio qdisc with its shapers, netems, plugs and filters. A profile's qdiscs are
+# built anew rather than changed, since changing a netem keeps every option the new arguments
+# leave out: a rate or a slot would carry over to a profile that has none.
 REMOVE_TREE = ["tc", "qdisc", "del", "dev", "lo", "parent", "1:1", "handle", PRIO]
 
 
@@ -448,8 +524,13 @@ class Change:
 
 def changes(netem: Profile, until: float) -> list[Change]:
     """What happens to the link while a client runs, in order: each outage, pause and episode
-    that ends by `until`, and every step of the trace, from the client's start to `until`. At
-    the same instant, endings come first."""
+    that ends by `until`, and each change of the trace's rates, from the client's start to
+    `until`. At the same instant, endings come first.
+
+    A trace's rates go to the shapers rather than the netems. netem gives a packet its time to
+    leave when it arrives, after the packets queued ahead of it, by the rate of that moment: what
+    queued while a trace's rate was low would keep that pace after it rose, and a queue built at
+    near-zero capacity would hold the packets behind it for tens of seconds."""
     found: list[Change] = []
     key = 0
 
@@ -478,18 +559,24 @@ def changes(netem: Profile, until: float) -> list[Change]:
         False,
     )
     if netem.trace is not None:
-        up = Trace(trace_path(netem.trace, "up"))
-        down = Trace(trace_path(netem.trace, "down"))
         first = round(netem.trace_offset / TRACE_STEP)
-        for index in range(math.ceil(until / TRACE_STEP)):
-            step = first + index
-            commands = (
-                tuple(netem_command("change", "up", (*netem.up, "rate", f"{up.rate(step)}bit"))),
-                tuple(
-                    netem_command("change", "down", (*netem.down, "rate", f"{down.rate(step)}bit"))
-                ),
-            )
-            found.append(Change(index * TRACE_STEP, commands))
+        steps = math.ceil(until / TRACE_STEP)
+        # Each step's shaper changes, up before down, each followed by releasing the plug under
+        # the shaper. tc runs no qdisc when it changes one, and a tbf that holds a packet sets a
+        # timer for when its rate will have covered it: at the idle rate, 12 s later. Releasing
+        # a plug runs the link's qdiscs, so the shaper sends what its new rate lets through.
+        commands: dict[int, list[tuple[str, ...]]] = {}
+        for direction in ("up", "down"):
+            trace = load_trace(trace_path(netem.trace, direction))
+            for step, rate in trace.rates(first, steps):
+                commands.setdefault(step, []).extend(
+                    (
+                        tuple(shaper_command("change", direction, rate)),
+                        tuple(plug_command(direction, "release_indefinite")),
+                    )
+                )
+        for step in sorted(commands):
+            found.append(Change(step * TRACE_STEP, tuple(commands[step])))
     return sorted(found, key=lambda change: (change.at, change.ends is None))
 
 
@@ -504,7 +591,7 @@ def run_tc(command: list[str]) -> None:
 
 class Link:
     """The namespace's emulated link, which the runner sets up once, points at each server's
-    ports, and switches between profiles."""
+    ports, and builds anew with a profile's qdiscs for each run of a client."""
 
     def __init__(
         self,
@@ -556,11 +643,10 @@ class Link:
             self._run(OUTAGE_END)
 
     def serve(self, ports: Iterable[int]) -> None:
-        """Points the direction filters at a newly started server's ports."""
+        """Points the direction filters at a newly started server's ports, from the next build of
+        a profile's qdiscs on."""
         self._ports = sorted(set(ports))
         self._reserve(self._ports)
-        if self._profile is not None:
-            self.apply(self._profile)
 
     def apply(self, netem: str) -> None:
         """Switches to a profile, building its qdiscs anew."""
@@ -574,12 +660,17 @@ class Link:
 
     @contextmanager
     def impairments(self, netem: str, until: float) -> Generator[list[tuple[float, float]]]:
-        """Makes the profile's changes to the link while the block runs: its outages, pauses,
-        episodes and trace. The block starts the client, and `until` is when, after that, its
-        measured window ends. The block gets a list that holds each outage and pause as it ends,
-        as (start, end) by the wall clock, in seconds since the Unix epoch, which the clients'
-        timelines use too. Whatever started and has not ended when the block does ends then."""
+        """Builds the profile's qdiscs anew, then makes its changes to the link while the block
+        runs: its outages, pauses, episodes and trace. The block starts the client, and `until`
+        is when, after that, its measured window ends. The block gets a list that holds each
+        outage and pause as it ends, as (start, end) by the wall clock, in seconds since the Unix
+        epoch, which the clients' timelines use too. Whatever started and has not ended when the
+        block does ends then.
+
+        Building anew drops what the run before left queued and the rate its trace ended at, so
+        each run starts on the same link, whatever ran before it."""
         planned = changes(parse(netem), until)
+        self.apply(netem)
         times: list[tuple[float, float]] = []
         if not planned:
             yield times

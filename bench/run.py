@@ -714,8 +714,8 @@ class Runner:
     def outages(
         self, profile: str | None
     ) -> contextlib.AbstractContextManager[list[tuple[float, float]]]:
-        """The profile's outages, which run while a client does, and which the block gets as
-        they end, as (start, end) by the wall clock."""
+        """Builds the profile's link anew and runs its outages and other changes while a client
+        does; the block gets the outages as they end, as (start, end) by the wall clock."""
         if self.link is None or profile is None:
             return contextlib.nullcontext([])
         return self.link.impairments(profile, self.matrix.warmup + self.matrix.duration)
@@ -1025,8 +1025,6 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
                 "tcp": ["--addr", native, "--tcp-addr", qmux, *tls],
             }
             for profile in profiles:
-                if link is not None and profile is not None:
-                    link.apply(profile)
                 for client in clients:
                     for transport, flags in transports.items():
                         runner.run_matrix(
@@ -1061,8 +1059,6 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
             if link is not None:
                 link.serve(server.ports.values())
             for profile in profiles:
-                if link is not None and profile is not None:
-                    link.apply(profile)
                 for transport in BASELINE_TRANSPORTS:
                     address = f"127.0.0.1:{server.port(transport)}"
                     runner.run_matrix(

@@ -200,10 +200,22 @@ one table per profile, and each JSON record carries the profile as `netem`.
   `NAME.down` are in the directory of `$TREVRPC_BENCH_TRACES`, as Mahimahi
   writes them: each line is the millisecond of an opportunity to carry
   1500 bytes. The packaged runner has Mahimahi's `Verizon-LTE-driving`
-  ([`traces.nix`](traces.nix)). netem times each packet when it arrives, at
-  the rate of that moment, so the rates have a floor of 120 kbit/s, at which
-  a full-sized packet waits at most one step. A trace splits the directions,
-  and cannot go with an episode.
+  ([`traces.nix`](traces.nix)). The rates go to a `tbf`, the shaper, under
+  each direction's netem, not to the netem: netem gives each packet its time
+  to leave when it arrives, behind the packets queued ahead of it, so what
+  queued while the trace's capacity was near zero would keep that pace after
+  it rose, while a tbf lets the packets it holds go at the rate of the
+  moment. The netem delays each packet before the shaper queues it, so the
+  wait in the queue adds to the delay, and counts what the shaper holds
+  against its `limit`, which so bounds the direction's queue. A step without
+  capacity carries almost nothing. tc runs no qdisc when it changes one, so
+  each change also releases a `plug` under the shaper, which runs them: a
+  tbf holding a packet would otherwise wait for a timer set at the old rate.
+  A trace splits the directions, sets their rates, so its profile has no
+  `rate`, and cannot go with an episode or, as it uses the plugs, a pause.
+- The runner builds the profile's qdiscs anew before each run of a client,
+  so no run starts behind the queue, or at the trace's rate, that the run
+  before it left.
 - `Link.configure` tries every profile's changes once before any benchmark
   runs: blocking and releasing its plugs, an episode and its end, and its
   trace's first step, as it adds and deletes each kind of filter once.

@@ -2,10 +2,15 @@
 `python3 -I -m unittest discover -s bench`."""
 
 import argparse
+import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -45,6 +50,11 @@ class ProfileTest(unittest.TestCase):
             "delay 10ms trace lte from",
             "delay 10ms trace lte trace lte",
             "delay 10ms rate 1mbit episode 1s every 5s rate 2mbit trace lte",
+            # A trace sets the rates.
+            "delay 10ms trace lte up rate 1mbit",
+            "delay 10ms rate 1mbit trace lte",
+            # Both would use the plugs.
+            "delay 10ms trace lte pause 1s every 5s",
         ]:
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 _ = netem.profile(value)
@@ -153,25 +163,38 @@ class TraceTest(unittest.TestCase):
             _ = path.write_text("\n".join(map(str, times)) + "\n")
             return netem.Trace(path)
 
-    def test_rates_count_the_opportunities_of_each_step(self) -> None:
+    def test_steps_count_their_opportunities(self) -> None:
         # 100 opportunities at 5 ms and 50 at 250 ms, the trace's last: the third 100 ms step
         # also holds the start of its next cycle, and the fourth nothing.
         trace = self.trace(*[5] * 100, *[250] * 50)
 
-        self.assertEqual(
-            [12_000_000, netem.TRACE_FLOOR, 18_000_000, netem.TRACE_FLOOR],
-            [trace.rate(step) for step in range(4)],
-        )
+        self.assertEqual([100, 0, 150, 0], [trace.step(step) for step in range(4)])
 
     def test_a_trace_repeats_after_its_last_millisecond(self) -> None:
-        # One opportunity every millisecond from 1 ms, as Mahimahi reads a trace of just 1:
-        # 12 Mbit/s, but for the first millisecond.
-        self.assertEqual([11_880_000, 12_000_000], [self.trace(1).rate(i) for i in range(2)])
+        # One opportunity every millisecond from 1 ms, as Mahimahi reads a trace of just 1, but
+        # for the first millisecond.
+        self.assertEqual([99, 100], [self.trace(1).step(i) for i in range(2)])
         # One every 3 ms: 33 in each of the first three steps.
-        self.assertEqual([3_960_000] * 3, [self.trace(3).rate(i) for i in range(3)])
+        self.assertEqual([33] * 3, [self.trace(3).step(i) for i in range(3)])
         # Mahimahi's traces start at 0 ms, which comes with the last of the cycle before: in the
         # first 100 ms of a 50 ms trace with both, at 0, 50 and 50.
-        self.assertEqual(3 * 1500 * 8 * 10, self.trace(0, 50).rate(0))
+        self.assertEqual(3, self.trace(0, 50).step(0))
+
+    def test_rates_change_once_for_each_run_of_equal_steps(self) -> None:
+        # Steps of 10, 10, 0, 0, 0 and 15 opportunities: 5 at 501 ms, the trace's last, and the
+        # first 10 of its next cycle, at 502 ms.
+        trace = self.trace(*[1] * 10, *[101] * 10, *[501] * 5)
+        frame = netem.TRACE_OPPORTUNITY * 8
+
+        # The bucket each change fills carries one frame of each run.
+        self.assertEqual(
+            [(0, 19 * frame * 10 // 2), (2, netem.TRACE_IDLE_RATE), (5, 14 * frame * 10)],
+            trace.rates(0, 6),
+        )
+        # From a later step, and for a run that the window cuts short.
+        self.assertEqual([(0, 9 * frame * 10), (1, netem.TRACE_IDLE_RATE)], trace.rates(1, 3))
+        # A step of one opportunity needs only the bucket.
+        self.assertEqual([(0, netem.TRACE_IDLE_RATE)], self.trace(50, 1000).rates(0, 1))
 
     def test_unreadable_and_unordered_traces_fail(self) -> None:
         for times in ((5, 3), (-1, 3), (0,)):
@@ -180,27 +203,29 @@ class TraceTest(unittest.TestCase):
         with self.assertRaises(RunnerError):
             _ = netem.Trace(Path("/nonexistent/t.up"))
 
-    def test_steps_change_each_direction_s_rate_from_the_offset(self) -> None:
+    def test_steps_change_each_direction_s_shaper_from_the_offset(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            for direction, count in (("up", 10), ("down", 20)):
-                lines = [
-                    str(step * 100 + 1) for step in range(4) for _ in range(count * (step + 1))
-                ]
-                _ = (Path(directory) / f"lte.{direction}").write_text("\n".join(lines))
+            # Up has an opportunity every millisecond; down 20 in its first step, 40 in its
+            # second, and so on, at the step's first millisecond.
+            _ = (Path(directory) / "lte.up").write_text("1\n")
+            lines = [str(step * 100 + 1) for step in range(4) for _ in range(20 * (step + 1))]
+            _ = (Path(directory) / "lte.down").write_text("\n".join(lines))
             with mock.patch.dict(os.environ, {netem.TRACES_VARIABLE: directory}):
                 changes = netem.changes(netem.parse("delay 5ms trace lte from 200ms"), 0.25)
 
         self.assertEqual([0.0, 0.1, 0.2], [round(change.at, 6) for change in changes])
-        # From the third step, up: 30 opportunities, then 40 at 301 ms and 10 at 1 ms of the next
-        # cycle, then 20 at its 101 ms. Down has twice as many.
-        up = [change.commands[0][-1] for change in changes]
-        down = [change.commands[1][-1] for change in changes]
-        self.assertEqual(["3600000bit", "6000000bit", "2400000bit"], up)
-        self.assertEqual(["7200000bit", "12000000bit", "4800000bit"], down)
+        frame = netem.TRACE_OPPORTUNITY * 8
+        # From the third step, up stays at 100 opportunities a step, so it changes once. Down has
+        # 60, then 80 at 301 ms and 20 at 1 ms of the next cycle, then 40 at its 101 ms.
+        # Each change releases the plug under the shaper, which runs the link's qdiscs.
+        up, down = (netem.plug_command(d, "release_indefinite") for d in ("up", "down"))
         self.assertEqual(
-            netem.netem_command("change", "up", ("delay", "5ms", "rate", "3600000bit")),
-            list(changes[0].commands[0]),
-        )
+            [[netem.shaper_command("change", "up", 299 * frame * 10 // 3), up,
+              netem.shaper_command("change", "down", 59 * frame * 10), down],
+             [netem.shaper_command("change", "down", 99 * frame * 10), down],
+             [netem.shaper_command("change", "down", 39 * frame * 10), down]],
+            [list(map(list, change.commands)) for change in changes],
+        )  # fmt: skip
 
     def test_a_trace_without_its_directory_fails(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(RunnerError):
@@ -294,6 +319,36 @@ class CommandTest(unittest.TestCase):
         )
         self.assertEqual([], netem.tree_commands(netem.parse("delay 1ms"), [4433])[3:])
 
+    def test_a_trace_puts_a_shaper_under_each_netem(self) -> None:
+        commands = netem.tree_commands(netem.parse("delay 1ms trace lte up limit 450"), [4433])
+
+        self.assertEqual(
+            [netem.netem_command("add", "up", ("delay", "1ms", "limit", "450")),
+             netem.netem_command("add", "down", ("delay", "1ms")),
+             netem.shaper_command("add", "up", netem.TRACE_IDLE_RATE),
+             netem.shaper_command("add", "down", netem.TRACE_IDLE_RATE)],
+            commands[1:5],
+        )  # fmt: skip
+        self.assertEqual([netem.direction_command(4433)], commands[9:])
+        # Each shaper queues what its netem has delayed.
+        self.assertEqual(["parent", "20:1", "handle", "22:", "tbf"], commands[3][5:10])
+        self.assertEqual(["parent", "30:1", "handle", "32:", "tbf"], commands[4][5:10])
+        # The shaper's bucket holds a frame, the most the tbf above it lets through at once.
+        self.assertEqual(str(netem.FRAME_BYTES), commands[3][commands[3].index("burst") + 1])
+
+    def test_a_trace_puts_a_released_plug_under_each_shaper(self) -> None:
+        commands = netem.tree_commands(netem.parse("delay 1ms trace lte"), [])
+
+        self.assertEqual(
+            [["tc", "qdisc", "add", "dev", "lo", "parent", "22:1", "handle", netem.UP_PLUG,
+              "plug", "limit", str(netem.PLUG_LIMIT)],
+             netem.plug_command("up", "release_indefinite"),
+             ["tc", "qdisc", "add", "dev", "lo", "parent", "32:1", "handle", netem.DOWN_PLUG,
+              "plug", "limit", str(netem.PLUG_LIMIT)],
+             netem.plug_command("down", "release_indefinite")],
+            commands[5:],
+        )  # fmt: skip
+
     def test_direction_filter_matches_the_source_port_whatever_the_protocol(self) -> None:
         command = netem.direction_command(4433)
 
@@ -382,8 +437,13 @@ class LinkTest(unittest.TestCase):
         self.assertEqual([*netem.PAUSE_START, *netem.PAUSE_END], changes[2:6])
         self.assertEqual(["slot", "9ms", "9ms"], changes[6][-3:])
         self.assertEqual(["slot", "1ms", "2ms"], changes[8][-3:])
-        self.assertEqual(["rate", "11880000bit"], changes[10][-2:])
-        self.assertEqual(12, len(changes))
+        # Building the trace's profile releases its plugs too; then its first step: 99
+        # opportunities, one carried by the bucket.
+        self.assertEqual(netem.PAUSE_END, changes[10:12])
+        rate = 98 * netem.TRACE_OPPORTUNITY * 8 * 10
+        self.assertEqual(netem.shaper_command("change", "up", rate), changes[12])
+        self.assertEqual(netem.PAUSE_END[0], changes[13])
+        self.assertEqual(16, len(changes))
 
     def test_configure_tries_no_filter_for_shared_profiles(self) -> None:
         self.link.configure(["delay 1ms rate 1mbit"])
@@ -399,20 +459,22 @@ class LinkTest(unittest.TestCase):
         self.assertEqual([], self.filters())
 
     def test_a_split_profile_filters_each_server_port_once(self) -> None:
-        self.link.apply("delay 10ms up rate 5mbit")
         self.link.serve([4434, 4433, 4434])
+        self.link.apply("delay 10ms up rate 5mbit")
 
         self.assertEqual([[4433, 4434]], self.reserved)
         self.assertEqual(
             [netem.direction_command(4433), netem.direction_command(4434)], self.filters()
         )
 
-    def test_a_new_server_rebuilds_the_profile_with_its_ports(self) -> None:
+    def test_a_new_server_s_ports_filter_from_the_next_build(self) -> None:
         self.link.serve([4433])
         self.link.apply("delay 10ms up rate 5mbit")
         self.commands.clear()
         self.link.serve([5000])
 
+        self.assertEqual([], self.commands)
+        self.link.apply("delay 10ms up rate 5mbit")
         self.assertEqual(
             [netem.REMOVE_TREE,
              *netem.tree_commands(netem.parse("delay 10ms up rate 5mbit"), [5000])],
@@ -424,11 +486,28 @@ class LinkTest(unittest.TestCase):
 
         self.assertEqual([], self.commands)
 
-    def test_a_profile_without_outages_runs_none(self) -> None:
+    def test_a_profile_without_changes_only_builds_its_qdiscs(self) -> None:
         with self.link.impairments("delay 10ms", 10.0):
             pass
 
-        self.assertEqual([], self.commands)
+        self.assertEqual(netem.tree_commands(netem.parse("delay 10ms"), []), self.commands)
+
+    def test_each_run_starts_on_a_link_built_anew(self) -> None:
+        # The run before leaves a queue and its trace's last rates; the next starts on neither.
+        profile = "delay 1ms trace lte up limit 450"
+        with tempfile.TemporaryDirectory() as directory:
+            for direction in ("up", "down"):
+                _ = (Path(directory) / f"lte.{direction}").write_text("1\n")
+            with mock.patch.dict(os.environ, {netem.TRACES_VARIABLE: directory}):
+                self.link.serve([4433])
+                self.link.configure([profile])
+                for _ in range(2):
+                    self.commands.clear()
+                    with self.link.impairments(profile, 0.05):
+                        pass
+
+                    tree = netem.tree_commands(netem.parse(profile), [4433])
+                    self.assertEqual([netem.REMOVE_TREE, *tree], self.commands[: len(tree) + 1])
 
     def test_round_trip_adds_each_direction_s_last_delay(self) -> None:
         self.assertEqual(0.02, netem.round_trip("delay 10ms loss 1%"))
@@ -442,16 +521,19 @@ class LinkTest(unittest.TestCase):
         # after it does, and the outage ends either way.
         started = threading.Event()
         commands: list[list[str]] = []
+        profile = "delay 1ms outage 9ms every 20ms"
+        tree = netem.tree_commands(netem.parse(profile), [])
 
         def run(command: list[str]) -> None:
             commands.append(command)
-            started.set()
+            if command == netem.OUTAGE_START:
+                started.set()
 
         link = netem.Link(run, lambda _ports: None)
-        with link.impairments("delay 1ms outage 9ms every 20ms", 0.02) as times:
+        with link.impairments(profile, 0.02) as times:
             self.assertTrue(started.wait(5))
 
-        self.assertEqual([netem.OUTAGE_START, netem.OUTAGE_END], commands)
+        self.assertEqual([*tree, netem.OUTAGE_START, netem.OUTAGE_END], commands)
         # The outage that ran, by the wall clock.
         self.assertEqual(1, len(times))
         self.assertLessEqual(times[0][0], times[0][1])
@@ -459,22 +541,27 @@ class LinkTest(unittest.TestCase):
     def test_pauses_block_and_release_and_count_as_interruptions(self) -> None:
         released = threading.Event()
         commands: list[list[str]] = []
+        profile = "delay 1ms pause 9ms every 20ms"
+        # Building the tree releases the plugs too.
+        tree = netem.tree_commands(netem.parse(profile), [])
 
         def run(command: list[str]) -> None:
             commands.append(command)
-            if command == netem.PAUSE_END[-1]:
+            if len(commands) > len(tree) and command == netem.PAUSE_END[-1]:
                 released.set()
 
         link = netem.Link(run, lambda _ports: None)
-        with link.impairments("delay 1ms pause 9ms every 20ms", 0.02) as times:
+        with link.impairments(profile, 0.02) as times:
             self.assertTrue(released.wait(5))
 
-        self.assertEqual([*netem.PAUSE_START, *netem.PAUSE_END], commands)
+        self.assertEqual([*tree, *netem.PAUSE_START, *netem.PAUSE_END], commands)
         self.assertEqual(1, len(times))
 
     def test_what_has_not_ended_ends_with_the_block(self) -> None:
         blocked = threading.Event()
         commands: list[list[str]] = []
+        profile = "delay 1ms pause 1900ms every 2s"
+        tree = netem.tree_commands(netem.parse(profile), [])
 
         def run(command: list[str]) -> None:
             commands.append(command)
@@ -483,18 +570,19 @@ class LinkTest(unittest.TestCase):
 
         link = netem.Link(run, lambda _ports: None)
         # The first pause runs from 1 s to 2.9 s: the block ends long before it would.
-        with link.impairments("delay 1ms pause 1900ms every 2s", 10.0) as times:
+        with link.impairments(profile, 10.0) as times:
             self.assertTrue(blocked.wait(5))
 
-        self.assertEqual([*netem.PAUSE_START, *netem.PAUSE_END], commands)
+        self.assertEqual([*tree, *netem.PAUSE_START, *netem.PAUSE_END], commands)
         self.assertEqual(1, len(times))
 
     def test_outages_that_fail_fail_the_block(self) -> None:
         called = threading.Event()
 
         def run(command: list[str]) -> None:
-            called.set()
-            raise RunnerError(f"{command[1]} failed")
+            if command == netem.OUTAGE_START:
+                called.set()
+                raise RunnerError(f"{command[1]} failed")
 
         link = netem.Link(run, lambda _ports: None)
         with (
@@ -504,6 +592,115 @@ class LinkTest(unittest.TestCase):
             # Once run has been called, the block may end: leaving it joins the thread, which
             # records the error before it exits.
             self.assertTrue(called.wait(5))
+
+
+# What a probe sends: a full-sized packet's UDP payload.
+PAYLOAD = 1400
+# How many packets queue ahead of a probe.
+QUEUED = 40
+
+
+def backlog() -> int:
+    """How many packets the namespace's prio qdisc holds, its shapers' and netems' included."""
+    shown = subprocess.run(
+        ["tc", "-s", "qdisc", "show", "dev", "lo", "handle", netem.PRIO],
+        capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+    return int(shown.split(" backlog ")[1].split()[1].removesuffix("p"))
+
+
+def namespace_probe(traces: str) -> dict[str, float]:
+    """Runs inside new user and network namespaces, as the runner does: sends packets from a
+    client to a server over the emulated link, and says when they arrived.
+
+    The `rise` trace has no capacity upward for its first second, then 1,000 frames a second;
+    `steady` has the 1,000 from the start. Both carry 1,000 frames a second downward."""
+    os.environ[netem.TRACES_VARIABLE] = traces
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(10)
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    address = server.getsockname()
+    rise, steady = "delay 10ms trace rise", "delay 50ms trace steady"
+    link = netem.Link()
+    link.configure([rise, steady])
+    link.serve([address[1]])
+    found: dict[str, float] = {}
+
+    def send(count: int, last: bytes = b"") -> None:
+        for _ in range(count):
+            _ = client.sendto(b"f" * PAYLOAD, address)
+        if last:
+            _ = client.sendto(last, address)
+
+    def arrival(last: bytes) -> float:
+        while server.recv(2048) != last:
+            pass
+        return time.monotonic()
+
+    # Packets that queue while the trace has no capacity go once it rises, at its new rate.
+    with link.impairments(rise, 1.5):
+        began = time.monotonic()
+        time.sleep(0.1)
+        send(QUEUED, b"probe")
+        found["rise_probe"] = arrival(b"probe") - began
+    # The run before leaves a queue, which the next does not start behind.
+    with link.impairments(rise, 0.3):
+        send(QUEUED)
+        time.sleep(0.1)
+        found["left_queued"] = backlog()
+    with link.impairments(rise, 0.3):
+        found["next_queued"] = backlog()
+    # The wait in a shaper's queue adds to its netem's delay.
+    with link.impairments(steady, 1.0):
+        time.sleep(0.2)
+        sent = time.monotonic()
+        send(100, b"last")
+        found["steady_last"] = arrival(b"last") - sent
+    return found
+
+
+class NamespaceTest(unittest.TestCase):
+    """The link in new user and network namespaces, as the runner builds it. Skips, saying why,
+    where the host cannot create them or has no tc."""
+
+    def test_the_link_replays_a_trace_on_a_fresh_queue(self) -> None:
+        for tool in ("unshare", "tc"):
+            if shutil.which(tool) is None:
+                self.skipTest(f"no {tool} to build the link with")
+        with tempfile.TemporaryDirectory() as directory:
+            traces = Path(directory)
+            # The traces repeat every 2 s: from 1000 ms to 2000 ms, an opportunity each.
+            _ = (traces / "rise.up").write_text("\n".join(map(str, range(1000, 2001))))
+            for name in ("rise.down", "steady.up", "steady.down"):
+                _ = (traces / name).write_text("1\n")
+            here = Path(__file__).resolve().parent
+            code = (
+                "import json, sys; sys.path[:0] = sys.argv[1:3]; import test_netem; "
+                "print(json.dumps(test_netem.namespace_probe(sys.argv[3])))"
+            )
+            # The runner's command, with the probe's code for its script.
+            command = netem.namespace_command(
+                Path("-c"), [code, str(here), str(here.parent / "interop"), directory]
+            )
+            completed = subprocess.run(
+                command, capture_output=True, text=True, timeout=60, check=False
+            )
+        if completed.returncode != 0 and "unshare:" in completed.stderr:
+            self.skipTest(f"cannot create namespaces: {completed.stderr.strip()}")
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        found = json.loads(completed.stdout)
+
+        # The probe waits for the rise at 1 s, then for 40 frames at 12 Mbit/s, 40 ms. Had its
+        # time been fixed as it arrived, at the 120 kbit/s netem would give, it would take 4 s.
+        self.assertGreater(found["rise_probe"], 0.9)
+        self.assertLess(found["rise_probe"], 2.0)
+        self.assertGreater(found["left_queued"], 0)
+        self.assertEqual(0, found["next_queued"])
+        # 100 frames take 95 ms at 12 Mbit/s, which comes on top of the 50 ms delay.
+        # A frame is the payload and 42 bytes of UDP, IP and Ethernet headers.
+        drain = 100 * (PAYLOAD + 42) * 8 / (1000 * netem.TRACE_OPPORTUNITY * 8)
+        self.assertGreater(found["steady_last"], 0.05 + 0.9 * drain)
 
 
 if __name__ == "__main__":
