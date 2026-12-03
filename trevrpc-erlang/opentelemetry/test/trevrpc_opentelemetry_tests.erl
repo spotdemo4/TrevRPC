@@ -1,11 +1,14 @@
 %% The interceptor's spans, the metrics and propagation, each on its own
 %% and through a server and client on loopback, read back from the SDKs'
 %% exporters.
+%%
+%% gleam export hex-tarball builds this module without the SDKs, which
+%% are dev dependencies, so it does not include their headers: it reads
+%% their records' fields from the headers when the tests run, and the
+%% records the exporters send become maps of their fields (see records/1).
 -module(trevrpc_opentelemetry_tests).
 
 -include_lib("eunit/include/eunit.hrl").
--include_lib("opentelemetry/include/otel_span.hrl").
--include_lib("opentelemetry_experimental/include/otel_metrics.hrl").
 
 -export([setup/0]).
 %% The logger handler that sends the test the metadata of handler crashes,
@@ -79,10 +82,99 @@ flush() ->
     after 0 -> ok
     end.
 
-%% The next span the exporter sends whose name is Name.
+%% The fields of the SDKs' records that the tests read, which
+%% record_fields/0 checks the headers have, so that a field the SDKs
+%% rename fails there, not as a badkey in a test.
+-define(READ_FIELDS, #{
+    span => [
+        name,
+        kind,
+        trace_id,
+        span_id,
+        parent_span_id,
+        attributes,
+        events,
+        links,
+        status,
+        instrumentation_scope
+    ],
+    event => [name, attributes],
+    link => [trace_id, span_id],
+    metric => [name, scope, data],
+    histogram => [datapoints],
+    histogram_datapoint => [attributes, count, sum, explicit_bounds]
+}).
+
+%% The records of the SDKs' headers: a map from each record's name to its
+%% field names, read once for every test in the node.
+record_fields() ->
+    case persistent_term:get({?MODULE, record_fields}, undefined) of
+        undefined ->
+            Fields = maps:merge(
+                header_records(opentelemetry, "otel_span.hrl"),
+                header_records(opentelemetry_experimental, "otel_metrics.hrl")
+            ),
+            Missing = [
+                {Record, Field}
+             || Record := Read <- ?READ_FIELDS,
+                Field <- Read,
+                not lists:member(Field, maps:get(Record, Fields, []))
+            ],
+            Missing =:= [] orelse error({missing_record_fields, Missing}),
+            persistent_term:put({?MODULE, record_fields}, Fields),
+            Fields;
+        Fields ->
+            Fields
+    end.
+
+%% The records of a header, which fails if epp cannot parse all of it, as
+%% when a header it includes is missing, rather than leave records out.
+header_records(Application, Header) ->
+    Path = filename:join([code:lib_dir(Application), "include", Header]),
+    {ok, Forms} = epp:parse_file(Path, []),
+    case [Error || {error, Error} <- Forms] of
+        [] -> ok;
+        Errors -> error({header_errors, Path, Errors})
+    end,
+    maps:from_list([
+        {Name, [field_name(Field) || Field <- Fields]}
+     || {attribute, _, record, {Name, Fields}} <- Forms
+    ]).
+
+field_name({typed_record_field, Field, _Type}) -> field_name(Field);
+field_name({record_field, _, {atom, _, Name}}) -> Name;
+field_name({record_field, _, {atom, _, Name}, _Default}) -> Name.
+
+%% Term with each of the SDKs' records in it, however deep, a map of its
+%% fields, with the record's name under record, which no record of theirs
+%% has a field of.
+records(Term) when is_list(Term) ->
+    [records(Element) || Element <- Term];
+records(Term) when tuple_size(Term) > 0, is_atom(element(1, Term)) ->
+    [Name | Values] = tuple_to_list(Term),
+    case record_fields() of
+        #{Name := Fields} when length(Fields) =:= length(Values) ->
+            false = lists:member(record, Fields),
+            maps:from_list([{record, Name} | lists:zip(Fields, records(Values))]);
+        #{} ->
+            Term
+    end;
+records(Term) ->
+    Term.
+
+%% The position of a record's field in its tuple, after the record's name.
+field_index(Record, Field) ->
+    #{Record := Fields} = record_fields(),
+    {Field, Index} = lists:keyfind(Field, 1, lists:zip(Fields, lists:seq(2, length(Fields) + 1))),
+    Index.
+
+%% The next span the exporter sends whose name is Name, leaving the others
+%% for later.
 span(Name) ->
+    Index = field_index(span, name),
     receive
-        {span, #span{name = Name} = Span} -> Span
+        {span, Span} when element(1, Span) =:= span, element(Index, Span) =:= Name ->
+            records(Span)
     after 5000 -> error({no_span, Name})
     end.
 
@@ -91,7 +183,7 @@ version() ->
     {ok, Version} = application:get_key(trevrpc_opentelemetry, vsn),
     list_to_binary(Version).
 
-attributes(#span{attributes = Attributes}) ->
+attributes(#{record := span, attributes := Attributes}) ->
     otel_attributes:map(Attributes).
 
 %% The metrics of a collection now.
@@ -101,7 +193,7 @@ metrics() ->
 
 collect(Acc) ->
     receive
-        {metric, #metric{} = Metric} -> collect([Metric | Acc])
+        {metric, Metric} when element(1, Metric) =:= metric -> collect([records(Metric) | Acc])
     after 0 -> Acc
     end.
 
@@ -111,10 +203,11 @@ histograms() ->
     lists:foldl(
         fun
             (
-                #metric{
-                    name = Name,
-                    scope = {instrumentation_scope, <<"trevrpc_opentelemetry">>, _, _},
-                    data = #histogram{datapoints = Points}
+                #{
+                    record := metric,
+                    name := Name,
+                    scope := {instrumentation_scope, <<"trevrpc_opentelemetry">>, _, _},
+                    data := #{record := histogram, datapoints := Points}
                 },
                 Acc
             ) ->
@@ -131,7 +224,7 @@ histograms() ->
 point(Histograms, Name, Method, Code) ->
     Matching = [
         Point
-     || #histogram_datapoint{attributes = #{'rpc.method' := M, 'rpc.response.status_code' := C}} =
+     || #{attributes := #{'rpc.method' := M, 'rpc.response.status_code' := C}} =
             Point <- maps:get(Name, Histograms, []),
         M =:= Method,
         C =:= Code
@@ -203,9 +296,9 @@ interceptor_starts_a_server_span_ended_with_the_status_test() ->
         Finish(finished(?FAIL, trevrpc_status:new(internal, <<"database is down">>))),
 
         Span = span(<<"test.Otel/Fail">>),
-        ?assertEqual(server, Span#span.kind),
-        ?assertEqual(otel_span:span_id(Current), Span#span.span_id),
-        ?assertEqual(undefined, Span#span.parent_span_id),
+        ?assertEqual(server, maps:get(kind, Span)),
+        ?assertEqual(otel_span:span_id(Current), maps:get(span_id, Span)),
+        ?assertEqual(undefined, maps:get(parent_span_id, Span)),
         ?assertEqual(
             #{
                 'rpc.system.name' => <<"trevrpc">>,
@@ -217,16 +310,16 @@ interceptor_starts_a_server_span_ended_with_the_status_test() ->
             },
             attributes(Span)
         ),
-        ?assertEqual(opentelemetry:status(error, <<"INTERNAL">>), Span#span.status),
+        ?assertEqual(opentelemetry:status(error, <<"INTERNAL">>), maps:get(status, Span)),
         %% The message the client was not told.
-        [Event] = otel_events:list(Span#span.events),
-        ?assertEqual(exception, Event#event.name),
+        [Event] = records(otel_events:list(maps:get(events, Span))),
+        ?assertEqual(exception, maps:get(name, Event)),
         ?assertEqual(
             #{
                 'exception.type' => <<"trevrpc.Status">>,
                 'exception.message' => <<"database is down">>
             },
-            otel_attributes:map(Event#event.attributes)
+            otel_attributes:map(maps:get(attributes, Event))
         ),
         ?assertEqual(
             opentelemetry:instrumentation_scope(
@@ -234,7 +327,7 @@ interceptor_starts_a_server_span_ended_with_the_status_test() ->
                 version(),
                 <<"https://opentelemetry.io/schemas/1.43.0">>
             ),
-            Span#span.instrumentation_scope
+            maps:get(instrumentation_scope, Span)
         )
     end).
 
@@ -255,8 +348,8 @@ client_errors_are_not_server_errors_test() ->
             },
             attributes(Span)
         ),
-        ?assertEqual(undefined, Span#span.status),
-        ?assertEqual([], otel_events:list(Span#span.events))
+        ?assertEqual(undefined, maps:get(status, Span)),
+        ?assertEqual([], otel_events:list(maps:get(events, Span)))
     end).
 
 %% Without trust_remote, the span starts a new trace that links to the
@@ -269,12 +362,12 @@ untrusted_remote_is_linked_test() ->
         ),
         Finish(finished(?ECHO, trevrpc_status:ok())),
         Span = span(<<"test.Otel/Echo">>),
-        ?assertNotEqual(binary_to_integer(?TRACE_ID, 16), Span#span.trace_id),
-        ?assertEqual(otel_span:trace_id(Current), Span#span.trace_id),
-        ?assertEqual(undefined, Span#span.parent_span_id),
-        [Link] = otel_links:list(Span#span.links),
-        ?assertEqual(binary_to_integer(?TRACE_ID, 16), Link#link.trace_id),
-        ?assertEqual(binary_to_integer(?SPAN_ID, 16), Link#link.span_id),
+        ?assertNotEqual(binary_to_integer(?TRACE_ID, 16), maps:get(trace_id, Span)),
+        ?assertEqual(otel_span:trace_id(Current), maps:get(trace_id, Span)),
+        ?assertEqual(undefined, maps:get(parent_span_id, Span)),
+        [Link] = records(otel_links:list(maps:get(links, Span))),
+        ?assertEqual(binary_to_integer(?TRACE_ID, 16), maps:get(trace_id, Link)),
+        ?assertEqual(binary_to_integer(?SPAN_ID, 16), maps:get(span_id, Link)),
         ?assertEqual(#{}, Baggage)
     end).
 
@@ -289,9 +382,9 @@ trusted_remote_is_the_parent_test() ->
         ),
         Finish(finished(?ECHO, trevrpc_status:ok())),
         Span = span(<<"test.Otel/Echo">>),
-        ?assertEqual(binary_to_integer(?TRACE_ID, 16), Span#span.trace_id),
-        ?assertEqual(binary_to_integer(?SPAN_ID, 16), Span#span.parent_span_id),
-        ?assertEqual([], otel_links:list(Span#span.links)),
+        ?assertEqual(binary_to_integer(?TRACE_ID, 16), maps:get(trace_id, Span)),
+        ?assertEqual(binary_to_integer(?SPAN_ID, 16), maps:get(parent_span_id, Span)),
+        ?assertEqual([], otel_links:list(maps:get(links, Span))),
         ?assertMatch(#{<<"user">> := {<<"alice">>, _}}, Baggage)
     end).
 
@@ -311,10 +404,10 @@ untrusted_keeps_an_earlier_span_test() ->
             {Earlier, Current}
         end),
         Span = span(<<"test.Otel/Echo">>),
-        ?assertEqual(otel_span:span_id(Inner), Span#span.span_id),
-        ?assertEqual(otel_span:trace_id(Outer), Span#span.trace_id),
-        ?assertEqual(otel_span:span_id(Outer), Span#span.parent_span_id),
-        ?assertEqual(1, length(otel_links:list(Span#span.links)))
+        ?assertEqual(otel_span:span_id(Inner), maps:get(span_id, Span)),
+        ?assertEqual(otel_span:trace_id(Outer), maps:get(trace_id, Span)),
+        ?assertEqual(otel_span:span_id(Outer), maps:get(parent_span_id, Span)),
+        ?assertEqual(1, length(otel_links:list(maps:get(links, Span))))
     end).
 
 %% A propagator of the options' replaces the global one.
@@ -329,7 +422,7 @@ interceptor_propagator_option_test() ->
         Finish(finished(?ECHO, trevrpc_status:ok())),
         Span = span(<<"test.Otel/Echo">>),
         %% The trace context propagator is not there to read traceparent.
-        ?assertNotEqual(binary_to_integer(?TRACE_ID, 16), Span#span.trace_id),
+        ?assertNotEqual(binary_to_integer(?TRACE_ID, 16), maps:get(trace_id, Span)),
         ?assertMatch(#{<<"user">> := {<<"alice">>, _}}, Baggage)
     end).
 
@@ -344,7 +437,7 @@ tracer_option_test() ->
         Span = span(<<"test.Otel/Echo">>),
         ?assertMatch(
             {instrumentation_scope, <<"trevrpc_opentelemetry_other">>, _, _},
-            Span#span.instrumentation_scope
+            maps:get(instrumentation_scope, Span)
         )
     end).
 
@@ -452,42 +545,42 @@ metrics_record_each_call_by_method_and_status_test() ->
 
             Histograms = histograms(),
             Ok = point(Histograms, 'rpc.server.call.duration', <<"test.Metrics/Record">>, <<"OK">>),
-            ?assertEqual(1, Ok#histogram_datapoint.count),
-            ?assertEqual(2.0, Ok#histogram_datapoint.sum),
+            ?assertEqual(1, maps:get(count, Ok)),
+            ?assertEqual(2.0, maps:get(sum, Ok)),
             ?assertEqual(
                 #{
                     'rpc.system.name' => <<"trevrpc">>,
                     'rpc.method' => <<"test.Metrics/Record">>,
                     'rpc.response.status_code' => <<"OK">>
                 },
-                Ok#histogram_datapoint.attributes
+                maps:get(attributes, Ok)
             ),
             ?assertEqual(
                 [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10],
-                Ok#histogram_datapoint.explicit_bounds
+                maps:get(explicit_bounds, Ok)
             ),
             Internal = point(
                 Histograms, 'rpc.server.call.duration', <<"test.Metrics/Record">>, <<"INTERNAL">>
             ),
             ?assertMatch(
-                #{'error.type' := <<"INTERNAL">>}, Internal#histogram_datapoint.attributes
+                #{'error.type' := <<"INTERNAL">>}, maps:get(attributes, Internal)
             ),
             Other = point(
                 Histograms, 'rpc.server.call.duration', <<"_OTHER">>, <<"PERMISSION_DENIED">>
             ),
-            ?assertEqual(2, Other#histogram_datapoint.count),
+            ?assertEqual(2, maps:get(count, Other)),
             Request = point(
                 Histograms, 'rpc.server.request.size', <<"test.Metrics/Record">>, <<"OK">>
             ),
-            ?assertEqual(3, Request#histogram_datapoint.sum),
+            ?assertEqual(3, maps:get(sum, Request)),
             ?assertEqual(
                 [0, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216],
-                Request#histogram_datapoint.explicit_bounds
+                maps:get(explicit_bounds, Request)
             ),
             Response = point(
                 Histograms, 'rpc.server.response.size', <<"test.Metrics/Record">>, <<"OK">>
             ),
-            ?assertEqual(5, Response#histogram_datapoint.sum)
+            ?assertEqual(5, maps:get(sum, Response))
         after
             ok = trevrpc_opentelemetry:detach_metrics()
         end,
@@ -498,7 +591,7 @@ metrics_record_each_call_by_method_and_status_test() ->
             [],
             [
                 P
-             || #histogram_datapoint{attributes = #{'rpc.method' := <<"test.Metrics/Detached">>}} =
+             || #{attributes := #{'rpc.method' := <<"test.Metrics/Detached">>}} =
                     P <- maps:get('rpc.server.call.duration', histograms(), [])
             ]
         )
@@ -518,15 +611,16 @@ meter_option_test() ->
         end,
         Points = [
             Point
-         || #metric{
-                name = 'rpc.server.call.duration',
-                scope = {instrumentation_scope, <<"other_meter">>, _, _},
-                data = #histogram{datapoints = Points0}
+         || #{
+                record := metric,
+                name := 'rpc.server.call.duration',
+                scope := {instrumentation_scope, <<"other_meter">>, _, _},
+                data := #{record := histogram, datapoints := Points0}
             } <- metrics(),
-            #histogram_datapoint{attributes = #{'rpc.method' := <<"test.Metrics/Meter">>}} =
+            #{attributes := #{'rpc.method' := <<"test.Metrics/Meter">>}} =
                 Point <- Points0
         ],
-        ?assertMatch([#histogram_datapoint{count = 1}], Points)
+        ?assertMatch([#{count := 1}], Points)
     end).
 
 %%% A server and a client
@@ -664,9 +758,9 @@ server_and_client() ->
                 %% handler's span is a child of its call's.
                 Handler = span(<<"handler">>),
                 Echo = span(<<"test.Otel/Echo">>),
-                ?assertEqual(otel_span:trace_id(Client), Echo#span.trace_id),
-                ?assertEqual(otel_span:span_id(Client), Echo#span.parent_span_id),
-                ?assertEqual(Echo#span.span_id, Handler#span.parent_span_id),
+                ?assertEqual(otel_span:trace_id(Client), maps:get(trace_id, Echo)),
+                ?assertEqual(otel_span:span_id(Client), maps:get(parent_span_id, Echo)),
+                ?assertEqual(maps:get(span_id, Echo), maps:get(parent_span_id, Handler)),
                 ?assertMatch(
                     #{
                         'client.address' := <<"127.0.0.1">>,
@@ -676,11 +770,11 @@ server_and_client() ->
                     attributes(Echo)
                 ),
                 Fail = span(<<"test.Otel/Fail">>),
-                ?assertEqual(otel_span:span_id(Client), Fail#span.parent_span_id),
-                [Event] = otel_events:list(Fail#span.events),
+                ?assertEqual(otel_span:span_id(Client), maps:get(parent_span_id, Fail)),
+                [Event] = records(otel_events:list(maps:get(events, Fail))),
                 ?assertMatch(
                     #{'exception.message' := <<"database is down">>},
-                    otel_attributes:map(Event#event.attributes)
+                    otel_attributes:map(maps:get(attributes, Event))
                 ),
 
                 %% The report of the handler's crash names the span of
@@ -689,10 +783,12 @@ server_and_client() ->
                 receive
                     {handler_panic, #{otel_trace_id := TraceId, otel_span_id := SpanId}} ->
                         ?assertEqual(
-                            Crash#span.trace_id, binary_to_integer(iolist_to_binary(TraceId), 16)
+                            maps:get(trace_id, Crash),
+                            binary_to_integer(iolist_to_binary(TraceId), 16)
                         ),
                         ?assertEqual(
-                            Crash#span.span_id, binary_to_integer(iolist_to_binary(SpanId), 16)
+                            maps:get(span_id, Crash),
+                            binary_to_integer(iolist_to_binary(SpanId), 16)
                         )
                 after 5000 -> error(no_report)
                 end,
@@ -703,17 +799,17 @@ server_and_client() ->
                 ok = recorded(<<"/test.Otel/Unknown">>),
                 Histograms = histograms(),
                 ?assertMatch(
-                    #histogram_datapoint{count = 1, sum = 2},
+                    #{count := 1, sum := 2},
                     point(Histograms, 'rpc.server.request.size', <<"test.Otel/Echo">>, <<"OK">>)
                 ),
                 ?assertMatch(
-                    #histogram_datapoint{count = 1},
+                    #{count := 1},
                     point(
                         Histograms, 'rpc.server.call.duration', <<"test.Otel/Fail">>, <<"INTERNAL">>
                     )
                 ),
                 ?assertMatch(
-                    #histogram_datapoint{count = 1},
+                    #{count := 1},
                     point(Histograms, 'rpc.server.call.duration', <<"_OTHER">>, <<"UNIMPLEMENTED">>)
                 )
             end)

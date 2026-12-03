@@ -14,6 +14,7 @@ let
   packages = self.packages.${stdenv.hostPlatform.system};
   # trevrpc/options.proto, which the Elixir fixture's proto imports.
   trevrpcProto = ../proto;
+  hexTarball = callPackage ./hex-tarball.nix { };
 in
 {
   lint = {
@@ -111,6 +112,13 @@ in
   # trevrpc as Gleam builds and publishes it: the binding's tests, a Gleam server and client on
   # loopback.
   gleam = packages.trevrpc-erlang.gleam;
+
+  # Every package flake-release publishes with Gleam, as gleam export hex-tarball builds it before
+  # publishing: for production, without the dev dependencies the tests have.
+  hex-tarball = hexTarball packages.trevrpc-erlang.gleam;
+  otel-hex-tarball = hexTarball packages.trevrpc-erlang-otel;
+  protovalidate-hex-tarball = hexTarball packages.trevrpc-erlang-protovalidate.gleam;
+  autocert-hex-tarball = hexTarball packages.trevrpc-erlang-autocert;
 
   # The Gleam code protoc-gen-trevrpc-gleam generates compiles, every value survives gpb, and
   # protoc reads the bytes.
