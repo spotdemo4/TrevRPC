@@ -24,12 +24,17 @@ import ssl
 from collections import deque
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
+from aioquic import tls
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.connection import MAX_STREAM_DATA_FRAME_CAPACITY, QuicConnection
+from aioquic.quic.connection import (
+    MAX_STREAM_DATA_FRAME_CAPACITY,
+    QuicConnection,
+    stream_is_client_initiated,
+)
 from aioquic.quic.exceptions import ConnectionStateError, DatagramFrameCapacityError
-from aioquic.quic.packet import QuicFrameType
-from aioquic.quic.packet_builder import QuicDeliveryState
+from aioquic.quic.packet import QuicFrameType, QuicPacketType
+from aioquic.quic.packet_builder import QuicDeliveryState, QuicPacketBuilderStop
 from aioquic.quic.recovery import QuicPacketPacer
 
 from ._compression import ConnectionCompression
@@ -97,10 +102,6 @@ def _grow_receive_buffer(sock: socket.socket) -> None:
         pass
 
 
-class _PacketFull(Exception):
-    """Ends aioquic's walk over the streams for a packet that has no room left for stream data."""
-
-
 class _CreditConnection(QuicConnection):
     """A `QuicConnection` whose stream receive credit follows what the application has read.
 
@@ -109,13 +110,15 @@ class _CreditConnection(QuicConnection):
     back, and a stream's window stays at its initial size, which `stream_window` sets to one frame
     and its header, the most a call buffers. The connection's credit is aioquic's own.
 
-    aioquic builds every packet by walking all streams, which this keeps cheap: only a stream that
-    released bytes or lost a MAX_STREAM_DATA frame is looked at for credit, and the walk over the
-    streams with data to send ends once the packet is full.
+    aioquic 1.9 walks every stream twice for every packet it builds, once for credit and once for
+    data, which costs O(streams) per packet. `_write_application` replaces its packet loop, so
+    that only a stream that released bytes or lost a MAX_STREAM_DATA frame is looked at for
+    credit, and only the streams with something to send are walked for data, until the packet is
+    full.
 
-    This relies on aioquic 1.9's private methods and state (`_write_application`,
-    `_write_stream_limits`, `_write_stream_frame`, `_on_max_stream_data_delivery` and the recovery's
-    `_pacer`), which the version bounds in pyproject.toml pin, and `test_quic` checks.
+    This relies on aioquic 1.9's private methods and state (`_write_application` and what it
+    calls, `_write_stream_limits`, `_on_max_stream_data_delivery`, `_streams_queue` and the
+    recovery's `_pacer`), which the version bounds in pyproject.toml pin, and `test_quic` checks.
     """
 
     def __init__(self, *, configuration: QuicConfiguration, stream_window: int) -> None:
@@ -154,26 +157,33 @@ class _CreditConnection(QuicConnection):
         sender = stream.sender
         return sender._buffer_stop - sender.highest_offset  # pyright: ignore[reportPrivateUsage]
 
+    def _write_credit(self, builder: QuicPacketBuilder, space: QuicPacketSpace) -> None:
+        """Writes the MAX_STREAM_DATA frames that the streams in `_credit_due` need."""
+        streams = self._streams
+        for stream_id in tuple(self._credit_due):
+            stream = streams.get(stream_id)
+            if stream is None:
+                self._credit_due.discard(stream_id)
+            else:
+                self._write_stream_limits(builder, space, stream)
+
     @override
     def _write_stream_limits(
         self, builder: QuicPacketBuilder, space: QuicPacketSpace, stream: QuicStream
     ) -> None:
         # aioquic's, with the window fixed and the bytes the stream holds unread not consumed.
-        # aioquic calls this for every stream in every packet it builds.
-        stream_id = stream.stream_id
-        if stream_id not in self._credit_due:
-            return
+        stream_id = cast("int", stream.stream_id)
         receiver = stream.receiver
         limit = stream.max_stream_data_local
         if receiver.final_size is not None or not limit:
             # The peer needs no more credit (RFC 9000 section 13.3).
-            self._credit_due.discard(stream_id)  # pyright: ignore[reportArgumentType]
+            self._credit_due.discard(stream_id)
             return
-        consumed = receiver.starting_offset() - self._held.get(stream_id, 0)  # pyright: ignore[reportArgumentType]
+        consumed = receiver.starting_offset() - self._held.get(stream_id, 0)
         if limit - consumed <= self._half_window:
             limit = stream.max_stream_data_local = consumed + self._stream_window
         if stream.max_stream_data_local_sent == limit:
-            self._credit_due.discard(stream_id)  # pyright: ignore[reportArgumentType]
+            self._credit_due.discard(stream_id)
             return
         buf = builder.start_frame(
             QuicFrameType.MAX_STREAM_DATA,
@@ -181,46 +191,237 @@ class _CreditConnection(QuicConnection):
             handler=self._on_max_stream_data_delivery,
             handler_args=(stream,),
         )
-        buf.push_uint_var(stream_id)  # pyright: ignore[reportArgumentType]
+        buf.push_uint_var(stream_id)
         buf.push_uint_var(limit)
         stream.max_stream_data_local_sent = limit
-        self._credit_due.discard(stream_id)  # pyright: ignore[reportArgumentType]
+        self._credit_due.discard(stream_id)
 
     @override
     def _on_max_stream_data_delivery(self, delivery: QuicDeliveryState, stream: QuicStream) -> None:
         super()._on_max_stream_data_delivery(delivery, stream)
         if delivery != QuicDeliveryState.ACKED and stream.stream_id is not None:
-            # Lost: aioquic sends it again from `_write_stream_limits`.
+            # Lost: `_write_credit` sends it again.
             self._credit_due.add(stream.stream_id)
 
-    @override
-    def _write_stream_frame(
+    def _ready_streams(self) -> deque[QuicStream]:
+        """Discards the finished streams, as aioquic does on its walk, and returns the ones with
+        something to send, in aioquic's service order. `_streams_queue` keeps every other stream
+        in front of them, in its order."""
+        ready: deque[QuicStream] = deque()
+        idle: list[QuicStream] = []
+        for stream in self._streams_queue:
+            sender = stream.sender
+            receiver = stream.receiver
+            # `stream.is_finished`, without the property calls.
+            if receiver.is_finished and sender.is_finished:
+                self._logger.debug("Stream %d discarded", stream.stream_id)
+                stream_id = cast("int", stream.stream_id)
+                self._streams.pop(stream_id)
+                if stream_is_client_initiated(stream_id) != self._is_client:
+                    # Let the peer open a new stream for each one that closes (RFC 9000 section
+                    # 4.6).
+                    self._stream_limit(stream_id).value += 1
+                continue
+            if stream.is_blocked or (
+                sender.buffer_is_empty and not sender.reset_pending and not receiver.stop_pending
+            ):
+                idle.append(stream)
+            else:
+                ready.append(stream)
+        self._streams_queue = idle
+        return ready
+
+    def _write_streams(
         self,
         builder: QuicPacketBuilder,
         space: QuicPacketSpace,
-        stream: QuicStream,
-        max_offset: int,
-    ) -> int:
-        # aioquic offers each packet to every stream with data to send, even once the packet is
-        # full: end the walk instead, and let `_write_application` start the next packet.
-        if builder.remaining_flight_space <= _MAX_STREAM_FRAME_OVERHEAD:
-            if not builder.packet_is_empty:
-                raise _PacketFull
-            return 0
-        return super()._write_stream_frame(builder, space, stream, max_offset)
+        ready: deque[QuicStream],
+        waiting: list[QuicStream],
+    ) -> None:
+        """aioquic's walk over the streams for one packet, from the front of `ready`, ending when
+        the packet is full. A stream that writes data moves to the back of `ready`, as in aioquic.
+        One that writes none while the packet has room has nothing it may send until the peer
+        acknowledges or grants more, so it moves to `waiting` for the rest of the call."""
+        # A stream leaves the front of `ready` only once its frames are written: a frame that does
+        # not fit ends the whole call with QuicPacketBuilderStop.
+        while ready:
+            if builder.remaining_flight_space <= _MAX_STREAM_FRAME_OVERHEAD:
+                return
+            stream = ready[0]
+            sender = stream.sender
+            if stream.receiver.stop_pending:
+                self._write_stop_sending_frame(builder=builder, stream=stream)
+            if sender.reset_pending:
+                # RESET_STREAM or RESET_STREAM_AT
+                self._write_reset_stream_frame(builder=builder, stream=stream)
+            if sender.buffer_is_empty:
+                waiting.append(ready.popleft())
+                continue
+            remaining = builder.remaining_flight_space
+            # STREAM, which after a RESET_STREAM_AT only carries data up to the reliable size.
+            # The reset may be waiting for the credit this data makes the peer grant.
+            self._remote_max_data_used += self._write_stream_frame(
+                builder=builder,
+                space=space,
+                stream=stream,
+                max_offset=min(
+                    sender.highest_offset + self._remote_max_data - self._remote_max_data_used,
+                    stream.max_stream_data_remote,
+                ),
+            )
+            ready.popleft()
+            if builder.remaining_flight_space == remaining:
+                waiting.append(stream)
+            else:
+                ready.append(stream)
 
     @override
     def _write_application(
         self, builder: QuicPacketBuilder, network_path: QuicNetworkPath, now: float
     ) -> None:
-        while True:
-            try:
-                super()._write_application(builder, network_path, now)
-            except _PacketFull:
-                # What aioquic does after each packet it fills, before it starts the next one.
-                self._loss._pacer.update_after_send(now=now)  # pyright: ignore[reportPrivateUsage]
-                continue
+        # aioquic 1.9's, except for the streams: see `_write_credit` and `_write_streams`.
+        crypto_stream: QuicStream | None = None
+        if self._cryptos[tls.Epoch.ONE_RTT].send.is_valid():
+            crypto = self._cryptos[tls.Epoch.ONE_RTT]
+            crypto_stream = self._crypto_streams[tls.Epoch.ONE_RTT]
+            packet_type = QuicPacketType.ONE_RTT
+        elif self._cryptos[tls.Epoch.ZERO_RTT].send.is_valid():
+            crypto = self._cryptos[tls.Epoch.ZERO_RTT]
+            packet_type = QuicPacketType.ZERO_RTT
+        else:
             return
+        space = self._spaces[tls.Epoch.ONE_RTT]
+        pacer = self._loss._pacer  # pyright: ignore[reportPrivateUsage]
+
+        # Building packets gives no stream more to send, so the streams that have something are
+        # found once. Discarding finished ones here lets the first packet raise MAX_STREAMS.
+        ready = self._ready_streams()
+        waiting: list[QuicStream] = []
+        try:
+            while True:
+                # apply pacing, except if we have ACKs to send
+                if space.ack_at is None or space.ack_at >= now:
+                    # None when the packet may go now, which aioquic leaves out of the annotation.
+                    self._pacing_at = cast("float | None", pacer.next_send_time(now=now))
+                    if self._pacing_at is not None:
+                        break
+                builder.start_packet(packet_type, crypto)
+
+                # ACK, which a server sends for 0-RTT packets before the handshake completes (RFC
+                # 9000 section 13.2.1), but not in 0-RTT packets.
+                if (
+                    packet_type == QuicPacketType.ONE_RTT
+                    and space.ack_at is not None
+                    and space.ack_at <= now
+                ):
+                    self._write_ack_frame(builder=builder, space=space, now=now)
+
+                if self._handshake_complete:
+                    self._write_control_frames(builder, network_path, space, now)
+
+                # stream-level limits
+                if self._credit_due:
+                    self._write_credit(builder, space)
+
+                # PING (user-request)
+                if self._ping_pending:
+                    self._write_ping_frame(builder, self._ping_pending)
+                    self._ping_pending.clear()
+
+                # PING (probe)
+                if self._probe_pending:
+                    self._write_ping_frame(builder, comment="probe")
+                    self._probe_pending = False
+
+                # CRYPTO
+                if crypto_stream is not None and not crypto_stream.sender.buffer_is_empty:
+                    self._write_crypto_frame(builder=builder, space=space, stream=crypto_stream)
+
+                # DATAGRAM
+                while self._datagrams_pending:
+                    try:
+                        self._write_datagram_frame(
+                            builder=builder,
+                            data=self._datagrams_pending[0],
+                            frame_type=QuicFrameType.DATAGRAM_WITH_LENGTH,
+                        )
+                        self._datagrams_pending.popleft()
+                    except QuicPacketBuilderStop:
+                        break
+
+                self._write_streams(builder, space, ready, waiting)
+
+                if builder.packet_is_empty:
+                    break
+                pacer.update_after_send(now=now)
+        finally:
+            # Behind the streams with nothing to send: the ones that had something, those still
+            # holding data last, in the order they would be served next.
+            self._streams_queue.extend(waiting)
+            self._streams_queue.extend(ready)
+
+    def _write_control_frames(
+        self,
+        builder: QuicPacketBuilder,
+        network_path: QuicNetworkPath,
+        space: QuicPacketSpace,
+        now: float,
+    ) -> None:
+        """aioquic 1.9's connection-level frames, which follow the ACK in each 1-RTT packet once
+        the handshake completed."""
+        # PATH_CHALLENGE, while the active path is not validated, which only happens on a server
+        # whose client migrated (RFC 9000 section 9.3).
+        if not (network_path.is_validated or network_path.local_challenge_sent):
+            self._write_path_challenge_frame(builder=builder, network_path=network_path)
+
+            # RFC 9000 section 8.2.4 recommends abandoning path validation after three times the
+            # larger of the current PTO and the PTO of a new path, which uses the initial RTT.
+            if network_path.validation_deadline is None:
+                network_path.validation_deadline = now + 3 * max(
+                    self._loss.get_probe_timeout(),
+                    2 * self._configuration.initial_rtt,
+                )
+
+        # HANDSHAKE_DONE
+        if self._handshake_done_pending:
+            self._write_handshake_done_frame(builder=builder)
+            self._handshake_done_pending = False
+
+        # PATH RESPONSE
+        while len(network_path.remote_challenges) > 0:
+            self._write_path_response_frame(
+                builder=builder, challenge=network_path.remote_challenges[0]
+            )
+            network_path.remote_challenges.popleft()
+
+        # NEW_CONNECTION_ID
+        for connection_id in self._host_cids:
+            if not connection_id.was_sent:
+                self._write_new_connection_id_frame(builder=builder, connection_id=connection_id)
+
+        # RETIRE_CONNECTION_ID
+        for sequence_number in self._retire_connection_ids[:]:
+            self._write_retire_connection_id_frame(builder=builder, sequence_number=sequence_number)
+            self._retire_connection_ids.pop(0)
+
+        # STREAMS_BLOCKED
+        if self._streams_blocked_pending:
+            if self._streams_blocked_bidi:
+                self._write_streams_blocked_frame(
+                    builder=builder,
+                    frame_type=QuicFrameType.STREAMS_BLOCKED_BIDI,
+                    limit=self._remote_max_streams_bidi,
+                )
+            if self._streams_blocked_uni:
+                self._write_streams_blocked_frame(
+                    builder=builder,
+                    frame_type=QuicFrameType.STREAMS_BLOCKED_UNI,
+                    limit=self._remote_max_streams_uni,
+                )
+            self._streams_blocked_pending = False
+
+        # MAX_DATA and MAX_STREAMS
+        self._write_connection_limits(builder=builder, space=space)
 
 
 class QuicTransport:

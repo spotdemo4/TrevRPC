@@ -138,7 +138,7 @@ class Stream:
             self._fin = True
         if self._detached:
             self._drain_detached()
-        else:
+        elif end or self._reader.ready:
             self._wake_reader()
 
     def on_reset(self, code: int) -> None:

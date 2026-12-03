@@ -164,11 +164,49 @@ class GoldenDecodingTest(unittest.TestCase):
                 frames.append(frame)
         self.assertEqual([t for t, _ in frames], [2, 0, 3])
 
+    def test_is_ready_whenever_it_could_read_byte_by_byte(self) -> None:
+        names = sorted(n for n in GOLDEN if n.endswith(".stream"))
+        for name in names:
+            stream = GOLDEN[name]
+            reader = FrameReader()
+            for index, byte in enumerate(stream):
+                reader.feed(bytes((byte,)))
+                ready, consumed = reader.ready, reader.consumed
+                if reader.next() is not None:
+                    while reader.next() is not None:
+                        pass
+                self.assertTrue(
+                    ready or reader.consumed == consumed, f"{name}: not ready at byte {index}"
+                )
+            self.assertEqual(reader.consumed, len(stream), name)
+
+    def test_waits_for_the_rest_of_a_frame_spread_over_datagrams(self) -> None:
+        reader = FrameReader()
+        reader.feed(encode_frame(0, b"a"))
+        self.assertEqual(reader.next(), (0, b"a"))
+        frame = encode_frame(0, b"x" * 4096)
+        pieces = [frame[i : i + 1200] for i in range(0, len(frame), 1200)]
+        readiness: list[bool] = []
+        for piece in pieces:
+            # Reading the first frame left its bytes behind, which the first feed drops.
+            reader.feed(piece)
+            readiness.append(reader.ready)
+            if not reader.ready:
+                continue
+            if (read := reader.next()) is not None:
+                self.assertEqual(read, (0, b"x" * 4096))
+        # Ready for the header, which `next` reads to learn the frame's length, then only once
+        # the frame is whole.
+        self.assertEqual(readiness, [True, False, False, True])
+        self.assertEqual(reader.consumed, len(encode_frame(0, b"a")) + len(frame))
+
 
 class FrameLimitTest(unittest.TestCase):
     def test_rejects_an_oversized_frame_from_its_header(self) -> None:
         reader = FrameReader(max_frame_size=4)
         reader.feed(bytes.fromhex("0005"))
+        # Its payload can never arrive within the stream window, so a reader must wake for it.
+        self.assertTrue(reader.ready)
         with self.assertRaises(TrevRpcError) as caught:
             reader.next()
         self.assertEqual(caught.exception.code, Code.RESOURCE_EXHAUSTED)

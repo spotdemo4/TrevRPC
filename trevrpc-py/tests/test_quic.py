@@ -9,6 +9,7 @@ import socket
 import ssl
 import tempfile
 import unittest
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Unpack
@@ -22,6 +23,7 @@ from aioquic.quic.connection import QuicConnection
 from aioquic.quic.packet import QuicFrameType, QuicStreamFrame
 from aioquic.quic.packet_builder import QuicDeliveryState
 from aioquic.quic.recovery import QuicPacketPacer
+from aioquic.quic.stream import QuicStream
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodKind, TrevRpcError
 from trevrpc._quic import _RECEIVE_BATCH, ALPN, QuicTransport, _CreditConnection, _Pacer
@@ -469,7 +471,7 @@ class RaceTest(QuicTest):
 
 
 class _FakeBuilder:
-    """Collects the frames `_write_stream_limits` writes."""
+    """Collects the frames `_write_credit` writes."""
 
     def __init__(self) -> None:
         self.frames: list[tuple[int, int, int]] = []
@@ -512,7 +514,7 @@ class CreditConnectionTest(unittest.TestCase):
         self.quic.hold(0, size)
 
     def write_limits(self) -> list[tuple[int, int, int]]:
-        self.quic._write_stream_limits(self.builder, mock.Mock(), self.stream)  # pyright: ignore[reportArgumentType]
+        self.quic._write_credit(self.builder, mock.Mock())  # pyright: ignore[reportArgumentType]
         return self.builder.take()
 
     def test_held_bytes_raise_no_credit_until_released(self) -> None:
@@ -548,14 +550,18 @@ _SERVER = ("127.0.0.1", 4433)
 
 
 class PacketWalkTest(unittest.TestCase):
-    """`_CreditConnection` ends aioquic's walk over the streams with data at a full packet, and
-    starts the next packet, against an aioquic server in memory."""
+    """`_CreditConnection` builds packets from the streams with something to send, ending the walk
+    over them at a full packet, against an aioquic server in memory."""
+
+    server_max_stream_data = QuicConfiguration.max_stream_data
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         cert, key = _certificate(Path(directory.name))
-        server_configuration = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+        server_configuration = QuicConfiguration(
+            is_client=False, alpn_protocols=[ALPN], max_stream_data=self.server_max_stream_data
+        )
         server_configuration.load_cert_chain(str(cert), str(key))  # pyright: ignore[reportUnknownMemberType]
         client_configuration = QuicConfiguration(
             is_client=True, alpn_protocols=[ALPN], server_name="localhost"
@@ -573,6 +579,7 @@ class PacketWalkTest(unittest.TestCase):
         self.sent = 0
         self.received: dict[int, bytearray] = {}
         self.ended: set[int] = set()
+        self.resets: set[int] = set()
         self.client.connect(_SERVER, now=self.now)
         self.exchange(lambda: self.client._handshake_confirmed)
 
@@ -591,6 +598,8 @@ class PacketWalkTest(unittest.TestCase):
                     self.received.setdefault(event.stream_id, bytearray()).extend(event.data)
                     if event.end_stream:
                         self.ended.add(event.stream_id)
+                elif isinstance(event, events.StreamReset):
+                    self.resets.add(event.stream_id)
             while self.client.next_event() is not None:
                 pass
             self.now += 0.01
@@ -617,6 +626,77 @@ class PacketWalkTest(unittest.TestCase):
         # datagrams. Ending the walk at a full packet visits about two streams per packet, plus
         # one scan of every stream when the congestion window leaves no room for a packet.
         self.assertLess(walk.call_count, 4 * self.sent)
+
+    def open_idle_streams(self, count: int) -> list[int]:
+        """Opens streams that sent a little and are left open with nothing more to send."""
+        stream_ids: list[int] = []
+        for _ in range(count):
+            stream_id = self.client.get_next_available_stream_id()
+            self.client.send_stream_data(stream_id, b"idle")
+            stream_ids.append(stream_id)
+        self.exchange(lambda: all(len(self.received.get(i, b"")) == 4 for i in stream_ids))
+        return stream_ids
+
+    def test_streams_with_nothing_to_send_are_not_walked_for_each_packet(self) -> None:
+        self.open_idle_streams(32)
+        stream_id = self.client.get_next_available_stream_id()
+        self.client.send_stream_data(stream_id, b"x" * 100_000, end_stream=True)
+        self.assertEqual(len(self.client._streams_queue), 33)
+        visits = 0
+        original = _CreditConnection._ready_streams
+
+        def ready_streams(connection: _CreditConnection) -> deque[QuicStream]:
+            nonlocal visits
+            visits += len(connection._streams_queue)
+            return original(connection)
+
+        self.sent = 0
+        with (
+            mock.patch.object(_CreditConnection, "_ready_streams", ready_streams),
+            mock.patch.object(_CreditConnection, "_write_stream_limits", autospec=True) as limits,
+        ):
+            self.exchange(lambda: stream_id in self.ended)
+        self.assertEqual(bytes(self.received[stream_id]), b"x" * 100_000)
+        # aioquic looks at all 33 streams for every packet it builds, here 3,465 times for 89
+        # datagrams. Once per stream and call is 561, and no stream held bytes for credit.
+        self.assertLess(visits, 10 * self.sent)
+        limits.assert_not_called()
+
+    def test_a_reset_of_a_stream_with_nothing_to_send_is_sent(self) -> None:
+        idle = self.open_idle_streams(4)
+        self.client.reset_stream(idle[2], 1)
+        self.exchange(lambda: idle[2] in self.resets)
+        self.assertEqual(self.resets, {idle[2]})
+
+
+class SmallWindowPacketWalkTest(PacketWalkTest):
+    """The same, with a server whose stream windows hold streams back mid-packet."""
+
+    server_max_stream_data = 3000
+
+    def test_streams_held_back_by_their_windows_all_arrive(self) -> None:
+        sent: dict[int, bytes] = {}
+        for index in range(8):
+            stream_id = self.client.get_next_available_stream_id()
+            sent[stream_id] = bytes([index]) * 20_000
+            self.client.send_stream_data(stream_id, sent[stream_id], end_stream=True)
+        self.exchange(lambda: self.ended == set(sent))
+        self.assertEqual({k: bytes(v) for k, v in self.received.items()}, sent)
+
+    def test_a_cancel_of_a_stream_held_back_by_its_window_is_sent(self) -> None:
+        # A server that never reads: it grants no stream credit.
+        server_credit = mock.patch.object(self.server, "_write_stream_limits")
+        server_credit.start()
+        self.addCleanup(server_credit.stop)
+        stream_id = self.client.get_next_available_stream_id()
+        self.client.send_stream_data(stream_id, b"x" * 50_000)
+        stream = self.client._streams[stream_id]
+        self.exchange(lambda: stream.sender.highest_offset == stream.max_stream_data_remote)
+        # Held back by flow control, not by the peer's stream limit, which `is_blocked` means.
+        self.assertFalse(stream.is_blocked)
+        self.client.reset_stream(stream_id, 1)
+        self.client.stop_stream(stream_id, 1)
+        self.exchange(lambda: stream_id in self.resets)
 
 
 class PacerTest(unittest.TestCase):

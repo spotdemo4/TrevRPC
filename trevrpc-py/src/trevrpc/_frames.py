@@ -40,11 +40,13 @@ class FrameReader:
     `ResourceExhausted` before the payload is buffered, whatever the frame's type.
     """
 
-    __slots__ = ("_buffer", "_max_frame_size", "_pos", "consumed")
+    __slots__ = ("_buffer", "_max_frame_size", "_need", "_pos", "consumed")
 
     def __init__(self, max_frame_size: int = DEFAULT_MAX_FRAME_SIZE) -> None:
         self._buffer = bytearray()
         self._pos = 0
+        self._need = 1
+        """The buffer length `next` last found missing to read a frame."""
         self._max_frame_size = max_frame_size
         self.consumed = 0
         """Every byte read as part of a frame so far, skipped frames included."""
@@ -54,11 +56,20 @@ class FrameReader:
         """The bytes received but not yet read as part of a frame."""
         return len(self._buffer) - self._pos
 
+    @property
+    def ready(self) -> bool:
+        """Whether `next` may read a frame: `False` only while the bytes it last found missing
+        have not all arrived. A reader woken for every piece of a frame spread over many
+        datagrams would look for it each time."""
+        return len(self._buffer) >= self._need
+
     def feed(self, data: bytes | bytearray | memoryview) -> None:
         """Appends received bytes."""
-        if self._pos and self._pos * 2 >= len(self._buffer):
-            del self._buffer[: self._pos]
+        pos = self._pos
+        if pos and pos * 2 >= len(self._buffer):
+            del self._buffer[:pos]
             self._pos = 0
+            self._need -= pos
         self._buffer += data
 
     def next(self) -> tuple[int, bytes] | None:
@@ -68,10 +79,12 @@ class FrameReader:
             start = self._pos
             header = decode_varint(buffer, start)
             if header is None:
+                self._need = len(buffer) + 1
                 return None
             frame_type, pos = header
             header = decode_varint(buffer, pos)
             if header is None:
+                self._need = len(buffer) + 1
                 return None
             length, pos = header
             if length > self._max_frame_size:
@@ -81,6 +94,7 @@ class FrameReader:
                 )
             end = pos + length
             if end > len(buffer):
+                self._need = end
                 return None
             self._pos = end
             self.consumed += end - start
