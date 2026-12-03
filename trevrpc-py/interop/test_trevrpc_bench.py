@@ -238,6 +238,24 @@ class FakeCall:
         self.closed = True
 
 
+class StalledCall(FakeCall):
+    """A bidirectional call that echoes its first `echoed` requests and then nothing, and never
+    ends: closing its send side only sets `send_closed`."""
+
+    def __init__(self, echoed: int) -> None:
+        super().__init__()
+        self.echoed = echoed
+        self.send_closed = asyncio.Event()
+
+    async def send(self, request: EchoRequest) -> None:
+        self.sent.append(request.message)
+        if len(self.sent) <= self.echoed:
+            self.responses.put_nowait(EchoResponse(message=request.message))
+
+    async def close_send(self) -> None:
+        self.send_closed.set()
+
+
 class PacedWorkloadTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_stream_loses_the_messages_it_held_and_those_while_it_was_down(
         self,
@@ -266,6 +284,39 @@ class PacedWorkloadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(9, worker.messages)
         self.assertEqual(1, worker.lost)
         self.assertTrue(all(call.closed for call in calls))
+
+    async def test_a_stream_cancelled_after_the_grace_period_still_counts_its_messages(
+        self,
+    ) -> None:
+        clock = FakeClock()
+        # One message every 100 ms from 0 s; only messages 0 to 9 come back, and the stream
+        # never ends, so the run cancels the worker as it does once the grace period is over.
+        call = StalledCall(echoed=10)
+        paced = trevrpc_bench.PacedWorkload(
+            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            {},
+            trevrpc_bench.new_payload("repeat", 64, 0),
+            0.1,
+            None,
+            clock.clock,
+        )
+        worker = Worker()
+        task = asyncio.get_running_loop().create_task(paced.work(worker, 0.45, 1.45))
+        _ = await call.send_closed.wait()
+        _ = task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        # Messages 5 to 14 are scheduled inside the window: 5 to 9 came back in time, and 10 to
+        # 14 are lost.
+        self.assertEqual(20, len(call.sent))
+        self.assertEqual(5, worker.messages)
+        # The fake clock moves only when the sender sleeps until its next message, so each echo
+        # is read one interval after its send.
+        self.assertEqual([0.1] * 5, [round(latency, 9) for latency in worker.latencies])
+        self.assertEqual(5, worker.lost)
+        self.assertEqual(0, worker.errors)
+        self.assertTrue(call.closed)
 
 
 class BidiOperationTest(unittest.IsolatedAsyncioTestCase):

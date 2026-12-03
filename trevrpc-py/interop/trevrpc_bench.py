@@ -619,27 +619,31 @@ class PacedWorkload:
         sent: list[float | None] = [None] * total
         rtts: list[float | None] = [None] * total
         next_message = 0
-        while next_message < total:
-            try:
-                next_message = await self._stream(clock, worker, base, sent, rtts, next_message)
-                break
-            except TrevRpcError, BenchError:
-                now = clock.now()
-                if start <= now <= end:
-                    worker.errors += 1
-                await clock.sleep(ERROR_BACKOFF)
-                # The messages whose time passed while the stream was down are lost, not sent
-                # late.
-                next_message = max(next_message, int((clock.now() - base) / self.interval) + 1)
-        for index, rtt in enumerate(rtts):
-            scheduled = base + index * self.interval
-            if scheduled < start or scheduled >= end:
-                continue
-            if rtt is not None and rtt <= PACED_DEADLINE:
-                worker.latencies.append(rtt)
-                worker.messages += 1
-            else:
-                worker.lost += 1
+        try:
+            while next_message < total:
+                try:
+                    next_message = await self._stream(clock, worker, base, sent, rtts, next_message)
+                    break
+                except TrevRpcError, BenchError:
+                    now = clock.now()
+                    if start <= now <= end:
+                        worker.errors += 1
+                    await clock.sleep(ERROR_BACKOFF)
+                    # The messages whose time passed while the stream was down are lost, not
+                    # sent late.
+                    next_message = max(next_message, int((clock.now() - base) / self.interval) + 1)
+        finally:
+            # Also when the run cancels a stream that outlives the grace period: the echoes
+            # that came back in time still count, and the rest are lost.
+            for index, rtt in enumerate(rtts):
+                scheduled = base + index * self.interval
+                if scheduled < start or scheduled >= end:
+                    continue
+                if rtt is not None and rtt <= PACED_DEADLINE:
+                    worker.latencies.append(rtt)
+                    worker.messages += 1
+                else:
+                    worker.lost += 1
 
     async def _stream(
         self,
