@@ -36,3 +36,8 @@ gleeunit = ">= 1.0.0 and < 2.0.0"
 
 [erlang]
 extra_applications = ["crypto", "public_key", "ssl"]
+
+# The vulnerable workflow's go_over audit. Like the other languages' audits, it
+# skips the dev dependencies, which never reach trevrpc's users.
+[go-over.ignore]
+dev_dependencies = true

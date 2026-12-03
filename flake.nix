@@ -215,6 +215,9 @@
               osv-scanner
               # python
               uv
+              # erlang, elixir and gleam: go_over clones its advisory database with git
+              go-over
+              git
               # nix
               flake-checker
               # actions
