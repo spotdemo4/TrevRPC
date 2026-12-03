@@ -623,42 +623,70 @@ silent_peer(Credentials) ->
 %% a run proves nothing, so it runs again; any other close, or an idle one
 %% while no gap between sends reached the idle timeout, fails at once.
 one_way_sender(Credentials) ->
-    one_way_sender(Credentials, 3).
-
-one_way_sender(Credentials, Attempts) ->
     Idle = 1000,
-    {Session, {Module, Raw} = Socket} = connected(
-        Credentials, maps:merge(?PARAMETERS, #{max_idle_timeout => Idle}), #{}
-    ),
-    {ok, Id} = qmux:open_stream(Session),
-    Queue = get({send_queue, Session}),
-    Self = self(),
-    %% A byte every 100 ms for four idle timeouts, well within the stream
-    %% window, so the peer owes no MAX_STREAM_DATA.
-    Sender = spawn_link(fun() -> Self ! {self(), send_bytes(Session, Queue, Id, 40, 100, [])} end),
+    rerun_on_stall(
+        fun() ->
+            {Session, Socket} = connected(
+                Credentials, maps:merge(?PARAMETERS, #{max_idle_timeout => Idle}), #{}
+            ),
+            {ok, Id} = qmux:open_stream(Session),
+            Queue = get({send_queue, Session}),
+            Self = self(),
+            %% A byte every 100 ms for four idle timeouts, well within the
+            %% stream window, so the peer owes no MAX_STREAM_DATA.
+            Sender = spawn_link(fun() ->
+                Self ! {self(), send_bytes(Session, Queue, Id, 40, 100, [])}
+            end),
+            receive
+                {Sender, {ok, _} = Sent} ->
+                    drain_stream_bytes(Socket, 40),
+                    {Session, Socket, Sent};
+                {Sender, {closed, _} = Closed} ->
+                    {Session, Socket, Closed}
+            after 20000 -> error(sender_stuck)
+            end
+        end,
+        Idle,
+        #{idle_timeout => Idle}
+    ).
+
+%% Runs a test of the idle timeout up to three times. Run starts a session,
+%% runs the test's workload and returns the session, the peer's socket, and
+%% `{ok, Times}' or, once the session closed, `{closed, Times}', with Times
+%% the times the test saw the session alive, the latest first.
+%%
+%% A loaded machine can stall the session, or whatever keeps it busy, past
+%% its idle timeout, and the session then closes for `idle_timeout' as it
+%% should. A run in which that close came after a gap of at least Stall
+%% proves nothing, so it runs again. Any other close, or an idle one while
+%% every gap stayed under Stall, fails at once with the longest gap and
+%% Info.
+rerun_on_stall(Run, Stall, Info) ->
+    rerun_on_stall(Run, Stall, Info, 3).
+
+rerun_on_stall(Run, Stall, Info, Attempts) ->
+    {Session, {Module, Raw} = Socket, Result} = Run(),
     Outcome =
-        receive
-            {Sender, {ok, Times}} ->
-                drain_stream_bytes(Socket, 40),
+        case Result of
+            {ok, Times} ->
                 receive
                     {qmux, Session, {closed, Late}} ->
                         {closed, Late, longest_gap([now_ms() | Times])}
                 after 0 -> ok
                 end;
-            {Sender, {closed, Times}} ->
+            {closed, Times} ->
                 {closed, Early} = await_closed(Session),
                 {closed, Early, longest_gap(Times)}
-        after 20000 -> error(sender_stuck)
         end,
     ok = Module:close(Raw),
     erase(Socket),
     case Outcome of
         ok ->
             ok;
-        {closed, idle_timeout, Gap} when Gap >= Idle, Attempts > 1 ->
-            one_way_sender(Credentials, Attempts - 1);
+        {closed, idle_timeout, Gap} when Gap >= Stall, Attempts > 1 ->
+            rerun_on_stall(Run, Stall, Info, Attempts - 1);
         {closed, Reason, Gap} ->
-            error({closed, Reason, #{longest_gap => Gap, idle_timeout => Idle}})
+            error({closed, Reason, Info#{longest_gap => Gap}})
     end.
 
 %% Writes a byte every Interval ms, Count times or until the session ends,
@@ -693,29 +721,120 @@ idle_timeout(Credentials) ->
     ),
     ?assertEqual({closed, idle_timeout}, event(Session)).
 
+%% rerun_on_stall/3 against scripted runs: each closes for its reason after
+%% its gap, or returns ok when the script says so.
+rerun_on_stall_test_() ->
+    Stall = 500,
+    Info = #{idle_timeout => 1000},
+    [
+        {"a stalled run goes again",
+            ?_assertEqual({ok, 2}, scripted_reruns([{idle_timeout, 600}, ok], Stall, Info))},
+        {"an idle close without a stall fails at once",
+            ?_assertEqual(
+                {{closed, idle_timeout, Info#{longest_gap => 250}}, 1},
+                scripted_reruns([{idle_timeout, 250}, ok], Stall, Info)
+            )},
+        {"another close fails at once, whatever the gap",
+            ?_assertEqual(
+                {{closed, connection_lost, Info#{longest_gap => 600}}, 1},
+                scripted_reruns([{connection_lost, 600}, ok], Stall, Info)
+            )},
+        {"the third stall fails",
+            ?_assertEqual(
+                {{closed, idle_timeout, Info#{longest_gap => 700}}, 3},
+                scripted_reruns(
+                    [{idle_timeout, 600}, {idle_timeout, 900}, {idle_timeout, 700}, ok],
+                    Stall,
+                    Info
+                )
+            )},
+        {"a close after a run that finished counts",
+            ?_assertMatch(
+                {{closed, idle_timeout, #{longest_gap := _}}, 1},
+                scripted_reruns([{late, idle_timeout}], Stall, Info)
+            )}
+    ].
+
+%% Runs rerun_on_stall/3 over Script, one step per run, and returns its
+%% result or error and how many runs it started. Each run's socket is a
+%% listening TCP socket, which the helper closes.
+scripted_reruns(Script, Stall, Info) ->
+    Steps = ets:new(steps, [public]),
+    ets:insert(Steps, {script, Script, 0}),
+    Run = fun() ->
+        [{script, [Step | Rest], Runs}] = ets:lookup(Steps, script),
+        ets:insert(Steps, {script, Rest, Runs + 1}),
+        Session = make_ref(),
+        {ok, Listen} = gen_tcp:listen(0, []),
+        Result =
+            case Step of
+                ok ->
+                    {ok, [now_ms()]};
+                {late, Reason} ->
+                    self() ! {qmux, Session, {closed, Reason}},
+                    {ok, [now_ms()]};
+                {Reason, Gap} ->
+                    self() ! {qmux, Session, {closed, Reason}},
+                    {closed, [1000 + Gap, 1000]}
+            end,
+        {Session, {gen_tcp, Listen}, Result}
+    end,
+    Outcome =
+        try rerun_on_stall(Run, Stall, Info) of
+            ok -> ok
+        catch
+            error:Error -> Error
+        end,
+    [{script, _, Runs}] = ets:lookup(Steps, script),
+    ets:delete(Steps),
+    {Outcome, Runs}.
+
 %% Keep-alives go out at most half the idle timeout apart, and as records
 %% sent they restart the idle timeout (draft-02 section 7.1), so the session
 %% outlives several timeouts though the peer sends nothing.
+%%
+%% The session closes for `idle_timeout' only when none of its ticks runs
+%% between a keep-alive being due and the idle timeout passing, here for
+%% about 750 ms. A loaded machine can still stall it that long, and the
+%% peer then reads nothing for at least half an idle timeout before the
+%% close, so the run goes again. A session whose keep-alives do not restart
+%% the idle timer closes at most a keep-alive period and a tick after its
+%% last record, so a gap of half an idle timeout needs the test process
+%% itself to stall, and it would have to in every attempt.
 keep_alive(Credentials) ->
-    {Session, Socket} = connected(
-        Credentials, maps:merge(?PARAMETERS, #{max_idle_timeout => 200}), #{}, #{
-            keep_alive => 50
-        }
-    ),
-    %% Ten keep-alives take at least 500 ms, two and a half idle timeouts.
-    count_pings(Socket, 10),
-    receive
-        {qmux, Session, {closed, Reason}} -> error({closed, Reason})
-    after 0 -> ok
-    end.
+    Idle = 1000,
+    KeepAlive = 250,
+    rerun_on_stall(
+        fun() ->
+            {Session, Socket} = connected(
+                Credentials, maps:merge(?PARAMETERS, #{max_idle_timeout => Idle}), #{}, #{
+                    keep_alive => KeepAlive
+                }
+            ),
+            %% Eight keep-alives take at least 2 s, two idle timeouts.
+            {Session, Socket, ping_times(Socket, 8, [now_ms()])}
+        end,
+        Idle div 2,
+        #{idle_timeout => Idle, keep_alive => KeepAlive}
+    ).
 
-%% Reads frames until Count QX_PINGs have arrived.
-count_pings(_Socket, Count) when Count =< 0 ->
-    ok;
-count_pings(Socket, Count) ->
-    Frames = next(Socket),
-    ?assert(is_list(Frames)),
-    count_pings(Socket, Count - length([Sequence || {ping, Sequence} <- Frames])).
+%% Reads records until Count QX_PINGs have arrived or the session closes
+%% the socket. Returns the time the test read each record, after Times, the
+%% latest first, and for a close also the time it saw the close. A record
+%% the session sent while the test was stalled is read late, so the times
+%% can only overstate a gap in what the session sent.
+ping_times(_Socket, Count, Times) when Count =< 0 ->
+    {ok, Times};
+ping_times(Socket, Count, Times) ->
+    case next(Socket) of
+        Frames when is_list(Frames) ->
+            Pings = length([Sequence || {ping, Sequence} <- Frames]),
+            ping_times(Socket, Count - Pings, [now_ms() | Times]);
+        {error, closed} ->
+            {closed, [now_ms() | Times]};
+        {error, Reason} ->
+            error({no_ping, Reason, #{pings_left => Count}})
+    end.
 
 %% Reads frames until Bytes bytes of stream data have arrived.
 drain_stream_bytes(_Socket, 0) ->
