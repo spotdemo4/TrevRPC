@@ -255,6 +255,58 @@ subdirectory() ->
     {ok, Files} = generate(["nested/v1/point.proto"], <<>>),
     ?assertEqual([<<"point_pb.erl">>], [Name || {Name, _} <- Files]).
 
+%% A service whose file imports buf/validate/validate.proto, here through
+%% another file, gets descriptor_set/0: the descriptors of its file and
+%% every file it imports, imports first, without source code info.
+descriptor_set_test_() ->
+    trevrpc_gen_test:generating(fun descriptor_set/0).
+
+descriptor_set() ->
+    ?assertEqual(
+        [<<"example_validated_v1_validated.erl">>, <<"service_pb.erl">>],
+        load(generated(["validated/v1/service.proto"], <<>>))
+    ),
+    Set = example_validated_v1_validated:descriptor_set(),
+    Files = [trevrpc_gen_test:fields(File) || {1, {bytes, File}} <- trevrpc_gen_test:fields(Set)],
+    Names = [Name || Fields <- Files, {1, {bytes, Name}} <- Fields],
+    ?assertEqual(
+        [<<"buf/validate/validate.proto">>, <<"validated/v1/rules.proto">>],
+        [Name || Name <- Names, not is_google(Name)] -- [<<"validated/v1/service.proto">>]
+    ),
+    ?assertEqual(<<"validated/v1/service.proto">>, lists:last(Names)),
+    %% Each file comes after the files it imports.
+    lists:foldl(
+        fun(Fields, Seen) ->
+            [?assert(lists:member(Import, Seen)) || {3, {bytes, Import}} <- Fields],
+            [Name || {1, {bytes, Name}} <- Fields] ++ Seen
+        end,
+        [],
+        Files
+    ),
+    ?assertEqual([], [Info || Fields <- Files, {9, _} = Info <- Fields]),
+    %% rules.proto's field keeps its buf.validate option, extension 1159 of
+    %% FieldOptions.
+    {_, RulesFile} = lists:keyfind([{1, {bytes, <<"validated/v1/rules.proto">>}}], 1, [
+        {[F || {1, _} = F <- Fields], Fields}
+     || Fields <- Files
+    ]),
+    [Name] = [trevrpc_gen_test:fields(M) || {4, {bytes, M}} <- RulesFile],
+    [Field] = [trevrpc_gen_test:fields(F) || {2, {bytes, F}} <- Name],
+    [FieldOptions] = [trevrpc_gen_test:fields(O) || {8, {bytes, O}} <- Field],
+    ?assertMatch([{1159, {bytes, _}}], FieldOptions).
+
+is_google(<<"google/protobuf/", _/binary>>) -> true;
+is_google(_Name) -> false.
+
+%% Services whose file does not import buf/validate/validate.proto have
+%% no descriptor_set/0.
+no_descriptor_set_test_() ->
+    trevrpc_gen_test:generating(fun no_descriptor_set/0).
+
+no_descriptor_set() ->
+    load(generated(["methods.proto"], <<>>)),
+    ?assertNot(erlang:function_exported(?METHODS, descriptor_set, 0)).
+
 %%% Failures
 
 errors_test_() ->
@@ -272,6 +324,13 @@ errors_test_() ->
                 "routes, which is taken"
             >>},
             generate(["errors/reserved.proto"], <<>>)
+        ),
+        ?_assertEqual(
+            {error, <<
+                "service example.errors.ReservedDescriptorSet RPC method DescriptorSet requires "
+                "generated function descriptor_set, which is taken"
+            >>},
+            generate(["errors/reserved_descriptor_set.proto"], <<>>)
         ),
         ?_assertEqual(
             {error,
@@ -384,11 +443,13 @@ generated(Protos, Parameter) ->
 generate(Protos, Parameter) ->
     response(request(Protos, Parameter)).
 
+%% The protos in test/proto, which import trevrpc/options.proto and, from
+%% interop/proto, buf/validate/validate.proto.
 request(Protos, Parameter) ->
-    Options = trevrpc_gen_test:options_dir(
-        filename:join([filename:dirname(?FILE), "..", "..", "..", "proto"])
-    ),
-    trevrpc_gen_test:request(Protos, Parameter, [proto_dir(), Options]).
+    Root = filename:join([filename:dirname(?FILE), "..", "..", ".."]),
+    Options = trevrpc_gen_test:options_dir(filename:join(Root, "proto")),
+    Validate = filename:join([Root, "interop", "proto"]),
+    trevrpc_gen_test:request(Protos, Parameter, [proto_dir(), Options, Validate]).
 
 response(Request) ->
     trevrpc_gen_test:response(protoc_gen_trevrpc_erlang:generate(Request)).

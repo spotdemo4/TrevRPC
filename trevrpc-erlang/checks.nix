@@ -59,6 +59,21 @@ in
     postCheck = "";
   };
 
+  protovalidate-lint = {
+    src = packages.trevrpc-erlang-protovalidate;
+    packages = [
+      erlfmt
+      pkgs.gleam
+    ];
+    script = ''
+      erlfmt --check rebar.config src/*.erl src/*.app.src test/*.erl
+      gleam format --check src test
+    '';
+  };
+
+  # trevrpc_protovalidate as Gleam builds and publishes it: the binding's tests.
+  protovalidate-gleam = packages.trevrpc-erlang-protovalidate.gleam;
+
   # The interop bindings are what protoc-gen-trevrpc-erlang generates from interop/proto.
   interop-generated = {
     root = ../.;
@@ -142,6 +157,10 @@ in
       ./rebar.config
       ./rebar.lock
       ./interop/rebar.lock
+      ./protovalidate/gleam.toml
+      ./protovalidate/manifest.toml
+      ./protovalidate/rebar.config
+      ./protovalidate/rebar.lock
       ./protoc-gen-trevrpc-erlang/rebar.config
       ./protoc-gen-trevrpc-erlang/rebar.lock
       ./protoc-gen-trevrpc-gleam/rebar.config

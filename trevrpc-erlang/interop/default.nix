@@ -1,12 +1,17 @@
 {
   lib,
+  callPackage,
   beamMinimal29Packages,
   makeWrapper,
   stdenvNoCC,
   trevrpc-erlang,
+  trevrpc-erlang-protovalidate,
+  qmux,
 }:
 let
   inherit (beamMinimal29Packages) buildRebar3 erlang;
+  # The Hex dependencies of the runtime and of trevrpc_protovalidate, which rebar.lock holds.
+  lock = callPackage ../deps.nix { } ./rebar.lock;
 
   app = buildRebar3 {
     name = "trevrpc_interop";
@@ -20,17 +25,24 @@ let
         ./test
       ];
     };
-    beamDeps = [ trevrpc-erlang ];
+    beamDeps = [
+      trevrpc-erlang
+      trevrpc-erlang-protovalidate
+    ];
 
     # xref, dialyzer, which checks the generated bindings' specs against the runtime's types, and
     # the tests, which check the bench client's records payload against bench/payload.py.
-    # rebar3 takes the runtime and its dependencies from _checkouts instead of fetching them.
+    # rebar3 takes the runtime, trevrpc_protovalidate and their dependencies from _checkouts
+    # instead of fetching them.
     doCheck = true;
     checkPhase = ''
       runHook preCheck
       export HOME=$(mktemp -d)
-      ${trevrpc-erlang.checkouts}
+      ${lock.checkouts}
       cp -R ${trevrpc-erlang.src}/trevrpc-erlang _checkouts/trevrpc
+      cp -R ${qmux.src}/trevrpc-erlang/qmux _checkouts/qmux
+      cp -R ${trevrpc-erlang-protovalidate.src}/trevrpc-erlang/protovalidate \
+        _checkouts/trevrpc_protovalidate
       chmod -R u+w _checkouts
       rebar3 xref
       rebar3 dialyzer

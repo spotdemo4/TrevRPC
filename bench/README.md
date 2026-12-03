@@ -37,10 +37,8 @@ against its gRPC server and its Connect client against its Connect server.
 The Erlang interop executable (the `trevrpc-erlang-interop` package's
 `trevrpc-interop-erlang`) is not packaged in, so name it, as in
 `--server erlang=trevrpc-interop-erlang --client erlang=trevrpc-interop-erlang`. Its
-client runs every scenario and compression mode but the validation scenarios,
-which it refuses and `--table` leaves out, and reports no
-`wire_B/msg`; its server serves no `ValidationBench`. A browser lane is skipped against
-a server that does not serve its transport.
+client runs every scenario and compression mode, and reports no `wire_B/msg`. A browser
+lane is skipped against a server that does not serve its transport.
 `run.py` starts each server once, then runs every client over every transport
 for every combination of scenario, size, metadata size and scope, and concurrency, and
 runs `paced` and `unreliable-paced` once per rate in `--rates` (default 1000), and the
@@ -140,7 +138,8 @@ each cell once per rule set:
   set, and only the server's work differs between them.
 - The Go server checks each decoded request with `protovalidatetrevrpc`. The Rust server checks
   the encoded request with `trevrpc-protovalidate`, which decodes it a second time, into a
-  dynamic message, to evaluate the rules.
+  dynamic message, to evaluate the rules. The Erlang server checks the encoded request with
+  `trevrpc_protovalidate`, which decodes only the fields the rules read.
 - Only the TrevRPC native clients run them, over `quic` and `tcp`, without compression; the
   baselines have no validation and the browsers' lanes do not run them.
 

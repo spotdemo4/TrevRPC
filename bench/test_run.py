@@ -503,7 +503,7 @@ class TableTest(unittest.TestCase):
             self.cells("metadata"),
         )  # fmt: skip
 
-    def test_tables_leave_out_the_cells_the_erlang_client_refuses(self) -> None:
+    def test_tables_run_the_erlang_client_against_its_own_server(self) -> None:
         def cells(table: str) -> dict[str, int]:
             args = run.parse_args(
                 ["--table", table, "--server", "erlang=erlang", "--client", "erlang=erlang",
@@ -518,9 +518,9 @@ class TableTest(unittest.TestCase):
                 for transport in run.NATIVE_TRANSPORTS
             }
 
-        # It runs the tables of its own server like the other runtimes, without validation.
+        # It runs the tables of its own server like the other runtimes.
         self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison"))
-        self.assertEqual({"quic": 0, "tcp": 0}, cells("validation"))
+        self.assertEqual({"quic": 24, "tcp": 0}, cells("validation"))
         self.assertEqual({"quic": 12, "tcp": 12}, cells("metadata"))
 
     def test_tables_run_the_python_client_against_the_go_server(self) -> None:

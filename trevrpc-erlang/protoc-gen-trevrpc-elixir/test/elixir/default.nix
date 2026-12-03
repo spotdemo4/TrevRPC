@@ -19,11 +19,13 @@ stdenv.mkDerivation (final: {
   pname = "protoc-gen-trevrpc-elixir-fixture";
   inherit (protocGen) version;
 
-  # The fixture, and trevrpc/options.proto, which its proto imports.
+  # The fixture, and trevrpc/options.proto and buf/validate/validate.proto, which its protos
+  # import.
   src = lib.fileset.toSource {
     root = ../../../..;
     fileset = lib.fileset.unions [
       trevrpcProto
+      ../../../../interop/proto/buf
       ./mix.exs
       ./proto
       ./test

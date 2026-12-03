@@ -17,7 +17,11 @@
 %%   from a module that implements the behaviour or from a map of funs, and
 %%   each method's message types, compression, datagrams and codec;
 %% - per method, a function that calls it on a `:trevrpc_channel', with
-%%   optional call options.
+%%   optional call options;
+%% - `descriptor_set/0', when its proto file imports
+%%   `buf/validate/validate.proto', however indirectly: the descriptors of
+%%   the file and its imports, which a protovalidate validator reads the
+%%   `buf.validate' rules of its messages from.
 %%
 %% It is the Erlang plugin's service module (see {@link trevrpc_gen_service})
 %% in Elixir: the same routes and call options, from the same checks.
@@ -69,7 +73,9 @@ files(#{file_set := FileSet} = Request, Options) ->
             trevrpc_gen_messages:generate_files(
                 Generate, fun(Name) -> message_module(Name, Options) end, Defs, maps
             ),
-        {ok, MessageFiles ++ [service_file(Service, Messages, Options) || Service <- Services]}
+        {ok,
+            MessageFiles ++
+                [service_file(Request, Service, Messages, Options) || Service <- Services]}
     end.
 
 message_module(File, Options) ->
@@ -195,11 +201,12 @@ alias_of(Module) ->
 path(Module) ->
     iolist_to_binary([lists:join("/", [trevrpc_gen_names:snake(Part) || Part <- Module]), ".ex"]).
 
-service_file(#{file := File, service := Service, module := Module}, Messages, Options) ->
+service_file(Request, #{file := File, service := Service, module := Module}, Messages, Options) ->
     #{name := Name, package := Package} = File,
     Context = #{
         messages_module => message_module(Name, Options),
-        messages => Messages
+        messages => Messages,
+        descriptor_set => trevrpc_gen_descriptor:descriptor_set(Request, Name)
     },
     {path(Module), generate(Name, Package, Service, alias_of(Module), Context)}.
 
@@ -230,8 +237,49 @@ generate(Source, Package, #{name := Name, methods := Methods}, Module, Context) 
         handlers_type(Context, Methods),
         routes(Context, Full, Methods),
         [client(Context, Full, Method) || Method <- Methods],
+        descriptor_set(Context),
         "end\n"
     ].
+
+descriptor_set(#{descriptor_set := none}) ->
+    [];
+descriptor_set(#{descriptor_set := {ok, Set}}) ->
+    [
+        "\n  @descriptor_set IO.iodata_to_binary([\n",
+        lists:join(",\n", [["    ", Line] || Line <- string_lines(Set)]),
+        "\n  ])\n\n"
+        "  @doc \"\"\"\n"
+        "  The encoded `google.protobuf.FileDescriptorSet` of the service's proto\n"
+        "  file and every file it imports, with their `buf.validate` rules, for\n"
+        "  `:trevrpc_protovalidate.new/1`.\n"
+        "  \"\"\"\n"
+        "  @spec descriptor_set() :: binary()\n"
+        "  def descriptor_set, do: @descriptor_set\n"
+    ].
+
+%% A binary as Elixir string literals of at most 76 characters each:
+%% printable ASCII as itself, other bytes as hexadecimal escapes, and `#',
+%% which could start an interpolation, escaped.
+string_lines(Bin) ->
+    string_lines([string_escape(Byte) || <<Byte>> <= Bin], 0, [], []).
+
+string_lines([], _Width, Line, Lines) ->
+    lists:reverse([string_literal(Line) | Lines]);
+string_lines([Escaped | Rest], Width, Line, Lines) ->
+    case Width + iolist_size([Escaped]) of
+        New when New > 76, Line =/= [] ->
+            string_lines([Escaped | Rest], 0, [], [string_literal(Line) | Lines]);
+        New ->
+            string_lines(Rest, New, [Escaped | Line], Lines)
+    end.
+
+string_literal(Reversed) -> [$", lists:reverse(Reversed), $"].
+
+string_escape($") -> "\\\"";
+string_escape($\\) -> "\\\\";
+string_escape($#) -> "\\#";
+string_escape(Byte) when Byte >= $\s, Byte =< $~ -> Byte;
+string_escape(Byte) -> io_lib:format("\\x~2.16.0B", [Byte]).
 
 callback(Context, #{name := Name} = Method) ->
     [

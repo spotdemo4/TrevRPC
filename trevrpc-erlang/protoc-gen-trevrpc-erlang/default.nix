@@ -14,11 +14,13 @@ stdenv.mkDerivation (final: {
   pname = "protoc-gen-trevrpc-erlang";
   version = "1.13.0";
 
-  # The plugin plus trevrpc/options.proto, which its tests' protos import.
+  # The plugin plus trevrpc/options.proto and buf/validate/validate.proto, which its tests' protos
+  # import.
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
       trevrpcProto
+      ../../interop/proto/buf
       (lib.fileset.difference ./. (
         lib.fileset.unions [
           ./default.nix

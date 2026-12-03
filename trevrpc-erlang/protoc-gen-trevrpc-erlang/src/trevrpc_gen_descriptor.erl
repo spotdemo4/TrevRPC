@@ -12,10 +12,12 @@
 %%   `trevrpc.method' option.
 %%
 %% The proto files also come back whole, as a `FileDescriptorSet', which
-%% gpb compiles the messages from.
+%% gpb compiles the messages from, and file by file, extensions included,
+%% for the descriptor sets that generated code embeds (see
+%% descriptor_set/2).
 -module(trevrpc_gen_descriptor).
 
--export([decode_request/1, encode_response/1, to_generate/1]).
+-export([decode_request/1, encode_response/1, to_generate/1, descriptor_set/2]).
 
 -export_type([request/0, file/0, message/0, service/0, method/0, response/0]).
 
@@ -27,10 +29,14 @@
 }.
 
 %% Messages are flattened, nested ones included, and named by their full
-%% names, without the leading dot.
+%% names, without the leading dot. `dependencies' are the names of the
+%% files it imports, and `raw' its encoded `FileDescriptorProto', without
+%% its source code info.
 -type file() :: #{
     name := binary(),
     package := binary(),
+    dependencies := [binary()],
+    raw := binary(),
     messages := [message()],
     services := [service()]
 }.
@@ -62,6 +68,9 @@
 %% The extension field of `trevrpc.method' on google.protobuf.MethodOptions.
 -define(TREVRPC_METHOD, 58247).
 
+%% The file that declares the `buf.validate' rules.
+-define(VALIDATE_PROTO, <<"buf/validate/validate.proto">>).
+
 %% @doc The files of a request to generate, in order, and every message of
 %% the request by full name, which the methods' compression looks into.
 -spec to_generate(request()) -> {[file()], #{binary() => message()}}.
@@ -72,6 +81,36 @@ to_generate(#{files_to_generate := Names, files := Files}) ->
      || #{messages := Ms} <- Files, #{name := Name} = Message <- Ms
     ]),
     {[maps:get(Name, ByName) || Name <- Names], Messages}.
+
+%% @doc The encoded `FileDescriptorSet' of the file `Name' and every file it
+%% imports, however indirectly, in the request's order, which lists a file
+%% after its imports, or `none' when none of them is
+%% `buf/validate/validate.proto': the descriptors a protovalidate validator
+%% reads the `buf.validate' rules of the file's messages from. Source code
+%% info, which only documentation needs, is left out.
+-spec descriptor_set(request(), binary()) -> {ok, binary()} | none.
+descriptor_set(#{files := Files}, Name) ->
+    ByName = maps:from_list([{FileName, File} || #{name := FileName} = File <- Files]),
+    Closure = imports([Name], ByName, #{}),
+    case is_map_key(?VALIDATE_PROTO, Closure) of
+        true ->
+            {ok,
+                iolist_to_binary([
+                    bytes_field(1, Raw)
+                 || #{name := FileName, raw := Raw} <- Files, is_map_key(FileName, Closure)
+                ])};
+        false ->
+            none
+    end.
+
+imports([], _ByName, Seen) ->
+    Seen;
+imports([Name | Rest], ByName, Seen) when is_map_key(Name, Seen) ->
+    imports(Rest, ByName, Seen);
+imports([Name | Rest], ByName, Seen) ->
+    %% protoc lists every file a request's files import.
+    #{dependencies := Dependencies} = maps:get(Name, ByName),
+    imports(Dependencies ++ Rest, ByName, Seen#{Name => true}).
 
 %% @doc Decodes a `CodeGeneratorRequest'.
 -spec decode_request(binary()) -> {ok, request()} | {error, binary()}.
@@ -89,13 +128,16 @@ decode_request(Bin) ->
         throw:malformed -> {error, <<"malformed CodeGeneratorRequest">>}
     end.
 
-%% FileDescriptorProto: name 1, package 2, message_type 4, service 6.
+%% FileDescriptorProto: name 1, package 2, dependency 3, message_type 4,
+%% service 6, source_code_info 9.
 file(Bin) ->
     Fields = fields(Bin),
     Package = last([Package || {2, {bytes, Package}} <- Fields], <<>>),
     #{
         name => last([Name || {1, {bytes, Name}} <- Fields], <<>>),
         package => Package,
+        dependencies => [Dependency || {3, {bytes, Dependency}} <- Fields],
+        raw => without_field(9, Bin),
         messages => lists:append([message(Message, Package) || {4, {bytes, Message}} <- Fields]),
         services => [service(Service) || {6, {bytes, Service}} <- Fields]
     }.
@@ -181,6 +223,11 @@ last(Values, _Default) -> lists:last(Values).
 fields(<<>>) ->
     [];
 fields(Bin) ->
+    {Number, Value, Next} = next_field(Bin),
+    [{Number, Value} | fields(Next)].
+
+%% The first field of a message's encoding, and the encoding after it.
+next_field(Bin) ->
     {Tag, Rest} = varint(Bin),
     Number = Tag bsr 3,
     Number > 0 orelse throw(malformed),
@@ -203,7 +250,23 @@ fields(Bin) ->
             _ ->
                 throw(malformed)
         end,
-    [{Number, Value} | fields(Next)].
+    {Number, Value, Next}.
+
+%% A message's encoding without the occurrences of field `Number', its
+%% other fields kept byte for byte.
+without_field(Number, Bin) ->
+    iolist_to_binary(kept_fields(Number, Bin)).
+
+kept_fields(_Number, <<>>) ->
+    [];
+kept_fields(Number, Bin) ->
+    {N, _Value, Next} = next_field(Bin),
+    Kept =
+        case N of
+            Number -> [];
+            _ -> binary:part(Bin, 0, byte_size(Bin) - byte_size(Next))
+        end,
+    [Kept | kept_fields(Number, Next)].
 
 varint(Bin) -> varint(Bin, 0, 0).
 

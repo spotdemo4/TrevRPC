@@ -1,0 +1,11 @@
+// A file of its own, whose descriptor set shares buf/validate/validate.proto
+// and its imports with rules.proto's.
+syntax = "proto3";
+
+package test.v1;
+
+import "buf/validate/validate.proto";
+
+message Other {
+  uint32 count = 1 [(buf.validate.field).uint32.gt = 0];
+}

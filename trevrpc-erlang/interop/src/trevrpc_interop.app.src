@@ -2,7 +2,7 @@
     {description, "TrevRPC cross-runtime interop executable"},
     {vsn, "1.13.0"},
     {registered, []},
-    {applications, [kernel, stdlib, trevrpc]},
+    {applications, [kernel, stdlib, trevrpc, trevrpc_protovalidate]},
     {env, []},
     {modules, []},
     {licenses, ["MIT"]}

@@ -323,8 +323,13 @@
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
             trevrpc-erlang-otel = pkgs.callPackage ./trevrpc-erlang/opentelemetry { };
-            trevrpc-erlang-interop = pkgs.callPackage ./trevrpc-erlang/interop {
+            trevrpc-erlang-protovalidate = pkgs.callPackage ./trevrpc-erlang/protovalidate {
               inherit (self.packages.${system}) trevrpc-erlang;
+              qmux = self.packages.${system}.trevrpc-erlang-qmux;
+            };
+            trevrpc-erlang-interop = pkgs.callPackage ./trevrpc-erlang/interop {
+              inherit (self.packages.${system}) trevrpc-erlang trevrpc-erlang-protovalidate;
+              qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
             trevrpc-go-protovalidate = pkgs.callPackage ./trevrpc-go/protovalidatetrevrpc { };
             # The Go interop and load benchmark executable, a module of its own so that the
@@ -519,6 +524,7 @@
                 ./testdata/zstd-golden-vectors.txt
                 ./trevrpc-erlang/rebar.lock
                 ./trevrpc-erlang/interop/rebar.lock
+                ./trevrpc-erlang/protovalidate/rebar.lock
               ];
               # The harness makes certificates with openssl, and the bench tests train the benchmark
               # dictionary with zstd and build the emulated link in namespaces with unshare and tc.

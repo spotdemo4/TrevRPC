@@ -1,0 +1,10 @@
+{application, trevrpc_protovalidate, [
+    {description, "protovalidate request validation with CEL rules for TrevRPC"},
+    {vsn, "1.13.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, trevrpc, protovalidate, cel_expr]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, [{"Source", "https://trev.zip/llc/TrevRPC"}]}
+]}.

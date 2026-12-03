@@ -1,0 +1,30 @@
+# Do not manually edit this file, it is managed by Gleam.
+#
+# This file locks the dependency versions used, to make your build
+# deterministic and to prevent unexpected versions from being included
+# in your application.
+#
+# You should check this file into your source control repository.
+
+packages = [
+  { name = "cel_expr", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "cel_expr", source = "hex", outer_checksum = "4CD8634334C38EA2F92A160187FE8A28EE2CECCFFEF0F0F9C6B9E9BDF6D93451" },
+  { name = "erlang_h1", version = "0.14.0", build_tools = ["rebar3"], requirements = [], otp_app = "h1", source = "hex", outer_checksum = "563A8F9195632BA6AA2DDDA5A6527DD570536B344E24FDC491F1F0ED56C50ECD" },
+  { name = "erlang_ws", version = "0.5.0", build_tools = ["rebar3"], requirements = [], otp_app = "ws", source = "hex", outer_checksum = "CAD7961A5AF19C463948A77DDE525E43D55D71F709A21AE3EA929EC6E50B065F" },
+  { name = "gleam_stdlib", version = "1.3.0", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "2FE31576493850C4C865F816FA11E6821326FCEB2AB26E59630E5B07BD3AB5B0" },
+  { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
+  { name = "h2", version = "0.19.1", build_tools = ["rebar3"], requirements = [], otp_app = "h2", source = "hex", outer_checksum = "6ACEBCD21ED871B318C00BABA56AF4A43383E9053AC4446983C9A6EA65886C85" },
+  { name = "idna", version = "8.0.0", build_tools = ["rebar3"], requirements = [], otp_app = "idna", source = "hex", outer_checksum = "E0C5CE7846F14515AF66142A55B8097D5F46D10DF9235E781F168BEF5622BCF9" },
+  { name = "protovalidate", version = "0.1.0", build_tools = ["gleam"], requirements = ["cel_expr", "gleam_stdlib"], otp_app = "protovalidate", source = "hex", outer_checksum = "12D4E0FF4379B2DCDF3AD5D7232FF50422171ECE51081F8EEED4101F6E669C42" },
+  { name = "qmux", version = "1.13.0", build_tools = ["gleam"], requirements = [], source = "local", path = "../qmux" },
+  { name = "quic", version = "3.3.2", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "83675BFE6281ABB6F0A68D208B8890EBD072E1D1110E80EFB0794BFDB53B2FAB" },
+  { name = "telemetry", version = "1.4.3", build_tools = ["rebar3"], requirements = [], otp_app = "telemetry", source = "hex", outer_checksum = "17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4" },
+  { name = "trevrpc", version = "1.13.0", build_tools = ["gleam"], requirements = ["erlang_h1", "erlang_ws", "gleam_stdlib", "h2", "qmux", "quic", "telemetry", "webtransport"], source = "local", path = ".." },
+  { name = "webtransport", version = "0.5.14", build_tools = ["rebar3"], requirements = ["h2", "quic"], otp_app = "webtransport", source = "hex", outer_checksum = "EB6AEF7E31CCA4D5F0262DF0D83FA1F5ACF124F7D4E914D48E7F7DF2660F0056" },
+]
+
+[requirements]
+cel_expr = { version = ">= 0.1.0 and < 0.2.0" }
+gleam_stdlib = { version = ">= 0.44.0 and < 2.0.0" }
+gleeunit = { version = ">= 1.0.0 and < 2.0.0" }
+protovalidate = { version = ">= 0.1.0 and < 0.2.0" }
+trevrpc = { path = ".." }

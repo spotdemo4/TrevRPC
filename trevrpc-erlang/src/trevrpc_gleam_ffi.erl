@@ -15,6 +15,9 @@
 -export([http_reply/4, http_stream_reply/3, http_stream_body/3]).
 -export([violations_status/1, violations_from_status/1, violation_to_string/1]).
 -export([with_retry_delay/2, retry_delay/1, bearer_token/1, bearer_metadata/1]).
+%% For the Gleam bindings of the packages built on the runtime, such as
+%% trevrpc_protovalidate's.
+-export([status/1]).
 
 %% Gleam's values as this module sees them: a custom type's value is a tuple
 %% tagged with its constructor's name in snake case, `Nil' is `nil'.
@@ -754,6 +757,8 @@ result({error, Status}) -> {error, status(Status)}.
 done(ok) -> {ok, nil};
 done({error, Status}) -> {error, status(Status)}.
 
+%% A runtime status as a Gleam `Status'.
+-spec status(trevrpc_status:status()) -> status().
 status(Status) ->
     {status, maps:get(code, Status, ok), maps:get(message, Status, <<>>),
         maps:get(metadata, Status, #{}), [

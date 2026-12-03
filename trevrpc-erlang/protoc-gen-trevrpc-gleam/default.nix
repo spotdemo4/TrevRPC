@@ -17,12 +17,13 @@ stdenv.mkDerivation (final: {
   pname = "protoc-gen-trevrpc-gleam";
   version = "1.13.0";
 
-  # The plugin, protoc-gen-trevrpc-erlang, and trevrpc/options.proto, which the tests' protos
-  # import.
+  # The plugin, protoc-gen-trevrpc-erlang, and trevrpc/options.proto and
+  # buf/validate/validate.proto, which the tests' protos import.
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
       trevrpcProto
+      ../../interop/proto/buf
       (erlangPlugin + "/rebar.config")
       (erlangPlugin + "/src")
       (erlangPlugin + "/test/support")

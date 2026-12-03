@@ -19,9 +19,8 @@ The Erlang runtime ([#477](https://trev.zip/llc/TrevRPC/issues/477)) serves nati
 over TLS, WebTransport, QMux over WebSocket and the HTTP mapping over HTTP/3 and HTTP/2, and calls
 native QUIC and QMux over TLS, so far. It takes part in what it implements; see
 [Partial runtimes](#partial-runtimes). Browsers reach it over every lane, the app lanes'
-page coming from its HTTP fallback, and the Android client over HTTP/3 and HTTP/2. Its server does
-not validate requests yet (`validation`, [#641](https://trev.zip/llc/TrevRPC/issues/641)), so
-clients skip that scenario against it; its client runs it against the others.
+page coming from its HTTP fallback, and the Android client over HTTP/3 and HTTP/2. Its server runs
+every scenario, `validation` included, with `trevrpc_protovalidate`.
 
 The Python client ([#666](https://trev.zip/llc/TrevRPC/issues/666)) calls native QUIC and QMux over
 TLS, falling back from one to the other, and runs every scenario.
@@ -32,8 +31,7 @@ unless the command line names any `--server`, `--client`, or `--browser`, which
 then replace all three. `nix flake check` runs that default matrix. CI runs the Android client on an emulator because it needs
 KVM (once over HTTP/3 and once over HTTP/2 with QUIC disabled), and runs Safari
 on macOS through `safaridriver` (not Playwright's WebKit, whose builds decide on
-their own whether to expose WebTransport). Every Safari lane must pass against every server, except
-that Erlang's cells may skip the scenarios it does not implement yet (`--may-skip erlang`).
+their own whether to expose WebTransport). Every Safari lane must pass against every server.
 
 Each cell's output is printed as it finishes and kept in `CELL.log` under
 `--out`. A run that fails ends with a summary of every failed cell and the lines
@@ -57,10 +55,11 @@ what it does, and what it skips is reported, never counted as passed:
 
 Only the cells of runtimes named with `--may-skip` (a client, browser or server
 name) may skip; a skipped cell or scenario anywhere else fails the run, so a
-regression in a complete runtime cannot pass as a skip. The packaged matrix passes
-`--may-skip erlang`, the `safari` workflow `--may-skip erlang`, and the `android` workflow runs
-the Android runner against Erlang with `--may-skip`, which lets it skip only the
-scenarios the server leaves out of its readiness line. Every run that skipped
+regression in a complete runtime cannot pass as a skip. Neither the packaged matrix nor the
+`safari` workflow passes it, as every runtime runs every cell. The Android runner takes a
+`--may-skip` of its own, which lets it skip only the scenarios the server leaves out of its
+readiness line; the `android` workflow passes it to none, as every server lists every scenario.
+Every run that skipped
 anything ends with a summary of the skipped cells and of the passing cells that
 skipped scenarios, and says which runtimes those skips were allowed for instead
 of that every cell passed.

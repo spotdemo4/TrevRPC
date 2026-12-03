@@ -1,6 +1,6 @@
 """Keeps trevrpc's rebar3 files in step with gleam.toml and manifest.toml.
 
-gleam publish builds the Hex package from gleam.toml, and Renovate's Gleam
+gleam publish builds the Hex packages from gleam.toml, and Renovate's Gleam
 manager updates gleam.toml and manifest.toml. Nothing updates rebar3's files,
 which the runtime's development build, its Nix package and the interop
 executable use, so they take their Hex dependencies from the Gleam files:
@@ -12,8 +12,16 @@ executable use, so they take their Hex dependencies from the Gleam files:
 - rebar.lock locks what manifest.toml locks for those packages and the ones
   they depend on, at their depth below the runtime, with the outer checksum
   manifest.toml has and the inner one from the package's tarball;
-- interop/rebar.lock is that lock one level deeper, as the runtime is a
-  checkout there, which rebar3 does not lock;
+- the packages beside the runtime that build on it with rebar3 too, such as
+  protovalidate/ (trevrpc_protovalidate), get their rebar.config the same
+  way from their own gleam.toml, where they take the runtime from a path,
+  and their rebar.lock from their own manifest.toml, with the runtime's lock
+  one level deeper, as the runtime is a checkout there, which rebar3 does
+  not lock; their rebar.config requires the runtime's path dependencies by
+  name too, as rebar3 builds a checkout's checkouts only when they are
+  listed;
+- interop/rebar.lock is the runtime's lock and those packages' one level
+  deeper, as they are checkouts there;
 - protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir, whose escripts carry
   protoc-gen-trevrpc-erlang's modules, require and lock gpb as
   protoc-gen-trevrpc-erlang does.
@@ -34,6 +42,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn
@@ -44,6 +53,14 @@ GLEAM_ONLY = {"gleam_stdlib"}
 
 # The protoc plugins that carry protoc-gen-trevrpc-erlang's modules, and so its gpb.
 PLUGINS_ON_ERLANG = ("protoc-gen-trevrpc-gleam", "protoc-gen-trevrpc-elixir")
+
+# The packages beside the runtime that rebar3 builds with the runtime as a
+# checkout, and the interop executable takes as checkouts.
+PACKAGES_ON_RUNTIME = ("protovalidate",)
+
+# The build tools of the Hex packages that deps.nix's buildRebar3 builds:
+# rebar3's own, and Gleam's, which ship the Erlang Gleam compiled them to.
+REBAR3_BUILDS = {"rebar3", "gleam"}
 
 # {app, "requirement"} or {app, "requirement", {pkg, package}}
 DEPENDENCY = re.compile(r'\{(\w+), "([^"]*)"(?:, \{pkg, (\w+)\})?\}')
@@ -77,9 +94,13 @@ def fail(message: str) -> NoReturn:
     sys.exit(f"erlang_deps: {message}")
 
 
-def synced_config(path: Path, ranges: dict[str, str], local: set[str]) -> tuple[str, list[str]]:
+def synced_config(
+    path: Path, ranges: dict[str, str], local: set[str], also_local: AbstractSet[str] = frozenset()
+) -> tuple[str, list[str]]:
     """rebar.config with gleam.toml's ranges, and the Hex packages it
-    requires. The `local` path dependencies must be required by name."""
+    requires. The `local` path dependencies, and the path dependencies of
+    theirs in `also_local`, must be required by name."""
+    local = local | also_local
     text = path.read_text()
     start = text.find("{deps, [")
     end = text.find("]}.", start)
@@ -182,8 +203,8 @@ def lock(
             if package["source"] != "hex":
                 fail(f"manifest.toml takes {name} from {package['source']}, not Hex")
             # deps.nix builds every locked package with buildRebar3.
-            if "rebar3" not in package.get("build_tools", []):
-                fail(f"{name}, which rebar3 would lock, is not built with rebar3")
+            if not REBAR3_BUILDS & set(package.get("build_tools", [])):
+                fail(f"{name}, which rebar3 would lock, is built with neither rebar3 nor Gleam")
             levels[name] = level
             deeper.extend(package.get("requirements", []))
         frontier, level = sorted(set(deeper)), level + 1
@@ -205,11 +226,8 @@ def lock(
     return locked
 
 
-def synced(root: Path, offline: bool) -> dict[Path, str]:
-    """Every rebar3 file this keeps under `root`, the runtime's directory, as
-    it should read."""
-    gleam = tomllib.loads((root / "gleam.toml").read_text())
-    manifest = tomllib.loads((root / "manifest.toml").read_text())
+def dependencies(gleam: dict[str, Any]) -> tuple[dict[str, str], set[str]]:
+    """gleam.toml's Hex ranges, and the names of its path dependencies."""
     ranges: dict[str, str] = {}
     local: set[str] = set()
     for name, requirement in gleam.get("dependencies", {}).items():
@@ -221,14 +239,58 @@ def synced(root: Path, offline: bool) -> dict[Path, str]:
             ranges[name] = requirement
         else:
             fail(f"gleam.toml requires {name} from somewhere other than Hex or a path")
+    return ranges, local
+
+
+def deeper(locked: list[Locked]) -> list[Locked]:
+    """`locked` one level deeper, as a checkout's dependencies are."""
+    return [replace(entry, level=entry.level + 1) for entry in locked]
+
+
+def merge(*locks: list[Locked]) -> list[Locked]:
+    """The packages of `locks`, each at its shallowest level. One application
+    at two versions fails."""
+    merged: dict[str, Locked] = {}
+    for entry in (entry for locked in locks for entry in locked):
+        known = merged.get(entry.app)
+        if known and (known.package, known.version) != (entry.package, entry.version):
+            fail(f"{entry.app} is locked at {known.version} and at {entry.version}")
+        if known is None or entry.level < known.level:
+            merged[entry.app] = entry
+    return list(merged.values())
+
+
+def synced(root: Path, offline: bool) -> dict[Path, str]:
+    """Every rebar3 file this keeps under `root`, the runtime's directory, as
+    it should read."""
+    gleam = tomllib.loads((root / "gleam.toml").read_text())
+    manifest = tomllib.loads((root / "manifest.toml").read_text())
+    ranges, local = dependencies(gleam)
 
     files: dict[Path, str] = {}
     files[root / "rebar.config"], required = synced_config(root / "rebar.config", ranges, local)
-    locked = lock(manifest, required, read_lock(root / "rebar.lock"), offline)
+    current = read_lock(root / "rebar.lock")
+    locked = lock(manifest, required, current, offline)
     files[root / "rebar.lock"] = render_lock(locked)
-    files[root / "interop" / "rebar.lock"] = render_lock(
-        [replace(entry, level=entry.level + 1) for entry in locked]
-    )
+
+    interop = deeper(locked)
+    for name in PACKAGES_ON_RUNTIME:
+        package = root / name
+        package_ranges, package_local = dependencies(
+            tomllib.loads((package / "gleam.toml").read_text())
+        )
+        files[package / "rebar.config"], package_required = synced_config(
+            package / "rebar.config", package_ranges, package_local, also_local=local
+        )
+        own = lock(
+            tomllib.loads((package / "manifest.toml").read_text()),
+            package_required,
+            {**current, **read_lock(package / "rebar.lock")},
+            offline,
+        )
+        files[package / "rebar.lock"] = render_lock(merge(own, deeper(locked)))
+        interop = merge(interop, deeper(own))
+    files[root / "interop" / "rebar.lock"] = render_lock(interop)
 
     erlang_plugin = root / "protoc-gen-trevrpc-erlang"
     gpb = GPB.findall((erlang_plugin / "rebar.config").read_text())

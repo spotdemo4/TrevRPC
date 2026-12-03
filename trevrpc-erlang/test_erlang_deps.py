@@ -38,6 +38,24 @@ REBAR_CONFIG = """\
 
 PLUGIN_CONFIG = '{{deps, [{{gpb, "{}"}}, protoc_gen_trevrpc_erlang]}}.\n'
 
+# A package on the runtime, which takes it from a path.
+PACKAGE_GLEAM_TOML = """\
+name = "trevrpc_package"
+version = "1.0.0"
+
+[dependencies]
+trevrpc = { path = ".." }
+omega = ">= 1.0.0 and < 2.0.0"
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+"""
+
+PACKAGE_REBAR_CONFIG = """\
+{deps, [
+    trevrpc,
+    {omega, "~> 1.0"}
+]}.
+"""
+
 
 def package(name: str, version: str, outer: str, **fields: Any) -> dict[str, Any]:
     return {
@@ -81,6 +99,14 @@ LOCKED = [
     Locked("gamma", "gamma", "3.0.0", 1, "C1", "C0"),
 ]
 
+# The package's own dependency, built with Gleam, which rebar3 builds too.
+PACKAGE_PACKAGES = [
+    package("omega", "1.0.0", "F0", build_tools=["gleam"]),
+    package("gleam_stdlib", "1.0.5", "E0", build_tools=["gleam"]),
+]
+
+PACKAGE_LOCKED = [Locked("omega", "omega", "1.0.0", 0, "F1", "F0")]
+
 
 class Runtime:
     """A runtime directory with the files erlang_deps reads."""
@@ -101,6 +127,18 @@ class Runtime:
         for plugin in erlang_deps.PLUGINS_ON_ERLANG:
             (root / plugin / "rebar.config").write_text(PLUGIN_CONFIG.format("~> 4.0.0"))
             (root / plugin / "rebar.lock").write_text("")
+        for name in erlang_deps.PACKAGES_ON_RUNTIME:
+            self.package(name, PACKAGE_PACKAGES)
+
+    def package(self, name: str, packages: list[dict[str, Any]]) -> Path:
+        """Writes the files of the package on the runtime `name`."""
+        directory = self.root / name
+        directory.mkdir(exist_ok=True)
+        (directory / "gleam.toml").write_text(PACKAGE_GLEAM_TOML)
+        (directory / "manifest.toml").write_text(manifest_toml(packages))
+        (directory / "rebar.config").write_text(PACKAGE_REBAR_CONFIG)
+        (directory / "rebar.lock").write_text(erlang_deps.render_lock(PACKAGE_LOCKED))
+        return directory
 
     def synced(self, offline: bool = False) -> dict[Path, str]:
         return erlang_deps.synced(self.root, offline)
@@ -124,7 +162,11 @@ class TestCase(unittest.TestCase):
 
 class RenderTest(TestCase):
     def test_renders_the_repository_lock_as_rebar3_wrote_it(self) -> None:
-        for path in (HERE / "rebar.lock", HERE / "interop" / "rebar.lock"):
+        for path in (
+            HERE / "rebar.lock",
+            HERE / "interop" / "rebar.lock",
+            *(HERE / name / "rebar.lock" for name in erlang_deps.PACKAGES_ON_RUNTIME),
+        ):
             text = path.read_text()
             self.assertEqual(
                 erlang_deps.render_lock(list(erlang_deps.read_lock(path).values())), text
@@ -146,14 +188,62 @@ class SyncTest(TestCase):
         self.assertEqual(files[self.tmp / "rebar.lock"], erlang_deps.render_lock(LOCKED))
         self.inner_checksum.assert_not_called()
 
-    def test_interop_locks_one_level_deeper(self) -> None:
+    def test_interop_locks_the_runtimes_and_the_packages_one_level_deeper(self) -> None:
         files = self.runtime().synced()
         interop = self.tmp / "interop" / "rebar.lock"
         interop.write_text(files[interop])
         self.assertEqual(
             {app: entry.level for app, entry in erlang_deps.read_lock(interop).items()},
-            {"alpha": 1, "beta": 1, "delta": 2, "gamma": 2},
+            {"alpha": 1, "beta": 1, "delta": 2, "gamma": 2, "omega": 1},
         )
+
+    def test_a_package_on_the_runtime_locks_the_runtimes_one_level_deeper(self) -> None:
+        files = self.runtime().synced()
+        for name in erlang_deps.PACKAGES_ON_RUNTIME:
+            package = self.tmp / name
+            self.assertEqual(
+                files[package / "rebar.lock"],
+                erlang_deps.render_lock([*PACKAGE_LOCKED, *erlang_deps.deeper(LOCKED)]),
+            )
+            self.assertEqual(
+                files[package / "rebar.config"],
+                PACKAGE_REBAR_CONFIG.replace('"~> 1.0"', '">= 1.0.0 and < 2.0.0"'),
+            )
+
+    def test_a_dependency_of_the_runtime_and_a_package_is_locked_at_its_shallowest(self) -> None:
+        runtime = self.runtime()
+        [name] = erlang_deps.PACKAGES_ON_RUNTIME
+        directory = runtime.package(
+            name,
+            [p for p in PACKAGE_PACKAGES if p["name"] != "omega"]
+            + [package("omega", "1.0.0", "F0", requirements=["gamma"]), PACKAGES[3]],
+        )
+        files = runtime.synced()
+        package_lock = self.tmp / "package.lock"
+        package_lock.write_text(files[directory / "rebar.lock"])
+        self.assertEqual(erlang_deps.read_lock(package_lock)["gamma"].level, 1)
+        interop = self.tmp / "interop.lock"
+        interop.write_text(files[self.tmp / "interop" / "rebar.lock"])
+        self.assertEqual(erlang_deps.read_lock(interop)["gamma"].level, 2)
+        self.inner_checksum.assert_not_called()
+
+    def test_fails_when_the_runtime_and_a_package_lock_two_versions(self) -> None:
+        runtime = self.runtime()
+        [name] = erlang_deps.PACKAGES_ON_RUNTIME
+        runtime.package(name, [*PACKAGE_PACKAGES, package("gamma", "3.0.1", "C2")])
+        (self.tmp / name / "rebar.lock").write_text(
+            erlang_deps.render_lock(
+                [*PACKAGE_LOCKED, Locked("gamma", "gamma", "3.0.1", 0, "C3", "C2")]
+            )
+        )
+        (self.tmp / name / "gleam.toml").write_text(
+            PACKAGE_GLEAM_TOML + 'gamma = ">= 3.0.0 and < 4.0.0"\n'
+        )
+        (self.tmp / name / "rebar.config").write_text(
+            PACKAGE_REBAR_CONFIG.replace("{omega,", '{gamma, "~> 3.0"},\n    {omega,')
+        )
+        with self.assertRaisesRegex(SystemExit, "gamma is locked at 3.0.1 and at 3.0.0"):
+            runtime.synced()
 
     def test_copies_gleam_ranges_into_rebar_config(self) -> None:
         files = self.runtime().synced()
@@ -195,10 +285,10 @@ class SyncTest(TestCase):
 
     def test_fails_on_a_package_rebar3_cannot_build(self) -> None:
         packages = [*PACKAGES]
-        packages[3] = package("gamma", "3.0.0", "C0", requirements=["gleam_stdlib"])
+        packages[3] = package("gamma", "3.0.0", "C0", build_tools=["mix"])
         runtime = self.runtime(packages)
         with self.assertRaisesRegex(
-            SystemExit, "gleam_stdlib, which rebar3 would lock, is not built with rebar3"
+            SystemExit, "gamma, which rebar3 would lock, is built with neither rebar3 nor Gleam"
         ):
             runtime.synced()
 
@@ -224,9 +314,19 @@ class SyncTest(TestCase):
         (self.tmp / "gleam.toml").write_text(GLEAM_TOML + 'local_dep = { path = "local_dep" }\n')
         config = REBAR_CONFIG.replace("{alpha,", "local_dep,\n    {alpha,")
         (self.tmp / "rebar.config").write_text(config)
+        # The packages on the runtime require them by name too.
+        packages_on_runtime = [self.tmp / name for name in erlang_deps.PACKAGES_ON_RUNTIME]
+        package_config = PACKAGE_REBAR_CONFIG.replace("trevrpc,", "trevrpc,\n    local_dep,")
+        for directory in packages_on_runtime:
+            (directory / "rebar.config").write_text(PACKAGE_REBAR_CONFIG)
+            with self.assertRaisesRegex(SystemExit, "takes local_dep from a path, which .* does"):
+                runtime.synced()
+            (directory / "rebar.config").write_text(package_config)
         files = runtime.synced()
         self.assertIn("local_dep,\n", files[self.tmp / "rebar.config"])
         self.assertEqual(files[self.tmp / "rebar.lock"], erlang_deps.render_lock(LOCKED))
+        for directory in packages_on_runtime:
+            (directory / "rebar.config").write_text(PACKAGE_REBAR_CONFIG)
         (self.tmp / "rebar.config").write_text(REBAR_CONFIG)
         with self.assertRaisesRegex(SystemExit, "takes local_dep from a path, which .* does not"):
             runtime.synced()

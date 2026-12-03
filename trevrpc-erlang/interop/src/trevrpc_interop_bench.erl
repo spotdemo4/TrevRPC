@@ -2,11 +2,9 @@
 %% connects, runs one scenario from the start of the warmup to the end of the
 %% measured window, and prints the result as one JSON line.
 %%
-%% It runs every scenario and compression mode of the contract except what
-%% the runtime does not have yet: the validation scenarios (no
-%% `ValidationBench' bindings), for which it exits with a usage error. It
-%% reports no `wire_bytes_per_msg': erlang_quic counts application bytes, not
-%% the UDP payload the other clients count.
+%% It runs every scenario and compression mode of the contract. It reports
+%% no `wire_bytes_per_msg': erlang_quic counts application bytes, not the
+%% UDP payload the other clients count.
 -module(trevrpc_interop_bench).
 
 -export([run/1, bench/1]).
@@ -20,6 +18,7 @@
 -define(ECHO, trevrpc_interop_v1_echo).
 -define(COMPRESSED_ECHO, trevrpc_interop_v1_compressed_echo).
 -define(UNRELIABLE_ECHO, trevrpc_interop_v1_unreliable_echo).
+-define(VALIDATION_BENCH, trevrpc_interop_v1_validation_bench).
 %% How long operations still running when the window ends get to finish
 %% before their deadline cancels them, in milliseconds.
 -define(GRACE_MS, 10000).
@@ -182,11 +181,6 @@ validate(#config{scenario = Scenario} = Config) ->
         {Config#config.timeline_ms >= 0, "--timeline-ms must not be negative"}
     ],
     [usage(Message, []) || {false, Message} <- Checks],
-    %% What the runtime cannot do yet.
-    validated(Config) andalso
-        usage("the ~s scenario is not implemented: there are no ValidationBench bindings", [
-            Scenario
-        ]),
     ok.
 
 %% The scenarios each --compression mode runs. The stream modes call
@@ -405,15 +399,10 @@ pad(Size) ->
 %% and the next state.
 operation(#config{scenario = "unary"} = Config, Channel, Window) ->
     Service = service(Config),
-    Options = options(Config, Window),
-    fun(#{payload := Payload} = State) ->
-        {Message, Next} = trevrpc_interop_payload:next(Payload),
-        Sent = byte_size(Message),
-        case Service:unary(Channel, #{message => Message}, Options) of
-            {ok, #{message := <<_:Sent/binary>>}, _} -> {ok, 1, 0, State#{payload := Next}};
-            _ -> {error, State#{payload := Next}}
-        end
-    end;
+    unary(fun Service:unary/3, fun echo_request/1, Config, Channel, Window);
+operation(#config{scenario = "validation-unary"} = Config, Channel, Window) ->
+    {Unary, _ClientStream} = validation_methods(Config),
+    unary(Unary, fun bench_request/1, Config, Channel, Window);
 operation(#config{scenario = "server-stream", messages = Count} = Config, Channel, Window) ->
     Options = options(Config, Window),
     fun(#{payload := Payload} = State) ->
@@ -430,30 +419,12 @@ operation(#config{scenario = "server-stream", messages = Count} = Config, Channe
                 {error, State#{payload := Next}}
         end
     end;
-operation(#config{scenario = "client-stream", messages = Count} = Config, Channel, Window) ->
+operation(#config{scenario = "client-stream"} = Config, Channel, Window) ->
     Service = service(Config),
-    Options = options(Config, Window),
-    fun(#{payload := Payload} = State) ->
-        case Service:client_stream(Channel, Options) of
-            {ok, Call} ->
-                {Sent, Next} = send_payloads(Call, Payload, Count, 0),
-                Result = finish(
-                    Call,
-                    case Sent of
-                        error -> error;
-                        _ -> trevrpc_client:close_and_recv(Call)
-                    end
-                ),
-                case Result of
-                    {ok, #{index := Count, message := Echo}} when byte_size(Echo) =:= Sent ->
-                        {ok, Count, 0, State#{payload := Next}};
-                    _ ->
-                        {error, State#{payload := Next}}
-                end;
-            {error, _} ->
-                {error, State}
-        end
-    end;
+    client_stream(fun Service:client_stream/2, fun echo_request/1, Config, Channel, Window);
+operation(#config{scenario = "validation-client-stream"} = Config, Channel, Window) ->
+    {_Unary, ClientStream} = validation_methods(Config),
+    client_stream(ClientStream, fun bench_request/1, Config, Channel, Window);
 operation(#config{scenario = "bidi"} = Config, Channel, Window) ->
     Service = service(Config),
     Options = options(Config, Window),
@@ -527,6 +498,73 @@ operation(
         end
     end.
 
+%% A unary operation: `Unary' called with the request `Request' makes of
+%% each payload, whose message comes back.
+unary(Unary, Request, Config, Channel, Window) ->
+    Options = options(Config, Window),
+    fun(#{payload := Payload} = State) ->
+        {Message, Next} = trevrpc_interop_payload:next(Payload),
+        Sent = byte_size(Message),
+        case Unary(Channel, Request(Message), Options) of
+            {ok, #{message := <<_:Sent/binary>>}, _} -> {ok, 1, 0, State#{payload := Next}};
+            _ -> {error, State#{payload := Next}}
+        end
+    end.
+
+%% A client-streaming operation: a call that `Open' opens sends `messages'
+%% requests that `Request' makes of the payloads, whose messages come back
+%% concatenated, with their count.
+client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window) ->
+    Options = options(Config, Window),
+    fun(#{payload := Payload} = State) ->
+        case Open(Channel, Options) of
+            {ok, Call} ->
+                {Sent, Next} = send_payloads(Call, Request, Payload, Count, 0),
+                Result = finish(
+                    Call,
+                    case Sent of
+                        error -> error;
+                        _ -> trevrpc_client:close_and_recv(Call)
+                    end
+                ),
+                case Result of
+                    {ok, #{index := Count, message := Echo}} when byte_size(Echo) =:= Sent ->
+                        {ok, Count, 0, State#{payload := Next}};
+                    _ ->
+                        {error, State#{payload := Next}}
+                end;
+            {error, _} ->
+                {error, State}
+        end
+    end.
+
+echo_request(Message) -> #{message => Message}.
+
+%% The request the validation scenarios send, as bench/README.md has it:
+%% values that keep every rule of StandardBenchRequest and CelBenchRequest,
+%% and the payload in `message', as the Go and Rust clients send it. The
+%% three request types have the same encoding.
+bench_request(Message) ->
+    #{
+        request_id => <<"0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20">>,
+        email => <<"alice@example.com">>,
+        region => <<"eu-west-1">>,
+        quantity => 3,
+        tags => [<<"checkout">>, <<"mobile">>, <<"beta">>],
+        start_ms => 1790000000000,
+        end_ms => 1790000060000,
+        message => Message
+    }.
+
+%% The ValidationBench methods of --validation: those whose request type
+%% carries its rules.
+validation_methods(#config{validation = "none"}) ->
+    {fun ?VALIDATION_BENCH:unary/3, fun ?VALIDATION_BENCH:client_stream/2};
+validation_methods(#config{validation = "standard"}) ->
+    {fun ?VALIDATION_BENCH:standard_unary/3, fun ?VALIDATION_BENCH:standard_client_stream/2};
+validation_methods(#config{validation = "cel"}) ->
+    {fun ?VALIDATION_BENCH:cel_unary/3, fun ?VALIDATION_BENCH:cel_client_stream/2}.
+
 %% The service whose calls the compression mode uses.
 service(Config) ->
     case stream_compressed(Config) of
@@ -549,12 +587,12 @@ receive_all(Call, Size, Received) ->
 
 %% Sends `Count' requests, each with the payload's next message, and
 %% returns how many bytes they carried, or `error'.
-send_payloads(_Call, Payload, 0, Sent) ->
+send_payloads(_Call, _Request, Payload, 0, Sent) ->
     {Sent, Payload};
-send_payloads(Call, Payload, Count, Sent) ->
+send_payloads(Call, Request, Payload, Count, Sent) ->
     {Message, Next} = trevrpc_interop_payload:next(Payload),
-    case trevrpc_client:send(Call, #{message => Message}) of
-        ok -> send_payloads(Call, Next, Count - 1, Sent + byte_size(Message));
+    case trevrpc_client:send(Call, Request(Message)) of
+        ok -> send_payloads(Call, Request, Next, Count - 1, Sent + byte_size(Message));
         {error, _} -> {error, Next}
     end.
 
@@ -849,10 +887,15 @@ summarize(Config, Window, Transport, Tallies) ->
                     true -> Result#{rate => Config#config.rate};
                     false -> Result
                 end,
+            Validated =
+                case validated(Config) of
+                    true -> Paced#{validation => list_to_binary(Config#config.validation)};
+                    false -> Paced
+                end,
             Slow =
                 case Window#window.slow_ns of
-                    0 -> Paced;
-                    _ -> Paced#{slow => lists:sum([T#tally.slow || T <- Tallies])}
+                    0 -> Validated;
+                    _ -> Validated#{slow => lists:sum([T#tally.slow || T <- Tallies])}
                 end,
             {ok,
                 case Window#window.bucket_ns of

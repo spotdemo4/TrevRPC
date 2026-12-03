@@ -1,0 +1,10 @@
+// Messages with buf.validate rules, which validated/v1/service.proto imports.
+syntax = "proto3";
+
+package example.validated.v1;
+
+import "buf/validate/validate.proto";
+
+message Name {
+  string value = 1 [(buf.validate.field).string.min_len = 1];
+}

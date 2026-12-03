@@ -1,0 +1,43 @@
+# The trevrpc_protovalidate Hex package: protovalidate request validation for
+# TrevRPC's Erlang runtime and its Gleam binding, a package of its own so that
+# trevrpc does not depend on protovalidate or CEL. gleam publish ships its
+# Erlang module, its Gleam module and the Erlang that Gleam compiles it to,
+# so rebar3 and mix build it without Gleam.
+# The Hex dependencies are declared here and locked in manifest.toml, which
+# Renovate updates; sync-erlang-deps (../erlang_deps.py) copies them into
+# rebar.config and rebar.lock, with which rebar3 builds the package and the
+# interop executable takes it from a checkout.
+name = "trevrpc_protovalidate"
+version = "1.13.0"
+description = "protovalidate request validation with CEL rules for TrevRPC"
+licences = ["MIT"]
+target = "erlang"
+
+[repository]
+type = "forgejo"
+host = "https://trev.zip"
+user = "llc"
+repo = "TrevRPC"
+
+[dependencies]
+# The runtime next door, which flake-release replaces with its Hex version
+# when it publishes both.
+trevrpc = { path = ".." }
+# Pre-1.0, so a minor version may break their APIs.
+protovalidate = ">= 0.1.0 and < 0.2.0"
+# The descriptors of the descriptor sets, which say which types they have.
+cel_expr = ">= 0.1.0 and < 0.2.0"
+# The Gleam binding's Option and List. The Erlang module does not use it, so
+# rebar.config leaves it out.
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
+
+[erlang]
+extra_applications = ["crypto", "public_key", "ssl"]
+
+# The vulnerable workflow's go_over audit, which, like the runtime's, skips
+# the dev dependencies, which never reach the package's users.
+[go-over.ignore]
+dev_dependencies = true

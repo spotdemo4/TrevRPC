@@ -65,6 +65,10 @@ jobs:
         working-directory: trevrpc-erlang/opentelemetry
         run: go_over --format detailed
 
+      - name: Run go_over on the protovalidate package
+        working-directory: trevrpc-erlang/protovalidate
+        run: go_over --format detailed
+
   go:
     # zizmor: ignore[excessive-permissions]
     runs-on: ubuntu-26.04

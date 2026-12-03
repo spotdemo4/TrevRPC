@@ -1,0 +1,81 @@
+# The trevrpc_protovalidate package, built and tested with rebar3, with the runtime and qmux, its
+# path dependencies, from the source beside it. Its tests check the request types of test/proto,
+# whose descriptor sets protoc writes, with a server and a channel on loopback. gleam is the same
+# package built and tested by Gleam, as gleam publish builds it for Hex.
+{
+  lib,
+  callPackage,
+  beamMinimal29Packages,
+  protobuf,
+  # The runtime and qmux, which rebar3 takes from _checkouts.
+  trevrpc-erlang,
+  qmux,
+}:
+let
+  inherit (beamMinimal29Packages) buildRebar3;
+  # The package's Hex dependencies and the runtime's, which its lock holds one level deeper.
+  lock = callPackage ../deps.nix { } ./rebar.lock;
+  # Shell commands that put every dependency in _checkouts: the locked Hex packages, the runtime
+  # and qmux.
+  checkouts = ''
+    ${lock.checkouts}
+    cp -R ${trevrpc-erlang.src}/trevrpc-erlang _checkouts/trevrpc
+    cp -R ${qmux.src}/trevrpc-erlang/qmux _checkouts/qmux
+    chmod -R u+w _checkouts
+  '';
+in
+(buildRebar3 (final: {
+  name = "trevrpc_protovalidate";
+  version = "1.13.0";
+
+  # The package plus buf/validate/validate.proto, which its tests' protos import.
+  src = lib.fileset.toSource {
+    root = ../..;
+    fileset = lib.fileset.unions [
+      ../../interop/proto/buf
+      (lib.fileset.difference ./. (
+        lib.fileset.unions [
+          ./default.nix
+          ./gleam.nix
+          # links for local builds; the build copies what they link
+          ./_checkouts
+          (lib.fileset.maybeMissing ./_build)
+          (lib.fileset.maybeMissing ./build)
+        ]
+      ))
+    ];
+  };
+  # sourceRoot, so that flake-release finds gleam.toml there.
+  sourceRoot = "${final.src.name}/trevrpc-erlang/protovalidate";
+
+  # The direct dependencies; the rest come with them.
+  beamDeps = [ trevrpc-erlang ] ++ lock.direct;
+
+  nativeCheckInputs = [ protobuf ];
+  doCheck = true;
+  # rebar3 takes the dependencies from _checkouts instead of fetching them.
+  checkPhase = ''
+    runHook preCheck
+    export HOME=$(mktemp -d)
+    ${checkouts}
+    rebar3 eunit
+    rebar3 xref
+    rebar3 dialyzer
+    runHook postCheck
+  '';
+
+  meta = {
+    description = "protovalidate request validation with CEL rules for TrevRPC";
+    license = lib.licenses.mit;
+    homepage = "https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-erlang/protovalidate";
+    downloadPage = "https://trev.zip/llc/TrevRPC/releases";
+  };
+})).overrideAttrs
+  # buildRebar3 sets passthru itself.
+  (
+    previous: {
+      passthru = previous.passthru // {
+        gleam = callPackage ./gleam.nix { inherit (previous) version; };
+      };
+    }
+  )

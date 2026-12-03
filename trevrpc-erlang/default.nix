@@ -51,13 +51,14 @@ in
           ./_checkouts
           ./qmux/default.nix
           (lib.fileset.maybeMissing ./qmux/_build)
-          # the interop executable, the protoc plugins and the OpenTelemetry package, packages of
-          # their own
+          # the interop executable, the protoc plugins and the OpenTelemetry and protovalidate
+          # packages, packages of their own
           ./interop
           ./protoc-gen-trevrpc-erlang
           ./protoc-gen-trevrpc-gleam
           ./protoc-gen-trevrpc-elixir
           ./opentelemetry
+          ./protovalidate
         ]
       ))
     ];
@@ -94,8 +95,7 @@ in
     downloadPage = "https://trev.zip/llc/TrevRPC/releases";
   };
 })).overrideAttrs
-  # buildRebar3 sets passthru itself. The interop executable's checks take the dependencies from
-  # checkouts, as this package's do. gleam is the same package built and tested by Gleam, as gleam
+  # buildRebar3 sets passthru itself. gleam is the same package built and tested by Gleam, as gleam
   # publish builds it for Hex.
   (
     previous: {
@@ -104,7 +104,6 @@ in
           protocGen
           protocGenGleam
           protocGenElixir
-          checkouts
           ;
         gleam = callPackage ./gleam.nix {
           inherit (previous) version;

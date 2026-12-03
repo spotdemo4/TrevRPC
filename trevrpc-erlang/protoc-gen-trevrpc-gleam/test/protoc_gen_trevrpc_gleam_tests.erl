@@ -54,6 +54,45 @@ gleam_service() ->
     Has(<<"unreliable_requests: True,">>),
     Has(<<"response_compression: schema.StreamCompression,">>).
 
+%% A service whose file imports buf/validate/validate.proto, here through
+%% another file, returns the file's descriptor set from its shim, which
+%% embeds it once for all the file's services.
+gleam_descriptor_set_test_() ->
+    trevrpc_gen_test:generating(fun gleam_descriptor_set/0).
+
+gleam_descriptor_set() ->
+    {ok, Files} = generate(["validated/v1/service.proto"], <<>>),
+    {_, Service} = lists:keyfind(<<"validated/v1/validated_trevrpc.gleam">>, 1, Files),
+    ?assertNotEqual(
+        nomatch,
+        binary:match(
+            Service,
+            <<
+                "@external(erlang, \"validated@v1@service_shim\", \"descriptor_set\")\n"
+                "pub fn descriptor_set() -> BitArray\n"
+            >>
+        )
+    ),
+    ShimName = <<"validated/v1/validated@v1@service_shim.erl">>,
+    {_, Shim} = lists:keyfind(ShimName, 1, Files),
+    Dir = trevrpc_gen_test:scratch(),
+    Path = filename:join(Dir, "validated@v1@service_shim.erl"),
+    ok = file:write_file(Path, Shim),
+    {ok, Module, Beam} = compile:file(Path, [binary, warnings_as_errors]),
+    {module, Module} = code:load_binary(Module, Path, Beam),
+    Set = Module:descriptor_set(),
+    Names = [
+        Name
+     || {1, {bytes, File}} <- trevrpc_gen_test:fields(Set),
+        {1, {bytes, Name}} <- trevrpc_gen_test:fields(File)
+    ],
+    ?assert(lists:member(<<"buf/validate/validate.proto">>, Names)),
+    ?assertEqual(<<"validated/v1/service.proto">>, lists:last(Names)),
+    %% Without the import, a service has none.
+    {ok, Plain} = generate(["methods.proto"], <<>>),
+    {_, PlainService} = lists:keyfind(<<"methods_trevrpc.gleam">>, 1, Plain),
+    ?assertEqual(nomatch, binary:match(PlainService, <<"descriptor_set">>)).
+
 %% A file with enums and no messages: gpb's module has no records.
 gleam_enums_test_() ->
     trevrpc_gen_test:generating(fun gleam_enums/0).
@@ -145,7 +184,9 @@ generate(Protos, Parameter) ->
     Dirs = [
         filename:join(Test, "proto"),
         filename:join([Test, "..", "_checkouts", "protoc_gen_trevrpc_erlang", "test", "proto"]),
-        trevrpc_gen_test:options_dir(filename:join([Test, "..", "..", "..", "proto"]))
+        trevrpc_gen_test:options_dir(filename:join([Test, "..", "..", "..", "proto"])),
+        %% buf/validate/validate.proto
+        filename:join([Test, "..", "..", "..", "interop", "proto"])
     ],
     Request = trevrpc_gen_test:request(Protos, Parameter, Dirs),
     trevrpc_gen_test:response(protoc_gen_trevrpc_gleam:generate(Request)).

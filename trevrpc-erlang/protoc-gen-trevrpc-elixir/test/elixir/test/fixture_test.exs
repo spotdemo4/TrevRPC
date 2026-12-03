@@ -118,6 +118,8 @@ end
 defmodule FixtureTest do
   use ExUnit.Case, async: false
 
+  import Bitwise
+
   alias Fixture.Rpc.Fixture.V1.Greeter
 
   @path "/fixture.v1.Greeter/"
@@ -302,6 +304,50 @@ defmodule FixtureTest do
       bin = :greeter_pb.encode_msg(%{name: "x", count: 2}, :"fixture.v1.HelloRequest")
       assert %{name: "x", count: 2} = codec.decode.(bin)
       assert codec.encode.(%{message: "m"}) |> IO.iodata_to_binary() == <<10, 1, ?m>>
+    end
+  end
+
+  describe "descriptor sets" do
+    # The file names of an encoded FileDescriptorSet, in order: a wrongly
+    # escaped byte would throw its length prefixes off.
+    defp file_names(set), do: for({1, file} <- fields(set), {1, name} <- fields(file), do: name)
+
+    defp fields(<<>>), do: []
+
+    defp fields(bin) do
+      {tag, rest} = varint(bin, 0, 0)
+      true = tag >>> 3 > 0
+
+      case tag &&& 7 do
+        0 ->
+          {_value, rest} = varint(rest, 0, 0)
+          fields(rest)
+
+        2 ->
+          {size, rest} = varint(rest, 0, 0)
+          <<value::binary-size(size), rest::binary>> = rest
+          [{tag >>> 3, value} | fields(rest)]
+      end
+    end
+
+    defp varint(<<0::1, b::7, rest::binary>>, shift, acc), do: {acc ||| b <<< shift, rest}
+
+    defp varint(<<1::1, b::7, rest::binary>>, shift, acc),
+      do: varint(rest, shift + 7, acc ||| b <<< shift)
+
+    test "a service whose file imports buf/validate/validate.proto has its file's and imports'" do
+      set = Fixture.Rpc.Fixture.V1.Validated.descriptor_set()
+      names = file_names(set)
+      # The same files, in an order of the plugin request's, which lists
+      # greeter.proto's imports first.
+      assert Enum.sort(names) == Enum.sort(file_names(File.read!("gen/validated.binpb")))
+      assert "buf/validate/validate.proto" in names
+      assert List.last(names) == "fixture/v1/validated.proto"
+    end
+
+    test "other services have none" do
+      Code.ensure_loaded!(Greeter)
+      refute function_exported?(Greeter, :descriptor_set, 0)
     end
   end
 

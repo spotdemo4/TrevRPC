@@ -41,6 +41,8 @@ bench_test_() ->
                     {timeout, 60, fun() -> options(Env) end}},
                 {"metadata as connection metadata",
                     {timeout, 60, fun() -> connection_metadata(Env) end}},
+                {"the validation scenarios, with each rule set",
+                    {timeout, 60, fun() -> validation(Env) end}},
                 {"what the runtime cannot do is a usage error", fun() -> refusals(Env) end},
                 {"the slow count and the timeline are absent unless asked for",
                     {timeout, 60, fun() -> extras_off(Env) end}},
@@ -247,11 +249,29 @@ connection_metadata(#{flags := Flags}) ->
      || Transport <- ["quic", "tcp"]
     ].
 
+%% Every request keeps the rules of its rule set, which the server checks:
+%% none fails.
+validation(#{flags := Flags}) ->
+    [
+        begin
+            Result = measured(Flags#{
+                "transport" => Transport, "scenario" => Scenario, "validation" => Validation
+            }),
+            ?assertMatch(#{errors := 0, lost := 0}, Result),
+            ?assertEqual(list_to_binary(Validation), maps:get(validation, Result)),
+            ?assert(maps:get(ops, Result) > 0)
+        end
+     || Transport <- ["quic", "tcp"],
+        Scenario <- ["validation-unary", "validation-client-stream"],
+        Validation <- ["none", "standard", "cel"]
+    ].
+
 refusals(#{flags := Flags}) ->
     Refused = fun(Extra) ->
         ?assertThrow({usage, _}, trevrpc_interop_bench:bench(maps:merge(Flags, Extra)))
     end,
-    Refused(#{"scenario" => "validation-unary"}),
+    Refused(#{"scenario" => "unary", "validation" => "standard"}),
+    Refused(#{"scenario" => "validation-unary", "validation" => "nope"}),
     Refused(#{"scenario" => "server-stream", "compression" => "stream"}),
     Refused(#{"scenario" => "unary", "compression" => "dictionary"}),
     Refused(#{"scenario" => "nope"}).

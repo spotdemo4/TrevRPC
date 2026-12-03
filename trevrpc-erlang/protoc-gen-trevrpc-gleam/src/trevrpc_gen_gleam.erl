@@ -149,6 +149,12 @@ files(#{files_to_generate := Names, files := Files, file_set := FileSet} = Reque
         {ok, World} ?= world(Defs, [Name || #{name := Name} <- Files]),
         Descriptors = #{
             descriptors => maps:from_list([{Name, File} || #{name := Name} = File <- Files]),
+            %% The descriptor set of each file to generate whose rules a
+            %% protovalidate validator can read.
+            descriptor_sets => maps:from_list([
+                {Name, trevrpc_gen_descriptor:descriptor_set(Request, Name)}
+             || Name <- Names
+            ]),
             %% Every message of the request, for the fields marked
             %% debug_redact, as trevrpc_gen_service:modes/2 takes them.
             descriptor_messages => Messages
@@ -471,7 +477,13 @@ file(Name, Defs, #{files := Files, modules := Modules, owners := Owners} = World
         {ok, PbFiles} ?=
             trevrpc_gen_messages:generate(Name, Pb, Defs, {records, Records}),
         ok ?= distinct_records(PbFiles, Pb),
-        Context = World#{key => Key, pb => Pb, shim => Shim, own => Own},
+        Context = World#{
+            key => Key,
+            pb => Pb,
+            shim => Shim,
+            own => Own,
+            descriptor_set => maps:get(Name, maps:get(descriptor_sets, World))
+        },
         {ok, ServiceFiles} ?= services(Name, Dir, Context),
         {ok,
             [{<<Dir/binary, File/binary>>, Data} || {File, Data} <- PbFiles] ++
@@ -854,6 +866,20 @@ shim_module(
     ]),
     Body = iolist_to_binary(Functions),
     Enums = used_enums(Body, Context),
+    %% The file's descriptor set, which its services' modules return.
+    {DescriptorExport, DescriptorSet} =
+        case Context of
+            #{descriptor_set := {ok, Set}} ->
+                {
+                    [[<<"descriptor_set">>, <<"/0">>]],
+                    [
+                        trevrpc_gen_service:descriptor_set_function(Set, Name),
+                        "\n"
+                    ]
+                };
+            #{descriptor_set := none} ->
+                {[], []}
+        end,
     Finite =
         case binary:match(Body, <<"finite(">>) of
             nomatch ->
@@ -890,20 +916,21 @@ shim_module(
         ", where they differ, and encodes and decodes them.\n-module(",
         trevrpc_gen_names:atom(Shim),
         ").\n\n",
-        case Exports of
+        case Exports ++ DescriptorExport of
             [] ->
                 [];
-            _ ->
+            AllExports ->
                 [
                     "-export([\n    ",
-                    lists:join(",\n    ", [quote_export(E) || E <- Exports]),
+                    lists:join(",\n    ", [quote_export(E) || E <- AllExports]),
                     "\n]).\n\n"
                 ]
         end,
         Body,
         Enums,
         Finite,
-        Utf8
+        Utf8,
+        DescriptorSet
     ].
 
 quote_export([Prefix, Snake, Arity]) ->

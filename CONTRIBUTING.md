@@ -27,6 +27,7 @@ direnv allow
 | `trevrpc-js/protoc-gen-trevrpc-js/`         | `protoc-gen-trevrpc-js`, message codecs for the browser client                                                                                          |
 | `trevrpc-kotlin/`                           | Android client, Cronet transport, `protoc-gen-trevrpc-kotlin`                                                                                           |
 | `trevrpc-erlang/`                           | Erlang runtime (in progress: native QUIC, QMux over TLS and WebSocket, HTTP/3 and HTTP/2, zstd) and its Gleam binding (`src/trevrpc/`), one Hex package |
+| `trevrpc-erlang/protovalidate/`             | protovalidate request validation for the Erlang runtime and the Gleam binding, the `trevrpc_protovalidate` Hex package                                  |
 | `trevrpc-erlang/protoc-gen-trevrpc-erlang/` | `protoc-gen-trevrpc-erlang`, gpb message modules and service stubs                                                                                      |
 | `trevrpc-erlang/protoc-gen-trevrpc-gleam/`  | `protoc-gen-trevrpc-gleam`, Gleam messages and service modules, on `protoc-gen-trevrpc-erlang`                                                          |
 | `trevrpc-erlang/protoc-gen-trevrpc-elixir/` | `protoc-gen-trevrpc-elixir`, Elixir service modules over gpb's messages, on `protoc-gen-trevrpc-erlang`                                                 |

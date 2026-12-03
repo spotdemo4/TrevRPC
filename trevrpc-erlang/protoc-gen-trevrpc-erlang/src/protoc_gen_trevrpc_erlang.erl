@@ -3,7 +3,8 @@
 %%
 %% For every proto file it generates a gpb module that encodes and decodes
 %% its messages (see {@link trevrpc_gen_messages}), and for every service a
-%% module with its behaviour, routes and client functions (see
+%% module with its behaviour, routes and client functions, and the
+%% descriptors of its file's `buf.validate' rules when it has any (see
 %% {@link trevrpc_gen_service}). Every file goes to the root of the output
 %% directory, as Erlang modules share one namespace.
 %%
@@ -83,7 +84,7 @@ files(#{file_set := FileSet} = Request, Options) ->
                 Defs,
                 Format
             ),
-        {ok, MessageFiles ++ service_files(Generate, Messages, Options)}
+        {ok, MessageFiles ++ service_files(Request, Generate, Messages, Options)}
     end.
 
 %% Every generated module needs a name no other one has.
@@ -103,7 +104,7 @@ check_modules(Files, Options) ->
     ]),
     trevrpc_gen_errors:distinct(Modules, <<"module">>).
 
-service_files(Files, Messages, #{msg_format := Format} = Options) ->
+service_files(Request, Files, Messages, #{msg_format := Format} = Options) ->
     [
         begin
             Module = trevrpc_gen_names:service_module(Package, ServiceName, Options),
@@ -113,7 +114,8 @@ service_files(Files, Messages, #{msg_format := Format} = Options) ->
                 module => Module,
                 messages_module => trevrpc_gen_names:message_module(Name, Options),
                 format => Format,
-                messages => Messages
+                messages => Messages,
+                descriptor_set => trevrpc_gen_descriptor:descriptor_set(Request, Name)
             },
             {<<Module/binary, ".erl">>, trevrpc_gen_service:generate(Name, Context)}
         end

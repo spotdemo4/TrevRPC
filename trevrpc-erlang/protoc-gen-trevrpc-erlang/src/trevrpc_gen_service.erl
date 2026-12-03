@@ -9,26 +9,34 @@
 %%   from a module that implements the behaviour or from a map of funs, and
 %%   each method's message types, compression and codec;
 %% - per method, a function that calls it on a `trevrpc_channel', with and
-%%   without call options.
+%%   without call options;
+%% - `descriptor_set/0', when its proto file imports
+%%   `buf/validate/validate.proto', however indirectly: the descriptors of
+%%   the file and its imports, which a protovalidate validator reads the
+%%   `buf.validate' rules of its messages from (see
+%%   {@link trevrpc_gen_descriptor:descriptor_set/2}).
 %%
 %% Messages are those of the gpb module of the service's proto file, which
 %% the codecs encode and decode with.
 -module(trevrpc_gen_service).
 
 -export([check/2, check_files/1, generate/2, modes/2, compression/2, unreliable/1, kind/1]).
+-export([descriptor_set_function/2]).
 
 -export_type([context/0, mode/0, compression/0, kind/0]).
 
 %% What a service module is generated from: its proto file and service,
 %% its module and that of its file's messages, the message format, and
-%% every message of the request, for the fields marked `debug_redact'.
+%% every message of the request, for the fields marked `debug_redact', and
+%% the descriptor set of the file, if it has `buf.validate' rules to read.
 -type context() :: #{
     file := trevrpc_gen_descriptor:file(),
     service := trevrpc_gen_descriptor:service(),
     module := binary(),
     messages_module := binary(),
     format := trevrpc_gen_messages:format(),
-    messages := #{binary() => trevrpc_gen_descriptor:message()}
+    messages := #{binary() => trevrpc_gen_descriptor:message()},
+    descriptor_set := {ok, binary()} | none
 }.
 
 %% How a direction's messages may be compressed without a dictionary.
@@ -48,7 +56,9 @@
 
 %% The functions of a service module that its methods' cannot be named
 %% after.
--define(RESERVED, [<<"routes">>, <<"module_info">>, <<"behaviour_info">>]).
+-define(RESERVED, [
+    <<"routes">>, <<"descriptor_set">>, <<"module_info">>, <<"behaviour_info">>
+]).
 
 %% @doc Checks the services of `Files' (see check/2): the first error.
 -spec check_files([trevrpc_gen_descriptor:file()]) -> ok | {error, binary()}.
@@ -142,13 +152,61 @@ generate(Source, #{file := #{package := Package}, service := Service, module := 
         ").\n",
         include(Context),
         "\n-export([routes/1]).\n",
+        case Context of
+            #{descriptor_set := {ok, _}} -> "-export([descriptor_set/0]).\n";
+            #{descriptor_set := none} -> []
+        end,
         exports(Methods),
         "\n-export_type([handlers/0]).\n",
         [callback(Context, Method) || Method <- Methods],
         handlers_type(Context, Methods),
         routes(Context, Full, Methods),
-        [client(Context, Full, Method) || Method <- Methods]
+        [client(Context, Full, Method) || Method <- Methods],
+        descriptor_set(Context)
     ].
+
+descriptor_set(#{descriptor_set := none}) ->
+    [];
+descriptor_set(#{descriptor_set := {ok, Set}}) ->
+    ["\n", descriptor_set_function(Set, "the service's proto file")].
+
+%% @doc The source of `descriptor_set/0', with its doc and spec, which
+%% returns `Set', the descriptor set of `Of' (see
+%% {@link trevrpc_gen_descriptor:descriptor_set/2}).
+-spec descriptor_set_function(binary(), iodata()) -> iodata().
+descriptor_set_function(Set, Of) ->
+    [
+        "%% @doc The encoded `google.protobuf.FileDescriptorSet' of\n%% ",
+        Of,
+        " and every file it imports, with their\n"
+        "%% `buf.validate' rules, for `trevrpc_protovalidate:new/1'.\n"
+        "-spec descriptor_set() -> binary().\n"
+        "descriptor_set() ->\n"
+        "    <<",
+        lists:join("\n      ", binary_lines(Set)),
+        ">>.\n"
+    ].
+
+%% A binary as adjacent string literals, which make one binary in `<<>>',
+%% of at most 80 characters each: printable ASCII as itself, other bytes
+%% as three-digit octal escapes.
+binary_lines(Bin) ->
+    lines([escape(Byte) || <<Byte>> <= Bin], 0, [], []).
+
+lines([], _Width, Line, Lines) ->
+    lists:reverse([quoted(Line) | Lines]);
+lines([Escaped | Rest], Width, Line, Lines) ->
+    case Width + iolist_size([Escaped]) of
+        New when New > 80, Line =/= [] -> lines([Escaped | Rest], 0, [], [quoted(Line) | Lines]);
+        New -> lines(Rest, New, [Escaped | Line], Lines)
+    end.
+
+quoted(Reversed) -> [$", lists:reverse(Reversed), $"].
+
+escape($") -> "\\\"";
+escape($\\) -> "\\\\";
+escape(Byte) when Byte >= $\s, Byte =< $~ -> Byte;
+escape(Byte) -> io_lib:format("\\~3.8.0b", [Byte]).
 
 include(#{format := maps}) ->
     [];

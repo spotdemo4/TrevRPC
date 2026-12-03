@@ -54,7 +54,8 @@ server_scenarios() ->
         <<"compressed-stream">>,
         <<"refused-stream">>,
         <<"compressed-plain">>,
-        <<"connection-metadata">>
+        <<"connection-metadata">>,
+        <<"validation">>
     ].
 
 %% @doc Runs the command line after `-extra'.
@@ -181,8 +182,20 @@ start_server(#{"cert" := Cert, "key" := Key} = Flags) ->
         compression => compression(Flags),
         http => true,
         webtransport => true,
-        webtransport_admission => fun(_Request) -> true end
+        webtransport_admission => fun(_Request) -> true end,
+        validator => validator()
     }).
+
+%% The validator of ValidatedEcho's and ValidationBench's request types: only
+%% ValidatedRequest and ValidationBench's StandardBenchRequest and
+%% CelBenchRequest have rules, and the other routes' request types are not
+%% in the descriptor sets.
+validator() ->
+    {ok, Validator} = trevrpc_protovalidate:new([
+        trevrpc_interop_v1_validated_echo:descriptor_set(),
+        trevrpc_interop_v1_validation_bench:descriptor_set()
+    ]),
+    Validator.
 
 wait_stdin() ->
     case io:get_line("") of
@@ -231,11 +244,22 @@ routes() ->
         fun(_Path, Route) -> maps:remove(compression, Route) end,
         trevrpc_interop_v1_refusing_echo:routes(#{client_stream => fun client_stream/1})
     ),
+    %% ValidatedEcho and ValidationBench answer as Echo does; the validator
+    %% checks their requests first.
+    Validated = #{unary => fun unary/2, client_stream => fun client_stream/1},
+    Bench = maps:merge(Validated, #{
+        standard_unary => fun unary/2,
+        standard_client_stream => fun client_stream/1,
+        cel_unary => fun unary/2,
+        cel_client_stream => fun client_stream/1
+    }),
     lists:foldl(fun maps:merge/2, #{}, [
         trevrpc_interop_v1_echo:routes(Echo),
         trevrpc_interop_v1_compressed_echo:routes(Compressed),
         Refusing,
-        trevrpc_interop_v1_unreliable_echo:routes(#{bidi => fun unreliable/1})
+        trevrpc_interop_v1_unreliable_echo:routes(#{bidi => fun unreliable/1}),
+        trevrpc_interop_v1_validated_echo:routes(Validated),
+        trevrpc_interop_v1_validation_bench:routes(Bench)
     ]).
 
 unary(#{message := Message} = Request, Call) ->
@@ -362,7 +386,10 @@ failure(#{fail_code := 0}) ->
 failure(#{fail_code := 8, fail_message := Message}) ->
     trevrpc_status:with_retry_delay(trevrpc_status:new(resource_exhausted, Message), 1500);
 failure(#{fail_code := Code, fail_message := Message}) ->
-    trevrpc_status:new(trevrpc_status:from_int(Code), Message).
+    trevrpc_status:new(trevrpc_status:from_int(Code), Message);
+%% ValidatedEcho's and ValidationBench's requests, which have no fail_code.
+failure(#{}) ->
+    none.
 
 %% UnreliableEcho.Bidi: `count' responses per request as it arrives, then
 %% how many requests arrived, and how many of them as datagrams.

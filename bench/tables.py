@@ -58,11 +58,8 @@ ANDROID_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced")
 
 
 def refused(cell: Cell) -> bool:
-    """The cells a client refuses, which no table runs: the Erlang client has no validation
-    scenarios yet, and the Android client runs only ANDROID_SCENARIOS, over one connection,
-    without compression (see README.md)."""
-    if cell.client == "erlang":
-        return cell.validation is not None
+    """The cells a client refuses, which no table runs: the Android client runs only
+    ANDROID_SCENARIOS, over one connection, without compression (see README.md)."""
     if cell.client == "android":
         return (
             cell.scenario not in ANDROID_SCENARIOS

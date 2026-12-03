@@ -1,0 +1,47 @@
+// The request types of trevrpc_protovalidate's tests.
+syntax = "proto3";
+
+package test.v1;
+
+import "buf/validate/validate.proto";
+
+// A field rule and a CEL rule on the message.
+message Validated {
+  option (buf.validate.message).cel = {
+    id: "message.not_forbidden"
+    message: "message must not be \"forbidden\""
+    expression: "this.message != 'forbidden'"
+  };
+
+  string message = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// Rules only in a message it holds.
+message Holder {
+  Validated inner = 1;
+}
+
+// No rules.
+message Plain {
+  string message = 1;
+}
+
+// A rule that cannot be evaluated when `by` is 0, as it is by default.
+message Divides {
+  option (buf.validate.message).cel = {
+    id: "divides"
+    expression: "100 / this.by > 0"
+  };
+
+  int32 by = 1;
+}
+
+// A rule that cannot be compiled.
+message Broken {
+  option (buf.validate.message).cel = {
+    id: "broken"
+    expression: "this.message +"
+  };
+
+  string message = 1;
+}

@@ -28,6 +28,25 @@ files() ->
     {_, Pb} = lists:keyfind(<<"methods_pb.erl">>, 1, Files),
     ?assertNotEqual(nomatch, binary:match(Pb, <<"-type 'example.methods.v1.Request'() ::">>)).
 
+%% A service whose file imports buf/validate/validate.proto, here through
+%% another file, has descriptor_set/0, from a module attribute that the
+%% compiler builds once; test/elixir checks what it returns.
+descriptor_set_test_() ->
+    trevrpc_gen_test:generating(fun descriptor_set/0).
+
+descriptor_set() ->
+    {ok, Files} = generate(["validated/v1/service.proto"], <<>>),
+    {_, Service} = lists:keyfind(<<"example/validated/v1/validated.ex">>, 1, Files),
+    Has = fun(Text) -> ?assertNotEqual(nomatch, binary:match(Service, Text), Text) end,
+    Has(<<"  @descriptor_set IO.iodata_to_binary([\n">>),
+    Has(<<"  @spec descriptor_set() :: binary()\n  def descriptor_set, do: @descriptor_set\n">>),
+    %% `#' could start an interpolation; other bytes are hex escapes.
+    Has(<<"\\x0A">>),
+    ?assertEqual(nomatch, binary:match(Service, <<"#{">>)),
+    {ok, Plain} = generate(["methods.proto"], <<>>),
+    {_, PlainService} = lists:keyfind(<<"example/methods/v1/methods.ex">>, 1, Plain),
+    ?assertEqual(nomatch, binary:match(PlainService, <<"descriptor_set">>)).
+
 %% The service module: a behaviour, routes and a client function per
 %% method, with the schema options the Erlang plugin gives them.
 service_test_() ->
@@ -199,7 +218,9 @@ generate(Protos, Parameter) ->
     Dirs = [
         filename:join(Test, "proto"),
         filename:join([Test, "..", "_checkouts", "protoc_gen_trevrpc_erlang", "test", "proto"]),
-        trevrpc_gen_test:options_dir(filename:join([Test, "..", "..", "..", "proto"]))
+        trevrpc_gen_test:options_dir(filename:join([Test, "..", "..", "..", "proto"])),
+        %% buf/validate/validate.proto
+        filename:join([Test, "..", "..", "..", "interop", "proto"])
     ],
     Request = trevrpc_gen_test:request(Protos, Parameter, Dirs),
     trevrpc_gen_test:response(protoc_gen_trevrpc_elixir:generate(Request)).

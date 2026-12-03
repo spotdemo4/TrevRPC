@@ -102,9 +102,6 @@ jobs:
         uses: ./.forgejo/actions/android-interop # zizmor: ignore[self-repository]
         with:
           server: erlang
-          # The Erlang runtime does not validate requests yet (#641): the scenarios it does not
-          # support are skipped, as in the packaged matrix.
-          may-skip: "true"
           output: ${{ runner.temp }}/${{ env.CELL }}
 
       - name: Upload failure diagnostics
