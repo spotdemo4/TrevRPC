@@ -18,6 +18,7 @@
     stream_window/1,
     connection_window/2,
     transport_opts/3,
+    listeners/1,
     qmux_parameters/4
 ]).
 
@@ -31,6 +32,9 @@
 %% erlang_quic's cap on the bytes a connection queues to send; see
 %% min_bin_vheap_size/0.
 -define(MAX_SEND_QUEUE_BYTES, 16777216).
+%% QUIC listeners a server runs by default on OTP's `socket' module; see
+%% listeners/1.
+-define(DEFAULT_LISTENERS, 4).
 
 %% @doc The certificate, chain and key for TLS, from `cert', `cert_chain'
 %% and `key' (DER certificates and a decoded key), or from `certfile' and
@@ -138,6 +142,31 @@ transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
 %% where it also has GSO and GRO.
 socket_backend() ->
     maps:get(backend, quic_socket:detect_capabilities(), gen_udp).
+
+%% @doc How many QUIC listeners a server runs on its port: `N' as asked,
+%% or by default 4, at most one per scheduler, where connections run on
+%% OTP's `socket' module, and 1 elsewhere. There, every server connection of
+%% a listener hands its packets to the listener's one sender process, which
+%% calls `sendmsg' for all of them, since concurrent calls on one socket
+%% contend in the NIF. With a few busy connections that process is the
+%% limit. erlang_quic's listener pool gives each listener a socket of its
+%% own on the port (SO_REUSEPORT), and its own sender. The kernel picks the
+%% socket by the client's address, so a connection stays with one listener,
+%% and the pool's listeners share their connection IDs and session tickets,
+%% so a client whose address changes keeps its connection. On `gen_udp' each
+%% connection sends through the socket itself, so one listener is enough.
+%% More than one has only been tried on Linux: erlang_quic opens a pool's
+%% sockets with `reuseport' and `reuseport_lb', which not every OS takes,
+%% and where SO_REUSEPORT doesn't balance load, the connections may all land
+%% on one listener.
+-spec listeners(pos_integer() | default) -> pos_integer().
+listeners(default) ->
+    case socket_backend() of
+        socket -> min(?DEFAULT_LISTENERS, erlang:system_info(schedulers_online));
+        _ -> 1
+    end;
+listeners(N) when is_integer(N), N > 0 ->
+    N.
 
 %% The minimum binary virtual heap of a connection's process, in words: its
 %% whole send queue. A connection streaming to a fast reader keeps up to

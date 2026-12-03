@@ -241,6 +241,7 @@
     max_tls_handshakes => pos_integer(),
     max_frame_size => pos_integer(),
     max_connections => pos_integer(),
+    quic_listeners => pos_integer(),
     max_streams_per_connection => pos_integer(),
     max_concurrent_requests => pos_integer(),
     max_stream_messages => pos_integer() | infinity,
@@ -406,6 +407,7 @@ init(Opts) ->
         ok ?= check_routes(maps:get(routes, Opts)),
         ok ?= check_browsers(Opts),
         ok ?= check_hooks(Opts),
+        ok ?= check_listeners(Opts),
         ok ?= trevrpc_socket:check_user_timeout(Opts),
         {ok, Validators} ?= validators(Opts),
         ok = webtransport_routers(Opts),
@@ -477,6 +479,14 @@ check_hooks(Opts) ->
                 true -> ok;
                 false -> {error, {invalid_option, interceptors}}
             end;
+        #{} ->
+            ok
+    end.
+
+check_listeners(Opts) ->
+    case Opts of
+        #{quic_listeners := N} when not is_integer(N); N < 1 ->
+            {error, {invalid_option, quic_listeners}};
         #{} ->
             ok
     end.
@@ -577,7 +587,9 @@ listen(Opts, Credentials, Compression, Validators) ->
         ),
         quic_handlers(Start, Credentials, Config)
     ),
-    case start_quic(maps:get(port, Opts, 0), QuicOpts) of
+    IP = maps:get(ip, Opts, {0, 0, 0, 0}),
+    Listeners = trevrpc_quic:listeners(maps:get(quic_listeners, Opts, default)),
+    case start_quic(maps:get(port, Opts, 0), IP, Listeners, QuicOpts) of
         {ok, Name} ->
             {ok, UdpPort} = quic:get_server_port(Name),
             State = #state{name = Name, config = alt_svc(Config, UdpPort), counters = Counters},
@@ -591,6 +603,36 @@ listen(Opts, Credentials, Compression, Validators) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+%% Starts `Listeners' QUIC listeners on `Port' (see
+%% trevrpc_quic:listeners/1). erlang_quic's pool binds every listener to the
+%% port it is given, and with port 0 each would bind a free port of its own,
+%% where nothing would reach it (benoitc/erlang_quic#625). So a socket that
+%% joins the same SO_REUSEPORT group holds a free port while the pool binds
+%% to it, and closes once the pool has started, before any client can know
+%% the port.
+start_quic(Port, _IP, 1, Opts) ->
+    start_quic(Port, Opts);
+start_quic(0, IP, Listeners, Opts) ->
+    Holding = [
+        binary, family(IP), {ip, IP}, {active, false}, {reuseport, true}, {reuseport_lb, true}
+    ],
+    case gen_udp:open(0, Holding) of
+        {ok, Holder} ->
+            {ok, Port} = inet:port(Holder),
+            try
+                start_quic(Port, Opts#{pool_size => Listeners})
+            after
+                gen_udp:close(Holder)
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end;
+start_quic(Port, _IP, Listeners, Opts) ->
+    start_quic(Port, Opts#{pool_size => Listeners}).
+
+family(IP) when tuple_size(IP) =:= 8 -> inet6;
+family(_IP) -> inet.
 
 %% Starts the QUIC listener under the first name no running listener holds.
 %% `quic:start_server/3' registers each listener under an atom, and atoms are

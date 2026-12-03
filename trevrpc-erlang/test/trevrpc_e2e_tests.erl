@@ -2706,6 +2706,106 @@ untrusted_server(Credentials) ->
         trevrpc_server:stop(Server)
     end.
 
+%%% QUIC listeners
+
+listeners_test_() ->
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(quic),
+            trevrpc_test_tls:credentials()
+        end,
+        fun(Credentials) ->
+            [
+                {timeout, 30, fun() -> listeners_share_the_port(Credentials) end},
+                {timeout, 30, fun() -> default_listeners(Credentials) end},
+                {timeout, 60, fun() -> calls_over_listeners(Credentials) end},
+                fun() -> listeners_checked(Credentials) end
+            ]
+        end}.
+
+%% Every listener of the pool is on the server's port, which it was given
+%% as 0: erlang_quic would bind each listener of a pool started on port 0
+%% to a free port of its own, where no client would reach it.
+listeners_share_the_port(Credentials) ->
+    Server = start_server(Credentials, #{quic_listeners => 3}),
+    try
+        {ok, Port} = trevrpc_server:port(Server),
+        {_Name, Sup} = quic_listener(Server),
+        Listeners = quic_listener_sup:get_listeners(Sup),
+        ?assertEqual([Port, Port, Port], [quic_listener:get_port(L) || L <- Listeners])
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+%% Without the option, the server runs 4 listeners, at most one per
+%% scheduler, where erlang_quic runs connections on OTP's `socket' module,
+%% and 1 on `gen_udp'.
+default_listeners(Credentials) ->
+    Expected =
+        case quic_socket:detect_capabilities() of
+            #{backend := socket} -> min(4, erlang:system_info(schedulers_online));
+            #{} -> 1
+        end,
+    Server = start_server(Credentials, #{}),
+    try
+        {_Name, Sup} = quic_listener(Server),
+        ?assertEqual(Expected, length(quic_listener_sup:get_listeners(Sup)))
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+%% A smoke test of the pool: clients on more connections than it has
+%% listeners all get answers. Which listener a connection lands on is the
+%% kernel's choice, and the listeners share one connection table, so this
+%% doesn't check that the connections spread over them.
+calls_over_listeners(Credentials) ->
+    Server = start_server(Credentials, #{quic_listeners => 3}),
+    try
+        Channels = start_channels(Server, Credentials, 8, []),
+        try
+            _ = [ok = trevrpc_channel:wait_until_ready(Channel, 30000) || Channel <- Channels],
+            _ = [
+                ?assertMatch(
+                    {ok, <<"hello">>, _},
+                    trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => 5000})
+                )
+             || Channel <- Channels
+            ]
+        after
+            _ = [trevrpc_channel:close(Channel) || Channel <- Channels]
+        end
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+%% `N' channels to `Server', closing the ones already started should one
+%% fail to start.
+start_channels(_Server, _Credentials, 0, Channels) ->
+    Channels;
+start_channels(Server, Credentials, N, Channels) ->
+    try start_channel(Server, Credentials) of
+        Channel -> start_channels(Server, Credentials, N - 1, [Channel | Channels])
+    catch
+        Class:Reason:Stacktrace ->
+            _ = [trevrpc_channel:close(Channel) || Channel <- Channels],
+            erlang:raise(Class, Reason, Stacktrace)
+    end.
+
+listeners_checked(Credentials) ->
+    _ = [
+        ?assertEqual(
+            {error, {invalid_option, quic_listeners}},
+            trevrpc_server:start(#{
+                cert => maps:get(cert, Credentials),
+                key => maps:get(key, Credentials),
+                routes => routes(),
+                quic_listeners => N
+            })
+        )
+     || N <- [0, -1, two, 1.5]
+    ],
+    ok.
+
 %%% Stopping
 
 stop_test_() ->
