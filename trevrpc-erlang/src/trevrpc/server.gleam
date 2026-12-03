@@ -146,6 +146,11 @@ pub type Config {
     max_concurrent_requests: Option(Int),
     /// Milliseconds the handlers get to finish on shutdown.
     graceful_shutdown_timeout: Option(Int),
+    /// Milliseconds a streaming call's request side may go without a
+    /// message while its handler waits for one, and its handler without
+    /// sending a response, not counting those waits; the call then fails
+    /// with `Unavailable`. None by default, so that quiet streams work.
+    stream_idle_timeout: Option(Int),
     /// Checks request messages before handlers see them: see
     /// `trevrpc/validator`.
     validator: Option(Validator),
@@ -185,6 +190,7 @@ pub fn config(
     max_streams_per_connection: None,
     max_concurrent_requests: None,
     graceful_shutdown_timeout: None,
+    stream_idle_timeout: None,
     validator: None,
     authorizer: None,
     interceptors: [],

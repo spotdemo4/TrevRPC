@@ -27,7 +27,14 @@
 -type method() ::
     {method, binary(), codec(), codec(), binary(), binary(), compression(), compression(),
         boolean(), boolean()}.
--type call_options() :: {options, option(non_neg_integer()), trevrpc_metadata:metadata()}.
+-type call_options() :: {
+    options,
+    option(non_neg_integer()),
+    trevrpc_metadata:metadata(),
+    option(non_neg_integer()),
+    option(non_neg_integer()),
+    option(non_neg_integer())
+}.
 -type channel_config() ::
     {config, binary(), inet:port_number(), option(inet:port_number()), auto | quic | tcp,
         option(binary()), option(binary()), boolean(), option(pos_integer()), option(pos_integer()),
@@ -42,7 +49,8 @@
         boolean(), option(inet:port_number()), boolean(), boolean(), [binary()],
         option(trevrpc_http_request:handler()), boolean(), option(pos_integer()),
         option(pos_integer()), option(pos_integer()), option(non_neg_integer()),
-        option(validator()), option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
+        option(pos_integer()), option(validator()), option(gleam_authorizer()),
+        [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() :: {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata()}.
 -type finished() :: {finished, binary(), binary(), binary(), status(), non_neg_integer()}.
@@ -186,11 +194,16 @@ cancel(Call) ->
 
 %% A client call's options: the method's schema, with a codec that encodes
 %% requests and decodes responses, and the caller's.
-call_options(Method, {options, Timeout, Metadata}) ->
+call_options(Method, {options, Timeout, Metadata, MaxMessages, MaxBody, Idle}) ->
     {method, _Path, Request, Response, _, _, _, _, _, _} = Method,
     options(
         (schema(Method))#{metadata => Metadata, codec => codec(Request, Response)},
-        [{timeout, Timeout}]
+        [
+            {timeout, Timeout},
+            {max_response_messages, MaxMessages},
+            {max_response_stream_body_size, MaxBody},
+            {stream_idle_timeout, Idle}
+        ]
     ).
 
 %%% Servers
@@ -228,8 +241,8 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 -spec start(server_config()) -> {ok, pid()} | {error, binary()}.
 start(
     {config, Port, CertFile, KeyFile, Routes, Tcp, TcpPort, Http, WebTransport, Origins, Fallback,
-        MisdirectedCheck, MaxFrame, MaxStreams, MaxRequests, Grace, Validator, Authorizer,
-        Interceptors, Telemetry}
+        MisdirectedCheck, MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle, Validator,
+        Authorizer, Interceptors, Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
     case [Path || {Path, _} <- Routes] -- lists:usort([Path || {Path, _} <- Routes]) of
@@ -257,6 +270,7 @@ start(
                     {max_streams_per_connection, MaxStreams},
                     {max_concurrent_requests, MaxRequests},
                     {graceful_shutdown_timeout, Grace},
+                    {stream_idle_timeout, StreamIdle},
                     {validator, map_option(Validator, fun validator/1)},
                     {authorizer, map_option(Authorizer, fun authorizer/1)}
                 ]

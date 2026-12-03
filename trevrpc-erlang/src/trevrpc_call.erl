@@ -2,8 +2,10 @@
 %%
 %% A handler runs in a process of its own, and only that process can read
 %% and write the call. The server ends the process when the call's deadline
-%% passes, when the client cancels it, and when the server shuts down
-%% (giving handlers that trap exits its graceful shutdown timeout first).
+%% passes, when the client cancels it, when the server shuts down (giving
+%% handlers that trap exits its graceful shutdown timeout first), and, with
+%% a `stream_idle_timeout', when a streaming handler sends no response
+%% message for that long, not counting its waits for requests.
 %%
 %% ```
 %% %% A bidirectional handler echoing every request.
@@ -41,7 +43,15 @@
 
 %% Used by trevrpc_server_call.
 -export([
-    state/1, put_state/2, read/2, read_status/2, decode/3, encode_message/2, send_answer/1
+    state/1,
+    put_state/2,
+    read/2,
+    read_status/2,
+    decode/3,
+    encode_message/2,
+    send_answer/1,
+    busy/1,
+    waiting/1
 ]).
 
 -export_type([call/0]).
@@ -80,13 +90,19 @@ peer(#call{peer = Peer}) -> Peer.
 %% `eof' means the client sent every request. A message the codec cannot
 %% decode returns an `invalid_argument' status, and one the server's
 %% validator rejects returns the status the validator gave (see {@link
-%% trevrpc_validator}); either way, the call can go on reading.
+%% trevrpc_validator}); either way, the call can go on reading. With a
+%% `stream_idle_timeout', a message that does not come within it ends the
+%% request side with an `unavailable' status.
 -spec recv(call()) -> {ok, term()} | eof | {error, trevrpc_status:status()}.
 recv(#call{kind = Kind} = Call) when Kind =:= client_streaming; Kind =:= bidirectional_streaming ->
     State = state(Call),
     case State#call_state.request_end of
         undefined ->
-            {Result, Next} = read(State, Call#call.deadline),
+            %% The request side owns the wait: the response side does not
+            %% count it (see trevrpc_server_conn:idle/3).
+            busy(State),
+            {Result, Next} = read_within(State, Call#call.deadline),
+            waiting(State),
             put_state(Call, ended(Result, Next)),
             case Result of
                 {ok, {message, Message}} -> decode(Call, Message, <<"failed to decode message">>);
@@ -112,6 +128,22 @@ decode(#call{codec = Codec, validate = Validate, method = Method}, Message, Fail
             end;
         error ->
             {error, trevrpc_status:new(invalid_argument, Failure)}
+    end.
+
+%% Reads within the stream idle timeout, if it comes before the deadline:
+%% a read that runs out of it is `idle'.
+read_within(#call_state{idle_timeout = infinity} = State, Deadline) ->
+    read(State, Deadline);
+read_within(#call_state{idle_timeout = Timeout} = State, Deadline) ->
+    %% Numbers sort before atoms, so an infinite deadline is later.
+    case erlang:monotonic_time(millisecond) + Timeout of
+        Idle when Idle < Deadline ->
+            case read(State, Idle) of
+                {{error, timeout}, Next} -> {{error, idle}, Next};
+                Read -> Read
+            end;
+        _ ->
+            read(State, Deadline)
     end.
 
 ended({ok, _}, State) ->
@@ -148,11 +180,15 @@ send_message(Call, Message) ->
                     )
                 )};
         _ ->
+            busy(State),
             {Frame, Encoded} = encode_message(State, Message),
-            case Encoded#call_state.datagram_sender of
-                undefined -> write(Call, Encoded#call_state{messages_sent = true}, Frame);
-                _ -> send_datagram(Call, Encoded, Frame)
-            end
+            Sent =
+                case Encoded#call_state.datagram_sender of
+                    undefined -> write(Call, Encoded#call_state{messages_sent = true}, Frame);
+                    _ -> send_datagram(Call, Encoded, Frame)
+                end,
+            waiting(State),
+            Sent
     end.
 
 %% A response of a route whose responses travel as datagrams, on a call
@@ -274,6 +310,23 @@ send_answer(Call) ->
         #call_state{answer = []} -> ok;
         State -> write(Call, State, [])
     end.
+
+%% @private The call no longer waits on its handler for a response message,
+%% which its stream idle timeout does not count (see
+%% trevrpc_server_conn:idle/3).
+-spec busy(#call_state{}) -> ok.
+busy(#call_state{activity = undefined}) ->
+    ok;
+busy(#call_state{activity = Activity}) ->
+    atomics:put(Activity, 1, ?BUSY).
+
+%% @private The call waits on its handler for a response message from now
+%% on, which its stream idle timeout counts.
+-spec waiting(#call_state{}) -> ok.
+waiting(#call_state{activity = undefined}) ->
+    ok;
+waiting(#call_state{activity = Activity}) ->
+    atomics:put(Activity, 1, erlang:monotonic_time(millisecond)).
 
 %% @private
 -spec state(call()) -> #call_state{}.
@@ -463,7 +516,9 @@ read_status({reset, _Code}, _State) ->
 read_status(closed, _State) ->
     trevrpc_status:new(unavailable, <<"connection closed">>);
 read_status(timeout, _State) ->
-    trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>).
+    trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>);
+read_status(idle, _State) ->
+    trevrpc_status:new(unavailable, <<"request stream idle timeout">>).
 
 exhausted(Message) ->
     trevrpc_status:new(resource_exhausted, iolist_to_binary(Message)).

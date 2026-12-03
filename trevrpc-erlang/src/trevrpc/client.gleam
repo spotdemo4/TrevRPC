@@ -20,12 +20,27 @@ pub type Options {
     timeout: Option(Int),
     /// The request metadata.
     metadata: Metadata,
+    /// The most response messages the call takes; one more ends it with
+    /// `ResourceExhausted`.
+    max_response_messages: Option(Int),
+    /// The most bytes its response messages may carry in all, decompressed;
+    /// one more ends the call with `ResourceExhausted`.
+    max_response_stream_body_size: Option(Int),
+    /// Milliseconds the call may wait for its next response frame before it
+    /// ends with `Unavailable`.
+    stream_idle_timeout: Option(Int),
   )
 }
 
-/// No timeout and no metadata.
+/// No timeout, no metadata, and no limits on the responses.
 pub fn options() -> Options {
-  Options(timeout: None, metadata: metadata.new())
+  Options(
+    timeout: None,
+    metadata: metadata.new(),
+    max_response_messages: None,
+    max_response_stream_body_size: None,
+    stream_idle_timeout: None,
+  )
 }
 
 /// The response of a call with a single one, and its metadata.

@@ -46,6 +46,7 @@
     charge_messages/2,
     charge_message/2,
     next_frame/2,
+    deliver_datagram/4,
     peek/1,
     peek/2,
     datagrams/2,
@@ -226,6 +227,14 @@ next_stream_frame(#stream{ref = Ref} = Stream, Deadline) ->
             {error, timeout, Flushed}
         end
     end.
+
+%% @doc Sends the process reading the stream `Ref', `Pid', the messages of
+%% a datagram of its call's flow, `Bytes' long, which {@link next_frame/2}
+%% returns once {@link datagrams/2} enabled them.
+-spec deliver_datagram(pid(), reference(), [trevrpc_datagram:message()], non_neg_integer()) -> ok.
+deliver_datagram(Pid, Ref, Messages, Bytes) ->
+    Pid ! {trevrpc_stream, Ref, {datagram, Messages, Bytes}},
+    ok.
 
 %% @doc Reads the datagrams of the call's flow, whose credit is `Credit',
 %% from now on.

@@ -127,6 +127,7 @@ tests(Transport) ->
                 {"a unary call drops request datagrams", fun unary_test/1},
                 {"datagrams count towards the message limit", fun message_limit_test/1},
                 {"response datagrams end with DATAGRAM_COUNT", fun response_count_test/1},
+                {"late response datagrams count towards a call's limits", fun late_limit_test/1},
                 {"senders that stop between messages start again", fun restart_test/1}
             ]
         ]
@@ -285,6 +286,43 @@ response_count_test(#{transport := quic} = Env) ->
     ?assert(Count >= 1 andalso Count =< 3, Count);
 response_count_test(#{transport := tcp}) ->
     ok.
+
+%% Response datagrams that come after the STATUS's stream data, which the
+%% call takes once it reads the STATUS, count towards its response limits
+%% like the others. The server sends none here: once the stream's end is
+%% among the calling process's messages, the test delivers two datagrams
+%% behind it, as the connection would, so they can only be read with the
+%% STATUS.
+late_limit_test(#{transport := quic} = Env) ->
+    {ok, Call} = trevrpc_client:server_stream(env_channel(Env), ?FLOOD, <<"0:1">>, #{
+        unreliable => ?BOTH, max_response_messages => 1
+    }),
+    Ref = trevrpc_stream:ref(trevrpc_client:stream(Call)),
+    await_end(Ref, erlang:monotonic_time(millisecond) + 5000),
+    ok = trevrpc_stream:deliver_datagram(self(), Ref, [{message, <<"a">>}, {message, <<"b">>}], 2),
+    ?assertEqual({ok, <<"a">>}, trevrpc_client:recv(Call)),
+    ?assertEqual(
+        {error, #{
+            code => resource_exhausted,
+            message => <<"response stream exceeded maximum of 1 messages">>
+        }},
+        trevrpc_client:recv(Call)
+    );
+late_limit_test(#{transport := tcp}) ->
+    ok.
+
+%% Waits until the stream `Ref''s data that ends it is among the calling
+%% process's messages, unread (see trevrpc_stream).
+await_end(Ref, Deadline) ->
+    {messages, Messages} = process_info(self(), messages),
+    case [ok || {trevrpc_stream, R, {data, _, true}} <- Messages, R =:= Ref] of
+        [_ | _] ->
+            ok;
+        [] ->
+            ?assert(erlang:monotonic_time(millisecond) < Deadline),
+            timer:sleep(10),
+            await_end(Ref, Deadline)
+    end.
 
 %% With no idle time, each call's datagram sender stops whenever its queue
 %% runs dry, so frames race the stop and senders start again within one

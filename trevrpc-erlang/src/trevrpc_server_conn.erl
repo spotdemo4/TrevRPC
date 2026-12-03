@@ -27,12 +27,13 @@
 %%
 %% It also owns each call's lifecycle and the resources it holds: its slots
 %% in the per-connection and server-wide limits, its datagram flow, its
-%% stream compression memory. The call's deadline, the peer's cancellation,
-%% and shutdown all end a call by stopping its process, whether or not the
-%% handler cooperates. A call process asks for permission
-%% ({@link finish/3}) before it writes its terminal STATUS, which settles
-%% the race between a call that finishes and a deadline or cancellation
-%% that ends it: exactly one of them writes the call's end.
+%% stream compression memory. The call's deadline, its stream idle
+%% timeout, the peer's cancellation, and shutdown all end a call by
+%% stopping its process, whether or not the handler cooperates. A call
+%% process asks for permission ({@link finish/3}) before it writes its
+%% terminal STATUS, which settles the race between a call that finishes
+%% and a deadline or cancellation that ends it: exactly one of them writes
+%% the call's end.
 %%
 %% This process alone reports an admitted call's start and end, so that
 %% each is reported once however the call ends: it emits the call's
@@ -58,6 +59,8 @@
 
 -behaviour(gen_server).
 
+-include("trevrpc_call.hrl").
+
 -export([start/2, start_qmux/3, start_http/3, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
 -export([reserve/4, intercepted/5, unsent/3]).
 -export([store_connection_metadata/3, connection_metadata/2]).
@@ -69,17 +72,23 @@
     kind = call :: call | fallback,
     %% starting: the call process reads and checks the REQUEST; running: it
     %% was admitted and runs its handler; finishing: it is writing its
-    %% terminal STATUS; expiring: it was stopped at its deadline;
-    %% overflowing: it was stopped for reading too slowly (WebTransport);
+    %% terminal STATUS; stopped: this process stopped it, at its deadline,
+    %% for a quiet response stream, or for reading too slowly
+    %% (WebTransport), and writes the status `ended' holds once it is gone;
     %% cancelling: the peer abandoned the call; shutdown: the server is
     %% shutting down.
     state = starting ::
-        starting | running | finishing | expiring | overflowing | cancelling | shutdown,
+        starting | running | finishing | stopped | cancelling | shutdown,
     ref :: reference(),
     %% The peer finished the request side.
     fin = false :: boolean(),
     %% The deadline timer, once admitted.
     timer :: reference() | undefined,
+    %% With a stream idle timeout, on a call that streams responses: when
+    %% the call last stopped waiting on its handler, which the call process
+    %% writes, and the timer that checks it (see idle/3).
+    idle :: {atomics:atomics_ref(), pos_integer()} | undefined,
+    idle_timer :: reference() | undefined,
     pid :: pid(),
     monitor :: reference(),
     %% Whether the stream still holds its concurrency slots, and whether
@@ -99,7 +108,8 @@
     %% The call's telemetry metadata, once admitted with telemetry, and how
     %% it ended, as the call process said when it asked to write its end:
     %% its status, and the bytes of its single request and response
-    %% messages.
+    %% messages; or, for a call this process stopped, the status it ends
+    %% with.
     call :: trevrpc_telemetry:meta() | undefined,
     ended :: ended() | undefined
 }).
@@ -251,11 +261,14 @@ shutdown(Pid) ->
 %%
 %% `Admission' holds the datagram flow the call asks for (0 for none), its
 %% kind and stream compression offer, how its route compresses requests,
-%% and its timeout.
+%% and its timeout; and, for a call whose response stream has an idle
+%% timeout, `idle': the timeout. Such a call gets the atomics it keeps its
+%% activity in (see idle/3), which starts busy, as `activity'.
 -spec admit(pid(), non_neg_integer(), reference(), map()) ->
     {ok, #{
         flow := {pos_integer(), trevrpc_datagram_flows:credit()} | undefined,
-        stream_requests := boolean()
+        stream_requests := boolean(),
+        activity := atomics:atomics_ref() | undefined
     }}
     | {refuse, trevrpc_status:status()}
     | cancelled.
@@ -393,7 +406,7 @@ handle_call({finish, Id, Ref, Ended}, _From, #state{streams = Streams} = State) 
             Running =:= starting; Running =:= running
         ->
             cancel_timer(Entry),
-            Finishing = Entry#entry{state = finishing, timer = undefined, ended = Ended},
+            Finishing = Entry#entry{state = finishing, ended = Ended},
             {reply, ok, release(Id, Finishing, State)};
         _ ->
             {reply, cancelled, State}
@@ -502,9 +515,16 @@ handle_info(
     {noreply, State#state{send_waiters = [{Pid, Ref} | Waiters]}};
 handle_info({timeout, Timer, {deadline, Id}}, #state{streams = Streams} = State) ->
     case Streams of
-        #{Id := #entry{state = running, timer = Timer, pid = Pid} = Entry} ->
-            exit(Pid, kill),
-            {noreply, release(Id, Entry#entry{state = expiring, timer = undefined}, State)};
+        #{Id := #entry{state = running, timer = Timer} = Entry} ->
+            Status = trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>),
+            {noreply, stop_call(Id, Entry, Status, State)};
+        _ ->
+            {noreply, State}
+    end;
+handle_info({timeout, Timer, {idle, Id}}, #state{streams = Streams} = State) ->
+    case Streams of
+        #{Id := #entry{state = running, idle_timer = Timer} = Entry} ->
+            {noreply, idle(Id, Entry, State)};
         _ ->
             {noreply, State}
     end;
@@ -1136,7 +1156,7 @@ abandoned(Id, #state{streams = Streams, transport = Transport} = State) ->
             cancel_timer(Entry),
             _ = trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED),
             _ = trevrpc_transport:stop_sending(Transport, Id, ?CANCELLED),
-            release(Id, Entry#entry{state = cancelling, timer = undefined}, State);
+            release(Id, Entry#entry{state = cancelling}, State);
         _ ->
             %% A STATUS still waiting to be written goes with its stream.
             State#state{pending = maps:remove(Id, State#state.pending)}
@@ -1147,14 +1167,46 @@ abandoned(Id, #state{streams = Streams, transport = Transport} = State) ->
 %% `resource_exhausted' once its process is gone.
 overflowed(Id, #state{streams = Streams} = State) ->
     case Streams of
-        #{Id := #entry{state = Running, pid = Pid} = Entry} when
+        #{Id := #entry{state = Running} = Entry} when
             Running =:= starting; Running =:= running
         ->
-            exit(Pid, kill),
-            cancel_timer(Entry),
-            release(Id, Entry#entry{state = overflowing, timer = undefined}, State);
+            Status = trevrpc_status:new(resource_exhausted, <<"requests read too slowly">>),
+            stop_call(Id, Entry, Status, State);
         _ ->
             State
+    end.
+
+%% Stops the call's process, after which the call ends with `Status', which
+%% this process writes once the process is gone.
+stop_call(Id, #entry{pid = Pid} = Entry, Status, State) ->
+    exit(Pid, kill),
+    cancel_timer(Entry),
+    release(Id, Entry#entry{state = stopped, ended = {Status, {0, 0}}}, State).
+
+%% Checks the response stream of a call with a stream idle timeout. The
+%% call process keeps in its atomics when it last stopped waiting on its
+%% handler: when the handler started, or when its last response message
+%% went out, or when it last got a request; or ?BUSY while it does not
+%% wait on it: before the handler runs, while a response message waits for
+%% flow control, and while the handler waits for a request, which the
+%% request side's idle timeout bounds instead. A timer here
+%% checks it once per timeout rather than the call setting one for every
+%% message: the call ends once its handler has sent nothing for the whole
+%% timeout, and otherwise the timer runs again until the timeout after the
+%% last message.
+idle(Id, #entry{idle = {Activity, Timeout}} = Entry, #state{streams = Streams} = State) ->
+    Wait =
+        case atomics:get(Activity, 1) of
+            ?BUSY -> Timeout;
+            Since -> Since + Timeout - erlang:monotonic_time(millisecond)
+        end,
+    case Wait > 0 of
+        true ->
+            Rearmed = Entry#entry{idle_timer = start_timer(Wait, {idle, Id})},
+            State#state{streams = Streams#{Id := Rearmed}};
+        false ->
+            Status = trevrpc_status:new(unavailable, <<"response stream idle timeout">>),
+            stop_call(Id, Entry, Status, State)
     end.
 
 %%% Admission
@@ -1218,6 +1270,17 @@ flow(_Flow, _State) ->
 %% Takes what admission found free for the call, and starts its deadline.
 admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, State) ->
     #{kind := Kind, timeout := Timeout} = Admission,
+    %% A call whose response stream has an idle timeout keeps its activity
+    %% in atomics, made only for a call admitted.
+    {Idle, IdleTimer, Activity} =
+        case Admission of
+            #{idle := IdleTimeout} ->
+                Atomics = atomics:new(1, [{signed, true}]),
+                atomics:put(Atomics, 1, ?BUSY),
+                {{Atomics, IdleTimeout}, start_timer(IdleTimeout, {idle, Id}), Atomics};
+            #{} ->
+                {undefined, undefined, undefined}
+        end,
     #state{config = #{requests := Requests}, flows = Flows} = State,
     counters:add(Requests, 1, 1),
     %% The call's flow is its own from now on: the datagrams that arrived
@@ -1238,6 +1301,8 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
         call = maps:get(telemetry, Admission),
         flow = Flow,
         timer = start_timer(Timeout, {deadline, Id}),
+        idle = Idle,
+        idle_timer = IdleTimer,
         reserved =
             case Decode of
                 true -> trevrpc_zstd_stream:decoder_cost();
@@ -1245,7 +1310,7 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
             end
     },
     trevrpc_telemetry:start(Running#entry.started, Running#entry.call),
-    {reply, {ok, #{flow => Spec, stream_requests => Decode}}, State#state{
+    {reply, {ok, #{flow => Spec, stream_requests => Decode, activity => Activity}}, State#state{
         streams = (State#state.streams)#{Id := Running}, flows = Registered
     }}.
 
@@ -1296,12 +1361,7 @@ call_down(Id, Reason, #state{streams = Streams} = State) ->
             %% A call stopped while it wrote its end.
             _ = report_end(Entry, ended_status(State)),
             maybe_close(remove(Id, State));
-        #{Id := #entry{state = expiring, fin = Fin} = Entry} ->
-            Status = trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>),
-            _ = report_end(Entry, Status),
-            maybe_close(remove(Id, lone_status(Id, Fin, Status, State)));
-        #{Id := #entry{state = overflowing, fin = Fin} = Entry} ->
-            Status = trevrpc_status:new(resource_exhausted, <<"requests read too slowly">>),
+        #{Id := #entry{state = stopped, fin = Fin, ended = {Status, _}} = Entry} ->
             _ = report_end(Entry, Status),
             maybe_close(remove(Id, lone_status(Id, Fin, Status, State)));
         #{Id := #entry{state = cancelling} = Entry} ->
@@ -1399,7 +1459,7 @@ shutdown_stream(Id, #entry{state = running, pid = Pid} = Entry, State) ->
     %% A handler that traps exits gets the grace period to return.
     exit(Pid, shutdown),
     cancel_timer(Entry),
-    release(Id, Entry#entry{state = shutdown, timer = undefined}, State);
+    release(Id, Entry#entry{state = shutdown}, State);
 shutdown_stream(_Id, _Entry, State) ->
     State.
 
@@ -1479,8 +1539,11 @@ start_timer(infinity, _Message) ->
 start_timer(Timeout, Message) ->
     erlang:start_timer(Timeout, self(), Message).
 
-cancel_timer(#entry{timer = undefined}) ->
-    ok;
-cancel_timer(#entry{timer = Timer}) ->
-    _ = erlang:cancel_timer(Timer, [{async, true}, {info, false}]),
+%% Cancels the call's timers; the entry stored afterwards no longer
+%% matches a timeout that fires anyway, as its state is no longer running.
+cancel_timer(#entry{timer = Timer, idle_timer = Idle}) ->
+    _ = [
+        erlang:cancel_timer(T, [{async, true}, {info, false}])
+     || T <- [Timer, Idle], T =/= undefined
+    ],
     ok.

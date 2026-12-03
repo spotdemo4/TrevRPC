@@ -5,7 +5,8 @@
 %% Each call with a flow registers it here. A datagram of a registered flow
 %% goes to the process reading the call as a
 %% `{trevrpc_stream, Ref, {datagram, Messages, Bytes}}' message, which
-%% {@link trevrpc_stream} reads. Datagrams bypass flow control, and a
+%% {@link trevrpc_stream} sends ({@link trevrpc_stream:deliver_datagram/4})
+%% and reads. Datagrams bypass flow control, and a
 %% process's mailbox has no bound, so each flow has a credit, a `counters'
 %% array the owner and the reader share: the owner adds the messages and
 %% bytes it sends, the reader takes them off as it reads them, and a
@@ -218,7 +219,7 @@ deliver(Messages, #flow{pid = Pid, ref = Ref, credit = Credit} = Record) ->
         true ->
             counters:add(Credit, ?QUEUED, Count),
             counters:add(Credit, ?QUEUED_BYTES, Bytes),
-            Pid ! {trevrpc_stream, Ref, {datagram, Messages, Bytes}},
+            ok = trevrpc_stream:deliver_datagram(Pid, Ref, Messages, Bytes),
             Record;
         false ->
             Record

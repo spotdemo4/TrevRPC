@@ -56,6 +56,14 @@
 %% messages can be lost or reordered, but are never duplicated. Such a call
 %% is never optimistic, and does not stream-compress the directions that
 %% travel as datagrams.
+%%
+%% A call's response stream has no limits of its own by default, so that
+%% long and quiet streams work: `max_response_messages' and
+%% `max_response_stream_body_size' end a call whose responses go past that
+%% many messages or (decompressed) bytes with `resource_exhausted', and
+%% `stream_idle_timeout' (milliseconds) one that waits that long for its
+%% next response frame with `unavailable', as the Rust client's call
+%% options do. A call that ends for them cancels its stream.
 -module(trevrpc_client).
 
 -export([
@@ -72,6 +80,9 @@
     cancel/1
 ]).
 
+%% For tests.
+-export([stream/1]).
+
 -export_type([call/0, options/0]).
 
 -type options() :: #{
@@ -82,7 +93,10 @@
     response_type => binary(),
     compression => trevrpc_zstd:directions(),
     codec => trevrpc_codec:codec(),
-    unreliable => trevrpc_datagram:unreliable()
+    unreliable => trevrpc_datagram:unreliable(),
+    max_response_messages => non_neg_integer() | infinity,
+    max_response_stream_body_size => non_neg_integer() | infinity,
+    stream_idle_timeout => non_neg_integer() | infinity
 }.
 
 -record(client_call, {
@@ -157,7 +171,18 @@
     %% While recv/2 waits: when it stops waiting, in
     %% erlang:monotonic_time(millisecond) units, if that is before the
     %% call's deadline.
-    wait = infinity :: trevrpc_stream:deadline()
+    wait = infinity :: trevrpc_stream:deadline(),
+    %% The response stream's limits, and the messages and bytes it carried
+    %% so far, counted only with a limit.
+    max_messages = infinity :: non_neg_integer() | infinity,
+    max_body = infinity :: non_neg_integer() | infinity,
+    messages = 0 :: non_neg_integer(),
+    body = 0 :: non_neg_integer(),
+    %% The stream idle timeout, and, while the call waits for a response
+    %% frame, when it runs out: from the first read that waited since the
+    %% last frame, so that the waits of recv/2 add up.
+    idle_timeout = infinity :: non_neg_integer() | infinity,
+    idle = infinity :: trevrpc_stream:deadline()
 }).
 
 -type terminal() :: {eof, trevrpc_metadata:metadata()} | {error, trevrpc_status:status()}.
@@ -278,6 +303,9 @@ start(Channel, Method, Kind, Opts, Request) ->
             connection_set = ConnectionSet,
             metadata_offered = Offered,
             max_frame_size = Max,
+            max_messages = maps:get(max_response_messages, Opts, infinity),
+            max_body = maps:get(max_response_stream_body_size, Opts, infinity),
+            idle_timeout = maps:get(stream_idle_timeout, Opts, infinity),
             request = Fields,
             modes = Modes,
             compression = Compression,
@@ -956,6 +984,12 @@ cancel(Call) ->
             done(Call, state(Call))
     end.
 
+%% @private The stream the call reads now, which tests use to tell the
+%% call's events apart.
+-spec stream(call()) -> trevrpc_stream:stream().
+stream(Call) ->
+    (state(Call))#cstate.stream.
+
 %%% Reading the response
 
 %% A unary or client-streaming response: exactly one message, then OK.
@@ -987,16 +1021,22 @@ single_response(Call) ->
 %% STATUS. Datagram messages read on the way are queued (`queued'), once
 %% the headers are known. While recv/2 waits, running out of time before
 %% the call's deadline returns `waited' and leaves the call as it was.
-read_event(Call, #cstate{stream = Stream, wait = Wait} = State) ->
+read_event(Call, #cstate{stream = Stream, wait = Wait} = State0) ->
+    #cstate{idle = Idle} = State = idle(State0),
+    Deadline = Call#client_call.deadline,
     %% Numbers sort before atoms, so min/2 and < treat infinity as later
     %% than any deadline.
-    case trevrpc_stream:next_frame(Stream, min(Call#client_call.deadline, Wait)) of
-        {error, timeout, Next} when Wait < Call#client_call.deadline ->
+    case trevrpc_stream:next_frame(Stream, min(Deadline, min(Wait, Idle))) of
+        {error, timeout, Next} when Idle =< Wait, Idle < Deadline ->
+            Status = trevrpc_status:new(unavailable, <<"response stream idle timeout">>),
+            Idled = State#cstate{stream = Next},
+            ended(abort(Call, Idled, Status), Idled);
+        {error, timeout, Next} when Wait < Deadline ->
             {waited, State#cstate{stream = Next}};
         {ok, Frame, Next} ->
-            with_early(frame(Call, Frame, State#cstate{stream = Next}));
+            with_early(frame(Call, Frame, State#cstate{stream = Next, idle = infinity}));
         {datagram, Messages, Next} ->
-            datagram(Call, Messages, State#cstate{stream = Next});
+            datagram(Call, Messages, State#cstate{stream = Next, idle = infinity});
         {eof, Next} ->
             protocol_error(
                 Call, State#cstate{stream = Next}, <<"response stream ended before final status">>
@@ -1005,16 +1045,72 @@ read_event(Call, #cstate{stream = Stream, wait = Wait} = State) ->
             read_failed(Call, Reason, State#cstate{stream = Next})
     end.
 
+%% When the stream idle timeout runs out for a read: unchanged while the
+%% call waits since an earlier read, else the timeout from now.
+idle(#cstate{idle_timeout = infinity} = State) ->
+    State;
+idle(#cstate{idle = infinity, idle_timeout = Timeout} = State) ->
+    State#cstate{idle = erlang:monotonic_time(millisecond) + Timeout};
+idle(State) ->
+    State.
+
 %% The messages of a response datagram: queued for recv once the headers
-%% are known, and until then kept, as long as there is room.
+%% are known, and until then kept, as long as there is room. They count
+%% towards the response stream's limits whether or not there is.
 datagram(Call, Messages, State) ->
-    case datagram_messages(Messages, State) of
-        [] ->
-            read_event(Call, State);
-        Decoded when State#cstate.headers =:= undefined ->
-            read_event(Call, keep_early(Decoded, State));
-        Decoded ->
-            {queued, State#cstate{pending = State#cstate.pending ++ Decoded}}
+    Decoded = datagram_messages(Messages, State),
+    case charge(Decoded, State) of
+        {error, Status, Accepted} ->
+            exceeded(Call, Status, Accepted, State);
+        {ok, Charged} when Decoded =:= [] ->
+            read_event(Call, Charged);
+        {ok, Charged} when State#cstate.headers =:= undefined ->
+            read_event(Call, keep_early(Decoded, Charged));
+        {ok, Charged} ->
+            {queued, Charged#cstate{pending = Charged#cstate.pending ++ Decoded}}
+    end.
+
+%% Counts response messages towards the response stream's limits, as the
+%% Rust client does: the message past the most, or the byte past the most,
+%% fails, with the messages before it that fit.
+charge(_Messages, #cstate{max_messages = infinity, max_body = infinity} = State) ->
+    {ok, State};
+charge(Messages, State) ->
+    charge(Messages, State, []).
+
+charge([], State, _Accepted) ->
+    {ok, State};
+charge([_ | _], #cstate{messages = Count, max_messages = Max}, Accepted) when Count >= Max ->
+    Message = io_lib:format("response stream exceeded maximum of ~b messages", [Max]),
+    {error, exhausted(Message), lists:reverse(Accepted)};
+charge([Message | Rest], #cstate{messages = Count, body = Body, max_body = Max} = State, Accepted) ->
+    case Body + byte_size(Message) of
+        Total when Total > Max ->
+            Exceeded = io_lib:format("response stream exceeded maximum body size of ~b bytes", [
+                Max
+            ]),
+            {error, exhausted(Exceeded), lists:reverse(Accepted)};
+        Total ->
+            charge(Rest, State#cstate{messages = Count + 1, body = Total}, [Message | Accepted])
+    end.
+
+%% Ends the call whose datagram messages went past a limit, once recv
+%% returned those that fit and the ones that came before them.
+exceeded(Call, Status, Accepted, State) ->
+    Queued = flush_early(State#cstate{headers = headers_or_empty(State)}),
+    ended(abort(Call, Queued, Status), Queued#cstate{pending = Queued#cstate.pending ++ Accepted}).
+
+exhausted(Message) ->
+    trevrpc_status:new(resource_exhausted, iolist_to_binary(Message)).
+
+%% A response message read from the stream, once it counted towards the
+%% limits.
+message(Call, Message, State) ->
+    case charge([Message], State) of
+        {ok, Charged} ->
+            {message, Message, answered(Charged#cstate{headers = headers_or_empty(Charged)})};
+        {error, Status, []} ->
+            ended(abort(Call, State, Status), State)
     end.
 
 datagram_messages(Messages, State) ->
@@ -1095,13 +1191,13 @@ frame(Call, {datagram_count, Payload}, State) ->
         error ->
             protocol_error(Call, State, <<"malformed DATAGRAM_COUNT">>)
     end;
-frame(_Call, {message, Message}, State) ->
-    {message, Message, answered(State#cstate{headers = headers_or_empty(State)})};
+frame(Call, {message, Message}, State) ->
+    message(Call, Message, State);
 frame(Call, {zstd_message, Payload}, State) ->
     #cstate{compression = Compression, accept = Accept, max_frame_size = Max} = State,
     case trevrpc_zstd:inflate(Compression, Accept, Payload, Max) of
         {ok, Message, _Id} ->
-            {message, Message, answered(State#cstate{headers = headers_or_empty(State)})};
+            message(Call, Message, State);
         {error, {too_large, Size}} ->
             read_failed(Call, {frame_too_large, Size}, State);
         {error, {invalid, Message}} ->
@@ -1112,8 +1208,7 @@ frame(Call, {zstd_stream_message, Payload}, #cstate{stream_decoder = Decoder} = 
 ->
     case trevrpc_zstd_stream:decode(Decoder, Payload, State#cstate.max_frame_size) of
         {ok, Message, Next} ->
-            {message, Message,
-                answered(State#cstate{headers = headers_or_empty(State), stream_decoder = Next})};
+            message(Call, Message, State#cstate{stream_decoder = Next});
         {error, {too_large, Size}} ->
             read_failed(Call, {frame_too_large, Size}, State);
         {error, {invalid, Message}} ->
@@ -1124,16 +1219,19 @@ frame(Call, {status, Payload}, State) ->
         {ok, #{code := Code, metadata := Trailers} = Status} ->
             case trevrpc_metadata:validate(Trailers) of
                 ok ->
-                    Ended = end_datagrams(
-                        Call, answered(State#cstate{headers = headers_or_empty(State)})
-                    ),
-                    cancel_upload(Ended),
-                    Terminal =
-                        case Code of
-                            ok -> {eof, Trailers};
-                            _ -> {error, maps:filter(fun present/2, Status)}
-                        end,
-                    {terminal, Terminal, Ended#cstate{terminal = Terminal}};
+                    Answered = answered(State#cstate{headers = headers_or_empty(State)}),
+                    case end_datagrams(Call, Answered) of
+                        {ok, Ended} ->
+                            cancel_upload(Ended),
+                            Terminal =
+                                case Code of
+                                    ok -> {eof, Trailers};
+                                    _ -> {error, maps:filter(fun present/2, Status)}
+                                end,
+                            {terminal, Terminal, Ended#cstate{terminal = Terminal}};
+                        {error, Exhausted, Accepted, Ended} ->
+                            exceeded(Call, Exhausted, Accepted, Ended)
+                    end;
                 {error, Message} ->
                     protocol_error(Call, State, Message)
             end;
@@ -1235,9 +1333,10 @@ headers_or_empty(#cstate{headers = Headers}) -> Headers.
 
 %% The response datagrams end with the STATUS, once those its
 %% DATAGRAM_COUNT announced arrived or 10 ms passed; the messages that
-%% arrived are queued before the end.
+%% arrived are queued before the end, once they count towards the response
+%% stream's limits, or the error of the one past them, with those that fit.
 end_datagrams(_Call, #cstate{flow = undefined} = State) ->
-    State;
+    {ok, State};
 end_datagrams(Call, #cstate{flow = Flow, stream = Stream} = State) ->
     Count =
         case State#cstate.datagram_count of
@@ -1249,8 +1348,14 @@ end_datagrams(Call, #cstate{flow = Flow, stream = Stream} = State) ->
         trevrpc_stream:end_datagrams(Flow, Count, Until, Stream)
     ),
     Messages = lists:append([datagram_messages(Messages, State) || Messages <- Datagrams]),
-    #cstate{pending = Pending} = Flushed = flush_early(State),
-    Flushed#cstate{stream = Taken, flow = undefined, pending = Pending ++ Messages}.
+    Ended = State#cstate{stream = Taken, flow = undefined},
+    case charge(Messages, Ended) of
+        {ok, Charged} ->
+            #cstate{pending = Pending} = Flushed = flush_early(Charged),
+            {ok, Flushed#cstate{pending = Pending ++ Messages}};
+        {error, Status, Accepted} ->
+            {error, Status, Accepted, Ended}
+    end.
 
 %% A status that arrives while the client is still uploading ends the
 %% upload.

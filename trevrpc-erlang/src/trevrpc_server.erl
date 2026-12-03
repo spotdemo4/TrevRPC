@@ -246,6 +246,11 @@
     max_stream_messages => pos_integer() | infinity,
     max_stream_body_size => pos_integer() | infinity,
     initial_request_timeout => timeout(),
+    %% How long a streaming call's request side may go without a message
+    %% while its handler waits for one, and its handler without sending a
+    %% response message, not counting those waits; the call then fails with
+    %% `unavailable'. None by default.
+    stream_idle_timeout => pos_integer() | infinity,
     connection_idle_timeout => pos_integer() | infinity,
     %% How long data sent on a TCP connection may stay unacknowledged before
     %% the kernel drops it (TCP_USER_TIMEOUT, Linux only), so that a client
@@ -280,6 +285,7 @@
     max_stream_messages := pos_integer() | infinity,
     max_stream_body_size := pos_integer() | infinity,
     initial_request_timeout := timeout(),
+    stream_idle_timeout := pos_integer() | infinity,
     graceful_shutdown_timeout := non_neg_integer(),
     %% Index 1: requests running on the whole server.
     requests := counters:counters_ref(),
@@ -757,6 +763,7 @@ config(Opts, Compression, Validators) ->
         max_stream_messages => maps:get(max_stream_messages, Opts, infinity),
         max_stream_body_size => maps:get(max_stream_body_size, Opts, infinity),
         initial_request_timeout => maps:get(initial_request_timeout, Opts, 10000),
+        stream_idle_timeout => maps:get(stream_idle_timeout, Opts, infinity),
         graceful_shutdown_timeout => maps:get(graceful_shutdown_timeout, Opts, 30000),
         requests => counters:new(1, [write_concurrency]),
         qmux => qmux_options(Opts),

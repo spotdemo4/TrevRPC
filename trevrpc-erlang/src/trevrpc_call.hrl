@@ -2,6 +2,11 @@
 %% trevrpc_server_call, which runs the call, and trevrpc_call, the handler
 %% API.
 
+%% A call's response activity while it does not wait on its handler (see
+%% trevrpc_server_conn:idle/3): the least signed 64-bit integer, which no
+%% monotonic time in milliseconds reaches.
+-define(BUSY, -16#8000000000000000).
+
 %% What a handler holds: the call's immutable facts.
 -record(call, {
     ref :: reference(),
@@ -30,6 +35,12 @@
     stream :: trevrpc_stream:stream(),
     max_frame_size :: pos_integer(),
     max_messages :: pos_integer() | infinity,
+    %% The stream idle timeout: how long recv/1 waits for the next request
+    %% message, and, through the connection, how long the handler may go
+    %% without sending a response message, whose activity `activity' holds
+    %% (see trevrpc_server_conn:idle/3), on a call that streams them.
+    idle_timeout = infinity :: pos_integer() | infinity,
+    activity :: atomics:atomics_ref() | undefined,
     received = 0 :: non_neg_integer(),
     headers_sent = false :: boolean(),
     messages_sent = false :: boolean(),

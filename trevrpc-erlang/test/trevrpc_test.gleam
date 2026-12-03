@@ -312,6 +312,7 @@ pub fn metadata_test() {
   use _, ch <- both()
   let options =
     client.Options(
+      ..client.options(),
       timeout: Some(5000),
       metadata: metadata.from_list([#("x-echo", "v")]),
     )
@@ -1274,4 +1275,74 @@ pub fn client_validator_test() {
   let assert Ok(Nil) = client.send(call, hello("b"))
   client.close_and_recv(call)
   |> should.equal(Ok(HelloReply(message: "a,b", index: 2)))
+}
+
+/// A server's stream idle timeout ends a call whose request stream is quiet
+/// for longer.
+pub fn stream_idle_timeout_test() {
+  let #(cert, key, dir) = credentials()
+  let config =
+    server.Config(
+      ..server.config(0, cert, key, greeter_trevrpc.routes(handlers())),
+      stream_idle_timeout: Some(300),
+    )
+  let assert Ok(srv) = server.start(config)
+  let assert Ok(port) = server.port(srv)
+  let assert Ok(ch) =
+    channel.connect(
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        transport: channel.Quic,
+        server_name: Some("localhost"),
+        ca_file: Some(cert),
+      ),
+      10_000,
+    )
+  let assert Ok(call) = greeter_trevrpc.collect(ch, client.options())
+  let assert Ok(Nil) = client.send(call, hello("a"))
+  let assert Error(error) = client.recv(call)
+  error.code |> should.equal(status.Unavailable)
+  error.message |> should.equal("request stream idle timeout")
+  channel.close(ch)
+  server.stop(srv)
+  remove(dir)
+}
+
+/// A call's limits on its responses end it once they are passed.
+pub fn response_limits_test() {
+  use _, ch <- both()
+  let request = HelloRequest(..hello("abcd"), count: 3)
+  let assert Ok(call) =
+    greeter_trevrpc.countdown(
+      ch,
+      request,
+      client.Options(..client.options(), max_response_messages: Some(2)),
+    )
+  let assert Ok(client.Message(_)) = client.recv(call)
+  let assert Ok(client.Message(_)) = client.recv(call)
+  let assert Error(error) = client.recv(call)
+  error.code |> should.equal(status.ResourceExhausted)
+  error.message
+  |> should.equal("response stream exceeded maximum of 2 messages")
+  // Each reply encodes to 8 bytes.
+  let assert Ok(call) =
+    greeter_trevrpc.countdown(
+      ch,
+      request,
+      client.Options(
+        ..client.options(),
+        max_response_stream_body_size: Some(10),
+      ),
+    )
+  let assert Ok(client.Message(_)) = client.recv(call)
+  let assert Error(error) = client.recv(call)
+  error.code |> should.equal(status.ResourceExhausted)
+  let assert Ok(call) =
+    greeter_trevrpc.chat(
+      ch,
+      client.Options(..client.options(), stream_idle_timeout: Some(100)),
+    )
+  let assert Error(error) = client.recv(call)
+  error.code |> should.equal(status.Unavailable)
+  error.message |> should.equal("response stream idle timeout")
 }

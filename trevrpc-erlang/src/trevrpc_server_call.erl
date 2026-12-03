@@ -309,7 +309,7 @@ admit(Checked, Stream, Router, Config) ->
             {error, _} ->
                 {none, none}
         end,
-    Admission = #{
+    Admission0 = #{
         flow => maps:get(datagram_flow, Request, 0),
         kind => Kind,
         offer => Offer,
@@ -317,6 +317,18 @@ admit(Checked, Stream, Router, Config) ->
         timeout => Timeout,
         telemetry => Meta
     },
+    %% A call that streams responses has the connection check them for
+    %% its stream idle timeout (see trevrpc_server_conn:idle/3).
+    Admission =
+        case maps:get(stream_idle_timeout, Config) of
+            infinity ->
+                Admission0;
+            IdleTimeout ->
+                case trevrpc_wire:streams_responses(Kind) of
+                    true -> Admission0#{idle => IdleTimeout};
+                    false -> Admission0
+                end
+        end,
     Id = trevrpc_stream:id(Stream),
     %% From now on the stream's unread bytes count against the
     %% connection's window too, as its handler may read them slowly.
@@ -324,7 +336,7 @@ admit(Checked, Stream, Router, Config) ->
         trevrpc_stream:transport(Stream), Id, trevrpc_stream:consumed(Stream)
     ),
     case trevrpc_server_conn:admit(Router, Id, trevrpc_stream:ref(Stream), Admission) of
-        {ok, #{flow := Flow, stream_requests := Decode}} ->
+        {ok, #{flow := Flow, stream_requests := Decode, activity := Activity}} ->
             Deadline = deadline(Timeout),
             %% Built only for a server with hooks, which alone read it.
             Info =
@@ -343,7 +355,8 @@ admit(Checked, Stream, Router, Config) ->
                         deadline => Deadline,
                         config => Config,
                         flow => Flow,
-                        stream_requests => Decode
+                        stream_requests => Decode,
+                        activity => Activity
                     });
                 {error, Status} ->
                     Ref = trevrpc_stream:ref(Stream),
@@ -485,6 +498,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     #{
         max_frame_size := MaxFrame,
         max_stream_messages := MaxMessages,
+        stream_idle_timeout := IdleTimeout,
         compression := Compression
     } = Config,
     {_, Responses} = trevrpc_zstd:directions(maps:get(compression, Route, none)),
@@ -519,6 +533,8 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         stream = Stream,
         max_frame_size = MaxFrame,
         max_messages = MaxMessages,
+        idle_timeout = IdleTimeout,
+        activity = maps:get(activity, Spec),
         compression = Compression,
         response_dict = ResponseDict,
         answer = answer_frame(Answer, StreamRequests, maps:get(connection_metadata, Spec)),
@@ -609,7 +625,10 @@ encoded(#call{kind = Kind, codec = Codec}, {ok, Response}) when
 encoded(_Call, Result) ->
     Result.
 
+%% The stream idle timeout of a response stream counts from when the
+%% handler starts.
 invoke(Call, Fun) ->
+    trevrpc_call:waiting(trevrpc_call:state(Call)),
     try
         Fun()
     catch
@@ -692,6 +711,8 @@ earliest(Deadline, Timeout) -> min(Deadline, erlang:monotonic_time(millisecond) 
 %% stopped it first, so that each is reported once.
 finish(Call, Kind, Result, Router, Id) ->
     State = trevrpc_call:state(Call),
+    %% The handler returned, so its response stream is no longer idle.
+    trevrpc_call:busy(State),
     #call_state{trailers = Trailers, max_frame_size = Max, answer = Answer} = State,
     %% A call that sent response datagrams announces them before its STATUS.
     Count = trevrpc_datagram_sender:finish(

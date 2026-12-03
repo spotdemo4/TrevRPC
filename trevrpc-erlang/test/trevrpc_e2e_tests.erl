@@ -14,6 +14,8 @@
 -define(REJECT, <<"/test.Echo/Reject">>).
 -define(STOP, <<"/test.Echo/Stop">>).
 -define(CRASH, <<"/test.Echo/Crash">>).
+-define(TICK, <<"/test.Echo/Tick">>).
+-define(GATHER, <<"/test.Echo/Gather">>).
 -define(PLAIN, <<"/test.Compressed/Plain">>).
 -define(TEXT_UNARY, <<"/test.Compressed/Unary">>).
 -define(TEXT_CLIENT_STREAM, <<"/test.Compressed/ClientStream">>).
@@ -42,6 +44,8 @@ routes() ->
         ?REJECT => #{kind => client_streaming, handler => fun reject/1},
         ?STOP => #{kind => client_streaming, handler => fun stop/1},
         ?CRASH => #{kind => unary, handler => fun(_Request, _Call) -> erlang:error(boom) end},
+        ?TICK => #{kind => server_streaming, handler => fun tick/2},
+        ?GATHER => #{kind => bidirectional_streaming, handler => fun(Call) -> gather(Call, []) end},
         ?PLAIN => #{kind => unary, handler => fun counted_unary/2, compression => message},
         ?TEXT_UNARY => typed(#{kind => unary, handler => fun counted_unary/2}),
         ?TEXT_CLIENT_STREAM => typed(#{
@@ -152,6 +156,26 @@ server_stream(Request, Call) ->
     case Rest of
         [<<"fail">>] -> {error, trevrpc_status:new(failed_precondition, <<"stop">>)};
         [] -> ok
+    end.
+
+%% "<count>:<milliseconds>": sends `count' messages, each that long after
+%% the one before.
+tick(Request, Call) ->
+    [Count, Interval] = binary:split(Request, <<":">>),
+    lists:foreach(
+        fun(_) ->
+            timer:sleep(binary_to_integer(Interval)),
+            ok = trevrpc_call:send(Call, <<"tick">>)
+        end,
+        lists:seq(1, binary_to_integer(Count))
+    ).
+
+%% Reads every request, then answers them all at once.
+gather(Call, Acc) ->
+    case trevrpc_call:recv(Call) of
+        {ok, Message} -> gather(Call, [Message | Acc]);
+        eof -> trevrpc_call:send(Call, iolist_to_binary(lists:reverse(Acc)));
+        {error, Status} -> {error, Status}
     end.
 
 bidi(Call) ->
@@ -1935,6 +1959,200 @@ limits(Transport) ->
                     {timeout, 30, fun() -> untrusted_server(Credentials) end}
                 ]
         end}.
+
+%%% Stream idle timeouts and response stream limits
+
+stream_limits_test_() ->
+    [{atom_to_list(Transport), stream_limits(Transport)} || Transport <- [quic, tcp]].
+
+%% A server with a stream idle timeout of a second, ten times as long as
+%% the gaps of the streams that must outlast it.
+stream_limits(Transport) ->
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(quic),
+            logger:set_primary_config(level, none),
+            Credentials = (trevrpc_test_tls:credentials())#{transport => Transport},
+            Server = start_server(Credentials, #{stream_idle_timeout => 1000}),
+            #{credentials => Credentials, server => Server, channel => connect(Credentials, Server)}
+        end,
+        fun cleanup/1, fun(Env) ->
+            [
+                {Name, {timeout, 30, fun() -> Test(Env) end}}
+             || {Name, Test} <- [
+                    {"a quiet request stream ends the call", fun quiet_requests_test/1},
+                    {"a bidirectional handler waiting for a quiet client gets the status",
+                        fun quiet_bidi_test/1},
+                    {"a quiet handler ends the call", fun quiet_handler_test/1},
+                    {"messages keep a stream from idling", fun busy_streams_test/1},
+                    {"requests keep a bidirectional handler from idling",
+                        fun gathering_handler_test/1},
+                    {"a write waiting for flow control is not idle", fun blocked_write_test/1},
+                    {"response message limit", fun response_messages_test/1},
+                    {"response body limit", fun response_body_test/1},
+                    {"client stream idle timeout", fun client_idle_test/1}
+                ]
+            ]
+        end}.
+
+-define(IDLE(Side), #{code := unavailable, message := <<Side, " stream idle timeout">>}).
+
+%% A client-streaming handler waiting for a request that does not come
+%% gets an `unavailable' status, which ends the call.
+quiet_requests_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:client_stream(Channel, ?CLIENT_STREAM, #{timeout => 10000}),
+    ok = trevrpc_client:send(Call, <<"a">>),
+    Started = erlang:monotonic_time(millisecond),
+    ?assertMatch({error, ?IDLE("request")}, trevrpc_client:recv(Call)),
+    ?assert(erlang:monotonic_time(millisecond) - Started >= 900).
+
+%% So does a bidirectional one: the response side does not count the wait
+%% for a request, which the request side bounds, so the handler is not
+%% stopped, and ends the call with the status recv/1 returned.
+quiet_bidi_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 10000}),
+    ok = trevrpc_client:send(Call, <<"a">>),
+    ?assertEqual({ok, <<"a">>}, trevrpc_client:recv(Call)),
+    ?assertMatch({error, ?IDLE("request")}, trevrpc_client:recv(Call)).
+
+%% A handler that sends nothing is stopped, whatever it waits for.
+quiet_handler_test(#{channel := Channel}) ->
+    register(trevrpc_e2e_parked, self()),
+    try
+        {ok, Call} = trevrpc_client:bidi(Channel, ?PARK, #{timeout => 10000}),
+        Handler =
+            receive
+                {parked, Pid} -> Pid
+            after 5000 -> error(not_parked)
+            end,
+        Monitor = monitor(process, Handler),
+        ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(Call)),
+        receive
+            {'DOWN', Monitor, process, Handler, Reason} -> ?assertEqual(killed, Reason)
+        after 5000 -> error(handler_alive)
+        end
+    after
+        unregister(trevrpc_e2e_parked)
+    end.
+
+%% A stream whose messages come within the timeout runs past it, on the
+%% response side and on the request side.
+busy_streams_test(#{channel := Channel}) ->
+    {ok, Ticks} = trevrpc_client:server_stream(Channel, ?TICK, <<"15:100">>, #{timeout => 10000}),
+    ?assertEqual(lists:duplicate(15, {ok, <<"tick">>}) ++ [{eof, #{}}], recv_all(Ticks)),
+    {ok, Call} = trevrpc_client:client_stream(Channel, ?CLIENT_STREAM, #{timeout => 10000}),
+    send_every(Call, 100, 15),
+    ?assertEqual({ok, <<"aaaaaaaaaaaaaaa:15">>}, trevrpc_client:close_and_recv(Call)).
+
+%% A bidirectional handler that answers only once the requests ended is not
+%% idle while they keep coming.
+gathering_handler_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:bidi(Channel, ?GATHER, #{timeout => 10000}),
+    send_every(Call, 300, 5),
+    ok = trevrpc_client:close_send(Call),
+    ?assertEqual([{ok, <<"aaaaa">>}, {eof, #{}}], recv_all(Call)).
+
+send_every(Call, Interval, Count) ->
+    lists:foreach(
+        fun(_) ->
+            timer:sleep(Interval),
+            ok = trevrpc_client:send(Call, <<"a">>)
+        end,
+        lists:seq(1, Count)
+    ).
+
+%% A handler whose responses wait for a client that does not read them is
+%% not idle: the call goes on once the client reads.
+blocked_write_test(#{channel := Channel}) ->
+    Message = binary:copy(<<0>>, 1048576),
+    {ok, Call} = trevrpc_client:server_stream(
+        Channel, ?SERVER_STREAM, <<"20:", Message/binary>>, #{timeout => 20000}
+    ),
+    timer:sleep(2500),
+    Sizes = [
+        case Received of
+            {ok, Response} -> {ok, byte_size(Response)};
+            End -> End
+        end
+     || Received <- recv_all(Call)
+    ],
+    ?assertEqual(lists:duplicate(20, {ok, byte_size(Message)}) ++ [{eof, #{}}], Sizes).
+
+response_messages_test(#{channel := Channel}) ->
+    Opts = #{timeout => 5000, max_response_messages => 3},
+    {ok, Exact} = trevrpc_client:server_stream(Channel, ?SERVER_STREAM, <<"3:s">>, Opts),
+    ?assertEqual(lists:duplicate(3, {ok, <<"s">>}) ++ [{eof, #{}}], recv_all(Exact)),
+    {ok, Over} = trevrpc_client:server_stream(Channel, ?SERVER_STREAM, <<"5:s">>, Opts),
+    ?assertEqual(
+        lists:duplicate(3, {ok, <<"s">>}) ++
+            [
+                {error, #{
+                    code => resource_exhausted,
+                    message => <<"response stream exceeded maximum of 3 messages">>
+                }}
+            ],
+        recv_all(Over)
+    ),
+    %% A unary call's single response counts too.
+    ?assertMatch(
+        {error, #{code := resource_exhausted}},
+        trevrpc_client:unary(Channel, ?UNARY, <<"u">>, #{max_response_messages => 0})
+    ).
+
+%% Bytes count decompressed; the byte past the most ends the call.
+response_body_test(#{channel := Channel}) ->
+    Opts = #{timeout => 5000, max_response_stream_body_size => 10},
+    {ok, Exact} = trevrpc_client:server_stream(Channel, ?SERVER_STREAM, <<"2:abcde">>, Opts),
+    ?assertEqual([{ok, <<"abcde">>}, {ok, <<"abcde">>}, {eof, #{}}], recv_all(Exact)),
+    {ok, Over} = trevrpc_client:server_stream(Channel, ?SERVER_STREAM, <<"3:abcd">>, Opts),
+    ?assertEqual(
+        [
+            {ok, <<"abcd">>},
+            {ok, <<"abcd">>},
+            {error, #{
+                code => resource_exhausted,
+                message => <<"response stream exceeded maximum body size of 10 bytes">>
+            }}
+        ],
+        recv_all(Over)
+    ).
+
+%% The client's own idle timeout, on a server without one, which the waits
+%% of recv/2 count towards together, 300 ms from either side of it; it
+%% cancels the call.
+client_idle_test(#{credentials := Credentials}) ->
+    Server = start_server(Credentials, #{}),
+    Channel = connect(Credentials, Server),
+    register(trevrpc_e2e_parked, self()),
+    try
+        {ok, Call} = trevrpc_client:bidi(Channel, ?PARK, #{stream_idle_timeout => 1500}),
+        Handler =
+            receive
+                {parked, Pid} -> Pid
+            after 5000 -> error(not_parked)
+            end,
+        Monitor = monitor(process, Handler),
+        ?assertEqual(timeout, trevrpc_client:recv(Call, 600)),
+        ?assertEqual(timeout, trevrpc_client:recv(Call, 600)),
+        ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(Call, 600)),
+        receive
+            {'DOWN', Monitor, process, Handler, Reason} -> ?assertEqual(killed, Reason)
+        after 5000 -> error(handler_alive)
+        end,
+        ?assertMatch(
+            {error, ?IDLE("response")},
+            trevrpc_client:unary(Channel, ?SLEEP, <<>>, #{stream_idle_timeout => 100})
+        ),
+        %% Frames reset it.
+        {ok, Ticks} = trevrpc_client:server_stream(Channel, ?TICK, <<"10:100">>, #{
+            stream_idle_timeout => 600
+        }),
+        ?assertEqual(lists:duplicate(10, {ok, <<"tick">>}) ++ [{eof, #{}}], recv_all(Ticks))
+    after
+        unregister(trevrpc_e2e_parked),
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
 
 %% A caller that remembers a connection that died opens no stream on it:
 %% the channel opens one on its next connection, which the caller then
