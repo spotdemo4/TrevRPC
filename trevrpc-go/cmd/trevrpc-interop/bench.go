@@ -207,11 +207,37 @@ type benchWorkload interface {
 // one after another and never concurrently.
 type benchOperation interface {
 	// run performs one operation and returns the application messages it
-	// carried. The context bounds the operation; a stream it opens lives as
-	// long as the operation's owner.
-	run(ctx context.Context) (messages int, err error)
+	// carried, noting in moments when each moved if it carried them one by
+	// one. The context bounds the operation; a stream it opens lives as long
+	// as the operation's owner.
+	run(ctx context.Context, moments *benchMoments) (messages int, err error)
 	// close releases whatever the operation holds across runs.
 	close()
+}
+
+// benchMoments notes when each message of a worker's running operation moved:
+// a stream's response when it was received, a request when its send returned.
+// An operation that carries one message, or learns how many it delivered only
+// when it ends, notes none, and its messages move when it finishes. Only the
+// worker's goroutine uses it, and its times are reused from one operation to
+// the next.
+type benchMoments struct {
+	delivered *atomic.Uint64
+	now       func() time.Time
+	times     []time.Time
+}
+
+// newBenchMoments returns the moments of w's operations, timed by now.
+func newBenchMoments(w *benchWorker, now func() time.Time) *benchMoments {
+	return &benchMoments{delivered: &w.delivered, now: now}
+}
+
+// moved notes that a message moved now.
+func (m *benchMoments) moved() {
+	// Delivered before the time is read, so that a message that moves in the
+	// window is delivered before the end sample.
+	m.delivered.Add(1)
+	m.times = append(m.times, m.now())
 }
 
 // lossyOperation is implemented by the operations whose messages may be lost.
@@ -293,22 +319,22 @@ func (c benchClients) bidi(config benchConfig) openBidi {
 // --size bytes.
 var benchScenarios = map[string]func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload{
 	"unary": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&unaryOperation[*interoppb.EchoRequest]{call: clients.unary(config), request: newEchoRequest, options: config.callOptions(), payload: payload}}
+		return operationLoop{operation: &unaryOperation[*interoppb.EchoRequest]{call: clients.unary(config), request: newEchoRequest, options: config.callOptions(), payload: payload}}
 	},
 	"server-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&serverStreamOperation{client: clients.echo, options: config.callOptions(), payload: payload, count: config.messages}}
+		return operationLoop{operation: &serverStreamOperation{client: clients.echo, options: config.callOptions(), payload: payload, count: config.messages}}
 	},
 	"client-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&clientStreamOperation[*interoppb.EchoRequest]{open: clients.clientStream(config), request: newEchoRequest, options: config.callOptions(), payload: payload, count: config.messages}}
+		return operationLoop{operation: &clientStreamOperation[*interoppb.EchoRequest]{open: clients.clientStream(config), request: newEchoRequest, options: config.callOptions(), payload: payload, count: config.messages}}
 	},
 	"bidi": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&bidiOperation{open: clients.bidi(config), options: config.callOptions(), payload: payload}}
+		return operationLoop{operation: &bidiOperation{open: clients.bidi(config), options: config.callOptions(), payload: payload}}
 	},
 	"unreliable-server-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&unreliableServerStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next(), count: config.messages}}
+		return operationLoop{operation: &unreliableServerStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next(), count: config.messages}}
 	},
 	"unreliable-client-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&unreliableClientStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next(), count: config.messages}}
+		return operationLoop{operation: &unreliableClientStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next(), count: config.messages}}
 	},
 	"paced": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return &pacedWorkload{open: clients.echo.Bidi, options: config.callOptions(), payload: payload, interval: config.interval()}
@@ -317,10 +343,10 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 		return &pacedWorkload{open: clients.unreliable.Bidi, options: config.callOptions(), payload: payload, interval: config.interval()}
 	},
 	"validation-unary": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&unaryOperation[*interoppb.BenchRequest]{call: clients.validationUnary(config), request: newBenchRequest, options: config.callOptions(), payload: payload}}
+		return operationLoop{operation: &unaryOperation[*interoppb.BenchRequest]{call: clients.validationUnary(config), request: newBenchRequest, options: config.callOptions(), payload: payload}}
 	},
 	"validation-client-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{&clientStreamOperation[*interoppb.BenchRequest]{open: clients.validationClientStream(config), request: newBenchRequest, options: config.callOptions(), payload: payload, count: config.messages}}
+		return operationLoop{operation: &clientStreamOperation[*interoppb.BenchRequest]{open: clients.validationClientStream(config), request: newBenchRequest, options: config.callOptions(), payload: payload, count: config.messages}}
 	},
 }
 
@@ -333,7 +359,7 @@ type unaryOperation[Req trevrpc.ProtoMessage] struct {
 	payload benchPayload
 }
 
-func (o *unaryOperation[Req]) run(ctx context.Context) (int, error) {
+func (o *unaryOperation[Req]) run(ctx context.Context, _ *benchMoments) (int, error) {
 	message := o.payload.next()
 	response, err := o.call(ctx, o.request(message), o.options...)
 	if err != nil {
@@ -354,7 +380,7 @@ type serverStreamOperation struct {
 	count   int
 }
 
-func (o *serverStreamOperation) run(ctx context.Context) (int, error) {
+func (o *serverStreamOperation) run(ctx context.Context, moments *benchMoments) (int, error) {
 	message := o.payload.next()
 	stream, err := o.client.ServerStream(ctx, &interoppb.EchoRequest{Message: message, Count: uint32(o.count)}, o.options...)
 	if err != nil {
@@ -374,6 +400,7 @@ func (o *serverStreamOperation) run(ctx context.Context) (int, error) {
 			return 0, fmt.Errorf("response has %d bytes, want %d", len(response.Message), len(message))
 		}
 		received++
+		moments.moved()
 	}
 	if received != o.count {
 		return 0, fmt.Errorf("received %d responses, want %d", received, o.count)
@@ -393,7 +420,7 @@ type clientStreamOperation[Req trevrpc.ProtoMessage] struct {
 	count   int
 }
 
-func (o *clientStreamOperation[Req]) run(ctx context.Context) (int, error) {
+func (o *clientStreamOperation[Req]) run(ctx context.Context, moments *benchMoments) (int, error) {
 	call, err := o.open(ctx, o.options...)
 	if err != nil {
 		return 0, err
@@ -406,6 +433,7 @@ func (o *clientStreamOperation[Req]) run(ctx context.Context) (int, error) {
 		if err := call.Send(o.request(message)); err != nil {
 			return 0, err
 		}
+		moments.moved()
 	}
 	response, err := call.CloseAndRecv()
 	if err != nil {
@@ -432,7 +460,7 @@ type unreliableServerStreamOperation struct {
 	missing int
 }
 
-func (o *unreliableServerStreamOperation) run(ctx context.Context) (int, error) {
+func (o *unreliableServerStreamOperation) run(ctx context.Context, moments *benchMoments) (int, error) {
 	call, err := o.client.Bidi(ctx, o.options...)
 	if err != nil {
 		return 0, err
@@ -457,6 +485,7 @@ func (o *unreliableServerStreamOperation) run(ctx context.Context) (int, error) 
 			return 0, fmt.Errorf("response has %d bytes, want %d", len(response.Message), len(o.message))
 		}
 		received++
+		moments.moved()
 	}
 	if received > o.count {
 		return 0, fmt.Errorf("received %d responses, want at most %d", received, o.count)
@@ -481,7 +510,7 @@ type unreliableClientStreamOperation struct {
 	missing int
 }
 
-func (o *unreliableClientStreamOperation) run(ctx context.Context) (int, error) {
+func (o *unreliableClientStreamOperation) run(ctx context.Context, _ *benchMoments) (int, error) {
 	call, err := o.client.Bidi(ctx, o.options...)
 	if err != nil {
 		return 0, err
@@ -695,7 +724,7 @@ type bidiOperation struct {
 	call    trevrpc.BidirectionalStreamingCall[*interoppb.EchoRequest, *interoppb.EchoResponse]
 }
 
-func (o *bidiOperation) run(ctx context.Context) (int, error) {
+func (o *bidiOperation) run(ctx context.Context, _ *benchMoments) (int, error) {
 	if o.call == nil {
 		call, err := o.open(ctx, o.options...)
 		if err != nil {
@@ -749,14 +778,24 @@ type benchWorker struct {
 	// window, or is nil. An operation loop's goroutine writes it; a paced
 	// worker's stream receivers do, one stream at a time.
 	timeline *benchTimeline
-	// delivered counts the messages its operations delivered, or the paced
-	// echoes that arrived in time, in the window or not, for sampler to read
-	// at the same instants as the wire bytes. A message counts once it has
-	// arrived, by when its bytes have been, whenever it was scheduled or sent.
+	// delivered counts the messages that moved, or the paced echoes that
+	// arrived in time, in the window or not, for sampler to read at the same
+	// instants as the wire bytes. A message counts once it has moved, by when
+	// its bytes have, whether or not its operation then succeeds.
 	delivered atomic.Uint64
 	// sampler is told when the worker starts an operation or sends a paced
 	// message, or nil.
 	sampler *wireSampler
+}
+
+// count counts the messages that moved at times inside [start, end).
+func (w *benchWorker) count(times []time.Time, start, end time.Time) {
+	for _, at := range times {
+		if !at.Before(start) && at.Before(end) {
+			w.messages++
+			w.timeline.add(at, 1)
+		}
+	}
 }
 
 // record keeps the latency of a measured operation or paced message.
@@ -794,28 +833,41 @@ func (t *benchTimeline) add(at time.Time, messages int) {
 	t.msgs[min(int(at.Sub(t.start)/t.bucket), len(t.msgs)-1)] += uint64(messages)
 }
 
-// operationLoop runs its operation back to back until end. It counts only
-// the operations that start and finish within [start, end].
-type operationLoop struct{ operation benchOperation }
+// operationLoop runs its operation back to back until end. An operation
+// counts when it finishes inside [start, end), whenever it started; the
+// messages of one that succeeds count when they moved inside it, whenever it
+// finished.
+type operationLoop struct {
+	operation benchOperation
+	// now reads the time, or is nil for time.Now.
+	now func() time.Time
+}
 
 func (l operationLoop) work(ctx context.Context, w *benchWorker, start, end time.Time) {
 	operation := l.operation
 	defer operation.close()
+	now := l.now
+	if now == nil {
+		now = time.Now
+	}
+	moments := newBenchMoments(w, now)
 	for {
-		began := time.Now()
+		began := now()
 		w.sampler.observe(began)
 		if !began.Before(end) {
 			return
 		}
-		messages, err := operation.run(ctx)
-		if err == nil {
+		moments.times = moments.times[:0]
+		messages, err := operation.run(ctx, moments)
+		if err == nil && len(moments.times) == 0 {
 			// Before finished is read, so that an operation that ends in the
 			// window is delivered before the end sample.
 			w.delivered.Add(uint64(messages))
 		}
-		finished := time.Now()
+		finished := now()
+		inWindow := !finished.Before(start) && finished.Before(end)
 		if err != nil {
-			if !began.Before(start) && !finished.After(end) {
+			if inWindow {
 				w.errors++
 			}
 			select {
@@ -825,13 +877,17 @@ func (l operationLoop) work(ctx context.Context, w *benchWorker, start, end time
 			}
 			continue
 		}
-		w.timeline.add(finished, messages)
-		if !began.Before(start) && !finished.After(end) {
+		if inWindow {
 			w.record(finished.Sub(began))
-			w.messages += uint64(messages)
 			if lossy, ok := operation.(lossyOperation); ok {
 				w.lost += uint64(lossy.lost())
 			}
+		}
+		if len(moments.times) > 0 {
+			w.count(moments.times, start, end)
+		} else if inWindow {
+			w.messages += uint64(messages)
+			w.timeline.add(finished, messages)
 		}
 	}
 }
@@ -883,22 +939,24 @@ type benchLatency struct {
 
 // benchResult is the JSON line of bench/README.md.
 type benchResult struct {
-	Scenario        string       `json:"scenario"`
-	Transport       string       `json:"transport"`
-	Size            int          `json:"size"`
-	MetadataSize    int          `json:"metadata_size"`
-	MetadataScope   string       `json:"metadata_scope"`
-	Connections     int          `json:"connections"`
-	Concurrency     int          `json:"concurrency"`
-	DurationS       float64      `json:"duration_s"`
-	Ops             uint64       `json:"ops"`
-	Msgs            uint64       `json:"msgs"`
-	Errors          uint64       `json:"errors"`
-	OpsPerSec       float64      `json:"ops_per_sec"`
-	MsgsPerSec      float64      `json:"msgs_per_sec"`
-	BytesPerSec     float64      `json:"bytes_per_sec"`
-	LatencyUS       benchLatency `json:"latency_us"`
-	WireBytesPerMsg *float64     `json:"wire_bytes_per_msg,omitempty"`
+	Scenario      string  `json:"scenario"`
+	Transport     string  `json:"transport"`
+	Size          int     `json:"size"`
+	MetadataSize  int     `json:"metadata_size"`
+	MetadataScope string  `json:"metadata_scope"`
+	Connections   int     `json:"connections"`
+	Concurrency   int     `json:"concurrency"`
+	DurationS     float64 `json:"duration_s"`
+	Ops           uint64  `json:"ops"`
+	Msgs          uint64  `json:"msgs"`
+	Errors        uint64  `json:"errors"`
+	OpsPerSec     float64 `json:"ops_per_sec"`
+	MsgsPerSec    float64 `json:"msgs_per_sec"`
+	BytesPerSec   float64 `json:"bytes_per_sec"`
+	// LatencyUS is nil when no operation finished inside the window, but
+	// messages moved there.
+	LatencyUS       *benchLatency `json:"latency_us,omitempty"`
+	WireBytesPerMsg *float64      `json:"wire_bytes_per_msg,omitempty"`
 	// Lost counts the messages sent but not delivered, which only the
 	// unreliable scenarios can have.
 	Lost uint64 `json:"lost"`
@@ -1011,15 +1069,14 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 	return json.NewEncoder(out).Encode(result)
 }
 
-// wireSampler samples the client's wire bytes and the messages its
-// operations delivered at the start and at the end of the measured window, so
-// the bytes are divided by the messages of the same interval. Whoever first
-// sees a boundary pass takes its sample: the main goroutine when its timer
-// fires, or a worker about to start an operation or send a paced message. A
-// busy machine delays the timer, but every operation the window measures
-// starts after the start sample and ends before the end sample, and a paced
-// message counts once its echo has arrived, after its bytes. A nil sampler
-// samples nothing.
+// wireSampler samples the client's wire bytes and the messages that moved at
+// the start and at the end of the measured window, so the bytes are divided
+// by the messages of the same interval. Whoever first sees a boundary pass
+// takes its sample: the main goroutine when its timer fires, or a worker about
+// to start an operation or send a paced message. A busy machine delays the
+// timer, but a message counts as delivered once it has moved, by when its
+// bytes have, and a paced message once its echo has arrived, after its bytes.
+// A nil sampler samples nothing.
 type wireSampler struct {
 	wire          *wireCounter
 	workers       []benchWorker
@@ -1113,7 +1170,7 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		lost += w.lost
 		failures += w.errors
 	}
-	if len(latencies) == 0 {
+	if len(latencies) == 0 && messages == 0 {
 		return benchResult{}, fmt.Errorf("no operation completed in the %s measured window (%d failed)", window, failures)
 	}
 	slices.Sort(latencies)
@@ -1153,13 +1210,22 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		OpsPerSec:     float64(ops) / seconds,
 		MsgsPerSec:    float64(messages) / seconds,
 		BytesPerSec:   float64(messages) / seconds * float64(config.size),
-		LatencyUS: benchLatency{
-			P50:  percentileUS(latencies, 0.50),
-			P90:  percentileUS(latencies, 0.90),
-			P99:  percentileUS(latencies, 0.99),
-			P999: percentileUS(latencies, 0.999),
-		},
+		LatencyUS:     latencyPercentiles(latencies),
 	}, nil
+}
+
+// latencyPercentiles returns the percentiles of sorted latencies, or nil
+// when there are none.
+func latencyPercentiles(sorted []time.Duration) *benchLatency {
+	if len(sorted) == 0 {
+		return nil
+	}
+	return &benchLatency{
+		P50:  percentileUS(sorted, 0.50),
+		P90:  percentileUS(sorted, 0.90),
+		P99:  percentileUS(sorted, 0.99),
+		P999: percentileUS(sorted, 0.999),
+	}
 }
 
 // percentileUS returns the nearest-rank percentile p of sorted latencies in

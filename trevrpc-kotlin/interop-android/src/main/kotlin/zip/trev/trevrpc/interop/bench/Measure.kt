@@ -65,13 +65,11 @@ class Window(
     /** How many intervals the timeline has: `ceil(duration / interval)`, none without one. */
     val buckets: Int = if (bucketNanos > 0) ((end - start + bucketNanos - 1) / bucketNanos).toInt() else 0
 
-    /** Whether an operation from [began] to [finished] counts: it started and finished inside. */
-    fun counts(
-        began: Long,
-        finished: Long,
-    ): Boolean = began >= start && finished <= end
-
-    fun contains(at: Long): Boolean = at in start..end
+    /**
+     * Whether [at] is inside the window, [start] inclusive and [end] exclusive: an operation counts
+     * when it finishes inside, whenever it started, and a message when it moves inside.
+     */
+    fun contains(at: Long): Boolean = at >= start && at < end
 
     /** The timeline interval [at] falls in, or -1 outside the window or without a timeline. */
     fun bucket(at: Long): Int {
@@ -81,7 +79,7 @@ class Window(
     }
 }
 
-/** A growable array of nanosecond latencies, without boxing each one. */
+/** A growable array of nanosecond times, without boxing each one. */
 class Samples {
     private var values = LongArray(1024)
     var size = 0
@@ -92,7 +90,28 @@ class Samples {
         values[size++] = value
     }
 
+    operator fun get(index: Int): Long = values[index]
+
+    fun clear() {
+        size = 0
+    }
+
     fun toLongArray(): LongArray = values.copyOf(size)
+}
+
+/**
+ * When each message of a worker's running operation moved: a stream's response when it was
+ * received, a request when its send returned. An operation that carries one message notes none,
+ * and its messages move when it finishes. A worker reuses one across its operations.
+ */
+class Moments(
+    private val clock: BenchClock,
+) {
+    val times = Samples()
+
+    fun moved() {
+        times.add(clock.nanoTime())
+    }
 }
 
 /**
@@ -102,7 +121,10 @@ class Samples {
 class Tally(
     private val window: Window,
 ) {
-    /** The latency of every operation the window counts, in nanoseconds. */
+    /**
+     * The latency of every operation that finished inside the window, or of every paced message
+     * scheduled there and delivered in time, in nanoseconds.
+     */
     val latencies = Samples()
     var messages = 0L
     var errors = 0L
@@ -112,8 +134,8 @@ class Tally(
     val timeline = LongArray(window.buckets)
 
     /**
-     * Counts [messages] delivered at [at] in the timeline: when the operation that carried them
-     * completed, whenever it started, or when a paced echo arrived in time.
+     * Counts [messages] delivered at [at] in the timeline: when they moved, or when a paced echo
+     * arrived in time.
      */
     fun delivered(
         at: Long,
@@ -122,12 +144,25 @@ class Tally(
         val bucket = window.bucket(at)
         if (bucket >= 0) timeline[bucket] += messages.toLong()
     }
+
+    /** Counts [messages] that moved at [at], in [messages] and the timeline, if inside the window. */
+    fun moved(
+        at: Long,
+        messages: Int,
+    ) {
+        if (!window.contains(at)) return
+        this.messages += messages
+        delivered(at, messages)
+    }
 }
 
 /** One operation of a scenario, which a worker runs back to back. */
 interface Operation {
-    /** Performs one operation and returns the messages it carried. */
-    suspend fun run(): Int
+    /**
+     * Performs one operation and returns the messages it carried, noting in [moments] when each
+     * moved if it carried them one by one.
+     */
+    suspend fun run(moments: Moments): Int
 
     /** Releases what the operation holds across runs, such as an open stream. */
     suspend fun close() {}
@@ -142,9 +177,10 @@ fun interface Workload {
 }
 
 /**
- * Runs [operation] back to back until the end of the window, counting only the operations that
- * start and finish inside it. A failed operation counts as an error when it did, and the worker
- * goes on after [ERROR_BACKOFF].
+ * Runs [operation] back to back until the end of the window. An operation counts when it finishes
+ * inside the window, whenever it started; the messages of one that succeeds count when they moved
+ * inside it, whenever it finished. A failed operation counts as an error when it finished inside,
+ * and the worker goes on after [ERROR_BACKOFF].
  */
 class OperationLoop(
     private val operation: Operation,
@@ -154,24 +190,28 @@ class OperationLoop(
         tally: Tally,
         window: Window,
     ) {
+        val moments = Moments(clock)
+        val times = moments.times
         try {
             while (true) {
                 val began = clock.nanoTime()
                 if (began >= window.end) return
+                times.clear()
                 val messages =
                     try {
-                        operation.run()
+                        operation.run(moments)
                     } catch (error: Exception) {
                         if (!isOperationFailure(error)) throw error
-                        if (window.counts(began, clock.nanoTime())) tally.errors++
+                        if (window.contains(clock.nanoTime())) tally.errors++
                         delay(ERROR_BACKOFF)
                         continue
                     }
                 val finished = clock.nanoTime()
-                tally.delivered(finished, messages)
-                if (window.counts(began, finished)) {
-                    tally.latencies.add(finished - began)
-                    tally.messages += messages
+                if (window.contains(finished)) tally.latencies.add(finished - began)
+                if (times.size == 0) {
+                    tally.moved(finished, messages)
+                } else {
+                    for (index in 0 until times.size) tally.moved(times[index], 1)
                 }
             }
         } finally {
@@ -221,7 +261,8 @@ fun percentileMicros(
 /**
  * The result line of the client contract (bench/README.md) for what [measured] holds, with the
  * timeline's start at [startUnixMicros] by the wall clock. Throws [BenchException] when no
- * operation completed in the window.
+ * operation finished inside the window and no message moved there. Without an operation that
+ * finished inside, `ops` is 0 and the line has no `latency_us`.
  */
 fun summarize(
     config: BenchConfig,
@@ -238,10 +279,10 @@ fun summarize(
     }
     latencies.sort()
     val errors = tallies.sumOf { it.errors }
-    if (latencies.isEmpty()) {
+    val messages = tallies.sumOf { it.messages }
+    if (latencies.isEmpty() && messages == 0L) {
         throw BenchException("no operation completed in the ${config.durationSeconds}s measured window ($errors failed)")
     }
-    val messages = tallies.sumOf { it.messages }
     val seconds = config.durationSeconds
     val json =
         JsonObject()
@@ -259,16 +300,20 @@ fun summarize(
             .put("ops_per_sec", latencies.size / seconds)
             .put("msgs_per_sec", messages / seconds)
             .put("bytes_per_sec", messages / seconds * config.size)
-            .put(
-                "latency_us",
-                JsonObject()
-                    .put("p50", percentileMicros(latencies, 0.50))
-                    .put("p90", percentileMicros(latencies, 0.90))
-                    .put("p99", percentileMicros(latencies, 0.99))
-                    .put("p999", percentileMicros(latencies, 0.999)),
-            ).put("lost", tallies.sumOf { it.lost })
-            .put("payload", "repeat")
-            .put("compression", "none")
+    if (latencies.isNotEmpty()) {
+        json.put(
+            "latency_us",
+            JsonObject()
+                .put("p50", percentileMicros(latencies, 0.50))
+                .put("p90", percentileMicros(latencies, 0.90))
+                .put("p99", percentileMicros(latencies, 0.99))
+                .put("p999", percentileMicros(latencies, 0.999)),
+        )
+    }
+    json
+        .put("lost", tallies.sumOf { it.lost })
+        .put("payload", "repeat")
+        .put("compression", "none")
     if (config.paced) json.put("rate", config.rate)
     if (config.slowMicros > 0) {
         val threshold = config.slowMicros * 1000

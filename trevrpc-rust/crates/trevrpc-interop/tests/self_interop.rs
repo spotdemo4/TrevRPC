@@ -280,6 +280,25 @@ fn assert_passed(client: &Output) {
     }
 }
 
+/// How far a run's messages may be from its operations times `per_op`. Operations count when they
+/// finish inside the window, but the messages of the streaming scenarios that note them one by one
+/// count when each moved. Each of `concurrency` workers has at most one operation straddling the
+/// window's start, which counts in `ops` without the messages that moved before the window, and
+/// one straddling its end, whose messages that moved inside count without an operation. Each
+/// differs by fewer than `per_op`, in opposite directions, so a worker's messages are within
+/// `per_op` of its operations times `per_op`. The other scenarios' messages move when their
+/// operation finishes.
+fn moved_tolerance(scenario: &str, concurrency: f64, per_op: f64) -> f64 {
+    if matches!(
+        scenario,
+        "server-stream" | "client-stream" | "validation-client-stream" | "unreliable-server-stream"
+    ) {
+        concurrency * per_op
+    } else {
+        1e-9
+    }
+}
+
 fn assert_close(actual: f64, expected: f64, tolerance: f64, json: &str) {
     assert!(
         (actual - expected).abs() <= tolerance,
@@ -396,11 +415,21 @@ fn bench_reports_every_scenario_over_both_transports() {
             panic!("only the validation scenarios report a validation: {json}");
         } else if scenario.starts_with("unreliable") && transport == "quic" {
             // Datagram messages may be lost, but each is either delivered or counted as lost.
-            assert_close(number(json, "msgs") + lost, ops * per_op, 1e-9, json);
+            assert_close(
+                number(json, "msgs") + lost,
+                ops * per_op,
+                moved_tolerance(scenario, 2.0, per_op),
+                json,
+            );
             assert!(number(json, "msgs") > 0.0, "{json}");
         } else {
             // Everything else is reliable, including unreliable methods over QMux.
-            assert_close(number(json, "msgs"), ops * per_op, 1e-9, json);
+            assert_close(
+                number(json, "msgs"),
+                ops * per_op,
+                moved_tolerance(scenario, 2.0, per_op),
+                json,
+            );
             assert_close(lost, 0.0, 1e-9, json);
         }
         let msgs_per_sec = number(json, "msgs_per_sec");
@@ -643,7 +672,7 @@ fn bench_validation_scenarios_call_every_request_type() {
             assert_close(
                 number(&json, "msgs"),
                 number(&json, "ops") * per_op,
-                1e-9,
+                moved_tolerance(scenario, 2.0, per_op),
                 &json,
             );
         }

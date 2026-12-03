@@ -335,11 +335,8 @@ timeline_buckets(#{flags := Flags}) ->
         [{100, 5}, {300, 2}, {500, 1}, {1000, 1}, {7, 72}]
     ).
 
-%% The intervals add up to the window's messages, give or take what crosses
-%% its edges. A worker runs one operation at a time, so at most one of its
-%% operations started before the window and finished inside it, which only
-%% the timeline counts, and at most one finished exactly at its end, which
-%% only the window counts. Paced messages cross the edges as many at a time
+%% The intervals add up to the window's messages: both count a message when
+%% it moved inside the window. Paced messages cross the edges as many at a time
 %% as are in flight there, which depends on how long the round trip and the
 %% workers' scheduling take, and is unbounded on a loaded machine; but an
 %% echo that arrives inside the window is of a message sent before its end,
@@ -359,12 +356,10 @@ timeline_messages(#{flags := Flags}) ->
             }),
             #{msgs := Messages, timeline := #{msgs := Counts}} = Result,
             ?assertEqual(5, length(Counts)),
-            %% A server-stream operation carries five messages (--messages).
             {Low, High} =
                 case Scenario of
-                    "unary" -> {Messages - ?CONCURRENCY, Messages + ?CONCURRENCY};
-                    "server-stream" -> {Messages - ?CONCURRENCY * 5, Messages + ?CONCURRENCY * 5};
-                    "paced" -> {0, Scheduled}
+                    "paced" -> {0, Scheduled};
+                    _ -> {Messages, Messages}
                 end,
             ?assertMatch(
                 {_, _, Sum, L, H} when Sum >= L andalso Sum =< H,
@@ -424,6 +419,126 @@ paced_tally_test() ->
     ?assertEqual(lists:sort([Ms(1), Ms(19), Ms(500), Ms(35)]), lists:sort(Tally#tally.latencies)),
     ?assertEqual(2, Tally#tally.slow),
     ?assertEqual(#{0 => 2, 1 => 1}, Tally#tally.timeline).
+
+%% loop/5 on a clock that moves only when an operation or the error backoff
+%% waits on it, kept in the process dictionary, in nanoseconds.
+-define(MS, 1000000).
+
+fake_clock() ->
+    put(fake_now, 0),
+    #{now => fun() -> get(fake_now) end, sleep => fun(Ms) -> advance(Ms * ?MS) end}.
+
+advance(Ns) ->
+    put(fake_now, get(fake_now) + Ns).
+
+window(StartMs, EndMs) ->
+    #window{
+        start = StartMs * ?MS,
+        'end' = EndMs * ?MS,
+        deadline = 0,
+        start_unix_us = 0,
+        slow_ns = 0,
+        bucket_ns = 100 * ?MS
+    }.
+
+%% An operation that takes the time, then fails or carries two messages, as
+%% its script of {milliseconds, ok | error} says, and after it 10 s each.
+scripted(Script) ->
+    put(script, Script),
+    fun(State) ->
+        {Ms, Outcome} =
+            case get(script) of
+                [] ->
+                    {10000, ok};
+                [Step | Rest] ->
+                    put(script, Rest),
+                    Step
+            end,
+        advance(Ms * ?MS),
+        case Outcome of
+            ok -> {ok, 2, 0, [], State};
+            error -> {error, State}
+        end
+    end.
+
+%% An operation that moves `Count' messages one by one, 10 ms apart, noting
+%% when each moved, then fails or succeeds, as its script says, and after it
+%% succeeds.
+streamed(Count, Script) ->
+    put(streamed, Script),
+    fun(State) ->
+        Outcome =
+            case get(streamed) of
+                [] ->
+                    ok;
+                [Step | Rest] ->
+                    put(streamed, Rest),
+                    Step
+            end,
+        Moments = lists:foldl(
+            fun(_, Acc) ->
+                advance(10 * ?MS),
+                [get(fake_now) | Acc]
+            end,
+            [],
+            lists:seq(1, Count)
+        ),
+        case Outcome of
+            ok -> {ok, Count, 0, Moments, State};
+            error -> {error, State}
+        end
+    end.
+
+loop(Operation, Window) ->
+    trevrpc_interop_bench:loop(
+        Operation, #{call => undefined}, Window, #tally{}, fake_clock()
+    ).
+
+%% The window is [50, 250) ms. One operation straddles its start, two finish
+%% inside it around a failure (with the failure's 1 ms backoff), and one
+%% straddles its end: they finish 50, 80, 100, 151 and 351 ms into the window.
+operations_that_finish_inside_the_window_count_test() ->
+    Tally = loop(
+        scripted([{100, ok}, {30, ok}, {20, error}, {50, ok}, {200, ok}]), window(50, 250)
+    ),
+    ?assertEqual([100 * ?MS, 30 * ?MS, 50 * ?MS], lists:reverse(Tally#tally.latencies)),
+    ?assertEqual(6, Tally#tally.messages),
+    ?assertEqual(1, Tally#tally.errors),
+    %% The first three finish in the first 100 ms bucket and the fourth in
+    %% the second; the last ends after the window.
+    ?assertEqual(#{0 => 4, 1 => 2}, Tally#tally.timeline).
+
+%% Each operation moves 100 messages over a second, more than the window
+%% [255, 555) ms holds, so none finishes inside it, but the 30 messages that
+%% move inside it count, and the result has no latency.
+messages_of_operations_longer_than_the_window_count_as_they_move_test() ->
+    Window = window(255, 555),
+    Tally = loop(streamed(100, []), Window),
+    ?assertEqual([], Tally#tally.latencies),
+    ?assertEqual(30, Tally#tally.messages),
+    ?assertEqual(#{0 => 10, 1 => 10, 2 => 10}, Tally#tally.timeline),
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "server-stream", "duration" => "0.3", "timeline-ms" => "100"
+    }),
+    {ok, Result} = trevrpc_interop_bench:summarize(Config, Window, quic, [Tally]),
+    ?assertMatch(#{ops := 0, msgs := 30, timeline := #{msgs := [10, 10, 10]}}, Result),
+    ?assertNot(is_map_key(latency_us, Result)).
+
+%% The first operation moves its 10 messages inside the window [0, 210) ms
+%% and fails; the second moves 10 more and succeeds, after the 1 ms backoff,
+%% 201 ms in; the third moves its first after the window.
+messages_of_a_failed_operation_do_not_count_test() ->
+    Tally = loop(streamed(10, [error, ok]), window(0, 210)),
+    ?assertEqual(1, Tally#tally.errors),
+    ?assertEqual([100 * ?MS], Tally#tally.latencies),
+    ?assertEqual(10, Tally#tally.messages).
+
+no_operation_and_no_message_is_unmeasured_test() ->
+    Config = trevrpc_interop_bench:config(#{"scenario" => "client-stream"}),
+    ?assertMatch(
+        {error, {unmeasured, _}},
+        trevrpc_interop_bench:summarize(Config, window(0, 1000), quic, [#tally{errors = 3}])
+    ).
 
 extras_refusals(#{flags := Flags}) ->
     ?assertThrow(

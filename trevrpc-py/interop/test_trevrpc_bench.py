@@ -15,6 +15,7 @@ from trevrpc_bench import (
     BenchError,
     Clock,
     Config,
+    Moments,
     OperationLoop,
     RecordsPayload,
     WireSampler,
@@ -109,6 +110,12 @@ class SummaryTest(unittest.TestCase):
         result = summarize(config(), "quic", [Worker(latencies=[1.0], messages=1)])
         self.assertNotIn("slow", result)
 
+    def test_messages_without_a_finished_operation(self) -> None:
+        result = summarize(config(scenario="client-stream"), "quic", [Worker(messages=30)])
+        self.assertEqual(0, result["ops"])
+        self.assertEqual(30.0, result["msgs_per_sec"])
+        self.assertNotIn("latency_us", result)
+
     def test_no_operation_completed(self) -> None:
         with self.assertRaisesRegex(
             BenchError, r"^no operation completed in the 1s measured window \(3 failed\)$"
@@ -173,7 +180,7 @@ class Scripted:
         self.script = script
         self.closed = False
 
-    async def run(self) -> int:
+    async def run(self, moments: Moments) -> int:
         delay, ok = self.script.pop(0) if self.script else (10.0, True)
         await self.clock.sleep(delay)
         if not ok:
@@ -184,10 +191,33 @@ class Scripted:
         self.closed = True
 
 
+class Streamed:
+    """An operation that moves `count` messages one by one, `step` seconds apart, then fails or
+    succeeds, as its script says."""
+
+    def __init__(self, clock: FakeClock, count: int, step: float, script: list[bool]) -> None:
+        self.clock = clock
+        self.count = count
+        self.step = step
+        self.script = script
+
+    async def run(self, moments: Moments) -> int:
+        ok = self.script.pop(0) if self.script else True
+        for _ in range(self.count):
+            await self.clock.sleep(self.step)
+            moments.moved()
+        if not ok:
+            raise TrevRpcError(Code.UNAVAILABLE, "scripted")
+        return self.count
+
+    async def close(self) -> None:
+        pass
+
+
 class OperationLoopTest(unittest.IsolatedAsyncioTestCase):
-    async def test_counts_only_operations_inside_the_window(self) -> None:
+    async def test_counts_the_operations_that_finish_inside_the_window(self) -> None:
         clock = FakeClock()
-        # The window is [0.05, 0.25]. One operation straddles its start, two complete inside it
+        # The window is [0.05, 0.25). One operation straddles its start, two finish inside it
         # around a failure (with the failure's 1 ms backoff), and one straddles its end: they
         # finish 0.05, 0.08, 0.10, 0.151 and 0.351 s into the window.
         operation = Scripted(
@@ -197,14 +227,46 @@ class OperationLoopTest(unittest.IsolatedAsyncioTestCase):
         worker = Worker(timeline=timeline)
         await OperationLoop(operation, None, clock.clock).work(worker, 0.05, 0.25)
 
-        self.assertEqual([0.03, 0.05], [round(latency, 9) for latency in worker.latencies])
-        self.assertEqual(4, worker.messages)
+        self.assertEqual([0.1, 0.03, 0.05], [round(latency, 9) for latency in worker.latencies])
+        self.assertEqual(6, worker.messages)
         self.assertEqual(1, worker.errors)
         self.assertEqual(8, worker.delivered)
-        # The first two complete in the first 100 ms bucket and the fourth in the second; the
+        # The first three finish in the first 100 ms bucket and the fourth in the second; the
         # last ends after the window.
         self.assertEqual([4, 2], timeline.msgs)
         self.assertTrue(operation.closed)
+
+    async def test_counts_the_messages_of_operations_longer_than_the_window_as_they_move(
+        self,
+    ) -> None:
+        clock = FakeClock()
+        # Each operation moves 100 messages over a second, more than the window [0.255, 0.555)
+        # holds, so none finishes inside it, but the 30 messages that move inside it count.
+        operation = Streamed(clock, 100, 0.01, [])
+        timeline = trevrpc_bench.Timeline.of(0.255, 0.3, 100)
+        worker = Worker(timeline=timeline)
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.255, 0.555)
+
+        self.assertEqual([], worker.latencies)
+        self.assertEqual(30, worker.messages)
+        self.assertEqual([10, 10, 10], timeline.msgs)
+        self.assertEqual(100, worker.delivered)
+        result = summarize(config(scenario="server-stream", duration=0.3), "quic", [worker])
+        self.assertEqual(30, result["msgs"])
+        self.assertNotIn("latency_us", result)
+
+    async def test_messages_of_a_failed_operation_do_not_count(self) -> None:
+        clock = FakeClock()
+        # The first operation moves its 10 messages inside the window [0, 1) and fails; the
+        # second moves 10 more and succeeds, after the 1 ms backoff, 0.201 s in; the third moves
+        # its first after the window.
+        operation = Streamed(clock, 10, 0.01, [False, True])
+        worker = Worker()
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.21)
+
+        self.assertEqual(1, worker.errors)
+        self.assertEqual([0.1], [round(latency, 9) for latency in worker.latencies])
+        self.assertEqual(10, worker.messages)
 
 
 class FakeCall:
@@ -331,15 +393,103 @@ class BidiOperationTest(unittest.IsolatedAsyncioTestCase):
             trevrpc_bench.new_payload("repeat", 8, 0),
         )
 
-        self.assertEqual(1, await operation.run())
+        moments = Moments(lambda: 0.0, Worker())
+        self.assertEqual(1, await operation.run(moments))
         with self.assertRaises(TrevRpcError):
-            _ = await operation.run()
+            _ = await operation.run(moments)
         self.assertTrue(calls[0].closed)
         self.assertIsNone(operation.call)
-        self.assertEqual(1, await operation.run())
+        self.assertEqual(1, await operation.run(moments))
+        # A round trip carries one message, which moves when the operation finishes.
+        self.assertEqual([], moments.times)
         self.assertEqual(["xxxxxxxx"], calls[1].sent)
         await operation.close()
         self.assertTrue(calls[1].closed)
+
+
+class FakeClientStream:
+    """A client-streaming call that takes the time of each send and answers with what it got."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+        self.sent: list[str] = []
+
+    async def __aenter__(self) -> FakeClientStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        pass
+
+    async def send(self, request: EchoRequest) -> None:
+        await self.clock.sleep(0.01)
+        self.sent.append(request.message)
+
+    async def close_and_recv(self) -> EchoResponse:
+        await self.clock.sleep(0.5)
+        return EchoResponse(message="".join(self.sent), index=len(self.sent))
+
+
+class FakeServerStream:
+    """A server-streaming call that sends `count` echoes of `message`, 0.01 s apart."""
+
+    def __init__(self, clock: FakeClock, message: str, count: int) -> None:
+        self.clock = clock
+        self.message = message
+        self.count = count
+
+    async def __aenter__(self) -> FakeServerStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        pass
+
+    def __aiter__(self) -> FakeServerStream:
+        return self
+
+    async def __anext__(self) -> EchoResponse:
+        if self.count == 0:
+            raise StopAsyncIteration
+        self.count -= 1
+        await self.clock.sleep(0.01)
+        return EchoResponse(message=self.message)
+
+
+class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_client_stream_notes_when_it_sent_each_request(self) -> None:
+        clock = FakeClock()
+        worker = Worker()
+        moments = Moments(clock.now, worker)
+        operation = trevrpc_bench.ClientStreamOperation(
+            lambda **_: FakeClientStream(clock),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda m: EchoRequest(message=m),
+            {},
+            trevrpc_bench.new_payload("repeat", 8, 0),
+            3,
+        )
+
+        self.assertEqual(3, await operation.run(moments))
+        self.assertEqual([0.01, 0.02, 0.03], [round(at, 9) for at in moments.times])
+        self.assertEqual(3, worker.delivered)
+
+    async def test_a_server_stream_notes_when_it_received_each_response(self) -> None:
+        clock = FakeClock()
+        worker = Worker()
+        moments = Moments(clock.now, worker)
+
+        def server_stream(request: EchoRequest, **_: object) -> FakeServerStream:
+            return FakeServerStream(clock, request.message, request.count)
+
+        echo = SimpleNamespace(server_stream=server_stream)
+        operation = trevrpc_bench.ServerStreamOperation(
+            echo,  # pyright: ignore[reportArgumentType]
+            {},
+            trevrpc_bench.new_payload("repeat", 8, 0),
+            3,
+        )
+
+        self.assertEqual(3, await operation.run(moments))
+        self.assertEqual([0.01, 0.02, 0.03], [round(at, 9) for at in moments.times])
+        self.assertEqual(3, worker.delivered)
 
 
 class WireCounterTest(unittest.TestCase):

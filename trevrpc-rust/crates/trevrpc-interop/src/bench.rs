@@ -1,8 +1,9 @@
 //! The `bench` subcommand: a load client for the contract in `bench/README.md`.
 //!
 //! Workers are tasks that share one channel and keep one call or stream in flight each. They
-//! run for a warmup period and then a measured window, and only operations that start and finish
-//! inside the window count. The client prints one JSON line with the throughput and latency
+//! run for a warmup period and then a measured window. An operation counts when it finishes inside
+//! the window, whenever it started; the messages of one that succeeds count when they moved inside
+//! it, whenever it finished. The client prints one JSON line with the throughput and latency
 //! percentiles.
 
 use std::collections::BTreeMap;
@@ -452,6 +453,11 @@ struct Window {
 }
 
 impl Window {
+    /// Whether `at` is inside the window, which includes its start and not its end.
+    fn contains(self, at: Instant) -> bool {
+        at >= self.start && at < self.end
+    }
+
     /// When an operation still running counts as hung.
     fn straggler_deadline(self) -> Instant {
         self.end.checked_add(STRAGGLER_GRACE).unwrap_or(self.end)
@@ -541,12 +547,91 @@ struct WorkerResult {
     slow: u64,
     /// The messages this worker delivered in each interval of the window, with `--timeline-ms`.
     timeline: Option<Timeline>,
-    /// The messages the measured operations delivered.
+    /// The messages of successful operations that moved inside the window.
     messages: u64,
     /// The messages the measured operations lost.
     lost: u64,
     /// Failures by message, reported on stderr to explain a non-zero error count.
     errors: BTreeMap<String, u64>,
+}
+
+impl WorkerResult {
+    /// Counts an operation that ran from `started` to `finished`: the operation itself if it
+    /// finished inside the window, whenever it started, and if it succeeded, its messages that
+    /// moved inside the window, at `moments` if it noted them one by one and otherwise at
+    /// `finished`. A failure is the message it failed with.
+    fn count(
+        &mut self,
+        window: Window,
+        started: Instant,
+        finished: Instant,
+        outcome: Result<Outcome, String>,
+        moments: &[Instant],
+        slow: Option<Duration>,
+    ) {
+        let measured = window.contains(finished);
+        let moved = match outcome {
+            Ok(moved) => moved,
+            Err(message) => {
+                if measured {
+                    let count = self.errors.entry(message).or_default();
+                    *count = count.saturating_add(1);
+                }
+                return;
+            }
+        };
+        if measured {
+            let latency = finished.duration_since(started);
+            if slow.is_some_and(|slow| latency > slow) {
+                self.slow = self.slow.saturating_add(1);
+            }
+            self.latencies.push(latency);
+            self.lost = self.lost.saturating_add(moved.lost);
+        }
+        if moments.is_empty() {
+            if measured {
+                self.messages = self.messages.saturating_add(moved.messages);
+                if let Some(timeline) = self.timeline.as_mut() {
+                    timeline.record(finished, moved.messages);
+                }
+            }
+            return;
+        }
+        for &at in moments.iter().filter(|&&at| window.contains(at)) {
+            self.messages = self.messages.saturating_add(1);
+            if let Some(timeline) = self.timeline.as_mut() {
+                timeline.record(at, 1);
+            }
+        }
+    }
+}
+
+/// When each message of a worker's running operation moved: a stream's response when it was
+/// received, a request when its send returned. An operation that carries one message, or learns
+/// how many it delivered only when it ends, notes none, and its messages move when it finishes.
+struct Moments {
+    /// The instants of the running operation, cleared before each one, so a worker reuses one
+    /// buffer.
+    times: Vec<Instant>,
+    /// The worker's `delivered`.
+    delivered: Arc<AtomicU64>,
+}
+
+impl Moments {
+    fn new(delivered: Arc<AtomicU64>) -> Self {
+        Self {
+            times: Vec::new(),
+            delivered,
+        }
+    }
+
+    /// Notes that a message moved now.
+    fn moved(&mut self) {
+        // Delivered before the time is read, so that a message that moves in the window is
+        // delivered before the end sample.
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+        self.times.push(Instant::now());
+    }
 }
 
 /// The bytes the client's connections carried between two instants, and the messages delivered
@@ -606,11 +691,13 @@ struct Worker<T> {
     slow: Option<Duration>,
     /// The timeline this worker fills in, until it moves into its result.
     timeline: Option<Timeline>,
-    /// The messages this worker's operations have delivered so far, or its paced echoes that
-    /// arrived in time, in the window or not, which the wire-byte sampling reads at the same
-    /// instants as the wire bytes. A message counts once it has arrived, by when its bytes have
-    /// been, whenever it was scheduled or sent.
+    /// The messages that have moved so far, whether or not their operations succeeded, or its
+    /// paced echoes that arrived in time, in the window or not, which the wire-byte sampling reads
+    /// at the same instants as the wire bytes. A message counts once it has moved, by when its
+    /// bytes have, whenever it was scheduled or its operation started.
     delivered: Arc<AtomicU64>,
+    /// When the messages of the running operation moved, sharing `delivered`.
+    moments: Moments,
 }
 
 impl<T> Worker<T>
@@ -682,6 +769,7 @@ where
         while let Some(response) = responses.next().await {
             response?;
             received = received.saturating_add(1);
+            self.moments.moved();
         }
         short_stream_check(received, self.messages)?;
         Ok(Outcome::delivered(count_of(received)))
@@ -724,6 +812,7 @@ where
     {
         for _ in 0..self.messages {
             call.send(request(self)).await?;
+            self.moments.moved();
         }
         let response = call.close_and_recv().await?;
         short_stream_check(
@@ -757,6 +846,7 @@ where
         while let Some(response) = responses.next().await {
             response?;
             delivered = delivered.saturating_add(1);
+            self.moments.moved();
         }
         Ok(Outcome::unreliable(u64::from(wanted), delivered))
     }
@@ -1059,7 +1149,8 @@ where
     result
 }
 
-/// Loops operations until the window ends, recording those that start and finish inside it.
+/// Loops operations until the window ends, counting those that finish inside it and the messages
+/// of successful ones that move inside it.
 async fn operations<T>(mut worker: Worker<T>, window: Window) -> WorkerResult
 where
     T: StreamingRpcTransport + Clone,
@@ -1073,40 +1164,36 @@ where
         if started >= window.end {
             return result;
         }
+        worker.moments.times.clear();
         let outcome = timeout_at(window.straggler_deadline(), worker.operation()).await;
-        let finished = Instant::now();
-        let measured = started >= window.start;
-        match outcome {
+        let outcome = match outcome {
             Ok(Ok(moved)) => {
-                worker
-                    .delivered
-                    .fetch_add(moved.messages, Ordering::Relaxed);
-                if let Some(timeline) = result.timeline.as_mut() {
-                    timeline.record(finished, moved.messages);
+                if worker.moments.times.is_empty() {
+                    // Before finished is read, so that an operation that ends in the window is
+                    // delivered before the end sample.
+                    worker
+                        .delivered
+                        .fetch_add(moved.messages, Ordering::Relaxed);
                 }
-                if measured && finished <= window.end {
-                    let latency = finished.duration_since(started);
-                    if worker.slow.is_some_and(|slow| latency > slow) {
-                        result.slow = result.slow.saturating_add(1);
-                    }
-                    result.latencies.push(latency);
-                    result.messages = result.messages.saturating_add(moved.messages);
-                    result.lost = result.lost.saturating_add(moved.lost);
-                }
+                Ok(moved)
             }
-            failed => {
-                if measured {
-                    let message = match &failed {
-                        Ok(Err(error)) => error.to_string(),
-                        _ => "operation timed out".to_owned(),
-                    };
-                    let count = result.errors.entry(message).or_default();
-                    *count = count.saturating_add(1);
-                }
-                worker.bidi = None;
-                // Do not spin on a dead connection.
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("operation timed out".to_owned()),
+        };
+        let finished = Instant::now();
+        let failed = outcome.is_err();
+        result.count(
+            window,
+            started,
+            finished,
+            outcome,
+            &worker.moments.times,
+            worker.slow,
+        );
+        if failed {
+            worker.bidi = None;
+            // Do not spin on a dead connection.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 }
@@ -1166,6 +1253,7 @@ where
                         .zip(start_unix_us)
                         .map(|(bucket, unix_us)| Timeline::new(window, unix_us, bucket)),
                     delivered: Arc::clone(delivered),
+                    moments: Moments::new(Arc::clone(delivered)),
                 },
                 window,
             ))
@@ -1308,7 +1396,7 @@ impl Report {
             .collect();
         latencies.sort_unstable();
         let ops = u64::try_from(latencies.len())?;
-        if ops == 0 {
+        if ops == 0 && msgs == 0 {
             return Err(
                 format!("no operation completed in the measured window ({errors} failed)").into(),
             );
@@ -1353,6 +1441,19 @@ impl Report {
 
     fn json(&self) -> String {
         let msgs = count(self.msgs);
+        // No operation finished inside the window, though messages moved there: there is no
+        // latency to report.
+        let latency = if self.latencies.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#","latency_us":{{"p50":{:.1},"p90":{:.1},"p99":{:.1},"p999":{:.1}}}"#,
+                self.percentile(500),
+                self.percentile(900),
+                self.percentile(990),
+                self.percentile(999),
+            )
+        };
         let msgs_per_sec = msgs / self.duration;
         // Nothing delivered leaves no message to divide the wire bytes by.
         let wire = self
@@ -1381,7 +1482,7 @@ impl Report {
                 r#"{{"scenario":"{}","transport":"{}","size":{},"metadata_size":{},"metadata_scope":"{}","#,
                 r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
-                r#""bytes_per_sec":{:.1},"latency_us":{{"p50":{:.1},"p90":{:.1},"p99":{:.1},"p999":{:.1}}}{},"lost":{}{},"#,
+                r#""bytes_per_sec":{:.1}{}{},"lost":{}{},"#,
                 r#""payload":"{}","compression":"{}"{}{}{}}}"#,
             ),
             self.scenario.name(),
@@ -1402,10 +1503,7 @@ impl Report {
             count(self.ops) / self.duration,
             msgs_per_sec,
             msgs_per_sec * count(u64::try_from(self.size).unwrap_or(u64::MAX)),
-            self.percentile(500),
-            self.percentile(900),
-            self.percentile(990),
-            self.percentile(999),
+            latency,
             wire,
             self.lost,
             rate,
@@ -1427,14 +1525,15 @@ const fn count(value: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use tokio::time::Instant;
 
     use super::{
-        PACED_DEADLINE, Params, Report, Timeline, Window, WireSample, WorkerResult,
-        error_breakdown, record_echo,
+        Moments, Outcome, PACED_DEADLINE, Params, Report, Timeline, Window, WireSample,
+        WorkerResult, error_breakdown, record_echo,
     };
     use crate::Flags;
 
@@ -1675,5 +1774,133 @@ mod tests {
             json.ends_with(r#""payload":"repeat","compression":"none"}"#),
             "{json}"
         );
+    }
+
+    /// The window from `from_ms` to `to_ms` after `base`.
+    fn window(base: Instant, from_ms: u64, to_ms: u64) -> Window {
+        Window {
+            start: base.checked_add(Duration::from_millis(from_ms)).unwrap(),
+            end: base.checked_add(Duration::from_millis(to_ms)).unwrap(),
+        }
+    }
+
+    /// One operation straddles the window's start, two finish inside it around a failure, and one
+    /// straddles its end: each counts if it finished inside, whenever it started, with its two
+    /// messages at its finish.
+    #[test]
+    fn operations_count_when_they_finish_inside_the_window() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let window = window(base, 50, 250);
+        let mut result = WorkerResult {
+            timeline: Some(timeline(window.start, 200, 100)),
+            ..WorkerResult::default()
+        };
+        let ok = || Ok(Outcome::delivered(2));
+        result.count(window, at(0), at(100), ok(), &[], None);
+        result.count(window, at(100), at(130), ok(), &[], None);
+        result.count(
+            window,
+            at(130),
+            at(150),
+            Err("scripted".to_owned()),
+            &[],
+            None,
+        );
+        result.count(window, at(151), at(201), ok(), &[], None);
+        result.count(window, at(201), at(401), ok(), &[], None);
+
+        assert_eq!(
+            result.latencies,
+            [100, 30, 50].map(Duration::from_millis).to_vec()
+        );
+        assert_eq!(result.messages, 6);
+        assert_eq!(result.errors.get("scripted"), Some(&1));
+        assert_eq!(result.timeline.unwrap().buckets, [4, 2]);
+    }
+
+    /// An operation that moves 100 messages over a second, more than the window holds, counts the
+    /// 30 that moved inside it, though it finished after the window: the report has their rate and
+    /// no latency.
+    #[test]
+    fn an_operation_longer_than_the_window_counts_the_messages_that_moved_inside_it() {
+        let base = Instant::now();
+        let window = window(base, 255, 555);
+        let moments: Vec<Instant> = (1..=100)
+            .map(|i| base + Duration::from_millis(i * 10))
+            .collect();
+        let mut result = WorkerResult {
+            timeline: Some(timeline(window.start, 300, 100)),
+            ..WorkerResult::default()
+        };
+        result.count(
+            window,
+            base,
+            base + Duration::from_secs(1),
+            Ok(Outcome::delivered(100)),
+            &moments,
+            None,
+        );
+
+        assert_eq!(result.latencies, Vec::<Duration>::new());
+        assert_eq!(result.messages, 30);
+        assert_eq!(result.timeline.as_ref().unwrap().buckets, [10, 10, 10]);
+        let params = params(&[("scenario", "server-stream"), ("duration", "0.3")]).unwrap();
+        let json = Report::new(&params, "quic", vec![result], None)
+            .unwrap()
+            .json();
+        assert!(
+            json.contains(
+                r#""ops":0,"msgs":30,"errors":0,"ops_per_sec":0.0,"msgs_per_sec":100.0,"#
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("latency_us"), "{json}");
+    }
+
+    /// The messages of an operation that failed do not count, though they moved inside the window.
+    #[test]
+    fn the_messages_of_a_failed_operation_do_not_count() {
+        let base = Instant::now();
+        let window = window(base, 0, 1_000);
+        let moments: Vec<Instant> = (1..=10)
+            .map(|i| base + Duration::from_millis(i * 10))
+            .collect();
+        let mut result = WorkerResult::default();
+        result.count(
+            window,
+            base,
+            base + Duration::from_millis(100),
+            Err("scripted".to_owned()),
+            &moments,
+            None,
+        );
+
+        assert_eq!(result.messages, 0);
+        assert_eq!(result.latencies, Vec::<Duration>::new());
+        assert_eq!(result.errors.get("scripted"), Some(&1));
+        let params = params(&[]).unwrap();
+        let error = Report::new(&params, "quic", vec![result], None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            error,
+            "no operation completed in the measured window (1 failed)"
+        );
+    }
+
+    /// Each message noted counts as delivered at once, for the wire-byte sampling, whether or not
+    /// its operation goes on to succeed.
+    #[test]
+    fn a_noted_message_counts_as_delivered_when_it_moves() {
+        let delivered = Arc::new(AtomicU64::new(0));
+        let mut moments = Moments::new(Arc::clone(&delivered));
+        let before = Instant::now();
+        moments.moved();
+        moments.moved();
+        assert_eq!(delivered.load(Ordering::Relaxed), 2);
+        assert_eq!(moments.times.len(), 2);
+        assert!(moments.times.iter().all(|&at| at >= before));
     }
 }

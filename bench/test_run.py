@@ -48,10 +48,24 @@ class ParseResultTest(unittest.TestCase):
             "[]",
             json.dumps({**RESULT, "size": "64"}),
             json.dumps({**RESULT, "latency_us": None}),
+            json.dumps({key: value for key, value in RESULT.items() if key != "latency_us"}),
             json.dumps({key: value for key, value in RESULT.items() if key != "errors"}),
         ]:
             with self.subTest(line=line), self.assertRaises(ValueError):
                 _ = run.parse_result("go", "rust", line)
+
+    def test_no_latency_when_no_operation_finished_but_messages_moved(self) -> None:
+        record = {key: value for key, value in RESULT.items() if key != "latency_us"}
+        result = run.parse_result(
+            "python", "go", json.dumps({**record, "ops": 0, "ops_per_sec": 0})
+        )
+
+        self.assertIsNone(result.p50_us)
+        self.assertIsNone(result.p99_us)
+        self.assertEqual(1234.9, result.msgs_per_sec)
+        self.assertEqual(
+            ["0", "1234", "12.34", "-", "-"], run.summary([result]).splitlines()[1].split()[11:16]
+        )
 
 
 class SummaryTest(unittest.TestCase):

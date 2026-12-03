@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"regexp"
 	"slices"
@@ -127,7 +128,7 @@ type scriptedOperation struct {
 	err   error
 }
 
-func (o scriptedOperation) run(ctx context.Context) (int, error) {
+func (o scriptedOperation) run(ctx context.Context, _ *benchMoments) (int, error) {
 	if o.err != nil {
 		return 0, o.err
 	}
@@ -621,6 +622,17 @@ func checkBenchLine(t *testing.T, output, scenario, transport string, size, meta
 	if strings.HasSuffix(scenario, "stream") {
 		perOp = float64(messages)
 	}
+	// A stream's messages count when they move inside the window, and its
+	// call when it finishes there, so each of the 2 workers' calls that
+	// straddle the window's start and its end moves msgs (and lost, counted
+	// when the call finishes) up to a call's messages either way from ops
+	// times the messages per call. The other scenarios' messages move when
+	// their operation finishes.
+	slack := 0.0
+	switch scenario {
+	case "server-stream", "client-stream", "validation-client-stream", "unreliable-server-stream":
+		slack = 2 * perOp
+	}
 	switch {
 	case strings.HasSuffix(scenario, "paced"):
 		// Each operation is one delivered message. Two workers at 1000
@@ -636,11 +648,11 @@ func checkBenchLine(t *testing.T, output, scenario, transport string, size, meta
 		t.Errorf("rate = %v, want none outside the paced scenarios", got["rate"])
 	case strings.HasPrefix(scenario, "unreliable-"):
 		// Every message is either delivered or lost, and TCP loses none.
-		if ops < 1 || msgs+lost != ops*perOp || (transport == "qmux" && lost != 0) {
-			t.Errorf("ops, msgs, lost = %v, %v, %v, want msgs + lost = %v per op and no loss over QMux", ops, msgs, lost, perOp)
+		if ops < 1 || math.Abs(msgs+lost-ops*perOp) > slack || (transport == "qmux" && lost != 0) {
+			t.Errorf("ops, msgs, lost = %v, %v, %v, want msgs + lost = %v per op within %v and no loss over QMux", ops, msgs, lost, perOp, slack)
 		}
-	case ops < 1 || msgs != ops*perOp || lost != 0:
-		t.Errorf("ops, msgs, lost = %v, %v, %v, want msgs = %v per op and no loss", ops, msgs, lost, perOp)
+	case ops < 1 || math.Abs(msgs-ops*perOp) > slack || lost != 0:
+		t.Errorf("ops, msgs, lost = %v, %v, %v, want msgs = %v per op within %v and no loss", ops, msgs, lost, perOp, slack)
 	}
 	if number("errors") != 0 {
 		t.Errorf("errors = %v, want 0", got["errors"])
@@ -899,7 +911,7 @@ func TestBenchMetadataSizeAddsOnePadEntryToEveryCall(t *testing.T) {
 		clients := benchClients{echo: interoppb.NewEchoClient(channel), unreliable: interoppb.NewUnreliableEchoClient(channel)}
 		for _, scenario := range []string{"unary", "bidi"} {
 			operation := benchScenarios[scenario](clients, config, newBenchPayload("repeat", config.size, 0)).(operationLoop).operation
-			if _, err := operation.run(ctx); err != nil {
+			if _, err := operation.run(ctx, newBenchMoments(new(benchWorker), time.Now)); err != nil {
 				t.Fatalf("%s with metadata size %d: %v", scenario, size, err)
 			}
 			operation.close()
@@ -944,7 +956,7 @@ type stoppingOperation struct {
 	runs *int
 }
 
-func (o stoppingOperation) run(ctx context.Context) (int, error) {
+func (o stoppingOperation) run(ctx context.Context, _ *benchMoments) (int, error) {
 	if *o.runs++; *o.runs == 1 {
 		o.stop()
 		return 1, nil
@@ -1037,9 +1049,8 @@ func TestBenchTimelineCountsMessagesInTheBucketOfTheirInstant(t *testing.T) {
 
 // TestOperationLoopCountsSlowOperationsAndTimelineMessages runs an operation
 // loop whose every run takes at least 20 ms. Its assertions hold however late
-// the goroutines run: every measured operation ends in the window, so it is in
-// the timeline, and the operations run one at a time, so at most one more,
-// begun before the window, ends in it too.
+// the goroutines run: every operation that ends in the window is measured and
+// is in the timeline.
 func TestOperationLoopCountsSlowOperationsAndTimelineMessages(t *testing.T) {
 	const window = 300 * time.Millisecond
 	for _, test := range []struct {
@@ -1066,8 +1077,8 @@ func TestOperationLoopCountsSlowOperationsAndTimelineMessages(t *testing.T) {
 			for _, count := range w.timeline.msgs {
 				total += count
 			}
-			if total < w.messages || total > w.messages+1 {
-				t.Errorf("timeline %v holds %d messages, want the %d measured and at most one begun before the window", w.timeline.msgs, total, w.messages)
+			if total != w.messages {
+				t.Errorf("timeline %v holds %d messages, want the %d measured", w.timeline.msgs, total, w.messages)
 			}
 			if len(w.timeline.msgs) != 3 {
 				t.Errorf("timeline has %d buckets, want 3", len(w.timeline.msgs))
@@ -1180,8 +1191,8 @@ func TestBenchReportsSlowAndTimelineOnlyWhenAsked(t *testing.T) {
 			if total == 0 {
 				t.Errorf("timeline %v is empty, want the messages delivered", on.Timeline.Msgs)
 			}
-			if scenario == "unary" && (total < on.Msgs || total > on.Msgs+2) {
-				t.Errorf("timeline holds %d messages, want %d measured plus at most the 2 that began before the window", total, on.Msgs)
+			if scenario == "unary" && total != on.Msgs {
+				t.Errorf("timeline holds %d messages, want the %d measured", total, on.Msgs)
 			}
 
 			var none struct{ Slow *uint64 }
@@ -1190,6 +1201,189 @@ func TestBenchReportsSlowAndTimelineOnlyWhenAsked(t *testing.T) {
 			}
 			if none.Slow == nil || *none.Slow != 0 {
 				t.Errorf("slow = %v with an hour's limit, want 0 present", none.Slow)
+			}
+		})
+	}
+}
+
+// fakeBenchClock is a clock that moves only when an operation under test
+// moves it, all on the loop's goroutine.
+type fakeBenchClock struct{ at time.Time }
+
+func newFakeBenchClock() *fakeBenchClock { return &fakeBenchClock{at: time.Unix(1000, 0)} }
+
+func (c *fakeBenchClock) now() time.Time { return c.at }
+
+// in returns the instant d after the clock started.
+func (c *fakeBenchClock) in(d time.Duration) time.Time { return time.Unix(1000, 0).Add(d) }
+
+// timedStep is one run of a timedOperation: it takes delay, then fails or
+// carries two messages.
+type timedStep struct {
+	delay time.Duration
+	ok    bool
+}
+
+// timedOperation runs its script on a fake clock, then takes ten seconds a
+// run.
+type timedOperation struct {
+	clock  *fakeBenchClock
+	script []timedStep
+	closed bool
+}
+
+func (o *timedOperation) run(context.Context, *benchMoments) (int, error) {
+	step := timedStep{10 * time.Second, true}
+	if len(o.script) > 0 {
+		step, o.script = o.script[0], o.script[1:]
+	}
+	o.clock.at = o.clock.at.Add(step.delay)
+	if !step.ok {
+		return 0, errors.New("scripted failure")
+	}
+	return 2, nil
+}
+
+func (o *timedOperation) close() { o.closed = true }
+
+// streamedOperation moves count messages one by one, step apart on a fake
+// clock, then fails or succeeds as its script says, succeeding once it is
+// done.
+type streamedOperation struct {
+	clock  *fakeBenchClock
+	count  int
+	step   time.Duration
+	script []bool
+}
+
+func (o *streamedOperation) run(_ context.Context, moments *benchMoments) (int, error) {
+	ok := true
+	if len(o.script) > 0 {
+		ok, o.script = o.script[0], o.script[1:]
+	}
+	for range o.count {
+		o.clock.at = o.clock.at.Add(o.step)
+		moments.moved()
+	}
+	if !ok {
+		return 0, errors.New("scripted failure")
+	}
+	return o.count, nil
+}
+
+func (*streamedOperation) close() {}
+
+// TestOperationLoopCountsTheOperationsThatFinishInsideTheWindow has, in the
+// window [50 ms, 250 ms), one operation that straddles its start, two that
+// finish inside it around a failure, and one that straddles its end: they
+// finish at 100, 130, 150, 200 and 400 ms.
+func TestOperationLoopCountsTheOperationsThatFinishInsideTheWindow(t *testing.T) {
+	clock := newFakeBenchClock()
+	operation := &timedOperation{clock: clock, script: []timedStep{
+		{100 * time.Millisecond, true},
+		{30 * time.Millisecond, true},
+		{20 * time.Millisecond, false},
+		{50 * time.Millisecond, true},
+		{200 * time.Millisecond, true},
+	}}
+	start, end := clock.in(50*time.Millisecond), clock.in(250*time.Millisecond)
+	w := benchWorker{timeline: newBenchTimeline(start, end, 100*time.Millisecond)}
+	operationLoop{operation: operation, now: clock.now}.work(t.Context(), &w, start, end)
+
+	if want := []time.Duration{100 * time.Millisecond, 30 * time.Millisecond, 50 * time.Millisecond}; !slices.Equal(w.latencies, want) {
+		t.Errorf("latencies = %v, want %v", w.latencies, want)
+	}
+	if w.messages != 6 || w.errors != 1 || w.delivered.Load() != 8 {
+		t.Errorf("messages, errors, delivered = %d, %d, %d, want 6, 1, 8", w.messages, w.errors, w.delivered.Load())
+	}
+	// The first three finish in the first 100 ms bucket and the fourth in the
+	// second; the last ends after the window.
+	if want := []uint64{4, 2}; !slices.Equal(w.timeline.msgs, want) {
+		t.Errorf("timeline = %v, want %v", w.timeline.msgs, want)
+	}
+	if !operation.closed {
+		t.Error("the operation was not closed")
+	}
+}
+
+// TestOperationLoopCountsTheMessagesOfOperationsLongerThanTheWindow has each
+// operation move 100 messages over a second, more than the window [255 ms,
+// 555 ms) holds, so none finishes inside it, but the 30 messages that move
+// inside it count, and the result has no latencies.
+func TestOperationLoopCountsTheMessagesOfOperationsLongerThanTheWindow(t *testing.T) {
+	clock := newFakeBenchClock()
+	start, end := clock.in(255*time.Millisecond), clock.in(555*time.Millisecond)
+	workers := make([]benchWorker, 1)
+	w := &workers[0]
+	w.timeline = newBenchTimeline(start, end, 100*time.Millisecond)
+	operationLoop{operation: &streamedOperation{clock: clock, count: 100, step: 10 * time.Millisecond}, now: clock.now}.work(t.Context(), w, start, end)
+
+	if len(w.latencies) != 0 || w.messages != 30 || w.delivered.Load() != 100 {
+		t.Errorf("latencies, messages, delivered = %v, %d, %d, want none, 30, 100", w.latencies, w.messages, w.delivered.Load())
+	}
+	if want := []uint64{10, 10, 10}; !slices.Equal(w.timeline.msgs, want) {
+		t.Errorf("timeline = %v, want %v", w.timeline.msgs, want)
+	}
+
+	result, err := summarize(benchConfig{scenario: "server-stream", size: 64}, trevrpc.TransportQUIC, end.Sub(start), workers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Ops != 0 || result.Msgs != 30 || result.MsgsPerSec != 100 {
+		t.Errorf("ops, msgs, msgs/s = %d, %d, %g, want 0, 30, 100", result.Ops, result.Msgs, result.MsgsPerSec)
+	}
+	line, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(line, []byte("latency_us")) {
+		t.Errorf("result %s has latency_us, want none without a finished operation", line)
+	}
+}
+
+// TestOperationLoopCountsNoMessageOfAFailedOperation has the first operation
+// move its 10 messages inside the window [0, 210 ms) and fail, and the second
+// move 10 more and succeed, 200 ms in; the third moves its first after the
+// window.
+func TestOperationLoopCountsNoMessageOfAFailedOperation(t *testing.T) {
+	clock := newFakeBenchClock()
+	start, end := clock.in(0), clock.in(210*time.Millisecond)
+	var w benchWorker
+	operationLoop{operation: &streamedOperation{clock: clock, count: 10, step: 10 * time.Millisecond, script: []bool{false, true}}, now: clock.now}.work(t.Context(), &w, start, end)
+
+	if w.errors != 1 || w.messages != 10 || !slices.Equal(w.latencies, []time.Duration{100 * time.Millisecond}) {
+		t.Errorf("errors, messages, latencies = %d, %d, %v, want 1, 10, [100ms]", w.errors, w.messages, w.latencies)
+	}
+}
+
+// TestStreamingOperationsNoteWhenEachMessageMoved runs a server-stream and a
+// client-stream operation against the test server: each notes one moment per
+// message, in order.
+func TestStreamingOperationsNoteWhenEachMessageMoved(t *testing.T) {
+	certFile, ports := startBenchServer(t)
+	config := benchConfig{connectionConfig: connectionConfig{addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.Native)), caFile: certFile, serverName: "localhost", transport: "quic"}}
+	channel, err := config.dial(t.Context(), trevrpc.DialOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeQuietly(channel)
+	echo := interoppb.NewEchoClient(channel)
+	for name, operation := range map[string]benchOperation{
+		"server-stream": &serverStreamOperation{client: echo, payload: newBenchPayload("repeat", 8, 0), count: 3},
+		"client-stream": &clientStreamOperation[*interoppb.EchoRequest]{open: echo.ClientStream, request: newEchoRequest, payload: newBenchPayload("repeat", 8, 0), count: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var w benchWorker
+			moments := newBenchMoments(&w, time.Now)
+			messages, err := operation.run(t.Context(), moments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if messages != 3 || len(moments.times) != 3 || w.delivered.Load() != 3 {
+				t.Fatalf("messages, moments, delivered = %d, %d, %d, want 3 each", messages, len(moments.times), w.delivered.Load())
+			}
+			if !slices.IsSortedFunc(moments.times, time.Time.Compare) {
+				t.Errorf("moments %v are out of order", moments.times)
 			}
 		})
 	}

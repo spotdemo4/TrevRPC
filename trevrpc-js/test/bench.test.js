@@ -16,7 +16,10 @@ const cli = fileURLToPath(new URL("../interop-browser/cli.js", import.meta.url))
 const benchBundle = new URL("../build/interop/bench.js", import.meta.url);
 const pageBundle = new URL("../build/interop/page.js", import.meta.url);
 
-/** A clock that only operations advance, and an operation that takes durationMs of it. */
+/**
+ * A clock that only operations advance, an operation that takes durationMs of it, and one that
+ * moves count messages one by one, stepMs apart.
+ */
 function fakeClock() {
   let time = 0;
   return {
@@ -32,12 +35,27 @@ function fakeClock() {
       },
       close() {},
     }),
+    streamed: (count, stepMs, fails = () => false) => ({
+      async run(moved) {
+        const began = time;
+        for (let i = 0; i < count; i++) {
+          time += stepMs;
+          moved();
+        }
+        if (fails(began)) {
+          throw new Error("failed");
+        }
+        return count;
+      },
+      close() {},
+    }),
   };
 }
 
-test("only operations that start and finish inside the window count", async () => {
+test("operations count when they finish inside the window, whenever they started", async () => {
   const clock = fakeClock();
-  // Operations start at 0, 3, 6, 9, 12, 15, 18: those at 12 and 15 fit in [10, 20].
+  // Operations of 3 ms finish at 3, 6, 9, 12, 15, 18, 21: those at 12, 15 and 18 are in [10, 20),
+  // the first although it started before the window.
   const measured = await measure({
     operations: [clock.operation(3, 5)],
     start: 10,
@@ -45,7 +63,44 @@ test("only operations that start and finish inside the window count", async () =
     now: clock.now,
     backoffMs: 0,
   });
-  assert.deepEqual(measured, { latencies: [3000, 3000], messages: 10, errors: 0 });
+  assert.deepEqual(measured, { latencies: [3000, 3000, 3000], messages: 15, errors: 0 });
+});
+
+test("the messages of operations longer than the window count as they move", async () => {
+  const clock = fakeClock();
+  // Each operation moves 100 messages over 100 ms, more than the window [25.5, 55.5) holds, so
+  // none finishes inside it, but the 30 messages that move inside it count.
+  const measured = await measure({
+    operations: [clock.streamed(100, 1)],
+    start: 25.5,
+    end: 55.5,
+    now: clock.now,
+    timelineMs: 10,
+  });
+  assert.deepEqual(measured.latencies, []);
+  assert.equal(measured.messages, 30);
+  assert.deepEqual(measured.timeline.msgs, [10, 10, 10]);
+  const result = summarize(
+    { scenario: "server-stream", size: 64, duration: 0.03 },
+    { ...measured, errors: 0 },
+  );
+  assert.equal(result.ops, 0);
+  assert.equal(result.msgs, 30);
+  assert.equal("latency_us" in result, false);
+});
+
+test("the messages of a failed operation do not count", async () => {
+  const clock = fakeClock();
+  // The first operation moves its 10 messages inside the window [0, 21) and fails at 10; the
+  // second moves 10 more and succeeds at 20; the third moves its first at 21, after the window.
+  const measured = await measure({
+    operations: [clock.streamed(10, 1, (began) => began === 0)],
+    start: 0,
+    end: 21,
+    now: clock.now,
+    backoffMs: 0,
+  });
+  assert.deepEqual(measured, { latencies: [10000], messages: 10, errors: 1 });
 });
 
 test("failures inside the window are counted and the worker goes on", async () => {
@@ -57,7 +112,8 @@ test("failures inside the window are counted and the worker goes on", async () =
     now: clock.now,
     backoffMs: 0,
   });
-  // 10 and 14, 16 succeed; 12 fails; 18 ends at 20 and still counts.
+  // Operations finish at 10, 12, 16 and 18 inside [10, 20), the first started before it; the one
+  // that started at 12 fails at 14; the one that ends at 20, the end, does not count.
   assert.deepEqual(measured, { latencies: [2000, 2000, 2000, 2000], messages: 4, errors: 1 });
 });
 
@@ -72,16 +128,17 @@ test("the slow count has the counted operations that took longer than the thresh
       slowUs,
     });
   };
-  // Operations of 3 ms: the two that count took 3000 µs each, so only a lower threshold counts them.
-  assert.equal((await run(2999)).slow, 2);
+  // Operations of 3 ms: the three that count took 3000 µs each, so only a lower threshold counts
+  // them.
+  assert.equal((await run(2999)).slow, 3);
   assert.equal((await run(3000)).slow, 0);
   // Off, there is no field.
   assert.equal("slow" in (await run(0)), false);
 });
 
-test("the timeline counts messages where their operations completed", async () => {
+test("the timeline counts the messages of one-message operations where they finished", async () => {
   // Operations of 3 ms start at 0, 3, 6, 9, 12, 15, 18 and finish at 3, 6, 9, 12, 15, 18, 21. The
-  // window [10, 20] holds 5 ms intervals: the one that finished at 12, although it started before
+  // window [10, 20) holds 5 ms intervals: the one that finished at 12, although it started before
   // the window, counts in the first and those at 15 and 18 in the second, and the one at 21 after
   // the window counts nowhere.
   const clock = fakeClock();
@@ -98,7 +155,7 @@ test("the timeline counts messages where their operations completed", async () =
     bucket_ms: 5,
     msgs: [5, 10],
   });
-  assert.equal(measured.messages, 10);
+  assert.equal(measured.messages, 15);
   assert.equal("slow" in measured, false);
 });
 
@@ -114,7 +171,7 @@ test("the timeline leaves out completions at the end and failures, and rounds it
   });
   // Completions at 10 (started before the window) and 12 are in the first interval, 16 in the
   // second and 18 in the third; the failure that started at 12 counts nowhere, and 20 is the end,
-  // which the latencies count and the timeline does not. ceil(10 / 4) = 3 intervals.
+  // which neither counts. ceil(10 / 4) = 3 intervals.
   assert.deepEqual(measured.timeline.msgs, [2, 1, 1]);
   assert.equal(measured.messages, 4);
 });
@@ -229,6 +286,20 @@ test("the result line has the native clients' fields", () => {
     { ...result, slow: 7, timeline },
   );
   assert.equal("slow" in result || "timeline" in result, false);
+  // Messages without a finished operation are a result, without latencies.
+  const moved = summarize(
+    { ...input, concurrency: 4, duration: 2 },
+    { latencies: [], messages: 30, errors: 0 },
+  );
+  const { latency_us: _, ...rest } = result;
+  assert.deepEqual(moved, {
+    ...rest,
+    ops: 0,
+    msgs: 30,
+    ops_per_sec: 0,
+    msgs_per_sec: 15,
+    bytes_per_sec: 960,
+  });
   assert.throws(
     () => summarize({ ...input, duration: 1 }, { latencies: [], messages: 0, errors: 3 }),
     /no operation completed in the 1s measured window \(3 failed\)/,

@@ -5,15 +5,37 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
+	"time"
 
 	"trev.zip/llc/trevrpc/bench/baseline/echopb"
 )
 
 // worker runs one operation at a time on behalf of a single benchmark worker.
-// do returns the number of application messages the operation carried.
+// do returns the number of application messages the operation carried, noting
+// in moments when each moved if it carried them one by one.
 type worker interface {
-	do(ctx context.Context) (msgs int, err error)
+	do(ctx context.Context, moments *benchMoments) (msgs int, err error)
 	close()
+}
+
+// benchMoments notes when each message of a worker's running operation moved:
+// a server stream's response when it was received, a client stream's request
+// when its send returned. An operation that carries one message notes none,
+// and its message moves when it finishes. Only the worker's goroutine uses
+// it, and its times are reused from one operation to the next.
+type benchMoments struct {
+	delivered *atomic.Uint64
+	now       func() time.Time
+	times     []time.Time
+}
+
+// moved notes that a message moved now.
+func (m *benchMoments) moved() {
+	// Delivered before the time is read, so that a message that moves in the
+	// window is delivered before the end sample.
+	m.delivered.Add(1)
+	m.times = append(m.times, m.now())
 }
 
 // newWorker returns the worker of the scenario. payload supplies its request
@@ -45,7 +67,7 @@ type unaryWorker struct {
 	payload benchPayload
 }
 
-func (w *unaryWorker) do(ctx context.Context) (int, error) {
+func (w *unaryWorker) do(ctx context.Context, _ *benchMoments) (int, error) {
 	req := &echopb.EchoRequest{Message: w.payload.next()}
 	resp, err := w.client.Unary(ctx, req)
 	if err != nil {
@@ -62,7 +84,7 @@ type serverStreamWorker struct {
 	messages int
 }
 
-func (w *serverStreamWorker) do(ctx context.Context) (int, error) {
+func (w *serverStreamWorker) do(ctx context.Context, moments *benchMoments) (int, error) {
 	req := &echopb.EchoRequest{Message: w.payload.next(), Count: uint32(w.messages)}
 	stream, err := w.client.ServerStream(ctx, req)
 	if err != nil {
@@ -81,6 +103,7 @@ func (w *serverStreamWorker) do(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		received++
+		moments.moved()
 	}
 	if received != w.messages {
 		return 0, fmt.Errorf("received %d responses, want %d", received, w.messages)
@@ -96,7 +119,7 @@ type clientStreamWorker struct {
 	messages int
 }
 
-func (w *clientStreamWorker) do(ctx context.Context) (int, error) {
+func (w *clientStreamWorker) do(ctx context.Context, moments *benchMoments) (int, error) {
 	stream, err := w.client.ClientStream(ctx)
 	if err != nil {
 		return 0, err
@@ -113,6 +136,7 @@ func (w *clientStreamWorker) do(ctx context.Context) (int, error) {
 			}
 			return 0, err
 		}
+		moments.moved()
 	}
 	resp, err := stream.CloseAndRecv()
 	if err != nil {
@@ -159,7 +183,7 @@ func (w *bidiWorker) reset() {
 	w.stream, w.cancel = nil, nil
 }
 
-func (w *bidiWorker) do(context.Context) (int, error) {
+func (w *bidiWorker) do(context.Context, *benchMoments) (int, error) {
 	if w.stream == nil {
 		if err := w.open(); err != nil {
 			return 0, err

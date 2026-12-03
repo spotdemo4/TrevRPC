@@ -78,15 +78,19 @@ export async function runBench(
 }
 
 /**
- * Runs each operation back to back on its own worker until end. Only the operations that start
- * and finish within [start, end] count: their latencies in microseconds, the messages they
- * carried, and the ones that failed. onError sees the first failure.
+ * Runs each operation back to back on its own worker until end. An operation counts when it
+ * finishes within [start, end), whenever it started: its latency in microseconds, or its failure.
+ * onError sees the first failure. The messages of an operation that succeeds count when they
+ * moved within [start, end), whenever it started or finished: run gets a function to call as each
+ * message moves (a stream's response when it is received, a request when it is sent), and the
+ * messages of an operation that calls it for none, which carries one message or learns how many
+ * it delivered only when it ends, move when it finishes.
  *
  * With a positive slowUs, the result also has the slow count: how many of the counted operations
  * took longer than that many microseconds. With a positive timelineMs, it has the timeline: the
- * messages delivered in each interval of that many milliseconds of [start, end), counted where the
- * operation that carried them completed, whenever it started. timeOrigin is the zero of now by the
- * wall clock, in milliseconds since the Unix epoch, for the timeline's start.
+ * messages counted in each interval of that many milliseconds of [start, end), where they moved.
+ * timeOrigin is the zero of now by the wall clock, in milliseconds since the Unix epoch, for the
+ * timeline's start.
  */
 export async function measure({
   operations,
@@ -107,42 +111,59 @@ export async function measure({
   let messages = 0;
   let errors = 0;
   let failed = false;
+  const inside = (at) => at >= start && at < end;
+  /** Counts carried messages that moved at the instant at, if the window holds it. */
+  const count = (at, carried) => {
+    if (!inside(at)) {
+      return;
+    }
+    messages += carried;
+    if (buckets > 0) {
+      timeline[Math.min(Math.floor((at - start) / timelineMs), buckets - 1)] += carried;
+    }
+  };
   await Promise.all(
     operations.map(async (operation) => {
+      // When each message of the running operation moved.
+      const moments = [];
+      const moved = () => {
+        moments.push(now());
+      };
       try {
         for (;;) {
           const began = now();
           if (began >= end) {
             return;
           }
+          moments.length = 0;
           let carried;
           try {
-            carried = await operation.run();
+            carried = await operation.run(moved);
           } catch (error) {
             if (!failed) {
               failed = true;
               onError(error);
             }
-            if (began >= start && now() <= end) {
+            if (inside(now())) {
               errors++;
             }
             await new Promise((resolve) => setTimeout(resolve, backoffMs));
             continue;
           }
           const finished = now();
-          if (began >= start && finished <= end) {
+          if (inside(finished)) {
             const latency = (finished - began) * 1000;
             latencies.push(latency);
-            messages += carried;
             if (latency > slowUs) {
               slow++;
             }
           }
-          if (finished >= start && finished < end) {
-            const bucket = Math.floor((finished - start) / timelineMs);
-            if (bucket < buckets) {
-              timeline[bucket] += carried;
+          if (moments.length > 0) {
+            for (const at of moments) {
+              count(at, 1);
             }
+          } else {
+            count(finished, carried);
           }
         }
       } finally {
@@ -167,7 +188,7 @@ export async function measure({
 
 /** The result line of what measure found, with input's description of the run. */
 export function summarize(input, { latencies, messages, errors, slow, timeline }) {
-  if (latencies.length === 0) {
+  if (latencies.length === 0 && messages === 0) {
     throw new Error(
       `no operation completed in the ${input.duration}s measured window (${errors} failed)`,
     );
@@ -189,12 +210,15 @@ export function summarize(input, { latencies, messages, errors, slow, timeline }
     ops_per_sec: sorted.length / seconds,
     msgs_per_sec: messages / seconds,
     bytes_per_sec: (messages / seconds) * input.size,
-    latency_us: {
-      p50: percentile(sorted, 0.5),
-      p90: percentile(sorted, 0.9),
-      p99: percentile(sorted, 0.99),
-      p999: percentile(sorted, 0.999),
-    },
+    // Left out when no operation finished inside the window, only messages moved there.
+    ...(sorted.length > 0 && {
+      latency_us: {
+        p50: percentile(sorted, 0.5),
+        p90: percentile(sorted, 0.9),
+        p99: percentile(sorted, 0.99),
+        p999: percentile(sorted, 0.999),
+      },
+    }),
     lost: 0,
     payload: input.payload,
     compression: input.compression,
@@ -251,21 +275,23 @@ async function trevrpcTarget(input, signal) {
         return 1;
       }),
     "server-stream": (payload, count) =>
-      once(async () => {
+      once(async (moved) => {
         const message = payload.next();
         const stream = await echo.serverStream({ message, count }, options);
         let received = 0;
         for await (const response of stream) {
           expectLength(response, message);
           received++;
+          moved();
         }
         return expectCount(received, count);
       }),
     "client-stream": (payload, count) =>
-      once(async () => {
+      once(async (moved) => {
         const call = await echo.clientStream(options);
         for (let i = 0; i < count; i++) {
           await call.send({ message: payload.next() });
+          moved();
         }
         const response = await call.closeAndRecv();
         expectCount(response.index, count);
@@ -374,12 +400,13 @@ async function fetchTarget(input, lane, signal) {
         return 1;
       }),
     "server-stream": (payload, count) =>
-      once(async () => {
+      once(async (moved) => {
         const message = payload.next();
         let received = 0;
         for await (const response of client.serverStream({ message, count }, options)) {
           expectLength(response, message);
           received++;
+          moved();
         }
         return expectCount(received, count);
       }),

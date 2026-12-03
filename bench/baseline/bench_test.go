@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"trev.zip/llc/trevrpc/bench/baseline/echopb"
 )
 
 // scriptedWorker runs the next of calls on each call.
@@ -16,7 +20,7 @@ type scriptedWorker struct {
 	calls []func() error
 }
 
-func (w *scriptedWorker) do(context.Context) (int, error) {
+func (w *scriptedWorker) do(context.Context, *benchMoments) (int, error) {
 	call := w.calls[0]
 	w.calls = w.calls[1:]
 	return 0, call()
@@ -48,35 +52,22 @@ func TestRunWorkerKeepsTheFirstErrorInTheWindow(t *testing.T) {
 	}
 }
 
-func TestRunWorkerIgnoresErrorsDuringWarmup(t *testing.T) {
+// TestRunWorkerIgnoresErrorsThatEndDuringWarmup has a first call fail before
+// the window starts and a second, begun before it too, fail inside it: only
+// the second counts.
+func TestRunWorkerIgnoresErrorsThatEndDuringWarmup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	clock := newFakeClock()
+	start := clock.in(100 * time.Millisecond)
 	warmup, measured := errors.New("warmup"), errors.New("measured")
-	// The first call starts during the warmup and returns once the window has
-	// begun, so the second starts inside it. A first call that only got to run
-	// once the window had begun did not start during the warmup, so that
-	// attempt proves nothing and runs again with a new window.
-	for attempt := 1; ; attempt++ {
-		ctx, cancel := context.WithCancel(t.Context())
-		start := time.Now().Add(100 * time.Millisecond)
-		var startedInWarmup bool
-		w := &scriptedWorker{calls: []func() error{
-			fail(warmup, func() {
-				startedInWarmup = time.Now().Before(start)
-				time.Sleep(time.Until(start))
-			}),
-			fail(measured, cancel),
-		}}
-		result := runWorker(ctx, w, newWireSampler(new(wireCounter), 1, start, start.Add(time.Hour)), 0, start, start.Add(time.Hour), workerOptions{})
-		cancel()
-		if !startedInWarmup {
-			if attempt == 10 {
-				t.Fatal("the first call never started during the warmup")
-			}
-			continue
-		}
-		if result.errors != 1 || !errors.Is(result.firstError, measured) {
-			t.Fatalf("errors = %d, firstError = %v, want 1 and %v", result.errors, result.firstError, measured)
-		}
-		return
+	w := &scriptedWorker{calls: []func() error{
+		fail(warmup, func() { clock.advance(50 * time.Millisecond) }),
+		fail(measured, func() { clock.advance(100 * time.Millisecond) }, cancel),
+	}}
+	result := runWorker(ctx, w, newWireSampler(new(wireCounter), 1, start, start.Add(time.Hour)), 0, start, start.Add(time.Hour), workerOptions{now: clock.now})
+	if result.errors != 1 || !errors.Is(result.firstError, measured) {
+		t.Fatalf("errors = %d, firstError = %v, want 1 and %v", result.errors, result.firstError, measured)
 	}
 }
 
@@ -98,7 +89,7 @@ func TestReportErrorsPrintsEachWorkersFirstError(t *testing.T) {
 // by cancelling it.
 type deliveringWorker struct{ stop context.CancelFunc }
 
-func (w deliveringWorker) do(context.Context) (int, error) {
+func (w deliveringWorker) do(context.Context, *benchMoments) (int, error) {
 	w.stop()
 	return 1, nil
 }
@@ -224,7 +215,7 @@ func TestTimelineCountsMessagesInTheBucketOfTheirInstant(t *testing.T) {
 // delayWorker delivers one message after delay on every call.
 type delayWorker struct{ delay time.Duration }
 
-func (w delayWorker) do(ctx context.Context) (int, error) {
+func (w delayWorker) do(ctx context.Context, _ *benchMoments) (int, error) {
 	if !sleepUntil(ctx, time.Now().Add(w.delay)) {
 		return 0, ctx.Err()
 	}
@@ -234,7 +225,7 @@ func (delayWorker) close() {}
 
 // TestRunWorkerCountsSlowOperationsAndTimelineMessages runs calls of 20 ms
 // back to back, the first beginning before the window and ending in it: it
-// counts in the timeline when it ends, but is no measured operation.
+// counts, in the timeline and as a measured operation, when it ends.
 func TestRunWorkerCountsSlowOperationsAndTimelineMessages(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -268,8 +259,8 @@ func TestRunWorkerCountsSlowOperationsAndTimelineMessages(t *testing.T) {
 			for _, count := range result.timeline.msgs {
 				total += count
 			}
-			if total != result.msgs+1 {
-				t.Errorf("timeline %v holds %d messages, want the %d measured plus the one that began early", result.timeline.msgs, total, result.msgs)
+			if total != result.msgs || total != uint64(len(result.latencies)) {
+				t.Errorf("timeline %v holds %d messages, want the %d measured in %d operations", result.timeline.msgs, total, result.msgs, len(result.latencies))
 			}
 			if len(result.timeline.msgs) != 3 {
 				t.Errorf("timeline has %d buckets, want 3", len(result.timeline.msgs))
@@ -380,8 +371,8 @@ func TestBenchReportsSlowAndTimelineOnlyWhenAsked(t *testing.T) {
 			for _, count := range on.Timeline.Msgs {
 				total += count
 			}
-			if total < on.Msgs || total > on.Msgs+2 {
-				t.Errorf("timeline holds %d messages, want %d measured plus at most the 2 that began before the window", total, on.Msgs)
+			if total != on.Msgs {
+				t.Errorf("timeline holds %d messages, want the %d measured", total, on.Msgs)
 			}
 
 			var none struct{ Slow *uint64 }
@@ -401,5 +392,172 @@ func TestBenchRejectsNegativeSlowAndTimeline(t *testing.T) {
 		if _, err := parseBenchFlags(args); err == nil {
 			t.Errorf("parseBenchFlags(%v) accepted a negative value", args)
 		}
+	}
+}
+
+// fakeClock is a clock that moves only when a call under test moves it, all
+// on the worker's goroutine.
+type fakeClock struct{ at time.Time }
+
+func newFakeClock() *fakeClock { return &fakeClock{at: time.Unix(1000, 0)} }
+
+func (c *fakeClock) now() time.Time { return c.at }
+
+func (c *fakeClock) advance(d time.Duration) { c.at = c.at.Add(d) }
+
+// in returns the instant d after the clock started.
+func (*fakeClock) in(d time.Duration) time.Time { return time.Unix(1000, 0).Add(d) }
+
+// streamedWorker moves count messages one by one, step apart on a fake clock,
+// then fails or succeeds as its script says, succeeding once it is done. It
+// stops the run when its call ends past stopAt.
+type streamedWorker struct {
+	clock  *fakeClock
+	count  int
+	step   time.Duration
+	script []bool
+	stopAt time.Time
+	stop   context.CancelFunc
+}
+
+func (w *streamedWorker) do(_ context.Context, moments *benchMoments) (int, error) {
+	ok := true
+	if len(w.script) > 0 {
+		ok, w.script = w.script[0], w.script[1:]
+	}
+	for range w.count {
+		w.clock.advance(w.step)
+		moments.moved()
+	}
+	if w.clock.now().After(w.stopAt) {
+		w.stop()
+	}
+	if !ok {
+		return 0, errors.New("scripted failure")
+	}
+	return w.count, nil
+}
+
+func (*streamedWorker) close() {}
+
+// TestRunWorkerCountsTheMessagesOfCallsLongerThanTheWindow has each call move
+// 100 messages over a second, more than the window [255 ms, 555 ms) holds, so
+// none finishes inside it, but the 30 messages that move inside it count, and
+// the result has no latencies.
+func TestRunWorkerCountsTheMessagesOfCallsLongerThanTheWindow(t *testing.T) {
+	clock := newFakeClock()
+	start, end := clock.in(255*time.Millisecond), clock.in(555*time.Millisecond)
+	cfg := benchConfig{duration: 300 * time.Millisecond, timelineMS: 100}
+	options := newWorkerOptions(cfg, start, end)
+	options.now = clock.now
+	sampler := newWireSampler(new(wireCounter), 1, start, end)
+	result := runWorker(t.Context(), &streamedWorker{clock: clock, count: 100, step: 10 * time.Millisecond, stopAt: end, stop: func() {}}, sampler, 0, start, end, options)
+
+	if len(result.latencies) != 0 || result.msgs != 30 || sampler.delivered[0].Load() != 100 {
+		t.Errorf("latencies, msgs, delivered = %v, %d, %d, want none, 30, 100", result.latencies, result.msgs, sampler.delivered[0].Load())
+	}
+	if want := []uint64{10, 10, 10}; !slices.Equal(result.timeline.msgs, want) {
+		t.Errorf("timeline = %v, want %v", result.timeline.msgs, want)
+	}
+
+	res, err := summarize(cfg, []workerResult{result}, wireSample{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Ops != 0 || res.Msgs != 30 || res.MsgsPerSec != 100 || res.LatencyUS != nil {
+		t.Errorf("ops, msgs, msgs/s, latency = %d, %d, %g, %v, want 0, 30, 100, none", res.Ops, res.Msgs, res.MsgsPerSec, res.LatencyUS)
+	}
+	var line strings.Builder
+	if err := res.write(&line); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(line.String(), "latency_us") {
+		t.Errorf("result line %s has latency_us, want none without a finished operation", line.String())
+	}
+}
+
+// TestRunWorkerCountsNoMessageOfAFailedCall has the first call move its 10
+// messages inside the window [0, 210 ms) and fail, and the second move 10
+// more and succeed, 200 ms in; the third moves its first after the window.
+func TestRunWorkerCountsNoMessageOfAFailedCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	clock := newFakeClock()
+	start, end := clock.in(0), clock.in(210*time.Millisecond)
+	w := &streamedWorker{clock: clock, count: 10, step: 10 * time.Millisecond, script: []bool{false, true}, stopAt: end, stop: cancel}
+	result := runWorker(ctx, w, newWireSampler(new(wireCounter), 1, start, end), 0, start, end, workerOptions{now: clock.now})
+
+	if result.errors != 1 || result.msgs != 10 || !slices.Equal(result.latencies, []time.Duration{100 * time.Millisecond}) {
+		t.Errorf("errors, msgs, latencies = %d, %d, %v, want 1, 10, [100ms]", result.errors, result.msgs, result.latencies)
+	}
+}
+
+// fakeEcho is an echo client whose server stream sends count echoes and whose
+// client stream answers with what it got, moving clock a millisecond for each
+// message.
+type fakeEcho struct {
+	echoClient
+	clock *fakeClock
+}
+
+func (c fakeEcho) ServerStream(_ context.Context, req *echopb.EchoRequest) (responseStream, error) {
+	return &fakeResponses{clock: c.clock, message: req.GetMessage(), left: int(req.GetCount())}, nil
+}
+
+func (c fakeEcho) ClientStream(context.Context) (requestStream, error) {
+	return &fakeRequests{clock: c.clock}, nil
+}
+
+type fakeResponses struct {
+	clock   *fakeClock
+	message string
+	left    int
+}
+
+func (s *fakeResponses) Recv() (*echopb.EchoResponse, error) {
+	if s.left == 0 {
+		return nil, io.EOF
+	}
+	s.left--
+	s.clock.advance(time.Millisecond)
+	return &echopb.EchoResponse{Message: s.message}, nil
+}
+
+type fakeRequests struct {
+	clock *fakeClock
+	got   strings.Builder
+	count uint32
+}
+
+func (s *fakeRequests) Send(req *echopb.EchoRequest) error {
+	s.clock.advance(time.Millisecond)
+	s.got.WriteString(req.GetMessage())
+	s.count++
+	return nil
+}
+
+func (s *fakeRequests) CloseAndRecv() (*echopb.EchoResponse, error) {
+	return &echopb.EchoResponse{Message: s.got.String(), Index: s.count}, nil
+}
+
+// TestStreamingWorkersNoteWhenEachMessageMoved checks that a server-stream
+// call notes each response as it is received, and a client-stream call each
+// request as it is sent.
+func TestStreamingWorkersNoteWhenEachMessageMoved(t *testing.T) {
+	for _, scenario := range []string{"server-stream", "client-stream"} {
+		t.Run(scenario, func(t *testing.T) {
+			clock := newFakeClock()
+			w := newWorker(t.Context(), fakeEcho{clock: clock}, benchConfig{scenario: scenario, messages: 3}, newBenchPayload("repeat", 8, 0))
+			var delivered atomic.Uint64
+			moments := &benchMoments{delivered: &delivered, now: clock.now}
+			msgs, err := w.do(t.Context(), moments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []time.Time{clock.in(time.Millisecond), clock.in(2 * time.Millisecond), clock.in(3 * time.Millisecond)}
+			if msgs != 3 || !slices.Equal(moments.times, want) || delivered.Load() != 3 {
+				t.Errorf("msgs, moments, delivered = %d, %v, %d, want 3, %v, 3", msgs, moments.times, delivered.Load(), want)
+			}
+		})
 	}
 }

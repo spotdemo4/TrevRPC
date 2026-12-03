@@ -104,13 +104,13 @@ class UnaryOperation(
 ) : Operation {
     private val request = request(message)
 
-    override suspend fun run(): Int {
+    override suspend fun run(moments: Moments): Int {
         expectLength(echo.unary(request), message)
         return 1
     }
 }
 
-/** `ServerStream {message, count}`, reading every response. */
+/** `ServerStream {message, count}`, reading every response, each of which moves when it arrives. */
 class ServerStreamOperation(
     private val echo: EchoCalls,
     private val message: String,
@@ -118,27 +118,37 @@ class ServerStreamOperation(
 ) : Operation {
     private val request = request(message, count)
 
-    override suspend fun run(): Int {
+    override suspend fun run(moments: Moments): Int {
         var received = 0
         echo.serverStream(request).collect { response ->
             expectLength(response, message)
             received++
+            moments.moved()
         }
         if (received != count) throw BenchException("received $received responses, want $count")
         return received
     }
 }
 
-/** `ClientStream` sending [count] requests, then reading the response. */
+/**
+ * `ClientStream` sending [count] requests, each of which moves when the call has taken it, then
+ * reading the response.
+ */
 class ClientStreamOperation(
     private val echo: EchoCalls,
     private val message: String,
     private val count: Int,
 ) : Operation {
     private val request = request(message)
-    private val requests = flow { repeat(count) { emit(request) } }
 
-    override suspend fun run(): Int {
+    override suspend fun run(moments: Moments): Int {
+        val requests =
+            flow {
+                repeat(count) {
+                    emit(request)
+                    moments.moved()
+                }
+            }
         val response = echo.clientStream(requests)
         val bytes = count.toLong() * message.length
         if (response.index != count || response.message.length.toLong() != bytes) {
@@ -192,7 +202,7 @@ class BidiOperation(
     private val request = request(message)
     private var call: OpenBidi? = null
 
-    override suspend fun run(): Int {
+    override suspend fun run(moments: Moments): Int {
         val open = call ?: OpenBidi(scope, bidi).also { call = it }
         try {
             open.requests.send(request)

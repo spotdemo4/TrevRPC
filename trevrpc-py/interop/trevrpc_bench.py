@@ -12,7 +12,8 @@
 Every worker is a task on one event loop, and the channels' connections run on it too, so the
 numbers measure one Python thread. It prints one JSON line and exits 0, or prints why it failed as
 the last line of stderr and exits 1: `could not connect: ...` when a channel did not connect, and
-`no operation completed in the ...` when no operation started and finished inside the window.
+`no operation completed in the ...` when no operation finished inside the window and no message
+moved there.
 """
 
 from __future__ import annotations
@@ -209,7 +210,7 @@ def new_payload(kind: str, size: int, worker: int) -> Payload:
 @dataclass
 class Timeline:
     """The messages delivered in each `bucket_us`-microsecond interval of the measured window,
-    counted when the operation that carried them completed, or a paced echo arrived in time."""
+    counted when they moved, or when a paced echo arrived in time."""
 
     start: float
     bucket_us: int
@@ -236,10 +237,18 @@ class Worker:
     lost: int = 0
     errors: int = 0
     delivered: int = 0
-    """Messages its operations delivered, or paced echoes that arrived in time, in the window or
-    not, for the wire sampler to read at the same instants as the bytes."""
+    """Messages that moved, or paced echoes that arrived in time, in the window or not, for the
+    wire sampler to read at the same instants as the bytes."""
     timeline: Timeline | None = None
     """The timeline the workers share, with --timeline-ms."""
+
+    def count(self, times: list[float], start: float, end: float) -> None:
+        """Counts the messages that moved at `times` inside the window [start, end)."""
+        for at in times:
+            if start <= at < end:
+                self.messages += 1
+                if self.timeline is not None:
+                    self.timeline.add(at, 1)
 
 
 @dataclass
@@ -340,9 +349,29 @@ class Clients:
     compressed: CompressedEchoClient
 
 
+class Moments:
+    """When each message of a worker's running operation moved: a stream's response when it was
+    received, a request when it was sent. An operation that carries one message, or learns how
+    many it delivered only when it ends, notes none, and its messages move when it finishes."""
+
+    __slots__ = ("_now", "_worker", "times")
+
+    def __init__(self, now: Callable[[], float], worker: Worker) -> None:
+        self._now = now
+        self._worker = worker
+        self.times: list[float] = []
+
+    def moved(self) -> None:
+        # Delivered before the time is read, so that a message that moves in the window is
+        # delivered before the end sample.
+        self._worker.delivered += 1
+        self.times.append(self._now())
+
+
 class Operation(Protocol):
-    async def run(self) -> int:
-        """Performs one operation and returns the messages it carried."""
+    async def run(self, moments: Moments) -> int:
+        """Performs one operation and returns the messages it carried, noting in `moments` when
+        each moved if it carried them one by one."""
         ...
 
     async def close(self) -> None: ...
@@ -368,7 +397,7 @@ class UnaryOperation:
     options: dict[str, Any]
     payload: Payload
 
-    async def run(self) -> int:
+    async def run(self, moments: Moments) -> int:
         message = self.payload.next()
         response = await self.call(self.request(message), **self.options)
         _check_size(message, response.message)
@@ -385,7 +414,7 @@ class ServerStreamOperation:
     payload: Payload
     count: int
 
-    async def run(self) -> int:
+    async def run(self, moments: Moments) -> int:
         message = self.payload.next()
         received = 0
         async with self.echo.server_stream(
@@ -394,6 +423,7 @@ class ServerStreamOperation:
             async for response in stream:
                 _check_size(message, response.message)
                 received += 1
+                moments.moved()
         if received != self.count:
             raise BenchError(f"received {received} responses, want {self.count}")
         return received
@@ -410,13 +440,14 @@ class ClientStreamOperation:
     payload: Payload
     count: int
 
-    async def run(self) -> int:
+    async def run(self, moments: Moments) -> int:
         sent = 0
         async with self.start(**self.options) as call:
             for _ in range(self.count):
                 message = self.payload.next()
                 sent += len(message)
                 await call.send(self.request(message))
+                moments.moved()
             response = await call.close_and_recv()
         if response.index != self.count or len(response.message) != sent:
             raise BenchError(
@@ -438,7 +469,7 @@ class BidiOperation:
     payload: Payload
     call: trevrpc.BidiStreamingCall[EchoRequest, EchoResponse] | None = None
 
-    async def run(self) -> int:
+    async def run(self, moments: Moments) -> int:
         if self.call is None:
             self.call = self.start(**self.options)
         message = self.payload.next()
@@ -470,7 +501,7 @@ class UnreliableServerStreamOperation:
     count: int
     missing: int = 0
 
-    async def run(self) -> int:
+    async def run(self, moments: Moments) -> int:
         received = 0
         async with self.client.bidi(**self.options) as call:
             await call.send(EchoRequest(message=self.message, count=self.count))
@@ -478,6 +509,7 @@ class UnreliableServerStreamOperation:
             while (response := await call.recv()) is not None:
                 _check_size(self.message, response.message)
                 received += 1
+                moments.moved()
         if received > self.count:
             raise BenchError(f"received {received} responses, want at most {self.count}")
         self.missing = self.count - received
@@ -501,7 +533,7 @@ class UnreliableClientStreamOperation:
     count: int
     missing: int = 0
 
-    async def run(self) -> int:
+    async def run(self, moments: Moments) -> int:
         async with self.client.bidi(**self.options) as call:
             request = EchoRequest(message=self.message)
             for _ in range(self.count):
@@ -544,8 +576,9 @@ def loop_clock() -> Clock:
 
 @dataclass
 class OperationLoop:
-    """Runs its operation back to back until the end of the window, counting only the operations
-    that start and finish inside it."""
+    """Runs its operation back to back until the end of the window. An operation counts when it
+    finishes inside the window, whenever it started; the messages of one that succeeds count
+    when they moved inside it, whenever it finished."""
 
     operation: Operation
     sampler: WireSampler | None
@@ -554,6 +587,7 @@ class OperationLoop:
     async def work(self, worker: Worker, start: float, end: float) -> None:
         clock = self.clock or loop_clock()
         operation = self.operation
+        moments = Moments(clock.now, worker)
         try:
             while True:
                 began = clock.now()
@@ -561,26 +595,30 @@ class OperationLoop:
                     self.sampler.observe(began)
                 if began >= end:
                     return
+                moments.times.clear()
                 try:
-                    messages = await operation.run()
+                    messages = await operation.run(moments)
                 except TrevRpcError, BenchError:
-                    finished = clock.now()
-                    if began >= start and finished <= end:
+                    if start <= clock.now() < end:
                         worker.errors += 1
                     await clock.sleep(ERROR_BACKOFF)
                     continue
-                # Before finished is read, so that an operation that ends in the window is
-                # delivered before the end sample.
-                worker.delivered += messages
+                if not moments.times:
+                    # Before finished is read, so that an operation that ends in the window is
+                    # delivered before the end sample.
+                    worker.delivered += messages
                 finished = clock.now()
-                if worker.timeline is not None:
-                    worker.timeline.add(finished, messages)
-                if began >= start and finished <= end:
+                if start <= finished < end:
                     worker.latencies.append(finished - began)
-                    worker.messages += messages
                     lost = getattr(operation, "lost", None)
                     if lost is not None:
                         worker.lost += lost()
+                if moments.times:
+                    worker.count(moments.times, start, end)
+                elif start <= finished < end:
+                    worker.messages += messages
+                    if worker.timeline is not None:
+                        worker.timeline.add(finished, messages)
         finally:
             await operation.close()
 
@@ -772,11 +810,11 @@ def percentile_us(ordered: list[float], p: float) -> float:
 def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str, object]:
     latencies = sorted(latency for worker in workers for latency in worker.latencies)
     errors = sum(worker.errors for worker in workers)
-    if not latencies:
+    messages = sum(worker.messages for worker in workers)
+    if not latencies and not messages:
         raise BenchError(
             f"no operation completed in the {config.duration:g}s measured window ({errors} failed)"
         )
-    messages = sum(worker.messages for worker in workers)
     result: dict[str, object] = {
         "scenario": config.scenario,
         "transport": transport,
@@ -792,16 +830,17 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         "ops_per_sec": len(latencies) / config.duration,
         "msgs_per_sec": messages / config.duration,
         "bytes_per_sec": messages / config.duration * config.size,
-        "latency_us": {
-            "p50": percentile_us(latencies, 0.50),
-            "p90": percentile_us(latencies, 0.90),
-            "p99": percentile_us(latencies, 0.99),
-            "p999": percentile_us(latencies, 0.999),
-        },
         "lost": sum(worker.lost for worker in workers),
         "payload": config.payload,
         "compression": config.compression,
     }
+    if latencies:
+        result["latency_us"] = {
+            "p50": percentile_us(latencies, 0.50),
+            "p90": percentile_us(latencies, 0.90),
+            "p99": percentile_us(latencies, 0.99),
+            "p999": percentile_us(latencies, 0.999),
+        }
     if config.scenario in PACED_SCENARIOS:
         result["rate"] = config.rate
     if config.scenario in VALIDATION_SCENARIOS:

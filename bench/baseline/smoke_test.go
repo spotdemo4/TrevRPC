@@ -446,8 +446,15 @@ func checkResult(t *testing.T, line []byte, transport, scenario string, concurre
 	if scenario == "server-stream" || scenario == "client-stream" {
 		perOp = 10
 	}
-	if ops == 0 || msgs != ops*perOp {
-		t.Errorf("ops = %v, msgs = %v, want msgs = ops x %v", ops, msgs, perOp)
+	// A stream's messages count when they move inside the window, and its
+	// call when it finishes there, so each worker's calls that straddle the
+	// window's start and its end move msgs up to a call's messages either way.
+	slack := 0.0
+	if perOp > 1 {
+		slack = float64(concurrency) * perOp
+	}
+	if ops == 0 || math.Abs(msgs-ops*perOp) > slack {
+		t.Errorf("ops = %v, msgs = %v, want msgs = ops x %v within %v", ops, msgs, perOp, slack)
 	}
 	if got, want := num("ops_per_sec"), ops/0.2; math.Abs(got-want) > 1e-6*want {
 		t.Errorf("ops_per_sec = %v, want %v", got, want)

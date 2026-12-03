@@ -45,8 +45,8 @@ runs `paced` and `unreliable-paced` once per rate in `--rates` (default 1000), a
 [validation scenarios](#validation) once per rule set in `--validations` (default `none`). It prints a summary
 table and writes one JSON object per run to `DIR/results.jsonl`; without
 `--out`, `DIR` is a new `trevrpc-bench.*` directory under `$TMPDIR`. A run fails
-when its client exits non-zero or reports errors. A run in which no operation completed inside
-the measured window, whether its calls failed or ran past the window, or whose client could not
+when its client exits non-zero or reports errors. A run in which no operation completed and no message moved inside
+the measured window, whether its calls failed or stalled, or whose client could not
 connect, runs again up to twice, since on a machine busy with other work a short window may not fit
 a single call, and over a lossy link one burst can hold a TCP handshake past a client's connect
 timeout; every bench client says `could not connect` when connecting fails. A cell that
@@ -251,12 +251,12 @@ one table per profile, and each JSON record carries the profile as `netem`.
   one the client does not recover from before the next outage, or the end of
   the window, counts as lasting until then. The JSON adds `recovery_ms` and
   every outage's as `recoveries_ms`.
-- Size streaming operations to the link. Only operations that finish inside
-  the measured window count, and with loss one connection carries far less:
-  at a 20 ms round trip and 1% loss, roughly 1 MB/s. The default 100
-  messages per call from 64 workers is 6.4 MB per round at 1 KiB, which
-  outlasts a 5 s window, so the run fails with no completed operations.
-  Lower `--messages` or raise `--duration`.
+- Size streaming operations to the link. With loss one connection carries
+  far less: at a 20 ms round trip and 1% loss, roughly 1 MB/s. The default
+  100 messages per call from 64 workers is 6.4 MB per round at 1 KiB, which
+  outlasts a 5 s window. The run still counts the messages that moved inside
+  it, but no call finishes there, so it reports `ops` 0 and no latency. Lower
+  `--messages` or raise `--duration` to measure whole calls.
 - Under loss, `unreliable-server-stream` and `unreliable-client-stream` lose
   far more than the link drops. Loss shrinks the congestion window, and a
   sender that blasts datagrams faster than the window allows has the excess
@@ -504,8 +504,17 @@ for the whole run.
   goroutine. Several measure what the server carries. It must not exceed
   `--concurrency`; the baseline takes only 1, and `run.py --connections`
   runs other counts on the TrevRPC transports only.
-- `--warmup` (default 1) seconds run before measuring; `--duration` (default 5) seconds are measured. Durations accept fractions. Only operations that
-  start and finish inside the measured window count.
+- `--warmup` (default 1) seconds run before measuring; `--duration` (default 5) seconds are measured. Durations accept fractions. An operation
+  counts (`ops`, its latency, `errors`, `lost`, `slow`) when it finishes inside the
+  measured window, whenever it started. A message counts in `msgs` when it moves inside
+  the window, whenever its operation started or finished, provided the operation
+  succeeds: a `server-stream` or `unreliable-server-stream` response when it is
+  received, a `client-stream` or `validation-client-stream` request when it is sent.
+  The messages of the other scenarios move when their operation finishes: a `unary`
+  call and a `bidi` round trip carry one, and an `unreliable-client-stream` call
+  learns how many it delivered only from its status. So a streaming call longer than
+  the window still counts what it moved there, as a worker's operations in lockstep
+  with other workers' do, all finishing together.
 - `--metadata-size` (default 0) adds one request metadata entry, `bench-pad`,
   with a value of that many bytes to every call, to measure the cost of
   per-call metadata such as a bearer token. The baseline sends it as gRPC
@@ -545,9 +554,8 @@ for the whole run.
 - `--timeline-ms` (default 0) turns on the `timeline`: with a positive value,
   the result counts the messages delivered in each interval of that many
   milliseconds of the measured window, so `run.py` can line them up against a
-  profile's outages. A message counts in the interval in which the operation
-  that carried it completed, whenever that operation started, and a paced
-  message in the one in which its echo arrived in time. `run.py` passes 50 for
+  profile's outages. A message counts in the interval in which it moved, as `msgs` counts it,
+  and a paced message in the one in which its echo arrived in time. `run.py` passes 50 for
   profiles with outages.
 - `--payload` (default `repeat`) is what `EchoRequest.message` holds: `repeat`
   is `size` times the letter `x`, the same in every request; `records` is a
@@ -641,14 +649,17 @@ non-zero if it could not connect or measure:
   `server-stream`, requests for `client-stream`, round trips for `bidi`,
   messages echoed in time for the paced scenarios.
 - `bytes_per_sec` is `msgs_per_sec × size`.
-- `latency_us` holds percentiles of whole-operation latency in microseconds;
-  for the paced scenarios, of each delivered message's round trip.
+- `latency_us` holds percentiles of whole-operation latency in microseconds,
+  of the operations that finished inside the window; for the paced scenarios, of
+  each delivered message's round trip. It is omitted when no operation finished
+  inside the window but messages moved there, as when every call is longer than
+  the window; `ops` is then 0.
 - `wire_bytes_per_msg` is the bytes the client's connection sent and received
   during the measured window (UDP payload for QUIC), divided by the messages
   of the same interval. The bytes are sampled at the start and the end of the
-  window, which a busy machine can delay, so the messages are those the
-  operations delivered between the same two samples, not `msgs`, unless no
-  message was, when `msgs` is the only count there is. For the paced
+  window, which a busy machine can delay, so the messages are those that moved
+  between the same two samples, whether or not their operation succeeded, not
+  `msgs`, unless none did, when `msgs` is the only count there is. For the paced
   scenarios, which count `msgs` by when each message was scheduled, they are
   the echoes that arrived in time between the samples, since a message sent
   before the end sample, by a worker behind its schedule or a stalled

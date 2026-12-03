@@ -116,22 +116,23 @@ type latencySummary struct {
 
 // benchResult is the JSON line described in bench/README.md.
 type benchResult struct {
-	Scenario        string         `json:"scenario"`
-	Transport       string         `json:"transport"`
-	Size            int            `json:"size"`
-	MetadataSize    int            `json:"metadata_size"`
-	Concurrency     int            `json:"concurrency"`
-	DurationS       float64        `json:"duration_s"`
-	Ops             uint64         `json:"ops"`
-	Msgs            uint64         `json:"msgs"`
-	Errors          uint64         `json:"errors"`
-	OpsPerSec       float64        `json:"ops_per_sec"`
-	MsgsPerSec      float64        `json:"msgs_per_sec"`
-	BytesPerSec     float64        `json:"bytes_per_sec"`
-	LatencyUS       latencySummary `json:"latency_us"`
-	WireBytesPerMsg *float64       `json:"wire_bytes_per_msg,omitempty"`
-	Payload         string         `json:"payload"`
-	Compression     string         `json:"compression"`
+	Scenario     string  `json:"scenario"`
+	Transport    string  `json:"transport"`
+	Size         int     `json:"size"`
+	MetadataSize int     `json:"metadata_size"`
+	Concurrency  int     `json:"concurrency"`
+	DurationS    float64 `json:"duration_s"`
+	Ops          uint64  `json:"ops"`
+	Msgs         uint64  `json:"msgs"`
+	Errors       uint64  `json:"errors"`
+	OpsPerSec    float64 `json:"ops_per_sec"`
+	MsgsPerSec   float64 `json:"msgs_per_sec"`
+	BytesPerSec  float64 `json:"bytes_per_sec"`
+	// LatencyUS is nil when no operation finished inside the window.
+	LatencyUS       *latencySummary `json:"latency_us,omitempty"`
+	WireBytesPerMsg *float64        `json:"wire_bytes_per_msg,omitempty"`
+	Payload         string          `json:"payload"`
+	Compression     string          `json:"compression"`
 	// Slow counts the measured operations slower than --slow-us, and is nil
 	// without it.
 	Slow *uint64 `json:"slow,omitempty"`
@@ -180,8 +181,10 @@ type workerOptions struct {
 	// workerResult.slow, or 0 to count none.
 	slowAfter time.Duration
 	// timeline counts the messages of every operation that succeeds, by the
-	// instant it ends, or is nil.
+	// instant each moved, or is nil.
 	timeline *timeline
+	// now reads the time, or is nil for time.Now.
+	now func() time.Time
 }
 
 // newWorkerOptions returns the options --slow-us and --timeline-ms ask for,
@@ -270,13 +273,12 @@ type wireSample struct {
 	bytes, msgs uint64
 }
 
-// wireSampler samples the connection's byte total and the workers' delivered
-// messages at the start and at the end of the measured window, so the bytes
-// are divided by the messages of the same interval. Whoever first sees a
-// boundary pass takes its sample: the main goroutine when its timer fires, or
-// a worker about to start an operation. A busy machine delays the timer, but
-// every operation the window measures starts after the start sample and ends
-// before the end sample.
+// wireSampler samples the connection's byte total and the messages that moved
+// at the start and at the end of the measured window, so the bytes are
+// divided by the messages of the same interval. Whoever first sees a boundary
+// pass takes its sample: the main goroutine when its timer fires, or a worker
+// about to start an operation. A busy machine delays the timer, but a message
+// counts as delivered once it has moved, by when its bytes have.
 type wireSampler struct {
 	counter                  *wireCounter
 	delivered                []atomic.Uint64
@@ -333,31 +335,35 @@ func sleepUntil(ctx context.Context, t time.Time) bool {
 }
 
 // runWorker runs operations back to back until the measured window ends. An
-// operation counts only if it starts at or after measureStart and finishes by
-// measureEnd. A failed operation counts as an error if it started inside the
-// window; failures during warmup are ignored. The first such error is kept.
-// The worker tells sampler, as worker index, when it starts an operation and
-// the messages of every operation that succeeds, in the window or not, and
-// counts them in options.timeline by the instant the operation ends.
+// operation counts, and a failed one as an error, when it finishes inside
+// [measureStart, measureEnd), whenever it started; failures that end during
+// the warmup are ignored. The first counted error is kept. The messages of an
+// operation that succeeds count when they moved inside the window, whenever
+// it finished, in the result and in options.timeline. The worker tells
+// sampler, as worker index, when it starts an operation and when each message
+// moves, in the window or not.
 func runWorker(ctx context.Context, w worker, sampler *wireSampler, index int, measureStart, measureEnd time.Time, options workerOptions) workerResult {
 	result := workerResult{timeline: options.timeline}
+	now := options.now
+	if now == nil {
+		now = time.Now
+	}
+	moments := &benchMoments{delivered: &sampler.delivered[index], now: now}
 	for {
-		opStart := time.Now()
+		opStart := now()
 		sampler.observe(opStart)
 		if !opStart.Before(measureEnd) || ctx.Err() != nil {
 			return result
 		}
-		msgs, err := w.do(ctx)
-		if err == nil {
+		moments.times = moments.times[:0]
+		msgs, err := w.do(ctx, moments)
+		if err == nil && len(moments.times) == 0 {
 			// Before opEnd is read, so that an operation that ends in the
 			// window is delivered before the end sample.
 			sampler.deliver(index, uint64(msgs))
 		}
-		opEnd := time.Now()
-		inWindow := !opStart.Before(measureStart)
-		if err == nil {
-			result.timeline.add(opEnd, msgs)
-		}
+		opEnd := now()
+		inWindow := !opEnd.Before(measureStart) && opEnd.Before(measureEnd)
 		if err != nil {
 			if inWindow {
 				if result.errors == 0 {
@@ -370,13 +376,23 @@ func runWorker(ctx context.Context, w worker, sampler *wireSampler, index int, m
 			}
 			continue
 		}
-		if inWindow && !opEnd.After(measureEnd) {
+		if inWindow {
 			latency := opEnd.Sub(opStart)
 			result.latencies = append(result.latencies, latency)
 			if options.slowAfter > 0 && latency > options.slowAfter {
 				result.slow++
 			}
+		}
+		if len(moments.times) > 0 {
+			for _, at := range moments.times {
+				if !at.Before(measureStart) && at.Before(measureEnd) {
+					result.msgs++
+					result.timeline.add(at, 1)
+				}
+			}
+		} else if inWindow {
 			result.msgs += uint64(msgs)
+			result.timeline.add(opEnd, msgs)
 		}
 	}
 }
@@ -391,8 +407,8 @@ func reportErrors(w io.Writer, results []workerResult) {
 	}
 }
 
-// errStarved is the error of a run in which no operation completed inside the
-// measured window and none failed: every call ran past it.
+// errStarved is the error of a run in which no operation completed and no
+// message moved inside the measured window, and none failed.
 var errStarved = errors.New("no operation completed inside the measured window")
 
 func summarize(cfg benchConfig, results []workerResult, wire wireSample) (benchResult, error) {
@@ -413,7 +429,7 @@ func summarize(cfg benchConfig, results []workerResult, wire wireSample) (benchR
 			}
 		}
 	}
-	if len(latencies) == 0 && errs == 0 {
+	if len(latencies) == 0 && msgs == 0 && errs == 0 {
 		return benchResult{}, errStarved
 	}
 	slices.Sort(latencies)
@@ -433,12 +449,14 @@ func summarize(cfg benchConfig, results []workerResult, wire wireSample) (benchR
 		Errors:       errs,
 		OpsPerSec:    float64(len(latencies)) / seconds,
 		MsgsPerSec:   float64(msgs) / seconds,
-		LatencyUS: latencySummary{
+	}
+	if len(latencies) > 0 {
+		res.LatencyUS = &latencySummary{
 			P50:  percentile(latencies, 0.50),
 			P90:  percentile(latencies, 0.90),
 			P99:  percentile(latencies, 0.99),
 			P999: percentile(latencies, 0.999),
-		},
+		}
 	}
 	res.BytesPerSec = res.MsgsPerSec * float64(cfg.size)
 	res.Timeline = timeline

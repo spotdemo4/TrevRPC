@@ -131,14 +131,15 @@ COMPRESSED_SCENARIOS = ("unary", "client-stream", "bidi")
 # Room on top of warmup and duration for connecting and draining, which for a browser includes
 # launching it again when it does not start in time.
 DEADLINE_SLACK = 80
-# How many more times a run that completed no operation in its measured window, or did not
-# connect, runs; see `Runner.run_once`. Keep it in step with the baseline smoke tests, the
-# trevrpc-interop bench tests, the Rust self-interop tests and the Erlang bench tests.
+# How many more times a run in which no operation completed and no message moved in its
+# measured window, or that did not connect, runs; see `Runner.run_once`. Keep it in step with the
+# baseline smoke tests, the trevrpc-interop bench tests, the Rust self-interop tests and the
+# Erlang bench tests.
 RETRIES = 2
 # What every bench client prints as its last line when no operation completed in its measured
-# window, whether its calls failed or ran past the window: the baselines report a window whose
-# every call failed as a result with no ops instead, and run_once retries both the same way, since
-# on a loaded machine one slow first call can fail as well as stall.
+# window and no message moved there, whether its calls failed or stalled: the baselines report a
+# window whose every call failed as a result with no ops instead, and run_once retries both the
+# same way, since on a loaded machine one slow first call can fail as well as stall.
 STARVED = "no operation completed"
 # What every bench client prints in its last line when it did not connect before its connect
 # timeout: over a lossy link, TCP backs off for seconds when a burst hits its handshake.
@@ -258,8 +259,9 @@ class Result:
     ops_per_sec: float
     msgs_per_sec: float
     bytes_per_sec: float
-    p50_us: float
-    p99_us: float
+    # None when no operation finished inside the window, only messages moved there.
+    p50_us: float | None
+    p99_us: float | None
     wire_bytes_per_msg: float | None
     netem: str | None
     record: dict[str, object]
@@ -305,8 +307,8 @@ class Result:
             str(math.floor(self.ops_per_sec)),
             str(math.floor(self.msgs_per_sec)),
             hundredths(self.bytes_per_sec / 1e6),
-            str(math.floor(self.p50_us)),
-            str(math.floor(self.p99_us)),
+            "-" if self.p50_us is None else str(math.floor(self.p50_us)),
+            "-" if self.p99_us is None else str(math.floor(self.p99_us)),
             "-" if self.wire_bytes_per_msg is None else str(math.floor(self.wire_bytes_per_msg)),
             hundredths(lost),
             "-" if late is None else hundredths(late),
@@ -384,10 +386,15 @@ def parse_result(
         record["netem"] = netem
     record.update(tags or {})
     record.update(cast(dict[str, object], value))
+    # A client leaves latency_us out when no operation finished inside the window, which only
+    # a run whose messages still moved there may report.
     latency = record.get("latency_us")
-    if not isinstance(latency, dict):
+    if "latency_us" not in record and record.get("ops") == 0:
+        percentiles = None
+    elif isinstance(latency, dict):
+        percentiles = cast(dict[str, object], latency)
+    else:
         raise ValueError("no valid 'latency_us'")
-    latency = cast(dict[str, object], latency)
     return Result(
         client=client,
         server=server,
@@ -407,8 +414,8 @@ def parse_result(
         ops_per_sec=number_field(record, "ops_per_sec"),
         msgs_per_sec=number_field(record, "msgs_per_sec"),
         bytes_per_sec=number_field(record, "bytes_per_sec"),
-        p50_us=number_field(latency, "p50"),
-        p99_us=number_field(latency, "p99"),
+        p50_us=None if percentiles is None else number_field(percentiles, "p50"),
+        p99_us=None if percentiles is None else number_field(percentiles, "p99"),
         wire_bytes_per_msg=(
             None
             if record.get("wire_bytes_per_msg") is None

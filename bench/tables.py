@@ -157,10 +157,10 @@ def browser_compression(cell: Cell) -> bool:
 
 ALL_COMPRESSIONS = ["none", "gzip", "zstd", "dictionary", "stream", "stream-dictionary"]
 
-# Loopback cells settle well inside half a second. Only operations that start and end inside the
-# window count, which undercounts by about an operation's length over the window: 3% for the
-# slowest loopback cells (80 ms calls) at 3 s. Runs of 2 s read those 5-6% low, and runs of 1 s
-# were noisy; 5 s measured the same as 3 s within the runs' spread.
+# Loopback cells settle well inside half a second. Runs of 1 s were noisy; 5 s measured the same as
+# 3 s within the runs' spread. (Before streaming messages counted as they moved, only operations
+# that started and ended inside the window counted, and 2 s runs read the slowest loopback cells,
+# with 80 ms calls, 5-6% low.)
 LOOPBACK = {"duration": 3.0, "warmup": 0.5}
 
 # How long the tables of impaired links measure each cell, after how much warmup: deep queues

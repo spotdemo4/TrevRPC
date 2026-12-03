@@ -10,7 +10,7 @@
 -export([run/1, bench/1]).
 
 -ifdef(TEST).
--export([paced_tally/5]).
+-export([config/1, loop/5, paced_tally/5, summarize/4]).
 -endif.
 
 -include("trevrpc_interop_bench.hrl").
@@ -82,8 +82,8 @@ run(Flags) ->
 
 %% @doc Runs the scenario the flags describe and returns the result line's
 %% fields, or why it measured nothing: `unconnected' if it could not connect,
-%% `unmeasured' if no operation completed inside the window, each with the
-%% message the client prints. Bad flags throw `{usage, Message}'.
+%% `unmeasured' if no operation completed and no message moved inside the
+%% window, each with the message the client prints. Bad flags throw `{usage, Message}'.
 -spec bench(#{string() => string()}) ->
     {ok, map()} | {error, {unconnected | unmeasured, unicode:chardata()}}.
 bench(Flags) ->
@@ -304,8 +304,13 @@ measure(Config, Channels) ->
 %% What one worker runs and measures.
 work(Config, Channel, Payload, Window) ->
     case paced(Config) of
-        true -> paced(Config, Channel, Payload, Window);
-        false -> loop(operation(Config, Channel, Window), init(Config, Payload), Window, #tally{})
+        true ->
+            paced(Config, Channel, Payload, Window);
+        false ->
+            loop(operation(Config, Channel, Window), init(Config, Payload), Window, #tally{}, #{
+                now => fun() -> erlang:monotonic_time(nanosecond) end,
+                sleep => fun timer:sleep/1
+            })
     end.
 
 %% A worker's state between operations: its payload, the fixed message of
@@ -316,46 +321,71 @@ init(#config{scenario = "unreliable-" ++ _}, Payload) ->
 init(_Config, Payload) ->
     #{payload => Payload, call => undefined}.
 
-%% Runs the operation back to back until the window ends, counting only the
-%% operations that start and finish within it, except for the timeline, which
-%% counts the messages of every operation that finished within the window.
-loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally) ->
-    Began = erlang:monotonic_time(nanosecond),
+%% Runs the operation back to back until the window ends. An operation counts
+%% when it finishes inside the window, whenever it started; the messages of
+%% one that succeeds count when they moved inside it, whenever it finished.
+%% `Clock' reads the monotonic time in nanoseconds (`now') and sleeps for
+%% milliseconds (`sleep').
+loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally, Clock) ->
+    #{now := Now, sleep := Sleep} = Clock,
+    Began = Now(),
     case Began >= End of
         true ->
             close(State),
             Tally;
         false ->
             Result = Operation(State),
-            Finished = erlang:monotonic_time(nanosecond),
-            Inside = Began >= Start andalso Finished =< End,
+            Finished = Now(),
+            Inside = Finished >= Start andalso Finished < End,
             case Result of
-                {ok, Messages, Lost, Next} when Inside ->
-                    Latency = Finished - Began,
-                    Counted = Tally#tally{
-                        latencies = [Latency | Tally#tally.latencies],
-                        messages = Tally#tally.messages + Messages,
-                        lost = Tally#tally.lost + Lost
-                    },
-                    loop(
-                        Operation,
-                        Next,
-                        Window,
-                        timeline(Window, Finished, Messages, slow(Window, Latency, Counted))
-                    );
-                {ok, Messages, _Lost, Next} ->
-                    loop(Operation, Next, Window, timeline(Window, Finished, Messages, Tally));
+                {ok, Messages, Lost, Moments, Next} ->
+                    Finishing =
+                        case Inside of
+                            true ->
+                                Latency = Finished - Began,
+                                slow(Window, Latency, Tally#tally{
+                                    latencies = [Latency | Tally#tally.latencies],
+                                    lost = Tally#tally.lost + Lost
+                                });
+                            false ->
+                                Tally
+                        end,
+                    Moved =
+                        case Moments of
+                            [] when Inside ->
+                                timeline(Window, Finished, Messages, Finishing#tally{
+                                    messages = Finishing#tally.messages + Messages
+                                });
+                            [] ->
+                                Finishing;
+                            _ ->
+                                moved(Window, Moments, Finishing)
+                        end,
+                    loop(Operation, Next, Window, Moved, Clock);
                 {error, Next} ->
-                    timer:sleep(?ERROR_BACKOFF_MS),
+                    Sleep(?ERROR_BACKOFF_MS),
                     Errors =
                         Tally#tally.errors +
                             case Inside of
                                 true -> 1;
                                 false -> 0
                             end,
-                    loop(Operation, Next, Window, Tally#tally{errors = Errors})
+                    loop(Operation, Next, Window, Tally#tally{errors = Errors}, Clock)
             end
     end.
+
+%% Counts the messages that moved at `Moments' inside the window.
+moved(#window{start = Start, 'end' = End} = Window, Moments, Tally) ->
+    lists:foldl(
+        fun
+            (At, #tally{messages = Messages} = Acc) when At >= Start, At < End ->
+                timeline(Window, At, 1, Acc#tally{messages = Messages + 1});
+            (_At, Acc) ->
+                Acc
+        end,
+        Tally,
+        Moments
+    ).
 
 %% Counts a counted latency that exceeds --slow-us.
 slow(#window{slow_ns = Limit}, Latency, #tally{slow = Slow} = Tally) when
@@ -396,7 +426,11 @@ pad(Size) ->
 
 %% The operation of each scenario of bench/README.md: a function of the
 %% worker's state that returns the application messages it carried and lost,
-%% and the next state.
+%% when each moved, and the next state. A stream notes the monotonic time of
+%% each message it carried one by one: a response when it was received, a
+%% request when its send returned. An operation that carries one message, or
+%% learns how many it delivered only when it ends, notes none, and its
+%% messages move when it finishes.
 operation(#config{scenario = "unary"} = Config, Channel, Window) ->
     Service = service(Config),
     unary(fun Service:unary/3, fun echo_request/1, Config, Channel, Window);
@@ -410,10 +444,12 @@ operation(#config{scenario = "server-stream", messages = Count} = Config, Channe
         Request = #{message => Message, count => Count},
         case ?ECHO:server_stream(Channel, Request, Options) of
             {ok, Call} ->
-                Received = finish(Call, receive_all(Call, byte_size(Message), 0)),
+                Received = finish(Call, receive_all(Call, byte_size(Message), 0, [])),
                 case Received of
-                    {ok, Count, _Trailers} -> {ok, Count, 0, State#{payload := Next}};
-                    _ -> {error, State#{payload := Next}}
+                    {ok, Count, Moments, _Trailers} ->
+                        {ok, Count, 0, Moments, State#{payload := Next}};
+                    _ ->
+                        {error, State#{payload := Next}}
                 end;
             {error, _} ->
                 {error, State#{payload := Next}}
@@ -439,7 +475,7 @@ operation(#config{scenario = "bidi"} = Config, Channel, Window) ->
                 end,
             ok ?= trevrpc_client:send(Call, #{message => Message}),
             {ok, #{message := <<_:Sent/binary>>}} ?= trevrpc_client:recv(Call),
-            {ok, 1, 0, State#{payload := Next, call := Call}}
+            {ok, 1, 0, [], State#{payload := Next, call := Call}}
         else
             _ ->
                 close(State),
@@ -459,15 +495,15 @@ operation(
                         maybe
                             ok ?= trevrpc_client:send(Call, #{message => Message, count => Count}),
                             ok ?= trevrpc_client:close_send(Call),
-                            receive_all(Call, byte_size(Message), 0)
+                            receive_all(Call, byte_size(Message), 0, [])
                         end
                     );
                 Error ->
                     Error
             end,
         case Result of
-            {ok, Received, _Trailers} when Received =< Count ->
-                {ok, Received, Count - Received, State};
+            {ok, Received, Moments, _Trailers} when Received =< Count ->
+                {ok, Received, Count - Received, Moments, State};
             _ ->
                 {error, State}
         end
@@ -485,7 +521,7 @@ operation(
                         maybe
                             ok ?= send_n(Call, #{message => Message}, Count),
                             ok ?= trevrpc_client:close_send(Call),
-                            {ok, 0, Trailers} ?= receive_all(Call, byte_size(Message), 0),
+                            {ok, 0, [], Trailers} ?= receive_all(Call, byte_size(Message), 0, []),
                             received(Trailers)
                         end
                     );
@@ -493,7 +529,7 @@ operation(
                     Error
             end,
         case Result of
-            {ok, Received} when Received =< Count -> {ok, Received, Count - Received, State};
+            {ok, Received} when Received =< Count -> {ok, Received, Count - Received, [], State};
             _ -> {error, State}
         end
     end.
@@ -506,7 +542,7 @@ unary(Unary, Request, Config, Channel, Window) ->
         {Message, Next} = trevrpc_interop_payload:next(Payload),
         Sent = byte_size(Message),
         case Unary(Channel, Request(Message), Options) of
-            {ok, #{message := <<_:Sent/binary>>}, _} -> {ok, 1, 0, State#{payload := Next}};
+            {ok, #{message := <<_:Sent/binary>>}, _} -> {ok, 1, 0, [], State#{payload := Next}};
             _ -> {error, State#{payload := Next}}
         end
     end.
@@ -519,7 +555,7 @@ client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window
     fun(#{payload := Payload} = State) ->
         case Open(Channel, Options) of
             {ok, Call} ->
-                {Sent, Next} = send_payloads(Call, Request, Payload, Count, 0),
+                {Sent, Moments, Next} = send_payloads(Call, Request, Payload, Count, 0, []),
                 Result = finish(
                     Call,
                     case Sent of
@@ -529,7 +565,7 @@ client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window
                 ),
                 case Result of
                     {ok, #{index := Count, message := Echo}} when byte_size(Echo) =:= Sent ->
-                        {ok, Count, 0, State#{payload := Next}};
+                        {ok, Count, 0, Moments, State#{payload := Next}};
                     _ ->
                         {error, State#{payload := Next}}
                 end;
@@ -577,23 +613,33 @@ finish(Call, Result) ->
     trevrpc_client:cancel(Call),
     Result.
 
-%% Reads responses of `Size' bytes until the call ends.
-receive_all(Call, Size, Received) ->
+%% Reads responses of `Size' bytes until the call ends, noting when each
+%% arrived.
+receive_all(Call, Size, Received, Moments) ->
     case trevrpc_client:recv(Call) of
-        {ok, #{message := <<_:Size/binary>>}} -> receive_all(Call, Size, Received + 1);
-        {eof, Trailers} -> {ok, Received, Trailers};
-        Other -> Other
+        {ok, #{message := <<_:Size/binary>>}} ->
+            At = erlang:monotonic_time(nanosecond),
+            receive_all(Call, Size, Received + 1, [At | Moments]);
+        {eof, Trailers} ->
+            {ok, Received, Moments, Trailers};
+        Other ->
+            Other
     end.
 
-%% Sends `Count' requests, each with the payload's next message, and
-%% returns how many bytes they carried, or `error'.
-send_payloads(_Call, _Request, Payload, 0, Sent) ->
-    {Sent, Payload};
-send_payloads(Call, Request, Payload, Count, Sent) ->
+%% Sends `Count' requests, each with the payload's next message, noting when
+%% each send returned, and returns how many bytes they carried, or `error'.
+send_payloads(_Call, _Request, Payload, 0, Sent, Moments) ->
+    {Sent, Moments, Payload};
+send_payloads(Call, Request, Payload, Count, Sent, Moments) ->
     {Message, Next} = trevrpc_interop_payload:next(Payload),
     case trevrpc_client:send(Call, Request(Message)) of
-        ok -> send_payloads(Call, Request, Next, Count - 1, Sent + byte_size(Message));
-        {error, _} -> {error, Next}
+        ok ->
+            At = erlang:monotonic_time(nanosecond),
+            send_payloads(
+                Call, Request, Next, Count - 1, Sent + byte_size(Message), [At | Moments]
+            );
+        {error, _} ->
+            {error, Moments, Next}
     end.
 
 send_n(_Call, _Request, 0) ->
@@ -842,8 +888,8 @@ summarize(Config, Window, Transport, Tallies) ->
     Lost = lists:sum([T#tally.lost || T <- Tallies]),
     Errors = lists:sum([T#tally.errors || T <- Tallies]),
     Seconds = Config#config.duration,
-    case length(Latencies) of
-        0 ->
+    case {length(Latencies), Messages} of
+        {0, 0} ->
             {error,
                 {unmeasured,
                     io_lib:format(
@@ -851,9 +897,8 @@ summarize(Config, Window, Transport, Tallies) ->
                             float_to_list(Seconds, [short]), Errors
                         ]
                     )}};
-        Ops ->
-            Sorted = list_to_tuple(Latencies),
-            Result = #{
+        {Ops, _} ->
+            Fields = #{
                 scenario => list_to_binary(Config#config.scenario),
                 transport =>
                     case Transport of
@@ -873,15 +918,26 @@ summarize(Config, Window, Transport, Tallies) ->
                 ops_per_sec => Ops / Seconds,
                 msgs_per_sec => Messages / Seconds,
                 bytes_per_sec => Messages / Seconds * Config#config.size,
-                latency_us => #{
-                    p50 => percentile_us(Sorted, 0.50),
-                    p90 => percentile_us(Sorted, 0.90),
-                    p99 => percentile_us(Sorted, 0.99),
-                    p999 => percentile_us(Sorted, 0.999)
-                },
                 payload => atom_to_binary(Config#config.payload),
                 compression => list_to_binary(Config#config.compression)
             },
+            %% Without an operation that finished inside the window there is
+            %% no latency, only the messages that moved there.
+            Result =
+                case Ops of
+                    0 ->
+                        Fields;
+                    _ ->
+                        Sorted = list_to_tuple(Latencies),
+                        Fields#{
+                            latency_us => #{
+                                p50 => percentile_us(Sorted, 0.50),
+                                p90 => percentile_us(Sorted, 0.90),
+                                p99 => percentile_us(Sorted, 0.99),
+                                p999 => percentile_us(Sorted, 0.999)
+                            }
+                        }
+                end,
             Paced =
                 case paced(Config) of
                     true -> Result#{rate => Config#config.rate};

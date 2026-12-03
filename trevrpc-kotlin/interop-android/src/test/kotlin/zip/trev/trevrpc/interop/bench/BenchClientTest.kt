@@ -58,7 +58,7 @@ private class Scripted(
     var runs = 0
     var closed = false
 
-    override suspend fun run(): Int {
+    override suspend fun run(moments: Moments): Int {
         val duration = durations[minOf(runs++, durations.size - 1)]
         delay(kotlin.math.abs(duration))
         if (duration < 0) throw unavailable()
@@ -67,6 +67,28 @@ private class Scripted(
 
     override suspend fun close() {
         closed = true
+    }
+}
+
+/**
+ * An operation that moves [count] messages one by one, [step] milliseconds apart, then fails where
+ * [failures] says, or succeeds.
+ */
+private class Streamed(
+    private val count: Int,
+    private val step: Long,
+    private val failures: List<Boolean> = emptyList(),
+) : Operation {
+    private var runs = 0
+
+    override suspend fun run(moments: Moments): Int {
+        val fails = failures.getOrElse(runs++) { false }
+        repeat(count) {
+            delay(step)
+            moments.moved()
+        }
+        if (fails) throw unavailable()
+        return count
     }
 }
 
@@ -136,12 +158,12 @@ class BenchConfigTest {
 
 class OperationLoopTest {
     @Test
-    fun countsOnlyOperationsInsideTheWindow() =
+    fun countsTheOperationsThatFinishInsideTheWindow() =
         runTest {
             val clock = clock()
-            // Operations of 30 ms from 0: those from 30 to 90 and 90 to 120 fit in [20, 120], the
-            // ones that start at 0 and 120 do not.
-            val window = Window(20 * MS, 120 * MS)
+            // Operations of 30 ms from 0 finish at 30, 60, 90 and 120. The first three finish in
+            // [20, 110), the first although it started before the window; the last after its end.
+            val window = Window(20 * MS, 110 * MS)
             val tally = Tally(window)
             val operation = Scripted(listOf(30), messages = 2)
 
@@ -175,14 +197,51 @@ class OperationLoopTest {
             val window = Window(0, 100 * MS)
             val operation =
                 object : Operation {
-                    override suspend fun run(): Int = throw IllegalStateException("bug")
+                    override suspend fun run(moments: Moments): Int = throw IllegalStateException("bug")
                 }
 
             assertThrows<IllegalStateException> { OperationLoop(operation, clock()).work(Tally(window), window) }
         }
 
     @Test
-    fun timelineCountsMessagesWhereTheirOperationCompleted() =
+    fun countsTheMessagesOfOperationsLongerThanTheWindowAsTheyMove() =
+        runTest {
+            val clock = clock()
+            // Each operation moves 100 messages over a second, more than the window [255, 555)
+            // holds, so none finishes inside it, but the 30 messages that move inside it count.
+            val window = Window(255 * MS, 555 * MS, timelineMillis = 100)
+            val tally = Tally(window)
+
+            OperationLoop(Streamed(100, 10), clock).work(tally, window)
+
+            assertEquals(0, tally.latencies.size)
+            assertEquals(30, tally.messages)
+            assertEquals(listOf(10L, 10L, 10L), tally.timeline.toList())
+            val config = BenchConfig(scenario = "server-stream", transport = "http3", durationSeconds = 0.3)
+            val json = summarize(config, Measured(window, listOf(tally)), 0)
+            assertTrue(json.contains(""""ops":0,"msgs":30,"""), json)
+            assertTrue(!json.contains("latency_us"), json)
+        }
+
+    @Test
+    fun messagesOfAFailedOperationDoNotCount() =
+        runTest {
+            val clock = clock()
+            // The first operation moves its 10 messages inside the window [0, 210) and fails; the
+            // second moves 10 more and succeeds, after the 1 ms backoff, at 201 ms; the third moves
+            // its first after the window.
+            val window = Window(0, 210 * MS)
+            val tally = Tally(window)
+
+            OperationLoop(Streamed(10, 10, listOf(true, false)), clock).work(tally, window)
+
+            assertEquals(1, tally.errors)
+            assertEquals(listOf(100 * MS), tally.latencies.toLongArray().toList())
+            assertEquals(10, tally.messages)
+        }
+
+    @Test
+    fun timelineCountsMessagesWhereTheirOperationFinished() =
         runTest {
             val clock = clock()
             val window = Window(0, 100 * MS, timelineMillis = 40)
@@ -190,7 +249,7 @@ class OperationLoopTest {
 
             OperationLoop(Scripted(listOf(30), messages = 1), clock).work(tally, window)
 
-            // Completed at 30, 60, 90 and 120: the last after the window.
+            // Finished at 30, 60, 90 and 120: the last after the window.
             assertEquals(3, window.buckets)
             assertEquals(listOf(1L, 1L, 1L), tally.timeline.toList())
         }
@@ -218,15 +277,15 @@ class MeasureTest {
             val measured = measure(config, workloads, clock)
             val json = summarize(config, measured, clock.unixMicros(measured.window.start))
 
-            // In [50, 150] ms: ten 10 ms calls from 50, and four 20 ms calls from 60. The timeline
-            // also counts the calls that completed at 50 and 60 but started before the window.
+            // Finishing in [50, 150) ms: ten 10 ms calls, at 50 to 140, and five 20 ms calls, at 60
+            // to 140, including those that started before the window.
             assertEquals(
                 """{"scenario":"unary","transport":"http3","size":1024,"metadata_size":0,""" +
                     """"metadata_scope":"call","concurrency":2,"connections":1,"duration_s":0.1,""" +
-                    """"ops":14,"msgs":14,"errors":0,"ops_per_sec":140.0,"msgs_per_sec":140.0,""" +
-                    """"bytes_per_sec":143360.0,"latency_us":{"p50":10000.0,"p90":20000.0,""" +
+                    """"ops":15,"msgs":15,"errors":0,"ops_per_sec":150.0,"msgs_per_sec":150.0,""" +
+                    """"bytes_per_sec":153600.0,"latency_us":{"p50":10000.0,"p90":20000.0,""" +
                     """"p99":20000.0,"p999":20000.0},"lost":0,"payload":"repeat","compression":"none",""" +
-                    """"slow":4,"timeline":{"start_unix_us":1790000000050000,"bucket_ms":50,""" +
+                    """"slow":5,"timeline":{"start_unix_us":1790000000050000,"bucket_ms":50,""" +
                     """"msgs":[7,8]}}""",
                 json,
             )
@@ -295,9 +354,37 @@ class ScenariosTest {
                 }
             val error =
                 assertThrows<BenchException> {
-                    ServerStreamOperation(short, "x", 3).run()
+                    ServerStreamOperation(short, "x", 3).run(Moments(clock))
                 }
             assertEquals("received 2 responses, want 3", error.message)
+        }
+
+    @Test
+    fun streamingOperationsNoteWhenEachMessageMoved() =
+        runTest {
+            val clock = clock()
+            // Each response arrives 10 ms after the last, and the call takes each request 10 ms
+            // after the last.
+            val echo =
+                object : FakeEcho() {
+                    override suspend fun clientStream(requests: Flow<EchoRequest>): EchoResponse =
+                        super.clientStream(
+                            requests.map {
+                                delay(10)
+                                it
+                            },
+                        )
+                }
+            for (operation in listOf(ServerStreamOperation(echo, "x", 3), ClientStreamOperation(echo, "x", 3))) {
+                val start = clock.nanoTime()
+                val moments = Moments(clock)
+                assertEquals(3, operation.run(moments))
+                assertEquals(
+                    listOf(10 * MS, 20 * MS, 30 * MS),
+                    moments.times.toLongArray().map { it - start },
+                    operation::class.simpleName,
+                )
+            }
         }
 
     @Test
@@ -316,17 +403,20 @@ class ScenariosTest {
                     echo(it)
                 }
             }
+            val moments = Moments(clock())
             coroutineScope {
                 val operation = BidiOperation(bidi, "xyz", this)
-                assertEquals(1, operation.run())
-                assertEquals(1, operation.run())
+                assertEquals(1, operation.run(moments))
+                assertEquals(1, operation.run(moments))
                 assertEquals(1, opened)
                 failNext = true
-                assertThrows<TrevRpcException> { operation.run() }
-                assertEquals(1, operation.run())
+                assertThrows<TrevRpcException> { operation.run(moments) }
+                assertEquals(1, operation.run(moments))
                 assertEquals(2, opened)
                 operation.close()
             }
+            // A round trip carries one message, which moves when the operation finishes.
+            assertEquals(0, moments.times.size)
         }
 
     @Test
