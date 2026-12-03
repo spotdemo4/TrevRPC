@@ -59,6 +59,20 @@ in
     postCheck = "";
   };
 
+  autocert-lint = {
+    src = packages.trevrpc-erlang-autocert;
+    packages = [
+      erlfmt
+      pkgs.gleam
+    ];
+    script = ''
+      erlfmt --check src/*.erl test/*.erl
+      gleam format --check src test
+    '';
+    # The package's dialyzer run, which needs what its tests built.
+    postCheck = "";
+  };
+
   protovalidate-lint = {
     src = packages.trevrpc-erlang-protovalidate;
     packages = [

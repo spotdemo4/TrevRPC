@@ -323,6 +323,7 @@
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
             trevrpc-erlang-otel = pkgs.callPackage ./trevrpc-erlang/opentelemetry { };
+            trevrpc-erlang-autocert = pkgs.callPackage ./trevrpc-erlang/autocert { };
             trevrpc-erlang-protovalidate = pkgs.callPackage ./trevrpc-erlang/protovalidate {
               inherit (self.packages.${system}) trevrpc-erlang;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;

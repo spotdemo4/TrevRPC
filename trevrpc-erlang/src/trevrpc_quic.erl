@@ -17,6 +17,7 @@
     resolve/3,
     static_credentials/1,
     pem_certificate/2,
+    certificate/1,
     read_certificates/1,
     stream_window/1,
     connection_window/2,
@@ -154,13 +155,10 @@ supervise(Caller, Resolver, Hello) ->
 
 run_resolver(Resolver, Hello) ->
     try Resolver(Hello) of
-        {ok, #{cert := Cert, key := Key} = Certificate} = Result when is_binary(Cert) ->
-            Chain = maps:get(cert_chain, Certificate, []),
-            case
-                is_private_key(Key) andalso is_list(Chain) andalso lists:all(fun is_binary/1, Chain)
-            of
-                true -> {ok, #{cert => Cert, key => Key, cert_chain => Chain}};
-                false -> invalid_certificate(Result)
+        {ok, Term} = Result ->
+            case certificate(Term) of
+                {ok, Certificate} -> {ok, Certificate};
+                error -> invalid_certificate(Result)
             end;
         {error, Reason} ->
             {error, Reason};
@@ -173,6 +171,19 @@ run_resolver(Resolver, Hello) ->
             ),
             {error, certificate_panic}
     end.
+
+%% @doc `Term' as a certificate a handshake can present: a map with the DER
+%% certificate `cert', its decoded private key `key', and the DER
+%% certificates of its chain, `cert_chain', if it has one.
+-spec certificate(term()) -> {ok, certificate()} | error.
+certificate(#{cert := Cert, key := Key} = Term) when is_binary(Cert) ->
+    Chain = maps:get(cert_chain, Term, []),
+    case is_private_key(Key) andalso is_list(Chain) andalso lists:all(fun is_binary/1, Chain) of
+        true -> {ok, #{cert => Cert, key => Key, cert_chain => Chain}};
+        false -> error
+    end;
+certificate(_Term) ->
+    error.
 
 %% A decoded private key, such as an `#'ECPrivateKey'{}': one that encodes,
 %% as the TCP listener encodes it for ssl.

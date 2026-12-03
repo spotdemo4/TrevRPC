@@ -2,6 +2,7 @@
 //// whose networks block UDP, and optionally the HTTP that TrevRPC does not
 //// claim, such as a web application's pages, from the same port.
 
+import gleam/dynamic.{type Dynamic}
 import gleam/option.{type Option, None, Some}
 import trevrpc/dev_certificate.{type DevelopmentCertificate}
 import trevrpc/handler.{type Call}
@@ -138,6 +139,15 @@ pub type Certificate
 pub fn certificate_from_pem(
   cert: String,
   key: String,
+) -> Result(Certificate, String)
+
+/// A certificate from an Erlang map of the DER certificate `cert`, its
+/// decoded private key `key` and the DER certificates of its chain,
+/// `cert_chain`, if it has one: what an Erlang certificate source gives,
+/// such as the `autocert` package's manager.
+@external(erlang, "trevrpc_gleam_ffi", "certificate_from_dynamic")
+pub fn certificate_from_dynamic(
+  certificate: Dynamic,
 ) -> Result(Certificate, String)
 
 pub type Config {

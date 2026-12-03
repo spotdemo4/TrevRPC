@@ -41,7 +41,8 @@ jobs:
       # didn't change, on the version it is already released at. trevrpc_opentelemetry, which only
       # has gleam.toml, and trevrpc_protovalidate, whose Gleam module makes flake-release choose
       # gleam publish over rebar3 too, go out after trevrpc, which their path dependencies become
-      # Hex requirements on.
+      # Hex requirements on. autocert, which only has gleam.toml and depends on none of them, goes
+      # out with gleam publish too.
       - name: Release to Forgejo and hex.pm
         run: flake-release
         env:
@@ -55,6 +56,7 @@ jobs:
             packages.x86_64-linux.trevrpc-erlang
             packages.x86_64-linux.trevrpc-erlang-otel
             packages.x86_64-linux.trevrpc-erlang-protovalidate
+            packages.x86_64-linux.trevrpc-erlang-autocert
 
   go:
     # zizmor: ignore[excessive-permissions]

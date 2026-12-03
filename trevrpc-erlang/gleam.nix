@@ -43,6 +43,7 @@ mkGleamPackage (finalAttrs: {
           ./protoc-gen-trevrpc-elixir
           ./opentelemetry
           ./protovalidate
+          ./autocert
         ]
       ))
     ];

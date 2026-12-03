@@ -9,7 +9,7 @@
 -export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
--export([certificate_from_pem/2]).
+-export([certificate_from_pem/2, certificate_from_dynamic/1]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
 -export([http_reply/4, http_stream_reply/3, http_stream_body/3]).
@@ -390,6 +390,13 @@ resolver(Resolve) ->
             {ok, Certificate} -> {ok, Certificate};
             {error, nil} -> {error, no_certificate}
         end
+    end.
+
+-spec certificate_from_dynamic(term()) -> {ok, trevrpc_quic:certificate()} | {error, binary()}.
+certificate_from_dynamic(Term) ->
+    case trevrpc_quic:certificate(Term) of
+        {ok, Certificate} -> {ok, Certificate};
+        error -> {error, <<"not a certificate with its key">>}
     end.
 
 -spec certificate_from_pem(binary(), binary()) ->

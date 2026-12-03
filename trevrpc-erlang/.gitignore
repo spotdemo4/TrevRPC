@@ -19,6 +19,9 @@ rebar3.crashdump
 # What the OpenTelemetry package's Gleam build writes.
 /opentelemetry/build/
 
+# What the autocert package's Gleam build writes.
+/autocert/build/
+
 # What the protovalidate package's rebar3 and Gleam builds write.
 /protovalidate/_build/
 /protovalidate/build/

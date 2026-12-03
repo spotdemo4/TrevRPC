@@ -51,14 +51,15 @@ in
           ./_checkouts
           ./qmux/default.nix
           (lib.fileset.maybeMissing ./qmux/_build)
-          # the interop executable, the protoc plugins and the OpenTelemetry and protovalidate
-          # packages, packages of their own
+          # the interop executable, the protoc plugins and the OpenTelemetry, protovalidate and
+          # autocert packages, packages of their own
           ./interop
           ./protoc-gen-trevrpc-erlang
           ./protoc-gen-trevrpc-gleam
           ./protoc-gen-trevrpc-elixir
           ./opentelemetry
           ./protovalidate
+          ./autocert
         ]
       ))
     ];

@@ -181,6 +181,11 @@ fn write_temporary(contents: String) -> #(String, String)
 @external(erlang, "trevrpc_test_ffi", "read_text")
 fn read_text(path: String) -> String
 
+/// A self-signed certificate for localhost and its key, as an Erlang map,
+/// and the certificate's PEM.
+@external(erlang, "trevrpc_test_ffi", "certificate_map")
+fn certificate_map() -> #(Dynamic, String)
+
 @external(erlang, "trevrpc_test_ffi", "sleep")
 fn sleep(milliseconds: Int) -> Nil
 
@@ -1637,5 +1642,38 @@ pub fn certificate_resolver_errors_test() {
     ),
   )
   |> should.equal(Error("{invalid_option,acme_tls_alpn}"))
+  remove(dir)
+}
+
+/// A certificate from an Erlang source, such as the autocert package's,
+/// serves handshakes as one from PEM does.
+pub fn certificate_from_dynamic_test() {
+  let #(map, pem) = certificate_map()
+  let assert Ok(certificate) = server.certificate_from_dynamic(map)
+  server.certificate_from_dynamic(dynamic.string("not a certificate"))
+  |> should.equal(Error("not a certificate with its key"))
+  let #(ca_file, dir) = write_temporary(pem)
+  let routes = greeter_trevrpc.routes(handlers())
+  let assert Ok(srv) =
+    server.start(
+      server.Config(
+        ..server.config(0, "", "", routes),
+        certificate: Some(fn(_) { Ok(certificate) }),
+      ),
+    )
+  let assert Ok(port) = server.port(srv)
+  let config =
+    channel.Config(
+      ..channel.config("127.0.0.1", port),
+      transport: channel.Quic,
+      server_name: Some("localhost"),
+      ca_file: Some(ca_file),
+    )
+  let assert Ok(ch) = channel.connect(config, 10_000)
+  let assert Ok(reply) =
+    greeter_trevrpc.say_hello(ch, hello("alice"), client.options())
+  reply.message |> should.equal(HelloReply(message: "hello alice", index: 0))
+  channel.close(ch)
+  server.stop(srv)
   remove(dir)
 }
