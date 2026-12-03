@@ -29,10 +29,11 @@ messages as QUIC datagrams.
 
 > [!NOTE]
 > The TrevRPC runtimes and code generators share one version, and runtimes of the same version are compatible with
-> each other: `trevrpc-rust` 1.13.0 works with `trevrpc-go` 1.13.0, `trevrpc-js` 1.13.0, `trevrpc-kotlin` 1.13.0, the
-> Erlang `trevrpc` 1.13.0, and the Python `trevrpc` 1.13.0. Compatibility across different versions isn't guaranteed yet; that's a milestone for 2.0.
-> The QMux packages and the integrations (OpenTelemetry, protovalidate, Effect) have versions of their own. TrevRPC
-> speaks its own protocol and is not wire-compatible with gRPC, gRPC-Web, or Connect. See [current limitations](https://trev.zip/llc/TrevRPC/wiki/Current-Limitations).
+> each other: `trevrpc-rust` 1.13.0 works with `trevrpc-go` 1.13.0, `trevrpc-js` 1.13.0, `trevrpc-kotlin` 1.13.0,
+> `trevrpc-erlang` 1.13.0, and `trevrpc-py` 1.13.0. Compatibility across different versions isn't guaranteed yet;
+> that's a milestone for 2.0. The QMux packages and the integrations (OpenTelemetry, protovalidate, Effect) have
+> versions of their own. TrevRPC speaks its own protocol and is not wire-compatible with gRPC, gRPC-Web, or Connect.
+> See [current limitations](https://trev.zip/llc/TrevRPC/wiki/Current-Limitations).
 
 ## features
 
@@ -52,14 +53,12 @@ messages as QUIC datagrams.
   retried, and a handler never runs twice for one call
 - server limits, authorization hooks, interceptors, metrics, diagnostics, and graceful shutdown
 - a [rate-limit interceptor](https://trev.zip/llc/TrevRPC/wiki/Operations-Limits-and-Security#rate-limiting)
-  for Go and Rust servers, with IPv6 clients grouped by prefix, whose rejections carry a `google.rpc.RetryInfo`
-  delay that every client reads
-- OpenTelemetry metrics and tracing for [Go](https://trev.zip/llc/TrevRPC/wiki/Go-Guide#opentelemetry),
-  [Rust](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#observability) and
-  [Erlang and Gleam](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#opentelemetry)
-- [protovalidate](https://github.com/bufbuild/protovalidate) request validation with CEL rules for Go, Rust,
-  Erlang and Gleam servers, whose violations every client reads from the status's details, and for Go, Rust,
-  Erlang, Gleam, browser and Python clients, which check requests before sending them
+  for every server, with IPv6 clients grouped by prefix, whose rejections carry a `google.rpc.RetryInfo` delay
+  that every client reads
+- [OpenTelemetry](https://opentelemetry.io/) metrics and tracing for every server
+- [protovalidate](https://github.com/bufbuild/protovalidate) request validation with CEL rules for every server,
+  whose violations every client reads from the status's details, and for every client but Kotlin's, which check
+  requests before sending them
 - built for deployment: certificates from ACME (TLS-ALPN-01 on the TCP port), PROXY protocol from TCP and UDP
   load balancers, QUIC address validation with Retry, and other HTTP content served from the same ports
 - development certificates that browsers trust by hash, so local WebTransport needs no trusted CA
@@ -80,7 +79,7 @@ and browsers without WebTransport.
 | [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
 | [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS                       |
 
-The browser client is supported on Chromium, Firefox, and Safari with the Go, Rust, and Erlang servers. See
+The browser client is supported on Chromium, Firefox, and Safari with every server. See
 [TCP fallback](https://trev.zip/llc/TrevRPC/wiki/TCP-Fallback) for how the fallbacks are served and chosen.
 
 ## example
@@ -100,8 +99,7 @@ message HelloRequest { string name = 1; }
 message HelloReply { string message = 1; }
 ```
 
-Serve it from Go or Rust, over native QUIC, HTTP/3, and WebTransport on UDP port 50051, and every fallback on
-TCP port 50051:
+Serve it over native QUIC, HTTP/3, and WebTransport on UDP port 50051, and every fallback on TCP port 50051:
 
 <details open>
 <summary>Go</summary>
@@ -178,6 +176,89 @@ server.serve_with_tcp(endpoint, tcp, shutdown).await?;
 
 </details>
 
+<details>
+<summary>Erlang</summary>
+
+```erlang
+-module(greeter_service).
+-behaviour(example_greeter_greeter).
+-export([say_hello/2]).
+
+say_hello(#{name := Name}, _Call) ->
+    {ok, #{message => <<"hello, ", Name/binary>>}}.
+```
+
+```erlang
+%% Binds the UDP port and, by default, the TCP port of the same number.
+{ok, Server} = trevrpc_server:start_link(#{
+    port => 50051,
+    certfile => "cert.pem",
+    keyfile => "key.pem",
+    % HTTP/3 and HTTP/2, for Android
+    http => true,
+    % WebTransport and QMux over WebSocket, for browsers
+    webtransport => true,
+    webtransport_admission => trevrpc_admission:same_origin([<<"https://example.com">>]),
+    routes => example_greeter_greeter:routes(greeter_service)
+}).
+```
+
+</details>
+
+<details>
+<summary>Gleam</summary>
+
+```gleam
+let routes =
+  greeter_trevrpc.routes(
+    greeter_trevrpc.Handlers(say_hello: fn(request, _call) {
+      Ok(HelloReply(message: "hello, " <> request.name))
+    }),
+  )
+
+// Binds the UDP port and, by default, the TCP port of the same number.
+let config =
+  server.Config(
+    ..server.config(50_051, "cert.pem", "key.pem", routes),
+    // HTTP/3 and HTTP/2, for Android
+    http: True,
+    // WebTransport and QMux over WebSocket, for browsers
+    webtransport: True,
+    webtransport_origins: ["https://example.com"],
+  )
+let assert Ok(server) = server.start(config)
+```
+
+</details>
+
+<details>
+<summary>Elixir</summary>
+
+```elixir
+defmodule GreeterService do
+  @behaviour Example.Greeter.Greeter
+
+  @impl true
+  def say_hello(%{name: name}, _call), do: {:ok, %{message: "hello, " <> name}}
+end
+
+# Binds the UDP port and, by default, the TCP port of the same number.
+{:ok, server} =
+  :trevrpc_server.start_link(%{
+    port: 50051,
+    certfile: ~c"cert.pem",
+    keyfile: ~c"key.pem",
+    # HTTP/3 and HTTP/2, for Android
+    http: true,
+    # WebTransport and QMux over WebSocket, for browsers
+    webtransport: true,
+    webtransport_admission: :trevrpc_admission.same_origin(["https://example.com"]),
+    routes: Example.Greeter.Greeter.routes(GreeterService)
+  })
+```
+
+</details>
+
 And call it from any client:
 
 <details open>
@@ -247,9 +328,62 @@ val reply = client.sayHello(HelloRequest.newBuilder().setName("TrevRPC").build()
 
 </details>
 
+<details>
+<summary>Erlang</summary>
+
+```erlang
+%% Native QUIC, falling back to QMux over TLS.
+{ok, Channel} = trevrpc_channel:connect(#{host => "example.com", port => 50051}, 5000),
+
+{ok, #{message := Message}, _Trailers} =
+    example_greeter_greeter:say_hello(Channel, #{name => <<"TrevRPC">>}, #{timeout => 5000}).
+```
+
+</details>
+
+<details>
+<summary>Gleam</summary>
+
+```gleam
+// Native QUIC, falling back to QMux over TLS.
+let assert Ok(channel) =
+  channel.connect(channel.config("example.com", 50_051), 5000)
+
+let options = client.Options(..client.options(), timeout: Some(5000))
+let request = HelloRequest(name: "TrevRPC")
+let assert Ok(reply) = greeter_trevrpc.say_hello(channel, request, options)
+```
+
+</details>
+
+<details>
+<summary>Elixir</summary>
+
+```elixir
+# Native QUIC, falling back to QMux over TLS.
+{:ok, channel} = :trevrpc_channel.connect(%{host: ~c"example.com", port: 50051}, 5000)
+
+{:ok, %{message: message}, _trailers} =
+  Example.Greeter.Greeter.say_hello(channel, %{name: "TrevRPC"}, %{timeout: 5000})
+```
+
+</details>
+
+<details>
+<summary>Python</summary>
+
+```python
+# Native QUIC, falling back to QMux over TLS.
+async with trevrpc.Channel("example.com:50051") as channel:
+    client = GreeterClient(channel)
+    reply = await client.say_hello(HelloRequest(name="TrevRPC"), timeout=5)
+```
+
+</details>
+
 Runnable greeter servers and clients are in [`trevrpc-go/examples`](trevrpc-go/examples) and
 [`trevrpc-rust/examples`](trevrpc-rust/examples). [Getting started](https://trev.zip/llc/TrevRPC/wiki/Getting-Started)
-covers code generation, and the runtime guides cover streaming calls and the Erlang, Gleam and Elixir APIs.
+covers code generation, and the runtime guides cover streaming calls and the rest of each API.
 
 ## using
 

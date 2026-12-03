@@ -21,8 +21,8 @@ runtimes do. Browsers reach it over every lane, the app lanes' page coming from 
 and the Android client over HTTP/3 and HTTP/2. Its server runs every scenario, `validation`
 included, with `trevrpc_protovalidate`.
 
-The Python client ([#666](https://trev.zip/llc/TrevRPC/issues/666)) calls native QUIC and QMux over
-TLS, falling back from one to the other, and runs every scenario.
+The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
+every scenario.
 
 `run.py` drives the desktop matrix. `nix run .#trevrpc-interop` runs it with the
 packaged Go, Rust and Erlang servers and clients and, on Linux, Chromium and Firefox,

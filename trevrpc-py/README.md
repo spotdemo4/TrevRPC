@@ -7,8 +7,13 @@ QMux over TLS on the server's TCP listener where UDP is blocked, on messages gen
 [protobuf-py](https://github.com/bufbuild/protobuf-py). It is a client only, asyncio only, and requires
 Python 3.14.
 
-See the [Python Guide](https://trev.zip/llc/TrevRPC/wiki/Python-Guide) for the whole API, and
-[#666](https://trev.zip/llc/TrevRPC/issues/666) for what is still in progress.
+> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version
+> are compatible with each other: `trevrpc-rust` 1.13.0 works with `trevrpc-go` 1.13.0, `trevrpc-js` 1.13.0,
+> `trevrpc-kotlin` 1.13.0, `trevrpc-erlang` 1.13.0, and `trevrpc-py` 1.13.0. Compatibility across different versions
+> isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations have versions of their own.
+
+See the [Python Guide](https://trev.zip/llc/TrevRPC/wiki/Python-Guide) for the whole API and its
+[limitations](https://trev.zip/llc/TrevRPC/wiki/Python-Guide#limitations).
 
 ## Installing
 
@@ -73,7 +78,7 @@ message, trailing metadata and details (`retry_delay`, `find_details()`).
 With the `protovalidate` extra, `trevrpc.protovalidate` checks requests against their
 [`buf.validate`](https://buf.build/bufbuild/protovalidate) rules before a channel sends them, with
 [protovalidate](https://github.com/bufbuild/protovalidate-py). A request that breaks them fails with
-`INVALID_ARGUMENT` and a `buf.validate.Violations` detail, as a validating Go or Rust server answers,
+`INVALID_ARGUMENT` and a `buf.validate.Violations` detail, as a validating server answers,
 and `violations()` reads that detail from either:
 
 ```python

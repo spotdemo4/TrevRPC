@@ -17,25 +17,17 @@ ln -s .envrc.project .envrc
 direnv allow
 ```
 
-| directory                                   | contents                                                                                                                                                 |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `trevrpc-go/`                               | Go runtime, `protoc-gen-trevrpc-go`, examples                                                                                                            |
-| `trevrpc-rust/`                             | Rust crate, `protoc-gen-trevrpc-rust`, examples                                                                                                          |
-| `trevrpc-js/`                               | browser client, browser interop runner                                                                                                                   |
-| `trevrpc-js/effect/`                        | Effect adapter for the browser client                                                                                                                    |
-| `trevrpc-js/protovalidate/`                 | protovalidate request validation for the browser client                                                                                                  |
-| `trevrpc-js/protoc-gen-trevrpc-js/`         | `protoc-gen-trevrpc-js`, message codecs for the browser client                                                                                           |
-| `trevrpc-kotlin/`                           | Android client, Cronet transport, `protoc-gen-trevrpc-kotlin`                                                                                            |
-| `trevrpc-erlang/`                           | Erlang runtime (native QUIC, QMux over TLS and WebSocket, HTTP/3 and HTTP/2, WebTransport, zstd) and its Gleam binding (`src/trevrpc/`), one Hex package |
-| `trevrpc-erlang/protovalidate/`             | protovalidate request validation for the Erlang runtime and the Gleam binding, the `trevrpc_protovalidate` Hex package                                   |
-| `trevrpc-erlang/protoc-gen-trevrpc-erlang/` | `protoc-gen-trevrpc-erlang`, gpb message modules and service stubs                                                                                       |
-| `trevrpc-erlang/protoc-gen-trevrpc-gleam/`  | `protoc-gen-trevrpc-gleam`, Gleam messages and service modules, on `protoc-gen-trevrpc-erlang`                                                           |
-| `trevrpc-erlang/protoc-gen-trevrpc-elixir/` | `protoc-gen-trevrpc-elixir`, Elixir service modules over gpb's messages, on `protoc-gen-trevrpc-erlang`                                                  |
-| `trevrpc-py/`                               | Python client (in progress: native QUIC, QMux over TLS, zstd, datagrams, connection metadata), the Python interop client                                 |
-| `trevrpc-py/protoc-gen-trevrpc-py/`         | `protoc-gen-trevrpc-py`, clients for protobuf-py's messages                                                                                              |
-| `interop/`                                  | cross-runtime test suite                                                                                                                                 |
-| `bench/`                                    | load benchmarks and the grpc-go and connect-go baselines                                                                                                 |
-| `testdata/`                                 | wire, QMux, and zstd golden vectors shared by the runtimes                                                                                               |
+| directory         | contents                                                                                                                                                                                                                                                                                   |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `trevrpc-go/`     | Go runtime and its [packages](trevrpc-go#packages): `qmux/`, `ratelimit/`, `oteltrevrpc/`, `protovalidatetrevrpc/`, `cmd/protoc-gen-trevrpc-go/`; the interop executable (`cmd/trevrpc-interop/`) and examples                                                                             |
+| `trevrpc-rust/`   | Rust crate and its [packages](trevrpc-rust#packages) in `crates/`: `protoc-gen-trevrpc-rust`, `trevrpc-opentelemetry`, `trevrpc-protovalidate`; the interop executable (`crates/trevrpc-interop/`), examples and benchmarks                                                                |
+| `trevrpc-js/`     | browser client and its [packages](trevrpc-js#packages): `qmux/`, `effect/`, `protovalidate/`, `protoc-gen-trevrpc-js/`; the zstd WebAssembly module (`zstd-wasm/`) and the browser interop runner (`interop-browser/`)                                                                     |
+| `trevrpc-kotlin/` | Android client and its [packages](trevrpc-kotlin#packages): `core/`, `transport-cronet/`, `protoc-gen-trevrpc-kotlin/`; the Android interop app (`interop-android/`)                                                                                                                       |
+| `trevrpc-erlang/` | Erlang runtime with its Gleam binding (`src/trevrpc/`) and its [packages](trevrpc-erlang#packages): `qmux/`, `opentelemetry/`, `autocert/`, `protovalidate/`, `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/`, `protoc-gen-trevrpc-elixir/`; the interop executable (`interop/`) |
+| `trevrpc-py/`     | Python client and its [packages](trevrpc-py#installing): `protoc-gen-trevrpc-py/`; the interop client (`interop/`)                                                                                                                                                                         |
+| `interop/`        | cross-runtime test suite                                                                                                                                                                                                                                                                   |
+| `bench/`          | load benchmarks and the grpc-go and connect-go baselines                                                                                                                                                                                                                                   |
+| `testdata/`       | wire, QMux, and zstd golden vectors shared by the runtimes                                                                                                                                                                                                                                 |
 
 ### run
 
