@@ -1,5 +1,9 @@
 # https://git-scm.com/docs/gitattributes
 
+# Normalize line endings to LF and auto-detect text files. This comes first
+# because later lines override it for the files they match.
+* text=auto eol=lf
+
 # Linguist: lock files are generated
 flake.lock linguist-generated=true
 Cargo.lock linguist-generated=true
@@ -10,32 +14,44 @@ gradle.lockfile linguist-generated=true
 settings-gradle.lockfile linguist-generated=true
 deps.json linguist-generated=true
 verification-metadata.xml linguist-generated=true
+rebar.lock linguist-generated=true
+manifest.toml linguist-generated=true
+uv.lock linguist-generated=true
 
 # Linguist: generated protobuf code
 *.pb.go linguist-generated=true
+*.trevrpc.go linguist-generated=true
+*.connect.go linguist-generated=true
+*_pb.py linguist-generated=true
+*_trevrpc.py linguist-generated=true
+trevrpc-erlang/interop/src/generated/** linguist-generated=true
+
+# Linguist: vendored copy of Buf's protovalidate rules
+interop/proto/buf/validate/validate.proto linguist-vendored=true
 
 # Rust source files use Rust diff driver
 *.rs text diff=rust linguist-language=Rust
 
 # Go source files use Go diff driver
-*.go diff=go linguist-language=Go
+*.go diff=golang linguist-language=Go
 go.mod text linguist-language=Go
 
 # Kotlin source files
 *.kt text linguist-language=Kotlin diff=kotlin
 *.kts text linguist-language=Kotlin diff=kotlin
 
-# JavaScript / TypeScript source files
-*.js text diff=javascript linguist-language=JavaScript
-*.mjs text diff=javascript
-*.cjs text diff=javascript
-*.ts text diff=typescript linguist-language=TypeScript
+# JavaScript / TypeScript source files (Git has no built-in diff driver for them)
+*.js text linguist-language=JavaScript
+*.mjs text
+*.cjs text
+*.ts text linguist-language=TypeScript
 
 # Python source files use Python diff driver
 *.py text diff=python
 
-# Normalize line endings to LF and auto-detect text files
-* text=auto eol=lf
+# Elixir source files use Elixir diff driver
+*.ex text diff=elixir
+*.exs text diff=elixir
 
 # Shell scripts must use LF
 *.sh text eol=lf
@@ -52,6 +68,3 @@ go.mod text linguist-language=Go
 
 # Gradle wrapper jar is binary and vendored
 gradle-wrapper.jar binary linguist-vendored=true
-
-# Linguist: generated bindings
-trevrpc-erlang/interop/src/generated/** linguist-generated=true
