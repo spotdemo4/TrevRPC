@@ -54,8 +54,9 @@ messages as QUIC datagrams.
 - a [rate-limit interceptor](https://trev.zip/llc/TrevRPC/wiki/Operations-Limits-and-Security#rate-limiting)
   for Go and Rust servers, with IPv6 clients grouped by prefix, whose rejections carry a `google.rpc.RetryInfo`
   delay that every client reads
-- OpenTelemetry metrics and tracing for [Go](https://trev.zip/llc/TrevRPC/wiki/Go-Guide#opentelemetry) and
-  [Rust](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#observability)
+- OpenTelemetry metrics and tracing for [Go](https://trev.zip/llc/TrevRPC/wiki/Go-Guide#opentelemetry),
+  [Rust](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#observability) and
+  [Erlang and Gleam](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#opentelemetry)
 - [protovalidate](https://github.com/bufbuild/protovalidate) request validation with CEL rules for Go and Rust
   servers, whose violations every client reads from the status's details, and for Go, Rust, browser and Python
   clients, which check requests before sending them

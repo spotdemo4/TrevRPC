@@ -45,6 +45,20 @@ in
     '';
   };
 
+  otel-lint = {
+    src = packages.trevrpc-erlang-otel;
+    packages = [
+      erlfmt
+      pkgs.gleam
+    ];
+    script = ''
+      erlfmt --check src/*.erl test/*.erl
+      gleam format --check src test
+    '';
+    # The package's dialyzer run, which needs what its tests built.
+    postCheck = "";
+  };
+
   # The interop bindings are what protoc-gen-trevrpc-erlang generates from interop/proto.
   interop-generated = {
     root = ../.;

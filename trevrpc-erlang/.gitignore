@@ -15,3 +15,6 @@ rebar3.crashdump
 /protoc-gen-trevrpc-elixir/test/elixir/_build/
 /protoc-gen-trevrpc-elixir/test/elixir/gen/
 /protoc-gen-trevrpc-elixir/test/elixir/deps/
+
+# What the OpenTelemetry package's Gleam build writes.
+/opentelemetry/build/

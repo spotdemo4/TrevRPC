@@ -322,6 +322,7 @@
                 ;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
+            trevrpc-erlang-otel = pkgs.callPackage ./trevrpc-erlang/opentelemetry { };
             trevrpc-erlang-interop = pkgs.callPackage ./trevrpc-erlang/interop {
               inherit (self.packages.${system}) trevrpc-erlang;
             };

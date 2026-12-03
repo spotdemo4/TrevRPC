@@ -38,7 +38,9 @@ jobs:
       # publish it with gleam publish, which ships the Gleam binding alongside the runtime; qmux,
       # without any, is published with rebar3. trevrpc's path dependency on qmux becomes a Hex
       # requirement on the version this run publishes, with qmux going out first, or, when qmux
-      # didn't change, on the version it is already released at.
+      # didn't change, on the version it is already released at. trevrpc_opentelemetry, which only
+      # has gleam.toml, goes out with gleam publish after trevrpc, which its path dependency
+      # becomes a Hex requirement on.
       - name: Release to Forgejo and hex.pm
         run: flake-release
         env:
@@ -50,6 +52,7 @@ jobs:
           PACKAGES: |
             packages.x86_64-linux.trevrpc-erlang-qmux
             packages.x86_64-linux.trevrpc-erlang
+            packages.x86_64-linux.trevrpc-erlang-otel
 
   go:
     # zizmor: ignore[excessive-permissions]

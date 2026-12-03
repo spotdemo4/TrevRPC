@@ -1,0 +1,42 @@
+# The trevrpc_opentelemetry Hex package: OpenTelemetry for TrevRPC's Erlang
+# runtime and its Gleam binding, a package of its own so that trevrpc does
+# not depend on OpenTelemetry. gleam publish ships its Erlang modules, its
+# Gleam module and the Erlang that Gleam compiles it to, so rebar3 and mix
+# build it without Gleam. Gleam builds and tests it; there is no rebar.config.
+name = "trevrpc_opentelemetry"
+version = "1.13.0"
+description = "OpenTelemetry tracing, metrics and propagation for TrevRPC"
+licences = ["MIT"]
+target = "erlang"
+
+[repository]
+type = "forgejo"
+host = "https://trev.zip"
+user = "llc"
+repo = "TrevRPC"
+
+[dependencies]
+# The runtime next door, which flake-release replaces with its Hex version
+# when it publishes both.
+trevrpc = { path = ".." }
+opentelemetry_api = ">= 1.5.0 and < 2.0.0"
+# The metrics API, which OpenTelemetry for Erlang has not stabilised yet: a
+# minor version may break it.
+opentelemetry_api_experimental = ">= 0.6.0 and < 0.7.0"
+# The runtime's call events, which the metrics record.
+telemetry = ">= 1.3.0 and < 2.0.0"
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
+# The SDKs, whose exporters the tests read spans and metrics from.
+opentelemetry = ">= 1.7.0 and < 2.0.0"
+opentelemetry_experimental = ">= 0.6.0 and < 0.7.0"
+
+[erlang]
+extra_applications = ["crypto", "public_key", "ssl"]
+
+# The vulnerable workflow's go_over audit, which, like the runtime's, skips
+# the dev dependencies, which never reach the package's users.
+[go-over.ignore]
+dev_dependencies = true
