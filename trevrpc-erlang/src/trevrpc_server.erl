@@ -974,15 +974,19 @@ shutdown(#state{counters = Counters, connections = Connections, name = Name} = S
 
 %% Closes every QUIC connection of the listener and waits for them to end,
 %% for up to ?QUIC_DRAIN_WAIT and not past `Deadline'. Stopping the listener
-%% closes its socket, and on OTP's `socket' module the CONNECTION_CLOSE a
-%% connection just wrote may still be queued in the listener's sender
-%% process then, so the peer would only notice at its idle timeout. A
-%% closed connection drains for three probe timeouts before it ends,
-%% answering the peer's packets with its close, and its close has long gone
-%% out by then. That takes a few round trips on a healthy path; one whose
-%% probes went unanswered, as when its peer is gone, backed its timeout off
-%% and drains far longer, and is not waited for. A connection that already
-%% closed takes the close as a duplicate.
+%% stops its connections too, but each then sends one CONNECTION_CLOSE and
+%% exits, so a peer whose copy is lost only notices at its idle timeout. A
+%% connection closed here stays in the closing state for three probe
+%% timeouts before it ends, answering the peer's packets with its close
+%% (RFC 9000 Section 10.2.1), so a lost close is sent again. That takes a
+%% few round trips on a healthy path; one whose probes went unanswered, as
+%% when its peer is gone, backed its timeout off and drains far longer, and
+%% is not waited for. A connection that already closed takes the close as a
+%% duplicate.
+%%
+%% Before quic 3.3.2 this also kept the closes from being lost outright: on
+%% OTP's `socket' module, stopping the listener could close its socket while
+%% they were still queued in its sender process (benoitc/erlang_quic#606).
 close_quic(Name, Deadline) ->
     case quic:get_server_connections(Name) of
         {ok, Conns} ->

@@ -2516,10 +2516,9 @@ stop_exits(Credentials) ->
     ?assertEqual(normal, down_reason(Monitor)),
     ?assertExit({noproc, _}, trevrpc_server:port(Server)).
 
-%% Stopping a server closes its QUIC connections before its listener: its
-%% clients learn at once, not at their idle timeout (30 s). Whether a close
-%% would have been lost is a race, which stop_drains_quic_first/1 checks
-%% the order behind.
+%% Stopping a server closes its QUIC connections: its clients learn at once,
+%% not at their idle timeout (30 s). stop_drains_quic_first/1 checks that the
+%% connections drain before the listener stops.
 stop_closes_connections(Credentials) ->
     Server = start_server(Credentials, #{graceful_shutdown_timeout => 0}),
     Channels = [connect(Credentials, Server) || _ <- lists:seq(1, 8)],
@@ -2538,10 +2537,10 @@ stop_closes_connections(Credentials) ->
         _ = [trevrpc_channel:close(Channel) || Channel <- Channels]
     end.
 
-%% Stopping the listener closes its socket, where a connection's
-%% CONNECTION_CLOSE may still wait in the listener's sender process, so the
-%% server's QUIC connections end, having drained, before it stops the
-%% listener. Trace timestamps, taken as each event happens, give the order.
+%% A connection the listener stops sends its CONNECTION_CLOSE once, so the
+%% server's QUIC connections end, having drained and answered the peer's
+%% packets with their close, before it stops the listener. Trace
+%% timestamps, taken as each event happens, give the order.
 stop_drains_quic_first(Credentials) ->
     Server = start_server(Credentials, #{graceful_shutdown_timeout => 0}),
     Channels = [connect(Credentials, Server) || _ <- lists:seq(1, 4)],

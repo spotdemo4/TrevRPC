@@ -28,6 +28,9 @@
 %% The shortest recovery period erlang_quic's congestion controllers take, in
 %% milliseconds; see transport_opts/3.
 -define(MIN_RECOVERY_DURATION, 1).
+%% erlang_quic's cap on the bytes a connection queues to send; see
+%% min_bin_vheap_size/0.
+-define(MAX_SEND_QUEUE_BYTES, 16777216).
 
 %% @doc The certificate, chain and key for TLS, from `cert', `cert_chain'
 %% and `key' (DER certificates and a decoded key), or from `certfile' and
@@ -95,8 +98,8 @@ connection_window(MaxFrameSize, Streams) when is_integer(Streams), Streams > 0 -
 %% @doc The transport options of a connection: its receive windows, idle
 %% timeout (with keep-alives at half of it, so a healthy connection stays
 %% open), how many concurrent bidirectional streams the peer may open, a
-%% congestion controller that leaves recovery after a round trip, and its
-%% UDP socket backend.
+%% congestion controller that leaves recovery after a round trip, its UDP
+%% socket backend, and a binary heap minimum that fits its send queue.
 -spec transport_opts(pos_integer(), pos_integer(), pos_integer() | infinity) -> map().
 transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
     StreamWindow = stream_window(MaxFrameSize),
@@ -127,13 +130,36 @@ transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
         %% recovery then ends a round trip after the loss
         %% (benoitc/erlang_quic#605).
         min_recovery_duration => ?MIN_RECOVERY_DURATION,
-        socket_backend => socket_backend()
+        socket_backend => socket_backend(),
+        min_bin_vheap_size => min_bin_vheap_size()
     }.
 
 %% `socket' where the platform has it, as erlang_quic detects it: Linux,
 %% where it also has GSO and GRO.
 socket_backend() ->
     maps:get(backend, quic_socket:detect_capabilities(), gen_udp).
+
+%% The minimum binary virtual heap of a connection's process, in words: its
+%% whole send queue. A connection streaming to a fast reader keeps up to
+%% 16 MiB of messages queued, all live. While that is more than the
+%% process's binary heap minimum (about 370 KB by default), every other
+%% garbage collection is a major one that frees none of it
+%% (erlang/otp#11841): a streaming connection spent about a third of its
+%% time collecting. The minimum only sets when a collection happens and
+%% allocates nothing.
+%%
+%% The cost is memory: a connection may hold up to that much dead binary
+%% data between collections, on top of its live send queue, so a busy
+%% connection's bound goes from about 16 MiB to about 32 MiB. Data goes
+%% dead only as the peer acknowledges it, so it builds up on connections
+%% that send fast. A slow reader's connection holds a full queue, but
+%% little of it goes dead. On the bench host, an Erlang server streaming
+%% 4 KiB messages over 16 and 64 busy connections used 657 and 1069 MiB
+%% (median RSS) without the minimum, and 837 and 1918 MiB with it: 11 to
+%% 13 MiB more for each connection. A server with `max_connections' busy
+%% streaming connections needs that much more memory.
+min_bin_vheap_size() ->
+    ?MAX_SEND_QUEUE_BYTES div erlang:system_info(wordsize).
 
 %% @doc The QMux transport parameters of a session receiving on up to
 %% `ReceiveStreams' streams at once, allowing the peer to open `PeerStreams'

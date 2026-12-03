@@ -6,17 +6,22 @@
 
 -define(MAX_FRAME, 1 bsl 22).
 
-%% Both ends' congestion controllers get a minimum recovery period of 1 ms,
-%% not erlang_quic's default of 100 ms. This checks that the option reaches
-%% them; that recovery then ends a round trip after a loss is erlang_quic's
-%% behaviour (quic_cc_newreno and quic_cc_cubic), which the lossy benchmarks
-%% measure.
-recovery_period_test_() ->
+%% Both ends of a connection get the options, which this checks reach them:
+%%
+%% - Their congestion controllers get a minimum recovery period of 1 ms, not
+%%   erlang_quic's default of 100 ms. That recovery then ends a round trip
+%%   after a loss is erlang_quic's behaviour (quic_cc_newreno and
+%%   quic_cc_cubic), which the lossy benchmarks measure.
+%% - Their processes get the minimum binary virtual heap the options give,
+%%   not the VM's default of 46422 words, so a full send queue doesn't make
+%%   every other collection a major one. The streaming benchmarks measure
+%%   what that gains.
+transport_opts_test_() ->
     %% Longer than the handshake waits below, so a slow handshake fails with
     %% their errors rather than eunit's default 5 s timeout.
-    {timeout, 30, fun recovery_period/0}.
+    {timeout, 30, fun transport_opts/0}.
 
-recovery_period() ->
+transport_opts() ->
     {ok, _} = application:ensure_all_started(quic),
     Self = self(),
     Credentials = trevrpc_test_tls:credentials(),
@@ -46,7 +51,12 @@ recovery_period() ->
                 after 10000 -> error(no_server_connection)
                 end,
             ?assertEqual(1, recovery_period(Client)),
-            ?assertEqual(1, recovery_period(Server))
+            ?assertEqual(1, recovery_period(Server)),
+            %% The VM rounds the minimum up to one of its heap sizes, 2097152
+            %% words to 2487399 for instance.
+            #{min_bin_vheap_size := Words} = Opts,
+            ?assert(min_bin_vheap_size(Client) >= Words),
+            ?assert(min_bin_vheap_size(Server) >= Words)
         after
             quic:close(Client, 0)
         end
@@ -73,3 +83,7 @@ recovery_period(Conn) ->
 
 is_record_tagged(Field, Tag) ->
     is_tuple(Field) andalso tuple_size(Field) > 0 andalso element(1, Field) =:= Tag.
+
+min_bin_vheap_size(Conn) ->
+    {min_bin_vheap_size, Words} = process_info(Conn, min_bin_vheap_size),
+    Words.
