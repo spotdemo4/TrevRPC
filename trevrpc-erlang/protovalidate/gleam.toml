@@ -8,7 +8,7 @@
 # rebar.config and rebar.lock, with which rebar3 builds the package and the
 # interop executable takes it from a checkout.
 name = "trevrpc_protovalidate"
-version = "1.13.0"
+version = "0.0.1"
 description = "protovalidate request validation with CEL rules for TrevRPC"
 licences = ["MIT"]
 target = "erlang"
