@@ -16,7 +16,7 @@ from trevrpc import Code, Method, MethodKind, TrevRpcError
 from trevrpc._quic import QuicTransport
 from trevrpc._stream import Stream
 
-from .server import FLOOD_MESSAGE, WAIT, TestServer, start_server
+from .server import FLOOD_MESSAGE, HANG_GUARD, WAIT, TestServer, start_server
 
 
 def _method(name: str, kind: MethodKind) -> Method[StringValue, StringValue]:
@@ -69,9 +69,11 @@ class QuicTest(unittest.IsolatedAsyncioTestCase):
         await self.channel.close()
         self.server.close()
 
-    async def expect_status(self, call: Awaitable[object], code: Code) -> TrevRpcError:
+    async def expect_status(
+        self, call: Awaitable[object], code: Code, timeout: float = WAIT
+    ) -> TrevRpcError:
         with self.assertRaises(TrevRpcError) as caught:
-            await asyncio.wait_for(call, WAIT)
+            await asyncio.wait_for(call, timeout)
         self.assertEqual(caught.exception.code, code, caught.exception)
         return caught.exception
 
@@ -228,10 +230,13 @@ class FailureTest(QuicTest):
         self.assertEqual((await self.channel.unary(UNARY, s("again"))).value, "again")
 
     async def test_unary_deadline(self) -> None:
+        # Connect first, so the deadline covers only the call: its request then reaches the
+        # server however long the loop stalls, while a dial could outlast the deadline.
+        await self.channel.unary(UNARY, s("connect"))
         await self.expect_status(
-            self.channel.unary(HANG, s(""), timeout=0.2), Code.DEADLINE_EXCEEDED
+            self.channel.unary(HANG, s(""), timeout=0.2), Code.DEADLINE_EXCEEDED, HANG_GUARD
         )
-        call = await self.server.call()
+        call = await self.server.call(1)
         self.assertGreater(call.timeout_nanos, 0)
         await self.server.ended(call)
         # The request was all sent and acknowledged, so only the response is stopped.
@@ -239,7 +244,7 @@ class FailureTest(QuicTest):
 
     async def test_streaming_deadline(self) -> None:
         call = self.channel.bidi_stream(HANG_STREAM, timeout=0.2)
-        await self.expect_status(call.recv(), Code.DEADLINE_EXCEEDED)
+        await self.expect_status(call.recv(), Code.DEADLINE_EXCEEDED, HANG_GUARD)
 
     async def test_cancelling_a_unary_call_stops_its_stream(self) -> None:
         task = asyncio.create_task(self.channel.unary(HANG, s("")))
@@ -286,12 +291,12 @@ class FailureTest(QuicTest):
         channel = trevrpc.Channel(
             "127.0.0.1:1", ca=self.server.ca, transport=self.transport, connect_timeout=0.5
         )
-        await self.expect_status(channel.unary(UNARY, s("x")), Code.UNAVAILABLE)
+        await self.expect_status(channel.unary(UNARY, s("x")), Code.UNAVAILABLE, HANG_GUARD)
 
     async def test_untrusted_certificate_is_unavailable(self) -> None:
         port = self.server.port if self.transport == "quic" else self.server.tcp_port
         channel = trevrpc.Channel(f"127.0.0.1:{port}", transport=self.transport, connect_timeout=2)
-        await self.expect_status(channel.unary(UNARY, s("x")), Code.UNAVAILABLE)
+        await self.expect_status(channel.unary(UNARY, s("x")), Code.UNAVAILABLE, HANG_GUARD)
 
     async def test_reconnects_after_the_connection_closes(self) -> None:
         await self.channel.unary(UNARY, s("a"))
@@ -428,7 +433,7 @@ class RaceTest(QuicTest):
         channel = trevrpc.Channel(
             "127.0.0.1:1", ca=self.server.ca, transport="auto", connect_timeout=0.5
         )
-        error = await self.expect_status(channel.unary(UNARY, s("x")), Code.UNAVAILABLE)
+        error = await self.expect_status(channel.unary(UNARY, s("x")), Code.UNAVAILABLE, HANG_GUARD)
         self.assertIn(";", error.message)
 
     @staticmethod

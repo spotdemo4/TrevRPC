@@ -178,6 +178,8 @@ class ReceiveTest(DatagramTest):
         )
         flow.open()
         datagram = bytes((0x00, 0x01)) + b"x"
+        # Long enough that only an arrival can end the wait, however long the loop stalls.
+        self.enterContext(mock.patch("trevrpc._datagram.COUNT_WAIT", WAIT))
         waiting = asyncio.create_task(flow.await_count(2), eager_start=True)
         flow.on_datagram(datagram)
         await asyncio.sleep(0)

@@ -126,6 +126,10 @@ ECHO_UNSENT_LIMIT = 4 * 1024
 _MESSAGE_KINDS = (FrameType.MESSAGE, FrameType.ZSTD_MESSAGE, FrameType.ZSTD_STREAM_MESSAGE)
 WAIT = 5.0
 """How long a test waits for the server to see something."""
+HANG_GUARD = 60.0
+"""How long a test waits for a call that the client's own timer ends, a deadline or connect
+timeout, only to catch a hang. A loaded machine can stall the event loop for seconds, and a guard
+not far beyond the client's timer could then expire before the call reports how it ended."""
 
 
 class Signal:
