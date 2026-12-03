@@ -65,6 +65,9 @@ func (l *Listener) listenTCP(addr string, options ListenOptions) (connSource, er
 			if err != nil {
 				return acceptedConn{}, err
 			}
+			// Stamped before acceptConns registers the connection, so a
+			// registered connection's accept time is in the past; tests
+			// wait for the registration to start timing after it.
 			accepted := time.Now()
 			return acceptedConn{
 				serve: func() { l.serveTCPConn(conn, accepted) },

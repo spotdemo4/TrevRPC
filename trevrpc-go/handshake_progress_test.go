@@ -23,7 +23,8 @@ func TestTLSHandshakeFailureReportsProgress(t *testing.T) {
 		}
 	})
 	registerTestService(server)
-	addr := serveTestListener(t, server, ListenOptions{TLSConfig: pki.server}).TCPAddr().String()
+	listener := serveTestListener(t, server, ListenOptions{TLSConfig: pki.server})
+	addr := listener.TCPAddr().String()
 	pattern := regexp.MustCompile(`^ended (\d+) ms after accept(?:; received (\d+) bytes, the last (\d+) ms ago; sent (\d+) bytes, (\d+) acknowledged)?$`)
 	next := func() []uint64 {
 		t.Helper()
@@ -55,17 +56,20 @@ func TestTLSHandshakeFailureReportsProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The server accepts the connection, and the kernel stamps it established,
-	// up to a little after the sleep starts, and the kernel's clock ticks in
-	// jiffies, so the bounds allow some slack below the sleep. A connection
-	// that did not wait would report about 0 ms.
+	// The listener stamps the accept time before it registers the connection,
+	// so once the connection is registered the server's clock has started and
+	// the report covers at least the whole sleep, however late a loaded
+	// machine ran the accept. A connection that did not wait would report
+	// about 0 ms. The kernel's clock ticks in jiffies, so its bound allows
+	// some slack below the sleep.
+	waitForConns(t, listener, 1)
 	const idle = 200 * time.Millisecond
 	const least = uint64((idle - 50*time.Millisecond) / time.Millisecond)
 	time.Sleep(idle)
 	_ = silent.Close()
 	got := next()
-	if got[0] < least {
-		t.Errorf("silent client: ended %d ms after accept, want at least %d", got[0], least)
+	if want := uint64(idle / time.Millisecond); got[0] < want {
+		t.Errorf("silent client: ended %d ms after accept, want at least %d", got[0], want)
 	}
 	if runtime.GOOS == "linux" {
 		if received, last, sent := got[1], got[2], got[3]; received > 1 || sent != 0 || last < least {
