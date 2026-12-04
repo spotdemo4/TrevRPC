@@ -550,23 +550,53 @@ func TestSessionLossFailsPendingOperations(t *testing.T) {
 		_, err := client.AcceptStream(context.Background())
 		pending["accept"] <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
+	// The test shows that every operation ends, not how quickly: one generous deadline covers it
+	// all, so a loaded machine that is slow to schedule the goroutines does not fail it.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Close only once every operation is blocked on the session, so the test covers waking blocked
+	// operations rather than ones that start after the session died. Each of these wait channels
+	// has one kind of waiter, so a channel that is set means its operation took it and nothing has
+	// woken it since.
+	blocked := func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return reading.readNotify.ch != nil && reading.writeNotify.ch != nil &&
+			client.outgoing[dirBidi].notify.ch != nil && client.incoming[dirBidi].notify.ch != nil
+	}
+	for !blocked() {
+		select {
+		case <-ctx.Done():
+			t.Fatal("the operations never blocked on the session")
+		case <-time.After(time.Millisecond):
+		}
+	}
 
 	_ = serverConn.Close()
 
 	for name, result := range pending {
+		var err error
 		select {
-		case err := <-result:
-			if !errors.Is(err, ErrConnectionLost) {
-				t.Errorf("%s failed with %v, want connection lost", name, err)
+		case err = <-result:
+		case <-ctx.Done():
+			// select picks at random when both are ready, so check for a result once more.
+			select {
+			case err = <-result:
+			default:
+				t.Errorf("%s is still waiting after the session died", name)
+				continue
 			}
-		case <-time.After(time.Second):
-			t.Errorf("%s is still waiting after the session died", name)
+		}
+		if !errors.Is(err, ErrConnectionLost) {
+			t.Errorf("%s failed with %v, want connection lost", name, err)
 		}
 	}
 	select {
 	case <-reading.Context().Done():
-	case <-time.After(time.Second):
+	case <-ctx.Done():
+	}
+	if reading.Context().Err() == nil {
 		t.Error("the stream context outlived the session")
 	}
 }
