@@ -2,7 +2,7 @@
 %% qmux report it, for the tests of call priority.
 -module(trevrpc_test_priority).
 
--include("../src/trevrpc_call.hrl").
+-include("trevrpc_call.hrl").
 
 -export([call_priority/1, stream_priority/1]).
 
