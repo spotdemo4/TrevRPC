@@ -405,6 +405,27 @@ class Http3RpcTransportTest {
         }
 
     @Test
+    fun `a read Cronet rejects after the decoder took the STATUS does not fail the call`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, CronetTransportOptions(responseChannelCapacity = 1), coroutineContext)
+            val stream = openStreaming(transport, fake)
+            fake.headers(validHeaders())
+            fake.deliverRead(messageFrame(byteArrayOf(1)))
+            runCurrent()
+
+            // The read issued after the STATUS chunk runs the decoder first, as the decoder's thread
+            // would: it takes the STATUS, cancels the stream and waits to hand the STATUS on, because
+            // the reader has not taken the message yet. Then Cronet rejects the read.
+            fake.rejectNextRead { testScheduler.runCurrent() }
+            fake.deliverRead(statusFrame(Status.ok()))
+
+            assertEquals(1, (stream.receive() as ResponseFrame.Message).body.single().toInt())
+            assertEquals(Code.OK, (stream.receive() as ResponseFrame.Status).status.code)
+            assertNull(stream.receive())
+        }
+
+    @Test
     fun `a response read Cronet completes without a request fails the call`() =
         runTest {
             val fake = FakeFactory()
@@ -1773,6 +1794,10 @@ private class FakeFactory : DuplexStreamFactory {
         stream.releaseFlush = release
     }
 
+    fun rejectNextRead(action: () -> Unit) {
+        stream.rejectNextRead = action
+    }
+
     fun cancelCallbackBeforeReturn() {
         stream.cancelAction = { callback.onCanceled(stream) }
     }
@@ -1801,6 +1826,9 @@ private class FakeStream : DuplexStream {
     var releaseFlush: CountDownLatch? = null
     var flushError: Throwable? = null
     var cancelAction: (() -> Unit)? = null
+
+    /** Runs inside the next read, which then fails as Cronet fails a read on a canceled stream. */
+    var rejectNextRead: (() -> Unit)? = null
     var cancelEntered: CountDownLatch? = null
     var releaseCancel: CountDownLatch? = null
 
@@ -1810,6 +1838,11 @@ private class FakeStream : DuplexStream {
 
     override fun read(buffer: ByteBuffer) {
         check(buffer.isDirect)
+        rejectNextRead?.let { action ->
+            rejectNextRead = null
+            action()
+            throw IllegalStateException("Unexpected read attempt.")
+        }
         check(reads.isEmpty()) { "only one read may be in flight" }
         check(buffer.position() == 0 && buffer.limit() == buffer.capacity()) { "a read buffer must be cleared" }
         reads.add(buffer)

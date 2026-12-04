@@ -11,16 +11,25 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import zip.trev.trevrpc.Code
+import zip.trev.trevrpc.FrameType
+import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcClientStream
 import zip.trev.trevrpc.RpcKind
 import zip.trev.trevrpc.RpcRequest
+import zip.trev.trevrpc.RpcStatus
+import zip.trev.trevrpc.Status
 import zip.trev.trevrpc.TrevRpcException
+import zip.trev.trevrpc.WireCodec
+import zip.trev.trevrpc.encodeFrame
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
@@ -207,4 +216,161 @@ class Http3ExchangeStressTest {
                 }
             }
         }
+
+    /**
+     * A fake stream that checks reads as Cronet does: one at a time and none after cancel
+     * (`Unexpected read attempt.`), and the buffer left alone while its read is in flight (`ByteBuffer
+     * modified externally during read`). [serve] answers reads on its own thread, which also delivers
+     * the callbacks, as Cronet's network thread and the serial callback executor would.
+     */
+    private class CronetLikeStream(
+        private val chunks: List<ByteArray>,
+    ) : DuplexStream {
+        lateinit var callback: DuplexCallback
+        val violations = ConcurrentLinkedQueue<String>()
+        val writes = ConcurrentLinkedQueue<Pair<ByteBuffer, Boolean>>()
+        val startEntered = CountDownLatch(1)
+        private val lock = ReentrantLock()
+        private val changed = lock.newCondition()
+        private var pending: ByteBuffer? = null
+        private var pendingPosition = 0
+        private var pendingLimit = 0
+        private var canceled = false
+        private val terminal = AtomicBoolean(false)
+
+        override fun start() {
+            startEntered.countDown()
+        }
+
+        override fun read(buffer: ByteBuffer) {
+            lock.withLock {
+                if (canceled || pending != null) throw IllegalStateException("Unexpected read attempt.")
+                pending = buffer
+                pendingPosition = buffer.position()
+                pendingLimit = buffer.limit()
+                changed.signalAll()
+            }
+        }
+
+        override fun write(
+            buffer: ByteBuffer,
+            endOfStream: Boolean,
+        ) {
+            writes.add(buffer to endOfStream)
+        }
+
+        override fun flush() = Unit
+
+        override fun cancel() {
+            lock.withLock {
+                canceled = true
+                changed.signalAll()
+            }
+            if (terminal.compareAndSet(false, true)) callback.onCanceled(this)
+        }
+
+        /** Answers each read with the next chunk, then with the end of the stream, unless canceled first. */
+        fun serve() {
+            for (index in 0..chunks.size) {
+                val buffer =
+                    lock.withLock {
+                        val deadline = System.nanoTime() + 5_000_000_000L
+                        while (pending == null && !canceled) {
+                            val left = deadline - System.nanoTime()
+                            if (left <= 0) {
+                                violations.add("no read was issued for chunk $index")
+                                return
+                            }
+                            changed.awaitNanos(left)
+                        }
+                        if (canceled) return
+                        val buffer = checkNotNull(pending)
+                        if (buffer.position() != pendingPosition || buffer.limit() != pendingLimit) {
+                            violations.add("ByteBuffer modified externally during read of chunk $index")
+                        }
+                        pending = null
+                        buffer
+                    }
+                if (index < chunks.size) buffer.put(chunks[index])
+                callback.onRead(this, buffer, index == chunks.size)
+            }
+            if (terminal.compareAndSet(false, true)) callback.onSucceeded(this)
+        }
+    }
+
+    /**
+     * A response streamed one message per read, ending with a read that carries the last message
+     * and the STATUS, to a reader the one-frame response channel holds back. The decoder issues the
+     * reads the read-ahead deferred while Cronet's callback thread copies the last read, and cancels
+     * the stream once it decodes the STATUS while that thread asks for the next read. Every call must
+     * end with every message and its OK status, with no read Cronet would reject or find modified.
+     */
+    @Test
+    fun `reads racing the decoder never reuse a buffer early or fail a call that has its status`() =
+        runBlocking {
+            val messages = 40
+            val chunks =
+                (1 until messages).map { encodeFrame(FrameType.MESSAGE, byteArrayOf(it.toByte())) } +
+                    (encodeFrame(FrameType.MESSAGE, byteArrayOf(messages.toByte())) + statusFrame(Status.ok()))
+            val network = Executors.newSingleThreadExecutor { Thread(it, "cronet-network").apply { isDaemon = true } }
+            try {
+                repeat(300) { iteration ->
+                    val stream = CronetLikeStream(chunks)
+                    val factory =
+                        object : DuplexStreamFactory {
+                            override fun open(callback: DuplexCallback): DuplexStream = stream.also { it.callback = callback }
+                        }
+                    val transport =
+                        Http3RpcTransport(
+                            factory,
+                            CronetTransportOptions(responseChannelCapacity = 1, closeTimeout = 3.seconds),
+                            Dispatchers.Default,
+                            shutdownContext = Dispatchers.Default,
+                        )
+                    val opening = async(Dispatchers.Default) { transport.openStream(streamRequest()) }
+                    assertTrue(stream.startEntered.await(5, TimeUnit.SECONDS))
+                    stream.callback.onReady(stream)
+                    val write = stream.writes.awaitFirst()
+                    write.first.position(write.first.limit())
+                    stream.callback.onWrite(stream, write.first, write.second)
+                    val call = opening.await()
+                    stream.callback.onHeaders(stream, ResponseHeaders(200, listOf("Content-Type" to TREV_RPC_CONTENT_TYPE)))
+                    val served = network.submit(stream::serve)
+
+                    val received = mutableListOf<Int>()
+                    val outcome =
+                        runCatching {
+                            withTimeout(10_000) {
+                                while (true) {
+                                    when (val frame = call.receive() ?: break) {
+                                        is ResponseFrame.Message -> received += frame.body.single().toInt()
+                                        is ResponseFrame.Status -> assertEquals(Code.OK, frame.status.code)
+                                        else -> Unit
+                                    }
+                                }
+                            }
+                        }
+                    served.get(10, TimeUnit.SECONDS)
+                    val context = "iteration $iteration"
+                    assertTrue(outcome.isSuccess, "$context: the call failed: ${outcome.exceptionOrNull()}")
+                    assertEquals((1..messages).toList(), received, context)
+                    assertTrue(stream.violations.isEmpty(), "$context: ${stream.violations}")
+                    runCatching { call.close(null) }
+                    withTimeout(10_000) { transport.close() }
+                }
+            } finally {
+                network.shutdownNow()
+            }
+        }
+
+    private fun ConcurrentLinkedQueue<Pair<ByteBuffer, Boolean>>.awaitFirst(): Pair<ByteBuffer, Boolean> {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            poll()?.let { return it }
+            Thread.onSpinWait()
+        }
+        error("the exchange issued no write")
+    }
+
+    private fun statusFrame(status: Status): ByteArray = encodeFrame(FrameType.STATUS, WireCodec.encode(RpcStatus.fromStatus(status)))
 }

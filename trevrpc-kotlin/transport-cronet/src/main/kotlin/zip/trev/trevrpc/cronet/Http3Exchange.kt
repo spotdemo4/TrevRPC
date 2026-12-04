@@ -444,14 +444,20 @@ internal class Http3Exchange(
         endOfStream: Boolean,
     ) {
         if (stream !== this.stream || call.state !is CallState.Open) return
-        val next = if (buffer === readBuffer) readAhead.completed(endOfStream) else ResponseReadAhead.AfterRead.UNEXPECTED
+        if (buffer !== readBuffer) {
+            failIfOpen(protocolException("Cronet delivered a response read that was not requested"))
+            return
+        }
+        // Copy out before [ResponseReadAhead.completed] releases the buffer: from then on the decoder
+        // may issue the next read into it.
+        val bytes = ByteArray(buffer.position())
+        buffer.flip()
+        buffer.get(bytes)
+        val next = readAhead.completed(endOfStream)
         if (next == ResponseReadAhead.AfterRead.UNEXPECTED) {
             failIfOpen(protocolException("Cronet delivered a response read that was not requested"))
             return
         }
-        val bytes = ByteArray(buffer.position())
-        buffer.flip()
-        buffer.get(bytes)
         if (endOfStream) responseEndReceived.set(true)
         // Fails only once the call settled, which closed the channel.
         readChunks.trySend(ReadChunk(bytes, endOfStream))
@@ -619,14 +625,18 @@ internal class Http3Exchange(
     }
 
     private fun requestRead() {
-        if (call.state is CallState.Settled) return
+        // A call that is no longer open needs no more reads, and its Cronet stream may be canceled
+        // already: the decoder cancels it as soon as it decodes the server's STATUS.
+        if (call.state !is CallState.Open) return
         try {
             val buffer = readBuffer ?: ByteBuffer.allocateDirect(options.readBufferSize).also { readBuffer = it }
             buffer.clear()
             readAhead.issued()
             providerInvocations.invoke { stream.read(buffer) }
         } catch (error: Throwable) {
-            fail(transportException("Cronet response read failed", error))
+            // Cronet rejects a read on a stream the decoder canceled after the check above; that call
+            // already has its STATUS, which a failed read must not override.
+            failIfOpen(transportException("Cronet response read failed", error))
         }
     }
 
