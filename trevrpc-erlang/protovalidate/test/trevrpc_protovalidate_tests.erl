@@ -84,8 +84,20 @@ small_check_test() ->
     ?assert(erts_debug:flat_size(check(?VALIDATED)) < 100),
     ?assert(erts_debug:flat_size(check(<<"test.v1.Holder">>)) < 100).
 
+%% A type without rules, directly or in a message it holds, is not checked,
+%% so its routes and calls cost nothing; one whose rules are only in a
+%% message it holds is.
 plain_test() ->
-    ?assertEqual(ok, (check(<<"test.v1.Plain">>))(ignored, <<>>)).
+    Validator = validator(),
+    ?assertEqual(none, Validator(<<"test.v1.Plain">>)),
+    ?assertEqual(none, Validator(<<"test.v1.PlainHolder">>)),
+    ?assertMatch({ok, _}, Validator(<<"test.v1.Holder">>)).
+
+%% A rule-less type stays unchecked when another validator of the same
+%% descriptor set binds it, from the rules persistent_term keeps.
+plain_rebind_test() ->
+    ?assertEqual(none, (validator())(<<"test.v1.Plain">>)),
+    ?assertEqual(none, (validator())(<<"test.v1.Plain">>)).
 
 %% A type the descriptor sets do not have is not checked.
 unknown_type_test() ->

@@ -23,8 +23,9 @@ repo = "TrevRPC"
 # The runtime next door, which flake-release replaces with its Hex version
 # when it publishes both.
 trevrpc = { path = ".." }
-# Pre-1.0, so a minor version may break their APIs.
-protovalidate = ">= 0.1.0 and < 0.2.0"
+# Pre-1.0, so a minor version may break their APIs. 0.2.0 has has_rules/1,
+# which leaves types without rules unchecked.
+protovalidate = ">= 0.2.0 and < 0.3.0"
 # The descriptors of the descriptor sets, which say which types they have.
 cel_expr = ">= 0.1.0 and < 0.2.0"
 # The Gleam binding's Option and List. The Erlang module does not use it, so

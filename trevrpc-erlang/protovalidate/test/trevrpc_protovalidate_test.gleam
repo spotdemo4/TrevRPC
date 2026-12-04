@@ -43,6 +43,14 @@ pub fn malformed_message_test() {
   assert failed.code == status.Internal
 }
 
+/// A type without rules, directly or in a message it holds, is not checked.
+pub fn plain_test() {
+  let assert Ok(validator) = protovalidate.new([descriptor_set("rules.proto")])
+  let assert None = validator("test.v1.Plain")
+  let assert None = validator("test.v1.PlainHolder")
+  let assert Some(_) = validator("test.v1.Holder")
+}
+
 /// A type the descriptor sets do not have is not checked.
 pub fn unknown_type_test() {
   let assert Ok(validator) = protovalidate.new([descriptor_set("rules.proto")])

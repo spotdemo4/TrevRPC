@@ -26,7 +26,9 @@
 //// CEL expression that does not parse, fail the server's start, or each
 //// call of the type on the channel. A type the descriptor sets do not have
 //// is not checked: give the validator the descriptor set of every file
-//// whose types carry rules. See `trevrpc_protovalidate` for the details.
+//// whose types carry rules. Nor is a type without rules, directly or in a
+//// message it holds, so its routes and calls cost nothing. See
+//// `trevrpc_protovalidate` for the details.
 
 import cel_expr/env.{type Regex}
 import trevrpc/validator.{type Validator}

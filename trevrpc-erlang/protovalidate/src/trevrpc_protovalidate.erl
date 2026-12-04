@@ -35,7 +35,9 @@
 %% CEL expression that does not parse, fail the server's start, or each
 %% call of the type on the channel. A type the descriptor sets do not have
 %% is not checked: give the validator the descriptor set of every file
-%% whose types carry rules.
+%% whose types carry rules. Nor is a type without rules, directly or in a
+%% message it holds: the validator answers `none' for it, so its routes and
+%% calls cost nothing.
 %%
 %% A type's compiled rules are kept in `persistent_term', once per
 %% descriptor set, `regex' backend and type, for as long as the node runs,
@@ -70,47 +72,69 @@ new(DescriptorSets, Options) when is_list(DescriptorSets), is_map(Options) ->
         {ok, fun(Type) -> bind(Validator, Provider, Key, Type) end}
     end.
 
-%% A type's check: none for a type the descriptor sets do not have, and
-%% for the others, the check of their compiled rules, which it finds in
-%% `persistent_term' by `Key' and the type. Rules that cannot be compiled
-%% raise, which fails the server's start or the channel's calls of the
-%% type.
+%% A type's check: none for a type the descriptor sets do not have, or one
+%% without rules, directly or in a message it holds, so that its routes and
+%% calls cost nothing, and for the others, the check of their compiled
+%% rules, which it finds in `persistent_term' by `Key' and the type. Rules
+%% that cannot be compiled raise, which fails the server's start or the
+%% channel's calls of the type.
 bind(Validator, Provider, Key, Type) ->
     case cel_expr_pb_descriptor:message(cel_expr_pb:pool(Provider), Type) of
         error ->
             none;
         {ok, _} ->
             TypeKey = erlang:append_element(Key, Type),
-            case persistent_term:get(TypeKey, undefined) of
-                undefined -> keep(TypeKey, Validator, Type);
-                _Compiled -> ok
-            end,
-            {ok, fun(_Request, Encoded) -> check(persistent_term:get(TypeKey), Encoded) end}
+            case rules(TypeKey, Validator, Type) of
+                none ->
+                    none;
+                _Compiled ->
+                    {ok, fun(_Request, Encoded) -> check(persistent_term:get(TypeKey), Encoded) end}
+            end
     end.
 
-%% Compiles and stores a type's rules, unless a validator of the same
-%% descriptor set and options stored them first. The first compile of each
-%% type holds a lock on this node, so that the first calls of a type on a
-%% channel, which bind it at once, compile it once: another put under the
-%% key would replace the stored rules, which makes the VM scan every
-%% process for references to them.
+%% A type's stored rules, `none' for a type without any, which it compiles
+%% and stores unless a validator of the same descriptor set and options
+%% stored them first.
+rules(TypeKey, Validator, Type) ->
+    case persistent_term:get(TypeKey, undefined) of
+        undefined -> keep(TypeKey, Validator, Type);
+        Rules -> Rules
+    end.
+
+%% Compiles and stores a type's rules. The first compile of each type holds
+%% a lock on this node, so that the first calls of a type on a channel,
+%% which bind it at once, compile it once: another put under the key would
+%% replace the stored rules, which makes the VM scan every process for
+%% references to them.
 keep(TypeKey, Validator, Type) ->
     global:trans(
         {TypeKey, self()},
         fun() ->
             case persistent_term:get(TypeKey, undefined) of
-                undefined -> persistent_term:put(TypeKey, compile(Validator, Type));
-                _Compiled -> ok
+                undefined ->
+                    Rules = compile(Validator, Type),
+                    persistent_term:put(TypeKey, Rules),
+                    Rules;
+                Rules ->
+                    Rules
             end
         end,
         [node()]
     ).
 
+%% A type's compiled rules, or `none' when neither it nor a message it holds
+%% has any, however deep, whose messages need no check. A rule that cannot
+%% be compiled is a rule, which raises here or when a message reaches it.
 compile(Validator, Type) ->
     case protovalidate:compile(Validator, Type) of
         {ok, Compiled} ->
-            compiled(Type, Compiled),
-            Compiled;
+            case protovalidate:has_rules(Compiled) of
+                true ->
+                    compiled(Type, Compiled),
+                    Compiled;
+                false ->
+                    none
+            end;
         {error, Message} ->
             erlang:error({protovalidate, Type, Message})
     end.

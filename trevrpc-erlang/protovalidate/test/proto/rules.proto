@@ -26,6 +26,14 @@ message Plain {
   string message = 1;
 }
 
+// No rules anywhere: only messages without rules, itself among them.
+message PlainHolder {
+  Plain plain = 1;
+  repeated Plain plains = 2;
+  map<string, Plain> by_name = 3;
+  PlainHolder next = 4;
+}
+
 // A rule that cannot be evaluated when `by` is 0, as it is by default.
 message Divides {
   option (buf.validate.message).cel = {
