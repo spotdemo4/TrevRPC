@@ -14,7 +14,7 @@ use crate::mux::{MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::request_pump::{RESET_PROBE_INTERVAL, RequestTransportEvent};
 use crate::server::canonical_addr;
 use crate::udp::{ProxiedClients, ProxiedPeer};
-use crate::{Error, Result};
+use crate::{Error, Result, TransportKind};
 
 /// The longest `TrevRPC` frame header: a type and a length, each a QUIC variable-length integer
 /// of at most eight bytes.
@@ -67,6 +67,10 @@ impl MuxConnection for quinn::Connection {
     fn remote_addr(&self) -> Option<SocketAddr> {
         // Read for every call: the client may have migrated since the connection was accepted.
         Some(canonical_addr(self.remote_address()))
+    }
+
+    fn transport(&self) -> TransportKind {
+        TransportKind::Quic
     }
 
     fn close_connection(&self, reason: &'static [u8]) {
@@ -139,6 +143,10 @@ impl MuxConnection for ServerConnection {
 
     fn remote_addr(&self) -> Option<SocketAddr> {
         Some(self.client_addr())
+    }
+
+    fn transport(&self) -> TransportKind {
+        TransportKind::Quic
     }
 
     fn close_connection(&self, reason: &'static [u8]) {

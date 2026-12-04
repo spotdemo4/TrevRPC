@@ -174,7 +174,8 @@
 %% What an authorizer and the interceptors know of a call: its method path
 %% (`/package.Service/Method'), split into its service and method names,
 %% its kind, its request metadata (the connection metadata merged in), the
-%% client's address if the transport knows it, and its deadline in
+%% client's address if the transport knows it, the transport it travelled
+%% over (see {@link trevrpc:transport()}), and its deadline in
 %% `erlang:monotonic_time(millisecond)' units. Interceptors also get the
 %% `context' that the authorizer and the interceptors before them passed
 %% on.
@@ -185,6 +186,7 @@
     kind := trevrpc_wire:kind(),
     metadata := trevrpc_metadata:metadata(),
     peer := {inet:ip_address(), inet:port_number()} | undefined,
+    transport := trevrpc:transport(),
     deadline := trevrpc_stream:deadline(),
     context => map()
 }.

@@ -51,8 +51,15 @@ class MessageCodec<T>(
  * request is still uploading.
  * [onResponseMetadata] is called with the trailing metadata of the final status when the call
  * succeeds, before its result is returned or its response flow completes; a failed call carries
- * its metadata on the [TrevRpcException] instead. Both run in the coroutine that reads the
- * response, and one that throws fails the call.
+ * its metadata on the [TrevRpcException] instead.
+ *
+ * [onProtocol] is called once with the [HttpProtocol] the response arrived over, right before
+ * [onResponseHeaders] and so before any response frame reaches the caller. It never runs for a
+ * transport that does not map calls onto HTTP, or for a call that fails before its response begins.
+ * Unary and flow calls have no call object to ask, which is what it is for; see
+ * [ServerStreamingCall.protocol] for the others.
+ *
+ * The callbacks run in the coroutine that reads the response, and one that throws fails the call.
  */
 data class CallOptions(
     val timeout: Duration? = null,
@@ -63,6 +70,7 @@ data class CallOptions(
     val metadata: Metadata = Metadata.EMPTY,
     val onResponseHeaders: ((Metadata) -> Unit)? = null,
     val onResponseMetadata: ((Metadata) -> Unit)? = null,
+    val onProtocol: ((HttpProtocol) -> Unit)? = null,
 ) {
     init {
         require(timeout == null || (timeout.isFinite() && timeout.isPositive())) {
@@ -146,6 +154,15 @@ interface RpcClientStream {
     suspend fun receive(): ResponseFrame?
 
     suspend fun close(cause: Throwable? = null)
+
+    /**
+     * The HTTP version this stream's response arrived over, or null when the transport does not map
+     * calls onto HTTP, cannot tell, or the response has not begun. It must be known by the time
+     * [receive] returns the first frame, and stays the same afterwards. [Client] reads it once, at
+     * that frame, so it is surfaced as [CallOptions.onProtocol] and the call's `protocol`.
+     */
+    val protocol: HttpProtocol?
+        get() = null
 }
 
 /**
@@ -377,7 +394,8 @@ class Client(
             } else {
                 null
             }
-        val call = CallStream(stream, compression, streams, options.maxResponseBodySize, options.onResponseHeaders, replay)
+        val call =
+            CallStream(stream, compression, streams, options.maxResponseBodySize, options.onProtocol, options.onResponseHeaders, replay)
         // A call that streams its request needs to learn of the server's terminal status while it uploads.
         if (!finishSend) call.pump = ResponsePump(responseContext, call, deadline, options)
         return OpenedStream(
@@ -570,6 +588,15 @@ class ServerStreamingCall<T> internal constructor(
         get() = reader.responseMetadata
 
     /**
+     * The HTTP version the response arrived over, or null until the first response frame arrives,
+     * for a call that failed before its response began, and for a transport that does not map calls
+     * onto HTTP. It is known before any message or status is returned, and fixed once it is set:
+     * [CallOptions.onProtocol] reports the same value.
+     */
+    val protocol: HttpProtocol?
+        get() = reader.protocol
+
+    /**
      * Response header metadata. Suspends until the first known response frame arrives and is empty
      * when the server sent no HEADERS frame. No message is lost: a message read ahead is returned
      * by the next [receive]. It does not wait for a [receive] that is pending: it returns as soon as
@@ -635,6 +662,10 @@ class ClientStreamingCall<Req, Res> internal constructor(
     /** Half-closes the request side. Does nothing if the call already ended. */
     suspend fun closeSend() = writer.finishSend()
 
+    /** The HTTP version the response arrived over; see [ServerStreamingCall.protocol]. */
+    val protocol: HttpProtocol?
+        get() = reader.protocol
+
     /** Response header metadata; see [ServerStreamingCall.headers]. */
     suspend fun headers(): Metadata = reader.headers()
 
@@ -666,6 +697,10 @@ class BidirectionalStreamingCall<Req, Res> internal constructor(
     /** Trailing metadata from the terminal status; empty until the status arrives. */
     val responseMetadata: Metadata
         get() = reader.responseMetadata
+
+    /** The HTTP version the response arrived over; see [ServerStreamingCall.protocol]. */
+    val protocol: HttpProtocol?
+        get() = reader.protocol
 
     /** Response header metadata; see [ServerStreamingCall.headers]. */
     suspend fun headers(): Metadata = reader.headers()
@@ -777,6 +812,9 @@ internal class ResponseReader<T>(
 
     val responseMetadata: Metadata
         get() = terminalStatus?.metadata ?: Metadata.EMPTY
+
+    val protocol: HttpProtocol?
+        get() = call.protocol
 
     suspend fun headers(): Metadata {
         while (true) {

@@ -15,7 +15,7 @@ use crate::mux::{MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::request_pump::RequestTransportEvent;
 use crate::serve::{stream_credit_limit, transport_limits};
 use crate::server::ServerOptions;
-use crate::{Error, Result};
+use crate::{Error, Result, TransportKind};
 
 /// The application protocol inside [`crate::QMUX_ALPN`], as the `qmux` crate names it.
 const APPLICATION_PROTOCOL: &str = "trevrpc-1";
@@ -71,14 +71,22 @@ pub struct QmuxConnection {
     session: Arc<qmux::Session>,
     /// The client's address, on the server side.
     remote_addr: Option<SocketAddr>,
+    /// What carries the session: [`TransportKind::Qmux`] or [`TransportKind::WebSocket`].
+    transport: TransportKind,
 }
 
 impl QmuxConnection {
-    /// Wraps `session`, whose client is at `remote_addr` when it is known.
-    pub fn new(session: qmux::Session, remote_addr: Option<SocketAddr>) -> Self {
+    /// Wraps `session`, whose client is at `remote_addr` when it is known and which runs over
+    /// `transport`: [`TransportKind::Qmux`] (TLS) or [`TransportKind::WebSocket`].
+    pub fn new(
+        session: qmux::Session,
+        remote_addr: Option<SocketAddr>,
+        transport: TransportKind,
+    ) -> Self {
         Self {
             session: Arc::new(session),
             remote_addr,
+            transport,
         }
     }
 }
@@ -118,6 +126,10 @@ impl MuxConnection for QmuxConnection {
 
     fn remote_addr(&self) -> Option<SocketAddr> {
         self.remote_addr
+    }
+
+    fn transport(&self) -> TransportKind {
+        self.transport
     }
 
     fn close_connection(&self, reason: &'static [u8]) {

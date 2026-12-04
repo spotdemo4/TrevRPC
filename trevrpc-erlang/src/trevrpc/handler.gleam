@@ -6,6 +6,7 @@
 import gleam/option.{type Option}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/status.{type Status}
+import trevrpc/transport.{type Transport}
 
 pub type Call(request, response)
 
@@ -44,3 +45,9 @@ pub fn method(call: Call(request, response)) -> String
 /// How many of the requests read so far arrived as datagrams.
 @external(erlang, "trevrpc_call", "datagrams_received")
 pub fn datagrams_received(call: Call(request, response)) -> Int
+
+/// What the call travelled over, such as `transport.Quic` for native QUIC
+/// and `transport.Qmux` for the TCP fallback of a client whose network
+/// blocks UDP.
+@external(erlang, "trevrpc_gleam_ffi", "handler_transport")
+pub fn transport(call: Call(request, response)) -> Transport

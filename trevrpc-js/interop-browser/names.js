@@ -19,4 +19,5 @@ export const ScenarioNames = Object.freeze([
   "compressed-plain",
   "connection-metadata",
   "validation",
+  "transport",
 ]);

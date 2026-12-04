@@ -9,6 +9,10 @@ defmodule Fixture.Handler do
   def say_hello(%{fail: message}, _call),
     do: {:error, :trevrpc_status.new(:invalid_argument, message)}
 
+  # Answers with what the call travelled over, as the call knows it.
+  def say_hello(%{name: "transport"}, call),
+    do: {:ok, %{message: Atom.to_string(:trevrpc_call.transport(call))}}
+
   def say_hello(%{name: name}, _call), do: {:ok, %{message: "hello " <> name}}
 
   @impl true
@@ -179,6 +183,16 @@ defmodule FixtureTest do
 
         assert {:error, %{code: :invalid_argument, message: "no"}} =
                  Greeter.say_hello(channel, %{name: "x", fail: "no"}, %{timeout: 5000})
+      end
+
+      # The channel and the handler name the transport the call travelled
+      # over: the TCP fallback is QMux.
+      test "transport", %{channel: channel} do
+        expected = %{quic: :quic, tcp: :qmux}[unquote(transport)]
+        assert :trevrpc_channel.transport(channel) == expected
+
+        assert {:ok, %{message: message}, _} = Greeter.say_hello(channel, %{name: "transport"})
+        assert message == Atom.to_string(expected)
       end
 
       test "server stream", %{channel: channel} do

@@ -10,6 +10,7 @@ import trevrpc/http_request.{type Request}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/schema.{type Method}
 import trevrpc/status.{type Status}
+import trevrpc/transport.{type Transport}
 import trevrpc/validator.{type Validator}
 
 pub type Server
@@ -61,13 +62,15 @@ fn route(
 
 /// What an authorizer and the interceptors know of a call: its method's
 /// path (`/package.Service/Method`), split into its service and method
-/// names, and its request metadata, the connection metadata merged in.
+/// names, its request metadata, the connection metadata merged in, and the
+/// transport it travelled over.
 pub type CallInfo {
   CallInfo(
     method: String,
     service: String,
     method_name: String,
     metadata: Metadata,
+    transport: Transport,
   )
 }
 

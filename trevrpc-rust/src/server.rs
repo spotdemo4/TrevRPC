@@ -31,6 +31,7 @@ use crate::{
     Status, Unreliable,
 };
 
+pub use crate::TransportKind;
 pub use crate::bearer::bearer_token;
 #[cfg(feature = "dev-certificate")]
 pub use crate::dev_certificate::DevelopmentCertificate;
@@ -199,7 +200,7 @@ struct ServerState {
 }
 
 /// What a call's handler context reports beyond its REQUEST frame: the counters of its request
-/// messages and the client's address.
+/// messages, the client's address and the transport.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CallInfo {
     /// The request messages that arrived as datagrams.
@@ -210,6 +211,8 @@ pub(crate) struct CallInfo {
     pub(crate) plain_compressed: MessageCount,
     /// The client's address, `None` for a call that did not arrive over a connection.
     pub(crate) remote_addr: Option<SocketAddr>,
+    /// The transport the call arrived over, `None` for a call that did not arrive over one.
+    pub(crate) transport: Option<TransportKind>,
 }
 
 /// Returns `addr` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as plain IPv4, so that a
@@ -326,6 +329,7 @@ pub struct RequestContext {
     /// Counts the request messages that arrived compressed without a dictionary.
     plain_compressed: MessageCount,
     remote_addr: Option<SocketAddr>,
+    transport: Option<TransportKind>,
     /// The encoded options of the method, if its route was registered with them.
     method_options: Option<&'static [u8]>,
     /// The response metadata the handler sets, shared by every clone of the context.
@@ -374,6 +378,7 @@ impl RequestContext {
             stream_compressed: info.stream_compressed,
             plain_compressed: info.plain_compressed,
             remote_addr: info.remote_addr,
+            transport: info.transport,
             method_options,
             response: ResponseMetadata::default(),
             extensions: http::Extensions::new(),
@@ -385,6 +390,13 @@ impl RequestContext {
     #[must_use]
     pub const fn with_remote_addr(mut self, remote_addr: SocketAddr) -> Self {
         self.remote_addr = Some(remote_addr);
+        self
+    }
+
+    /// Sets the transport [`RequestContext::transport`] returns, for tests of handlers.
+    #[must_use]
+    pub const fn with_transport(mut self, transport: TransportKind) -> Self {
+        self.transport = Some(transport);
         self
     }
 
@@ -541,6 +553,26 @@ impl RequestContext {
     #[must_use]
     pub const fn remote_addr(&self) -> Option<SocketAddr> {
         self.remote_addr
+    }
+
+    /// Returns the transport the call arrived over, so that a handler, interceptor or authorizer
+    /// can tell native QUIC from a TCP fallback (see [`TransportKind::is_tcp_fallback`]):
+    ///
+    /// | Transport | Served by |
+    /// | --- | --- |
+    /// | [`TransportKind::Quic`] | native QUIC, ALPN [`crate::ALPN`] |
+    /// | [`TransportKind::Qmux`] | the TCP listener, `QMux` over TLS |
+    /// | [`TransportKind::Http3`] | HTTP/3, `POST /trevrpc` |
+    /// | [`TransportKind::Http2`] | the TCP listener, `POST /trevrpc` over HTTP/2 |
+    /// | [`TransportKind::WebTransport`] | `WebTransport` over HTTP/3 |
+    /// | [`TransportKind::WebSocket`] | the TCP listener, `QMux` over `WebSocket` |
+    ///
+    /// `None` for a call that did not arrive over a transport, such as one passed to
+    /// [`Server::handle_request`], or a context from [`RequestContext::new`] unless
+    /// [`RequestContext::with_transport`] set one.
+    #[must_use]
+    pub const fn transport(&self) -> Option<TransportKind> {
+        self.transport
     }
 
     #[must_use]
@@ -1331,12 +1363,15 @@ impl ServerOptions {
     }
 }
 
-/// What an [`Authorizer`] decides on: the call's REQUEST frame and the client's address.
+/// What an [`Authorizer`] decides on: the call's REQUEST frame, the client's address and the
+/// transport.
 #[derive(Clone, Copy, Debug)]
 pub struct AuthorizationRequest<'a> {
     pub request: &'a RpcRequest,
     /// The client's address; see [`RequestContext::remote_addr`].
     pub remote_addr: Option<SocketAddr>,
+    /// The transport the call arrived over; see [`RequestContext::transport`].
+    pub transport: Option<TransportKind>,
     /// The encoded `google.protobuf.MethodOptions` of the method the call names; see
     /// [`RequestContext::method_options`]. `None` for a method the server does not have, and for
     /// a route registered by hand without options, so an authorizer that requires a session
@@ -2004,14 +2039,16 @@ impl Server {
         info: CallInfo,
         completion: &mut CallCompletion,
     ) -> std::result::Result<ResponseEnvelope<Vec<u8>>, Status> {
-        let (deadline, extensions) =
-            match self.admit(&request, info.remote_addr, &cancellation).await {
-                Ok(Admitted {
-                    deadline,
-                    extensions,
-                }) => (deadline, extensions),
-                Err(status) => return completion.finish_response(Err(status)),
-            };
+        let (deadline, extensions) = match self
+            .admit(&request, info.remote_addr, info.transport, &cancellation)
+            .await
+        {
+            Ok(Admitted {
+                deadline,
+                extensions,
+            }) => (deadline, extensions),
+            Err(status) => return completion.finish_response(Err(status)),
+        };
         completion.set_deadline(deadline);
 
         let Some(Route::Unary { handler, options }) =
@@ -2127,7 +2164,10 @@ impl Server {
     ) -> BoxStream<ResponseFrame> {
         let admission = match admitted {
             Some(admitted) => Ok(admitted),
-            None => self.admit(&request, info.remote_addr, &cancellation).await,
+            None => {
+                self.admit(&request, info.remote_addr, info.transport, &cancellation)
+                    .await
+            }
         };
         let (deadline, extensions) = match admission {
             Ok(Admitted {
@@ -2251,11 +2291,13 @@ impl Server {
         Ok(())
     }
 
-    /// Validates `request` from the client at `remote_addr` and runs the authorizer.
+    /// Validates `request` from the client at `remote_addr`, which arrived over `transport`, and
+    /// runs the authorizer.
     pub(crate) async fn admit(
         &self,
         request: &RpcRequest,
         remote_addr: Option<SocketAddr>,
+        transport: Option<TransportKind>,
         cancellation: &CancellationToken,
     ) -> std::result::Result<Admitted, Status> {
         validate_metadata(&request.metadata)?;
@@ -2267,6 +2309,7 @@ impl Server {
             let authorization = AuthorizationRequest {
                 request,
                 remote_addr,
+                transport,
                 method_options: self.route_method_options(&request.method),
             };
             let authorized = authorizer.authorize_with_extensions(&authorization, &mut extensions);
@@ -4974,6 +5017,7 @@ mod tests {
         let request = super::AuthorizationRequest {
             request: &request,
             remote_addr: None,
+            transport: None,
             method_options: None,
         };
 

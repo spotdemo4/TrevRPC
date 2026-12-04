@@ -26,7 +26,9 @@
     %% handler; see trevrpc_server:authorizer().
     context = #{} :: map(),
     %% The client's address, if the transport knows it.
-    peer :: {inet:ip_address(), inet:port_number()} | undefined
+    peer :: {inet:ip_address(), inet:port_number()} | undefined,
+    %% What the call travelled over.
+    transport :: trevrpc:transport()
 }).
 
 %% What changes as the call runs, kept in the call process's dictionary

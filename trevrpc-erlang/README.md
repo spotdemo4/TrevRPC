@@ -52,6 +52,18 @@ And call it:
 {ok, #{message := Message}, _} = example_greeter_v1_greeter:say_hello(Channel, #{name => <<"you">>}).
 ```
 
+A handler, an authorizer and an interceptor can tell native QUIC from a TCP fallback, and a channel can tell what it connected over. The transport is one of `quic`, `qmux`, `http3`, `http2`, `webtransport` or `websocket` (`qmux`, `http2` and `websocket` are the TCP fallbacks):
+
+```erlang
+say_hello(_Request, Call) ->
+    quic = trevrpc_call:transport(Call),  % an authorizer's call info has it as `transport'
+    ...
+
+quic = trevrpc_channel:transport(Channel).  % `quic' or `qmux', `none' while connecting
+```
+
+In Gleam, `handler.transport(call)`, the `transport` field of `server.CallInfo` and `channel.transport(channel)` return a `trevrpc/transport.Transport`, which `transport.name` spells as above; Elixir code calls `:trevrpc_call.transport(call)` and `:trevrpc_channel.transport(channel)`.
+
 The guide has the same service in [Gleam](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#gleam) and [Elixir](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#elixir).
 
 ## Documentation

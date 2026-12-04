@@ -149,6 +149,7 @@ internal class CallStream(
     private val compression: CallCompression? = null,
     streams: CallStreams? = null,
     private val maxMessageSize: Int = DEFAULT_MAX_FRAME_SIZE,
+    private val onProtocol: ((HttpProtocol) -> Unit)? = null,
     private val onHeaders: ((Metadata) -> Unit)? = null,
     private val replay: OptimisticReplay? = null,
 ) {
@@ -217,6 +218,15 @@ internal class CallStream(
      * headers while another reader holds the stream watches instead of reading.
      */
     val headersReady = CompletableDeferred<Unit>()
+
+    /**
+     * The HTTP version of the response, read from the transport stream that delivered the first
+     * known frame (the replayed one after a refusal) and set with [headers]. Null until then, and
+     * for a transport that does not tell.
+     */
+    @Volatile
+    var protocol: HttpProtocol? = null
+        private set
 
     /**
      * Completes once an optimistic call has handled its first response frame, switching to the
@@ -390,10 +400,11 @@ internal class CallStream(
     /**
      * Applies the response grammar to the next [frame] and resolves the response headers: HEADERS
      * is allowed once, and only as the first known frame after the ANSWER; the first message or
-     * STATUS means the server sent none. The headers are handed to the call's `onResponseHeaders`
-     * here, once, so the pump that reads while the call uploads and the caller that reads
-     * afterwards report the same headers and reject the same frames. What follows STATUS is for the
-     * reader to reject, as the data after the final status it is.
+     * STATUS means the server sent none. The transport's protocol is handed to the call's
+     * `onProtocol` and the headers to its `onResponseHeaders` here, once, so the pump that reads
+     * while the call uploads and the caller that reads afterwards report the same headers and
+     * reject the same frames. What follows STATUS is for the reader to reject, as the data after
+     * the final status it is.
      */
     private fun admit(frame: ResponseFrame) {
         if (counted && position != Position.ENDED && frame !is ResponseFrame.Status) {
@@ -438,8 +449,12 @@ internal class CallStream(
 
     private fun resolveHeaders(metadata: Metadata) {
         position = Position.STREAMING
+        // The protocol is set before the headers, which a caller waiting on them reads it after.
+        val negotiated = stream.protocol
+        protocol = negotiated
         headers = metadata
         headersReady.complete(Unit)
+        if (negotiated != null) onProtocol?.invoke(negotiated)
         onHeaders?.invoke(metadata)
     }
 

@@ -202,11 +202,28 @@ func answerHeader(ctx context.Context) error {
 	return trevrpc.SetResponseMetadata(ctx, trailerKey, value)
 }
 
+// transportKey is the request metadata key that asks for the transport the
+// call arrived over, which the trailing metadata of the same key answers.
+const transportKey = "interop-transport"
+
+// answerTransport sets the trailing metadata that answers the
+// interop-transport request metadata of ctx, if any.
+func answerTransport(ctx context.Context) error {
+	if _, ok := trevrpc.RequestMetadataFromContext(ctx)[transportKey]; !ok {
+		return nil
+	}
+	info, _ := trevrpc.HandlerContextFromContext(ctx)
+	return trevrpc.SetResponseMetadata(ctx, transportKey, []byte(info.Transport))
+}
+
 func (echoServer) Unary(ctx context.Context, request *interoppb.EchoRequest) (*interoppb.EchoResponse, error) {
 	if request.FailCode != 0 {
 		return nil, failure(request)
 	}
 	if err := answerHeader(ctx); err != nil {
+		return nil, err
+	}
+	if err := answerTransport(ctx); err != nil {
 		return nil, err
 	}
 	suffix := trevrpc.RequestMetadataFromContext(ctx)["interop-suffix"]

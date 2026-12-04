@@ -30,9 +30,11 @@ import zip.trev.trevrpc.CallOptions
 import zip.trev.trevrpc.Code
 import zip.trev.trevrpc.Compression
 import zip.trev.trevrpc.Dictionary
+import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.TrevRpcException
+import zip.trev.trevrpc.cronet.CronetChannel
 import zip.trev.trevrpc.cronet.CronetRpcChannel
 import zip.trev.trevrpc.cronet.CronetTransportOptions
 import zip.trev.trevrpc.cronet.addTrevRpcQuicHint
@@ -69,6 +71,7 @@ class EchoScenarioTest(
                         RefusingEchoClient(channel, options),
                         ValidatedEchoClient(channel, options),
                         { connectionMetadata -> newChannel(connectionMetadata) },
+                        channel,
                     ),
                 )
             }
@@ -78,7 +81,7 @@ class EchoScenarioTest(
     companion object {
         private lateinit var engine: CronetEngine
         private lateinit var executor: ExecutorService
-        private lateinit var channel: RpcChannel
+        private lateinit var channel: CronetChannel
         private lateinit var origin: String
 
         @JvmStatic
@@ -108,7 +111,7 @@ class EchoScenarioTest(
         }
 
         /** A channel to the interop server on the shared engine; the caller closes it. */
-        private fun newChannel(connectionMetadata: Metadata = Metadata.EMPTY): RpcChannel =
+        private fun newChannel(connectionMetadata: Metadata = Metadata.EMPTY): CronetChannel =
             CronetRpcChannel.create(
                 engine,
                 origin,
@@ -159,6 +162,8 @@ private data class Clients(
     val validated: ValidatedEchoClient,
     /** Opens a channel of its own, with the given connection metadata, which the scenario closes. */
     val newChannel: (Metadata) -> RpcChannel,
+    /** The shared channel the clients above call through, which tells the protocol of its latest response. */
+    val channel: CronetChannel,
 )
 
 /** The i-th message of the compressed scenarios: like the documents the interop dictionary was trained on. */
@@ -196,6 +201,16 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             expectViolation("streamed empty message", "string.min_len", "message") {
                 validated.clientStream(flowOf(validatedRequest("a"), validatedRequest("")))
             }
+        },
+        // The server names the transport the call arrived over in its trailing metadata: for this
+        // client http3 or http2, which is what the call and the channel report too.
+        "transport" to { clients ->
+            val response = ResponseMetadata()
+            val metadata = Metadata.of("interop-transport" to "1".encodeToByteArray())
+            expectEcho(clients.echo.unary(request("t")) { response.capture(copy(metadata = metadata)) }, "t", 0)
+            val protocol = response.protocol
+            expectCounter(response.trailers, "interop-transport", protocol.transportName)
+            expect(clients.channel.protocol == protocol) { "expected the channel to report $protocol, got ${clients.channel.protocol}" }
         },
         "unary-error" to { (client) ->
             expectStatus(Code.NOT_FOUND, "missing") { client.unary(request("", failCode = 5, failMessage = "missing")) }
@@ -324,7 +339,7 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
         },
     )
 
-/** The response headers and trailing metadata of one call, reported through its options. */
+/** The response headers, trailing metadata and protocol of one call, reported through its options. */
 private class ResponseMetadata {
     @Volatile
     private var headersOrNull: Metadata? = null
@@ -332,14 +347,24 @@ private class ResponseMetadata {
     @Volatile
     private var trailersOrNull: Metadata? = null
 
+    @Volatile
+    private var protocolOrNull: HttpProtocol? = null
+
     val headers: Metadata
         get() = headersOrNull ?: throw AssertionError("no response headers were reported")
 
     val trailers: Metadata
         get() = trailersOrNull ?: throw AssertionError("no trailing metadata was reported")
 
+    val protocol: HttpProtocol
+        get() = protocolOrNull ?: throw AssertionError("no response protocol was reported")
+
     fun capture(options: CallOptions): CallOptions =
-        options.copy(onResponseHeaders = { headersOrNull = it }, onResponseMetadata = { trailersOrNull = it })
+        options.copy(
+            onResponseHeaders = { headersOrNull = it },
+            onResponseMetadata = { trailersOrNull = it },
+            onProtocol = { protocolOrNull = it },
+        )
 }
 
 /** The eight messages of the stream compression scenarios. */

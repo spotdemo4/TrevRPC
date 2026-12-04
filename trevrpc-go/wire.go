@@ -3,7 +3,6 @@ package trevrpc
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -129,9 +128,9 @@ type wireRequest struct {
 	// stored from this call's offer, which its ANSWER confirms; zero for
 	// none.
 	connectionMetadataConfirmed uint32
-	// remoteAddr is the client address of the call's connection or session,
-	// on the server; the zero AddrPort when it is not known.
-	remoteAddr netip.AddrPort
+	// peer is the client of the call's connection or session, on the
+	// server; the zero callPeer when it is not known.
+	peer callPeer
 	// intercepted holds the finish functions of the call's interceptors, nil
 	// on a server without interceptors.
 	intercepted *interceptedCall

@@ -152,7 +152,10 @@
     %% table calls read, created with the first, and their IDs, oldest
     %% first.
     metadata_sets :: ets:tid() | undefined,
-    metadata_ids = [] :: [non_neg_integer()]
+    metadata_ids = [] :: [non_neg_integer()],
+    %% Whether the QMux session runs over a WebSocket upgraded from
+    %% HTTP/1.1, which the calls report as `websocket' instead of `qmux'.
+    websocket = false :: boolean()
 }).
 
 -define(CANCELLED, 1).
@@ -656,6 +659,7 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
         config => Config,
         connection_metadata => State#state.metadata_sets,
         peer => Peer,
+        transport_name => transport_name(State),
         started => Started
     }),
     Entry = #entry{ref = Ref, pid = Pid, monitor = Monitor, started = Started},
@@ -664,6 +668,10 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
         monitors = (State#state.monitors)#{Monitor => Id},
         active = Active + 1
     }.
+
+%% What the calls of the connection report as their transport.
+transport_name(#state{websocket = true}) -> websocket;
+transport_name(#state{transport = Transport}) -> trevrpc_transport:name(Transport).
 
 %% Keeps the connection metadata set `Id' in the table calls read, which
 %% only this process writes, so that sets are dropped oldest first however
@@ -904,7 +912,8 @@ accept_websocket(Id, Accept, Request, #state{transport = {h1, Conn}, config = Co
                     }),
                     {noreply, State#state{
                         transport = {qmux, Session, Queue},
-                        session_monitor = monitor(process, Session)
+                        session_monitor = monitor(process, Session),
+                        websocket = true
                     }};
                 {error, Reason} ->
                     trevrpc_log:log(debug, server, session_upgrade, (trevrpc_http1:fields(Request))#{

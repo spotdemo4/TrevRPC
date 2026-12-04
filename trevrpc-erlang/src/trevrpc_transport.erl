@@ -19,6 +19,7 @@
 -export([
     pid/1,
     kind/1,
+    name/1,
     tag/1,
     send_response/4,
     respond/5,
@@ -75,6 +76,18 @@ pid(Transport) -> element(2, Transport).
 
 -spec kind(t()) -> kind().
 kind(Transport) -> element(1, Transport).
+
+%% @doc The name of the transport of the calls connection `Transport'
+%% carries, as the public API reports it (see {@link trevrpc:transport()}).
+%% The only conversion from a connection to a name. HTTP/1.1 carries no
+%% RPCs, and a QMux session over WebSocket is a QMux connection whose server
+%% knows it upgraded (see `trevrpc_server_conn').
+-spec name(t()) -> trevrpc:transport().
+name({quic, _}) -> quic;
+name({qmux, _, _}) -> qmux;
+name({h3, _, _}) -> http3;
+name({h2, _}) -> http2;
+name({wt, _, _, _}) -> webtransport.
 
 %% @doc The tag of the events the connection sends its owner.
 -spec tag(t()) -> quic | qmux | quic_h3 | h2 | h1 | trevrpc_wt.

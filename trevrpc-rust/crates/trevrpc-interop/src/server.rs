@@ -31,6 +31,7 @@ use crate::{BoxError, Flags, connect};
 const SUFFIX_METADATA_KEY: &str = "interop-suffix";
 const HEADER_METADATA_KEY: &str = "interop-header";
 const TRAILER_METADATA_KEY: &str = "interop-trailer";
+const TRANSPORT_METADATA_KEY: &str = "interop-transport";
 
 pub(crate) struct EchoService;
 
@@ -45,6 +46,21 @@ fn answer_header(context: &RequestContext) -> Result<(), Status> {
     };
     context.set_response_header(HEADER_METADATA_KEY, value.clone())?;
     context.set_response_metadata(TRAILER_METADATA_KEY, value.clone())
+}
+
+/// Answers the `interop-transport` request metadata.
+///
+/// When the request carries the key, with any value, the `OK` status carries trailing metadata
+/// `{interop-transport: <name>}`, the name of the transport the call arrived over: `quic`,
+/// `qmux`, `http3`, `http2`, `webtransport` or `websocket`.
+fn answer_transport(context: &RequestContext) -> Result<(), Status> {
+    if context.metadata().get(TRANSPORT_METADATA_KEY).is_none() {
+        return Ok(());
+    }
+    let transport = context
+        .transport()
+        .ok_or_else(|| Status::internal("the call arrived over no transport"))?;
+    context.set_response_metadata(TRANSPORT_METADATA_KEY, transport.as_str())
 }
 
 /// The delay of the `google.rpc.RetryInfo` that a `ResourceExhausted` failure carries.
@@ -76,6 +92,7 @@ impl Echo for EchoService {
             return Err(status);
         }
         answer_header(&context)?;
+        answer_transport(&context)?;
         let suffix = context
             .metadata()
             .get(SUFFIX_METADATA_KEY)

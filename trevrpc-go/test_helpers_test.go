@@ -34,6 +34,8 @@ type testTransport struct {
 	// HTTP/2, WebTransport and QMux over WebSocket), which return a
 	// *streamClient and pass the server's HTTP admission.
 	native bool
+	// kind is the transport the server sees the client's calls arrive over.
+	kind TransportKind
 	// dial dials a new connection to listener, closed when the test ends.
 	dial func(t testing.TB, pki testPKI, listener *Listener) Transport
 }
@@ -43,18 +45,18 @@ type testTransport struct {
 // transport is covered everywhere at once. Benchmark results are compared
 // across runs by name, which keeps the names stable.
 var testTransports = []testTransport{
-	{name: "quic", native: true, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
+	{name: "quic", native: true, kind: TransportQUIC, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
 		return dialNative(t, pki, listener)
 	}},
-	{name: "qmux", native: true, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
+	{name: "qmux", native: true, kind: TransportQMux, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
 		return newQMuxTestClient(t, pki, listener)
 	}},
-	{name: "h3", dial: newHTTP3TestClient},
-	{name: "h2", dial: newHTTP2TestClient},
-	{name: "webtransport", dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
+	{name: "h3", kind: TransportHTTP3, dial: newHTTP3TestClient},
+	{name: "h2", kind: TransportHTTP2, dial: newHTTP2TestClient},
+	{name: "webtransport", kind: TransportWebTransport, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
 		return newWebTransportTestClient(t, pki, listener, testOrigin, nil)
 	}},
-	{name: "websocket", dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
+	{name: "websocket", kind: TransportWebSocket, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
 		return newWebSocketTestClient(t, pki, listener, testOrigin)
 	}},
 }

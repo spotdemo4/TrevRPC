@@ -13,6 +13,18 @@
     default_max_frame_size/0
 ]).
 
+-export_type([transport/0]).
+
+%% What a call travelled over, the same six names in every TrevRPC runtime:
+%% `quic' (native TrevRPC over QUIC), `qmux' (native TrevRPC over QMux over
+%% TLS), `http3' (the HTTP mapping over HTTP/3), `http2' (the HTTP mapping
+%% over HTTP/2), `webtransport' (WebTransport over HTTP/3) and `websocket'
+%% (QMux over WebSocket). `qmux', `http2' and `websocket' are the TCP
+%% fallbacks; `quic', `http3' and `webtransport' travel over UDP. See
+%% {@link trevrpc_call:transport/1}, `transport' in {@link
+%% trevrpc_server:call_info()} and {@link trevrpc_channel:transport/1}.
+-type transport() :: quic | qmux | http3 | http2 | webtransport | websocket.
+
 %% @doc The TLS ALPN of native TrevRPC over QUIC, wire version 1.
 -spec alpn() -> binary().
 alpn() -> <<"trevrpc/1">>.

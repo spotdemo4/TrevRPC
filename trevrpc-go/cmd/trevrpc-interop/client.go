@@ -159,6 +159,9 @@ type scenarioEnv struct {
 	validated  *interoppb.ValidatedEchoClient
 	// transport is the transport of the connection.
 	transport trevrpc.TransportKind
+	// currentTransport returns the transport of the channel's connection now,
+	// "" while it reconnects.
+	currentTransport func() trevrpc.TransportKind
 	// datagramFrames reports how many QUIC DATAGRAM frames the connection has
 	// received, or is nil when the client does not watch for them.
 	datagramFrames func() uint64
@@ -199,12 +202,13 @@ func runClient(ctx context.Context, config clientConfig, out io.Writer) (bool, e
 		return false, fmt.Errorf("connected over %s, want %s", channel.Transport(), want)
 	}
 	env := &scenarioEnv{
-		echo:       interoppb.NewEchoClient(channel),
-		unreliable: interoppb.NewUnreliableEchoClient(channel),
-		compressed: interoppb.NewCompressedEchoClient(channel),
-		refusing:   interoppb.NewRefusingEchoClient(channel),
-		validated:  interoppb.NewValidatedEchoClient(channel),
-		transport:  channel.Transport(),
+		echo:             interoppb.NewEchoClient(channel),
+		unreliable:       interoppb.NewUnreliableEchoClient(channel),
+		compressed:       interoppb.NewCompressedEchoClient(channel),
+		refusing:         interoppb.NewRefusingEchoClient(channel),
+		validated:        interoppb.NewValidatedEchoClient(channel),
+		transport:        channel.Transport(),
+		currentTransport: channel.Transport,
 		dial: func(ctx context.Context, options trevrpc.DialOptions) (*trevrpc.Channel, error) {
 			options.Compression = compression
 			return config.dial(ctx, options)
@@ -421,6 +425,24 @@ var scenarios = []scenario{
 	{"compressed-plain", runCompressedPlain},
 	{"connection-metadata", runConnectionMetadata},
 	{"validation", runValidation},
+	{"transport", runTransport},
+}
+
+// runTransport is the transport scenario: the server names the transport the
+// call arrived over, which must be the one the channel reports.
+func runTransport(ctx context.Context, env *scenarioEnv) error {
+	var trailers trevrpc.Metadata
+	response, err := env.echo.Unary(ctx, &interoppb.EchoRequest{Message: "t"},
+		trevrpc.WithMetadata("interop-transport", []byte("1")),
+		trevrpc.CaptureResponseMetadata(&trailers),
+	)
+	if err != nil {
+		return err
+	}
+	if err := expectResponse(response, "t", 0); err != nil {
+		return err
+	}
+	return expectMetadata("trailing metadata", trailers, "interop-transport", string(env.currentTransport()))
 }
 
 // runUnaryRetryDelay is the unary-retry-delay scenario: a ResourceExhausted

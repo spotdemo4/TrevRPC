@@ -30,7 +30,7 @@ type RefusingEcho = RefusingEchoClient<Channel>;
 type ValidatedEcho = ValidatedEchoClient<Channel>;
 
 /// Every scenario, in the order they run.
-const SCENARIOS: [&str; 19] = [
+const SCENARIOS: [&str; 20] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -50,6 +50,7 @@ const SCENARIOS: [&str; 19] = [
     "compressed-plain",
     "connection-metadata",
     "validation",
+    "transport",
 ];
 
 /// The scenarios `--scenarios` selects.
@@ -85,11 +86,7 @@ pub fn selection(flags: &Flags) -> Result<Option<Selection>, BoxError> {
 pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, BoxError> {
     let (channel, endpoint) = connect::channel(flags).await?;
     if let Some(expected) = flags.get("expect-transport") {
-        let actual = match channel.transport() {
-            Some(TransportKind::Quic) => "quic",
-            Some(TransportKind::Qmux) => "qmux",
-            None => "none",
-        };
+        let actual = channel.transport().map_or("none", TransportKind::as_str);
         if actual != expected {
             channel.close();
             return Err(format!("connected over {actual}, want {expected}").into());
@@ -107,6 +104,7 @@ pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, Bo
     passed &= report("connection-metadata", connection_metadata(flags), selected).await;
     let validated = ValidatedEchoClient::new(channel.clone());
     passed &= report("validation", validation(&validated), selected).await;
+    passed &= report("transport", transport(&client, &channel), selected).await;
 
     channel.close();
     endpoint.wait_idle().await;
@@ -506,6 +504,32 @@ async fn validation(client: &ValidatedEcho) -> Scenario {
         "string.min_len",
         "message",
     )
+}
+
+/// The `transport` scenario: the server reports the transport it served the call over, in the
+/// trailing metadata of a unary call that asks for it, and it is the one the channel connected
+/// over.
+async fn transport(client: &Echo, channel: &Channel) -> Scenario {
+    let expected = channel
+        .transport()
+        .ok_or("the channel is not connected")?
+        .as_str();
+    let response = client
+        .unary(&message("t"))
+        .options(|_| options().with_metadata("interop-transport", b"1".to_vec()))
+        .with_response()
+        .await
+        .map_err(rpc)?;
+    expect_response(response.message(), "t", 0)?;
+    let reported = response.metadata().get("interop-transport");
+    if reported.map(Vec::as_slice) == Some(expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected trailing metadata interop-transport: {expected}, got {:?}",
+            response.metadata()
+        ))
+    }
 }
 
 /// Checks that `outcome` failed with `InvalidArgument` and a `buf.validate.Violations` detail

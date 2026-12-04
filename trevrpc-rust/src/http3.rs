@@ -31,7 +31,7 @@ use crate::rpc_body::{
 use crate::serve::{drain_streams, drain_tasks, log_task_error};
 use crate::server::Server;
 use crate::server_transport::{Permit, try_acquire_permit};
-use crate::{Error, Result, Status};
+use crate::{Error, Result, Status, TransportKind};
 // RFC WebTransport reserves this error-code range for application protocol errors. Code 1 maps
 // to the first application code plus one; the division term is zero for this value.
 const CANCELLED_STREAM_CODE: u64 = 0x52e4_a40f_a8dc;
@@ -617,6 +617,10 @@ impl BodySource for H3Source {
         self.1.client_addr()
     }
 
+    fn transport(&self) -> TransportKind {
+        TransportKind::Http3
+    }
+
     async fn transport_event(&mut self) -> Option<RequestTransportEvent> {
         let Self(recv, connection) = self;
         let reset = poll_peer_reset(|context| {
@@ -686,6 +690,10 @@ impl BodySource for WebTransportSource {
 
     fn remote_addr(&self) -> SocketAddr {
         self.1.client_addr()
+    }
+
+    fn transport(&self) -> TransportKind {
+        TransportKind::WebTransport
     }
 
     async fn transport_event(&mut self) -> Option<RequestTransportEvent> {

@@ -250,12 +250,16 @@ buildNpmPackage (final: {
       export HOME="$TMPDIR/home"
       mkdir -p "$HOME"
       hash=0000000000000000000000000000000000000000000000000000000000000000
+      scenarios=$(${nodejs_26}/bin/node --input-type=module -e '
+        const { ScenarioNames } = await import(process.argv[1]);
+        console.log(ScenarioNames.length);
+      ' "$out/lib/trevrpc-interop-browser/interop-browser/names.js")
       for browser in chromium firefox; do
         status=0
         "$out/bin/trevrpc-interop-browser" --browser "$browser" \
           --url https://127.0.0.1:49999/trevrpc --cert-hash "$hash" > "$browser.out" || status=$?
         test "$status" -eq 1
-        test "$(grep -c '^fail ' "$browser.out")" -eq 19
+        test "$(grep -c '^fail ' "$browser.out")" -eq "$scenarios"
         ! grep -q '^ok ' "$browser.out"
       done
     ''}

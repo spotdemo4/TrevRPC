@@ -50,7 +50,8 @@ scenarios() ->
         {<<"refused-stream">>, fun refused_stream/1},
         {<<"compressed-plain">>, fun compressed_plain/1},
         {<<"connection-metadata">>, {new_channel, fun connection_metadata/1}},
-        {<<"validation">>, fun validation/1}
+        {<<"validation">>, fun validation/1},
+        {<<"transport">>, fun reported_transport/1}
     ].
 
 %% @doc Runs the client and returns its exit status.
@@ -650,6 +651,20 @@ validation(Channel) ->
         )
     else
         Error -> describe(Error)
+    end.
+
+%% The server reports the transport it served a call over in the trailing
+%% metadata, which is the one the channel connected over.
+reported_transport(Channel) ->
+    case call_unary(Channel, #{message => <<"t">>}, opts(#{<<"interop-transport">> => <<"1">>})) of
+        {ok, Response, #{trailers := Trailers}} ->
+            maybe
+                ok ?= expect_response(Response, <<"t">>, 0),
+                Name = atom_to_binary(trevrpc_channel:transport(Channel)),
+                expect(Name, maps:get(<<"interop-transport">>, Trailers, undefined), "trailer")
+            end;
+        Error ->
+            describe(Error)
     end.
 
 %% `Result' failed with `invalid_argument' and a `buf.validate.Violations'

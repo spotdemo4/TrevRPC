@@ -9,7 +9,9 @@ use tokio::net::TcpStream;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::mux::MuxConnection as _;
 use crate::qmux_conn::{QmuxConnection, client_config};
-use crate::{BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status};
+use crate::{
+    BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status, TransportKind,
+};
 
 use bytes::Bytes;
 
@@ -90,7 +92,7 @@ impl QmuxTransport {
             .await
             .map_err(Error::transport)?;
         Ok(Self(Arc::new(NativeTransport::new(
-            QmuxConnection::new(session, None),
+            QmuxConnection::new(session, None, TransportKind::Qmux),
             max_frame_size,
         ))))
     }

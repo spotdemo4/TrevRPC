@@ -58,6 +58,7 @@ pub mod tcp;
 #[cfg(test)]
 mod test_io;
 mod transport_error;
+mod transport_kind;
 pub mod udp;
 pub mod varint;
 mod wake_gate;
@@ -85,6 +86,7 @@ pub use futures_core::Stream;
 pub use response::ResponseEnvelope;
 pub use status::{Code, Detail, Status};
 pub use stream::BoxStream;
+pub use transport_kind::TransportKind;
 pub use wire::{
     ConnectionMetadata, Metadata, RpcAnswer, RpcHeaders, RpcKind, RpcRequest, RpcStatus,
 };

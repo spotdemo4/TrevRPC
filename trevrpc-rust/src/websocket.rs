@@ -15,9 +15,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::fallback::{ResponseBody, empty_response};
 use crate::http_admission::{admission_headers, validate_webtransport_admission};
-use crate::native;
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
 use crate::server::Server;
+use crate::{TransportKind, native};
 
 /// The [`crate::QMUX_ALPN`] identifier as a WebSocket subprotocol.
 const SUBPROTOCOL: &str = "qmux-02.trevrpc-1";
@@ -155,7 +155,7 @@ pub async fn serve_session(
         .accept();
     native::handle_connection(
         server,
-        QmuxConnection::new(session, Some(remote_addr)),
+        QmuxConnection::new(session, Some(remote_addr), TransportKind::WebSocket),
         request_limit,
         shutdown,
     )

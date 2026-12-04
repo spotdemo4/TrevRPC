@@ -7,7 +7,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/netip"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -64,7 +63,7 @@ func (l *Listener) handleHTTPRPC(w http.ResponseWriter, r *http.Request) {
 	if err := controller.Flush(); err != nil {
 		return
 	}
-	body := &httpBody{body: r.Body, writer: w, controller: controller, remoteAddr: remoteAddrOf(r.RemoteAddr)}
+	body := &httpBody{body: r.Body, writer: w, controller: controller, peer: callPeer{remoteAddrOf(r.RemoteAddr), httpTransport(r)}}
 	handleRPCStream(r.Context(), l.serveCtx, l.server, body, slot, l.workers)
 }
 
@@ -96,7 +95,7 @@ type httpBody struct {
 	body       io.ReadCloser
 	writer     http.ResponseWriter
 	controller *http.ResponseController
-	remoteAddr netip.AddrPort
+	peer       callPeer
 	closeOnce  sync.Once
 }
 
@@ -122,7 +121,16 @@ func (b *httpBody) SetReadDeadline(deadline time.Time) error {
 
 func (b *httpBody) trevrpcCancelRead() { _ = b.Close() }
 
-func (b *httpBody) trevrpcRemoteAddr() netip.AddrPort { return b.remoteAddr }
+func (b *httpBody) trevrpcPeer() callPeer { return b.peer }
+
+// httpTransport returns the transport of an HTTP RPC request, which arrives
+// over HTTP/3 or HTTP/2.
+func httpTransport(r *http.Request) TransportKind {
+	if r.ProtoMajor == 3 {
+		return TransportHTTP3
+	}
+	return TransportHTTP2
+}
 
 func (b *httpBody) trevrpcCancelReadOnContext(ctx context.Context) func() {
 	return watchContextCancellation(ctx, b.trevrpcCancelRead)

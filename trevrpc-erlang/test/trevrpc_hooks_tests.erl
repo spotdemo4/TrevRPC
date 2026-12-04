@@ -15,6 +15,7 @@
 -define(STREAM, <<"/test.Hooks/Stream">>).
 -define(BIDI, <<"/test.Hooks/Bidi">>).
 -define(CONTEXT, <<"/test.Hooks/Context">>).
+-define(TRANSPORT, <<"/test.Hooks/Transport">>).
 -define(UNKNOWN, <<"/test.Hooks/Unknown">>).
 -define(CRASH, <<"/test.Hooks/Crash">>).
 -define(BIG, <<"/test.Hooks/Big">>).
@@ -100,6 +101,13 @@ routes() ->
             handler => fun(_Request, Call) ->
                 hold(Call),
                 ok
+            end
+        },
+        %% Answers with what the call travelled over, as the handler knows it.
+        ?TRANSPORT => #{
+            kind => unary,
+            handler => fun(_Request, Call) ->
+                {ok, atom_to_binary(trevrpc_call:transport(Call))}
             end
         },
         ?CONTEXT => #{
@@ -232,6 +240,8 @@ hooks_test_() ->
             {"authorizer hides which methods exist", fun hides_methods/0},
             {"authorizer sees the call over QUIC", fun() -> authorizer_info(quic) end},
             {"authorizer sees the call over QMux", fun() -> authorizer_info(tcp) end},
+            {"handler knows its transport over QUIC", fun() -> handler_transport(quic) end},
+            {"handler knows its transport over QMux", fun() -> handler_transport(tcp) end},
             {"authorizer runs on an admitted call", fun admitted_first/0},
             {"hook failures do not log the call's metadata", fun hook_logs/0},
             {"authorizer and interceptors pass a context on", fun context/0},
@@ -310,7 +320,21 @@ authorizer_info(Transport) ->
             } when is_integer(Port) andalso is_integer(Deadline),
             Info
         ),
+        ?assertEqual(expected_transport(Transport), maps:get(transport, Info)),
+        ?assertEqual(expected_transport(Transport), trevrpc_channel:transport(Channel)),
         ?assertNot(is_map_key(context, Info))
+    end).
+
+%% The transport the channel of a test connected over, which the server
+%% names the same.
+expected_transport(quic) -> quic;
+expected_transport(tcp) -> qmux.
+
+handler_transport(Transport) ->
+    with_server(Transport, #{}, fun(#{channel := Channel}) ->
+        ?assertEqual(
+            {ok, atom_to_binary(expected_transport(Transport))}, unary(Channel, ?TRANSPORT)
+        )
     end).
 
 context() ->

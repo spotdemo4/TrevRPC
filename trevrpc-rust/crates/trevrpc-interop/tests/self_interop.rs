@@ -61,7 +61,7 @@ impl Drop for Slot<'_> {
         self.0.freed.notify_one();
     }
 }
-const SCENARIOS: [&str; 19] = [
+const SCENARIOS: [&str; 20] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -81,6 +81,7 @@ const SCENARIOS: [&str; 19] = [
     "compressed-plain",
     "connection-metadata",
     "validation",
+    "transport",
 ];
 
 /// Writes the compression dictionary of the shared golden vectors into `dir`, as `interop/run.py`
@@ -249,6 +250,18 @@ fn port(line: &str, name: &str) -> String {
 fn rust_client_passes_every_scenario_against_rust_server() {
     let server = Server::start("client");
     let client = server.run("client", &[]);
+    assert_passed(&client);
+    server.finish();
+}
+
+/// Over `QMux` the client's channel reports `qmux`, and so does the server's `transport` answer.
+#[test]
+fn rust_client_passes_every_scenario_over_qmux() {
+    let server = Server::start("client-qmux");
+    let client = server.run(
+        "client",
+        &["--transport", "tcp", "--expect-transport", "qmux"],
+    );
     assert_passed(&client);
     server.finish();
 }

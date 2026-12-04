@@ -64,6 +64,12 @@ type HandlerContext struct {
 	// header then names the client. IPv4 clients have IPv4 addresses on every transport. It is the
 	// zero AddrPort when the transport does not know it.
 	RemoteAddr netip.AddrPort
+	// Transport is the transport the call arrived over: TransportQUIC,
+	// TransportQMux, TransportHTTP3, TransportHTTP2, TransportWebTransport or
+	// TransportWebSocket. Transport.TCPFallback reports whether that is a TCP
+	// fallback for a client that could not use QUIC. It is "" for a context
+	// that NewHandlerContext built without one.
+	Transport TransportKind
 
 	// flow is the call's datagram flow, nil without one.
 	flow *datagramFlow
@@ -138,6 +144,7 @@ func NewHandlerContext(ctx context.Context, info HandlerContext) context.Context
 		Kind:       info.Kind,
 		Metadata:   metadata,
 		RemoteAddr: info.RemoteAddr,
+		Transport:  info.Transport,
 
 		MethodDescriptor: info.MethodDescriptor,
 	}}}
@@ -154,7 +161,8 @@ func newHandlerContext(request *wireRequest) HandlerContext {
 		MethodDescriptor: request.methodDescriptor,
 		// Decoded for this call, connection metadata included, so not copied.
 		Metadata:      ownedMetadata(request.Metadata),
-		RemoteAddr:    request.remoteAddr,
+		RemoteAddr:    request.peer.remoteAddr,
+		Transport:     request.peer.transport,
 		flow:          request.flow,
 		streams:       request.streams,
 		plainRequests: request.plainRequests,

@@ -36,12 +36,14 @@ const MaxDatagramResponse = 1000;
 
 /**
  * Serves Echo streams. Tests can replace the unary implementation to simulate a faulty server.
- * The handler takes the stream and, for UnreliableEcho, the session whose `datagrams` it serves.
+ * `transport` is the transport name the server answers `interop-transport` with: the fake streams
+ * stand in for a WebTransport session unless a test says otherwise. The handler takes the stream
+ * and, for UnreliableEcho, the session whose `datagrams` it serves.
  */
-export function createEchoHandler({ unary = echoUnary } = {}) {
+export function createEchoHandler({ unary = echoUnary, transport = "webtransport" } = {}) {
   return async (stream, session) => {
     const request = await stream.readRequest();
-    await serve(stream, request, unary, session);
+    await serve(stream, request, unary, session, transport);
   };
 }
 
@@ -117,7 +119,7 @@ const RetryInfo1500ms = {
   value: Uint8Array.of(0x0a, 0x08, 0x08, 0x01, 0x10, 0x80, 0xca, 0xb5, 0xee, 0x01),
 };
 
-async function serve(stream, request, unary, session) {
+async function serve(stream, request, unary, session, transport) {
   try {
     resolveConnectionMetadata(request, session);
   } catch (error) {
@@ -164,6 +166,14 @@ async function serve(stream, request, unary, session) {
   // UnreliableEcho.Bidi sends HEADERS before its first datagram even without it.
   const marker = request.metadata["interop-header"];
   const trailers = marker === undefined ? {} : { "interop-trailer": new Uint8Array(marker) };
+  // The interop-transport rule: Echo.Unary names the transport the call arrived over.
+  if (
+    request.metadata["interop-transport"] !== undefined &&
+    path.service === EchoService &&
+    path.method === "Unary"
+  ) {
+    trailers["interop-transport"] = new TextEncoder().encode(transport);
+  }
   if (marker !== undefined || (path.service === UnreliableEchoService && path.method === "Bidi")) {
     await stream.writeHeaders(
       marker === undefined ? {} : { "interop-header": new Uint8Array(marker) },

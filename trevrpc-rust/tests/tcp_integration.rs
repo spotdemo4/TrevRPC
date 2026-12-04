@@ -173,7 +173,7 @@ async fn connect_tls_with_sni(
 }
 
 /// The request frames of a unary `SayHello` call: REQUEST, then its one MESSAGE.
-fn unary_frame(name: &str) -> TestResult<Vec<u8>> {
+pub(crate) fn unary_frame(name: &str) -> TestResult<Vec<u8>> {
     request_frames(
         greeter::greeter_paths::SAY_HELLO,
         trevrpc::RpcKind::Unary,
@@ -427,7 +427,7 @@ async fn http2_rejects_requests_that_are_not_trevrpc() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
-async fn websocket_session(
+pub(crate) async fn websocket_session(
     server: &Serving,
     origin: &str,
     subprotocol: &str,
@@ -598,7 +598,7 @@ async fn tcp_offers_acme_tls_alpn_only_when_configured() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
-async fn channel(
+pub(crate) async fn channel(
     server: &Serving,
     remote_addr: SocketAddr,
     config: ChannelConfig,
@@ -1314,7 +1314,7 @@ async fn http1_exchange(
     ))
 }
 
-async fn http2_sender(server: &Serving) -> TestResult<h2::client::SendRequest<Bytes>> {
+pub(crate) async fn http2_sender(server: &Serving) -> TestResult<h2::client::SendRequest<Bytes>> {
     http2_sender_with_sni(server, true).await
 }
 
@@ -1328,7 +1328,7 @@ async fn http2_sender_with_sni(
     Ok(sender)
 }
 
-async fn http2_request(
+pub(crate) async fn http2_request(
     sender: &h2::client::SendRequest<Bytes>,
     request: http::Request<()>,
     body: Bytes,
@@ -1367,11 +1367,11 @@ async fn http2_fallback_request(
     Ok((status, alt_svc, String::from_utf8(body)?))
 }
 
-type Http3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+pub(crate) type Http3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 /// Opens an HTTP/3 connection to the server, able to carry a WebTransport session when
 /// `webtransport` is set. The endpoint must outlive the connection.
-async fn http3_sender(
+pub(crate) async fn http3_sender(
     server: &Serving,
     webtransport: bool,
 ) -> TestResult<(quinn::Endpoint, Http3Sender)> {
@@ -1407,7 +1407,7 @@ async fn http3_sender_with_sni(
 }
 
 /// Sends `request` with `body` and reads the whole response.
-async fn http3_exchange(
+pub(crate) async fn http3_exchange(
     sender: &mut Http3Sender,
     request: http::Request<()>,
     body: Bytes,

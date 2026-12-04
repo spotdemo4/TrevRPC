@@ -15,6 +15,7 @@ import kotlinx.coroutines.yield
 import org.chromium.net.BidirectionalStream
 import org.chromium.net.CronetEngine
 import org.chromium.net.UrlRequest
+import org.chromium.net.UrlResponseInfo
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -32,6 +33,7 @@ import zip.trev.trevrpc.DEFAULT_STREAM_COMPRESSION_MEMORY
 import zip.trev.trevrpc.Frame
 import zip.trev.trevrpc.FrameDecoder
 import zip.trev.trevrpc.FrameType
+import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.MessageCodec
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.QuicVarint
@@ -49,6 +51,7 @@ import java.net.URL
 import java.net.URLConnection
 import java.net.URLStreamHandlerFactory
 import java.nio.ByteBuffer
+import java.util.AbstractMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -1381,6 +1384,162 @@ class Http3RpcTransportTest {
         }
 
     @Test
+    fun `a unary call reports the protocol of its response before its headers, and the channel follows it`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            assertNull(transport.protocol)
+            val events = CopyOnWriteArrayList<String>()
+            val options = CallOptions(onProtocol = { events += "protocol:$it" }, onResponseHeaders = { events += "headers" })
+            val call = async { Client(transport, coroutineContext).unary("/svc/m", "x", strings, strings, options) }
+            runCurrent()
+            fake.ready()
+            runCurrent()
+            fake.completeWrite()
+            assertNull(transport.protocol)
+
+            fake.headers(validHeaders(protocol = HttpProtocol.HTTP2))
+            fake.deliverRead(messageFrame("r".encodeToByteArray()) + statusFrame(Status.ok()), endOfStream = true)
+            runCurrent()
+
+            assertEquals("r", call.await())
+            assertEquals(listOf("protocol:HTTP2", "headers"), events.toList())
+            assertEquals(HttpProtocol.HTTP2, transport.protocol)
+        }
+
+    @Test
+    fun `server-streaming, client-streaming and bidirectional calls report their protocol`() =
+        runTest {
+            for (negotiated in HttpProtocol.entries) {
+                val serverFake = FakeFactory()
+                val server = Http3RpcTransport(serverFake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+                val serverCall =
+                    openCall(serverFake) { Client(server, coroutineContext).openServerStreaming("/svc/m", "x", strings, strings) }
+                assertNull(serverCall.protocol)
+                respond(serverFake, negotiated)
+                serverCall.headers()
+                assertEquals(negotiated, serverCall.protocol)
+                assertEquals("r", serverCall.receive())
+                assertNull(serverCall.receive())
+
+                // A call that uploads has its response read for it, so it knows without a receive.
+                val clientFake = FakeFactory()
+                val client = Http3RpcTransport(clientFake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+                val clientCall =
+                    openCall(clientFake) { Client(client, coroutineContext).openClientStreaming("/svc/m", strings, strings) }
+                assertNull(clientCall.protocol)
+                respond(clientFake, negotiated)
+                assertEquals(negotiated, clientCall.protocol)
+                assertEquals("r", clientCall.receive())
+
+                val bidiFake = FakeFactory()
+                val bidi = Http3RpcTransport(bidiFake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+                val bidiCall =
+                    openCall(bidiFake) { Client(bidi, coroutineContext).openBidirectionalStreaming("/svc/m", strings, strings) }
+                assertNull(bidiCall.protocol)
+                respond(bidiFake, negotiated)
+                assertEquals(negotiated, bidiCall.protocol)
+                assertEquals("r", bidiCall.receive())
+                assertNull(bidiCall.receive())
+            }
+        }
+
+    @Test
+    fun `a response of a protocol TrevRPC does not know is reported as unknown`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val reported = CopyOnWriteArrayList<HttpProtocol>()
+            val call =
+                openCall(fake) {
+                    Client(transport, coroutineContext)
+                        .openServerStreaming("/svc/m", "x", strings, strings, CallOptions(onProtocol = { reported += it }))
+                }
+
+            respond(fake, null)
+
+            assertEquals("r", call.receive())
+            assertNull(call.protocol)
+            assertEquals(emptyList<HttpProtocol>(), reported.toList())
+            assertNull(transport.protocol)
+        }
+
+    @Test
+    fun `a call that fails before its response headers reports no protocol`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val reported = CopyOnWriteArrayList<HttpProtocol>()
+            val call =
+                openCall(fake) {
+                    Client(transport, coroutineContext)
+                        .openServerStreaming("/svc/m", "x", strings, strings, CallOptions(onProtocol = { reported += it }))
+                }
+
+            fake.fail(IllegalStateException("net::ERR_CONNECTION_RESET"))
+            runCurrent()
+
+            assertEquals(Code.UNAVAILABLE, (runCatching { call.receive() }.exceptionOrNull() as TrevRpcException).status.code)
+            assertNull(call.protocol)
+            assertEquals(emptyList<HttpProtocol>(), reported.toList())
+            assertNull(transport.protocol)
+        }
+
+    @Test
+    fun `a response rejected by HTTP validation still tells the channel its protocol but not the call`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val reported = CopyOnWriteArrayList<HttpProtocol>()
+            val call =
+                openCall(fake) {
+                    Client(transport, coroutineContext)
+                        .openServerStreaming("/svc/m", "x", strings, strings, CallOptions(onProtocol = { reported += it }))
+                }
+
+            fake.headers(ResponseHeaders(415, emptyList(), HttpProtocol.HTTP3))
+            runCurrent()
+
+            assertEquals(Code.UNAVAILABLE, (runCatching { call.receive() }.exceptionOrNull() as TrevRpcException).status.code)
+            assertNull(call.protocol)
+            assertEquals(emptyList<HttpProtocol>(), reported.toList())
+            assertEquals(HttpProtocol.HTTP3, transport.protocol)
+        }
+
+    @Test
+    fun `the Cronet channel keeps each call's protocol and reports the latest response's`() =
+        runBlocking {
+            val engine = BorrowedCronetEngine()
+            val executor = Executors.newSingleThreadExecutor()
+            val channel = CronetRpcChannel.create(engine, "https://example.com", executor)
+            try {
+                assertNull(channel.protocol)
+                val h3 = withTimeout(5.seconds) { channel.openStream(streamRequest()) }
+                assertNull(h3.protocol)
+                engine.streams[0].respond("h3")
+                assertEquals(HttpProtocol.HTTP3, h3.protocol)
+                assertEquals(HttpProtocol.HTTP3, channel.protocol)
+
+                // Cronet falls back for the next stream while the first stays on HTTP/3.
+                val h2 = withTimeout(5.seconds) { channel.openStream(streamRequest()) }
+                assertEquals(HttpProtocol.HTTP3, channel.protocol)
+                engine.streams[1].respond("h2")
+                assertEquals(HttpProtocol.HTTP2, h2.protocol)
+                assertEquals(HttpProtocol.HTTP3, h3.protocol)
+                assertEquals(HttpProtocol.HTTP2, channel.protocol)
+
+                val unknown = withTimeout(5.seconds) { channel.openStream(streamRequest()) }
+                engine.streams[2].respond("http/1.1")
+                assertNull(unknown.protocol)
+                assertNull(channel.protocol)
+            } finally {
+                runCatching { channel.close() }
+                executor.shutdown()
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+            }
+        }
+
+    @Test
     fun `channel close never shuts down borrowed engine or executor`() =
         runBlocking {
             val engine = BorrowedCronetEngine()
@@ -1446,8 +1605,21 @@ private suspend fun RpcClientStream.receiveFailure(): Throwable =
 
 private fun streamRequest(): RpcRequest = RpcRequest("/example.Service/Stream", kindValue = RpcKind.BIDIRECTIONAL_STREAMING.value)
 
-private fun validHeaders(contentType: String = TREV_RPC_CONTENT_TYPE): ResponseHeaders =
-    ResponseHeaders(200, listOf("Content-Type" to contentType))
+private fun validHeaders(
+    contentType: String = TREV_RPC_CONTENT_TYPE,
+    protocol: HttpProtocol? = null,
+): ResponseHeaders = ResponseHeaders(200, listOf("Content-Type" to contentType), protocol)
+
+/** The response a server answers `Client` calls with: one message "r" and an OK status, over [protocol]. */
+@OptIn(ExperimentalCoroutinesApi::class)
+private fun TestScope.respond(
+    fake: FakeFactory,
+    protocol: HttpProtocol?,
+) {
+    fake.headers(validHeaders(protocol = protocol))
+    fake.deliverRead(messageFrame("r".encodeToByteArray()) + statusFrame(Status.ok()))
+    runCurrent()
+}
 
 private fun decodeRequestFrame(bytes: ByteArray): RpcRequest {
     val frame = FrameDecoder().feed(bytes).first()
@@ -1752,6 +1924,7 @@ private class BorrowedCronetEngine : CronetEngine() {
     var openCalls = 0
     lateinit var callbackExecutor: Executor
     lateinit var stream: AdapterCronetStream
+    val streams = CopyOnWriteArrayList<AdapterCronetStream>()
 
     override fun getVersionString(): String = "fake"
 
@@ -1767,7 +1940,10 @@ private class BorrowedCronetEngine : CronetEngine() {
         openCalls++
         callbackExecutor = executor
         return AdapterCronetBuilder {
-            AdapterCronetStream(callback, executor).also { stream = it }
+            AdapterCronetStream(callback, executor).also {
+                stream = it
+                streams += it
+            }
         }
     }
 
@@ -1835,6 +2011,16 @@ private class AdapterCronetStream(
 
     override fun flush() = Unit
 
+    /** Delivers valid response headers whose negotiated protocol is [negotiated], as Cronet does. */
+    fun respond(negotiated: String) {
+        val delivered = CountDownLatch(1)
+        callbackExecutor.execute {
+            callback.onResponseHeadersReceived(this, FakeResponseInfo(negotiated))
+            delivered.countDown()
+        }
+        assertTrue(delivered.await(5, TimeUnit.SECONDS))
+    }
+
     override fun cancel() {
         cancelCalls++
         done = true
@@ -1842,4 +2028,29 @@ private class AdapterCronetStream(
     }
 
     override fun isDone(): Boolean = done
+}
+
+private class FakeResponseInfo(
+    private val negotiated: String,
+) : UrlResponseInfo() {
+    override fun getHttpStatusCode(): Int = 200
+
+    override fun getReceivedByteCount(): Long = 0
+
+    override fun getHttpStatusText(): String = "OK"
+
+    override fun getNegotiatedProtocol(): String = negotiated
+
+    override fun getProxyServer(): String = ""
+
+    override fun getUrl(): String = "https://example.com/trevrpc"
+
+    override fun getAllHeadersAsList(): List<Map.Entry<String, String>> =
+        listOf(AbstractMap.SimpleEntry("content-type", TREV_RPC_CONTENT_TYPE))
+
+    override fun getUrlChain(): List<String> = listOf(url)
+
+    override fun getAllHeaders(): Map<String, List<String>> = mapOf("content-type" to listOf(TREV_RPC_CONTENT_TYPE))
+
+    override fun wasCached(): Boolean = false
 }

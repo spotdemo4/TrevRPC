@@ -5,19 +5,29 @@ import (
 	"net/netip"
 )
 
-// remoteAddrStream is implemented by the server streams that know the
-// address of the client of their connection or session.
-type remoteAddrStream interface {
-	trevrpcRemoteAddr() netip.AddrPort
+// callPeer is how a client reached the server: its address and the
+// transport of its connection or session.
+type callPeer struct {
+	// remoteAddr is the client address, the zero AddrPort when it is not
+	// known.
+	remoteAddr netip.AddrPort
+	// transport is the transport of the connection or session, "" when it is
+	// not known.
+	transport TransportKind
 }
 
-// streamRemoteAddr returns the client address of the connection stream
-// belongs to, or the zero AddrPort when it is not known.
-func streamRemoteAddr(stream rpcStream) netip.AddrPort {
-	if remote, ok := stream.(remoteAddrStream); ok {
-		return remote.trevrpcRemoteAddr()
+// peerStream is implemented by the server streams that know their peer.
+type peerStream interface {
+	trevrpcPeer() callPeer
+}
+
+// streamPeer returns the peer of the connection stream belongs to, or the
+// zero callPeer when it is not known.
+func streamPeer(stream rpcStream) callPeer {
+	if peer, ok := stream.(peerStream); ok {
+		return peer.trevrpcPeer()
 	}
-	return netip.AddrPort{}
+	return callPeer{}
 }
 
 // addrPortOf returns addr as an AddrPort, IPv4-mapped IPv6 addresses as IPv4,

@@ -27,6 +27,7 @@ import trevrpc/rate_limit
 import trevrpc/schema
 import trevrpc/server
 import trevrpc/status
+import trevrpc/transport
 import trevrpc/validator
 import trevrpc/violations
 
@@ -1194,6 +1195,81 @@ pub fn authorizer_interceptors_test() {
   channel.close(ch)
   server.stop(srv)
   remove(dir)
+}
+
+/// The transport a call travelled over reaches its handler and the server's
+/// hooks, and the channel that made it knows it, over QUIC and over the TCP
+/// fallback.
+pub fn transport_test() {
+  [
+    #(channel.Quic, transport.Quic, "quic"),
+    #(channel.Tcp, transport.Qmux, "qmux"),
+  ]
+  |> list.each(fn(row) {
+    let #(policy, expected, name) = row
+    let #(cert, key, dir) = credentials()
+    let test_inbox = inbox()
+    let handlers =
+      greeter_trevrpc.Handlers(..handlers(), say_hello: fn(_request, call) {
+        send(test_inbox, #("handler", handler.transport(call)))
+        Ok(HelloReply(message: "ok", index: 0))
+      })
+    let authorizer = fn(info: server.CallInfo) {
+      send(test_inbox, #("authorizer", info.transport))
+      Ok(Nil)
+    }
+    let interceptor =
+      server.interceptor(fn(info: server.CallInfo) {
+        send(test_inbox, #("interceptor", info.transport))
+        Ok(None)
+      })
+    let config =
+      server.Config(
+        ..server.config(0, cert, key, greeter_trevrpc.routes(handlers)),
+        authorizer: Some(authorizer),
+        interceptors: [interceptor],
+      )
+    let assert Ok(srv) = server.start(config)
+    let assert Ok(port) = server.port(srv)
+    let assert Ok(tcp_port) = server.tcp_port(srv)
+    let assert Ok(ch) =
+      channel.connect(
+        channel.Config(
+          ..channel.config("127.0.0.1", port),
+          tcp_port: Some(tcp_port),
+          transport: policy,
+          server_name: Some("localhost"),
+          ca_file: Some(cert),
+        ),
+        10_000,
+      )
+    channel.transport(ch) |> should.equal(Some(expected))
+    let assert Ok(_) =
+      greeter_trevrpc.say_hello(ch, hello("ada"), client.options())
+    receive_within(5000) |> should.equal(Ok(#("authorizer", expected)))
+    receive_within(5000) |> should.equal(Ok(#("interceptor", expected)))
+    receive_within(5000) |> should.equal(Ok(#("handler", expected)))
+    transport.name(expected) |> should.equal(name)
+    channel.close(ch)
+    server.stop(srv)
+    remove(dir)
+  })
+}
+
+/// Every transport has the name every TrevRPC runtime gives it.
+pub fn transport_names_test() {
+  [
+    transport.Quic,
+    transport.Qmux,
+    transport.Http3,
+    transport.Http2,
+    transport.WebTransport,
+    transport.WebSocket,
+  ]
+  |> list.map(transport.name)
+  |> should.equal([
+    "quic", "qmux", "http3", "http2", "webtransport", "websocket",
+  ])
 }
 
 /// A server's rate limit rejects the calls beyond a method's policy with

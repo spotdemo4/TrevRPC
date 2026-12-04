@@ -23,7 +23,7 @@ use crate::server::{
 };
 use crate::{
     Code, Error, Metadata, ResponseEnvelope, ResponseFrame, Result, RpcAnswer, RpcKind, RpcRequest,
-    Status, varint,
+    Status, TransportKind, varint,
 };
 
 /// Sends response frames without imposing a transport framing format.
@@ -71,6 +71,8 @@ pub struct IncomingRequest {
     pub(crate) connection_metadata: u32,
     /// The client's address, which the transport sets once the REQUEST frame is read.
     pub(crate) remote_addr: Option<SocketAddr>,
+    /// The transport the request arrived over, which the transport sets with the address.
+    pub(crate) transport: Option<TransportKind>,
 }
 
 /// Merges the connection metadata the REQUEST offers or refers to into its metadata, and stores
@@ -197,6 +199,7 @@ where
         admitted: None,
         connection_metadata: 0,
         remote_addr: None,
+        transport: None,
     })
 }
 
@@ -237,6 +240,7 @@ where
         admitted: _,
         connection_metadata,
         remote_addr,
+        transport,
     } = incoming;
     async move {
         let cancellation = CancellationToken::new();
@@ -246,7 +250,10 @@ where
         let admitted = if request.rpc_kind() == RpcKind::Unary {
             None
         } else {
-            match server.admit(&request, remote_addr, &cancellation).await {
+            match server
+                .admit(&request, remote_addr, transport, &cancellation)
+                .await
+            {
                 Ok(admitted) => Some(admitted),
                 Err(status) => {
                     drop(stream_permit);
@@ -303,6 +310,7 @@ where
                 admitted,
                 connection_metadata,
                 remote_addr,
+                transport,
             };
             // Boxed, so that the futures of unary calls do not hold room for a streaming call's.
             Box::pin(handle_streaming_rpc(
@@ -322,6 +330,7 @@ where
         let info = CallInfo {
             plain_compressed: budget.accept.plain_count(),
             remote_addr,
+            transport,
             ..CallInfo::default()
         };
         let mut request_end = UnaryRequestEnd::new(recv, server.max_frame_size(), budget);
@@ -396,6 +405,7 @@ pub async fn reject_stream<W, R>(
         admitted: _,
         connection_metadata: _,
         remote_addr: _,
+        transport: _,
     } = incoming;
     let status = Status::unavailable("too many concurrent streams on connection");
     server.record_rejected_request(&request, body.len(), &status);
@@ -770,6 +780,7 @@ async fn handle_streaming_rpc<W, R>(
         admitted,
         connection_metadata: _,
         remote_addr,
+        transport,
     } = incoming;
     let completion = server.start_call(&request, body.len(), &cancellation, true);
     let mut call = Call::new(send, slots, completion, cancellation.clone(), shutdown);
@@ -823,6 +834,7 @@ async fn handle_streaming_rpc<W, R>(
                 stream_compressed: stream.count,
                 plain_compressed,
                 remote_addr,
+                transport,
             },
             &mut call.completion,
         ) => response,

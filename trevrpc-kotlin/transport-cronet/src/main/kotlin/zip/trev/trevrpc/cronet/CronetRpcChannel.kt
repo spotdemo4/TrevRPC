@@ -29,6 +29,10 @@ import kotlin.coroutines.CoroutineContext
  *
  * Build the engine with [addTrevRpcQuicHint] for the same origin, or Cronet uses HTTP/2 until a
  * response's `Alt-Svc` tells it the server speaks HTTP/3.
+ *
+ * The channel is a [CronetChannel], which also tells which HTTP version Cronet used, HTTP/3 or its
+ * silent fallback to HTTP/2; a call reports its own through [zip.trev.trevrpc.CallOptions.onProtocol]
+ * and the `protocol` of its call object.
  */
 object CronetRpcChannel {
     fun create(
@@ -37,7 +41,7 @@ object CronetRpcChannel {
         callbackExecutor: Executor,
         options: CronetTransportOptions = CronetTransportOptions(),
         coroutineContext: CoroutineContext = Dispatchers.IO,
-    ): RpcChannel {
+    ): CronetChannel {
         val containedExecutor = DrainableSerialExecutor(callbackExecutor)
         return Http3RpcTransport(
             CronetDuplexStreamFactory(engine, CronetOrigin.parse(origin).rpcUrl, containedExecutor),
@@ -207,6 +211,7 @@ private class CronetCallback(
             ResponseHeaders(
                 info.httpStatusCode,
                 info.allHeadersAsList.map { it.key to it.value },
+                httpProtocolOf(info.negotiatedProtocol),
             ),
         )
     }

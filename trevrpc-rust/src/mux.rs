@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use crate::datagram::DatagramTransport;
 use crate::framed::{FrameRead, FrameWrite};
 use crate::request_pump::RequestTransportEvent;
-use crate::{Error, Result};
+use crate::{Error, Result, TransportKind};
 
 /// Application error code for streams a client or server abandons.
 pub const CANCELLED_STREAM_CODE: u32 = 1;
@@ -40,6 +40,10 @@ pub trait MuxConnection: Clone + Send + Sync + 'static {
     /// The client's address (see [`crate::server::RequestContext::remote_addr`]), or `None` when
     /// it is not known, as on the client side of a `QMux` connection.
     fn remote_addr(&self) -> Option<SocketAddr>;
+
+    /// The transport the connection's calls travel over, which
+    /// [`crate::server::RequestContext::transport`] reports.
+    fn transport(&self) -> TransportKind;
 
     /// The connection's datagrams, or `None` when the transport has none (`QMux` does not).
     ///

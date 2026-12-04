@@ -108,6 +108,7 @@ test("scenarios fail individually when the server misbehaves", () =>
         "unary-headers",
         "compressed",
         "connection-metadata",
+        "transport",
       ]);
       assert.match(failed["unary-metadata"], /expected \(hello!, 0\), got \(hello, 0\)/);
       assert.match(failed["unary-error"], /expected status NotFound "missing", got OK/);
@@ -119,11 +120,23 @@ test("scenarios fail individually when the server misbehaves", () =>
       assert.match(failed["unary-headers"], /expected trailing metadata .*, got \{\}/);
       assert.match(failed.compressed, /expected \(\{"service".*, 0\), got \(hello, 0\)/);
       assert.match(failed["connection-metadata"], /expected \(a!, 0\), got \(hello, 0\)/);
+      assert.match(failed.transport, /expected \(t, 0\), got \(hello, 0\)/);
       for (const reason of Object.values(failed)) {
         assert.doesNotMatch(reason, /\n/);
       }
     },
   ));
+
+test("the transport scenario fails when the server saw another transport than the channel", () =>
+  withWebTransport(createEchoHandler({ transport: "websocket" }), async () => {
+    const results = await runScenarios({ url, scenarios: ["transport"] });
+    assert.equal(results.length, 1);
+    assert.equal(results[0].ok, false);
+    assert.match(
+      results[0].reason,
+      /expected trailing metadata \{"interop-transport":"webtransport"\}, got \{"interop-transport":"websocket"\}/,
+    );
+  }));
 
 test("the unreliable scenario needs datagrams on WebTransport", async () => {
   class NoDatagramsWebTransport {

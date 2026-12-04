@@ -15,7 +15,9 @@ use crate::connection_metadata::ConnectionMetadataSource;
 use crate::sync::MutexExt as _;
 use bytes::Bytes;
 
-use crate::{BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status};
+use crate::{
+    BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status, TransportKind,
+};
 
 pub const DEFAULT_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 pub const DEFAULT_REPROBE_INTERVAL: Duration = Duration::from_mins(5);
@@ -33,15 +35,6 @@ pub enum TransportPolicy {
     TcpOnly,
 }
 
-/// The transport of one connection generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TransportKind {
-    /// Native `TrevRPC` over QUIC ([`crate::ALPN`]).
-    Quic,
-    /// Native `TrevRPC` over `QMux` over TLS ([`crate::QMUX_ALPN`]).
-    Qmux,
-}
-
 /// The established transport of one connection generation.
 #[derive(Clone)]
 pub enum GenerationTransport {
@@ -51,6 +44,7 @@ pub enum GenerationTransport {
 }
 
 impl GenerationTransport {
+    /// The transport's kind: [`TransportKind::Quic`] or [`TransportKind::Qmux`].
     pub(crate) const fn kind(&self) -> TransportKind {
         match self {
             Self::Quic(_) => TransportKind::Quic,
@@ -215,10 +209,8 @@ impl Dialer {
                     return self.dial_tcp(tcp, &addrs).await;
                 }
                 let transport = self.race(tcp, &addrs).await?;
-                *self.quic_failed_at.lock_unpoisoned() = match transport.kind() {
-                    TransportKind::Quic => None,
-                    TransportKind::Qmux => Some(Instant::now()),
-                };
+                *self.quic_failed_at.lock_unpoisoned() =
+                    transport.kind().is_tcp_fallback().then(Instant::now);
                 Ok(transport)
             }
         }

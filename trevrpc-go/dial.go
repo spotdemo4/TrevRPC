@@ -91,16 +91,6 @@ const (
 	TransportTCPOnly
 )
 
-// TransportKind identifies the transport of a connection.
-type TransportKind string
-
-const (
-	// TransportQUIC is native TrevRPC over QUIC (ALPN trevrpc/1).
-	TransportQUIC TransportKind = "quic"
-	// TransportQMux is native TrevRPC over QMux over TLS (ALPN qmux-02.trevrpc-1).
-	TransportQMux TransportKind = "qmux"
-)
-
 // Dial connects to a TrevRPC server and returns a Channel that reconnects after
 // connection loss. addr is a host:port. By default QUIC is preferred and QMux
 // over TLS is the fallback; see DialOptions.Transport. The context applies

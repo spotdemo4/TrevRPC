@@ -393,6 +393,22 @@ const Scenarios = {
       return call.closeAndRecv();
     });
   },
+
+  // The server names the transport the call arrived over, which must be the channel's.
+  async transport(echo, context) {
+    let metadata;
+    const response = await echo.unary(
+      { message: "t" },
+      {
+        metadata: { "interop-transport": "1" },
+        onResponseMetadata: (received) => {
+          metadata = received;
+        },
+      },
+    );
+    expectEcho(response, "t", 0);
+    expectMetadata(metadata, { "interop-transport": context.transport }, "trailing metadata");
+  },
 };
 
 /**

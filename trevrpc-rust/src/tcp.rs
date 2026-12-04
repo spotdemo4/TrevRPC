@@ -21,7 +21,7 @@ use crate::proxy_protocol::{self, Rewound};
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
 use crate::serve::{ConnectionLog, unless_shutting_down};
 use crate::server::{Server, canonical_addr};
-use crate::{http1, http2, native};
+use crate::{TransportKind, http1, http2, native};
 
 /// Bounds the PROXY header and TLS handshake of a TCP connection, and the `QMux` handshake or
 /// HTTP request head that follows them.
@@ -314,7 +314,7 @@ pub(crate) async fn handle_connection(
             };
             native::handle_connection(
                 server,
-                QmuxConnection::new(session, Some(remote_addr)),
+                QmuxConnection::new(session, Some(remote_addr), TransportKind::Qmux),
                 request_limit,
                 shutdown,
             )

@@ -49,9 +49,15 @@ run(#{transport := Transport, id := Id, ref := Ref, router := Router, config := 
     Sets = connection_sets(Transport, Router, maps:get(connection_metadata, Spec, undefined)),
     Started = maps:get(started, Spec),
     Peer = maps:get(peer, Spec, undefined),
+    TransportName = maps:get(transport_name, Spec),
     case request(Stream, deadline(Initial), Config, Sets) of
         {ok, Checked, Next} ->
-            admit(Checked#{peer => Peer, started => Started}, Next, Router, Config);
+            admit(
+                Checked#{peer => Peer, transport => TransportName, started => Started},
+                Next,
+                Router,
+                Config
+            );
         {error, Status, Next} ->
             case trevrpc_server_conn:finish(Router, Id, Ref) of
                 ok -> lone_status(Status, Next, MaxFrame);
@@ -382,6 +388,7 @@ call_info(#{request := #{method := Method, kind := Kind}} = Checked, Deadline) -
         kind => Kind,
         metadata => maps:get(metadata, Checked),
         peer => maps:get(peer, Checked),
+        transport => maps:get(transport, Checked),
         deadline => Deadline
     }.
 
@@ -527,7 +534,8 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         codec = maps:get(codec, Route, undefined),
         validate = maps:get(Method, maps:get(validators, Config), undefined),
         context = Context,
-        peer = maps:get(peer, Spec)
+        peer = maps:get(peer, Spec),
+        transport = maps:get(transport, Spec)
     },
     trevrpc_call:put_state(Call, #call_state{
         stream = Stream,

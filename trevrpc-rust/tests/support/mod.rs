@@ -459,3 +459,17 @@ impl Drop for ResponseState {
         }
     }
 }
+
+/// Connects a `WebTransport` client to the server's `/trevrpc` session endpoint, trusting its
+/// certificate. The client must outlive the session.
+pub async fn connect_webtransport(
+    server: &Serving,
+) -> TestResult<(web_transport_quinn::Client, web_transport_quinn::Session)> {
+    let client = web_transport_quinn::ClientBuilder::new()
+        .with_server_certificates(vec![server.cert.clone()])?;
+    let url: url::Url = format!("https://127.0.0.1:{}/trevrpc", server.udp.port()).parse()?;
+    let session = client
+        .connect(web_transport_quinn::proto::ConnectRequest::new(url))
+        .await?;
+    Ok((client, session))
+}

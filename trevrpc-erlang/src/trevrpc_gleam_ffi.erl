@@ -10,6 +10,7 @@
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
 -export([certificate_from_pem/2, certificate_from_dynamic/1]).
+-export([handler_transport/1, channel_transport/1]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
 -export([http_reply/4, http_stream_reply/3, http_stream_body/3]).
@@ -57,7 +58,10 @@
         option(non_neg_integer()), option(pos_integer()), option(validator()),
         option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
--type call_info() :: {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata()}.
+-type call_info() ::
+    {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata(), transport()}.
+%% The constructors of trevrpc/transport.Transport.
+-type transport() :: quic | qmux | http3 | http2 | web_transport | web_socket.
 -type finished() :: {finished, binary(), binary(), binary(), status(), non_neg_integer()}.
 -type gleam_authorizer() :: fun((call_info()) -> result(nil)).
 -type gleam_resolver() ::
@@ -101,6 +105,13 @@ connect(
 -spec set_connection_metadata(pid(), trevrpc_metadata:metadata()) -> result(nil).
 set_connection_metadata(Channel, Metadata) ->
     done(trevrpc_channel:set_connection_metadata(Channel, Metadata)).
+
+-spec channel_transport(pid()) -> option(transport()).
+channel_transport(Channel) ->
+    case trevrpc_channel:transport(Channel) of
+        none -> none;
+        Name -> {some, transport(Name)}
+    end.
 
 -spec close(pid()) -> nil.
 close(Channel) ->
@@ -339,8 +350,22 @@ interceptor(Interceptor) ->
         end
     end.
 
-call_info(#{method := Method, service := Service, method_name := Name, metadata := Metadata}) ->
-    {call_info, Method, Service, Name, Metadata}.
+call_info(#{
+    method := Method,
+    service := Service,
+    method_name := Name,
+    metadata := Metadata,
+    transport := Transport
+}) ->
+    {call_info, Method, Service, Name, Metadata, transport(Transport)}.
+
+%% The runtime's name of a transport as the Gleam constructor of
+%% trevrpc/transport.Transport: the only two that differ are the ones whose
+%% names are two words in Gleam.
+-spec transport(trevrpc:transport()) -> transport().
+transport(webtransport) -> web_transport;
+transport(websocket) -> web_socket;
+transport(Name) -> Name.
 
 %%% Rate limits
 
@@ -487,6 +512,9 @@ unless_down(Call, Down) ->
     end.
 
 %%% Server calls
+
+-spec handler_transport(trevrpc_call:call()) -> transport().
+handler_transport(Call) -> transport(trevrpc_call:transport(Call)).
 
 -spec handler_recv(trevrpc_call:call()) -> result(option(term())).
 handler_recv(Call) ->

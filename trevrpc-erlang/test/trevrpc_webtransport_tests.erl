@@ -15,6 +15,7 @@
 -define(DATAGRAMS, <<"/test.Echo/Datagrams">>).
 -define(SLEEP, <<"/test.Echo/Sleep">>).
 -define(PEER, <<"/test.Echo/Peer">>).
+-define(TRANSPORT, <<"/test.Echo/Transport">>).
 %% The name a test registers under to hear from the server's interceptor.
 -define(HOOKS, trevrpc_webtransport_tests_hooks).
 %% Small frames, so that a stream's window is small too: 64 KiB.
@@ -43,6 +44,7 @@ webtransport_test_() ->
                 {"a blocked call's deadline frees the session", fun deadline_test/1},
                 {"a call far behind on reading while it writes fails", fun overflow_test/1},
                 {"a call knows the client's address", fun peer_test/1},
+                {"a call knows its transport", fun transport_test/1},
                 {"a stop waits for the client to read the status", fun stop_test/1},
                 {"a stop comes after a mebibyte the status left unread", fun stop_limit_test/1},
                 {"responses travel as session datagrams", fun datagrams_test/1},
@@ -82,6 +84,12 @@ setup() ->
                 kind => kind(?PEER),
                 handler => fun(_Request, Call) -> {ok, term_to_binary(trevrpc_call:peer(Call))} end
             },
+            ?TRANSPORT => #{
+                kind => kind(?TRANSPORT),
+                handler => fun(_Request, Call) ->
+                    {ok, atom_to_binary(trevrpc_call:transport(Call))}
+                end
+            },
             ?DATAGRAMS => #{
                 kind => kind(?DATAGRAMS),
                 unreliable => #{responses => true},
@@ -103,7 +111,8 @@ kind(?STUCK) -> client_streaming;
 kind(?FLOOD) -> bidirectional_streaming;
 kind(?DATAGRAMS) -> server_streaming;
 kind(?SLEEP) -> unary;
-kind(?PEER) -> unary.
+kind(?PEER) -> unary;
+kind(?TRANSPORT) -> unary.
 
 %% Tells the test registered as ?HOOKS, if any, how each call ended.
 interceptor(_Info) ->
@@ -379,6 +388,11 @@ peer_test(#{port := Port}) ->
     Session = connect(Port, #{compat_mode => legacy_browser_compat}),
     {ok, [Peer]} = call(Session, ?PEER, [<<>>]),
     ?assertMatch({{127, 0, 0, 1}, _}, binary_to_term(Peer)),
+    close(Session).
+
+transport_test(#{port := Port}) ->
+    Session = connect(Port, #{compat_mode => legacy_browser_compat}),
+    ?assertEqual({ok, [<<"webtransport">>]}, call(Session, ?TRANSPORT, [<<>>])),
     close(Session).
 
 %% Firefox tears down a stream it gets STOP_SENDING on, with the status it

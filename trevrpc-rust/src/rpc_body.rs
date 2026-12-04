@@ -17,7 +17,7 @@ use crate::server_transport::{
     self, IncomingRequest, Permit, ResponseWriter, open_flow, reject_unreadable,
     resolve_connection_metadata,
 };
-use crate::{ResponseFrame, Result};
+use crate::{ResponseFrame, Result, TransportKind};
 
 /// What the RPC streams of one `WebTransport` session share. Ordinary HTTP requests have none:
 /// they use offered connection metadata for their own call only.
@@ -57,6 +57,10 @@ pub trait BodySource: Send + 'static {
 
     /// The client's address; see [`crate::server::RequestContext::remote_addr`].
     fn remote_addr(&self) -> SocketAddr;
+
+    /// The transport the request arrived over; see
+    /// [`crate::server::RequestContext::transport`].
+    fn transport(&self) -> TransportKind;
 }
 
 /// Adapts a body's send half to the server's response writer.
@@ -154,6 +158,7 @@ where
     S: BodySource,
 {
     let remote_addr = source.remote_addr();
+    let transport = source.transport();
     let writer = BodyWriter {
         sink,
         max_frame_size: server.max_frame_size(),
@@ -167,6 +172,7 @@ where
         .await
         .and_then(|mut incoming| {
             incoming.remote_addr = Some(remote_addr);
+            incoming.transport = Some(transport);
             resolve_connection_metadata(connection_metadata, &mut incoming)?;
             open_flow(demux, &mut incoming)?;
             Ok(incoming)

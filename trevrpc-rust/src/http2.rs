@@ -24,7 +24,7 @@ use crate::rpc_body::{BodySink, BodySource, handle_rpc_stream};
 use crate::serve::{drain_tasks, log_task_error, transport_limits, unless_shutting_down};
 use crate::server::Server;
 use crate::server_transport::{Permit, try_acquire_permit};
-use crate::{Error, Result, Status};
+use crate::{Error, Result, Status, TransportKind};
 
 /// Serves one HTTP/2 connection from the client at `remote_addr` until it closes or the server
 /// shuts down.
@@ -297,5 +297,9 @@ impl BodySource for H2Source {
 
     fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
+    }
+
+    fn transport(&self) -> TransportKind {
+        TransportKind::Http2
     }
 }

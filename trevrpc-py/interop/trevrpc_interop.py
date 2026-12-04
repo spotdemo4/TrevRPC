@@ -477,6 +477,20 @@ async def expect_violation(what: str, call: Awaitable[object], rule: str, field:
     raise ScenarioError(f"{what}: got {result!r}, want INVALID_ARGUMENT")
 
 
+async def transport(clients: Clients) -> None:
+    """The server names the transport the call arrived over, which must be the one the channel
+    reports."""
+    trailers: list[trevrpc.Metadata] = []
+    response = await clients.echo.unary(
+        EchoRequest(message="t"),
+        metadata={"interop-transport": "1"},
+        on_response_metadata=trailers.append,
+    )
+    expect_response(response, "t", 0)
+    transport = clients.channel.transport
+    expect([{"interop-transport": str(transport).encode()}], trailers, "trailers")
+
+
 def on_echo(
     scenario: Callable[[EchoClient], Awaitable[None]],
 ) -> Callable[[Clients], Awaitable[None]]:
@@ -506,6 +520,7 @@ SCENARIOS: dict[str, Scenario] = {
     "compressed-plain": compressed_plain,
     "connection-metadata": connection_metadata,
     "validation": validation,
+    "transport": transport,
 }
 
 DEADLINE = 10.0

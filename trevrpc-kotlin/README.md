@@ -53,6 +53,26 @@ engine.shutdown()
 executor.shutdown()
 ```
 
+### HTTP/3 or HTTP/2
+
+Cronet falls back to HTTP/2 without telling the application, so a call can report which HTTP version its response arrived over, as an `HttpProtocol` (`HTTP3` or `HTTP2`; `transportName` is `http3` or `http2`). Every call is its own Cronet stream and Cronet can keep older streams on HTTP/3 while it opens new ones on HTTP/2, so the protocol belongs to the call:
+
+```kotlin
+// Unary and flow calls: a callback in the call options, which runs once, before onResponseHeaders.
+client.sayHello(request) { copy(onProtocol = { protocol -> log("over ${protocol.transportName}") }) }
+
+// Call objects, which `Client.openServerStreaming` and its siblings return: null until the
+// response begins, and for a call that fails before it does.
+val call = rpcClient.openServerStreaming(path, request, requestCodec, responseCodec)
+call.headers()
+call.protocol
+
+// The channel: the protocol of the most recent response, which a new call may not share.
+channel.protocol
+```
+
+`CronetRpcChannel.create` returns a `CronetChannel`, an `RpcChannel` with the `protocol` property. All three are null when Cronet reports a protocol other than `h3`, an `h3-*` draft, or `h2`.
+
 ## Documentation
 
 The [Kotlin guide](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide) covers generating a client, the Cronet channel, calls and streams, headers and metadata, ending a call early, call options, compression, and Cronet notes. The rest of the [wiki](https://trev.zip/llc/TrevRPC/wiki) covers the transports, the protocol, compression, and operations.

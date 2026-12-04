@@ -4,6 +4,7 @@
 import gleam/option.{type Option, None}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/status.{type Status}
+import trevrpc/transport
 import trevrpc/validator.{type Validator}
 
 /// A channel: the process that keeps the connection.
@@ -74,6 +75,13 @@ pub fn config(host: String, port: Int) -> Config {
 /// process exits.
 @external(erlang, "trevrpc_gleam_ffi", "connect")
 pub fn connect(config: Config, timeout: Int) -> Result(Channel, Status)
+
+/// What the channel is connected over, which the calls that start now
+/// travel over: `transport.Quic`, or `transport.Qmux` where it fell back to
+/// TCP; `None` while it connects. This is not the `Transport` policy the
+/// channel is configured with, which `Auto` leaves open.
+@external(erlang, "trevrpc_gleam_ffi", "channel_transport")
+pub fn transport(channel: Channel) -> Option(transport.Transport)
 
 /// Closes the channel, ending its calls.
 @external(erlang, "trevrpc_gleam_ffi", "close")

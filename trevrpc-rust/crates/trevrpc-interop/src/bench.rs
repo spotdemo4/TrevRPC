@@ -412,10 +412,7 @@ impl Link {
     }
 
     const fn name(&self) -> &'static str {
-        match self.transport {
-            TransportKind::Quic => "quic",
-            TransportKind::Qmux => "qmux",
-        }
+        self.transport.as_str()
     }
 
     /// Bytes the channel's connections have sent and received so far, where the stack exposes

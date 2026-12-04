@@ -37,6 +37,7 @@ mod request_check;
 mod resolve;
 mod upload;
 
+pub use crate::TransportKind;
 pub use builder::ChannelBuilder;
 pub use call::{Call, bidirectional_streaming, client_streaming, server_streaming, unary};
 pub use channel::{
@@ -45,7 +46,7 @@ pub use channel::{
 };
 pub use qmux::QmuxTransport;
 pub use quic::QuicTransport;
-pub use race::{TransportKind, TransportPolicy};
+pub use race::TransportPolicy;
 pub use request_check::RequestCheck;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

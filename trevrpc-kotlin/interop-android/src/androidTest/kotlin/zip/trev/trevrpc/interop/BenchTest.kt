@@ -7,13 +7,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.chromium.net.CronetEngine
-import org.chromium.net.CronetException
-import org.chromium.net.UrlRequest
-import org.chromium.net.UrlResponseInfo
 import org.junit.Test
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.Interop.EchoRequest
 import zip.trev.trevrpc.CallOptions
+import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.TrevRpcException
@@ -27,14 +25,9 @@ import zip.trev.trevrpc.interop.bench.calls
 import zip.trev.trevrpc.interop.bench.measure
 import zip.trev.trevrpc.interop.bench.summarize
 import zip.trev.trevrpc.interop.bench.workloads
-import java.nio.ByteBuffer
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -44,10 +37,10 @@ import kotlin.time.Duration.Companion.seconds
  * `host` and `port` and the cell's arguments (see [BenchConfig]). The device must trust the
  * server's certificate.
  *
- * Before the warmup, a first call checks that the server answers, and a request on the same engine
- * that it answers over the transport asked for: Cronet falls back to HTTP/2 silently where UDP is
- * blocked. A failure there says `could not connect`, which the runner retries, as for every bench
- * client.
+ * Before the warmup, a first call checks that the server answers and that it answers over the
+ * transport asked for, which the call reports as its [HttpProtocol]: Cronet falls back to HTTP/2
+ * silently where UDP is blocked. A failure there says `could not connect`, which the runner
+ * retries, as for every bench client.
  */
 class BenchTest {
     @Test
@@ -80,7 +73,7 @@ class BenchTest {
             runCatching {
                 val echo = EchoClient(channel, CallOptions(metadata = if (callScope) pad else Metadata.EMPTY))
                 runBlocking(Dispatchers.Default) {
-                    connect(echo, engine, "$origin/trevrpc", executor, if (http3) "h3" else "h2")
+                    connect(echo, if (http3) HttpProtocol.HTTP3 else HttpProtocol.HTTP2)
                     val clock = SystemBenchClock
                     val measured = coroutineScope { measure(config, workloads(config, echo.calls(), this, clock), clock) }
                     summarize(config, measured, clock.unixMicros(measured.window.start))
@@ -133,96 +126,22 @@ class BenchTest {
     }
 
     /**
-     * Makes a first call, and checks that the server at [url] answers a request on [engine] over
-     * [protocol]; throws [BenchException] saying `could not connect` if either fails.
+     * Makes a first call, and checks that the server answers it over [want], which the call itself
+     * reports: Cronet falls back to HTTP/2 silently where UDP is blocked. Throws [BenchException]
+     * saying `could not connect` if the call fails or does not say what it went over.
      */
     private suspend fun connect(
         echo: EchoClient,
-        engine: CronetEngine,
-        url: String,
-        executor: Executor,
-        protocol: String,
+        want: HttpProtocol,
     ) {
         val probe = EchoRequest.newBuilder().setMessage("probe").build()
+        var reported: HttpProtocol? = null
         try {
-            echo.unary(probe) { copy(timeout = CONNECT_TIMEOUT) }
+            echo.unary(probe) { copy(timeout = CONNECT_TIMEOUT, onProtocol = { reported = it }) }
         } catch (error: TrevRpcException) {
             throw BenchException("could not connect: ${error.message}")
         }
-        val negotiated =
-            try {
-                negotiatedProtocol(engine, url, executor)
-            } catch (error: Exception) {
-                throw BenchException("could not connect: the protocol check failed: $error")
-            }
-        if (negotiated != protocol) {
-            throw BenchException("connected over ${negotiated.ifEmpty { "an unknown protocol" }}, want $protocol")
-        }
-    }
-
-    /** The protocol Cronet negotiated for a GET of [url], whatever the server answers it with. */
-    private fun negotiatedProtocol(
-        engine: CronetEngine,
-        url: String,
-        executor: Executor,
-    ): String {
-        val protocol = CompletableFuture<String>()
-        val callback =
-            object : UrlRequest.Callback() {
-                override fun onRedirectReceived(
-                    request: UrlRequest,
-                    info: UrlResponseInfo,
-                    newLocationUrl: String,
-                ) {
-                    protocol.complete(info.negotiatedProtocol)
-                    request.cancel()
-                }
-
-                override fun onResponseStarted(
-                    request: UrlRequest,
-                    info: UrlResponseInfo,
-                ) {
-                    protocol.complete(info.negotiatedProtocol)
-                    request.cancel()
-                }
-
-                override fun onReadCompleted(
-                    request: UrlRequest,
-                    info: UrlResponseInfo,
-                    byteBuffer: ByteBuffer,
-                ) = Unit
-
-                override fun onSucceeded(
-                    request: UrlRequest,
-                    info: UrlResponseInfo,
-                ) {
-                    protocol.complete(info.negotiatedProtocol)
-                }
-
-                override fun onFailed(
-                    request: UrlRequest,
-                    info: UrlResponseInfo?,
-                    error: CronetException,
-                ) {
-                    protocol.completeExceptionally(error)
-                }
-
-                override fun onCanceled(
-                    request: UrlRequest,
-                    info: UrlResponseInfo?,
-                ) {
-                    protocol.completeExceptionally(IllegalStateException("the request was canceled"))
-                }
-            }
-        val request = engine.newUrlRequestBuilder(url, callback, executor).build()
-        request.start()
-        try {
-            return protocol.get(CONNECT_TIMEOUT.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-        } catch (error: TimeoutException) {
-            request.cancel()
-            throw error
-        } catch (error: ExecutionException) {
-            throw error.cause ?: error
-        }
+        val connected = reported ?: throw BenchException("could not connect: the first call did not report its protocol")
+        if (connected != want) throw BenchException("connected over ${connected.transportName}, want ${want.transportName}")
     }
 }

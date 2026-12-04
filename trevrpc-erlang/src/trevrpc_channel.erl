@@ -21,7 +21,8 @@
 %% TLS after the fallback delay (300 ms) or as soon as QUIC fails, and the
 %% first to be ready wins while the other is closed. Once QMux won,
 %% reconnects use it directly until the reprobe interval (5 minutes) has
-%% passed, then race again. `quic' and `tcp' pin one transport.
+%% passed, then race again. `quic' and `tcp' pin one transport. {@link
+%% transport/1} says which one the current generation is on.
 %%
 %% Over native QUIC, a generation keeps a pool of connections: at least
 %% `min_quic_connections' (1 by default), and under load up to
@@ -359,8 +360,10 @@ wait_until_ready(Channel, Timeout) ->
 generation(Channel) ->
     gen_server:call(Channel, generation).
 
-%% @doc The transport of the current generation, or `none' while connecting.
--spec transport(pid()) -> trevrpc_transport:kind() | none.
+%% @doc The transport of the current generation, `quic' or `qmux' (see
+%% {@link trevrpc:transport()}), or `none' while connecting. Calls started
+%% now travel over it.
+-spec transport(pid()) -> quic | qmux | none.
 transport(Channel) ->
     gen_server:call(Channel, transport).
 
@@ -775,7 +778,7 @@ handle_call({wait_until_ready, Timeout}, From, #state{ready_waiters = Waiters} =
 handle_call(generation, _From, #state{generation = Generation} = State) ->
     {reply, Generation, State};
 handle_call(transport, _From, #state{status = ready, transport = Transport} = State) ->
-    {reply, trevrpc_transport:kind(Transport), State};
+    {reply, trevrpc_transport:name(Transport), State};
 handle_call(transport, _From, State) ->
     {reply, none, State};
 handle_call(datagram_stats, _From, #state{status = ready, transport = {quic, Conn}} = State) ->

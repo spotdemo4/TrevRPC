@@ -32,6 +32,7 @@
     deadline/1,
     context/1,
     peer/1,
+    transport/1,
     recv/1,
     send/2,
     send_headers/2,
@@ -84,6 +85,14 @@ context(#call{context = Context}) -> Context.
 %% connection, or `undefined' when the transport does not know it.
 -spec peer(call()) -> {inet:ip_address(), inet:port_number()} | undefined.
 peer(#call{peer = Peer}) -> Peer.
+
+%% @doc What the call travelled over: `quic' or `qmux' for native TrevRPC,
+%% `http3' or `http2' for the HTTP mapping, `webtransport' for browsers
+%% with WebTransport and `websocket' for QMux over WebSocket (see {@link
+%% trevrpc:transport()}). `qmux', `http2' and `websocket' are TCP
+%% fallbacks, so a handler can tell a client that fell back from UDP.
+-spec transport(call()) -> trevrpc:transport().
+transport(#call{transport = Transport}) -> Transport.
 
 %% @doc Reads the next request message of a client-streaming or
 %% bidirectional call, decoded with the route's codec if it has one.

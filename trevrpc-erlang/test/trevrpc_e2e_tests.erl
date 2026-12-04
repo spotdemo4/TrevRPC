@@ -689,7 +689,7 @@ queued_opens_test(#{channel := Channel}) ->
 traced_calls(Pid, Acc) ->
     receive
         {trace, Pid, call, {trevrpc_transport, Accessor, [_]}} when
-            Accessor =:= pid; Accessor =:= kind; Accessor =:= tag
+            Accessor =:= pid; Accessor =:= kind; Accessor =:= name; Accessor =:= tag
         ->
             traced_calls(Pid, Acc);
         {trace, Pid, call, {Module, Function, Args}} ->

@@ -7,6 +7,7 @@
 
 -define(UNARY, <<"/test.Echo/Unary">>).
 -define(PEER, <<"/test.Echo/Peer">>).
+-define(TRANSPORT, <<"/test.Echo/Transport">>).
 -define(MAX_RECORD, 65536).
 
 %%% Fixture
@@ -66,6 +67,13 @@ start_server(#{cert := Cert, key := Key}, Opts) ->
                 routes => #{
                     ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end},
                     %% Answers with the client's address, as the call knows it.
+                    %% Answers with what the call travelled over.
+                    ?TRANSPORT => #{
+                        kind => unary,
+                        handler => fun(_Request, Call) ->
+                            {ok, atom_to_binary(trevrpc_call:transport(Call))}
+                        end
+                    },
                     ?PEER => #{
                         kind => unary,
                         handler => fun(_Request, Call) ->
@@ -143,6 +151,25 @@ session_test(#{port := Port}) ->
      || {message, M} <- response(Session, Asking, trevrpc_frame:reader(1 bsl 22), [])
     ],
     ?assertMatch({{127, 0, 0, 1}, _}, Peer),
+    %% They know they travel over a WebSocket, not over QMux over TLS.
+    {ok, Naming} = qmux:open_stream(Session),
+    ok = qmux:send_data(
+        Session,
+        Queue,
+        Naming,
+        [
+            trevrpc_frame:encode(request, trevrpc_wire:encode_request(#{method => ?TRANSPORT})),
+            trevrpc_frame:encode(message, <<>>)
+        ],
+        true
+    ),
+    ?assertEqual(
+        [<<"websocket">>],
+        [
+            M
+         || {message, M} <- response(Session, Naming, trevrpc_frame:reader(1 bsl 22), [])
+        ]
+    ),
     qmux:close(Session, 0).
 
 %% The frames of a stream's response, up to its FIN.

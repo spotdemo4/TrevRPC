@@ -11,7 +11,7 @@ use super::pool::{
 };
 use super::race::{
     DEFAULT_FALLBACK_DELAY, DEFAULT_REPROBE_INTERVAL, Dialer, GenerationTransport, TcpDialer,
-    TransportKind, TransportPolicy,
+    TransportPolicy,
 };
 use super::resolve::{Route, Target};
 use super::{CallInfo, RpcTransport, StreamingRpcTransport};
@@ -22,6 +22,7 @@ use bytes::Bytes;
 
 use crate::{
     BoxStream, Error, Metadata, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status,
+    TransportKind,
 };
 
 const EVENT_CAPACITY: usize = 32;
@@ -449,6 +450,7 @@ pub enum ChannelEvent {
     },
     Ready {
         generation: u64,
+        /// [`TransportKind::Quic`] or [`TransportKind::Qmux`].
         transport: TransportKind,
     },
     Closed {
@@ -605,7 +607,9 @@ impl Channel {
         self.inner.shared.state()
     }
 
-    /// Returns the transport of the current connection, or `None` while not ready.
+    /// Returns the transport of the current connection, or `None` while not ready. A channel
+    /// connects over [`TransportKind::Quic`] or, as the TCP fallback, [`TransportKind::Qmux`];
+    /// the other kinds are for servers (see [`crate::server::RequestContext::transport`]).
     #[must_use]
     pub fn transport(&self) -> Option<TransportKind> {
         self.snapshot().ok().map(|transport| transport.kind())

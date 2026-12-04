@@ -55,7 +55,8 @@ server_scenarios() ->
         <<"refused-stream">>,
         <<"compressed-plain">>,
         <<"connection-metadata">>,
-        <<"validation">>
+        <<"validation">>,
+        <<"transport">>
     ].
 
 %% @doc Runs the command line after `-extra'.
@@ -267,9 +268,25 @@ unary(#{message := Message} = Request, Call) ->
     case failure(Request) of
         none ->
             Suffix = maps:get(<<"interop-suffix">>, trevrpc_call:metadata(Call), <<>>),
-            ok(Call, response(<<Message/binary, Suffix/binary>>, 0));
+            Result = ok(Call, response(<<Message/binary, Suffix/binary>>, 0)),
+            transport_trailer(Call),
+            Result;
         Status ->
             {error, Status}
+    end.
+
+%% Echo.Unary's OK end carries trailing metadata {interop-transport: name},
+%% the call's transport, when the request metadata has interop-transport,
+%% alongside the trailers above.
+transport_trailer(Call) ->
+    case trevrpc_call:metadata(Call) of
+        #{<<"interop-transport">> := _} ->
+            Name = atom_to_binary(trevrpc_call:transport(Call)),
+            trevrpc_call:set_trailers(
+                Call, (trevrpc_call:trailers(Call))#{<<"interop-transport">> => Name}
+            );
+        #{} ->
+            ok
     end.
 
 %% Runs an Echo handler, adding to an OK end's trailing metadata how many

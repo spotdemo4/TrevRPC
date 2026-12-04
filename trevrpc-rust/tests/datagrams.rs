@@ -722,22 +722,10 @@ async fn datagram_only_traffic_keeps_the_idle_timer_alive() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
-async fn connect_webtransport(
-    server: &Serving,
-) -> TestResult<(web_transport_quinn::Client, web_transport_quinn::Session)> {
-    let client = web_transport_quinn::ClientBuilder::new()
-        .with_server_certificates(vec![server.cert.clone()])?;
-    let url: url::Url = format!("https://127.0.0.1:{}/trevrpc", server.udp.port()).parse()?;
-    let session = client
-        .connect(web_transport_quinn::proto::ConnectRequest::new(url))
-        .await?;
-    Ok((client, session))
-}
-
 #[tokio::test]
 async fn webtransport_carries_unreliable_messages_in_session_datagrams_both_ways() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (_client, session) = connect_webtransport(&server).await?;
+    let (_client, session) = support::connect_webtransport(&server).await?;
 
     let (mut send, mut recv) = session.open_bi().await?;
     let request = RpcRequest::new(ECHO_ALL)

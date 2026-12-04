@@ -21,6 +21,7 @@ import zip.trev.trevrpc.ConnectionMetadataSource
 import zip.trev.trevrpc.DEFAULT_MAX_FRAME_SIZE
 import zip.trev.trevrpc.DEFAULT_STREAM_COMPRESSION_MEMORY
 import zip.trev.trevrpc.FrameDecoder
+import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcChannel
@@ -81,6 +82,8 @@ data class CronetTransportOptions(
 internal data class ResponseHeaders(
     val statusCode: Int,
     val fields: List<Pair<String, String>>,
+    /** The HTTP version Cronet negotiated for the response; null when it is not one TrevRPC knows. */
+    val protocol: HttpProtocol? = null,
 )
 
 internal interface DuplexStreamFactory {
@@ -143,7 +146,7 @@ internal class Http3RpcTransport(
     coroutineContext: CoroutineContext = Dispatchers.IO,
     private val callbackDrain: CallbackDrain = ImmediateCallbackDrain,
     shutdownContext: CoroutineContext = DetachedExternalCalls,
-) : RpcChannel {
+) : CronetChannel {
     private val transportJob = SupervisorJob()
     private val shutdownJob = SupervisorJob()
     private val shutdownScope = CoroutineScope(shutdownJob + shutdownContext.minusKey(Job))
@@ -152,6 +155,10 @@ internal class Http3RpcTransport(
     private val providerInvocations = ProviderInvocationTracker()
     private val closeLock = Any()
     private var closeResult: CompletableDeferred<Result<Unit>>? = null
+
+    @Volatile
+    override var protocol: HttpProtocol? = null
+        private set
 
     override val compression: Compression?
         get() = options.compression
@@ -195,6 +202,7 @@ internal class Http3RpcTransport(
                 exchangeContext,
                 lease,
                 providerInvocations,
+                { protocol = it },
             )
         exchange.start(request, firstMessage, endOfStream)
         return exchange
@@ -245,6 +253,9 @@ private class StreamingTransportStream(
 
     override suspend fun receive(): ResponseFrame? = exchange.receiveFrame()
 
+    override val protocol: HttpProtocol?
+        get() = exchange.protocol
+
     override suspend fun close(cause: Throwable?) = exchange.close(cause)
 }
 
@@ -268,6 +279,7 @@ internal class Http3Exchange(
     coroutineContext: CoroutineContext,
     private val lease: ExchangeLease,
     private val providerInvocations: ProviderInvocationTracker,
+    private val onProtocol: (HttpProtocol?) -> Unit = {},
 ) : DuplexCallback {
     private val job =
         CoroutineScope(parentJob + coroutineContext).launch(start = CoroutineStart.LAZY) {
@@ -276,6 +288,14 @@ internal class Http3Exchange(
     private val call = CallStateMachine()
     private val native = NativeStreamLifecycle()
     private val headersReceived = AtomicBoolean(false)
+
+    /**
+     * The HTTP version of this exchange's response, set by the first response headers, before any
+     * of its frames can be read. The response frames and the volatile write order it for readers.
+     */
+    @Volatile
+    var protocol: HttpProtocol? = null
+        private set
     private val responseEndReceived = AtomicBoolean(false)
     private val responseFrames = Channel<ResponseFrame>(options.responseChannelCapacity)
     private val readChunks = Channel<ReadChunk>(1)
@@ -385,6 +405,9 @@ internal class Http3Exchange(
             failIfOpen(protocolException("received response headers more than once"))
             return
         }
+        // Even a response that fails validation was negotiated over this protocol.
+        protocol = headers.protocol
+        onProtocol(headers.protocol)
         val error = validateHeaders(headers)
         if (error != null) {
             failIfOpen(error)

@@ -20,6 +20,7 @@ func TestNewHandlerContextCarriesInfo(t *testing.T) {
 		Kind:       RPCKindServerStreaming,
 		Metadata:   Metadata{"Authorization": token, "x-empty": {}},
 		RemoteAddr: addr,
+		Transport:  TransportHTTP2,
 	})
 	token[0] = 'X'
 
@@ -27,7 +28,7 @@ func TestNewHandlerContextCarriesInfo(t *testing.T) {
 	if !ok {
 		t.Fatal("HandlerContextFromContext found no handler context")
 	}
-	if info.Service != "example.auth.Auth" || info.Method != "Logout" || info.FullMethod != "/example.auth.Auth/Logout" || info.Kind != RPCKindServerStreaming || info.RemoteAddr != addr {
+	if info.Service != "example.auth.Auth" || info.Method != "Logout" || info.FullMethod != "/example.auth.Auth/Logout" || info.Kind != RPCKindServerStreaming || info.RemoteAddr != addr || info.Transport != TransportHTTP2 {
 		t.Fatalf("HandlerContextFromContext = %+v", info)
 	}
 	if info.RequestDatagrams() != 0 || info.StreamCompressedRequests() != 0 || info.PlainCompressedRequests() != 0 {
