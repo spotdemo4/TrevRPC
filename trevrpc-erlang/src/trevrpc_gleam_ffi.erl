@@ -12,6 +12,7 @@
 -export([certificate_from_pem/2, certificate_from_dynamic/1]).
 -export([handler_transport/1, channel_transport/1]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
+-export([set_priority/2, request_priority/1]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
 -export([http_reply/4, http_stream_reply/3, http_stream_body/3]).
 -export([violations_status/1, violations_from_status/1, violation_to_string/1]).
@@ -30,16 +31,18 @@
 -type result(T) :: {ok, T} | {error, status()}.
 -type codec() :: {codec, fun((term()) -> binary()), fun((binary()) -> {ok, term()} | {error, nil})}.
 -type compression() :: no_compression | message_compression | stream_compression.
+-type priority() :: {priority, integer(), boolean()}.
 -type method() ::
     {method, binary(), codec(), codec(), binary(), binary(), compression(), compression(),
-        boolean(), boolean()}.
+        boolean(), boolean(), option(priority())}.
 -type call_options() :: {
     options,
     option(non_neg_integer()),
     trevrpc_metadata:metadata(),
     option(non_neg_integer()),
     option(non_neg_integer()),
-    option(non_neg_integer())
+    option(non_neg_integer()),
+    option(priority())
 }.
 -type channel_config() ::
     {config, binary(), inet:port_number(), option(inet:port_number()), auto | quic | tcp,
@@ -122,7 +125,7 @@ close(Channel) ->
 
 -spec unary(pid(), method(), term(), call_options()) ->
     result({reply, term(), trevrpc_metadata:metadata(), trevrpc_metadata:metadata()}).
-unary(Channel, {method, Path, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
+unary(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
     case trevrpc_client:unary(Channel, Path, Request, call_options(Method, Options)) of
         {ok, Reply, #{headers := Headers, trailers := Trailers}} ->
             {ok, {reply, Reply, Headers, Trailers}};
@@ -131,15 +134,15 @@ unary(Channel, {method, Path, _, _, _, _, _, _, _, _} = Method, Request, Options
     end.
 
 -spec server_stream(pid(), method(), term(), call_options()) -> result(trevrpc_client:call()).
-server_stream(Channel, {method, Path, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
+server_stream(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
     result(trevrpc_client:server_stream(Channel, Path, Request, call_options(Method, Options))).
 
 -spec client_stream(pid(), method(), call_options()) -> result(trevrpc_client:call()).
-client_stream(Channel, {method, Path, _, _, _, _, _, _, _, _} = Method, Options) ->
+client_stream(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Options) ->
     result(trevrpc_client:client_stream(Channel, Path, call_options(Method, Options))).
 
 -spec bidi(pid(), method(), call_options()) -> result(trevrpc_client:call()).
-bidi(Channel, {method, Path, _, _, _, _, _, _, _, _} = Method, Options) ->
+bidi(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Options) ->
     result(trevrpc_client:bidi(Channel, Path, call_options(Method, Options))).
 
 -spec send(trevrpc_client:call(), term()) ->
@@ -215,22 +218,23 @@ cancel(Call) ->
 
 %% A client call's options: the method's schema, with a codec that encodes
 %% requests and decodes responses, and the caller's.
-call_options(Method, {options, Timeout, Metadata, MaxMessages, MaxBody, Idle}) ->
-    {method, _Path, Request, Response, _, _, _, _, _, _} = Method,
+call_options(Method, {options, Timeout, Metadata, MaxMessages, MaxBody, Idle, Priority}) ->
+    {method, _Path, Request, Response, _, _, _, _, _, _, _} = Method,
     options(
         (schema(Method))#{metadata => Metadata, codec => codec(Request, Response)},
         [
             {timeout, Timeout},
             {max_response_messages, MaxMessages},
             {max_response_stream_body_size, MaxBody},
-            {stream_idle_timeout, Idle}
+            {stream_idle_timeout, Idle},
+            {priority, map_option(Priority, fun priority/1)}
         ]
     ).
 
 %%% Servers
 
 -spec route(kind(), method(), function()) -> {binary(), trevrpc_server:route()}.
-route(Kind, {method, Path, Request, Response, _, _, _, _, _, _} = Method, Handler) ->
+route(Kind, {method, Path, Request, Response, _, _, _, _, _, _, _} = Method, Handler) ->
     Route = (schema(Method))#{
         kind => kind(Kind),
         handler => handler(kind(Kind), Handler),
@@ -535,6 +539,20 @@ set_trailers(Call, Trailers) ->
     ok = trevrpc_call:set_trailers(Call, Trailers),
     nil.
 
+-spec set_priority(trevrpc_call:call(), priority()) -> nil.
+set_priority(Call, Priority) ->
+    ok = trevrpc_call:set_priority(Call, priority(Priority)),
+    nil.
+
+-spec request_priority(trevrpc_call:call()) -> option(priority()).
+request_priority(Call) ->
+    case trevrpc_call:request_priority(Call) of
+        undefined ->
+            none;
+        #{urgency := Urgency, incremental := Incremental} ->
+            {some, {priority, Urgency, Incremental}}
+    end.
+
 %%% HTTP fallback requests
 
 -spec http_header(trevrpc_http_request:req(), binary()) -> {ok, binary()} | {error, nil}.
@@ -590,15 +608,24 @@ sent({error, _}) -> {error, nil}.
 %%% Conversions
 
 %% A method's schema options, as routes and calls take them.
-schema({method, _Path, _, _, RequestType, ResponseType, RequestMode, ResponseMode, UReq, UResp}) ->
-    Types = maps:from_list(
+schema(
+    {method, _Path, _, _, RequestType, ResponseType, RequestMode, ResponseMode, UReq, UResp,
+        Priority}
+) ->
+    Options = maps:from_list(
         [{request_type, RequestType} || RequestType =/= <<>>] ++
-            [{response_type, ResponseType} || ResponseType =/= <<>>]
+            [{response_type, ResponseType} || ResponseType =/= <<>>] ++
+            [{priority, priority(P)} || {some, P} <- [Priority]]
     ),
-    Types#{
+    Options#{
         compression => #{requests => mode(RequestMode), responses => mode(ResponseMode)},
         unreliable => #{requests => UReq, responses => UResp}
     }.
+
+%% A Gleam `Priority' as the runtime takes one: urgencies below 0 count as
+%% 0, as the runtime counts those above 7 as 7.
+priority({priority, Urgency, Incremental}) ->
+    #{urgency => max(0, Urgency), incremental => Incremental}.
 
 mode(no_compression) -> none;
 mode(message_compression) -> message;

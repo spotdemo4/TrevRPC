@@ -539,7 +539,8 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         validate = maps:get(Method, maps:get(validators, Config), undefined),
         context = Context,
         peer = maps:get(peer, Spec),
-        transport = maps:get(transport, Spec)
+        transport = maps:get(transport, Spec),
+        priority = maps:get(priority, Request)
     },
     trevrpc_call:put_state(Call, #call_state{
         stream = Stream,
@@ -566,6 +567,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
             trevrpc_server_conn:reserve(Router, Id, Ref, trevrpc_zstd_stream:encoder_cost())
         end
     }),
+    prioritize(Stream, maps:get(priority, Request), Route),
     case run_interceptors(maps:get(interceptors, Config), Spec, Router, Id, Ref) of
         {ok, Intercepted} ->
             Handled = Call#call{context = Intercepted},
@@ -583,6 +585,21 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
             %% finish/5 logs an internal status.
             finish(Call, Kind, {error, Status}, Router, Id)
     end.
+
+%% The response stream takes the request's priority, or else the route's
+%% default, before anything is written to it. Without either, it stays at
+%% the transport's default, which ranks as urgency 3, incremental, and
+%% costs no message to the connection.
+prioritize(Stream, undefined, #{priority := Default}) ->
+    trevrpc_transport:set_priority(
+        trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Default
+    );
+prioritize(_Stream, undefined, #{}) ->
+    ok;
+prioritize(Stream, Priority, _Route) ->
+    trevrpc_transport:set_priority(
+        trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
+    ).
 
 flow(undefined, _Kind, _Route, Stream) ->
     {Stream, undefined, undefined};

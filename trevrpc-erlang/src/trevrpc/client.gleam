@@ -7,7 +7,7 @@
 import gleam/option.{type Option, None}
 import trevrpc/channel.{type Channel}
 import trevrpc/metadata.{type Metadata}
-import trevrpc/schema.{type Method}
+import trevrpc/schema.{type Method, type Priority}
 import trevrpc/status.{type Status}
 
 /// A streaming call.
@@ -29,10 +29,14 @@ pub type Options {
     /// Milliseconds the call may wait for its next response frame before it
     /// ends with `Unavailable`.
     stream_idle_timeout: Option(Int),
+    /// The call's priority against the other calls on its connection, over
+    /// the method's default; see `schema.Priority`.
+    priority: Option(Priority),
   )
 }
 
-/// No timeout, no metadata, and no limits on the responses.
+/// No timeout, no metadata, no limits on the responses, and the method's
+/// priority.
 pub fn options() -> Options {
   Options(
     timeout: None,
@@ -40,6 +44,7 @@ pub fn options() -> Options {
     max_response_messages: None,
     max_response_stream_body_size: None,
     stream_idle_timeout: None,
+    priority: None,
   )
 }
 

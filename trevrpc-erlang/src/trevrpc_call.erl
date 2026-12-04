@@ -33,6 +33,8 @@
     context/1,
     peer/1,
     transport/1,
+    request_priority/1,
+    set_priority/2,
     recv/1,
     send/2,
     send_headers/2,
@@ -54,6 +56,9 @@
     busy/1,
     waiting/1
 ]).
+
+%% For tests.
+-export([stream/1]).
 
 -export_type([call/0]).
 
@@ -93,6 +98,29 @@ peer(#call{peer = Peer}) -> Peer.
 %% fallbacks, so a handler can tell a client that fell back from UDP.
 -spec transport(call()) -> trevrpc:transport().
 transport(#call{transport = Transport}) -> Transport.
+
+%% @doc The priority the client gave the call (see {@link
+%% trevrpc_priority}), or `undefined' when its request carries none.
+-spec request_priority(call()) -> trevrpc_priority:priority() | undefined.
+request_priority(#call{priority = Priority}) -> Priority.
+
+%% @doc Changes the priority of the call's response stream (see {@link
+%% trevrpc_priority}), for the response data not sent yet, so it matters to
+%% streaming responses; it may be called any number of times. The response
+%% starts with the request's priority, or else the route's default. HTTP/2
+%% ignores it. Raises `badarg' for a priority that is not a {@link
+%% trevrpc_priority:spec()}.
+-spec set_priority(call(), trevrpc_priority:spec()) -> ok.
+set_priority(Call, Spec) ->
+    case trevrpc_priority:new(Spec) of
+        {ok, Priority} ->
+            #call_state{stream = Stream} = state(Call),
+            trevrpc_transport:set_priority(
+                trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
+            );
+        error ->
+            erlang:error(badarg)
+    end.
 
 %% @doc Reads the next request message of a client-streaming or
 %% bidirectional call, decoded with the route's codec if it has one.
@@ -278,6 +306,11 @@ write(Call, #call_state{stream = Stream, answer = Answer} = State, Frame) ->
 write_status(timeout) -> trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>);
 write_status(closed) -> trevrpc_status:new(unavailable, <<"connection closed">>);
 write_status(_Reason) -> trevrpc_status:new(cancelled, <<"client stopped reading">>).
+
+%% @private The call's stream, which tests read the transport's state of.
+-spec stream(call()) -> trevrpc_stream:stream().
+stream(Call) ->
+    (state(Call))#call_state.stream.
 
 %%% Shared with trevrpc_server_call
 

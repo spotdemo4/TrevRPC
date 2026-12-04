@@ -24,6 +24,7 @@ maps_test_() ->
             {"routes from handler funs", fun routes_from_funs/0},
             {"routes from a module", fun routes_from_module/0},
             {"compression", fun compression/0},
+            {"priority", fun priority/0},
             {"route codecs", fun route_codecs/0},
             {"client functions", fun client_functions/0},
             {"behaviour", fun behaviour/0}
@@ -81,10 +82,12 @@ routes_from_funs() ->
     ),
     ?assertError(
         {unknown_method, nope, [
+            background,
             bidi,
             client_stream,
             compressed,
             get_http_status,
+            incremental,
             'receive',
             redacted,
             server_stream,
@@ -97,7 +100,7 @@ routes_from_funs() ->
 
 routes_from_module() ->
     Routes = ?METHODS:routes(handler_module),
-    ?assertEqual(10, map_size(Routes)),
+    ?assertEqual(12, map_size(Routes)),
     Arity = fun(Path) ->
         #{handler := Handler} = maps:get(Path, Routes),
         {module, handler_module} = erlang:fun_info(Handler, module),
@@ -132,6 +135,26 @@ compression() ->
     ?assertMatch(
         {bidi, channel, _, #{unreliable := #{requests := true, responses := true}}},
         ?METHODS:unreliable(channel)
+    ).
+
+%% A method's priority is its routes' and calls' `priority', its urgency 3
+%% when it sets none.
+priority() ->
+    Routes = ?METHODS:routes(handler_module),
+    ?assertMatch(
+        #{priority := #{urgency := 6, incremental := false}}, maps:get(?PATH("Background"), Routes)
+    ),
+    ?assertMatch(
+        #{priority := #{urgency := 3, incremental := true}}, maps:get(?PATH("Incremental"), Routes)
+    ),
+    ?assertNot(is_map_key(priority, maps:get(?PATH("Unary"), Routes))),
+    ?assertMatch(
+        {client_stream, channel, _, #{priority := #{urgency := 6, incremental := false}}},
+        ?METHODS:background(channel)
+    ),
+    ?assertMatch(
+        {unary, channel, _, #{}, #{priority := #{urgency := 3, incremental := true}}},
+        ?METHODS:incremental(channel, #{})
     ).
 
 %% A route decodes requests and encodes replies.
@@ -203,6 +226,8 @@ behaviour() ->
             {stream_compressed, 1},
             {redacted, 1},
             {unreliable, 1},
+            {background, 1},
+            {incremental, 2},
             {'receive', 2},
             {get_http_status, 2}
         ]),
@@ -350,6 +375,10 @@ errors_test_() ->
                 "server-streaming or bidirectional method"
             >>},
             generate(["errors/unreliable_responses.proto"], <<>>)
+        ),
+        ?_assertEqual(
+            {error, <<"example.errors.PriorityUrgency.Unary: priority urgency 8 is above 7">>},
+            generate(["errors/priority_urgency.proto"], <<>>)
         ),
         ?_assertEqual(
             {error, <<"service Empty and the messages of empty.proto both require module empty">>},

@@ -28,7 +28,9 @@
     %% The client's address, if the transport knows it.
     peer :: {inet:ip_address(), inet:port_number()} | undefined,
     %% What the call travelled over.
-    transport :: trevrpc:transport()
+    transport :: trevrpc:transport(),
+    %% The priority the request carries, if any.
+    priority :: trevrpc_priority:priority() | undefined
 }).
 
 %% What changes as the call runs, kept in the call process's dictionary

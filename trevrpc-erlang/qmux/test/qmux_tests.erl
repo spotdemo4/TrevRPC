@@ -67,7 +67,8 @@ tests() ->
         {"datagrams go both ways", fun datagrams/1},
         {"datagrams are refused unless negotiated", fun datagrams_refused/1},
         {"datagrams go to a peer that accepts them only", fun datagrams_one_way/1},
-        {"datagrams take turns with stream data", fun datagrams_and_streams/1}
+        {"datagrams take turns with stream data", fun datagrams_and_streams/1},
+        {"streams send by priority", fun stream_priority/1}
     ].
 
 %% A server certificate for localhost.
@@ -1079,3 +1080,58 @@ datagrams_until_fin(Socket, Id, Acc) ->
         [] -> datagrams_until_fin(Socket, Id, Datagrams);
         [_] -> Datagrams
     end.
+
+%% Writes queued together go out by their streams' priority: the urgent
+%% non-incremental stream first, then the one left at the default, then the
+%% least urgent, each whole before the next.
+stream_priority(Setup) ->
+    Large = 1 bsl 30,
+    Local = maps:merge(?PARAMETERS, #{initial_max_streams_bidi => 3}),
+    {Session, Socket} = connected(Setup, Local, #{
+        initial_max_data => Large, initial_max_stream_data_bidi_local => Large
+    }),
+    Ids = [0, 4, 8],
+    send(Socket, [qmux_frame:stream(Id, 0, [<<"go">>], false) || Id <- Ids]),
+    _ = [
+        begin
+            ?assertEqual({stream_opened, Id}, event(Session)),
+            ?assertMatch({stream_data, Id, <<"go">>, false}, event(Session))
+        end
+     || Id <- Ids
+    ],
+    ?assertEqual({error, unknown_stream}, qmux:get_stream_priority(Session, 12)),
+    ok = sys:suspend(Session),
+    ok = qmux:set_stream_priority(Session, 0, 6, true),
+    ok = qmux:set_stream_priority(Session, 8, 0, false),
+    ok = qmux:set_stream_priority(Session, 12, 0, false),
+    Queue = get({send_queue, Session}),
+    Data = binary:copy(<<"p">>, 40000),
+    _ = [ok = qmux:send_data_async(Session, Queue, Id, Data, true) || Id <- Ids],
+    ok = sys:resume(Session),
+    ?assertEqual([8, 4, 0], senders(Socket, length(Ids), [])),
+    ?assertEqual({ok, {6, true}}, qmux:get_stream_priority(Session, 0)),
+    ?assertEqual({ok, {3, true}}, qmux:get_stream_priority(Session, 4)),
+    ?assertEqual({ok, {0, false}}, qmux:get_stream_priority(Session, 8)),
+    qmux:close(Session, 0).
+
+%% The streams that sent data, in order, each once for consecutive frames,
+%% until Fins of them finished.
+senders(_Socket, 0, Acc) ->
+    lists:reverse(Acc);
+senders(Socket, Fins, Acc) ->
+    {Left, Seen} = lists:foldl(
+        fun({stream, Id, _, _, Fin}, {L, S}) ->
+            Next =
+                case S of
+                    [Id | _] -> S;
+                    _ -> [Id | S]
+                end,
+            case Fin of
+                true -> {L - 1, Next};
+                false -> {L, Next}
+            end
+        end,
+        {Fins, Acc},
+        [Frame || {stream, _, _, _, _} = Frame <- next(Socket)]
+    ),
+    senders(Socket, Left, Seen).

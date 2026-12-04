@@ -19,7 +19,7 @@
 
 -export([decode_request/1, encode_response/1, to_generate/1, descriptor_set/2]).
 
--export_type([request/0, file/0, message/0, service/0, method/0, response/0]).
+-export_type([request/0, file/0, message/0, service/0, method/0, priority/0, response/0]).
 
 -type request() :: #{
     files_to_generate := [binary()],
@@ -56,8 +56,13 @@
     server_streaming := boolean(),
     unreliable_requests := boolean(),
     unreliable_responses := boolean(),
-    compression := non_neg_integer()
+    compression := non_neg_integer(),
+    priority := priority() | undefined
 }.
+
+%% A method's `priority' option, its urgency 3 when it sets none. The
+%% urgency is as the schema has it, which check/2 bounds.
+-type priority() :: #{urgency := non_neg_integer(), incremental := boolean()}.
 
 -type response() :: #{
     error => binary(),
@@ -200,14 +205,27 @@ type_name(<<".", Full/binary>>) -> Full;
 type_name(Name) -> Name.
 
 %% trevrpc.MethodOptions: unreliable_requests 1, unreliable_responses 2,
-%% compression 5. Occurrences of a message merge, so its fields are read
-%% from all of them as one.
+%% compression 5, priority 6. Occurrences of a message merge, so its fields
+%% are read from all of them as one.
 method_options(Bin) ->
     Fields = fields(Bin),
     #{
         unreliable_requests => flag(1, Fields),
         unreliable_responses => flag(2, Fields),
-        compression => last([Value || {5, {varint, Value}} <- Fields], 0)
+        compression => last([Value || {5, {varint, Value}} <- Fields], 0),
+        priority =>
+            case [Priority || {6, {bytes, Priority}} <- Fields] of
+                [] -> undefined;
+                Priorities -> priority(iolist_to_binary(Priorities))
+            end
+    }.
+
+%% trevrpc.Priority: urgency 1 (optional, 3 when unset), incremental 2.
+priority(Bin) ->
+    Fields = fields(Bin),
+    #{
+        urgency => last([Value || {1, {varint, Value}} <- Fields], 3),
+        incremental => flag(2, Fields)
     }.
 
 flag(Number, Fields) ->

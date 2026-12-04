@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package example.errors;
+
+import "trevrpc/options.proto";
+
+service PriorityUrgency {
+  rpc Unary(Empty) returns (Empty) {
+    option (trevrpc.method) = {
+      priority: {urgency: 8}
+    };
+  }
+}
+
+message Empty {}

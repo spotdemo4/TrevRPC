@@ -15,7 +15,8 @@
 %%   service;
 %% - `routes/1', the service's routes for `:trevrpc_server', with handlers
 %%   from a module that implements the behaviour or from a map of funs, and
-%%   each method's message types, compression, datagrams and codec;
+%%   each method's message types, compression, datagrams, priority and
+%%   codec;
 %% - per method, a function that calls it on a `:trevrpc_channel', with
 %%   optional call options;
 %% - `descriptor_set/0', when its proto file imports
@@ -487,8 +488,8 @@ call_result() ->
 
 %% The options a method's schema gives its routes and calls, as the Erlang
 %% plugin gives them: its message types, how its messages may be compressed
-%% and travel as datagrams, and its codec, which encodes one side's
-%% messages and decodes the other's.
+%% and travel as datagrams, its priority, and its codec, which encodes one
+%% side's messages and decodes the other's.
 schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}, Indent) ->
     #{messages_module := Messages, messages := Descriptors} = Context,
     Codec = fun(Op, Type) ->
@@ -510,6 +511,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}, Indent) ->
     ] ++
         compression(trevrpc_gen_service:compression(Descriptors, Method)) ++
         unreliable(trevrpc_gen_service:unreliable(Method)) ++
+        priority(Method) ++
         [
             [
                 "codec: %{\n",
@@ -539,6 +541,19 @@ unreliable([]) ->
     [];
 unreliable(Keys) ->
     [["unreliable: %{", lists:join(", ", [[atom_to_binary(Key), ": true"] || Key <- Keys]), "}"]].
+
+priority(#{priority := undefined}) ->
+    [];
+priority(#{priority := #{urgency := Urgency, incremental := Incremental}}) ->
+    [
+        [
+            "priority: %{urgency: ",
+            integer_to_binary(Urgency),
+            ", incremental: ",
+            atom_to_binary(Incremental),
+            "}"
+        ]
+    ].
 
 %% The method path, `/package.Service/Method', as a string literal.
 path(Service, #{name := Name}) ->

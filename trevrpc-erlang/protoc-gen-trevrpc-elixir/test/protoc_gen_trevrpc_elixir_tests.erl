@@ -74,6 +74,8 @@ service() ->
     Has(<<"           unreliable: %{requests: true, responses: true},\n">>),
     Has(<<"           compression: %{requests: :none, responses: :stream},\n">>),
     Has(<<"           compression: :message,\n">>),
+    Has(<<"           priority: %{urgency: 6, incremental: false},\n">>),
+    Has(<<"          priority: %{urgency: 3, incremental: true},\n">>),
     %% And of the client functions' calls, whose codecs encode requests and
     %% decode replies, the other way round from the routes'.
     Has(<<
