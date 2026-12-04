@@ -287,4 +287,57 @@ class ExchangeStateTest {
             }
         }
     }
+
+    @Test
+    fun `read-ahead reads on until the limit and the decoder resumes the deferred read`() {
+        val readAhead = ResponseReadAhead(limit = 3)
+        assertEquals(ResponseReadAhead.AfterRead.UNEXPECTED, readAhead.completed(endOfStream = false), "nothing was issued")
+
+        readAhead.issued()
+        assertEquals(ResponseReadAhead.AfterRead.READ, readAhead.completed(endOfStream = false))
+        assertEquals(ResponseReadAhead.AfterRead.UNEXPECTED, readAhead.completed(endOfStream = false), "a second completion of one read")
+        readAhead.issued()
+        assertEquals(ResponseReadAhead.AfterRead.READ, readAhead.completed(endOfStream = false))
+        readAhead.issued()
+        assertEquals(ResponseReadAhead.AfterRead.DEFER, readAhead.completed(endOfStream = false), "three chunks undecoded")
+
+        assertTrue(readAhead.decoded(), "the decoder issues the deferred read")
+        readAhead.issued()
+        assertFalse(readAhead.decoded(), "only one party issues each read")
+        assertEquals(ResponseReadAhead.AfterRead.READ, readAhead.completed(endOfStream = false))
+        readAhead.issued()
+        assertEquals(ResponseReadAhead.AfterRead.END, readAhead.completed(endOfStream = true))
+        assertEquals(ResponseReadAhead.AfterRead.UNEXPECTED, readAhead.completed(endOfStream = true), "nothing is read after the end")
+    }
+
+    @Test
+    fun `read-ahead of one waits for every chunk to be decoded`() {
+        val readAhead = ResponseReadAhead(limit = 1)
+        repeat(3) {
+            readAhead.issued()
+            assertEquals(ResponseReadAhead.AfterRead.DEFER, readAhead.completed(endOfStream = false))
+            assertTrue(readAhead.decoded())
+        }
+    }
+
+    @Test
+    fun `a read completing as the decoder finishes a chunk issues exactly one next read`() {
+        val limit = 2
+        RaceThreads(2).use { threads ->
+            repeat(5_000) { iteration ->
+                // One chunk waits in the decoder and one read is in flight: whichever of the read's
+                // completion and the chunk's decoding comes second decides who issues the next read.
+                val readAhead = ResponseReadAhead(limit)
+                readAhead.issued()
+                assertEquals(ResponseReadAhead.AfterRead.READ, readAhead.completed(endOfStream = false))
+                readAhead.issued()
+                val issuers = AtomicInteger()
+                threads.round(
+                    { if (readAhead.completed(endOfStream = false) == ResponseReadAhead.AfterRead.READ) issuers.incrementAndGet() },
+                    { if (readAhead.decoded()) issuers.incrementAndGet() },
+                )
+                assertEquals(1, issuers.get(), "iteration $iteration")
+            }
+        }
+    }
 }

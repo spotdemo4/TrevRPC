@@ -48,12 +48,22 @@ import kotlin.time.Duration.Companion.seconds
 internal const val TREV_RPC_CONTENT_TYPE = "application/trevrpc"
 
 /**
+ * How many response chunks an exchange holds undecoded before it stops reading: up to this many
+ * copies of a read, each at most [CronetTransportOptions.readBufferSize], while the reader is slow.
+ */
+internal const val RESPONSE_READ_AHEAD_CHUNKS = 4
+
+/**
  * Cronet transport options. [compression] enables compressed messages on the channel's calls, and
  * [streamCompressionMemory] bounds the memory stream compression holds on the channel's calls (64
  * MiB by default; 0 turns stream compression off). [connectionMetadata] is request metadata sent
  * with every call of the channel, such as a bearer token, which the server merges into each call's
  * metadata, the call's own entries winning; [RpcChannel.setConnectionMetadata] replaces it. Cronet
  * does not say which calls share a connection, so every call carries the whole set.
+ * [readBufferSize] sizes the direct buffer each call allocates once and reuses for every response
+ * read. A call asks Cronet for the next read while it decodes the last one, and stops reading while
+ * four reads wait to be decoded; [responseChannelCapacity] bounds the decoded frames waiting for the
+ * reader.
  * [closeTimeout] strictly bounds TrevRPC's shutdown wait. Provider
  * cancellation and callback-executor submission run on detached daemon workers, and close never
  * waits for a provider call while holding a transport monitor. A non-cooperative borrowed
@@ -298,7 +308,19 @@ internal class Http3Exchange(
         private set
     private val responseEndReceived = AtomicBoolean(false)
     private val responseFrames = Channel<ResponseFrame>(options.responseChannelCapacity)
-    private val readChunks = Channel<ReadChunk>(1)
+    private val readAhead = ResponseReadAhead(RESPONSE_READ_AHEAD_CHUNKS)
+
+    /** Bounded by [readAhead], which defers reads once too many chunks are undecoded. */
+    private val readChunks = Channel<ReadChunk>(Channel.UNLIMITED)
+
+    /**
+     * The direct buffer every response read fills, allocated on the first read. [onRead] copies the
+     * bytes out before the next read is issued, and [readAhead] lets one party issue each read, with
+     * its lock ordering one issuer's use of the buffer before the next one's. Volatile for [onRead],
+     * which checks that Cronet completed a read into this buffer.
+     */
+    @Volatile
+    private var readBuffer: ByteBuffer? = null
     private val writeReady = CompletableDeferred<Unit>()
     private val sendLock = Mutex()
     private var sendFinished = false
@@ -422,13 +444,18 @@ internal class Http3Exchange(
         endOfStream: Boolean,
     ) {
         if (stream !== this.stream || call.state !is CallState.Open) return
+        val next = if (buffer === readBuffer) readAhead.completed(endOfStream) else ResponseReadAhead.AfterRead.UNEXPECTED
+        if (next == ResponseReadAhead.AfterRead.UNEXPECTED) {
+            failIfOpen(protocolException("Cronet delivered a response read that was not requested"))
+            return
+        }
         val bytes = ByteArray(buffer.position())
         buffer.flip()
         buffer.get(bytes)
         if (endOfStream) responseEndReceived.set(true)
-        if (readChunks.trySend(ReadChunk(bytes, endOfStream)).isFailure) {
-            failIfOpen(protocolException("Cronet delivered overlapping response reads"))
-        }
+        // Fails only once the call settled, which closed the channel.
+        readChunks.trySend(ReadChunk(bytes, endOfStream))
+        if (next == ResponseReadAhead.AfterRead.READ) requestRead()
     }
 
     override fun onWrite(
@@ -454,8 +481,9 @@ internal class Http3Exchange(
             if (call.state is CallState.Open) {
                 if (!headersReceived.get()) {
                     failIfOpen(protocolException("Cronet stream succeeded before response headers"))
-                } else if (!responseEndReceived.get() && readChunks.trySend(ReadChunk(byteArrayOf(), true)).isFailure) {
-                    failIfOpen(protocolException("Cronet succeeded with a response read still pending"))
+                } else if (!responseEndReceived.get()) {
+                    // Cronet ended the response without an end-of-stream read.
+                    readChunks.trySend(ReadChunk(byteArrayOf(), true))
                 }
             }
         } finally {
@@ -581,7 +609,7 @@ internal class Http3Exchange(
                     finishEndOfResponse()
                     return
                 }
-                requestRead()
+                if (readAhead.decoded()) requestRead()
             }
         } catch (error: CancellationException) {
             if (call.state !is CallState.Settled) fail(transportException("response processing was canceled", error))
@@ -593,7 +621,10 @@ internal class Http3Exchange(
     private fun requestRead() {
         if (call.state is CallState.Settled) return
         try {
-            providerInvocations.invoke { stream.read(ByteBuffer.allocateDirect(options.readBufferSize)) }
+            val buffer = readBuffer ?: ByteBuffer.allocateDirect(options.readBufferSize).also { readBuffer = it }
+            buffer.clear()
+            readAhead.issued()
+            providerInvocations.invoke { stream.read(buffer) }
         } catch (error: Throwable) {
             fail(transportException("Cronet response read failed", error))
         }

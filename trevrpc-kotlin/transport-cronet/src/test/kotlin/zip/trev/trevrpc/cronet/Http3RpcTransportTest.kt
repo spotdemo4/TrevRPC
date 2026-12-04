@@ -52,6 +52,8 @@ import java.net.URLConnection
 import java.net.URLStreamHandlerFactory
 import java.nio.ByteBuffer
 import java.util.AbstractMap
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -360,40 +362,62 @@ class Http3RpcTransportTest {
                 )
             val stream = openStreaming(transport, fake)
             fake.headers(validHeaders())
-            val frames =
-                (1..3).fold(byteArrayOf()) { bytes, value ->
-                    bytes + messageFrame(byteArrayOf(value.toByte()))
-                }
 
-            fake.deliverRead(frames)
-            runCurrent()
+            // The first message fills the response channel, and the decoder blocks on the second;
+            // Cronet keeps reading until RESPONSE_READ_AHEAD_CHUNKS chunks are undecoded.
+            val messages = RESPONSE_READ_AHEAD_CHUNKS + 1
+            for (value in 1..messages) {
+                assertEquals(1, fake.pendingReads, "read $value")
+                fake.deliverRead(messageFrame(byteArrayOf(value.toByte())))
+                runCurrent()
+            }
             assertEquals(0, fake.pendingReads)
-            assertEquals(
-                1,
-                (stream.receive() as ResponseFrame.Message)
-                    .body
-                    .single()
-                    .toInt(),
-            )
+
+            assertEquals(1, (stream.receive() as ResponseFrame.Message).body.single().toInt())
             runCurrent()
-            assertEquals(0, fake.pendingReads)
-            assertEquals(
-                2,
-                (stream.receive() as ResponseFrame.Message)
-                    .body
-                    .single()
-                    .toInt(),
-            )
-            runCurrent()
-            assertEquals(1, fake.pendingReads)
-            assertEquals(
-                3,
-                (stream.receive() as ResponseFrame.Message)
-                    .body
-                    .single()
-                    .toInt(),
-            )
+            assertEquals(1, fake.pendingReads, "the decoder resumes the deferred read")
+            for (value in 2..messages) {
+                assertEquals(value, (stream.receive() as ResponseFrame.Message).body.single().toInt())
+            }
             stream.close()
+        }
+
+    @Test
+    fun `Cronet reads the next chunk while the previous one is still being decoded`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext)
+            val stream = openStreaming(transport, fake)
+            fake.headers(validHeaders())
+
+            // No runCurrent between reads: the decoder has not run, yet every read asks for the next.
+            fake.deliverRead(messageFrame(byteArrayOf(1)))
+            assertEquals(1, fake.pendingReads)
+            fake.deliverRead(messageFrame(byteArrayOf(2)))
+            assertEquals(1, fake.pendingReads)
+            fake.deliverRead(statusFrame(Status.ok()))
+
+            assertEquals(1, (stream.receive() as ResponseFrame.Message).body.single().toInt())
+            assertEquals(2, (stream.receive() as ResponseFrame.Message).body.single().toInt())
+            assertInstanceOf(ResponseFrame.Status::class.java, stream.receive())
+            assertNull(stream.receive())
+            assertEquals(1, fake.distinctReadBuffers, "every read reuses the call's buffer")
+        }
+
+    @Test
+    fun `a response read Cronet completes without a request fails the call`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext)
+            val stream = openStreaming(transport, fake)
+            fake.headers(validHeaders())
+            fake.deliverRead(messageFrame(byteArrayOf(1)))
+            fake.deliverUnrequestedRead(messageFrame(byteArrayOf(2)))
+            runCurrent()
+
+            val failure = stream.receiveFailure()
+            assertInstanceOf(TrevRpcException::class.java, failure)
+            assertEquals(Code.INTERNAL, (failure as TrevRpcException).status.code)
         }
 
     @Test
@@ -1681,6 +1705,9 @@ private class FakeFactory : DuplexStreamFactory {
     val pendingReads: Int
         get() = stream.reads.size
 
+    val distinctReadBuffers: Int
+        get() = stream.readBuffers.size
+
     val pendingWrites: Int
         get() = stream.writes.size
 
@@ -1702,6 +1729,13 @@ private class FakeFactory : DuplexStreamFactory {
         check(bytes.size <= buffer.remaining())
         buffer.put(bytes)
         callback.onRead(stream, buffer, endOfStream)
+    }
+
+    /** Completes a read while the exchange's own read is still pending. */
+    fun deliverUnrequestedRead(bytes: ByteArray) {
+        val buffer = ByteBuffer.allocateDirect(bytes.size)
+        buffer.put(bytes)
+        callback.onRead(stream, buffer, false)
     }
 
     fun onlyWrite(): FakeWrite = stream.writes.single()
@@ -1754,6 +1788,7 @@ private class FakeFactory : DuplexStreamFactory {
 
 private class FakeStream : DuplexStream {
     val reads = ArrayDeque<ByteBuffer>()
+    val readBuffers: MutableSet<ByteBuffer> = Collections.newSetFromMap(IdentityHashMap())
     val writes = ArrayDeque<FakeWrite>()
     var cancelCalls = 0
     val cancelObserved = CountDownLatch(1)
@@ -1775,7 +1810,10 @@ private class FakeStream : DuplexStream {
 
     override fun read(buffer: ByteBuffer) {
         check(buffer.isDirect)
+        check(reads.isEmpty()) { "only one read may be in flight" }
+        check(buffer.position() == 0 && buffer.limit() == buffer.capacity()) { "a read buffer must be cleared" }
         reads.add(buffer)
+        readBuffers.add(buffer)
     }
 
     override fun write(

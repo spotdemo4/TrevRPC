@@ -318,3 +318,87 @@ internal class NativeStreamLifecycle {
             }
         }
 }
+
+/**
+ * Which party issues an exchange's next Cronet response read. Cronet allows one read in flight, and
+ * the exchange reuses one buffer for every read, so exactly one party may issue each read.
+ *
+ * A completed read hands its chunk to the decoder and normally issues the next read at once, so
+ * Cronet delivers the next bytes while the decoder works on the last ones. Once [limit] chunks are
+ * waiting for or in decoding, the read is deferred instead, and the decoder issues it when it
+ * finishes a chunk. The response channel backpressures the decoder, so the bound carries that
+ * backpressure on to Cronet's reads, and from there to the stream's flow control window.
+ */
+internal class ResponseReadAhead(
+    private val limit: Int,
+) {
+    init {
+        require(limit > 0) { "read-ahead limit must be positive" }
+    }
+
+    private val lock = Any()
+    private var inFlight = false
+    private var undecoded = 0
+    private var deferred = false
+
+    /** What the exchange does after a read completed. */
+    enum class AfterRead {
+        /** Issue the next read now. */
+        READ,
+
+        /** Too many chunks are undecoded: the decoder issues the next read ([decoded]). */
+        DEFER,
+
+        /** The read ended the response: no more reads. */
+        END,
+
+        /** No read was in flight: Cronet completed one the exchange never issued. */
+        UNEXPECTED,
+    }
+
+    /** The exchange is issuing a read. */
+    fun issued() {
+        synchronized(lock) { inFlight = true }
+    }
+
+    /** A read completed; its chunk is about to go to the decoder unless the result is [AfterRead.UNEXPECTED]. */
+    fun completed(endOfStream: Boolean): AfterRead =
+        synchronized(lock) {
+            when {
+                !inFlight -> {
+                    AfterRead.UNEXPECTED
+                }
+
+                endOfStream -> {
+                    inFlight = false
+                    AfterRead.END
+                }
+
+                else -> {
+                    inFlight = false
+                    undecoded++
+                    if (undecoded < limit) {
+                        AfterRead.READ
+                    } else {
+                        deferred = true
+                        AfterRead.DEFER
+                    }
+                }
+            }
+        }
+
+    /**
+     * The decoder finished a chunk that did not end the response. Returns whether the decoder issues
+     * the read that [completed] deferred.
+     */
+    fun decoded(): Boolean =
+        synchronized(lock) {
+            undecoded--
+            if (deferred) {
+                deferred = false
+                true
+            } else {
+                false
+            }
+        }
+}
