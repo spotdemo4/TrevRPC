@@ -27,8 +27,8 @@ DEFAULTS_VARIABLE = "TREVRPC_RUNNER_DEFAULTS"
 SERVER_TIMEOUT = 30
 SHUTDOWN_TIMEOUT = 10
 KILL_GRACE = 5
-# How long a server that did not exit gets, after SIGQUIT, to print its state. A Go server prints
-# the stack of every goroutine and exits.
+# How long a server that did not exit, or a command past its deadline, gets after SIGQUIT to print
+# its state. A Go program prints the stack of every goroutine and exits.
 DUMP_GRACE = 5
 # How many lines from the end of a server's log a server that did not stop cleanly prints.
 SERVER_LOG_LINES = 2000
@@ -125,7 +125,9 @@ def run_with_deadline(
     stderr: IO[str] | int | None = None,
     env: dict[str, str] | None = None,
 ) -> Completed:
-    """Runs a command in a new process group and stops the group when the deadline passes.
+    """Runs a command in a new process group and kills the group when the deadline passes,
+    after sending the command SIGQUIT and giving it DUMP_GRACE to exit: a Go program prints every
+    goroutine's stack to its stderr, which so says where it hung.
 
     stdout is captured only when it is subprocess.PIPE. `env` replaces the environment.
     """
@@ -146,6 +148,15 @@ def run_with_deadline(
             output, _ = process.communicate(timeout=timeout)
             return Completed(process.returncode, output or "")
         except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(process.pid, signal.SIGQUIT)
+            # Reading on, so that a command writing to a captured stdout cannot block on it.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                _ = process.communicate(timeout=DUMP_GRACE)
+            # Whether or not the command exited on SIGQUIT, what it started may still run, which
+            # stop_group would leave behind once the command has exited.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
             return Completed(None, "")
         finally:
             stop_group(process)

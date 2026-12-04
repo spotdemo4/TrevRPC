@@ -228,6 +228,23 @@ class TraceTest(unittest.TestCase):
             [list(map(list, change.commands)) for change in changes],
         )  # fmt: skip
 
+    def test_a_trace_plays_until_its_own_end_and_outages_until_the_window_s(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            # Up has an opportunity every millisecond, so its rate changes only after the first
+            # step; down has 20 more opportunities in each step than in the one before it.
+            _ = (Path(directory) / "lte.up").write_text("1\n")
+            lines = [str(step * 100 + 1) for step in range(5) for _ in range(20 * (step + 1))]
+            _ = (Path(directory) / "lte.down").write_text("\n".join(lines))
+            with mock.patch.dict(os.environ, {netem.TRACES_VARIABLE: directory}):
+                profile = netem.parse("delay 5ms trace lte outage 50ms every 200ms")
+                changes = netem.changes(profile, 0.25, [4433], trace_until=0.45)
+
+        outages = [change for change in changes if (change.starts, change.ends) != (None, None)]
+        steps = [change for change in changes if change not in outages]
+        self.assertEqual([0.0, 0.1, 0.2, 0.3, 0.4], [round(change.at, 6) for change in steps])
+        # The outage at 300 ms comes after the window, so only the one at 100 ms runs.
+        self.assertEqual([0.1, 0.15], [round(change.at, 6) for change in outages])
+
     def test_a_trace_without_its_directory_fails(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(RunnerError):
             _ = netem.changes(netem.parse("delay 5ms trace lte"), 1.0)
@@ -546,6 +563,34 @@ class LinkTest(unittest.TestCase):
 
                     tree = netem.tree_commands(netem.parse(profile), [4433])
                     self.assertEqual([netem.REMOVE_TREE, *tree], self.commands[: len(tree) + 1])
+
+    def test_a_trace_plays_past_the_window_until_the_deadline(self) -> None:
+        # The window ends after 50 ms, but a call still running then needs the link the trace
+        # has later: its step at 300 ms comes while the block runs.
+        late = threading.Event()
+        profile = "delay 1ms trace lte"
+        with tempfile.TemporaryDirectory() as directory:
+            _ = (Path(directory) / "lte.up").write_text("1\n")
+            # Down carries 20 opportunities in each of its first three steps, then 40, then none
+            # until the trace repeats after a second.
+            lines = [
+                *[str(step * 100 + 1) for step in range(3) for _ in range(20)],
+                *["301"] * 40,
+                "1000",
+            ]
+            _ = (Path(directory) / "lte.down").write_text("\n".join(lines))
+            last = netem.shaper_command("change", "down", 39 * netem.TRACE_OPPORTUNITY * 8 * 10)
+
+            def run(command: list[str]) -> None:
+                if command == last:
+                    late.set()
+
+            link = netem.Link(run, lambda _ports: None)
+            with (
+                mock.patch.dict(os.environ, {netem.TRACES_VARIABLE: directory}),
+                link.impairments(profile, 0.05, 0.35),
+            ):
+                self.assertTrue(late.wait(5))
 
     def test_round_trip_adds_each_direction_s_last_delay(self) -> None:
         self.assertEqual(0.02, netem.round_trip("delay 10ms loss 1%"))

@@ -56,7 +56,9 @@ Each server's stderr is kept in `DIR/server-NAME.log`. A benchmark with failed r
 ends with every failed cell, why it failed, the last lines of its log, and what the server logged
 while it ran, so the reason survives logs cut to their last lines, as CI and Nix print them. A
 server that does not exit within 10 seconds of the end of its cells gets `SIGQUIT`, on which a Go
-server prints every goroutine's stack, and the end of its log is printed.
+server prints every goroutine's stack, and the end of its log is printed. A client still running
+at its deadline, its warmup and duration plus 80 seconds, gets `SIGQUIT` too, and 5 seconds to print its goroutines to
+its log before the runner kills it and fails the run as timed out; a timed-out run is not retried.
 
 Timings depend on the machine and on whatever else is running; compare runs
 from the same machine only. `--repeat N` (default 1) runs each cell up to N
@@ -203,7 +205,11 @@ one table per profile, and each JSON record carries the profile as `netem`.
     after which words go where they went before it.
 - `trace NAME [from OFFSET]` steps each direction's rate, every 100 ms,
   through a recorded trace of a link's capacity, starting `OFFSET` into it
-  (default 0) when the client starts, and repeating it. `NAME.up` and
+  (default 0) when the client starts, and repeating it, until the runner's
+  deadline for the client: calls still running after the measured window
+  meet the link the trace has then, rather than its rate at the window's end,
+  which may carry nothing for good (the profile in the `access` table ends
+  its window inside a 4.7 s uplink gap, which would never end). `NAME.up` and
   `NAME.down` are in the directory of `$TREVRPC_BENCH_TRACES`, as Mahimahi
   writes them: each line is the millisecond of an opportunity to carry
   1500 bytes. The packaged runner has Mahimahi's `Verizon-LTE-driving`

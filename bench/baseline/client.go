@@ -226,11 +226,17 @@ func (c connectClient) ClientStream(ctx context.Context) (requestStream, error) 
 	return connectRequestStream{stream}, nil
 }
 
+// Bidi opens a Bidi call and closes it once ctx ends. net/http's HTTP/2 client
+// stops watching the context of a request whose body is still open once the
+// response headers have arrived: its body writer sits in a read from the
+// request pipe, and a Receive waits for the server, so cancelling the call
+// would otherwise end neither, nor free its stream, until the connection does.
 func (c connectClient) Bidi(ctx context.Context) (bidiStream, error) {
 	stream, err := c.client.Bidi(c.withPad(ctx))
 	if err != nil {
 		return nil, err
 	}
+	context.AfterFunc(ctx, func() { _ = stream.Close() })
 	return connectBidiStream{stream}, nil
 }
 

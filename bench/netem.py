@@ -38,7 +38,9 @@ timed sections start half a period after the client does: `outage` drops every p
 holds them, and `episode` adds its arguments to both directions' for its duration, by changing the
 netems in place, which keeps the packets they hold. `trace` steps each direction's rate through a
 recorded trace of a link's capacity, NAME.up and NAME.down in TRACES_VARIABLE's directory, in the
-format of Mahimahi's traces, from OFFSET into it (its start by default) when the client starts. A
+format of Mahimahi's traces, from OFFSET into it (its start by default) when the client starts,
+until the runner stops it, past its measured window: a trace that stopped there would leave the
+link at its last rate, which may be none, and hold whatever is still on its way for good. A
 trace sets the rates, so its profile has no `rate` of its own, and uses the plugs, so it cannot go
 with a pause.
 """
@@ -566,11 +568,13 @@ class Change:
     interruption: bool = False
 
 
-def changes(netem: Profile, until: float, ports: Iterable[int] = ()) -> list[Change]:
+def changes(
+    netem: Profile, until: float, ports: Iterable[int] = (), trace_until: float | None = None
+) -> list[Change]:
     """What happens to the link while a client runs, in order: each outage, pause and episode
     that ends by `until`, and each change of the trace's rates, from the client's start to
-    `until`. Outages drop what goes to and from the servers' `ports`. At the same instant,
-    endings come first.
+    `trace_until` (`until` by default). Outages drop what goes to and from the servers' `ports`.
+    At the same instant, endings come first.
 
     A trace's rates go to the shapers rather than the netems. netem gives a packet its time to
     leave when it arrives, after the packets queued ahead of it, by the rate of that moment: what
@@ -605,7 +609,7 @@ def changes(netem: Profile, until: float, ports: Iterable[int] = ()) -> list[Cha
     )
     if netem.trace is not None:
         first = round(netem.trace_offset / TRACE_STEP)
-        steps = math.ceil(until / TRACE_STEP)
+        steps = math.ceil((until if trace_until is None else trace_until) / TRACE_STEP)
         # Each step's shaper changes, up before down, each followed by releasing the plug under
         # the shaper. tc runs no qdisc when it changes one, and a tbf that holds a packet sets a
         # timer for when its rate will have covered it: at the idle rate, 12 s later. Releasing
@@ -705,17 +709,22 @@ class Link:
         self._profile = netem
 
     @contextmanager
-    def impairments(self, netem: str, until: float) -> Generator[list[tuple[float, float]]]:
+    def impairments(
+        self, netem: str, until: float, deadline: float | None = None
+    ) -> Generator[list[tuple[float, float]]]:
         """Builds the profile's qdiscs anew, then makes its changes to the link while the block
-        runs: its outages, pauses, episodes and trace. The block starts the client, and `until`
-        is when, after that, its measured window ends. The block gets a list that holds each
+        runs: its outages, pauses, episodes and trace. The block starts the client, `until` is
+        when, after that, its measured window ends, and `deadline` (`until` by default) when the
+        runner stops it at the latest, until which the trace plays: calls still running after the
+        window meet the link the trace has then, rather than whatever rate it ended the window
+        at, which may carry nothing for good. The block gets a list that holds each
         outage and pause as it ends, as (start, end) by the wall clock, in seconds since the Unix
         epoch, which the clients' timelines use too. Whatever started and has not ended when the
         block does ends then.
 
         Building anew drops what the run before left queued and the rate its trace ended at, so
         each run starts on the same link, whatever ran before it."""
-        planned = changes(parse(netem), until, self._ports)
+        planned = changes(parse(netem), until, self._ports, deadline)
         self.apply(netem)
         times: list[tuple[float, float]] = []
         if not planned:

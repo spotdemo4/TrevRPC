@@ -787,7 +787,9 @@ class Runner:
         does; the block gets the outages as they end, as (start, end) by the wall clock."""
         if self.link is None or profile is None:
             return contextlib.nullcontext([])
-        return self.link.impairments(profile, self.matrix.warmup + self.matrix.duration)
+        return self.link.impairments(
+            profile, self.matrix.warmup + self.matrix.duration, self.matrix.deadline
+        )
 
     def fail(self, cell: str, reason: str, log: Path, offset: int) -> None:
         """Reports the failure now and keeps it, with the end of the cell's log and what the

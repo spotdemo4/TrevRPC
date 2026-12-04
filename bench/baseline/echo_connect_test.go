@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -163,4 +166,93 @@ func connectMessage(err error) string {
 		return connectErr.Message()
 	}
 	return ""
+}
+
+// stalledBidiEcho echoes the first request of a Bidi call and then holds the
+// call open without answering, as a server behind a link that stopped
+// carrying packets would. It tells stalled once it holds a call.
+type stalledBidiEcho struct {
+	connectEcho
+	stalled chan<- struct{}
+}
+
+func (e stalledBidiEcho) Bidi(ctx context.Context, stream echopbconnect.EchoBidiServerStream) error {
+	req, err := stream.Receive()
+	if err != nil {
+		return err
+	}
+	if err := stream.Send(&echopb.EchoResponse{Message: req.GetMessage()}); err != nil {
+		return err
+	}
+	if _, err := stream.Receive(); err != nil {
+		return err
+	}
+	e.stalled <- struct{}{}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestConnectBidiReceiveEndsWithItsContext checks that cancelling a Connect
+// Bidi call ends a Receive waiting on a server that does not answer. net/http's
+// HTTP/2 client stops watching the context of a request whose body is still
+// open once the response headers have arrived, so without the client closing
+// the stream, the Receive waits for as long as the connection lives.
+func TestConnectBidiReceiveEndsWithItsContext(t *testing.T) {
+	stalled := make(chan struct{}, 1)
+	server := connect.NewServer()
+	echopbconnect.RegisterEchoHandler(server, stalledBidiEcho{stalled: stalled})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, server)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	// Close waits for active connections, which a Bidi call that never ended
+	// would keep.
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	tlsConfig := srv.Client().Transport.(*http.Transport).TLSClientConfig
+	conn, err := dialConnect(t.Context(), srv.Listener.Addr().String(), tlsConfig, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.close)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream, err := conn.client.Bidi(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&echopb.EchoRequest{Message: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&echopb.EchoRequest{Message: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	received := make(chan error, 1)
+	go func() {
+		_, err := stream.Recv()
+		received <- err
+	}()
+	select {
+	case <-stalled:
+	case err := <-received:
+		t.Fatalf("Recv returned %v before the server stalled", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server did not receive the second request")
+	}
+	cancel()
+	select {
+	case err := <-received:
+		if connect.CodeOf(err) != connect.CodeCanceled {
+			t.Errorf("Recv after cancelling returned %v, want %v", err, connect.CodeCanceled)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Recv did not return within 10s of cancelling its call")
+	}
 }

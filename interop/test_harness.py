@@ -93,6 +93,38 @@ class RunWithDeadlineTest(unittest.TestCase):
             self.assertEqual("", pipe.read())
         self.assertIsNone(result.returncode)
 
+    def test_sends_sigquit_at_the_deadline_so_the_command_can_say_where_it_hung(self) -> None:
+        # The shell writes its trap's output to stderr, the cell's log, before it exits.
+        with tempfile.TemporaryFile("w+") as stderr:
+            result = harness.run_with_deadline(
+                ["sh", "-c", "trap 'echo dumped >&2; exit 2' QUIT; echo ready >&2; "
+                 "while :; do sleep 0.01; done"],
+                0.5,
+                stderr=stderr,
+            )  # fmt: skip
+            _ = stderr.seek(0)
+            self.assertEqual("ready\ndumped\n", stderr.read())
+        self.assertIsNone(result.returncode)
+
+    def test_stops_the_group_when_its_leader_exits_on_sigquit(self) -> None:
+        # The leader's trap ends it, but the sleep it started keeps the pipe open until the
+        # group is killed.
+        read_end, write_end = os.pipe()
+        try:
+            result = harness.run_with_deadline(
+                ["sh", "-c", "trap 'exit 2' QUIT; sleep 30 & while :; do sleep 0.01; done"],
+                0.5,
+                stdout=write_end,
+            )
+        finally:
+            os.close(write_end)
+
+        with os.fdopen(read_end) as pipe:
+            ended, _, _ = select.select([pipe], [], [], 10)
+            self.assertTrue(ended, "a process of the group outlived its leader")
+            self.assertEqual("", pipe.read())
+        self.assertIsNone(result.returncode)
+
 
 class ParseReadinessTest(unittest.TestCase):
     def test_accepts_the_readiness_line(self) -> None:
