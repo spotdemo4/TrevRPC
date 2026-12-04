@@ -57,6 +57,12 @@
 %% is never optimistic, and does not stream-compress the directions that
 %% travel as datagrams.
 %%
+%% `priority' (see {@link trevrpc_priority}), which generated code passes
+%% from the method's schema option, ranks the call against the other calls
+%% on its connection: the call's stream takes it as it opens, and the
+%% REQUEST carries it to the server, which schedules the response stream by
+%% it. A call without one ranks as urgency 3, incremental.
+%%
 %% A call's response stream has no limits of its own by default, so that
 %% long and quiet streams work: `max_response_messages' and
 %% `max_response_stream_body_size' end a call whose responses go past that
@@ -94,6 +100,7 @@
     compression => trevrpc_zstd:directions(),
     codec => trevrpc_codec:codec(),
     unreliable => trevrpc_datagram:unreliable(),
+    priority => trevrpc_priority:spec(),
     max_response_messages => non_neg_integer() | infinity,
     max_response_stream_body_size => non_neg_integer() | infinity,
     stream_idle_timeout => non_neg_integer() | infinity
@@ -241,11 +248,10 @@ start(Channel, Method, Kind, Opts, Request) ->
         {ok, Check} ?= request_check(Channel, Method, Opts),
         {ok, First} ?= first(Codec, Check, Request),
         ok ?= check_unreliable(maps:get(unreliable, Opts, #{})),
+        {ok, Priority} ?= check_priority(maps:get(priority, Opts, undefined)),
         Unreliable = trevrpc_datagram:effective(maps:get(unreliable, Opts, #{}), Kind),
         {ok, Info} ?=
-            trevrpc_channel:open_stream(
-                Channel, Deadline, datagrams(Unreliable, Kind), Kind =/= unary
-            ),
+            open_stream(Channel, Deadline, datagrams(Unreliable, Kind), Kind =/= unary, Priority),
         #{ref := Ref, max_frame_size := Max} = Info,
         #{compression := Compression, shared := Shared, generation := Generation} = Info,
         ConnectionSet = maps:get(connection_metadata, Info),
@@ -278,6 +284,7 @@ start(Channel, Method, Kind, Opts, Request) ->
             accept_dictionaries => Accept,
             dictionary_query => Query,
             connection_metadata => ConnectionMetadata,
+            priority => Priority,
             datagram_flow =>
                 case Flow of
                     undefined -> 0;
@@ -347,6 +354,29 @@ connection_metadata({Id, _}, #{connection_metadata := {Id, _}, metadata_confirme
     {#{id => Id, metadata => #{}}, false};
 connection_metadata({Id, Metadata}, _Info) ->
     {#{id => Id, metadata => Metadata}, true}.
+
+%% Opens a stream for the call, as trevrpc_channel:open_stream/4 does, and
+%% gives it the call's priority before anything is written to it. A call
+%% without one leaves the stream at the transport's default, which ranks
+%% as urgency 3, incremental, and costs no message to the connection.
+open_stream(Channel, Deadline, Datagrams, Streaming, undefined) ->
+    trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming);
+open_stream(Channel, Deadline, Datagrams, Streaming, Priority) ->
+    case trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming) of
+        {ok, #{transport := Transport, id := Id}} = Opened ->
+            ok = trevrpc_transport:set_priority(Transport, Id, Priority),
+            Opened;
+        Error ->
+            Error
+    end.
+
+check_priority(undefined) ->
+    {ok, undefined};
+check_priority(Spec) ->
+    case trevrpc_priority:new(Spec) of
+        {ok, Priority} -> {ok, Priority};
+        error -> {error, trevrpc_status:new(invalid_argument, <<"invalid priority option">>)}
+    end.
 
 new_stream(#{transport := Transport, id := Id, ref := Ref, max_frame_size := Max}, Channel) ->
     trevrpc_stream:new(Transport, Id, Ref, Channel, trevrpc_frame:reader(Max)).
@@ -762,7 +792,8 @@ replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call,
     trevrpc_channel:stream_done(Channel, trevrpc_stream:id(Old), trevrpc_stream:ref(Old)),
     trevrpc_stream:flush_events(trevrpc_stream:ref(Old)),
     Closing = Fin orelse State#cstate.send_closed,
-    case trevrpc_channel:open_stream(Channel, Deadline, undefined, Kind =/= unary) of
+    Priority = maps:get(priority, State#cstate.request),
+    case open_stream(Channel, Deadline, undefined, Kind =/= unary, Priority) of
         {ok, Info} ->
             %% The replay carries the call's own set, which it offers again
             %% unless the new stream's connection confirmed it.

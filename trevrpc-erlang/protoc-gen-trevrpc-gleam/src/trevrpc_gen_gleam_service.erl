@@ -7,7 +7,7 @@
 %% - per method, `say_hello_method()': its `schema.Method', with its path,
 %%   the codecs of its messages from their modules, and what its
 %%   `trevrpc.method' option allows (compression, as the Erlang plugin
-%%   decides it, and datagrams);
+%%   decides it, datagrams, and its default priority);
 %% - `Handlers', a record of a handler function per method, and
 %%   `routes(handlers)', the service's routes for `server.Config';
 %% - per method, a function that calls it on a channel;
@@ -94,6 +94,7 @@ imports(Methods, #{modules := Modules, owners := Owners}) ->
         lists:sort(
             Messages ++
                 [
+                    <<"import gleam/option\n">>,
                     <<"import trevrpc/channel.{type Channel}\n">>,
                     <<"import trevrpc/client\n">>,
                     <<"import trevrpc/handler\n">>,
@@ -161,7 +162,20 @@ method(Full, #{name := Name, input := Input, output := Output} = Method, Context
         bool(lists:member(requests, Unreliable)),
         ",\n    unreliable_responses: ",
         bool(lists:member(responses, Unreliable)),
+        ",\n    priority: ",
+        priority(Method),
         ",\n  )\n}\n\n"
+    ].
+
+priority(#{priority := undefined}) ->
+    <<"option.None">>;
+priority(#{priority := #{urgency := Urgency, incremental := Incremental}}) ->
+    [
+        "option.Some(schema.Priority(urgency: ",
+        integer_to_binary(Urgency),
+        ", incremental: ",
+        bool(Incremental),
+        "))"
     ].
 
 mode(none) -> <<"schema.NoCompression">>;

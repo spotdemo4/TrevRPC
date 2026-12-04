@@ -284,8 +284,12 @@
 %% on the stream instead when it does not fit a datagram. Request datagrams
 %% are accepted on every call with a flow, so `requests' only turns the
 %% route's stream compression of requests into per-message compression, as
-%% the client compresses them. Generated routes carry the method's schema
-%% option.
+%% the client compresses them.
+%%
+%% `priority' (see {@link trevrpc_priority:spec()}) is the default priority
+%% of the route's responses, for calls whose request carries none; a handler
+%% can change its call's with {@link trevrpc_call:set_priority/2}. Generated
+%% routes carry the method's schema options.
 -type route() :: #{
     kind := trevrpc_wire:kind(),
     handler := handler(),
@@ -293,7 +297,8 @@
     response_type => binary(),
     compression => trevrpc_zstd:directions(),
     codec => trevrpc_codec:codec(),
-    unreliable => trevrpc_datagram:unreliable()
+    unreliable => trevrpc_datagram:unreliable(),
+    priority => trevrpc_priority:spec()
 }.
 
 %% What a TLS handshake tells of the certificate it wants: the server name
@@ -637,7 +642,17 @@ route_errors(Route) ->
             ok -> [];
             error -> [{invalid_unreliable, maps:get(unreliable, Route)}]
         end,
-    Directions ++ Types ++ Codec ++ Unreliable.
+    Priority =
+        case Route of
+            #{priority := Spec} ->
+                case trevrpc_priority:new(Spec) of
+                    {ok, _} -> [];
+                    error -> [{invalid_priority, Spec}]
+                end;
+            #{} ->
+                []
+        end,
+    Directions ++ Types ++ Codec ++ Unreliable ++ Priority.
 
 %% erlang-webtransport finds the stream router of each HTTP/3 connection in
 %% a named table, which the first process that needs it creates, and which
@@ -681,6 +696,14 @@ datagram_route(#{unreliable := Unreliable, kind := Kind} = Route) ->
     ),
     Route#{compression => #{requests => Requests, responses => Responses}};
 datagram_route(Route) ->
+    Route.
+
+%% A route's priority, normalized once (check_routes/1 checked it), for
+%% trevrpc_server_call to apply as it is.
+priority_route(#{priority := Spec} = Route) ->
+    {ok, Priority} = trevrpc_priority:new(Spec),
+    Route#{priority := Priority};
+priority_route(Route) ->
     Route.
 
 listen(Opts, Credentials, Compression, Validators) ->
@@ -961,7 +984,8 @@ config(Opts, Compression, Validators) ->
         ),
         server => self(),
         routes => maps:map(
-            fun(_Method, Route) -> datagram_route(Route) end, maps:get(routes, Opts)
+            fun(_Method, Route) -> priority_route(datagram_route(Route)) end,
+            maps:get(routes, Opts)
         ),
         max_frame_size => maps:get(max_frame_size, Opts, trevrpc:default_max_frame_size()),
         max_streams_per_connection => maps:get(max_streams_per_connection, Opts, 64),

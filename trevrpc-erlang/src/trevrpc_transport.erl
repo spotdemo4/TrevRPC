@@ -35,6 +35,7 @@
     forget/2,
     notify_send_ready/1,
     open_stream/1,
+    set_priority/3,
     send_datagram/2,
     datagram_max_size/1,
     goaway/1,
@@ -335,6 +336,29 @@ notify_send_ready(_Transport) ->
 open_stream({quic, Conn}) -> ?SAFE(quic:open_stream(Conn));
 open_stream({qmux, Session, _}) -> qmux:open_stream(Session);
 open_stream(_Transport) -> {error, unsupported}.
+
+%% @doc Gives the sending side of stream `Id' a call's priority (see
+%% {@link trevrpc_priority}), for the data written after it. Native QUIC,
+%% HTTP/3 and WebTransport set the QUIC stream's priority, which
+%% erlang_quic applies as the data is queued: HTTP/3 request streams and
+%% WebTransport streams are streams of the session's QUIC connection. A
+%% QMux session takes it without a reply, in order with the writes that
+%% follow. HTTP/2 and HTTP/1.1 ignore it, as does a stream that is gone.
+-spec set_priority(t(), non_neg_integer(), trevrpc_priority:priority()) -> ok.
+set_priority({quic, Conn}, Id, Priority) ->
+    quic_priority(Conn, Id, Priority);
+set_priority({qmux, Session, _}, Id, #{urgency := Urgency, incremental := Incremental}) ->
+    qmux:set_stream_priority(Session, Id, Urgency, Incremental);
+set_priority({h3, _H3, Quic}, Id, Priority) ->
+    quic_priority(Quic, Id, Priority);
+set_priority({wt, _Session, Quic, _Prefix}, Id, Priority) ->
+    quic_priority(Quic, Id, Priority);
+set_priority(_Transport, _Id, _Priority) ->
+    ok.
+
+quic_priority(Conn, Id, #{urgency := Urgency, incremental := Incremental}) ->
+    _ = ?SAFE(quic:set_stream_priority(Conn, Id, Urgency, Incremental)),
+    ok.
 
 %% @doc Sends a datagram. Only native QUIC and WebTransport carry them here;
 %% erlang_quic refuses one that does not fit, or that finds the congestion

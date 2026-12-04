@@ -539,7 +539,8 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         validate = maps:get(Method, maps:get(validators, Config), undefined),
         context = Context,
         peer = maps:get(peer, Spec),
-        transport = maps:get(transport, Spec)
+        transport = maps:get(transport, Spec),
+        priority = maps:get(priority, Request)
     },
     trevrpc_call:put_state(Call, #call_state{
         stream = Stream,
@@ -569,6 +570,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     case run_interceptors(maps:get(interceptors, Config), Spec, Router, Id, Ref) of
         {ok, Intercepted} ->
             Handled = Call#call{context = Intercepted},
+            prioritize(Stream, maps:get(priority, Request), Route),
             %% A client streaming requests learns at once which dictionaries
             %% it may compress them with; other calls carry the ANSWER with
             %% their first response frame.
@@ -583,6 +585,23 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
             %% finish/5 logs an internal status.
             finish(Call, Kind, {error, Status}, Router, Id)
     end.
+
+%% The response stream takes the request's priority, or else the route's
+%% default, once the call passed the authorizer and the interceptors and
+%% before anything is written to it: a refused call writes only its status,
+%% which a priority would not help, and so costs the connection nothing.
+%% Without either, the stream stays at the transport's default, which costs
+%% no message to the connection either.
+prioritize(Stream, undefined, #{priority := Default}) ->
+    trevrpc_transport:set_priority(
+        trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Default
+    );
+prioritize(_Stream, undefined, #{}) ->
+    ok;
+prioritize(Stream, Priority, _Route) ->
+    trevrpc_transport:set_priority(
+        trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
+    ).
 
 flow(undefined, _Kind, _Route, Stream) ->
     {Stream, undefined, undefined};

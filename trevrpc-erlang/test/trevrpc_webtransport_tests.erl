@@ -16,6 +16,7 @@
 -define(SLEEP, <<"/test.Echo/Sleep">>).
 -define(PEER, <<"/test.Echo/Peer">>).
 -define(TRANSPORT, <<"/test.Echo/Transport">>).
+-define(PRIORITY, <<"/test.Echo/Priority">>).
 %% The name a test registers under to hear from the server's interceptor.
 -define(HOOKS, trevrpc_webtransport_tests_hooks).
 %% Small frames, so that a stream's window is small too: 64 KiB.
@@ -45,6 +46,7 @@ webtransport_test_() ->
                 {"a call far behind on reading while it writes fails", fun overflow_test/1},
                 {"a call knows the client's address", fun peer_test/1},
                 {"a call knows its transport", fun transport_test/1},
+                {"a call's priority applies to its stream", fun priority_test/1},
                 {"a stop waits for the client to read the status", fun stop_test/1},
                 {"a stop comes after a mebibyte the status left unread", fun stop_limit_test/1},
                 {"responses travel as session datagrams", fun datagrams_test/1},
@@ -90,6 +92,13 @@ setup() ->
                     {ok, atom_to_binary(trevrpc_call:transport(Call))}
                 end
             },
+            ?PRIORITY => #{
+                kind => kind(?PRIORITY),
+                priority => #{urgency => 5},
+                handler => fun(_Request, Call) ->
+                    {ok, term_to_binary(trevrpc_test_priority:call_priority(Call))}
+                end
+            },
             ?DATAGRAMS => #{
                 kind => kind(?DATAGRAMS),
                 unreliable => #{responses => true},
@@ -112,7 +121,8 @@ kind(?FLOOD) -> bidirectional_streaming;
 kind(?DATAGRAMS) -> server_streaming;
 kind(?SLEEP) -> unary;
 kind(?PEER) -> unary;
-kind(?TRANSPORT) -> unary.
+kind(?TRANSPORT) -> unary;
+kind(?PRIORITY) -> unary.
 
 %% Tells the test registered as ?HOOKS, if any, how each call ended.
 interceptor(_Info) ->
@@ -393,6 +403,19 @@ peer_test(#{port := Port}) ->
 transport_test(#{port := Port}) ->
     Session = connect(Port, #{compat_mode => legacy_browser_compat}),
     ?assertEqual({ok, [<<"webtransport">>]}, call(Session, ?TRANSPORT, [<<>>])),
+    close(Session).
+
+%% The response stream, a stream of the session's QUIC connection, takes the
+%% request's priority, or else the route's.
+priority_test(#{port := Port}) ->
+    Session = connect(Port, #{compat_mode => legacy_browser_compat}),
+    Call = fun(Fields) ->
+        Frames = call_frames(Session, Fields#{method => ?PRIORITY}, [<<>>]),
+        [Priority] = [binary_to_term(M) || {message, M} <- Frames],
+        Priority
+    end,
+    ?assertEqual({1, true}, Call(#{priority => #{urgency => 1, incremental => true}})),
+    ?assertEqual({5, false}, Call(#{})),
     close(Session).
 
 %% Firefox tears down a stream it gets STOP_SENDING on, with the status it

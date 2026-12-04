@@ -106,7 +106,8 @@ method_errors(Service, #{name := Name} = Method) ->
         server_streaming := Responses,
         compression := Compression,
         unreliable_requests := UnreliableRequests,
-        unreliable_responses := UnreliableResponses
+        unreliable_responses := UnreliableResponses,
+        priority := Priority
     } = Method,
     Full = <<Service/binary, ".", Name/binary>>,
     [
@@ -130,6 +131,10 @@ method_errors(Service, #{name := Name} = Method) ->
                 [Full]
             )
          || UnreliableResponses, not Responses
+        ] ++
+        [
+            trevrpc_gen_errors:format("~ts: priority urgency ~b is above 7", [Full, Urgency])
+         || #{urgency := Urgency} <- [Priority], Urgency > 7
         ].
 
 %% @doc The source of a service module.
@@ -457,8 +462,9 @@ client_result(_Context, #{server_streaming := true}) ->
     "{ok, trevrpc_client:call()} | {error, trevrpc_status:status()}".
 
 %% The options a method's schema gives its routes and calls: its message
-%% types, how its messages may be compressed, and its codec, which encodes
-%% one side's messages and decodes the other's.
+%% types, how its messages may be compressed and travel as datagrams, its
+%% priority, and its codec, which encodes one side's messages and decodes
+%% the other's.
 schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
     #{messages_module := Messages} = Context,
     Mod = trevrpc_gen_names:atom(Messages),
@@ -494,6 +500,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
     ] ++
         compression_field(Context, Method) ++
         unreliable_field(Method) ++
+        priority_field(Method) ++
         [
             [
                 "codec => #{\n",
@@ -504,8 +511,8 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
             ]
         ].
 
-%% The `compression' and `unreliable' fields of a method's route and calls,
-%% where they say anything.
+%% The `compression', `unreliable' and `priority' fields of a method's route
+%% and calls, where they say anything.
 compression_field(#{messages := Messages}, Method) ->
     case compression(Messages, Method) of
         none ->
@@ -537,6 +544,19 @@ unreliable_field(Method) ->
                 ]
             ]
     end.
+
+priority_field(#{priority := undefined}) ->
+    [];
+priority_field(#{priority := #{urgency := Urgency, incremental := Incremental}}) ->
+    [
+        [
+            "priority => #{urgency => ",
+            integer_to_list(Urgency),
+            ", incremental => ",
+            atom_to_list(Incremental),
+            "}"
+        ]
+    ].
 
 %% @doc The `compression' of a method's routes and calls (see modes/2):
 %% `none' when neither direction may be compressed, the mode of both

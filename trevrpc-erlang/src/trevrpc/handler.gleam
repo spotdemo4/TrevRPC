@@ -5,6 +5,7 @@
 
 import gleam/option.{type Option}
 import trevrpc/metadata.{type Metadata}
+import trevrpc/schema.{type Priority}
 import trevrpc/status.{type Status}
 import trevrpc/transport.{type Transport}
 
@@ -33,6 +34,17 @@ pub fn send_headers(
 /// Sets the trailing metadata the call's status carries.
 @external(erlang, "trevrpc_gleam_ffi", "set_trailers")
 pub fn set_trailers(call: Call(request, response), trailers: Metadata) -> Nil
+
+/// Changes the priority of the call's response stream, for the response data
+/// not sent yet, so it matters to streaming responses; it may be called any
+/// number of times. The response starts with the request's priority, or else
+/// the method's default. HTTP/2 ignores it. See `schema.Priority`.
+@external(erlang, "trevrpc_gleam_ffi", "set_priority")
+pub fn set_priority(call: Call(request, response), priority: Priority) -> Nil
+
+/// The priority the client gave the call, if its request carries one.
+@external(erlang, "trevrpc_gleam_ffi", "request_priority")
+pub fn request_priority(call: Call(request, response)) -> Option(Priority)
 
 /// The request metadata.
 @external(erlang, "trevrpc_call", "metadata")

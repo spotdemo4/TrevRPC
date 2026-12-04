@@ -13,6 +13,7 @@
 -define(FLOOD, <<"/test.Echo/Flood">>).
 -define(PEER, <<"/test.Echo/Peer">>).
 -define(TRANSPORT, <<"/test.Echo/Transport">>).
+-define(PRIORITY, <<"/test.Echo/Priority">>).
 -define(MAX_FRAME, 1 bsl 22).
 -define(MEDIA_TYPE, <<"application/trevrpc">>).
 
@@ -59,6 +60,7 @@ http_test_() ->
                 {"a unary call", fun unary_test/1},
                 {"the call knows the client's address", fun peer_test/1},
                 {"the call knows its transport", fun transport_test/1},
+                {"the response stream takes the call's priority", fun priority_test/1},
                 {"connection metadata is not kept", fun connection_metadata_test/1},
                 {"a bidirectional call", fun bidi_test/1},
                 {"other paths get 404", fun not_found_test/1},
@@ -168,6 +170,14 @@ routes() ->
             kind => unary,
             handler => fun(_Request, Call) -> {ok, atom_to_binary(trevrpc_call:transport(Call))} end
         },
+        %% Answers with the priority of its stream, which has a default.
+        ?PRIORITY => #{
+            kind => unary,
+            priority => #{urgency => 5},
+            handler => fun(_Request, Call) ->
+                {ok, term_to_binary(trevrpc_test_priority:call_priority(Call))}
+            end
+        },
         %% Reports its start, then reads nothing.
         ?SINK => #{
             kind => client_streaming,
@@ -258,6 +268,29 @@ peer_test(Env) ->
     Frames = frames(Body),
     [Peer] = [binary_to_term(M) || {message, M} <- Frames],
     ?assertMatch({{127, 0, 0, 1}, Port} when is_integer(Port), Peer),
+    close(Client).
+
+%% Over HTTP/3, the response stream takes the request's priority, or else
+%% the route's; HTTP/2 has no stream priorities.
+priority_test(#{version := Version} = Env) ->
+    Client = connect(Env),
+    Call = fun(Fields) ->
+        Request = trevrpc_wire:encode_request(Fields#{method => ?PRIORITY, kind => unary}),
+        Body = [trevrpc_frame:encode(request, Request), trevrpc_frame:encode(message, <<>>)],
+        {200, _, Response} = exchange(Client, post(?MEDIA_TYPE), iolist_to_binary(Body)),
+        [Priority] = [binary_to_term(M) || {message, M} <- frames(Response)],
+        Priority
+    end,
+    Asked = Call(#{priority => #{urgency => 1, incremental => true}}),
+    Defaulted = Call(#{}),
+    case Version of
+        h3 ->
+            ?assertEqual({1, true}, Asked),
+            ?assertEqual({5, false}, Defaulted);
+        h2 ->
+            ?assertEqual(none, Asked),
+            ?assertEqual(none, Defaulted)
+    end,
     close(Client).
 
 transport_test(#{version := Version} = Env) ->

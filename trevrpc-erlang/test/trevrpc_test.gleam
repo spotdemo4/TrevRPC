@@ -49,6 +49,7 @@ fn handlers() -> greeter_trevrpc.Handlers {
     collect: collect,
     chat: chat,
     telemetry: fn(call) { telemetry(call, 0) },
+    background: background,
     channel: say_hello,
     client: say_hello,
     handler: say_hello,
@@ -85,6 +86,23 @@ fn say_hello(
       Ok(HelloReply(message: "hello " <> request.name, index: 0))
     }
   }
+}
+
+/// Replies with the priority the request carries, after changing its
+/// response's.
+fn background(
+  _request: greeter.HelloRequest,
+  call: Call,
+) -> Result(greeter.HelloReply, status.Status) {
+  handler.set_priority(call, schema.Priority(urgency: 1, incremental: True))
+  let message = case handler.request_priority(call) {
+    Some(schema.Priority(urgency:, incremental: True)) ->
+      int.to_string(urgency) <> " incremental"
+    Some(schema.Priority(urgency:, incremental: False)) ->
+      int.to_string(urgency)
+    None -> "none"
+  }
+  Ok(HelloReply(message:, index: 0))
 }
 
 fn countdown(
@@ -466,6 +484,29 @@ pub fn connection_metadata_test() {
   error.code |> should.equal(status.InvalidArgument)
 }
 
+/// A method's schema priority goes with its calls unless a call sets its own,
+/// with urgencies outside 0 to 7 counting as the nearest of them.
+pub fn priority_test() {
+  use _, ch <- both()
+  let method = greeter_trevrpc.background_method()
+  let message = fn(method, options) {
+    let assert Ok(client.Reply(message: HelloReply(message:, ..), ..)) =
+      client.unary(ch, method, hello("p"), options)
+    message
+  }
+  method.priority
+  |> should.equal(Some(schema.Priority(urgency: 6, incremental: False)))
+  message(method, client.options()) |> should.equal("6")
+  let own = schema.Priority(urgency: -2, incremental: True)
+  message(method, client.Options(..client.options(), priority: Some(own)))
+  |> should.equal("0 incremental")
+  let late = schema.Priority(urgency: 9, incremental: False)
+  message(method, client.Options(..client.options(), priority: Some(late)))
+  |> should.equal("7")
+  message(schema.Method(..method, priority: None), client.options())
+  |> should.equal("none")
+}
+
 pub fn headers_test() {
   use _, ch <- both()
   let options =
@@ -653,6 +694,7 @@ pub fn decode_failure_test() {
       response_compression: schema.NoCompression,
       unreliable_requests: False,
       unreliable_responses: False,
+      priority: None,
     )
   let assert Error(error) = client.unary(ch, typed, <<>>, client.options())
   error.code |> should.equal(status.Internal)

@@ -37,6 +37,12 @@ service Greeter {
       compression: COMPRESSION_MESSAGE
     };
   }
+  // Replies with the priority the request carries.
+  rpc Background(HelloRequest) returns (HelloReply) {
+    option (trevrpc.method) = {
+      priority: {urgency: 6}
+    };
+  }
   // Named as every module the generated code imports from trevrpc, whose
   // functions must not break the code that uses those modules.
   rpc Channel(HelloRequest) returns (HelloReply);

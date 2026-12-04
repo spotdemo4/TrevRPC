@@ -43,7 +43,8 @@
 %% so an owner that stops reading stops the peer after one window. Data,
 %% and a FIN, go out in order: a FIN travels with a stream's last data, so
 %% a reset's final size, the bytes actually sent, always agrees with what
-%% the peer saw.
+%% the peer saw. Streams send by the priority {@link set_stream_priority/4}
+%% gives them (see `qmux_sched'), taking turns by default.
 %%
 %% Datagrams go each way only to an end that advertised
 %% max_datagram_frame_size (RFC 9221 Section 3): a session sends them once
@@ -66,6 +67,8 @@
     stop_sending/3,
     open_stream/1,
     open_unidirectional_stream/1,
+    set_stream_priority/4,
+    get_stream_priority/2,
     send_datagram/2,
     datagram_max_size/1,
     notify_send_ready/1,
@@ -200,10 +203,10 @@
     conn_received = 0 :: non_neg_integer(),
     conn_consumed = 0 :: non_neg_integer(),
     send_max_data = false :: boolean(),
-    %% Frames to send before stream data, oldest first, and streams with
-    %% data or a FIN to send, in turn.
+    %% Frames to send before stream data, oldest first, and the streams
+    %% with data or a FIN to send, by priority.
     control = [] :: [iodata()],
-    ready = queue:new() :: queue:queue(non_neg_integer()),
+    sched = qmux_sched:new() :: qmux_sched:t(),
     %% DATAGRAM frames to send, and how many; and whether stream data goes
     %% before them in the next record, as the two take turns.
     datagrams = queue:new() :: queue:queue(iodata()),
@@ -354,6 +357,30 @@ open_stream(Session) ->
 open_unidirectional_stream(Session) ->
     call(Session, {open_stream, uni}).
 
+%% @doc Sets the priority of a stream's sending side, with the meaning of
+%% RFC 9218's urgency and incremental parameters, for the data not sent
+%% yet. Urgency runs from 0, most urgent, to 7, least urgent (larger values
+%% count as 7), and a more urgent stream always sends first. At one urgency,
+%% streams that are not incremental send one at a time, in the order they
+%% were given their priority, ahead of the incremental streams, which take
+%% turns. A stream starts at urgency 3, incremental, as in quic-go.
+%%
+%% Unlike erlang_quic's, it does not wait for the session: the session
+%% takes it in order with the writes that follow it. A stream that is gone
+%% keeps none.
+-spec set_stream_priority(pid(), non_neg_integer(), non_neg_integer(), boolean()) -> ok.
+set_stream_priority(Session, Id, Urgency, Incremental) when
+    is_integer(Urgency), Urgency >= 0, is_boolean(Incremental)
+->
+    gen_server:cast(Session, {priority, Id, min(Urgency, 7), Incremental}).
+
+%% @doc The priority of a stream, as {@link set_stream_priority/4} last set
+%% it.
+-spec get_stream_priority(pid(), non_neg_integer()) ->
+    {ok, {0..7, boolean()}} | {error, unknown_stream | closed}.
+get_stream_priority(Session, Id) ->
+    call(Session, {priority, Id}).
+
 %% @doc Sends `Data' in a DATAGRAM frame (RFC 9221). Refused with
 %% `datagrams_not_supported' unless the peer advertised
 %% max_datagram_frame_size, and with `datagram_too_large' when it does not
@@ -491,6 +518,11 @@ handle_call({send_datagram, Data}, _From, State) ->
                 datagrams_queued = State#state.datagrams_queued + 1
             })
     end;
+handle_call({priority, Id}, _From, #state{streams = Streams, sched = Sched} = State) ->
+    case is_map_key(Id, Streams) of
+        true -> {reply, {ok, qmux_sched:priority(Id, Sched)}, State};
+        false -> {reply, {error, unknown_stream}, State}
+    end;
 handle_call(datagram_max_size, _From, #state{peer = undefined} = State) ->
     {reply, 0, State};
 handle_call(datagram_max_size, _From, State) ->
@@ -538,6 +570,14 @@ handle_cast(_Request, #state{closing = true} = State) ->
     {noreply, State};
 handle_cast({send, Id, Bin, Fin}, State) ->
     noreply(write(Id, Bin, Fin, State));
+handle_cast({priority, Id, Urgency, Incremental}, #state{streams = Streams} = State) ->
+    case is_map_key(Id, Streams) of
+        true ->
+            Sched = qmux_sched:set_priority(Id, Urgency, Incremental, State#state.sched),
+            noreply(State#state{sched = Sched});
+        false ->
+            {noreply, State}
+    end;
 handle_cast(notify_send_ready, State) ->
     noreply(maybe_send_ready(State#state{notify_ready = true}));
 handle_cast({close, Code}, State) ->
@@ -1153,7 +1193,9 @@ store(#stream{id = Id} = Stream, #state{streams = Streams} = State) ->
         true ->
             Unread = Stream#stream.received - Stream#stream.read,
             Removed = connection_consumed(Unread, State#state{
-                streams = maps:remove(Id, Streams), withheld = maps:remove(Id, State#state.withheld)
+                streams = maps:remove(Id, Streams),
+                withheld = maps:remove(Id, State#state.withheld),
+                sched = qmux_sched:forget(Id, State#state.sched)
             }),
             case Id band 1 =:= role_bit(State#state.role) of
                 true ->
@@ -1252,11 +1294,8 @@ unqueue(Bytes, #state{send_queue = {Ref, _}}) ->
 mark_closed(#state{send_queue = {Ref, _}}) ->
     atomics:put(Ref, ?CLOSED, 1).
 
-ready(Id, #state{ready = Ready} = State) ->
-    case queue:member(Id, Ready) of
-        true -> State;
-        false -> State#state{ready = queue:in(Id, Ready)}
-    end.
+ready(Id, #state{sched = Sched} = State) ->
+    State#state{sched = qmux_sched:push(Id, Sched)}.
 
 queue_control([], State) ->
     State;
@@ -1326,7 +1365,7 @@ build(State) ->
     %% While both wait, datagrams and stream data take turns at the front of
     %% a record, so neither starves the other.
     BothWait =
-        State2#state.datagrams_queued > 0 andalso not queue:is_empty(State2#state.ready),
+        State2#state.datagrams_queued > 0 andalso not qmux_sched:is_empty(State2#state.sched),
     {Data, State3} =
         case State2#state.streams_first of
             true ->
@@ -1420,16 +1459,28 @@ datagram_frames(Size, Limit, Acc, #state{datagrams = Datagrams} = State) ->
             {lists:reverse(Acc), Size, State}
     end.
 
-%% Stream data in turn: each ready stream sends up to a quantum, as its own
-%% and the connection's credit allow.
-stream_data(Size, Limit, #state{ready = Ready} = State) ->
-    stream_data(queue:to_list(Ready), Size, Limit, [], queue:new(), State).
+%% Stream data by priority (see qmux_sched): each stream sends as its own
+%% and the connection's credit allow, incremental ones up to a quantum a
+%% turn.
+%%
+%% The scheduler is set aside while it runs, so the streams that are done
+%% once they sent are forgotten after it.
+stream_data(Size, Limit, #state{sched = Sched} = State) ->
+    Send = fun(Id, Quantum, {Acc, AccSize, S}) ->
+        send_stream(Id, Quantum, Limit, Acc, AccSize, S)
+    end,
+    {Taken, {Acc, Sent, S}} = qmux_sched:take(Sched, ?QUANTUM, Send, {[], Size, State}),
+    Gone = [Id || {Id, _} <- Acc, not is_map_key(Id, S#state.streams)],
+    Next = lists:foldl(fun qmux_sched:forget/2, Taken, Gone),
+    {[Frame || {_, Frame} <- lists:reverse(Acc)], Sent, S#state{sched = Next}}.
 
-stream_data([], Size, _Limit, Acc, Again, State) ->
-    {lists:reverse(Acc), Size, State#state{ready = queue:join(Again, queue:new())}};
-stream_data([_ | _] = Ids, Size, Limit, Acc, Again, State) when Limit - Size < 32 ->
-    {lists:reverse(Acc), Size, State#state{ready = queue:join(queue:from_list(Ids), Again)}};
-stream_data([Id | Rest], Size, Limit, Acc, Again, #state{streams = Streams} = State) ->
+%% One STREAM frame of stream Id, of at most Quantum bytes, and what it did
+%% (see qmux_sched:result()). A stream that is gone or reset, has nothing to
+%% send, or is blocked on credit leaves the queue: it comes back when more
+%% is written or credit arrives.
+send_stream(_Id, _Quantum, Limit, Acc, Size, State) when Limit - Size < 32 ->
+    {no_room, {Acc, Size, State}};
+send_stream(Id, Quantum, Limit, Acc, Size, #state{streams = Streams} = State) ->
     case Streams of
         #{Id := #stream{reset_sent = false} = Stream} ->
             Pending = Stream#stream.send_size,
@@ -1440,17 +1491,16 @@ stream_data([Id | Rest], Size, Limit, Acc, Again, #state{streams = Streams} = St
             Room = max(
                 0,
                 Limit - Size -
-                    qmux_frame:stream_overhead(
-                        Id, Stream#stream.sent, min(Pending, ?QUANTUM)
-                    )
+                    qmux_frame:stream_overhead(Id, Stream#stream.sent, min(Pending, Quantum))
             ),
-            N = lists:min([Pending, Credit, ?QUANTUM, Room]),
+            N = lists:min([Pending, Credit, Quantum, Room]),
             Fin = Stream#stream.fin_requested andalso N =:= Pending,
             if
+                N =:= 0, not Fin, Pending > 0, Credit > 0 ->
+                    %% Data and credit, but no room for it in the record.
+                    {no_room, {Acc, Size, State}};
                 N =:= 0, not Fin ->
-                    %% Blocked on credit, or nothing to send: it comes back
-                    %% when credit arrives or more is written.
-                    stream_data(Rest, Size, Limit, Acc, Again, State);
+                    {done, {Acc, Size, State}};
                 true ->
                     {Data, Buf} = take(N, Stream#stream.send_buf),
                     Frame = qmux_frame:stream(Id, Stream#stream.sent, Data, Fin),
@@ -1461,19 +1511,16 @@ stream_data([Id | Rest], Size, Limit, Acc, Again, #state{streams = Streams} = St
                         fin_sent = Fin
                     },
                     unqueue(N, State),
-                    State1 = store(Sent, State#state{conn_sent = State#state.conn_sent + N}),
-                    More = Pending - N > 0 orelse (Stream#stream.fin_requested andalso not Fin),
-                    Again1 =
-                        case More of
-                            true -> queue:in(Id, Again);
-                            false -> Again
+                    Next = store(Sent, State#state{conn_sent = State#state.conn_sent + N}),
+                    Result =
+                        case Pending - N > 0 orelse (Stream#stream.fin_requested andalso not Fin) of
+                            true -> more;
+                            false -> done
                         end,
-                    stream_data(
-                        Rest, Size + iolist_size(Frame), Limit, [Frame | Acc], Again1, State1
-                    )
+                    {Result, {[{Id, Frame} | Acc], Size + iolist_size(Frame), Next}}
             end;
         #{} ->
-            stream_data(Rest, Size, Limit, Acc, Again, State)
+            {done, {Acc, Size, State}}
     end.
 
 %% The first N bytes of a queue of binaries.

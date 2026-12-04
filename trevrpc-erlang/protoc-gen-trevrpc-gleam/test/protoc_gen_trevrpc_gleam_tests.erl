@@ -52,7 +52,10 @@ gleam_service() ->
     Has(<<"client.client_stream(channel, client_stream_method(), options)">>),
     %% The trevrpc.method options.
     Has(<<"unreliable_requests: True,">>),
-    Has(<<"response_compression: schema.StreamCompression,">>).
+    Has(<<"response_compression: schema.StreamCompression,">>),
+    Has(<<"import gleam/option\n">>),
+    Has(<<"priority: option.Some(schema.Priority(urgency: 6, incremental: False)),">>),
+    Has(<<"priority: option.None,">>).
 
 %% A service whose file imports buf/validate/validate.proto, here through
 %% another file, returns the file's descriptor set from its shim, which

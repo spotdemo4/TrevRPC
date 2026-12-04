@@ -29,6 +29,17 @@ service Methods {
       unreliable_responses: true
     };
   }
+  rpc Background(stream Request) returns (Reply) {
+    option (trevrpc.method) = {
+      priority: {urgency: 6}
+    };
+  }
+  // Urgency 3, as a priority without one has.
+  rpc Incremental(Request) returns (Reply) {
+    option (trevrpc.method) = {
+      priority: {incremental: true}
+    };
+  }
 
   // A reserved word, and an acronym.
   rpc Receive(Request) returns (Reply);
