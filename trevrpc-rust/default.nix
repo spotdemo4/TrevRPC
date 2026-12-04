@@ -72,12 +72,6 @@ mkRustPackage (final: {
 
   # The dependencies are also checked for Clippy, whose lints run in the trevrpc-rust-lint check.
   cargoArtifactsArgs = {
-    # The dependency build stubs every crate of the workspace, crates/ring-rind among them, but the
-    # registry crates that call ring compile against that crate there, as the workspace patches ring
-    # with it: give it its real source. Only this file goes in, so other changes keep the cache.
-    postPatch = ''
-      install -m644 ${./crates/ring-rind/src/lib.rs} crates/ring-rind/src/lib.rs
-    '';
     nativeCheckInputs = [
       rustfmt
       clippy
