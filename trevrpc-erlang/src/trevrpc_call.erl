@@ -57,9 +57,6 @@
     waiting/1
 ]).
 
-%% For tests.
--export([stream/1]).
-
 -export_type([call/0]).
 
 %% Opaque to handlers; trevrpc_server_call builds it.
@@ -306,11 +303,6 @@ write(Call, #call_state{stream = Stream, answer = Answer} = State, Frame) ->
 write_status(timeout) -> trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>);
 write_status(closed) -> trevrpc_status:new(unavailable, <<"connection closed">>);
 write_status(_Reason) -> trevrpc_status:new(cancelled, <<"client stopped reading">>).
-
-%% @private The call's stream, which tests read the transport's state of.
--spec stream(call()) -> trevrpc_stream:stream().
-stream(Call) ->
-    (state(Call))#call_state.stream.
 
 %%% Shared with trevrpc_server_call
 

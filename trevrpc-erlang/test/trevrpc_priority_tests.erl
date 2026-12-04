@@ -56,6 +56,7 @@ calls(Transport) ->
                 {"a call's priority reaches both its streams", fun call_priority_test/1},
                 {"a route's default applies to calls without one", fun route_default_test/1},
                 {"a call's priority wins over its route's", fun call_over_route_test/1},
+                {"a replayed call keeps its priority", fun replay_test/1},
                 {"a handler changes its response's priority", fun handler_test/1},
                 {"invalid priorities are refused", fun invalid_test/1}
             ]
@@ -87,7 +88,7 @@ setup(Transport) ->
         cacerts => CaCerts
     }),
     ok = trevrpc_channel:wait_until_ready(Channel, 30000),
-    #{server => Server, channel => Channel}.
+    #{server => Server, channel => Channel, transport => Transport}.
 
 cleanup(#{server := Server, channel := Channel}) ->
     trevrpc_channel:close(Channel),
@@ -100,7 +101,7 @@ cleanup(#{server := Server, channel := Channel}) ->
 report(Call) ->
     case trevrpc_call:recv(Call) of
         {ok, <<"report">>} ->
-            Stream = trevrpc_test_priority:stream_priority(trevrpc_call:stream(Call)),
+            Stream = trevrpc_test_priority:call_priority(Call),
             ok = trevrpc_call:send(
                 Call, term_to_binary({trevrpc_call:request_priority(Call), Stream})
             ),
@@ -112,7 +113,7 @@ report(Call) ->
                 catch
                     error:badarg -> badarg
                 end,
-            Stream = trevrpc_test_priority:stream_priority(trevrpc_call:stream(Call)),
+            Stream = trevrpc_test_priority:call_priority(Call),
             ok = trevrpc_call:send(Call, term_to_binary({Set, Stream})),
             report(Call);
         eof ->
@@ -139,9 +140,17 @@ call_priority_test(#{channel := Channel}) ->
     ?assertEqual({#{urgency => 6, incremental => false}, {6, false}}, ask(Call, <<"report">>)),
     finish(Call).
 
-route_default_test(#{channel := Channel}) ->
+%% The client's stream, given no priority, keeps its transport's default:
+%% erlang_quic's urgency 3, not incremental (which erlang_quic ignores), or
+%% qmux's urgency 3, incremental.
+route_default_test(#{channel := Channel, transport := Transport}) ->
     {ok, Call} = trevrpc_client:bidi(Channel, ?DEFAULTED, #{}),
-    ?assertMatch({3, _}, client_priority(Call)),
+    Default =
+        case Transport of
+            quic -> {3, false};
+            tcp -> {3, true}
+        end,
+    ?assertEqual(Default, client_priority(Call)),
     ?assertEqual({undefined, {5, true}}, ask(Call, <<"report">>)),
     finish(Call).
 
@@ -150,6 +159,19 @@ call_over_route_test(#{channel := Channel}) ->
     {ok, Call} = trevrpc_client:bidi(Channel, ?DEFAULTED, #{priority => Priority}),
     ?assertEqual({0, true}, client_priority(Call)),
     ?assertEqual({Priority, {0, true}}, ask(Call, <<"report">>)),
+    finish(Call).
+
+%% A call the server refuses for optimistic stream compression, which the
+%% route does not decode, is replayed on a new stream, which takes the
+%% call's priority, as does its REQUEST.
+replay_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:bidi(Channel, ?REPORT, #{
+        priority => #{urgency => 4}, compression => stream
+    }),
+    First = trevrpc_stream:id(trevrpc_client:stream(Call)),
+    ?assertEqual({#{urgency => 4, incremental => false}, {4, false}}, ask(Call, <<"report">>)),
+    ?assertNotEqual(First, trevrpc_stream:id(trevrpc_client:stream(Call))),
+    ?assertEqual({4, false}, client_priority(Call)),
     finish(Call).
 
 handler_test(#{channel := Channel}) ->

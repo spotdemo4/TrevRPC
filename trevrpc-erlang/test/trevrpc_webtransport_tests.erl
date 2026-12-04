@@ -96,8 +96,7 @@ setup() ->
                 kind => kind(?PRIORITY),
                 priority => #{urgency => 5},
                 handler => fun(_Request, Call) ->
-                    Stream = trevrpc_call:stream(Call),
-                    {ok, term_to_binary(trevrpc_test_priority:stream_priority(Stream))}
+                    {ok, term_to_binary(trevrpc_test_priority:call_priority(Call))}
                 end
             },
             ?DATAGRAMS => #{

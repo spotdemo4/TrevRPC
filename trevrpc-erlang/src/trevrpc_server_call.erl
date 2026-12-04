@@ -567,10 +567,10 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
             trevrpc_server_conn:reserve(Router, Id, Ref, trevrpc_zstd_stream:encoder_cost())
         end
     }),
-    prioritize(Stream, maps:get(priority, Request), Route),
     case run_interceptors(maps:get(interceptors, Config), Spec, Router, Id, Ref) of
         {ok, Intercepted} ->
             Handled = Call#call{context = Intercepted},
+            prioritize(Stream, maps:get(priority, Request), Route),
             %% A client streaming requests learns at once which dictionaries
             %% it may compress them with; other calls carry the ANSWER with
             %% their first response frame.
@@ -587,9 +587,11 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     end.
 
 %% The response stream takes the request's priority, or else the route's
-%% default, before anything is written to it. Without either, it stays at
-%% the transport's default, which ranks as urgency 3, incremental, and
-%% costs no message to the connection.
+%% default, once the call passed the authorizer and the interceptors and
+%% before anything is written to it: a refused call writes only its status,
+%% which a priority would not help, and so costs the connection nothing.
+%% Without either, the stream stays at the transport's default, which costs
+%% no message to the connection either.
 prioritize(Stream, undefined, #{priority := Default}) ->
     trevrpc_transport:set_priority(
         trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Default

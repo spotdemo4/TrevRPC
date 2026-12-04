@@ -2,7 +2,15 @@
 %% qmux report it, for the tests of call priority.
 -module(trevrpc_test_priority).
 
--export([stream_priority/1]).
+-include("../src/trevrpc_call.hrl").
+
+-export([call_priority/1, stream_priority/1]).
+
+%% The priority of a server call's response stream, read in the call's
+%% process from the state trevrpc_call keeps there.
+call_priority(Call) ->
+    #call_state{stream = Stream} = trevrpc_call:state(Call),
+    stream_priority(Stream).
 
 %% `{Urgency, Incremental}', or `none' on a transport without stream
 %% priorities.
