@@ -3,14 +3,10 @@
 //! Every frame is a QUIC variable-length integer type, a QUIC variable-length integer payload
 //! length, and the payload. See the wire format documentation for the grammar.
 
-use std::any::TypeId;
-
 use bytes::{BufMut, Bytes};
 use prost::Message;
 
-use crate::{
-    Error, Metadata, Result, RpcAnswer, RpcHeaders, RpcRequest, RpcStatus, Status, varint,
-};
+use crate::{Error, Metadata, Result, Status, varint};
 
 /// The default maximum frame payload size, 4 MiB.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
@@ -152,12 +148,14 @@ where
     Ok(frame)
 }
 
-/// Decodes a protobuf frame payload, rejecting wire-type mismatches in known fields first.
+/// Decodes a protobuf frame payload.
+///
+/// prost rejects a known field that uses the wrong wire type, so a malformed control frame fails
+/// here as `INVALID_ARGUMENT` rather than decoding with that field skipped.
 pub fn decode_payload<M>(payload: &[u8]) -> Result<M>
 where
-    M: Message + Default + 'static,
+    M: Message + Default,
 {
-    preflight_known_wire::<M>(payload)?;
     M::decode(payload).map_err(Error::from)
 }
 
@@ -171,153 +169,6 @@ pub const fn validate_payload_len(len: usize, max_frame_size: usize) -> Result<(
     }
 
     Ok(())
-}
-
-/// The fields of a metadata map entry: key and value, both length-delimited.
-const METADATA_ENTRY: &[(u64, u64)] = &[(1, 2), (2, 2)];
-/// The fields of a `DictionaryInfo`: the ID, a varint, and the fingerprint.
-const DICTIONARY_INFO: &[(u64, u64)] = &[(1, 0), (2, 2)];
-fn preflight_known_wire<M: 'static>(body: &[u8]) -> Result<()> {
-    // Field 6 of `RpcRequest` is a repeated integer, which may be packed (length-delimited) or
-    // not, so it is not pinned to one wire type here.
-    type Nested = &'static [(u64, &'static [(u64, u64)])];
-    let (fields, nested): (&[(u64, u64)], Nested) =
-        if TypeId::of::<M>() == TypeId::of::<RpcRequest>() {
-            (
-                &[(1, 2), (2, 2), (3, 0), (4, 0), (5, 0), (7, 2), (8, 0)],
-                &[(2, METADATA_ENTRY), (7, DICTIONARY_INFO)],
-            )
-        } else if TypeId::of::<M>() == TypeId::of::<RpcHeaders>() {
-            (&[(1, 2)], &[(1, METADATA_ENTRY)])
-        } else if TypeId::of::<M>() == TypeId::of::<RpcAnswer>() {
-            (&[(1, 2), (2, 0), (3, 0)], &[(1, DICTIONARY_INFO)])
-        } else if TypeId::of::<M>() == TypeId::of::<RpcStatus>() {
-            (&[(1, 0), (2, 2), (3, 2)], &[(3, METADATA_ENTRY)])
-        } else {
-            return Ok(());
-        };
-    preflight_wire_message(body, fields, nested)
-}
-
-fn preflight_wire_message(
-    data: &[u8],
-    fields: &[(u64, u64)],
-    nested: &[(u64, &[(u64, u64)])],
-) -> Result<()> {
-    let mut offset = 0;
-    while offset < data.len() {
-        let tag = consume_proto_varint(data, &mut offset)?;
-        if tag == 0 {
-            return Err(malformed_protobuf("invalid protobuf field tag"));
-        }
-        let field = tag >> 3;
-        let wire_type = tag & 7;
-        if let Some((_, expected)) = fields.iter().find(|(known, _)| *known == field)
-            && wire_type != *expected
-        {
-            return Err(malformed_protobuf(
-                "known protobuf field used the wrong wire type",
-            ));
-        }
-        if let Some((_, nested_fields)) = nested.iter().find(|(known, _)| *known == field) {
-            let entry = consume_proto_bytes(data, &mut offset)?;
-            preflight_wire_message(entry, nested_fields, &[])?;
-        } else {
-            skip_proto_value(data, &mut offset, field, wire_type)?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum VarintDecodeError {
-    Truncated,
-    Overflow,
-}
-
-fn consume_u64_varint(
-    data: &[u8],
-    offset: &mut usize,
-) -> std::result::Result<u64, VarintDecodeError> {
-    let mut value = 0_u64;
-    for index in 0_u32..10 {
-        let Some(byte) = data.get(*offset).copied() else {
-            return Err(VarintDecodeError::Truncated);
-        };
-        *offset = offset.saturating_add(1);
-
-        if index == 9 && byte > 1 {
-            return Err(VarintDecodeError::Overflow);
-        }
-        value |= u64::from(byte & 0x7f).wrapping_shl(index.saturating_mul(7));
-        if byte < 0x80 {
-            return Ok(value);
-        }
-    }
-
-    Err(VarintDecodeError::Overflow)
-}
-
-fn consume_proto_varint(data: &[u8], offset: &mut usize) -> Result<u64> {
-    consume_u64_varint(data, offset).map_err(|error| match error {
-        VarintDecodeError::Truncated => malformed_protobuf("truncated protobuf varint"),
-        VarintDecodeError::Overflow => malformed_protobuf("protobuf varint exceeded 64 bits"),
-    })
-}
-
-fn consume_proto_bytes<'a>(data: &'a [u8], offset: &mut usize) -> Result<&'a [u8]> {
-    let len = usize::try_from(consume_proto_varint(data, offset)?)
-        .map_err(|_| malformed_protobuf("protobuf field length exceeded supported range"))?;
-    let start = *offset;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| malformed_protobuf("protobuf field length overflowed"))?;
-    let bytes = data
-        .get(start..end)
-        .ok_or_else(|| malformed_protobuf("truncated protobuf field"))?;
-    *offset = end;
-    Ok(bytes)
-}
-
-fn skip_proto_value(data: &[u8], offset: &mut usize, field: u64, wire_type: u64) -> Result<()> {
-    match wire_type {
-        0 => consume_proto_varint(data, offset).map(|_| ()),
-        1 => skip_proto_fixed(data, offset, 8),
-        2 => consume_proto_bytes(data, offset).map(|_| ()),
-        3 => loop {
-            let tag = consume_proto_varint(data, offset)?;
-            if tag == 0 {
-                return Err(malformed_protobuf("invalid protobuf group tag"));
-            }
-            let nested_field = tag >> 3;
-            let nested_wire_type = tag & 7;
-            if nested_wire_type == 4 {
-                if nested_field != field {
-                    return Err(malformed_protobuf("mismatched protobuf end group"));
-                }
-                break Ok(());
-            }
-            skip_proto_value(data, offset, nested_field, nested_wire_type)?;
-        },
-        4 => Err(malformed_protobuf("unexpected protobuf end group")),
-        5 => skip_proto_fixed(data, offset, 4),
-        _ => Err(malformed_protobuf("unsupported protobuf wire type")),
-    }
-}
-
-fn skip_proto_fixed(data: &[u8], offset: &mut usize, len: usize) -> Result<()> {
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| malformed_protobuf("protobuf fixed field length overflowed"))?;
-    if end > data.len() {
-        return Err(malformed_protobuf("truncated protobuf fixed field"));
-    }
-    *offset = end;
-    Ok(())
-}
-
-fn malformed_protobuf(message: &'static str) -> Error {
-    Error::from(Status::invalid_argument(message))
 }
 
 #[cfg(test)]
@@ -452,23 +303,69 @@ mod tests {
 
     #[test]
     fn known_fields_with_the_wrong_wire_type_are_rejected() {
-        // RpcRequest.method (field 1) as a varint.
-        let status = decode_payload::<RpcRequest>(&[0x08, 0x01])
-            .expect_err("wrong wire type should fail")
-            .into_status();
-        assert_eq!(status.code(), Code::InvalidArgument);
+        // Each known field with a wire type other than its own: a varint field as an empty
+        // length-delimited value, and a length-delimited field as the varint 1.
+        fn wrong(field: u8, wire_type: u8) -> Vec<u8> {
+            let tag = field << 3;
+            if wire_type == 0 {
+                vec![tag | 2, 0x00]
+            } else {
+                vec![tag, 0x01]
+            }
+        }
+        fn rejected<M: prost::Message + Default>(payload: &[u8]) -> bool {
+            decode_payload::<M>(payload)
+                .is_err_and(|error| error.into_status().code() == Code::InvalidArgument)
+        }
 
-        // RpcRequest.datagram_flow (field 5) as bytes.
-        let status = decode_payload::<RpcRequest>(&[0x2a, 0x01, 0x01])
-            .expect_err("wrong wire type should fail")
-            .into_status();
-        assert_eq!(status.code(), Code::InvalidArgument);
+        for (field, wire_type) in [(1, 2), (2, 2), (3, 0), (4, 0), (5, 0), (7, 2), (8, 0)] {
+            assert!(
+                rejected::<RpcRequest>(&wrong(field, wire_type)),
+                "RpcRequest field {field}"
+            );
+        }
+        assert!(rejected::<RpcHeaders>(&wrong(1, 2)), "RpcHeaders field 1");
+        for (field, wire_type) in [(1, 2), (2, 0), (3, 0)] {
+            assert!(
+                rejected::<RpcAnswer>(&wrong(field, wire_type)),
+                "RpcAnswer field {field}"
+            );
+        }
+        for (field, wire_type) in [(1, 0), (2, 2), (3, 2)] {
+            assert!(
+                rejected::<RpcStatus>(&wrong(field, wire_type)),
+                "RpcStatus field {field}"
+            );
+        }
 
-        // RpcStatus.code (field 1) as bytes, RpcHeaders.metadata (field 1) as a varint.
-        assert!(decode_payload::<RpcStatus>(&[0x0a, 0x00]).is_err());
-        assert!(decode_payload::<RpcHeaders>(&[0x08, 0x01]).is_err());
-        // RpcAnswer.stream_compression (field 2) as bytes.
-        assert!(decode_payload::<RpcAnswer>(&[0x12, 0x00]).is_err());
+        // Inside nested messages: a metadata entry's key and value, and a DictionaryInfo's ID
+        // and fingerprint.
+        for (field, wire_type) in [(1, 2), (2, 2)] {
+            let entry = wrong(field, wire_type);
+            let len = u8::try_from(entry.len()).expect("short entry");
+            let mut request = vec![0x12, len];
+            request.extend(&entry);
+            assert!(
+                rejected::<RpcRequest>(&request),
+                "metadata entry field {field}"
+            );
+        }
+        for (field, wire_type) in [(1, 0), (2, 2)] {
+            let info = wrong(field, wire_type);
+            let len = u8::try_from(info.len()).expect("short info");
+            let mut request = vec![0x3a, len];
+            request.extend(&info);
+            assert!(
+                rejected::<RpcRequest>(&request),
+                "RpcRequest DictionaryInfo field {field}"
+            );
+            let mut answer = vec![0x0a, len];
+            answer.extend(&info);
+            assert!(
+                rejected::<RpcAnswer>(&answer),
+                "RpcAnswer DictionaryInfo field {field}"
+            );
+        }
     }
 
     #[test]

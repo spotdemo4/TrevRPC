@@ -268,6 +268,11 @@ impl CallOptions {
     }
 
     /// Adds request metadata after normalizing the metadata key.
+    ///
+    /// Every call copies its client's default call options, metadata included. Metadata that
+    /// every call carries, such as a bearer token, costs less as connection metadata
+    /// ([`ChannelConfig::with_connection_metadata`]): a connection sends it once, and calls refer
+    /// to it without copying it.
     #[must_use]
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
         let key = key.into();
@@ -276,7 +281,8 @@ impl CallOptions {
         self
     }
 
-    /// Replaces the full metadata map sent with the request.
+    /// Replaces the full metadata map sent with the request; see [`Self::with_metadata`] for
+    /// metadata that every call carries.
     #[must_use]
     pub fn with_metadata_map(mut self, metadata: Metadata) -> Self {
         self.metadata = metadata;
