@@ -63,7 +63,9 @@ internal const val RESPONSE_READ_AHEAD_CHUNKS = 4
  * [readBufferSize] sizes the direct buffer each call allocates once and reuses for every response
  * read. A call asks Cronet for the next read while it decodes the last one, and stops reading while
  * four reads wait to be decoded; [responseChannelCapacity] bounds the decoded frames waiting for the
- * reader.
+ * reader. Over HTTP/2, where Cronet holds a read until its length fills for as long as data keeps
+ * arriving, a read asks for about a millisecond's data while Cronet holds reads, and doubles while
+ * the data is already waiting ([Http2ReadLength]).
  * [closeTimeout] strictly bounds TrevRPC's shutdown wait. Provider
  * cancellation and callback-executor submission run on detached daemon workers, and close never
  * waits for a provider call while holding a transport monitor. A non-cooperative borrowed
@@ -123,10 +125,12 @@ internal interface DuplexCallback {
         headers: ResponseHeaders,
     )
 
+    /** [completedAt] is when the read completed, in [System.nanoTime] terms, before any callback queueing. */
     fun onRead(
         stream: DuplexStream,
         buffer: ByteBuffer,
         endOfStream: Boolean,
+        completedAt: Long,
     )
 
     fun onWrite(
@@ -156,6 +160,8 @@ internal class Http3RpcTransport(
     coroutineContext: CoroutineContext = Dispatchers.IO,
     private val callbackDrain: CallbackDrain = ImmediateCallbackDrain,
     shutdownContext: CoroutineContext = DetachedExternalCalls,
+    /** The clock HTTP/2 reads are timed by, in [System.nanoTime] terms; tests set it. */
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : CronetChannel {
     private val transportJob = SupervisorJob()
     private val shutdownJob = SupervisorJob()
@@ -212,7 +218,11 @@ internal class Http3RpcTransport(
                 exchangeContext,
                 lease,
                 providerInvocations,
-                { protocol = it },
+                { negotiated ->
+                    protocol = negotiated
+                    if (negotiated == HttpProtocol.HTTP2) callbackDrain.timeCallbacks()
+                },
+                nanoTime,
             )
         exchange.start(request, firstMessage, endOfStream)
         return exchange
@@ -290,6 +300,7 @@ internal class Http3Exchange(
     private val lease: ExchangeLease,
     private val providerInvocations: ProviderInvocationTracker,
     private val onProtocol: (HttpProtocol?) -> Unit = {},
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : DuplexCallback {
     private val job =
         CoroutineScope(parentJob + coroutineContext).launch(start = CoroutineStart.LAZY) {
@@ -321,6 +332,10 @@ internal class Http3Exchange(
      */
     @Volatile
     private var readBuffer: ByteBuffer? = null
+
+    /** Set by the response headers for an HTTP/2 response; other reads ask for the whole buffer. */
+    @Volatile
+    private var http2ReadLength: Http2ReadLength? = null
     private val writeReady = CompletableDeferred<Unit>()
     private val sendLock = Mutex()
     private var sendFinished = false
@@ -430,6 +445,7 @@ internal class Http3Exchange(
         // Even a response that fails validation was negotiated over this protocol.
         protocol = headers.protocol
         onProtocol(headers.protocol)
+        if (headers.protocol == HttpProtocol.HTTP2) http2ReadLength = Http2ReadLength(options.readBufferSize)
         val error = validateHeaders(headers)
         if (error != null) {
             failIfOpen(error)
@@ -442,14 +458,16 @@ internal class Http3Exchange(
         stream: DuplexStream,
         buffer: ByteBuffer,
         endOfStream: Boolean,
+        completedAt: Long,
     ) {
         if (stream !== this.stream || call.state !is CallState.Open) return
         if (buffer !== readBuffer) {
             failIfOpen(protocolException("Cronet delivered a response read that was not requested"))
             return
         }
-        // Copy out before [ResponseReadAhead.completed] releases the buffer: from then on the decoder
+        // Read the buffer before [ResponseReadAhead.completed] releases it: from then on the decoder
         // may issue the next read into it.
+        http2ReadLength?.completed(buffer.position(), completedAt)
         val bytes = ByteArray(buffer.position())
         buffer.flip()
         buffer.get(bytes)
@@ -631,6 +649,10 @@ internal class Http3Exchange(
         try {
             val buffer = readBuffer ?: ByteBuffer.allocateDirect(options.readBufferSize).also { readBuffer = it }
             buffer.clear()
+            http2ReadLength?.let { readLength ->
+                buffer.limit(readLength.length)
+                readLength.issued(nanoTime())
+            }
             readAhead.issued()
             providerInvocations.invoke { stream.read(buffer) }
         } catch (error: Throwable) {

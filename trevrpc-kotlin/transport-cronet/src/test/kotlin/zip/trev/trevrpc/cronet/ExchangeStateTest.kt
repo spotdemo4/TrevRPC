@@ -340,4 +340,60 @@ class ExchangeStateTest {
             }
         }
     }
+
+    @Test
+    fun `an HTTP2 read doubles when full at once and asks for a millisecond's data when held`() {
+        val reads = Http2ReadLength(capacity = 64 * 1024)
+        var now = 0L
+
+        fun read(
+            bytes: Int,
+            after: Long,
+        ): Int {
+            reads.issued(now)
+            now += after
+            reads.completed(bytes, now)
+            return reads.length
+        }
+
+        assertEquals(HTTP2_INITIAL_READ_LENGTH, reads.length)
+        assertEquals(HTTP2_INITIAL_READ_LENGTH, read(100, HTTP2_READ_BATCH_NANOS / 10), "short: a pause ended it")
+        assertEquals(32 * 1024, read(HTTP2_INITIAL_READ_LENGTH, HTTP2_READ_BATCH_NANOS / 10), "full at once: the data was queued")
+        assertEquals(64 * 1024, read(32 * 1024, HTTP2_READ_BATCH_NANOS / 10))
+        assertEquals(64 * 1024, read(64 * 1024, HTTP2_READ_BATCH_NANOS / 10), "never above the capacity")
+        // 64 KiB held for 400 ms is 160 bytes a millisecond, but one read shrinks the length by at most half.
+        assertEquals(32 * 1024, read(64 * 1024, 400 * HTTP2_READ_BATCH_NANOS), "full after batching")
+        assertEquals(32 * 1024, read(100, 5 * HTTP2_READ_BATCH_NANOS), "short: unchanged")
+        repeat(7) { read(reads.length, 400 * HTTP2_READ_BATCH_NANOS) }
+        assertEquals(HTTP2_MIN_READ_LENGTH, reads.length, "a steady slow stream halves down to the minimum")
+        assertEquals(2 * HTTP2_MIN_READ_LENGTH, read(HTTP2_MIN_READ_LENGTH, HTTP2_READ_BATCH_NANOS / 10), "queued again: twice as much")
+        repeat(10) { read(reads.length, HTTP2_READ_BATCH_NANOS / 10) }
+        // 64 KiB held for 1.5 ms is about 43 KiB a millisecond, more than half.
+        assertEquals(64 * 1024 * 2 / 3, read(64 * 1024, 3 * HTTP2_READ_BATCH_NANOS / 2))
+    }
+
+    @Test
+    fun `an HTTP2 read that fills after a long idle pause halves its length rather than dropping to the minimum`() {
+        val reads = Http2ReadLength(capacity = 64 * 1024)
+        // Issued, then 5 s without data, then a burst fills it: 16 KiB over 5 s says nothing about the burst.
+        reads.issued(0)
+        reads.completed(HTTP2_INITIAL_READ_LENGTH, 5_000 * HTTP2_READ_BATCH_NANOS)
+        assertEquals(HTTP2_INITIAL_READ_LENGTH / 2, reads.length)
+        // The rest of the burst is queued, so the next read fills at once and doubles back.
+        reads.issued(0)
+        reads.completed(HTTP2_INITIAL_READ_LENGTH / 2, 1)
+        assertEquals(HTTP2_INITIAL_READ_LENGTH, reads.length)
+    }
+
+    @Test
+    fun `an HTTP2 read never asks for more than a small buffer`() {
+        val reads = Http2ReadLength(capacity = 100)
+        assertEquals(100, reads.length)
+        reads.issued(0)
+        reads.completed(100, HTTP2_READ_BATCH_NANOS * 2)
+        assertEquals(100, reads.length)
+        reads.issued(0)
+        reads.completed(100, 1)
+        assertEquals(100, reads.length)
+    }
 }

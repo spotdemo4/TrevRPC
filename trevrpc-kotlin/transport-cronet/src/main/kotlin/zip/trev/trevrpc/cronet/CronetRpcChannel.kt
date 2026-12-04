@@ -54,6 +54,9 @@ object CronetRpcChannel {
 
 internal interface CallbackDrain {
     suspend fun barrier()
+
+    /** Starts recording when callbacks are handed over, which HTTP/2 reads need ([Http2ReadLength]). */
+    fun timeCallbacks() = Unit
 }
 
 internal object ImmediateCallbackDrain : CallbackDrain {
@@ -92,12 +95,35 @@ internal class DrainableSerialExecutor(
 ) : Executor,
     CallbackDrain {
     private val lock = Any()
-    private val tasks = ArrayDeque<Runnable>()
+    private val tasks = ArrayDeque<QueuedTask>()
     private var workerRunning = false
 
+    /**
+     * When the running task was handed to this executor, in [System.nanoTime] terms, or 0 before
+     * [timeCallbacks]. Cronet hands a callback over from its network thread the moment the operation
+     * completes, so this is when a read completed, without the time the callback then waited for the
+     * executor. Read it only from the running task.
+     */
+    var runningTaskEnqueuedAt = 0L
+        private set
+
+    /** Off until a channel's first HTTP/2 response: a channel that only uses HTTP/3 never reads the clock. */
+    @Volatile
+    private var timed = false
+
+    override fun timeCallbacks() {
+        timed = true
+    }
+
+    private class QueuedTask(
+        val command: Runnable,
+        val enqueuedAt: Long,
+    )
+
     override fun execute(command: Runnable) {
+        val enqueuedAt = if (timed) System.nanoTime() else 0L
         synchronized(lock) {
-            tasks.addLast(command)
+            tasks.addLast(QueuedTask(command, enqueuedAt))
             if (workerRunning) return
             workerRunning = true
             try {
@@ -118,7 +144,7 @@ internal class DrainableSerialExecutor(
             DetachedExternalCalls.await {
                 val submitWorker =
                     synchronized(lock) {
-                        tasks.addLast { reached.complete(Unit) }
+                        tasks.addLast(QueuedTask({ reached.complete(Unit) }, 0L))
                         if (workerRunning) {
                             false
                         } else {
@@ -152,7 +178,8 @@ internal class DrainableSerialExecutor(
                     }
                     tasks.removeFirst()
                 }
-            runCatching(task::run)
+            runningTaskEnqueuedAt = task.enqueuedAt
+            runCatching(task.command::run)
         }
     }
 }
@@ -160,10 +187,10 @@ internal class DrainableSerialExecutor(
 internal class CronetDuplexStreamFactory(
     private val engine: CronetEngine,
     private val url: String,
-    private val executor: Executor,
+    private val executor: DrainableSerialExecutor,
 ) : DuplexStreamFactory {
     override fun open(callback: DuplexCallback): DuplexStream {
-        val cronetCallback = CronetCallback(callback)
+        val cronetCallback = CronetCallback(callback, executor)
         val stream =
             engine
                 .newBidirectionalStreamBuilder(url, cronetCallback, executor)
@@ -193,6 +220,7 @@ private class CronetDuplexStream(
 
 private class CronetCallback(
     private val callback: DuplexCallback,
+    private val executor: DrainableSerialExecutor,
 ) : BidirectionalStream.Callback() {
     private lateinit var facade: CronetDuplexStream
 
@@ -221,7 +249,11 @@ private class CronetCallback(
         info: UrlResponseInfo,
         buffer: ByteBuffer,
         endOfStream: Boolean,
-    ) = dispatch { callback.onRead(facade, buffer, endOfStream) }
+    ) = dispatch {
+        // A read handed over before the channel's callbacks were timed has no time: now is close.
+        val completedAt = executor.runningTaskEnqueuedAt.takeIf { it != 0L } ?: System.nanoTime()
+        callback.onRead(facade, buffer, endOfStream, completedAt)
+    }
 
     override fun onWriteCompleted(
         stream: BidirectionalStream,

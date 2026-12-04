@@ -405,6 +405,58 @@ class Http3RpcTransportTest {
         }
 
     @Test
+    fun `HTTP2 reads start shorter and other reads ask for the whole buffer`() =
+        runTest {
+            for ((protocol, length) in listOf(
+                HttpProtocol.HTTP2 to HTTP2_INITIAL_READ_LENGTH,
+                HttpProtocol.HTTP3 to 65536,
+                null to 65536,
+            )) {
+                val fake = FakeFactory()
+                val transport = Http3RpcTransport(fake, CronetTransportOptions(readBufferSize = 65536), coroutineContext)
+                val stream = openStreaming(transport, fake)
+                fake.headers(validHeaders(protocol = protocol))
+                assertEquals(length, fake.pendingReadLength, "$protocol")
+                fake.deliverRead(messageFrame(byteArrayOf(1)))
+                runCurrent()
+                assertEquals(1, (stream.receive() as ResponseFrame.Message).body.single().toInt())
+                fake.deliverRead(statusFrame(Status.ok()))
+                assertInstanceOf(ResponseFrame.Status::class.java, stream.receive())
+                assertNull(stream.receive())
+            }
+        }
+
+    @Test
+    fun `an HTTP2 call sizes each read from how the last full one completed`() =
+        runTest {
+            val fake = FakeFactory()
+            // The exchange stamps each read's issue with this clock, which stands still, so each
+            // read's time is exactly its completedAt.
+            val transport =
+                Http3RpcTransport(fake, CronetTransportOptions(readBufferSize = 65536), coroutineContext, nanoTime = { 0L })
+            val stream = openStreaming(transport, fake)
+            fake.headers(validHeaders(protocol = HttpProtocol.HTTP2))
+
+            // One message frame that fills a read of [length] bytes exactly.
+            fun fill(length: Int): ByteArray = (length - 9 until length).map { messageFrame(ByteArray(it)) }.single { it.size == length }
+
+            suspend fun drain() = assertInstanceOf(ResponseFrame.Message::class.java, stream.receive())
+            assertEquals(HTTP2_INITIAL_READ_LENGTH, fake.pendingReadLength)
+            val first = fill(HTTP2_INITIAL_READ_LENGTH)
+            assertEquals(HTTP2_INITIAL_READ_LENGTH, first.size)
+            fake.deliverRead(first, completedAt = 0)
+            runCurrent()
+            drain()
+            assertEquals(2 * HTTP2_INITIAL_READ_LENGTH, fake.pendingReadLength, "full at once: twice as much")
+
+            fake.deliverRead(fill(2 * HTTP2_INITIAL_READ_LENGTH), completedAt = 1_000 * HTTP2_READ_BATCH_NANOS)
+            runCurrent()
+            drain()
+            assertEquals(HTTP2_INITIAL_READ_LENGTH, fake.pendingReadLength, "held for a second: half")
+            stream.close()
+        }
+
+    @Test
     fun `a read Cronet rejects after the decoder took the STATUS does not fail the call`() =
         runTest {
             val fake = FakeFactory()
@@ -1409,6 +1461,24 @@ class Http3RpcTransportTest {
         }
 
     @Test
+    fun `serial callback executor reports when a task was handed over, not when it ran, once timed`() {
+        val submitted = ArrayDeque<Runnable>()
+        val serial = DrainableSerialExecutor { submitted.addLast(it) }
+        var reported = -1L
+        serial.execute { reported = serial.runningTaskEnqueuedAt }
+        submitted.removeFirst().run()
+        assertEquals(0L, reported, "untimed: no clock read")
+
+        serial.timeCallbacks()
+        val before = System.nanoTime()
+        serial.execute { reported = serial.runningTaskEnqueuedAt }
+        val after = System.nanoTime()
+        Thread.sleep(5)
+        submitted.removeFirst().run()
+        assertTrue(reported in before..after, "reported $reported, handed over between $before and $after")
+    }
+
+    @Test
     fun `null write response info reaches streaming send and finish`() =
         runBlocking {
             val engine = BorrowedCronetEngine()
@@ -1736,6 +1806,10 @@ private class FakeFactory : DuplexStreamFactory {
     val distinctReadBuffers: Int
         get() = stream.readBuffers.size
 
+    /** How many bytes the pending read asks for. */
+    val pendingReadLength: Int
+        get() = stream.reads.single().remaining()
+
     val pendingWrites: Int
         get() = stream.writes.size
 
@@ -1752,18 +1826,19 @@ private class FakeFactory : DuplexStreamFactory {
     fun deliverRead(
         bytes: ByteArray,
         endOfStream: Boolean = false,
+        completedAt: Long = System.nanoTime(),
     ) {
         val buffer = stream.reads.removeFirst()
         check(bytes.size <= buffer.remaining())
         buffer.put(bytes)
-        callback.onRead(stream, buffer, endOfStream)
+        callback.onRead(stream, buffer, endOfStream, completedAt)
     }
 
     /** Completes a read while the exchange's own read is still pending. */
     fun deliverUnrequestedRead(bytes: ByteArray) {
         val buffer = ByteBuffer.allocateDirect(bytes.size)
         buffer.put(bytes)
-        callback.onRead(stream, buffer, false)
+        callback.onRead(stream, buffer, false, System.nanoTime())
     }
 
     fun onlyWrite(): FakeWrite = stream.writes.single()
@@ -1851,7 +1926,7 @@ private class FakeStream : DuplexStream {
             throw IllegalStateException("Unexpected read attempt.")
         }
         check(reads.isEmpty()) { "only one read may be in flight" }
-        check(buffer.position() == 0 && buffer.limit() == buffer.capacity()) { "a read buffer must be cleared" }
+        check(buffer.position() == 0 && buffer.limit() > 0) { "a read buffer must be cleared" }
         reads.add(buffer)
         readBuffers.add(buffer)
     }

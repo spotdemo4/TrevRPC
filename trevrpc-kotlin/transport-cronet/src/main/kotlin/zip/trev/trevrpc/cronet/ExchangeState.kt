@@ -402,3 +402,70 @@ internal class ResponseReadAhead(
             }
         }
 }
+
+/** The shortest HTTP/2 response read [Http2ReadLength] asks for. */
+internal const val HTTP2_MIN_READ_LENGTH = 256
+
+/** The length of an exchange's first HTTP/2 response read: enough for most whole small responses. */
+internal const val HTTP2_INITIAL_READ_LENGTH = 16 * 1024
+
+/** Chromium's `kBufferTimeMs`: the least an HTTP/2 read waits once it batches arriving data. */
+internal const val HTTP2_READ_BATCH_NANOS = 1_000_000L
+
+/**
+ * How many bytes an exchange's next HTTP/2 response read asks for.
+ *
+ * Cronet's HTTP/2 bidirectional stream batches a pending read: when data arrives it waits 1 ms, and
+ * again for as long as more data keeps arriving, until the queued bytes reach the read's length
+ * (Chromium's `BidirectionalStreamSpdyImpl::ShouldWaitForMoreBufferedData`). With the whole buffer
+ * as the length, a stream of small messages a millisecond or less apart waited for 64 KiB. So the
+ * length adapts to what each full read says, by when it completed after it was issued:
+ *
+ * - Within the batching time: the data was already queued, so the reader is behind, and the next
+ *   read asks for twice as much, up to [capacity]. Doubling rather than jumping to the whole buffer
+ *   keeps a moment's backlog on a fast stream from making its next read wait for 64 KiB.
+ * - Only after the batching time: Cronet held the data until the length filled, so the next read
+ *   asks for what arrived in one batching time at that read's rate, at least
+ *   [HTTP2_MIN_READ_LENGTH]. Cronet then holds a read for about a millisecond's data. The time
+ *   also counts any pause before the first byte, which Cronet does not report, so that rate is a
+ *   lower bound, and one read shrinks the length by at most half: a burst after an idle pause
+ *   still reads in large pieces, and a steady stream reaches its length in a few reads.
+ * - A short read says nothing: a pause in the data ended the batching, and the length stays.
+ *
+ * The first read asks for [HTTP2_INITIAL_READ_LENGTH], so a small response needs no second read.
+ * One read is in flight at a time ([ResponseReadAhead]), so [issued] and [completed] alternate.
+ */
+internal class Http2ReadLength(
+    private val capacity: Int,
+) {
+    private val minimum = minOf(capacity, HTTP2_MIN_READ_LENGTH)
+
+    /** The length of the next read. */
+    @Volatile
+    var length = minOf(capacity, HTTP2_INITIAL_READ_LENGTH)
+        private set
+
+    @Volatile
+    private var issuedAt = 0L
+
+    /** A read of [length] bytes is being issued at [now], in [System.nanoTime] terms. */
+    fun issued(now: Long) {
+        issuedAt = now
+    }
+
+    /** The read issued last completed with [bytes] bytes at [now], before its callback waited. */
+    fun completed(
+        bytes: Int,
+        now: Long,
+    ) {
+        if (bytes < length) return
+        val elapsed = now - issuedAt
+        length =
+            if (elapsed < HTTP2_READ_BATCH_NANOS) {
+                minOf(capacity, length * 2)
+            } else {
+                val rate = bytes.toLong() * HTTP2_READ_BATCH_NANOS / elapsed
+                maxOf(rate, length / 2L).coerceIn(minimum.toLong(), capacity.toLong()).toInt()
+            }
+    }
+}

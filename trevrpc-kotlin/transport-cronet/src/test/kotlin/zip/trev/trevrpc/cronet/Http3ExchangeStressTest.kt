@@ -292,7 +292,7 @@ class Http3ExchangeStressTest {
                         buffer
                     }
                 if (index < chunks.size) buffer.put(chunks[index])
-                callback.onRead(this, buffer, index == chunks.size)
+                callback.onRead(this, buffer, index == chunks.size, System.nanoTime())
             }
             if (terminal.compareAndSet(false, true)) callback.onSucceeded(this)
         }
