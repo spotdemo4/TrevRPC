@@ -11,6 +11,7 @@
 
 -ifdef(TEST).
 -export([config/1, loop/5, paced_tally/5, summarize/4]).
+-export([connected_transport/2, watch/3, unwatch/1, failure/1, failures/1, failure_report/1]).
 -endif.
 
 -include("trevrpc_interop_bench.hrl").
@@ -30,6 +31,9 @@
 -define(PACED_DEADLINE, 500000000).
 -define(BENCH_PAD, <<"bench-pad">>).
 -define(MAX_METADATA_SIZE, 8192).
+%% How many distinct reasons for failed operations the stderr breakdown
+%% lists, as the Rust bench client's does.
+-define(FAILURE_BREAKDOWN_LEN, 5).
 -define(RECEIVED, <<"interop-received">>).
 -define(SECOND, 1000000000).
 
@@ -82,16 +86,23 @@ run(Flags) ->
 
 %% @doc Runs the scenario the flags describe and returns the result line's
 %% fields, or why it measured nothing: `unconnected' if it could not connect,
-%% `unmeasured' if no operation completed and no message moved inside the
-%% window, each with the message the client prints. Bad flags throw `{usage, Message}'.
+%% `wrong_transport' if a channel connected over another transport than
+%% --transport pins, `unmeasured' if no operation completed and no message
+%% moved inside the window, each with the message the client prints. Bad
+%% flags throw `{usage, Message}'. While it runs it logs to stderr every
+%% change of a channel's state, and at the end why operations failed.
 -spec bench(#{string() => string()}) ->
-    {ok, map()} | {error, {unconnected | unmeasured, unicode:chardata()}}.
+    {ok, map()}
+    | {error, {unconnected | wrong_transport | unmeasured, unicode:chardata()}}.
 bench(Flags) ->
     Config = config(Flags),
     case connect(Config) of
         {ok, Channels} ->
             try
-                measure(Config, Channels)
+                maybe
+                    {ok, Transport} ?= connected(Config, Channels),
+                    measure(Config, Channels, Transport)
+                end
             after
                 lists:foreach(fun trevrpc_channel:close/1, Channels)
             end;
@@ -266,7 +277,44 @@ connect(Count, Transport, Flags, Opts, Channels) ->
             Error
     end.
 
-measure(Config, Channels) ->
+%% The transport the channels connected over, which must be the one
+%% --transport pins: the result reports it, rather than the transport the
+%% channels are on when the run ends, which they may be reconnecting.
+connected(#config{transport = Pinned}, Channels) ->
+    connected_transport(Pinned, [trevrpc_channel:transport(Channel) || Channel <- Channels]).
+
+%% The transport of channels on `Kinds', given --transport `Pinned': a
+%% channel on none lost its connection before the run, which run.py retries
+%% as a failed connect, and one on another transport fails the run.
+connected_transport(Pinned, Kinds) ->
+    Expected =
+        case Pinned of
+            quic -> quic;
+            tcp -> qmux
+        end,
+    case lists:usort(Kinds) of
+        [Expected] ->
+            {ok, Expected};
+        Distinct ->
+            case lists:member(none, Distinct) of
+                true ->
+                    {error,
+                        {unconnected,
+                            "could not connect: a channel lost its connection before the run"}};
+                false ->
+                    {error,
+                        {wrong_transport,
+                            io_lib:format("--transport ~s connected over ~s", [
+                                Pinned,
+                                lists:join(" and ", [
+                                    atom_to_list(Kind)
+                                 || Kind <- Distinct, Kind =/= Expected
+                                ])
+                            ])}}
+            end
+    end.
+
+measure(Config, Channels, Transport) ->
     %% The two clocks read together, so that the window's start by the wall
     %% clock is the monotonic start's offset from them.
     Now = erlang:monotonic_time(nanosecond),
@@ -283,6 +331,7 @@ measure(Config, Channels) ->
     },
     Parent = self(),
     Count = length(Channels),
+    Watcher = watch(Channels, Start, fun log/1),
     Workers = [
         spawn_link(fun() ->
             Channel = lists:nth(1 + Index rem Count, Channels),
@@ -299,7 +348,127 @@ measure(Config, Channels) ->
         end
      || Worker <- Workers
     ],
-    summarize(Config, Window, trevrpc_channel:transport(hd(Channels)), Tallies).
+    unwatch(Watcher),
+    lists:foreach(fun log/1, failure_report(failures(Tallies))),
+    summarize(Config, Window, Transport, Tallies).
+
+%% Logs every change of the channels' states while the workers run, at its
+%% time from the window's start (negative in the warmup), so that a run
+%% whose connection was lost says when, and whether and over what the
+%% channel came back. It only logs: a channel it cannot subscribe to is
+%% left unwatched, and nothing it does fails the run. `Log' writes a line.
+watch(Channels, Start, Log) ->
+    Parent = self(),
+    {Watcher, Monitor} = spawn_monitor(fun() ->
+        Owner = monitor(process, Parent),
+        Numbered = lists:zip(Channels, lists:seq(1, length(Channels))),
+        Watched =
+            #{
+                Channel => {Number, subscribed}
+             || {Channel, Number} <- Numbered, subscribed(Channel, Number, Log)
+            },
+        Parent ! {self(), watching},
+        watching(Watched, Owner, Start, Log)
+    end),
+    receive
+        {Watcher, watching} -> {Watcher, Monitor};
+        {'DOWN', Monitor, process, Watcher, _Reason} -> none
+    end.
+
+subscribed(Channel, Number, Log) ->
+    try trevrpc_channel:subscribe(Channel) of
+        ok -> true
+    catch
+        exit:_ ->
+            Log(io_lib:format("channel ~b: not watched: it did not answer", [Number])),
+            false
+    end.
+
+%% The first state of each channel is the one it was in when subscribed,
+%% logged only if it is not ready. The watcher ends with the process that
+%% started it.
+watching(Channels, Owner, Start, Log) ->
+    receive
+        {trevrpc_channel, Channel, State} when is_map_key(Channel, Channels) ->
+            {Number, Last} = map_get(Channel, Channels),
+            case {Last, State} of
+                {subscribed, {ready, _}} -> ok;
+                {Same, Same} -> ok;
+                _ -> Log(state_line(Channel, Number, State, Start))
+            end,
+            watching(Channels#{Channel := {Number, State}}, Owner, Start, Log);
+        {stop, From} ->
+            From ! {self(), stopped};
+        {'DOWN', Owner, process, _Pid, _Reason} ->
+            ok
+    end.
+
+%% A ready channel's transport is read when its state is logged, so after a
+%% quick reconnect it may be the next generation's, or `unknown' if the
+%% channel does not answer.
+state_line(Channel, Number, State, Start) ->
+    At = (erlang:monotonic_time(nanosecond) - Start) / ?SECOND,
+    Description =
+        case State of
+            {ready, Generation} ->
+                Transport =
+                    try
+                        trevrpc_channel:transport(Channel)
+                    catch
+                        exit:_ -> unknown
+                    end,
+                io_lib:format("ready over ~s (generation ~b)", [Transport, Generation]);
+            connecting ->
+                "lost its connection, reconnecting";
+            closed ->
+                "closed"
+        end,
+    io_lib:format("channel ~b at ~.3f s: ~s", [Number, At, Description]).
+
+unwatch(none) ->
+    ok;
+unwatch({Watcher, Monitor}) ->
+    Watcher ! {stop, self()},
+    receive
+        {Watcher, stopped} -> demonitor(Monitor, [flush]);
+        {'DOWN', Monitor, process, Watcher, _Reason} -> ok
+    end,
+    ok.
+
+%% Writes a line of the client's log to stderr.
+log(Line) ->
+    io:put_chars(standard_error, ["bench: ", Line, $\n]).
+
+%% The lines that say how many operations failed, and the most frequent
+%% reasons, from failures/1.
+failure_report([]) ->
+    [];
+failure_report(Failures) ->
+    Total = lists:sum([Count || {_Reason, Count} <- Failures]),
+    [
+        io_lib:format("~b operations failed:", [Total])
+        | [
+            io_lib:format("  ~b x ~ts", [Count, Reason])
+         || {Reason, Count} <- lists:sublist(Failures, ?FAILURE_BREAKDOWN_LEN)
+        ]
+    ].
+
+%% The failures of every worker counted by reason, most frequent first.
+failures(Tallies) ->
+    Totals = lists:foldl(
+        fun(#tally{failures = Failures}, Sum) ->
+            maps:fold(
+                fun(Reason, Count, Acc) ->
+                    maps:update_with(Reason, fun(Total) -> Total + Count end, Count, Acc)
+                end,
+                Sum,
+                Failures
+            )
+        end,
+        #{},
+        Tallies
+    ),
+    [{Reason, Count} || {_, Reason, Count} <- lists:sort([{-C, R, C} || R := C <- Totals])].
 
 %% What one worker runs and measures.
 work(Config, Channel, Payload, Window) ->
@@ -362,15 +531,14 @@ loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally, Cloc
                                 moved(Window, Moments, Finishing)
                         end,
                     loop(Operation, Next, Window, Moved, Clock);
-                {error, Next} ->
+                {error, Reason, Next} ->
                     Sleep(?ERROR_BACKOFF_MS),
-                    Errors =
-                        Tally#tally.errors +
-                            case Inside of
-                                true -> 1;
-                                false -> 0
-                            end,
-                    loop(Operation, Next, Window, Tally#tally{errors = Errors}, Clock)
+                    Failed =
+                        case Inside of
+                            true -> failed(Reason, Tally);
+                            false -> Tally
+                        end,
+                    loop(Operation, Next, Window, Failed, Clock)
             end
     end.
 
@@ -426,7 +594,8 @@ pad(Size) ->
 
 %% The operation of each scenario of bench/README.md: a function of the
 %% worker's state that returns the application messages it carried and lost,
-%% when each moved, and the next state. A stream notes the monotonic time of
+%% when each moved, and the next state, or why it failed (see failure/1) and
+%% the next state. A stream notes the monotonic time of
 %% each message it carried one by one: a response when it was received, a
 %% request when its send returned. An operation that carries one message, or
 %% learns how many it delivered only when it ends, notes none, and its
@@ -448,11 +617,13 @@ operation(#config{scenario = "server-stream", messages = Count} = Config, Channe
                 case Received of
                     {ok, Count, Moments, _Trailers} ->
                         {ok, Count, 0, Moments, State#{payload := Next}};
-                    _ ->
-                        {error, State#{payload := Next}}
+                    {ok, Short, _Moments, _Trailers} ->
+                        {error, responses(Short, Count), State#{payload := Next}};
+                    Other ->
+                        {error, failure(Other), State#{payload := Next}}
                 end;
-            {error, _} ->
-                {error, State#{payload := Next}}
+            Error ->
+                {error, failure(Error), State#{payload := Next}}
         end
     end;
 operation(#config{scenario = "client-stream"} = Config, Channel, Window) ->
@@ -477,9 +648,9 @@ operation(#config{scenario = "bidi"} = Config, Channel, Window) ->
             {ok, #{message := <<_:Sent/binary>>}} ?= trevrpc_client:recv(Call),
             {ok, 1, 0, [], State#{payload := Next, call := Call}}
         else
-            _ ->
+            Other ->
                 close(State),
-                {error, State#{payload := Next, call := undefined}}
+                {error, failure(Other), State#{payload := Next, call := undefined}}
         end
     end;
 operation(
@@ -504,8 +675,10 @@ operation(
         case Result of
             {ok, Received, Moments, _Trailers} when Received =< Count ->
                 {ok, Received, Count - Received, Moments, State};
-            _ ->
-                {error, State}
+            {ok, Received, _Moments, _Trailers} ->
+                {error, responses(Received, Count), State};
+            Other ->
+                {error, failure(Other), State}
         end
     end;
 operation(
@@ -529,8 +702,14 @@ operation(
                     Error
             end,
         case Result of
-            {ok, Received} when Received =< Count -> {ok, Received, Count - Received, [], State};
-            _ -> {error, State}
+            {ok, Received} when is_integer(Received), Received =< Count ->
+                {ok, Received, Count - Received, [], State};
+            {ok, Received} when is_integer(Received) ->
+                {error, received_count(Received, Count), State};
+            {ok, Responses, _Moments, _Trailers} ->
+                {error, responses(Responses, 0), State};
+            Other ->
+                {error, failure(Other), State}
         end
     end.
 
@@ -543,7 +722,8 @@ unary(Unary, Request, Config, Channel, Window) ->
         Sent = byte_size(Message),
         case Unary(Channel, Request(Message), Options) of
             {ok, #{message := <<_:Sent/binary>>}, _} -> {ok, 1, 0, [], State#{payload := Next}};
-            _ -> {error, State#{payload := Next}}
+            {ok, Reply, _} -> {error, failure({ok, Reply}), State#{payload := Next}};
+            Error -> {error, failure(Error), State#{payload := Next}}
         end
     end.
 
@@ -559,7 +739,7 @@ client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window
                 Result = finish(
                     Call,
                     case Sent of
-                        error -> error;
+                        {error, _} -> Sent;
                         _ -> trevrpc_client:close_and_recv(Call)
                     end
                 ),
@@ -567,10 +747,10 @@ client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window
                     {ok, #{index := Count, message := Echo}} when byte_size(Echo) =:= Sent ->
                         {ok, Count, 0, Moments, State#{payload := Next}};
                     _ ->
-                        {error, State#{payload := Next}}
+                        {error, failure(Result), State#{payload := Next}}
                 end;
-            {error, _} ->
-                {error, State}
+            Error ->
+                {error, failure(Error), State}
         end
     end.
 
@@ -608,6 +788,39 @@ service(Config) ->
         false -> ?ECHO
     end.
 
+%% Counts an operation that failed with `Reason'.
+failed(Reason, #tally{errors = Errors, failures = Failures} = Tally) ->
+    Tally#tally{
+        errors = Errors + 1,
+        failures = maps:update_with(Reason, fun(Count) -> Count + 1 end, 1, Failures)
+    }.
+
+%% What a failed operation failed with, as the failure breakdown counts it:
+%% a status by its code and message, a response that is not the echo by its
+%% size, and anything else by its shape, never by what a message carried.
+failure({error, Reason}) when is_binary(Reason) ->
+    Reason;
+failure({_, #{code := Code} = Status}) ->
+    iolist_to_binary(io_lib:format("~s: ~ts", [Code, maps:get(message, Status, <<>>)]));
+failure({eof, _Trailers}) ->
+    <<"the call ended before its responses">>;
+failure({ok, #{message := Message}}) when is_binary(Message) ->
+    iolist_to_binary(
+        io_lib:format("a response of ~b bytes that is not the echo", [byte_size(Message)])
+    );
+failure({ok, _Response}) ->
+    <<"a response that is not the echo">>;
+failure(Other) ->
+    iolist_to_binary(io_lib:format("~0tP", [Other, 6])).
+
+%% A stream of `Received' responses where `Expected' were due.
+responses(Received, Expected) ->
+    iolist_to_binary(io_lib:format("~b responses, expected ~b", [Received, Expected])).
+
+%% A server that says it received more requests than were sent.
+received_count(Received, Sent) ->
+    iolist_to_binary(io_lib:format("the server received ~b of ~b requests", [Received, Sent])).
+
 %% Cancels the call unless it already ended, and returns `Result'.
 finish(Call, Result) ->
     trevrpc_client:cancel(Call),
@@ -627,7 +840,8 @@ receive_all(Call, Size, Received, Moments) ->
     end.
 
 %% Sends `Count' requests, each with the payload's next message, noting when
-%% each send returned, and returns how many bytes they carried, or `error'.
+%% each send returned, and returns how many bytes they carried, or the
+%% failed send's error.
 send_payloads(_Call, _Request, Payload, 0, Sent, Moments) ->
     {Sent, Moments, Payload};
 send_payloads(Call, Request, Payload, Count, Sent, Moments) ->
@@ -638,8 +852,8 @@ send_payloads(Call, Request, Payload, Count, Sent, Moments) ->
             send_payloads(
                 Call, Request, Next, Count - 1, Sent + byte_size(Message), [At | Moments]
             );
-        {error, _} ->
-            {error, Moments, Next}
+        {_, Status} ->
+            {{error, Status}, Moments, Next}
     end.
 
 send_n(_Call, _Request, 0) ->
@@ -655,12 +869,12 @@ send_n(Call, Request, Count) ->
 received(#{?RECEIVED := Value}) ->
     try binary_to_integer(Value) of
         Count when Count >= 0 -> {ok, Count};
-        _ -> error
+        _ -> {error, <<"a negative ", ?RECEIVED/binary, " count">>}
     catch
-        error:badarg -> error
+        error:badarg -> {error, <<"an ", ?RECEIVED/binary, " count that is not a number">>}
     end;
 received(#{}) ->
-    error.
+    {error, <<"no ", ?RECEIVED/binary, " count in the trailers">>}.
 
 %%% Paced scenarios
 
@@ -681,19 +895,19 @@ paced(Config, Channel, Payload, #window{'end' = End} = Window) ->
             "paced" -> fun(Options) -> ?ECHO:bidi(Channel, Options) end;
             "unreliable-paced" -> fun(Options) -> ?UNRELIABLE_ECHO:bidi(Channel, Options) end
         end,
-    {Sent, Echoed, Errors} = paced_streams(
-        Open, options(Config, Window), Schedule, Window, Payload, 0, #{}, #{}, 0
+    {Sent, Echoed, Failed} = paced_streams(
+        Open, options(Config, Window), Schedule, Window, Payload, 0, #{}, #{}, #tally{}
     ),
-    paced_tally(Window, Schedule, Sent, Echoed, Errors).
+    paced_tally(Window, Schedule, Sent, Echoed, Failed).
 
 %% A paced worker's tally, from when each message was sent and when its
-%% first echo arrived.
+%% first echo arrived, on top of `Failed', which counts its failed streams.
 paced_tally(
     #window{start = Start, 'end' = End} = Window,
     #{base := Base, interval := Interval, total := Total},
     Sent,
     Echoed,
-    Errors
+    Failed
 ) ->
     lists:foldl(
         fun(Index, Tally) ->
@@ -727,44 +941,61 @@ paced_tally(
                     })
             end
         end,
-        #tally{errors = Errors},
+        Failed,
         lists:seq(0, Total - 1)
     ).
 
 %% Opens streams until every scheduled message was sent: after a failure,
 %% the messages whose time passed while the stream was down are lost, not
 %% sent late. `Sent' and `Echoed' map each message's number to when it was
-%% sent and when its first echo arrived.
+%% sent and when its first echo arrived; `Failed' counts the streams that
+%% failed inside the window.
 paced_streams(
-    _Open, _Options, #{total := Total}, _Window, _Payload, Next, Sent, Echoed, Errors
+    _Open, _Options, #{total := Total}, _Window, _Payload, Next, Sent, Echoed, Failed
 ) when
     Next >= Total
 ->
-    {Sent, Echoed, Errors};
-paced_streams(Open, Options, Schedule, Window, Payload, Next, Sent, Echoed, Errors) ->
+    {Sent, Echoed, Failed};
+paced_streams(Open, Options, Schedule, Window, Payload, Next, Sent, Echoed, Failed) ->
     case Open(Options) of
         {ok, Call} ->
             case paced_stream(Call, Schedule, Payload, Next, Sent, Echoed) of
                 {ok, Sent1, Echoed1} ->
-                    {Sent1, Echoed1, Errors};
-                {error, Payload1, Next1, Sent1, Echoed1} ->
+                    {Sent1, Echoed1, Failed};
+                {error, Reason, Payload1, Next1, Sent1, Echoed1} ->
                     trevrpc_client:cancel(Call),
                     paced_failed(
-                        Open, Options, Schedule, Window, Payload1, Next1, Sent1, Echoed1, Errors
+                        Open,
+                        Options,
+                        Schedule,
+                        Window,
+                        {Reason, Payload1, Next1},
+                        Sent1,
+                        Echoed1,
+                        Failed
                     )
             end;
-        {error, _} ->
-            paced_failed(Open, Options, Schedule, Window, Payload, Next, Sent, Echoed, Errors)
+        Error ->
+            paced_failed(
+                Open,
+                Options,
+                Schedule,
+                Window,
+                {failure(Error), Payload, Next},
+                Sent,
+                Echoed,
+                Failed
+            )
     end.
 
-paced_failed(Open, Options, Schedule, Window, Payload, Next, Sent, Echoed, Errors) ->
+paced_failed(Open, Options, Schedule, Window, {Reason, Payload, Next}, Sent, Echoed, Failed) ->
     #{base := Base, interval := Interval} = Schedule,
     #window{start = Start, 'end' = End} = Window,
     Now = erlang:monotonic_time(nanosecond),
     Counted =
         case Now >= Start andalso Now =< End of
-            true -> Errors + 1;
-            false -> Errors
+            true -> failed(Reason, Failed);
+            false -> Failed
         end,
     timer:sleep(?ERROR_BACKOFF_MS),
     Resume = max(Next, (erlang:monotonic_time(nanosecond) - Base) div Interval + 1),
@@ -775,7 +1006,7 @@ paced_failed(Open, Options, Schedule, Window, Payload, Next, Sent, Echoed, Error
 paced_stream(Call, #{total := Total}, _Payload, Next, Sent, Echoed) when Next >= Total ->
     case trevrpc_client:close_send(Call) of
         ok -> paced_drain(Call, Total, Sent, Echoed);
-        {error, _} -> {error, undefined, Next, Sent, Echoed}
+        Error -> {error, failure(Error), undefined, Next, Sent, Echoed}
     end;
 paced_stream(Call, Schedule, Payload, Next, Sent, Echoed) ->
     #{base := Base, interval := Interval} = Schedule,
@@ -797,11 +1028,11 @@ paced_stream(Call, Schedule, Payload, Next, Sent, Echoed) ->
                             paced_stream(
                                 Call, Schedule, Payload1, Next + 1, Sent#{Next => At}, Echoed1
                             );
-                        {error, _} ->
-                            {error, Payload1, Next + 1, Sent#{Next => At}, Echoed1}
+                        Error ->
+                            {error, failure(Error), Payload1, Next + 1, Sent#{Next => At}, Echoed1}
                     end;
-                {error, Echoed1} ->
-                    {error, Payload, Next, Sent, Echoed1}
+                {error, Reason, Echoed1} ->
+                    {error, Reason, Payload, Next, Sent, Echoed1}
             end;
         false ->
             %% Rounded up, so that the worker waits instead of spinning
@@ -813,11 +1044,13 @@ paced_stream(Call, Schedule, Payload, Next, Sent, Echoed) ->
                     paced_stream(Call, Schedule, Payload, Next, Sent, Echoed);
                 {ok, #{message := Echo}} ->
                     case echoed(Echo, Sent, Echoed) of
-                        {ok, Echoed1} -> paced_stream(Call, Schedule, Payload, Next, Sent, Echoed1);
-                        error -> {error, Payload, Next, Sent, Echoed}
+                        {ok, Echoed1} ->
+                            paced_stream(Call, Schedule, Payload, Next, Sent, Echoed1);
+                        {error, Reason} ->
+                            {error, Reason, Payload, Next, Sent, Echoed}
                     end;
-                _Ended ->
-                    {error, Payload, Next, Sent, Echoed}
+                Ended ->
+                    {error, failure(Ended), Payload, Next, Sent, Echoed}
             end
     end.
 
@@ -829,10 +1062,10 @@ paced_arrived(Call, Sent, Echoed) ->
         {ok, #{message := Echo}} ->
             case echoed(Echo, Sent, Echoed) of
                 {ok, Echoed1} -> paced_arrived(Call, Sent, Echoed1);
-                error -> {error, Echoed}
+                {error, Reason} -> {error, Reason, Echoed}
             end;
-        _Ended ->
-            {error, Echoed}
+        Ended ->
+            {error, failure(Ended), Echoed}
     end.
 
 paced_drain(Call, Next, Sent, Echoed) ->
@@ -840,12 +1073,12 @@ paced_drain(Call, Next, Sent, Echoed) ->
         {ok, #{message := Echo}} ->
             case echoed(Echo, Sent, Echoed) of
                 {ok, Echoed1} -> paced_drain(Call, Next, Sent, Echoed1);
-                error -> {error, undefined, Next, Sent, Echoed}
+                {error, Reason} -> {error, Reason, undefined, Next, Sent, Echoed}
             end;
         {eof, _Trailers} ->
             {ok, Sent, Echoed};
-        {error, _} ->
-            {error, undefined, Next, Sent, Echoed}
+        Error ->
+            {error, failure(Error), undefined, Next, Sent, Echoed}
     end.
 
 %% Records when the echo of the message it carries arrived, unless an echo
@@ -855,7 +1088,7 @@ echoed(Echo, Sent, Echoed) ->
     case paced_sequence(Echo) of
         {ok, Sequence} when is_map_key(Sequence, Echoed) -> {ok, Echoed};
         {ok, Sequence} when is_map_key(Sequence, Sent) -> {ok, Echoed#{Sequence => Arrived}};
-        _ -> error
+        _ -> {error, <<"an echo of no message sent">>}
     end.
 
 %% The request message of paced message number `Sequence': the number in
@@ -900,11 +1133,7 @@ summarize(Config, Window, Transport, Tallies) ->
         {Ops, _} ->
             Fields = #{
                 scenario => list_to_binary(Config#config.scenario),
-                transport =>
-                    case Transport of
-                        quic -> <<"quic">>;
-                        _ -> <<"qmux">>
-                    end,
+                transport => atom_to_binary(Transport),
                 size => Config#config.size,
                 metadata_size => Config#config.metadata,
                 metadata_scope => list_to_binary(Config#config.metadata_scope),

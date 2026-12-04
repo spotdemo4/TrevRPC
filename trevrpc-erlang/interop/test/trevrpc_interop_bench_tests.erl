@@ -412,10 +412,13 @@ paced_tally_test() ->
         #{16 => Ms(160)}, maps:map(fun(_, {At, _}) -> Ms(At) end, Messages)
     ),
     Echoed = maps:map(fun(_, {_, Arrived}) -> Ms(Arrived) end, Messages),
-    Tally = trevrpc_interop_bench:paced_tally(Window, Schedule, Sent, Echoed, 3),
+    Tally = trevrpc_interop_bench:paced_tally(
+        Window, Schedule, Sent, Echoed, #tally{errors = 3, failures = #{<<"reset">> => 3}}
+    ),
     ?assertEqual(4, Tally#tally.messages),
     ?assertEqual(6, Tally#tally.lost),
     ?assertEqual(3, Tally#tally.errors),
+    ?assertEqual(#{<<"reset">> => 3}, Tally#tally.failures),
     ?assertEqual(lists:sort([Ms(1), Ms(19), Ms(500), Ms(35)]), lists:sort(Tally#tally.latencies)),
     ?assertEqual(2, Tally#tally.slow),
     ?assertEqual(#{0 => 2, 1 => 1}, Tally#tally.timeline).
@@ -457,7 +460,7 @@ scripted(Script) ->
         advance(Ms * ?MS),
         case Outcome of
             ok -> {ok, 2, 0, [], State};
-            error -> {error, State}
+            error -> {error, <<"scripted">>, State}
         end
     end.
 
@@ -485,7 +488,7 @@ streamed(Count, Script) ->
         ),
         case Outcome of
             ok -> {ok, Count, 0, Moments, State};
-            error -> {error, State}
+            error -> {error, <<"streamed">>, State}
         end
     end.
 
@@ -504,6 +507,7 @@ operations_that_finish_inside_the_window_count_test() ->
     ?assertEqual([100 * ?MS, 30 * ?MS, 50 * ?MS], lists:reverse(Tally#tally.latencies)),
     ?assertEqual(6, Tally#tally.messages),
     ?assertEqual(1, Tally#tally.errors),
+    ?assertEqual(#{<<"scripted">> => 1}, Tally#tally.failures),
     %% The first three finish in the first 100 ms bucket and the fourth in
     %% the second; the last ends after the window.
     ?assertEqual(#{0 => 4, 1 => 2}, Tally#tally.timeline).
@@ -532,6 +536,146 @@ messages_of_a_failed_operation_do_not_count_test() ->
     ?assertEqual(1, Tally#tally.errors),
     ?assertEqual([100 * ?MS], Tally#tally.latencies),
     ?assertEqual(10, Tally#tally.messages).
+
+%% Failures that end outside the window do not count: the one in the warmup
+%% ends 20 ms in, before the window [50, 250) ms, the other inside it.
+failures_count_inside_the_window_only_test() ->
+    Tally = loop(scripted([{20, error}, {40, ok}, {20, error}]), window(50, 250)),
+    ?assertEqual(1, Tally#tally.errors),
+    ?assertEqual(#{<<"scripted">> => 1}, Tally#tally.failures).
+
+%% The breakdown adds up every worker's failures by reason, most frequent
+%% first, and a tie by reason.
+failures_add_up_across_workers_test() ->
+    ?assertEqual(
+        [{<<"flow control error">>, 9}, {<<"connection closed">>, 2}, {<<"timed out">>, 2}],
+        trevrpc_interop_bench:failures([
+            #tally{failures = #{<<"timed out">> => 2, <<"flow control error">> => 5}},
+            #tally{},
+            #tally{failures = #{<<"flow control error">> => 4, <<"connection closed">> => 2}}
+        ])
+    ).
+
+%% A reason names a status by its code and message, and a response by its
+%% size, never by what it carried.
+failure_test() ->
+    Status = trevrpc_status:new(unavailable, <<"channel is reconnecting">>),
+    ?assertEqual(
+        <<"unavailable: channel is reconnecting">>,
+        trevrpc_interop_bench:failure({error, Status})
+    ),
+    ?assertEqual(
+        <<"unavailable: channel is reconnecting">>,
+        trevrpc_interop_bench:failure({invalid, Status})
+    ),
+    ?assertEqual(
+        <<"a response of 3 bytes that is not the echo">>,
+        trevrpc_interop_bench:failure({ok, #{message => <<"abc">>}})
+    ),
+    ?assertEqual(
+        <<"the call ended before its responses">>,
+        trevrpc_interop_bench:failure({eof, #{}})
+    ),
+    ?assertEqual(<<"why">>, trevrpc_interop_bench:failure({error, <<"why">>})),
+    ?assertEqual(<<"timeout">>, trevrpc_interop_bench:failure(timeout)).
+
+%% The transport a bench reports and refuses to run on: every channel must
+%% be on the one --transport pins, and a channel that is reconnecting counts
+%% as a failed connect, which run.py retries.
+connected_transport_test_() ->
+    Connected = fun trevrpc_interop_bench:connected_transport/2,
+    Message = fun({error, {Reason, Chars}}) -> {Reason, unicode:characters_to_list(Chars)} end,
+    [
+        ?_assertEqual({ok, quic}, Connected(quic, [quic, quic])),
+        ?_assertEqual({ok, qmux}, Connected(tcp, [qmux])),
+        ?_assertEqual(
+            {unconnected, "could not connect: a channel lost its connection before the run"},
+            Message(Connected(quic, [quic, none]))
+        ),
+        ?_assertEqual(
+            {wrong_transport, "--transport quic connected over qmux"},
+            Message(Connected(quic, [quic, qmux]))
+        ),
+        ?_assertEqual(
+            {wrong_transport, "--transport tcp connected over quic"},
+            Message(Connected(tcp, [quic]))
+        )
+    ].
+
+%% The watcher logs a channel's changes of state and not its state when
+%% subscribed, skips a channel it cannot subscribe to, and logs `unknown'
+%% for the transport of a channel that does not answer.
+watch_test() ->
+    Self = self(),
+    Log = fun(Line) -> Self ! {log, unicode:characters_to_binary(Line)} end,
+    Channel = fake_channel(quic),
+    {Dead, Monitor} = spawn_monitor(fun() -> ok end),
+    receive
+        {'DOWN', Monitor, process, Dead, _} -> ok
+    end,
+    Watcher = trevrpc_interop_bench:watch(
+        [Channel, Dead], erlang:monotonic_time(nanosecond), Log
+    ),
+    ?assertEqual(<<"channel 2: not watched: it did not answer">>, next_log()),
+    {Pid, _} = Watcher,
+    Pid ! {trevrpc_channel, Channel, connecting},
+    Pid ! {trevrpc_channel, Channel, {ready, 2}},
+    Pid ! {trevrpc_channel, Channel, {ready, 2}},
+    ?assertMatch(
+        {match, _},
+        re:run(next_log(), "^channel 1 at -?[0-9.]+ s: lost its connection, reconnecting$")
+    ),
+    ?assertMatch(
+        {match, _},
+        re:run(next_log(), "^channel 1 at -?[0-9.]+ s: ready over quic \\(generation 2\\)$")
+    ),
+    unlink(Channel),
+    exit(Channel, kill),
+    Pid ! {trevrpc_channel, Channel, connecting},
+    Pid ! {trevrpc_channel, Channel, {ready, 3}},
+    ?assertMatch({match, _}, re:run(next_log(), "lost its connection")),
+    ?assertMatch({match, _}, re:run(next_log(), "ready over unknown \\(generation 3\\)$")),
+    ok = trevrpc_interop_bench:unwatch(Watcher),
+    receive
+        {log, Extra} -> error({unexpected_log, Extra})
+    after 0 -> ok
+    end.
+
+next_log() ->
+    receive
+        {log, Line} -> Line
+    after 5000 -> error(no_log)
+    end.
+
+%% A channel that answers subscribe/1, with its state ready, and transport/1.
+fake_channel(Transport) ->
+    spawn_link(fun Loop() ->
+        receive
+            {'$gen_call', From, {subscribe, Pid}} ->
+                Pid ! {trevrpc_channel, self(), {ready, 1}},
+                gen_server:reply(From, ok),
+                Loop();
+            {'$gen_call', From, transport} ->
+                gen_server:reply(From, Transport),
+                Loop()
+        end
+    end).
+
+%% The report counts every failure and lists the five most frequent reasons.
+failure_report_test() ->
+    Lines = fun(Failures) ->
+        [unicode:characters_to_list(Line) || Line <- trevrpc_interop_bench:failure_report(Failures)]
+    end,
+    ?assertEqual([], Lines([])),
+    ?assertEqual(
+        ["4 operations failed:", "  3 x unavailable: channel is reconnecting", "  1 x b"],
+        Lines([{<<"unavailable: channel is reconnecting">>, 3}, {<<"b">>, 1}])
+    ),
+    Six = [{integer_to_binary(N), 1} || N <- lists:seq(1, 6)],
+    ?assertEqual(
+        ["6 operations failed:" | ["  1 x " ++ integer_to_list(N) || N <- lists:seq(1, 5)]],
+        Lines(Six)
+    ).
 
 no_operation_and_no_message_is_unmeasured_test() ->
     Config = trevrpc_interop_bench:config(#{"scenario" => "client-stream"}),

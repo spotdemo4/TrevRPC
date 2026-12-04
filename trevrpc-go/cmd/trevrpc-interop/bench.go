@@ -1020,6 +1020,16 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 			compressed: interoppb.NewCompressedEchoClient(channel),
 		}
 	}
+	// The result reports the transport the channels connected over, not the
+	// one they are on when the run ends, which is none while they reconnect.
+	kinds := make([]trevrpc.TransportKind, len(channels))
+	for i, channel := range channels {
+		kinds[i] = channel.Transport()
+	}
+	transport, err := connectedTransport(config.transport, kinds)
+	if err != nil {
+		return err
+	}
 
 	warmup := time.Duration(config.warmup * float64(time.Second))
 	window := time.Duration(config.duration * float64(time.Second))
@@ -1059,7 +1069,7 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 		return waitErr
 	}
 
-	result, err := summarize(config, channels[0].Transport(), window, workers)
+	result, err := summarize(config, transport, window, workers)
 	if err != nil {
 		return err
 	}
@@ -1147,6 +1157,28 @@ func sleepUntil(ctx context.Context, t time.Time) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// connectedTransport returns the transport every channel connected over,
+// given each channel's, which must be the one --transport pins: "quic" for
+// native QUIC, "tcp" for QMux over TLS. A channel with none lost its
+// connection before the run, which run.py retries as a failed connect; a
+// channel on another transport fails the run.
+func connectedTransport(pinned string, kinds []trevrpc.TransportKind) (trevrpc.TransportKind, error) {
+	want := trevrpc.TransportQUIC
+	if pinned == "tcp" {
+		want = trevrpc.TransportQMux
+	}
+	for _, kind := range kinds {
+		switch kind {
+		case want:
+		case "":
+			return "", errors.New("bench: could not connect: a channel lost its connection before the run")
+		default:
+			return "", fmt.Errorf("bench: --transport %s connected over %s", pinned, kind)
+		}
+	}
+	return want, nil
 }
 
 // summarize turns what the workers measured into the result line.

@@ -51,7 +51,10 @@ connect, runs again up to twice, since on a machine busy with other work a short
 a single call, and over a lossy link one burst can hold a TCP handshake past a client's connect
 timeout; every bench client says `could not connect` when connecting fails. A cell that
 fails either way on every attempt still fails. Each retry prints why the run before it failed. Each run's client stderr is kept in `DIR/CELL.log`, and each
-retry's in `DIR/CELL-retryN.log`; the baseline client logs the first failed call of each worker.
+retry's in `DIR/CELL-retryN.log`; the baseline client logs the first failed call of each worker,
+the Rust and Erlang clients how many operations failed with each of the five most frequent
+reasons, and the Erlang client every time a channel loses its connection or gets a new one, with
+its time from the start of the measured window.
 Each server's stderr is kept in `DIR/server-NAME.log`. A benchmark with failed runs
 ends with every failed cell, why it failed, the last lines of its log, and what the server logged
 while it ran, so the reason survives logs cut to their last lines, as CI and Nix print them. A
@@ -646,7 +649,13 @@ non-zero if it could not connect or measure:
 ```
 
 - `transport` is `quic`, `qmux`, `grpc`, or `connect`, or for the Android
-  client `http3` or `http2`.
+  client `http3` or `http2`: what the client connected over before the warmup,
+  not what it is on when the run ends, which it may be reconnecting. The Go
+  and Erlang clients check every channel before the warmup: one that is not
+  on the transport `--transport` pins (`quic` for `--transport quic`, `qmux`
+  for `--transport tcp`) makes the client exit non-zero without measuring,
+  which `run.py` does not retry, and one that already lost its connection
+  makes it say `could not connect`, which `run.py` retries.
 - `connections` echoes `--connections`; a result without it counts as 1.
 - `payload` and `compression` echo `--payload` and `--compression`, and
   `metadata_scope` echoes `--metadata-scope`; a result without it counts as

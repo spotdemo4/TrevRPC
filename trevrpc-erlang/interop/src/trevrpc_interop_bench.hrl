@@ -1,14 +1,16 @@
 %% The records trevrpc_interop_bench measures with, shared with its tests,
 %% which check the paced scenarios' accounting on made-up timestamps.
 
-%% What one worker measured: latencies in nanoseconds, how many of them
-%% exceed --slow-us, and the messages delivered in each bucket of the
-%% timeline, by the bucket's index (empty buckets are absent).
+%% What one worker measured: latencies in nanoseconds, its failed operations
+%% and how many failed with each reason, how many latencies exceed
+%% --slow-us, and the messages delivered in each bucket of the timeline, by
+%% the bucket's index (empty buckets are absent).
 -record(tally, {
     latencies = [] :: [non_neg_integer()],
     messages = 0 :: non_neg_integer(),
     lost = 0 :: non_neg_integer(),
     errors = 0 :: non_neg_integer(),
+    failures = #{} :: #{binary() => pos_integer()},
     slow = 0 :: non_neg_integer(),
     timeline = #{} :: #{non_neg_integer() => pos_integer()}
 }).

@@ -1388,3 +1388,34 @@ func TestStreamingOperationsNoteWhenEachMessageMoved(t *testing.T) {
 		})
 	}
 }
+
+// TestConnectedTransportIsThePinnedOneOnEveryChannel checks the transport a
+// bench reports and refuses to run on: every channel must be on the one
+// --transport pins, and a channel that is reconnecting counts as a failed
+// connect, which run.py retries.
+func TestConnectedTransportIsThePinnedOneOnEveryChannel(t *testing.T) {
+	tests := []struct {
+		pinned  string
+		kinds   []trevrpc.TransportKind
+		want    trevrpc.TransportKind
+		failure string
+	}{
+		{"quic", []trevrpc.TransportKind{trevrpc.TransportQUIC, trevrpc.TransportQUIC}, trevrpc.TransportQUIC, ""},
+		{"tcp", []trevrpc.TransportKind{trevrpc.TransportQMux}, trevrpc.TransportQMux, ""},
+		{"quic", []trevrpc.TransportKind{trevrpc.TransportQUIC, ""}, "", "could not connect"},
+		{"quic", []trevrpc.TransportKind{trevrpc.TransportQUIC, trevrpc.TransportQMux}, "", "--transport quic connected over qmux"},
+		{"tcp", []trevrpc.TransportKind{trevrpc.TransportQUIC}, "", "--transport tcp connected over quic"},
+	}
+	for _, test := range tests {
+		got, err := connectedTransport(test.pinned, test.kinds)
+		if test.failure == "" {
+			if err != nil || got != test.want {
+				t.Errorf("connectedTransport(%q, %q) = %q, %v, want %q", test.pinned, test.kinds, got, err, test.want)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), test.failure) {
+			t.Errorf("connectedTransport(%q, %q) = %q, %v, want an error with %q", test.pinned, test.kinds, got, err, test.failure)
+		}
+	}
+}
