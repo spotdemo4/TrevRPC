@@ -461,6 +461,35 @@ class PacedWorkloadTest {
         }
 
     @Test
+    fun aSenderBehindItsScheduleWaitsForTheCallToTakeEachRequest() =
+        runTest {
+            val clock = clock()
+            // The call takes one request every 20 ms, while the worker is due to send one every
+            // 1 ms, and echoes each as soon as it has taken it.
+            val bidi = { requests: Flow<EchoRequest> ->
+                channelFlow {
+                    requests.collect {
+                        delay(20)
+                        send(echo(it))
+                    }
+                }
+            }
+            val window = Window(0, 100 * MS)
+            val tally = Tally(window)
+
+            PacedWorkload(bidi, "x", 1 * MS, clock).work(tally, window)
+
+            // The worker builds the next request only once the call has taken the last one, so no
+            // request waits in a queue: each echo arrives 20 ms after its send, however late the
+            // send is. Requests queued on schedule would wait 20 ms for each one ahead of them,
+            // and all but the first 25 would be echoed past the deadline.
+            assertEquals(0, tally.errors)
+            assertEquals(100, tally.messages)
+            assertEquals(0, tally.lost)
+            assertTrue(tally.latencies.toLongArray().all { it == 20 * MS })
+        }
+
+    @Test
     fun aFailedStreamCountsAnErrorAndLosesWhatWasDue() =
         runTest {
             val clock = clock()
@@ -501,11 +530,11 @@ class PacedWorkloadTest {
 
             PacedWorkload(bidi, "x", 10 * MS, clock).work(tally, window)
 
-            // The first stream ends when message 6 reaches it. The sender finds out at 70 ms, when
-            // message 7 is due, and the next stream starts with message 8, at 80 ms.
+            // The first stream ends when message 6 reaches it, at 60 ms, and stops taking requests,
+            // so the sender stops at once: the next stream starts with message 7, at 70 ms.
             assertEquals(2, streams)
             assertEquals(1, tally.errors)
-            assertEquals(8, tally.messages)
-            assertEquals(2, tally.lost)
+            assertEquals(9, tally.messages)
+            assertEquals(1, tally.lost)
         }
 }

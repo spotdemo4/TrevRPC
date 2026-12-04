@@ -5,7 +5,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.consumeAsFlow
@@ -246,6 +245,10 @@ fun pacedSequence(message: String): Int? {
  * of the send, and lost otherwise. A stream that fails, or that the server ends before the last
  * message is sent, counts one error and is opened again; the messages whose time passed in between
  * are lost, not sent late.
+ *
+ * The sender is the call's request flow, so it sends the next message only once the call has taken
+ * the last one, as Go's blocking `Send` does: a sender behind its schedule sends its overdue
+ * messages as fast as the stream takes them, instead of queueing them all in memory.
  */
 class PacedWorkload(
     private val bidi: (Flow<EchoRequest>) -> Flow<EchoResponse>,
@@ -306,35 +309,32 @@ class PacedWorkload(
     private suspend fun stream(
         tally: Tally,
         run: PacedRun,
-    ) = coroutineScope {
-        val requests = Channel<EchoRequest>(Channel.UNLIMITED)
-        val receiver =
-            launch {
-                bidi(requests.consumeAsFlow()).collect { response ->
-                    val arrived = clock.nanoTime()
-                    val sequence = pacedSequence(response.message)
-                    if (sequence == null || sequence >= run.total) {
-                        throw BenchException("echo \"${response.message.take(20)}\" carries no number")
-                    }
-                    val sentAt = run.sent[sequence]
-                    if (sentAt == UNSET) throw BenchException("echo of message $sequence, which was not sent")
-                    if (run.rtts[sequence] == UNSET) {
-                        val rtt = arrived - sentAt
-                        run.rtts[sequence] = rtt
-                        if (rtt <= deadline) tally.delivered(arrived, 1)
-                    }
+    ) {
+        val requests =
+            flow {
+                while (run.next < run.total) {
+                    clock.sleepUntil(run.base + run.next * intervalNanos)
+                    val request = request(pacedMessage(run.next, payload), count = 1)
+                    run.sent[run.next] = clock.nanoTime()
+                    run.next++
+                    // Suspends until the call has taken the request.
+                    emit(request)
                 }
             }
-        while (run.next < run.total) {
-            clock.sleepUntil(run.base + run.next * intervalNanos)
-            if (!receiver.isActive) break
-            val request = request(pacedMessage(run.next, payload), count = 1)
-            run.sent[run.next] = clock.nanoTime()
-            run.next++
-            requests.send(request)
+        bidi(requests).collect { response ->
+            val arrived = clock.nanoTime()
+            val sequence = pacedSequence(response.message)
+            if (sequence == null || sequence >= run.total) {
+                throw BenchException("echo \"${response.message.take(20)}\" carries no number")
+            }
+            val sentAt = run.sent[sequence]
+            if (sentAt == UNSET) throw BenchException("echo of message $sequence, which was not sent")
+            if (run.rtts[sequence] == UNSET) {
+                val rtt = arrived - sentAt
+                run.rtts[sequence] = rtt
+                if (rtt <= deadline) tally.delivered(arrived, 1)
+            }
         }
-        requests.close()
-        receiver.join()
         if (run.next < run.total) throw BenchException("the stream ended before message ${run.next} was sent")
     }
 
