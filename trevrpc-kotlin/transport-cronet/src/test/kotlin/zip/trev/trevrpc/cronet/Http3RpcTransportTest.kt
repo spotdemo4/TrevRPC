@@ -1559,9 +1559,10 @@ class Http3RpcTransportTest {
             val channel = CronetRpcChannel.create(engine, "https://example.com", executor)
             try {
                 assertNull(channel.protocol)
+                // What Cronet's bidirectional streams, every TrevRPC call, report for HTTP/3.
                 val h3 = withTimeout(5.seconds) { channel.openStream(streamRequest()) }
                 assertNull(h3.protocol)
-                engine.streams[0].respond("h3")
+                engine.streams[0].respond("quic/1+spdy/3")
                 assertEquals(HttpProtocol.HTTP3, h3.protocol)
                 assertEquals(HttpProtocol.HTTP3, channel.protocol)
 
@@ -1577,6 +1578,12 @@ class Http3RpcTransportTest {
                 engine.streams[2].respond("http/1.1")
                 assertNull(unknown.protocol)
                 assertNull(channel.protocol)
+
+                // The ALPN id a UrlRequest reports is HTTP/3 too.
+                val alpn = withTimeout(5.seconds) { channel.openStream(streamRequest()) }
+                engine.streams[3].respond("h3")
+                assertEquals(HttpProtocol.HTTP3, alpn.protocol)
+                assertEquals(HttpProtocol.HTTP3, channel.protocol)
             } finally {
                 runCatching { channel.close() }
                 executor.shutdown()

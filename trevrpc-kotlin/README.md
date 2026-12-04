@@ -71,7 +71,7 @@ call.protocol
 channel.protocol
 ```
 
-`CronetRpcChannel.create` returns a `CronetChannel`, an `RpcChannel` with the `protocol` property. All three are null when Cronet reports a protocol other than `h3`, an `h3-*` draft, or `h2`.
+`CronetRpcChannel.create` returns a `CronetChannel`, an `RpcChannel` with the `protocol` property. All three are null when Cronet reports a protocol other than `quic/1+spdy/3` (what its bidirectional streams report for HTTP/3), `h3`, an `h3-*` draft, or `h2`.
 
 ## Documentation
 

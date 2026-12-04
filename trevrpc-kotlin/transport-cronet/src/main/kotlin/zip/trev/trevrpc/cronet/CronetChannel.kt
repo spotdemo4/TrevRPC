@@ -22,12 +22,16 @@ interface CronetChannel : RpcChannel {
 
 /**
  * Maps the protocol Cronet negotiated for a response, `UrlResponseInfo.getNegotiatedProtocol`, to
- * an [HttpProtocol]: `h3` and the `h3-*` drafts are HTTP/3 and `h2` is HTTP/2. Anything else, such
- * as `http/1.1` or the empty string a response without one reports, is unknown, which is null.
+ * an [HttpProtocol]. A bidirectional stream, which every TrevRPC call is, names HTTP/3
+ * `quic/1+spdy/3` and HTTP/2 `h2` (Chromium's `cronet_bidirectional_stream_adapter.cc`). A
+ * `UrlRequest` names HTTP/3 by its ALPN id, `h3` or an `h3-*` draft, so those are HTTP/3 too.
+ * Anything else, such as `http/1.1` or the empty string a response without one reports, is unknown,
+ * which is null.
  */
 internal fun httpProtocolOf(negotiatedProtocol: String?): HttpProtocol? =
     when {
         negotiatedProtocol == null -> null
+        negotiatedProtocol == "quic/1+spdy/3" -> HttpProtocol.HTTP3
         negotiatedProtocol == "h3" || negotiatedProtocol.startsWith("h3-") -> HttpProtocol.HTTP3
         negotiatedProtocol == "h2" -> HttpProtocol.HTTP2
         else -> null
