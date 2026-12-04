@@ -33,7 +33,7 @@ pub fn self_signed_key() -> Result<(CertificateDer<'static>, PrivateKeyDer<'stat
 /// it without asking clients for one.
 pub fn self_signed() -> Result<(CertificateDer<'static>, ServerConfig), BoxError> {
     let (cert, key) = self_signed_key()?;
-    let tls = ServerConfig::builder()
+    let tls = trevrpc::crypto::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)?;
     Ok((cert, tls))
@@ -49,7 +49,7 @@ pub fn client_tls(
 ) -> Result<ClientConfig, BoxError> {
     let mut roots = RootCertStore::empty();
     roots.add(cert.clone())?;
-    let mut tls = ClientConfig::builder()
+    let mut tls = trevrpc::crypto::client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();

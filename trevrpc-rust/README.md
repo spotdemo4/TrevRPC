@@ -44,7 +44,8 @@ impl greeter::Greeter for GreeterService {
 let mut server = trevrpc::server::Server::new();
 greeter::register_greeter(&mut server, GreeterService);
 
-let tls = quinn::rustls::ServerConfig::builder()
+// rustls on the crypto provider trevrpc's features pick, rind by default; see trevrpc::crypto.
+let tls = trevrpc::crypto::server_config_builder()
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
 let endpoint = trevrpc::udp::QuicEndpoint::server(server.quic_config(tls)?, "[::]:50051".parse()?, [])?;

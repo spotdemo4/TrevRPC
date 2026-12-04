@@ -215,7 +215,7 @@ impl Fixture {
                 .unwrap();
             let mut roots = quinn::rustls::RootCertStore::empty();
             roots.add(server.cert.clone()).unwrap();
-            let tls = quinn::rustls::ClientConfig::builder()
+            let tls = trevrpc::crypto::client_config_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let config = ChannelConfig::new();

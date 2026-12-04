@@ -3883,7 +3883,7 @@ fn server_tls(
     verifier: Option<Arc<dyn quinn::rustls::server::danger::ClientCertVerifier>>,
 ) -> TestResult<(quinn::rustls::ServerConfig, CertificateDer<'static>)> {
     let (cert_der, key) = support::self_signed_key()?;
-    let builder = quinn::rustls::ServerConfig::builder();
+    let builder = trevrpc::crypto::server_config_builder();
     let builder = match verifier {
         Some(verifier) => builder.with_client_cert_verifier(verifier),
         None => builder.with_no_client_auth(),
@@ -3910,7 +3910,11 @@ fn make_mtls_server_endpoint() -> TestResult<(quinn::Endpoint, CertificateDer<'s
     let (_, cert_der) = server_tls(None)?;
     let mut client_roots = quinn::rustls::RootCertStore::empty();
     client_roots.add(cert_der)?;
-    let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots)).build()?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        trevrpc::crypto::provider(),
+    )
+    .build()?;
     let (tls, cert_der) = server_tls(Some(verifier))?;
     let config = Server::new().quic_config(tls)?;
     Ok((

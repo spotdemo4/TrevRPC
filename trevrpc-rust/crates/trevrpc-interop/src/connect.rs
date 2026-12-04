@@ -28,7 +28,7 @@ pub fn tls_config(flags: &Flags) -> Result<quinn::rustls::ClientConfig, BoxError
     for cert in CertificateDer::pem_file_iter(flags.require("ca")?)? {
         roots.add(cert?)?;
     }
-    Ok(quinn::rustls::ClientConfig::builder()
+    Ok(trevrpc::crypto::client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth())
 }

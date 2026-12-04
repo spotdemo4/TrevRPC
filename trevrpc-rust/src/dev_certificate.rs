@@ -110,7 +110,7 @@ impl DevelopmentCertificate {
     /// [`Server::tcp_tls_config`](crate::server::Server::tcp_tls_config).
     #[must_use]
     pub fn server_config(&self) -> rustls::ServerConfig {
-        rustls::ServerConfig::builder()
+        crate::crypto::server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(self.clone()))
     }
@@ -274,14 +274,15 @@ fn generate(hosts: &[String], present_from: SystemTime) -> Result<Arc<Generated>
 
     let der = CertificateDer::from(certificate.der().to_vec());
     let private_key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-    let key = rustls::crypto::ring::sign::any_ecdsa_type(&private_key).map_err(|error| {
-        Status::internal(format!(
-            "cannot load the development certificate key: {error}"
-        ))
-    })?;
-    let hash = ring::digest::digest(&ring::digest::SHA256, &der);
-    let hash = <[u8; 32]>::try_from(hash.as_ref())
-        .map_err(|_| Status::internal("SHA-256 digest is not 32 bytes"))?;
+    let key = crate::crypto::provider()
+        .key_provider
+        .load_private_key(private_key)
+        .map_err(|error| {
+            Status::internal(format!(
+                "cannot load the development certificate key: {error}"
+            ))
+        })?;
+    let hash = crate::crypto::sha256(&der);
     Ok(Arc::new(Generated {
         key: Arc::new(CertifiedKey::new(vec![der], key)),
         hash,
@@ -313,8 +314,7 @@ mod tests {
     fn presented_hash(certificate: &DevelopmentCertificate, now: SystemTime) -> [u8; 32] {
         let certificates = certificate.certificates_at(now).unwrap();
         let der = certificates.current.key.cert.first().unwrap();
-        let hash = ring::digest::digest(&ring::digest::SHA256, der);
-        <[u8; 32]>::try_from(hash.as_ref()).unwrap()
+        crate::crypto::sha256(der)
     }
 
     #[test]

@@ -158,7 +158,8 @@ server.set_options(
 );
 greeter::register_greeter(&mut server, GreeterService);
 
-let tls = quinn::rustls::ServerConfig::builder()
+// rustls on the crypto provider trevrpc's features pick, rind by default; see trevrpc::crypto.
+let tls = trevrpc::crypto::server_config_builder()
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
 let addr = "[::]:50051".parse()?;

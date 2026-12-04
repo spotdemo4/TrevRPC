@@ -202,9 +202,7 @@ fn dictionary_id(data: &[u8]) -> Option<u32> {
 
 /// Returns a dictionary's fingerprint: the first 8 bytes of its SHA-256 digest.
 pub(crate) fn fingerprint(data: &[u8]) -> Vec<u8> {
-    let digest = ring::digest::digest(&ring::digest::SHA256, data);
-    digest
-        .as_ref()
+    crate::crypto::sha256(data)
         .get(..8)
         .map(<[u8]>::to_vec)
         .unwrap_or_default()
@@ -1167,11 +1165,7 @@ mod tests {
         );
         // Incompressible messages go uncompressed.
         let noise: Vec<u8> = (0..32_u32)
-            .flat_map(|i| {
-                ring::digest::digest(&ring::digest::SHA256, &i.to_le_bytes())
-                    .as_ref()
-                    .to_vec()
-            })
+            .flat_map(|i| crate::crypto::sha256(&i.to_le_bytes()))
             .collect();
         assert!(dict.compress(&noise).is_none());
     }

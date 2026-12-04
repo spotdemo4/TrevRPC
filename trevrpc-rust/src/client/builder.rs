@@ -161,13 +161,9 @@ fn client_tls(
             "no root certificates: enable the webpki-roots feature or set ChannelBuilder::roots",
         ));
     }
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(Error::transport)?
-    .with_root_certificates(roots)
-    .with_no_client_auth())
+    Ok(crate::crypto::client_config_builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 #[cfg(feature = "webpki-roots")]

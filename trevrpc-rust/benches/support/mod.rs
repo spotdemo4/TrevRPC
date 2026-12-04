@@ -1,5 +1,6 @@
 //! Setup shared by the loopback benchmarks: a server on loopback ports, a connected client over
-//! native QUIC or `QMux` over TLS, and the four call shapes against either of two services.
+//! native QUIC or `QMux` over TLS, and the four call shapes against either of two services; or a
+//! server and a client that opens a new connection to it each time, for timing handshakes.
 //!
 //! The `Raw` service registers closures with [`Server::route`] and [`Server::route_streaming`]
 //! that never decode a message, which isolates the runtime's own overhead. The `Greeter` service
@@ -223,6 +224,77 @@ impl Fixture {
             ),
         };
         (link, server)
+    }
+}
+
+/// A tokio runtime, a server running on it, and a client that connects to it afresh each time.
+///
+/// Every connection is a full TLS handshake: the client keeps no session tickets, so none resumes
+/// a previous session. Dropping the dialer shuts the server down.
+pub struct Dialer {
+    pub runtime: Runtime,
+    endpoint: quinn::Endpoint,
+    tls: quinn::rustls::ClientConfig,
+    server: Option<serving::Serving>,
+}
+
+impl Dialer {
+    pub fn start() -> Self {
+        let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+        let (endpoint, tls, server) = runtime.block_on(async {
+            let mut server = Server::new();
+            server.set_options(
+                ServerOptions::new()
+                    .with_graceful_shutdown_timeout(Some(Duration::from_millis(200))),
+            );
+            register_raw(&mut server);
+            let server = serving::serve(server, serving::self_signed().unwrap())
+                .await
+                .unwrap();
+            let mut tls = serving::client_tls(&server.cert, &[]).unwrap();
+            tls.resumption = quinn::rustls::client::Resumption::disabled();
+            let mut endpoint =
+                trevrpc::udp::client_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            endpoint
+                .set_default_client_config(ChannelConfig::new().quic_config(tls.clone()).unwrap());
+            (endpoint, tls, server)
+        });
+        Self {
+            runtime,
+            endpoint,
+            tls,
+            server: Some(server),
+        }
+    }
+
+    /// Connects over native QUIC, then closes the connection.
+    pub async fn quic(&self) {
+        let server = self.server.as_ref().unwrap();
+        let connection = self
+            .endpoint
+            .connect(server.udp, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        connection.close(0_u8.into(), b"done");
+    }
+
+    /// Connects over `QMux` over TLS, then closes the connection.
+    pub async fn qmux(&self) {
+        let server = self.server.as_ref().unwrap();
+        QmuxTransport::connect(server.tcp, "localhost", self.tls.clone())
+            .await
+            .unwrap()
+            .close();
+    }
+}
+
+impl Drop for Dialer {
+    fn drop(&mut self) {
+        self.endpoint.close(0_u8.into(), b"done");
+        if let Some(server) = self.server.take() {
+            let _ = self.runtime.block_on(server.stop(Duration::from_secs(5)));
+        }
     }
 }
 

@@ -172,7 +172,7 @@ fn client_tls_with_roots(
     roots: quinn::rustls::RootCertStore,
     alpn: &[u8],
 ) -> quinn::rustls::ClientConfig {
-    let mut tls = quinn::rustls::ClientConfig::builder()
+    let mut tls = trevrpc::crypto::client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![alpn.to_vec()];

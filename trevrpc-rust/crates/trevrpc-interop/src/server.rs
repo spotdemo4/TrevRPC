@@ -500,7 +500,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     proto::register_validation_bench(&mut server, ValidationBenchService);
     register_refusing_echo(&mut server);
 
-    let tls = quinn::rustls::ServerConfig::builder()
+    let tls = trevrpc::crypto::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     let endpoint = trevrpc::udp::QuicEndpoint::server(

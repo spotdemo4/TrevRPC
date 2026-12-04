@@ -122,20 +122,19 @@ mod tests {
     #[test]
     fn messages_match_the_reference_generator() {
         let mut records = Records::new(WORKER_SEED);
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut messages = String::new();
         for size in [64, 256, 1024, 4096] {
             let message = records.message(size);
             assert_eq!(message.len(), size);
-            digest.update(message.as_bytes());
+            messages.push_str(&message);
         }
-        let hex = digest
-            .finish()
-            .as_ref()
-            .iter()
-            .fold(String::new(), |mut hex, byte| {
+        let hex = trevrpc::crypto::sha256(messages.as_bytes()).iter().fold(
+            String::new(),
+            |mut hex, byte| {
                 let _ = write!(hex, "{byte:02x}");
                 hex
-            });
+            },
+        );
         assert_eq!(hex, GOLDEN_SHA256);
     }
 

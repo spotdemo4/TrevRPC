@@ -1555,7 +1555,7 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use quinn::rustls::{ClientConfig, RootCertStore};
+    use quinn::rustls::RootCertStore;
     use trevrpc::client::ChannelConfig;
 
     use super::{
@@ -1569,7 +1569,7 @@ mod tests {
     fn undrained_endpoint() -> (quinn::Endpoint, quinn::Connecting, std::net::UdpSocket) {
         let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let remote = silent.local_addr().unwrap();
-        let tls = ClientConfig::builder()
+        let tls = trevrpc::crypto::client_config_builder()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
         let endpoint = crate::connect::client_endpoint(remote, &ChannelConfig::new(), tls).unwrap();

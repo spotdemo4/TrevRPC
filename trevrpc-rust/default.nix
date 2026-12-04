@@ -12,6 +12,17 @@
   interopProto,
   trevrpcProto,
 }:
+let
+  # `cargo COMMAND ... ARGS` on trevrpc with each crypto provider but the default one, rind, on its
+  # own, with every other feature: --all-features enables all three, and rind wins. The lint check
+  # uses it too.
+  eachOtherProvider = command: args: ''
+    for provider in aws-lc-rs ring; do
+      cargo ${command} -p trevrpc --offline --no-default-features \
+        --features "$provider,webpki-roots,dev-certificate,buffa" ${args}
+    done
+  '';
+in
 mkRustPackage (final: {
   pname = "trevrpc-rust";
   version = "1.14.1";
@@ -55,11 +66,18 @@ mkRustPackage (final: {
     # built in the test profile next to the tests instead of a third time, optimized, by
     # `cargo bench`. A separate run, because --all-targets would leave out the doctests.
     cargo test --workspace --all-features --offline --bench '*'
+    ${eachOtherProvider "test" ""}
     runHook postCheck
   '';
 
   # The dependencies are also checked for Clippy, whose lints run in the trevrpc-rust-lint check.
   cargoArtifactsArgs = {
+    # The dependency build stubs every crate of the workspace, crates/ring-rind among them, but the
+    # registry crates that call ring compile against that crate there, as the workspace patches ring
+    # with it: give it its real source. Only this file goes in, so other changes keep the cache.
+    postPatch = ''
+      install -m644 ${./crates/ring-rind/src/lib.rs} crates/ring-rind/src/lib.rs
+    '';
     nativeCheckInputs = [
       rustfmt
       clippy
@@ -71,6 +89,8 @@ mkRustPackage (final: {
       cargo test --workspace --all-features --offline --bench '*'
       cargo clippy --workspace --all-targets --offline
       cargo clippy --workspace --all-targets --all-features --offline
+      ${eachOtherProvider "test" ""}
+      ${eachOtherProvider "clippy --all-targets" ""}
       runHook postCheck
     '';
   };
@@ -83,6 +103,8 @@ mkRustPackage (final: {
     done
     runHook postInstall
   '';
+
+  passthru = { inherit eachOtherProvider; };
 
   doInstallCheck = true;
   nativeInstallCheckInputs = [ gnugrep ];

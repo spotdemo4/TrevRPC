@@ -6,6 +6,10 @@
 //! a bidirectional stream that stays open across iterations. The `raw` service isolates runtime
 //! overhead; the `greeter` service adds the generated protobuf codec and dispatch.
 //!
+//! The `connect` benchmarks time something else: opening a new connection to a running server,
+//! a full TLS handshake on both ends with no session resumption, and closing it. They show what
+//! the crypto provider's key exchange and signatures cost.
+//!
 //! Run with `cargo bench --bench loopback`; add `-- --test` to run each benchmark once.
 
 // Benchmark setup fails loudly: a panic here is the intended way to stop a broken benchmark.
@@ -23,7 +27,7 @@ mod support;
 
 use divan::Bencher;
 use divan::counter::{BytesCount, ItemsCount};
-use support::{Client, Fixture, Link, MESSAGES, Transport, Variant};
+use support::{Client, Dialer, Fixture, Link, MESSAGES, Transport, Variant};
 use tokio::runtime::Runtime;
 use trevrpc::client::StreamingRpcTransport;
 
@@ -124,6 +128,12 @@ macro_rules! shapes {
 mod quic {
     use super::*;
 
+    #[divan::bench]
+    fn connect(bencher: Bencher) {
+        let dialer = Dialer::start();
+        bencher.bench_local(|| dialer.runtime.block_on(dialer.quic()));
+    }
+
     mod raw {
         use super::*;
         shapes!(Transport::Quic, Variant::Raw);
@@ -137,6 +147,12 @@ mod quic {
 
 mod qmux {
     use super::*;
+
+    #[divan::bench]
+    fn connect(bencher: Bencher) {
+        let dialer = Dialer::start();
+        bencher.bench_local(|| dialer.runtime.block_on(dialer.qmux()));
+    }
 
     mod raw {
         use super::*;

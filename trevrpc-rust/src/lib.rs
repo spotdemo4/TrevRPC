@@ -19,6 +19,7 @@ pub mod codec;
 pub mod compression;
 mod congestion;
 mod connection_metadata;
+pub mod crypto;
 mod datagram;
 #[cfg(feature = "dev-certificate")]
 mod dev_certificate;
