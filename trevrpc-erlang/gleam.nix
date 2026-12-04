@@ -27,6 +27,9 @@ mkGleamPackage (finalAttrs: {
           ./default.nix
           ./deps.nix
           ./gleam.nix
+          # The hex tarball check and its watchdog, which this build does not use.
+          ./hex-tarball.nix
+          ./hex-tarball-watchdog.sh
           ./erlang_deps.py
           ./test_erlang_deps.py
           (lib.fileset.maybeMissing ./_build)

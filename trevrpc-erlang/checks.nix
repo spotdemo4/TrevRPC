@@ -120,6 +120,40 @@ in
   protovalidate-hex-tarball = hexTarball packages.trevrpc-erlang-protovalidate.gleam;
   autocert-hex-tarball = hexTarball packages.trevrpc-erlang-autocert;
 
+  # The hex tarball watchdog's report reads the crash dump of the Erlang/OTP the checks build with:
+  # a process blocked in a call shows with its name, current function and stack.
+  hex-tarball-watchdog = {
+    root = ./.;
+    files = [ ./hex-tarball-watchdog.sh ];
+    packages = [ beamMinimal29Packages.erlang ];
+    script = ''
+      source hex-tarball-watchdog.sh
+      export ERL_CRASH_DUMP=$TMPDIR/erl_crash.dump
+      READY=$TMPDIR/ready erl -noshell -eval '
+        Silent = spawn(fun() -> receive after infinity -> ok end end),
+        Waiter = spawn(fun() -> gen_server:call(Silent, never_answered, infinity) end),
+        register(watchdog_test, Waiter),
+        Wait = fun Wait() ->
+          case erlang:process_info(Waiter, status) of
+            {status, waiting} -> ok;
+            _ -> timer:sleep(10), Wait()
+          end
+        end,
+        Wait(),
+        ok = file:write_file(os:getenv("READY"), <<>>),
+        receive after infinity -> ok end' &
+      erl=$!
+      for ((i = 0; i < 600; i++)); do
+        [ -e "$TMPDIR/ready" ] && break
+        sleep 0.1
+      done
+      report=$(watchdogDumpErlang "$erl")
+      wait "$erl" || true
+      echo "$report"
+      grep -E 'watchdog_test, queue 0: gen:do_call/4 \+ [0-9]+ < gen_server:call/3' <<<"$report"
+    '';
+  };
+
   # The Gleam code protoc-gen-trevrpc-gleam generates compiles, every value survives gpb, and
   # protoc reads the bytes.
   protoc-gen-gleam = callPackage ./protoc-gen-trevrpc-gleam/test/gleam {
