@@ -17,8 +17,10 @@
 //// Each uses the global tracer provider, meter provider and propagator of
 //// the OpenTelemetry SDK, which an application starts and configures with
 //// the `opentelemetry` and `opentelemetry_experimental` Erlang packages.
-//// See `trevrpc_opentelemetry` for the spans' and the measurements'
-//// attributes.
+//// Spans and measurements have the attributes `network.transport` (`quic`
+//// for QUIC, HTTP/3 and WebTransport calls, `tcp` for the TCP fallbacks)
+//// and `trevrpc.transport` (the name of the call's `transport.Transport`,
+//// such as `qmux`). See `trevrpc_opentelemetry` for all of their attributes.
 
 import trevrpc/client
 import trevrpc/metadata.{type Metadata}

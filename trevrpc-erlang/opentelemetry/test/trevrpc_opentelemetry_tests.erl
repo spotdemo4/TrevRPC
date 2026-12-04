@@ -236,8 +236,13 @@ point(Histograms, Name, Method, Code) ->
 
 %%% Calls
 
-%% What the interceptor sees of a call to Method from Peer with Metadata.
+%% What the interceptor sees of a call to Method over QUIC from Peer with
+%% Metadata.
 info(Method, Peer, Metadata) ->
+    info(Method, Peer, Metadata, quic).
+
+%% The same over Transport.
+info(Method, Peer, Metadata, Transport) ->
     {Service, Name} = trevrpc_wire:method_names(Method),
     #{
         method => Method,
@@ -246,6 +251,7 @@ info(Method, Peer, Metadata) ->
         kind => unary,
         metadata => Metadata,
         peer => Peer,
+        transport => Transport,
         deadline => infinity,
         context => #{}
     }.
@@ -305,6 +311,8 @@ interceptor_starts_a_server_span_ended_with_the_status_test() ->
                 'rpc.method' => <<"test.Otel/Fail">>,
                 'client.address' => <<"192.0.2.1">>,
                 'client.port' => 4433,
+                'network.transport' => <<"quic">>,
+                'trevrpc.transport' => <<"quic">>,
                 'rpc.response.status_code' => <<"INTERNAL">>,
                 'error.type' => <<"INTERNAL">>
             },
@@ -331,6 +339,45 @@ interceptor_starts_a_server_span_ended_with_the_status_test() ->
         )
     end).
 
+%% Every transport's spans say which it was, and what network transport
+%% that is.
+spans_have_the_transport_test() ->
+    exporting(fun() ->
+        lists:foreach(
+            fun({Transport, Name, Network}) ->
+                Method = <<"/test.Otel/", Name/binary>>,
+                {_, _, Finish} = intercept(
+                    trevrpc_opentelemetry:interceptor(), info(Method, undefined, #{}, Transport)
+                ),
+                Finish(finished(Method, trevrpc_status:new(ok, <<>>))),
+                ?assertMatch(
+                    #{'network.transport' := Network, 'trevrpc.transport' := Name},
+                    attributes(span(<<"test.Otel/", Name/binary>>))
+                )
+            end,
+            transports()
+        )
+    end).
+
+%% Every transport of trevrpc:transport() with its name and its
+%% network.transport.
+transports() ->
+    [
+        {quic, <<"quic">>, <<"quic">>},
+        {http3, <<"http3">>, <<"quic">>},
+        {webtransport, <<"webtransport">>, <<"quic">>},
+        {qmux, <<"qmux">>, <<"tcp">>},
+        {http2, <<"http2">>, <<"tcp">>},
+        {websocket, <<"websocket">>, <<"tcp">>}
+    ].
+
+network_transport_test() ->
+    [
+        ?assertEqual(Network, trevrpc_opentelemetry:network_transport(Transport))
+     || {Transport, _, Network} <- transports()
+    ],
+    ?assertError(function_clause, trevrpc_opentelemetry:network_transport(carrier_pigeon)).
+
 %% A code that means the client or the call failed leaves the span's status
 %% unset, and an unknown address leaves out the client's.
 client_errors_are_not_server_errors_test() ->
@@ -344,6 +391,8 @@ client_errors_are_not_server_errors_test() ->
             #{
                 'rpc.system.name' => <<"trevrpc">>,
                 'rpc.method' => <<"test.Otel/Echo">>,
+                'network.transport' => <<"quic">>,
+                'trevrpc.transport' => <<"quic">>,
                 'rpc.response.status_code' => <<"NOT_FOUND">>
             },
             attributes(Span)
@@ -515,6 +564,9 @@ stop(Meta, Measurements) ->
     ).
 
 meta(Method, Registered, Code) ->
+    meta(Method, Registered, Code, quic).
+
+meta(Method, Registered, Code, Transport) ->
     {Service, Name} = trevrpc_wire:method_names(Method),
     #{
         method => Method,
@@ -523,6 +575,7 @@ meta(Method, Registered, Code) ->
         kind => unary,
         registered => Registered,
         peer => undefined,
+        transport => Transport,
         telemetry_span_context => make_ref(),
         status => trevrpc_status:new(Code, <<>>)
     }.
@@ -551,6 +604,8 @@ metrics_record_each_call_by_method_and_status_test() ->
                 #{
                     'rpc.system.name' => <<"trevrpc">>,
                     'rpc.method' => <<"test.Metrics/Record">>,
+                    'network.transport' => <<"quic">>,
+                    'trevrpc.transport' => <<"quic">>,
                     'rpc.response.status_code' => <<"OK">>
                 },
                 maps:get(attributes, Ok)
@@ -595,6 +650,35 @@ metrics_record_each_call_by_method_and_status_test() ->
                     P <- maps:get('rpc.server.call.duration', histograms(), [])
             ]
         )
+    end).
+
+%% Every transport's measurements say which it was, and what network
+%% transport that is, apart from each other.
+metrics_have_the_transport_test() ->
+    exporting(fun() ->
+        ok = trevrpc_opentelemetry:attach_metrics(),
+        try
+            Method = <<"/test.Metrics/Transport">>,
+            [
+                stop(meta(Method, true, ok, Transport), #{request_body_len => 1})
+             || {Transport, _, _} <- transports()
+            ],
+            Points = [
+                Point
+             || #{attributes := #{'rpc.method' := <<"test.Metrics/Transport">>}} =
+                    Point <- maps:get('rpc.server.request.size', histograms())
+            ],
+            ?assertEqual(
+                lists:sort([{Network, Name} || {_, Name, Network} <- transports()]),
+                lists:sort([
+                    {maps:get('network.transport', A), maps:get('trevrpc.transport', A)}
+                 || #{attributes := A} <- Points
+                ])
+            ),
+            [?assertMatch(#{count := 1, sum := 1}, Point) || Point <- Points]
+        after
+            ok = trevrpc_opentelemetry:detach_metrics()
+        end
     end).
 
 %% A meter of the options' replaces this package's.
@@ -675,20 +759,30 @@ recorded(Method) ->
     after 5000 -> error({no_stop, Method})
     end.
 
-with_server(Options, Test) ->
+%% Runs Test with a channel to a server that traces its calls, over
+%% `Transport': `quic', or `tcp', QMux over TLS.
+with_server(Transport, Options, Test) ->
     Credentials = credentials(),
     {ok, Server} = trevrpc_server:start(#{
         ip => {127, 0, 0, 1},
         cert => maps:get(cert, Credentials),
         key => maps:get(key, Credentials),
+        tcp => Transport =:= tcp,
         routes => routes(),
         telemetry => true,
         interceptors => [trevrpc_opentelemetry:interceptor(Options)]
     }),
     {ok, Port} = trevrpc_server:port(Server),
+    TcpPort =
+        case Transport of
+            tcp -> element(2, trevrpc_server:tcp_port(Server));
+            quic -> Port
+        end,
     {ok, Channel} = trevrpc_channel:start(#{
         host => {127, 0, 0, 1},
         port => Port,
+        tcp_port => TcpPort,
+        transport => Transport,
         server_name => "localhost",
         cacerts => maps:get(cacerts, Credentials)
     }),
@@ -709,16 +803,21 @@ credentials() ->
     #{cert => Cert, key => Key, cacerts => [Cert]}.
 
 server_and_client_test_() ->
-    {timeout, 60, fun server_and_client/0}.
+    [
+        {"over QUIC", {timeout, 60, fun() -> server_and_client(quic, <<"quic">>, <<"quic">>) end}},
+        {"over QMux", {timeout, 60, fun() -> server_and_client(tcp, <<"qmux">>, <<"tcp">>) end}}
+    ].
 
-server_and_client() ->
+%% Over `Transport', whose calls the server names `Name', with the
+%% network.transport `Network'.
+server_and_client(Transport, Name, Network) ->
     exporting(fun() ->
         ok = trevrpc_opentelemetry:attach_metrics(),
         ok = telemetry:attach(
             ?MODULE, [trevrpc, server, call, stop], fun ?MODULE:stopped/4, self()
         ),
         try
-            with_server(#{trust_remote => true}, fun(Channel) ->
+            with_server(Transport, #{trust_remote => true}, fun(Channel) ->
                 Tracer = opentelemetry:get_tracer(test),
                 Client = otel_tracer:with_span(Tracer, <<"client">>, #{}, fun(SpanCtx) ->
                     otel_baggage:set(<<"user">>, <<"alice">>),
@@ -765,11 +864,17 @@ server_and_client() ->
                     #{
                         'client.address' := <<"127.0.0.1">>,
                         'client.port' := _,
-                        'rpc.response.status_code' := <<"OK">>
+                        'rpc.response.status_code' := <<"OK">>,
+                        'network.transport' := Network,
+                        'trevrpc.transport' := Name
                     },
                     attributes(Echo)
                 ),
                 Fail = span(<<"test.Otel/Fail">>),
+                ?assertMatch(
+                    #{'network.transport' := Network, 'trevrpc.transport' := Name},
+                    attributes(Fail)
+                ),
                 ?assertEqual(otel_span:span_id(Client), maps:get(parent_span_id, Fail)),
                 [Event] = records(otel_events:list(maps:get(events, Fail))),
                 ?assertMatch(
@@ -799,17 +904,27 @@ server_and_client() ->
                 ok = recorded(<<"/test.Otel/Unknown">>),
                 Histograms = histograms(),
                 ?assertMatch(
-                    #{count := 1, sum := 2},
+                    #{
+                        count := 1,
+                        sum := 2,
+                        attributes := #{'network.transport' := Network, 'trevrpc.transport' := Name}
+                    },
                     point(Histograms, 'rpc.server.request.size', <<"test.Otel/Echo">>, <<"OK">>)
                 ),
                 ?assertMatch(
-                    #{count := 1},
+                    #{
+                        count := 1,
+                        attributes := #{'network.transport' := Network, 'trevrpc.transport' := Name}
+                    },
                     point(
                         Histograms, 'rpc.server.call.duration', <<"test.Otel/Fail">>, <<"INTERNAL">>
                     )
                 ),
                 ?assertMatch(
-                    #{count := 1},
+                    #{
+                        count := 1,
+                        attributes := #{'network.transport' := Network, 'trevrpc.transport' := Name}
+                    },
                     point(Histograms, 'rpc.server.call.duration', <<"_OTHER">>, <<"UNIMPLEMENTED">>)
                 )
             end)

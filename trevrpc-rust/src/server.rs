@@ -1597,6 +1597,9 @@ pub struct RpcStarted {
     /// whatever the client sent, unchecked, so metrics should not label measurements with them:
     /// the authorizer and other checks reject calls before the server looks up their method.
     pub registered: bool,
+    /// The transport the call arrived over, as for [`RequestContext::transport`]: `None` for a
+    /// call that did not arrive over one, such as one passed to [`Server::handle_request`].
+    pub transport: Option<TransportKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1626,6 +1629,8 @@ pub struct RpcFinished {
     pub error: Option<Status>,
     /// Whether `service` and `method` name a registered method, as for [`RpcStarted`].
     pub registered: bool,
+    /// The transport the call arrived over, as for [`RpcStarted::transport`].
+    pub transport: Option<TransportKind>,
 }
 
 /// The message of the `Internal` status a caller gets in place of every `Internal` status a call
@@ -1967,7 +1972,7 @@ impl Server {
         body: Bytes,
     ) -> std::result::Result<ResponseEnvelope<Vec<u8>>, Status> {
         let cancellation = CancellationToken::new();
-        let mut completion = self.start_call(&request, body.len(), &cancellation, false);
+        let mut completion = self.start_call(&request, body.len(), &cancellation, false, None);
         self.handle_request_with_cancellation(
             request,
             body,
@@ -1986,8 +1991,15 @@ impl Server {
         request_body_len: usize,
         cancellation: &CancellationToken,
         streaming: bool,
+        transport: Option<TransportKind>,
     ) -> CallCompletion {
-        let completion = self.begin_call(request, request_body_len, Some(cancellation), streaming);
+        let completion = self.begin_call(
+            request,
+            request_body_len,
+            Some(cancellation),
+            streaming,
+            transport,
+        );
         let (service, method) = split_or_empty(&request.method);
         if streaming {
             tracing::info!(
@@ -2016,11 +2028,13 @@ impl Server {
         request_body_len: usize,
         cancellation: Option<&CancellationToken>,
         streaming: bool,
+        transport: Option<TransportKind>,
     ) -> CallCompletion {
         CallCompletion::start(
             Arc::clone(&self.inner.metrics),
             Arc::from(request.method.as_str()),
             self.inner.routes.contains_key(request.method.as_str()),
+            transport,
             streaming,
             request_body_len,
             cancellation.cloned(),
@@ -2126,7 +2140,7 @@ impl Server {
         request_body: BoxStream<Bytes>,
     ) -> BoxStream<ResponseFrame> {
         let cancellation = CancellationToken::new();
-        let mut completion = self.start_call(&request, body.len(), &cancellation, true);
+        let mut completion = self.start_call(&request, body.len(), &cancellation, true, None);
         let frames = self
             .handle_streaming_request_with_cancellation(
                 request,
@@ -2330,24 +2344,31 @@ impl Server {
         })
     }
 
-    /// Reports a call that is refused before it is dispatched, which no handler or interceptor
-    /// sees: it starts and ends with `status`.
+    /// Reports a call that arrived over `transport` and is refused before it is dispatched, which
+    /// no handler or interceptor sees: it starts and ends with `status`.
     pub(crate) fn record_rejected_request(
         &self,
         request: &RpcRequest,
         request_body_len: usize,
+        transport: Option<TransportKind>,
         status: &Status,
     ) {
-        self.begin_call(request, request_body_len, None, true)
+        self.begin_call(request, request_body_len, None, true, transport)
             .finish(Some(status));
     }
 
-    /// Reports a stream whose request cannot be read, which has no method.
-    pub(crate) fn record_pre_handler_failure(&self, status: &Status) {
+    /// Reports a stream that arrived over `transport` and whose request cannot be read, which has
+    /// no method.
+    pub(crate) fn record_pre_handler_failure(
+        &self,
+        transport: Option<TransportKind>,
+        status: &Status,
+    ) {
         CallCompletion::start(
             Arc::clone(&self.inner.metrics),
             Arc::from(""),
             false,
+            transport,
             true,
             0,
             None,
@@ -2930,28 +2951,31 @@ pub(crate) fn split_or_empty(path: &str) -> (&str, &str) {
     split_method_path(path).unwrap_or_default()
 }
 
-/// A call's method path, and whether the server registers it, for metrics.
+/// What the metrics label a call with: its method path, whether the server registers it, and the
+/// transport it arrived over.
 #[derive(Clone, Copy)]
-pub(crate) struct MetricsPath<'a> {
+pub(crate) struct MetricsCall<'a> {
     pub(crate) path: &'a str,
     pub(crate) registered: bool,
+    pub(crate) transport: Option<TransportKind>,
 }
 
 pub(crate) fn record_rpc_started(
     metrics: &dyn Metrics,
-    path: MetricsPath<'_>,
+    call: MetricsCall<'_>,
     request_body_len: usize,
 ) {
     if !metrics.enabled() {
         return;
     }
 
-    let (service, method) = split_or_empty(path.path);
+    let (service, method) = split_or_empty(call.path);
     let event = RpcStarted {
         service: service.to_owned(),
         method: method.to_owned(),
         request_body_len,
-        registered: path.registered,
+        registered: call.registered,
+        transport: call.transport,
     };
     let _ = catch_unwind(AssertUnwindSafe(|| metrics.rpc_started(&event)));
 }

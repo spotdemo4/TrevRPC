@@ -18,8 +18,10 @@
 %% </ul>
 %%
 %% Both have the metadata `method' (the path), `service', `method_name',
-%% `kind', `registered', `peer' (the client's address, or `undefined') and
-%% `telemetry_span_context', a reference shared by a call's two events; the
+%% `kind', `registered', `peer' (the client's address, or `undefined'),
+%% `transport' (the {@link trevrpc:transport()} the call came in on, always
+%% known, unlike `peer', so never `undefined') and `telemetry_span_context',
+%% a reference shared by a call's two events; the
 %% stop event also has `status', the status the call ended with, which is
 %% what the client got, except that an `internal' one keeps the message the
 %% client does not see. `registered' is false when the server has no such
@@ -47,7 +49,7 @@
 %% metadata or messages.
 -module(trevrpc_telemetry).
 
--export([meta/4, start/2, stop/4, rejected/3]).
+-export([meta/5, start/2, stop/4, rejected/3]).
 
 -export_type([meta/0]).
 
@@ -62,13 +64,15 @@
     kind := trevrpc_wire:kind() | undefined,
     registered := boolean(),
     peer := {inet:ip_address(), inet:port_number()} | undefined,
+    transport := trevrpc:transport(),
     telemetry_span_context := reference()
 }.
 
 %% @private The metadata of a call to `Method' (empty for a REQUEST that did
-%% not decode), of `Kind'.
--spec meta(binary(), trevrpc_wire:kind() | undefined, boolean(), meta_peer()) -> meta().
-meta(Method, Kind, Registered, Peer) ->
+%% not decode), of `Kind', that came in on `Transport'.
+-spec meta(binary(), trevrpc_wire:kind() | undefined, boolean(), meta_peer(), trevrpc:transport()) ->
+    meta().
+meta(Method, Kind, Registered, Peer, Transport) ->
     {Service, Name} = trevrpc_wire:method_names(Method),
     #{
         method => Method,
@@ -77,6 +81,7 @@ meta(Method, Kind, Registered, Peer) ->
         kind => Kind,
         registered => Registered,
         peer => Peer,
+        transport => Transport,
         telemetry_span_context => make_ref()
     }.
 

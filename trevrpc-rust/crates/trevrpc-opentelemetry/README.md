@@ -23,6 +23,7 @@ let reply = client
 ```
 
 - `Metrics` records `rpc.server.call.duration` and the body size histograms `rpc.server.request.size` and `rpc.server.response.size` with the `OpenTelemetry` metrics API, for every call the server handles, including those it rejects before a handler runs. `rpc.method` is `_OTHER` for methods the server does not register, so clients cannot add series. `Metrics::new(&meter)` records with a meter of your choice.
+- Spans and measurements of calls that arrived over a transport also have `network.transport` (`quic` for native QUIC, HTTP/3 and `WebTransport`, `tcp` for the TCP fallbacks: `QMux` over TLS, HTTP/2 and `QMux` over `WebSocket`) and `trevrpc.transport`, the name every TrevRPC runtime uses for the transport: `quic`, `qmux`, `http3`, `http2`, `webtransport` or `websocket`. Calls that did not arrive over one, such as those passed to `Server::handle_request`, have neither.
 - `Interceptor` traces each call a handler serves in a `tracing` span, in which the handler and its response stream run. With a [`tracing-opentelemetry`](https://docs.rs/tracing-opentelemetry) layer it becomes a server span. It continues a client's trace only with `with_trust_remote(true)`; otherwise the span links to the client's span.
 - `propagate` adds the trace context and baggage of the current `tracing` span to a call's metadata.
 

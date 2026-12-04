@@ -14,12 +14,13 @@ use crate::tcp_integration::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use prost::Message;
+use tokio::sync::Notify;
 use trevrpc::client::{ChannelConfig, QmuxTransport, TransportPolicy};
 use trevrpc::server::{
-    AuthorizationRequest, Authorizer, Interceptor, RequestContext, Server, ServerOptions,
-    WebTransportAdmission,
+    AuthorizationRequest, Authorizer, Interceptor, Metrics, RequestContext, RpcFinished,
+    RpcStarted, Server, ServerOptions, WebTransportAdmission,
 };
-use trevrpc::{Status, TransportKind};
+use trevrpc::{Code, Status, TransportKind};
 use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,13 +35,71 @@ enum Seen {
 
 type Log = Arc<Mutex<Vec<(Seen, Option<TransportKind>)>>>;
 
+/// What the server's metrics heard of a call: whether it started or finished, with which code if
+/// it finished, and the transport the event names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Event {
+    Started(Option<TransportKind>),
+    Finished(Code, Option<TransportKind>),
+}
+
+/// The events of the server's metrics, and a note that one arrived.
+#[derive(Default)]
+struct MetricEvents {
+    events: Mutex<Vec<Event>>,
+    arrived: Notify,
+}
+
 /// Records the transport every part of the server sees, and replies with the handler's.
 #[derive(Clone, Default)]
-struct Recorder(Log);
+struct Recorder {
+    log: Log,
+    metrics: Arc<MetricEvents>,
+}
+
+impl Metrics for Recorder {
+    fn rpc_started(&self, event: &RpcStarted) {
+        self.record_event(Event::Started(event.transport));
+    }
+
+    fn rpc_finished(&self, event: &RpcFinished) {
+        self.record_event(Event::Finished(event.code, event.transport));
+    }
+}
 
 impl Recorder {
+    fn record_event(&self, event: Event) {
+        self.metrics
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event);
+        self.metrics.arrived.notify_one();
+    }
+
+    /// Takes the first `count` events of the metrics, waiting for them: a call reports its end
+    /// once its response is written, which can be after the client has read it.
+    async fn take_events(&self, count: usize) -> TestResult<Vec<Event>> {
+        within!(TEST_TIMEOUT, async {
+            loop {
+                {
+                    let mut events = self
+                        .metrics
+                        .events
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if events.len() >= count {
+                        return events.drain(..count).collect::<Vec<_>>();
+                    }
+                }
+                self.metrics.arrived.notified().await;
+            }
+        })
+        .map_err(Into::into)
+    }
+
     fn record(&self, seen: Seen, transport: Option<TransportKind>) {
-        self.0
+        self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((seen, transport));
@@ -48,18 +107,25 @@ impl Recorder {
 
     /// Takes what the server recorded for the calls so far.
     fn take(&self) -> Vec<(Seen, Option<TransportKind>)> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.log.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Checks that the authorizer, the interceptor and the handler of one call all saw
-    /// `expected`.
-    fn ensure_seen_by_every_part(&self, expected: TransportKind) -> TestResult {
+    /// `expected`, and that the metrics heard it start and finish over `expected`.
+    async fn ensure_seen_by_every_part(&self, expected: TransportKind) -> TestResult {
         ensure_eq!(
             self.take(),
             [
                 (Seen::Authorizer, Some(expected)),
                 (Seen::Interceptor, Some(expected)),
                 (Seen::Handler, Some(expected)),
+            ]
+        );
+        ensure_eq!(
+            self.take_events(2).await?,
+            [
+                Event::Started(Some(expected)),
+                Event::Finished(Code::Ok, Some(expected)),
             ]
         );
         Ok(())
@@ -145,6 +211,7 @@ async fn spawn_server() -> TestResult<(Serving, Recorder)> {
     );
     server.set_authorizer(recorder.clone());
     server.add_interceptor(recorder.clone());
+    server.set_metrics(recorder.clone());
     greeter::register_greeter(&mut server, recorder.clone());
     let server = support::serve(server, support::self_signed()?).await?;
     Ok((server, recorder))
@@ -175,7 +242,7 @@ async fn ensure_typed_client_calls_see<T: trevrpc::client::StreamingRpcTransport
         client.say_hello(&greeter::HelloRequest::default())
     )??;
     ensure_eq!(reply.message, expected.as_str());
-    recorder.ensure_seen_by_every_part(expected)?;
+    recorder.ensure_seen_by_every_part(expected).await?;
 
     // A streaming call is authorized before its handler runs, which is another path.
     let mut replies = within!(
@@ -185,7 +252,7 @@ async fn ensure_typed_client_calls_see<T: trevrpc::client::StreamingRpcTransport
     let reply =
         within!(TEST_TIMEOUT, replies.next())?.ok_or("the stream ended without a reply")??;
     ensure_eq!(reply.message, expected.as_str());
-    recorder.ensure_seen_by_every_part(expected)
+    recorder.ensure_seen_by_every_part(expected).await
 }
 
 #[tokio::test]
@@ -245,7 +312,9 @@ async fn http3_calls_see_http3() -> TestResult {
         http3_exchange(&mut sender, request, Bytes::from(unary_frame("http3")?)).await?;
     ensure_eq!(response.status(), http::StatusCode::OK);
     ensure_eq!(reply_message(&body)?, "http3");
-    recorder.ensure_seen_by_every_part(TransportKind::Http3)?;
+    recorder
+        .ensure_seen_by_every_part(TransportKind::Http3)
+        .await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -260,7 +329,9 @@ async fn http2_calls_see_http2() -> TestResult {
         http2_request(&sender, request, Bytes::from(unary_frame("http2")?)).await?;
     ensure_eq!(status, http::StatusCode::OK);
     ensure_eq!(reply_message(&body)?, "http2");
-    recorder.ensure_seen_by_every_part(TransportKind::Http2)?;
+    recorder
+        .ensure_seen_by_every_part(TransportKind::Http2)
+        .await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -275,7 +346,9 @@ async fn qmux_over_websocket_calls_see_websocket() -> TestResult {
     send.finish()?;
     let response = within!(TEST_TIMEOUT, recv.read_all())??;
     ensure_eq!(reply_message(&response)?, "websocket");
-    recorder.ensure_seen_by_every_part(TransportKind::WebSocket)?;
+    recorder
+        .ensure_seen_by_every_part(TransportKind::WebSocket)
+        .await?;
     session.close(0, "done");
     server.stop(TEST_TIMEOUT).await
 }
@@ -315,4 +388,127 @@ fn a_context_reports_no_transport_until_one_is_set() {
             Some(transport)
         );
     }
+}
+
+/// Denies every call.
+struct Deny;
+
+#[trevrpc::async_trait]
+impl Authorizer for Deny {
+    async fn authorize(&self, _request: &AuthorizationRequest<'_>) -> Result<(), Status> {
+        Err(Status::unauthenticated("no"))
+    }
+}
+
+#[tokio::test]
+async fn a_call_the_authorizer_denies_is_reported_with_its_transport() -> TestResult {
+    let recorder = Recorder::default();
+    let mut server = Server::new();
+    server.set_authorizer(Deny);
+    server.set_metrics(recorder.clone());
+    greeter::register_greeter(&mut server, recorder.clone());
+    let server = support::serve(server, support::self_signed()?).await?;
+    let channel = channel(
+        &server,
+        server.udp,
+        ChannelConfig::new().with_transport_policy(TransportPolicy::QuicOnly),
+    )
+    .await?;
+    let client = greeter::GreeterClient::new(channel.clone());
+
+    // A streaming call is authorized before it is dispatched, so the server reports it as a
+    // rejected request, which has no handler or interceptor to give it a context.
+    let rejected = within!(
+        TEST_TIMEOUT,
+        client.lots_of_replies(&greeter::HelloRequest::default())
+    )?;
+    let rejected = match rejected {
+        Ok(mut replies) => within!(TEST_TIMEOUT, replies.next())?
+            .ok_or("the stream ended without a status")?
+            .err(),
+        Err(error) => Some(error),
+    };
+    ensure_eq!(
+        rejected.map(|error| error.into_status().code()),
+        Some(Code::Unauthenticated)
+    );
+    ensure_eq!(
+        recorder.take_events(2).await?,
+        [
+            Event::Started(Some(TransportKind::Quic)),
+            Event::Finished(Code::Unauthenticated, Some(TransportKind::Quic)),
+        ]
+    );
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn a_call_that_did_not_arrive_over_a_transport_is_reported_without_one() -> TestResult {
+    let recorder = Recorder::default();
+    let mut server = Server::new();
+    server.set_metrics(recorder.clone());
+    greeter::register_greeter(&mut server, recorder.clone());
+
+    let request = trevrpc::RpcRequest::new(support::greeter_path("SayHello"));
+    let body = greeter::HelloRequest::default().encode_to_vec();
+    server.handle_request(request, Bytes::from(body)).await?;
+    ensure_eq!(
+        recorder.take_events(2).await?,
+        [Event::Started(None), Event::Finished(Code::Ok, None)]
+    );
+    Ok(())
+}
+
+/// A REQUEST frame whose protobuf is not valid, which the server cannot read a call from.
+const MALFORMED_REQUEST: [u8; 4] = [0x01, 0x02, 0xff, 0xff];
+
+impl Recorder {
+    /// Checks that the metrics heard one call that failed before its request was read, over
+    /// `expected`, and that no part of the server saw it.
+    async fn ensure_unreadable_request_reported_over(&self, expected: TransportKind) -> TestResult {
+        ensure_eq!(
+            self.take_events(2).await?,
+            [
+                Event::Started(Some(expected)),
+                Event::Finished(Code::InvalidArgument, Some(expected)),
+            ]
+        );
+        ensure_eq!(self.take(), []);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_request_over_qmux_is_reported_with_its_transport() -> TestResult {
+    let (server, recorder) = spawn_server().await?;
+    let session = websocket_session(&server, "https://app.example.test", "qmux-02.trevrpc-1")
+        .await?
+        .map_err(|status| format!("WebSocket upgrade refused with {status}"))?;
+    let (mut send, mut recv) = session.open_bi().await?;
+    send.write_all(&MALFORMED_REQUEST).await?;
+    send.finish()?;
+    let response = within!(TEST_TIMEOUT, recv.read_all())??;
+    ensure!(!response.is_empty(), "the server sent no STATUS");
+    recorder
+        .ensure_unreadable_request_reported_over(TransportKind::WebSocket)
+        .await?;
+    session.close(0, "done");
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn an_unreadable_request_over_webtransport_is_reported_with_its_transport() -> TestResult {
+    let (server, recorder) = spawn_server().await?;
+    let (_client, session) = support::connect_webtransport(&server).await?;
+    let (mut send, mut recv) = session.open_bi().await?;
+    send.write_all(&MALFORMED_REQUEST).await?;
+    send.finish()?;
+    let response = within!(TEST_TIMEOUT, recv.read_all())??;
+    ensure!(!response.is_empty(), "the server sent no STATUS");
+    recorder
+        .ensure_unreadable_request_reported_over(TransportKind::WebTransport)
+        .await?;
+    session.close(0, b"done");
+    server.stop(TEST_TIMEOUT).await
 }

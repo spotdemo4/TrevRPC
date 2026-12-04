@@ -181,7 +181,14 @@ where
         Ok(incoming) => Some((writer, reader, incoming)),
         Err(error) => {
             // Boxed: the rare failure keeps its room out of every stream's future.
-            Box::pin(reject_unreadable(server, stream_permit, writer, error)).await;
+            Box::pin(reject_unreadable(
+                server,
+                stream_permit,
+                writer,
+                Some(transport),
+                error,
+            ))
+            .await;
             None
         }
     }

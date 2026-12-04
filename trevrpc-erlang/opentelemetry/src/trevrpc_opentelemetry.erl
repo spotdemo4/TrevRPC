@@ -43,7 +43,7 @@
 -export([interceptor/0, interceptor/1]).
 -export([attach_metrics/0, attach_metrics/1, detach_metrics/0]).
 -export([propagate/1, propagate/2]).
--export([status_code/1, server_error/1]).
+-export([status_code/1, server_error/1, network_transport/1]).
 
 %% The telemetry handler of attach_metrics/1.
 -export([handle_stop/4]).
@@ -129,9 +129,10 @@ interceptor() ->
 %% calls it makes with {@link propagate/2}, belong to it.
 %%
 %% The span is named after the method, `package.Service/Method', and has
-%% the attributes `rpc.system.name' (`trevrpc'), `rpc.method' and, when the
-%% transport knows the client's address, `client.address' and
-%% `client.port'. When the call ends it gets `rpc.response.status_code',
+%% the attributes `rpc.system.name' (`trevrpc'), `rpc.method',
+%% `network.transport' and `trevrpc.transport' (see {@link
+%% network_transport/1}) and, when the transport knows the client's address,
+%% `client.address' and `client.port'. When the call ends it gets `rpc.response.status_code',
 %% and an error status and `error.type' when the code means the server
 %% failed (see {@link server_error/1}); the status's message is recorded on
 %% the span as an `exception' event then, so the trace says why the call
@@ -155,7 +156,13 @@ interceptor(Options) when is_map(Options) ->
     fun(Info) -> intercept(Info, Tracer, Version, Propagator, Trust) end.
 
 intercept(Info, Tracer, Version, Propagator, Trust) ->
-    #{service := Service, method_name := Name, metadata := Metadata, peer := Peer} = Info,
+    #{
+        service := Service,
+        method_name := Name,
+        metadata := Metadata,
+        peer := Peer,
+        transport := Transport
+    } = Info,
     Method = <<Service/binary, "/", Name/binary>>,
     Extractor =
         case Propagator of
@@ -178,9 +185,12 @@ intercept(Info, Tracer, Version, Propagator, Trust) ->
         end,
     Span = otel_tracer:start_span(Parent, tracer(Tracer, Version), Method, #{
         kind => server,
-        attributes => peer_attributes(Peer, #{
-            'rpc.system.name' => ?SYSTEM_NAME, 'rpc.method' => Method
-        }),
+        attributes => peer_attributes(
+            Peer,
+            transport_attributes(Transport, #{
+                'rpc.system.name' => ?SYSTEM_NAME, 'rpc.method' => Method
+            })
+        ),
         links => Links
     }),
     _ = otel_ctx:attach(Parent),
@@ -205,6 +215,14 @@ peer_attributes(undefined, Attributes) ->
 peer_attributes({Address, Port}, Attributes) ->
     Attributes#{
         'client.address' => list_to_binary(inet:ntoa(Address)), 'client.port' => Port
+    }.
+
+%% The attributes of the transport a call came in on, which spans and
+%% metrics share.
+transport_attributes(Transport, Attributes) ->
+    Attributes#{
+        'network.transport' => network_transport(Transport),
+        'trevrpc.transport' => atom_to_binary(Transport)
     }.
 
 %% The API caches the tracer, so looking it up for each call is cheap.
@@ -259,8 +277,9 @@ attach_metrics() ->
 %% Each measurement has the attributes `rpc.system.name' (`trevrpc'),
 %% `rpc.method' (`package.Service/Method', or `_OTHER' for a method the
 %% server does not register, so clients cannot add attribute values) and
-%% `rpc.response.status_code' (such as `NOT_FOUND'), and `error.type', the
-%% status code, when the code means the server failed (see {@link
+%% `rpc.response.status_code' (such as `NOT_FOUND'), `network.transport' and
+%% `trevrpc.transport' (see {@link network_transport/1}), and `error.type',
+%% the status code, when the code means the server failed (see {@link
 %% server_error/1}).
 %%
 %% It attaches a `telemetry' handler, which records the calls of every
@@ -327,7 +346,7 @@ handle_stop(_Event, Measurements, Meta, Meter) ->
     _ = otel_meter:record(Ctx, Meter, ?RESPONSE_SIZE, ResponseBytes, Attributes),
     ok.
 
-metric_attributes(#{status := Status} = Meta) ->
+metric_attributes(#{status := Status, transport := Transport} = Meta) ->
     Code = trevrpc_status:code(Status),
     Name = status_code(Code),
     Method =
@@ -337,11 +356,11 @@ metric_attributes(#{status := Status} = Meta) ->
             _ ->
                 ?OTHER_METHOD
         end,
-    Attributes = #{
+    Attributes = transport_attributes(Transport, #{
         'rpc.system.name' => ?SYSTEM_NAME,
         'rpc.method' => Method,
         'rpc.response.status_code' => Name
-    },
+    }),
     case server_error(Code) of
         true -> Attributes#{'error.type' => Name};
         false -> Attributes
@@ -396,6 +415,21 @@ server_error(internal) -> true;
 server_error(unavailable) -> true;
 server_error(data_loss) -> true;
 server_error(_) -> false.
+
+%%% Transports
+
+%% @doc The `network.transport' value of a transport (see {@link
+%% trevrpc:transport()}): `<<"quic">>' for those that travel over QUIC,
+%% `quic', `http3' and `webtransport', and `<<"tcp">>' for the TCP
+%% fallbacks, `qmux', `http2' and `websocket'. Spans and measurements have
+%% the TrevRPC transport's own name too, as `trevrpc.transport'.
+-spec network_transport(trevrpc:transport()) -> binary().
+network_transport(quic) -> <<"quic">>;
+network_transport(http3) -> <<"quic">>;
+network_transport(webtransport) -> <<"quic">>;
+network_transport(qmux) -> <<"tcp">>;
+network_transport(http2) -> <<"tcp">>;
+network_transport(websocket) -> <<"tcp">>.
 
 %%% Options
 

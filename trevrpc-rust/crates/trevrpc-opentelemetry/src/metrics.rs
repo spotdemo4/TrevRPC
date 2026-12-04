@@ -3,6 +3,7 @@ use opentelemetry::{InstrumentationScope, KeyValue, global};
 use trevrpc::server::RpcFinished;
 
 use crate::status::{server_error, status_code};
+use crate::transport::{NETWORK_TRANSPORT, TREVRPC_TRANSPORT, network_transport};
 use crate::{SCHEMA_URL, SYSTEM_NAME};
 
 /// The `rpc.method` of a call to a method the server does not register, whose name the client
@@ -41,6 +42,11 @@ const SIZE_BUCKETS: [f64; 11] = [
 /// (`package.Service/Method`, or `_OTHER` for a method the server does not register, so clients
 /// cannot add attribute values) and `rpc.response.status_code` (such as `NOT_FOUND`), and
 /// `error.type`, the status code, when the code means the server failed (see [`Interceptor`]).
+/// When the call arrived over a transport, which [`RpcFinished::transport`] says, they also have
+/// `network.transport`, `quic` or `tcp`, and `trevrpc.transport`, the transport's name:
+/// `quic`, `qmux`, `http3`, `http2`, `webtransport` or `websocket`. Calls that did not arrive over
+/// one, such as those passed to [`Server::handle_request`](trevrpc::server::Server::handle_request),
+/// have neither.
 ///
 /// Install it with [`Server::set_metrics`](trevrpc::server::Server::set_metrics).
 ///
@@ -121,7 +127,7 @@ fn attributes(event: &RpcFinished) -> Vec<KeyValue> {
         OTHER_METHOD.to_owned()
     };
     let code = status_code(event.code);
-    let mut attributes = Vec::with_capacity(4);
+    let mut attributes = Vec::with_capacity(6);
     attributes.extend([
         KeyValue::new("rpc.system.name", SYSTEM_NAME),
         KeyValue::new("rpc.method", method),
@@ -129,6 +135,12 @@ fn attributes(event: &RpcFinished) -> Vec<KeyValue> {
     ]);
     if server_error(event.code) {
         attributes.push(KeyValue::new("error.type", code));
+    }
+    if let Some(transport) = event.transport {
+        attributes.extend([
+            KeyValue::new(NETWORK_TRANSPORT, network_transport(transport)),
+            KeyValue::new(TREVRPC_TRANSPORT, transport.as_str()),
+        ]);
     }
     attributes
 }

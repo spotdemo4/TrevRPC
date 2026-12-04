@@ -214,7 +214,7 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	request, err := readRequestFrame(ctx, options, startedAt, stream, reader)
 	if err != nil {
 		status := requestFrameStatus(err)
-		runtime.recordPreHandlerFailure(startedAt, status)
+		runtime.recordPreHandlerFailure(startedAt, status, streamPeer(stream).transport)
 		writeStatusAndAbort(stream, status, options.MaxFrameSize, slot)
 		return
 	}

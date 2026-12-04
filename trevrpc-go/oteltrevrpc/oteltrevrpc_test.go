@@ -70,6 +70,51 @@ func TestMetricsRecordEachCallByMethodAndStatus(t *testing.T) {
 	}
 }
 
+func TestMetricsRecordTheTransport(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	metrics, err := NewMetrics(WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, transport := range []trevrpc.TransportKind{trevrpc.TransportQUIC, trevrpc.TransportQMux, trevrpc.TransportQMux, ""} {
+		metrics.RPCFinished(trevrpc.RPCFinished{Service: "example.Echo", Method: "Echo", Registered: true, Code: trevrpc.CodeOK, Transport: transport})
+	}
+
+	collected := collect(t, reader)
+	want := map[string]uint64{"quic/quic": 1, "tcp/qmux": 2, "/": 1}
+	for _, name := range []string{"rpc.server.call.duration", "rpc.server.request.size", "rpc.server.response.size"} {
+		var got map[string]uint64
+		if name == "rpc.server.call.duration" {
+			got = transportCounts(histogram[float64](t, collected, name))
+		} else {
+			got = transportCounts(histogram[int64](t, collected, name))
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("%s points by transport = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestEveryTransportHasItsAttributes(t *testing.T) {
+	for kind, network := range map[trevrpc.TransportKind]string{
+		trevrpc.TransportQUIC:         "quic",
+		trevrpc.TransportHTTP3:        "quic",
+		trevrpc.TransportWebTransport: "quic",
+		trevrpc.TransportQMux:         "tcp",
+		trevrpc.TransportHTTP2:        "tcp",
+		trevrpc.TransportWebSocket:    "tcp",
+	} {
+		expectAttributes(t, transportAttributes[kind], map[attribute.Key]attribute.Value{
+			"network.transport": attribute.StringValue(network),
+			"trevrpc.transport": attribute.StringValue(string(kind)),
+		})
+	}
+	if attributes := transportAttributes[""]; attributes != nil {
+		t.Fatalf("an unknown transport has the attributes %v", attributes)
+	}
+}
+
 func TestInterceptorStartsAServerSpanEndedWithTheStatus(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	interceptor := NewInterceptor(WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))), WithPropagator(propagator))
@@ -77,6 +122,7 @@ func TestInterceptorStartsAServerSpanEndedWithTheStatus(t *testing.T) {
 	ctx, finish, err := interceptor.Intercept(context.Background(), trevrpc.HandlerContext{
 		FullMethod: echoMethod,
 		RemoteAddr: netip.MustParseAddrPort("192.0.2.1:4433"),
+		Transport:  trevrpc.TransportHTTP2,
 		Metadata:   trevrpc.Metadata{},
 	})
 	if err != nil {
@@ -99,6 +145,8 @@ func TestInterceptorStartsAServerSpanEndedWithTheStatus(t *testing.T) {
 		"rpc.method":               attribute.StringValue("example.Echo/Echo"),
 		"client.address":           attribute.StringValue("192.0.2.1"),
 		"client.port":              attribute.IntValue(4433),
+		"network.transport":        attribute.StringValue("tcp"),
+		"trevrpc.transport":        attribute.StringValue("http2"),
 		"rpc.response.status_code": attribute.StringValue("INTERNAL"),
 		"error.type":               attribute.StringValue("INTERNAL"),
 	})
@@ -263,8 +311,21 @@ func TestServerContinuesTheTraceOfAPropagatingClient(t *testing.T) {
 		"example.Echo/Echo OK error.type=":               1,
 		"example.Echo/Echo INTERNAL error.type=INTERNAL": 1,
 	}
-	if got := pointCounts(t, histogram[float64](t, collect(t, reader), "rpc.server.call.duration")); !maps.Equal(got, want) {
+	durations := histogram[float64](t, collect(t, reader), "rpc.server.call.duration")
+	if got := pointCounts(t, durations); !maps.Equal(got, want) {
 		t.Fatalf("duration points = %v, want %v", got, want)
+	}
+	// The channel connects over QUIC.
+	if got, want := transportCounts(durations), map[string]uint64{"quic/quic": 2}; !maps.Equal(got, want) {
+		t.Fatalf("duration points by transport = %v, want %v", got, want)
+	}
+	for _, span := range serverSpans {
+		attributes := attribute.NewSet(span.Attributes()...)
+		network, _ := attributes.Value("network.transport")
+		transport, _ := attributes.Value("trevrpc.transport")
+		if network.AsString() != "quic" || transport.AsString() != "quic" {
+			t.Fatalf("server span transport attributes = %q, %q, want quic, quic", network.AsString(), transport.AsString())
+		}
 	}
 }
 
@@ -366,6 +427,18 @@ func pointCounts[N int64 | float64](t *testing.T, points []metricdata.HistogramD
 		status, _ := point.Attributes.Value("rpc.response.status_code")
 		errorType, _ := point.Attributes.Value("error.type")
 		counts[method.AsString()+" "+status.AsString()+" error.type="+errorType.AsString()] += point.Count
+	}
+	return counts
+}
+
+// transportCounts counts the measurements of points by their
+// network.transport and trevrpc.transport, as "network/transport".
+func transportCounts[N int64 | float64](points []metricdata.HistogramDataPoint[N]) map[string]uint64 {
+	counts := map[string]uint64{}
+	for _, point := range points {
+		network, _ := point.Attributes.Value("network.transport")
+		transport, _ := point.Attributes.Value(TransportKey)
+		counts[network.AsString()+"/"+transport.AsString()] += point.Count
 	}
 	return counts
 }

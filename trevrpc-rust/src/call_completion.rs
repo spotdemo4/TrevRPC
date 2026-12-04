@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::server::{
-    CancellationSource, CancellationToken, Finish, Metrics, MetricsPath, RpcFinished,
+    CancellationSource, CancellationToken, Finish, Metrics, MetricsCall, RpcFinished,
     record_rpc_started, split_or_empty, wire_status,
 };
-use crate::{Code, ResponseEnvelope, ResponseFrame, Result, Status};
+use crate::{Code, ResponseEnvelope, ResponseFrame, Result, Status, TransportKind};
 
 /// Reports the end of one call, once.
 pub(crate) struct CallCompletion {
@@ -29,6 +29,8 @@ pub(crate) struct CallCompletion {
     path: Arc<str>,
     /// Whether the server registers `path`.
     registered: bool,
+    /// The transport the call arrived over, `None` for a call that did not arrive over one.
+    transport: Option<TransportKind>,
     /// Whether the call is a streaming one, which only changes its log line.
     streaming: bool,
     request_body_len: usize,
@@ -64,15 +66,17 @@ impl CallCompletion {
         metrics: Arc<dyn Metrics>,
         path: Arc<str>,
         registered: bool,
+        transport: Option<TransportKind>,
         streaming: bool,
         request_body_len: usize,
         cancellation: Option<CancellationToken>,
     ) -> Self {
         record_rpc_started(
             metrics.as_ref(),
-            MetricsPath {
+            MetricsCall {
                 path: &path,
                 registered,
+                transport,
             },
             request_body_len,
         );
@@ -80,6 +84,7 @@ impl CallCompletion {
             metrics,
             path,
             registered,
+            transport,
             streaming,
             request_body_len,
             started_at: Instant::now(),
@@ -137,9 +142,10 @@ impl CallCompletion {
         self.span.in_scope(|| {
             record_rpc_finished(
                 self.metrics.as_ref(),
-                MetricsPath {
+                MetricsCall {
                     path: &self.path,
                     registered: self.registered,
+                    transport: self.transport,
                 },
                 self.request_body_len,
                 self.response_body_len,
@@ -248,7 +254,7 @@ fn cancelled_status(source: Option<CancellationSource>) -> Status {
 /// last added first.
 pub(crate) fn record_rpc_finished(
     metrics: &dyn Metrics,
-    path: MetricsPath<'_>,
+    call: MetricsCall<'_>,
     request_body_len: usize,
     response_body_len: usize,
     error: Option<&Status>,
@@ -260,7 +266,7 @@ pub(crate) fn record_rpc_finished(
         return;
     }
 
-    let (service, method) = split_or_empty(path.path);
+    let (service, method) = split_or_empty(call.path);
     let event = RpcFinished {
         service: service.to_owned(),
         method: method.to_owned(),
@@ -269,7 +275,8 @@ pub(crate) fn record_rpc_finished(
         code: error.map_or(Code::Ok, Status::code),
         elapsed,
         error: error.cloned(),
-        registered: path.registered,
+        registered: call.registered,
+        transport: call.transport,
     };
     for finish in finishes.into_iter().rev() {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish(&event))).is_err() {

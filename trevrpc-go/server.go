@@ -379,6 +379,10 @@ type RPCStarted struct {
 	// so metrics should not label measurements with them: the authorizer and
 	// other checks reject calls before the server looks up their method.
 	Registered bool
+	// Transport is the transport the call arrived over, as
+	// HandlerContext.Transport reports it; "" for a call the server got
+	// otherwise, such as through Server.HandleRequest.
+	Transport TransportKind
 }
 
 // RPCFinished describes an RPC completion event.
@@ -403,6 +407,8 @@ type RPCFinished struct {
 	// Registered reports whether Service and Method name a registered method,
 	// as for RPCStarted.
 	Registered bool
+	// Transport is the transport the call arrived over, as for RPCStarted.
+	Transport TransportKind
 }
 
 // NewServer creates an empty server with default options.
@@ -1769,14 +1775,19 @@ func (r *serverRuntime) failRequest(ctx context.Context, startedAt time.Time, re
 	return status
 }
 
-func (r *serverRuntime) recordPreHandlerFailure(startedAt time.Time, status *Status) {
-	r.recordStarted(RPCStarted{}, nil)
-	call := callRecord{runtime: r, startedAt: startedAt}
+// recordPreHandlerFailure records a call on a stream of the given transport
+// that failed before its request was read.
+func (r *serverRuntime) recordPreHandlerFailure(startedAt time.Time, status *Status, transport TransportKind) {
+	r.recordStarted(RPCStarted{Transport: transport}, nil)
+	call := callRecord{runtime: r, startedAt: startedAt, transport: transport}
 	call.finish(callOutcome{code: status.Code, err: status})
 }
 
 func (r *serverRuntime) recordStarted(event RPCStarted, request *wireRequest) {
 	event.Registered = r.registered(request)
+	if request != nil {
+		event.Transport = request.peer.transport
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			r.emitDiagnostic(ServerDiagnostic{Phase: ServerDiagnosticMetricsPanic, Context: interceptedContext(request), Service: requestService(request), Method: requestMethod(request), Kind: requestKind(request), Panic: recovered, Stack: debug.Stack()})
@@ -1787,6 +1798,9 @@ func (r *serverRuntime) recordStarted(event RPCStarted, request *wireRequest) {
 
 func (r *serverRuntime) recordFinished(event RPCFinished, request *wireRequest) {
 	event.Registered = r.registered(request)
+	if request != nil {
+		event.Transport = request.peer.transport
+	}
 	if request != nil && request.intercepted != nil {
 		request.intercepted.finish(r, request, event)
 	}

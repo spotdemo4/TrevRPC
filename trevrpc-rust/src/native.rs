@@ -225,6 +225,7 @@ async fn read_request<C: MuxConnection>(
                 server,
                 stream_permit,
                 NativeResponseWriter::new(send, max_frame_size),
+                Some(transport),
                 error,
             ))
             .await;

@@ -16,8 +16,11 @@ import (
 // handler starts, and the calls it makes with Propagate, belong to it.
 //
 // The span is named after the method, "package.Service/Method", and has the
-// attributes rpc.system.name ("trevrpc"), rpc.method and, when the transport
-// knows the client's address, client.address and client.port. When the call
+// attributes rpc.system.name ("trevrpc"), rpc.method, the transport the call
+// arrived over as network.transport ("quic" over QUIC, HTTP/3 and
+// WebTransport, "tcp" over the TCP fallbacks) and trevrpc.transport (the
+// trevrpc.TransportKind, such as "http2"), and, when the transport knows the
+// client's address, client.address and client.port. When the call
 // ends it gets rpc.response.status_code, and an error status and error.type
 // when the code means the server failed: UNKNOWN, DEADLINE_EXCEEDED,
 // UNIMPLEMENTED, INTERNAL, UNAVAILABLE, DATA_LOSS or a code TrevRPC does not
@@ -64,6 +67,9 @@ func (i *Interceptor) Intercept(ctx context.Context, info trevrpc.HandlerContext
 			semconv.RPCSystemNameKey.String(SystemName),
 			semconv.RPCMethod(method),
 		),
+	}
+	if attributes := transportAttributes[info.Transport]; attributes != nil {
+		options = append(options, trace.WithAttributes(attributes...))
 	}
 	if info.RemoteAddr.IsValid() {
 		options = append(options, trace.WithAttributes(

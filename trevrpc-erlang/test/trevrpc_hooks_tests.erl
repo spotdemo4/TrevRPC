@@ -261,6 +261,7 @@ hooks_test_() ->
             {"call stopped while it writes its end", fun stopped_writing/0},
             {"telemetry: a call", fun telemetry_call/0},
             {"telemetry: an unknown method", fun telemetry_unknown/0},
+            {"telemetry: a call over QMux", fun telemetry_qmux/0},
             {"telemetry: a call the authorizer rejects", fun telemetry_unauthorized/0},
             {"telemetry: a call the admission refuses", fun telemetry_refused/0},
             {"telemetry: a malformed REQUEST", fun telemetry_malformed/0},
@@ -789,7 +790,8 @@ telemetry_call() ->
                     method_name := <<"Unary">>,
                     kind := unary,
                     registered := true,
-                    peer := {{127, 0, 0, 1}, _}
+                    peer := {{127, 0, 0, 1}, _},
+                    transport := quic
                 },
                 Meta
             ),
@@ -799,12 +801,31 @@ telemetry_call() ->
         end)
     end).
 
+%% Over the TCP fallback the events name QMux, for the calls that run, the
+%% ones the server rejects after they were admitted, and the ones whose
+%% REQUEST it rejects before.
+telemetry_qmux() ->
+    with_events(fun() ->
+        with_server(tcp, #{telemetry => true}, fun(#{channel := Channel}) ->
+            ?assertEqual({ok, <<"hi">>}, unary(Channel, ?UNARY)),
+            {_, Meta, _, _} = events(),
+            ?assertMatch(#{registered := true, transport := qmux}, Meta),
+            ?assertMatch({error, #{code := unimplemented}}, unary(Channel, ?UNKNOWN)),
+            {_, Unknown, _, _} = events(),
+            ?assertMatch(#{registered := false, transport := qmux}, Unknown),
+            ?assertMatch({error, #{code := invalid_argument}}, unary(Channel, <<"nope">>)),
+            {_, Malformed, _, _} = events(),
+            ?assertMatch(#{registered := false, transport := qmux}, Malformed),
+            no_more_events()
+        end)
+    end).
+
 telemetry_unknown() ->
     with_events(fun() ->
         with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
             ?assertMatch({error, #{code := unimplemented}}, unary(Channel, ?UNKNOWN)),
             {_, Meta, _, Status} = events(),
-            ?assertMatch(#{method := ?UNKNOWN, registered := false}, Meta),
+            ?assertMatch(#{method := ?UNKNOWN, registered := false, transport := quic}, Meta),
             ?assertMatch(#{code := unimplemented}, Status),
             no_more_events()
         end)
@@ -816,7 +837,7 @@ telemetry_unauthorized() ->
             #{channel := Channel}
         ) ->
             ?assertMatch({error, #{code := unauthenticated}}, unary(Channel, ?UNARY)),
-            {_, #{registered := true}, _, Status} = events(),
+            {_, #{registered := true, transport := quic}, _, Status} = events(),
             ?assertMatch(#{code := unauthenticated}, Status),
             no_more_events()
         end)
@@ -872,7 +893,13 @@ telemetry_malformed() ->
             ?assertMatch({error, #{code := invalid_argument}}, unary(Channel, <<"nope">>)),
             {_, Meta, _, Status} = events(),
             ?assertMatch(
-                #{method := <<"nope">>, service := <<>>, method_name := <<>>, registered := false},
+                #{
+                    method := <<"nope">>,
+                    service := <<>>,
+                    method_name := <<>>,
+                    registered := false,
+                    transport := quic
+                },
                 Meta
             ),
             ?assertMatch(#{code := invalid_argument}, Status),

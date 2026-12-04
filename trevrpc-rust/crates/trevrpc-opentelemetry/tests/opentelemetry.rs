@@ -16,8 +16,8 @@ use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::SubscriberExt as _;
 use trevrpc::client::CallOptions;
-use trevrpc::server::Server;
-use trevrpc::{Metadata, RpcRequest, Status};
+use trevrpc::server::{Interceptor as _, Metrics as _, RequestContext, RpcFinished, Server};
+use trevrpc::{Code, Metadata, RpcRequest, Status, TransportKind};
 use trevrpc_opentelemetry::{Interceptor, Metrics, propagate_with};
 
 #[macro_use]
@@ -392,5 +392,149 @@ async fn a_propagating_client_continues_its_trace_on_a_trusting_server() -> Test
         server_span.parent_span_id,
         client_span.span_context.span_id()
     );
+    Ok(())
+}
+
+/// The transports, with the `network.transport` each runs over.
+const TRANSPORTS: [(TransportKind, &str); 6] = [
+    (TransportKind::Quic, "quic"),
+    (TransportKind::Http3, "quic"),
+    (TransportKind::WebTransport, "quic"),
+    (TransportKind::Qmux, "tcp"),
+    (TransportKind::Http2, "tcp"),
+    (TransportKind::WebSocket, "tcp"),
+];
+
+/// A finished call of `SayHello` that succeeded over `transport`.
+fn finished(transport: Option<TransportKind>) -> RpcFinished {
+    RpcFinished {
+        service: "example.Greeter".to_owned(),
+        method: "SayHello".to_owned(),
+        request_body_len: 2,
+        response_body_len: 5,
+        code: Code::Ok,
+        elapsed: std::time::Duration::from_millis(1),
+        error: None,
+        registered: true,
+        transport,
+    }
+}
+
+/// The attributes `network.transport` and `trevrpc.transport` of `attributes`.
+fn transport_attributes(attributes: &[KeyValue]) -> (Option<String>, Option<String>) {
+    let find = |key: &str| {
+        attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == key)
+            .map(|attribute| attribute.value.to_string())
+    };
+    (find("network.transport"), find("trevrpc.transport"))
+}
+
+#[tokio::test]
+async fn metrics_carry_the_transport_of_the_call_when_it_is_known() -> TestResult {
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(PeriodicReader::builder(exporter.clone()).build())
+        .build();
+    let metrics = Metrics::new(&provider.meter("test"));
+    for (transport, _) in TRANSPORTS {
+        metrics.rpc_finished(&finished(Some(transport)));
+    }
+    metrics.rpc_finished(&finished(None));
+    provider.force_flush()?;
+
+    let collected = exporter.get_finished_metrics()?;
+    for name in [
+        "rpc.server.call.duration",
+        "rpc.server.request.size",
+        "rpc.server.response.size",
+    ] {
+        let mut seen = BTreeMap::new();
+        let metric = collected
+            .iter()
+            .flat_map(ResourceMetrics::scope_metrics)
+            .flat_map(ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == name)
+            .last()
+            .ok_or_else(|| format!("no metric {name}"))?;
+        let attributes: Vec<Vec<KeyValue>> = match metric.data() {
+            AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
+                .data_points()
+                .map(|point| point.attributes().cloned().collect())
+                .collect(),
+            AggregatedMetrics::U64(MetricData::Histogram(histogram)) => histogram
+                .data_points()
+                .map(|point| point.attributes().cloned().collect())
+                .collect(),
+            _ => return Err(format!("{name} is not a histogram").into()),
+        };
+        for attributes in &attributes {
+            let (network, trevrpc) = transport_attributes(attributes);
+            ensure_eq!(
+                network.is_some(),
+                trevrpc.is_some(),
+                "{name} has one of the transport attributes: {attributes:?}"
+            );
+            seen.insert(trevrpc, network);
+        }
+        let mut expected: BTreeMap<_, _> = TRANSPORTS
+            .into_iter()
+            .map(|(transport, network)| {
+                (
+                    Some(transport.as_str().to_owned()),
+                    Some(network.to_owned()),
+                )
+            })
+            .collect();
+        // A call that did not arrive over a transport has neither attribute.
+        expected.insert(None, None);
+        ensure_eq!(seen, expected, "{name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spans_carry_the_transport_of_the_call_when_it_is_known() -> TestResult {
+    let (exporter, _provider, _guard) = trace();
+    let interceptor = Interceptor::new();
+    let request = RpcRequest::new("/example.Greeter/SayHello");
+
+    for transport in TRANSPORTS
+        .into_iter()
+        .map(|(transport, _)| Some(transport))
+        .chain([None])
+    {
+        let mut context = RequestContext::new(&request, None);
+        if let Some(transport) = transport {
+            context = context.with_transport(transport);
+        }
+        let finish = interceptor
+            .intercept(&mut context)
+            .await?
+            .ok_or("the interceptor returned no finish function")?;
+        finish(&finished(transport));
+    }
+
+    let spans = exporter.get_finished_spans()?;
+    ensure_eq!(spans.len(), TRANSPORTS.len() + 1);
+    let mut seen = Vec::new();
+    for span in &spans {
+        seen.push((
+            attribute(span, "network.transport").map(ToString::to_string),
+            attribute(span, "trevrpc.transport").map(ToString::to_string),
+        ));
+    }
+    let mut expected: Vec<_> = TRANSPORTS
+        .into_iter()
+        .map(|(transport, network)| {
+            (
+                Some(network.to_owned()),
+                Some(transport.as_str().to_owned()),
+            )
+        })
+        .collect();
+    expected.push((None, None));
+    ensure_eq!(seen, expected);
     Ok(())
 }

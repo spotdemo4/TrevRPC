@@ -60,6 +60,9 @@ type callRecord struct {
 	requestBodyLen  int
 	responseBodyLen int
 	startedAt       time.Time
+	// transport is the transport of a call that failed before its request
+	// was read, which has no request to tell it.
+	transport TransportKind
 	// reported is set once the end of the call was reported, which happens
 	// once.
 	reported bool
@@ -78,7 +81,7 @@ func (c *callRecord) finish(outcome callOutcome) {
 		return
 	}
 	c.reported = true
-	c.runtime.recordFinished(RPCFinished{Service: c.service, Method: c.method, RequestBodyLen: c.requestBodyLen, ResponseBodyLen: c.responseBodyLen, Code: outcome.code, Err: outcome.err, Elapsed: time.Since(c.startedAt)}, c.request)
+	c.runtime.recordFinished(RPCFinished{Service: c.service, Method: c.method, RequestBodyLen: c.requestBodyLen, ResponseBodyLen: c.responseBodyLen, Code: outcome.code, Err: outcome.err, Elapsed: time.Since(c.startedAt), Transport: c.transport}, c.request)
 }
 
 // finishWritten reports the end of a call whose response ended with status,

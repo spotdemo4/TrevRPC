@@ -70,7 +70,7 @@ run(#{transport := Transport, id := Id, ref := Ref, router := Router, config := 
                 ok ->
                     lone_status(Status, Next, MaxFrame),
                     trevrpc_telemetry:rejected(
-                        Started, rejected_meta(Payload, Config, Peer), Status
+                        Started, rejected_meta(Payload, Config, Peer, TransportName), Status
                     );
                 cancelled ->
                     ok
@@ -151,14 +151,14 @@ request(Stream, Deadline, Config, Sets) ->
 
 %% The metadata of the events of a call whose REQUEST failed its checks:
 %% what it decodes to, if anything; none without telemetry.
-rejected_meta(_Payload, #{telemetry := false}, _Peer) ->
+rejected_meta(_Payload, #{telemetry := false}, _Peer, _Transport) ->
     undefined;
-rejected_meta(Payload, #{routes := Routes}, Peer) ->
+rejected_meta(Payload, #{routes := Routes}, Peer, Transport) ->
     case trevrpc_wire:decode_request(Payload) of
         {ok, #{method := Method, kind := Kind}} ->
-            trevrpc_telemetry:meta(Method, Kind, is_map_key(Method, Routes), Peer);
+            trevrpc_telemetry:meta(Method, Kind, is_map_key(Method, Routes), Peer, Transport);
         error ->
-            trevrpc_telemetry:meta(<<>>, undefined, false, Peer)
+            trevrpc_telemetry:meta(<<>>, undefined, false, Peer, Transport)
     end.
 
 %% Checks a REQUEST in the order the Go and Rust servers do, with their
@@ -298,7 +298,11 @@ admit(Checked, Stream, Router, Config) ->
         case Config of
             #{telemetry := true, routes := Routes} ->
                 trevrpc_telemetry:meta(
-                    Method, Kind, is_map_key(Method, Routes), maps:get(peer, Checked)
+                    Method,
+                    Kind,
+                    is_map_key(Method, Routes),
+                    maps:get(peer, Checked),
+                    maps:get(transport, Checked)
                 );
             #{telemetry := false} ->
                 undefined

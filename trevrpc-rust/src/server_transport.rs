@@ -257,7 +257,7 @@ where
                 Ok(admitted) => Some(admitted),
                 Err(status) => {
                     drop(stream_permit);
-                    server.record_rejected_request(&request, body.len(), &status);
+                    server.record_rejected_request(&request, body.len(), transport, &status);
                     reject_with_status(&server, &mut send, &mut recv, &request, budget, status)
                         .await;
                     return;
@@ -272,7 +272,7 @@ where
         );
         if server.refuses_optimistic(&request, &stream) {
             drop(stream_permit);
-            refuse(&server, &mut send, &request, body.len()).await;
+            refuse(&server, &mut send, &request, body.len(), transport).await;
             tokio::spawn(crate::request_pump::discard_request(recv));
             return;
         }
@@ -293,7 +293,7 @@ where
         let mut slots = StreamSlots::new(stream_permit);
         if !slots.acquire_request(request_limit.as_ref()) {
             let status = Status::unavailable("too many concurrent RPCs");
-            server.record_rejected_request(&request, request_body_len, &status);
+            server.record_rejected_request(&request, request_body_len, transport, &status);
             slots.release();
             reject_with_status(&server, &mut send, &mut recv, &request, budget, status).await;
             return;
@@ -326,7 +326,8 @@ where
             return;
         }
 
-        let completion = server.start_call(&request, request_body_len, &cancellation, false);
+        let completion =
+            server.start_call(&request, request_body_len, &cancellation, false, transport);
         let info = CallInfo {
             plain_compressed: budget.accept.plain_count(),
             remote_addr,
@@ -405,10 +406,10 @@ pub async fn reject_stream<W, R>(
         admitted: _,
         connection_metadata: _,
         remote_addr: _,
-        transport: _,
+        transport,
     } = incoming;
     let status = Status::unavailable("too many concurrent streams on connection");
-    server.record_rejected_request(&request, body.len(), &status);
+    server.record_rejected_request(&request, body.len(), transport, &status);
     reject_with_status(&server, &mut send, &mut recv, &request, budget, status).await;
 }
 
@@ -416,12 +417,17 @@ pub async fn reject_stream<W, R>(
 /// lone STATUS, after authorizing it but before anything else runs for it: the client replays it
 /// without stream compression. The caller then discards the request stream rather than stopping
 /// it, since Firefox fails the unread response, STATUS included, when the request side is stopped.
-async fn refuse<W>(server: &Server, send: &mut W, request: &RpcRequest, len: usize)
-where
+async fn refuse<W>(
+    server: &Server,
+    send: &mut W,
+    request: &RpcRequest,
+    len: usize,
+    transport: Option<TransportKind>,
+) where
     W: ResponseWriter,
 {
     let status = Status::refused_stream_compression();
-    server.record_rejected_request(request, len, &status);
+    server.record_rejected_request(request, len, transport, &status);
     if send
         .write_frames(&mut vec![ResponseFrame::Status(status)])
         .await
@@ -782,7 +788,7 @@ async fn handle_streaming_rpc<W, R>(
         remote_addr,
         transport,
     } = incoming;
-    let completion = server.start_call(&request, body.len(), &cancellation, true);
+    let completion = server.start_call(&request, body.len(), &cancellation, true, transport);
     let mut call = Call::new(send, slots, completion, cancellation.clone(), shutdown);
     // Calls whose requests may be stream-compressed get their ANSWER at dispatch, before any
     // request message is read, so the client learns it while it still streams. Other calls get
@@ -1064,17 +1070,19 @@ impl StreamSlots {
 }
 
 /// Answers a request that could not be read with its failure status, after giving back the
-/// stream slot.
+/// stream slot. The stream knows the `transport` it arrived over even though its request is bad,
+/// and the call is reported with it.
 pub async fn reject_unreadable<W>(
     server: &Server,
     stream_permit: &mut Permit,
     send: W,
+    transport: Option<TransportKind>,
     error: Error,
 ) where
     W: ResponseWriter,
 {
     let status = error.into_status();
-    server.record_pre_handler_failure(&status);
+    server.record_pre_handler_failure(transport, &status);
     stream_permit.release();
     write_status(send, status).await;
 }

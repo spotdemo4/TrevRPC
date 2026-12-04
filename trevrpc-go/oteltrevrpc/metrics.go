@@ -30,8 +30,10 @@ var sizeBuckets = []float64{0, 64, 256, 1 << 10, 4 << 10, 16 << 10, 64 << 10, 25
 // Each measurement has the attributes rpc.system.name ("trevrpc"),
 // rpc.method ("package.Service/Method", or "_OTHER" for a method the server
 // does not register, so clients cannot add attribute values) and
-// rpc.response.status_code (such as "NOT_FOUND"), and error.type, the status
-// code, when the code means the server failed (see Interceptor).
+// rpc.response.status_code (such as "NOT_FOUND"), error.type, the status
+// code, when the code means the server failed (see Interceptor), and the
+// transport attributes network.transport and trevrpc.transport (see
+// Interceptor) when the server knows the call's transport.
 //
 // Install it with Server.SetMetrics.
 type Metrics struct {
@@ -47,6 +49,7 @@ var _ trevrpc.Metrics = (*Metrics)(nil)
 type attributesKey struct {
 	service, method string
 	code            trevrpc.Code
+	transport       trevrpc.TransportKind
 }
 
 // NewMetrics returns Metrics that record with the meter provider of
@@ -89,7 +92,7 @@ func (m *Metrics) RPCFinished(event trevrpc.RPCFinished) {
 
 // attributeSet returns the attributes of the measurements of a call.
 func (m *Metrics) attributeSet(event trevrpc.RPCFinished) attribute.Set {
-	key := attributesKey{code: event.Code}
+	key := attributesKey{code: event.Code, transport: event.Transport}
 	if event.Registered {
 		key.service, key.method = event.Service, event.Method
 	}
@@ -108,6 +111,7 @@ func (m *Metrics) attributeSet(event trevrpc.RPCFinished) attribute.Set {
 	if serverError(event.Code) {
 		attributes = append(attributes, semconv.ErrorTypeKey.String(statusCode(event.Code)))
 	}
+	attributes = append(attributes, transportAttributes[event.Transport]...)
 	set, _ := m.attributes.LoadOrStore(key, attribute.NewSet(attributes...))
 	return set.(attribute.Set)
 }
