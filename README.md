@@ -319,8 +319,9 @@ const reply = await client.sayHello({ name: "TrevRPC" });
 
 ```kotlin
 // HTTP/3 through Cronet, falling back to HTTP/2.
-val engine = CronetEngine.Builder(context).enableQuic(true).build()
-val channel = CronetRpcChannel.create(engine, "https://example.com:50051", Executors.newSingleThreadExecutor())
+val origin = "https://example.com:50051"
+val engine = CronetEngine.Builder(context).enableQuic(true).addTrevRpcQuicHint(origin).build()
+val channel = CronetRpcChannel.create(engine, origin, Executors.newSingleThreadExecutor())
 
 val client = GreeterClient(channel, CallOptions(timeout = 5.seconds))
 val reply = client.sayHello(HelloRequest.newBuilder().setName("TrevRPC").build())

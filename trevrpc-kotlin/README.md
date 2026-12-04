@@ -38,9 +38,11 @@ protoc \
 Open a Cronet channel and call the generated client:
 
 ```kotlin
-val engine = CronetEngine.Builder(context).enableQuic(true).build()
+// The QUIC hint makes Cronet use HTTP/3 from the first call instead of HTTP/2 until it sees Alt-Svc.
+val origin = "https://rpc.example.com"
+val engine = CronetEngine.Builder(context).enableQuic(true).addTrevRpcQuicHint(origin).build()
 val executor = Executors.newSingleThreadExecutor()
-val channel = CronetRpcChannel.create(engine, "https://rpc.example.com", executor)
+val channel = CronetRpcChannel.create(engine, origin, executor)
 val client = GreeterClient(channel, CallOptions(timeout = 10.seconds))
 
 val reply = client.sayHello(HelloRequest.newBuilder().setName("TrevRPC").build())

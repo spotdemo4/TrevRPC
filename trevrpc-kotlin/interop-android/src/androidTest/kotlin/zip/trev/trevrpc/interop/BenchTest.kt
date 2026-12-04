@@ -19,6 +19,7 @@ import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.TrevRpcException
 import zip.trev.trevrpc.cronet.CronetRpcChannel
 import zip.trev.trevrpc.cronet.CronetTransportOptions
+import zip.trev.trevrpc.cronet.addTrevRpcQuicHint
 import zip.trev.trevrpc.interop.bench.BenchConfig
 import zip.trev.trevrpc.interop.bench.BenchException
 import zip.trev.trevrpc.interop.bench.SystemBenchClock
@@ -56,15 +57,15 @@ class BenchTest {
         val host = requireNotNull(arguments.getString("host")) { "the host argument is required" }
         val port = requireNotNull(arguments.getString("port")?.toIntOrNull()) { "the port argument is required" }
         val http3 = config.transport == "http3"
+        val origin = "https://$host:$port"
         val builder =
             CronetEngine
                 .Builder(InstrumentationRegistry.getInstrumentation().targetContext)
                 .enableQuic(http3)
                 .enableHttp2(true)
-        if (http3) builder.addQuicHint(host, port, port)
+        if (http3) builder.addTrevRpcQuicHint(origin)
         val engine = builder.build()
         val executor = Executors.newFixedThreadPool(2)
-        val origin = "https://$host:$port"
         val pad = Metadata.of(PAD_KEY to "x".repeat(config.metadataSize).encodeToByteArray())
         val connectionScope = config.metadataScope == "connection" && config.metadataSize > 0
         val callScope = config.metadataScope == "call" && config.metadataSize > 0

@@ -35,6 +35,7 @@ import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.TrevRpcException
 import zip.trev.trevrpc.cronet.CronetRpcChannel
 import zip.trev.trevrpc.cronet.CronetTransportOptions
+import zip.trev.trevrpc.cronet.addTrevRpcQuicHint
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -93,16 +94,16 @@ class EchoScenarioTest(
             // "http2" disables QUIC, as on a network that blocks UDP, so Cronet uses the server's
             // TCP listener; otherwise a QUIC hint makes it use HTTP/3 from the first request.
             val http3 = arguments.getString("transport", "http3") != "http2"
+            origin = "https://$host:$port"
             val builder =
                 CronetEngine
                     .Builder(InstrumentationRegistry.getInstrumentation().targetContext)
                     .enableQuic(http3)
             if (http3) {
-                builder.addQuicHint(host, port, port)
+                builder.addTrevRpcQuicHint(origin)
             }
             engine = builder.build()
             executor = Executors.newFixedThreadPool(2)
-            origin = "https://$host:$port"
             channel = newChannel()
         }
 

@@ -11,7 +11,6 @@ import org.chromium.net.UrlResponseInfo
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.Status
 import zip.trev.trevrpc.TrevRpcException
-import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -27,6 +26,9 @@ import kotlin.coroutines.CoroutineContext
  * exchanges settled logically, reached a terminal Cronet callback, returned from every provider call,
  * and drained their serialized callback queue; only then may the caller shut down the engine and
  * executor. A failed or timed-out close does not prove that either borrowed resource is quiescent.
+ *
+ * Build the engine with [addTrevRpcQuicHint] for the same origin, or Cronet uses HTTP/2 until a
+ * response's `Alt-Svc` tells it the server speaks HTTP/3.
  */
 object CronetRpcChannel {
     fun create(
@@ -38,7 +40,7 @@ object CronetRpcChannel {
     ): RpcChannel {
         val containedExecutor = DrainableSerialExecutor(callbackExecutor)
         return Http3RpcTransport(
-            CronetDuplexStreamFactory(engine, rpcUrl(origin), containedExecutor),
+            CronetDuplexStreamFactory(engine, CronetOrigin.parse(origin).rpcUrl, containedExecutor),
             options,
             coroutineContext,
             containedExecutor,
@@ -246,14 +248,4 @@ private class CronetCallback(
             if (::facade.isInitialized) runCatching { callback.onCallbackFailure(facade, error) }
         }
     }
-}
-
-private fun rpcUrl(origin: String): String {
-    val uri = URI(origin)
-    require(uri.scheme.equals("https", ignoreCase = true)) { "Cronet HTTP/3 origin must use https" }
-    require(uri.rawAuthority != null && uri.host != null) { "Cronet HTTP/3 origin must include a host" }
-    require(uri.rawUserInfo == null) { "Cronet HTTP/3 origin must not include user information" }
-    require(uri.rawQuery == null && uri.rawFragment == null) { "Cronet HTTP/3 origin must not include a query or fragment" }
-    require(uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") { "Cronet HTTP/3 origin must not include a path" }
-    return "https://${uri.rawAuthority}/trevrpc"
 }
