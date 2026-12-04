@@ -236,38 +236,42 @@ hashes_json(Current, Next) ->
 
 %%% A server that presents it
 
+%% The cases make handshakes, which take longer than eunit's default 5 s on
+%% a loaded machine, so each gets the 30 s of the other end-to-end tests.
 server_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun(Env) ->
         [
-            {"calls over native QUIC trust the PEM", fun() -> call_test(quic, Env) end},
-            {"calls over QMux over TLS trust the PEM", fun() -> call_test(tcp, Env) end},
-            {"each handshake presents the certificate of its time", fun() ->
-                rotation_test(Env)
-            end}
-        ] ++
-            [
-                {
-                    lists:flatten(io_lib:format("~s over ~s", [Name, Version])),
-                    fun() -> Test(Version, Env) end
-                }
-             || {Name, Test} <- [
-                    {"the hashes are published", fun published_test/2},
-                    {"the hashes path is claimed without a certificate", fun not_found_test/2},
-                    {"a fallback alone publishes the hashes", fun fallback_only_test/2},
-                    {"a fallback handler publishes the hashes", fun handler_test/2},
-                    {"a request for another name than the connection's gets 421",
-                        fun misdirected_test/2}
-                ],
-                Version <- [h3, h2, h1]
-            ] ++
-            [
-                {"it excludes other certificates", fun() -> exclusive_test(Env) end},
-                {"it must be running", fun() -> not_running_test(Env) end},
-                {"one that stopped fails handshakes, not the server", fun() ->
-                    stopped_test(Env)
-                end}
-            ]
+            {Name, {timeout, 30, Test}}
+         || {Name, Test} <- server_tests(Env)
+        ]
     end}.
+
+server_tests(Env) ->
+    [
+        {"calls over native QUIC trust the PEM", fun() -> call_test(quic, Env) end},
+        {"calls over QMux over TLS trust the PEM", fun() -> call_test(tcp, Env) end},
+        {"each handshake presents the certificate of its time", fun() -> rotation_test(Env) end}
+    ] ++
+        [
+            {
+                lists:flatten(io_lib:format("~s over ~s", [Name, Version])),
+                fun() -> Test(Version, Env) end
+            }
+         || {Name, Test} <- [
+                {"the hashes are published", fun published_test/2},
+                {"the hashes path is claimed without a certificate", fun not_found_test/2},
+                {"a fallback alone publishes the hashes", fun fallback_only_test/2},
+                {"a fallback handler publishes the hashes", fun handler_test/2},
+                {"a request for another name than the connection's gets 421",
+                    fun misdirected_test/2}
+            ],
+            Version <- [h3, h2, h1]
+        ] ++
+        [
+            {"it excludes other certificates", fun() -> exclusive_test(Env) end},
+            {"it must be running", fun() -> not_running_test(Env) end},
+            {"one that stopped fails handshakes, not the server", fun() -> stopped_test(Env) end}
+        ].
 
 setup() ->
     {ok, _} = application:ensure_all_started(trevrpc),

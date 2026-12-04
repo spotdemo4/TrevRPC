@@ -2117,24 +2117,27 @@ response_body_test(#{channel := Channel}) ->
         recv_all(Over)
     ).
 
-%% The client's own idle timeout, on a server without one, which the waits
-%% of recv/2 count towards together, 300 ms from either side of it; it
-%% cancels the call.
+%% The client's own idle timeout, on a server without one; it cancels the
+%% call. The waits of recv/2 since the last frame count towards it
+%% together: two waits that end 1.5 s before it time out, and a third
+%% shorter than the timeout reaches it, which it would not if each wait
+%% started the timeout again. Only the first two depend on timing: they
+%% fail only if they run 1.5 s late between them.
 client_idle_test(#{credentials := Credentials}) ->
     Server = start_server(Credentials, #{}),
     Channel = connect(Credentials, Server),
     register(trevrpc_e2e_parked, self()),
     try
-        {ok, Call} = trevrpc_client:bidi(Channel, ?PARK, #{stream_idle_timeout => 1500}),
+        {ok, Call} = trevrpc_client:bidi(Channel, ?PARK, #{stream_idle_timeout => 3000}),
         Handler =
             receive
                 {parked, Pid} -> Pid
             after 5000 -> error(not_parked)
             end,
         Monitor = monitor(process, Handler),
-        ?assertEqual(timeout, trevrpc_client:recv(Call, 600)),
-        ?assertEqual(timeout, trevrpc_client:recv(Call, 600)),
-        ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(Call, 600)),
+        ?assertEqual(timeout, trevrpc_client:recv(Call, 750)),
+        ?assertEqual(timeout, trevrpc_client:recv(Call, 750)),
+        ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(Call, 2900)),
         receive
             {'DOWN', Monitor, process, Handler, Reason} -> ?assertEqual(killed, Reason)
         after 5000 -> error(handler_alive)
