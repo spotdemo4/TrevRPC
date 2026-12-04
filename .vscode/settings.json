@@ -9,7 +9,6 @@
   "editor.semanticHighlighting.enabled": true,
 
   "explorer.fileNesting.patterns": {
-    ".envrc.project": ".envrc",
     "flake.nix": "flake.lock,treefmt.toml",
     "README.md": "*.md,LICENSE",
     "settings.gradle.kts": "build.gradle.kts,gradle.properties,gradle.lockfile,settings-gradle.lockfile",

@@ -13,7 +13,6 @@ nix develop
 with [direnv](https://direnv.net/):
 
 ```sh
-ln -s .envrc.project .envrc
 direnv allow
 ```
 

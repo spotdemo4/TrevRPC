@@ -5,7 +5,8 @@
       "name": "Set up new worktree",
       "command": "scripts/setup-worktree.sh \"$T3CODE_PROJECT_ROOT\"",
       "icon": "configure",
-      "runOnWorktreeCreate": true
+      "runOnWorktreeCreate": true,
+      "async": false
     }
   ]
 }
