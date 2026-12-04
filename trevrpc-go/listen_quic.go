@@ -96,6 +96,7 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 			draining.connectionMetadata = connectionMetadata
 			// Read per stream: the client may have migrated to a new address.
 			draining.peer = callPeer{peer.remoteAddr(), TransportQUIC}
+			draining.priorityStream = stream
 			return draining, stream.Context(), nil
 		},
 		close:               func(message string) { _ = conn.CloseWithError(0, message) },

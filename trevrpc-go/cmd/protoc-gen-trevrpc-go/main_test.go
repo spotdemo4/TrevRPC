@@ -710,15 +710,17 @@ type unreliableMethod struct {
 	compression         trevrpcpb.Compression
 	// input is the request message type, HelloRequest when empty.
 	input string
+	// priority is the method's priority option, nil for none.
+	priority *trevrpcpb.Priority
 }
 
 func (m unreliableMethod) options(t *testing.T) *descriptor.MethodOptions {
 	t.Helper()
-	if !m.requests && !m.responses && m.compression == trevrpcpb.Compression_COMPRESSION_UNSPECIFIED {
+	if !m.requests && !m.responses && m.compression == trevrpcpb.Compression_COMPRESSION_UNSPECIFIED && m.priority == nil {
 		return nil
 	}
 	options := &descriptor.MethodOptions{}
-	proto.SetExtension(options, trevrpcpb.E_Method, &trevrpcpb.MethodOptions{UnreliableRequests: m.requests, UnreliableResponses: m.responses, Compression: m.compression})
+	proto.SetExtension(options, trevrpcpb.E_Method, &trevrpcpb.MethodOptions{UnreliableRequests: m.requests, UnreliableResponses: m.responses, Compression: m.compression, Priority: m.priority})
 	return options
 }
 
@@ -782,6 +784,42 @@ func TestGeneratorEmitsPlainCompressionOptions(t *testing.T) {
 		if !strings.Contains(content, want) {
 			t.Errorf("generated content missing %q:\n%s", want, content)
 		}
+	}
+}
+
+func TestGeneratorEmitsPriorityOptions(t *testing.T) {
+	request := unreliableRequest(t, "example.test/hello/v1;hellov1",
+		unreliableMethod{name: "Bulk", clientStreaming: true, priority: &trevrpcpb.Priority{Urgency: proto.Uint32(6)}},
+		unreliableMethod{name: "Urgent", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(0), Incremental: true}},
+		unreliableMethod{name: "Feed", serverStreaming: true, priority: &trevrpcpb.Priority{Incremental: true}},
+		unreliableMethod{name: "Bare"},
+	)
+	response := generate(request)
+	if response.GetError() != "" {
+		t.Fatalf("generator returned error: %s", response.GetError())
+	}
+	content := response.File[0].GetContent()
+	for _, want := range []string{
+		"c.mergedCallOptions(options, trevrpc_go.WithPriority(6, false))...)",
+		"implementation.Bulk, trevrpc_go.RoutePriority(6, false), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Bulk\")))",
+		"c.mergedCallOptions(options, trevrpc_go.WithPriority(0, true))...)",
+		// An absent urgency is 3.
+		"c.mergedCallOptions(options, trevrpc_go.WithPriority(3, true))...)",
+		"implementation.Bare, trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Bare\")))",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("generated content missing %q:\n%s", want, content)
+		}
+	}
+	if got := strings.Count(content, "WithPriority("); got != 3 {
+		t.Errorf("generated %d WithPriority options, want 3", got)
+	}
+}
+
+func TestGeneratorRejectsUrgencyAboveSeven(t *testing.T) {
+	response := generate(unreliableRequest(t, "example.test/hello/v1;hellov1", unreliableMethod{name: "Call", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(8)}}))
+	if want := "hello.v1.Greeter.Call: priority urgency 8 is above 7"; response.GetError() != want {
+		t.Fatalf("error = %q, want %q", response.GetError(), want)
 	}
 }
 
@@ -857,7 +895,7 @@ func TestGeneratedUnreliableOptionsCompile(t *testing.T) {
 	runtimeRoot, root, relativeRoot, importPrefix := newInModuleFixture(t)
 	request := unreliableRequest(t, importPrefix+"/hello/v1;hellov1",
 		unreliableMethod{name: "Bidi", clientStreaming: true, serverStreaming: true, requests: true, responses: true, compression: stream},
-		unreliableMethod{name: "Upload", clientStreaming: true, requests: true},
+		unreliableMethod{name: "Upload", clientStreaming: true, requests: true, priority: &trevrpcpb.Priority{Urgency: proto.Uint32(6)}},
 		unreliableMethod{name: "Download", serverStreaming: true, responses: true, compression: stream},
 	)
 	response := generate(request)

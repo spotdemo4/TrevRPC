@@ -74,6 +74,16 @@ const goldenCases = {
     RpcRequest,
     { ...request, metadata: { "x-a": bytes("1") }, connectionMetadata: { id: 1 } },
   ],
+  "request.priority": [
+    FrameType.Request,
+    RpcRequest,
+    { ...request, kind: RpcKind.ServerStreaming, priority: { urgency: 6, incremental: true } },
+  ],
+  "request.priority_urgent": [
+    FrameType.Request,
+    RpcRequest,
+    { ...request, priority: { urgency: 0, incremental: false } },
+  ],
   "message.hi": [FrameType.Message, undefined, bytes("hi")],
   "message.empty": [FrameType.Message, undefined, new Uint8Array(0)],
   "headers.metadata": [FrameType.Headers, RpcHeaders, { metadata: { "x-a": bytes("1") } }],
@@ -194,6 +204,15 @@ test("golden payloads decode to their logical fields", async () => {
   assert.deepEqual(Object.keys(reference.connectionMetadata.metadata), []);
   assert.deepEqual(Object.keys(reference.metadata), ["x-a"]);
   assert.equal(decode("request.unary", RpcRequest).connectionMetadata, undefined);
+  assert.deepEqual(decode("request.priority", RpcRequest).priority, {
+    urgency: 6,
+    incremental: true,
+  });
+  assert.deepEqual(decode("request.priority_urgent", RpcRequest).priority, {
+    urgency: 0,
+    incremental: false,
+  });
+  assert.equal(decode("request.unary", RpcRequest).priority, undefined);
   assert.equal(decode("answer.connection_metadata", RpcAnswer).connectionMetadata, 1);
   assert.equal(decode("answer.empty", RpcAnswer).connectionMetadata, 0);
   assert.equal(decode("answer.empty", RpcAnswer).streamCompression, false);
@@ -337,8 +356,8 @@ test("request frames carry the request message in the same buffer", () => {
 });
 
 test("unknown request fields are ignored when decoding", () => {
-  // Fields 10 (varint) and 16 (bytes), which a later peer may send.
-  const payload = fromHex("0a062f7376632f6d" + "5001" + "820101" + "6d");
+  // Fields 11 (varint) and 16 (bytes), which a later peer may send.
+  const payload = fromHex("0a062f7376632f6d" + "5801" + "820101" + "6d");
   const decoded = decodeWireMessage(RpcRequest, payload);
   assert.equal(decoded.method, "/svc/m");
   assert.equal(hex(encodeWireMessage(RpcRequest, decoded)), "0a062f7376632f6d");

@@ -39,6 +39,14 @@ pub trait BodySink: Send + 'static {
     /// Resolves `Ok` when the peer stops reading the response, and with an error when the
     /// connection is lost first.
     fn stopped(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Whether the transport schedules the stream by [`BodySink::set_priority`].
+    fn prioritizes(&self) -> bool {
+        false
+    }
+
+    /// Gives the stream `priority`, for the data written after it.
+    fn set_priority(&mut self, _priority: crate::Priority) {}
 }
 
 /// The receive half of one HTTP request or `WebTransport` stream.
@@ -103,6 +111,14 @@ impl<S: BodySink> ResponseWriter for BodyWriter<S> {
 
     async fn finish(&mut self) -> Result<()> {
         self.sink.finish().await
+    }
+
+    fn prioritizes(&self) -> bool {
+        self.sink.prioritizes()
+    }
+
+    fn set_priority(&mut self, priority: crate::Priority) {
+        self.sink.set_priority(priority);
     }
 }
 

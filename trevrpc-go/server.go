@@ -45,6 +45,9 @@ type route struct {
 	// plainCompression says which directions may be compressed without a
 	// dictionary.
 	plainCompression PlainCompression
+	// priority is the method's default response priority, which applies to
+	// calls whose request carries none; nil for the transport's default.
+	priority *callPriority
 	// method is the descriptor of the route's method, nil for a route
 	// registered without one (see RouteMethodDescriptor).
 	method protoreflect.MethodDescriptor
@@ -483,7 +486,7 @@ func (s *Server) addUnaryRoute(method string, handler unaryHandler, typed typedR
 	validateRoute(method, handler != nil)
 	config := applyRouteOptions(options)
 	validateRouteMethod(method, RPCKindUnary, config.method)
-	s.routes[method] = route{kind: RPCKindUnary, unary: handler, plainCompression: config.plainCompression, method: config.method, request: typed.request, bindUnary: typed.bindUnary}
+	s.routes[method] = route{kind: RPCKindUnary, unary: handler, plainCompression: config.plainCompression, priority: config.priority, method: config.method, request: typed.request, bindUnary: typed.bindUnary}
 }
 
 // routeTypedStreaming registers a streaming route of Register*, whose handler
@@ -508,6 +511,7 @@ func (s *Server) addStreamingRoute(method string, kind RPCKind, handler streamin
 		unreliable:        config.unreliable.effective(kind),
 		streamCompression: config.streamCompression.effective(kind),
 		plainCompression:  config.plainCompression,
+		priority:          config.priority,
 		method:            config.method,
 		request:           typed.request,
 		bindStreaming:     typed.bindStreaming,

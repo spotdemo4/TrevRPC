@@ -170,6 +170,10 @@ impl MuxSendStream for QmuxSendStream {
     fn finish_stream(&mut self) -> Result<()> {
         self.stream.finish().map_err(Error::transport)
     }
+
+    fn set_priority(&mut self, priority: i32) {
+        self.stream.set_priority(priority);
+    }
 }
 
 /// The size from which a chunk is written on its own, so it is never copied. `qmux` makes every

@@ -96,6 +96,7 @@ function decodeRequest(reader) {
     dictionaryQuery: [],
     streamCompression: 0,
     connectionMetadata: undefined,
+    priority: undefined,
   };
   while (reader.more()) {
     const tag = reader.tag();
@@ -132,6 +133,9 @@ function decodeRequest(reader) {
           "connection_metadata",
         );
         break;
+      case 10:
+        request.priority = readPriority(reader, wireType, "priority");
+        break;
       default:
         reader.skip(tag);
     }
@@ -167,4 +171,25 @@ function readConnectionMetadata(reader, wireType, name) {
     }
   }
   return connection;
+}
+
+/**
+ * An RpcPriority message, `{ urgency, incremental }`: an absent urgency is 3, and urgencies above 7
+ * count as 7.
+ */
+function readPriority(reader, wireType, name) {
+  const nested = reader.nested(wireType, name);
+  const priority = { urgency: 3, incremental: false };
+  while (nested.more()) {
+    const tag = nested.tag();
+    const field = tag >>> 3;
+    if (field === 1) {
+      priority.urgency = Math.min(nested.uint32(tag & 7, `${name}.urgency`), 7);
+    } else if (field === 2) {
+      priority.incremental = nested.bool(tag & 7, `${name}.incremental`);
+    } else {
+      nested.skip(tag);
+    }
+  }
+  return priority;
 }

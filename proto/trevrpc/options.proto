@@ -28,9 +28,33 @@ message MethodOptions {
   // How the method's messages may be compressed without a dictionary.
   // Configured dictionaries apply to every method whatever this says.
   Compression compression = 5;
+  // The method's default priority, which a per-call option overrides. Unset,
+  // calls are scheduled as urgency 3, incremental.
+  Priority priority = 6;
 
   reserved 3, 4;
   reserved "compress_stream", "compress";
+}
+
+// Priority is how a method's calls rank against other calls on the same
+// connection, with the meaning of RFC 9218's urgency and incremental
+// parameters, set with
+//
+//   rpc Upload(stream Chunk) returns (UploadResult) {
+//     option (trevrpc.method) = {priority: {urgency: 6}};
+//   }
+//
+// The client schedules its request stream by it, and the server its response
+// stream. It is advisory: it orders data a sender has queued, and a peer may
+// ignore it.
+message Priority {
+  // From 0, most urgent, to 7, least urgent; unset means 3. Values above 7
+  // count as 7.
+  optional uint32 urgency = 1;
+  // The call's messages are useful as they arrive, so it shares bandwidth with
+  // the incremental calls of its urgency. A call that is not incremental is
+  // sent ahead of them, one call at a time.
+  bool incremental = 2;
 }
 
 // Compression is how a method's messages may be compressed with zstd beyond

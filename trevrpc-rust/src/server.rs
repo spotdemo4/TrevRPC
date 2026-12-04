@@ -22,13 +22,14 @@ use crate::datagram::{Announced, MessageCount};
 use crate::fallback::HttpFallback;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::http_admission::{normalize_origin, parse_origin};
+use crate::priority::ResponsePriority;
 use crate::response::ResponseMetadata;
 use crate::wire::{
     normalize_metadata_key, split_method_path, validate_metadata, validate_method_path,
 };
 use crate::{
-    BoxStream, Code, Error, Metadata, ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest,
-    Status, Unreliable,
+    BoxStream, Code, Error, Metadata, Priority, ResponseEnvelope, ResponseFrame, Result, RpcKind,
+    RpcRequest, Status, Unreliable,
 };
 
 pub use crate::TransportKind;
@@ -70,6 +71,7 @@ pub struct RouteOptions {
     compress_stream: CompressStream,
     compress: CompressMessages,
     method_options: Option<&'static [u8]>,
+    priority: Option<Priority>,
 }
 
 impl RouteOptions {
@@ -83,7 +85,22 @@ impl RouteOptions {
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
             method_options: None,
+            priority: None,
         }
+    }
+
+    /// Gives the route's responses `priority` on calls whose request carries none; see
+    /// [`Priority`]. Generated code passes the method's schema default.
+    #[must_use]
+    pub const fn with_priority(mut self, priority: Priority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Returns the priority of the route's responses on calls whose request carries none.
+    #[must_use]
+    pub const fn priority(&self) -> Option<Priority> {
+        self.priority
     }
 
     /// Gives the route the encoded `google.protobuf.MethodOptions` of its method, which
@@ -213,6 +230,9 @@ pub(crate) struct CallInfo {
     pub(crate) remote_addr: Option<SocketAddr>,
     /// The transport the call arrived over, `None` for a call that did not arrive over one.
     pub(crate) transport: Option<TransportKind>,
+    /// The priority of the call's response stream, `None` where the transport has no stream
+    /// priorities.
+    pub(crate) priority: Option<ResponsePriority>,
 }
 
 /// Returns `addr` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as plain IPv4, so that a
@@ -330,6 +350,10 @@ pub struct RequestContext {
     plain_compressed: MessageCount,
     remote_addr: Option<SocketAddr>,
     transport: Option<TransportKind>,
+    /// The priority the request carries.
+    request_priority: Option<Priority>,
+    /// The priority of the response stream, `None` where the transport has no stream priorities.
+    response_priority: Option<ResponsePriority>,
     /// The encoded options of the method, if its route was registered with them.
     method_options: Option<&'static [u8]>,
     /// The response metadata the handler sets, shared by every clone of the context.
@@ -350,6 +374,7 @@ impl RequestContext {
             Arc::from(request.method.as_str()),
             request.rpc_kind(),
             request.metadata.clone(),
+            request.priority(),
             deadline,
             CancellationToken::new(),
             CallInfo::default(),
@@ -357,10 +382,12 @@ impl RequestContext {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_parts(
         path: Arc<str>,
         kind: RpcKind,
         metadata: Metadata,
+        request_priority: Option<Priority>,
         deadline: Option<Instant>,
         cancellation: CancellationToken,
         info: CallInfo,
@@ -379,6 +406,8 @@ impl RequestContext {
             plain_compressed: info.plain_compressed,
             remote_addr: info.remote_addr,
             transport: info.transport,
+            request_priority,
+            response_priority: info.priority,
             method_options,
             response: ResponseMetadata::default(),
             extensions: http::Extensions::new(),
@@ -573,6 +602,26 @@ impl RequestContext {
     #[must_use]
     pub const fn transport(&self) -> Option<TransportKind> {
         self.transport
+    }
+
+    /// Returns the priority the client gave the call, or `None` when its request carries none.
+    #[must_use]
+    pub const fn request_priority(&self) -> Option<Priority> {
+        self.request_priority
+    }
+
+    /// Changes the priority of the call's response stream; see [`Priority`]. It starts as the
+    /// priority the request carries, or else the route's
+    /// [default](RouteOptions::with_priority), or else the transport's default. The change
+    /// applies to the response data written after it, so it matters to streaming responses, and
+    /// it may be made any number of times.
+    ///
+    /// It has no effect on transports without stream priorities: HTTP/1.1, HTTP/2, and contexts
+    /// made with [`RequestContext::new`].
+    pub fn set_priority(&self, priority: Priority) {
+        if let Some(response) = &self.response_priority {
+            response.set(priority);
+        }
     }
 
     #[must_use]
@@ -1924,6 +1973,16 @@ impl Server {
         }
     }
 
+    /// The priority of the responses of the route at `path` on calls whose request carries none.
+    pub(crate) fn route_priority(&self, path: &str) -> Option<Priority> {
+        match self.inner.routes.get(path) {
+            Some(Route::Unary { options, .. } | Route::Streaming { options, .. }) => {
+                options.priority()
+            }
+            None => None,
+        }
+    }
+
     /// The directions of the route at `path` that may be compressed without a dictionary, or none
     /// when there is no such route.
     pub(crate) fn route_compress(&self, path: &str) -> CompressMessages {
@@ -2074,11 +2133,13 @@ impl Server {
             ))));
         };
         let kind = request.rpc_kind();
+        let request_priority = request.priority();
         let metadata = request.metadata;
         let mut context = RequestContext::from_parts(
             completion.path(),
             kind,
             metadata,
+            request_priority,
             deadline,
             cancellation.clone(),
             info,
@@ -2215,11 +2276,13 @@ impl Server {
             return finish_with_status(completion, status);
         }
 
+        let request_priority = request.priority();
         let metadata = request.metadata;
         let mut context = RequestContext::from_parts(
             completion.path(),
             request_kind,
             metadata,
+            request_priority,
             deadline,
             cancellation.clone(),
             info,

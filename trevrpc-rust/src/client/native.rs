@@ -17,6 +17,7 @@ use crate::connection_metadata::{
 use crate::datagram::{ClientFlow, Demux, FlowSender, MergedResponses};
 use crate::framed::{self, ResponseReading};
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
+use crate::priority::PriorityOrder;
 use crate::response_state::UnaryResponse;
 use crate::{BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest};
 
@@ -45,6 +46,8 @@ pub struct NativeTransport<C> {
     optimism: Arc<Optimism>,
     /// The channel's connection metadata as this connection knows it, `None` without a channel.
     connection_metadata: Option<Arc<ClientConnectionMetadata>>,
+    /// Maps the priorities of the connection's calls onto its stream priorities.
+    order: Arc<PriorityOrder>,
 }
 
 /// Opens the replay of a refused optimistic call with the requests to send on it.
@@ -63,7 +66,22 @@ impl<C: MuxConnection> NativeTransport<C> {
             stream_budget: StreamBudget::new(DEFAULT_CLIENT_MEMORY),
             optimism: Arc::new(Optimism::default()),
             connection_metadata: None,
+            order: Arc::new(PriorityOrder::default()),
         }
+    }
+
+    /// Opens the stream of a call of `request` and gives it the request's priority. A request
+    /// without one leaves the stream at the transport's default, which ranks as
+    /// [`Priority::DEFAULT`](crate::Priority::DEFAULT).
+    async fn open_prioritized(
+        &self,
+        request: &RpcRequest,
+    ) -> Result<(C::SendStream, C::RecvStream)> {
+        let (mut send, recv) = self.connection.open_stream().await?;
+        if let Some(priority) = request.priority() {
+            send.set_priority(self.order.order(priority));
+        }
+        Ok((send, recv))
     }
 
     /// Gives the connection the dictionaries of `config`, which it negotiates afresh; `None`
@@ -237,7 +255,7 @@ impl<C: MuxConnection> NativeTransport<C> {
             request.datagram_flow = flow.flow;
         }
 
-        let (send, recv) = self.connection.open_stream().await?;
+        let (send, recv) = self.open_prioritized(&request).await?;
         let max_frame_size = self.max_frame_size;
         let (requests, responses) = match flow {
             Some(ClientFlow {
@@ -311,7 +329,7 @@ impl<C: MuxConnection> RpcTransport for NativeTransport<C> {
     ) -> Result<ResponseEnvelope<Bytes>> {
         let set = self.connection_metadata_set();
         let (negotiated, offered) = self.prepare(&mut request, &info, set.as_deref());
-        let (send, recv) = self.connection.open_stream().await?;
+        let (send, recv) = self.open_prioritized(&request).await?;
         let mut call = UnaryCall {
             send,
             recv,
@@ -542,4 +560,38 @@ async fn next_response<R: MuxRecvStream>(
     };
 
     Some((item, Response::Call(call)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NativeTransport;
+    use crate::framing::DEFAULT_MAX_FRAME_SIZE;
+    use crate::priority::PriorityOrder;
+    use crate::{Priority, RpcRequest};
+
+    /// A call's stream takes the transport priority of the request's priority, and a request
+    /// without one leaves it at the default.
+    #[tokio::test]
+    async fn a_call_stream_takes_the_request_priority() {
+        let (_client, _server, connection, _server_connection) = crate::test_io::quic_pair().await;
+        let transport = NativeTransport::new(connection, DEFAULT_MAX_FRAME_SIZE);
+        let expected = PriorityOrder::default();
+        for priority in [Priority::new(6, true), Priority::new(1, false)] {
+            let request = RpcRequest::new("/svc/m").with_priority(Some(priority));
+            let (send, _recv) = transport
+                .open_prioritized(&request)
+                .await
+                .expect("a stream");
+            assert_eq!(
+                send.stream.priority().ok(),
+                Some(expected.order(priority)),
+                "{priority:?}"
+            );
+        }
+        let (send, _recv) = transport
+            .open_prioritized(&RpcRequest::new("/svc/m"))
+            .await
+            .expect("a stream");
+        assert_eq!(send.stream.priority().ok(), Some(0));
+    }
 }

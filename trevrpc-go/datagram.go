@@ -77,6 +77,7 @@ type routeConfig struct {
 	unreliable        Unreliable
 	streamCompression StreamCompression
 	plainCompression  PlainCompression
+	priority          *callPriority
 	method            protoreflect.MethodDescriptor
 }
 

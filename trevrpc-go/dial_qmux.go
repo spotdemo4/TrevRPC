@@ -109,5 +109,6 @@ func (o qmuxOpener) openStream(ctx context.Context) (clientStream, error) {
 
 type qmuxClientStream struct{ *qmux.Stream }
 
-func (s qmuxClientStream) cancelRead()  { s.CancelRead(streamErrorCancelled) }
-func (s qmuxClientStream) cancelWrite() { s.CancelWrite(streamErrorCancelled) }
+func (s qmuxClientStream) cancelRead()                       { s.CancelRead(streamErrorCancelled) }
+func (s qmuxClientStream) cancelWrite()                      { s.CancelWrite(streamErrorCancelled) }
+func (s qmuxClientStream) setPriority(priority callPriority) { setStreamPriority(s.Stream, priority) }

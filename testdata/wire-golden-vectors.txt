@@ -35,6 +35,11 @@
 #   request.connection_metadata_reference
 #                          RpcRequest{method:"/svc/m", metadata:{"x-a":"1"},
 #                          connection_metadata:{id:1}}
+#   request.priority       RpcRequest{method:"/svc/m", kind:2,
+#                          priority:{urgency:6, incremental:true}}
+#   request.priority_urgent
+#                          RpcRequest{method:"/svc/m", priority:{urgency:0}}; a sender
+#                          writes urgency even when it is zero
 #   message.hi             MESSAGE "hi"
 #   message.empty          MESSAGE with an empty payload
 #   headers.metadata       RpcHeaders{metadata:{"x-a":"1"}}
@@ -79,6 +84,12 @@ request.connection_metadata_offer.frame = 01210a062f7376632f6d4a17080112130a0d61
 
 request.connection_metadata_reference.payload = 0a062f7376632f6d12080a03782d611201314a020801
 request.connection_metadata_reference.frame = 01160a062f7376632f6d12080a03782d611201314a020801
+
+request.priority.payload = 0a062f7376632f6d1802520408061001
+request.priority.frame = 01100a062f7376632f6d1802520408061001
+
+request.priority_urgent.payload = 0a062f7376632f6d52020800
+request.priority_urgent.frame = 010c0a062f7376632f6d52020800
 
 message.hi.payload = 6869
 message.hi.frame = 00026869

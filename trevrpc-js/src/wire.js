@@ -37,9 +37,10 @@ const SharedWriterMax = 64 * 1024;
 
 /**
  * Encodes the REQUEST payload: `{ method, metadata, kind, timeoutNanos, datagramFlow,
- * acceptDictionaries, dictionaryQuery, streamCompression, connectionMetadata }`. 64-bit fields
- * encode from a bigint, a number or a decimal string; `connectionMetadata` is `{ id, metadata }`,
- * or undefined when absent.
+ * acceptDictionaries, dictionaryQuery, streamCompression, connectionMetadata, priority }`. 64-bit
+ * fields encode from a bigint, a number or a decimal string; `connectionMetadata` is
+ * `{ id, metadata }`, and `priority` `{ urgency, incremental }` with urgency from 0 to 7, each
+ * undefined when absent.
  */
 export const RpcRequest = Object.freeze({
   name: "RpcRequest",
@@ -88,6 +89,16 @@ function writeRequest(writer, request) {
     writer.tag(9, WireType.LengthDelimited).fork();
     writeUint32(writer, 1, connection.id);
     writeMetadata(writer, 2, connection.metadata);
+    writer.join();
+  }
+  const priority = request.priority;
+  if (priority != null) {
+    // A sender writes the urgency even when it is zero, which proto3 would leave out.
+    writer.tag(10, WireType.LengthDelimited).fork();
+    writer.tag(1, WireType.Varint).uint32(priority.urgency);
+    if (priority.incremental) {
+      writer.tag(2, WireType.Varint).bool(true);
+    }
     writer.join();
   }
 }

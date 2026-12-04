@@ -235,8 +235,31 @@ func validateMethodOptions(service *protogen.Service) error {
 		if options.GetUnreliableResponses() && !method.Desc.IsStreamingServer() {
 			return fmt.Errorf("%s: unreliable_responses requires a server-streaming or bidirectional method", method.Desc.FullName())
 		}
+		if urgency := options.GetPriority().GetUrgency(); urgency > maxUrgency {
+			return fmt.Errorf("%s: priority urgency %d is above %d", method.Desc.FullName(), urgency, maxUrgency)
+		}
 	}
 	return nil
+}
+
+// maxUrgency is the least urgent priority urgency.
+const maxUrgency = 7
+
+// defaultUrgency is the urgency of a priority that sets none.
+const defaultUrgency = 3
+
+// priorityArguments returns the urgency and incremental arguments of the
+// method's priority, or "" when the method sets none.
+func priorityArguments(method *protogen.Method) string {
+	priority := methodOptions(method).GetPriority()
+	if priority == nil {
+		return ""
+	}
+	urgency := uint32(defaultUrgency)
+	if priority.Urgency != nil {
+		urgency = priority.GetUrgency()
+	}
+	return fmt.Sprintf("%d, %t", urgency, priority.GetIncremental())
 }
 
 // unreliableLiteral returns the Go expression of the Unreliable value of
@@ -329,6 +352,9 @@ func (g fileGenerator) schemaCallOptions(method *protogen.Method) []string {
 	if plain := g.plainCompressionLiteral(method); plain != "" {
 		options = append(options, g.runtime("WithPlainCompression")+"("+plain+")")
 	}
+	if priority := priorityArguments(method); priority != "" {
+		options = append(options, g.runtime("WithPriority")+"("+priority+")")
+	}
 	return options
 }
 
@@ -346,6 +372,9 @@ func (g fileGenerator) schemaRouteOptions(method *protogen.Method, methods strin
 	}
 	if plain := g.plainCompressionLiteral(method); plain != "" {
 		options = append(options, g.runtime("RoutePlainCompression")+"("+plain+")")
+	}
+	if priority := priorityArguments(method); priority != "" {
+		options = append(options, g.runtime("RoutePriority")+"("+priority+")")
 	}
 	return append(options, g.runtime("RouteMethodDescriptor")+"("+methods+".ByName("+quoted(string(method.Desc.Name()))+"))")
 }

@@ -59,6 +59,15 @@ class WireCodecTest {
                             connectionMetadata = ConnectionMetadata(1u),
                         ),
                     ),
+                "request.priority" to
+                    requestEntry(
+                        RpcRequest(
+                            "/svc/m",
+                            kindValue = RpcKind.SERVER_STREAMING.value,
+                            priority = Priority(6, incremental = true),
+                        ),
+                    ),
+                "request.priority_urgent" to requestEntry(RpcRequest("/svc/m", priority = Priority(0))),
                 "headers.metadata" to headersEntry(RpcHeaders(Metadata.of("x-a" to "1".encodeToByteArray()))),
                 "headers.empty" to headersEntry(RpcHeaders()),
                 "answer.connection_metadata" to answerEntry(RpcAnswer(connectionMetadataId = 1u)),
@@ -251,7 +260,7 @@ class WireCodecTest {
 
     @Test
     fun `codec skips unknown fields and preserves unknown kinds`() {
-        val request = WireCodec.decodeRequest(byteArrayOf(0x18, 0x63, 0x50, 0x01, 0x60, 0x07, 0x5a, 0x01, 0x7a))
+        val request = WireCodec.decodeRequest(byteArrayOf(0x18, 0x63, 0x58, 0x01, 0x60, 0x07, 0x5a, 0x01, 0x7a))
         assertEquals(99, request.kindValue)
         assertNull(request.kind)
         assertEquals("", request.method)
@@ -259,6 +268,21 @@ class WireCodecTest {
 
         val negativeKind = RpcRequest("/svc/method", kindValue = -1)
         assertEquals(-1, WireCodec.decodeRequest(WireCodec.encode(negativeKind)).kindValue)
+    }
+
+    @Test
+    fun `a received priority reads absent urgency as three, clamps, merges and skips unknown fields`() {
+        fun decode(vararg fields: Int): Priority? {
+            val inner = fields.map { it.toByte() }.toByteArray()
+            return WireCodec.decodeRequest(byteArrayOf(0x52, inner.size.toByte()) + inner).priority
+        }
+        assertNull(WireCodec.decodeRequest(byteArrayOf()).priority)
+        assertEquals(Priority(3), decode())
+        assertEquals(Priority(3, incremental = true), decode(0x10, 0x01))
+        assertEquals(Priority(7), decode(0x08, 0xc8, 0x01))
+        assertEquals(Priority(5), decode(0x4a, 0x01, 0x78, 0x08, 0x05))
+        val merged = WireCodec.decodeRequest(byteArrayOf(0x52, 0x02, 0x08, 0x06, 0x52, 0x02, 0x10, 0x01))
+        assertEquals(Priority(6, incremental = true), merged.priority)
     }
 
     @Test

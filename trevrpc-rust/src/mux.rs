@@ -62,6 +62,11 @@ pub trait MuxSendStream: FrameWrite + Send + 'static {
 
     /// Ends the stream cleanly (FIN).
     fn finish_stream(&mut self) -> Result<()>;
+
+    /// Sets the stream's priority, sent highest first, as a
+    /// [`PriorityOrder`](crate::priority::PriorityOrder) maps call priorities. It applies to the
+    /// data not yet sent.
+    fn set_priority(&mut self, priority: i32);
 }
 
 /// The receiving half of a multiplexed stream.

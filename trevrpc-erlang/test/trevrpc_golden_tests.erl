@@ -32,6 +32,14 @@ logical() ->
                 metadata => #{<<"x-a">> => <<"1">>},
                 connection_metadata => #{id => 1}
             }},
+        <<"request.priority">> =>
+            {request, #{
+                method => ?METHOD,
+                kind => server_streaming,
+                priority => #{urgency => 6, incremental => true}
+            }},
+        <<"request.priority_urgent">> =>
+            {request, #{method => ?METHOD, priority => #{urgency => 0, incremental => false}}},
         <<"headers.metadata">> => {headers, #{metadata => #{<<"x-a">> => <<"1">>}}},
         <<"headers.empty">> => {headers, #{}},
         <<"answer.connection_metadata">> => {answer, #{connection_metadata => 1}},
@@ -159,7 +167,8 @@ full(request, Value) ->
         accept_dictionaries => [],
         dictionary_query => [],
         stream_compression => none,
-        connection_metadata => undefined
+        connection_metadata => undefined,
+        priority => undefined
     },
     Request = maps:merge(Defaults, Value),
     Request#{

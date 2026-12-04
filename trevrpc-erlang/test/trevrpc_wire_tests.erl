@@ -333,6 +333,45 @@ request_empty_connection_metadata_is_present_test() ->
         trevrpc_wire:decode_request(Bin)
     ).
 
+request_priority_defaults_and_clamps_test() ->
+    Decode = fun(Fields) ->
+        {ok, #{priority := Priority}} = trevrpc_wire:decode_request(
+            request([<<16#0a, 2, "/a">>, trevrpc_pb:bytes_field(10, Fields)])
+        ),
+        Priority
+    end,
+    ?assertEqual(#{urgency => 3, incremental => false}, Decode([])),
+    ?assertEqual(
+        #{urgency => 3, incremental => true}, Decode(trevrpc_pb:varint_field(2, 1))
+    ),
+    ?assertEqual(
+        #{urgency => 7, incremental => false}, Decode(trevrpc_pb:varint_field(1, 200))
+    ),
+    %% Unknown fields are skipped.
+    ?assertEqual(
+        #{urgency => 5, incremental => false},
+        Decode([trevrpc_pb:bytes_field(9, <<"x">>), trevrpc_pb:varint_field(1, 5)])
+    ),
+    ?assertMatch({ok, #{priority := undefined}}, trevrpc_wire:decode_request(<<16#0a, 2, "/a">>)).
+
+request_merges_priority_test() ->
+    Bin = request([
+        <<16#0a, 2, "/a">>,
+        trevrpc_pb:bytes_field(10, trevrpc_pb:varint_field(1, 6)),
+        trevrpc_pb:bytes_field(10, trevrpc_pb:varint_field(2, 1))
+    ]),
+    ?assertMatch(
+        {ok, #{priority := #{urgency := 6, incremental := true}}}, trevrpc_wire:decode_request(Bin)
+    ).
+
+request_priority_writes_zero_urgency_test() ->
+    Bin = iolist_to_binary(
+        trevrpc_wire:encode_request(#{
+            method => <<"/a">>, priority => #{urgency => 0, incremental => false}
+        })
+    ),
+    ?assertEqual(<<16#0a, 2, "/a", 16#52, 2, 16#08, 0>>, Bin).
+
 request_rejects_invalid_utf8_test() ->
     ?assertEqual(error, trevrpc_wire:decode_request(<<16#0a, 1, 16#FF>>)),
     %% A metadata key must be UTF-8 too; values are bytes.

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from protobuf import DescFile
 
 
-_MethodOptionsFields: TypeAlias = Literal["unreliable_requests", "unreliable_responses", "compression"]
+_MethodOptionsFields: TypeAlias = Literal["unreliable_requests", "unreliable_responses", "compression", "priority"]
 
 class MethodOptions(Message[_MethodOptionsFields]):
     """
@@ -57,9 +57,16 @@ class MethodOptions(Message[_MethodOptionsFields]):
             ```proto
             trevrpc.Compression compression = 5;
             ```
+        priority:
+            The method's default priority, which a per-call option overrides. Unset,
+            calls are scheduled as urgency 3, incremental.
+
+            ```proto
+            optional trevrpc.Priority priority = 6;
+            ```
     """
 
-    __slots__ = ("unreliable_requests", "unreliable_responses", "compression")
+    __slots__ = ("unreliable_requests", "unreliable_responses", "compression", "priority")
 
     if TYPE_CHECKING:
 
@@ -69,12 +76,67 @@ class MethodOptions(Message[_MethodOptionsFields]):
             unreliable_requests: bool = False,
             unreliable_responses: bool = False,
             compression: Compression | None = None,
+            priority: Priority | None = None,
         ) -> None:
             pass
 
         unreliable_requests: bool
         unreliable_responses: bool
         compression: Compression
+        priority: Priority | None
+
+_PriorityFields: TypeAlias = Literal["urgency", "incremental"]
+
+class Priority(Message[_PriorityFields]):
+    """
+    Priority is how a method's calls rank against other calls on the same
+    connection, with the meaning of RFC 9218's urgency and incremental
+    parameters, set with
+
+      rpc Upload(stream Chunk) returns (UploadResult) {
+        option (trevrpc.method) = {priority: {urgency: 6}};
+      }
+
+    The client schedules its request stream by it, and the server its response
+    stream. It is advisory: it orders data a sender has queued, and a peer may
+    ignore it.
+
+    ```proto
+    message trevrpc.Priority
+    ```
+
+    Attributes:
+        urgency:
+            From 0, most urgent, to 7, least urgent; unset means 3. Values above 7
+            count as 7.
+
+            ```proto
+            optional uint32 urgency = 1;
+            ```
+        incremental:
+            The call's messages are useful as they arrive, so it shares bandwidth with
+            the incremental calls of its urgency. A call that is not incremental is
+            sent ahead of them, one call at a time.
+
+            ```proto
+            bool incremental = 2;
+            ```
+    """
+
+    __slots__ = ("urgency", "incremental")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            urgency: int | None = None,
+            incremental: bool = False,
+        ) -> None:
+            pass
+
+        urgency: int
+        incremental: bool
 
 class Compression(Enum):
     """
@@ -136,12 +198,13 @@ extend google.protobuf.MethodOptions { optional trevrpc.MethodOptions method = 5
 
 
 _DESC = file_desc(
-    b'\n\x15trevrpc/options.proto\x12\x07trevrpc\x1a google/protobuf/descriptor.proto"\xd2\x01\n\rMethodOptions\x12/\n\x13unreliable_requests\x18\x01 \x01(\x08R\x12unreliableRequests\x121\n\x14unreliable_responses\x18\x02 \x01(\x08R\x13unreliableResponses\x126\n\x0bcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\x0bcompressionJ\x04\x08\x03\x10\x04J\x04\x08\x04\x10\x05R\x0fcompress_streamR\x08compress*[\n\x0bCompression\x12\x1b\n\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n\x12COMPRESSION_STREAM\x10\x02:P\n\x06method\x18\x87\xc7\x03 \x01(\x0b2\x16.trevrpc.MethodOptions\x12\x1e.google.protobuf.MethodOptionsR\x06methodB_\n\x18zip.trev.trevrpc.optionsB\x0cOptionsProtoP\x01Z3trev.zip/llc/trevrpc/trevrpc-go/trevrpcpb;trevrpcpbb\x06proto3',
+    b'\n\x15trevrpc/options.proto\x12\x07trevrpc\x1a google/protobuf/descriptor.proto"\x81\x02\n\rMethodOptions\x12/\n\x13unreliable_requests\x18\x01 \x01(\x08R\x12unreliableRequests\x121\n\x14unreliable_responses\x18\x02 \x01(\x08R\x13unreliableResponses\x126\n\x0bcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\x0bcompression\x12-\n\x08priority\x18\x06 \x01(\x0b2\x11.trevrpc.PriorityR\x08priorityJ\x04\x08\x03\x10\x04J\x04\x08\x04\x10\x05R\x0fcompress_streamR\x08compress"W\n\x08Priority\x12\x1d\n\x07urgency\x18\x01 \x01(\rH\x00R\x07urgency\x88\x01\x01\x12 \n\x0bincremental\x18\x02 \x01(\x08R\x0bincrementalB\n\n\x08_urgency*[\n\x0bCompression\x12\x1b\n\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n\x12COMPRESSION_STREAM\x10\x02:P\n\x06method\x18\x87\xc7\x03 \x01(\x0b2\x16.trevrpc.MethodOptions\x12\x1e.google.protobuf.MethodOptionsR\x06methodB_\n\x18zip.trev.trevrpc.optionsB\x0cOptionsProtoP\x01Z3trev.zip/llc/trevrpc/trevrpc-go/trevrpcpb;trevrpcpbb\x06proto3',
     [
         descriptor_pb.desc(),
     ],
     {
         "MethodOptions": MethodOptions,
+        "Priority": Priority,
         "Compression": Compression,
         "method": ext_method,
     },

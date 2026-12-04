@@ -1,0 +1,276 @@
+//! Call priority: how a call ranks against the other calls on its connection.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+use crate::wire::RpcPriority;
+
+/// How a call ranks against the other calls on its connection, with the meaning of RFC 9218's
+/// urgency and incremental parameters.
+///
+/// Urgency runs from 0, most urgent, to 7, least urgent. At one urgency, calls that are not
+/// incremental go one at a time, in the order they were prioritised, ahead of the incremental
+/// calls, which share what is left in turns. A call without a priority ranks as
+/// [`Priority::DEFAULT`], urgency 3, incremental.
+///
+/// The client schedules its request stream by a call's priority and the server its response
+/// stream; a handler can change its side with
+/// [`RequestContext::set_priority`](crate::server::RequestContext::set_priority). Priority is
+/// advisory: it orders the data a sender has queued, and never holds data back while the
+/// connection has room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Priority {
+    urgency: u8,
+    incremental: bool,
+}
+
+impl Priority {
+    /// The priority of a call that sets none: urgency 3, incremental.
+    pub const DEFAULT: Self = Self {
+        urgency: 3,
+        incremental: true,
+    };
+    /// The least urgent urgency. Larger values count as it.
+    pub const MAX_URGENCY: u8 = 7;
+
+    /// A priority of `urgency`, clamped to [`Priority::MAX_URGENCY`], that is `incremental` or
+    /// not.
+    #[must_use]
+    pub const fn new(urgency: u8, incremental: bool) -> Self {
+        let urgency = if urgency > Self::MAX_URGENCY {
+            Self::MAX_URGENCY
+        } else {
+            urgency
+        };
+        Self {
+            urgency,
+            incremental,
+        }
+    }
+
+    /// From 0, most urgent, to 7, least urgent.
+    #[must_use]
+    pub const fn urgency(self) -> u8 {
+        self.urgency
+    }
+
+    /// Whether the call shares bandwidth with the other incremental calls of its urgency.
+    #[must_use]
+    pub const fn incremental(self) -> bool {
+        self.incremental
+    }
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl From<RpcPriority> for Priority {
+    /// Reads a received priority: an absent urgency is 3, and urgencies above 7 count as 7.
+    fn from(wire: RpcPriority) -> Self {
+        let urgency = wire.urgency.map_or(Self::DEFAULT.urgency, |urgency| {
+            u8::try_from(urgency).unwrap_or(u8::MAX)
+        });
+        Self::new(urgency, wire.incremental)
+    }
+}
+
+impl From<Priority> for RpcPriority {
+    /// The priority as a sender writes it: urgency always, even when it is 3.
+    fn from(priority: Priority) -> Self {
+        Self {
+            urgency: Some(u32::from(priority.urgency)),
+            incremental: priority.incremental,
+        }
+    }
+}
+
+/// The width of one urgency's band of transport priorities.
+const BAND: i32 = 1 << 24;
+/// How many non-incremental calls a band orders before its sequence wraps.
+const SPAN: u32 = BAND.unsigned_abs() - 1;
+
+/// Maps call priorities onto a transport whose stream priority is one `i32`, sent highest first,
+/// such as quinn and the qmux crate, which round-robin streams of equal priority. One per
+/// connection and side.
+///
+/// An urgency is a band of `2^24` priorities, with urgency 3 at 0, the transports' default, so
+/// that a stream left alone ranks as [`Priority::DEFAULT`]. Incremental calls take the bottom of
+/// their band and share it. Each non-incremental call takes a priority above it that decreases
+/// with every non-incremental call the connection prioritises, so they go one at a time in that
+/// order; the sequence wraps after `2^24 - 1` of them.
+#[derive(Debug, Default)]
+pub(crate) struct PriorityOrder {
+    sequence: AtomicU32,
+}
+
+impl PriorityOrder {
+    /// The transport priority of a stream of priority `priority`.
+    pub(crate) fn order(&self, priority: Priority) -> i32 {
+        // The urgency is at most 7, so the band is from -4 to 3 bands: none of this overflows.
+        let band = i32::from(Priority::DEFAULT.urgency)
+            .wrapping_sub(i32::from(priority.urgency))
+            .wrapping_mul(BAND);
+        if priority.incremental {
+            return band;
+        }
+        let n = self
+            .sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_rem(SPAN)
+            .unwrap_or(0);
+        // n < SPAN, so the call takes from 1 to SPAN above its band's bottom.
+        band.wrapping_add(i32::try_from(SPAN.wrapping_sub(n)).unwrap_or(1))
+    }
+}
+
+/// The priority of a call's response, shared by the handler's context, which may change it, and
+/// the call, which gives it to the response stream before each write.
+#[derive(Clone, Debug)]
+pub(crate) struct ResponsePriority(Arc<AtomicU8>);
+
+/// A [`ResponsePriority`] with no priority, which leaves the stream at the transport's default.
+const UNSET: u8 = 0;
+
+impl ResponsePriority {
+    /// A response priority starting at `initial`, or at the transport's default.
+    pub(crate) fn new(initial: Option<Priority>) -> Self {
+        Self(Arc::new(AtomicU8::new(initial.map_or(UNSET, encode))))
+    }
+
+    /// Changes the priority.
+    pub(crate) fn set(&self, priority: Priority) {
+        self.0.store(encode(priority), Ordering::Relaxed);
+    }
+
+    /// The priority if it differs from `applied`, the encoded priority the stream was last given,
+    /// which it updates. A starting priority is a change from [`ResponsePriority::unapplied`].
+    pub(crate) fn changed(&self, applied: &mut u8) -> Option<Priority> {
+        let current = self.0.load(Ordering::Relaxed);
+        if current == *applied {
+            return None;
+        }
+        *applied = current;
+        decode(current)
+    }
+
+    /// What a stream that was given no priority has applied.
+    pub(crate) const fn unapplied() -> u8 {
+        UNSET
+    }
+}
+
+/// Encodes a priority in a byte that is never [`UNSET`].
+fn encode(priority: Priority) -> u8 {
+    0x80 | priority.urgency << 1 | u8::from(priority.incremental)
+}
+
+fn decode(encoded: u8) -> Option<Priority> {
+    (encoded != UNSET).then(|| Priority::new((encoded >> 1) & 0x7, encoded & 1 == 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_response_priority_reports_each_change_once() {
+        let mut applied = ResponsePriority::unapplied();
+        let unset = ResponsePriority::new(None);
+        assert_eq!(unset.changed(&mut applied), None);
+
+        let priority = ResponsePriority::new(Some(Priority::new(6, false)));
+        assert_eq!(
+            priority.changed(&mut applied),
+            Some(Priority::new(6, false))
+        );
+        assert_eq!(priority.changed(&mut applied), None);
+        priority.set(Priority::new(6, false));
+        assert_eq!(
+            priority.changed(&mut applied),
+            None,
+            "the same priority again"
+        );
+        priority.set(Priority::new(0, true));
+        assert_eq!(priority.changed(&mut applied), Some(Priority::new(0, true)));
+        for urgency in 0..=Priority::MAX_URGENCY {
+            for incremental in [false, true] {
+                let p = Priority::new(urgency, incremental);
+                assert_eq!(decode(encode(p)), Some(p));
+            }
+        }
+    }
+
+    #[test]
+    fn new_clamps_the_urgency() {
+        assert_eq!(Priority::new(9, true), Priority::new(7, true));
+        assert_eq!(Priority::new(0, false).urgency(), 0);
+    }
+
+    #[test]
+    fn a_received_priority_reads_absent_urgency_as_three_and_clamps() {
+        let read = |urgency, incremental| {
+            Priority::from(RpcPriority {
+                urgency,
+                incremental,
+            })
+        };
+        assert_eq!(read(None, false), Priority::new(3, false));
+        assert_eq!(read(None, true), Priority::DEFAULT);
+        assert_eq!(read(Some(0), false), Priority::new(0, false));
+        assert_eq!(read(Some(200), true), Priority::new(7, true));
+        assert_eq!(read(Some(u32::MAX), false), Priority::new(7, false));
+    }
+
+    #[test]
+    fn a_sent_priority_always_carries_its_urgency() {
+        assert_eq!(
+            RpcPriority::from(Priority::DEFAULT),
+            RpcPriority {
+                urgency: Some(3),
+                incremental: true
+            }
+        );
+    }
+
+    #[test]
+    fn the_default_priority_is_the_transport_default() {
+        assert_eq!(PriorityOrder::default().order(Priority::DEFAULT), 0);
+    }
+
+    #[test]
+    fn urgency_bands_never_overlap() {
+        let order = PriorityOrder::default();
+        for urgency in 0..Priority::MAX_URGENCY {
+            let less = urgency + 1;
+            // The lowest of the more urgent band against the highest of the less urgent one.
+            let low = order.order(Priority::new(urgency, true));
+            let high = order.order(Priority::new(less, false));
+            assert!(low > high, "urgency {urgency}: {low} <= {high}");
+        }
+    }
+
+    #[test]
+    fn non_incremental_calls_go_in_order_ahead_of_incremental_ones() {
+        let order = PriorityOrder::default();
+        let incremental = order.order(Priority::new(5, true));
+        let first = order.order(Priority::new(5, false));
+        let second = order.order(Priority::new(5, false));
+        assert!(first > second && second > incremental);
+    }
+
+    #[test]
+    fn the_non_incremental_sequence_wraps_within_the_band() {
+        let order = PriorityOrder {
+            sequence: AtomicU32::new(BAND.unsigned_abs() - 2),
+        };
+        let last = order.order(Priority::new(0, false));
+        let wrapped = order.order(Priority::new(0, false));
+        let band = 3 * BAND;
+        assert_eq!(last, band + 1);
+        assert_eq!(wrapped, band + BAND - 1);
+        assert!(wrapped < 4 * BAND);
+    }
+}

@@ -1,6 +1,7 @@
 //! How a server call ends, and what its interceptors, its metrics and its response see of that:
 //! each test drives `handle_stream` with an in-memory transport and ends the call in a way that
-//! races its handler or its response writes.
+//! races its handler or its response writes. The last tests check the priority the call gives its
+//! response stream.
 
 #![allow(clippy::unused_async_trait_impl)]
 
@@ -18,6 +19,7 @@ use crate::framing::{
     DEFAULT_MAX_FRAME_SIZE, encode_message_frame, encode_protobuf_frame, frame_type,
 };
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
+use crate::server::RouteOptions;
 use crate::server::{
     Finish, Interceptor, Metrics, RequestContext, RpcFinished, Server, ServerOptions,
 };
@@ -25,7 +27,7 @@ use crate::server_transport::{
     ResponseWriter, handle_stream, read_initial_request, try_acquire_permit,
 };
 use crate::test_io::Script;
-use crate::{Code, Error, ResponseFrame, Result, RpcKind, RpcRequest, RpcStatus, Status};
+use crate::{Code, Error, Priority, ResponseFrame, Result, RpcKind, RpcRequest, RpcStatus, Status};
 
 const PATH: &str = "/svc/m";
 
@@ -84,6 +86,11 @@ struct FakeWriter {
     /// Writes that complete before the transport stalls, as one that is out of flow control.
     writes_before_stall: usize,
     writes: usize,
+    /// The priorities the response stream was given, `None` for a transport without stream
+    /// priorities.
+    priorities: Option<Arc<Mutex<Vec<Priority>>>>,
+    /// Notified after each write of response frames.
+    wrote: Arc<Notify>,
 }
 
 impl FrameWrite for FakeWriter {
@@ -104,6 +111,7 @@ impl ResponseWriter for FakeWriter {
         let max_frame_size = self.max_frame_size;
         let written = framed::write_response_frames(self, frames, max_frame_size, &mut codec).await;
         self.codec = codec;
+        self.wrote.notify_one();
         written
     }
 
@@ -123,6 +131,16 @@ impl ResponseWriter for FakeWriter {
 
     fn codec(&mut self) -> &mut ResponseCodec {
         &mut self.codec
+    }
+
+    fn prioritizes(&self) -> bool {
+        self.priorities.is_some()
+    }
+
+    fn set_priority(&mut self, priority: Priority) {
+        if let Some(priorities) = &self.priorities {
+            priorities.lock().expect("priorities lock").push(priority);
+        }
     }
 }
 
@@ -224,6 +242,8 @@ struct Harness {
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     request_slots: Arc<Semaphore>,
+    /// The priorities the response stream was given.
+    priorities: Arc<Mutex<Vec<Priority>>>,
 }
 
 struct Setup {
@@ -235,10 +255,16 @@ struct Setup {
     writer_max_frame_size: Option<usize>,
     writes_before_stall: usize,
     failure: RequestFailure,
+    /// The priority the request carries.
+    priority: Option<Priority>,
+    /// Whether the transport has stream priorities.
+    prioritizes: bool,
+    /// Notified after each write of response frames.
+    wrote: Arc<Notify>,
 }
 
 impl Setup {
-    const fn new(kind: RpcKind) -> Self {
+    fn new(kind: RpcKind) -> Self {
         Self {
             kind,
             timeout_nanos: 0,
@@ -246,6 +272,9 @@ impl Setup {
             writer_max_frame_size: None,
             writes_before_stall: usize::MAX,
             failure: RequestFailure::Reset,
+            priority: None,
+            prioritizes: true,
+            wrote: Arc::new(Notify::new()),
         }
     }
 }
@@ -257,7 +286,9 @@ async fn serve(mut server: Server, observed: Observed, setup: Setup) -> Harness 
     server.add_interceptor(observed.clone());
     let request = RpcRequest {
         timeout_nanos: setup.timeout_nanos,
-        ..RpcRequest::new(PATH).with_kind(setup.kind)
+        ..RpcRequest::new(PATH)
+            .with_kind(setup.kind)
+            .with_priority(setup.priority)
     };
     let mut wire = encode_protobuf_frame(frame_type::REQUEST, &request, DEFAULT_MAX_FRAME_SIZE)
         .expect("request encodes");
@@ -271,6 +302,7 @@ async fn serve(mut server: Server, observed: Observed, setup: Setup) -> Harness 
     let wire = Arc::new(Mutex::new(Wire::default()));
     let stop = Arc::new(Notify::new());
     let fail = Arc::new(Notify::new());
+    let priorities = Arc::new(Mutex::new(Vec::new()));
     let writer = FakeWriter {
         wire: Arc::clone(&wire),
         codec: ResponseCodec::default(),
@@ -278,6 +310,8 @@ async fn serve(mut server: Server, observed: Observed, setup: Setup) -> Harness 
         stop: Arc::clone(&stop),
         writes_before_stall: setup.writes_before_stall,
         writes: 0,
+        priorities: setup.prioritizes.then(|| Arc::clone(&priorities)),
+        wrote: setup.wrote,
     };
     let reader = FakeReader {
         fail: Arc::clone(&fail),
@@ -301,6 +335,7 @@ async fn serve(mut server: Server, observed: Observed, setup: Setup) -> Harness 
         shutdown,
         task,
         request_slots,
+        priorities,
     }
 }
 
@@ -743,4 +778,144 @@ async fn a_unary_request_cut_in_a_frame_is_answered_with_invalid_argument() {
 #[tokio::test]
 async fn a_streaming_request_cut_in_a_frame_is_answered_with_invalid_argument() {
     truncated_request_is_answered(RpcKind::ClientStreaming).await;
+}
+
+/// A server whose unary route has the default priority `route`, and whose handler sets `handler`
+/// when it is given one.
+fn prioritized_unary(route: Option<Priority>, handler: Option<Priority>) -> Server {
+    let mut server = Server::new();
+    let mut options = RouteOptions::new();
+    if let Some(route) = route {
+        options = options.with_priority(route);
+    }
+    server.route_with_options(PATH, options, move |context, _body| async move {
+        if let Some(handler) = handler {
+            context.set_priority(handler);
+        }
+        Ok(b"reply".to_vec())
+    });
+    server
+}
+
+/// Serves one unary call carrying `request`, on a transport with stream priorities unless
+/// `prioritizes` is false, and returns the priorities the response stream was given.
+async fn response_priorities(
+    server: Server,
+    request: Option<Priority>,
+    prioritizes: bool,
+) -> Vec<Priority> {
+    let mut harness = serve(
+        server,
+        Observed::default(),
+        Setup {
+            priority: request,
+            prioritizes,
+            ..Setup::new(RpcKind::Unary)
+        },
+    )
+    .await;
+    ends(&mut harness).await;
+    assert_eq!(harness.wire().status_codes(), [Code::Ok]);
+    harness.priorities.lock().expect("priorities lock").clone()
+}
+
+#[tokio::test]
+async fn the_response_takes_the_request_priority() {
+    let priority = Priority::new(2, false);
+    let route = Some(Priority::new(6, true));
+    assert_eq!(
+        response_priorities(prioritized_unary(route, None), Some(priority), true).await,
+        [priority]
+    );
+}
+
+#[tokio::test]
+async fn the_response_takes_the_route_priority_when_the_request_has_none() {
+    let route = Priority::new(6, true);
+    assert_eq!(
+        response_priorities(prioritized_unary(Some(route), None), None, true).await,
+        [route]
+    );
+}
+
+#[tokio::test]
+async fn the_response_keeps_the_transport_default_without_a_priority() {
+    assert_eq!(
+        response_priorities(prioritized_unary(None, None), None, true).await,
+        []
+    );
+}
+
+#[tokio::test]
+async fn the_handler_changes_the_response_priority() {
+    let handler = Priority::new(7, true);
+    assert_eq!(
+        response_priorities(
+            prioritized_unary(None, Some(handler)),
+            Some(Priority::new(1, false)),
+            true
+        )
+        .await,
+        [handler]
+    );
+}
+
+#[tokio::test]
+async fn a_transport_without_stream_priorities_ignores_them() {
+    let server = prioritized_unary(Some(Priority::new(6, true)), Some(Priority::new(7, true)));
+    assert_eq!(
+        response_priorities(server, Some(Priority::new(1, false)), false).await,
+        []
+    );
+}
+
+/// A handler's change reaches a streaming response between its messages.
+#[tokio::test]
+async fn the_handler_changes_the_priority_of_a_streaming_response_between_writes() {
+    let wrote = Arc::new(Notify::new());
+    let first_written = Arc::clone(&wrote);
+    let mut server = Server::new();
+    server.route_streaming_with_context(
+        PATH,
+        RpcKind::ServerStreaming,
+        move |context, _body, _requests| {
+            let first_written = Arc::clone(&first_written);
+            async move {
+                let replies: crate::BoxStream<Vec<u8>> =
+                    Box::pin(futures_util::stream::unfold(0, move |sent| {
+                        let context = context.clone();
+                        let first_written = Arc::clone(&first_written);
+                        async move {
+                            match sent {
+                                0 => Some((Ok(b"one".to_vec()), 1)),
+                                1 => {
+                                    // The change comes after the first message was written.
+                                    first_written.notified().await;
+                                    context.set_priority(Priority::new(0, true));
+                                    Some((Ok(b"two".to_vec()), 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }));
+                Ok(replies)
+            }
+        },
+    );
+    let mut harness = serve(
+        server,
+        Observed::default(),
+        Setup {
+            priority: Some(Priority::new(5, false)),
+            wrote,
+            ..Setup::new(RpcKind::ServerStreaming)
+        },
+    )
+    .await;
+    ends(&mut harness).await;
+    assert_eq!(harness.wire().status_codes(), [Code::Ok]);
+    assert_eq!(
+        *harness.priorities.lock().expect("priorities lock"),
+        [Priority::new(5, false), Priority::new(0, true)]
+    );
 }

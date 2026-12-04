@@ -329,7 +329,7 @@ func (u *optimisticUpload) replay() (stream clientStream, offered uint32, err er
 		frames = append(frames, encodePayload(message.payload, message.dict).frame...)
 	}
 
-	if stream, err = u.client.opener.openStream(u.ctx); err != nil {
+	if stream, err = u.client.openStream(u.ctx, &request); err != nil {
 		return nil, 0, callStatus(u.ctx, err)
 	}
 	u.current.Store(&streamRef{stream})

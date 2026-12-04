@@ -35,6 +35,7 @@ mod latest;
 mod misdirected;
 mod mux;
 mod native;
+mod priority;
 mod proxy_protocol;
 mod qmux_conn;
 mod queue;
@@ -84,10 +85,12 @@ pub use datagram::Unreliable;
 pub use error::{Error, Result};
 pub use framing::ResponseFrame;
 pub use futures_core::Stream;
+pub use priority::Priority;
 pub use response::ResponseEnvelope;
 pub use status::{Code, Detail, Status};
 pub use stream::BoxStream;
 pub use transport_kind::TransportKind;
 pub use wire::{
-    ConnectionMetadata, Metadata, RpcAnswer, RpcHeaders, RpcKind, RpcRequest, RpcStatus,
+    ConnectionMetadata, Metadata, RpcAnswer, RpcHeaders, RpcKind, RpcPriority, RpcRequest,
+    RpcStatus,
 };

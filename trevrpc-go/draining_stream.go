@@ -46,6 +46,9 @@ type drainingStream struct {
 	connectionMetadata *connectionMetadataStore
 	// peer is the client of the stream's connection or session.
 	peer callPeer
+	// priorityStream is the transport stream, nil on a transport without
+	// stream priorities.
+	priorityStream rfc9218Stream
 	// shutdown ends a running drain early.
 	shutdown     context.Context
 	drainTimeout time.Duration
@@ -98,6 +101,8 @@ func (s *drainingStream) trevrpcConnectionMetadata() *connectionMetadataStore {
 }
 
 func (s *drainingStream) trevrpcPeer() callPeer { return s.peer }
+
+func (s *drainingStream) trevrpcPriorityStream() rfc9218Stream { return s.priorityStream }
 
 func (s *drainingStream) Read(data []byte) (int, error) {
 	s.mu.Lock()

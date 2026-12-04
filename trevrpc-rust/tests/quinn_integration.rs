@@ -1525,6 +1525,56 @@ async fn webtransport_rejects_unexpected_path() -> TestResult {
     server.shutdown().await
 }
 
+/// The priority a client gives a call reaches the handler over `WebTransport` and HTTP/3, whose
+/// response streams the handler can then reprioritize.
+#[tokio::test]
+async fn webtransport_and_http3_calls_carry_their_priority() -> TestResult {
+    const PATH: &str = "/priority.Probe/Call";
+    let server = spawn_greeter_server(|server| {
+        server.set_options(fast_server_options().with_http_enabled(true));
+        server.route_with_context(PATH, |context: RequestContext, _body: Bytes| async move {
+            context.set_priority(trevrpc::Priority::new(7, false));
+            Ok(greeter::HelloReply {
+                message: format!("{:?}", context.request_priority()),
+            }
+            .encode_to_vec())
+        });
+    })?;
+    let client = make_webtransport_client(&server)?;
+    let session = client
+        .connect(web_transport_quinn::proto::ConnectRequest::new(
+            webtransport_url(&server, "/trevrpc")?,
+        ))
+        .await?;
+    let transport = support::WebTransportRpc::new(session.clone());
+    let priority = trevrpc::Priority::new(6, true);
+    let reply: greeter::HelloReply = trevrpc::client::unary(
+        &transport,
+        PATH,
+        &greeter::HelloRequest::default(),
+        CallOptions::new().with_timeout(TEST_TIMEOUT),
+        trevrpc::codec::Prost,
+    )
+    .priority(priority)
+    .await?;
+    ensure_eq!(reply.message, format!("{:?}", Some(priority)));
+    close_webtransport_client(client, session).await?;
+
+    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
+    let reply: greeter::HelloReply = trevrpc::client::unary(
+        &transport,
+        PATH,
+        &greeter::HelloRequest::default(),
+        CallOptions::new().with_timeout(TEST_TIMEOUT),
+        trevrpc::codec::Prost,
+    )
+    .priority(priority)
+    .await?;
+    ensure_eq!(reply.message, format!("{:?}", Some(priority)));
+    close_client(endpoint, connection).await?;
+    server.shutdown().await
+}
+
 /// Connects with the WebTransport protocols `protocols` offered, checks the protocol the server
 /// selected, and calls `SayHello`.
 async fn say_hello_over_webtransport_offering(

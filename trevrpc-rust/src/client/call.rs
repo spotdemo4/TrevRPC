@@ -25,7 +25,9 @@ use super::{
     ResponseStream, RpcTransport, StreamingRpcTransport,
 };
 use crate::codec::{Decode, Encode, EncodeError, Prost};
-use crate::{BoxStream, CompressMessages, CompressStream, ResponseEnvelope, Result, Unreliable};
+use crate::{
+    BoxStream, CompressMessages, CompressStream, Priority, ResponseEnvelope, Result, Unreliable,
+};
 
 /// The future of an awaited [`Call`].
 pub type CallFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -46,6 +48,8 @@ pub struct Call<'a, T: ?Sized, S> {
     compress: CompressMessages,
     /// Checks the request messages before they are sent, from generated code.
     request_check: Option<RequestCheck>,
+    /// The call's priority when the options leave it to the call, from generated code.
+    default_priority: Option<Priority>,
     shape: S,
 }
 
@@ -68,6 +72,7 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
             request_check: None,
+            default_priority: None,
             shape,
         }
     }
@@ -82,6 +87,7 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
             compress_stream: self.compress_stream,
             compress: self.compress,
             request_check: self.request_check,
+            default_priority: self.default_priority,
             shape: reshape(self.shape),
         }
     }
@@ -95,6 +101,9 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
         options.compress_stream = self.compress_stream;
         options.compress = self.compress;
         options.request_check = self.request_check;
+        if options.priority.is_none() {
+            options.priority = self.default_priority;
+        }
         Parts {
             transport: self.transport,
             method: self.method,
@@ -118,6 +127,19 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
     /// Adds request metadata to this call; see [`CallOptions::with_metadata`].
     pub fn metadata(self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
         self.options(|options| options.with_metadata(key, value))
+    }
+
+    /// Sets the priority of this call; see [`CallOptions::with_priority`].
+    pub fn priority(self, priority: Priority) -> Self {
+        self.options(|options| options.with_priority(priority))
+    }
+
+    /// Gives the call `priority` unless its options set one with [`CallOptions::with_priority`].
+    /// Generated clients pass the schema's default, so the client's default options and the
+    /// call's own options override the schema.
+    pub const fn default_priority(mut self, priority: Priority) -> Self {
+        self.default_priority = Some(priority);
+        self
     }
 
     /// Marks the directions of a streaming call that are [`Unreliable`] unless its options mark

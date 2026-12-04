@@ -283,6 +283,47 @@ fn an_unknown_compression_is_an_error() {
     );
 }
 
+#[test]
+fn the_priority_is_the_default_of_clients_and_servers() {
+    let content = generated(&service(
+        r"
+        rpc Upload(stream Position) returns (Position) {
+            option (trevrpc.method) = { priority: { urgency: 6 } };
+        }
+        rpc Urgent(Position) returns (Position) {
+            option (trevrpc.method).priority = { urgency: 0 incremental: true };
+        }
+        rpc Feed(Position) returns (stream Position) {
+            option (trevrpc.method).priority.incremental = true;
+        }
+        rpc Plain(Position) returns (Position);
+        ",
+    ));
+
+    assert!(content.contains(
+        ".message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_priority(::trevrpc::Priority::new(6, false))\n"
+    ), "{content}");
+    assert!(content.contains(".default_priority(::trevrpc::Priority::new(0, true))\n"));
+    // An absent urgency is 3.
+    assert!(content.contains(".default_priority(::trevrpc::Priority::new(3, true))\n"));
+    assert_eq!(content.matches(".default_priority(").count(), 3);
+    assert!(content.contains(
+        "RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_priority(::trevrpc::Priority::new(6, false)).with_method_options(b\"\\xba\\xb8\\x1c"
+    ));
+    assert_eq!(content.matches(".with_priority(").count(), 3);
+}
+
+#[test]
+fn an_urgency_above_seven_is_an_error() {
+    let response = generate(&service(
+        "rpc Call(Position) returns (Position) { option (trevrpc.method).priority.urgency = 8; }",
+    ));
+    assert_eq!(
+        response.error.as_deref(),
+        Some("demo.v1.Telemetry.Call: priority urgency 8 is above 7")
+    );
+}
+
 /// An option the application defines on its methods travels, encoded as the descriptor has it,
 /// to the route of its method, next to the generator's own marks.
 #[test]

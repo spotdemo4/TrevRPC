@@ -86,6 +86,21 @@ class ConnectionMetadata:
 
 
 @dataclass(frozen=True, slots=True)
+class RpcPriority:
+    """A call's priority, with the meaning of RFC 9218's urgency (0, most urgent, to 7) and
+    incremental parameters."""
+
+    urgency: int = 3
+    incremental: bool = False
+
+    def encode(self) -> bytes:
+        # A sender writes the urgency even when it is zero, which proto3 would leave out.
+        return (
+            _tag(1, 0) + _uvarint(self.urgency) + (_varint_field(2, 1) if self.incremental else b"")
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class RpcRequest:
     method: str
     metadata: Mapping[str, bytes] = field(default_factory=dict[str, bytes])
@@ -96,6 +111,7 @@ class RpcRequest:
     dictionary_query: Sequence[DictionaryInfo] = ()
     stream_compression: StreamCompression = StreamCompression.NONE
     connection_metadata: ConnectionMetadata | None = None
+    priority: RpcPriority | None = None
 
     def encode(self) -> bytes:
         out = bytearray()
@@ -112,6 +128,8 @@ class RpcRequest:
         out += _varint_field(8, self.stream_compression)
         if self.connection_metadata is not None:
             out += _len_field(9, self.connection_metadata.encode())
+        if self.priority is not None:
+            out += _len_field(10, self.priority.encode())
         return bytes(out)
 
 

@@ -50,6 +50,29 @@ type streamClient struct {
 	pessimistic atomic.Bool
 }
 
+// prioritizedStream is a clientStream whose transport schedules streams by
+// priority.
+type prioritizedStream interface {
+	setPriority(callPriority)
+}
+
+// openStream opens the stream of a call and gives it the request's priority,
+// where the transport has stream priorities. A request without a priority
+// leaves the stream at the transport's default, which ranks as urgency 3,
+// incremental.
+func (c *streamClient) openStream(ctx context.Context, request *wireRequest) (clientStream, error) {
+	stream, err := c.opener.openStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if priority, ok := request.priority(); ok {
+		if prioritized, ok := stream.(prioritizedStream); ok {
+			prioritized.setPriority(priority)
+		}
+	}
+	return stream, nil
+}
+
 func newStreamClient(opener streamOpener, maxFrameSize int) *streamClient {
 	if maxFrameSize <= 0 {
 		maxFrameSize = DefaultMaxFrameSize
@@ -107,7 +130,7 @@ func (c *streamClient) call(
 		return nil, err
 	}
 
-	stream, err := c.opener.openStream(ctx)
+	stream, err := c.openStream(ctx, request)
 	if err != nil {
 		flow.release()
 		streams.close()
@@ -195,7 +218,7 @@ func (c *streamClient) streamingCall(
 	}
 
 	streamCtx, cancel := context.WithCancel(ctx)
-	stream, err := c.opener.openStream(streamCtx)
+	stream, err := c.openStream(streamCtx, request)
 	if err != nil {
 		statusErr := callStatus(streamCtx, err)
 		cancel()

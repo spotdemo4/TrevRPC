@@ -48,18 +48,25 @@ type Stream struct {
 	writeNotify   notifier
 	inReady       bool
 	removed       bool
+	// urgency and incremental are the stream's priority; order numbers it
+	// among the non-incremental streams. See SetPriority.
+	urgency     uint8
+	incremental bool
+	order       uint64
 }
 
 func newStream(session *Session, id, sendMax, recvWindow uint64) *Stream {
 	ctx, cancel := context.WithCancel(session.ctx)
 	return &Stream{
-		id:         id,
-		session:    session,
-		ctx:        ctx,
-		cancel:     cancel,
-		sendMax:    sendMax,
-		recvMax:    recvWindow,
-		recvWindow: recvWindow,
+		id:          id,
+		session:     session,
+		ctx:         ctx,
+		cancel:      cancel,
+		sendMax:     sendMax,
+		recvMax:     recvWindow,
+		recvWindow:  recvWindow,
+		urgency:     defaultUrgency,
+		incremental: defaultIncremental,
 	}
 }
 
@@ -279,7 +286,7 @@ func (st *Stream) markReadyLocked() {
 	}
 	if !st.inReady {
 		st.inReady = true
-		st.session.ready = append(st.session.ready, st)
+		st.session.queue.push(st)
 	}
 	st.session.wakeWriter()
 }
@@ -356,6 +363,11 @@ func (s *SendStream) CancelWrite(code uint64) { s.st.CancelWrite(code) }
 
 // SetWriteDeadline bounds Write. A zero time disables the deadline.
 func (s *SendStream) SetWriteDeadline(t time.Time) error { return s.st.SetWriteDeadline(t) }
+
+// SetPriority sets the stream's priority; see Stream.SetPriority.
+func (s *SendStream) SetPriority(urgency int8, incremental bool) {
+	s.st.SetPriority(urgency, incremental)
+}
 
 // ReceiveStream is a unidirectional stream the peer opened, which only
 // receives. Read may be used concurrently with the other methods.

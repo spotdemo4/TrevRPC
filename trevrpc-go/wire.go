@@ -96,6 +96,9 @@ type wireRequest struct {
 	// ConnectionMetadata offers the connection's metadata set, or refers to
 	// one the server confirmed (field 9); see connection_metadata.go.
 	ConnectionMetadata *connectionMetadataInfo `protobuf:"bytes,9,opt,name=connection_metadata,json=connectionMetadata,proto3" json:"connection_metadata,omitempty"`
+	// Priority is how the client ranks the call against its other calls
+	// (field 10), or nil for the default; see priority.go.
+	Priority *wirePriority `protobuf:"bytes,10,opt,name=priority,proto3" json:"priority,omitempty"`
 
 	// The fields below are not on the wire.
 	//
@@ -137,6 +140,10 @@ type wireRequest struct {
 	// serveCtx is the context passed to Listener.Serve, whose values the
 	// call's context carries; nil for a call served otherwise.
 	serveCtx context.Context
+	// priorityStream is the transport stream that carries the call's
+	// response, on the server; nil where the transport has no stream
+	// priorities.
+	priorityStream rfc9218Stream
 }
 
 // answer returns the call's ANSWER, and whether it has one: the answer to the
@@ -311,6 +318,22 @@ func (m *connectionMetadataInfo) String() string { return fmt.Sprintf("%+v", *m)
 
 // ProtoMessage marks connectionMetadataInfo as a protobuf message.
 func (*connectionMetadataInfo) ProtoMessage() {}
+
+// wirePriority is RpcPriority. Its fields are pointers, which makes the
+// protobuf runtime keep their presence: an absent urgency means 3.
+type wirePriority struct {
+	Urgency     *uint32 `protobuf:"varint,1,opt,name=urgency" json:"urgency,omitempty"`
+	Incremental *bool   `protobuf:"varint,2,opt,name=incremental" json:"incremental,omitempty"`
+}
+
+// Reset clears the priority for protobuf compatibility.
+func (m *wirePriority) Reset() { *m = wirePriority{} }
+
+// String returns the priority as a debug string for protobuf compatibility.
+func (m *wirePriority) String() string { return fmt.Sprintf("%+v", *m) }
+
+// ProtoMessage marks wirePriority as a protobuf message.
+func (*wirePriority) ProtoMessage() {}
 
 // wireStatus is the payload of a STATUS frame.
 type wireStatus struct {

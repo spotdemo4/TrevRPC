@@ -26,12 +26,15 @@ const (
 	requestQueryField      protowire.Number = 7
 	requestStreamField     protowire.Number = 8
 	requestConnectionField protowire.Number = 9
+	requestPriorityField   protowire.Number = 10
 	headersMetadataField   protowire.Number = 1
 	answerDictionaryField  protowire.Number = 1
 	answerStreamField      protowire.Number = 2
 	answerConnectionField  protowire.Number = 3
 	connectionIDField      protowire.Number = 1
 	connectionEntriesField protowire.Number = 2
+	priorityUrgencyField   protowire.Number = 1
+	priorityIncrementField protowire.Number = 2
 	dictionaryIDField      protowire.Number = 1
 	dictionaryFingerField  protowire.Number = 2
 	statusCodeField        protowire.Number = 1
@@ -221,6 +224,82 @@ func consumeConnectionMetadata(data []byte) (*connectionMetadataInfo, bool) {
 	return info, true
 }
 
+// priorityInfoSize is the encoded size of an RpcPriority message. Like the
+// protobuf runtime, the codec writes each field that is present.
+func priorityInfoSize(info *wirePriority) int {
+	size := 0
+	if info.Urgency != nil {
+		size += protowire.SizeTag(priorityUrgencyField) + protowire.SizeVarint(uint64(*info.Urgency))
+	}
+	if info.Incremental != nil {
+		size += protowire.SizeTag(priorityIncrementField) + 1
+	}
+	return size
+}
+
+func priorityFieldSize(num protowire.Number, info *wirePriority) int {
+	if info == nil {
+		return 0
+	}
+	return protowire.SizeTag(num) + protowire.SizeBytes(priorityInfoSize(info))
+}
+
+func appendPriority(b []byte, num protowire.Number, info *wirePriority) []byte {
+	if info == nil {
+		return b
+	}
+	b = protowire.AppendTag(b, num, protowire.BytesType)
+	b = protowire.AppendVarint(b, uint64(priorityInfoSize(info)))
+	if info.Urgency != nil {
+		b = protowire.AppendTag(b, priorityUrgencyField, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(*info.Urgency))
+	}
+	if info.Incremental != nil {
+		b = protowire.AppendTag(b, priorityIncrementField, protowire.VarintType)
+		b = protowire.AppendVarint(b, protowire.EncodeBool(*info.Incremental))
+	}
+	return b
+}
+
+// consumePriority decodes an RpcPriority message, skipping unknown fields.
+func consumePriority(data []byte) (*wirePriority, bool) {
+	info := &wirePriority{}
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 || num > protowire.MaxValidNumber {
+			return nil, false
+		}
+		data = data[n:]
+		switch {
+		case num == priorityUrgencyField && typ == protowire.VarintType:
+			value, n := protowire.ConsumeVarint(data)
+			if n < 0 || value > math.MaxUint32 {
+				return nil, false
+			}
+			urgency := uint32(value)
+			info.Urgency = &urgency
+			data = data[n:]
+		case num == priorityIncrementField && typ == protowire.VarintType:
+			value, n := protowire.ConsumeVarint(data)
+			if n < 0 {
+				return nil, false
+			}
+			incremental := value != 0
+			info.Incremental = &incremental
+			data = data[n:]
+		case num == priorityUrgencyField || num == priorityIncrementField:
+			return nil, false
+		default:
+			n, ok := skipField(num, typ, data)
+			if !ok {
+				return nil, false
+			}
+			data = data[n:]
+		}
+	}
+	return info, true
+}
+
 // payloadSize returns the encoded size of the request, and false when the
 // codec does not handle it.
 func (m *wireRequest) payloadSize() (int, bool) {
@@ -248,7 +327,8 @@ func (m *wireRequest) payloadSize() (int, bool) {
 	if m.StreamCompression != 0 {
 		size += protowire.SizeTag(requestStreamField) + protowire.SizeVarint(uint64(m.StreamCompression))
 	}
-	return size + connectionMetadataFieldSize(requestConnectionField, m.ConnectionMetadata), true
+	size += connectionMetadataFieldSize(requestConnectionField, m.ConnectionMetadata)
+	return size + priorityFieldSize(requestPriorityField, m.Priority), true
 }
 
 // appendPayload appends the request in field order. The request must have
@@ -277,7 +357,8 @@ func (m *wireRequest) appendPayload(b []byte) []byte {
 		b = protowire.AppendTag(b, requestStreamField, protowire.VarintType)
 		b = protowire.AppendVarint(b, uint64(m.StreamCompression))
 	}
-	return appendConnectionMetadata(b, requestConnectionField, m.ConnectionMetadata)
+	b = appendConnectionMetadata(b, requestConnectionField, m.ConnectionMetadata)
+	return appendPriority(b, requestPriorityField, m.Priority)
 }
 
 func (m *wireHeaders) payloadSize() (int, bool) {
@@ -565,9 +646,20 @@ func (m *wireRequest) decodeFast(b []byte) bool {
 				return false
 			}
 			b = b[n:]
+		case num == requestPriorityField && typ == protowire.BytesType && m.Priority == nil:
+			data, n := protowire.ConsumeBytes(b)
+			if n < 0 {
+				return false
+			}
+			var ok bool
+			if m.Priority, ok = consumePriority(data); !ok {
+				return false
+			}
+			b = b[n:]
 		case num == requestMethodField || num == requestMetadataField || num == requestKindField ||
 			num == requestTimeoutField || num == requestDatagramField || num == requestAcceptField ||
-			num == requestQueryField || num == requestStreamField || num == requestConnectionField:
+			num == requestQueryField || num == requestStreamField || num == requestConnectionField ||
+			num == requestPriorityField:
 			// A known field of an unexpected wire type, an unpacked dictionary
 			// list or the dictionary query, which a client sends once per
 			// connection: all are left to the reflective decoder.

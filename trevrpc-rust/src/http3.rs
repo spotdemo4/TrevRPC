@@ -23,6 +23,7 @@ use crate::http_admission::{
     validate_webtransport_admission,
 };
 use crate::misdirected::HostCheck;
+use crate::priority::PriorityOrder;
 use crate::quic::{ServerConnection, SessionDatagrams, server_name};
 use crate::request_pump::{RequestTransportEvent, poll_peer_reset};
 use crate::rpc_body::{
@@ -31,7 +32,7 @@ use crate::rpc_body::{
 use crate::serve::{drain_streams, drain_tasks, log_task_error};
 use crate::server::Server;
 use crate::server_transport::{Permit, try_acquire_permit};
-use crate::{Error, Result, Status, TransportKind};
+use crate::{Error, Priority, Result, Status, TransportKind};
 // RFC WebTransport reserves this error-code range for application protocol errors. Code 1 maps
 // to the first application code plus one; the division term is zero for this value.
 const CANCELLED_STREAM_CODE: u64 = 0x52e4_a40f_a8dc;
@@ -82,6 +83,8 @@ pub async fn handle_connection(
         .max_concurrent_streams_per_connection()
         .map(|limit| Arc::new(Semaphore::new(limit)));
     let mut stream_tasks = JoinSet::new();
+    // Maps the priorities of the connection's responses onto its stream priorities.
+    let order = Arc::new(PriorityOrder::default());
 
     loop {
         if *shutdown.borrow() {
@@ -144,6 +147,7 @@ pub async fn handle_connection(
                                 request_limit,
                                 stream_limit,
                                 raw_connection.clone(),
+                                Arc::clone(&order),
                                 host_check,
                                 shutdown.clone(),
                             )
@@ -168,6 +172,7 @@ pub async fn handle_connection(
                     stream_limit.as_ref(),
                     shutdown.clone(),
                     raw_connection.clone(),
+                    &order,
                     &host_check,
                     &mut stream_tasks,
                 );
@@ -204,6 +209,7 @@ fn spawn_http_request(
     stream_limit: Option<&Arc<Semaphore>>,
     shutdown: watch::Receiver<bool>,
     connection: ServerConnection,
+    order: &Arc<PriorityOrder>,
     host_check: &HostCheck,
     stream_tasks: &mut JoinSet<()>,
 ) {
@@ -224,10 +230,12 @@ fn spawn_http_request(
         request,
         stream,
         connection,
+        Arc::clone(order),
         shutdown,
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_http_request(
     server: Server,
     request_limit: Option<Arc<Semaphore>>,
@@ -235,6 +243,7 @@ async fn handle_http_request(
     request: Request<()>,
     mut stream: H3RequestStream,
     connection: ServerConnection,
+    order: Arc<PriorityOrder>,
     shutdown: watch::Receiver<bool>,
 ) {
     if let Some(response) = server
@@ -268,7 +277,10 @@ async fn handle_http_request(
         request_limit,
         stream_permit,
         None,
-        H3Sink(send),
+        H3Sink {
+            send,
+            order: Some(order),
+        },
         H3Source(recv, connection),
         shutdown,
     )
@@ -287,7 +299,7 @@ async fn serve_fallback(fallback: &HttpFallback, request: Request<()>, stream: H
 async fn send_response(response: Response<ResponseBody>, mut send: H3SendStream) {
     let (parts, body) = response.into_parts();
     if send.send_response(multiplexed_head(parts)).await.is_ok() {
-        write_body(body, H3Sink(send)).await;
+        write_body(body, H3Sink { send, order: None }).await;
     }
 }
 
@@ -389,13 +401,14 @@ fn webtransport_offered_protocols(headers: &http::HeaderMap) -> Option<Vec<Strin
     crate::structured_fields::parse_string_list(&combined).filter(|offered| !offered.is_empty())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_webtransport_session(
     server: Server,
     session: WebTransportSession,
     request_limit: Option<Arc<Semaphore>>,
     stream_limit: Option<Arc<Semaphore>>,
     connection: ServerConnection,
+    order: Arc<PriorityOrder>,
     host_check: HostCheck,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -459,7 +472,7 @@ async fn handle_webtransport_session(
                             stream_tasks.spawn(reject_rpc_stream(
                                 server,
                                 Some(Arc::clone(&session_state)),
-                                WebTransportSink(send),
+                                WebTransportSink(send, Arc::clone(&order)),
                                 WebTransportSource(recv, stream_connection),
                                 shutdown.clone(),
                             ));
@@ -470,6 +483,7 @@ async fn handle_webtransport_session(
                         let stream_connection = connection.clone();
                         let stream_shutdown = shutdown.clone();
                         let stream_session = Arc::clone(&session_state);
+                        let stream_order = Arc::clone(&order);
                         stream_tasks.spawn(async move {
                             let (send, recv) = stream.split();
                             handle_rpc_stream(
@@ -477,7 +491,7 @@ async fn handle_webtransport_session(
                                 request_limit,
                                 stream_permit,
                                 Some(stream_session),
-                                WebTransportSink(send),
+                                WebTransportSink(send, stream_order),
                                 WebTransportSource(recv, stream_connection),
                                 stream_shutdown,
                             )
@@ -498,6 +512,7 @@ async fn handle_webtransport_session(
                             stream_limit.as_ref(),
                             shutdown.clone(),
                             connection.clone(),
+                            &order,
                             &host_check,
                             &mut stream_tasks,
                         );
@@ -548,29 +563,44 @@ async fn handle_webtransport_session(
     }
 }
 
-struct H3Sink(H3SendStream);
+struct H3Sink {
+    send: H3SendStream,
+    /// Maps priorities onto the connection's stream priorities, `None` for a response that is
+    /// not an RPC's.
+    order: Option<Arc<PriorityOrder>>,
+}
 
 impl BodySink for H3Sink {
     async fn write(&mut self, chunk: Bytes) -> Result<()> {
-        self.0.send_data(chunk).await.map_err(Error::transport)
+        self.send.send_data(chunk).await.map_err(Error::transport)
     }
 
     async fn finish(&mut self) -> Result<()> {
-        self.0.finish().await.map_err(Error::transport)
+        self.send.finish().await.map_err(Error::transport)
     }
 
     fn reset(&mut self) {
-        self.0.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
     }
 
     async fn stopped(&mut self) -> Result<()> {
-        stopped(self.0.stopped().await).await
+        stopped(self.send.stopped().await).await
+    }
+
+    fn prioritizes(&self) -> bool {
+        self.order.is_some()
+    }
+
+    fn set_priority(&mut self, priority: Priority) {
+        if let Some(order) = &self.order {
+            self.send.set_priority(order.order(priority));
+        }
     }
 }
 
 impl ResponseSink for H3Sink {
     async fn send_trailers(&mut self, trailers: HeaderMap) -> Result<()> {
-        self.0
+        self.send
             .send_trailers(trailers)
             .await
             .map_err(Error::transport)?;
@@ -634,7 +664,9 @@ impl BodySource for H3Source {
     }
 }
 
-struct WebTransportSink(WebTransportSendStream);
+/// A `WebTransport` stream's send half, and what maps priorities onto the connection's stream
+/// priorities.
+struct WebTransportSink(WebTransportSendStream, Arc<PriorityOrder>);
 
 impl BodySink for WebTransportSink {
     async fn write(&mut self, chunk: Bytes) -> Result<()> {
@@ -666,6 +698,14 @@ impl BodySink for WebTransportSink {
 
     async fn stopped(&mut self) -> Result<()> {
         stopped(self.0.stopped().await).await
+    }
+
+    fn prioritizes(&self) -> bool {
+        true
+    }
+
+    fn set_priority(&mut self, priority: Priority) {
+        h3::quic::SendStream::set_priority(&mut self.0, self.1.order(priority));
     }
 }
 
@@ -830,5 +870,153 @@ mod tests {
         );
 
         assert_eq!(select_webtransport_protocol(&headers), Ok(false));
+    }
+}
+
+/// The priority the RPC response sinks give their streams.
+#[cfg(test)]
+mod priority_tests {
+    use std::sync::Arc;
+
+    use h3::quic::{BidiStream as _, SendStream as _};
+    use h3_webtransport::server::{Accepted, AcceptedBi, WebTransportSession};
+
+    use super::{H3Sink, WebTransportSink};
+    use crate::Priority;
+    use crate::priority::PriorityOrder;
+    use crate::rpc_body::BodySink;
+
+    const PRIORITIES: [Priority; 3] = [
+        Priority::new(6, true),
+        Priority::new(0, false),
+        Priority::new(2, false),
+    ];
+
+    /// The response sink of an RPC over HTTP/3 gives its request stream the transport priority
+    /// of each priority it is given; the sink of another response has none.
+    #[tokio::test]
+    async fn an_http3_rpc_response_takes_the_mapped_priority() {
+        let (_client, _server, connection, server_connection) = crate::test_io::quic_pair().await;
+        let serving = tokio::spawn(async move {
+            let mut h3 = h3::server::builder()
+                .build(h3_quinn::Connection::new(server_connection))
+                .await
+                .expect("an HTTP/3 connection");
+            let resolver = h3.accept().await.expect("a request").expect("a request");
+            let (_request, stream) = resolver.resolve_request().await.expect("its headers");
+            (h3, stream)
+        });
+        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
+            .await
+            .expect("an HTTP/3 client");
+        tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+        let request = http::Request::post("https://localhost/trevrpc")
+            .body(())
+            .expect("a request");
+        let _request = sender
+            .send_request(request)
+            .await
+            .expect("a request stream");
+        let (_h3, stream) = serving.await.expect("the server task");
+
+        let (send, _recv) = stream.split();
+        let mut sink = H3Sink {
+            send,
+            order: Some(Arc::new(PriorityOrder::default())),
+        };
+        assert!(sink.prioritizes());
+        let expected = PriorityOrder::default();
+        for priority in PRIORITIES {
+            sink.set_priority(priority);
+            assert_eq!(
+                sink.send.priority(),
+                Some(expected.order(priority)),
+                "{priority:?}"
+            );
+        }
+
+        let mut other = H3Sink {
+            send: sink.send,
+            order: None,
+        };
+        let before = other.send.priority();
+        assert!(!other.prioritizes());
+        other.set_priority(Priority::new(7, false));
+        assert_eq!(other.send.priority(), before);
+    }
+
+    /// The sink of a `WebTransport` stream gives it the transport priority of each priority it is
+    /// given.
+    #[tokio::test]
+    async fn a_webtransport_rpc_response_takes_the_mapped_priority() {
+        let (endpoint, cert) = crate::test_io::quic_server(&[b"h3"]);
+        let addr = endpoint.local_addr().expect("the server's address");
+        let serving = tokio::spawn(async move {
+            let connection = endpoint
+                .accept()
+                .await
+                .expect("a connection")
+                .await
+                .expect("a handshake");
+            let mut builder = h3::server::builder();
+            builder
+                .enable_extended_connect(true)
+                .enable_datagram(true)
+                .enable_webtransport(true);
+            let mut h3 = builder
+                .build(h3_quinn::Connection::new(connection))
+                .await
+                .expect("an HTTP/3 connection");
+            let (request, stream) = h3
+                .accept()
+                .await
+                .expect("a CONNECT")
+                .expect("a CONNECT")
+                .resolve_request()
+                .await
+                .expect("its headers");
+            let Ok(Accepted::Session(session)) =
+                WebTransportSession::accept(request, stream, h3, http::HeaderMap::new()).await
+            else {
+                panic!("expected a WebTransport session");
+            };
+            let resolver = session
+                .accept_bi()
+                .await
+                .expect("a stream")
+                .expect("a stream");
+            let Ok(AcceptedBi::BidiStream(_, stream)) = resolver.resolve().await else {
+                panic!("expected a WebTransport stream");
+            };
+            (endpoint, session, stream)
+        });
+        let client = web_transport_quinn::ClientBuilder::new()
+            .with_server_certificates(vec![cert])
+            .expect("a WebTransport client");
+        let url: url::Url = format!("https://127.0.0.1:{}/trevrpc", addr.port())
+            .parse()
+            .expect("a URL");
+        let session = client
+            .connect(web_transport_quinn::proto::ConnectRequest::new(url))
+            .await
+            .expect("a session");
+        let (mut send, _recv) = session.open_bi().await.expect("a stream");
+        send.write_all(b"x").await.expect("a write");
+        let (_endpoint, _session, stream) = serving.await.expect("the server task");
+
+        let (send, _recv) = stream.split();
+        let mut sink = WebTransportSink(send, Arc::new(PriorityOrder::default()));
+        assert!(sink.prioritizes());
+        let expected = PriorityOrder::default();
+        for priority in PRIORITIES {
+            sink.set_priority(priority);
+            assert_eq!(
+                sink.0.priority(),
+                Some(expected.order(priority)),
+                "{priority:?}"
+            );
+        }
     }
 }

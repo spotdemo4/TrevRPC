@@ -124,6 +124,8 @@ type callConfig struct {
 	streamCompression StreamCompression
 	// plainCompression is what the call may compress without a dictionary.
 	plainCompression PlainCompression
+	// priority is the call's priority, or nil for the default.
+	priority *callPriority
 }
 
 // CallOption customizes a single RPC call.
@@ -139,6 +141,25 @@ func WithTimeout(timeout time.Duration) CallOption {
 	return func(config *callConfig) {
 		config.timeout = timeout
 		config.hasTimeout = true
+	}
+}
+
+// WithPriority sets how the call ranks against the other calls on its
+// connection, with the meaning of RFC 9218's urgency and incremental
+// parameters: urgency runs from 0, most urgent, to 7, least urgent, and
+// larger values count as 7. At one urgency, calls that are not incremental go
+// one at a time, in the order they started, ahead of the incremental calls,
+// which share what is left in turns. A call without a priority ranks as
+// urgency 3, incremental, or as its method's schema default.
+//
+// The client schedules the call's request stream by it, and the server its
+// response stream; a handler can change its side with SetResponsePriority.
+// Priority is advisory: it orders the data a sender has queued, and never
+// holds data back while the connection has room.
+func WithPriority(urgency uint8, incremental bool) CallOption {
+	priority := newCallPriority(urgency, incremental)
+	return func(config *callConfig) {
+		config.priority = &priority
 	}
 }
 
@@ -423,6 +444,10 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 	if err := validateMetadata(metadata); err != nil {
 		return nil, err
 	}
+	var priority *wirePriority
+	if config.priority != nil {
+		priority = config.priority.wire()
+	}
 
 	return &wireRequest{
 		Method:       method,
@@ -433,6 +458,7 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 		// The kind decides which directions stream.
 		streamCompression: config.streamCompression.effective(kind),
 		plainCompression:  config.plainCompression,
+		Priority:          priority,
 	}, nil
 }
 

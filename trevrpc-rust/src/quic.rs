@@ -278,6 +278,11 @@ impl MuxSendStream for QuicSendStream {
     fn finish_stream(&mut self) -> Result<()> {
         self.stream.finish().map_err(Error::transport)
     }
+
+    fn set_priority(&mut self, priority: i32) {
+        // Fails only on a stream that has ended, whose priority no longer matters.
+        let _ = self.stream.set_priority(priority);
+    }
 }
 
 impl MuxRecvStream for Chunked<quinn::RecvStream> {

@@ -13,6 +13,7 @@ use crate::compression::{self, Accept, MessageEncoder, ServerCall, ServerStream}
 use crate::connection_metadata::ConnectionMetadataStore;
 use crate::datagram::{Demux, FlowSender, MergedRequests, MessageCount, ServerFlow};
 use crate::framed::{self, FrameRead, MESSAGE_FRAME_BATCH, RequestFrame, ResponseCodec};
+use crate::priority::ResponsePriority;
 use crate::request_pump::{
     RequestInputKind, RequestPumpFailure, RequestPumpReader, RequestPumpSettle, UnaryRequestEnd,
     start_request_pump,
@@ -22,8 +23,8 @@ use crate::server::{
     Admitted, CallInfo, CancellationSource, CancellationToken, RequestBudget, Server, wire_status,
 };
 use crate::{
-    Code, Error, Metadata, ResponseEnvelope, ResponseFrame, Result, RpcAnswer, RpcKind, RpcRequest,
-    Status, TransportKind, varint,
+    Code, Error, Metadata, Priority, ResponseEnvelope, ResponseFrame, Result, RpcAnswer, RpcKind,
+    RpcRequest, Status, TransportKind, varint,
 };
 
 /// Sends response frames without imposing a transport framing format.
@@ -47,6 +48,30 @@ pub trait ResponseWriter: Send + 'static {
     /// out first, and the datagrams that its STATUS announces; see
     /// [`framed::write_response_frames`].
     fn codec(&mut self) -> &mut ResponseCodec;
+
+    /// Whether the transport schedules the response stream by [`ResponseWriter::set_priority`].
+    fn prioritizes(&self) -> bool {
+        false
+    }
+
+    /// Gives the response stream `priority`, for the data written after it.
+    fn set_priority(&mut self, _priority: Priority) {}
+}
+
+/// The priority of the response of `request`, where `send` has stream priorities: the request's,
+/// or else its route's default, or else the transport's.
+fn response_priority<W: ResponseWriter>(
+    server: &Server,
+    request: &RpcRequest,
+    send: &W,
+) -> Option<ResponsePriority> {
+    send.prioritizes().then(|| {
+        ResponsePriority::new(
+            request
+                .priority()
+                .or_else(|| server.route_priority(&request.method)),
+        )
+    })
 }
 
 /// A request whose REQUEST frame, and the single message of a unary or server-streaming call,
@@ -328,14 +353,17 @@ where
 
         let completion =
             server.start_call(&request, request_body_len, &cancellation, false, transport);
+        let priority = response_priority(&server, &request, &send);
         let info = CallInfo {
             plain_compressed: budget.accept.plain_count(),
             remote_addr,
             transport,
+            priority: priority.clone(),
             ..CallInfo::default()
         };
         let mut request_end = UnaryRequestEnd::new(recv, server.max_frame_size(), budget);
         let mut call = Call::new(send, slots, completion, cancellation.clone(), shutdown);
+        call.priority = priority;
         let response = tokio::select! {
             biased;
             response = server.handle_request_with_cancellation(request, body, cancellation, info, &mut call.completion) => response,
@@ -520,6 +548,11 @@ struct Call<W: ResponseWriter> {
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     /// The response has been finished or reset.
     closed: bool,
+    /// The priority of the response, which the handler may change, `None` where the transport
+    /// has no stream priorities.
+    priority: Option<ResponsePriority>,
+    /// The priority the response stream was last given, encoded.
+    applied_priority: u8,
 }
 
 impl<W: ResponseWriter> Call<W> {
@@ -540,6 +573,8 @@ impl<W: ResponseWriter> Call<W> {
             shutdown,
             deadline: None,
             closed: false,
+            priority: None,
+            applied_priority: ResponsePriority::unapplied(),
         }
     }
 
@@ -614,6 +649,14 @@ impl<W: ResponseWriter> Call<W> {
         frames: &mut Vec<ResponseFrame>,
         datagrams: Option<&mut ResponseDatagrams>,
     ) -> std::result::Result<(), Stopped> {
+        // The handler may have changed the priority since the last write.
+        if let Some(priority) = self
+            .priority
+            .as_ref()
+            .and_then(|priority| priority.changed(&mut self.applied_priority))
+        {
+            self.send.set_priority(priority);
+        }
         let Self {
             send,
             completion,
@@ -789,7 +832,9 @@ async fn handle_streaming_rpc<W, R>(
         transport,
     } = incoming;
     let completion = server.start_call(&request, body.len(), &cancellation, true, transport);
+    let priority = response_priority(&server, &request, &send);
     let mut call = Call::new(send, slots, completion, cancellation.clone(), shutdown);
+    call.priority = priority.clone();
     // Calls whose requests may be stream-compressed get their ANSWER at dispatch, before any
     // request message is read, so the client learns it while it still streams. Other calls get
     // theirs with their first response frames.
@@ -841,6 +886,7 @@ async fn handle_streaming_rpc<W, R>(
                 plain_compressed,
                 remote_addr,
                 transport,
+                priority,
             },
             &mut call.completion,
         ) => response,

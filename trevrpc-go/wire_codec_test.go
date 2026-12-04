@@ -167,7 +167,8 @@ func wireRequestEqual(a, b *wireRequest) bool {
 	return a.Method == b.Method && a.Kind == b.Kind && a.TimeoutNanos == b.TimeoutNanos &&
 		a.DatagramFlow == b.DatagramFlow && metadataEqual(a.Metadata, b.Metadata) &&
 		slices.Equal(a.AcceptDictionaries, b.AcceptDictionaries) && dictionaryInfosEqual(a.DictionaryQuery, b.DictionaryQuery) &&
-		a.StreamCompression == b.StreamCompression && connectionMetadataEqual(a.ConnectionMetadata, b.ConnectionMetadata)
+		a.StreamCompression == b.StreamCompression && connectionMetadataEqual(a.ConnectionMetadata, b.ConnectionMetadata) &&
+		reflect.DeepEqual(a.Priority, b.Priority)
 }
 
 func dictionaryInfosEqual(a, b []*dictionaryInfo) bool {
@@ -186,6 +187,24 @@ func addRandomDictionaries(rng *rand.Rand, request *wireRequest) {
 	}
 	// Sometimes a value beyond the defined ones, which decodes all the same.
 	request.StreamCompression = streamCompressionMode(rng.Int32N(4))
+	if rng.IntN(3) == 0 {
+		request.Priority = randomPriority(rng)
+	}
+}
+
+// randomPriority returns an RpcPriority with each field sometimes absent, and
+// urgencies beyond 7.
+func randomPriority(rng *rand.Rand) *wirePriority {
+	info := &wirePriority{}
+	if rng.IntN(4) != 0 {
+		urgency := rng.Uint32() >> rng.UintN(33)
+		info.Urgency = &urgency
+	}
+	if rng.IntN(2) == 0 {
+		incremental := rng.IntN(2) == 0
+		info.Incremental = &incremental
+	}
+	return info
 }
 
 func randomDictionaryInfos(rng *rand.Rand) []*dictionaryInfo {

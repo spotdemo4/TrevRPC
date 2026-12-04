@@ -3167,9 +3167,9 @@ dependencies = [
 
 [[package]]
 name = "trev-h3"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00f1c3d9d6ccc434463d9ffdd966e26038cab5c7fb55da580f09a4ff4d841ce2"
+checksum = "cd311fe350577f5f5b6f7b631d7353c21ac64089f8be7a2d15ad4dd8fe3677b8"
 dependencies = [
  "bytes",
  "fastrand",
@@ -3181,9 +3181,9 @@ dependencies = [
 
 [[package]]
 name = "trev-h3-datagram"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a23541bd5068a07cc7fb7fbc542793f882b2b051d1a6818f93863b4dae32563c"
+checksum = "de154873ad0be23dae37e3a9e21fda226a69013ca89a0d5feffa61a9b0abb823"
 dependencies = [
  "bytes",
  "trev-h3",
@@ -3191,9 +3191,9 @@ dependencies = [
 
 [[package]]
 name = "trev-h3-quinn"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6b12d4581749f1e757e277cc74df8eabc0dad3ae92db22549e1796502a9e86a"
+checksum = "9191d1879fb263144ec49cebd6704483287dd3622c76de57648e07e7b2c250a4"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3204,9 +3204,9 @@ dependencies = [
 
 [[package]]
 name = "trev-h3-webtransport"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21b032179b555801a59566bce80ebb191358098ac1fcbe69e3e7d5b29365c4b9"
+checksum = "4b32746a3f3e4593eddfa7893b4083e58a649d1419b0e23d7dd70499e9f09201"
 dependencies = [
  "bytes",
  "futures-util",

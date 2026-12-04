@@ -12,6 +12,7 @@ mod call_termination;
 mod channel;
 mod compression;
 mod datagrams;
+mod priority;
 mod quinn_integration;
 mod rate_limit;
 mod remote_addr;

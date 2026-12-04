@@ -10,6 +10,7 @@ use crate::connection_metadata::ConnectionMetadataStore;
 use crate::datagram::Demux;
 use crate::framed::{self, FrameRead, ResponseCodec};
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
+use crate::priority::PriorityOrder;
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
 use crate::serve::{drain_streams, log_task_error};
 use crate::server::Server;
@@ -17,20 +18,23 @@ use crate::server_transport::{
     self, IncomingRequest, Permit, ResponseWriter, open_flow, reject_unreadable,
     resolve_connection_metadata, try_acquire_permit,
 };
-use crate::{ResponseFrame, Result};
+use crate::{Priority, ResponseFrame, Result};
 
 struct NativeResponseWriter<S> {
     send: S,
     max_frame_size: usize,
     codec: ResponseCodec,
+    /// Maps the priorities of the connection's responses onto its stream priorities.
+    order: Arc<PriorityOrder>,
 }
 
 impl<S: MuxSendStream> NativeResponseWriter<S> {
-    fn new(send: S, max_frame_size: usize) -> Self {
+    fn new(send: S, max_frame_size: usize, order: Arc<PriorityOrder>) -> Self {
         Self {
             send,
             max_frame_size,
             codec: ResponseCodec::default(),
+            order,
         }
     }
 }
@@ -55,6 +59,14 @@ impl<S: MuxSendStream> ResponseWriter for NativeResponseWriter<S> {
 
     fn finish(&mut self) -> impl Future<Output = Result<()>> + Send {
         std::future::ready(self.send.finish_stream())
+    }
+
+    fn prioritizes(&self) -> bool {
+        true
+    }
+
+    fn set_priority(&mut self, priority: Priority) {
+        self.send.set_priority(self.order.order(priority));
     }
 }
 
@@ -119,6 +131,7 @@ pub async fn handle_connection<C: MuxConnection>(
         ))
     });
     let connection_metadata = Arc::new(ConnectionMetadataStore::default());
+    let order = Arc::new(PriorityOrder::default());
 
     loop {
         if *shutdown.borrow() {
@@ -135,6 +148,7 @@ pub async fn handle_connection<C: MuxConnection>(
                         server.clone(),
                         connection.clone(),
                         Arc::clone(&connection_metadata),
+                        Arc::clone(&order),
                         send,
                         recv,
                         shutdown.clone(),
@@ -151,6 +165,7 @@ pub async fn handle_connection<C: MuxConnection>(
                     stream_connection,
                     demux.clone(),
                     Arc::clone(&connection_metadata),
+                    Arc::clone(&order),
                     request_limit,
                     stream_permit,
                     send,
@@ -191,6 +206,7 @@ async fn read_request<C: MuxConnection>(
     connection: C,
     demux: Option<&Demux>,
     connection_metadata: &ConnectionMetadataStore,
+    order: &Arc<PriorityOrder>,
     send: C::SendStream,
     recv: C::RecvStream,
     shutdown: &mut watch::Receiver<bool>,
@@ -214,7 +230,7 @@ async fn read_request<C: MuxConnection>(
         });
     match incoming {
         Ok(incoming) => Some((
-            NativeResponseWriter::new(send, max_frame_size),
+            NativeResponseWriter::new(send, max_frame_size, Arc::clone(order)),
             recv,
             incoming,
         )),
@@ -224,7 +240,7 @@ async fn read_request<C: MuxConnection>(
             Box::pin(reject_unreadable(
                 server,
                 stream_permit,
-                NativeResponseWriter::new(send, max_frame_size),
+                NativeResponseWriter::new(send, max_frame_size, Arc::clone(order)),
                 Some(transport),
                 error,
             ))
@@ -240,6 +256,7 @@ async fn handle_stream<C: MuxConnection>(
     connection: C,
     demux: Option<Arc<Demux>>,
     connection_metadata: Arc<ConnectionMetadataStore>,
+    order: Arc<PriorityOrder>,
     request_limit: Option<Arc<Semaphore>>,
     mut stream_permit: Permit,
     send: C::SendStream,
@@ -255,6 +272,7 @@ async fn handle_stream<C: MuxConnection>(
             connection,
             demux.as_deref(),
             &connection_metadata,
+            &order,
             send,
             recv,
             &mut shutdown,
@@ -280,6 +298,7 @@ async fn reject_stream<C: MuxConnection>(
     server: Server,
     connection: C,
     connection_metadata: Arc<ConnectionMetadataStore>,
+    order: Arc<PriorityOrder>,
     send: C::SendStream,
     recv: C::RecvStream,
     mut shutdown: watch::Receiver<bool>,
@@ -291,6 +310,7 @@ async fn reject_stream<C: MuxConnection>(
         connection,
         None,
         &connection_metadata,
+        &order,
         send,
         recv,
         &mut shutdown,
@@ -298,5 +318,44 @@ async fn reject_stream<C: MuxConnection>(
     .await
     {
         server_transport::reject_stream(server, send, recv, incoming).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::NativeResponseWriter;
+    use crate::Priority;
+    use crate::framing::DEFAULT_MAX_FRAME_SIZE;
+    use crate::mux::MuxConnection;
+    use crate::priority::PriorityOrder;
+    use crate::server_transport::ResponseWriter;
+
+    /// A response writer gives its QUIC stream the transport priority of each priority it is
+    /// given, as the connection's order maps it.
+    #[tokio::test]
+    async fn the_response_stream_takes_the_mapped_priority() {
+        let (_client, _server, connection, _server_connection) = crate::test_io::quic_pair().await;
+        let (send, _recv) = MuxConnection::open_stream(&connection)
+            .await
+            .expect("a stream");
+        let mut writer = NativeResponseWriter::new(send, DEFAULT_MAX_FRAME_SIZE, Arc::default());
+        assert!(writer.prioritizes());
+        assert_eq!(writer.send.stream.priority().ok(), Some(0));
+
+        let expected = PriorityOrder::default();
+        for priority in [
+            Priority::new(6, true),
+            Priority::new(0, false),
+            Priority::new(5, false),
+        ] {
+            writer.set_priority(priority);
+            assert_eq!(
+                writer.send.stream.priority().ok(),
+                Some(expected.order(priority)),
+                "{priority:?}"
+            );
+        }
     }
 }

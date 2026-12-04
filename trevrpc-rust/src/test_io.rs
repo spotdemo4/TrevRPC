@@ -145,3 +145,69 @@ impl ChunkSource for Chunks {
         Ok(Some(take))
     }
 }
+
+/// A QUIC server endpoint on loopback that offers the ALPN protocols `alpn`, with a self-signed
+/// certificate for `localhost` and `127.0.0.1`.
+pub fn quic_server(
+    alpn: &[&[u8]],
+) -> (
+    quinn::Endpoint,
+    quinn::rustls::pki_types::CertificateDer<'static>,
+) {
+    use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+            .expect("a certificate");
+    let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let cert = CertificateDer::from(certified.cert);
+    let mut tls = crate::crypto::server_config_builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .expect("a server certificate");
+    tls.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("a QUIC config");
+    let server = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    )
+    .expect("a server endpoint");
+    (server, cert)
+}
+
+/// A client and a server QUIC connection to each other on loopback, and the endpoints that keep
+/// them open.
+pub async fn quic_pair() -> (
+    quinn::Endpoint,
+    quinn::Endpoint,
+    quinn::Connection,
+    quinn::Connection,
+) {
+    let (server, cert) = quic_server(&[]);
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    roots.add(cert).expect("the certificate is a root");
+    let tls = crate::crypto::client_config_builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("a QUIC config");
+    let mut client = quinn::Endpoint::client(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("a client endpoint");
+    client.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let addr = server.local_addr().expect("the server's address");
+    let accepting = server.clone();
+    let accepted = tokio::spawn(async move {
+        accepting
+            .accept()
+            .await
+            .expect("a connection")
+            .await
+            .expect("a handshake")
+    });
+    let connection = client
+        .connect(addr, "localhost")
+        .expect("a connection attempt")
+        .await
+        .expect("a handshake");
+    let server_connection = accepted.await.expect("the accept task");
+    (client, server, connection, server_connection)
+}

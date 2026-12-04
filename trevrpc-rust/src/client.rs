@@ -16,8 +16,8 @@ use crate::response_state::{
 use crate::sync::MutexExt as _;
 use crate::wire::{normalize_metadata_key, validate_metadata};
 use crate::{
-    BoxStream, CompressMessages, CompressStream, Error, Metadata, ResponseEnvelope, ResponseFrame,
-    Result, RpcKind, RpcRequest, Status, Unreliable,
+    BoxStream, CompressMessages, CompressStream, Error, Metadata, Priority, ResponseEnvelope,
+    ResponseFrame, Result, RpcKind, RpcRequest, Status, Unreliable,
 };
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -71,6 +71,8 @@ pub struct CallOptions {
     /// Checks the request messages before they are sent, which the call sets from
     /// [`Call::request_check`].
     request_check: Option<RequestCheck>,
+    /// The call's priority, or `None` to leave it to the call; see [`Call::default_priority`].
+    priority: Option<Priority>,
 }
 
 /// The full protobuf names of a method's request and response message types.
@@ -149,6 +151,7 @@ impl Default for CallOptions {
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
             request_check: None,
+            priority: None,
         }
     }
 }
@@ -203,6 +206,23 @@ impl CallOptions {
     #[must_use]
     pub const fn unreliable(&self) -> Option<Unreliable> {
         self.unreliable
+    }
+
+    /// Returns the call's priority, or `None` when the options leave it to the call (see
+    /// [`Call::default_priority`]).
+    #[must_use]
+    pub const fn priority(&self) -> Option<Priority> {
+        self.priority
+    }
+
+    /// Sets how the call ranks against the other calls on its connection, replacing the call's
+    /// default, which generated clients take from the schema (see [`Call::default_priority`]);
+    /// see [`Priority`]. The client schedules the call's request stream by it, and the server
+    /// its response stream.
+    #[must_use]
+    pub const fn with_priority(mut self, priority: Priority) -> Self {
+        self.priority = Some(priority);
+        self
     }
 
     /// Sets the per-call timeout.
@@ -442,6 +462,7 @@ where
         compress_stream: _,
         compress,
         request_check,
+        priority,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
@@ -451,7 +472,8 @@ where
 
     let rpc_request = RpcRequest::new(method)
         .with_metadata(metadata)
-        .with_timeout_nanos(timeout_nanos);
+        .with_timeout_nanos(timeout_nanos)
+        .with_priority(priority);
     let info = CallInfo::new(Unreliable::NONE, message_types).with_compress(compress);
     let response = if let Some(timeout) = timeout {
         tokio::time::timeout(timeout, transport.call_with_info(rpc_request, body, info))
@@ -954,6 +976,7 @@ fn prepare_streaming_request(
         compress_stream,
         compress,
         request_check,
+        priority,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
@@ -965,7 +988,8 @@ fn prepare_streaming_request(
         request: RpcRequest::new(method)
             .with_kind(kind)
             .with_metadata(metadata)
-            .with_timeout_nanos(timeout_nanos),
+            .with_timeout_nanos(timeout_nanos)
+            .with_priority(priority),
         deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
         max_response_body_size,
         max_response_messages,

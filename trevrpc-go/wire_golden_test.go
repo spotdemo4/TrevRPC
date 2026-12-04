@@ -64,11 +64,19 @@ func requestVector(name string, request *wireRequest) goldenVector {
 			decoded := got.Request
 			if decoded.Method != request.Method || decoded.Kind != request.Kind || decoded.TimeoutNanos != request.TimeoutNanos || decoded.DatagramFlow != request.DatagramFlow ||
 				decoded.StreamCompression != request.StreamCompression || !metadataEqual(decoded.Metadata, request.Metadata) ||
-				!connectionMetadataEqual(decoded.ConnectionMetadata, request.ConnectionMetadata) {
+				!connectionMetadataEqual(decoded.ConnectionMetadata, request.ConnectionMetadata) || !priorityEqual(decoded, request) {
 				t.Fatalf("decoded request = %#v, want %#v", decoded, request)
 			}
 		},
 	}
+}
+
+// priorityEqual reports whether two requests carry the same priority, or
+// both none.
+func priorityEqual(a, b *wireRequest) bool {
+	pa, oka := a.priority()
+	pb, okb := b.priority()
+	return oka == okb && pa == pb
 }
 
 // answerEqual reports whether two ANSWER payloads hold the same answers.
@@ -102,6 +110,11 @@ func TestWireGoldenVectors(t *testing.T) {
 	connectionReference := newWireRequest("/svc/m")
 	connectionReference.Metadata["x-a"] = []byte("1")
 	connectionReference.ConnectionMetadata = &connectionMetadataInfo{ID: 1}
+	withPriority := newWireRequest("/svc/m")
+	withPriority.Kind = RPCKindServerStreaming
+	withPriority.Priority = newCallPriority(6, true).wire()
+	urgent := newWireRequest("/svc/m")
+	urgent.Priority = newCallPriority(0, false).wire()
 
 	statusVector := func(name string, status *Status) goldenVector {
 		return goldenVector{
@@ -177,6 +190,8 @@ func TestWireGoldenVectors(t *testing.T) {
 		requestVector("request.datagram_flow", datagramFlow),
 		requestVector("request.connection_metadata_offer", connectionOffer),
 		requestVector("request.connection_metadata_reference", connectionReference),
+		requestVector("request.priority", withPriority),
+		requestVector("request.priority_urgent", urgent),
 		messageVector("message.hi", "hi"),
 		messageVector("message.empty", ""),
 		headersVector("headers.metadata", &wireHeaders{Metadata: Metadata{"x-a": []byte("1")}}),

@@ -143,7 +143,8 @@ type Session struct {
 	connConsumed   uint64
 	sendMaxData    bool
 	control        [][]byte
-	ready          []*Stream
+	// queue holds the streams that may have something to send.
+	queue sendQueue
 	// datagramsOut holds encoded DATAGRAM frames to send, datagramsIn received
 	// payloads.
 	datagramsOut   [][]byte
@@ -953,7 +954,7 @@ func (s *Session) buildRecordLocked(b []byte) (frames []byte, full bool, mode cl
 	// the record, so that neither can crowd the other out.
 	var moreDatagrams, moreStreams bool
 	streamsFirst := s.streamsFirst
-	if len(s.datagramsOut) > 0 && len(s.ready) > 0 {
+	if len(s.datagramsOut) > 0 && !s.queue.empty() {
 		s.streamsFirst = !s.streamsFirst
 	}
 	if streamsFirst {
@@ -1017,68 +1018,6 @@ func (s *Session) appendDatagramsLocked(b []byte, limit int) ([]byte, bool) {
 	clear(s.datagramsOut[:sent])
 	s.datagramsOut = s.datagramsOut[sent:]
 	return b, len(s.datagramsOut) > 0
-}
-
-// appendStreamDataLocked appends STREAM frames for ready streams in turn until
-// the record is full or nothing more may be sent. It reports whether another
-// record has data to send.
-func (s *Session) appendStreamDataLocked(b []byte, limit int) ([]byte, bool) {
-	const minFrame = 32
-	var again []*Stream
-	retained := s.ready[:0]
-	full := false
-	for i, stream := range s.ready {
-		if limit-len(b) < minFrame {
-			retained = append(retained, s.ready[i:]...)
-			full = true
-			break
-		}
-		if stream.resetSent {
-			stream.inReady = false
-			continue
-		}
-		pending := len(stream.sendBuf) - stream.sendHead
-		credit := min(stream.sendMax-stream.sent, s.connSendMax-s.connSent)
-		n := min(uint64(pending), credit, streamQuantum)
-		room := max(limit-len(b)-streamFrameOverhead(stream.id, stream.sent, int(n)), 0)
-		if uint64(room) < n {
-			n = uint64(room)
-		}
-		fin := stream.finRequested && n == uint64(pending)
-		if n == 0 && !fin {
-			if pending == 0 || stream.sent == stream.sendMax {
-				// Nothing to send, or blocked on the stream's own limit: Write,
-				// Close or MAX_STREAM_DATA re-queues it.
-				stream.inReady = false
-			} else {
-				// Blocked on the connection limit: MAX_DATA wakes the writer.
-				retained = append(retained, stream)
-			}
-			continue
-		}
-		data := stream.sendBuf[stream.sendHead : stream.sendHead+int(n)]
-		b = appendStreamFrame(b, stream.id, stream.sent, data, fin)
-		stream.sendHead += int(n)
-		if stream.sendHead == len(stream.sendBuf) {
-			stream.sendBuf, stream.sendHead = stream.sendBuf[:0], 0
-		}
-		stream.sent += n
-		s.connSent += n
-		stream.writeNotify.notify()
-		switch {
-		case fin:
-			stream.finSent = true
-			stream.inReady = false
-			stream.maybeRemoveLocked()
-		case len(stream.sendBuf) > stream.sendHead || stream.finRequested:
-			again = append(again, stream)
-		default:
-			stream.inReady = false
-		}
-	}
-	s.ready = append(retained, again...)
-	// Streams that used up their turn send again in the next record.
-	return b, full || len(again) > 0
 }
 
 // timerLoop enforces the idle timeout and sends keep-alives.

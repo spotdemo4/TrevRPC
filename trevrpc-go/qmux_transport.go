@@ -43,6 +43,7 @@ func (l *Listener) serveQMuxSession(session *qmux.Session, peer callPeer, onClos
 			draining := newDrainingStream(ctx, stream, stream.SetReadDeadline, func() { stream.CancelRead(streamErrorCancelled) })
 			draining.connectionMetadata = connectionMetadata
 			draining.peer = peer
+			draining.priorityStream = stream
 			return draining, stream.Context(), nil
 		},
 		close:               func(message string) { _ = session.CloseWithError(0, message) },

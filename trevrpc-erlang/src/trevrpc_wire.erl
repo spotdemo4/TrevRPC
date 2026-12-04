@@ -32,6 +32,7 @@
     stream_compression/0,
     dictionary_info/0,
     connection_metadata/0,
+    priority/0,
     detail/0,
     request/0,
     headers/0,
@@ -58,6 +59,12 @@
 
 -type connection_metadata() :: #{id => non_neg_integer(), metadata => metadata()}.
 
+%% How a call ranks against the other calls on its connection, with the meaning
+%% of RFC 9218's urgency (0, most urgent, to 7) and incremental parameters. A
+%% received priority without an urgency has urgency 3, and urgencies above 7
+%% count as 7.
+-type priority() :: #{urgency := 0..7, incremental := boolean()}.
+
 -type detail() :: #{type => binary(), value => binary()}.
 
 -type request() :: #{
@@ -69,7 +76,8 @@
     accept_dictionaries => [non_neg_integer()],
     dictionary_query => [dictionary_info()],
     stream_compression => stream_compression(),
-    connection_metadata => connection_metadata() | undefined
+    connection_metadata => connection_metadata() | undefined,
+    priority => priority() | undefined
 }.
 
 -type headers() :: #{metadata => metadata()}.
@@ -122,6 +130,10 @@ encode_request(#{method := Method} = Request) ->
         case maps:get(connection_metadata, Request, undefined) of
             undefined -> [];
             Set -> trevrpc_pb:bytes_field(9, encode_connection_metadata(Set))
+        end,
+        case maps:get(priority, Request, undefined) of
+            undefined -> [];
+            Priority -> trevrpc_pb:bytes_field(10, encode_priority(Priority))
         end
     ].
 
@@ -136,7 +148,8 @@ encode_request(#{method := Method} = Request) ->
         accept_dictionaries := [non_neg_integer()],
         dictionary_query := [dictionary_info()],
         stream_compression := stream_compression(),
-        connection_metadata := connection_metadata() | undefined
+        connection_metadata := connection_metadata() | undefined,
+        priority := priority() | undefined
     }}
     | error.
 decode_request(Bin) ->
@@ -149,7 +162,8 @@ decode_request(Bin) ->
         accept_dictionaries => [],
         dictionary_query => [],
         stream_compression => none,
-        connection_metadata => undefined
+        connection_metadata => undefined,
+        priority => undefined
     },
     case trevrpc_pb:decode_message(Bin, fun request_field/3, Empty) of
         {ok, #{accept_dictionaries := Accept, dictionary_query := Query} = Request} ->
@@ -198,8 +212,33 @@ request_field(9, {bytes, Bin}, #{connection_metadata := Previous} = Request) ->
         {ok, Set} -> Request#{connection_metadata := Set};
         error -> error
     end;
+request_field(10, {bytes, Bin}, #{priority := Previous} = Request) ->
+    Base =
+        case Previous of
+            undefined -> #{urgency => 3, incremental => false};
+            _ -> Previous
+        end,
+    case trevrpc_pb:decode_message(Bin, fun priority_field/3, Base) of
+        {ok, Priority} -> Request#{priority := Priority};
+        error -> error
+    end;
 request_field(_, _, Request) ->
     Request.
+
+priority_field(1, {varint, Value}, Priority) ->
+    Priority#{urgency := min(trevrpc_pb:to_uint32(Value), 7)};
+priority_field(2, {varint, Value}, Priority) ->
+    Priority#{incremental := Value =/= 0};
+priority_field(_, _, Priority) ->
+    Priority.
+
+%% A sender writes the urgency even when it is zero, which proto3 would leave
+%% out.
+encode_priority(#{urgency := Urgency} = Priority) ->
+    [
+        trevrpc_pb:varint_field(1, Urgency),
+        bool_field(2, maps:get(incremental, Priority, false))
+    ].
 
 connection_metadata_field(1, {varint, Value}, Set) ->
     Set#{id := trevrpc_pb:to_uint32(Value)};

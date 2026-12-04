@@ -113,7 +113,10 @@ type MethodOptions struct {
 	UnreliableResponses bool `protobuf:"varint,2,opt,name=unreliable_responses,json=unreliableResponses,proto3" json:"unreliable_responses,omitempty"`
 	// How the method's messages may be compressed without a dictionary.
 	// Configured dictionaries apply to every method whatever this says.
-	Compression   Compression `protobuf:"varint,5,opt,name=compression,proto3,enum=trevrpc.Compression" json:"compression,omitempty"`
+	Compression Compression `protobuf:"varint,5,opt,name=compression,proto3,enum=trevrpc.Compression" json:"compression,omitempty"`
+	// The method's default priority, which a per-call option overrides. Unset,
+	// calls are scheduled as urgency 3, incremental.
+	Priority      *Priority `protobuf:"bytes,6,opt,name=priority,proto3" json:"priority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -169,6 +172,81 @@ func (x *MethodOptions) GetCompression() Compression {
 	return Compression_COMPRESSION_UNSPECIFIED
 }
 
+func (x *MethodOptions) GetPriority() *Priority {
+	if x != nil {
+		return x.Priority
+	}
+	return nil
+}
+
+// Priority is how a method's calls rank against other calls on the same
+// connection, with the meaning of RFC 9218's urgency and incremental
+// parameters, set with
+//
+//	rpc Upload(stream Chunk) returns (UploadResult) {
+//	  option (trevrpc.method) = {priority: {urgency: 6}};
+//	}
+//
+// The client schedules its request stream by it, and the server its response
+// stream. It is advisory: it orders data a sender has queued, and a peer may
+// ignore it.
+type Priority struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// From 0, most urgent, to 7, least urgent; unset means 3. Values above 7
+	// count as 7.
+	Urgency *uint32 `protobuf:"varint,1,opt,name=urgency,proto3,oneof" json:"urgency,omitempty"`
+	// The call's messages are useful as they arrive, so it shares bandwidth with
+	// the incremental calls of its urgency. A call that is not incremental is
+	// sent ahead of them, one call at a time.
+	Incremental   bool `protobuf:"varint,2,opt,name=incremental,proto3" json:"incremental,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Priority) Reset() {
+	*x = Priority{}
+	mi := &file_trevrpc_options_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Priority) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Priority) ProtoMessage() {}
+
+func (x *Priority) ProtoReflect() protoreflect.Message {
+	mi := &file_trevrpc_options_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Priority.ProtoReflect.Descriptor instead.
+func (*Priority) Descriptor() ([]byte, []int) {
+	return file_trevrpc_options_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *Priority) GetUrgency() uint32 {
+	if x != nil && x.Urgency != nil {
+		return *x.Urgency
+	}
+	return 0
+}
+
+func (x *Priority) GetIncremental() bool {
+	if x != nil {
+		return x.Incremental
+	}
+	return false
+}
+
 var file_trevrpc_options_proto_extTypes = []protoimpl.ExtensionInfo{
 	{
 		ExtendedType:  (*descriptorpb.MethodOptions)(nil),
@@ -190,11 +268,17 @@ var File_trevrpc_options_proto protoreflect.FileDescriptor
 
 const file_trevrpc_options_proto_rawDesc = "" +
 	"\n" +
-	"\x15trevrpc/options.proto\x12\atrevrpc\x1a google/protobuf/descriptor.proto\"\xd2\x01\n" +
+	"\x15trevrpc/options.proto\x12\atrevrpc\x1a google/protobuf/descriptor.proto\"\x81\x02\n" +
 	"\rMethodOptions\x12/\n" +
 	"\x13unreliable_requests\x18\x01 \x01(\bR\x12unreliableRequests\x121\n" +
 	"\x14unreliable_responses\x18\x02 \x01(\bR\x13unreliableResponses\x126\n" +
-	"\vcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\vcompressionJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x0fcompress_streamR\bcompress*[\n" +
+	"\vcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\vcompression\x12-\n" +
+	"\bpriority\x18\x06 \x01(\v2\x11.trevrpc.PriorityR\bpriorityJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x0fcompress_streamR\bcompress\"W\n" +
+	"\bPriority\x12\x1d\n" +
+	"\aurgency\x18\x01 \x01(\rH\x00R\aurgency\x88\x01\x01\x12 \n" +
+	"\vincremental\x18\x02 \x01(\bR\vincrementalB\n" +
+	"\n" +
+	"\b_urgency*[\n" +
 	"\vCompression\x12\x1b\n" +
 	"\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n" +
@@ -215,21 +299,23 @@ func file_trevrpc_options_proto_rawDescGZIP() []byte {
 }
 
 var file_trevrpc_options_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_trevrpc_options_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
+var file_trevrpc_options_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_trevrpc_options_proto_goTypes = []any{
 	(Compression)(0),                   // 0: trevrpc.Compression
 	(*MethodOptions)(nil),              // 1: trevrpc.MethodOptions
-	(*descriptorpb.MethodOptions)(nil), // 2: google.protobuf.MethodOptions
+	(*Priority)(nil),                   // 2: trevrpc.Priority
+	(*descriptorpb.MethodOptions)(nil), // 3: google.protobuf.MethodOptions
 }
 var file_trevrpc_options_proto_depIdxs = []int32{
 	0, // 0: trevrpc.MethodOptions.compression:type_name -> trevrpc.Compression
-	2, // 1: trevrpc.method:extendee -> google.protobuf.MethodOptions
-	1, // 2: trevrpc.method:type_name -> trevrpc.MethodOptions
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	2, // [2:3] is the sub-list for extension type_name
-	1, // [1:2] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	2, // 1: trevrpc.MethodOptions.priority:type_name -> trevrpc.Priority
+	3, // 2: trevrpc.method:extendee -> google.protobuf.MethodOptions
+	1, // 3: trevrpc.method:type_name -> trevrpc.MethodOptions
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	3, // [3:4] is the sub-list for extension type_name
+	2, // [2:3] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_trevrpc_options_proto_init() }
@@ -237,13 +323,14 @@ func file_trevrpc_options_proto_init() {
 	if File_trevrpc_options_proto != nil {
 		return
 	}
+	file_trevrpc_options_proto_msgTypes[1].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeFor[x]().PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_trevrpc_options_proto_rawDesc), len(file_trevrpc_options_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   1,
+			NumMessages:   2,
 			NumExtensions: 1,
 			NumServices:   0,
 		},

@@ -31,7 +31,15 @@ struct MethodMarks {
     unreliable_responses: bool,
     /// The `trevrpc.Compression` value, as the schema has it.
     compression: i32,
+    /// The method's default priority, urgency and incremental, as the schema has it; an absent
+    /// urgency is 3.
+    priority: Option<(u32, bool)>,
 }
+
+/// The urgency of a `trevrpc.Priority` without one.
+const DEFAULT_URGENCY: u32 = 3;
+/// The least urgent urgency.
+const MAX_URGENCY: u32 = 7;
 
 /// `trevrpc.Compression` values; `COMPRESSION_UNSPECIFIED` is 0.
 const COMPRESSION_MESSAGE: i32 = 1;
@@ -156,6 +164,16 @@ mod mirror {
         pub unreliable_responses: bool,
         #[prost(int32, tag = "5")]
         pub compression: i32,
+        #[prost(message, optional, tag = "6")]
+        pub priority: Option<Priority>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+    pub struct Priority {
+        #[prost(uint32, optional, tag = "1")]
+        pub urgency: Option<u32>,
+        #[prost(bool, tag = "2")]
+        pub incremental: bool,
     }
 
     /// A `FileDescriptorSet`, with its files left encoded.
@@ -258,6 +276,12 @@ impl MethodOptionIndex {
                                 unreliable_requests: options.unreliable_requests,
                                 unreliable_responses: options.unreliable_responses,
                                 compression: options.compression,
+                                priority: options.priority.map(|priority| {
+                                    (
+                                        priority.urgency.unwrap_or(DEFAULT_URGENCY),
+                                        priority.incremental,
+                                    )
+                                }),
                             },
                         );
                     }
@@ -1264,6 +1288,13 @@ fn descriptor_method(
             "{full_name}: COMPRESSION_STREAM requires a streaming method"
         ));
     }
+    if let Some((urgency, _)) = marks.priority
+        && urgency > MAX_URGENCY
+    {
+        return Err(format!(
+            "{full_name}: priority urgency {urgency} is above {MAX_URGENCY}"
+        ));
+    }
 
     Ok(Method {
         name: to_rust_method_name(&proto_name),
@@ -1383,6 +1414,13 @@ fn generated_client_method_names(method: &Method) -> Vec<String> {
 
 fn semantic_rust_identifier(identifier: &str) -> &str {
     identifier.strip_prefix("r#").unwrap_or(identifier)
+}
+
+/// Returns the `Priority` the schema gives `method`, or `None` when it gives none.
+fn priority_expr(runtime_path: &str, method: &Method) -> Option<String> {
+    method.unreliable.priority.map(|(urgency, incremental)| {
+        format!("{runtime_path}::Priority::new({urgency}, {incremental})")
+    })
 }
 
 /// Returns the `Unreliable` constant for the directions a method marks, or `None` when it marks
@@ -1699,6 +1737,9 @@ fn generate_client_method(
     let compress = compress_expr(runtime_path, method)
         .map(|directions| format!(".compress({directions})"))
         .unwrap_or_default();
+    let priority = priority_expr(runtime_path, method)
+        .map(|priority| format!(".default_priority({priority})"))
+        .unwrap_or_default();
     let request_check = if method.validated {
         format!(
             ".request_check(self.request_checks.as_ref().map(|checks| checks.{}.clone()))",
@@ -1708,7 +1749,7 @@ fn generate_client_method(
         String::new()
     };
     let marks = format!(
-        ".message_types({:?}, {:?}){marks}{compress_stream}{compress}{request_check}",
+        ".message_types({:?}, {:?}){marks}{compress_stream}{compress}{priority}{request_check}",
         method.input_proto_type, method.output_proto_type
     );
     let (shape, constructor, request_param, request_arg) =
@@ -1794,6 +1835,9 @@ fn generate_registration_method(
     }
     if let Some(directions) = compress_expr(runtime_path, method) {
         options.push_str(&format!(".with_compress({directions})"));
+    }
+    if let Some(priority) = priority_expr(runtime_path, method) {
+        options.push_str(&format!(".with_priority({priority})"));
     }
     options.push_str(&format!(
         ".with_method_options({})",

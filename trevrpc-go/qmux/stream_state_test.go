@@ -7,7 +7,6 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
-	"slices"
 	"testing"
 	"time"
 )
@@ -129,7 +128,7 @@ func checkStreamInvariantsLocked(s *Session, streams []*Stream, initialMaxRemote
 			return fmt.Errorf("stream %d: removed before both sides ended (send %v recv %v)", st.id, st.sendDone(), st.recvDone())
 		case !st.removed && st.sendDone() && st.recvDone():
 			return fmt.Errorf("stream %d: both sides ended but the slot was never released", st.id)
-		case st.inReady && !slices.Contains(s.ready, st):
+		case st.inReady && !s.queue.contains(st):
 			return fmt.Errorf("stream %d: inReady but not queued", st.id)
 		}
 		if !s.isLocal(st.id) && st.removed {
@@ -145,12 +144,10 @@ func checkStreamInvariantsLocked(s *Session, streams []*Stream, initialMaxRemote
 			return fmt.Errorf("incoming stream limit (direction %d) = %d, want %d + %d completed", dir, got, initialMaxRemote[dir], removedRemote[dir])
 		}
 	}
-	seen := map[*Stream]bool{}
-	for _, st := range s.ready {
-		if seen[st] {
-			return fmt.Errorf("stream %d queued twice", st.id)
+	for _, st := range s.streams {
+		if n := s.queue.count(st); n > 1 {
+			return fmt.Errorf("stream %d queued %d times", st.id, n)
 		}
-		seen[st] = true
 	}
 	return nil
 }

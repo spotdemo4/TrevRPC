@@ -46,9 +46,32 @@ data class RpcRequest(
      * only on connections that keep one, which the ordinary HTTP mapping does not.
      */
     val connectionMetadata: ConnectionMetadata? = null,
+    /** How the client ranks the call against its other calls, or null for the default. */
+    val priority: Priority? = null,
 ) {
     val kind: RpcKind?
         get() = RpcKind.fromValue(kindValue)
+}
+
+/**
+ * How a call ranks against the other calls on its connection, with the meaning of RFC 9218's
+ * urgency and incremental parameters: [urgency] runs from 0, most urgent, to 7, least urgent, and
+ * an [incremental] call shares bandwidth with the other incremental calls of its urgency, while one
+ * that is not goes ahead of them, one call at a time. A call without a priority ranks as urgency 3,
+ * incremental. Priority is advisory: senders order the data they have queued by it.
+ */
+data class Priority(
+    val urgency: Int = 3,
+    val incremental: Boolean = false,
+) {
+    init {
+        require(urgency in 0..MAX_URGENCY) { "urgency $urgency is not in 0..$MAX_URGENCY" }
+    }
+
+    companion object {
+        /** The least urgent urgency. */
+        const val MAX_URGENCY = 7
+    }
 }
 
 /** HEADERS frame payload: the response header metadata. */

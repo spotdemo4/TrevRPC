@@ -15,6 +15,7 @@ from trevrpc._wire import (
     RpcAnswer,
     RpcHeaders,
     RpcKind,
+    RpcPriority,
     RpcRequest,
     RpcStatus,
     WireError,
@@ -96,6 +97,16 @@ class GoldenEncodingTest(unittest.TestCase):
             "request.connection_metadata_reference",
             1,
             RpcRequest("/svc/m", {"x-a": b"1"}, connection_metadata=ConnectionMetadata(1)).encode(),
+        )
+        self.check(
+            "request.priority",
+            1,
+            RpcRequest(
+                "/svc/m", kind=RpcKind.SERVER_STREAMING, priority=RpcPriority(6, incremental=True)
+            ).encode(),
+        )
+        self.check(
+            "request.priority_urgent", 1, RpcRequest("/svc/m", priority=RpcPriority(0)).encode()
         )
 
     def test_messages(self) -> None:

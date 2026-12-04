@@ -17,6 +17,7 @@ object WireCodec {
                 dictionaries(7, request.dictionaryQuery)
                 int32(8, request.streamCompression.value)
                 connectionMetadata(9, request.connectionMetadata)
+                priority(10, request.priority)
             }.toByteArray()
 
     fun decodeRequest(bytes: ByteArray): RpcRequest {
@@ -30,6 +31,7 @@ object WireCodec {
         val dictionaryQuery = mutableListOf<DictionaryInfo>()
         var streamCompression = StreamCompression.NONE
         var connectionMetadata: ConnectionMetadata? = null
+        var priority: Priority? = null
         while (reader.hasRemaining) {
             val tag = reader.tag()
             when (tag.field) {
@@ -42,6 +44,7 @@ object WireCodec {
                 7 -> dictionaryQuery += reader.dictionaryInfo(tag)
                 8 -> streamCompression = reader.streamCompression(tag)
                 9 -> connectionMetadata = reader.connectionMetadata(tag)
+                10 -> priority = reader.priority(tag, priority)
                 else -> reader.skip(tag)
             }
         }
@@ -55,6 +58,7 @@ object WireCodec {
             dictionaryQuery,
             streamCompression,
             connectionMetadata,
+            priority,
         )
     }
 
@@ -317,6 +321,24 @@ private class Writer {
         output.write(entry)
     }
 
+    /** Writes the urgency even when it is zero, which proto3 would leave out. */
+    fun priority(
+        field: Int,
+        value: Priority?,
+    ) {
+        if (value == null) return
+        val entry =
+            Writer()
+                .apply {
+                    tag(1, 0)
+                    varint(value.urgency.toULong())
+                    bool(2, value.incremental)
+                }.toByteArray()
+        tag(field, 2)
+        varint(entry.size.toULong())
+        output.write(entry)
+    }
+
     fun string(
         field: Int,
         value: String,
@@ -490,6 +512,28 @@ private class Reader(
             }
         }
         return ConnectionMetadata(id, Metadata.fromWire(metadata))
+    }
+
+    /**
+     * Reads an RpcPriority, merged into [previous] as protobuf merges a repeated message field: an
+     * absent urgency is 3, and urgencies above 7 count as 7.
+     */
+    fun priority(
+        tag: Tag,
+        previous: Priority?,
+    ): Priority {
+        val entry = Reader(bytes(tag))
+        var urgency = previous?.urgency?.toUInt() ?: 3u
+        var incremental = previous?.incremental ?: false
+        while (entry.hasRemaining) {
+            val entryTag = entry.tag()
+            when (entryTag.field) {
+                1 -> urgency = entry.uint32(entryTag)
+                2 -> incremental = entry.bool(entryTag)
+                else -> entry.skip(entryTag)
+            }
+        }
+        return Priority(minOf(urgency, Priority.MAX_URGENCY.toUInt()).toInt(), incremental)
     }
 
     fun bytes(tag: Tag): ByteArray {

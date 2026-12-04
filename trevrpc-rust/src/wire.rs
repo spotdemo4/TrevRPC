@@ -144,6 +144,21 @@ pub struct RpcRequest {
     /// the server confirmed on the connection; see [`ConnectionMetadata`].
     #[prost(message, optional, tag = "9")]
     pub connection_metadata: Option<ConnectionMetadata>,
+    /// How the client ranks the call against its other calls on the connection, or `None` for
+    /// the default; see [`RpcRequest::priority`] and [`crate::Priority`].
+    #[prost(message, optional, tag = "10")]
+    pub priority: Option<RpcPriority>,
+}
+
+/// A request's priority as it travels, with the meaning of RFC 9218's urgency and incremental
+/// parameters; [`crate::Priority`] is the normalized value runtimes work with.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct RpcPriority {
+    /// From 0, most urgent, to 7, least urgent; `None` means 3, and values above 7 count as 7.
+    #[prost(uint32, optional, tag = "1")]
+    pub urgency: Option<u32>,
+    #[prost(bool, tag = "2")]
+    pub incremental: bool,
 }
 
 /// A request's connection metadata; see `ChannelConfig::with_connection_metadata`.
@@ -197,7 +212,14 @@ impl RpcRequest {
             dictionary_query: Vec::new(),
             stream_compression: i32::from(StreamCompression::None),
             connection_metadata: None,
+            priority: None,
         }
+    }
+
+    /// The priority the request carries, normalized, or `None` for a request without one.
+    #[must_use]
+    pub fn priority(&self) -> Option<crate::Priority> {
+        self.priority.map(crate::Priority::from)
     }
 
     /// Validates the method path, the RPC kind and the stream compression value.
@@ -238,6 +260,13 @@ impl RpcRequest {
     #[must_use]
     pub const fn with_timeout_nanos(mut self, timeout_nanos: u64) -> Self {
         self.timeout_nanos = timeout_nanos;
+        self
+    }
+
+    /// Sets the priority of the request, or `None` for the default; see [`crate::Priority`].
+    #[must_use]
+    pub fn with_priority(mut self, priority: Option<crate::Priority>) -> Self {
+        self.priority = priority.map(RpcPriority::from);
         self
     }
 
@@ -819,6 +848,28 @@ mod tests {
                     metadata: Metadata::new(),
                 }),
                 ..request().with_metadata(metadata("x-a", b"1"))
+            },
+        )
+        .await;
+        check_protobuf_frame(
+            &vectors,
+            &mut checked,
+            "request.priority",
+            frame_type::REQUEST,
+            &RpcRequest {
+                priority: Some(crate::Priority::new(6, true).into()),
+                ..request().with_kind(RpcKind::ServerStreaming)
+            },
+        )
+        .await;
+        check_protobuf_frame(
+            &vectors,
+            &mut checked,
+            "request.priority_urgent",
+            frame_type::REQUEST,
+            &RpcRequest {
+                priority: Some(crate::Priority::new(0, false).into()),
+                ..request()
             },
         )
         .await;
