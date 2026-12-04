@@ -812,17 +812,38 @@ class AndroidClientTest(unittest.TestCase):
         self.assertEqual(tables.ANDROID_SCENARIOS, self.host_scenarios())
         self.assertEqual(tables.ANDROID_SCENARIOS, self.device_scenarios())
 
-    def test_tables_skip_compression_and_connections_for_android(self) -> None:
+    def test_tables_skip_payloads_compression_and_connections_for_android(self) -> None:
         cell = tables.Cell(
-            client="android", server="go", transport="quic", scenario="unary",
+            client="android", server="go", transport="quic", scenario="unary", payload="repeat",
             compression="none", size=64, metadata_size=0, metadata_scope="call",
             concurrency=4, connections=1, rate=None, validation=None, netem=None,
         )  # fmt: skip
 
         self.assertFalse(tables.refused(cell))
         self.assertTrue(tables.refused(replace(cell, scenario="unreliable-paced")))
+        self.assertTrue(tables.refused(replace(cell, payload="records")))
         self.assertTrue(tables.refused(replace(cell, compression="stream")))
         self.assertTrue(tables.refused(replace(cell, connections=2)))
+
+    def test_tables_run_no_android_cell_with_the_records_payload(self) -> None:
+        def cells(table: str) -> dict[str, int]:
+            args = run.parse_args(
+                ["--table", table, "--server", "go=go", "--client", "android=android",
+                 "--android-emulator"]
+            )  # fmt: skip
+            matrix = run.build_matrix(args)
+            return {
+                transport: sum(
+                    len(matrix.cells("android", "go", transport, profile))
+                    for profile in args.netem or [None]
+                )
+                for transport in run.NATIVE_TRANSPORTS
+            }
+
+        # The compression tables' uncompressed cells send records, which the client refuses.
+        self.assertEqual({"quic": 0, "tcp": 0}, cells("compression"))
+        self.assertEqual({"quic": 0, "tcp": 0}, cells("browser-compression"))
+        self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison"))
 
 
 class TailTest(unittest.TestCase):

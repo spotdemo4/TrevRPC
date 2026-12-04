@@ -221,6 +221,7 @@ class Matrix:
                     server=server,
                     transport=transport,
                     scenario=scenario,
+                    payload=self.payload,
                     compression=compression,
                     size=size,
                     metadata_size=metadata,
@@ -652,7 +653,7 @@ class Runner:
         m = self.matrix
         profile = "" if netem is None else "-" + re.sub(r"[^A-Za-z0-9.]+", "_", netem)
         for cell in m.cells(client, server, transport, netem):
-            mode = ["--payload", m.payload, "--compression", cell.compression]
+            mode = ["--payload", cell.payload, "--compression", cell.compression]
             if cell.compression in DICTIONARY_COMPRESSIONS and m.dictionary is not None:
                 mode += ["--dictionary", str(m.dictionary)]
             if cell.rate is not None:

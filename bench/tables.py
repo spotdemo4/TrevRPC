@@ -25,6 +25,8 @@ class Cell:
     server: str
     transport: str
     scenario: str
+    # The messages' contents, the same for every cell of a run: repeat or records.
+    payload: str
     compression: str
     size: int
     metadata_size: int
@@ -59,10 +61,12 @@ ANDROID_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced")
 
 def refused(cell: Cell) -> bool:
     """The cells a client refuses, which no table runs: the Android client runs only
-    ANDROID_SCENARIOS, over one connection, without compression (see README.md)."""
+    ANDROID_SCENARIOS, over one connection, with the repeat payload and without compression (see
+    README.md)."""
     if cell.client == "android":
         return (
             cell.scenario not in ANDROID_SCENARIOS
+            or cell.payload != "repeat"
             or cell.compression != "none"
             or cell.connections != 1
         )
