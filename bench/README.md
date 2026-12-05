@@ -41,7 +41,7 @@ client runs every scenario and compression mode, and reports no `wire_B/msg`. A 
 lane is skipped against a server that does not serve its transport.
 `run.py` starts each server once, then runs every client over every transport
 for every combination of scenario, size, metadata size and scope, and concurrency, and
-runs `paced` and `unreliable-paced` once per rate in `--rates` (default 1000), and the
+runs the paced scenarios (`paced`, `unreliable-paced`, `paced-bulk` and `paced-background`) once per rate in `--rates` (default 1000), and the
 [validation scenarios](#validation) once per rule set in `--validations` (default `none`). It prints a summary
 table and writes one JSON object per run to `DIR/results.jsonl`; without
 `--out`, `DIR` is a new `trevrpc-bench.*` directory under `$TMPDIR`. A run fails
@@ -82,7 +82,7 @@ reads, with that table's options (scenarios, sizes, concurrency, payload,
 compression modes, netem profiles, messages, duration) as defaults; explicit
 flags still override them. The tables are in [`tables.py`](tables.py):
 `comparison`, `compression`, `link`, `lossy`, `metadata`, `datagrams`,
-`validation`, `browser`, `browser-compression`, `browser-lossy`, `access`, and `coverage`.
+`validation`, `browser`, `browser-compression`, `browser-lossy`, `access`, `coverage`, and `priority`.
 They refer to the packaged servers and clients
 by name (`go`, `rust`, `python`, the baseline's `grpc` and `connect`, and `chromium`) and
 run each native TrevRPC client against its own runtime's server only, and the Python
@@ -475,7 +475,7 @@ for the whole run.
 ```text
 <binary> bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
                [--server-name localhost] --transport quic|tcp|grpc|connect
-               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|validation-unary|validation-client-stream
+               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|validation-unary|validation-client-stream
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
                [--warmup SECONDS] [--messages N] [--rate N] [--metadata-size BYTES]
                [--metadata-scope call|connection] [--payload repeat|records] [--compression MODE] [--dictionary FILE]
@@ -548,7 +548,7 @@ for the whole run.
   default the schedulers online, from one to four. (The Rust channel's
   default is half the available parallelism.)
 - `--rate` (default 100) is the number of messages per second each
-  `paced` or `unreliable-paced` worker sends. Fractions are allowed. A worker sends on a
+  worker of a paced scenario sends. Fractions are allowed. A worker sends on a
   schedule, message `i` at `i / rate` seconds after it starts, as precisely as
   its runtime's timers allow: tokio's tick every millisecond, so faster rates
   leave in bursts. A worker that falls behind sends the messages it owes at
@@ -587,8 +587,12 @@ for the whole run.
 | `unreliable-client-stream` | `UnreliableEcho.Bidi` sending `messages` requests `{message, count: 0}`, closing the send side, and reading the status         | `interop-received`     |
 | `paced`                    | One message on a `Bidi` stream that each worker keeps open: send `{message, count: 1}` on schedule, read its echo              | 1 if echoed in time    |
 | `unreliable-paced`         | `paced` on `UnreliableEcho.Bidi`                                                                                               | 1 if echoed in time    |
+| `paced-bulk`               | `paced`, next to a bulk call on every connection at the default priority                                                       | 1 if echoed in time    |
+| `paced-background`         | `paced-bulk` with the bulk call at urgency 7, incremental                                                                      | 1 if echoed in time    |
 | `validation-unary`         | `unary` on the `ValidationBench` unary method of `--validation`, with a `BenchRequest`                                         | 1                      |
 | `validation-client-stream` | `client-stream` on the `ValidationBench` client-streaming method of `--validation`, sending `BenchRequest`s                    | `messages`             |
+
+`paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust and Erlang channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show. It leaves out Erlang's `paced-bulk` over QUIC, where no paced echo arrives in the window next to a bulk call of the same urgency ([#893](https://trev.zip/llc/TrevRPC/issues/893)).
 
 The `unreliable-*` scenarios measure [datagram messages](../wiki/Protocol-and-Wire-Format.md#datagram-messages): over `quic` the streamed messages travel as datagrams and may be lost, while over `tcp` they stay on the QMux stream. The baselines have no equivalent and do not run them.
 
@@ -697,6 +701,9 @@ non-zero if it could not connect or measure:
   N-millisecond interval of the window, as `--timeline-ms` describes. Without
   it the field is omitted.
 - `validation` echoes `--validation`, for the validation scenarios only.
+- `bulk_msgs` counts the responses the bulk calls received over the whole run,
+  warmup included, for `paced-bulk` and `paced-background` only. `run.py`
+  fails a result of theirs without any: it measured `paced` alone.
 
 ## Payload
 

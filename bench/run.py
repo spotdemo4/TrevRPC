@@ -67,11 +67,20 @@ SCENARIOS = (
     "unreliable-client-stream",
     "paced",
     "unreliable-paced",
+    "paced-bulk",
+    "paced-background",
     "validation-unary",
     "validation-client-stream",
 )
 # The scenarios that send at a fixed rate per worker, once per rate in --rates.
-PACED_SCENARIOS = ("paced", "unreliable-paced")
+PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background")
+# The paced scenarios that run a bulk call on every connection next to the workers. Their clients
+# report the bulk call's responses as bulk_msgs, and a result without any fails: the run measured
+# paced alone.
+BULK_SCENARIOS = ("paced-bulk", "paced-background")
+# The most workers a bulk scenario runs with: the bulk call takes a stream of its own on the one
+# connection, and the servers allow 64 concurrent streams by default.
+BULK_WORKERS = 63
 # The scenarios that call ValidationBench, once per rule set in --validations. Only the TrevRPC
 # native clients run them.
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
@@ -153,7 +162,7 @@ COLUMNS = (
 # many round trips of the link. Only the scenarios whose operation is one round trip count late
 # operations: a streaming call takes as long as its messages need.
 LATE_ROUND_TRIPS = 2
-ROUND_TRIP_SCENARIOS = ("unary", "bidi", "paced", "unreliable-paced", "validation-unary")
+ROUND_TRIP_SCENARIOS = ("unary", "bidi", *PACED_SCENARIOS, "validation-unary")
 # The interval of the timelines the clients report over a link with outages, in milliseconds.
 TIMELINE_MS = 50
 # How a run's recovery after an outage is measured from its timeline: the rate in the second
@@ -200,7 +209,8 @@ class Matrix:
         self, client: str, server: str, transport: str, netem: str | None
     ) -> list[tables.Cell]:
         """The cells this client runs against this server over the transport and netem profile:
-        every combination that runs (see `runs`) and that `keep` keeps."""
+        every combination that runs (see `runs`) and that `keep` keeps. The bulk scenarios run
+        with at most BULK_WORKERS workers."""
         return [
             cell
             for scenario in self.scenarios
@@ -211,6 +221,7 @@ class Matrix:
             for scope in self.metadata_scopes
             if scope == "call" or (metadata > 0 and transport in NATIVE_TRANSPORTS)
             for workers in self.concurrency
+            if workers <= BULK_WORKERS or scenario not in BULK_SCENARIOS
             for conns in self.connections
             if conns == 1 or (transport in NATIVE_TRANSPORTS and conns <= workers)
             for rate in (self.rates if scenario in PACED_SCENARIOS else (None,))
@@ -389,6 +400,9 @@ def parse_result(
     record.update(cast(dict[str, object], value))
     # A client leaves latency_us out when no operation finished inside the window, which only
     # a run whose messages still moved there may report.
+    scenario = text_field(record, "scenario")
+    if scenario in BULK_SCENARIOS and number_field(record, "bulk_msgs", 0) <= 0:
+        raise ValueError("the bulk call received no response")
     latency = record.get("latency_us")
     if "latency_us" not in record and record.get("ops") == 0:
         percentiles = None
@@ -399,7 +413,7 @@ def parse_result(
     return Result(
         client=client,
         server=server,
-        scenario=text_field(record, "scenario"),
+        scenario=scenario,
         transport=text_field(record, "transport"),
         compression=text_field(record, "compression", "none"),
         size=int_field(record, "size"),

@@ -20,4 +20,5 @@ export const ScenarioNames = Object.freeze([
   "connection-metadata",
   "validation",
   "transport",
+  "priority",
 ]);

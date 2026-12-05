@@ -32,6 +32,7 @@ import zip.trev.trevrpc.Compression
 import zip.trev.trevrpc.Dictionary
 import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.Metadata
+import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.TrevRpcException
 import zip.trev.trevrpc.cronet.CronetChannel
@@ -211,6 +212,20 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             val protocol = response.protocol
             expectCounter(response.trailers, "interop-transport", protocol.transportName)
             expect(clients.channel.protocol == protocol) { "expected the channel to report $protocol, got ${clients.channel.protocol}" }
+        },
+        // The server reads back the priority each call carries, from its REQUEST, and none for a
+        // call without one.
+        "priority" to { clients ->
+            val metadata = Metadata.of("interop-priority" to "1".encodeToByteArray())
+            for ((priority, expected) in listOf(Priority(6, incremental = true) to "u=6, i", Priority(1) to "u=1", null to "none")) {
+                val response = ResponseMetadata()
+                expectEcho(
+                    clients.echo.unary(request("p")) { response.capture(copy(metadata = metadata, priority = priority)) },
+                    "p",
+                    0,
+                )
+                expectCounter(response.trailers, "interop-priority", expected)
+            }
         },
         "unary-error" to { (client) ->
             expectStatus(Code.NOT_FOUND, "missing") { client.unary(request("", failCode = 5, failMessage = "missing")) }

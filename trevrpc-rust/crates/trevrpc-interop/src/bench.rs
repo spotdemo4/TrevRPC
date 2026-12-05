@@ -18,7 +18,7 @@ use trevrpc::client::{
     TransportKind,
 };
 use trevrpc::wire::MAX_METADATA_VALUE_LEN;
-use trevrpc::{Error, Metadata};
+use trevrpc::{Error, Metadata, Priority};
 
 use crate::proto::{
     CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, UnreliableEchoClient,
@@ -64,6 +64,11 @@ enum Scenario {
     Paced,
     /// `Paced` on a method whose requests and echoes may travel as datagrams.
     UnreliablePaced,
+    /// `Paced` next to a bulk call on every connection, at the default priority as the paced
+    /// calls are.
+    PacedBulk,
+    /// `PacedBulk` with the bulk call at urgency 7, incremental.
+    PacedBackground,
     /// `Unary` on the `ValidationBench` method of `--validation`.
     ValidationUnary,
     /// `ClientStream` on the `ValidationBench` method of `--validation`.
@@ -81,6 +86,8 @@ impl Scenario {
             "unreliable-client-stream" => Ok(Self::UnreliableClientStream),
             "paced" => Ok(Self::Paced),
             "unreliable-paced" => Ok(Self::UnreliablePaced),
+            "paced-bulk" => Ok(Self::PacedBulk),
+            "paced-background" => Ok(Self::PacedBackground),
             "validation-unary" => Ok(Self::ValidationUnary),
             "validation-client-stream" => Ok(Self::ValidationClientStream),
             other => Err(format!("unknown --scenario {other:?}").into()),
@@ -97,8 +104,31 @@ impl Scenario {
             Self::UnreliableClientStream => "unreliable-client-stream",
             Self::Paced => "paced",
             Self::UnreliablePaced => "unreliable-paced",
+            Self::PacedBulk => "paced-bulk",
+            Self::PacedBackground => "paced-background",
             Self::ValidationUnary => "validation-unary",
             Self::ValidationClientStream => "validation-client-stream",
+        }
+    }
+
+    /// Whether the scenario sends at `--rate` on a schedule.
+    const fn paced(self) -> bool {
+        matches!(
+            self,
+            Self::Paced | Self::UnreliablePaced | Self::PacedBulk | Self::PacedBackground
+        )
+    }
+
+    /// Whether a bulk call runs on every connection next to the paced workers.
+    const fn bulk(self) -> bool {
+        matches!(self, Self::PacedBulk | Self::PacedBackground)
+    }
+
+    /// The priority of the bulk call, or `None` for the default, which the paced calls have too.
+    const fn bulk_priority(self) -> Option<Priority> {
+        match self {
+            Self::PacedBackground => Some(Priority::new(7, true)),
+            _ => None,
         }
     }
 
@@ -396,7 +426,13 @@ impl Link {
         for _ in 0..params.connections {
             channels.push(
                 connect::channel_with(flags, |config| {
-                    config.with_connection_metadata(params.connection_metadata())
+                    let config = config.with_connection_metadata(params.connection_metadata());
+                    // The bulk call must share its connection with the paced calls.
+                    if params.scenario.bulk() {
+                        config.with_max_quic_connections(1)
+                    } else {
+                        config
+                    }
                 })
                 .await?,
             );
@@ -767,11 +803,12 @@ where
                 Ok(Outcome::delivered(1))
             }
             Scenario::ValidationClientStream => self.validation_client_stream().await,
-            Scenario::Paced | Scenario::UnreliablePaced => {
-                Err(Error::from(trevrpc::Status::internal(
-                    "the paced scenarios run on a schedule, not in operations",
-                )))
-            }
+            Scenario::Paced
+            | Scenario::UnreliablePaced
+            | Scenario::PacedBulk
+            | Scenario::PacedBackground => Err(Error::from(trevrpc::Status::internal(
+                "the paced scenarios run on a schedule, not in operations",
+            ))),
         }
     }
 
@@ -908,8 +945,8 @@ where
         Ok(Outcome::unreliable(count_of(self.messages), received))
     }
 
-    /// Opens an `Echo.Bidi` stream for `paced`, or an `UnreliableEcho.Bidi` stream for
-    /// `unreliable-paced`, and sends the messages of `schedule` from `next`
+    /// Opens an `UnreliableEcho.Bidi` stream for `unreliable-paced`, or an `Echo.Bidi` stream for
+    /// the other paced scenarios, and sends the messages of `schedule` from `next`
     /// on, recording their echoes and counting those in time as delivered, until the schedule ends
     /// or the stream fails. `next` is left at the first message not sent.
     async fn paced_stream(
@@ -919,13 +956,13 @@ where
     ) -> Result<(), Error> {
         use futures_util::StreamExt as _;
 
-        let call = if self.scenario == Scenario::Paced {
-            self.client.bidi().options(|_| self.options.clone()).await?
-        } else {
+        let call = if self.scenario == Scenario::UnreliablePaced {
             self.unreliable
                 .bidi()
                 .options(|_| self.options.clone())
                 .await?
+        } else {
+            self.client.bidi().options(|_| self.options.clone()).await?
         };
         let (sender, mut responses) = call.split();
         let Schedule {
@@ -1089,7 +1126,7 @@ async fn work<T>(worker: Worker<T>, window: Window) -> WorkerResult
 where
     T: StreamingRpcTransport + Clone,
 {
-    if matches!(worker.scenario, Scenario::Paced | Scenario::UnreliablePaced) {
+    if worker.scenario.paced() {
         paced(worker, window).await
     } else {
         operations(worker, window).await
@@ -1222,12 +1259,13 @@ where
     }
 }
 
-/// Runs the workers and the wire-byte sampling over `transport`.
+/// Runs the workers and the wire-byte sampling over `transport`, and returns with them the
+/// responses the bulk calls received, for the scenarios that run them.
 async fn measure<T>(
     transports: Vec<T>,
     params: &Params,
     link: &Link,
-) -> Result<(Vec<WorkerResult>, Option<WireSample>), BoxError>
+) -> Result<(Vec<WorkerResult>, Option<WireSample>, Option<u64>), BoxError>
 where
     T: StreamingRpcTransport + Clone,
 {
@@ -1253,6 +1291,13 @@ where
     let delivered: Vec<Arc<AtomicU64>> = (0..params.concurrency)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
+    let bulk = params.scenario.bulk().then(|| {
+        let mut options = params.call_options();
+        if let Some(priority) = params.scenario.bulk_priority() {
+            options = options.with_priority(priority);
+        }
+        BulkCalls::spawn(&transports, &options)
+    });
     let workers: Vec<_> = (0..params.concurrency)
         .zip(transports.iter().cycle())
         .zip(&delivered)
@@ -1292,10 +1337,12 @@ where
             total.saturating_add(count.load(Ordering::Relaxed))
         })
     };
+    // The bulk calls' bytes would count against the paced messages.
+    let wire_bytes = || link.wire_bytes().filter(|_| bulk.is_none());
     tokio::time::sleep_until(window.start).await;
-    let before = link.wire_bytes().map(|bytes| (bytes, delivered_so_far()));
+    let before = wire_bytes().map(|bytes| (bytes, delivered_so_far()));
     tokio::time::sleep_until(window.end).await;
-    let after = link.wire_bytes().map(|bytes| (bytes, delivered_so_far()));
+    let after = wire_bytes().map(|bytes| (bytes, delivered_so_far()));
     let wire = before.zip(after).map(
         |((bytes_before, delivered_before), (bytes_after, delivered_after))| WireSample {
             bytes: bytes_after.saturating_sub(bytes_before),
@@ -1307,7 +1354,94 @@ where
     for worker in workers {
         results.push(worker.await?);
     }
-    Ok((results, wire))
+    let bulk_msgs = bulk.as_ref().map(BulkCalls::received);
+    Ok((results, wire, bulk_msgs))
+}
+
+/// The bulk calls of `paced-bulk` and `paced-background`, one per transport, and the responses
+/// they received. Dropping it aborts them, so that none outlives `measure` however it returns.
+struct BulkCalls {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    received: Arc<AtomicU64>,
+}
+
+impl BulkCalls {
+    fn spawn<T>(transports: &[T], options: &CallOptions) -> Self
+    where
+        T: StreamingRpcTransport + Clone,
+    {
+        let received = Arc::new(AtomicU64::new(0));
+        let tasks = transports
+            .iter()
+            .map(|transport| {
+                tokio::spawn(run_bulk(
+                    EchoClient::new(transport.clone()),
+                    options.clone(),
+                    Arc::clone(&received),
+                ))
+            })
+            .collect();
+        Self { tasks, received }
+    }
+
+    fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for BulkCalls {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// The size of each response of the bulk call of `paced-bulk` and `paced-background`.
+const BULK_MESSAGE_SIZE: usize = 16 * 1024;
+/// The responses the bulk call asks for: more than any run receives, so that the server always
+/// has response data queued.
+const BULK_MESSAGES: u32 = 1 << 20;
+
+/// Keeps one bulk call running on `client` until aborted, reading its responses as fast as they
+/// arrive, and opens another whenever one ends. It adds each response to `received`, which the
+/// report gives as `bulk_msgs`, so that a run whose bulk call never moved fails instead of passing
+/// for `paced`.
+async fn run_bulk<T>(client: EchoClient<T>, options: CallOptions, received: Arc<AtomicU64>)
+where
+    T: StreamingRpcTransport + Clone,
+{
+    use futures_util::StreamExt as _;
+
+    let request = EchoRequest {
+        message: "b".repeat(BULK_MESSAGE_SIZE),
+        count: BULK_MESSAGES,
+        ..EchoRequest::default()
+    };
+    loop {
+        let failed = match client
+            .server_stream(&request)
+            .options(|_| options.clone())
+            .await
+        {
+            Ok(mut responses) => {
+                let mut failed = false;
+                while let Some(response) = responses.next().await {
+                    if response.is_err() {
+                        failed = true;
+                        break;
+                    }
+                    received.fetch_add(1, Ordering::Relaxed);
+                }
+                failed
+            }
+            Err(_) => true,
+        };
+        if failed {
+            // Do not spin on a dead connection.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 }
 
 /// Runs the load and prints the JSON report.
@@ -1316,9 +1450,10 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     let link = Link::connect(flags, &params).await?;
     let measured = measure(link.transports(), &params, &link).await;
     link.close().await;
-    let (results, wire) = measured?;
+    let (results, wire, bulk_msgs) = measured?;
 
-    let report = Report::new(&params, link.name(), results, wire)?;
+    let mut report = Report::new(&params, link.name(), results, wire)?;
+    report.bulk_msgs = bulk_msgs;
     println!("{}", report.json());
     Ok(())
 }
@@ -1363,6 +1498,9 @@ struct Report {
     slow: Option<u64>,
     /// The messages delivered in each interval of the window, if `--timeline-ms` is set.
     timeline: Option<Timeline>,
+    /// The responses the bulk calls received over the whole run, warmup included, for the
+    /// scenarios that run them.
+    bulk_msgs: Option<u64>,
 }
 
 impl Report {
@@ -1372,7 +1510,7 @@ impl Report {
         results: Vec<WorkerResult>,
         wire: Option<WireSample>,
     ) -> Result<Self, BoxError> {
-        let paced = matches!(params.scenario, Scenario::Paced | Scenario::UnreliablePaced);
+        let paced = params.scenario.paced();
         let breakdown = error_breakdown(&results);
         let errors = breakdown.iter().map(|&(_, failures)| failures).sum();
         if errors > 0 {
@@ -1446,6 +1584,7 @@ impl Report {
             wire,
             slow,
             timeline,
+            bulk_msgs: None,
         })
     }
 
@@ -1501,13 +1640,16 @@ impl Report {
         let timeline = self.timeline.as_ref().map_or_else(String::new, |timeline| {
             format!(r#","timeline":{}"#, timeline.json())
         });
+        let bulk_msgs = self
+            .bulk_msgs
+            .map_or_else(String::new, |bulk| format!(r#","bulk_msgs":{bulk}"#));
         format!(
             concat!(
                 r#"{{"scenario":"{}","transport":"{}","size":{},"metadata_size":{},"metadata_scope":"{}","#,
                 r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
                 r#""bytes_per_sec":{:.1}{}{},"lost":{}{},"#,
-                r#""payload":"{}","compression":"{}"{}{}{}}}"#,
+                r#""payload":"{}","compression":"{}"{}{}{}{}}}"#,
             ),
             self.scenario.name(),
             self.transport,
@@ -1536,6 +1678,7 @@ impl Report {
             validation,
             slow,
             timeline,
+            bulk_msgs,
         )
     }
 }

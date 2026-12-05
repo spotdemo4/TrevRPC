@@ -100,10 +100,11 @@ func RoutePriority(urgency uint8, incremental bool) RouteOption {
 // priorities mean. It applies to the response data not yet sent, so it
 // matters to streaming responses, and it may be called any number of times.
 //
-// It has no effect where the server cannot reach the call's stream: on
-// WebTransport, whose Go implementation has no stream priorities, and on the
-// ordinary HTTP mapping, where the HTTP/3 server applies the client's RFC
-// 9218 Priority header instead.
+// It has no effect where the server cannot reach the call's stream: in a
+// context that NewHandlerContext built, on WebTransport, whose Go
+// implementation has no stream priorities, and on the ordinary HTTP mapping,
+// where the HTTP/3 server applies the client's RFC 9218 Priority header
+// instead.
 func SetResponsePriority(ctx context.Context, urgency uint8, incremental bool) error {
 	state, ok := ctx.Value(handlerContextKey{}).(*callState)
 	if !ok {
@@ -119,6 +120,20 @@ func SetResponsePriority(ctx context.Context, urgency uint8, incremental bool) e
 	// The call's message streams take the new priority too.
 	state.request.flow.setPriority(priority)
 	return nil
+}
+
+// RequestPriority returns the priority the client gave the call that ctx, a
+// handler's context, belongs to; see WithPriority for what priorities mean. An
+// urgency above 7 reads as 7. ok is false for a call whose request carries no
+// priority, whatever the route's default, for a context that
+// NewHandlerContext built, and outside a handler.
+func RequestPriority(ctx context.Context) (urgency uint8, incremental bool, ok bool) {
+	state, found := ctx.Value(handlerContextKey{}).(*callState)
+	if !found || state.request == nil {
+		return 0, false, false
+	}
+	priority, ok := state.request.priority()
+	return priority.Urgency, priority.Incremental, ok
 }
 
 // priority returns the priority the request carries, and false for a request

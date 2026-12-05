@@ -109,6 +109,7 @@ test("scenarios fail individually when the server misbehaves", () =>
         "compressed",
         "connection-metadata",
         "transport",
+        "priority",
       ]);
       assert.match(failed["unary-metadata"], /expected \(hello!, 0\), got \(hello, 0\)/);
       assert.match(failed["unary-error"], /expected status NotFound "missing", got OK/);
@@ -121,9 +122,31 @@ test("scenarios fail individually when the server misbehaves", () =>
       assert.match(failed.compressed, /expected \(\{"service".*, 0\), got \(hello, 0\)/);
       assert.match(failed["connection-metadata"], /expected \(a!, 0\), got \(hello, 0\)/);
       assert.match(failed.transport, /expected \(t, 0\), got \(hello, 0\)/);
+      assert.match(failed.priority, /expected \(p, 0\), got \(hello, 0\)/);
       for (const reason of Object.values(failed)) {
         assert.doesNotMatch(reason, /\n/);
       }
+    },
+  ));
+
+test("the priority scenario fails when the server reads back another priority", () =>
+  withWebTransport(
+    createEchoHandler({
+      unary: async (stream) => {
+        await stream.write(encodeMessageFrame(Uint8Array.of(0x0a, 1, ...Buffer.from("p"))));
+        await stream.writeStatus(Code.Ok, "", {
+          "interop-priority": new TextEncoder().encode("none"),
+        });
+      },
+    }),
+    async () => {
+      const results = await runScenarios({ url, scenarios: ["priority"] });
+      assert.equal(results.length, 1);
+      assert.equal(results[0].ok, false);
+      assert.match(
+        results[0].reason,
+        /expected trailing metadata \{"interop-priority":"u=6, i"\}, got \{"interop-priority":"none"\}/,
+      );
     },
   ));
 

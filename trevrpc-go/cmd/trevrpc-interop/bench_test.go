@@ -251,6 +251,54 @@ func TestBenchScenariosReportTheContractFields(t *testing.T) {
 	}
 }
 
+// TestBenchBulkScenariosRunPacedNextToABulkCall runs paced-bulk and
+// paced-background over both transports: they report what paced does, without
+// wire bytes, which the bulk call would swamp, and the responses the bulk call
+// received, which a run without one would not have.
+func TestBenchBulkScenariosRunPacedNextToABulkCall(t *testing.T) {
+	certFile, ports := startBenchServer(t)
+	for _, transport := range []string{"quic", "tcp"} {
+		for _, scenario := range []string{"paced-bulk", "paced-background"} {
+			t.Run(transport+"/"+scenario, func(t *testing.T) {
+				t.Parallel()
+				stdout := benchLine(t,
+					"bench",
+					"--addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.Native)),
+					"--tcp-addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.QMux)),
+					"--ca", certFile,
+					"--transport", transport,
+					"--scenario", scenario,
+					"--rate", "1000",
+					"--concurrency", "2",
+					"--duration", "0.2",
+					"--warmup", "0.05",
+				)
+				var got map[string]any
+				if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+					t.Fatalf("stdout %q is not JSON: %v", stdout, err)
+				}
+				ops, _ := got["ops"].(float64)
+				msgs, _ := got["msgs"].(float64)
+				lost, _ := got["lost"].(float64)
+				// Two workers at 1000 messages per second schedule about 400
+				// in the window, each either delivered or lost.
+				if got["scenario"] != scenario || ops < 1 || msgs != ops || msgs+lost < 300 || msgs+lost > 500 {
+					t.Errorf("scenario, ops, msgs, lost = %v, %v, %v, %v, want %s, msgs = ops and about 400 messages", got["scenario"], ops, msgs, lost, scenario)
+				}
+				if got["rate"] != 1000.0 || got["errors"] != 0.0 {
+					t.Errorf("rate, errors = %v, %v, want 1000, 0", got["rate"], got["errors"])
+				}
+				if bulk, _ := got["bulk_msgs"].(float64); bulk < 1 {
+					t.Errorf("bulk_msgs = %v, want the bulk call's responses", got["bulk_msgs"])
+				}
+				if _, has := got["wire_bytes_per_msg"]; has {
+					t.Errorf("wire_bytes_per_msg = %v, want none next to a bulk call", got["wire_bytes_per_msg"])
+				}
+			})
+		}
+	}
+}
+
 // TestBenchPacedWireBytesCountLateMessagesWhenEchoed holds back three of four
 // paced workers until the end sample is taken and checks that the wire bytes
 // are still divided by the messages delivered while they were counted: the

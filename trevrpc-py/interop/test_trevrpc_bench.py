@@ -492,6 +492,50 @@ class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, worker.delivered)
 
 
+class FakeBulkStream:
+    """A server-streaming call that yields `responses` echoes, then ends or raises `error`."""
+
+    def __init__(self, responses: int, error: BaseException | None = None) -> None:
+        self.responses = responses
+        self.error = error
+
+    async def __aenter__(self) -> FakeBulkStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        pass
+
+    def __aiter__(self) -> FakeBulkStream:
+        return self
+
+    async def __anext__(self) -> EchoResponse:
+        await asyncio.sleep(0)
+        if self.responses == 0:
+            if self.error is not None:
+                raise self.error
+            raise StopAsyncIteration
+        self.responses -= 1
+        return EchoResponse(message="b")
+
+
+class BulkTest(unittest.IsolatedAsyncioTestCase):
+    async def test_counts_every_response_and_retries_after_a_trevrpc_error(self) -> None:
+        streams = iter(
+            [
+                FakeBulkStream(2, TrevRpcError(Code.UNAVAILABLE, "stream reset")),
+                FakeBulkStream(3),
+                FakeBulkStream(1, RuntimeError("bug")),
+            ]
+        )
+        echo = SimpleNamespace(server_stream=lambda *_, **__: next(streams))  # pyright: ignore[reportUnknownLambdaType]
+        count = trevrpc_bench.BulkCount()
+
+        # Anything but a TrevRPC error ends the bulk call, which run then raises.
+        with self.assertRaisesRegex(RuntimeError, "bug"):
+            await trevrpc_bench.run_bulk(echo, {}, count)  # pyright: ignore[reportArgumentType]
+        self.assertEqual(6, count.responses)
+
+
 class WireCounterTest(unittest.TestCase):
     def test_bytes_of_a_replaced_connection_still_count(self) -> None:
         first = SimpleNamespace(bytes_sent=100, bytes_received=50)

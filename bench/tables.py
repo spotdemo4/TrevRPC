@@ -133,6 +133,15 @@ def datagrams(cell: Cell) -> bool:
     return cell.scenario.startswith("unreliable-") or cell.concurrency == 1
 
 
+def priority(cell: Cell) -> bool:
+    """Each runtime's client against its own server: paced messages of 64 bytes at 100 a second,
+    which take the next turn even under round robin, and of 64 KiB at 10 a second, which a bulk call
+    of the same priority halves the bandwidth of. Erlang's paced-bulk over QUIC is left out: no
+    paced echo arrives in its window next to a bulk call of the same urgency (#893)."""
+    starved = cell.client == "erlang" and cell.transport == "quic" and cell.scenario == "paced-bulk"
+    return own_server(cell) and (cell.size, cell.rate) in ((64, 100), (65536, 10)) and not starved
+
+
 def validation(cell: Cell) -> bool:
     """Each runtime's client against its own server over QUIC: what validation costs next to the
     transport does not depend on it."""
@@ -247,6 +256,11 @@ ACCESS = [
 # and bidi round trips run as unary calls do, so neither runs.
 COVERAGE = "delay 233ms up rate 38kbit limit 30 down rate 500kbit limit 100"
 
+# The link of the priority table: a 20 ms round trip at 50 Mbit/s each way, each direction behind
+# a queue of 100 packets (24 ms), short enough that a bulk call keeps a sender's queue full rather
+# than the link's.
+PRIORITY_LINK = "delay 10ms up rate 50mbit limit 100 down rate 50mbit limit 100"
+
 TABLES: dict[str, Table] = {
     "comparison": Table(
         "Comparison with gRPC and Connect",
@@ -352,6 +366,18 @@ TABLES: dict[str, Table] = {
             "concurrency": [1, 64],
         },
         own_server,
+    ),
+    "priority": Table(
+        "Call priority",
+        {
+            "scenarios": ["paced", "paced-bulk", "paced-background"],
+            "sizes": [64, 65536],
+            "concurrency": [1],
+            "rates": [10, 100],
+            "netem": [PRIORITY_LINK],
+            **IMPAIRED_WINDOW,
+        },
+        priority,
     ),
     "validation": Table(
         "Request validation",

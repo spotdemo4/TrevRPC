@@ -32,6 +32,7 @@ const SUFFIX_METADATA_KEY: &str = "interop-suffix";
 const HEADER_METADATA_KEY: &str = "interop-header";
 const TRAILER_METADATA_KEY: &str = "interop-trailer";
 const TRANSPORT_METADATA_KEY: &str = "interop-transport";
+const PRIORITY_METADATA_KEY: &str = "interop-priority";
 
 pub(crate) struct EchoService;
 
@@ -61,6 +62,25 @@ fn answer_transport(context: &RequestContext) -> Result<(), Status> {
         .transport()
         .ok_or_else(|| Status::internal("the call arrived over no transport"))?;
     context.set_response_metadata(TRANSPORT_METADATA_KEY, transport.as_str())
+}
+
+/// Answers the `interop-priority` request metadata.
+///
+/// When the request carries the key, with any value, the `OK` status carries trailing metadata
+/// `{interop-priority: <priority>}`, the priority the request carries: `u=<urgency>`, followed by
+/// `, i` for an incremental call, or `none` for a request without one.
+fn answer_priority(context: &RequestContext) -> Result<(), Status> {
+    if context.metadata().get(PRIORITY_METADATA_KEY).is_none() {
+        return Ok(());
+    }
+    let answer = context.request_priority().map_or_else(
+        || "none".to_owned(),
+        |priority| {
+            let incremental = if priority.incremental() { ", i" } else { "" };
+            format!("u={}{incremental}", priority.urgency())
+        },
+    );
+    context.set_response_metadata(PRIORITY_METADATA_KEY, answer)
 }
 
 /// The delay of the `google.rpc.RetryInfo` that a `ResourceExhausted` failure carries.
@@ -93,6 +113,7 @@ impl Echo for EchoService {
         }
         answer_header(&context)?;
         answer_transport(&context)?;
+        answer_priority(&context)?;
         let suffix = context
             .metadata()
             .get(SUFFIX_METADATA_KEY)

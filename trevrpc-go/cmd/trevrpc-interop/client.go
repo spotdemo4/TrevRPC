@@ -426,6 +426,38 @@ var scenarios = []scenario{
 	{"connection-metadata", runConnectionMetadata},
 	{"validation", runValidation},
 	{"transport", runTransport},
+	{"priority", runPriority},
+}
+
+// runPriority is the priority scenario: the server reads back the priority
+// each call carries, and none for a call without one.
+func runPriority(ctx context.Context, env *scenarioEnv) error {
+	calls := []struct {
+		options []trevrpc.CallOption
+		want    string
+	}{
+		{[]trevrpc.CallOption{trevrpc.WithPriority(6, true)}, "u=6, i"},
+		{[]trevrpc.CallOption{trevrpc.WithPriority(1, false)}, "u=1"},
+		{nil, "none"},
+	}
+	for _, call := range calls {
+		var trailers trevrpc.Metadata
+		options := append([]trevrpc.CallOption{
+			trevrpc.WithMetadata("interop-priority", []byte("1")),
+			trevrpc.CaptureResponseMetadata(&trailers),
+		}, call.options...)
+		response, err := env.echo.Unary(ctx, &interoppb.EchoRequest{Message: "p"}, options...)
+		if err != nil {
+			return err
+		}
+		if err := expectResponse(response, "p", 0); err != nil {
+			return err
+		}
+		if err := expectMetadata("trailing metadata", trailers, "interop-priority", call.want); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // runTransport is the transport scenario: the server names the transport the

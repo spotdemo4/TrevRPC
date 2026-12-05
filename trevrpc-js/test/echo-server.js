@@ -174,6 +174,17 @@ async function serve(stream, request, unary, session, transport) {
   ) {
     trailers["interop-transport"] = new TextEncoder().encode(transport);
   }
+  // The interop-priority rule: Echo.Unary reads back the priority the request carries.
+  if (
+    request.metadata["interop-priority"] !== undefined &&
+    path.service === EchoService &&
+    path.method === "Unary"
+  ) {
+    const { priority } = request;
+    const answer =
+      priority === undefined ? "none" : `u=${priority.urgency}${priority.incremental ? ", i" : ""}`;
+    trailers["interop-priority"] = new TextEncoder().encode(answer);
+  }
   if (marker !== undefined || (path.service === UnreliableEchoService && path.method === "Bidi")) {
     await stream.writeHeaders(
       marker === undefined ? {} : { "interop-header": new Uint8Array(marker) },

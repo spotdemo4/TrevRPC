@@ -26,6 +26,11 @@
 %% How long a worker pauses after a failed operation, so that a dead
 %% connection does not turn into a busy loop.
 -define(ERROR_BACKOFF_MS, 1).
+%% The bulk call of paced-bulk and paced-background: a server stream of
+%% 16 KiB responses, more than any run receives, so that the server always
+%% has response data queued.
+-define(BULK_MESSAGE_SIZE, 16384).
+-define(BULK_MESSAGES, 1048576).
 %% How long after its send a paced message's echo may arrive and still count
 %% as delivered, in nanoseconds.
 -define(PACED_DEADLINE, 500000000).
@@ -46,6 +51,8 @@
     "unreliable-client-stream",
     "paced",
     "unreliable-paced",
+    "paced-bulk",
+    "paced-background",
     "validation-unary",
     "validation-client-stream"
 ]).
@@ -210,7 +217,18 @@ stream_compressed(#config{compression = Mode}) ->
     Mode =:= "stream" orelse Mode =:= "stream-dictionary".
 
 paced(#config{scenario = Scenario}) ->
-    Scenario =:= "paced" orelse Scenario =:= "unreliable-paced".
+    lists:member(Scenario, ["paced", "unreliable-paced", "paced-bulk", "paced-background"]).
+
+%% The options of the bulk call that runs on every channel next to the
+%% paced workers, or `none' for a scenario without one: paced-bulk leaves
+%% it at the default priority, which the paced calls have too, and
+%% paced-background makes it urgency 7, incremental.
+bulk_options(#config{scenario = "paced-bulk"} = Config, Window) ->
+    options(Config, Window);
+bulk_options(#config{scenario = "paced-background"} = Config, Window) ->
+    (options(Config, Window))#{priority => #{urgency => 7, incremental => true}};
+bulk_options(#config{}, _Window) ->
+    none.
 
 validated(#config{scenario = Scenario}) ->
     Scenario =:= "validation-unary" orelse Scenario =:= "validation-client-stream".
@@ -257,12 +275,19 @@ usage(Format, Args) ->
 %% bench-pad entry as its connection metadata under --metadata-scope
 %% connection.
 connect(#config{connections = Count, transport = Transport, flags = Flags} = Config) ->
-    Opts =
+    Metadata =
         case Config of
             #config{metadata_scope = "connection", metadata = Size} when Size > 0 ->
                 #{connection_metadata => pad(Size)};
             #config{} ->
                 #{}
+        end,
+    %% The bulk call must share its connection with the paced calls.
+    Opts =
+        case Config#config.scenario of
+            "paced-bulk" -> Metadata#{max_quic_connections => 1};
+            "paced-background" -> Metadata#{max_quic_connections => 1};
+            _ -> Metadata
         end,
     connect(Count, Transport, Flags, Opts, []).
 
@@ -332,6 +357,20 @@ measure(Config, Channels, Transport) ->
     Parent = self(),
     Count = length(Channels),
     Watcher = watch(Channels, Start, fun log/1),
+    {Bulk, BulkReceived} =
+        case bulk_options(Config, Window) of
+            none ->
+                {[], none};
+            BulkOptions ->
+                Received = counters:new(1, [write_concurrency]),
+                {
+                    [
+                        spawn_link(fun() -> bulk(Channel, BulkOptions, Received) end)
+                     || Channel <- Channels
+                    ],
+                    Received
+                }
+        end,
     Workers = [
         spawn_link(fun() ->
             Channel = lists:nth(1 + Index rem Count, Channels),
@@ -348,9 +387,53 @@ measure(Config, Channels, Transport) ->
         end
      || Worker <- Workers
     ],
+    lists:foreach(
+        fun(Pid) ->
+            unlink(Pid),
+            exit(Pid, kill)
+        end,
+        Bulk
+    ),
     unwatch(Watcher),
     lists:foreach(fun log/1, failure_report(failures(Tallies))),
-    summarize(Config, Window, Transport, Tallies).
+    with_bulk(summarize(Config, Window, Transport, Tallies), BulkReceived).
+
+%% Adds to a result the responses the bulk calls received over the whole
+%% run, warmup included, as `bulk_msgs', so that a run whose bulk call never
+%% moved fails in run.py instead of passing for paced.
+with_bulk({ok, Result}, Received) when Received =/= none ->
+    {ok, Result#{bulk_msgs => counters:get(Received, 1)}};
+with_bulk(Summary, _Received) ->
+    Summary.
+
+%% Keeps one bulk call running on `Channel' until killed, reading its
+%% responses as fast as they arrive and counting them in `Received', and
+%% opens another whenever one ends.
+bulk(Channel, Options, Received) ->
+    Request = #{
+        message => binary:copy(<<"b">>, ?BULK_MESSAGE_SIZE), count => ?BULK_MESSAGES
+    },
+    Ended =
+        case ?ECHO:server_stream(Channel, Request, Options) of
+            {ok, Call} -> finish(Call, drain(Call, Received));
+            Error -> Error
+        end,
+    case Ended of
+        eof -> ok;
+        _ -> timer:sleep(?ERROR_BACKOFF_MS)
+    end,
+    bulk(Channel, Options, Received).
+
+drain(Call, Received) ->
+    case trevrpc_client:recv(Call) of
+        {ok, _Response} ->
+            counters:add(Received, 1, 1),
+            drain(Call, Received);
+        {eof, _Trailers} ->
+            eof;
+        Other ->
+            Other
+    end.
 
 %% Logs every change of the channels' states while the workers run, at its
 %% time from the window's start (negative in the warmup), so that a run
@@ -878,9 +961,9 @@ received(#{}) ->
 
 %%% Paced scenarios
 
-%% A paced worker keeps one Bidi stream open, on Echo for paced and on
-%% UnreliableEcho, whose messages may travel as datagrams, for
-%% unreliable-paced. It sends a request asking for one echo every interval,
+%% A paced worker keeps one Bidi stream open, on UnreliableEcho, whose
+%% messages may travel as datagrams, for unreliable-paced, and on Echo for
+%% the other paced scenarios. It sends a request asking for one echo every interval,
 %% from the start of the warmup until PACED_DEADLINE after the window, and
 %% reads the echoes in between. Each message scheduled inside the window is
 %% one operation: delivered, with the time from its send to its echo, if the
@@ -892,8 +975,8 @@ paced(Config, Channel, Payload, #window{'end' = End} = Window) ->
     Schedule = #{base => Base, interval => Interval, total => Total},
     Open =
         case Config#config.scenario of
-            "paced" -> fun(Options) -> ?ECHO:bidi(Channel, Options) end;
-            "unreliable-paced" -> fun(Options) -> ?UNRELIABLE_ECHO:bidi(Channel, Options) end
+            "unreliable-paced" -> fun(Options) -> ?UNRELIABLE_ECHO:bidi(Channel, Options) end;
+            _ -> fun(Options) -> ?ECHO:bidi(Channel, Options) end
         end,
     {Sent, Echoed, Failed} = paced_streams(
         Open, options(Config, Window), Schedule, Window, Payload, 0, #{}, #{}, #tally{}

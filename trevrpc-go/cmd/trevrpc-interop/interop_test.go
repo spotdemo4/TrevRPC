@@ -27,6 +27,7 @@ var wantScenarios = []string{
 	"server-stream", "server-stream-error", "bidi", "bidi-error",
 	"unary-headers", "server-stream-headers", "unreliable", "compressed", "compressed-stream",
 	"refused-stream", "compressed-plain", "connection-metadata", "validation", "transport",
+	"priority",
 }
 
 func TestPlainRecordIsTheGoldenVector(t *testing.T) {

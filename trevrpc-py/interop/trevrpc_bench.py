@@ -51,6 +51,8 @@ SCENARIOS = (
     "unreliable-client-stream",
     "paced",
     "unreliable-paced",
+    "paced-bulk",
+    "paced-background",
     "validation-unary",
     "validation-client-stream",
 )
@@ -63,7 +65,17 @@ COMPRESSIONS: dict[str, tuple[str, ...] | None] = {
     "stream": ("unary", "client-stream", "bidi"),
     "stream-dictionary": ("unary", "client-stream", "bidi"),
 }
-PACED_SCENARIOS = ("paced", "unreliable-paced")
+PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background")
+# The priority of the bulk call that runs on every channel next to the paced workers, by scenario:
+# paced-bulk leaves it at the default, which the paced calls have too.
+BULK_PRIORITIES: dict[str, trevrpc.Priority | None] = {
+    "paced-bulk": None,
+    "paced-background": trevrpc.Priority(urgency=7, incremental=True),
+}
+# The bulk call: a server stream of 16 KiB responses, more than any run receives, so that the
+# server always has response data queued.
+BULK_MESSAGE_SIZE = 16 * 1024
+BULK_MESSAGES = 1 << 20
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
 
 # How long operations still running when the window ends get to finish before they are cancelled.
@@ -743,6 +755,29 @@ class PacedWorkload:
         return next_message
 
 
+@dataclass
+class BulkCount:
+    """The responses the bulk calls received, which the result reports as bulk_msgs so that a run
+    whose bulk call never moved fails instead of passing for paced."""
+
+    responses: int = 0
+
+
+async def run_bulk(echo: EchoClient, options: dict[str, Any], count: BulkCount) -> None:
+    """Keeps one bulk call running on `echo` until cancelled, reading its responses as fast as they
+    arrive and counting them in `count`, and starts another whenever one ends. A call that fails
+    with a TrevRPC error is retried; anything else ends the task with the error, which `run`
+    raises."""
+    request = EchoRequest(message="b" * BULK_MESSAGE_SIZE, count=BULK_MESSAGES)
+    while True:
+        try:
+            async with echo.server_stream(request, **options) as stream:
+                async for _ in stream:
+                    count.responses += 1
+        except TrevRpcError:
+            await asyncio.sleep(ERROR_BACKOFF)
+
+
 def workload(
     config: Config, clients: Clients, payload: Payload, sampler: WireSampler | None
 ) -> Workload:
@@ -773,8 +808,10 @@ def workload(
             operation = UnreliableClientStreamOperation(
                 clients.unreliable, options, payload.next(), config.messages
             )
-        case "paced" | "unreliable-paced":
-            start_paced = clients.echo.bidi if scenario == "paced" else clients.unreliable.bidi
+        case "paced" | "unreliable-paced" | "paced-bulk" | "paced-background":
+            start_paced = (
+                clients.unreliable.bidi if scenario == "unreliable-paced" else clients.echo.bidi
+            )
             return PacedWorkload(start_paced, options, payload, 1 / config.rate, sampler)
         case "validation-unary":
             method = VALIDATION_METHODS[config.validation][0]
@@ -905,10 +942,12 @@ async def run(args: argparse.Namespace) -> int:
             Timeline.of(start, config.duration, config.timeline_ms) if config.timeline_ms else None
         )
         workers = [Worker(timeline=timeline) for _ in range(config.concurrency)]
-        # Only the QUIC connection counts its bytes; QMux runs on asyncio's TLS streams.
+        # Only the QUIC connection counts its bytes; QMux runs on asyncio's TLS streams. The bulk
+        # calls' bytes would count against the paced messages.
+        bulk = config.scenario in BULK_PRIORITIES
         sampler = (
             WireSampler(wire.total, workers, start, end, track=wire.track)
-            if transport == "quic"
+            if transport == "quic" and not bulk
             else None
         )
         clients = [
@@ -916,6 +955,15 @@ async def run(args: argparse.Namespace) -> int:
                     CompressedEchoClient(channel))
             for channel in channels
         ]  # fmt: skip
+        bulk_tasks: list[asyncio.Task[None]] = []
+        bulk_count = BulkCount()
+        if bulk:
+            bulk_options = config.call_options()
+            if (priority := BULK_PRIORITIES[config.scenario]) is not None:
+                bulk_options["priority"] = priority
+            bulk_tasks = [
+                loop.create_task(run_bulk(c.echo, bulk_options, bulk_count)) for c in clients
+            ]
         tasks = [
             loop.create_task(
                 workload(
@@ -934,10 +982,11 @@ async def run(args: argparse.Namespace) -> int:
         if sampler is not None:
             sampler.observe(loop.time())
         _, pending = await asyncio.wait(tasks, timeout=max(end + GRACE - loop.time(), 0))
-        for task in pending:
+        for task in [*pending, *bulk_tasks]:
             task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in tasks:
+        await asyncio.gather(*pending, *bulk_tasks, return_exceptions=True)
+        # A bulk task that ended on its own failed: it only ends when cancelled.
+        for task in [*tasks, *bulk_tasks]:
             if not task.cancelled() and (error := task.exception()) is not None:
                 raise error
 
@@ -956,6 +1005,8 @@ async def run(args: argparse.Namespace) -> int:
             per_message = sampler.per_message(int(result["msgs"]))  # pyright: ignore[reportArgumentType]
             if per_message is not None:
                 result["wire_bytes_per_msg"] = per_message
+        if bulk:
+            result["bulk_msgs"] = bulk_count.responses
         print(json.dumps(result, separators=(",", ":")), flush=True)
         return 0
     finally:

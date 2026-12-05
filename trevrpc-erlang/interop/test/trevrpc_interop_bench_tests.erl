@@ -15,7 +15,9 @@
     "unreliable-server-stream",
     "unreliable-client-stream",
     "paced",
-    "unreliable-paced"
+    "unreliable-paced",
+    "paced-bulk",
+    "paced-background"
 ]).
 -define(CONCURRENCY, 2).
 -define(RATE, 200).
@@ -192,6 +194,11 @@ scenario(#{flags := Flags}, Transport, Scenario) ->
         "paced" ++ _ -> paced(Result);
         "unreliable-paced" -> paced(Result);
         _ -> ?assertEqual(0, Lost)
+    end,
+    %% A run whose bulk call never moved would pass for paced.
+    case lists:member(Scenario, ["paced-bulk", "paced-background"]) of
+        true -> ?assert(maps:get(bulk_msgs, Result) > 0);
+        false -> ?assertNot(maps:is_key(bulk_msgs, Result))
     end.
 
 %% Each worker schedules RATE messages a second, so the window holds

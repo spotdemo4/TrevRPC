@@ -491,6 +491,31 @@ async def transport(clients: Clients) -> None:
     expect([{"interop-transport": str(transport).encode()}], trailers, "trailers")
 
 
+async def priority(clients: Clients) -> None:
+    """The server reads back the priority each call carries, and none for a call without one."""
+    calls: list[tuple[trevrpc.Priority | None, str]] = [
+        (trevrpc.Priority(urgency=6, incremental=True), "u=6, i"),
+        (trevrpc.Priority(urgency=1), "u=1"),
+        (None, "none"),
+    ]
+    for call_priority, want in calls:
+        trailers: list[trevrpc.Metadata] = []
+        metadata = {"interop-priority": "1"}
+        if call_priority is None:
+            response = await clients.echo.unary(
+                EchoRequest(message="p"), metadata=metadata, on_response_metadata=trailers.append
+            )
+        else:
+            response = await clients.echo.unary(
+                EchoRequest(message="p"),
+                metadata=metadata,
+                on_response_metadata=trailers.append,
+                priority=call_priority,
+            )
+        expect_response(response, "p", 0)
+        expect([{"interop-priority": want.encode()}], trailers, "trailers")
+
+
 def on_echo(
     scenario: Callable[[EchoClient], Awaitable[None]],
 ) -> Callable[[Clients], Awaitable[None]]:
@@ -521,6 +546,7 @@ SCENARIOS: dict[str, Scenario] = {
     "connection-metadata": connection_metadata,
     "validation": validation,
     "transport": transport,
+    "priority": priority,
 }
 
 DEADLINE = 10.0

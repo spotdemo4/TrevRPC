@@ -56,7 +56,8 @@ server_scenarios() ->
         <<"compressed-plain">>,
         <<"connection-metadata">>,
         <<"validation">>,
-        <<"transport">>
+        <<"transport">>,
+        <<"priority">>
     ].
 
 %% @doc Runs the command line after `-extra'.
@@ -270,6 +271,7 @@ unary(#{message := Message} = Request, Call) ->
             Suffix = maps:get(<<"interop-suffix">>, trevrpc_call:metadata(Call), <<>>),
             Result = ok(Call, response(<<Message/binary, Suffix/binary>>, 0)),
             transport_trailer(Call),
+            priority_trailer(Call),
             Result;
         Status ->
             {error, Status}
@@ -288,6 +290,28 @@ transport_trailer(Call) ->
         #{} ->
             ok
     end.
+
+%% Echo.Unary's OK end carries trailing metadata {interop-priority: value},
+%% the priority the request carries, when the request metadata has
+%% interop-priority: `u=<urgency>', followed by `, i' for an incremental
+%% call, or `none' for a request without one.
+priority_trailer(Call) ->
+    case trevrpc_call:metadata(Call) of
+        #{<<"interop-priority">> := _} ->
+            Value = priority_value(trevrpc_call:request_priority(Call)),
+            trevrpc_call:set_trailers(
+                Call, (trevrpc_call:trailers(Call))#{<<"interop-priority">> => Value}
+            );
+        #{} ->
+            ok
+    end.
+
+priority_value(undefined) ->
+    <<"none">>;
+priority_value(#{urgency := Urgency, incremental := true}) ->
+    <<"u=", (integer_to_binary(Urgency))/binary, ", i">>;
+priority_value(#{urgency := Urgency, incremental := false}) ->
+    <<"u=", (integer_to_binary(Urgency))/binary>>.
 
 %% Runs an Echo handler, adding to an OK end's trailing metadata how many
 %% requests arrived stream-compressed.

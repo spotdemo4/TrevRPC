@@ -54,6 +54,16 @@ class ParseResultTest(unittest.TestCase):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 _ = run.parse_result("go", "rust", line)
 
+    def test_a_bulk_scenario_needs_the_bulk_calls_responses(self) -> None:
+        # Without them the run measured paced alone.
+        for scenario in run.BULK_SCENARIOS:
+            paced = {**RESULT, "scenario": scenario, "rate": 100}
+            for bulk in ({}, {"bulk_msgs": 0}):
+                with self.subTest(scenario=scenario, bulk=bulk), self.assertRaises(ValueError):
+                    _ = run.parse_result("go", "go", json.dumps({**paced, **bulk}))
+            result = run.parse_result("go", "go", json.dumps({**paced, "bulk_msgs": 1}))
+            self.assertEqual(scenario, result.scenario)
+
     def test_no_latency_when_no_operation_finished_but_messages_moved(self) -> None:
         record = {key: value for key, value in RESULT.items() if key != "latency_us"}
         result = run.parse_result(
@@ -374,6 +384,28 @@ class MatrixTest(unittest.TestCase):
         )
         self.assertEqual([], matrix.cells("grpc", "grpc", "grpc", None)[1:])
 
+    def test_bulk_cells_leave_the_bulk_call_a_stream(self) -> None:
+        # The bulk call takes a stream next to the workers', and the servers allow 64.
+        matrix = run.Matrix(["paced", *run.BULK_SCENARIOS], [64], [0], [1, 63, 64], 0.2, 0, 10)
+
+        cells = matrix.cells("go", "go", "quic", None)
+
+        self.assertEqual(
+            [("paced", 1), ("paced", 63), ("paced", 64), ("paced-bulk", 1), ("paced-bulk", 63),
+             ("paced-background", 1), ("paced-background", 63)],
+            [(cell.scenario, cell.concurrency) for cell in cells],
+        )  # fmt: skip
+        # Nor does the default matrix run them at 64.
+        default = run.build_matrix(run.parse_args(["--baseline", "b"]))
+        self.assertEqual(
+            [1],
+            sorted({
+                cell.concurrency
+                for cell in default.cells("go", "go", "quic", None)
+                if cell.scenario in run.BULK_SCENARIOS
+            }),
+        )  # fmt: skip
+
     def test_validation_cells_run_once_per_rule_set_on_trevrpc_only(self) -> None:
         matrix = run.Matrix(
             ["unary", "validation-unary"], [64], [0], [1], 0.2, 0, 10,
@@ -508,6 +540,12 @@ class TableTest(unittest.TestCase):
         self.assertEqual(8, self.cells("browser-lossy")[("chromium", "webtransport")])
         self.assertEqual(2, self.cells("browser-lossy")[("chromium", "grpc-web")])
         self.assertEqual(2, self.cells("browser-lossy")[("chromium", "json")])
+        # Priority runs the three paced scenarios at two sizes, each at its own rate, over both
+        # transports, against the client's own server only; the baselines have no paced client.
+        self.assertEqual(
+            {("go", "quic"): 6, ("go", "tcp"): 6, ("rust", "quic"): 6, ("rust", "tcp"): 6},
+            self.cells("priority"),
+        )  # fmt: skip
         # Validation runs each native client against its own server over QUIC.
         self.assertEqual({("go", "quic"): 24, ("rust", "quic"): 24}, self.cells("validation"))
         # Connection metadata runs with metadata, on TrevRPC only.
@@ -536,6 +574,8 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison"))
         self.assertEqual({"quic": 24, "tcp": 0}, cells("validation"))
         self.assertEqual({"quic": 12, "tcp": 12}, cells("metadata"))
+        # Priority leaves out paced-bulk over QUIC, which completes nothing on Erlang (#893).
+        self.assertEqual({"quic": 4, "tcp": 6}, cells("priority"))
 
     def test_tables_run_the_python_client_against_the_go_server(self) -> None:
         def cells(table: str, server: str) -> dict[str, int]:

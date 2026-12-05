@@ -75,14 +75,14 @@ type benchConfig struct {
 
 func (c *benchConfig) register(flags *flag.FlagSet) {
 	c.connectionConfig.register(flags, "transport: quic or tcp (QMux over TLS)")
-	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, validation-unary or validation-client-stream")
+	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, validation-unary or validation-client-stream")
 	flags.IntVar(&c.size, "size", 64, "length of EchoRequest.message in bytes")
 	flags.IntVar(&c.metadata, "metadata-size", 0, "bytes of the bench-pad request metadata entry sent with every call; 0 sends none")
 	flags.StringVar(&c.metadataScope, "metadata-scope", "call", "call (the bench-pad entry goes with every call) or connection (as connection metadata)")
 	flags.IntVar(&c.connections, "connections", 1, "channels, each with its own connection, that the workers spread over in turn")
 	flags.IntVar(&c.concurrency, "concurrency", 1, "workers, each with one call or stream in flight")
 	flags.IntVar(&c.messages, "messages", 100, "messages per streaming call")
-	flags.Float64Var(&c.rate, "rate", 100, "messages per second each paced or unreliable-paced worker sends")
+	flags.Float64Var(&c.rate, "rate", 100, "messages per second each worker of a paced scenario sends")
 	flags.Float64Var(&c.duration, "duration", 5, "measured seconds")
 	flags.Float64Var(&c.warmup, "warmup", 1, "seconds run before measuring")
 	flags.StringVar(&c.payload, "payload", "repeat", "EchoRequest.message: repeat (x repeated) or records (a new log-records message per request)")
@@ -166,7 +166,25 @@ func (c *benchConfig) validate() error {
 
 // paced reports whether the scenario sends at --rate.
 func (c *benchConfig) paced() bool {
-	return c.scenario == "paced" || c.scenario == "unreliable-paced"
+	switch c.scenario {
+	case "paced", "unreliable-paced", "paced-bulk", "paced-background":
+		return true
+	}
+	return false
+}
+
+// bulkOptions returns the options of the bulk call that runs on every channel
+// next to the paced workers, and false for a scenario without one: paced-bulk
+// leaves the call at the default priority, which the paced calls have too,
+// and paced-background makes it urgency 7, incremental.
+func (c *benchConfig) bulkOptions() ([]trevrpc.CallOption, bool) {
+	switch c.scenario {
+	case "paced-bulk":
+		return c.callOptions(), true
+	case "paced-background":
+		return append(c.callOptions(), trevrpc.WithPriority(7, true)), true
+	}
+	return nil, false
 }
 
 // validated reports whether the scenario calls ValidationBench.
@@ -341,6 +359,12 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 	},
 	"unreliable-paced": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return &pacedWorkload{open: clients.unreliable.Bidi, options: config.callOptions(), payload: payload, interval: config.interval()}
+	},
+	"paced-bulk": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
+		return &pacedWorkload{open: clients.echo.Bidi, options: config.callOptions(), payload: payload, interval: config.interval()}
+	},
+	"paced-background": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
+		return &pacedWorkload{open: clients.echo.Bidi, options: config.callOptions(), payload: payload, interval: config.interval()}
 	},
 	"validation-unary": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return operationLoop{operation: &unaryOperation[*interoppb.BenchRequest]{call: clients.validationUnary(config), request: newBenchRequest, options: config.callOptions(), payload: payload}}
@@ -597,6 +621,38 @@ func (p *pacedWorkload) work(ctx context.Context, w *benchWorker, start, end tim
 			w.messages++
 		} else {
 			w.lost++
+		}
+	}
+}
+
+// bulkMessageSize and bulkMessages shape the bulk call of paced-bulk and
+// paced-background: a server stream of 16 KiB responses, more than any run
+// receives, so that the server always has response data queued.
+const (
+	bulkMessageSize = 16 << 10
+	bulkMessages    = 1 << 20
+)
+
+// runBulk keeps one bulk call running on client until ctx ends, reading its
+// responses as fast as they arrive, and opens another whenever one ends. It
+// adds each response to received, which the result reports as bulk_msgs so
+// that a run whose bulk call never moved fails instead of passing for paced.
+func runBulk(ctx context.Context, client *interoppb.EchoClient, options []trevrpc.CallOption, received *atomic.Uint64) {
+	request := &interoppb.EchoRequest{Message: strings.Repeat("b", bulkMessageSize), Count: bulkMessages}
+	for ctx.Err() == nil {
+		stream, err := client.ServerStream(ctx, request, options...)
+		if err != nil {
+			_ = sleepUntil(ctx, time.Now().Add(benchErrorBackoff))
+			continue
+		}
+		for err == nil {
+			if _, err = stream.Recv(); err == nil {
+				received.Add(1)
+			}
+		}
+		closeQuietly(stream)
+		if !errors.Is(err, io.EOF) {
+			_ = sleepUntil(ctx, time.Now().Add(benchErrorBackoff))
 		}
 	}
 }
@@ -962,7 +1018,11 @@ type benchResult struct {
 	Lost uint64 `json:"lost"`
 	// Rate is the messages per second each worker sends, which only the paced
 	// scenarios have.
-	Rate        float64 `json:"rate,omitempty"`
+	Rate float64 `json:"rate,omitempty"`
+	// BulkMsgs counts the responses the bulk calls of paced-bulk and
+	// paced-background received over the whole run, warmup included, which
+	// only those scenarios report.
+	BulkMsgs    *uint64 `json:"bulk_msgs,omitempty"`
 	Payload     string  `json:"payload"`
 	Compression string  `json:"compression"`
 	// Validation is the rules the requests carried, which only the
@@ -1040,8 +1100,20 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 
 	workers := make([]benchWorker, config.concurrency)
 	var sampler *wireSampler
-	if wire != nil {
+	bulkOptions, bulk := config.bulkOptions()
+	// The bulk calls' bytes would count against the paced messages.
+	if wire != nil && !bulk {
 		sampler = &wireSampler{wire: wire, workers: workers, start: start, end: end}
+	}
+	var bulkReceived atomic.Uint64
+	if bulk {
+		bulkCtx, stopBulk := context.WithCancel(opCtx)
+		var bulkGroup sync.WaitGroup
+		for _, client := range clients {
+			bulkGroup.Go(func() { runBulk(bulkCtx, client.echo, bulkOptions, &bulkReceived) })
+		}
+		defer bulkGroup.Wait()
+		defer stopBulk()
 	}
 	var group sync.WaitGroup
 	for i := range workers {
@@ -1075,6 +1147,10 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 	}
 	if sampler != nil {
 		result.WireBytesPerMsg = sampler.sample().perMessage(result.Msgs)
+	}
+	if bulk {
+		received := bulkReceived.Load()
+		result.BulkMsgs = &received
 	}
 	return json.NewEncoder(out).Encode(result)
 }

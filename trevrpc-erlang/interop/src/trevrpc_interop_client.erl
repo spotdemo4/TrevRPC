@@ -51,7 +51,8 @@ scenarios() ->
         {<<"compressed-plain">>, fun compressed_plain/1},
         {<<"connection-metadata">>, {new_channel, fun connection_metadata/1}},
         {<<"validation">>, fun validation/1},
-        {<<"transport">>, fun reported_transport/1}
+        {<<"transport">>, fun reported_transport/1},
+        {<<"priority">>, fun reported_priority/1}
     ].
 
 %% @doc Runs the client and returns its exit status.
@@ -665,6 +666,34 @@ reported_transport(Channel) ->
             end;
         Error ->
             describe(Error)
+    end.
+
+%% The server reports the priority each call carries in the trailing
+%% metadata, and `none' for a call without one.
+reported_priority(Channel) ->
+    Call = fun(Priority, Expected) ->
+        Opts = opts(#{<<"interop-priority">> => <<"1">>}),
+        WithPriority =
+            case Priority of
+                none -> Opts;
+                _ -> Opts#{priority => Priority}
+            end,
+        case call_unary(Channel, #{message => <<"p">>}, WithPriority) of
+            {ok, Response, #{trailers := Trailers}} ->
+                maybe
+                    ok ?= expect_response(Response, <<"p">>, 0),
+                    expect(
+                        Expected, maps:get(<<"interop-priority">>, Trailers, undefined), "trailer"
+                    )
+                end;
+            Error ->
+                describe(Error)
+        end
+    end,
+    maybe
+        ok ?= Call(#{urgency => 6, incremental => true}, <<"u=6, i">>),
+        ok ?= Call(#{urgency => 1}, <<"u=1">>),
+        Call(none, <<"none">>)
     end.
 
 %% `Result' failed with `invalid_argument' and a `buf.validate.Violations'

@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use trevrpc::client::{CallOptions, Channel, TransportKind};
-use trevrpc::{Code, Error, Metadata};
+use trevrpc::{Code, Error, Metadata, Priority};
 
 use crate::proto::validate::{FieldPathElement, Violations};
 use crate::proto::{
@@ -30,7 +30,7 @@ type RefusingEcho = RefusingEchoClient<Channel>;
 type ValidatedEcho = ValidatedEchoClient<Channel>;
 
 /// Every scenario, in the order they run.
-const SCENARIOS: [&str; 20] = [
+const SCENARIOS: [&str; 21] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -51,6 +51,7 @@ const SCENARIOS: [&str; 20] = [
     "connection-metadata",
     "validation",
     "transport",
+    "priority",
 ];
 
 /// The scenarios `--scenarios` selects.
@@ -105,6 +106,7 @@ pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, Bo
     let validated = ValidatedEchoClient::new(channel.clone());
     passed &= report("validation", validation(&validated), selected).await;
     passed &= report("transport", transport(&client, &channel), selected).await;
+    passed &= report("priority", priority(&client), selected).await;
 
     channel.close();
     endpoint.wait_idle().await;
@@ -530,6 +532,39 @@ async fn transport(client: &Echo, channel: &Channel) -> Scenario {
             response.metadata()
         ))
     }
+}
+
+/// The priority scenario: the server reads back the priority each call carries, and none for a
+/// call without one.
+async fn priority(client: &Echo) -> Scenario {
+    let calls = [
+        (Some(Priority::new(6, true)), "u=6, i"),
+        (Some(Priority::new(1, false)), "u=1"),
+        (None, "none"),
+    ];
+    for (priority, expected) in calls {
+        let response = client
+            .unary(&message("p"))
+            .options(|_| {
+                let options = options().with_metadata("interop-priority", b"1".to_vec());
+                match priority {
+                    Some(priority) => options.with_priority(priority),
+                    None => options,
+                }
+            })
+            .with_response()
+            .await
+            .map_err(rpc)?;
+        expect_response(response.message(), "p", 0)?;
+        let reported = response.metadata().get("interop-priority");
+        if reported.map(Vec::as_slice) != Some(expected.as_bytes()) {
+            return Err(format!(
+                "expected trailing metadata interop-priority: {expected}, got {:?}",
+                response.metadata()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that `outcome` failed with `InvalidArgument` and a `buf.validate.Violations` detail

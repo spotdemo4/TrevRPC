@@ -61,7 +61,7 @@ impl Drop for Slot<'_> {
         self.0.freed.notify_one();
     }
 }
-const SCENARIOS: [&str; 20] = [
+const SCENARIOS: [&str; 21] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -82,6 +82,7 @@ const SCENARIOS: [&str; 20] = [
     "connection-metadata",
     "validation",
     "transport",
+    "priority",
 ];
 
 /// Writes the compression dictionary of the shared golden vectors into `dir`, as `interop/run.py`
@@ -689,6 +690,46 @@ fn bench_validation_scenarios_call_every_request_type() {
                 &json,
             );
         }
+    }
+    server.finish();
+}
+
+/// `paced-bulk` and `paced-background` run the paced workers next to a bulk call on their
+/// connection, over both transports, and report what `paced` does, without wire bytes, which the
+/// bulk call would swamp.
+#[test]
+fn bench_runs_the_paced_scenarios_next_to_a_bulk_call() {
+    let server = Server::start("bench-bulk");
+    let cells: Vec<Vec<&str>> = ["quic", "tcp"]
+        .into_iter()
+        .flat_map(|transport| {
+            ["paced-bulk", "paced-background"].map(|scenario| {
+                vec![
+                    "--transport",
+                    transport,
+                    "--scenario",
+                    scenario,
+                    "--rate",
+                    "1000",
+                ]
+            })
+        })
+        .collect();
+    for (flags, json) in cells.iter().zip(bench_json_each(&server, &cells)) {
+        let scenario = flags[3];
+        assert!(
+            json.contains(&format!("\"scenario\":\"{scenario}\"")),
+            "{json}"
+        );
+        // Each operation is one delivered message, and two workers at 1000 messages per second
+        // schedule about 600 in the window, each either delivered or lost.
+        let (msgs, lost) = (number(&json, "msgs"), number(&json, "lost"));
+        assert_close(msgs, number(&json, "ops"), 1e-9, &json);
+        assert_close(msgs + lost, 600.0, 150.0, &json);
+        assert_close(number(&json, "rate"), 1000.0, 1e-9, &json);
+        assert!(!json.contains("wire_bytes_per_msg"), "{json}");
+        // A run whose bulk call never moved would pass for paced.
+        assert!(number(&json, "bulk_msgs") >= 1.0, "{json}");
     }
     server.finish();
 }

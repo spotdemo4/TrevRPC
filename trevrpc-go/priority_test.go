@@ -211,6 +211,46 @@ func TestSetResponsePriorityWithoutStreamPriorities(t *testing.T) {
 	if err := SetResponsePriority(t.Context(), 2, false); !errors.Is(err, ErrNoHandlerContext) {
 		t.Fatalf("SetResponsePriority outside a handler = %v, want ErrNoHandlerContext", err)
 	}
+	if err := SetResponsePriority(NewHandlerContext(t.Context(), HandlerContext{FullMethod: "/svc/m"}), 2, false); err != nil {
+		t.Fatalf("SetResponsePriority in a NewHandlerContext context = %v, want nil", err)
+	}
+}
+
+// TestRequestPriorityFromContext checks that a handler reads the priority its
+// request carries, and nothing for a request without one, whatever the
+// route's default, or outside a call.
+func TestRequestPriorityFromContext(t *testing.T) {
+	type got struct {
+		urgency     uint8
+		incremental bool
+		ok          bool
+	}
+	read := func(ctx context.Context) got {
+		urgency, incremental, ok := RequestPriority(ctx)
+		return got{urgency, incremental, ok}
+	}
+	prioritized := newWireRequest("/svc/m")
+	prioritized.Priority = newCallPriority(6, true).wire()
+	if g := read(contextWithHandlerContext(t.Context(), prioritized)); g != (got{6, true, true}) {
+		t.Errorf("RequestPriority = %+v, want urgency 6, incremental", g)
+	}
+	urgent := newWireRequest("/svc/m")
+	urgent.Priority = newCallPriority(1, false).wire()
+	if g := read(contextWithHandlerContext(t.Context(), urgent)); g != (got{1, false, true}) {
+		t.Errorf("RequestPriority = %+v, want urgency 1, not incremental", g)
+	}
+	plain := newWireRequest("/svc/m")
+	route := newCallPriority(6, false)
+	prioritizeResponse(&prioritizedServerTestStream{}, plain, &route)
+	if g := read(contextWithHandlerContext(t.Context(), plain)); g.ok {
+		t.Errorf("RequestPriority without a request priority = %+v, want none despite the route default", g)
+	}
+	if g := read(NewHandlerContext(t.Context(), HandlerContext{FullMethod: "/svc/m"})); g.ok {
+		t.Errorf("RequestPriority in a NewHandlerContext context = %+v, want none", g)
+	}
+	if g := read(t.Context()); g.ok {
+		t.Errorf("RequestPriority outside a handler = %+v, want none", g)
+	}
 }
 
 // bytesStream is a server stream of a transport without stream priorities.

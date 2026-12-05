@@ -216,6 +216,27 @@ func answerTransport(ctx context.Context) error {
 	return trevrpc.SetResponseMetadata(ctx, transportKey, []byte(info.Transport))
 }
 
+// priorityKey is the request metadata key that asks for the priority the call
+// arrived with, which the trailing metadata of the same key answers.
+const priorityKey = "interop-priority"
+
+// answerPriority sets the trailing metadata that answers the interop-priority
+// request metadata of ctx, if any: "u=<urgency>", followed by ", i" for an
+// incremental call, or "none" for a request without a priority.
+func answerPriority(ctx context.Context) error {
+	if _, ok := trevrpc.RequestMetadataFromContext(ctx)[priorityKey]; !ok {
+		return nil
+	}
+	answer := "none"
+	if urgency, incremental, ok := trevrpc.RequestPriority(ctx); ok {
+		answer = fmt.Sprintf("u=%d", urgency)
+		if incremental {
+			answer += ", i"
+		}
+	}
+	return trevrpc.SetResponseMetadata(ctx, priorityKey, []byte(answer))
+}
+
 func (echoServer) Unary(ctx context.Context, request *interoppb.EchoRequest) (*interoppb.EchoResponse, error) {
 	if request.FailCode != 0 {
 		return nil, failure(request)
@@ -224,6 +245,9 @@ func (echoServer) Unary(ctx context.Context, request *interoppb.EchoRequest) (*i
 		return nil, err
 	}
 	if err := answerTransport(ctx); err != nil {
+		return nil, err
+	}
+	if err := answerPriority(ctx); err != nil {
 		return nil, err
 	}
 	suffix := trevrpc.RequestMetadataFromContext(ctx)["interop-suffix"]

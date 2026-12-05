@@ -409,6 +409,30 @@ const Scenarios = {
     expectEcho(response, "t", 0);
     expectMetadata(metadata, { "interop-transport": context.transport }, "trailing metadata");
   },
+
+  // The server reads back the priority each call carries, and none for a call without one.
+  async priority(echo) {
+    const calls = [
+      [{ urgency: 6, incremental: true }, "u=6, i"],
+      [{ urgency: 1 }, "u=1"],
+      [undefined, "none"],
+    ];
+    for (const [priority, want] of calls) {
+      let metadata;
+      const response = await echo.unary(
+        { message: "p" },
+        {
+          metadata: { "interop-priority": "1" },
+          ...(priority === undefined ? {} : { priority }),
+          onResponseMetadata: (received) => {
+            metadata = received;
+          },
+        },
+      );
+      expectEcho(response, "p", 0);
+      expectMetadata(metadata, { "interop-priority": want }, "trailing metadata");
+    }
+  },
 };
 
 /**
