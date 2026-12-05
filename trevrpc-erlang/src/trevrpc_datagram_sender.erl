@@ -44,7 +44,11 @@
 %%
 %% For tests, the `trevrpc' application's environment values
 %% `datagram_sender_idle' and `datagram_size_age' replace the second and
-%% the 100 ms.
+%% the 100 ms, and `datagram_sender_clock', a fun that returns the
+%% monotonic time in milliseconds, replaces the clock the process reads
+%% to tell whether the deadline passed before it writes on the stream, so
+%% that a test decides that whatever the scheduler does. The wait for the
+%% send queue keeps the real clock.
 -module(trevrpc_datagram_sender).
 
 -export([new/2, send/3, finish/2, sent/1]).
@@ -93,6 +97,8 @@
     checked :: integer(),
     size_age :: non_neg_integer(),
     idle :: timeout(),
+    %% Tells whether the deadline passed before a write.
+    clock :: fun(() -> integer()),
     %% Monitors the caller.
     caller :: reference() | undefined
 }).
@@ -242,7 +248,8 @@ start(Deadline, #sender{stream = Stream, transport = Transport, prefix = Prefix}
         deadline = Deadline,
         checked = erlang:monotonic_time(millisecond),
         size_age = Sender#sender.size_age,
-        idle = application:get_env(trevrpc, datagram_sender_idle, ?IDLE)
+        idle = application:get_env(trevrpc, datagram_sender_idle, ?IDLE),
+        clock = application:get_env(trevrpc, datagram_sender_clock, fun clock/0)
     },
     Caller = self(),
     spawn(fun() -> loop(Proc#proc{caller = monitor(process, Caller)}) end).
@@ -341,13 +348,16 @@ fill([], _Room, Acc) ->
 %% stream before the end the caller writes after `finish/2'. A stream that
 %% failed is the call's to notice; a caller that went away while the write
 %% waited ends the process.
-stream(Frames, #proc{stream = Stream, deadline = Deadline, caller = Caller}) ->
-    case trevrpc_stream:timeout(Deadline) of
-        0 ->
+stream(Frames, #proc{stream = Stream, deadline = Deadline, caller = Caller, clock = Clock}) ->
+    case Deadline =/= infinity andalso Clock() >= Deadline of
+        true ->
             ok;
-        _ ->
+        false ->
             case trevrpc_stream:send(Stream, Frames, false, Deadline, Caller) of
                 {error, abandoned, _} -> exit(normal);
                 _ -> ok
             end
     end.
+
+clock() ->
+    erlang:monotonic_time(millisecond).

@@ -268,13 +268,26 @@ full_send_queue_test() ->
 %% the router's wake-up for the wait that ended is dropped when it comes
 %% late, and frames whose datagram fails once the deadline passed are not
 %% written at all.
+%%
+%% The process tells whether the deadline passed before it writes by a
+%% clock the test sets, so that it gets to the first write in time however
+%% slowly the machine runs it, and stays up between frames, so that the
+%% late wake-up reaches the process that waited. Its wait for the send
+%% queue keeps the real clock.
 full_send_queue_deadline_test() ->
+    Clock = atomics:new(1, [{signed, true}]),
+    with_env(datagram_sender_clock, fun() -> atomics:get(Clock, 1) end, fun() ->
+        with_env(datagram_sender_idle, infinity, fun() -> full_send_queue_deadline(Clock) end)
+    end).
+
+full_send_queue_deadline(Clock) ->
     Conn = conn(1200),
     set(Conn, #{
         script => [{error, congestion_limited}, ok, ok, {error, congestion_limited}],
         stream_script => [{error, send_queue_full}]
     }),
     Deadline = erlang:monotonic_time(millisecond) + 50,
+    atomics:put(Clock, 1, Deadline - 1),
     Sender = send_all([<<"late">>], Deadline, sender(Conn)),
     ?assertEqual({[<<"late">>], {error, congestion_limited}}, next_datagram()),
     ?assertEqual({[<<"late">>], {error, send_queue_full}}, next_write()),
@@ -296,6 +309,7 @@ full_send_queue_deadline_test() ->
     {messages, Messages} = process_info(Pid, messages),
     ?assertEqual([], [Late || {trevrpc_stream, _, _} = Late <- Messages]),
     %% Past the deadline, a datagram that fails is not written.
+    atomics:put(Clock, 1, Deadline),
     Skipped = send_all([<<"skipped">>], Deadline, After),
     ?assertEqual({[<<"skipped">>], {error, congestion_limited}}, next_datagram()),
     ?assertEqual(count(2), finish(Skipped)),
