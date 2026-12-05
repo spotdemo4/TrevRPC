@@ -769,22 +769,22 @@ where
 }
 
 impl<T, C> RequestSender<T, C> {
-    /// Abandons the request messages of the call that are on message streams and not delivered
-    /// yet, so that a server that has fallen behind never sees messages that a newer one has made
-    /// stale. It is for a call whose [`CallOptions::with_delivery`] makes the requests droppable
-    /// or unreliable, over a connection and a server that accept message streams.
+    /// Abandons the request message that is still being written to its message stream, so that a
+    /// server that has fallen behind does not wait for a message that a newer one has made stale.
+    /// It is for a call whose [`CallOptions::with_delivery`] makes the requests droppable or
+    /// unreliable, over a connection and a server that accept message streams.
     ///
-    /// Every request message stream that is open now, being written or finished and not yet known
-    /// to be fully delivered, is reset with the cancelled code and counts no more in the request
-    /// stream's `STREAM_COUNT`. A server that has read a message whole keeps it, even if the
-    /// reset reaches it later.
+    /// Only a message whose stream is not finished yet, one that flow control holds up, is
+    /// affected: its stream is reset with the cancelled code, and it counts no more in the
+    /// request stream's `STREAM_COUNT`. A message whose stream was finished arrives, however long
+    /// it takes, and stays counted, since the server may have read it already: the server never
+    /// ends the requests before the newest message.
     ///
-    /// It only affects messages that already have a stream. A message that is still queued in the
-    /// call, or waits for stream credit or for room among the call's open streams, is sent
-    /// afterwards, like every message sent after this call, and so are messages that travel on the
-    /// call's stream (before the server's ANSWER, or where it accepts no message streams) and
-    /// datagrams, which cannot be taken back. It does nothing for a call without request message
-    /// streams.
+    /// A message that is still queued in the call, or waits for stream credit or for room among
+    /// the call's open streams, is not affected, and is sent afterwards, like every message sent
+    /// after this call. So are messages that travel on the call's stream (before the server's
+    /// ANSWER, or where it accepts no message streams) and datagrams, which cannot be taken back.
+    /// It does nothing for a call without request message streams.
     pub fn supersede_requests(&self) {
         if let Some(supersede) = self.state.supersede.get() {
             supersede.supersede();

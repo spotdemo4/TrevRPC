@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::support::{self, Serving, TestResult, WireRecv, WireSend};
@@ -27,11 +28,9 @@ const LIVE_UNRELIABLE: &str = "/ms.Echo/LiveUnreliable";
 const LIVE_RELIABLE: &str = "/ms.Echo/LiveReliable";
 /// Sends five small responses without reading its requests.
 const PUSH: &str = "/ms.Echo/Push";
-/// Sends a response that fills a receive window, then, after a while, supersedes it and sends a
-/// last one.
+/// Sends a response that fills a receive window, then, when the test says so, supersedes it and
+/// sends a last one.
 const PUSH_AND_SUPERSEDE: &str = "/ms.Echo/PushAndSupersede";
-/// Waits before it reads its requests, so that request streams pile up; its trailers count them.
-const SLOW: &str = "/ms.Echo/Slow";
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct Blob {
@@ -90,7 +89,17 @@ fn live_echo(
     ))
 }
 
-fn register_routes(server: &mut Server) {
+/// What the test tells the server's handlers, and what they tell the test, instead of either
+/// waiting for a time to pass.
+#[derive(Clone, Default)]
+struct Signals {
+    /// The `ECHO_ALL` handler tells the test it has its first request message.
+    first_request: Arc<tokio::sync::Notify>,
+    /// The test tells the `PUSH_AND_SUPERSEDE` handler to supersede its response.
+    supersede: Arc<tokio::sync::Notify>,
+}
+
+fn register_routes(server: &mut Server, signals: &Signals) {
     for (path, delivery) in [
         (LIVE, MethodDelivery::DROPPABLE),
         (LIVE_UNRELIABLE, MethodDelivery::UNRELIABLE),
@@ -103,26 +112,33 @@ fn register_routes(server: &mut Server) {
             |context, _body, requests| async move { Ok(live_echo(context, requests)) },
         );
     }
+    let first_request = Arc::clone(&signals.first_request);
     server.route_streaming_with_options(
         ECHO_ALL,
         RpcKind::BidirectionalStreaming,
         RouteOptions::new().with_delivery(MethodDelivery::DROPPABLE),
-        |context, _body, mut requests| async move {
-            let mut messages = Vec::new();
-            while let Some(message) = requests.next().await {
-                messages.push(message?);
+        move |context, _body, mut requests| {
+            let first_request = Arc::clone(&first_request);
+            async move {
+                let mut messages = Vec::new();
+                while let Some(message) = requests.next().await {
+                    messages.push(message?);
+                    if messages.len() == 1 {
+                        first_request.notify_one();
+                    }
+                }
+                let trailers = counted_trailers(
+                    messages.len(),
+                    context.datagram_requests_received(),
+                    context.message_stream_requests_received(),
+                );
+                for (key, value) in trailers {
+                    context.set_response_metadata(&key, value)?;
+                }
+                Ok(trevrpc::stream::from_iter(
+                    messages.into_iter().map(Vec::from),
+                ))
             }
-            let trailers = counted_trailers(
-                messages.len(),
-                context.datagram_requests_received(),
-                context.message_stream_requests_received(),
-            );
-            for (key, value) in trailers {
-                context.set_response_metadata(&key, value)?;
-            }
-            Ok(trevrpc::stream::from_iter(
-                messages.into_iter().map(Vec::from),
-            ))
         },
     );
     server.route_streaming_with_options(
@@ -136,53 +152,39 @@ fn register_routes(server: &mut Server) {
             ))
         },
     );
+    let supersede = Arc::clone(&signals.supersede);
     server.route_streaming_with_options(
         PUSH_AND_SUPERSEDE,
         RpcKind::BidirectionalStreaming,
         RouteOptions::new().with_delivery(MethodDelivery::DROPPABLE),
-        |context, _body, requests| async move {
-            drop(requests);
-            let superseding = context.clone();
-            tokio::spawn(async move {
-                // The first response is larger than the client's receive window for it, which
-                // nothing reads: it is half written when the handler gives up on it.
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                superseding.supersede_responses();
-            });
-            Ok(trevrpc::stream::from_iter(vec![
-                vec![1_u8; 200 * 1024],
-                b"final".to_vec(),
-            ]))
-        },
-    );
-    server.route_streaming_with_options(
-        SLOW,
-        RpcKind::BidirectionalStreaming,
-        RouteOptions::new().with_delivery(MethodDelivery::DROPPABLE),
-        |context, _body, mut requests| async move {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let mut received = 0;
-            while let Some(message) = requests.next().await {
-                message?;
-                received = usize::saturating_add(received, 1);
+        move |context, _body, requests| {
+            let supersede = Arc::clone(&supersede);
+            async move {
+                drop(requests);
+                let superseding = context.clone();
+                tokio::spawn(async move {
+                    // The first response is larger than the client's receive window for it, which
+                    // nothing reads: it is half written when the test says to give up on it.
+                    supersede.notified().await;
+                    superseding.supersede_responses();
+                });
+                Ok(trevrpc::stream::from_iter(vec![
+                    vec![1_u8; 200 * 1024],
+                    b"final".to_vec(),
+                ]))
             }
-            let trailers = counted_trailers(
-                received,
-                context.datagram_requests_received(),
-                context.message_stream_requests_received(),
-            );
-            for (key, value) in trailers {
-                context.set_response_metadata(&key, value)?;
-            }
-            Ok(trevrpc::stream::from_iter(Vec::<Vec<u8>>::new()))
         },
     );
 }
 
 async fn spawn_server(options: ServerOptions) -> TestResult<Serving> {
+    spawn_server_with(options, &Signals::default()).await
+}
+
+async fn spawn_server_with(options: ServerOptions, signals: &Signals) -> TestResult<Serving> {
     let mut server = Server::new();
     server.set_options(options);
-    register_routes(&mut server);
+    register_routes(&mut server, signals);
     support::serve(server, support::self_signed()?).await
 }
 
@@ -553,7 +555,8 @@ async fn webtransport_takes_droppable_requests_on_message_streams_after_the_answ
 /// A request stream that arrives after the `STREAM_COUNT` is waited for however late it is.
 #[tokio::test]
 async fn the_end_of_the_requests_waits_for_the_streams_its_count_announces() -> TestResult {
-    let server = spawn_server(server_options()).await?;
+    let signals = Signals::default();
+    let server = spawn_server_with(server_options(), &signals).await?;
     let (endpoint, connection) = connect_quic(&server).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
@@ -565,11 +568,12 @@ async fn the_end_of_the_requests_waits_for_the_streams_its_count_announces() -> 
     support::write_raw(&mut send, &count).await?;
     send.finish()?;
 
-    // The first stream arrives long after the end of the call stream, the second later still.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The first stream arrives after the end of the call stream, and the second only once the
+    // handler has the first one: the requests have ended on the call's stream, and the call has
+    // not.
     let mut first = wire.open_uni().await?;
     write_message_stream(&mut first, 1, b"late").await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    within!(TEST_TIMEOUT, signals.first_request.notified())?;
     let mut second = wire.open_uni().await?;
     write_message_stream(&mut second, 1, b"later").await?;
 
@@ -741,7 +745,8 @@ async fn a_stream_that_fails_after_the_request_fin_fails_the_call(
     second: Vec<u8>,
     code: trevrpc::Code,
 ) -> TestResult {
-    let server = spawn_server(options).await?;
+    let signals = Signals::default();
+    let server = spawn_server_with(options, &signals).await?;
     let (endpoint, connection) = connect_quic(&server).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
@@ -753,10 +758,12 @@ async fn a_stream_that_fails_after_the_request_fin_fails_the_call(
     trevrpc::framing::put_stream_count_frame(&mut count, 2)?;
     support::write_raw(&mut send, &count).await?;
     send.finish()?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
+    // The bad stream comes once the handler has the good one, with the requests ended and the
+    // call waiting for it.
     let mut good = wire.open_uni().await?;
     write_message_stream(&mut good, 1, b"fine").await?;
+    within!(TEST_TIMEOUT, signals.first_request.notified())?;
     let mut bad = wire.open_uni().await?;
     support::write_raw(&mut bad, &second).await?;
     bad.finish()?;
@@ -834,9 +841,9 @@ async fn sixteen_concurrent_large_streams_complete_on_a_small_window() -> TestRe
         )?);
         Ok(bytes)
     };
-    let pause = || tokio::time::sleep(Duration::from_millis(200));
 
-    // Eight streams the receiver starts to read: the start of each message.
+    // Eight streams the receiver starts to read: the start of each message, which fills the
+    // connection's credit until the receiver has read it.
     let mut started = Vec::new();
     for index in 0..8_u8 {
         let mut stream = connection.open_uni().await?;
@@ -845,19 +852,32 @@ async fn sixteen_concurrent_large_streams_complete_on_a_small_window() -> TestRe
             .await?;
         started.push((index, stream));
     }
-    pause().await;
-    // Eight more, whole, which the receiver's credit holds in full while they wait to be read.
+    // Eight more, whole. They get the credit the receiver frees by reading the first eight, and
+    // hold it unread while they wait to be read: the test goes on once they have taken all of it.
+    let absorbed = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(tokio::sync::Notify::new());
     let mut writers = tokio::task::JoinSet::new();
     for index in 8..16_u8 {
         let mut stream = connection.open_uni().await?;
         let bytes = message(index)?;
+        let (absorbed, progress) = (Arc::clone(&absorbed), Arc::clone(&progress));
         writers.spawn(async move {
-            stream.write_all(&bytes).await?;
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                let written = stream.write(rest).await?;
+                absorbed.fetch_add(written, Ordering::SeqCst);
+                progress.notify_one();
+                rest = rest.get(written..).ok_or("short")?;
+            }
             stream.finish()?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         });
     }
-    pause().await;
+    within!(TEST_TIMEOUT, async {
+        while absorbed.load(Ordering::SeqCst) < 32 * 1024 {
+            progress.notified().await;
+        }
+    })?;
     // The rest of the first eight can come only if the other eight are read.
     for (index, mut stream) in started {
         let bytes = message(index)?;
@@ -895,7 +915,8 @@ async fn sixteen_concurrent_large_streams_complete_on_a_small_window() -> TestRe
 #[tokio::test]
 async fn superseding_responses_resets_the_unfinished_streams_and_leaves_them_out_of_the_count()
 -> TestResult {
-    let server = spawn_server(server_options()).await?;
+    let signals = Signals::default();
+    let server = spawn_server_with(server_options(), &signals).await?;
     // The client's streams hold 16 KiB, so a response of 200 KiB that nothing reads fills its.
     let (endpoint, connection) = connect_quic_with_window(&server, 16 * 1024).await?;
     let wire = Wire::Quic(endpoint, connection);
@@ -903,8 +924,10 @@ async fn superseding_responses_resets_the_unfinished_streams_and_leaves_them_out
     support::write_request(&mut send, &droppable_request(PUSH_AND_SUPERSEDE, 1)).await?;
     send.finish()?;
 
-    // The first stream is the big response; nothing reads it until it has been reset.
+    // The first stream is the big response; nothing reads it until it has been reset. It is half
+    // written as soon as it has arrived, so that is when the handler gives up on it.
     let mut big = within!(TEST_TIMEOUT, wire.accept_uni())??;
+    signals.supersede.notify_one();
     let mut last = within!(TEST_TIMEOUT, wire.accept_uni())??;
     let reset = within!(TEST_TIMEOUT, read_all(&mut big))?;
     let error = reset.err().ok_or("the big response was delivered")?;
@@ -926,78 +949,55 @@ async fn superseding_responses_resets_the_unfinished_streams_and_leaves_them_out
     server.stop(TEST_TIMEOUT).await
 }
 
-/// A client that supersedes its requests abandons the stream that is half written, and the call
-/// ends without waiting for it.
+/// The newest request, sent after the client superseded the ones before it, always arrives, and
+/// the call ends: a stream that was finished is never taken back, so the server never ends its
+/// requests before the newest.
 #[tokio::test]
-async fn superseding_requests_abandons_the_unfinished_streams_and_the_call_still_ends() -> TestResult
-{
-    // The server holds one frame of 64 KiB per connection, so a handler that reads nothing for a
-    // while leaves later request streams half written.
-    let server = spawn_server(
-        server_options()
-            .with_max_frame_size(64 * 1024)
-            .with_max_concurrent_streams_per_connection(None),
-    )
-    .await?;
+async fn the_newest_request_after_a_supersede_always_arrives() -> TestResult {
+    let server = spawn_server(server_options()).await?;
     let (endpoint, connection) = connect_quic(&server).await?;
     let transport = QuicTransport::new(connection.clone());
     let options = CallOptions::new().with_delivery(MethodDelivery::DROPPABLE);
-    let call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
-        &transport, SLOW, options, Prost,
+    let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
+        &transport, LIVE, options, Prost,
     )
     .await?;
-    let (sender, mut replies) = call.split();
-    let sender = Arc::new(sender);
+    // The headers come after the answer, which the client has then read.
+    call.send(blob(b"first")).await?;
+    within!(TEST_TIMEOUT, call.headers())??;
 
-    // The answer comes with the headers of the response, which the server sends at once.
-    let reading = tokio::spawn(async move {
-        let mut count = 0_usize;
-        while let Some(reply) = replies.next().await {
-            reply?;
-            count += 1;
-        }
-        Ok::<_, trevrpc::Error>((count, replies.terminal_metadata().cloned()))
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let rounds = 25_usize;
+    for round in 0..rounds {
+        call.send(blob(&vec![round_marker(round); 60 * 1024]))
+            .await?;
+        call.supersede_requests();
+    }
+    call.send(blob(b"newest")).await?;
+    call.close_send()?;
 
-    let total = 30_usize;
-    let sending = {
-        let sender = Arc::clone(&sender);
-        tokio::spawn(async move {
-            for _ in 0..total {
-                sender.send(blob(&vec![7_u8; 60 * 1024])).await?;
-            }
-            Ok::<_, trevrpc::Error>(())
-        })
-    };
-    // By now a stream is half written, which the server has no room for.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    sender.supersede_requests();
-    within!(TEST_TIMEOUT, sending)???;
-    let Ok(sender) = Arc::try_unwrap(sender) else {
-        return Err("the sender is still shared".into());
-    };
-    sender.finish()?;
-
-    let (replies, trailers) = within!(TEST_TIMEOUT, reading)???;
-    ensure_eq!(replies, 0);
-    let trailers = trailers.ok_or("the call ended without trailers")?;
-    let received = trailer(&trailers, "received")?;
-    ensure!(received >= 1, "no request arrived");
-    // Messages that were on the call's stream before the answer, and the abandoned stream, are
-    // the difference: at least one message never arrived.
+    let mut echoed = Vec::new();
+    while let Some(reply) = within!(TEST_TIMEOUT, call.recv())?? {
+        echoed.push(reply.data);
+    }
     ensure!(
-        usize::try_from(received)? < total,
-        "{received} of {total} requests arrived, none abandoned"
+        echoed.iter().any(|data| data == b"newest"),
+        "the newest request never arrived"
     );
+    let status = call.terminal_status().ok_or("no terminal status")?;
+    let received = trailer(status.metadata(), "received")?;
     ensure!(
-        trailer(&trailers, "streams")? >= 1,
-        "no request arrived on a stream"
+        (2..=u64::try_from(rounds + 2)?).contains(&received),
+        "{received}"
     );
+    ensure_eq!(usize::try_from(received)?, echoed.len());
 
     connection.close(0_u32.into(), b"done");
     endpoint.wait_idle().await;
     server.stop(TEST_TIMEOUT).await
+}
+
+fn round_marker(round: usize) -> u8 {
+    u8::try_from(round % 200).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------------------------

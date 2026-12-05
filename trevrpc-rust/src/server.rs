@@ -647,21 +647,22 @@ impl RequestContext {
         }
     }
 
-    /// Abandons the response message streams of the call that are not delivered yet, so that a
-    /// receiver that has fallen behind never sees messages that a newer one has made stale. It is
-    /// for a method whose response delivery is [`Delivery::Droppable`](crate::Delivery::Droppable)
-    /// or [`Delivery::Unreliable`](crate::Delivery::Unreliable), on a call whose client accepts
+    /// Abandons the response message that is still being written to its message stream, so that
+    /// a receiver that has fallen behind does not wait for a message that a newer one has made
+    /// stale. It is for a method whose response delivery is
+    /// [`Delivery::Droppable`](crate::Delivery::Droppable) or
+    /// [`Delivery::Unreliable`](crate::Delivery::Unreliable), on a call whose client accepts
     /// message streams.
     ///
-    /// Every response message stream that is open now, being written or finished and not yet
-    /// known to be fully delivered, is reset with the cancelled code and counts no more in the
-    /// response's `STREAM_COUNT`. A receiver that has read a message whole keeps it, even if the
-    /// reset reaches it later.
+    /// Only a message whose stream is not finished yet, one that flow control holds up, is
+    /// affected: its stream is reset with the cancelled code, and it counts no more in the
+    /// response's `STREAM_COUNT`. A message whose stream was finished arrives, however long it
+    /// takes, and stays counted, since the receiver may have read it already: the receiver never
+    /// ends the responses before the newest message.
     ///
-    /// It only affects messages that already have a stream: one the runtime has not yet started to
-    /// send (still queued in the call, or waiting for stream credit) is sent afterwards, like
-    /// every message the handler returns after this call, and so are datagrams, which cannot be
-    /// taken back. Call it before returning the message that makes the earlier ones stale. It does
+    /// A message the runtime has not yet started to send (still queued in the call, or waiting
+    /// for stream credit) is not affected, and is sent afterwards, like every message the handler
+    /// returns after this call, and so are datagrams, which cannot be taken back. It does
     /// nothing for a call without response message streams: reliable responses, a client or
     /// transport that has none (`QMux`, HTTP, a peer that predates them), and contexts made with
     /// [`RequestContext::new`].

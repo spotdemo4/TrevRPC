@@ -444,19 +444,16 @@ pub(crate) async fn read_stream(
 // Sending
 // ---------------------------------------------------------------------------------------------
 
-/// A message stream that is finished and not yet known to be delivered.
-struct OpenStream {
-    id: u64,
-    stream: quinn::SendStream,
-}
-
 #[derive(Default)]
 struct ControlState {
-    open: Vec<OpenStream>,
+    /// The streams that are finished and not yet known to be delivered: they hold one of the
+    /// direction's [`MAX_OPEN_STREAMS`] slots until the peer has read or stopped them.
+    open: Vec<u64>,
     next_id: u64,
-    /// The streams finished and not abandoned.
+    /// The streams finished with FIN. Superseding never takes one back: a stream that was
+    /// finished may already be read, and counted, by the receiver.
     finished: u64,
-    /// The direction has ended: no stream is opened or abandoned any more.
+    /// The direction has ended: no stream is opened any more.
     sealed: bool,
 }
 
@@ -466,10 +463,8 @@ pub(crate) struct Control {
     state: Mutex<ControlState>,
     /// Counts the times the direction was superseded.
     epoch: AtomicU64,
-    /// Wakes the senders when a stream finishes or the direction is superseded.
+    /// Wakes the senders when a stream is delivered or the direction is superseded.
     changed: Notify,
-    /// The code streams are reset with, known once a sender has attached.
-    cancel_code: OnceLock<quinn::VarInt>,
 }
 
 impl std::fmt::Debug for ControlState {
@@ -488,7 +483,6 @@ impl Control {
             state: Mutex::new(ControlState::default()),
             epoch: AtomicU64::new(0),
             changed: Notify::new(),
-            cancel_code: OnceLock::new(),
         })
     }
 
@@ -513,7 +507,7 @@ impl Control {
     /// Forgets the stream `id`, which the peer has read or stopped.
     fn reap(&self, id: u64) {
         let mut state = self.state.lock_unpoisoned();
-        state.open.retain(|open| open.id != id);
+        state.open.retain(|open| *open != id);
         drop(state);
         self.changed.notify_waiters();
     }
@@ -530,30 +524,18 @@ impl Control {
         }
     }
 
-    /// Ends the direction: nothing is opened or abandoned after it. Returns how many streams were
-    /// finished and not abandoned, which the direction's `STREAM_COUNT` announces.
+    /// Ends the direction: nothing is opened after it. Returns how many streams were finished,
+    /// which the direction's `STREAM_COUNT` announces.
     fn seal(&self) -> u64 {
         let mut state = self.state.lock_unpoisoned();
         state.sealed = true;
         state.finished
     }
 
+    /// Abandons the stream being written, if there is one: the sender that writes it resets it.
+    /// A stream that is finished is left alone.
     fn supersede(&self) {
-        let mut state = self.state.lock_unpoisoned();
-        if state.sealed {
-            return;
-        }
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        let code = self.cancel_code.get().copied().unwrap_or_default();
-        let mut abandoned = 0_u64;
-        for mut open in state.open.drain(..) {
-            // A stream that is closed already was delivered: it stays counted.
-            if open.stream.reset(code).is_ok() {
-                abandoned = abandoned.saturating_add(1);
-            }
-        }
-        state.finished = state.finished.saturating_sub(abandoned);
-        drop(state);
         self.changed.notify_waiters();
     }
 }
@@ -564,13 +546,15 @@ enum Room {
     Sealed,
 }
 
-/// Abandons the message streams of a call's direction that are not delivered yet.
+/// Abandons the message stream of a call's direction that is still being written.
 ///
-/// A stream is abandoned (reset with the cancelled code) if it is open when this is called: being
-/// written, or finished and not yet known to be fully delivered. A message that has not got a
-/// stream yet is not affected, and neither is one sent afterwards. A stream that is delivered
-/// already stays delivered, and so does a reset that reaches the receiver after it read the whole
-/// message. An abandoned stream is not counted in the direction's `STREAM_COUNT`.
+/// A stream is abandoned (reset with the cancelled code) if its message is not yet all written
+/// when this is called: a message too large for the peer's flow control to take at once. A stream
+/// that was finished stays: it is delivered however long it takes, and it stays in the
+/// direction's `STREAM_COUNT`, since the receiver may have read and counted it already; taking it
+/// back could end the receiver's direction before the newest message. A message that has not got
+/// a stream yet is not affected, and neither is one sent afterwards, which always arrives. An
+/// abandoned stream is not counted.
 ///
 /// It does nothing for a direction that does not use message streams, or has ended.
 #[derive(Clone, Debug)]
@@ -581,7 +565,7 @@ impl Supersede {
         Self(Control::new())
     }
 
-    /// Abandons the streams that are open now; see the type's documentation.
+    /// Abandons the stream being written now; see the type's documentation.
     pub fn supersede(&self) {
         self.0.supersede();
     }
@@ -615,7 +599,7 @@ impl Accepted {
 pub(crate) enum Sent {
     /// The message is on a stream, finished.
     Streamed,
-    /// The direction was superseded while the stream was written: the stream is reset.
+    /// The direction was superseded while the message was written: the stream is reset.
     Superseded,
     /// The peer stopped the stream before it was written.
     Refused,
@@ -683,8 +667,6 @@ impl StreamSender {
         prefix.extend_from_slice(&link.header);
         message_stream::put_prefix(&mut prefix, flow).ok()?;
         let control = supersede.map_or_else(Control::new, |supersede| Arc::clone(&supersede.0));
-        // The first sender to attach decides the code: they all come from one connection.
-        let _ = control.cancel_code.set(link.cancel_code);
         Some(Self {
             link,
             prefix: prefix.freeze(),
@@ -713,9 +695,8 @@ impl StreamSender {
         self.priority = priority;
     }
 
-    /// Ends the direction, so that nothing is opened or abandoned after it, and returns how many
-    /// streams were finished and not abandoned: the count to announce in `STREAM_COUNT`, if it is
-    /// not zero.
+    /// Ends the direction, so that nothing is opened after it, and returns how many streams were
+    /// finished: the count to announce in `STREAM_COUNT`, if it is not zero.
     pub(crate) fn seal(&self) -> u64 {
         self.control.seal()
     }
@@ -750,6 +731,24 @@ impl StreamSender {
         } else {
             Ok([head.freeze(), payload])
         }
+    }
+
+    /// Opens a stream for a message, waiting for the peer's credit, with the sender's priority.
+    async fn open_stream(&self) -> Result<Writing> {
+        let stream = self
+            .link
+            .connection
+            .open_uni()
+            .await
+            .map_err(Error::transport)?;
+        let mut writing = Writing {
+            stream: Some(stream),
+            code: self.link.cancel_code,
+        };
+        if let Some(priority) = self.priority {
+            let _ = writing.stream().set_priority(priority);
+        }
+        Ok(writing)
     }
 
     /// Sends `message` on a message stream of its own, frame and FIN together.
@@ -794,19 +793,12 @@ impl StreamSender {
                 () = changed => {}
             }
         }
-        let stream = tokio::select! {
+        let mut writing = tokio::select! {
             biased;
             () = cancelled.as_mut() => return Ok(Sent::Cancelled),
-            opened = self.link.connection.open_uni() => opened.map_err(Error::transport)?,
-        };
-        let mut writing = Writing {
-            stream: Some(stream),
-            code: self.link.cancel_code,
+            opened = self.open_stream() => opened?,
         };
         let epoch = self.control.epoch();
-        if let Some(priority) = self.priority {
-            let _ = writing.stream().set_priority(priority);
-        }
 
         let written = {
             let write = writing.stream().write_all_chunks(chunks);
@@ -829,21 +821,18 @@ impl StreamSender {
         let _ = stream.finish();
         let stopped = stream.stopped();
 
+        // The stream is finished: whatever supersedes the direction from now on leaves it alone.
+        drop(stream);
         let id = {
             let mut state = self.control.state.lock_unpoisoned();
-            if state.sealed || self.control.epoch() != epoch {
-                drop(state);
-                let _ = stream.reset(self.link.cancel_code);
-                return Ok(Sent::Superseded);
-            }
             let id = state.next_id;
             state.next_id = state.next_id.saturating_add(1);
             state.finished = state.finished.saturating_add(1);
-            state.open.push(OpenStream { id, stream });
+            state.open.push(id);
             id
         };
         let control = Arc::clone(&self.control);
-        // The stream stays open until the peer has read it, or stopped it.
+        // The stream holds its slot until the peer has read it, or stopped it.
         tokio::spawn(async move {
             let _ = stopped.await;
             control.reap(id);
@@ -1176,18 +1165,23 @@ mod tests {
         );
     }
 
-    /// Opens `count` streams on `connection` that hold data and are not finished, and puts them
-    /// among the streams of `sender` that are open.
-    async fn open_unfinished(sender: &StreamSender, connection: &quinn::Connection, count: usize) {
-        for _ in 0..count {
-            let mut stream = connection.open_uni().await.expect("a stream");
-            stream.write_all(b"partial").await.expect("a write");
-            let mut state = sender.control.state.lock().unwrap();
-            let id = state.next_id;
-            state.next_id = state.next_id.saturating_add(1);
-            state.finished = state.finished.saturating_add(1);
-            state.open.push(OpenStream { id, stream });
-        }
+    /// Makes `count` streams of `sender` finished and not yet delivered, as far as its slots go.
+    fn occupy(sender: &StreamSender, count: usize) -> Vec<u64> {
+        let mut state = sender.control.state.lock().unwrap();
+        (0..count)
+            .map(|_| {
+                let id = state.next_id;
+                state.next_id = state.next_id.saturating_add(1);
+                state.finished = state.finished.saturating_add(1);
+                state.open.push(id);
+                id
+            })
+            .collect()
+    }
+
+    /// Polls `future` once, which is all that tells a wait that has not ended from one that has.
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
     }
 
     #[tokio::test]
@@ -1259,26 +1253,13 @@ mod tests {
     async fn streams_take_the_priority_they_are_given() {
         let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
         let mut sender = sender(&client, 1);
-        let mut never = std::pin::pin!(std::future::pending::<()>());
         for priority in [Some(7), Some(-3), None] {
             sender.set_priority(priority);
-            // On this runtime nothing acknowledges the stream before the test reads it.
-            sender
-                .send(&Bytes::from_static(b"x"), never.as_mut())
-                .await
-                .expect("a send");
-            let found = sender
-                .control
-                .state
-                .lock()
-                .unwrap()
-                .open
-                .last()
-                .expect("the stream is not delivered yet")
-                .stream
-                .priority()
-                .ok();
-            assert_eq!(found, Some(priority.unwrap_or(0)));
+            let mut writing = sender.open_stream().await.expect("a stream");
+            assert_eq!(
+                writing.stream().priority().ok(),
+                Some(priority.unwrap_or(0))
+            );
         }
     }
 
@@ -1286,40 +1267,27 @@ mod tests {
     async fn a_direction_waits_while_sixteen_streams_are_unfinished() {
         let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
         let mut sender = sender(&client, 1);
-        open_unfinished(&sender, &client, MAX_OPEN_STREAMS).await;
+        let control = Arc::clone(&sender.control);
+        let ids = occupy(&sender, MAX_OPEN_STREAMS);
         let mut never = std::pin::pin!(std::future::pending::<()>());
         let message = Bytes::from_static(b"waits");
 
-        let waiting = tokio::time::timeout(
-            Duration::from_millis(200),
-            sender.send(&message, never.as_mut()),
-        )
-        .await;
-        assert!(waiting.is_err(), "a seventeenth stream was opened");
-
-        // A stream that finishes makes room, and the wait ends.
-        let id = sender.control.state.lock().unwrap().open[0].id;
-        let control = Arc::clone(&sender.control);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            control.reap(id);
-        });
-        let sent = tokio::time::timeout(
-            Duration::from_secs(2),
-            sender.send(&message, never.as_mut()),
-        )
-        .await
-        .expect("the wait ends")
-        .expect("a send");
-        assert_eq!(sent, Sent::Streamed);
+        let mut send = Box::pin(sender.send(&message, never.as_mut()));
+        assert!(
+            poll_once(&mut send).await.is_pending(),
+            "a seventeenth stream was opened"
+        );
+        // A stream that is delivered makes room, and the wait ends.
+        control.reap(ids[0]);
+        assert_eq!(send.await.expect("a send"), Sent::Streamed);
     }
 
     #[tokio::test]
     async fn a_wait_for_room_ends_with_the_calls_cancellation_without_a_fallback() {
         let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
         let mut sender = sender(&client, 1);
-        open_unfinished(&sender, &client, MAX_OPEN_STREAMS).await;
-        let mut cancelled = std::pin::pin!(tokio::time::sleep(Duration::from_millis(100)));
+        occupy(&sender, MAX_OPEN_STREAMS);
+        let mut cancelled = std::pin::pin!(std::future::ready(()));
         let sent = sender
             .send(&Bytes::from_static(b"dropped"), cancelled.as_mut())
             .await
@@ -1327,30 +1295,52 @@ mod tests {
         assert_eq!(sent, Sent::Cancelled);
     }
 
+    /// The streams of a stream's receiver ended: a reset with code 1, or what it read.
+    async fn read_stream_to_end(
+        recv: &mut quinn::RecvStream,
+    ) -> std::result::Result<Vec<u8>, quinn::ReadError> {
+        match tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(usize::MAX))
+            .await
+            .expect("the stream settles")
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(quinn::ReadToEndError::Read(error)) => Err(error),
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
     #[tokio::test]
-    async fn superseding_resets_the_open_streams_and_leaves_them_out_of_the_count() {
+    async fn a_finished_stream_is_neither_reset_nor_taken_out_of_the_count_by_a_supersede() {
         let (_client, _server, client, server) = crate::test_io::quic_pair().await;
-        let sender = sender(&client, 1);
-        open_unfinished(&sender, &client, 3).await;
-        assert_eq!(sender.control.state.lock().unwrap().finished, 3);
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let mut never = std::pin::pin!(std::future::pending::<()>());
 
-        sender.supersede_handle().supersede();
-        assert_eq!(sender.control.state.lock().unwrap().open.len(), 0);
-        assert_eq!(sender.seal(), 0);
+        let first = Bytes::from_static(b"first");
+        assert_eq!(
+            sender.send(&first, never.as_mut()).await.expect("a send"),
+            Sent::Streamed
+        );
+        // On this runtime nothing acknowledges the stream yet: it is finished, not delivered.
+        assert_eq!(sender.control.state.lock().unwrap().open.len(), 1);
+        supersede.supersede();
+        assert_eq!(sender.control.state.lock().unwrap().open.len(), 1);
 
-        for _ in 0..3 {
+        // The newest message, sent after the supersede, arrives as well, and both are counted.
+        let newest = Bytes::from_static(b"newest");
+        assert_eq!(
+            sender.send(&newest, never.as_mut()).await.expect("a send"),
+            Sent::Streamed
+        );
+        assert_eq!(sender.seal(), 2);
+        for expected in [&first, &newest] {
             let mut recv = server.accept_uni().await.expect("a stream");
-            let read = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(1024))
-                .await
-                .expect("the stream settles");
-            assert!(
-                matches!(read, Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) if code.into_inner() == 1),
-                "{read:?}"
+            let bytes = read_stream_to_end(&mut recv).await.expect("not reset");
+            assert_eq!(
+                bytes.get(bytes.len() - expected.len()..),
+                Some(&expected[..])
             );
         }
-        // Once the direction ended, a supersede changes nothing.
-        sender.supersede_handle().supersede();
-        assert_eq!(sender.control.epoch(), 1);
     }
 
     #[tokio::test]
@@ -1360,21 +1350,20 @@ mod tests {
             .expect("a sender");
         let supersede = sender.supersede_handle();
         let mut never = std::pin::pin!(std::future::pending::<()>());
-        // Larger than the receive window of the stream, which nothing reads.
+        // Larger than the receive window of the stream, which nothing reads: it is still being
+        // written once the receiver has seen the stream.
         let big = Bytes::from(vec![9_u8; 4 << 20]);
-        let (sent, ()) = tokio::join!(sender.send(&big, never.as_mut()), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        let (sent, mut recv) = tokio::join!(sender.send(&big, never.as_mut()), async {
+            let recv = server.accept_uni().await.expect("a stream");
             supersede.supersede();
+            recv
         });
         assert_eq!(sent.expect("a send"), Sent::Superseded);
         assert_eq!(sender.seal(), 0);
 
-        let mut recv = server.accept_uni().await.expect("a stream");
-        let read = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(usize::MAX))
-            .await
-            .expect("the stream settles");
+        let read = read_stream_to_end(&mut recv).await;
         assert!(
-            matches!(read, Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) if code.into_inner() == 1),
+            matches!(read, Err(quinn::ReadError::Reset(code)) if code.into_inner() == 1),
             "{read:?}"
         );
     }
@@ -1386,19 +1375,19 @@ mod tests {
             .expect("a sender");
         let mut never = std::pin::pin!(std::future::pending::<()>());
         let big = Bytes::from(vec![9_u8; 4 << 20]);
-        let timed_out = tokio::time::timeout(
-            Duration::from_millis(200),
-            sender.send(&big, never.as_mut()),
-        )
-        .await;
-        assert!(timed_out.is_err());
+        // The send is dropped once the receiver has seen its stream, which it cannot finish.
+        let mut recv = {
+            let send = sender.send(&big, never.as_mut());
+            tokio::pin!(send);
+            tokio::select! {
+                outcome = &mut send => panic!("the send ended: {outcome:?}"),
+                recv = server.accept_uni() => recv.expect("a stream"),
+            }
+        };
 
-        let mut recv = server.accept_uni().await.expect("a stream");
-        let read = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(usize::MAX))
-            .await
-            .expect("the stream settles");
+        let read = read_stream_to_end(&mut recv).await;
         assert!(
-            matches!(read, Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) if code.into_inner() == 1),
+            matches!(read, Err(quinn::ReadError::Reset(code)) if code.into_inner() == 1),
             "{read:?}"
         );
         assert_eq!(sender.seal(), 0);
