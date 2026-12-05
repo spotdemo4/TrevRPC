@@ -9,6 +9,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/webtransport-go"
 )
 
 // listenQUIC binds the UDP socket that serves native QUIC, HTTP/3 and
@@ -112,10 +113,25 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 // streams.
 func (l *Listener) newDatagramMux(conn datagramConn, overhead int) *datagramMux {
 	mux := newDatagramMux(conn, overhead, true, 2*l.runtime.options.MaxConcurrentStreamsPerConnection)
+	mux.noDatagrams = !peerSupportsDatagrams(conn)
+	mux.startMessageStreams()
 	if wait := l.datagramCountWait.Load(); wait > 0 {
 		mux.countWait = time.Duration(wait)
 	}
 	return mux
+}
+
+// peerSupportsDatagrams reports whether the peer of a QUIC connection or
+// WebTransport session advertised datagrams. Anything else is assumed to.
+func peerSupportsDatagrams(conn datagramConn) bool {
+	switch conn := conn.(type) {
+	case *quic.Conn:
+		return conn.ConnectionState().SupportsDatagrams.Remote
+	case *webtransport.Session:
+		return conn.SessionState().ConnectionState.SupportsDatagrams.Remote
+	default:
+		return true
+	}
 }
 
 // quicPeer resolves the client address of one QUIC connection.

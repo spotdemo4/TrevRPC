@@ -13,6 +13,7 @@ use crate::compression::{self, Accept, MessageEncoder, ServerCall, ServerStream}
 use crate::connection_metadata::ConnectionMetadataStore;
 use crate::datagram::{Demux, FlowSender, MergedRequests, MessageCount, ServerFlow};
 use crate::framed::{self, FrameRead, MESSAGE_FRAME_BATCH, RequestFrame, ResponseCodec};
+use crate::message_flow::{Sent, StreamSender};
 use crate::priority::ResponsePriority;
 use crate::request_pump::{
     RequestInputKind, RequestPumpFailure, RequestPumpReader, RequestPumpSettle, UnaryRequestEnd,
@@ -56,6 +57,12 @@ pub trait ResponseWriter: Send + 'static {
 
     /// Gives the response stream `priority`, for the data written after it.
     fn set_priority(&mut self, _priority: Priority) {}
+
+    /// The transport priority the response stream was last given, which the message streams of
+    /// the response take too. `None` where the transport has no stream priorities.
+    fn stream_priority(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// The priority of the response of `request`, where `send` has stream priorities: the request's,
@@ -116,29 +123,45 @@ pub fn resolve_connection_metadata(
     Ok(())
 }
 
-/// Registers the datagram flow that a streaming REQUEST asks for on the connection's `demux`,
-/// claiming the datagrams that overtook the REQUEST.
+/// Registers the flow that a streaming REQUEST asks for on the connection's `demux`, claiming the
+/// datagrams that overtook the REQUEST. The flow takes the call's request message streams if the
+/// REQUEST asked for them, and sends its response message streams if `server`'s route marks the
+/// responses unreliable or droppable.
 ///
-/// Calls without a flow, unary calls, and connections without datagrams (`demux` is `None`) get
-/// none. Fails with `InvalidArgument` when the flow is out of range or already live on the
-/// connection.
-pub fn open_flow(demux: Option<&Demux>, incoming: &mut IncomingRequest) -> Result<()> {
+/// Calls without a flow, unary calls, and connections without datagrams or message streams
+/// (`demux` is `None`) get none. Fails with `InvalidArgument` when the flow is out of range or
+/// already live on the connection.
+pub fn open_flow(
+    server: &Server,
+    demux: Option<&Demux>,
+    incoming: &mut IncomingRequest,
+) -> Result<()> {
     let request = &incoming.request;
     let flow = request.datagram_flow;
     let kind = request.rpc_kind();
+    let streams = request.message_streams;
     let Some(demux) = demux else {
         return Ok(());
     };
     if flow == 0 || kind == RpcKind::Unary {
         return Ok(());
     }
+    let responses = server.route_delivery(&request.method).responses;
     if flow > varint::MAX {
         return Err(Error::from(Status::invalid_argument(
             "datagram flow is out of range",
         )));
     }
+    let accept = incoming.budget.accept.clone();
     let opened = demux
-        .open_server_flow(flow, kind, &incoming.budget.accept)
+        .open_server_flow_with(
+            flow,
+            kind,
+            &accept,
+            &mut incoming.budget,
+            streams,
+            responses,
+        )
         .map_err(|_| {
             Error::from(Status::invalid_argument(format!(
                 "datagram flow {flow} is already in use on the connection"
@@ -302,18 +325,24 @@ where
             return;
         }
         budget.stream = stream.requests.take();
-        let answer = (compression.answer.is_some() || stream.answer || connection_metadata != 0)
+        // A call that takes request message streams answers so.
+        let message_streams = flow.as_ref().is_some_and(|flow| flow.answers_streams);
+        let answer = (compression.answer.is_some()
+            || stream.answer
+            || connection_metadata != 0
+            || message_streams)
             .then(|| RpcAnswer {
                 dictionaries: compression.answer.take().unwrap_or_default(),
                 stream_compression: stream.answer,
                 connection_metadata,
-                message_streams: false,
+                message_streams,
             });
         *send.codec() = ResponseCodec {
             encoder: MessageEncoder::new(compression.responses.clone())
                 .with_stream(stream.responses.take()),
             answer,
             datagrams: 0,
+            streams: 0,
         };
         let request_body_len = body.len();
         let mut slots = StreamSlots::new(stream_permit);
@@ -648,7 +677,7 @@ impl<W: ResponseWriter> Call<W> {
     async fn select_write(
         &mut self,
         frames: &mut Vec<ResponseFrame>,
-        datagrams: Option<&mut ResponseDatagrams>,
+        flow: Option<&mut ResponseFlow>,
     ) -> std::result::Result<(), Stopped> {
         // The handler may have changed the priority since the last write.
         if let Some(priority) = self
@@ -667,8 +696,8 @@ impl<W: ResponseWriter> Call<W> {
             ..
         } = self;
         let write = async {
-            match datagrams {
-                Some(datagrams) => datagrams.write(send, frames, cancellation).await,
+            match flow {
+                Some(flow) => flow.write(send, frames, cancellation).await,
                 None => send.write_frames(frames).await,
             }
         };
@@ -685,9 +714,9 @@ impl<W: ResponseWriter> Call<W> {
     async fn write(
         &mut self,
         frames: &mut Vec<ResponseFrame>,
-        datagrams: Option<&mut ResponseDatagrams>,
+        flow: Option<&mut ResponseFlow>,
     ) -> std::result::Result<(), RequestPumpSettle> {
-        match self.select_write(frames, datagrams).await {
+        match self.select_write(frames, flow).await {
             Ok(()) => Ok(()),
             Err(Stopped::Failed(error)) if error.transport_code().is_none() => {
                 Err(self.answer_unsendable(&error).await)
@@ -836,10 +865,11 @@ async fn handle_streaming_rpc<W, R>(
     let priority = response_priority(&server, &request, &send);
     let mut call = Call::new(send, slots, completion, cancellation.clone(), shutdown);
     call.priority = priority.clone();
-    // Calls whose requests may be stream-compressed get their ANSWER at dispatch, before any
-    // request message is read, so the client learns it while it still streams. Other calls get
-    // theirs with their first response frames.
-    if server.answers_at_dispatch(&request.method)
+    // Calls whose requests may be stream-compressed, and calls that take request message
+    // streams, get their ANSWER at dispatch, before any request message is read, so the client
+    // learns it while it still streams. Other calls get theirs with their first response frames.
+    let takes_request_streams = flow.as_ref().is_some_and(|flow| flow.answers_streams);
+    if (server.answers_at_dispatch(&request.method) || takes_request_streams)
         && call.write(&mut Vec::new(), None).await.is_err()
     {
         return;
@@ -847,8 +877,9 @@ async fn handle_streaming_rpc<W, R>(
     let max_frame_size = server.max_frame_size();
     let plain_compressed = budget.accept.plain_count();
     if let Some(flow) = &flow {
-        // The request pump records the DATAGRAM_COUNT its stream ends with.
+        // The request pump records the DATAGRAM_COUNT and STREAM_COUNT its stream ends with.
         budget.datagrams = flow.expected.announced();
+        budget.streams = flow.expected.announced_streams();
     }
     let (request_body, mut request_pump) = start_request_pump(
         recv,
@@ -857,28 +888,43 @@ async fn handle_streaming_rpc<W, R>(
         budget,
     );
     // The flow is unregistered when the call ends, however it ends.
-    let (request_body, datagram_count, mut datagram_responses, _flow_guard) = match flow {
-        Some(flow) => {
-            let count = MessageCount::new();
-            let request_body = match flow.requests {
-                Some(datagrams) => {
-                    MergedRequests::boxed(request_body, datagrams, flow.expected, count.clone())
-                }
-                None => request_body,
-            };
-            let responses = server
-                .route_delivery(&request.method)
-                .responses
-                .is_unreliable()
-                .then(|| {
-                    ResponseDatagrams::new(
-                        flow.sender.with_compression(compression.responses.clone()),
-                    )
-                });
-            (request_body, count, responses, Some(flow.guard))
-        }
-        None => (request_body, MessageCount::default(), None, None),
-    };
+    let (request_body, (datagram_count, stream_count), mut response_flow, supersede, _flow_guard) =
+        match flow {
+            Some(flow) => {
+                let count = flow.datagram_messages.clone();
+                let message_streams = flow.stream_messages.clone();
+                let request_body = match flow.requests {
+                    Some(datagrams) => {
+                        MergedRequests::boxed(request_body, datagrams, flow.expected)
+                    }
+                    None => request_body,
+                };
+                let delivery = server.route_delivery(&request.method).responses;
+                let datagrams = delivery
+                    .is_unreliable()
+                    .then(|| flow.sender.with_compression(compression.responses.clone()));
+                let streams = flow
+                    .streams
+                    .map(|streams| streams.with_compression(compression.responses.clone()));
+                let supersede = streams.as_ref().map(StreamSender::supersede_handle);
+                let responses = (datagrams.is_some() || streams.is_some())
+                    .then(|| ResponseFlow::new(datagrams, streams));
+                (
+                    request_body,
+                    (count, message_streams),
+                    responses,
+                    supersede,
+                    Some(flow.guard),
+                )
+            }
+            None => (
+                request_body,
+                (MessageCount::default(), MessageCount::default()),
+                None,
+                None,
+                None,
+            ),
+        };
     let mut response = tokio::select! {
         biased;
         response = server.handle_streaming_request_with_cancellation(
@@ -889,11 +935,13 @@ async fn handle_streaming_rpc<W, R>(
             cancellation,
             CallInfo {
                 datagrams: datagram_count,
+                message_streams: stream_count,
                 stream_compressed: stream.count,
                 plain_compressed,
                 remote_addr,
                 transport,
                 priority,
+                supersede,
             },
             &mut call.completion,
         ) => response,
@@ -955,10 +1003,7 @@ async fn handle_streaming_rpc<W, R>(
             // The STATUS ends the call from the client's point of view.
             call.slots.release();
         }
-        if let Err(settle) = call
-            .write(&mut batch.frames, datagram_responses.as_mut())
-            .await
-        {
+        if let Err(settle) = call.write(&mut batch.frames, response_flow.as_mut()).await {
             break settle;
         }
         if batch.terminal {
@@ -968,29 +1013,42 @@ async fn handle_streaming_rpc<W, R>(
     let _ = request_pump.settle(settle).await;
 }
 
-/// Sends a call's response messages as datagrams where they fit, and the rest on the stream.
-struct ResponseDatagrams {
-    sender: FlowSender,
+/// Sends a call's response messages as datagrams where they fit, on message streams where they do
+/// not or where the direction is droppable, and the rest on the call's stream.
+struct ResponseFlow {
+    /// Sends the messages of an unreliable direction as datagrams.
+    datagrams: Option<FlowSender>,
+    /// Sends the messages that are not datagrams on message streams of their own, when the call
+    /// negotiated them.
+    streams: Option<StreamSender>,
     /// The call's HEADERS frame has been handed to the transport.
     headers_flushed: bool,
+    /// The call's cancellation fired while a message stream waited: the rest of the call's
+    /// messages that would go on message streams are dropped.
+    cancelled: bool,
 }
 
-impl ResponseDatagrams {
-    const fn new(sender: FlowSender) -> Self {
+impl ResponseFlow {
+    const fn new(datagrams: Option<FlowSender>, streams: Option<StreamSender>) -> Self {
         Self {
-            sender,
+            datagrams,
+            streams,
             headers_flushed: false,
+            cancelled: false,
         }
     }
 
     /// Writes a batch of response frames, draining `frames`.
     ///
-    /// HEADERS, even empty ones, are written and flushed before the call's first datagram.
-    /// The messages go out packed into datagrams, in order; those that cannot are written to the
+    /// HEADERS, even empty ones, are written and flushed before the call's first datagram or
+    /// message stream. The messages of an unreliable direction go out packed into datagrams, in
+    /// order; those that cannot, and those of a droppable direction, go on message streams of
+    /// their own where the call has them, one each, in order, and otherwise are written to the call's
     /// stream with the batch's other frames, after the datagrams. The terminal STATUS is
-    /// written after every datagram of its batch, and nothing follows it. The writer's codec
-    /// counts the datagrams the transport accepted, and announces them in a `DATAGRAM_COUNT` in
-    /// the write of the STATUS.
+    /// written after every datagram and message stream of its batch, and nothing follows it. The
+    /// writer's codec counts the datagrams the transport accepted and the message streams that
+    /// were finished and not abandoned, and announces them in a `DATAGRAM_COUNT` and a
+    /// `STREAM_COUNT` in the write of the STATUS.
     async fn write<W: ResponseWriter>(
         &mut self,
         send: &mut W,
@@ -1022,23 +1080,70 @@ impl ResponseDatagrams {
                 frame => other.push(frame),
             }
         }
-        let mut on_stream = Vec::new();
-        let accepted = self
-            .sender
-            .send_batch(&mut messages, &mut on_stream, async {
-                cancellation.cancelled().await;
-            })
-            .await;
-        let codec = send.codec();
-        codec.datagrams = codec.datagrams.saturating_add(accepted);
-        let mut frames_on_stream: Vec<ResponseFrame> =
-            on_stream.into_iter().map(ResponseFrame::Message).collect();
+        let mut not_datagrams = Vec::new();
+        match &self.datagrams {
+            Some(datagrams) => {
+                let accepted = datagrams
+                    .send_batch(&mut messages, &mut not_datagrams, async {
+                        cancellation.cancelled().await;
+                    })
+                    .await;
+                let codec = send.codec();
+                codec.datagrams = codec.datagrams.saturating_add(accepted);
+            }
+            None => not_datagrams = messages,
+        }
+        let mut frames_on_stream = Vec::new();
+        if self.streams.is_some() {
+            self.send_streams(send, &mut not_datagrams, cancellation)
+                .await?;
+        } else {
+            frames_on_stream.extend(not_datagrams.into_iter().map(ResponseFrame::Message));
+        }
+        if let Some(streams) = &self.streams
+            && other.iter().any(ResponseFrame::is_status)
+        {
+            // The STATUS ends the direction: no stream is opened or abandoned after the count.
+            let count = streams.seal();
+            send.codec().streams = count;
+        }
         frames_on_stream.append(&mut other);
         if frames_on_stream.is_empty() {
             Ok(())
         } else {
             send.write_frames(&mut frames_on_stream).await
         }
+    }
+
+    /// Sends `messages` on message streams, in order. A wait for stream credit or for room ends
+    /// with the call's cancellation, or when the client stops reading the response: the messages
+    /// not sent by then are dropped, and the writes that follow fail as they would anyway.
+    async fn send_streams<W: ResponseWriter>(
+        &mut self,
+        send: &mut W,
+        messages: &mut Vec<bytes::Bytes>,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let Some(streams) = &mut self.streams else {
+            return Ok(());
+        };
+        streams.set_priority(send.stream_priority());
+        let cancelled = async {
+            tokio::select! {
+                _ = cancellation.cancelled() => {}
+                _ = send.stopped() => {}
+            }
+        };
+        tokio::pin!(cancelled);
+        for message in messages.drain(..) {
+            if self.cancelled {
+                break;
+            }
+            if streams.send(&message, cancelled.as_mut()).await? == Sent::Cancelled {
+                self.cancelled = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1406,7 +1511,8 @@ mod tests {
         }
     }
 
-    /// The frame types of each write a response writer got, and each `DATAGRAM_COUNT`'s count.
+    /// The frame types of each write a response writer got, and each `DATAGRAM_COUNT`'s and
+    /// `STREAM_COUNT`'s count.
     async fn written_frames(sink: &Sink) -> Vec<Vec<(u64, Option<u64>)>> {
         let mut writes = Vec::new();
         for write in &sink.0 {
@@ -1420,9 +1526,11 @@ mod tests {
                 let payload = framed::read_payload(&mut recv, header.payload_len)
                     .await
                     .expect("the payload should read");
-                let count = (header.frame_type == frame_type::DATAGRAM_COUNT)
-                    .then(|| crate::framing::decode_datagram_count(&payload))
-                    .flatten();
+                let count = match header.frame_type {
+                    frame_type::DATAGRAM_COUNT => crate::framing::decode_datagram_count(&payload),
+                    frame_type::STREAM_COUNT => crate::framing::decode_stream_count(&payload),
+                    _ => None,
+                };
                 frames.push((header.frame_type, count));
             }
             writes.push(frames);
@@ -1443,11 +1551,19 @@ mod tests {
         use crate::test_io::Datagrams;
 
         let transport = Datagrams::new(max, room);
-        let demux = Demux::server(transport.clone(), None, DEFAULT_MAX_FRAME_SIZE);
+        let demux = Demux::server(transport.clone(), None, None, DEFAULT_MAX_FRAME_SIZE);
+        let mut budget = crate::server::RequestBudget::new(None, None);
         let flow = demux
-            .open_server_flow(1, RpcKind::ServerStreaming, &Accept::None)
+            .open_server_flow_with(
+                1,
+                RpcKind::ServerStreaming,
+                &Accept::None,
+                &mut budget,
+                false,
+                crate::Delivery::Unreliable,
+            )
             .expect("the flow opens");
-        let mut datagrams = super::ResponseDatagrams::new(flow.sender);
+        let mut datagrams = super::ResponseFlow::new(Some(flow.sender), None);
         let mut writer = Recorder {
             sink: Sink::default(),
             codec: ResponseCodec::default(),
@@ -1538,5 +1654,142 @@ mod tests {
         let (writes, sent) = write_datagram_response(8, usize::MAX, vec![vec![ok()]]).await;
         assert_eq!(sent, 0);
         assert_eq!(writes, [vec![(frame_type::STATUS, None)]]);
+    }
+
+    /// Writes `batches` of response frames of a call whose responses are droppable, which go on
+    /// message streams of the connection's server end, and returns what the writer wrote and what
+    /// arrived on the client's end, one entry per stream.
+    async fn write_droppable_response(
+        batches: Vec<Vec<ResponseFrame>>,
+    ) -> (Vec<Vec<(u64, Option<u64>)>>, Vec<Vec<u8>>) {
+        use crate::message_flow::{StreamLink, StreamSender};
+
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let sender = StreamSender::new(
+            StreamLink::native(server.clone(), 1),
+            1,
+            DEFAULT_MAX_FRAME_SIZE,
+            None,
+        )
+        .expect("a sender");
+        let mut flow = super::ResponseFlow::new(None, Some(sender));
+        let mut writer = Recorder {
+            sink: Sink::default(),
+            codec: ResponseCodec::default(),
+        };
+        let cancellation = crate::server::CancellationToken::new();
+        let mut streams = 0_usize;
+        for mut frames in batches {
+            streams = streams.saturating_add(
+                frames
+                    .iter()
+                    .filter(|frame| matches!(frame, ResponseFrame::Message(_)))
+                    .count(),
+            );
+            flow.write(&mut writer, &mut frames, &cancellation)
+                .await
+                .expect("the batch should write");
+        }
+        let mut arrived = Vec::new();
+        for _ in 0..streams {
+            let mut recv = client.accept_uni().await.expect("a stream");
+            arrived.push(recv.read_to_end(1024).await.expect("the stream ends"));
+        }
+        (written_frames(&writer.sink).await, arrived)
+    }
+
+    #[tokio::test]
+    async fn a_droppable_response_sends_each_message_on_a_stream_and_counts_them_with_its_status() {
+        let (writes, mut arrived) =
+            write_droppable_response(vec![vec![reply(b"abc")], vec![reply(b"def"), ok()]]).await;
+
+        // The empty HEADERS go first, alone, before the first stream; the messages are on streams
+        // and none on the call's stream; the count and the STATUS share the last write.
+        assert_eq!(
+            writes,
+            [
+                vec![(frame_type::HEADERS, None)],
+                vec![
+                    (frame_type::STREAM_COUNT, Some(2)),
+                    (frame_type::STATUS, None)
+                ]
+            ]
+        );
+        arrived.sort();
+        assert_eq!(
+            arrived,
+            [
+                [&[0x00, 0x01, 0x00, 0x03][..], b"abc"].concat(),
+                [&[0x00, 0x01, 0x00, 0x03][..], b"def"].concat(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_that_sent_no_message_stream_announces_none() {
+        let (writes, arrived) = write_droppable_response(vec![vec![ok()]]).await;
+        assert_eq!(writes, [vec![(frame_type::STATUS, None)]]);
+        assert_eq!(arrived, Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test]
+    async fn an_unreliable_response_sends_what_fits_a_datagram_in_one_and_the_rest_on_a_stream() {
+        use crate::compression::Accept;
+        use crate::datagram::Demux;
+        use crate::message_flow::{StreamLink, StreamSender};
+        use crate::test_io::Datagrams;
+
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let transport = Datagrams::new(8, usize::MAX);
+        let demux = Demux::server(transport.clone(), None, None, DEFAULT_MAX_FRAME_SIZE);
+        let mut budget = crate::server::RequestBudget::new(None, None);
+        let opened = demux
+            .open_server_flow_with(
+                1,
+                RpcKind::ServerStreaming,
+                &Accept::None,
+                &mut budget,
+                false,
+                crate::Delivery::Unreliable,
+            )
+            .expect("the flow opens");
+        let streams = StreamSender::new(
+            StreamLink::native(server.clone(), 1),
+            1,
+            DEFAULT_MAX_FRAME_SIZE,
+            None,
+        )
+        .expect("a sender");
+        let mut flow = super::ResponseFlow::new(Some(opened.sender), Some(streams));
+        let mut writer = Recorder {
+            sink: Sink::default(),
+            codec: ResponseCodec::default(),
+        };
+        let cancellation = crate::server::CancellationToken::new();
+        // The first message fits a datagram of eight bytes, the second does not.
+        let mut frames = vec![reply(b"abc"), reply(b"abcdefghij"), ok()];
+        flow.write(&mut writer, &mut frames, &cancellation)
+            .await
+            .expect("the batch should write");
+
+        assert_eq!(transport.sent().len(), 1);
+        let mut recv = client.accept_uni().await.expect("a stream");
+        let bytes = recv.read_to_end(1024).await.expect("the stream ends");
+        assert_eq!(
+            bytes,
+            [&[0x00, 0x01, 0x00, 0x0a][..], b"abcdefghij"].concat()
+        );
+        // Both counts, the datagrams first, share the write of the STATUS, after the HEADERS.
+        assert_eq!(
+            written_frames(&writer.sink).await,
+            [
+                vec![(frame_type::HEADERS, None)],
+                vec![
+                    (frame_type::DATAGRAM_COUNT, Some(1)),
+                    (frame_type::STREAM_COUNT, Some(1)),
+                    (frame_type::STATUS, None)
+                ]
+            ]
+        );
     }
 }

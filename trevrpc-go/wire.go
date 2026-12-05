@@ -151,7 +151,8 @@ type wireRequest struct {
 
 // answer returns the call's ANSWER, and whether it has one: the answer to the
 // dictionary query, the connection metadata set the call offered and the
-// server stored, and whether the server decodes stream-compressed requests.
+// server stored, whether the server decodes stream-compressed requests, and
+// whether it accepts request message streams.
 func (m *wireRequest) answer() (wireAnswer, bool) {
 	var answer wireAnswer
 	answered := false
@@ -163,6 +164,9 @@ func (m *wireRequest) answer() (wireAnswer, bool) {
 	}
 	if m.streams.decodesRequests() {
 		answer.StreamCompression, answered = true, true
+	}
+	if m.flow.receivesMessageStreams() {
+		answer.MessageStreams, answered = true, true
 	}
 	return answer, answered
 }

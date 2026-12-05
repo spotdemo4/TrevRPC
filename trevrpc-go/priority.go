@@ -109,9 +109,15 @@ func SetResponsePriority(ctx context.Context, urgency uint8, incremental bool) e
 	if !ok {
 		return ErrNoHandlerContext
 	}
-	if stream := state.request.priorityStream; stream != nil {
-		setStreamPriority(stream, newCallPriority(urgency, incremental))
+	priority := newCallPriority(urgency, incremental)
+	if state.request == nil {
+		return nil
 	}
+	if stream := state.request.priorityStream; stream != nil {
+		setStreamPriority(stream, priority)
+	}
+	// The call's message streams take the new priority too.
+	state.request.flow.setPriority(priority)
 	return nil
 }
 

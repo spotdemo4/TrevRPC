@@ -147,6 +147,23 @@ impl<T> Sender<T> {
         .await
     }
 
+    /// Whether the receiver is gone, so that nothing sent is ever read.
+    pub fn is_closed(&self) -> bool {
+        !self.shared.state.lock_unpoisoned().receiver_open
+    }
+
+    /// Resolves once the receiver is gone.
+    pub fn closed(&self) -> impl Future<Output = ()> {
+        poll_fn(|cx| {
+            let mut state = self.shared.state.lock_unpoisoned();
+            if !state.receiver_open {
+                return Poll::Ready(());
+            }
+            register(&mut state.sender_wakers, cx);
+            Poll::Pending
+        })
+    }
+
     /// Waits until there is room for a value, so the caller can queue one without waiting.
     ///
     /// The permit holds no space. It stands for the room that existed when it was issued, which

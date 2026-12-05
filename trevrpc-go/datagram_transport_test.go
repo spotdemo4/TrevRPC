@@ -27,6 +27,8 @@ const (
 	// Trailing metadata of DatagramChat.
 	datagramsTrailer = "datagrams"
 	receivedTrailer  = "received"
+	// streamsTrailer is how many requests arrived on message streams.
+	streamsTrailer = "streams"
 )
 
 // registerDatagramService registers DatagramChat, which echoes every request
@@ -65,9 +67,12 @@ type datagramChatStream struct {
 func (s *datagramChatStream) Recv() (*testMessage, error) {
 	request, err := s.requests.Recv()
 	if errors.Is(err, io.EOF) {
-		var datagrams int64
+		var datagrams, streams int64
 		if info, ok := HandlerContextFromContext(s.ctx); ok {
-			datagrams = info.RequestDatagrams()
+			datagrams, streams = info.RequestDatagrams(), info.RequestMessageStreams()
+		}
+		if err := SetResponseMetadata(s.ctx, streamsTrailer, []byte(strconv.FormatInt(streams, 10))); err != nil {
+			return nil, err
 		}
 		if err := SetResponseMetadata(s.ctx, datagramsTrailer, []byte(strconv.FormatInt(datagrams, 10))); err != nil {
 			return nil, err
@@ -783,11 +788,17 @@ func TestClientFlowIsUnregisteredWhenTheCallIsCancelled(t *testing.T) {
 // by hand.
 func rawNativeConn(t *testing.T, pki testPKI, listener *Listener) *quic.Conn {
 	t.Helper()
+	return rawNativeConnWith(t, pki, listener, &quic.Config{EnableDatagrams: true})
+}
+
+// rawNativeConnWith is rawNativeConn with config.
+func rawNativeConnWith(t *testing.T, pki testPKI, listener *Listener, config *quic.Config) *quic.Conn {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
 	defer cancel()
 	tlsConfig := pki.client.Clone()
 	tlsConfig.NextProtos = []string{ALPN}
-	conn, err := quic.DialAddr(ctx, listener.Addr().String(), tlsConfig, withTestHandshakeTimeout(&quic.Config{EnableDatagrams: true}))
+	conn, err := quic.DialAddr(ctx, listener.Addr().String(), tlsConfig, withTestHandshakeTimeout(config))
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -811,8 +822,9 @@ func TestServerSpeaksTheDatagramWireFormatAndRejectsADuplicateLiveFlow(t *testin
 	writeTestRequestFrame(t, first, request)
 	reader := newFrameReader(first, DefaultMaxFrameSize, -1)
 
-	// A server that sends datagrams flushes HEADERS first, empty if it has no
-	// metadata: 02 00.
+	// The REQUEST did not ask for message streams, so no ANSWER accepts them,
+	// and a server that sends datagrams flushes HEADERS first, empty if it has
+	// no metadata: 02 00.
 	next, err := reader.next()
 	if err != nil || next.typ != frameTypeHeaders || len(next.payload) != 0 {
 		t.Fatalf("first frame = %v %x, %v; want empty HEADERS", next.typ, next.payload, err)

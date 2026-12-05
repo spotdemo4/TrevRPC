@@ -13,12 +13,22 @@ const (
 	defaultSessionCacheSize = 64
 	defaultTokenOrigins     = 32
 	defaultTokensPerOrigin  = 4
+
+	// defaultClientUniStreams is how many unidirectional streams a server may
+	// have open toward a client: the message streams of its droppable
+	// responses, and their credit comes back as the client reads them.
+	defaultClientUniStreams = 128
+	// httpUniStreams is what HTTP/3 needs besides them: its control stream and
+	// the two QPACK streams.
+	httpUniStreams = 3
 )
 
 // clientQUICConfig returns the QUIC configuration for a client connection.
-// Servers never open streams toward clients, so incoming streams are disabled.
-// Datagrams are enabled so that calls can use them (see DeliveryUnreliable); a call
-// sets a flow only when the server advertised them as well.
+// Servers never open bidirectional streams toward clients, so those are
+// disabled. Unidirectional streams are open: they carry the message streams of
+// the server's droppable responses (see DeliveryDroppable). Datagrams are
+// enabled so that calls can use them (see DeliveryUnreliable); a call sets a
+// flow for them only when the server advertised them as well.
 func clientQUICConfig(base *quic.Config, maxFrameSize int) *quic.Config {
 	config := cloneQUICConfig(base)
 	window := frameReceiveWindow(maxFrameSize)
@@ -27,7 +37,9 @@ func clientQUICConfig(base *quic.Config, maxFrameSize int) *quic.Config {
 	capWindow(&config.InitialConnectionReceiveWindow, window)
 	capWindow(&config.MaxConnectionReceiveWindow, window)
 	config.MaxIncomingStreams = -1
-	config.MaxIncomingUniStreams = -1
+	if config.MaxIncomingUniStreams == 0 {
+		config.MaxIncomingUniStreams = defaultClientUniStreams
+	}
 	config.EnableDatagrams = true
 	return hardenQUICConfig(config)
 }
@@ -67,9 +79,15 @@ func serverQUICConfig(base *quic.Config, options ServerOptions) *quic.Config {
 		// Native connections on the same listener release theirs on accept.
 		config.RequireStreamCreditRelease = true
 	}
-	if !options.servesHTTP() {
-		// Only HTTP/3 needs the control and QPACK unidirectional streams.
-		config.MaxIncomingUniStreams = -1
+	// Unidirectional streams carry the message streams of droppable requests
+	// on native connections and WebTransport sessions, and the control and
+	// QPACK streams of HTTP/3.
+	maxUniStreams := maxStreams
+	if options.servesHTTP() {
+		maxUniStreams += httpUniStreams
+	}
+	if config.MaxIncomingUniStreams <= 0 || config.MaxIncomingUniStreams > maxUniStreams {
+		config.MaxIncomingUniStreams = maxUniStreams
 	}
 	return hardenQUICConfig(config)
 }
@@ -85,8 +103,9 @@ func serverWebTransportConfig(options ServerOptions) *webtransport.Config {
 	window := connectionReceiveWindow(options, frameReceiveWindow(options.MaxFrameSize))
 	return &webtransport.Config{
 		MaxIncomingStreams: serverStreamLimit(options),
-		// TrevRPC never uses unidirectional WebTransport streams.
-		MaxIncomingUniStreams: -1,
+		// Unidirectional WebTransport streams carry the message streams of
+		// droppable requests.
+		MaxIncomingUniStreams: serverStreamLimit(options),
 		MaxIncomingData:       int64(min(window, quicvarint.Max)),
 	}
 }

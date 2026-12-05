@@ -34,10 +34,10 @@ mod http2;
 mod http3;
 mod http_admission;
 mod latest;
-mod misdirected;
-// Not used by any transport yet: message streams are wired in by a later change.
-#[allow(dead_code)]
+mod limits;
+mod message_flow;
 mod message_stream;
+mod misdirected;
 mod mux;
 mod native;
 mod priority;

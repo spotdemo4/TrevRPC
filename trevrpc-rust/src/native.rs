@@ -26,6 +26,8 @@ struct NativeResponseWriter<S> {
     codec: ResponseCodec,
     /// Maps the priorities of the connection's responses onto its stream priorities.
     order: Arc<PriorityOrder>,
+    /// The stream priority the response was last given, which its message streams take too.
+    priority: Option<i32>,
 }
 
 impl<S: MuxSendStream> NativeResponseWriter<S> {
@@ -35,6 +37,7 @@ impl<S: MuxSendStream> NativeResponseWriter<S> {
             max_frame_size,
             codec: ResponseCodec::default(),
             order,
+            priority: None,
         }
     }
 }
@@ -66,7 +69,13 @@ impl<S: MuxSendStream> ResponseWriter for NativeResponseWriter<S> {
     }
 
     fn set_priority(&mut self, priority: Priority) {
-        self.send.set_priority(self.order.order(priority));
+        let order = self.order.order(priority);
+        self.priority = Some(order);
+        self.send.set_priority(order);
+    }
+
+    fn stream_priority(&self) -> Option<i32> {
+        self.priority
     }
 }
 
@@ -126,6 +135,7 @@ pub async fn handle_connection<C: MuxConnection>(
     let demux = connection.datagrams().map(|transport| {
         Arc::new(Demux::server(
             transport,
+            connection.message_streams(),
             server.options().max_concurrent_streams_per_connection(),
             server.max_frame_size(),
         ))
@@ -225,7 +235,7 @@ async fn read_request<C: MuxConnection>(
             incoming.remote_addr = remote_addr;
             incoming.transport = Some(transport);
             resolve_connection_metadata(Some(connection_metadata), &mut incoming)?;
-            open_flow(demux, &mut incoming)?;
+            open_flow(server, demux, &mut incoming)?;
             Ok(incoming)
         });
     match incoming {

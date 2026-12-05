@@ -193,10 +193,10 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 	client.compression = newClientCompression(c.compression)
 	client.streams = c.streams
 	client.connectionMetadata = newClientConnectionMetadata(c.metadata)
-	if conn.ConnectionState().SupportsDatagrams.Remote {
-		// Each connection, and so each reconnect, has its own flow IDs.
-		client.datagrams = newDatagramMux(conn, 0, false, 0)
-	}
+	// Each connection, and so each reconnect, has its own flow IDs. A server
+	// without datagrams still takes message streams.
+	client.datagrams = newDatagramMux(conn, 0, false, 0)
+	client.datagrams.noDatagrams = !conn.ConnectionState().SupportsDatagrams.Remote
 	return &streamGeneration{
 		kind:   TransportQUIC,
 		client: client,

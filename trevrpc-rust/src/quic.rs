@@ -10,7 +10,8 @@ use bytes::Bytes;
 
 use crate::datagram::{DatagramTransport, Unsent};
 use crate::framed::Chunked;
-use crate::mux::{MuxConnection, MuxRecvStream, MuxSendStream};
+use crate::message_flow::StreamLink;
+use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::request_pump::{RESET_PROBE_INTERVAL, RequestTransportEvent};
 use crate::server::canonical_addr;
 use crate::udp::{ProxiedClients, ProxiedPeer};
@@ -83,6 +84,10 @@ impl MuxConnection for quinn::Connection {
 
     fn datagrams(&self) -> Option<Self> {
         Some(self.clone())
+    }
+
+    fn message_streams(&self) -> Option<StreamLink> {
+        Some(StreamLink::native(self.clone(), CANCELLED_STREAM_CODE))
     }
 }
 
@@ -159,6 +164,13 @@ impl MuxConnection for ServerConnection {
 
     fn datagrams(&self) -> Option<quinn::Connection> {
         Some(self.connection.clone())
+    }
+
+    fn message_streams(&self) -> Option<StreamLink> {
+        Some(StreamLink::native(
+            self.connection.clone(),
+            CANCELLED_STREAM_CODE,
+        ))
     }
 }
 

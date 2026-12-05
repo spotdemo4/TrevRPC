@@ -22,6 +22,12 @@ import (
 // It reads the connection's datagrams on one goroutine and hands each to the
 // sink of its flow, sends datagrams on one goroutine, allocates the flows of a
 // client and, on a server, holds the datagrams that overtake their REQUEST.
+//
+// The mux also owns the connection's message streams (message_stream_recv.go
+// and message_stream_send.go), which belong to the same flows: it accepts every
+// unidirectional stream on one goroutine and hands each to its flow, and opens
+// the streams the flows send. A flow is the registration of one call on the
+// mux, whichever of the two it uses.
 
 // Delivery is how the messages of a streamed direction travel; see
 // [Delivery] in the protocol specification. Generated code passes the method's
@@ -36,14 +42,19 @@ const (
 	// the zero value, and what every value that is not defined here means.
 	DeliveryReliable Delivery = 0
 	// DeliveryDroppable lets each message travel on a unidirectional stream of
-	// its own, which the sender can abandon once the message has gone stale.
-	// This runtime does not do so yet: the messages stay on the call's stream
-	// until message streams land. They are not stream-compressed, though, as
-	// those of an unreliable direction are not; per-message compression still
-	// applies.
+	// its own, a message stream, which the sender can abandon once the message
+	// has gone stale (see SupersedeResponses and SupersedeRequests). Messages
+	// can arrive in another order than they were sent in. Message streams are
+	// used only on native QUIC and WebTransport, and only on calls whose peer
+	// takes them; on every other transport, and with peers that predate message
+	// streams, the messages stay on the call's stream, reliable and in order.
+	// Messages are never stream-compressed in this direction; per-message
+	// compression still applies.
 	DeliveryDroppable Delivery = 1
 	// DeliveryUnreliable lets each message travel as a datagram when it fits:
 	// messages can be lost or reordered, but are never duplicated or corrupted.
+	// A message that does not fit a datagram goes on a message stream, as with
+	// DeliveryDroppable, or on the call's stream where the call has none.
 	// Datagrams are used only on native QUIC and WebTransport; on every other
 	// transport the messages stay on the stream.
 	DeliveryUnreliable Delivery = 2
@@ -97,10 +108,15 @@ func (d MethodDelivery) requestsMayStreamCompress() bool { return d.Requests == 
 // messages.
 func (d MethodDelivery) responsesMayStreamCompress() bool { return d.Responses == DeliveryReliable }
 
-// anyUnreliable reports whether either direction may use datagrams, which is
-// what gives a call a flow.
+// anyUnreliable reports whether either direction may use datagrams.
 func (d MethodDelivery) anyUnreliable() bool {
 	return d.unreliableRequests() || d.unreliableResponses()
+}
+
+// anyOffStream reports whether either direction may use datagrams or message
+// streams, which is what gives a call a flow.
+func (d MethodDelivery) anyOffStream() bool {
+	return d.Requests != DeliveryReliable || d.Responses != DeliveryReliable
 }
 
 // streamsRequests reports whether the request of k is a stream.
@@ -115,11 +131,12 @@ func (k RPCKind) streamsResponses() bool {
 
 // WithDelivery sets how the messages of the call's streamed directions travel;
 // see [Delivery]. Messages of a direction that is DeliveryUnreliable travel as
-// datagrams when the connection supports them, and the call then also accepts
-// the server's datagram messages whichever directions are unreliable.
-// The messages of a DeliveryDroppable direction stay on the call's stream until
-// message streams land, but are not stream-compressed. Generated clients pass
-// the method's schema option; the option applies only to streaming directions.
+// datagrams when the connection supports them, and those of a direction that is
+// DeliveryDroppable, or unreliable and did not fit a datagram, on message
+// streams of their own once the server accepts them. The call then also accepts
+// the server's datagram messages and message streams, whichever directions are
+// unreliable or droppable. Generated clients pass the method's schema option;
+// the option applies only to streaming directions.
 func WithDelivery(d MethodDelivery) CallOption {
 	return func(config *callConfig) {
 		config.delivery = d
@@ -139,12 +156,13 @@ type routeConfig struct {
 type RouteOption func(*routeConfig)
 
 // RouteDelivery sets how the handler's messages travel; see [Delivery]. The
-// response messages travel as datagrams on calls that have a datagram flow if
-// d.Responses is DeliveryUnreliable. Servers accept request datagrams on every
-// call that has a flow, so d.Requests has no effect on datagrams. The messages
-// of a DeliveryDroppable direction stay on the call's stream until message
-// streams land, but are not stream-compressed. Generated registration passes the
-// method's schema option.
+// response messages travel as datagrams on calls that have a flow if
+// d.Responses is DeliveryUnreliable, and on message streams if it is
+// DeliveryDroppable, or if it is unreliable and the message does not fit a
+// datagram, provided the client takes them. Servers accept request datagrams
+// and request message streams on every call that has a flow, so d.Requests only
+// keeps the requests from being stream-compressed. Generated registration
+// passes the method's schema option.
 func RouteDelivery(d MethodDelivery) RouteOption {
 	return func(config *routeConfig) {
 		config.delivery = d
@@ -167,6 +185,33 @@ func (c HandlerContext) RequestDatagrams() int64 {
 		return 0
 	}
 	return c.flow.received.Load()
+}
+
+// takeMessage takes the oldest message of the call's sink, counting the
+// datagram messages that RequestDatagrams reports.
+func (f *datagramFlow) takeMessage() ([]byte, bool) {
+	message, stream, ok := f.sink.popEntry()
+	if ok && !stream {
+		f.received.Add(1)
+	}
+	return message, ok
+}
+
+// RequestMessageStreams returns how many of the request messages of this call
+// have arrived on message streams so far, which is zero on transports without
+// them and on calls that did not negotiate them. It is meant for observing the
+// delivery of requests.
+func (c HandlerContext) RequestMessageStreams() int64 {
+	if c.flow == nil || c.flow.sink == nil {
+		return 0
+	}
+	intake := c.flow.sink.intake.Load()
+	if intake == nil {
+		return 0
+	}
+	intake.mu.Lock()
+	defer intake.mu.Unlock()
+	return int64(intake.counted)
 }
 
 // parseDatagram splits a datagram payload into its flow and its frames, which
@@ -252,8 +297,14 @@ type datagramMux struct {
 	overhead int
 	// server says that datagrams of unknown flows are held for their REQUEST.
 	server bool
-	ctx    context.Context
-	cancel context.CancelFunc
+	// uni opens and accepts the connection's unidirectional streams, nil for a
+	// connection that has none, such as a test double.
+	uni uniStreams
+	// noDatagrams says the peer takes no datagrams, so the mux only serves
+	// message streams.
+	noDatagrams bool
+	ctx         context.Context
+	cancel      context.CancelFunc
 
 	// hold limits and the wait for counted datagrams, variables of the mux so
 	// tests can change them.
@@ -273,9 +324,13 @@ type datagramMux struct {
 	// nextFlow is the last flow ID a client allocated.
 	nextFlow atomic.Uint64
 
-	readOnce sync.Once
-	sendOnce sync.Once
-	out      chan datagramSend
+	readOnce   sync.Once
+	acceptOnce sync.Once
+	sendOnce   sync.Once
+	out        chan datagramSend
+	// streamMessages counts the messages that arrived on message streams on
+	// the connection, for observing their delivery.
+	streamMessages atomic.Int64
 	// sizeLimit is the largest datagram a send error reported, valid while
 	// sizeLimitAt (Unix nanoseconds, zero for none) is recent.
 	sizeLimit   atomic.Int64
@@ -306,6 +361,7 @@ func newDatagramMux(conn datagramConn, overhead int, server bool, endedCapacity 
 		conn:         conn,
 		overhead:     overhead,
 		server:       server,
+		uni:          uniStreamsOf(conn),
 		ctx:          ctx,
 		cancel:       cancel,
 		holdMessages: datagramHoldMessages,
@@ -342,11 +398,16 @@ type datagramFlow struct {
 	sink *datagramSink
 	// reply carries the result of the call's datagram sends, one at a time.
 	reply chan error
-	// received counts the messages the call took from sink.
+	// received counts the datagram messages the call took from sink.
 	received atomic.Int64
 	// sent counts the datagrams of the call the transport accepted, which the
 	// end of the sending direction announces in DATAGRAM_COUNT.
-	sent        atomic.Uint64
+	sent atomic.Uint64
+	// out sends the call's messages on message streams, nil when the call has
+	// none; see enableMessageStreamSending. priority is the call's priority,
+	// which they take; see setPriority.
+	out         *messageStreamSender
+	priority    atomic.Uint32
 	releaseOnce sync.Once
 }
 
@@ -386,7 +447,10 @@ func (m *datagramMux) register(id uint64, receives bool, maxMessage int, inflate
 	m.flows[id] = flow
 	m.claimHeldLocked(flow)
 	m.mu.Unlock()
-	m.readOnce.Do(func() { go m.readLoop() })
+	if !m.noDatagrams {
+		m.readOnce.Do(func() { go m.readLoop() })
+	}
+	m.startMessageStreams()
 	return flow, nil
 }
 
@@ -453,10 +517,20 @@ func (f *datagramFlow) release() {
 // queued for the call, and later ones are dropped. It is safe on a nil flow
 // and on a flow that receives no stream.
 func (f *datagramFlow) endReceive(ctx context.Context, count uint64, stop <-chan struct{}) {
+	f.endReceiveCounts(ctx, count, 0, stop)
+}
+
+// endReceiveCounts is endReceive for a stream that also announced, in its
+// STREAM_COUNT, that streams message streams ended with FIN in the direction.
+// There is no time limit on them, since each one is reliable: the direction
+// stays open, delivering messages as before, until the call counted that many
+// streams, the call's ctx ended, or stop is closed. A message stream that
+// arrives after the direction ended is stopped.
+func (f *datagramFlow) endReceiveCounts(ctx context.Context, datagrams, streams uint64, stop <-chan struct{}) {
 	if f == nil || f.sink == nil {
 		return
 	}
-	if arrived := f.sink.awaitArrivals(count); arrived != nil {
+	if arrived := f.sink.awaitArrivals(datagrams); arrived != nil {
 		timer := time.NewTimer(f.mux.countWait)
 		select {
 		case <-arrived:
@@ -466,6 +540,16 @@ func (f *datagramFlow) endReceive(ctx context.Context, count uint64, stop <-chan
 		case <-f.mux.ctx.Done():
 		}
 		timer.Stop()
+	}
+	if intake := f.sink.intake.Load(); intake != nil && streams > 0 {
+		if counted := intake.awaitStreams(streams); counted != nil {
+			select {
+			case <-counted:
+			case <-ctx.Done():
+			case <-stop:
+			case <-f.mux.ctx.Done():
+			}
+		}
 	}
 	f.sink.close()
 }
@@ -588,21 +672,37 @@ func (s *flowSet) has(id uint64) bool {
 }
 
 // datagramSink is the bounded queue of the messages that arrived for one
-// call. Pushing never blocks: a full or closed sink drops the message.
+// call, as datagrams and, when the call takes them, on message streams. Pushing
+// a datagram never blocks: a full or closed sink drops the message. A message
+// stream's message is pushed only by a stream that holds one of the call's
+// permits (see messageStreamIntake), which the sink returns when the call takes
+// the message, so those never find the sink full.
 type datagramSink struct {
 	maxMessage int
 	// inflate holds the dictionaries the call accepts on compressed
 	// messages, nil for none. It is set before the sink is used.
 	inflate dictionaryLookup
-	// wake holds a token whenever messages may be queued.
+	// wake holds a token whenever messages may be queued, or the call may
+	// have failed.
 	wake chan struct{}
+	// intake is the call's message streams, nil while it takes none.
+	intake atomic.Pointer[messageStreamIntake]
 
-	mu     sync.Mutex
-	queue  [datagramSinkMessages][]byte
-	head   int
-	count  int
-	bytes  int
-	closed bool
+	mu    sync.Mutex
+	queue [datagramSinkMessages + messageStreamLimit]sinkEntry
+	head  int
+	count int
+	// datagrams and bytes are the datagram messages in the queue and their
+	// size, which the limits of the datagram path apply to.
+	datagrams int
+	bytes     int
+	closed    bool
+	// failure is why the call fails, a protocol error in one of its message
+	// streams, if one did; hasFailure says that there is one.
+	failure    error
+	hasFailure atomic.Bool
+	// failedSignal is closed when the call fails.
+	failedSignal chan struct{}
 	// arrived counts the datagrams of the call, whether or not they were
 	// queued. Once it reaches awaited, reached is closed; see awaitArrivals.
 	arrived uint64
@@ -610,22 +710,72 @@ type datagramSink struct {
 	reached chan struct{}
 }
 
-func newDatagramSink(maxMessage int) *datagramSink {
-	return &datagramSink{maxMessage: maxMessage, wake: make(chan struct{}, 1)}
+// sinkEntry is a queued message, and whether it arrived on a message stream.
+type sinkEntry struct {
+	message []byte
+	stream  bool
 }
 
-// pushLocked queues message, and reports whether it did. A message is dropped
-// when the direction has ended, the queue is full, or the message is larger
-// than a frame may be.
+func newDatagramSink(maxMessage int) *datagramSink {
+	return &datagramSink{maxMessage: maxMessage, wake: make(chan struct{}, 1), failedSignal: make(chan struct{})}
+}
+
+// pushLocked queues a datagram message, and reports whether it did. A message
+// is dropped when the direction has ended, the queue is full, or the message is
+// larger than a frame may be.
 func (s *datagramSink) pushLocked(message []byte) bool {
-	if s.closed || s.count == len(s.queue) || len(message) > s.maxMessage ||
-		(s.count > 0 && s.bytes+len(message) > datagramSinkBytes) {
+	if s.closed || s.datagrams == datagramSinkMessages || len(message) > s.maxMessage ||
+		(s.datagrams > 0 && s.bytes+len(message) > datagramSinkBytes) {
 		return false
 	}
-	s.queue[(s.head+s.count)%len(s.queue)] = message
+	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message}
 	s.count++
+	s.datagrams++
 	s.bytes += len(message)
 	return true
+}
+
+// pushStream queues the message of a message stream that was read to its end,
+// counts the stream, and reports whether the message was queued. It is not
+// when the direction has ended. The caller holds one of the call's permits.
+func (s *datagramSink) pushStream(message []byte) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message, stream: true}
+	s.count++
+	s.mu.Unlock()
+	reached := s.intake.Load().count()
+	notify(s.wake)
+	if reached != nil {
+		close(reached)
+	}
+	return true
+}
+
+// fail makes the call fail with err, a protocol error of a message stream. The
+// first failure stays.
+func (s *datagramSink) fail(err error) {
+	s.mu.Lock()
+	if s.failure == nil {
+		s.failure = err
+		s.hasFailure.Store(true)
+		close(s.failedSignal)
+	}
+	s.mu.Unlock()
+	notify(s.wake)
+}
+
+// failed returns why the call fails, or nil.
+func (s *datagramSink) failed() error {
+	if !s.hasFailure.Load() {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failure
 }
 
 // pushFrames queues the messages of the frames of a datagram that was checked
@@ -719,26 +869,40 @@ func (s *datagramSink) awaitArrivals(count uint64) <-chan struct{} {
 
 // pop takes the oldest queued message.
 func (s *datagramSink) pop() ([]byte, bool) {
+	message, _, ok := s.popEntry()
+	return message, ok
+}
+
+// popEntry is pop that also says whether the message arrived on a message
+// stream, as opposed to in a datagram.
+func (s *datagramSink) popEntry() (message []byte, stream, ok bool) {
 	s.mu.Lock()
 	if s.count == 0 {
 		s.mu.Unlock()
-		return nil, false
+		return nil, false, false
 	}
-	message := s.queue[s.head]
-	s.queue[s.head] = nil
+	entry := s.queue[s.head]
+	s.queue[s.head] = sinkEntry{}
 	s.head = (s.head + 1) % len(s.queue)
 	s.count--
-	s.bytes -= len(message)
+	if !entry.stream {
+		s.datagrams--
+		s.bytes -= len(entry.message)
+	}
 	more := s.count > 0
 	s.mu.Unlock()
+	if entry.stream {
+		// The call took the message: another stream may be read.
+		<-s.intake.Load().permits
+	}
 	if more {
 		notify(s.wake)
 	}
-	return message, true
+	return entry.message, entry.stream, true
 }
 
 // close ends the direction: nothing more is queued, and what is queued can
-// still be taken.
+// still be taken. Message streams that arrive from now on are stopped.
 func (s *datagramSink) close() {
 	if s == nil {
 		return
@@ -746,6 +910,9 @@ func (s *datagramSink) close() {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
+	if intake := s.intake.Load(); intake != nil {
+		intake.end()
+	}
 }
 
 // shutdown ends the direction and drops what is queued.
@@ -753,8 +920,11 @@ func (s *datagramSink) shutdown() {
 	s.mu.Lock()
 	s.closed = true
 	clear(s.queue[:])
-	s.head, s.count, s.bytes = 0, 0, 0
+	s.head, s.count, s.datagrams, s.bytes = 0, 0, 0, 0
 	s.mu.Unlock()
+	if intake := s.intake.Load(); intake != nil {
+		intake.end()
+	}
 }
 
 // datagramSend is one message for the sender goroutine.
@@ -904,11 +1074,15 @@ type datagramStream interface {
 	trevrpcDatagrams() *datagramMux
 }
 
-// datagramSender sends the messages of one direction of a call as datagrams,
-// and leaves to the stream those that do not fit or fail.
+// datagramSender sends the messages of one direction of a call that may leave
+// the call's stream: as datagrams when the direction is unreliable and they
+// fit, then on message streams if the call has them, and it leaves to the
+// stream those that did neither.
 type datagramSender struct {
 	flow *datagramFlow
 	ctx  context.Context
+	// delivery is the direction's delivery, droppable or unreliable.
+	delivery Delivery
 }
 
 // appendDatagramCount appends the DATAGRAM_COUNT that ends the sending
@@ -924,8 +1098,37 @@ func (f *datagramFlow) appendDatagramCount(dst []byte) []byte {
 	return dst
 }
 
-// send sends the messages of batch as datagrams and returns those that must go
-// on the stream; see datagramFlow.sendBatch.
+// send sends the messages of batch off the call's stream and returns those
+// that must go on it, reusing batch; see datagramFlow.sendBatch. A droppable
+// direction has no datagrams. Message streams carry what the datagrams did not,
+// once the call has them: otherwise it stays for the stream.
 func (s *datagramSender) send(batch []encodedMessage) ([]encodedMessage, error) {
-	return s.flow.sendBatch(s.ctx, batch)
+	if s.delivery == DeliveryUnreliable && !s.flow.mux.noDatagrams {
+		var err error
+		if batch, err = s.flow.sendBatch(s.ctx, batch); err != nil {
+			return nil, err
+		}
+	}
+	if len(batch) > 0 && s.flow.sendsMessageStreams() {
+		if err := s.flow.sendMessageStreams(s.ctx, batch); err != nil {
+			return nil, err
+		}
+		clear(batch)
+		return batch[:0], nil
+	}
+	return batch, nil
+}
+
+// finish ends the sending direction: it waits for the message streams that are
+// still being written and returns the counts that announce the datagrams and
+// the message streams that were sent, DATAGRAM_COUNT and STREAM_COUNT, to be
+// written right before the end. It is safe on a nil sender.
+func (s *datagramSender) finish(ctx context.Context) ([]byte, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if err := s.flow.finishMessageStreams(ctx); err != nil {
+		return nil, err
+	}
+	return s.flow.appendStreamCount(s.flow.appendDatagramCount(nil)), nil
 }

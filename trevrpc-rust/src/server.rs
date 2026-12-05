@@ -22,6 +22,8 @@ use crate::datagram::{Announced, MessageCount};
 use crate::fallback::HttpFallback;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::http_admission::{normalize_origin, parse_origin};
+use crate::limits::{SharedTally, Tally};
+use crate::message_flow::{Failure, Supersede};
 use crate::priority::ResponsePriority;
 use crate::response::ResponseMetadata;
 use crate::wire::{
@@ -181,9 +183,17 @@ impl RouteOptions {
     /// The server sends the messages of a streaming response as datagrams, when the client's
     /// connection carries them and gave the call a datagram flow, only if `delivery.responses` is
     /// [`Delivery::Unreliable`](crate::Delivery::Unreliable). It accepts request datagrams on any
-    /// call with a flow, so `delivery.requests` changes nothing on the server. Droppable
-    /// directions travel on the call's stream for now, without stream compression, and the delivery of a direction the route's
-    /// kind does not stream is ignored.
+    /// call with a flow, so `delivery.requests` changes nothing on the server.
+    ///
+    /// The server sends each message of a response that is [`Delivery::Droppable`](crate::Delivery::Droppable)
+    /// on a message stream of its own, and one of an unreliable response that fits no datagram,
+    /// when the call has a flow and its REQUEST asked for message streams, which only calls over
+    /// native QUIC and `WebTransport` do. Otherwise they travel in order on the call's stream.
+    /// It accepts request message streams on any such call whose requests stream, and answers so
+    /// at dispatch. A handler abandons the response streams that have gone stale with
+    /// [`RequestContext::supersede_responses`]. Droppable and unreliable directions are never
+    /// stream-compressed, and the delivery of a direction the route's kind does not stream is
+    /// ignored.
     #[must_use]
     pub const fn with_delivery(mut self, delivery: MethodDelivery) -> Self {
         self.delivery = self.delivery.union(delivery);
@@ -225,6 +235,8 @@ struct ServerState {
 pub(crate) struct CallInfo {
     /// The request messages that arrived as datagrams.
     pub(crate) datagrams: MessageCount,
+    /// The request messages that arrived on message streams.
+    pub(crate) message_streams: MessageCount,
     /// The request messages that arrived stream-compressed.
     pub(crate) stream_compressed: MessageCount,
     /// The request messages that arrived compressed without a dictionary.
@@ -236,6 +248,8 @@ pub(crate) struct CallInfo {
     /// The priority of the call's response stream, `None` where the transport has no stream
     /// priorities.
     pub(crate) priority: Option<ResponsePriority>,
+    /// Abandons the call's response message streams, `None` for a call that sends none.
+    pub(crate) supersede: Option<Supersede>,
 }
 
 /// Returns `addr` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as plain IPv4, so that a
@@ -347,6 +361,8 @@ pub struct RequestContext {
     deadline: Option<Instant>,
     cancellation: CancellationToken,
     datagrams: MessageCount,
+    /// Counts the request messages that arrived on message streams.
+    message_streams: MessageCount,
     /// Counts the request messages that arrived stream-compressed.
     stream_compressed: MessageCount,
     /// Counts the request messages that arrived compressed without a dictionary.
@@ -357,6 +373,8 @@ pub struct RequestContext {
     request_priority: Option<Priority>,
     /// The priority of the response stream, `None` where the transport has no stream priorities.
     response_priority: Option<ResponsePriority>,
+    /// Abandons the call's response message streams, `None` for a call that sends none.
+    supersede: Option<Supersede>,
     /// The encoded options of the method, if its route was registered with them.
     method_options: Option<&'static [u8]>,
     /// The response metadata the handler sets, shared by every clone of the context.
@@ -405,12 +423,14 @@ impl RequestContext {
             deadline,
             cancellation,
             datagrams: info.datagrams,
+            message_streams: info.message_streams,
             stream_compressed: info.stream_compressed,
             plain_compressed: info.plain_compressed,
             remote_addr: info.remote_addr,
             transport: info.transport,
             request_priority,
             response_priority: info.priority,
+            supersede: info.supersede,
             method_options,
             response: ResponseMetadata::default(),
             extensions: http::Extensions::new(),
@@ -627,6 +647,30 @@ impl RequestContext {
         }
     }
 
+    /// Abandons the response message streams of the call that are not delivered yet, so that a
+    /// receiver that has fallen behind never sees messages that a newer one has made stale. It is
+    /// for a method whose response delivery is [`Delivery::Droppable`](crate::Delivery::Droppable)
+    /// or [`Delivery::Unreliable`](crate::Delivery::Unreliable), on a call whose client accepts
+    /// message streams.
+    ///
+    /// Every response message stream that is open now, being written or finished and not yet
+    /// known to be fully delivered, is reset with the cancelled code and counts no more in the
+    /// response's `STREAM_COUNT`. A receiver that has read a message whole keeps it, even if the
+    /// reset reaches it later.
+    ///
+    /// It only affects messages that already have a stream: one the runtime has not yet started to
+    /// send (still queued in the call, or waiting for stream credit) is sent afterwards, like
+    /// every message the handler returns after this call, and so are datagrams, which cannot be
+    /// taken back. Call it before returning the message that makes the earlier ones stale. It does
+    /// nothing for a call without response message streams: reliable responses, a client or
+    /// transport that has none (`QMux`, HTTP, a peer that predates them), and contexts made with
+    /// [`RequestContext::new`].
+    pub fn supersede_responses(&self) {
+        if let Some(supersede) = &self.supersede {
+            supersede.supersede();
+        }
+    }
+
     #[must_use]
     pub const fn deadline(&self) -> Option<Instant> {
         self.deadline
@@ -650,6 +694,16 @@ impl RequestContext {
     #[must_use]
     pub fn datagram_requests_received(&self) -> u64 {
         self.datagrams.get()
+    }
+
+    /// Returns how many of the call's request messages have arrived on message streams so far,
+    /// that is, delivered to the call from streams the client opened for them.
+    ///
+    /// Zero for every call without request message streams, such as over `QMux` or HTTP, or from
+    /// a client that sends its requests on the call's stream.
+    #[must_use]
+    pub fn message_stream_requests_received(&self) -> u64 {
+        self.message_streams.get()
     }
 
     /// Returns how many of the call's request messages have arrived stream-compressed
@@ -2756,13 +2810,8 @@ pub(crate) fn check_stream_message_body_limits(
     body_size: &mut usize,
     item_len: usize,
 ) -> Result<()> {
-    if let Some(max) = max_messages
-        && *messages >= max
-    {
-        return Err(Error::from(Status::resource_exhausted(format!(
-            "{direction} stream exceeded maximum of {max} messages"
-        ))));
-    }
+    crate::limits::count_within(*messages, max_messages)
+        .map_err(|max| crate::limits::too_many_messages(direction, max))?;
 
     *messages = messages.saturating_add(1);
     check_stream_body_limit(direction, max_body_size, body_size, item_len)
@@ -2776,16 +2825,8 @@ pub(crate) fn check_stream_body_limit(
     len: usize,
 ) -> Result<()> {
     *body_size = body_size.saturating_add(len);
-
-    if let Some(max) = max_body_size
-        && *body_size > max
-    {
-        return Err(Error::from(Status::resource_exhausted(format!(
-            "{direction} stream exceeded maximum body size of {max} bytes"
-        ))));
-    }
-
-    Ok(())
+    crate::limits::bytes_within(*body_size, max_body_size)
+        .map_err(|max| crate::limits::body_too_large(direction, max))
 }
 
 /// What a request stream may still send: a count of messages and a total of bytes.
@@ -2795,10 +2836,7 @@ pub(crate) fn check_stream_body_limit(
 /// and is not charged.
 #[derive(Debug)]
 pub struct RequestBudget {
-    max_messages: Option<usize>,
-    max_body_size: Option<usize>,
-    messages: usize,
-    body_size: usize,
+    tally: Tally,
     /// The dictionaries compressed request messages may use.
     pub(crate) accept: Accept,
     /// The decompressing state of stream-compressed request messages, when the server enabled
@@ -2807,18 +2845,22 @@ pub struct RequestBudget {
     /// Where the request stream's `DATAGRAM_COUNT` is recorded, for a call that receives request
     /// datagrams.
     pub(crate) datagrams: Announced,
+    /// Where the request stream's `STREAM_COUNT` is recorded, for a call that receives request
+    /// message streams.
+    pub(crate) streams: Announced,
+    /// Set when a request message stream fails the call, for a call that receives them.
+    pub(crate) stream_failure: Option<Failure>,
 }
 
 impl RequestBudget {
     pub(crate) const fn new(max_messages: Option<usize>, max_body_size: Option<usize>) -> Self {
         Self {
-            max_messages,
-            max_body_size,
-            messages: 0,
-            body_size: 0,
+            tally: Tally::new(max_messages, max_body_size),
             accept: Accept::None,
             stream: None,
             datagrams: Announced::none(),
+            streams: Announced::none(),
+            stream_failure: None,
         }
     }
 
@@ -2831,19 +2873,18 @@ impl RequestBudget {
 
     /// Charges one streamed request message.
     pub(crate) fn charge_message(&mut self, len: usize) -> Result<()> {
-        check_stream_message_body_limits(
-            "request",
-            self.max_messages,
-            self.max_body_size,
-            &mut self.messages,
-            &mut self.body_size,
-            len,
-        )
+        self.tally.charge_message("request", len)
     }
 
     /// Charges a skipped frame by its wire length.
     pub(crate) fn charge_skipped(&mut self, wire_len: usize) -> Result<()> {
-        check_stream_body_limit("request", self.max_body_size, &mut self.body_size, wire_len)
+        self.tally.charge_bytes("request", wire_len)
+    }
+
+    /// Shares the budget's counters with the tasks that read the call's request message streams,
+    /// which charge them as the call's own reader does.
+    pub(crate) fn share_tally(&mut self) -> SharedTally {
+        self.tally.share("request")
     }
 }
 

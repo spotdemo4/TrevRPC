@@ -1524,7 +1524,7 @@ func (r *serverRuntime) handleStreamingRequest(ctx context.Context, request *wir
 		stream.reader.stream = streams.requestInflater()
 	}
 
-	dispatched := route.streamCompressesRequests()
+	dispatched := route.streamCompressesRequests() || request.flow.receivesMessageStreams()
 	if dispatched {
 		if err := r.sendAnswerAtDispatch(writer, request); err != nil {
 			cancel()
@@ -1548,7 +1548,7 @@ func (r *serverRuntime) handleStreamingRequest(ctx context.Context, request *wir
 	}
 	responses = closeStreamOnContext(ctx, responses)
 	metadata := responseMetadataFromContext(ctx)
-	stream := &serverResponseStream{callRecord: call, responses: responses, headers: metadata.takeHeaders(), answerDispatched: dispatched, metadata: metadata, flow: responseFlow(request, route), lease: lease, ctx: ctx, limits: limits, cancel: cancel}
+	stream := &serverResponseStream{callRecord: call, responses: responses, headers: metadata.takeHeaders(), answerDispatched: dispatched, metadata: metadata, flow: responseFlow(request, route), delivery: route.delivery.effective(request.rpcKind()).Responses, lease: lease, ctx: ctx, limits: limits, cancel: cancel}
 	if isNonBlockingStream(responses) {
 		// Such a stream is read where it is written, and drained in batches.
 		stream.receiver = newStreamReceiver(ctx, responses, limits.idleTimeout, "response", lease)
@@ -1583,9 +1583,9 @@ func (r *serverRuntime) sendAnswerAtDispatch(writer io.Writer, request *wireRequ
 }
 
 // responseFlow returns the flow the response messages of a call travel on as
-// datagrams, or nil if they stay on the stream.
+// datagrams or on message streams, or nil if they stay on the stream.
 func responseFlow(request *wireRequest, route route) *datagramFlow {
-	if request.flow == nil || !route.delivery.unreliableResponses() {
+	if request.flow == nil || route.delivery.effective(request.rpcKind()).Responses == DeliveryReliable {
 		return nil
 	}
 	return request.flow
@@ -1989,9 +1989,10 @@ type serverResponseStream struct {
 	hasPending       bool
 	done             bool
 	cancel           context.CancelFunc
-	// flow is the call's datagram flow when the route sends its responses as
-	// datagrams, and nil otherwise.
-	flow *datagramFlow
+	// flow is the call's flow when the route sends its responses as datagrams
+	// or on message streams, and nil otherwise; delivery says which.
+	flow     *datagramFlow
+	delivery Delivery
 	// receiver reads a stream that never blocks, and readAhead any other.
 	receiver  *streamReceiver[encodedMessage]
 	readAhead *responseReadAhead
@@ -2012,7 +2013,8 @@ type responseStreamItem struct {
 
 // headersFrames returns the ANSWER, if the call has one it did not send at
 // dispatch, and the HEADERS of a call, or nil if it sends neither. A call that
-// sends datagrams flushes HEADERS, empty ones included, before the first one.
+// sends datagrams or message streams flushes HEADERS, empty ones included,
+// before the first one.
 func (s *serverResponseStream) headersFrames(maxFrameSize int) ([]byte, error) {
 	var frames []byte
 	if !s.answerDispatched {
@@ -2127,10 +2129,12 @@ func (s *serverResponseStream) write(ctx context.Context, writer io.Writer, maxF
 	}
 
 	if s.flow != nil && len(batch) > 0 {
-		// The messages that are ready go out as few datagrams as fit; those
-		// that do not travel as datagrams stay for the stream.
+		// The messages that are ready go out as few datagrams as fit, and the
+		// others on message streams of their own, if the call has them; what
+		// travels as neither stays for the stream.
+		sender := datagramSender{flow: s.flow, ctx: s.ctx, delivery: s.delivery}
 		var err error
-		if batch, err = s.flow.sendBatch(s.ctx, batch); err != nil {
+		if batch, err = sender.send(batch); err != nil {
 			return true, err
 		}
 	}
@@ -2167,6 +2171,10 @@ func (s *serverResponseStream) failureStatus(err error) (*Status, error) {
 // the call after it, so that a STATUS that did not go out is not reported as
 // one that did.
 func (s *serverResponseStream) writeFinalFrames(ctx context.Context, writer io.Writer, maxFrameSize int, headers []byte, messages []encodedMessage, status *Status, cause error, beforeStatus func()) (bool, error) {
+	// The message streams are finished before the count that ends them, and
+	// before the call's context is cancelled. A call that ended meanwhile
+	// leaves what it did not finish out of the count.
+	_ = s.flow.finishMessageStreams(s.ctx)
 	s.release()
 	err := s.writeJoined(writer, headers, messages, status, maxFrameSize, beforeStatus)
 	s.finishWritten(ctx, status, cause, err)
@@ -2190,8 +2198,9 @@ func (s *serverResponseStream) writeJoined(writer io.Writer, headers []byte, mes
 		frames = append(frames, message.frame...)
 	}
 	if status != nil {
-		// The datagrams the response sent are counted right before its end.
-		frames = s.flow.appendDatagramCount(frames)
+		// The datagrams and message streams the response sent are counted right
+		// before its end.
+		frames = s.flow.appendStreamCount(s.flow.appendDatagramCount(frames))
 		var err error
 		if frames, err = appendStatusFrame(frames, status, maxFrameSize); err != nil {
 			s.buffer = nil

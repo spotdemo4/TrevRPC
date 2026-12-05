@@ -30,8 +30,8 @@ func TestServerQUICConfigDerivesLimitsFromServerOptions(t *testing.T) {
 	if config.MaxIdleTimeout != 20*time.Second || config.KeepAlivePeriod != 10*time.Second {
 		t.Fatalf("idle defaults should derive from the connection idle timeout, got idle=%s keepalive=%s", config.MaxIdleTimeout, config.KeepAlivePeriod)
 	}
-	if config.MaxIncomingUniStreams != -1 {
-		t.Fatalf("native-only listeners should refuse unidirectional streams, got %d", config.MaxIncomingUniStreams)
+	if config.MaxIncomingUniStreams != 40 {
+		t.Fatalf("native listeners should take as many message streams as bidirectional streams, got %d", config.MaxIncomingUniStreams)
 	}
 	if config.Allow0RTT || !config.EnableDatagrams {
 		t.Fatalf("native listeners accept datagram messages and never 0-RTT: %+v", config)
@@ -42,7 +42,7 @@ func TestServerQUICConfigDerivesLimitsFromServerOptions(t *testing.T) {
 
 	options.EnableWebTransport = true
 	config = serverQUICConfig(nil, options)
-	if config.MaxIncomingUniStreams < 0 || !config.EnableDatagrams || !config.EnableStreamResetPartialDelivery || !config.RequireStreamCreditRelease {
+	if config.MaxIncomingUniStreams != 40+httpUniStreams || !config.EnableDatagrams || !config.EnableStreamResetPartialDelivery || !config.RequireStreamCreditRelease {
 		t.Fatalf("WebTransport needs unidirectional streams, datagrams, partial reset delivery and stream credit release: %+v", config)
 	}
 
@@ -92,8 +92,11 @@ func TestQUICConfigOnlyTightensCallerLimitsAndDoesNotMutateBase(t *testing.T) {
 	}
 
 	client := clientQUICConfig(nil, 128)
-	if client.MaxIncomingStreams != -1 || client.MaxIncomingUniStreams != -1 || client.MaxStreamReceiveWindow != 144 {
-		t.Fatalf("clients never accept streams and bound windows to one frame: %+v", client)
+	if client.MaxIncomingStreams != -1 || client.MaxIncomingUniStreams != defaultClientUniStreams || client.MaxStreamReceiveWindow != 144 {
+		t.Fatalf("clients accept no bidirectional streams, take message streams, and bound windows to one frame: %+v", client)
+	}
+	if client := clientQUICConfig(&quic.Config{MaxIncomingUniStreams: -1}, 128); client.MaxIncomingUniStreams != -1 {
+		t.Fatalf("a caller can refuse message streams: %+v", client)
 	}
 }
 

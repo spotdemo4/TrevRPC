@@ -8,7 +8,9 @@
 // A method can choose how the messages of its streams travel in its schema, or
 // with [WithDelivery] and [RouteDelivery]; see [Delivery]. The messages of an
 // unreliable direction then travel as QUIC or WebTransport datagrams, and may be
-// lost or reordered.
+// lost or reordered, and those of a droppable direction on a unidirectional
+// stream of their own that [SupersedeResponses] and the SupersedeRequests
+// method of client calls can abandon once a newer message makes them stale.
 //
 // Messages can be compressed with zstd: per message with dictionaries both
 // peers hold ([Compression]), per message without a dictionary, which a method

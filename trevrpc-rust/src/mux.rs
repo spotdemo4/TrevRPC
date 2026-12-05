@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 
 use crate::datagram::DatagramTransport;
 use crate::framed::{FrameRead, FrameWrite};
+use crate::message_flow::StreamLink;
 use crate::request_pump::RequestTransportEvent;
 use crate::{Error, Result, TransportKind};
 
@@ -49,6 +50,12 @@ pub trait MuxConnection: Clone + Send + Sync + 'static {
     ///
     /// Whether the peer accepts them is known only to the returned transport.
     fn datagrams(&self) -> Option<Self::Datagrams>;
+
+    /// How the connection opens and accepts message streams, or `None` when the transport has
+    /// none (`QMux` does not).
+    fn message_streams(&self) -> Option<StreamLink> {
+        None
+    }
 }
 
 /// The sending half of a multiplexed stream.

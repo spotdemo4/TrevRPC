@@ -2,8 +2,8 @@
 //!
 //! A message stream is the stream type, the call's flow ID, and then `TrevRPC` frames to FIN, of
 //! which exactly one is the message; see "Message Streams" in the protocol specification
-//! (`Protocol-and-Wire-Format.md#message-streams`). This module only reads and writes the bytes:
-//! no transport opens or accepts message streams yet.
+//! (`Protocol-and-Wire-Format.md#message-streams`). This module only reads and writes the bytes;
+//! [`crate::message_flow`] opens and accepts the streams.
 //!
 //! A sender writes [`encode`] (or [`put_prefix`] followed by the frame) and FIN. A receiver feeds
 //! the bytes of a stream to a [`Reader`] as they arrive, which knows the stream's flow once the
@@ -15,6 +15,7 @@ use std::fmt;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::framing::{frame_type, is_known_frame_type, validate_payload_len};
+use crate::limits::SharedTally;
 use crate::{Error, Result, Status, varint};
 
 /// The stream type of a message stream. Other types are reserved.
@@ -29,6 +30,7 @@ pub(crate) fn put_prefix(out: &mut impl BufMut, flow: u64) -> Result<()> {
 
 /// Encodes a whole message stream: the prefix of `flow` and `frame`, one encoded MESSAGE or
 /// `ZSTD_MESSAGE` frame.
+#[cfg(test)]
 pub(crate) fn encode(flow: u64, frame: &[u8]) -> Result<Vec<u8>> {
     let mut stream = Vec::with_capacity(
         frame
@@ -69,6 +71,11 @@ pub(crate) enum Invalid {
         /// The budget the reader was created with, in bytes.
         limit: u64,
     },
+    /// The stream holds a message the call may not take: it is over the call's message limit.
+    TooManyMessages {
+        /// The call's message limit.
+        max: usize,
+    },
     /// A frame declares a payload larger than the maximum frame size.
     TooLarge {
         /// The declared payload length.
@@ -89,6 +96,7 @@ impl Invalid {
             Self::OverBudget { limit } => Error::from(Status::resource_exhausted(format!(
                 "message stream exceeded the remaining body limit of {limit} bytes"
             ))),
+            Self::TooManyMessages { max } => crate::limits::too_many_messages("message", max),
             other => Error::from(status(other.to_string())),
         }
     }
@@ -105,6 +113,9 @@ impl fmt::Display for Invalid {
             Self::Truncated => f.write_str("message stream ended inside a frame"),
             Self::OverBudget { limit } => {
                 write!(f, "message stream exceeded the body limit of {limit} bytes")
+            }
+            Self::TooManyMessages { max } => {
+                write!(f, "message stream exceeded the limit of {max} messages")
             }
             Self::TooLarge { len, max } => {
                 write!(f, "frame of {len} bytes exceeds the maximum of {max}")
@@ -152,13 +163,24 @@ pub(crate) enum Outcome {
 #[derive(Debug)]
 pub(crate) struct Reader {
     max_frame_size: usize,
-    /// The budget the reader was created with, if any.
-    limit: Option<u64>,
+    /// What the frames are charged to.
+    budget: Budget,
     /// The bytes charged so far; see [`Reader::charged`].
     charged: u64,
     /// The bytes received that no stage has consumed yet.
     buf: BytesMut,
     stage: Stage,
+}
+
+/// What a reader charges the frames it reads to.
+#[derive(Debug)]
+enum Budget {
+    /// A fixed number of bytes, or none: only this reader counts against it.
+    Fixed(Option<u64>),
+    /// The limits of a call whose message streams are read by many readers at once. Every frame is
+    /// charged to them as its header is read, so the readers together never take more than the
+    /// call may, and every message frame also counts as a message of the call.
+    Shared(SharedTally),
 }
 
 #[derive(Debug)]
@@ -187,14 +209,24 @@ impl Reader {
     pub(crate) fn new(max_frame_size: usize, budget: Option<u64>) -> Self {
         Self {
             max_frame_size,
-            limit: budget,
+            budget: Budget::Fixed(budget),
             charged: 0,
             buf: BytesMut::new(),
             stage: Stage::Prefix,
         }
     }
 
+    /// Creates a reader whose frames are charged to the `tally` of a call whose message streams
+    /// are read together: bytes as for [`Reader::new`], and one message for every message frame.
+    pub(crate) fn shared(max_frame_size: usize, tally: SharedTally) -> Self {
+        Self {
+            budget: Budget::Shared(tally),
+            ..Self::new(max_frame_size, None)
+        }
+    }
+
     /// Returns the call's flow ID once the prefix of a message stream has been read.
+    #[cfg(test)]
     pub(crate) const fn flow(&self) -> Option<u64> {
         match &self.stage {
             Stage::Frames { flow, .. } => Some(*flow),
@@ -240,6 +272,7 @@ impl Reader {
     /// A call that receives many message streams subtracts it, once the stream is over, from the
     /// call's remaining limit, which it then gives the next reader as its budget. It is
     /// counted with or without a budget, and still readable after [`Reader::finish`].
+    #[cfg(test)]
     pub(crate) const fn charged(&self) -> u64 {
         self.charged
     }
@@ -284,22 +317,20 @@ impl Reader {
     /// Reads the stream type and the flow ID if they have arrived, moving on to the frames.
     /// Returns an outcome when the stream is ignored.
     fn read_prefix(&mut self) -> Option<Outcome> {
-        let (stream_type, type_len) = varint::decode(&self.buf)?;
-        if stream_type != STREAM_TYPE {
-            return Some(Outcome::Ignored);
+        match parse_prefix(&self.buf) {
+            Prefix::Incomplete => None,
+            Prefix::Ignored => Some(Outcome::Ignored),
+            Prefix::Flow { flow, len } => {
+                self.buf.advance(len);
+                self.stage = Stage::Frames {
+                    flow,
+                    message: None,
+                    skip: 0,
+                    pending: None,
+                };
+                None
+            }
         }
-        let (flow, flow_len) = varint::decode(self.buf.get(type_len..)?)?;
-        self.buf.advance(type_len.saturating_add(flow_len));
-        if flow == 0 {
-            return Some(Outcome::Ignored);
-        }
-        self.stage = Stage::Frames {
-            flow,
-            message: None,
-            skip: 0,
-            pending: None,
-        };
-        None
     }
 
     /// Reads the frames that have arrived. Returns an outcome when one is a protocol error.
@@ -366,10 +397,24 @@ impl Reader {
             };
             let size = u64::try_from(size).unwrap_or(u64::MAX);
             let charged = self.charged.saturating_add(size);
-            if let Some(limit) = self.limit
-                && charged > limit
-            {
-                return invalid(Invalid::OverBudget { limit });
+            match &self.budget {
+                Budget::Fixed(Some(limit)) if charged > *limit => {
+                    return invalid(Invalid::OverBudget { limit: *limit });
+                }
+                Budget::Fixed(_) => {}
+                Budget::Shared(tally) => {
+                    if is_message && let Err(max) = tally.charge_count() {
+                        return invalid(Invalid::TooManyMessages { max });
+                    }
+                    if size > 0
+                        && let Err(max) =
+                            tally.charge_bytes(usize::try_from(size).unwrap_or(usize::MAX))
+                    {
+                        return invalid(Invalid::OverBudget {
+                            limit: u64::try_from(max).unwrap_or(u64::MAX),
+                        });
+                    }
+                }
             }
             self.charged = charged;
 
@@ -383,7 +428,44 @@ impl Reader {
     }
 }
 
+/// What the first bytes of a unidirectional stream say about it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Prefix {
+    /// The stream type and the flow ID have not all arrived.
+    Incomplete,
+    /// A stream that belongs to no call: of an unknown type, or of flow zero.
+    Ignored,
+    /// A message stream of `flow`, whose frames start after `len` bytes.
+    Flow {
+        /// The call's flow ID.
+        flow: u64,
+        /// The bytes of the stream type and the flow ID.
+        len: usize,
+    },
+}
+
+/// Reads the stream type and the flow ID that start a unidirectional stream.
+pub(crate) fn parse_prefix(buf: &[u8]) -> Prefix {
+    let Some((stream_type, type_len)) = varint::decode(buf) else {
+        return Prefix::Incomplete;
+    };
+    if stream_type != STREAM_TYPE {
+        return Prefix::Ignored;
+    }
+    let Some((flow, flow_len)) = buf.get(type_len..).and_then(varint::decode) else {
+        return Prefix::Incomplete;
+    };
+    if flow == 0 {
+        return Prefix::Ignored;
+    }
+    Prefix::Flow {
+        flow,
+        len: type_len.saturating_add(flow_len),
+    }
+}
+
 /// Decodes a complete message stream, from its stream type to FIN.
+#[cfg(test)]
 pub(crate) fn decode(stream: &[u8], max_frame_size: usize, budget: Option<u64>) -> Outcome {
     let mut reader = Reader::new(max_frame_size, budget);
     reader.push(stream).unwrap_or_else(|| reader.finish())

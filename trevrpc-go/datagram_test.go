@@ -707,7 +707,7 @@ func TestRequestDatagramsFollowTheFlushedRequestAndOversizedMessagesStayOnTheStr
 	small, large := rawMessage([]byte("small")), rawMessage(bytes.Repeat([]byte("L"), 64))
 	header := []byte("REQUEST")
 	requests := StreamOf(small, large, small)
-	err := writeRequestFrames(context.Background(), recorder, header, requests, &datagramSender{flow: flow, ctx: context.Background()}, DefaultMaxFrameSize)
+	err := writeRequestFrames(context.Background(), recorder, header, requests, &datagramSender{flow: flow, ctx: context.Background(), delivery: DeliveryUnreliable}, DefaultMaxFrameSize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -745,7 +745,7 @@ func TestARequestWithoutDatagramsEndsWithoutACount(t *testing.T) {
 	large := rawMessage(bytes.Repeat([]byte("L"), 2*datagramDefaultLimit))
 	mux.sizeLimit.Store(datagramDefaultLimit)
 	mux.sizeLimitAt.Store(time.Now().UnixNano())
-	if err := writeRequestFrames(context.Background(), recorder, []byte("REQUEST"), StreamOf(large), &datagramSender{flow: flow, ctx: context.Background()}, DefaultMaxFrameSize); err != nil {
+	if err := writeRequestFrames(context.Background(), recorder, []byte("REQUEST"), StreamOf(large), &datagramSender{flow: flow, ctx: context.Background(), delivery: DeliveryUnreliable}, DefaultMaxFrameSize); err != nil {
 		t.Fatal(err)
 	}
 	if flow.sent.Load() != 0 || !bytes.Equal(recorder.last, large.frame) {
