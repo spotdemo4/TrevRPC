@@ -17,6 +17,12 @@
 %% The test clock's start, in seconds of system time.
 -define(START, (20000 * ?DAY)).
 -define(HASHES, <<"/trevrpc/certificate-hashes">>).
+%% call_test/2's waits for each channel to be ready and each call, in ms,
+%% and its case's timeout, in s: the sum and 5 s for the rest.
+-define(FIRST_READY, 25000).
+-define(READY, 10000).
+-define(CALL, 10000).
+-define(CALL_TEST_TIMEOUT, ((?FIRST_READY + ?READY + 2 * ?CALL) div 1000 + 5)).
 
 %%% Rotation
 
@@ -257,19 +263,25 @@ hashes_json(Current, Next) ->
 %%% A server that presents it
 
 %% The cases make handshakes, which take longer than eunit's default 5 s on
-%% a loaded machine, so each gets the 30 s of the other end-to-end tests.
+%% a loaded machine, so each gets the 30 s of the other end-to-end tests, and
+%% the call cases the budget of call_test/2.
 server_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun(Env) ->
         [
-            {Name, {timeout, 30, Test}}
-         || {Name, Test} <- server_tests(Env)
-        ]
+            {Name, {timeout, ?CALL_TEST_TIMEOUT, fun() -> call_test(Transport, Env) end}}
+         || {Name, Transport} <- [
+                {"calls over native QUIC trust the PEM", quic},
+                {"calls over QMux over TLS trust the PEM", tcp}
+            ]
+        ] ++
+            [
+                {Name, {timeout, 30, Test}}
+             || {Name, Test} <- server_tests(Env)
+            ]
     end}.
 
 server_tests(Env) ->
     [
-        {"calls over native QUIC trust the PEM", fun() -> call_test(quic, Env) end},
-        {"calls over QMux over TLS trust the PEM", fun() -> call_test(tcp, Env) end},
         {"each handshake presents the certificate of its time", fun() -> rotation_test(Env) end}
     ] ++
         [
@@ -331,15 +343,25 @@ start_server(Opts) ->
     ),
     Server.
 
+%% The first channel over each transport loads the TLS, QUIC and QMux code
+%% of both ends. On a loaded machine that took about 300 ms a module, and
+%% the first channel over QMux over TLS was ready after 12 to 16 s, its first
+%% attempt having timed out at the 10 s connect timeout. So the first channel
+%% gets ?FIRST_READY to be ready, and the second, whose code is loaded and
+%% which is ready in milliseconds, ?READY. The case's timeout,
+%% ?CALL_TEST_TIMEOUT, covers both channels' waits and calls.
 call_test(Transport, #{certificate := Certificate}) ->
     Server = start_server(#{development_certificate => Certificate, webtransport => true}),
     {ok, Port} = trevrpc_server:port(Server),
     {ok, TcpPort} = trevrpc_server:tcp_port(Server),
     CaCerts = [Der || {'Certificate', Der, not_encrypted} <- pem_decode(Certificate)],
-    Hosts = [{{127, 0, 0, 1}, #{}}, {{127, 0, 0, 1}, #{server_name => "localhost"}}],
+    Hosts = [
+        {{127, 0, 0, 1}, #{}, ?FIRST_READY},
+        {{127, 0, 0, 1}, #{server_name => "localhost"}, ?READY}
+    ],
     try
         lists:foreach(
-            fun({Host, Extra}) ->
+            fun({Host, Extra, Ready}) ->
                 {ok, Channel} = trevrpc_channel:start(Extra#{
                     host => Host,
                     port => Port,
@@ -348,10 +370,10 @@ call_test(Transport, #{certificate := Certificate}) ->
                     cacerts => CaCerts
                 }),
                 try
-                    ?assertEqual(ok, trevrpc_channel:wait_until_ready(Channel, 10000)),
+                    ?assertEqual(ok, trevrpc_channel:wait_until_ready(Channel, Ready)),
                     ?assertMatch(
                         {ok, <<"hello">>, _},
-                        trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => 10000})
+                        trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => ?CALL})
                     )
                 after
                     trevrpc_channel:close(Channel)
