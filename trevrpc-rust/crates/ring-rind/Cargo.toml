@@ -28,4 +28,4 @@ wasm32_unknown_unknown_js = []
 
 [dependencies]
 # Held at the release on rind 0.3, which rind-rustls 0.23.3 is on (see the workspace manifest).
-rind-ring = { version = "=0.17.3", default-features = false }
+rind-ring = { version = "=0.17.4", default-features = false }
