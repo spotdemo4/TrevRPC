@@ -89,8 +89,8 @@ cachePackages = [
 
 [mod]
   [mod.'buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go']
-    version = 'v1.36.12-20260825204119-511051f7f437.2'
-    hash = 'sha256-cGvYVbSb48YRnEnmciuAjeu8MiFam9eztwPbOi+aXn8='
+    version = 'v1.36.12-20261204210525-474a40234d2e.2'
+    hash = 'sha256-Z7e4qAi2A0sHX61Z37kgfqoUoQ1wJn8Ngw1+biyCLA8='
 
   [mod.'buf.build/go/protovalidate']
     version = 'v1.4.1'
