@@ -888,43 +888,51 @@ async fn handle_streaming_rpc<W, R>(
         budget,
     );
     // The flow is unregistered when the call ends, however it ends.
-    let (request_body, (datagram_count, stream_count), mut response_flow, supersede, _flow_guard) =
-        match flow {
-            Some(flow) => {
-                let count = flow.datagram_messages.clone();
-                let message_streams = flow.stream_messages.clone();
-                let request_body = match flow.requests {
-                    Some(datagrams) => {
-                        MergedRequests::boxed(request_body, datagrams, flow.expected)
-                    }
-                    None => request_body,
-                };
-                let delivery = server.route_delivery(&request.method).responses;
-                let datagrams = delivery
-                    .is_unreliable()
-                    .then(|| flow.sender.with_compression(compression.responses.clone()));
-                let streams = flow
-                    .streams
-                    .map(|streams| streams.with_compression(compression.responses.clone()));
-                let supersede = streams.as_ref().map(StreamSender::supersede_handle);
-                let responses = (datagrams.is_some() || streams.is_some())
-                    .then(|| ResponseFlow::new(datagrams, streams));
-                (
-                    request_body,
-                    (count, message_streams),
-                    responses,
-                    supersede,
-                    Some(flow.guard),
-                )
-            }
-            None => (
+    let (
+        request_body,
+        (datagram_count, stream_messages, stream_count),
+        mut response_flow,
+        supersede,
+        _flow_guard,
+    ) = match flow {
+        Some(flow) => {
+            let count = flow.datagram_messages.clone();
+            let message_streams = flow.stream_messages.clone();
+            let stream_count = flow.expected.announced_streams();
+            let request_body = match flow.requests {
+                Some(datagrams) => MergedRequests::boxed(request_body, datagrams, flow.expected),
+                None => request_body,
+            };
+            let delivery = server.route_delivery(&request.method).responses;
+            let datagrams = delivery
+                .is_unreliable()
+                .then(|| flow.sender.with_compression(compression.responses.clone()));
+            let streams = flow
+                .streams
+                .map(|streams| streams.with_compression(compression.responses.clone()));
+            let supersede = streams.as_ref().map(StreamSender::supersede_handle);
+            let responses = (datagrams.is_some() || streams.is_some())
+                .then(|| ResponseFlow::new(datagrams, streams));
+            (
                 request_body,
-                (MessageCount::default(), MessageCount::default()),
-                None,
-                None,
-                None,
+                (count, message_streams, stream_count),
+                responses,
+                supersede,
+                Some(flow.guard),
+            )
+        }
+        None => (
+            request_body,
+            (
+                MessageCount::default(),
+                MessageCount::default(),
+                crate::datagram::Announced::none(),
             ),
-        };
+            None,
+            None,
+            None,
+        ),
+    };
     let mut response = tokio::select! {
         biased;
         response = server.handle_streaming_request_with_cancellation(
@@ -935,7 +943,8 @@ async fn handle_streaming_rpc<W, R>(
             cancellation,
             CallInfo {
                 datagrams: datagram_count,
-                message_streams: stream_count,
+                message_streams: stream_messages,
+                stream_count,
                 stream_compressed: stream.count,
                 plain_compressed,
                 remote_addr,

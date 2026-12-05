@@ -7,9 +7,9 @@
 //!
 //! - [`StreamLink`] is what a connection (or `WebTransport` session) opens streams with.
 //! - [`StreamSender`] sends the messages of one call's direction: one stream each, at most
-//!   [`MAX_OPEN_STREAMS`] of them unfinished at a time, and it keeps what
-//!   [`StreamSender::seal`] needs to write the direction's `STREAM_COUNT`. [`Supersede`] resets the
-//!   streams that are still unfinished.
+//!   [`MAX_OPEN_STREAMS`] of them open (not yet fully delivered) at a time, and it keeps what
+//!   [`StreamSender::seal`] needs to write the direction's `STREAM_COUNT`. [`Supersede`] resets
+//!   the stream that is still being written, and none that was finished.
 //! - [`read_stream`] reads one incoming stream: its prefix, then, if the call takes it, its
 //!   message, which goes to the call's [`Inbox`]. [`crate::datagram::Demux`] runs it for every
 //!   stream of its connection, each on a task of its own, so a slow stream holds up no other.
@@ -32,8 +32,8 @@ use crate::message_stream::{self, Invalid, Outcome, Prefix, Reader};
 use crate::sync::MutexExt as _;
 use crate::{Error, Result, Status, queue, varint};
 
-/// How many message streams of a call's direction a sender leaves unfinished (not yet fully
-/// delivered, or reset) at once. Past it, a send waits for one to finish.
+/// How many message streams of a call's direction a sender has open at once: being written, or
+/// finished and not yet fully delivered. Past it, a send waits for one to be delivered.
 pub(crate) const MAX_OPEN_STREAMS: usize = 16;
 
 /// How many unidirectional streams a QUIC configuration of this crate lets a peer have open at

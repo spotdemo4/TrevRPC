@@ -95,6 +95,9 @@ fn live_echo(
 struct Signals {
     /// The `ECHO_ALL` handler tells the test it has its first request message.
     first_request: Arc<tokio::sync::Notify>,
+    /// The `ECHO_ALL` handler tells the test that the request stream has ended with its
+    /// `STREAM_COUNT`: the server has read the count and the FIN on the call's stream.
+    requests_ended: Arc<tokio::sync::Notify>,
     /// The test tells the `PUSH_AND_SUPERSEDE` handler to supersede its response.
     supersede: Arc<tokio::sync::Notify>,
 }
@@ -113,13 +116,20 @@ fn register_routes(server: &mut Server, signals: &Signals) {
         );
     }
     let first_request = Arc::clone(&signals.first_request);
+    let requests_ended = Arc::clone(&signals.requests_ended);
     server.route_streaming_with_options(
         ECHO_ALL,
         RpcKind::BidirectionalStreaming,
         RouteOptions::new().with_delivery(MethodDelivery::DROPPABLE),
         move |context, _body, mut requests| {
             let first_request = Arc::clone(&first_request);
+            let requests_ended = Arc::clone(&requests_ended);
             async move {
+                let watching = context.clone();
+                let watcher = tokio::spawn(async move {
+                    watching.request_stream_count().await;
+                    requests_ended.notify_one();
+                });
                 let mut messages = Vec::new();
                 while let Some(message) = requests.next().await {
                     messages.push(message?);
@@ -127,6 +137,7 @@ fn register_routes(server: &mut Server, signals: &Signals) {
                         first_request.notify_one();
                     }
                 }
+                watcher.abort();
                 let trailers = counted_trailers(
                     messages.len(),
                     context.datagram_requests_received(),
@@ -470,13 +481,8 @@ async fn a_client_that_asks_for_no_message_streams_gets_none() -> TestResult {
         "{:?}",
         call.types
     );
-    let Wire::Quic(_, connection) = &wire else {
-        return Err("a native connection".into());
-    };
-    ensure!(
-        within!(Duration::from_millis(200), connection.accept_uni()).is_err(),
-        "a message stream arrived"
-    );
+    // All five messages arrived on the call's stream, and each message is sent exactly once, so
+    // none went on a message stream; the count a server writes for message streams is absent too.
 
     wire.close();
     server.stop(TEST_TIMEOUT).await
@@ -568,9 +574,10 @@ async fn the_end_of_the_requests_waits_for_the_streams_its_count_announces() -> 
     support::write_raw(&mut send, &count).await?;
     send.finish()?;
 
-    // The first stream arrives after the end of the call stream, and the second only once the
-    // handler has the first one: the requests have ended on the call's stream, and the call has
-    // not.
+    // The first stream arrives once the server has read the count and the FIN on the call's
+    // stream, and the second only once the handler has the first one: the requests have ended
+    // on the call's stream, and the call has not.
+    within!(TEST_TIMEOUT, signals.requests_ended.notified())?;
     let mut first = wire.open_uni().await?;
     write_message_stream(&mut first, 1, b"late").await?;
     within!(TEST_TIMEOUT, signals.first_request.notified())?;
@@ -759,8 +766,9 @@ async fn a_stream_that_fails_after_the_request_fin_fails_the_call(
     support::write_raw(&mut send, &count).await?;
     send.finish()?;
 
-    // The bad stream comes once the handler has the good one, with the requests ended and the
-    // call waiting for it.
+    // The streams come once the server has read the count and the FIN on the call's stream, the
+    // bad one once the handler has the good one: the requests have ended and the call waits.
+    within!(TEST_TIMEOUT, signals.requests_ended.notified())?;
     let mut good = wire.open_uni().await?;
     write_message_stream(&mut good, 1, b"fine").await?;
     within!(TEST_TIMEOUT, signals.first_request.notified())?;

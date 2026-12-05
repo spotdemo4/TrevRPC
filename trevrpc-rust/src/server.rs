@@ -237,6 +237,9 @@ pub(crate) struct CallInfo {
     pub(crate) datagrams: MessageCount,
     /// The request messages that arrived on message streams.
     pub(crate) message_streams: MessageCount,
+    /// The `STREAM_COUNT` the request stream ended with, for a call that takes request message
+    /// streams.
+    pub(crate) stream_count: Announced,
     /// The request messages that arrived stream-compressed.
     pub(crate) stream_compressed: MessageCount,
     /// The request messages that arrived compressed without a dictionary.
@@ -363,6 +366,8 @@ pub struct RequestContext {
     datagrams: MessageCount,
     /// Counts the request messages that arrived on message streams.
     message_streams: MessageCount,
+    /// The `STREAM_COUNT` the request stream ended with.
+    stream_count: Announced,
     /// Counts the request messages that arrived stream-compressed.
     stream_compressed: MessageCount,
     /// Counts the request messages that arrived compressed without a dictionary.
@@ -424,6 +429,7 @@ impl RequestContext {
             cancellation,
             datagrams: info.datagrams,
             message_streams: info.message_streams,
+            stream_count: info.stream_count,
             stream_compressed: info.stream_compressed,
             plain_compressed: info.plain_compressed,
             remote_addr: info.remote_addr,
@@ -705,6 +711,17 @@ impl RequestContext {
     #[must_use]
     pub fn message_stream_requests_received(&self) -> u64 {
         self.message_streams.get()
+    }
+
+    /// Resolves, with its value, once the request stream has ended with a `STREAM_COUNT`: the
+    /// client has finished its requests on the call's stream, and the message streams that the
+    /// count announces may still be on their way. Never, for a call that does not take request
+    /// message streams, or whose requests end without a count.
+    ///
+    /// This is a hook for tests of message streams, not part of the API.
+    #[doc(hidden)]
+    pub async fn request_stream_count(&self) -> u64 {
+        self.stream_count.recorded().await
     }
 
     /// Returns how many of the call's request messages have arrived stream-compressed
@@ -5507,5 +5524,45 @@ mod tests {
                 "{origin}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_handler_learns_when_the_requests_end_with_a_stream_count() {
+        use crate::datagram::Expected;
+
+        let expected = Expected::new(true);
+        let info = super::CallInfo {
+            stream_count: expected.announced_streams(),
+            ..super::CallInfo::default()
+        };
+        let context = RequestContext::from_parts(
+            std::sync::Arc::from("/svc/m"),
+            crate::RpcKind::BidirectionalStreaming,
+            crate::Metadata::new(),
+            None,
+            None,
+            super::CancellationToken::new(),
+            info,
+            None,
+        );
+        let waiting = {
+            let context = context.clone();
+            tokio::spawn(async move { context.request_stream_count().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        expected.announced_streams().set(3);
+        assert_eq!(waiting.await.unwrap(), 3);
+
+        // A call that takes no request message streams never learns of a count.
+        let plain = RequestContext::new(&crate::RpcRequest::new("/svc/m"), None);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                plain.request_stream_count()
+            )
+            .await
+            .is_err()
+        );
     }
 }

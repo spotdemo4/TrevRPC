@@ -1094,7 +1094,14 @@ pub struct ServerFlow {
 /// datagrams the peer sent in the direction. It stays unset on a direction that has none, and
 /// the default records nothing, for calls without a datagram flow.
 #[derive(Clone, Debug, Default)]
-pub struct Announced(Option<Arc<OnceLock<u64>>>);
+pub struct Announced(Option<Arc<AnnouncedCell>>);
+
+#[derive(Debug, Default)]
+struct AnnouncedCell {
+    count: OnceLock<u64>,
+    /// Wakes whoever waits for the count.
+    recorded: tokio::sync::Notify,
+}
 
 impl Announced {
     /// A cell that records nothing.
@@ -1103,18 +1110,36 @@ impl Announced {
     }
 
     fn new() -> Self {
-        Self(Some(Arc::new(OnceLock::new())))
+        Self(Some(Arc::default()))
     }
 
     /// Records the count. The first one stands.
     pub(crate) fn set(&self, count: u64) {
         if let Some(cell) = &self.0 {
-            let _ = cell.set(count);
+            let _ = cell.count.set(count);
+            cell.recorded.notify_waiters();
         }
     }
 
     pub(crate) fn get(&self) -> Option<u64> {
-        self.0.as_ref().and_then(|cell| cell.get().copied())
+        self.0.as_ref().and_then(|cell| cell.count.get().copied())
+    }
+
+    /// Resolves with the count once it is recorded, which a cell that records nothing never is.
+    pub(crate) async fn recorded(&self) -> u64 {
+        let Some(cell) = &self.0 else {
+            return std::future::pending().await;
+        };
+        loop {
+            let recorded = cell.recorded.notified();
+            tokio::pin!(recorded);
+            // Registered before the count is read, so a count recorded in between wakes it.
+            recorded.as_mut().enable();
+            if let Some(count) = cell.count.get() {
+                return *count;
+            }
+            recorded.await;
+        }
     }
 }
 
@@ -3130,5 +3155,29 @@ mod tests {
         // The response ends there, whatever the call's stream still holds.
         frames_tx.send(Ok(ok())).unwrap();
         assert!(merged.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_announced_count_wakes_whoever_waits_for_it() {
+        let announced = Announced::new();
+        let waiting = {
+            let announced = announced.clone();
+            tokio::spawn(async move { announced.recorded().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        announced.set(7);
+        assert_eq!(waiting.await.unwrap(), 7);
+        // A count recorded before the wait is there at once, and the first one stands.
+        announced.set(9);
+        assert_eq!(announced.recorded().await, 7);
+        // A cell that records nothing never resolves.
+        let none = Announced::none();
+        none.set(1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), none.recorded())
+                .await
+                .is_err()
+        );
     }
 }

@@ -924,7 +924,7 @@ where
         Ok(())
     }
 
-    /// Abandons the request messages that are on message streams and not delivered yet; see
+    /// Abandons the request message that is still being written to its message stream; see
     /// [`RequestSender::supersede_requests`].
     pub fn supersede_requests(&self) {
         self.sender.supersede_requests();
@@ -990,7 +990,7 @@ where
         Ok(())
     }
 
-    /// Abandons the request messages that are on message streams and not delivered yet; see
+    /// Abandons the request message that is still being written to its message stream; see
     /// [`RequestSender::supersede_requests`].
     pub fn supersede_requests(&self) {
         self.sender.supersede_requests();
