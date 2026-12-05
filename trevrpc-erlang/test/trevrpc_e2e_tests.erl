@@ -23,6 +23,8 @@
 -define(STREAM_CLIENT_STREAM, <<"/test.Streamed/ClientStream">>).
 -define(STREAM_SERVER_STREAM, <<"/test.Streamed/ServerStream">>).
 -define(STREAM_BIDI, <<"/test.Streamed/Bidi">>).
+%% A route that allows stream compression, but whose requests are droppable.
+-define(DROPPABLE_CLIENT_STREAM, <<"/test.Streamed/DroppableClientStream">>).
 %% The response of a request stream the server refused with `invalid_argument'.
 -define(INVALID(Text), [{status, #{code := invalid_argument, message := Text}}]).
 %% The message type the golden dictionary compresses.
@@ -60,6 +62,12 @@ routes() ->
         }),
         ?STREAM_BIDI => typed(#{
             kind => bidirectional_streaming, handler => fun counted_bidi/1, compression => stream
+        }),
+        ?DROPPABLE_CLIENT_STREAM => typed(#{
+            kind => client_streaming,
+            handler => fun counted_client_stream/1,
+            compression => stream,
+            delivery => #{requests => droppable}
         })
     }.
 
@@ -304,6 +312,8 @@ e2e(Transport) ->
                 {"malformed requests", fun malformed_test/1},
                 {"datagram counts on request streams", fun datagram_count_request_test/1},
                 {"datagram counts on response streams", fun datagram_count_response_test/1},
+                {"stream counts on request streams", fun stream_count_request_test/1},
+                {"stream counts on response streams", fun stream_count_response_test/1},
                 {"optimistic stream compression is refused", fun optimistic_test/1},
                 {"compression without a dictionary", fun plain_test/1},
                 {"many concurrent calls", fun concurrent_test/1},
@@ -948,6 +958,134 @@ datagram_count_response_test(#{channel := Channel}) ->
         PlayFin([Headers, Count], true)
     ).
 
+%% STREAM_COUNT is accepted right before the end of a request stream, after
+%% a DATAGRAM_COUNT, and rejected anywhere else. This runtime sends no
+%% message streams, so nothing waits for the streams it announces.
+stream_count_request_test(#{channel := Channel}) ->
+    Upload = request(#{method => ?CLIENT_STREAM, kind => client_streaming}),
+    Message = trevrpc_frame:encode(message, <<"a">>),
+    DatagramCount = trevrpc_frame:encode_datagram_count(2),
+    Count = trevrpc_frame:encode_stream_count(2),
+    ?assertMatch(
+        [{message, <<"a:1">>}, {status, #{code := ok}}],
+        raw_frames(Channel, [Upload, Message, Count])
+    ),
+    ?assertMatch(
+        [{message, <<"a:1">>}, {status, #{code := ok}}],
+        raw_frames(Channel, [Upload, Message, DatagramCount, Count])
+    ),
+    %% Non-minimal counts, an empty direction, and unknown frames around it.
+    ?assertMatch(
+        [{message, <<":0">>}, {status, #{code := ok}}],
+        raw_frames(Channel, [
+            Upload,
+            trevrpc_frame:encode_raw(16#21, <<"g">>),
+            trevrpc_frame:encode(stream_count, <<16#C0, 0, 0, 0, 0, 0, 0, 5>>),
+            trevrpc_frame:encode_raw(16#40, <<>>)
+        ])
+    ),
+    %% A unary request carries one too.
+    ?assertMatch(
+        [{message, <<"a">>}, {status, #{code := ok}}],
+        raw_frames(Channel, [request(#{method => ?UNARY}), Message, Count])
+    ),
+    ?assertMatch(
+        ?INVALID(<<"request stream carried MESSAGE after STREAM_COUNT">>),
+        raw_frames(Channel, [Upload, Count, Message])
+    ),
+    ?assertMatch(
+        ?INVALID(<<"request stream carried STREAM_COUNT after STREAM_COUNT">>),
+        raw_frames(Channel, [Upload, Message, Count, Count])
+    ),
+    ?assertMatch(
+        ?INVALID(<<"request stream carried DATAGRAM_COUNT after STREAM_COUNT">>),
+        raw_frames(Channel, [Upload, Message, Count, DatagramCount])
+    ),
+    ?assertMatch(
+        ?INVALID(<<"request stream carried MESSAGE after STREAM_COUNT">>),
+        raw_frames(Channel, [
+            Upload, DatagramCount, Count, trevrpc_frame:encode_raw(16#21, <<>>), Message
+        ])
+    ),
+    %% Nothing but STREAM_COUNT follows a DATAGRAM_COUNT.
+    ?assertMatch(
+        ?INVALID(<<"request stream carried MESSAGE after DATAGRAM_COUNT">>),
+        raw_frames(Channel, [Upload, DatagramCount, Message])
+    ),
+    [
+        ?assertMatch(
+            ?INVALID(<<"malformed STREAM_COUNT">>),
+            raw_frames(Channel, [Upload, trevrpc_frame:encode(stream_count, Payload)])
+        )
+     || Payload <- [<<>>, <<16#40>>, <<1, 0>>, <<16#40, 1, 0>>]
+    ],
+    ?assertMatch(
+        ?INVALID(<<"request stream must start with REQUEST, not STREAM_COUNT">>),
+        raw_frames(Channel, [Count, Upload])
+    ).
+
+%% On a response stream, STREAM_COUNT sits right before STATUS, once, after a
+%% DATAGRAM_COUNT.
+stream_count_response_test(#{channel := Channel}) ->
+    Message = trevrpc_frame:encode(message, <<"a">>),
+    Headers = trevrpc_frame:encode(headers, trevrpc_wire:encode_headers(#{metadata => #{}})),
+    Status = trevrpc_frame:encode(status, trevrpc_wire:encode_status(#{code => ok})),
+    DatagramCount = trevrpc_frame:encode_datagram_count(2),
+    Count = trevrpc_frame:encode_stream_count(2),
+    Internal = fun(Text) -> {error, #{code => internal, message => Text}} end,
+    PlayFin = fun(Frames, Fin) ->
+        {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 5000}),
+        self() ! {trevrpc_stream, call_ref(Call), {data, iolist_to_binary(Frames), Fin}},
+        read_to_end(Call)
+    end,
+    Play = fun(Frames) -> PlayFin(Frames, false) end,
+    ?assertEqual([{ok, <<"a">>}, {eof, #{}}], Play([Headers, Message, Count, Status])),
+    ?assertEqual(
+        [{ok, <<"a">>}, {eof, #{}}], Play([Headers, Message, DatagramCount, Count, Status])
+    ),
+    %% No messages and no HEADERS, a non-minimal count, and grease around it.
+    ?assertEqual(
+        [{eof, #{}}],
+        Play([
+            trevrpc_frame:encode_raw(16#21, <<>>),
+            trevrpc_frame:encode(stream_count, <<16#40, 3>>),
+            trevrpc_frame:encode_raw(16#40, <<"g">>),
+            Status
+        ])
+    ),
+    ?assertEqual(
+        [Internal(<<"unexpected MESSAGE after STREAM_COUNT on the response stream">>)],
+        Play([Headers, Count, Message, Status])
+    ),
+    ?assertEqual(
+        [Internal(<<"unexpected STREAM_COUNT after STREAM_COUNT on the response stream">>)],
+        Play([Headers, Count, Count, Status])
+    ),
+    ?assertEqual(
+        [Internal(<<"unexpected DATAGRAM_COUNT after STREAM_COUNT on the response stream">>)],
+        Play([Headers, Count, DatagramCount, Status])
+    ),
+    ?assertEqual(
+        [Internal(<<"unexpected HEADERS after STREAM_COUNT on the response stream">>)],
+        Play([Count, Headers, Status])
+    ),
+    ?assertEqual(
+        [Internal(<<"unexpected MESSAGE after DATAGRAM_COUNT on the response stream">>)],
+        Play([Headers, DatagramCount, Message, Status])
+    ),
+    [
+        ?assertEqual(
+            [Internal(<<"malformed STREAM_COUNT">>)],
+            Play([trevrpc_frame:encode(stream_count, Payload), Status])
+        )
+     || Payload <- [<<>>, <<16#40>>, <<1, 0>>, <<16#40, 1, 0>>]
+    ],
+    %% The count has to come before STATUS: the response ended at it.
+    ?assertEqual(
+        [Internal(<<"response stream ended before final status">>)],
+        PlayFin([Headers, Count], true)
+    ).
+
 %% Everything a call's recv returns, up to its end.
 read_to_end(Call) ->
     case trevrpc_client:recv(Call) of
@@ -1362,6 +1500,7 @@ compression(Transport) ->
                         fun optimistic_stream_test/1},
                     {"a refused call is replayed, and answers restore optimism",
                         fun refused_stream_test/1},
+                    {"droppable directions are not stream-compressed", fun droppable_stream_test/1},
                     {"streamed responses compress from the third message",
                         fun stream_responses_test/1},
                     {"servers decode the golden stream", fun golden_stream_test/1},
@@ -1701,6 +1840,82 @@ refused_calls(Channel) ->
     {_, Trailers} = upload(Channel, ?STREAM_CLIENT_STREAM, eight()),
     ?assertEqual(<<"6">>, maps:get(<<"x-stream">>, Trailers)),
     ok.
+
+%% Neither side stream-compresses a droppable direction, whatever its peer
+%% offers or its route allows, while per-message compression still applies.
+droppable_stream_test(Env) ->
+    Channel = compressed_channel(Env),
+    %% The client's schema: a droppable request direction is not offered,
+    %% and so no request is a ZSTD_STREAM_MESSAGE, where a reliable one is.
+    Droppable = (stream_opts())#{delivery => #{requests => droppable}},
+    Upload = fun(Opts) ->
+        {ok, Call} = trevrpc_client:client_stream(Channel, ?STREAM_CLIENT_STREAM, Opts),
+        [ok = trevrpc_client:send(Call, Message) || Message <- eight()],
+        ok = trevrpc_client:close_send(Call),
+        {ok, Response} = trevrpc_client:recv(Call),
+        {eof, Trailers} = trevrpc_client:recv(Call),
+        {Response, Trailers}
+    end,
+    {Offers, [Reliable, Dropped, ResponsesOnly]} = traced_offers(fun() ->
+        [
+            Upload(stream_opts()),
+            Upload(Droppable),
+            %% A direction that does not stream has no say: the requests
+            %% still compress.
+            Upload((stream_opts())#{delivery => #{responses => droppable}})
+        ]
+    end),
+    ?assertEqual([optimistic, none, optimistic], Offers),
+    ?assertEqual(<<"6">>, maps:get(<<"x-stream">>, element(2, Reliable))),
+    ?assertEqual(<<"0">>, maps:get(<<"x-stream">>, element(2, Dropped))),
+    ?assertEqual(<<"6">>, maps:get(<<"x-stream">>, element(2, ResponsesOnly))),
+    ?assertEqual(iolist_to_binary(eight()), element(1, Dropped)),
+    %% Messages still compress one by one, with the dictionary.
+    ?assertEqual(<<"8">>, maps:get(<<"x-dictionary">>, element(2, Dropped))),
+    %% The server's schema: it answers no offer for a droppable direction,
+    %% and refuses an optimistic call, whose first requests would be
+    %% compressed with a context it does not have.
+    Messages = [trevrpc_frame:encode(message, Message) || Message <- eight()],
+    Request = fun(Offer) ->
+        request(#{
+            method => ?DROPPABLE_CLIENT_STREAM,
+            kind => client_streaming,
+            stream_compression => Offer
+        })
+    end,
+    ?assertMatch(
+        [{message, _}, {status, #{code := ok, metadata := #{<<"x-stream">> := <<"0">>}}}],
+        raw_frames(Channel, [Request(enabled) | Messages])
+    ),
+    ?assertMatch(
+        [{status, #{code := resource_exhausted}}],
+        raw_frames(Channel, [Request(optimistic) | Messages])
+    ),
+    trevrpc_channel:close(Channel).
+
+%% The `stream_compression' offers that the calls of `Fun', which runs in a
+%% process of its own, made, and its result.
+traced_offers(Fun) ->
+    Self = self(),
+    Worker = spawn(fun() ->
+        receive
+            go -> Self ! {done, self(), Fun()}
+        end
+    end),
+    1 = erlang:trace(Worker, true, [call]),
+    _ = erlang:trace_pattern({trevrpc_wire, encode_request, 1}, true, []),
+    Worker ! go,
+    Result =
+        receive
+            {done, Worker, Done} -> Done
+        after 20000 -> erlang:error(timeout)
+        end,
+    _ = erlang:trace_pattern({trevrpc_wire, encode_request, 1}, false, []),
+    Delivered = erlang:trace_delivered(Worker),
+    receive
+        {trace_delivered, Worker, Delivered} -> ok
+    end,
+    {offers(Worker), Result}.
 
 offers(Pid) ->
     receive

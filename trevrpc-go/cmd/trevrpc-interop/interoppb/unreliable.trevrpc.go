@@ -48,11 +48,11 @@ func (c *UnreliableEchoClient) mergedCallOptions(overrides []trevrpc_go.CallOpti
 
 // Bidi calls the Bidi RPC.
 func (c *UnreliableEchoClient) Bidi(ctx context.Context, options ...trevrpc_go.CallOption) (trevrpc_go.BidirectionalStreamingCall[*EchoRequest, *EchoResponse], error) {
-	return trevrpc_go.BidirectionalStreaming[*EchoRequest, *EchoResponse](ctx, c.transport, UnreliableEcho_Bidi_FullMethodName, func() *EchoResponse { return &EchoResponse{} }, c.mergedCallOptions(options, trevrpc_go.WithUnreliable(trevrpc_go.Unreliable{Requests: true, Responses: true}))...)
+	return trevrpc_go.BidirectionalStreaming[*EchoRequest, *EchoResponse](ctx, c.transport, UnreliableEcho_Bidi_FullMethodName, func() *EchoResponse { return &EchoResponse{} }, c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryUnreliable, Responses: trevrpc_go.DeliveryUnreliable}))...)
 }
 
 // RegisterUnreliableEchoServer registers handlers for the UnreliableEcho service.
 func RegisterUnreliableEchoServer(server *trevrpc_go.Server, implementation UnreliableEchoServer) {
 	methods := File_unreliable_proto.Services().ByName("UnreliableEcho").Methods()
-	trevrpc_go.RegisterBidirectionalStreaming[*EchoRequest, *EchoResponse](server, UnreliableEcho_Bidi_FullMethodName, func() *EchoRequest { return &EchoRequest{} }, implementation.Bidi, trevrpc_go.RouteUnreliable(trevrpc_go.Unreliable{Requests: true, Responses: true}), trevrpc_go.RouteMethodDescriptor(methods.ByName("Bidi")))
+	trevrpc_go.RegisterBidirectionalStreaming[*EchoRequest, *EchoResponse](server, UnreliableEcho_Bidi_FullMethodName, func() *EchoRequest { return &EchoRequest{} }, implementation.Bidi, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryUnreliable, Responses: trevrpc_go.DeliveryUnreliable}), trevrpc_go.RouteMethodDescriptor(methods.ByName("Bidi")))
 }

@@ -26,6 +26,71 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// Delivery is how the messages of a streamed direction travel, set with
+//
+//	rpc Watch(WatchRequest) returns (stream Frame) {
+//	  option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+//	}
+//
+// Message streams and datagrams exist only on native QUIC and WebTransport.
+// Everywhere else every message travels in order on the call's stream.
+type Delivery int32
+
+const (
+	// Messages travel reliably, in order on the call's stream.
+	Delivery_DELIVERY_UNSPECIFIED Delivery = 0
+	// Each message may travel on a unidirectional stream of its own: reliable
+	// alone, but independent of the others, and the sender can abandon those
+	// that have gone stale. Messages can be dropped or reordered, but are never
+	// duplicated or corrupted.
+	Delivery_DELIVERY_DROPPABLE Delivery = 1
+	// Each message may travel in a datagram when it fits, and otherwise as with
+	// DELIVERY_DROPPABLE. Messages can be lost or reordered, but are never
+	// duplicated or corrupted.
+	Delivery_DELIVERY_UNRELIABLE Delivery = 2
+)
+
+// Enum value maps for Delivery.
+var (
+	Delivery_name = map[int32]string{
+		0: "DELIVERY_UNSPECIFIED",
+		1: "DELIVERY_DROPPABLE",
+		2: "DELIVERY_UNRELIABLE",
+	}
+	Delivery_value = map[string]int32{
+		"DELIVERY_UNSPECIFIED": 0,
+		"DELIVERY_DROPPABLE":   1,
+		"DELIVERY_UNRELIABLE":  2,
+	}
+)
+
+func (x Delivery) Enum() *Delivery {
+	p := new(Delivery)
+	*p = x
+	return p
+}
+
+func (x Delivery) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Delivery) Descriptor() protoreflect.EnumDescriptor {
+	return file_trevrpc_options_proto_enumTypes[0].Descriptor()
+}
+
+func (Delivery) Type() protoreflect.EnumType {
+	return &file_trevrpc_options_proto_enumTypes[0]
+}
+
+func (x Delivery) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Delivery.Descriptor instead.
+func (Delivery) EnumDescriptor() ([]byte, []int) {
+	return file_trevrpc_options_proto_rawDescGZIP(), []int{0}
+}
+
 // Compression is how a method's messages may be compressed with zstd beyond
 // the configured dictionaries, set with
 //
@@ -81,11 +146,11 @@ func (x Compression) String() string {
 }
 
 func (Compression) Descriptor() protoreflect.EnumDescriptor {
-	return file_trevrpc_options_proto_enumTypes[0].Descriptor()
+	return file_trevrpc_options_proto_enumTypes[1].Descriptor()
 }
 
 func (Compression) Type() protoreflect.EnumType {
-	return &file_trevrpc_options_proto_enumTypes[0]
+	return &file_trevrpc_options_proto_enumTypes[1]
 }
 
 func (x Compression) Number() protoreflect.EnumNumber {
@@ -94,23 +159,22 @@ func (x Compression) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Compression.Descriptor instead.
 func (Compression) EnumDescriptor() ([]byte, []int) {
-	return file_trevrpc_options_proto_rawDescGZIP(), []int{0}
+	return file_trevrpc_options_proto_rawDescGZIP(), []int{1}
 }
 
 // MethodOptions are TrevRPC's per-method settings, set with
 //
 //	rpc Track(stream Position) returns (stream Position) {
-//	  option (trevrpc.method) = {unreliable_requests: true, unreliable_responses: true};
+//	  option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE, response_delivery: DELIVERY_UNRELIABLE};
 //	}
 type MethodOptions struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Request messages may travel as datagrams: they can be lost or reordered,
-	// but never duplicated or corrupted. Only client-streaming and bidirectional
+	// How the request messages travel. Only client-streaming and bidirectional
 	// methods stream requests.
-	UnreliableRequests bool `protobuf:"varint,1,opt,name=unreliable_requests,json=unreliableRequests,proto3" json:"unreliable_requests,omitempty"`
-	// Response messages may travel as datagrams. Only server-streaming and
-	// bidirectional methods stream responses.
-	UnreliableResponses bool `protobuf:"varint,2,opt,name=unreliable_responses,json=unreliableResponses,proto3" json:"unreliable_responses,omitempty"`
+	RequestDelivery Delivery `protobuf:"varint,7,opt,name=request_delivery,json=requestDelivery,proto3,enum=trevrpc.Delivery" json:"request_delivery,omitempty"`
+	// How the response messages travel. Only server-streaming and bidirectional
+	// methods stream responses.
+	ResponseDelivery Delivery `protobuf:"varint,8,opt,name=response_delivery,json=responseDelivery,proto3,enum=trevrpc.Delivery" json:"response_delivery,omitempty"`
 	// How the method's messages may be compressed without a dictionary.
 	// Configured dictionaries apply to every method whatever this says.
 	Compression Compression `protobuf:"varint,5,opt,name=compression,proto3,enum=trevrpc.Compression" json:"compression,omitempty"`
@@ -151,18 +215,18 @@ func (*MethodOptions) Descriptor() ([]byte, []int) {
 	return file_trevrpc_options_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *MethodOptions) GetUnreliableRequests() bool {
+func (x *MethodOptions) GetRequestDelivery() Delivery {
 	if x != nil {
-		return x.UnreliableRequests
+		return x.RequestDelivery
 	}
-	return false
+	return Delivery_DELIVERY_UNSPECIFIED
 }
 
-func (x *MethodOptions) GetUnreliableResponses() bool {
+func (x *MethodOptions) GetResponseDelivery() Delivery {
 	if x != nil {
-		return x.UnreliableResponses
+		return x.ResponseDelivery
 	}
-	return false
+	return Delivery_DELIVERY_UNSPECIFIED
 }
 
 func (x *MethodOptions) GetCompression() Compression {
@@ -268,17 +332,21 @@ var File_trevrpc_options_proto protoreflect.FileDescriptor
 
 const file_trevrpc_options_proto_rawDesc = "" +
 	"\n" +
-	"\x15trevrpc/options.proto\x12\atrevrpc\x1a google/protobuf/descriptor.proto\"\x81\x02\n" +
-	"\rMethodOptions\x12/\n" +
-	"\x13unreliable_requests\x18\x01 \x01(\bR\x12unreliableRequests\x121\n" +
-	"\x14unreliable_responses\x18\x02 \x01(\bR\x13unreliableResponses\x126\n" +
+	"\x15trevrpc/options.proto\x12\atrevrpc\x1a google/protobuf/descriptor.proto\"\xd2\x02\n" +
+	"\rMethodOptions\x12<\n" +
+	"\x10request_delivery\x18\a \x01(\x0e2\x11.trevrpc.DeliveryR\x0frequestDelivery\x12>\n" +
+	"\x11response_delivery\x18\b \x01(\x0e2\x11.trevrpc.DeliveryR\x10responseDelivery\x126\n" +
 	"\vcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\vcompression\x12-\n" +
-	"\bpriority\x18\x06 \x01(\v2\x11.trevrpc.PriorityR\bpriorityJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x0fcompress_streamR\bcompress\"W\n" +
+	"\bpriority\x18\x06 \x01(\v2\x11.trevrpc.PriorityR\bpriorityJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x13unreliable_requestsR\x14unreliable_responsesR\x0fcompress_streamR\bcompress\"W\n" +
 	"\bPriority\x12\x1d\n" +
 	"\aurgency\x18\x01 \x01(\rH\x00R\aurgency\x88\x01\x01\x12 \n" +
 	"\vincremental\x18\x02 \x01(\bR\vincrementalB\n" +
 	"\n" +
-	"\b_urgency*[\n" +
+	"\b_urgency*U\n" +
+	"\bDelivery\x12\x18\n" +
+	"\x14DELIVERY_UNSPECIFIED\x10\x00\x12\x16\n" +
+	"\x12DELIVERY_DROPPABLE\x10\x01\x12\x17\n" +
+	"\x13DELIVERY_UNRELIABLE\x10\x02*[\n" +
 	"\vCompression\x12\x1b\n" +
 	"\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n" +
@@ -298,24 +366,27 @@ func file_trevrpc_options_proto_rawDescGZIP() []byte {
 	return file_trevrpc_options_proto_rawDescData
 }
 
-var file_trevrpc_options_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_trevrpc_options_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
 var file_trevrpc_options_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_trevrpc_options_proto_goTypes = []any{
-	(Compression)(0),                   // 0: trevrpc.Compression
-	(*MethodOptions)(nil),              // 1: trevrpc.MethodOptions
-	(*Priority)(nil),                   // 2: trevrpc.Priority
-	(*descriptorpb.MethodOptions)(nil), // 3: google.protobuf.MethodOptions
+	(Delivery)(0),                      // 0: trevrpc.Delivery
+	(Compression)(0),                   // 1: trevrpc.Compression
+	(*MethodOptions)(nil),              // 2: trevrpc.MethodOptions
+	(*Priority)(nil),                   // 3: trevrpc.Priority
+	(*descriptorpb.MethodOptions)(nil), // 4: google.protobuf.MethodOptions
 }
 var file_trevrpc_options_proto_depIdxs = []int32{
-	0, // 0: trevrpc.MethodOptions.compression:type_name -> trevrpc.Compression
-	2, // 1: trevrpc.MethodOptions.priority:type_name -> trevrpc.Priority
-	3, // 2: trevrpc.method:extendee -> google.protobuf.MethodOptions
-	1, // 3: trevrpc.method:type_name -> trevrpc.MethodOptions
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	3, // [3:4] is the sub-list for extension type_name
-	2, // [2:3] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	0, // 0: trevrpc.MethodOptions.request_delivery:type_name -> trevrpc.Delivery
+	0, // 1: trevrpc.MethodOptions.response_delivery:type_name -> trevrpc.Delivery
+	1, // 2: trevrpc.MethodOptions.compression:type_name -> trevrpc.Compression
+	3, // 3: trevrpc.MethodOptions.priority:type_name -> trevrpc.Priority
+	4, // 4: trevrpc.method:extendee -> google.protobuf.MethodOptions
+	2, // 5: trevrpc.method:type_name -> trevrpc.MethodOptions
+	6, // [6:6] is the sub-list for method output_type
+	6, // [6:6] is the sub-list for method input_type
+	5, // [5:6] is the sub-list for extension type_name
+	4, // [4:5] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_trevrpc_options_proto_init() }
@@ -329,7 +400,7 @@ func file_trevrpc_options_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeFor[x]().PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_trevrpc_options_proto_rawDesc), len(file_trevrpc_options_proto_rawDesc)),
-			NumEnums:      1,
+			NumEnums:      2,
 			NumMessages:   2,
 			NumExtensions: 1,
 			NumServices:   0,

@@ -28,8 +28,8 @@ use crate::wire::{
     normalize_metadata_key, split_method_path, validate_metadata, validate_method_path,
 };
 use crate::{
-    BoxStream, Code, Error, Metadata, Priority, ResponseEnvelope, ResponseFrame, Result, RpcKind,
-    RpcRequest, Status, Unreliable,
+    BoxStream, Code, Error, Metadata, MethodDelivery, Priority, ResponseEnvelope, ResponseFrame,
+    Result, RpcKind, RpcRequest, Status,
 };
 
 pub use crate::TransportKind;
@@ -66,7 +66,7 @@ enum Route {
 /// Settings of a route beyond its handler.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RouteOptions {
-    unreliable: Unreliable,
+    delivery: MethodDelivery,
     message_types: Option<MessageTypes>,
     compress_stream: CompressStream,
     compress: CompressMessages,
@@ -75,12 +75,12 @@ pub struct RouteOptions {
 }
 
 impl RouteOptions {
-    /// Creates route options with every setting at its default: reliable, without message types
+    /// Creates route options with every setting at its default: reliable delivery, without message types
     /// or stream compression.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            unreliable: Unreliable::NONE,
+            delivery: MethodDelivery::RELIABLE,
             message_types: None,
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
@@ -140,7 +140,7 @@ impl RouteOptions {
     /// directions `directions` sets; see [`CompressStream`]. Generated code passes it for
     /// `COMPRESSION_STREAM`. Directions the route's kind does not stream are ignored.
     ///
-    /// When the requests direction is set, the route streams requests and they are not marked
+    /// When the requests direction is set, the route streams requests and they are not
     /// unreliable, calls get the server's ANSWER at dispatch, before the handler runs, so the
     /// client can start compressing while it streams.
     #[must_use]
@@ -174,23 +174,26 @@ impl RouteOptions {
         self.message_types
     }
 
-    /// Marks directions of the route as unreliable, in addition to any marked already.
+    /// Sets the delivery of the route's streamed messages: for each direction, the less reliable
+    /// of the delivery set already and `delivery`. See "Delivery" in the
+    /// [protocol specification](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#delivery).
     ///
     /// The server sends the messages of a streaming response as datagrams, when the client's
-    /// connection carries them and gave the call a datagram flow, only if `unreliable.responses`
-    /// is set here. It accepts request datagrams on any call with a flow, so `unreliable.requests`
-    /// changes nothing on the server. Flags for a direction the route's kind does not stream are
-    /// ignored.
+    /// connection carries them and gave the call a datagram flow, only if `delivery.responses` is
+    /// [`Delivery::Unreliable`](crate::Delivery::Unreliable). It accepts request datagrams on any
+    /// call with a flow, so `delivery.requests` changes nothing on the server. Droppable
+    /// directions travel on the call's stream for now, without stream compression, and the delivery of a direction the route's
+    /// kind does not stream is ignored.
     #[must_use]
-    pub const fn with_unreliable(mut self, unreliable: Unreliable) -> Self {
-        self.unreliable = self.unreliable.union(unreliable);
+    pub const fn with_delivery(mut self, delivery: MethodDelivery) -> Self {
+        self.delivery = self.delivery.union(delivery);
         self
     }
 
-    /// Returns the directions marked unreliable.
+    /// Returns the delivery of the route's streamed messages.
     #[must_use]
-    pub const fn unreliable(&self) -> Unreliable {
-        self.unreliable
+    pub const fn delivery(&self) -> MethodDelivery {
+        self.delivery
     }
 }
 
@@ -1906,7 +1909,7 @@ impl Server {
     }
 
     /// Registers a streaming route handler like [`Server::route_streaming_with_context`], with
-    /// route options such as which directions are [`Unreliable`].
+    /// route options such as the [`MethodDelivery`] of its messages.
     ///
     /// # Panics
     ///
@@ -1933,12 +1936,12 @@ impl Server {
         );
     }
 
-    /// Returns the directions the streaming route at `path` marks unreliable, or none when there
-    /// is no such route.
-    pub(crate) fn route_unreliable(&self, path: &str) -> Unreliable {
+    /// Returns the delivery of the streaming route at `path`, or reliable when there is no such
+    /// route.
+    pub(crate) fn route_delivery(&self, path: &str) -> MethodDelivery {
         match self.inner.routes.get(path) {
-            Some(Route::Streaming { kind, options, .. }) => options.unreliable().effective(*kind),
-            _ => Unreliable::NONE,
+            Some(Route::Streaming { kind, options, .. }) => options.delivery().effective(*kind),
+            _ => MethodDelivery::RELIABLE,
         }
     }
 
@@ -1968,7 +1971,7 @@ impl Server {
             Some(Route::Streaming { kind, options, .. }) => options
                 .compress_stream()
                 .effective(*kind)
-                .without_unreliable(options.unreliable()),
+                .without_unreliable_or_droppable(options.delivery()),
             _ => CompressStream::NONE,
         }
     }

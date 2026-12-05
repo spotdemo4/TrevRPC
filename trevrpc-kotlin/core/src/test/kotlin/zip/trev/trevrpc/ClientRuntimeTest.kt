@@ -703,7 +703,7 @@ class ClientRuntimeTest {
             val messageAfter =
                 testClient(StaticStreamTransport(datagramCount(1), message("a"), status(Status.ok())))
                     .openServerStreaming("/svc/method", "request", strings, strings)
-            assertStatus(Code.INTERNAL, "response DATAGRAM_COUNT may only be followed by STATUS") { messageAfter.receive() }
+            assertStatus(Code.INTERNAL, "response DATAGRAM_COUNT may only be followed by STREAM_COUNT or STATUS") { messageAfter.receive() }
 
             val headersAfter =
                 testClient(StaticStreamTransport(datagramCount(1), headers(), status(Status.ok())))
@@ -712,6 +712,39 @@ class ClientRuntimeTest {
 
             val twice =
                 testClient(StaticStreamTransport(message("a"), datagramCount(1), datagramCount(1), status(Status.ok())))
+                    .openServerStreaming("/svc/method", "request", strings, strings)
+            assertEquals("a", twice.receive())
+            assertCode(Code.INTERNAL) { twice.receive() }
+        }
+
+    @Test
+    fun `a STREAM_COUNT is dropped between DATAGRAM_COUNT and STATUS and fails anywhere else`() =
+        runTest {
+            val counted =
+                testClient(StaticStreamTransport(headers(), message("a"), streamCount(2), status(Status.ok())))
+                    .openServerStreaming("/svc/method", "request", strings, strings)
+            assertEquals("a", counted.receive())
+            assertNull(counted.receive())
+
+            val both =
+                testClient(StaticStreamTransport(message("a"), datagramCount(1), streamCount(2), status(Status.ok())))
+                    .openServerStreaming("/svc/method", "request", strings, strings)
+            assertEquals("a", both.receive())
+            assertNull(both.receive())
+
+            val messageAfter =
+                testClient(StaticStreamTransport(streamCount(1), message("a"), status(Status.ok())))
+                    .openServerStreaming("/svc/method", "request", strings, strings)
+            assertStatus(Code.INTERNAL, "response STREAM_COUNT may only be followed by STATUS") { messageAfter.receive() }
+
+            val datagramsAfter =
+                testClient(StaticStreamTransport(message("a"), streamCount(1), datagramCount(1), status(Status.ok())))
+                    .openServerStreaming("/svc/method", "request", strings, strings)
+            assertEquals("a", datagramsAfter.receive())
+            assertStatus(Code.INTERNAL, "response STREAM_COUNT may only be followed by STATUS") { datagramsAfter.receive() }
+
+            val twice =
+                testClient(StaticStreamTransport(message("a"), streamCount(1), streamCount(1), status(Status.ok())))
                     .openServerStreaming("/svc/method", "request", strings, strings)
             assertEquals("a", twice.receive())
             assertCode(Code.INTERNAL) { twice.receive() }
@@ -821,6 +854,8 @@ private fun status(status: Status): ResponseFrame = ResponseFrame.Status(status)
 private fun headers(metadata: Metadata = Metadata.EMPTY): ResponseFrame = ResponseFrame.Headers(metadata)
 
 private fun datagramCount(count: Long): ResponseFrame = ResponseFrame.DatagramCount(count)
+
+private fun streamCount(count: Long): ResponseFrame = ResponseFrame.StreamCount(count)
 
 private class LoopbackTransport : RpcTransport {
     override suspend fun openStream(

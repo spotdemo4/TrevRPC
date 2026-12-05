@@ -187,10 +187,12 @@ internal class CallStream(
     /** Where the response is in its grammar. Only the one reader of [receive] touches it. */
     private var position = Position.START
 
-    /** Whether a DATAGRAM_COUNT arrived, which only STATUS may follow. */
-    private var counted = false
+    /** The last count frame to arrive: a DATAGRAM_COUNT allows only STREAM_COUNT or STATUS next, a STREAM_COUNT only STATUS. */
+    private var counted = Counted.NONE
 
-    /** The response grammar is `ANSWER? HEADERS? MESSAGE* DATAGRAM_COUNT? STATUS`. */
+    private enum class Counted { NONE, DATAGRAMS, STREAMS }
+
+    /** The response grammar is `ANSWER? HEADERS? MESSAGE* DATAGRAM_COUNT? STREAM_COUNT? STATUS`. */
     private enum class Position {
         /** Nothing arrived yet. */
         START,
@@ -376,8 +378,8 @@ internal class CallStream(
                     continue
                 }
 
-                // The call has no datagram flow, so there are no datagrams to wait for.
-                is ResponseFrame.DatagramCount -> {
+                // The call has no datagram flow and no message streams, so there is nothing to wait for.
+                is ResponseFrame.DatagramCount, is ResponseFrame.StreamCount -> {
                     continue
                 }
 
@@ -407,12 +409,28 @@ internal class CallStream(
      * the final status it is.
      */
     private fun admit(frame: ResponseFrame) {
-        if (counted && position != Position.ENDED && frame !is ResponseFrame.Status) {
-            throw TrevRpcException(Status.internal("response DATAGRAM_COUNT may only be followed by STATUS"))
+        if (position != Position.ENDED && frame !is ResponseFrame.Status) {
+            when (counted) {
+                Counted.NONE -> {}
+
+                Counted.DATAGRAMS -> {
+                    if (frame !is ResponseFrame.StreamCount) {
+                        throw TrevRpcException(Status.internal("response DATAGRAM_COUNT may only be followed by STREAM_COUNT or STATUS"))
+                    }
+                }
+
+                Counted.STREAMS -> {
+                    throw TrevRpcException(Status.internal("response STREAM_COUNT may only be followed by STATUS"))
+                }
+            }
         }
         when (frame) {
             is ResponseFrame.DatagramCount -> {
-                if (position != Position.ENDED) counted = true
+                if (position != Position.ENDED) counted = Counted.DATAGRAMS
+            }
+
+            is ResponseFrame.StreamCount -> {
+                if (position != Position.ENDED) counted = Counted.STREAMS
             }
 
             is ResponseFrame.Answer -> {

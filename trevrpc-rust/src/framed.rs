@@ -558,15 +558,25 @@ pub struct ResponseReading {
     pub(crate) answer_closed: bool,
     /// Where the response's `DATAGRAM_COUNT` is recorded, for a call that receives datagrams.
     pub(crate) datagrams: Announced,
-    /// The response's `DATAGRAM_COUNT` has arrived, after which only the STATUS may.
+    /// The response's `DATAGRAM_COUNT` has arrived, after which only a `STREAM_COUNT` and the
+    /// STATUS may.
     pub(crate) counted: bool,
+    /// The response's `STREAM_COUNT` has arrived, after which only the STATUS may. The runtime
+    /// does not send message streams yet, so it only checks the frame.
+    pub(crate) streams_counted: bool,
 }
 
 impl ResponseReading {
     /// Notes the first frame of the response that is not an ANSWER. On an optimistic call it
     /// must be the STATUS that settles the call: an accepted call is answered first.
-    fn start(&mut self, is_status: bool) -> Result<()> {
-        if self.counted && !is_status {
+    fn start(&mut self, frame_type: u64) -> Result<()> {
+        let is_status = frame_type == frame_type::STATUS;
+        if self.streams_counted && !is_status {
+            return Err(Error::from(Status::internal(
+                "response stream contained a frame after STREAM_COUNT",
+            )));
+        }
+        if self.counted && !is_status && frame_type != frame_type::STREAM_COUNT {
             return Err(Error::from(Status::internal(
                 "response stream contained a frame after DATAGRAM_COUNT",
             )));
@@ -582,14 +592,24 @@ impl ResponseReading {
         Ok(())
     }
 
-    /// Learns the call's `DATAGRAM_COUNT`, which may be followed only by the STATUS. Like every
-    /// frame but an ANSWER, it closes the ANSWER.
+    /// Learns the call's `DATAGRAM_COUNT`, which may be followed only by a `STREAM_COUNT` and the
+    /// STATUS. Like every frame but an ANSWER, it closes the ANSWER.
     fn datagram_count(&mut self, payload: &[u8]) -> Result<()> {
-        self.start(false)?;
+        self.start(frame_type::DATAGRAM_COUNT)?;
         let count = framing::decode_datagram_count(payload)
             .ok_or_else(|| Error::from(Status::internal(BAD_DATAGRAM_COUNT)))?;
         self.counted = true;
         self.datagrams.set(count);
+        Ok(())
+    }
+
+    /// Checks the call's `STREAM_COUNT`, which may be followed only by the STATUS, and ignores its
+    /// value. Like every frame but an ANSWER, it closes the ANSWER.
+    fn stream_count(&mut self, payload: &[u8]) -> Result<()> {
+        self.start(frame_type::STREAM_COUNT)?;
+        framing::decode_stream_count(payload)
+            .ok_or_else(|| Error::from(Status::internal(BAD_STREAM_COUNT)))?;
+        self.streams_counted = true;
         Ok(())
     }
 
@@ -629,7 +649,8 @@ impl ResponseReading {
 
 /// Decodes a frame received on a response stream, decompressing a `ZSTD_MESSAGE` with the
 /// dictionaries `reading` accepts and a `ZSTD_STREAM_MESSAGE` with its stream state. An ANSWER
-/// and a `DATAGRAM_COUNT` are learned into `reading` and yield `None`.
+/// and a `DATAGRAM_COUNT` are learned into `reading`, and a `STREAM_COUNT` is checked, and they
+/// yield `None`.
 ///
 /// A REQUEST frame has no place on a response stream.
 pub fn decode_response_frame(
@@ -646,7 +667,11 @@ pub fn decode_response_frame(
         reading.datagram_count(&payload)?;
         return Ok(None);
     }
-    reading.start(frame_type == frame_type::STATUS)?;
+    if frame_type == frame_type::STREAM_COUNT {
+        reading.stream_count(&payload)?;
+        return Ok(None);
+    }
+    reading.start(frame_type)?;
     match frame_type {
         frame_type::MESSAGE => Ok(ResponseFrame::Message(payload)),
         frame_type::ZSTD_MESSAGE => inflate(&reading.accept, &payload, max_frame_size)
@@ -695,7 +720,7 @@ pub async fn read_response_frame<R: FrameRead>(
             return Ok(None);
         };
         // A frame that is rejected whatever its payload is not read: a REQUEST, and a
-        // DATAGRAM_COUNT too long to be an integer.
+        // DATAGRAM_COUNT or STREAM_COUNT too long to be an integer.
         let payload = if header.frame_type == frame_type::REQUEST || bad_count_len(&header) {
             Bytes::new()
         } else {
@@ -712,10 +737,16 @@ pub async fn read_response_frame<R: FrameRead>(
 /// The error for a `DATAGRAM_COUNT` payload that is not exactly one variable-length integer.
 const BAD_DATAGRAM_COUNT: &str = "DATAGRAM_COUNT payload is not one variable-length integer";
 
-/// Whether `header` is that of a `DATAGRAM_COUNT` whose payload is longer than any integer, which
-/// no reader needs to read to reject it.
+/// The error for a `STREAM_COUNT` payload that is not exactly one variable-length integer.
+const BAD_STREAM_COUNT: &str = "STREAM_COUNT payload is not one variable-length integer";
+
+/// Whether `header` is that of a `DATAGRAM_COUNT` or `STREAM_COUNT` whose payload is longer than
+/// any integer, which no reader needs to read to reject it.
 const fn bad_count_len(header: &FrameHeader) -> bool {
-    header.frame_type == frame_type::DATAGRAM_COUNT && header.payload_len > varint::MAX_LEN
+    matches!(
+        header.frame_type,
+        frame_type::DATAGRAM_COUNT | frame_type::STREAM_COUNT
+    ) && header.payload_len > varint::MAX_LEN
 }
 
 /// A `ZSTD_STREAM_MESSAGE` in a direction whose receiver did not enable stream compression.
@@ -758,8 +789,9 @@ pub enum RequestFrame {
 /// Reads the next request message after REQUEST on a request stream, skipping unknown frames, or
 /// the clean end of the stream.
 ///
-/// A `DATAGRAM_COUNT` must be followed by the end of the stream and is reported with it. Any other
-/// known frame is a protocol error, rejected before its payload is read. A
+/// A `DATAGRAM_COUNT` and a `STREAM_COUNT`, in that order, must be followed by the end of the
+/// stream, and the `DATAGRAM_COUNT`'s count is reported with it. The `STREAM_COUNT`'s is ignored.
+/// Any other known frame is a protocol error, rejected before its payload is read. A
 /// `ZSTD_MESSAGE` is decompressed with the dictionaries `accept` holds, and a
 /// `ZSTD_STREAM_MESSAGE` with `stream`, the direction's state when the server enabled it.
 pub async fn read_request_frame<R, F>(
@@ -780,10 +812,10 @@ where
         frame_type::MESSAGE => read_payload(recv, header.payload_len)
             .await
             .map(RequestFrame::Message),
-        frame_type::DATAGRAM_COUNT => {
-            read_request_count_and_end(recv, &header, max_frame_size, &mut on_skipped)
+        frame_type::DATAGRAM_COUNT | frame_type::STREAM_COUNT => {
+            read_request_counts_and_end(recv, header, max_frame_size, &mut on_skipped)
                 .await
-                .map(|count| RequestFrame::End(Some(count)))
+                .map(RequestFrame::End)
         }
         frame_type::ZSTD_MESSAGE => {
             let payload = read_payload(recv, header.payload_len).await?;
@@ -813,8 +845,9 @@ where
 /// Reads to the end of a request stream, skipping unknown frames.
 ///
 /// A known frame is a protocol error described by `unexpected`; it is rejected before its payload
-/// is read. A `DATAGRAM_COUNT` is no error, as long as the stream ends after it. It is ignored: a
-/// request stream that has one message has no datagrams to wait for.
+/// is read. A `DATAGRAM_COUNT` and a `STREAM_COUNT` are no error, as long as the stream ends after
+/// them, in that order. They are ignored: a request stream that has one message has no datagrams
+/// or message streams to wait for.
 pub async fn read_request_end<R, F>(
     recv: &mut R,
     max_frame_size: usize,
@@ -826,8 +859,13 @@ where
     F: FnMut(usize) -> Result<()> + Send,
 {
     match next_known_header(recv, max_frame_size, &mut on_skipped).await? {
-        Some(header) if header.frame_type == frame_type::DATAGRAM_COUNT => {
-            read_request_count_and_end(recv, &header, max_frame_size, &mut on_skipped)
+        Some(header)
+            if matches!(
+                header.frame_type,
+                frame_type::DATAGRAM_COUNT | frame_type::STREAM_COUNT
+            ) =>
+        {
+            read_request_counts_and_end(recv, header, max_frame_size, &mut on_skipped)
                 .await
                 .map(|_| ())
         }
@@ -836,30 +874,58 @@ where
     }
 }
 
-/// Reads the payload of the `DATAGRAM_COUNT` frame `header` on a request stream, and requires the
-/// stream to end after it, skipping unknown frames. Returns the count.
-async fn read_request_count_and_end<R, F>(
+/// Reads the counts that end a request stream, from `header`, the `DATAGRAM_COUNT` or
+/// `STREAM_COUNT` frame that starts them, and requires the stream to end after them, skipping
+/// unknown frames. A `STREAM_COUNT` may follow a `DATAGRAM_COUNT`, and nothing may follow it.
+/// Returns the count of the `DATAGRAM_COUNT`, if there was one.
+async fn read_request_counts_and_end<R, F>(
     recv: &mut R,
-    header: &FrameHeader,
+    mut header: FrameHeader,
     max_frame_size: usize,
     on_skipped: &mut F,
-) -> Result<u64>
+) -> Result<Option<u64>>
 where
     R: FrameRead,
     F: FnMut(usize) -> Result<()> + Send,
 {
-    if bad_count_len(header) {
-        return Err(invalid_argument(BAD_DATAGRAM_COUNT));
+    let mut datagrams = None;
+    if header.frame_type == frame_type::DATAGRAM_COUNT {
+        let payload = read_count_payload(recv, &header, BAD_DATAGRAM_COUNT).await?;
+        datagrams = Some(
+            framing::decode_datagram_count(&payload)
+                .ok_or_else(|| invalid_argument(BAD_DATAGRAM_COUNT))?,
+        );
+        match next_known_header(recv, max_frame_size, on_skipped).await? {
+            None => return Ok(datagrams),
+            Some(next) if next.frame_type == frame_type::STREAM_COUNT => header = next,
+            Some(_) => {
+                return Err(invalid_argument(
+                    "request stream contained a frame after DATAGRAM_COUNT",
+                ));
+            }
+        }
     }
-    let payload = read_payload(recv, header.payload_len).await?;
-    let count = framing::decode_datagram_count(&payload)
-        .ok_or_else(|| invalid_argument(BAD_DATAGRAM_COUNT))?;
+    let payload = read_count_payload(recv, &header, BAD_STREAM_COUNT).await?;
+    framing::decode_stream_count(&payload).ok_or_else(|| invalid_argument(BAD_STREAM_COUNT))?;
     match next_known_header(recv, max_frame_size, on_skipped).await? {
         Some(_) => Err(invalid_argument(
-            "request stream contained a frame after DATAGRAM_COUNT",
+            "request stream contained a frame after STREAM_COUNT",
         )),
-        None => Ok(count),
+        None => Ok(datagrams),
     }
+}
+
+/// Reads the payload of the `DATAGRAM_COUNT` or `STREAM_COUNT` frame `header`, which is rejected
+/// with `bad` unread when it is longer than any integer.
+async fn read_count_payload<R: FrameRead>(
+    recv: &mut R,
+    header: &FrameHeader,
+    bad: &'static str,
+) -> Result<Bytes> {
+    if bad_count_len(header) {
+        return Err(invalid_argument(bad));
+    }
+    read_payload(recv, header.payload_len).await
 }
 
 /// Requires the response stream to end after its terminal status, skipping unknown frames.
@@ -1572,6 +1638,12 @@ mod tests {
         frame
     }
 
+    fn stream_count_frame(count: u64) -> Vec<u8> {
+        let mut frame = Vec::new();
+        framing::put_stream_count_frame(&mut frame, count).expect("count should encode");
+        frame
+    }
+
     /// The known frames of `wire`, as type and payload.
     async fn known_frames(wire: Vec<u8>) -> Vec<(u64, Vec<u8>)> {
         let mut recv = Script::new(wire);
@@ -1673,6 +1745,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_stream_may_end_with_a_stream_count_after_its_datagram_count() {
+        let one = || RequestFrame::Message(Bytes::from_static(b"m"));
+        let non_minimal = encode_frame(frame_type::STREAM_COUNT, &[0x40, 0x03], 1024).unwrap();
+        for (wire, expected) in [
+            (
+                [message_frame(b"m"), stream_count_frame(2)].concat(),
+                vec![one(), RequestFrame::End(None)],
+            ),
+            // Its value is ignored, whatever its encoding.
+            (non_minimal.clone(), vec![RequestFrame::End(None)]),
+            (
+                [count_frame(2), stream_count_frame(1)].concat(),
+                vec![RequestFrame::End(Some(2))],
+            ),
+            (
+                [
+                    count_frame(2),
+                    grease(2),
+                    stream_count_frame(300),
+                    grease(0),
+                ]
+                .concat(),
+                vec![RequestFrame::End(Some(2))],
+            ),
+            (
+                [message_frame(b"m"), count_frame(0), non_minimal].concat(),
+                vec![one(), RequestFrame::End(Some(0))],
+            ),
+        ] {
+            assert_eq!(read_request_frames(wire).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_stream_rejects_a_malformed_or_misplaced_stream_count() {
+        let bad = |payload: &[u8]| encode_frame(frame_type::STREAM_COUNT, payload, 1024).unwrap();
+        let after = |frame: Vec<u8>| [stream_count_frame(1), frame].concat();
+        for (name, wire, expected) in [
+            ("empty", bad(&[]), "STREAM_COUNT payload"),
+            ("two integers", bad(&[0x01, 0x01]), "STREAM_COUNT payload"),
+            (
+                "cut inside the integer",
+                bad(&[0x40]),
+                "STREAM_COUNT payload",
+            ),
+            (
+                "too long for an integer",
+                bad(&[0; 9]),
+                "STREAM_COUNT payload",
+            ),
+            (
+                "bytes after a datagram count",
+                [count_frame(1), bad(&[0x41, 0x2c, 0x00])].concat(),
+                "STREAM_COUNT payload",
+            ),
+            (
+                "a second count",
+                after(stream_count_frame(1)),
+                "frame after STREAM_COUNT",
+            ),
+            (
+                "a datagram count",
+                after(count_frame(1)),
+                "frame after STREAM_COUNT",
+            ),
+            (
+                "a message",
+                after(message_frame(b"m")),
+                "frame after STREAM_COUNT",
+            ),
+            (
+                "STATUS",
+                after(status_frame(Status::ok())),
+                "frame after STREAM_COUNT",
+            ),
+            (
+                "a datagram count after both",
+                [count_frame(1), stream_count_frame(1), count_frame(1)].concat(),
+                "frame after STREAM_COUNT",
+            ),
+            (
+                "a message after a datagram count",
+                [count_frame(1), message_frame(b"m")].concat(),
+                "frame after DATAGRAM_COUNT",
+            ),
+        ] {
+            let error = read_request_frames(wire)
+                .await
+                .expect_err("the stream must be rejected");
+            let status = error.into_status();
+            assert_eq!(status.code(), Code::InvalidArgument, "{name}");
+            assert!(status.message().contains(expected), "{name}: {status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_count_too_long_for_an_integer_is_rejected_unread() {
+        let mut wire = vec![frame_type::STREAM_COUNT.try_into().unwrap(), 9];
+        wire.extend([0_u8; 9]);
+        let mut recv = Script::with_read_size(wire, 1);
+        let error = read_request_frame(&mut recv, 1024, &Accept::None, None, |_| Ok(()))
+            .await
+            .expect_err("nine bytes are no integer");
+        assert_eq!(error.into_status().code(), Code::InvalidArgument);
+        assert_eq!(recv.served, 2, "the payload was never read");
+    }
+
+    #[tokio::test]
     async fn a_datagram_count_too_long_for_an_integer_is_rejected_unread() {
         let mut wire = vec![frame_type::DATAGRAM_COUNT.try_into().unwrap(), 9];
         wire.extend([0_u8; 9]);
@@ -1707,6 +1887,53 @@ mod tests {
         }
         let error = read_request_end(
             &mut Script::new(encode_frame(frame_type::DATAGRAM_COUNT, &[], 1024).unwrap()),
+            1024,
+            |_| Ok(()),
+            "extra data",
+        )
+        .await
+        .expect_err("an empty count is malformed");
+        assert_eq!(error.into_status().code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn the_request_end_accepts_a_stream_count_after_the_datagram_count() {
+        for wire in [
+            [grease(1), stream_count_frame(2), grease(1)].concat(),
+            [count_frame(2), stream_count_frame(2)].concat(),
+        ] {
+            read_request_end(&mut Script::new(wire), 1024, |_| Ok(()), "extra data")
+                .await
+                .expect("the counts then the end are no error");
+        }
+
+        for (wire, expected) in [
+            (
+                [stream_count_frame(2), message_frame(b"m")].concat(),
+                "request stream contained a frame after STREAM_COUNT",
+            ),
+            (
+                [stream_count_frame(2), count_frame(2)].concat(),
+                "request stream contained a frame after STREAM_COUNT",
+            ),
+            (
+                [stream_count_frame(2), stream_count_frame(2)].concat(),
+                "request stream contained a frame after STREAM_COUNT",
+            ),
+            (
+                [count_frame(2), count_frame(2), stream_count_frame(2)].concat(),
+                "request stream contained a frame after DATAGRAM_COUNT",
+            ),
+        ] {
+            let error = read_request_end(&mut Script::new(wire), 1024, |_| Ok(()), "extra data")
+                .await
+                .expect_err("a known frame after the counts is an error");
+            let status = error.into_status();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), expected);
+        }
+        let error = read_request_end(
+            &mut Script::new(encode_frame(frame_type::STREAM_COUNT, &[], 1024).unwrap()),
             1024,
             |_| Ok(()),
             "extra data",
@@ -1767,6 +1994,87 @@ mod tests {
 
         // A call that receives no datagrams reads the same frames and records nothing.
         let wire = [count_frame(3), status_frame(Status::ok())].concat();
+        let frames = read_response_frames(wire, &mut ResponseReading::default())
+            .await
+            .unwrap();
+        assert_eq!(frames, [ResponseFrame::Status(Status::ok())]);
+    }
+
+    #[tokio::test]
+    async fn a_response_may_announce_its_message_streams_right_before_its_status() {
+        let ok = status_frame(Status::ok());
+        for wire in [
+            [message_frame(b"m"), stream_count_frame(3), ok.clone()].concat(),
+            // After the datagram count, around unknown frames, in any encoding.
+            [
+                count_frame(2),
+                grease(1),
+                encode_frame(frame_type::STREAM_COUNT, &[0x40, 0x03], 1024).unwrap(),
+                grease(0),
+                ok.clone(),
+            ]
+            .concat(),
+        ] {
+            let frames = read_response_frames(wire, &mut ResponseReading::default())
+                .await
+                .unwrap();
+            // The count is no frame of the response.
+            assert_eq!(frames.last(), Some(&ResponseFrame::Status(Status::ok())));
+            assert!(frames.iter().all(|frame| !matches!(
+                frame,
+                ResponseFrame::Message(message) if message.is_empty()
+            )));
+        }
+
+        let announced = crate::datagram::Expected::default().announced();
+        let mut reading = ResponseReading {
+            datagrams: announced.clone(),
+            ..ResponseReading::default()
+        };
+        let wire = [count_frame(2), stream_count_frame(9), ok].concat();
+        read_response_frames(wire, &mut reading).await.unwrap();
+        assert_eq!(announced.get(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_response_rejects_a_malformed_or_misplaced_stream_count() {
+        let bad = |payload: &[u8]| encode_frame(frame_type::STREAM_COUNT, payload, 1024).unwrap();
+        let after = |frame: Vec<u8>| [stream_count_frame(1), frame].concat();
+        for (name, wire) in [
+            ("empty", bad(&[])),
+            ("two integers", bad(&[0x01, 0x01])),
+            ("cut inside the integer", bad(&[0x80, 0x00])),
+            ("too long for an integer", bad(&[0; 9])),
+            ("a second count", after(stream_count_frame(1))),
+            ("a datagram count", after(count_frame(1))),
+            ("a message", after(message_frame(b"m"))),
+            (
+                "HEADERS",
+                after(encode_frame(frame_type::HEADERS, &[], 1024).unwrap()),
+            ),
+            (
+                "ANSWER",
+                after(encode_frame(frame_type::ANSWER, &[], 1024).unwrap()),
+            ),
+            (
+                "a message after both",
+                [count_frame(1), stream_count_frame(1), message_frame(b"m")].concat(),
+            ),
+            (
+                "a datagram count after both",
+                [count_frame(1), stream_count_frame(1), count_frame(1)].concat(),
+            ),
+        ] {
+            let error = read_response_frames(wire, &mut ResponseReading::default())
+                .await
+                .expect_err("the stream must be rejected");
+            assert_eq!(error.into_status().code(), Code::Internal, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_may_end_with_a_stream_count_alone() {
+        let wire = [stream_count_frame(1), status_frame(Status::ok())].concat();
         let frames = read_response_frames(wire, &mut ResponseReading::default())
             .await
             .unwrap();
@@ -1846,7 +2154,8 @@ mod tests {
 
     /// The frames a request writer wrote, and how many datagrams its transport took.
     async fn write_datagram_request(room: usize, messages: usize) -> (Vec<(u64, Vec<u8>)>, usize) {
-        use crate::datagram::{Demux, Unreliable};
+        use crate::MethodDelivery;
+        use crate::datagram::Demux;
         use crate::test_io::Datagrams;
 
         // A datagram of seven bytes holds the flow ID and one four-byte message.
@@ -1855,7 +2164,7 @@ mod tests {
         let flow = demux
             .open_client_flow(
                 crate::RpcKind::ClientStreaming,
-                Unreliable::REQUESTS,
+                MethodDelivery::UNRELIABLE_REQUESTS,
                 Accept::None,
             )
             .expect("the call gets a flow");

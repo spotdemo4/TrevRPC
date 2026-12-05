@@ -23,33 +23,85 @@ import (
 // sink of its flow, sends datagrams on one goroutine, allocates the flows of a
 // client and, on a server, holds the datagrams that overtake their REQUEST.
 
-// Unreliable marks the directions of a streaming method whose messages may
-// travel as datagrams: they can be lost or reordered, but are never duplicated
-// or corrupted. Generated code passes the method's schema option, and
-// hand-written code can pass it to WithUnreliable (clients) and RouteUnreliable
-// (servers).
+// Delivery is how the messages of a streamed direction travel; see
+// [Delivery] in the protocol specification. Generated code passes the method's
+// schema option, and hand-written code can pass a MethodDelivery to WithDelivery
+// (clients) and RouteDelivery (servers).
+//
+// [Delivery]: https://trev.zip/llc/TrevRPC/src/branch/main/wiki/Protocol-and-Wire-Format.md#delivery
+type Delivery int32
+
+const (
+	// DeliveryReliable sends the messages in order on the call's stream. It is
+	// the zero value, and what every value that is not defined here means.
+	DeliveryReliable Delivery = 0
+	// DeliveryDroppable lets each message travel on a unidirectional stream of
+	// its own, which the sender can abandon once the message has gone stale.
+	// This runtime does not do so yet: the messages stay on the call's stream
+	// until message streams land. They are not stream-compressed, though, as
+	// those of an unreliable direction are not; per-message compression still
+	// applies.
+	DeliveryDroppable Delivery = 1
+	// DeliveryUnreliable lets each message travel as a datagram when it fits:
+	// messages can be lost or reordered, but are never duplicated or corrupted.
+	// Datagrams are used only on native QUIC and WebTransport; on every other
+	// transport the messages stay on the stream.
+	DeliveryUnreliable Delivery = 2
+)
+
+// MethodDelivery is the Delivery of each direction of a method.
 //
 // Requests applies to client-streaming and bidirectional methods and Responses
-// to server-streaming and bidirectional ones; a flag for a direction that does
-// not stream has no effect. Datagrams are used only on native QUIC and
-// WebTransport; on every other transport the messages stay on the stream.
-type Unreliable struct {
-	// Requests sends the request messages as datagrams. Servers ignore it: they
+// to server-streaming and bidirectional ones; a value for a direction that does
+// not stream has no effect.
+type MethodDelivery struct {
+	// Requests is how the request messages travel. Servers ignore it: they
 	// always accept request datagrams on a call that has a flow.
-	Requests bool
-	// Responses sends the response messages as datagrams. On a client it only
-	// opens the call's flow, which lets the server send datagrams; clients
-	// accept response datagrams on every call that has a flow.
-	Responses bool
+	Requests Delivery
+	// Responses is how the response messages travel. On a client it only opens
+	// the call's flow when it is unreliable, which lets the server send
+	// datagrams; clients accept response datagrams on every call that has a
+	// flow.
+	Responses Delivery
 }
 
-// effective returns the flags that apply to a call of kind.
-func (u Unreliable) effective(kind RPCKind) Unreliable {
-	return Unreliable{Requests: u.Requests && kind.streamsRequests(), Responses: u.Responses && kind.streamsResponses()}
+// effective returns the delivery that applies to a call of kind: a direction
+// that does not stream, or has a value that is not defined, is reliable.
+func (d MethodDelivery) effective(kind RPCKind) MethodDelivery {
+	return MethodDelivery{Requests: d.Requests.effective(kind.streamsRequests()), Responses: d.Responses.effective(kind.streamsResponses())}
 }
 
-// any reports whether either direction is marked.
-func (u Unreliable) any() bool { return u.Requests || u.Responses }
+// effective returns d, or DeliveryReliable if the direction does not stream or
+// d is not a defined value.
+func (d Delivery) effective(streams bool) Delivery {
+	if !streams || d < DeliveryReliable || d > DeliveryUnreliable {
+		return DeliveryReliable
+	}
+	return d
+}
+
+// unreliableRequests reports whether the request messages may be datagrams.
+func (d MethodDelivery) unreliableRequests() bool { return d.Requests == DeliveryUnreliable }
+
+// unreliableResponses reports whether the response messages may be datagrams.
+func (d MethodDelivery) unreliableResponses() bool { return d.Responses == DeliveryUnreliable }
+
+// requestsMayStreamCompress reports whether the request messages may be
+// stream-compressed. Those of a droppable or unreliable direction may travel
+// on message streams or in datagrams, which cannot carry ZSTD_STREAM_MESSAGE
+// frames (they would need the order of the call's stream), so they are only
+// compressed per message.
+func (d MethodDelivery) requestsMayStreamCompress() bool { return d.Requests == DeliveryReliable }
+
+// responsesMayStreamCompress is requestsMayStreamCompress for the response
+// messages.
+func (d MethodDelivery) responsesMayStreamCompress() bool { return d.Responses == DeliveryReliable }
+
+// anyUnreliable reports whether either direction may use datagrams, which is
+// what gives a call a flow.
+func (d MethodDelivery) anyUnreliable() bool {
+	return d.unreliableRequests() || d.unreliableResponses()
+}
 
 // streamsRequests reports whether the request of k is a stream.
 func (k RPCKind) streamsRequests() bool {
@@ -61,20 +113,22 @@ func (k RPCKind) streamsResponses() bool {
 	return k == RPCKindServerStreaming || k == RPCKindBidirectionalStreaming
 }
 
-// WithUnreliable lets the messages of the directions u marks travel as
-// datagrams when the connection supports them. The call then also accepts the
-// server's datagram messages whichever directions are marked. Generated
-// clients pass the method's schema option; the option applies only to
-// streaming directions.
-func WithUnreliable(u Unreliable) CallOption {
+// WithDelivery sets how the messages of the call's streamed directions travel;
+// see [Delivery]. Messages of a direction that is DeliveryUnreliable travel as
+// datagrams when the connection supports them, and the call then also accepts
+// the server's datagram messages whichever directions are unreliable.
+// The messages of a DeliveryDroppable direction stay on the call's stream until
+// message streams land, but are not stream-compressed. Generated clients pass
+// the method's schema option; the option applies only to streaming directions.
+func WithDelivery(d MethodDelivery) CallOption {
 	return func(config *callConfig) {
-		config.unreliable = u
+		config.delivery = d
 	}
 }
 
 // routeConfig holds the resolved options of one registered route.
 type routeConfig struct {
-	unreliable        Unreliable
+	delivery          MethodDelivery
 	streamCompression StreamCompression
 	plainCompression  PlainCompression
 	priority          *callPriority
@@ -84,13 +138,16 @@ type routeConfig struct {
 // RouteOption customizes a route registered with Register*.
 type RouteOption func(*routeConfig)
 
-// RouteUnreliable lets the handler's response messages travel as datagrams on
-// calls that have a datagram flow, if u.Responses is set. Servers accept
-// request datagrams on every call that has a flow, so u.Requests has no
-// effect. Generated registration passes the method's schema option.
-func RouteUnreliable(u Unreliable) RouteOption {
+// RouteDelivery sets how the handler's messages travel; see [Delivery]. The
+// response messages travel as datagrams on calls that have a datagram flow if
+// d.Responses is DeliveryUnreliable. Servers accept request datagrams on every
+// call that has a flow, so d.Requests has no effect on datagrams. The messages
+// of a DeliveryDroppable direction stay on the call's stream until message
+// streams land, but are not stream-compressed. Generated registration passes the
+// method's schema option.
+func RouteDelivery(d MethodDelivery) RouteOption {
 	return func(config *routeConfig) {
-		config.unreliable = u
+		config.delivery = d
 	}
 }
 

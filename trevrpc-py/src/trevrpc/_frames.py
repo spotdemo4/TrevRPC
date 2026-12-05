@@ -17,6 +17,7 @@ class FrameType(IntEnum):
     ZSTD_STREAM_MESSAGE = 0x05
     ANSWER = 0x06
     DATAGRAM_COUNT = 0x07
+    STREAM_COUNT = 0x08
 
 
 KNOWN_TYPES = frozenset(FrameType)

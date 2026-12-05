@@ -638,10 +638,10 @@ func writeFile(t *testing.T, path string, content string) {
 	}
 }
 
-// unreliableRequest returns a request with one method per shape, each marked
+// deliveryRequest returns a request with one method per shape, each marked
 // with the given options (nil for none), as protoc would send it: the options
 // travel as serialized bytes.
-func unreliableRequest(t *testing.T, goPackage string, methods ...unreliableMethod) *plugin.CodeGeneratorRequest {
+func deliveryRequest(t *testing.T, goPackage string, methods ...deliveryMethod) *plugin.CodeGeneratorRequest {
 	t.Helper()
 	var descriptors []*descriptor.MethodDescriptorProto
 	for _, method := range methods {
@@ -699,14 +699,19 @@ func unreliableRequest(t *testing.T, goPackage string, methods ...unreliableMeth
 const (
 	message = trevrpcpb.Compression_COMPRESSION_MESSAGE
 	stream  = trevrpcpb.Compression_COMPRESSION_STREAM
+
+	droppable  = trevrpcpb.Delivery_DELIVERY_DROPPABLE
+	unreliable = trevrpcpb.Delivery_DELIVERY_UNRELIABLE
+	// unknownDelivery is a value of Delivery that a later version may define.
+	unknownDelivery = trevrpcpb.Delivery(99)
 )
 
-type unreliableMethod struct {
+type deliveryMethod struct {
 	name                             string
 	clientStreaming, serverStreaming bool
 	// requests, responses and compression are the options; none set means
 	// no option.
-	requests, responses bool
+	requests, responses trevrpcpb.Delivery
 	compression         trevrpcpb.Compression
 	// input is the request message type, HelloRequest when empty.
 	input string
@@ -714,23 +719,23 @@ type unreliableMethod struct {
 	priority *trevrpcpb.Priority
 }
 
-func (m unreliableMethod) options(t *testing.T) *descriptor.MethodOptions {
+func (m deliveryMethod) options(t *testing.T) *descriptor.MethodOptions {
 	t.Helper()
-	if !m.requests && !m.responses && m.compression == trevrpcpb.Compression_COMPRESSION_UNSPECIFIED && m.priority == nil {
+	if m.requests == 0 && m.responses == 0 && m.compression == trevrpcpb.Compression_COMPRESSION_UNSPECIFIED && m.priority == nil {
 		return nil
 	}
 	options := &descriptor.MethodOptions{}
-	proto.SetExtension(options, trevrpcpb.E_Method, &trevrpcpb.MethodOptions{UnreliableRequests: m.requests, UnreliableResponses: m.responses, Compression: m.compression, Priority: m.priority})
+	proto.SetExtension(options, trevrpcpb.E_Method, &trevrpcpb.MethodOptions{RequestDelivery: m.requests, ResponseDelivery: m.responses, Compression: m.compression, Priority: m.priority})
 	return options
 }
 
 func TestGeneratorEmitsStreamCompressionOptions(t *testing.T) {
-	request := unreliableRequest(t, "example.test/hello/v1;hellov1",
-		unreliableMethod{name: "Bidi", clientStreaming: true, serverStreaming: true, compression: stream},
-		unreliableMethod{name: "Upload", clientStreaming: true, compression: stream},
-		unreliableMethod{name: "Download", serverStreaming: true, compression: stream, responses: true},
-		unreliableMethod{name: "Leaky", clientStreaming: true, serverStreaming: true, compression: stream, input: "Secret"},
-		unreliableMethod{name: "SecretUpload", clientStreaming: true, compression: stream, input: "Secret"},
+	request := deliveryRequest(t, "example.test/hello/v1;hellov1",
+		deliveryMethod{name: "Bidi", clientStreaming: true, serverStreaming: true, compression: stream},
+		deliveryMethod{name: "Upload", clientStreaming: true, compression: stream},
+		deliveryMethod{name: "Download", serverStreaming: true, compression: stream, responses: unreliable},
+		deliveryMethod{name: "Leaky", clientStreaming: true, serverStreaming: true, compression: stream, input: "Secret"},
+		deliveryMethod{name: "SecretUpload", clientStreaming: true, compression: stream, input: "Secret"},
 	)
 	response := generate(request)
 	if response.GetError() != "" {
@@ -744,11 +749,11 @@ func TestGeneratorEmitsStreamCompressionOptions(t *testing.T) {
 	for _, want := range []string{
 		"c.mergedCallOptions(options, trevrpc_go.WithStreamCompression(trevrpc_go.StreamCompression{Requests: true, Responses: true}), trevrpc_go.WithPlainCompression(" + plainBoth + "))...)",
 		"c.mergedCallOptions(options, trevrpc_go.WithStreamCompression(trevrpc_go.StreamCompression{Requests: true, Responses: false}), trevrpc_go.WithPlainCompression(" + plainBoth + "))...)",
-		"c.mergedCallOptions(options, trevrpc_go.WithUnreliable(trevrpc_go.Unreliable{Requests: false, Responses: true}), trevrpc_go.WithStreamCompression(trevrpc_go.StreamCompression{Requests: false, Responses: true}), trevrpc_go.WithPlainCompression(" + plainBoth + "))...)",
+		"c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryReliable, Responses: trevrpc_go.DeliveryUnreliable}), trevrpc_go.WithStreamCompression(trevrpc_go.StreamCompression{Requests: false, Responses: true}), trevrpc_go.WithPlainCompression(" + plainBoth + "))...)",
 		// A request type with a redacted field keeps its direction out.
 		"c.mergedCallOptions(options, trevrpc_go.WithStreamCompression(trevrpc_go.StreamCompression{Requests: false, Responses: true}), trevrpc_go.WithPlainCompression(" + plainResponses + "))...)",
 		"implementation.Bidi, trevrpc_go.RouteStreamCompression(trevrpc_go.StreamCompression{Requests: true, Responses: true}), trevrpc_go.RoutePlainCompression(" + plainBoth + "), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Bidi\")))",
-		"implementation.Download, trevrpc_go.RouteUnreliable(trevrpc_go.Unreliable{Requests: false, Responses: true}), trevrpc_go.RouteStreamCompression(trevrpc_go.StreamCompression{Requests: false, Responses: true}), trevrpc_go.RoutePlainCompression(" + plainBoth + "), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Download\")))",
+		"implementation.Download, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryReliable, Responses: trevrpc_go.DeliveryUnreliable}), trevrpc_go.RouteStreamCompression(trevrpc_go.StreamCompression{Requests: false, Responses: true}), trevrpc_go.RoutePlainCompression(" + plainBoth + "), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Download\")))",
 		"implementation.Leaky, trevrpc_go.RouteStreamCompression(trevrpc_go.StreamCompression{Requests: false, Responses: true}), trevrpc_go.RoutePlainCompression(" + plainResponses + "), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Leaky\")))",
 		// Only the unredacted response is left for a client-streaming method
 		// of a redacted request type.
@@ -764,10 +769,10 @@ func TestGeneratorEmitsStreamCompressionOptions(t *testing.T) {
 }
 
 func TestGeneratorEmitsPlainCompressionOptions(t *testing.T) {
-	request := unreliableRequest(t, "example.test/hello/v1;hellov1",
-		unreliableMethod{name: "Call", compression: message},
-		unreliableMethod{name: "SecretCall", compression: message, input: "Secret"},
-		unreliableMethod{name: "Bare"},
+	request := deliveryRequest(t, "example.test/hello/v1;hellov1",
+		deliveryMethod{name: "Call", compression: message},
+		deliveryMethod{name: "SecretCall", compression: message, input: "Secret"},
+		deliveryMethod{name: "Bare"},
 	)
 	response := generate(request)
 	if response.GetError() != "" {
@@ -788,11 +793,11 @@ func TestGeneratorEmitsPlainCompressionOptions(t *testing.T) {
 }
 
 func TestGeneratorEmitsPriorityOptions(t *testing.T) {
-	request := unreliableRequest(t, "example.test/hello/v1;hellov1",
-		unreliableMethod{name: "Bulk", clientStreaming: true, priority: &trevrpcpb.Priority{Urgency: proto.Uint32(6)}},
-		unreliableMethod{name: "Urgent", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(0), Incremental: true}},
-		unreliableMethod{name: "Feed", serverStreaming: true, priority: &trevrpcpb.Priority{Incremental: true}},
-		unreliableMethod{name: "Bare"},
+	request := deliveryRequest(t, "example.test/hello/v1;hellov1",
+		deliveryMethod{name: "Bulk", clientStreaming: true, priority: &trevrpcpb.Priority{Urgency: proto.Uint32(6)}},
+		deliveryMethod{name: "Urgent", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(0), Incremental: true}},
+		deliveryMethod{name: "Feed", serverStreaming: true, priority: &trevrpcpb.Priority{Incremental: true}},
+		deliveryMethod{name: "Bare"},
 	)
 	response := generate(request)
 	if response.GetError() != "" {
@@ -817,32 +822,37 @@ func TestGeneratorEmitsPriorityOptions(t *testing.T) {
 }
 
 func TestGeneratorRejectsUrgencyAboveSeven(t *testing.T) {
-	response := generate(unreliableRequest(t, "example.test/hello/v1;hellov1", unreliableMethod{name: "Call", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(8)}}))
+	response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(8)}}))
 	if want := "hello.v1.Greeter.Call: priority urgency 8 is above 7"; response.GetError() != want {
 		t.Fatalf("error = %q, want %q", response.GetError(), want)
 	}
 }
 
 func TestGeneratorRejectsStreamCompressionOnUnaryMethods(t *testing.T) {
-	response := generate(unreliableRequest(t, "example.test/hello/v1;hellov1", unreliableMethod{name: "Call", compression: stream}))
+	response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", compression: stream}))
 	if want := "hello.v1.Greeter.Call: COMPRESSION_STREAM requires a streaming method"; response.GetError() != want {
 		t.Fatalf("error = %q, want %q", response.GetError(), want)
 	}
 }
 
 func TestGeneratorRejectsUnknownCompression(t *testing.T) {
-	response := generate(unreliableRequest(t, "example.test/hello/v1;hellov1", unreliableMethod{name: "Call", compression: 7}))
+	response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", compression: 7}))
 	if want := "hello.v1.Greeter.Call: unknown compression 7"; response.GetError() != want {
 		t.Fatalf("error = %q, want %q", response.GetError(), want)
 	}
 }
 
-func TestGeneratorEmitsUnreliableOptions(t *testing.T) {
-	request := unreliableRequest(t, "example.test/hello/v1;hellov1",
-		unreliableMethod{name: "Plain", clientStreaming: true, serverStreaming: true},
-		unreliableMethod{name: "Bidi", clientStreaming: true, serverStreaming: true, requests: true, responses: true},
-		unreliableMethod{name: "Upload", clientStreaming: true, requests: true},
-		unreliableMethod{name: "Download", serverStreaming: true, responses: true},
+func TestGeneratorEmitsDeliveryOptions(t *testing.T) {
+	request := deliveryRequest(t, "example.test/hello/v1;hellov1",
+		deliveryMethod{name: "Plain", clientStreaming: true, serverStreaming: true},
+		deliveryMethod{name: "Bidi", clientStreaming: true, serverStreaming: true, requests: unreliable, responses: unreliable},
+		deliveryMethod{name: "Upload", clientStreaming: true, requests: unreliable},
+		deliveryMethod{name: "Download", serverStreaming: true, responses: unreliable},
+		deliveryMethod{name: "Watch", serverStreaming: true, responses: droppable},
+		deliveryMethod{name: "Mixed", clientStreaming: true, serverStreaming: true, requests: droppable, responses: unreliable},
+		// A value the generator does not know is reliable, even on a direction
+		// that does not stream.
+		deliveryMethod{name: "Future", clientStreaming: true, requests: unknownDelivery, responses: unknownDelivery},
 	)
 	response := generate(request)
 	if response.GetError() != "" {
@@ -850,40 +860,51 @@ func TestGeneratorEmitsUnreliableOptions(t *testing.T) {
 	}
 	content := response.File[0].GetContent()
 	for _, want := range []string{
-		"c.mergedCallOptions(options, trevrpc_go.WithUnreliable(trevrpc_go.Unreliable{Requests: true, Responses: true}))...)",
-		"c.mergedCallOptions(options, trevrpc_go.WithUnreliable(trevrpc_go.Unreliable{Requests: true, Responses: false}))...)",
-		"c.mergedCallOptions(options, trevrpc_go.WithUnreliable(trevrpc_go.Unreliable{Requests: false, Responses: true}))...)",
-		"implementation.Bidi, trevrpc_go.RouteUnreliable(trevrpc_go.Unreliable{Requests: true, Responses: true}), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Bidi\")))",
-		"implementation.Upload, trevrpc_go.RouteUnreliable(trevrpc_go.Unreliable{Requests: true, Responses: false}), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Upload\")))",
-		"implementation.Download, trevrpc_go.RouteUnreliable(trevrpc_go.Unreliable{Requests: false, Responses: true}), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Download\")))",
+		"c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryUnreliable, Responses: trevrpc_go.DeliveryUnreliable}))...)",
+		"c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryUnreliable, Responses: trevrpc_go.DeliveryReliable}))...)",
+		"c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryReliable, Responses: trevrpc_go.DeliveryUnreliable}))...)",
+		"c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryReliable, Responses: trevrpc_go.DeliveryDroppable}))...)",
+		"c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryDroppable, Responses: trevrpc_go.DeliveryUnreliable}))...)",
+		"implementation.Bidi, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryUnreliable, Responses: trevrpc_go.DeliveryUnreliable}), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Bidi\")))",
+		"implementation.Upload, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryUnreliable, Responses: trevrpc_go.DeliveryReliable}), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Upload\")))",
+		"implementation.Download, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryReliable, Responses: trevrpc_go.DeliveryUnreliable}), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Download\")))",
+		"implementation.Watch, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryReliable, Responses: trevrpc_go.DeliveryDroppable}), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Watch\")))",
 		"c.mergedCallOptions(options)...)",
 		"implementation.Plain, trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Plain\")))",
+		"implementation.Future, trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Future\")))",
 	} {
 		if !strings.Contains(content, want) {
 			t.Errorf("generated content missing %q:\n%s", want, content)
 		}
 	}
-	if got := strings.Count(content, "WithUnreliable("); got != 3 {
-		t.Errorf("generated %d WithUnreliable options, want 3 (unmarked methods get none):\n%s", got, content)
+	if got := strings.Count(content, "WithDelivery("); got != 5 {
+		t.Errorf("generated %d WithDelivery options, want 5 (reliable methods get none):\n%s", got, content)
 	}
 	if _, err := parser.ParseFile(token.NewFileSet(), "greeter.trevrpc.go", content, parser.AllErrors); err != nil {
 		t.Fatalf("generated Go is not syntactically valid: %v\n%s", err, content)
 	}
 }
 
-func TestGeneratorRejectsUnreliableDirectionsThatDoNotStream(t *testing.T) {
+func TestGeneratorRejectsDeliveryDirectionsThatDoNotStream(t *testing.T) {
+	const (
+		requestsError  = "request_delivery requires a client-streaming or bidirectional method"
+		responsesError = "response_delivery requires a server-streaming or bidirectional method"
+	)
 	for _, tt := range []struct {
 		name   string
-		method unreliableMethod
+		method deliveryMethod
 		want   string
 	}{
-		{"unary requests", unreliableMethod{name: "Call", requests: true}, "hello.v1.Greeter.Call: unreliable_requests requires a client-streaming or bidirectional method"},
-		{"unary responses", unreliableMethod{name: "Call", responses: true}, "hello.v1.Greeter.Call: unreliable_responses requires a server-streaming or bidirectional method"},
-		{"server-streaming requests", unreliableMethod{name: "Watch", serverStreaming: true, requests: true}, "hello.v1.Greeter.Watch: unreliable_requests requires a client-streaming or bidirectional method"},
-		{"client-streaming responses", unreliableMethod{name: "Upload", clientStreaming: true, responses: true}, "hello.v1.Greeter.Upload: unreliable_responses requires a server-streaming or bidirectional method"},
+		{"unary requests", deliveryMethod{name: "Call", requests: unreliable}, "hello.v1.Greeter.Call: " + requestsError},
+		{"unary responses", deliveryMethod{name: "Call", responses: unreliable}, "hello.v1.Greeter.Call: " + responsesError},
+		{"server-streaming requests", deliveryMethod{name: "Watch", serverStreaming: true, requests: unreliable}, "hello.v1.Greeter.Watch: " + requestsError},
+		{"client-streaming responses", deliveryMethod{name: "Upload", clientStreaming: true, responses: unreliable}, "hello.v1.Greeter.Upload: " + responsesError},
+		{"unary droppable requests", deliveryMethod{name: "Call", requests: droppable}, "hello.v1.Greeter.Call: " + requestsError},
+		{"server-streaming droppable requests", deliveryMethod{name: "Watch", serverStreaming: true, requests: droppable}, "hello.v1.Greeter.Watch: " + requestsError},
+		{"client-streaming droppable responses", deliveryMethod{name: "Upload", clientStreaming: true, responses: droppable}, "hello.v1.Greeter.Upload: " + responsesError},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			response := generate(unreliableRequest(t, "example.test/hello/v1;hellov1", tt.method))
+			response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", tt.method))
 			if response.GetError() != tt.want {
 				t.Fatalf("error = %q, want %q", response.GetError(), tt.want)
 			}
@@ -891,12 +912,12 @@ func TestGeneratorRejectsUnreliableDirectionsThatDoNotStream(t *testing.T) {
 	}
 }
 
-func TestGeneratedUnreliableOptionsCompile(t *testing.T) {
+func TestGeneratedDeliveryOptionsCompile(t *testing.T) {
 	runtimeRoot, root, relativeRoot, importPrefix := newInModuleFixture(t)
-	request := unreliableRequest(t, importPrefix+"/hello/v1;hellov1",
-		unreliableMethod{name: "Bidi", clientStreaming: true, serverStreaming: true, requests: true, responses: true, compression: stream},
-		unreliableMethod{name: "Upload", clientStreaming: true, requests: true, priority: &trevrpcpb.Priority{Urgency: proto.Uint32(6)}},
-		unreliableMethod{name: "Download", serverStreaming: true, responses: true, compression: stream},
+	request := deliveryRequest(t, importPrefix+"/hello/v1;hellov1",
+		deliveryMethod{name: "Bidi", clientStreaming: true, serverStreaming: true, requests: unreliable, responses: unreliable, compression: stream},
+		deliveryMethod{name: "Upload", clientStreaming: true, requests: unreliable, priority: &trevrpcpb.Priority{Urgency: proto.Uint32(6)}},
+		deliveryMethod{name: "Download", serverStreaming: true, responses: unreliable, compression: stream},
 	)
 	response := generate(request)
 	if response.GetError() != "" {

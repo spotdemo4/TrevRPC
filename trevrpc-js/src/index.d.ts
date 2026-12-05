@@ -255,8 +255,8 @@ export interface StreamCompressionBudget {
 
 /**
  * Anything that opens a bidirectional byte stream per call, such as a Channel or WebTransport.
- * Calls to methods that mark a direction unreliable use the `datagrams` of the session that opens
- * their stream, when it has them.
+ * Calls to methods that mark a direction `DELIVERY_UNRELIABLE` use the `datagrams` of the session
+ * that opens their stream, when it has them.
  */
 export interface Transport {
   createBidirectionalStream(): Promise<TransportStream>;
@@ -365,9 +365,12 @@ export interface ClientStreamingCall<TRequest, TResponse> {
 }
 
 /**
- * On a method whose `trevrpc.method` option marks a direction unreliable (`unreliable_requests` or
- * `unreliable_responses`), a call on a session with datagrams may send its request messages, and
- * receive its response messages, as datagrams: they can be lost or reordered, never duplicated.
+ * On a method whose `trevrpc.method` option marks a direction `DELIVERY_UNRELIABLE`
+ * (`request_delivery` or `response_delivery`; see "Delivery" in the wiki's Protocol and Wire
+ * Format), a call on a session with datagrams may send its request messages, and receive its
+ * response messages, as datagrams: they can be lost or reordered, never duplicated. A direction
+ * marked `DELIVERY_DROPPABLE` still travels on the call's stream: this client does not use message
+ * streams yet.
  * Response datagrams are delivered after the response headers, merged with the stream's messages
  * in arrival order, and dropped when the call's queue is full (32 messages or 1 MiB) or the call
  * has ended. Without datagrams, such as over WebSocket, everything stays on the stream.
@@ -497,8 +500,8 @@ export type Client<S extends DescService> = {
 /**
  * Creates a client for `service`, a service descriptor that protoc-gen-es generates (such as
  * `GreeterService` from `greeter_pb.js`). The `trevrpc.method` option of each method decides
- * what its calls send as datagrams and compress; one the method's kind cannot use throws
- * InvalidArgument. Calls run the transport's interceptors, then those of `options.interceptors`,
+ * how its messages are delivered (`request_delivery`, `response_delivery`) and what its calls
+ * compress; one the method's kind cannot use throws InvalidArgument. Calls run the transport's interceptors, then those of `options.interceptors`,
  * `options.validator` checks the request messages they send, and `options.codecs` encode and
  * decode the messages of their types.
  */

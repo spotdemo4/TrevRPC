@@ -19,6 +19,19 @@ pub type Compression {
   StreamCompression
 }
 
+/// How a streaming direction's messages travel, as the method's
+/// `trevrpc.method` options say: in order on the call's stream, each on a
+/// unidirectional stream of its own, or in a datagram when it fits. A
+/// `Droppable` or `Unreliable` direction is never stream-compressed; its
+/// messages compress one by one. Only `Unreliable` uses datagrams for now:
+/// `Droppable` otherwise behaves as `Reliable`. A setting for a direction
+/// that does not stream has no effect.
+pub type Delivery {
+  Reliable
+  Droppable
+  Unreliable
+}
+
 /// How a call ranks against the other calls on its connection, with the
 /// meaning of RFC 9218's urgency and incremental parameters. Urgency runs
 /// from 0, most urgent, to 7, least urgent; values outside that count as the
@@ -46,10 +59,9 @@ pub type Method(request, response) {
     response_type: String,
     request_compression: Compression,
     response_compression: Compression,
-    /// Whether the requests and responses of a streaming direction may
-    /// travel as datagrams.
-    unreliable_requests: Bool,
-    unreliable_responses: Bool,
+    /// How the requests and responses of a streaming direction travel.
+    request_delivery: Delivery,
+    response_delivery: Delivery,
     /// The default priority of the method's calls, which a call's own
     /// overrides, and of its responses, for calls whose request carries none.
     priority: Option(Priority),
@@ -67,8 +79,8 @@ pub fn raw(path: String) -> Method(BitArray, BitArray) {
     response_type: "",
     request_compression: NoCompression,
     response_compression: NoCompression,
-    unreliable_requests: False,
-    unreliable_responses: False,
+    request_delivery: Reliable,
+    response_delivery: Reliable,
     priority: None,
   )
 }

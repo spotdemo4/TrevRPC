@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 _DESC = file_desc(
-    b'\n\x10unreliable.proto\x12\x12trevrpc.interop.v1\x1a\rinterop.proto\x1a\x15trevrpc/options.proto2i\n\x0eUnreliableEcho\x12W\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse"\x08\xba\xb8\x1c\x04\x08\x01\x10\x01(\x010\x01b\x06proto3',
+    b'\n\x10unreliable.proto\x12\x12trevrpc.interop.v1\x1a\rinterop.proto\x1a\x15trevrpc/options.proto2i\n\x0eUnreliableEcho\x12W\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse"\x08\xba\xb8\x1c\x048\x02@\x02(\x010\x01b\x06proto3',
     [
         interop_pb.desc(),
         options_pb.desc(),

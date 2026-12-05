@@ -1,7 +1,7 @@
 //! Unreliable messages in datagrams: the codec, the per-connection demultiplexer, and the
 //! per-call flows and streams built on it.
 //!
-//! A method can mark its streamed requests, its streamed responses, or both as [`Unreliable`].
+//! A method can set the delivery of its streamed requests, its streamed responses, or both to [`crate::Delivery::Unreliable`].
 //! The sender of each such message then picks, per message, between a datagram and an ordinary
 //! MESSAGE frame; receivers accept datagram messages on any call that has a datagram flow. The
 //! payload of a datagram is the call's flow ID as a QUIC variable-length integer followed by the
@@ -39,7 +39,7 @@ use tokio::time::{Instant, Sleep};
 use crate::compression::{Accept, CallDict, inflate};
 use crate::sync::MutexExt as _;
 use crate::wake_gate::Gated;
-use crate::{BoxStream, ResponseFrame, Result, RpcKind, queue, varint};
+use crate::{BoxStream, MethodDelivery, ResponseFrame, Result, RpcKind, queue, varint};
 
 /// The most datagrams a server holds for flows it has not seen yet, per connection.
 pub const MAX_HELD_DATAGRAMS: usize = 64;
@@ -72,71 +72,6 @@ const MIN_ENDED_FLOWS: usize = 16;
 const ENDED_FLOWS_PER_STREAM: usize = 2;
 /// The stream limit assumed for remembering ended flows when a server sets none.
 const UNLIMITED_STREAMS_ASSUMED: usize = 1024;
-
-/// Which directions of a streaming method carry their messages in datagrams when they can.
-///
-/// Unreliable messages may be lost or reordered, but are never duplicated or corrupted. A
-/// direction that does not stream is never unreliable: flags for it are ignored. Over transports
-/// without datagrams (`QMux`, HTTP/2, HTTP/3 request streams) every message stays on the stream.
-///
-/// A client sets this on its calls with [`crate::client::CallOptions::with_unreliable`] and a
-/// server on a route with [`crate::server::RouteOptions::with_unreliable`]; generated code does
-/// both from the `trevrpc.method` option of the schema. A server always accepts request
-/// datagrams, so only its `responses` flag matters.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct Unreliable {
-    /// The messages the client streams may travel as datagrams.
-    pub requests: bool,
-    /// The messages the server streams may travel as datagrams.
-    pub responses: bool,
-}
-
-impl Unreliable {
-    /// Neither direction is unreliable.
-    pub const NONE: Self = Self {
-        requests: false,
-        responses: false,
-    };
-    /// The client's streamed requests are unreliable.
-    pub const REQUESTS: Self = Self {
-        requests: true,
-        responses: false,
-    };
-    /// The server's streamed responses are unreliable.
-    pub const RESPONSES: Self = Self {
-        requests: false,
-        responses: true,
-    };
-    /// Both directions are unreliable.
-    pub const BOTH: Self = Self {
-        requests: true,
-        responses: true,
-    };
-
-    /// Returns whether either direction is unreliable.
-    #[must_use]
-    pub const fn any(self) -> bool {
-        self.requests || self.responses
-    }
-
-    /// Returns the directions marked by either `self` or `other`.
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self {
-            requests: self.requests || other.requests,
-            responses: self.responses || other.responses,
-        }
-    }
-
-    /// Keeps only the directions that stream messages for a call of `kind`.
-    #[must_use]
-    pub const fn effective(self, kind: RpcKind) -> Self {
-        Self {
-            requests: self.requests && kind.streams_requests(),
-            responses: self.responses && kind.streams_responses(),
-        }
-    }
-}
 
 /// A datagram could not be sent; the message travels on the stream instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -770,7 +705,7 @@ impl Demux {
     }
 
     /// Allocates a flow for a client call of `kind` and registers it, or returns `None` when the
-    /// call gets no flow: it marks no streaming direction unreliable, or the peer accepts no
+    /// call gets no flow: it has no unreliable streaming direction, or the peer accepts no
     /// datagrams.
     ///
     /// Open the flow before writing the call's REQUEST, so no datagram of the server can arrive
@@ -780,11 +715,11 @@ impl Demux {
     pub(crate) fn open_client_flow(
         &self,
         kind: RpcKind,
-        unreliable: Unreliable,
+        delivery: MethodDelivery,
         accept: Accept,
     ) -> Option<ClientFlow> {
-        let unreliable = unreliable.effective(kind);
-        if !unreliable.any() || !self.supported() {
+        let delivery = delivery.effective(kind);
+        if !delivery.any_unreliable() || !self.supported() {
             return None;
         }
         let flow = self.shared.next_flow.fetch_add(1, Ordering::Relaxed);
@@ -805,7 +740,7 @@ impl Demux {
         self.ensure_reader();
         Some(ClientFlow {
             flow,
-            requests: unreliable.requests.then_some(sender),
+            requests: delivery.requests.is_unreliable().then_some(sender),
             responses,
             expected,
             guard: FlowGuard {
@@ -896,7 +831,7 @@ impl Drop for FlowGuard {
 pub struct ClientFlow {
     /// The ID to send in REQUEST.
     pub flow: u64,
-    /// Sends the call's request messages, if the call marks its requests unreliable.
+    /// Sends the call's request messages, if the call's requests are unreliable.
     pub requests: Option<FlowSender>,
     /// The call's datagram response messages, if its responses stream.
     pub responses: Option<queue::Receiver<Bytes>>,
@@ -1722,24 +1657,6 @@ mod tests {
         assert_eq!(messages_of(&[0x01], MAX_FRAME), Some((1, vec![])));
     }
 
-    #[test]
-    fn unreliable_marks_only_count_for_directions_that_stream() {
-        assert_eq!(
-            Unreliable::BOTH.effective(RpcKind::ServerStreaming),
-            Unreliable::RESPONSES
-        );
-        assert_eq!(
-            Unreliable::BOTH.effective(RpcKind::ClientStreaming),
-            Unreliable::REQUESTS
-        );
-        assert_eq!(Unreliable::BOTH.effective(RpcKind::Unary), Unreliable::NONE);
-        assert_eq!(Unreliable::BOTH.effective(BIDI), Unreliable::BOTH);
-        assert_eq!(
-            Unreliable::REQUESTS.union(Unreliable::RESPONSES),
-            Unreliable::BOTH
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_server_flow_receives_its_datagrams_and_drops_what_does_not_fit() {
         let fake = Fake::new(&[], 1200);
@@ -2142,10 +2059,10 @@ mod tests {
         let demux = Demux::client(fake, MAX_FRAME);
 
         let first = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let second = demux
-            .open_client_flow(BIDI, Unreliable::RESPONSES, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE_RESPONSES, Accept::None)
             .unwrap();
         assert_eq!((first.flow, second.flow), (1, 2));
         assert!(first.requests.is_some() && second.requests.is_none());
@@ -2155,7 +2072,7 @@ mod tests {
         let reconnected = Demux::client(Fake::new(&[], 1200), MAX_FRAME);
         assert_eq!(
             reconnected
-                .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+                .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
                 .unwrap()
                 .flow,
             1
@@ -2169,25 +2086,29 @@ mod tests {
 
         assert!(
             demux
-                .open_client_flow(BIDI, Unreliable::NONE, Accept::None)
+                .open_client_flow(BIDI, MethodDelivery::RELIABLE, Accept::None)
                 .is_none()
         );
         assert!(
             demux
-                .open_client_flow(RpcKind::Unary, Unreliable::BOTH, Accept::None)
+                .open_client_flow(RpcKind::Unary, MethodDelivery::UNRELIABLE, Accept::None)
                 .is_none()
         );
         // Requests do not stream in a server-streaming call, so there is nothing to mark.
         assert!(
             demux
-                .open_client_flow(RpcKind::ServerStreaming, Unreliable::REQUESTS, Accept::None)
+                .open_client_flow(
+                    RpcKind::ServerStreaming,
+                    MethodDelivery::UNRELIABLE_REQUESTS,
+                    Accept::None
+                )
                 .is_none()
         );
         assert!(
             demux
                 .open_client_flow(
                     RpcKind::ServerStreaming,
-                    Unreliable::RESPONSES,
+                    MethodDelivery::UNRELIABLE_RESPONSES,
                     Accept::None
                 )
                 .is_some()
@@ -2199,7 +2120,7 @@ mod tests {
         assert!(!demux.supported());
         assert!(
             demux
-                .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+                .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
                 .is_none()
         );
     }
@@ -2209,7 +2130,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         let _flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         fake.arrive_for(77, b"stray");
         settle().await;
@@ -2254,7 +2175,7 @@ mod tests {
         let client = Demux::client(Fake::new(&[], 1200), MAX_FRAME);
         assert!(client.reader.lock_unpoisoned().is_none());
         let _flow = client
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         assert!(client.reader.lock_unpoisoned().is_some());
     }
@@ -2555,7 +2476,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let id = flow.flow;
         let announced = flow.expected.announced();
@@ -2600,7 +2521,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let (frames_tx, frames) = channel_stream::<ResponseFrame>();
         flow.expected.announced().set(3);
@@ -2634,7 +2555,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let id = flow.flow;
         let (frames_tx, frames) = channel_stream::<ResponseFrame>();
@@ -2661,7 +2582,11 @@ mod tests {
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         // A client-streaming call has one response, which has no datagrams to wait for.
         let flow = demux
-            .open_client_flow(RpcKind::ClientStreaming, Unreliable::REQUESTS, Accept::None)
+            .open_client_flow(
+                RpcKind::ClientStreaming,
+                MethodDelivery::UNRELIABLE_REQUESTS,
+                Accept::None,
+            )
             .unwrap();
         flow.expected.announced().set(5);
         let (frames_tx, frames) = channel_stream::<ResponseFrame>();
@@ -2676,7 +2601,7 @@ mod tests {
 
         // Nor does a response whose HEADERS were never read: no datagram is delivered.
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         flow.expected.announced().set(5);
         let (frames_tx, frames) = channel_stream::<ResponseFrame>();
@@ -2704,7 +2629,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let (frames_tx, frames) = channel_stream::<ResponseFrame>();
         let mut merged = MergedResponses::boxed(frames, flow.responses, flow.expected, flow.guard);
@@ -2731,7 +2656,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let (frames_tx, frames) = channel_stream::<ResponseFrame>();
         let mut merged = MergedResponses::boxed(frames, flow.responses, flow.expected, flow.guard);
@@ -2767,7 +2692,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let (frames_tx, frames) = channel_stream::<ResponseFrame>();
         let mut merged = MergedResponses::boxed(frames, flow.responses, flow.expected, flow.guard);
@@ -2787,7 +2712,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = Demux::client(fake, MAX_FRAME);
         let flow = demux
-            .open_client_flow(BIDI, Unreliable::BOTH, Accept::None)
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
         let id = flow.flow;
         let (_frames_tx, frames) = channel_stream::<ResponseFrame>();
@@ -2805,7 +2730,11 @@ mod tests {
         let demux = Demux::client(fake.clone(), MAX_FRAME);
         // A client-streaming call has one response: only the requests are unreliable.
         let flow = demux
-            .open_client_flow(RpcKind::ClientStreaming, Unreliable::REQUESTS, Accept::None)
+            .open_client_flow(
+                RpcKind::ClientStreaming,
+                MethodDelivery::UNRELIABLE_REQUESTS,
+                Accept::None,
+            )
             .unwrap();
         assert!(flow.responses.is_none() && flow.requests.is_some());
         let id = flow.flow;

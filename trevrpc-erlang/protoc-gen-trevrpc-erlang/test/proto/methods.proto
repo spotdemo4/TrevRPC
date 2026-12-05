@@ -25,9 +25,17 @@ service Methods {
   }
   rpc Unreliable(stream Request) returns (stream Reply) {
     option (trevrpc.method) = {
-      unreliable_requests: true
-      unreliable_responses: true
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
     };
+  }
+  // One direction droppable and the other reliable.
+  rpc Droppable(stream Request) returns (stream Reply) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+  // An enum value that this generator does not know is DELIVERY_UNSPECIFIED.
+  rpc FutureDelivery(stream Request) returns (stream Reply) {
+    option (trevrpc.method) = {response_delivery: 99};
   }
   rpc Background(stream Request) returns (Reply) {
     option (trevrpc.method) = {

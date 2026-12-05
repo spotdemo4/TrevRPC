@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { Echo, EchoRequestSchema, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
 import { UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
-import { OneWayUnreliableEcho } from "../build/test/gen/methods_pb.js";
+import { Droppable, OneWayUnreliableEcho } from "../build/test/gen/methods_pb.js";
 import { Channel } from "../src/channel.js";
 import { createClient } from "../src/client.js";
 import { encodeMessage } from "../src/compression.js";
@@ -124,6 +124,35 @@ test("methods that are not unreliable, and sessions without datagrams, get no fl
   await (await createClient(UnreliableEcho, unreadable).bidi()).close();
   await turn();
   assert.equal(ownFlow(requests[3]), 0);
+});
+
+test("droppable directions get no flow and send nothing as datagrams", async () => {
+  const requests = [];
+  const datagrams = fakeDatagrams();
+  const frames = [];
+  const transport = sessionWith(
+    datagrams,
+    serving(requests, async (stream) => {
+      frames.push(...(await readRequestFrames(stream)));
+    }),
+  );
+  const client = createClient(Droppable, transport);
+
+  const bidi = await client.bidi();
+  await bidi.send({ text: "a" });
+  await bidi.closeSend();
+  await (await client.server({ text: "s" })).close();
+  await turn();
+  assert.deepEqual(requests.map(ownFlow), [0, 0]);
+  assert.ok(requests.every((request) => !request.messageStreams));
+  assert.equal(datagrams.sent.length, 0);
+  assert.equal(datagrams.writables, 0);
+  // Each call's one message goes on its stream, as on a reliable one.
+  assert.deepEqual(
+    frames.map(([type]) => type),
+    [FrameType.Message, FrameType.Message],
+  );
+  await bidi.close();
 });
 
 test("only the directions a method marks unreliable use datagrams", async () => {
@@ -1108,6 +1137,7 @@ function sendingFrames(...frames) {
 const message = (text) =>
   encodeFrame(FrameType.Message, marshalMessage(EchoResponseSchema, { message: text, index: 0 }));
 const count = (...payload) => encodeFrame(FrameType.DatagramCount, Uint8Array.from(payload));
+const streamCount = (...payload) => encodeFrame(FrameType.StreamCount, Uint8Array.from(payload));
 const ok = encodeStatusFrame({ code: Code.Ok });
 
 test("a response stream accepts one DATAGRAM_COUNT right before STATUS, in any varint form", async () => {
@@ -1151,6 +1181,69 @@ test("a response stream rejects a misplaced or malformed DATAGRAM_COUNT as Inter
       );
     }
   }
+});
+
+test("a response stream accepts one STREAM_COUNT right before STATUS, after any DATAGRAM_COUNT", async () => {
+  for (const service of [UnreliableEcho, Echo]) {
+    const grease = encodeFrame(0x21, new Uint8Array(2));
+    for (const frames of [
+      [streamCount(0), ok],
+      [streamCount(1), ok],
+      [encodeHeadersFrame({}), message("a"), streamCount(0x40, 3), grease, ok],
+      [encodeHeadersFrame({}), message("a"), count(2), streamCount(1), ok],
+      [
+        encodeAnswerFrame({ messageStreams: true }),
+        message("a"),
+        count(0),
+        grease,
+        streamCount(1),
+        ok,
+      ],
+    ]) {
+      const call = await createClient(service, sendingFrames(...frames)).bidi();
+      for await (const response of call) {
+        assert.equal(response.message, "a");
+      }
+      assert.equal((await call.status).code, Code.Ok);
+    }
+  }
+});
+
+test("a response stream rejects a misplaced or malformed STREAM_COUNT as Internal", async () => {
+  const headers = encodeHeadersFrame({});
+  for (const { name, frames } of [
+    { name: "a second count", frames: [streamCount(1), streamCount(1), ok] },
+    {
+      name: "a second count after unknown frames",
+      frames: [streamCount(1), encodeFrame(0x21, new Uint8Array(1)), streamCount(1), ok],
+    },
+    { name: "a DATAGRAM_COUNT after the count", frames: [streamCount(1), count(0), ok] },
+    { name: "a message after the count", frames: [streamCount(1), message("late"), ok] },
+    { name: "HEADERS after the count", frames: [streamCount(1), headers, ok] },
+    { name: "ANSWER after the count", frames: [streamCount(1), encodeAnswerFrame({}), ok] },
+    { name: "a message after both counts", frames: [count(0), streamCount(1), message("x"), ok] },
+    { name: "an empty count", frames: [streamCount(), ok] },
+    { name: "a count of two varints", frames: [streamCount(1, 1), ok] },
+    { name: "a truncated count", frames: [streamCount(0x40), ok] },
+  ]) {
+    for (const service of [UnreliableEcho, Echo]) {
+      const call = await createClient(service, sendingFrames(...frames)).bidi();
+      await assert.rejects(
+        call.recv(),
+        (error) => error.code === Code.Internal,
+        `${name} on ${service.typeName}`,
+      );
+    }
+  }
+});
+
+test("a STREAM_COUNT after STATUS does not change the outcome", async () => {
+  const call = await createClient(
+    UnreliableEcho,
+    sendingFrames(encodeHeadersFrame({}), ok, streamCount(1)),
+  ).bidi();
+  assert.equal(await call.recv(), undefined);
+  assert.equal((await call.status).code, Code.Ok);
 });
 
 test("a DATAGRAM_COUNT after STATUS does not change the outcome", async () => {

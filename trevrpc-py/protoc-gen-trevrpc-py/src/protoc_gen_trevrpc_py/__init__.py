@@ -22,7 +22,7 @@ from protobuf.plugin import (
     run,
 )
 
-from ._options_pb import Compression, ext_method
+from ._options_pb import Compression, Delivery, ext_method
 
 if TYPE_CHECKING:
     from protobuf import DescFile, DescMethod, DescService
@@ -37,6 +37,7 @@ _CALL_OPTIONS = _TREVRPC.ident("CallOptions", type_only=True)
 _METHOD = _TREVRPC.ident("Method")
 _METHOD_KIND = _TREVRPC.ident("MethodKind")
 _COMPRESSION = _TREVRPC.ident("MethodCompression")
+_DELIVERY = _TREVRPC.ident("Delivery")
 _RESPONSE_STREAM = _TREVRPC.ident("ResponseStream", type_only=True)
 _CLIENT_STREAMING_CALL = _TREVRPC.ident("ClientStreamingCall", type_only=True)
 _BIDI_STREAMING_CALL = _TREVRPC.ident("BidiStreamingCall", type_only=True)
@@ -51,6 +52,11 @@ _KINDS = {
 _COMPRESSIONS = {
     Compression.MESSAGE: "MESSAGE",
     Compression.STREAM: "STREAM",
+}
+
+_DELIVERIES = {
+    Delivery.DROPPABLE: "DROPPABLE",
+    Delivery.UNRELIABLE: "UNRELIABLE",
 }
 
 # Names a client's methods must not take: Python's keywords and the client's own attributes.
@@ -74,8 +80,35 @@ def _descriptor_name(service: DescService, method: DescMethod) -> str:
 
 def _generate(schema: Schema[None]) -> None:
     for file in schema.files_to_generate:
+        for service in file.services:
+            _validate_options(service)
         if file.services:
             _generate_file(schema.generate_file(file, "_trevrpc.py"), file)
+
+
+def _validate_options(service: DescService) -> None:
+    """Rejects a delivery other than reliable on a direction its method does not stream."""
+    for method in service.methods:
+        options = method.proto.options
+        if options is None or ext_method not in options:
+            continue
+        settings = options[ext_method]
+        name = f"{service.type_name}.{method.name}"
+        kind = method.method_kind
+        if settings.request_delivery in _DELIVERIES and kind not in (
+            "client_streaming",
+            "bidi_streaming",
+        ):
+            raise ValueError(
+                f"{name}: request_delivery requires a client-streaming or bidirectional method"
+            )
+        if settings.response_delivery in _DELIVERIES and kind not in (
+            "server_streaming",
+            "bidi_streaming",
+        ):
+            raise ValueError(
+                f"{name}: response_delivery requires a server-streaming or bidirectional method"
+            )
 
 
 def _generate_file(f: File, desc: DescFile) -> None:
@@ -104,10 +137,13 @@ def _generate_descriptors(f: File, service: DescService) -> None:
         f.print("    ", Ident.for_desc(method.input), ",")
         f.print("    ", Ident.for_desc(method.output), ",")
         if settings is not None:
-            if settings.unreliable_requests:
-                f.print("    unreliable_requests=True,")
-            if settings.unreliable_responses:
-                f.print("    unreliable_responses=True,")
+            # A delivery this plugin does not know is reliable, as is a missing one.
+            request_delivery = _DELIVERIES.get(settings.request_delivery)
+            if request_delivery is not None:
+                f.print("    request_delivery=", _DELIVERY, ".", request_delivery, ",")
+            response_delivery = _DELIVERIES.get(settings.response_delivery)
+            if response_delivery is not None:
+                f.print("    response_delivery=", _DELIVERY, ".", response_delivery, ",")
             compression = _COMPRESSIONS.get(settings.compression)
             if compression is not None:
                 f.print("    compression=", _COMPRESSION, ".", compression, ",")

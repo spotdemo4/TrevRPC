@@ -123,9 +123,10 @@ pub struct RpcRequest {
     pub kind: i32,
     #[prost(uint64, tag = "4")]
     pub timeout_nanos: u64,
-    /// The call's datagram flow ID, or zero when the call has none. A client sets it only on a
-    /// connection that carries datagrams, for a method with an unreliable streaming direction;
-    /// connections without datagrams ignore it. See [`crate::Unreliable`].
+    /// The call's flow ID, or zero when the call has none. A client sets it only on a connection
+    /// that carries datagrams or unidirectional streams, for a method with an unreliable or
+    /// droppable streaming direction; other connections ignore it. See [`crate::Delivery`].
+    /// The flow ties the call's datagrams and message streams to the call.
     #[prost(uint64, tag = "5")]
     pub datagram_flow: u64,
     /// The dictionaries the client accepts on the call's response messages; see
@@ -148,6 +149,10 @@ pub struct RpcRequest {
     /// the default; see [`RpcRequest::priority`] and [`crate::Priority`].
     #[prost(message, optional, tag = "10")]
     pub priority: Option<RpcPriority>,
+    /// The client takes part in message streams on the call's flow: it accepts the server's
+    /// response message streams.
+    #[prost(bool, tag = "11")]
+    pub message_streams: bool,
 }
 
 /// A request's priority as it travels, with the meaning of RFC 9218's urgency and incremental
@@ -213,6 +218,7 @@ impl RpcRequest {
             stream_compression: i32::from(StreamCompression::None),
             connection_metadata: None,
             priority: None,
+            message_streams: false,
         }
     }
 
@@ -277,6 +283,13 @@ impl RpcRequest {
         self
     }
 
+    /// Sets whether the client takes part in message streams on the call's flow.
+    #[must_use]
+    pub const fn with_message_streams(mut self, message_streams: bool) -> Self {
+        self.message_streams = message_streams;
+        self
+    }
+
     /// Replaces the request metadata.
     #[must_use]
     pub fn with_metadata(mut self, metadata: Metadata) -> Self {
@@ -330,6 +343,10 @@ pub struct RpcAnswer {
     /// connection, or zero.
     #[prost(uint32, tag = "3")]
     pub connection_metadata: u32,
+    /// The server takes part in message streams on the call's flow: the client may send request
+    /// message streams. Sent by a server that implements them, when the method's requests stream.
+    #[prost(bool, tag = "4")]
+    pub message_streams: bool,
 }
 
 /// The STATUS frame payload: the terminal status and trailing metadata.
@@ -393,8 +410,9 @@ mod tests {
         read_request_end, read_request_frame, read_response_frame,
     };
     use crate::framing::{
-        DEFAULT_MAX_FRAME_SIZE, ResponseFrame, decode_datagram_count, decode_payload, encode_frame,
-        encode_protobuf_frame, frame_type, put_datagram_count_frame,
+        DEFAULT_MAX_FRAME_SIZE, ResponseFrame, decode_datagram_count, decode_payload,
+        decode_stream_count, encode_frame, encode_protobuf_frame, frame_type,
+        put_datagram_count_frame, put_stream_count_frame,
     };
     use crate::test_io::Script;
     use crate::{Code, Detail, Metadata, Status};
@@ -628,8 +646,9 @@ mod tests {
                     )
                 });
                 let (name, value) = (name.trim(), value.trim());
-                // The datagram entries are not frames; `datagram::tests` checks them.
-                if name.starts_with("datagram.") {
+                // The datagram entries are not frames, and neither are the message streams;
+                // `datagram::tests` and `message_stream::tests` check them.
+                if name.starts_with("datagram.") || name.starts_with("message_stream.") {
                     continue;
                 }
                 if name.ends_with(".frames") {
@@ -752,25 +771,29 @@ mod tests {
         checked.insert(name.to_owned());
     }
 
-    /// Checks one `DATAGRAM_COUNT` frame: the count encodes to the fixture's payload and frame
-    /// bytes, the payload decodes back, and the real frame reader reads the frame back.
-    async fn check_datagram_count(
+    /// Checks one `DATAGRAM_COUNT` or `STREAM_COUNT` frame, with the functions that write and
+    /// read its type: the count encodes to the fixture's payload and frame bytes, the payload
+    /// decodes back, and the real frame reader reads the frame back.
+    async fn check_count_frame(
         vectors: &Vectors,
         checked: &mut BTreeSet<String>,
         name: &str,
+        frame_type: u64,
         count: u64,
+        put: impl Fn(&mut Vec<u8>, u64) -> crate::Result<()>,
+        decode: impl Fn(&[u8]) -> Option<u64>,
     ) {
         let mut payload = Vec::new();
         crate::varint::push(&mut payload, count).expect("count should encode");
         let mut frame = Vec::new();
-        put_datagram_count_frame(&mut frame, count).expect("frame should encode");
+        put(&mut frame, count).expect("frame should encode");
 
         assert_eq!(payload, vectors.get(&format!("{name}.payload")), "{name}");
         assert_eq!(frame, vectors.get(&format!("{name}.frame")), "{name}");
-        assert_eq!(decode_datagram_count(&payload), Some(count), "{name}");
+        assert_eq!(decode(&payload), Some(count), "{name}");
         assert_eq!(
             read_known_frames(&frame, 2).await,
-            [(frame_type::DATAGRAM_COUNT, payload)],
+            [(frame_type, payload)],
             "{name}"
         );
         checked.insert(name.to_owned());
@@ -821,6 +844,17 @@ mod tests {
             &request()
                 .with_kind(RpcKind::BidirectionalStreaming)
                 .with_datagram_flow(1),
+        )
+        .await;
+        check_protobuf_frame(
+            &vectors,
+            &mut checked,
+            "request.message_streams",
+            frame_type::REQUEST,
+            &request()
+                .with_kind(RpcKind::ServerStreaming)
+                .with_datagram_flow(1)
+                .with_message_streams(true),
         )
         .await;
         check_protobuf_frame(
@@ -928,6 +962,17 @@ mod tests {
             &RpcAnswer::default(),
         )
         .await;
+        check_protobuf_frame(
+            &vectors,
+            &mut checked,
+            "answer.message_streams",
+            frame_type::ANSWER,
+            &RpcAnswer {
+                message_streams: true,
+                ..RpcAnswer::default()
+            },
+        )
+        .await;
 
         check_protobuf_frame(
             &vectors,
@@ -966,8 +1011,30 @@ mod tests {
         )
         .await;
 
-        check_datagram_count(&vectors, &mut checked, "datagram_count.one", 1).await;
-        check_datagram_count(&vectors, &mut checked, "datagram_count.large", 300).await;
+        for (name, count) in [("datagram_count.one", 1), ("datagram_count.large", 300)] {
+            check_count_frame(
+                &vectors,
+                &mut checked,
+                name,
+                frame_type::DATAGRAM_COUNT,
+                count,
+                put_datagram_count_frame,
+                decode_datagram_count,
+            )
+            .await;
+        }
+        for (name, count) in [("stream_count.one", 1), ("stream_count.large", 300)] {
+            check_count_frame(
+                &vectors,
+                &mut checked,
+                name,
+                frame_type::STREAM_COUNT,
+                count,
+                put_stream_count_frame,
+                decode_stream_count,
+            )
+            .await;
+        }
 
         check_raw_frame(
             &vectors,
@@ -1063,6 +1130,90 @@ mod tests {
                 ]
             );
             assert_eq!(announced.get(), Some(3));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_request_reader_accepts_the_golden_stream_count_stream() {
+        let vectors = Vectors::load();
+        let wire = vectors.get("stream.stream_count_request.stream");
+
+        for read_size in [1, 3, 4096] {
+            let mut recv = Script::with_read_size(wire.to_vec(), read_size);
+            let request = read_request(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()))
+                .await
+                .expect("REQUEST should read");
+            assert_eq!(request.datagram_flow, 1);
+            assert!(request.message_streams);
+            let mut next = async || {
+                read_request_frame(
+                    &mut recv,
+                    DEFAULT_MAX_FRAME_SIZE,
+                    &Accept::None,
+                    None,
+                    |_| Ok(()),
+                )
+                .await
+                .expect("frame should read")
+            };
+            assert_eq!(
+                next().await,
+                RequestFrame::Message(Bytes::from_static(b"hi"))
+            );
+            // The datagram count comes with the end of the stream, and the stream count, which
+            // follows it, is ignored.
+            assert_eq!(next().await, RequestFrame::End(Some(2)));
+        }
+
+        // A reader that expects no more messages takes the same stream to its end.
+        let mut recv = Script::new(wire.to_vec());
+        read_request(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()))
+            .await
+            .expect("REQUEST should read");
+        read_request_frame(
+            &mut recv,
+            DEFAULT_MAX_FRAME_SIZE,
+            &Accept::None,
+            None,
+            |_| Ok(()),
+        )
+        .await
+        .expect("message should read");
+        read_request_end(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()), "unexpected")
+            .await
+            .expect("the counts and the end should read");
+    }
+
+    #[tokio::test]
+    async fn the_response_reader_accepts_the_golden_stream_count_stream() {
+        let vectors = Vectors::load();
+        let wire = vectors.get("stream.stream_count_response.stream");
+
+        for read_size in [1, 3, 4096] {
+            let announced = Expected::default().announced();
+            let mut reading = ResponseReading {
+                datagrams: announced.clone(),
+                ..ResponseReading::default()
+            };
+            let mut recv = Script::with_read_size(wire.to_vec(), read_size);
+            let mut frames = Vec::new();
+            while let Some(frame) =
+                read_response_frame(&mut recv, DEFAULT_MAX_FRAME_SIZE, &mut reading)
+                    .await
+                    .expect("frame should read")
+            {
+                frames.push(frame);
+            }
+            // The ANSWER and the count, a non-minimal 3, are no frames of the response, and the
+            // response announced no datagrams.
+            assert_eq!(
+                frames,
+                [
+                    ResponseFrame::Headers(Metadata::new()),
+                    ResponseFrame::Status(Status::ok())
+                ]
+            );
+            assert_eq!(announced.get(), None);
         }
     }
 

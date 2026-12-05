@@ -9,7 +9,7 @@
 -define(SINK, <<"/test.Datagrams/Sink">>).
 -define(FLOOD, <<"/test.Datagrams/Flood">>).
 -define(UNARY, <<"/test.Datagrams/Unary">>).
--define(BOTH, #{requests => true, responses => true}).
+-define(BOTH, #{requests => unreliable, responses => unreliable}).
 
 %%% Fixture
 
@@ -17,16 +17,16 @@ routes() ->
     #{
         %% Echoes each request, and ends with how many arrived, and how many
         %% of them as datagrams, in its trailers.
-        ?BIDI => #{kind => bidirectional_streaming, handler => fun bidi/1, unreliable => ?BOTH},
+        ?BIDI => #{kind => bidirectional_streaming, handler => fun bidi/1, delivery => ?BOTH},
         %% Answers "<requests>:<datagrams>".
         ?SINK => #{
             kind => client_streaming,
             handler => fun(Call) -> sink(Call, 0) end,
-            unreliable => #{requests => true}
+            delivery => #{requests => unreliable}
         },
         %% "<count>:<size>": sends `count' responses of `size' bytes.
         ?FLOOD => #{
-            kind => server_streaming, handler => fun flood/2, unreliable => #{responses => true}
+            kind => server_streaming, handler => fun flood/2, delivery => #{responses => unreliable}
         },
         ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
     }.
@@ -145,7 +145,7 @@ delivered(#{transport := tcp, channel := Channel}) ->
 
 bidi_test(#{transport := Transport} = Env) ->
     Before = delivered(Env),
-    {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{unreliable => ?BOTH}),
+    {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{delivery => ?BOTH}),
     Requests = [integer_to_binary(N) || N <- lists:seq(1, 20)],
     _ = [ok = trevrpc_client:send(Call, Request) || Request <- Requests],
     ok = trevrpc_client:close_send(Call),
@@ -167,7 +167,7 @@ bidi_test(#{transport := Transport} = Env) ->
     end.
 
 large_test(Env) ->
-    {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{unreliable => ?BOTH}),
+    {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{delivery => ?BOTH}),
     Large = binary:copy(<<"L">>, 4096),
     ok = trevrpc_client:send(Call, Large),
     ok = trevrpc_client:close_send(Call),
@@ -176,7 +176,7 @@ large_test(Env) ->
 flood_test(#{transport := Transport} = Env) ->
     Before = delivered(Env),
     {ok, Call} = trevrpc_client:server_stream(
-        env_channel(Env), ?FLOOD, <<"50:100">>, #{unreliable => ?BOTH}
+        env_channel(Env), ?FLOOD, <<"50:100">>, #{delivery => ?BOTH}
     ),
     {Responses, _Trailers} = drain(Call, []),
     case Transport of
@@ -295,7 +295,7 @@ response_count_test(#{transport := tcp}) ->
 %% STATUS.
 late_limit_test(#{transport := quic} = Env) ->
     {ok, Call} = trevrpc_client:server_stream(env_channel(Env), ?FLOOD, <<"0:1">>, #{
-        unreliable => ?BOTH, max_response_messages => 1
+        delivery => ?BOTH, max_response_messages => 1
     }),
     Ref = trevrpc_stream:ref(trevrpc_client:stream(Call)),
     await_end(Ref, erlang:monotonic_time(millisecond) + 5000),
@@ -343,7 +343,7 @@ restart_test(#{transport := Transport} = Env) ->
         1 = erlang:trace_pattern(Start, true, [local, call_count]),
         1 = erlang:trace_pattern(Start, [{'_', [], [{return_trace}]}], [local]),
         1 = erlang:trace(self(), true, [call, {tracer, Collector}]),
-        {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{unreliable => ?BOTH}),
+        {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{delivery => ?BOTH}),
         Groups = [
             [integer_to_binary(N) || N <- lists:seq(First, First + 49)]
          || First <- lists:seq(1, 200, 50)

@@ -510,7 +510,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}, Indent) ->
         ["response_type: ", string(Output)]
     ] ++
         compression(trevrpc_gen_service:compression(Descriptors, Method)) ++
-        unreliable(trevrpc_gen_service:unreliable(Method)) ++
+        delivery(trevrpc_gen_service:delivery(Method)) ++
         priority(Method) ++
         [
             [
@@ -537,10 +537,21 @@ compression(#{requests := Requests, responses := Responses}) ->
 compression(Mode) ->
     [["compression: ", atom(atom_to_binary(Mode))]].
 
-unreliable([]) ->
+delivery([]) ->
     [];
-unreliable(Keys) ->
-    [["unreliable: %{", lists:join(", ", [[atom_to_binary(Key), ": true"] || Key <- Keys]), "}"]].
+delivery(Directions) ->
+    [
+        [
+            "delivery: %{",
+            lists:join(
+                ", ", [
+                    [atom_to_binary(Key), ": ", atom(atom_to_binary(Mode))]
+                 || {Key, Mode} <- Directions
+                ]
+            ),
+            "}"
+        ]
+    ].
 
 priority(#{priority := undefined}) ->
     [];

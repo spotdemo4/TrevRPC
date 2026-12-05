@@ -51,7 +51,10 @@ gleam_service() ->
     Has(<<"pub fn receive(\n">>),
     Has(<<"client.client_stream(channel, client_stream_method(), options)">>),
     %% The trevrpc.method options.
-    Has(<<"unreliable_requests: True,">>),
+    Has(<<"request_delivery: schema.Unreliable,">>),
+    Has(<<"response_delivery: schema.Unreliable,">>),
+    Has(<<"request_delivery: schema.Droppable,">>),
+    Has(<<"response_delivery: schema.Reliable,">>),
     Has(<<"response_compression: schema.StreamCompression,">>),
     Has(<<"import gleam/option\n">>),
     Has(<<"priority: option.Some(schema.Priority(urgency: 6, incremental: False)),">>),

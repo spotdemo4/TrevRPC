@@ -101,7 +101,7 @@ setup() ->
             },
             ?DATAGRAMS => #{
                 kind => kind(?DATAGRAMS),
-                unreliable => #{responses => true},
+                delivery => #{responses => unreliable},
                 handler => fun(_Request, Call) ->
                     _ = [ok = trevrpc_call:send(Call, <<N>>) || N <- lists:seq(1, 5)],
                     ok

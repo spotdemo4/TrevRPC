@@ -23,7 +23,7 @@ from ._channel import Channel, ChannelOptions, Transport, TransportPolicy, conne
 from ._compression import Compression, Dictionary
 from ._frames import DEFAULT_MAX_FRAME_SIZE
 from ._metadata import Metadata, MetadataInput
-from ._method import Method, MethodCompression, MethodKind
+from ._method import Delivery, Method, MethodCompression, MethodKind
 from ._qmux import QMUX_ALPN
 from ._quic import ALPN
 from ._status import Code, StatusDetail, TrevRpcError
@@ -40,6 +40,7 @@ __all__ = [
     "ClientStreamingCall",
     "Code",
     "Compression",
+    "Delivery",
     "Dictionary",
     "MessageValidator",
     "Metadata",

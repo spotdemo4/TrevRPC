@@ -86,13 +86,15 @@ impl CompressStream {
         }
     }
 
-    /// Drops the directions marked unreliable: their messages may travel as datagrams, which
-    /// stream compression cannot use, so they never hold a context.
+    /// Keeps only the directions with reliable delivery: the messages of an unreliable or
+    /// droppable direction may travel in datagrams or on message streams of their own, which
+    /// stream compression cannot use, so they never hold a context. Such a direction is neither
+    /// offered nor answered, and carries no `ZSTD_STREAM_MESSAGE`.
     #[must_use]
-    pub const fn without_unreliable(self, unreliable: crate::Unreliable) -> Self {
+    pub const fn without_unreliable_or_droppable(self, delivery: crate::MethodDelivery) -> Self {
         Self {
-            requests: self.requests && !unreliable.requests,
-            responses: self.responses && !unreliable.responses,
+            requests: self.requests && delivery.requests.is_reliable(),
+            responses: self.responses && delivery.responses.is_reliable(),
         }
     }
 }
@@ -1053,14 +1055,20 @@ mod tests {
     }
 
     #[test]
-    fn unreliable_directions_never_use_stream_compression() {
+    fn unreliable_and_droppable_directions_never_use_stream_compression() {
+        use crate::{Delivery, MethodDelivery};
+
+        let without = |delivery| CompressStream::BOTH.without_unreliable_or_droppable(delivery);
+        assert_eq!(without(MethodDelivery::RELIABLE), CompressStream::BOTH);
         assert_eq!(
-            CompressStream::BOTH.without_unreliable(crate::Unreliable::REQUESTS),
+            without(MethodDelivery::UNRELIABLE_REQUESTS),
             CompressStream::RESPONSES
         );
+        assert_eq!(without(MethodDelivery::UNRELIABLE), CompressStream::NONE);
+        assert_eq!(without(MethodDelivery::DROPPABLE), CompressStream::NONE);
         assert_eq!(
-            CompressStream::BOTH.without_unreliable(crate::Unreliable::BOTH),
-            CompressStream::NONE
+            without(MethodDelivery::new(Delivery::Reliable, Delivery::Droppable)),
+            CompressStream::REQUESTS
         );
     }
 

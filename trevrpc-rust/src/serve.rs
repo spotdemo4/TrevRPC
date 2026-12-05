@@ -65,7 +65,7 @@ impl Server {
     /// while keeping its other settings. It sizes the QUIC stream and connection
     /// windows from the server's [`ServerOptions`], so call it after the options are final.
     ///
-    /// Datagrams ([`crate::Unreliable`] methods) are not flow controlled, so the configuration
+    /// Datagrams (the messages of [`crate::Delivery::Unreliable`] directions) are not flow controlled, so the configuration
     /// bounds what the transport buffers for the datagram reader of each connection: 128 KiB,
     /// after which the oldest datagrams are dropped. A server therefore uses at most that much
     /// memory per connection for datagrams waiting to be read, plus the 64 datagrams and 64 KiB

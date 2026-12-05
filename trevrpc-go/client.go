@@ -119,7 +119,7 @@ type callConfig struct {
 	metadata         Metadata
 	responseHeaders  *Metadata
 	responseMetadata *Metadata
-	unreliable       Unreliable
+	delivery         MethodDelivery
 	// streamCompression is what the call may stream-compress.
 	streamCompression StreamCompression
 	// plainCompression is what the call may compress without a dictionary.
@@ -333,7 +333,7 @@ func startStreamingCall[Req ProtoMessage, Res ProtoMessage](ctx context.Context,
 	if validator := transportValidator(transport); validator != nil {
 		requests.check = func(request Req) error { return validator.check(request) }
 	}
-	if config.unreliable.effective(kind).Requests {
+	if config.delivery.effective(kind).unreliableRequests() {
 		// Unreliable requests may share datagrams, which needs several of them
 		// ready at once; see writeRequestFrames.
 		requests = newBufferedMessagePipe[Req](ctx, maxMessageFrameBatch)
@@ -454,7 +454,7 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 		Metadata:     metadata,
 		Kind:         kind,
 		TimeoutNanos: deadlineTimeoutNanos(deadline, now),
-		unreliable:   config.unreliable,
+		delivery:     config.delivery,
 		// The kind decides which directions stream.
 		streamCompression: config.streamCompression.effective(kind),
 		plainCompression:  config.plainCompression,

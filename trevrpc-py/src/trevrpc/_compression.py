@@ -23,7 +23,7 @@ from typing import Literal
 from protobuf import DescMessage, Message
 
 from ._frames import FrameType, encode_frame
-from ._method import Method, MethodCompression, MethodKind
+from ._method import Delivery, Method, MethodCompression, MethodKind
 from ._status import Code, TrevRpcError
 from ._wire import DictionaryInfo, RpcAnswer, StreamCompression
 from ._zstd import (
@@ -233,7 +233,8 @@ class CallCompression:
         request_dictionary = config._by_type.get(request_type.type_name) if available else None  # pyright: ignore[reportPrivateUsage]
         self._request_dictionary = request_dictionary
 
-        # Stream compression, of the directions that stream.
+        # Stream compression, of the directions that stream and are delivered reliably: the
+        # messages of droppable and unreliable directions never use the call's context.
         kind = method.kind
         request_streams = kind in (MethodKind.CLIENT_STREAMING, MethodKind.BIDI_STREAMING)
         response_streams = kind in (MethodKind.SERVER_STREAMING, MethodKind.BIDI_STREAMING)
@@ -241,13 +242,13 @@ class CallCompression:
         self._request_stream_allowed = (
             allowed
             and request_streams
-            and not method.unreliable_requests
+            and method.request_delivery is Delivery.RELIABLE
             and not _redacted(request_type)
         )
         response_stream_allowed = (
             allowed
             and response_streams
-            and not method.unreliable_responses
+            and method.response_delivery is Delivery.RELIABLE
             and not _redacted(response_type)
         )
         self._decoder_reserved = False

@@ -1,6 +1,6 @@
-// How a client calls each method of a protobuf-es service descriptor: the method's kind, and what
-// its `(trevrpc.method)` option (proto/trevrpc/options.proto) lets it send as datagrams and
-// compress. protoc-gen-es keeps the option in the descriptors it embeds, where protobuf-es leaves
+// How a client calls each method of a protobuf-es service descriptor: the method's kind, and how its
+// `(trevrpc.method)` option (proto/trevrpc/options.proto) has its messages delivered and lets it
+// compress them. protoc-gen-es keeps the option in the descriptors it embeds, where protobuf-es leaves
 // it as an unknown field of the method's options, so it is read from there without the generated
 // extension.
 import { BinaryReader, WireType } from "@bufbuild/protobuf/wire";
@@ -11,8 +11,34 @@ import { RpcKind } from "./wire.js";
 /** The field number of the `trevrpc.method` extension of google.protobuf.MethodOptions. */
 const MethodOptionField = 58247;
 
+/** The fields of `trevrpc.MethodOptions` this runtime reads, by number; all are enums. */
+const OptionFields = Object.freeze({
+  __proto__: null,
+  5: "compression",
+  7: "requestDelivery",
+  8: "responseDelivery",
+});
+
 /** `trevrpc.Compression` values. */
 const Compression = Object.freeze({ Unspecified: 0, Message: 1, Stream: 2 });
+
+/**
+ * How a direction's messages travel, named for the `trevrpc.Delivery` values that select them
+ * (see "Delivery" in the wiki's Protocol and Wire Format). A value this runtime does not know is
+ * reliable.
+ */
+export const Delivery = Object.freeze({
+  Reliable: "reliable",
+  Droppable: "droppable",
+  Unreliable: "unreliable",
+});
+
+/** `trevrpc.Delivery` values by number. */
+const DeliveryByNumber = Object.freeze({
+  __proto__: null,
+  1: Delivery.Droppable,
+  2: Delivery.Unreliable,
+});
 
 /**
  * Each protobuf-es `methodKind`: its kind as calls and interceptors name it, its `RpcKind` on the
@@ -35,9 +61,12 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
  *
  * - `kind`, as calls and interceptors name it, `rpcKind`, its value on the wire, and
  *   `streamsRequest`, whether the request side streams.
+ * - `requestDelivery` and `responseDelivery`, how each direction's messages travel, as a
+ *   `Delivery`. The direction of a method that does not stream it is always reliable.
  * - `datagrams`, `{ send, receive }` for a method that marks a direction unreliable, else
- *   undefined: `send` for request messages, which needs `unreliable_requests`, and `receive` for
- *   response messages, which every such method with a streaming response accepts.
+ *   undefined: `send` for request messages, which needs `request_delivery: DELIVERY_UNRELIABLE`,
+ *   and `receive` for response messages, which every such method with a streaming response
+ *   accepts. A droppable direction has no datagrams.
  * - `compressStream`, `{ requests, responses }`, the directions it may stream-compress, else
  *   undefined.
  * - `compress`, `{ requests, responses }`, the directions whose messages it may compress without a
@@ -52,21 +81,26 @@ export function methodSettings(method) {
     throw invalidArgument(`${name}: unsupported RPC kind ${JSON.stringify(method.methodKind)}`);
   }
   const options = trevrpcMethodOptions(method, name);
-  checkUnreliable(name, shape, options);
-  const { unreliableRequests, unreliableResponses } = options;
+  checkDelivery(name, shape, options);
+  const requestDelivery = deliveryOf(options.requestDelivery);
+  const responseDelivery = deliveryOf(options.responseDelivery);
+  const unreliableRequests = requestDelivery === Delivery.Unreliable;
+  const unreliableResponses = responseDelivery === Delivery.Unreliable;
   const compression = compressionDirections(name, shape, options, method);
   return {
     kind: shape.name,
     rpcKind: shape.rpcKind,
     streamsRequest: shape.streamsRequest,
+    requestDelivery,
+    responseDelivery,
     datagrams:
       unreliableRequests || unreliableResponses
         ? { send: unreliableRequests, receive: shape.streamsResponse }
         : undefined,
-    // Directions marked unreliable mostly travel as datagrams, so they are not stream-compressed.
+    // Directions that are not reliable travel out of order, so they are not stream-compressed.
     compressStream: directions(
-      compression.streamRequests && !unreliableRequests,
-      compression.streamResponses && !unreliableResponses,
+      compression.streamRequests && requestDelivery === Delivery.Reliable,
+      compression.streamResponses && responseDelivery === Delivery.Reliable,
     ),
     compress: directions(compression.requests, compression.responses),
   };
@@ -77,9 +111,14 @@ function directions(requests, responses) {
   return requests || responses ? { requests, responses } : undefined;
 }
 
-/** The method's `(trevrpc.method)` option, with unset fields false or zero. */
+/** The `Delivery` of a `trevrpc.Delivery` number; reliable for zero and for values not known. */
+function deliveryOf(number) {
+  return DeliveryByNumber[number] ?? Delivery.Reliable;
+}
+
+/** The method's `(trevrpc.method)` option, with unset fields zero. */
 function trevrpcMethodOptions(method, name) {
-  const options = { unreliableRequests: false, unreliableResponses: false, compression: 0 };
+  const options = { requestDelivery: 0, responseDelivery: 0, compression: 0 };
   for (const field of method.proto?.options?.$unknown ?? []) {
     if (field.no !== MethodOptionField) {
       continue;
@@ -92,15 +131,12 @@ function trevrpcMethodOptions(method, name) {
       const reader = new BinaryReader(new BinaryReader(field.data).bytes());
       while (reader.pos < reader.len) {
         const [number, wireType] = reader.tag();
-        if (number === 1 || number === 2 || number === 5) {
+        const key = OptionFields[number];
+        if (key !== undefined) {
           if (wireType !== WireType.Varint) {
             throw new Error(`field ${number} has wire type ${wireType}`);
           }
-          if (number === 5) {
-            options.compression = reader.int32();
-          } else {
-            options[number === 1 ? "unreliableRequests" : "unreliableResponses"] = reader.bool();
-          }
+          options[key] = reader.int32();
         } else {
           reader.skip(wireType, number);
         }
@@ -112,16 +148,16 @@ function trevrpcMethodOptions(method, name) {
   return options;
 }
 
-/** Throws if an `unreliable_*` flag marks a direction that does not stream. */
-function checkUnreliable(name, shape, options) {
-  if (options.unreliableRequests && !shape.streamsRequest) {
+/** Throws if a delivery other than reliable marks a direction that does not stream. */
+function checkDelivery(name, shape, options) {
+  if (deliveryOf(options.requestDelivery) !== Delivery.Reliable && !shape.streamsRequest) {
     throw invalidArgument(
-      `${name}: unreliable_requests requires a client-streaming or bidirectional method`,
+      `${name}: request_delivery requires a client-streaming or bidirectional method`,
     );
   }
-  if (options.unreliableResponses && !shape.streamsResponse) {
+  if (deliveryOf(options.responseDelivery) !== Delivery.Reliable && !shape.streamsResponse) {
     throw invalidArgument(
-      `${name}: unreliable_responses requires a server-streaming or bidirectional method`,
+      `${name}: response_delivery requires a server-streaming or bidirectional method`,
     );
   }
 }

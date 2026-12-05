@@ -376,10 +376,12 @@ put_state(#call{ref = Ref}, State) ->
     ok.
 
 %% @private Reads the next request message, counting messages against the
-%% limit and decompressing ZSTD_MESSAGE frames. A DATAGRAM_COUNT is taken
-%% and checked here: it appears once, and only the end of the stream follows
-%% it. Other frames than MESSAGE and ZSTD_MESSAGE are errors on a request
-%% stream past its REQUEST.
+%% limit and decompressing ZSTD_MESSAGE frames. A DATAGRAM_COUNT and a
+%% STREAM_COUNT are taken and checked here: each appears once, the
+%% STREAM_COUNT after any DATAGRAM_COUNT, and only the end of the stream
+%% follows them. The runtime keeps their values but acts on neither. Other
+%% frames than MESSAGE and ZSTD_MESSAGE are errors on a request stream past
+%% its REQUEST.
 %%
 %% Messages that arrived as datagrams are read in between, counting
 %% towards the same limits. At the end of the stream, the datagrams its
@@ -410,6 +412,17 @@ read(#call_state{stream = Stream, received = Received, max_messages = Max} = Sta
                 State#call_state.datagram_flow, Count, trevrpc_datagram:count_wait(Deadline), Next
             ),
             read(State#call_state{stream = Ended, datagrams_ended = true}, Deadline);
+        {ok, {Type, _}, Next} when State#call_state.stream_count =/= undefined ->
+            {{error, {after_stream_count, Type}}, State#call_state{stream = Next}};
+        {ok, {stream_count, Payload}, Next} ->
+            case trevrpc_frame:decode_stream_count(Payload) of
+                {ok, Count} ->
+                    read(State#call_state{stream = Next, stream_count = Count}, Deadline);
+                error ->
+                    {{error, {invalid, <<"malformed STREAM_COUNT">>}}, State#call_state{
+                        stream = Next
+                    }}
+            end;
         {ok, {Type, _}, Next} when State#call_state.datagram_count =/= undefined ->
             {{error, {after_datagram_count, Type}}, State#call_state{stream = Next}};
         {ok, {datagram_count, Payload}, Next} ->
@@ -527,6 +540,15 @@ read_status({after_datagram_count, Type}, _State) ->
         invalid_argument,
         iolist_to_binary(
             io_lib:format("request stream carried ~s after DATAGRAM_COUNT", [
+                trevrpc_frame:name(Type)
+            ])
+        )
+    );
+read_status({after_stream_count, Type}, _State) ->
+    trevrpc_status:new(
+        invalid_argument,
+        iolist_to_binary(
+            io_lib:format("request stream carried ~s after STREAM_COUNT", [
                 trevrpc_frame:name(Type)
             ])
         )

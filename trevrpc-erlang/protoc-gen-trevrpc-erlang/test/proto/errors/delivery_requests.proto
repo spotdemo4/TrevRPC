@@ -4,9 +4,9 @@ package example.errors;
 
 import "trevrpc/options.proto";
 
-service UnreliableRequests {
+service DeliveryRequests {
   rpc ServerStream(Empty) returns (stream Empty) {
-    option (trevrpc.method) = {unreliable_requests: true};
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
   }
 }
 

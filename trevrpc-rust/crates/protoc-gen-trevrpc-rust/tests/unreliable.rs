@@ -82,13 +82,13 @@ fn the_option_is_read_from_descriptors_and_emitted_for_clients_and_servers() {
     let content = generated(&service(
         r"
         rpc Track(stream Position) returns (stream Position) {
-            option (trevrpc.method) = { unreliable_requests: true unreliable_responses: true };
+            option (trevrpc.method) = { request_delivery: DELIVERY_UNRELIABLE response_delivery: DELIVERY_UNRELIABLE };
         }
         rpc Upload(stream Position) returns (Position) {
-            option (trevrpc.method).unreliable_requests = true;
+            option (trevrpc.method).request_delivery = DELIVERY_UNRELIABLE;
         }
         rpc Watch(Position) returns (stream Position) {
-            option (trevrpc.method) = { unreliable_responses: true };
+            option (trevrpc.method) = { response_delivery: DELIVERY_UNRELIABLE };
         }
         rpc Reliable(stream Position) returns (stream Position);
         ",
@@ -96,13 +96,13 @@ fn the_option_is_read_from_descriptors_and_emitted_for_clients_and_servers() {
 
     // Clients make the schema's marks the call's default, which options can override.
     assert!(content.contains(
-        "bidirectional_streaming(&self.transport, telemetry_paths::TRACK, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_unreliable(::trevrpc::Unreliable::BOTH)"
+        "bidirectional_streaming(&self.transport, telemetry_paths::TRACK, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Unreliable, ::trevrpc::Delivery::Unreliable))"
     ), "{content}");
     assert!(content.contains(
-        "client_streaming(&self.transport, telemetry_paths::UPLOAD, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_unreliable(::trevrpc::Unreliable::REQUESTS)"
+        "client_streaming(&self.transport, telemetry_paths::UPLOAD, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Unreliable, ::trevrpc::Delivery::Reliable))"
     ));
     assert!(content.contains(
-        "server_streaming(&self.transport, telemetry_paths::WATCH, request, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_unreliable(::trevrpc::Unreliable::RESPONSES)"
+        "server_streaming(&self.transport, telemetry_paths::WATCH, request, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Reliable, ::trevrpc::Delivery::Unreliable))"
     ));
     assert!(content.contains(
         "bidirectional_streaming(&self.transport, telemetry_paths::RELIABLE, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\")\n"
@@ -111,10 +111,10 @@ fn the_option_is_read_from_descriptors_and_emitted_for_clients_and_servers() {
     // Servers register every route with route options carrying its message types, and the
     // marked routes with their marks.
     assert!(content.contains(
-        "server.route_streaming_with_options(telemetry_paths::TRACK, ::trevrpc::RpcKind::BidirectionalStreaming, ::trevrpc::server::RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_unreliable(::trevrpc::Unreliable::BOTH).with_method_options(b\"\\xba\\xb8\\x1c"
+        "server.route_streaming_with_options(telemetry_paths::TRACK, ::trevrpc::RpcKind::BidirectionalStreaming, ::trevrpc::server::RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Unreliable, ::trevrpc::Delivery::Unreliable)).with_method_options(b\"\\xba\\xb8\\x1c"
     ));
     assert!(content.contains(
-        "server.route_streaming_with_options(telemetry_paths::UPLOAD, ::trevrpc::RpcKind::ClientStreaming, ::trevrpc::server::RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_unreliable(::trevrpc::Unreliable::REQUESTS).with_method_options(b\"\\xba\\xb8\\x1c"
+        "server.route_streaming_with_options(telemetry_paths::UPLOAD, ::trevrpc::RpcKind::ClientStreaming, ::trevrpc::server::RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Unreliable, ::trevrpc::Delivery::Reliable)).with_method_options(b\"\\xba\\xb8\\x1c"
     ));
     assert!(content.contains(
         "server.route_streaming_with_options(telemetry_paths::RELIABLE, ::trevrpc::RpcKind::BidirectionalStreaming, ::trevrpc::server::RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_method_options(b\"\"), move |context,"
@@ -122,25 +122,25 @@ fn the_option_is_read_from_descriptors_and_emitted_for_clients_and_servers() {
 }
 
 #[test]
-fn methods_without_the_option_carry_no_unreliable_marks() {
+fn methods_without_the_option_carry_no_delivery() {
     let marked = generated(&service(
-        "rpc Track(stream Position) returns (stream Position) { option (trevrpc.method) = { unreliable_requests: true }; }",
+        "rpc Track(stream Position) returns (stream Position) { option (trevrpc.method) = { request_delivery: DELIVERY_UNRELIABLE }; }",
     ));
     let plain = generated(&service(
         "rpc Track(stream Position) returns (stream Position);",
     ));
 
-    assert!(marked.contains("with_unreliable"));
-    assert!(!plain.contains("with_unreliable"));
-    assert!(!plain.contains("Unreliable"));
+    assert!(marked.contains("with_delivery"));
+    assert!(!plain.contains("with_delivery"));
+    assert!(!plain.contains("Delivery"));
     assert!(plain.contains("RouteOptions::new().with_message_types("));
 }
 
 #[test]
-fn requests_cannot_be_unreliable_on_methods_that_do_not_stream_them() {
+fn requests_cannot_have_delivery_on_methods_that_do_not_stream_them() {
     for method in [
-        "rpc Call(Position) returns (Position) { option (trevrpc.method) = { unreliable_requests: true }; }",
-        "rpc Watch(Position) returns (stream Position) { option (trevrpc.method) = { unreliable_requests: true }; }",
+        "rpc Call(Position) returns (Position) { option (trevrpc.method) = { request_delivery: DELIVERY_UNRELIABLE }; }",
+        "rpc Watch(Position) returns (stream Position) { option (trevrpc.method) = { request_delivery: DELIVERY_UNRELIABLE }; }",
     ] {
         let response = generate(&service(method));
         let name = method.split(['(', ' ']).nth(1).expect("method has a name");
@@ -148,7 +148,7 @@ fn requests_cannot_be_unreliable_on_methods_that_do_not_stream_them() {
             response.error.as_deref(),
             Some(
                 format!(
-                    "demo.v1.Telemetry.{name}: unreliable_requests requires a client-streaming or bidirectional method"
+                    "demo.v1.Telemetry.{name}: a request_delivery other than DELIVERY_UNSPECIFIED requires a client-streaming or bidirectional method"
                 )
                 .as_str()
             )
@@ -158,10 +158,10 @@ fn requests_cannot_be_unreliable_on_methods_that_do_not_stream_them() {
 }
 
 #[test]
-fn responses_cannot_be_unreliable_on_methods_that_do_not_stream_them() {
+fn responses_cannot_have_delivery_on_methods_that_do_not_stream_them() {
     for method in [
-        "rpc Call(Position) returns (Position) { option (trevrpc.method) = { unreliable_responses: true }; }",
-        "rpc Upload(stream Position) returns (Position) { option (trevrpc.method) = { unreliable_responses: true }; }",
+        "rpc Call(Position) returns (Position) { option (trevrpc.method) = { response_delivery: DELIVERY_UNRELIABLE }; }",
+        "rpc Upload(stream Position) returns (Position) { option (trevrpc.method) = { response_delivery: DELIVERY_UNRELIABLE }; }",
     ] {
         let response = generate(&service(method));
         let name = method.split(['(', ' ']).nth(1).expect("method has a name");
@@ -169,7 +169,7 @@ fn responses_cannot_be_unreliable_on_methods_that_do_not_stream_them() {
             response.error.as_deref(),
             Some(
                 format!(
-                    "demo.v1.Telemetry.{name}: unreliable_responses requires a server-streaming or bidirectional method"
+                    "demo.v1.Telemetry.{name}: a response_delivery other than DELIVERY_UNSPECIFIED requires a server-streaming or bidirectional method"
                 )
                 .as_str()
             )
@@ -178,11 +178,63 @@ fn responses_cannot_be_unreliable_on_methods_that_do_not_stream_them() {
 }
 
 #[test]
-fn false_flags_are_not_marks() {
+fn droppable_delivery_is_emitted_like_any_other() {
     let content = generated(&service(
-        "rpc Call(Position) returns (Position) { option (trevrpc.method) = { unreliable_requests: false }; }",
+        r"
+        rpc Watch(Position) returns (stream Position) {
+            option (trevrpc.method) = { response_delivery: DELIVERY_DROPPABLE };
+        }
+        rpc Track(stream Position) returns (stream Position) {
+            option (trevrpc.method) = { request_delivery: DELIVERY_DROPPABLE response_delivery: DELIVERY_UNRELIABLE };
+        }
+        ",
     ));
-    assert!(!content.contains("Unreliable"));
+
+    assert!(content.contains(
+        "telemetry_paths::WATCH, request, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Reliable, ::trevrpc::Delivery::Droppable))"
+    ), "{content}");
+    assert!(content.contains(
+        "telemetry_paths::TRACK, self.default_options.clone(), ::trevrpc::codec::Prost).message_types(\"demo.v1.Position\", \"demo.v1.Position\").default_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Droppable, ::trevrpc::Delivery::Unreliable))"
+    ));
+    assert!(content.contains(
+        "RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Reliable, ::trevrpc::Delivery::Droppable))"
+    ));
+    assert!(content.contains("to droppable"));
+    assert!(content.contains("to unreliable"));
+}
+
+#[test]
+fn droppable_delivery_needs_a_streaming_direction() {
+    let response = generate(&service(
+        "rpc Call(Position) returns (Position) { option (trevrpc.method) = { response_delivery: DELIVERY_DROPPABLE }; }",
+    ));
+    assert_eq!(
+        response.error.as_deref(),
+        Some(
+            "demo.v1.Telemetry.Call: a response_delivery other than DELIVERY_UNSPECIFIED requires a server-streaming or bidirectional method"
+        )
+    );
+}
+
+#[test]
+fn an_unknown_delivery_is_reliable() {
+    // The enum is open: a value the generator does not know decodes, and is reliable, even on a
+    // direction that does not stream.
+    let content = generated(&service(
+        r"
+        rpc Call(Position) returns (Position) { option (trevrpc.method) = { request_delivery: 7 response_delivery: 9 }; }
+        rpc Track(stream Position) returns (stream Position) { option (trevrpc.method) = { request_delivery: 7 }; }
+        ",
+    ));
+    assert!(!content.contains("MethodDelivery"), "{content}");
+}
+
+#[test]
+fn reliable_delivery_is_not_a_mark() {
+    let content = generated(&service(
+        "rpc Call(Position) returns (Position) { option (trevrpc.method) = { request_delivery: DELIVERY_UNSPECIFIED }; }",
+    ));
+    assert!(!content.contains("Delivery"));
 }
 
 #[test]
@@ -339,7 +391,7 @@ service Telemetry {
     rpc Open(Position) returns (Position) { option (public) = true; }
     rpc Track(stream Position) returns (stream Position) {
         option (public) = true;
-        option (trevrpc.method).unreliable_requests = true;
+        option (trevrpc.method).request_delivery = DELIVERY_UNRELIABLE;
     }
     rpc Closed(Position) returns (Position);
 }
@@ -352,7 +404,7 @@ service Telemetry {
     ), "{content}");
     // The option comes with the one the generator reads, which stays in the bytes.
     assert!(content.contains(
-        "::trevrpc::RpcKind::BidirectionalStreaming, ::trevrpc::server::RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_unreliable(::trevrpc::Unreliable::REQUESTS).with_method_options(b\"\\x88\\xb5\\x18\\x01"
+        "::trevrpc::RpcKind::BidirectionalStreaming, ::trevrpc::server::RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_delivery(::trevrpc::MethodDelivery::new(::trevrpc::Delivery::Unreliable, ::trevrpc::Delivery::Reliable)).with_method_options(b\"\\x88\\xb5\\x18\\x01"
     ), "{content}");
     // A method without options has empty ones, which still say the route has a descriptor.
     assert!(content.contains(

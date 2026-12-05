@@ -26,7 +26,7 @@ use super::{
 };
 use crate::codec::{Decode, Encode, EncodeError, Prost};
 use crate::{
-    BoxStream, CompressMessages, CompressStream, Priority, ResponseEnvelope, Result, Unreliable,
+    BoxStream, CompressMessages, CompressStream, MethodDelivery, Priority, ResponseEnvelope, Result,
 };
 
 /// The future of an awaited [`Call`].
@@ -38,8 +38,8 @@ pub struct Call<'a, T: ?Sized, S> {
     transport: &'a T,
     method: &'a str,
     options: CallOptions,
-    /// The directions marked unreliable when the options leave them to the call.
-    default_unreliable: Unreliable,
+    /// The delivery of the streamed messages when the options leave it to the call.
+    default_delivery: MethodDelivery,
     /// The method's message types, from generated code.
     message_types: Option<MessageTypes>,
     /// The directions that may use stream compression, from generated code.
@@ -67,7 +67,7 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
             transport,
             method,
             options,
-            default_unreliable: Unreliable::NONE,
+            default_delivery: MethodDelivery::RELIABLE,
             message_types: None,
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
@@ -82,7 +82,7 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
             transport: self.transport,
             method: self.method,
             options: self.options,
-            default_unreliable: self.default_unreliable,
+            default_delivery: self.default_delivery,
             message_types: self.message_types,
             compress_stream: self.compress_stream,
             compress: self.compress,
@@ -92,11 +92,11 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
         }
     }
 
-    /// Splits the call into what it is made with: its options get the default unreliable
-    /// directions unless they mark some.
+    /// Splits the call into what it is made with: its options get the default delivery
+    /// unless they set one.
     fn into_parts(self) -> Parts<'a, T, S> {
         let mut options = self.options;
-        options.unreliable.get_or_insert(self.default_unreliable);
+        options.delivery.get_or_insert(self.default_delivery);
         options.message_types = self.message_types;
         options.compress_stream = self.compress_stream;
         options.compress = self.compress;
@@ -142,11 +142,11 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
         self
     }
 
-    /// Marks the directions of a streaming call that are [`Unreliable`] unless its options mark
-    /// them with [`CallOptions::with_unreliable`]. Generated clients pass the schema's marks, so
+    /// Sets the [`Delivery`](crate::Delivery) of the streamed messages of a call unless its options
+    /// set it with [`CallOptions::with_delivery`]. Generated clients pass the schema's delivery, so
     /// the client's default options and the call's own options override the schema.
-    pub const fn default_unreliable(mut self, unreliable: Unreliable) -> Self {
-        self.default_unreliable = unreliable;
+    pub const fn default_delivery(mut self, delivery: MethodDelivery) -> Self {
+        self.default_delivery = delivery;
         self
     }
 
@@ -600,7 +600,7 @@ mod tests {
     use crate::client::{CallInfo, MessageTypes, RpcTransport, StreamingRpcTransport};
     use crate::codec::Prost;
     use crate::{
-        BoxStream, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status, Unreliable,
+        BoxStream, MethodDelivery, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status,
     };
 
     #[derive(Clone, PartialEq, prost::Message)]
@@ -694,17 +694,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn options_override_the_default_unreliable_directions() {
+    async fn options_override_the_default_delivery() {
         let transport = Recorder::default();
         for (options, expected) in [
-            (CallOptions::new(), Unreliable::BOTH),
+            (CallOptions::new(), MethodDelivery::UNRELIABLE),
             (
-                CallOptions::new().with_unreliable(Unreliable::NONE),
-                Unreliable::NONE,
+                CallOptions::new().with_delivery(MethodDelivery::RELIABLE),
+                MethodDelivery::RELIABLE,
             ),
             (
-                CallOptions::new().with_unreliable(Unreliable::REQUESTS),
-                Unreliable::REQUESTS,
+                CallOptions::new().with_delivery(MethodDelivery::UNRELIABLE_REQUESTS),
+                MethodDelivery::UNRELIABLE_REQUESTS,
             ),
         ] {
             let _call = bidirectional_streaming::<_, Echo, Echo, _>(
@@ -713,10 +713,10 @@ mod tests {
                 options,
                 Prost,
             )
-            .default_unreliable(Unreliable::BOTH)
+            .default_delivery(MethodDelivery::UNRELIABLE)
             .await
             .expect("the call should open");
-            assert_eq!(transport.last().1.unreliable, expected);
+            assert_eq!(transport.last().1.delivery, expected);
         }
     }
 
@@ -748,11 +748,11 @@ mod tests {
             Prost,
         )
         .message_types("test.Echo", "test.Echo")
-        .default_unreliable(Unreliable::BOTH)
+        .default_delivery(MethodDelivery::UNRELIABLE)
         .await
         .unwrap();
         let (_, info) = transport.last();
-        assert_eq!(info.unreliable, Unreliable::BOTH);
+        assert_eq!(info.delivery, MethodDelivery::UNRELIABLE);
         assert_eq!(
             info.message_types,
             Some(MessageTypes::new("test.Echo", "test.Echo"))

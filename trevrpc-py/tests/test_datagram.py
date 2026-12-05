@@ -10,7 +10,7 @@ from unittest import mock
 
 import trevrpc
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
-from trevrpc import Code, Method, MethodCompression, MethodKind
+from trevrpc import Code, Delivery, Method, MethodCompression, MethodKind
 from trevrpc._datagram import SEND_QUEUE, DatagramFlow, datagram_frames
 from trevrpc._quic import QuicTransport
 from trevrpc._wire import StreamCompression
@@ -21,8 +21,8 @@ from .server import WAIT, TestServer, start_server
 def method(
     kind: MethodKind = MethodKind.BIDI_STREAMING,
     *,
-    requests: bool = True,
-    responses: bool = True,
+    requests: Delivery = Delivery.UNRELIABLE,
+    responses: Delivery = Delivery.UNRELIABLE,
     compression: MethodCompression = MethodCompression.UNSPECIFIED,
     name: str = "Unreliable",
 ) -> Method[StringValue, StringValue]:
@@ -31,8 +31,8 @@ def method(
         kind,
         StringValue,
         StringValue,
-        unreliable_requests=requests,
-        unreliable_responses=responses,
+        request_delivery=requests,
+        response_delivery=responses,
         compression=compression,
     )
 
@@ -120,7 +120,7 @@ class FlowTest(DatagramTest):
         pending.clear()
 
     async def test_responses_only(self) -> None:
-        responses, _ = await self.echo(["a", "b"], method(requests=False))
+        responses, _ = await self.echo(["a", "b"], method(requests=Delivery.RELIABLE))
         self.assertEqual(responses, ["a", "b"])
         call = self.server.calls[0]
         self.assertNotEqual(call.flow, 0)
@@ -207,12 +207,30 @@ class ReceiveTest(DatagramTest):
 
 class NoFlowTest(DatagramTest):
     async def test_methods_without_unreliable_streamed_directions(self) -> None:
-        await self.echo(["a"], method(requests=False, responses=False, name="Bidi"))
+        await self.echo(
+            ["a"], method(requests=Delivery.RELIABLE, responses=Delivery.RELIABLE, name="Bidi")
+        )
         reply = await self.channel.unary(
             method(MethodKind.UNARY, name="Unary"), StringValue(value="u")
         )
         self.assertEqual(reply.value, "u")
         self.assertEqual([c.flow for c in self.server.calls], [0, 0])
+
+    async def test_droppable_directions_get_no_flow_yet(self) -> None:
+        droppable = method(requests=Delivery.DROPPABLE, responses=Delivery.DROPPABLE)
+        responses, _ = await self.echo(["a", "b"], droppable)
+        self.assertEqual(responses, ["a", "b"])
+        self.assertEqual(self.server.calls[0].flow, 0)
+        self.assertEqual(self.server.calls[0].datagram_requests, 0)
+
+    async def test_droppable_directions_are_not_stream_compressed(self) -> None:
+        droppable = method(
+            requests=Delivery.DROPPABLE,
+            responses=Delivery.DROPPABLE,
+            compression=MethodCompression.STREAM,
+        )
+        await self.echo(["a"], droppable)
+        self.assertEqual(self.server.calls[0].stream_compression, StreamCompression.NONE)
 
     async def test_qmux_has_no_datagrams(self) -> None:
         channel = trevrpc.Channel(
@@ -232,7 +250,7 @@ class NoFlowTest(DatagramTest):
         self.assertEqual(self.server.calls[0].flow, 0)
 
     async def test_a_call_with_a_flow_is_not_optimistic(self) -> None:
-        m = method(requests=False, compression=MethodCompression.STREAM)
+        m = method(requests=Delivery.RELIABLE, compression=MethodCompression.STREAM)
         await self.echo(["a"], m)
         call = self.server.calls[0]
         self.assertNotEqual(call.flow, 0)

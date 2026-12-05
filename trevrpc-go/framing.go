@@ -73,10 +73,14 @@ const (
 	// direction, right before its end. Readers take it in themselves (see
 	// frameReader.datagramCount), so nothing after them sees this type.
 	frameTypeDatagramCount frameType = 7
+	// frameTypeStreamCount says how many message streams the sender ended with
+	// FIN in the direction, right before its end and after any DATAGRAM_COUNT.
+	// Readers take it in themselves too (see frameReader.streamCount).
+	frameTypeStreamCount frameType = 8
 )
 
 // known reports whether t is a frame type this runtime interprets.
-func (t frameType) known() bool { return t <= frameTypeDatagramCount }
+func (t frameType) known() bool { return t <= frameTypeStreamCount }
 
 func (t frameType) String() string {
 	switch t {
@@ -96,6 +100,8 @@ func (t frameType) String() string {
 		return "ANSWER"
 	case frameTypeDatagramCount:
 		return "DATAGRAM_COUNT"
+	case frameTypeStreamCount:
+		return "STREAM_COUNT"
 	default:
 		return fmt.Sprintf("unknown frame type %#x", uint64(t))
 	}
@@ -364,6 +370,12 @@ func appendDatagramCountFrame(dst []byte, count uint64) []byte {
 	return quicvarint.Append(dst, count)
 }
 
+// appendStreamCountFrame appends a STREAM_COUNT frame of count.
+func appendStreamCountFrame(dst []byte, count uint64) []byte {
+	dst = appendFrameHeader(dst, frameTypeStreamCount, quicvarint.Len(count))
+	return quicvarint.Append(dst, count)
+}
+
 // appendEncodedMessage appends a message frame produced by encodeProtoMessage.
 func appendEncodedMessage(dst []byte, message encodedMessage, maxFrameSize int) ([]byte, error) {
 	if message.size > maxFrameSize {
@@ -407,6 +419,10 @@ type frameReader struct {
 	// counted says that it carried one; see datagramCount.
 	datagrams uint64
 	counted   bool
+	// streams is the payload of the STREAM_COUNT the stream carried, and
+	// streamsCounted says that it carried one; see streamCount.
+	streams        uint64
+	streamsCounted bool
 
 	// ahead[start:end] holds bytes read from r but not consumed yet. err is
 	// the error r returned with them, reported once they are consumed.
@@ -426,8 +442,10 @@ func newFrameReader(r io.Reader, maxFrameSize, maxBytes int) *frameReader {
 // A declared payload length above the frame size limit is rejected before any
 // of the payload is read or allocated, whether or not the type is known.
 //
-// A DATAGRAM_COUNT is taken in, not returned; only the end of its direction,
-// a STATUS or the end of the stream, may follow it.
+// A DATAGRAM_COUNT and a STREAM_COUNT are taken in, not returned. Only a
+// STREAM_COUNT, if it is the first, and the end of the direction, a STATUS or
+// the end of the stream, may follow a DATAGRAM_COUNT; only the end of the
+// direction may follow a STREAM_COUNT.
 func (fr *frameReader) next() (frame, error) {
 	for {
 		typ, length, headerLen, err := fr.readHeader()
@@ -439,11 +457,14 @@ func (fr *frameReader) next() (frame, error) {
 		}
 		size := int(length)
 
-		if fr.counted && typ.known() && typ != frameTypeStatus {
-			return frame{}, &frameDecodeError{Err: fmt.Errorf("%s after DATAGRAM_COUNT, which only the end of its direction may follow", typ)}
+		if fr.streamsCounted && typ.known() && typ != frameTypeStatus {
+			return frame{}, &frameDecodeError{Err: fmt.Errorf("%s after STREAM_COUNT, which only the end of its direction may follow", typ)}
 		}
-		if typ == frameTypeDatagramCount {
-			if err := fr.readDatagramCount(size); err != nil {
+		if fr.counted && typ.known() && typ != frameTypeStatus && typ != frameTypeStreamCount {
+			return frame{}, &frameDecodeError{Err: fmt.Errorf("%s after DATAGRAM_COUNT, which only STREAM_COUNT and the end of its direction may follow", typ)}
+		}
+		if typ == frameTypeDatagramCount || typ == frameTypeStreamCount {
+			if err := fr.readCount(typ, size); err != nil {
 				return frame{}, err
 			}
 			continue
@@ -477,15 +498,15 @@ func (fr *frameReader) next() (frame, error) {
 	}
 }
 
-// maxDatagramCountPayload is the longest QUIC varint, and so the longest valid
-// DATAGRAM_COUNT payload.
-const maxDatagramCountPayload = 8
+// maxCountPayload is the longest QUIC varint, and so the longest valid
+// DATAGRAM_COUNT or STREAM_COUNT payload.
+const maxCountPayload = 8
 
-// readDatagramCount reads the payload of a DATAGRAM_COUNT frame, which must be
-// exactly one QUIC varint, and remembers it.
-func (fr *frameReader) readDatagramCount(size int) error {
-	if size == 0 || size > maxDatagramCountPayload {
-		return &frameDecodeError{Err: fmt.Errorf("DATAGRAM_COUNT payload of %d bytes is not one varint", size)}
+// readCount reads the payload of a DATAGRAM_COUNT or STREAM_COUNT frame, which
+// must be exactly one QUIC varint, and remembers it.
+func (fr *frameReader) readCount(typ frameType, size int) error {
+	if size == 0 || size > maxCountPayload {
+		return &frameDecodeError{Err: fmt.Errorf("%s payload of %d bytes is not one varint", typ, size)}
 	}
 	payload, err := fr.readPayload(size)
 	if err != nil {
@@ -493,9 +514,13 @@ func (fr *frameReader) readDatagramCount(size int) error {
 	}
 	count, n, err := quicvarint.Parse(payload)
 	if err != nil || n != size {
-		return &frameDecodeError{Err: fmt.Errorf("DATAGRAM_COUNT payload %x is not one varint", payload)}
+		return &frameDecodeError{Err: fmt.Errorf("%s payload %x is not one varint", typ, payload)}
 	}
-	fr.datagrams, fr.counted = count, true
+	if typ == frameTypeStreamCount {
+		fr.streams, fr.streamsCounted = count, true
+	} else {
+		fr.datagrams, fr.counted = count, true
+	}
 	return nil
 }
 
@@ -503,6 +528,12 @@ func (fr *frameReader) readDatagramCount(size int) error {
 // direction, zero if the stream carried no DATAGRAM_COUNT. It is meaningful
 // once the direction ended.
 func (fr *frameReader) datagramCount() uint64 { return fr.datagrams }
+
+// streamCount returns how many message streams the sender said it ended with
+// FIN in the direction, zero if the stream carried no STREAM_COUNT. It is
+// meaningful once the direction ended. Nothing uses it yet: the runtime does not
+// open message streams.
+func (fr *frameReader) streamCount() uint64 { return fr.streams }
 
 // readCompressed reads the payload of a ZSTD_MESSAGE frame and returns the
 // message it decompresses to as a MESSAGE frame. The decompressed size is
@@ -552,17 +583,23 @@ func (fr *frameReader) readStreamCompressed(size int) (frame, error) {
 	return frame{typ: frameTypeMessage, payload: message}, nil
 }
 
-// charge accounts n bytes against the cumulative limit.
+// charge accounts n bytes against the cumulative limit, which a negative
+// maxBytes lifts. The bytes are counted either way; see chargedBytes.
 func (fr *frameReader) charge(n int) error {
-	if fr.maxBytes < 0 {
-		return nil
-	}
 	fr.charged = saturatingAdd(fr.charged, n)
-	if fr.charged > fr.maxBytes {
+	if fr.maxBytes >= 0 && fr.charged > fr.maxBytes {
 		return ResourceExhausted(fmt.Sprintf("request stream exceeded maximum body size of %d bytes", fr.maxBytes))
 	}
 	return nil
 }
+
+// chargedBytes returns the bytes the reader has charged so far: the headers and
+// payloads of the frames it skipped and, once chargeMessages is set, the sizes
+// of the messages it read. A caller that bounds several streams by one limit
+// gives each reader what is left of it as maxBytes and, when the stream has
+// ended, deducts chargedBytes from the limit. The count includes the charge that
+// went over the limit, if one did, which makes the limit used up.
+func (fr *frameReader) chargedBytes() int { return fr.charged }
 
 // readFull fills p, like io.ReadFull: it fails with io.EOF if the stream
 // ended before the first byte, and io.ErrUnexpectedEOF after it.

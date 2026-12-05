@@ -526,7 +526,7 @@ class GeneratorTest {
     }
 
     @Test
-    fun `documents methods the schema marks unreliable and leaves the others alone`() {
+    fun `documents methods the schema marks droppable or unreliable and leaves the others alone`() {
         val file =
             collisionFile(
                 "api/tracker.proto",
@@ -537,20 +537,34 @@ class GeneratorTest {
                     .addMethod(
                         method("Upload", ".collision.Request", ".collision.Reply")
                             .setClientStreaming(true)
-                            .setOptions(unreliableOptions(requests = true)),
+                            .setOptions(deliveryOptions(requests = DELIVERY_UNRELIABLE)),
                     ).addMethod(
                         method("Watch", ".collision.Request", ".collision.Reply")
                             .setServerStreaming(true)
-                            .setOptions(unreliableOptions(responses = true)),
+                            .setOptions(deliveryOptions(responses = DELIVERY_UNRELIABLE)),
                     ).addMethod(
                         method("Track", ".collision.Request", ".collision.Reply")
                             .setClientStreaming(true)
                             .setServerStreaming(true)
-                            .setOptions(unreliableOptions(requests = true, responses = true)),
+                            .setOptions(deliveryOptions(requests = DELIVERY_UNRELIABLE, responses = DELIVERY_UNRELIABLE)),
+                    ).addMethod(
+                        method("Feed", ".collision.Request", ".collision.Reply")
+                            .setClientStreaming(true)
+                            .setServerStreaming(true)
+                            .setOptions(deliveryOptions(requests = DELIVERY_DROPPABLE, responses = DELIVERY_UNRELIABLE)),
+                    ).addMethod(
+                        method("Drops", ".collision.Request", ".collision.Reply")
+                            .setServerStreaming(true)
+                            .setOptions(deliveryOptions(responses = DELIVERY_DROPPABLE)),
                     ).addMethod(
                         method("Off", ".collision.Request", ".collision.Reply")
                             .setClientStreaming(true)
-                            .setOptions(unreliableOptions()),
+                            .setOptions(deliveryOptions(requests = DELIVERY_UNSPECIFIED)),
+                    ).addMethod(
+                        // A value this generator does not know is reliable.
+                        method("Future", ".collision.Request", ".collision.Reply")
+                            .setClientStreaming(true)
+                            .setOptions(deliveryOptions(requests = 99)),
                     ).build(),
             )
 
@@ -558,12 +572,14 @@ class GeneratorTest {
 
         assertEquals("", response.error)
         val content = response.fileList.single().content
-        val docs = content.lines().filter { "unreliable (datagram messages)" in it }
-        // Upload, Watch and Track have one public function each, and each gets one KDoc block.
-        assertEquals(3, docs.size, content)
-        assertEquals(1, docs.count { "requests unreliable" in it && "responses" !in it })
-        assertEquals(1, docs.count { "responses unreliable" in it && "requests" !in it })
-        assertEquals(1, docs.count { "requests and responses unreliable" in it })
+        val docs = content.lines().filter { "The schema marks this method's" in it }
+        // Upload, Watch, Track, Feed and Drops have one public function each, and each gets one KDoc block.
+        assertEquals(5, docs.size, content)
+        assertEquals(1, docs.count { "requests unreliable." in it && "responses" !in it })
+        assertEquals(1, docs.count { "responses unreliable." in it && "requests" !in it })
+        assertEquals(1, docs.count { "requests and responses unreliable." in it })
+        assertEquals(1, docs.count { "requests droppable and responses unreliable." in it })
+        assertEquals(1, docs.count { "responses droppable." in it && "requests" !in it })
         assertTrue(content.contains("Cronet has no"), content)
         // The KDoc sits directly above its function and never above the unmarked methods.
         val lines = content.lines()
@@ -571,13 +587,13 @@ class GeneratorTest {
             if (line.startsWith("    public ") && " fun " in line) {
                 val documented = lines[index - 1] == "     */"
                 val name = Regex("fun (\\w+)\\(").find(line)?.groupValues?.get(1)
-                assertEquals(name !in setOf("plain", "off"), documented, line)
+                assertEquals(name !in setOf("plain", "off", "future"), documented, line)
             }
         }
     }
 
     @Test
-    fun `rejects unreliable flags on directions that do not stream`() {
+    fun `rejects delivery on directions that do not stream`() {
         fun failure(
             options: MethodOptions,
             configure: (MethodDescriptorProto.Builder) -> Unit,
@@ -602,19 +618,36 @@ class GeneratorTest {
             return response.error
         }
 
-        val requests = unreliableOptions(requests = true)
-        val responses = unreliableOptions(responses = true)
-        val unaryError = "collision.Svc.M: unreliable_requests requires a client-streaming or bidirectional method"
-        val responsesError = "collision.Svc.M: unreliable_responses requires a server-streaming or bidirectional method"
-        assertEquals(unaryError, failure(requests) {})
-        assertEquals(unaryError, failure(requests) { it.setServerStreaming(true) })
-        assertEquals(responsesError, failure(responses) {})
-        assertEquals(responsesError, failure(responses) { it.setClientStreaming(true) })
-        assertEquals(unaryError, failure(unreliableOptions(requests = true, responses = true)) {})
+        val requestsError = "collision.Svc.M: request_delivery requires a client-streaming or bidirectional method"
+        val responsesError = "collision.Svc.M: response_delivery requires a server-streaming or bidirectional method"
+        listOf(DELIVERY_DROPPABLE, DELIVERY_UNRELIABLE).forEach { delivery ->
+            val requests = deliveryOptions(requests = delivery)
+            val responses = deliveryOptions(responses = delivery)
+            assertEquals(requestsError, failure(requests) {})
+            assertEquals(requestsError, failure(requests) { it.setServerStreaming(true) })
+            assertEquals(responsesError, failure(responses) {})
+            assertEquals(responsesError, failure(responses) { it.setClientStreaming(true) })
+            assertEquals(requestsError, failure(deliveryOptions(requests = delivery, responses = delivery)) {})
+        }
+        // Reliable and unknown values are not a marking, so any method may carry them.
+        listOf(DELIVERY_UNSPECIFIED, 99).forEach { delivery ->
+            val unary =
+                collisionFile(
+                    "api/reliable.proto",
+                    ServiceDescriptorProto
+                        .newBuilder()
+                        .setName("Svc")
+                        .addMethod(
+                            method("M", ".collision.Request", ".collision.Reply")
+                                .setOptions(deliveryOptions(requests = delivery, responses = delivery)),
+                        ).build(),
+                )
+            assertEquals("", generate(request(unary)).error)
+        }
     }
 
     @Test
-    fun `passes stream compression for streamed directions without redacted or unreliable messages`() {
+    fun `passes stream compression for streamed directions without redacted, droppable or unreliable messages`() {
         fun field(
             name: String,
             number: Int,
@@ -641,11 +674,11 @@ class GeneratorTest {
             name: String,
             input: String,
             output: String,
-            unreliableRequests: Boolean = false,
+            requestDelivery: Int = DELIVERY_UNSPECIFIED,
         ) = method(name, input, output)
             .setClientStreaming(true)
             .setServerStreaming(true)
-            .setOptions(trevrpcOptions(requests = unreliableRequests, compression = COMPRESSION_STREAM))
+            .setOptions(deliveryOptions(requests = requestDelivery, compression = COMPRESSION_STREAM))
 
         val file =
             FileDescriptorProto
@@ -667,7 +700,8 @@ class GeneratorTest {
                         .addMethod(compressed("Down", ".redact.Plain", ".redact.Plain").setClientStreaming(false))
                         .addMethod(compressed("SecretUp", ".redact.Wrapper", ".redact.Plain"))
                         .addMethod(compressed("Tree", ".redact.Node", ".redact.Node"))
-                        .addMethod(compressed("Datagrams", ".redact.Plain", ".redact.Plain", unreliableRequests = true))
+                        .addMethod(compressed("Datagrams", ".redact.Plain", ".redact.Plain", requestDelivery = DELIVERY_UNRELIABLE))
+                        .addMethod(compressed("Droppable", ".redact.Plain", ".redact.Plain", requestDelivery = DELIVERY_DROPPABLE))
                         .addMethod(compressed("Hidden", ".redact.Secret", ".redact.Wrapper"))
                         .addMethod(method("Off", ".redact.Plain", ".redact.Plain").setClientStreaming(true).setServerStreaming(true)),
                 ).build()
@@ -717,13 +751,17 @@ class GeneratorTest {
                         .newBuilder()
                         .setName("Svc")
                         .addMethod(
-                            method("Get", ".plain.Report", ".plain.Report").setOptions(trevrpcOptions(compression = COMPRESSION_MESSAGE)),
+                            method("Get", ".plain.Report", ".plain.Report").setOptions(deliveryOptions(compression = COMPRESSION_MESSAGE)),
                         ).addMethod(
-                            method("Login", ".plain.Secret", ".plain.Report").setOptions(trevrpcOptions(compression = COMPRESSION_MESSAGE)),
+                            method(
+                                "Login",
+                                ".plain.Secret",
+                                ".plain.Report",
+                            ).setOptions(deliveryOptions(compression = COMPRESSION_MESSAGE)),
                         ).addMethod(
                             method("Stream", ".plain.Report", ".plain.Report")
                                 .setServerStreaming(true)
-                                .setOptions(trevrpcOptions(compression = COMPRESSION_STREAM)),
+                                .setOptions(deliveryOptions(compression = COMPRESSION_STREAM)),
                         ).addMethod(method("Off", ".plain.Report", ".plain.Report")),
                 ).build()
 
@@ -766,7 +804,7 @@ class GeneratorTest {
                                     "M",
                                     ".collision.Request",
                                     ".collision.Reply",
-                                ).setOptions(trevrpcOptions(compression = COMPRESSION_STREAM)),
+                                ).setOptions(deliveryOptions(compression = COMPRESSION_STREAM)),
                             ).build(),
                     ),
                 ),
@@ -788,7 +826,7 @@ class GeneratorTest {
                             .addMethod(
                                 method("M", ".collision.Request", ".collision.Reply")
                                     .setClientStreaming(true)
-                                    .setOptions(trevrpcOptions(compression = 7)),
+                                    .setOptions(deliveryOptions(compression = 7)),
                             ).build(),
                     ),
                 ),
@@ -1018,21 +1056,16 @@ class GeneratorTest {
             .build()
     }
 
-    private fun unreliableOptions(
-        requests: Boolean = false,
-        responses: Boolean = false,
-    ): MethodOptions = trevrpcOptions(requests, responses)
-
     /** MethodOptions as protoc hands them to a plugin: `(trevrpc.method)` is an unknown length-delimited field 58247. */
-    private fun trevrpcOptions(
-        requests: Boolean = false,
-        responses: Boolean = false,
+    private fun deliveryOptions(
+        requests: Int = DELIVERY_UNSPECIFIED,
+        responses: Int = DELIVERY_UNSPECIFIED,
         compression: Int = 0,
     ): MethodOptions {
         val bytes = ByteArrayOutputStream()
         val out = CodedOutputStream.newInstance(bytes)
-        if (requests) out.writeBool(1, true)
-        if (responses) out.writeBool(2, true)
+        if (requests != DELIVERY_UNSPECIFIED) out.writeEnum(7, requests)
+        if (responses != DELIVERY_UNSPECIFIED) out.writeEnum(8, responses)
         if (compression != 0) out.writeEnum(5, compression)
         out.flush()
         return MethodOptions
@@ -1081,6 +1114,9 @@ class GeneratorTest {
         /** `trevrpc.Compression` values. */
         const val COMPRESSION_MESSAGE = 1
         const val COMPRESSION_STREAM = 2
+        const val DELIVERY_UNSPECIFIED = 0
+        const val DELIVERY_DROPPABLE = 1
+        const val DELIVERY_UNRELIABLE = 2
 
         val SNAPSHOT_MARKERS =
             listOf(
@@ -1137,9 +1173,9 @@ class GeneratedCodeCompilationTest {
         // itself; these checks are the ones that tie them to the field numbers and enum values protoc
         // encodes from the real trevrpc/options.proto.
         // By default, each client lands in the directory where protoc's Java plugin puts its package.
-        val unreliablePackage = "generator/compat/unreliable"
-        assertTrue(temp.resolve("java/unreliable/$unreliablePackage/Position.java").isRegularFile())
-        val generated = temp.resolve("kotlin/unreliable/$unreliablePackage/unreliable.trevrpc.kt").readText()
+        val deliveryPackage = "generator/compat/delivery"
+        assertTrue(temp.resolve("java/delivery/$deliveryPackage/Position.java").isRegularFile())
+        val generated = temp.resolve("kotlin/delivery/$deliveryPackage/delivery.trevrpc.kt").readText()
         val lines = generated.lines()
 
         fun documented(function: String): Boolean {
@@ -1147,7 +1183,7 @@ class GeneratedCodeCompilationTest {
             check(index > 0) { "missing $function in\n$generated" }
             return lines[index - 1] == "     */" && lines[index - 3].contains("Cronet has no")
         }
-        listOf("upload", "watch", "track").forEach { assertTrue(documented(it), it) }
+        listOf("upload", "watch", "track", "feed").forEach { assertTrue(documented(it), it) }
         listOf("lookup", "plain", "compressed").forEach { assertFalse(documented(it), it) }
         assertTrue(
             lines.any {
@@ -1257,10 +1293,10 @@ class GeneratedCodeCompilationTest {
             ),
             // `(trevrpc.method)` options as protoc encodes them from trevrpc/options.proto.
             Schema(
-                "unreliable",
+                "delivery",
                 testProtos,
-                listOf("unreliable/unreliable.proto", "trevrpc/options.proto"),
-                mapOf("UnreliableFixture.kt" to UNRELIABLE_FIXTURE),
+                listOf("delivery/delivery.proto", "trevrpc/options.proto"),
+                mapOf("DeliveryFixture.kt" to DELIVERY_FIXTURE),
                 extraProtoRoots = listOf(optionsProtoRoot()),
             ),
             // Every kind of field, for the codecs' wire types.
@@ -1295,7 +1331,7 @@ class GeneratedCodeCompilationTest {
                 it
                     .resolve(
                         "compat/overloads.proto",
-                    ).isRegularFile() && it.resolve("unreliable/unreliable.proto").isRegularFile()
+                    ).isRegularFile() && it.resolve("delivery/delivery.proto").isRegularFile()
             }
             ?: error("generator fixtures not found from ${System.getProperty("user.dir")}")
     }
@@ -1429,18 +1465,19 @@ class GeneratedCodeCompilationTest {
     }
 
     private companion object {
-        val UNRELIABLE_FIXTURE =
+        val DELIVERY_FIXTURE =
             """
-            package generator.compat.unreliable
+            package generator.compat.delivery
 
             import kotlinx.coroutines.flow.Flow
 
             @Suppress("UNUSED_VARIABLE")
             private suspend fun typeCheck(client: TrackerClient, position: Position, positions: Flow<Position>) {
-                // Unreliable methods keep the ordinary client shapes.
+                // Droppable and unreliable methods keep the ordinary client shapes.
                 val track: Flow<Position> = client.track(positions)
                 val watch: Flow<Position> = client.watch(position)
                 val upload: Position = client.upload(positions)
+                val feed: Flow<Position> = client.feed(positions)
                 val compressed: Flow<Position> = client.compressed(positions)
             }
             """.trimIndent()

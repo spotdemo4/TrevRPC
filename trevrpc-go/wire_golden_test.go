@@ -63,7 +63,7 @@ func requestVector(name string, request *wireRequest) goldenVector {
 			}
 			decoded := got.Request
 			if decoded.Method != request.Method || decoded.Kind != request.Kind || decoded.TimeoutNanos != request.TimeoutNanos || decoded.DatagramFlow != request.DatagramFlow ||
-				decoded.StreamCompression != request.StreamCompression || !metadataEqual(decoded.Metadata, request.Metadata) ||
+				decoded.StreamCompression != request.StreamCompression || decoded.MessageStreams != request.MessageStreams || !metadataEqual(decoded.Metadata, request.Metadata) ||
 				!connectionMetadataEqual(decoded.ConnectionMetadata, request.ConnectionMetadata) || !priorityEqual(decoded, request) {
 				t.Fatalf("decoded request = %#v, want %#v", decoded, request)
 			}
@@ -81,7 +81,7 @@ func priorityEqual(a, b *wireRequest) bool {
 
 // answerEqual reports whether two ANSWER payloads hold the same answers.
 func answerEqual(a, b wireAnswer) bool {
-	return a.StreamCompression == b.StreamCompression && a.ConnectionMetadata == b.ConnectionMetadata &&
+	return a.StreamCompression == b.StreamCompression && a.MessageStreams == b.MessageStreams && a.ConnectionMetadata == b.ConnectionMetadata &&
 		slices.EqualFunc(a.Dictionaries, b.Dictionaries, func(x, y *dictionaryInfo) bool {
 			return x.ID == y.ID && bytes.Equal(x.Fingerprint, y.Fingerprint)
 		})
@@ -105,6 +105,10 @@ func TestWireGoldenVectors(t *testing.T) {
 	datagramFlow := newWireRequest("/svc/m")
 	datagramFlow.Kind = RPCKindBidirectionalStreaming
 	datagramFlow.DatagramFlow = 1
+	messageStreams := newWireRequest("/svc/m")
+	messageStreams.Kind = RPCKindServerStreaming
+	messageStreams.DatagramFlow = 1
+	messageStreams.MessageStreams = true
 	connectionOffer := newWireRequest("/svc/m")
 	connectionOffer.ConnectionMetadata = &connectionMetadataInfo{ID: 1, Metadata: Metadata{"authorization": []byte("ok")}}
 	connectionReference := newWireRequest("/svc/m")
@@ -188,6 +192,7 @@ func TestWireGoldenVectors(t *testing.T) {
 		requestVector("request.bidi_timeout", bidi),
 		requestVector("request.metadata", withMetadata),
 		requestVector("request.datagram_flow", datagramFlow),
+		requestVector("request.message_streams", messageStreams),
 		requestVector("request.connection_metadata_offer", connectionOffer),
 		requestVector("request.connection_metadata_reference", connectionReference),
 		requestVector("request.priority", withPriority),
@@ -198,6 +203,7 @@ func TestWireGoldenVectors(t *testing.T) {
 		headersVector("headers.empty", &wireHeaders{}),
 		answerVector("answer.connection_metadata", &wireAnswer{ConnectionMetadata: 1}),
 		answerVector("answer.empty", &wireAnswer{}),
+		answerVector("answer.message_streams", &wireAnswer{MessageStreams: true}),
 		statusVector("status.ok", OK()),
 		statusVector("status.unavailable", Unavailable("down")),
 		statusVector("status.metadata", NewStatus(CodeFailedPrecondition, "stop").WithMetadata(Metadata{"x-t": []byte("2")})),
@@ -226,7 +232,8 @@ func TestWireGoldenVectors(t *testing.T) {
 		})
 	}
 
-	// The reader takes a DATAGRAM_COUNT in itself instead of returning it.
+	// The reader takes a DATAGRAM_COUNT or a STREAM_COUNT in itself instead of
+	// returning it.
 	for name, count := range map[string]uint64{"datagram_count.one": 1, "datagram_count.large": 300} {
 		t.Run(name, func(t *testing.T) {
 			frame := appendDatagramCountFrame(nil, count)
@@ -236,8 +243,22 @@ func TestWireGoldenVectors(t *testing.T) {
 			if next, err := reader.next(); !errors.Is(err, io.EOF) {
 				t.Fatalf("read %s.frame = %v, %v; want it taken in", name, next, err)
 			}
-			if !reader.counted || reader.datagramCount() != count {
-				t.Fatalf("datagram count = %d (counted %v), want %d", reader.datagramCount(), reader.counted, count)
+			if !reader.counted || reader.datagramCount() != count || reader.streamsCounted {
+				t.Fatalf("datagram count = %d (counted %v), want %d, and no stream count", reader.datagramCount(), reader.counted, count)
+			}
+		})
+	}
+	for name, count := range map[string]uint64{"stream_count.one": 1, "stream_count.large": 300} {
+		t.Run(name, func(t *testing.T) {
+			frame := appendStreamCountFrame(nil, count)
+			assertGoldenBytes(t, name+".frame", frame, vectors)
+			assertGoldenBytes(t, name+".payload", quicvarint.Append(nil, count), vectors)
+			reader := newFrameReader(bytes.NewReader(frame), DefaultMaxFrameSize, -1)
+			if next, err := reader.next(); !errors.Is(err, io.EOF) {
+				t.Fatalf("read %s.frame = %v, %v; want it taken in", name, next, err)
+			}
+			if !reader.streamsCounted || reader.streamCount() != count || reader.counted {
+				t.Fatalf("stream count = %d (counted %v), want %d, and no datagram count", reader.streamCount(), reader.streamsCounted, count)
 			}
 		})
 	}
@@ -372,7 +393,8 @@ func TestWireGoldenStreams(t *testing.T) {
 	streams := 0
 	for name, value := range entries {
 		stream, ok := strings.CutSuffix(name, ".stream")
-		if !ok {
+		if !ok || strings.HasPrefix(stream, "message_stream.") {
+			// Message streams are checked by TestWireGoldenMessageStreams.
 			continue
 		}
 		streams++
@@ -380,7 +402,7 @@ func TestWireGoldenStreams(t *testing.T) {
 		if !ok {
 			t.Fatalf("wire golden vector %q has no .frames", name)
 		}
-		wantFrames = datagramCountValues(t, wantFrames)
+		wantFrames = countValues(t, wantFrames)
 		data := decodeGoldenHex(t, name, value)
 
 		for readerName, wrap := range map[string]func(io.Reader) io.Reader{
@@ -392,11 +414,14 @@ func TestWireGoldenStreams(t *testing.T) {
 				reader := newFrameReader(wrap(bytes.NewReader(data)), DefaultMaxFrameSize, -1)
 				var got []string
 				for {
-					counted := reader.counted
+					counted, streamsCounted := reader.counted, reader.streamsCounted
 					next, err := reader.next()
+					// Taken in on the way to the frame or the end returned.
 					if !counted && reader.counted {
-						// Taken in on the way to the frame or the end returned.
 						got = append(got, fmt.Sprintf("7:#%d", reader.datagramCount()))
+					}
+					if !streamsCounted && reader.streamsCounted {
+						got = append(got, fmt.Sprintf("8:#%d", reader.streamCount()))
 					}
 					if errors.Is(err, io.EOF) {
 						break
@@ -417,22 +442,22 @@ func TestWireGoldenStreams(t *testing.T) {
 	}
 }
 
-// datagramCountValues replaces the payload of every DATAGRAM_COUNT in a
-// .frames value with the count it encodes, as #count, since the reader keeps
+// countValues replaces the payload of every DATAGRAM_COUNT and STREAM_COUNT in
+// a .frames value with the count it encodes, as #count, since the reader keeps
 // the count rather than the payload.
-func datagramCountValues(t *testing.T, frames string) string {
+func countValues(t *testing.T, frames string) string {
 	t.Helper()
 	entries := strings.Split(frames, ",")
 	for i, entry := range entries {
-		payload, ok := strings.CutPrefix(entry, "7:")
-		if !ok {
+		typ, payload, ok := strings.Cut(entry, ":")
+		if !ok || (typ != "7" && typ != "8") {
 			continue
 		}
 		count, n, err := quicvarint.Parse(decodeGoldenHex(t, entry, payload))
 		if err != nil || n != len(payload)/2 {
-			t.Fatalf("DATAGRAM_COUNT payload %q is not one varint", payload)
+			t.Fatalf("count payload %q is not one varint", payload)
 		}
-		entries[i] = fmt.Sprintf("7:#%d", count)
+		entries[i] = fmt.Sprintf("%s:#%d", typ, count)
 	}
 	return strings.Join(entries, ",")
 }
@@ -508,8 +533,9 @@ func loadWireGoldenVectors(t *testing.T) map[string][]byte {
 
 	vectors := map[string][]byte{}
 	for name, value := range loadGoldenEntries(t) {
-		// Frame lists and the datagram entries have formats of their own.
-		if strings.HasSuffix(name, ".frames") || strings.HasPrefix(name, "datagram.") {
+		// Frame lists, the datagram entries and the message stream entries have
+		// formats of their own.
+		if strings.HasSuffix(name, ".frames") || strings.HasPrefix(name, "datagram.") || strings.HasPrefix(name, "message_stream.") {
 			continue
 		}
 		vectors[name] = decodeGoldenHex(t, name, value)

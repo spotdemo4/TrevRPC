@@ -12,7 +12,7 @@ use trevrpc::client::{
 };
 use trevrpc::framing::{self, DEFAULT_MAX_FRAME_SIZE, frame_type};
 use trevrpc::server::{RouteOptions, Server, ServerOptions};
-use trevrpc::{Metadata, ResponseFrame, RpcKind, RpcRequest, Status, Unreliable};
+use trevrpc::{Metadata, MethodDelivery, ResponseFrame, RpcKind, RpcRequest, Status};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -37,7 +37,7 @@ fn register_routes(server: &mut Server) {
     for (path, options) in [
         (
             ECHO_ALL,
-            RouteOptions::new().with_unreliable(Unreliable::BOTH),
+            RouteOptions::new().with_delivery(MethodDelivery::UNRELIABLE),
         ),
         (ECHO_ALL_RELIABLE_RESPONSES, RouteOptions::new()),
     ] {
@@ -64,7 +64,7 @@ fn register_routes(server: &mut Server) {
     server.route_streaming_with_options(
         ECHO_LIVE,
         RpcKind::BidirectionalStreaming,
-        RouteOptions::new().with_unreliable(Unreliable::BOTH),
+        RouteOptions::new().with_delivery(MethodDelivery::UNRELIABLE),
         |_context, _body, requests| async move {
             let echoes: trevrpc::BoxStream<Vec<u8>> =
                 Box::pin(requests.map(|body| body.map(Vec::from)));
@@ -74,7 +74,7 @@ fn register_routes(server: &mut Server) {
     server.route_streaming_with_options(
         HOLD,
         RpcKind::BidirectionalStreaming,
-        RouteOptions::new().with_unreliable(Unreliable::BOTH),
+        RouteOptions::new().with_delivery(MethodDelivery::UNRELIABLE),
         |context, _body, requests| async move {
             // Dropping the request stream would stop the call's request side.
             let _requests = requests;
@@ -135,7 +135,7 @@ impl Reply {
 async fn run_call<T: StreamingRpcTransport>(
     transport: &T,
     path: &str,
-    unreliable: Unreliable,
+    delivery: MethodDelivery,
     requests: Vec<Vec<u8>>,
 ) -> TestResult<Reply> {
     let request = RpcRequest::new(path).with_kind(RpcKind::BidirectionalStreaming);
@@ -143,7 +143,7 @@ async fn run_call<T: StreamingRpcTransport>(
         .streaming_call_with_info(
             request,
             trevrpc::stream::from_iter(requests),
-            CallInfo::new(unreliable, None),
+            CallInfo::new(delivery, None),
         )
         .await?;
     let mut messages = Vec::new();
@@ -192,7 +192,13 @@ async fn native_quic_carries_unreliable_messages_in_datagrams_both_ways() -> Tes
     let transport = QuicTransport::new(connection.clone());
 
     let sent = numbered(40);
-    let reply = run_call(&transport, ECHO_ALL, Unreliable::BOTH, sent.clone()).await?;
+    let reply = run_call(
+        &transport,
+        ECHO_ALL,
+        MethodDelivery::UNRELIABLE,
+        sent.clone(),
+    )
+    .await?;
 
     // Datagram messages may be lost or reordered, but never repeated.
     ensure_delivered_at_most_once(&sent, &reply.messages)?;
@@ -231,7 +237,13 @@ async fn datagrams_and_qmux_work_with_connection_threads() -> TestResult {
     let (endpoint, connection) = connect_quic(&server).await?;
     let transport = QuicTransport::new(connection.clone());
     let sent = numbered(40);
-    let reply = run_call(&transport, ECHO_ALL, Unreliable::BOTH, sent.clone()).await?;
+    let reply = run_call(
+        &transport,
+        ECHO_ALL,
+        MethodDelivery::UNRELIABLE,
+        sent.clone(),
+    )
+    .await?;
     ensure_delivered_at_most_once(&sent, &reply.messages)?;
     ensure!(
         reply.trailer("datagrams")? > 0,
@@ -240,7 +252,7 @@ async fn datagrams_and_qmux_work_with_connection_threads() -> TestResult {
 
     // QMux connections stay on the serving runtime.
     let qmux = connect_qmux(&server).await?;
-    let reply = run_call(&qmux, ECHO_ALL, Unreliable::BOTH, sent.clone()).await?;
+    let reply = run_call(&qmux, ECHO_ALL, MethodDelivery::UNRELIABLE, sent.clone()).await?;
     ensure_eq!(reply.messages, sent);
 
     connection.close(0_u32.into(), b"done");
@@ -258,7 +270,13 @@ async fn messages_too_large_for_a_datagram_travel_on_the_stream() -> TestResult 
         .max_datagram_size()
         .ok_or("the server does not accept datagrams")?;
     let large = vec![b'x'; max.saturating_mul(3)];
-    let reply = run_call(&transport, ECHO_ALL, Unreliable::BOTH, vec![large.clone()]).await?;
+    let reply = run_call(
+        &transport,
+        ECHO_ALL,
+        MethodDelivery::UNRELIABLE,
+        vec![large.clone()],
+    )
+    .await?;
 
     ensure_eq!(reply.messages, vec![large]);
     ensure_eq!(reply.trailer("received")?, 1);
@@ -277,7 +295,7 @@ async fn a_reliable_call_uses_no_datagrams_even_on_a_route_that_marks_responses(
     let transport = QuicTransport::new(connection.clone());
 
     let sent = numbered(10);
-    let reply = run_call(&transport, ECHO_ALL, Unreliable::NONE, sent.clone()).await?;
+    let reply = run_call(&transport, ECHO_ALL, MethodDelivery::RELIABLE, sent.clone()).await?;
 
     ensure_eq!(reply.messages, sent);
     ensure_eq!(reply.trailer("datagrams")?, 0);
@@ -295,7 +313,13 @@ async fn qmux_has_no_datagrams_and_keeps_every_message_on_the_stream() -> TestRe
     let transport = connect_qmux(&server).await?;
 
     let sent = numbered(20);
-    let reply = run_call(&transport, ECHO_ALL, Unreliable::BOTH, sent.clone()).await?;
+    let reply = run_call(
+        &transport,
+        ECHO_ALL,
+        MethodDelivery::UNRELIABLE,
+        sent.clone(),
+    )
+    .await?;
 
     ensure_eq!(reply.messages, sent);
     ensure_eq!(reply.trailer("received")?, 20);
@@ -670,7 +694,7 @@ async fn request_datagrams_count_toward_the_message_limit() -> TestResult {
         .streaming_call_with_info(
             request,
             trevrpc::stream::from_iter(numbered(10)),
-            CallInfo::new(Unreliable::REQUESTS, None),
+            CallInfo::new(MethodDelivery::UNRELIABLE_REQUESTS, None),
         )
         .await?;
     let status = loop {

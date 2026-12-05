@@ -128,14 +128,22 @@ Native QUIC reads its UDP socket with `loop.add_reader`, which asyncio's selecto
 uvloop provide. On an event loop without it, such as the proactor loop that is the default on
 Windows, QUIC fails to connect, so `"auto"` uses QMux over TLS.
 
-## Datagrams
+## Delivery
 
-On native QUIC, the messages of directions the schema marks `unreliable_requests` or
-`unreliable_responses` may travel as QUIC datagrams: they can be lost or reordered, but never
-duplicated, and applications that need ordering add sequence numbers. A request that does not fit a
-datagram, or finds the connection's datagram queue full, goes on the stream, as every message does
-over QMux over TLS. Datagram responses are held until the response headers have been read, and a
-call whose responses ended waits up to 10 ms for the datagrams the server said it sent.
+A method's `request_delivery` and `response_delivery` options set how the messages of each
+streamed direction travel (see
+[Delivery](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#delivery)); generated
+descriptors carry them as a `trevrpc.Delivery`: `RELIABLE`, `DROPPABLE` or `UNRELIABLE`.
+
+On native QUIC, the messages of an `UNRELIABLE` direction may travel as QUIC datagrams: they can be
+lost or reordered, but never duplicated, and applications that need ordering add sequence numbers.
+A request that does not fit a datagram, or finds the connection's datagram queue full, goes on the
+stream, as every message does over QMux over TLS. Datagram responses are held until the response
+headers have been read, and a call whose responses ended waits up to 10 ms for the datagrams the
+server said it sent.
+
+The client does not use message streams yet: the messages of a `DROPPABLE` direction travel on the
+call's stream, as `RELIABLE` ones do, and are not stream-compressed.
 
 ## Compression
 

@@ -32,8 +32,8 @@ service Greeter {
   // how many of them as datagrams.
   rpc Telemetry(stream HelloRequest) returns (stream HelloReply) {
     option (trevrpc.method) = {
-      unreliable_requests: true
-      unreliable_responses: true
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
       compression: COMPRESSION_MESSAGE
     };
   }

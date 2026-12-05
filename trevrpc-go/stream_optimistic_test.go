@@ -422,7 +422,7 @@ func TestOptimisticCallsReplayRefusals(t *testing.T) {
 			t.Run(name+"/datagram flow", func(t *testing.T) {
 				client.reset()
 				chat, err := BidirectionalStreaming[*wrapperspb.StringValue](t.Context(), channel, testPath("StreamChat"), newStringValue,
-					WithStreamCompression(StreamCompression{Requests: true, Responses: true}), WithUnreliable(Unreliable{Responses: true}))
+					WithStreamCompression(StreamCompression{Requests: true, Responses: true}), WithDelivery(MethodDelivery{Responses: DeliveryUnreliable}))
 				if err != nil {
 					t.Fatal(err)
 				}

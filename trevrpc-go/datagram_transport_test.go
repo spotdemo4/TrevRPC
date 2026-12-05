@@ -38,7 +38,7 @@ func registerDatagramService(server *Server) {
 	RegisterBidirectionalStreaming(server, datagramChatPath, newTestMessage,
 		func(ctx context.Context, requests MessageStream[*testMessage]) (MessageStream[*testMessage], error) {
 			return &datagramChatStream{ctx: ctx, requests: requests}, nil
-		}, RouteUnreliable(Unreliable{Responses: true}))
+		}, RouteDelivery(MethodDelivery{Responses: DeliveryUnreliable}))
 	// Burst sends all its messages at once from a stream that never blocks, and
 	// ends the call right behind them.
 	RegisterServerStreaming(server, datagramBurstPath, newTestMessage,
@@ -48,12 +48,12 @@ func registerDatagramService(server *Server) {
 				messages[i] = &testMessage{Value: "burst " + strconv.Itoa(i)}
 			}
 			return StreamOf(messages...), nil
-		}, RouteUnreliable(Unreliable{Responses: true}))
+		}, RouteDelivery(MethodDelivery{Responses: DeliveryUnreliable}))
 	RegisterServerStreaming(server, datagramWatchPath, newTestMessage,
 		func(ctx context.Context, request *testMessage) (MessageStream[*testMessage], error) {
 			gate, _ := testGates.Load(request.Value)
 			return &datagramWatchStream{ctx: ctx, gate: gate.(chan struct{})}, nil
-		}, RouteUnreliable(Unreliable{Responses: true}))
+		}, RouteDelivery(MethodDelivery{Responses: DeliveryUnreliable}))
 }
 
 type datagramChatStream struct {
@@ -169,7 +169,7 @@ func (c *countingDatagramConn) ReceiveDatagram(ctx context.Context) ([]byte, err
 	return datagram, err
 }
 
-var bothUnreliable = WithUnreliable(Unreliable{Requests: true, Responses: true})
+var bothUnreliable = WithDelivery(MethodDelivery{Requests: DeliveryUnreliable, Responses: DeliveryUnreliable})
 
 // dialDatagramChannel dials the listener over native QUIC and returns the
 // channel with a counter of the DATAGRAM frames it receives.
@@ -348,7 +348,7 @@ func TestQMuxNeverSetsAFlowAndKeepsMessagesOnTheStream(t *testing.T) {
 	if generation.(*streamGeneration).client.datagrams != nil {
 		t.Fatal("a QMux connection has a datagram demultiplexer")
 	}
-	request := &wireRequest{Method: datagramChatPath, Kind: RPCKindBidirectionalStreaming, unreliable: Unreliable{Requests: true, Responses: true}}
+	request := &wireRequest{Method: datagramChatPath, Kind: RPCKindBidirectionalStreaming, delivery: MethodDelivery{Requests: DeliveryUnreliable, Responses: DeliveryUnreliable}}
 	if flow := generation.(*streamGeneration).client.openFlow(request, nil); flow != nil || request.DatagramFlow != 0 {
 		t.Fatalf("QMux opened flow %v for the request", flow)
 	}
@@ -363,7 +363,7 @@ func TestServerStreamingCallWithOnlyDatagramResponsesGetsItsHeaders(t *testing.T
 	testGates.Store("watch", gate)
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
 	defer cancel()
-	stream, err := ServerStreaming[*testMessage, *testMessage](ctx, channel, datagramWatchPath, &testMessage{Value: "watch"}, newTestMessage, WithUnreliable(Unreliable{Responses: true}))
+	stream, err := ServerStreaming[*testMessage, *testMessage](ctx, channel, datagramWatchPath, &testMessage{Value: "watch"}, newTestMessage, WithDelivery(MethodDelivery{Responses: DeliveryUnreliable}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestAServersBurstSharesADatagramAndIsNotOvertakenByTheStatus(t *testing.T) 
 		}
 		sentBefore, receivedBefore := sent.sent.Load(), received.received.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
-		stream, err := ServerStreaming[*testMessage, *testMessage](ctx, channel, datagramBurstPath, &testMessage{}, newTestMessage, WithUnreliable(Unreliable{Responses: true}))
+		stream, err := ServerStreaming[*testMessage, *testMessage](ctx, channel, datagramBurstPath, &testMessage{}, newTestMessage, WithDelivery(MethodDelivery{Responses: DeliveryUnreliable}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -520,7 +520,7 @@ func TestAWebTransportClientGetsTheBurstThatCameWithTheStatus(t *testing.T) {
 		}
 		receivedBefore := frames.received.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
-		stream, err := ServerStreaming[*testMessage, *testMessage](ctx, client, datagramBurstPath, &testMessage{}, newTestMessage, WithUnreliable(Unreliable{Responses: true}))
+		stream, err := ServerStreaming[*testMessage, *testMessage](ctx, client, datagramBurstPath, &testMessage{}, newTestMessage, WithDelivery(MethodDelivery{Responses: DeliveryUnreliable}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -564,7 +564,7 @@ func TestAWebTransportServerGetsTheRequestsThatCameWithTheEnd(t *testing.T) {
 		}
 		sentBefore, receivedBefore := clientFrames.sent.Load(), serverFrames.received.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
-		call, err := BidirectionalStreaming[*testMessage, *testMessage](ctx, client, datagramChatPath, newTestMessage, WithUnreliable(Unreliable{Requests: true}))
+		call, err := BidirectionalStreaming[*testMessage, *testMessage](ctx, client, datagramChatPath, newTestMessage, WithDelivery(MethodDelivery{Requests: DeliveryUnreliable}))
 		if err != nil {
 			t.Fatal(err)
 		}

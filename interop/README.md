@@ -128,7 +128,7 @@ from every server. A failure with any other code has no details.
 
 [`proto/unreliable.proto`](proto/unreliable.proto) defines
 `trevrpc.interop.v1.UnreliableEcho`, whose one method marks both directions
-unreliable (see [Datagram Messages](../wiki/Protocol-and-Wire-Format.md#datagram-messages)).
+`DELIVERY_UNRELIABLE` (see [Delivery](../wiki/Protocol-and-Wire-Format.md#delivery)).
 It is a separate file so the gRPC baseline, which compiles only `interop.proto`,
 needs no TrevRPC options. Both files import from the include roots
 `interop/proto` and `proto`.

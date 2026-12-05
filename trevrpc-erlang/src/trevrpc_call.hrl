@@ -73,6 +73,8 @@
     request_bytes = 0 :: non_neg_integer(),
     %% The datagrams the client announced with DATAGRAM_COUNT, once read.
     datagram_count :: non_neg_integer() | undefined,
+    %% The message streams the client announced with STREAM_COUNT, once read.
+    stream_count :: non_neg_integer() | undefined,
     %% Datagram messages: the call's flow while it reads request datagrams,
     %% whether the request side's datagrams ended, the messages of the
     %% datagram being read (each with the dictionary it used, or `raw'), how

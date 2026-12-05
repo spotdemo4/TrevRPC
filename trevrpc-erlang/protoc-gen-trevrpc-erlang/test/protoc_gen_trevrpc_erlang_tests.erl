@@ -86,6 +86,8 @@ routes_from_funs() ->
             bidi,
             client_stream,
             compressed,
+            droppable,
+            future_delivery,
             get_http_status,
             incremental,
             'receive',
@@ -100,7 +102,7 @@ routes_from_funs() ->
 
 routes_from_module() ->
     Routes = ?METHODS:routes(handler_module),
-    ?assertEqual(12, map_size(Routes)),
+    ?assertEqual(14, map_size(Routes)),
     Arity = fun(Path) ->
         #{handler := Handler} = maps:get(Path, Routes),
         {module, handler_module} = erlang:fun_info(Handler, module),
@@ -114,8 +116,9 @@ routes_from_module() ->
     ?assertMatch(#{kind := unary}, maps:get(?PATH("GetHTTPStatus"), Routes)).
 
 %% As the Go generator has it: no direction with a redacted field, and a
-%% context per call only where a direction streams. The unreliable flags
-%% are a route's and a call's `unreliable'.
+%% context per call only where a direction streams. The delivery options
+%% are a route's and a call's `delivery', left out where both directions are
+%% reliable.
 compression() ->
     Routes = ?METHODS:routes(handler_module),
     Compression = fun(Method) ->
@@ -128,14 +131,25 @@ compression() ->
     ?assertEqual(none, Compression("Unreliable")),
     ?assertEqual(none, Compression("Unary")),
     ?assertMatch(
-        #{unreliable := #{requests := true, responses := true}},
+        #{delivery := #{requests := unreliable, responses := unreliable}},
         maps:get(?PATH("Unreliable"), Routes)
     ),
-    ?assertNot(is_map_key(unreliable, maps:get(?PATH("Bidi"), Routes))),
+    ?assertNot(is_map_key(delivery, maps:get(?PATH("Bidi"), Routes))),
+    ?assertEqual(
+        #{requests => droppable},
+        maps:get(delivery, maps:get(?PATH("Droppable"), Routes))
+    ),
+    ?assertNot(is_map_key(delivery, maps:get(?PATH("FutureDelivery"), Routes))),
     ?assertMatch(
-        {bidi, channel, _, #{unreliable := #{requests := true, responses := true}}},
+        {bidi, channel, _, #{delivery := #{requests := unreliable, responses := unreliable}}},
         ?METHODS:unreliable(channel)
-    ).
+    ),
+    ?assertMatch(
+        {bidi, channel, _, #{delivery := #{requests := droppable}}},
+        ?METHODS:droppable(channel)
+    ),
+    {bidi, channel, _, Future} = ?METHODS:future_delivery(channel),
+    ?assertNot(is_map_key(delivery, Future)).
 
 %% A method's priority is its routes' and calls' `priority', its urgency 3
 %% when it sets none.
@@ -226,6 +240,8 @@ behaviour() ->
             {stream_compressed, 1},
             {redacted, 1},
             {unreliable, 1},
+            {droppable, 1},
+            {future_delivery, 1},
             {background, 1},
             {incremental, 2},
             {'receive', 2},
@@ -364,17 +380,17 @@ errors_test_() ->
         ),
         ?_assertEqual(
             {error, <<
-                "example.errors.UnreliableRequests.ServerStream: unreliable_requests requires a "
-                "client-streaming or bidirectional method"
+                "example.errors.DeliveryRequests.ServerStream: request_delivery DELIVERY_DROPPABLE "
+                "requires a client-streaming or bidirectional method"
             >>},
-            generate(["errors/unreliable_requests.proto"], <<>>)
+            generate(["errors/delivery_requests.proto"], <<>>)
         ),
         ?_assertEqual(
             {error, <<
-                "example.errors.UnreliableResponses.ClientStream: unreliable_responses requires a "
-                "server-streaming or bidirectional method"
+                "example.errors.DeliveryResponses.ClientStream: response_delivery DELIVERY_UNRELIABLE "
+                "requires a server-streaming or bidirectional method"
             >>},
-            generate(["errors/unreliable_responses.proto"], <<>>)
+            generate(["errors/delivery_responses.proto"], <<>>)
         ),
         ?_assertEqual(
             {error, <<"example.errors.PriorityUrgency.Unary: priority urgency 8 is above 7">>},

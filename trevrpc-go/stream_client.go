@@ -176,7 +176,7 @@ func (c *streamClient) openFlow(request *wireRequest, accept *dictSet) *datagram
 		return nil
 	}
 	kind := request.rpcKind()
-	if !request.unreliable.effective(kind).any() {
+	if !request.delivery.effective(kind).anyUnreliable() {
 		return nil
 	}
 	flow := c.datagrams.allocate(kind.streamsResponses(), c.maxFrameSize, accept.lookupOrNil())
@@ -271,7 +271,7 @@ func (c *streamClient) streamingCall(
 	var sender *datagramSender
 	if flow != nil {
 		response.sink = flow.sink
-		if request.unreliable.effective(request.rpcKind()).Requests {
+		if request.delivery.effective(request.rpcKind()).unreliableRequests() {
 			sender = &datagramSender{flow: flow, ctx: uploadCtx}
 		}
 	}

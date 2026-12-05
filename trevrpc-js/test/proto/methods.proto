@@ -1,5 +1,5 @@
 // Services that set the trevrpc.method option in every way createClient checks: each direction
-// unreliable, each compression mode, message types with redacted fields, and misuses it rejects.
+// droppable or unreliable, each compression mode, message types with redacted fields, and misuses it rejects.
 // The Echo-shaped ones combine options for tests whose fake servers echo Echo messages.
 syntax = "proto3";
 
@@ -42,15 +42,44 @@ message SecretMap {
 service Unreliable {
   rpc Unary(Plain) returns (Plain);
   rpc Server(Plain) returns (stream Plain) {
-    option (trevrpc.method) = {unreliable_responses: true};
+    option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
   }
   rpc Client(stream Plain) returns (Plain) {
-    option (trevrpc.method) = {unreliable_requests: true};
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
   }
   rpc Bidi(stream Plain) returns (stream Plain) {
     option (trevrpc.method) = {
-      unreliable_requests: true
-      unreliable_responses: true
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+}
+
+service Droppable {
+  rpc Unary(Plain) returns (Plain);
+  rpc Server(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc Client(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc Bidi(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_DROPPABLE
+    };
+  }
+  rpc Mixed(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  // Explicit and unknown values are reliable.
+  rpc Reliable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_UNSPECIFIED
+      response_delivery: 9
     };
   }
 }
@@ -71,7 +100,13 @@ service StreamCompressed {
   rpc UnreliableBidi(stream Plain) returns (stream Plain) {
     option (trevrpc.method) = {
       compression: COMPRESSION_STREAM
-      unreliable_responses: true
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  rpc DroppableBidi(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_STREAM
+      request_delivery: DELIVERY_DROPPABLE
     };
   }
   rpc Unmarked(stream Plain) returns (stream Plain);
@@ -92,25 +127,43 @@ service MessageCompressed {
 
 service UnaryUnreliableRequests {
   rpc Unary(Plain) returns (Plain) {
-    option (trevrpc.method) = {unreliable_requests: true};
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
   }
 }
 
 service UnaryUnreliableResponses {
   rpc Unary(Plain) returns (Plain) {
-    option (trevrpc.method) = {unreliable_responses: true};
+    option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
   }
 }
 
 service ServerUnreliableRequests {
   rpc Server(Plain) returns (stream Plain) {
-    option (trevrpc.method) = {unreliable_requests: true};
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
   }
 }
 
 service ClientUnreliableResponses {
   rpc Client(stream Plain) returns (Plain) {
-    option (trevrpc.method) = {unreliable_responses: true};
+    option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
+  }
+}
+
+service UnaryDroppableRequests {
+  rpc Unary(Plain) returns (Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+}
+
+service ServerDroppableRequests {
+  rpc Server(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+}
+
+service ClientDroppableResponses {
+  rpc Client(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
   }
 }
 
@@ -130,8 +183,8 @@ service UnknownCompression {
 service UnreliableCompressedEcho {
   rpc Bidi(stream trevrpc.interop.v1.EchoRequest) returns (stream trevrpc.interop.v1.EchoResponse) {
     option (trevrpc.method) = {
-      unreliable_requests: true
-      unreliable_responses: true
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
       compression: COMPRESSION_STREAM
     };
   }
@@ -141,7 +194,7 @@ service UnreliableCompressedEcho {
 service UnreliableResponsesCompressedEcho {
   rpc Bidi(stream trevrpc.interop.v1.EchoRequest) returns (stream trevrpc.interop.v1.EchoResponse) {
     option (trevrpc.method) = {
-      unreliable_responses: true
+      response_delivery: DELIVERY_UNRELIABLE
       compression: COMPRESSION_STREAM
     };
   }
@@ -150,9 +203,9 @@ service UnreliableResponsesCompressedEcho {
 // Each method marks the one direction it streams unreliable.
 service OneWayUnreliableEcho {
   rpc Upload(stream trevrpc.interop.v1.EchoRequest) returns (trevrpc.interop.v1.EchoResponse) {
-    option (trevrpc.method) = {unreliable_requests: true};
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
   }
   rpc Watch(trevrpc.interop.v1.EchoRequest) returns (stream trevrpc.interop.v1.EchoResponse) {
-    option (trevrpc.method) = {unreliable_responses: true};
+    option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
   }
 }

@@ -37,9 +37,9 @@ type route struct {
 	kind      RPCKind
 	unary     unaryHandler
 	streaming streamingHandler
-	// unreliable says which directions send their messages as datagrams on
-	// calls that have a flow.
-	unreliable Unreliable
+	// delivery says how each direction sends its messages on calls that have
+	// a flow.
+	delivery MethodDelivery
 	// streamCompression says which directions may be stream-compressed.
 	streamCompression StreamCompression
 	// plainCompression says which directions may be compressed without a
@@ -508,7 +508,7 @@ func (s *Server) addStreamingRoute(method string, kind RPCKind, handler streamin
 	s.routes[method] = route{
 		kind:              kind,
 		streaming:         handler,
-		unreliable:        config.unreliable.effective(kind),
+		delivery:          config.delivery.effective(kind),
 		streamCompression: config.streamCompression.effective(kind),
 		plainCompression:  config.plainCompression,
 		priority:          config.priority,
@@ -583,7 +583,7 @@ func RegisterUnary[Req ProtoMessage, Res ProtoMessage](s *Server, method string,
 // SetResponseHeader and SetResponseMetadata, except that a route whose
 // requests may be stream-compressed sends no response headers (see
 // SetResponseHeader). Request messages that arrive as
-// datagrams are delivered with the others; RouteUnreliable has no effect on a
+// datagrams are delivered with the others; RouteDelivery has no effect on a
 // method whose response is a single message.
 func RegisterClientStreaming[Req ProtoMessage, Res ProtoMessage](s *Server, method string, newRequest func() Req, handler func(context.Context, MessageStream[Req]) (Res, error), options ...RouteOption) {
 	validateRoute(method, handler != nil)
@@ -608,7 +608,7 @@ func RegisterClientStreaming[Req ProtoMessage, Res ProtoMessage](s *Server, meth
 // full method path "/package.Service/Method". It panics if method is not of
 // that form. The handler may set response headers with SetResponseHeader
 // before it returns, and trailing metadata with SetResponseMetadata until the
-// returned stream ends. RouteUnreliable lets the response messages travel as
+// returned stream ends. RouteDelivery lets the response messages travel as
 // datagrams.
 func RegisterServerStreaming[Req ProtoMessage, Res ProtoMessage](s *Server, method string, newRequest func() Req, handler func(context.Context, Req) (MessageStream[Res], error), options ...RouteOption) {
 	validateRoute(method, handler != nil)
@@ -639,7 +639,7 @@ func RegisterServerStreaming[Req ProtoMessage, Res ProtoMessage](s *Server, meth
 // method is not of that form. The handler may set response headers with
 // SetResponseHeader before it returns, unless the route's requests may be
 // stream-compressed (see SetResponseHeader), and trailing metadata with
-// SetResponseMetadata until the returned stream ends. RouteUnreliable lets the
+// SetResponseMetadata until the returned stream ends. RouteDelivery lets the
 // response messages travel as datagrams; request messages that arrive as
 // datagrams are always accepted.
 func RegisterBidirectionalStreaming[Req ProtoMessage, Res ProtoMessage](s *Server, method string, newRequest func() Req, handler func(context.Context, MessageStream[Req]) (MessageStream[Res], error), options ...RouteOption) {
@@ -1585,7 +1585,7 @@ func (r *serverRuntime) sendAnswerAtDispatch(writer io.Writer, request *wireRequ
 // responseFlow returns the flow the response messages of a call travel on as
 // datagrams, or nil if they stay on the stream.
 func responseFlow(request *wireRequest, route route) *datagramFlow {
-	if request.flow == nil || !route.unreliable.Responses {
+	if request.flow == nil || !route.delivery.unreliableResponses() {
 		return nil
 	}
 	return request.flow

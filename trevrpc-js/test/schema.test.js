@@ -44,12 +44,52 @@ test("clients have a function per method, named by its local name, that calls it
   assert.deepEqual(kinds, [0, 2, 1, 3]);
 });
 
+/** How each method of `service` delivers its requests and responses, by local name. */
+function deliveriesOf(service) {
+  return Object.fromEntries(
+    service.methods.map((method) => {
+      const { requestDelivery, responseDelivery } = methodSettings(method);
+      return [method.localName, [requestDelivery, responseDelivery]];
+    }),
+  );
+}
+
 test("the trevrpc.method option marks directions unreliable", () => {
   assert.deepEqual(settingsOf(methods.Unreliable), {
     unary: {},
     server: { datagrams: { send: false, receive: true } },
     client: { datagrams: { send: true, receive: false } },
     bidi: { datagrams: { send: true, receive: true } },
+  });
+});
+
+test("the trevrpc.method option's request_delivery and response_delivery pick how messages travel", () => {
+  assert.deepEqual(deliveriesOf(methods.Unreliable), {
+    unary: ["reliable", "reliable"],
+    server: ["reliable", "unreliable"],
+    client: ["unreliable", "reliable"],
+    bidi: ["unreliable", "unreliable"],
+  });
+  assert.deepEqual(deliveriesOf(methods.Droppable), {
+    unary: ["reliable", "reliable"],
+    server: ["reliable", "droppable"],
+    client: ["droppable", "reliable"],
+    bidi: ["droppable", "droppable"],
+    mixed: ["droppable", "unreliable"],
+    // DELIVERY_UNSPECIFIED, and a value this runtime does not know.
+    reliable: ["reliable", "reliable"],
+  });
+});
+
+test("a droppable direction gets no datagram flow, and neither does a reliable one", () => {
+  assert.deepEqual(settingsOf(methods.Droppable), {
+    unary: {},
+    server: {},
+    client: {},
+    bidi: {},
+    // Only the unreliable direction has datagrams: this client sends none, and receives them.
+    mixed: { datagrams: { send: false, receive: true } },
+    reliable: {},
   });
 });
 
@@ -70,6 +110,11 @@ test("COMPRESSION_STREAM stream-compresses the streamed directions whose types h
       compress,
       compressStream: { requests: true, responses: false },
     },
+    // Neither is the droppable direction.
+    droppableBidi: {
+      compress,
+      compressStream: { requests: false, responses: true },
+    },
     unmarked: {},
   });
 });
@@ -85,8 +130,8 @@ test("COMPRESSION_MESSAGE compresses without a dictionary, except types with red
 });
 
 test("createClient rejects an option the method's kind cannot use", () => {
-  const requests = "unreliable_requests requires a client-streaming or bidirectional method";
-  const responses = "unreliable_responses requires a server-streaming or bidirectional method";
+  const requests = "request_delivery requires a client-streaming or bidirectional method";
+  const responses = "response_delivery requires a server-streaming or bidirectional method";
   for (const [service, message] of [
     [methods.UnaryUnreliableRequests, `methods.v1.UnaryUnreliableRequests.Unary: ${requests}`],
     [methods.UnaryUnreliableResponses, `methods.v1.UnaryUnreliableResponses.Unary: ${responses}`],
@@ -95,6 +140,9 @@ test("createClient rejects an option the method's kind cannot use", () => {
       methods.ClientUnreliableResponses,
       `methods.v1.ClientUnreliableResponses.Client: ${responses}`,
     ],
+    [methods.UnaryDroppableRequests, `methods.v1.UnaryDroppableRequests.Unary: ${requests}`],
+    [methods.ServerDroppableRequests, `methods.v1.ServerDroppableRequests.Server: ${requests}`],
+    [methods.ClientDroppableResponses, `methods.v1.ClientDroppableResponses.Client: ${responses}`],
     [
       methods.UnaryStreamCompression,
       "methods.v1.UnaryStreamCompression.Unary: COMPRESSION_STREAM requires a streaming method",

@@ -35,8 +35,8 @@ service Greeter {
   // trailers say how many requests arrived, and how many as datagrams.
   rpc Telemetry(stream HelloRequest) returns (stream HelloReply) {
     option (trevrpc.method) = {
-      unreliable_requests: true
-      unreliable_responses: true
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
     };
   }
   // A reply per request, the stream compressed; the trailers say how many

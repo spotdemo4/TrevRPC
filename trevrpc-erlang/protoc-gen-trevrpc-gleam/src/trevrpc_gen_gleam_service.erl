@@ -125,7 +125,7 @@ method(Full, #{name := Name, input := Input, output := Output} = Method, Context
     {RequestMode, ResponseMode} = trevrpc_gen_service:modes(
         maps:get(descriptor_messages, Context), Method
     ),
-    Unreliable = trevrpc_gen_service:unreliable(Method),
+    Delivery = trevrpc_gen_service:delivery(Method),
     [
         "/// `",
         Full,
@@ -158,10 +158,10 @@ method(Full, #{name := Name, input := Input, output := Output} = Method, Context
         mode(RequestMode),
         ",\n    response_compression: ",
         mode(ResponseMode),
-        ",\n    unreliable_requests: ",
-        bool(lists:member(requests, Unreliable)),
-        ",\n    unreliable_responses: ",
-        bool(lists:member(responses, Unreliable)),
+        ",\n    request_delivery: ",
+        delivery(proplists:get_value(requests, Delivery, reliable)),
+        ",\n    response_delivery: ",
+        delivery(proplists:get_value(responses, Delivery, reliable)),
         ",\n    priority: ",
         priority(Method),
         ",\n  )\n}\n\n"
@@ -184,6 +184,10 @@ mode(stream) -> <<"schema.StreamCompression">>.
 
 bool(true) -> <<"True">>;
 bool(false) -> <<"False">>.
+
+delivery(reliable) -> <<"schema.Reliable">>;
+delivery(droppable) -> <<"schema.Droppable">>;
+delivery(unreliable) -> <<"schema.Unreliable">>.
 
 descriptor_set(#{descriptor_set := {ok, _}, shim := Shim}) ->
     [

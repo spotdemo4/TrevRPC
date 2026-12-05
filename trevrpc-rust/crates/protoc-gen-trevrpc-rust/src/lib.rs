@@ -24,11 +24,54 @@ const METHOD_OPTION_FIELD: u32 = 58247;
 /// see `buf/validate/validate.proto`.
 const VALIDATE_OPTION_FIELD: u32 = 1159;
 
+/// `trevrpc.Delivery` values; `DELIVERY_UNSPECIFIED` is 0. A value the generator does not know is
+/// reliable, like any other unknown enum value of the schema.
+const DELIVERY_DROPPABLE: i32 = 1;
+const DELIVERY_UNRELIABLE: i32 = 2;
+
+/// The `trevrpc.Delivery` of one direction of a method.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Delivery {
+    #[default]
+    Reliable,
+    Droppable,
+    Unreliable,
+}
+
+impl Delivery {
+    /// Returns the delivery of a `trevrpc.Delivery` value, reliable for one that is unknown.
+    const fn from_proto(value: i32) -> Self {
+        match value {
+            DELIVERY_DROPPABLE => Self::Droppable,
+            DELIVERY_UNRELIABLE => Self::Unreliable,
+            _ => Self::Reliable,
+        }
+    }
+
+    /// The variant of the runtime's `Delivery` with the same meaning.
+    const fn variant(self) -> &'static str {
+        match self {
+            Self::Reliable => "Reliable",
+            Self::Droppable => "Droppable",
+            Self::Unreliable => "Unreliable",
+        }
+    }
+
+    /// The lowercase name of the delivery in generated documentation.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Reliable => "reliable",
+            Self::Droppable => "droppable",
+            Self::Unreliable => "unreliable",
+        }
+    }
+}
+
 /// The marks of the `(trevrpc.method)` option of one method.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct MethodMarks {
-    unreliable_requests: bool,
-    unreliable_responses: bool,
+    request_delivery: Delivery,
+    response_delivery: Delivery,
     /// The `trevrpc.Compression` value, as the schema has it.
     compression: i32,
     /// The method's default priority, urgency and incremental, as the schema has it; an absent
@@ -60,7 +103,7 @@ struct CompressedDirections {
 /// declares the path to it: `CodeGeneratorRequest.proto_file` (15) -> `FileDescriptorProto`
 /// (`name` 1, `service` 6) -> `ServiceDescriptorProto` (`name` 1, `method` 2) ->
 /// `MethodDescriptorProto` (`name` 1, `options` 4) -> `MethodOptions` (extension 58247) ->
-/// `trevrpc.MethodOptions` (`unreliable_requests` 1, `unreliable_responses` 2, `compression` 5).
+/// `trevrpc.MethodOptions` (`compression` 5, `request_delivery` 7, `response_delivery` 8).
 /// The encoded `MethodOptions` themselves are kept as they arrived, for routes to hand to
 /// authorizers, interceptors and handlers.
 /// It also reads `FieldOptions.debug_redact` (16), which `prost-types` does not know, through
@@ -158,14 +201,14 @@ mod mirror {
 
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct TrevrpcOptions {
-        #[prost(bool, tag = "1")]
-        pub unreliable_requests: bool,
-        #[prost(bool, tag = "2")]
-        pub unreliable_responses: bool,
         #[prost(int32, tag = "5")]
         pub compression: i32,
         #[prost(message, optional, tag = "6")]
         pub priority: Option<Priority>,
+        #[prost(int32, tag = "7")]
+        pub request_delivery: i32,
+        #[prost(int32, tag = "8")]
+        pub response_delivery: i32,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -273,8 +316,8 @@ impl MethodOptionIndex {
                         marks.insert(
                             key.clone(),
                             MethodMarks {
-                                unreliable_requests: options.unreliable_requests,
-                                unreliable_responses: options.unreliable_responses,
+                                request_delivery: Delivery::from_proto(options.request_delivery),
+                                response_delivery: Delivery::from_proto(options.response_delivery),
                                 compression: options.compression,
                                 priority: options.priority.map(|priority| {
                                     (
@@ -846,7 +889,7 @@ struct Method {
     output_proto_type: String,
     client_streaming: bool,
     server_streaming: bool,
-    unreliable: MethodMarks,
+    delivery: MethodMarks,
     compressed: CompressedDirections,
     /// The directions that may be compressed without a dictionary: every one, when the schema sets
     /// `COMPRESSION_MESSAGE` or `COMPRESSION_STREAM`, whose message type has no field marked
@@ -1266,14 +1309,14 @@ fn descriptor_method(
         "{}.{proto_name}",
         qualified_service_name(package, service_name)
     );
-    if marks.unreliable_requests && !client_streaming {
+    if marks.request_delivery != Delivery::Reliable && !client_streaming {
         return Err(format!(
-            "{full_name}: unreliable_requests requires a client-streaming or bidirectional method"
+            "{full_name}: a request_delivery other than DELIVERY_UNSPECIFIED requires a client-streaming or bidirectional method"
         ));
     }
-    if marks.unreliable_responses && !server_streaming {
+    if marks.response_delivery != Delivery::Reliable && !server_streaming {
         return Err(format!(
-            "{full_name}: unreliable_responses requires a server-streaming or bidirectional method"
+            "{full_name}: a response_delivery other than DELIVERY_UNSPECIFIED requires a server-streaming or bidirectional method"
         ));
     }
     // COMPRESSION_STREAM includes COMPRESSION_MESSAGE, for the messages outside the stream.
@@ -1305,7 +1348,7 @@ fn descriptor_method(
         output_proto_type: output_proto_type.trim_start_matches('.').to_owned(),
         client_streaming,
         server_streaming,
-        unreliable: marks,
+        delivery: marks,
         compressed: CompressedDirections {
             requests: stream && client_streaming,
             responses: stream && server_streaming,
@@ -1418,24 +1461,26 @@ fn semantic_rust_identifier(identifier: &str) -> &str {
 
 /// Returns the `Priority` the schema gives `method`, or `None` when it gives none.
 fn priority_expr(runtime_path: &str, method: &Method) -> Option<String> {
-    method.unreliable.priority.map(|(urgency, incremental)| {
+    method.delivery.priority.map(|(urgency, incremental)| {
         format!("{runtime_path}::Priority::new({urgency}, {incremental})")
     })
 }
 
-/// Returns the `Unreliable` constant for the directions a method marks, or `None` when it marks
-/// neither.
-fn unreliable_expr(runtime_path: &str, method: &Method) -> Option<String> {
-    let constant = match (
-        method.unreliable.unreliable_requests,
-        method.unreliable.unreliable_responses,
-    ) {
-        (false, false) => return None,
-        (true, false) => "REQUESTS",
-        (false, true) => "RESPONSES",
-        (true, true) => "BOTH",
-    };
-    Some(format!("{runtime_path}::Unreliable::{constant}"))
+/// Returns the `MethodDelivery` of a method, or `None` when both its directions are reliable.
+fn delivery_expr(runtime_path: &str, method: &Method) -> Option<String> {
+    let MethodMarks {
+        request_delivery,
+        response_delivery,
+        ..
+    } = method.delivery;
+    if request_delivery == Delivery::Reliable && response_delivery == Delivery::Reliable {
+        return None;
+    }
+    Some(format!(
+        "{runtime_path}::MethodDelivery::new({runtime_path}::Delivery::{}, {runtime_path}::Delivery::{})",
+        request_delivery.variant(),
+        response_delivery.variant()
+    ))
 }
 
 /// Returns the constant of type `kind` (`CompressStream` or `CompressMessages`) for `directions`,
@@ -1466,20 +1511,37 @@ fn compress_expr(runtime_path: &str, method: &Method) -> Option<String> {
     directions_expr(runtime_path, "CompressMessages", method.plain)
 }
 
-/// Returns the doc lines that say which directions of a method travel as datagrams when they can.
-fn unreliable_docs(method: &Method) -> String {
-    let directions = match (
-        method.unreliable.unreliable_requests,
-        method.unreliable.unreliable_responses,
-    ) {
-        (false, false) => return String::new(),
-        (true, false) => "request",
-        (false, true) => "response",
-        (true, true) => "request and response",
-    };
-    format!(
-        "    ///\n    /// The schema marks the {directions} messages of this method as unreliable: where the\n    /// connection has datagrams they may be lost or reordered, but never duplicated.\n"
-    )
+/// Returns the doc lines that say how the messages of a method's directions are delivered, or
+/// none when every direction is reliable.
+fn delivery_docs(method: &Method) -> String {
+    let MethodMarks {
+        request_delivery,
+        response_delivery,
+        ..
+    } = method.delivery;
+    let mut docs = String::new();
+    for (direction, delivery) in [
+        ("request", request_delivery),
+        ("response", response_delivery),
+    ] {
+        let effect = match delivery {
+            Delivery::Reliable => continue,
+            Delivery::Droppable => {
+                "each may travel on a stream of its own, so they may be dropped or reordered, but never duplicated"
+            }
+            Delivery::Unreliable => {
+                "where the connection has datagrams they may be lost or reordered, but never duplicated"
+            }
+        };
+        if docs.is_empty() {
+            docs.push_str("    ///\n");
+        }
+        docs.push_str(&format!(
+            "    /// The schema sets the delivery of the {direction} messages of this method to {}: {effect}.\n",
+            delivery.name()
+        ));
+    }
+    docs
 }
 
 /// The name of the static holding the validator of a generated file's request messages.
@@ -1587,7 +1649,7 @@ fn generate_trait(runtime_path: &str, codecs: &Codecs, service: &Service, buf: &
         buf.push_str(&format!(
             "    /// Handles the `{}` RPC.\n{}",
             method.proto_name,
-            unreliable_docs(method)
+            delivery_docs(method)
         ));
         if method.client_streaming && method.server_streaming {
             buf.push_str(&format!(
@@ -1728,8 +1790,8 @@ fn generate_client_method(
     let path = path_const_expr(service, method);
     // The schema's marks are the call's default, so the client's default options and the call's
     // own options override them.
-    let marks = unreliable_expr(runtime_path, method)
-        .map(|unreliable| format!(".default_unreliable({unreliable})"))
+    let marks = delivery_expr(runtime_path, method)
+        .map(|delivery| format!(".default_delivery({delivery})"))
         .unwrap_or_default();
     let compress_stream = compress_stream_expr(runtime_path, method)
         .map(|directions| format!(".compress_stream({directions})"))
@@ -1780,7 +1842,7 @@ fn generate_client_method(
     buf.push_str(&format!(
         "    /// Calls the `{}` RPC when the returned call is awaited.\n{}    pub fn {}(&self{request_param}) -> {runtime_path}::client::Call<'_, T, {runtime_path}::client::call::{shape}<{}, {response}, {codec_type}>> {{\n        {runtime_path}::client::{constructor}(&self.transport, {path},{request_arg} self.default_options.clone(), {codec}){marks}\n    }}\n\n",
         method.proto_name,
-        unreliable_docs(method),
+        delivery_docs(method),
         method.name,
         method.input_type,
     ));
@@ -1827,8 +1889,8 @@ fn generate_registration_method(
         "{runtime_path}::server::RouteOptions::new().with_message_types({:?}, {:?})",
         method.input_proto_type, method.output_proto_type
     );
-    if let Some(unreliable) = unreliable_expr(runtime_path, method) {
-        options.push_str(&format!(".with_unreliable({unreliable})"));
+    if let Some(delivery) = delivery_expr(runtime_path, method) {
+        options.push_str(&format!(".with_delivery({delivery})"));
     }
     if let Some(directions) = compress_stream_expr(runtime_path, method) {
         options.push_str(&format!(".with_compress_stream({directions})"));
@@ -2073,7 +2135,7 @@ mod tests {
                 output_proto_type: "example.HelloReply".to_owned(),
                 client_streaming: false,
                 server_streaming: false,
-                unreliable: MethodMarks::default(),
+                delivery: MethodMarks::default(),
                 compressed: CompressedDirections::default(),
                 plain: CompressedDirections::default(),
                 validated: false,
@@ -2111,7 +2173,7 @@ mod tests {
                 output_proto_type: "example.HelloReply".to_owned(),
                 client_streaming: false,
                 server_streaming: false,
-                unreliable: MethodMarks::default(),
+                delivery: MethodMarks::default(),
                 compressed: CompressedDirections::default(),
                 plain: CompressedDirections::default(),
                 validated: false,
@@ -2168,7 +2230,7 @@ mod tests {
                 output_proto_type: "example.HelloReply".to_owned(),
                 client_streaming: false,
                 server_streaming: false,
-                unreliable: MethodMarks::default(),
+                delivery: MethodMarks::default(),
                 compressed: CompressedDirections::default(),
                 plain: CompressedDirections::default(),
                 validated: false,
@@ -2203,7 +2265,7 @@ mod tests {
                     output_proto_type: "example.HelloReply".to_owned(),
                     client_streaming: false,
                     server_streaming: true,
-                    unreliable: MethodMarks::default(),
+                    delivery: MethodMarks::default(),
                     compressed: CompressedDirections::default(),
                     plain: CompressedDirections::default(),
                     validated: false,
@@ -2218,7 +2280,7 @@ mod tests {
                     output_proto_type: "example.HelloReply".to_owned(),
                     client_streaming: true,
                     server_streaming: false,
-                    unreliable: MethodMarks::default(),
+                    delivery: MethodMarks::default(),
                     compressed: CompressedDirections::default(),
                     plain: CompressedDirections::default(),
                     validated: false,
@@ -2233,7 +2295,7 @@ mod tests {
                     output_proto_type: "example.HelloReply".to_owned(),
                     client_streaming: true,
                     server_streaming: true,
-                    unreliable: MethodMarks::default(),
+                    delivery: MethodMarks::default(),
                     compressed: CompressedDirections::default(),
                     plain: CompressedDirections::default(),
                     validated: false,

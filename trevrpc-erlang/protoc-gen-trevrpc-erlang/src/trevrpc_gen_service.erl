@@ -20,7 +20,7 @@
 %% the codecs encode and decode with.
 -module(trevrpc_gen_service).
 
--export([check/2, check_files/1, generate/2, modes/2, compression/2, unreliable/1, kind/1]).
+-export([check/2, check_files/1, generate/2, modes/2, compression/2, delivery/1, kind/1]).
 -export([descriptor_set_function/2]).
 
 -export_type([context/0, mode/0, compression/0, kind/0]).
@@ -105,8 +105,8 @@ method_errors(Service, #{name := Name} = Method) ->
         client_streaming := Requests,
         server_streaming := Responses,
         compression := Compression,
-        unreliable_requests := UnreliableRequests,
-        unreliable_responses := UnreliableResponses,
+        request_delivery := RequestDelivery,
+        response_delivery := ResponseDelivery,
         priority := Priority
     } = Method,
     Full = <<Service/binary, ".", Name/binary>>,
@@ -120,22 +120,25 @@ method_errors(Service, #{name := Name} = Method) ->
         ] ++
         [
             trevrpc_gen_errors:format(
-                "~ts: unreliable_requests requires a client-streaming or bidirectional method",
-                [Full]
+                "~ts: request_delivery ~ts requires a client-streaming or bidirectional method",
+                [Full, delivery_name(RequestDelivery)]
             )
-         || UnreliableRequests, not Requests
+         || RequestDelivery =/= reliable, not Requests
         ] ++
         [
             trevrpc_gen_errors:format(
-                "~ts: unreliable_responses requires a server-streaming or bidirectional method",
-                [Full]
+                "~ts: response_delivery ~ts requires a server-streaming or bidirectional method",
+                [Full, delivery_name(ResponseDelivery)]
             )
-         || UnreliableResponses, not Responses
+         || ResponseDelivery =/= reliable, not Responses
         ] ++
         [
             trevrpc_gen_errors:format("~ts: priority urgency ~b is above 7", [Full, Urgency])
          || #{urgency := Urgency} <- [Priority], Urgency > 7
         ].
+
+delivery_name(droppable) -> "DELIVERY_DROPPABLE";
+delivery_name(unreliable) -> "DELIVERY_UNRELIABLE".
 
 %% @doc The source of a service module.
 -spec generate(binary(), context()) -> iodata().
@@ -499,7 +502,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
         ["response_type => <<\"", Output, "\">>"]
     ] ++
         compression_field(Context, Method) ++
-        unreliable_field(Method) ++
+        delivery_field(Method) ++
         priority_field(Method) ++
         [
             [
@@ -511,7 +514,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
             ]
         ].
 
-%% The `compression', `unreliable' and `priority' fields of a method's route
+%% The `compression', `delivery' and `priority' fields of a method's route
 %% and calls, where they say anything.
 compression_field(#{messages := Messages}, Method) ->
     case compression(Messages, Method) of
@@ -531,15 +534,21 @@ compression_field(#{messages := Messages}, Method) ->
             [["compression => ", atom_to_list(Mode)]]
     end.
 
-unreliable_field(Method) ->
-    case unreliable(Method) of
+delivery_field(Method) ->
+    case delivery(Method) of
         [] ->
             [];
-        Keys ->
+        Directions ->
             [
                 [
-                    "unreliable => #{",
-                    lists:join(", ", [[atom_to_list(Key), " => true"] || Key <- Keys]),
+                    "delivery => #{",
+                    lists:join(
+                        ", ",
+                        [
+                            [atom_to_list(Key), " => ", atom_to_list(Mode)]
+                         || {Key, Mode} <- Directions
+                        ]
+                    ),
                     "}"
                 ]
             ]
@@ -569,12 +578,17 @@ compression(Messages, Method) ->
         {Requests, Responses} -> #{requests => Requests, responses => Responses}
     end.
 
-%% @doc The directions whose messages may travel as datagrams, as the keys
-%% of `trevrpc_datagram:unreliable()': the method's flags, which only
-%% streaming directions may carry (see check/2).
--spec unreliable(trevrpc_gen_descriptor:method()) -> [requests | responses].
-unreliable(#{unreliable_requests := Requests, unreliable_responses := Responses}) ->
-    [Key || {Key, true} <- [{requests, Requests}, {responses, Responses}]].
+%% @doc The directions whose messages do not travel in order on the call's
+%% stream, as the entries of `trevrpc_datagram:directions()': the method's
+%% `request_delivery' and `response_delivery' where they are not reliable,
+%% which only streaming directions may have (see check/2).
+-spec delivery(trevrpc_gen_descriptor:method()) ->
+    [{requests | responses, droppable | unreliable}].
+delivery(#{request_delivery := Requests, response_delivery := Responses}) ->
+    [
+        {Key, Mode}
+     || {Key, Mode} <- [{requests, Requests}, {responses, Responses}], Mode =/= reliable
+    ].
 
 %% @doc How a method's messages may be compressed without a dictionary, as
 %% `{Requests, Responses}': not at all without COMPRESSION_MESSAGE or

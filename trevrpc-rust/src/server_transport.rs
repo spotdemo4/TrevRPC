@@ -307,6 +307,7 @@ where
                 dictionaries: compression.answer.take().unwrap_or_default(),
                 stream_compression: stream.answer,
                 connection_metadata,
+                message_streams: false,
             });
         *send.codec() = ResponseCodec {
             encoder: MessageEncoder::new(compression.responses.clone())
@@ -865,9 +866,15 @@ async fn handle_streaming_rpc<W, R>(
                 }
                 None => request_body,
             };
-            let responses = server.route_unreliable(&request.method).responses.then(|| {
-                ResponseDatagrams::new(flow.sender.with_compression(compression.responses.clone()))
-            });
+            let responses = server
+                .route_delivery(&request.method)
+                .responses
+                .is_unreliable()
+                .then(|| {
+                    ResponseDatagrams::new(
+                        flow.sender.with_compression(compression.responses.clone()),
+                    )
+                });
             (request_body, count, responses, Some(flow.guard))
         }
         None => (request_body, MessageCount::default(), None, None),

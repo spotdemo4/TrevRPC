@@ -17,35 +17,37 @@ import (
 // Field numbers of the wire messages (see wireRequest, wireHeaders,
 // wireAnswer and wireStatus).
 const (
-	requestMethodField     protowire.Number = 1
-	requestMetadataField   protowire.Number = 2
-	requestKindField       protowire.Number = 3
-	requestTimeoutField    protowire.Number = 4
-	requestDatagramField   protowire.Number = 5
-	requestAcceptField     protowire.Number = 6
-	requestQueryField      protowire.Number = 7
-	requestStreamField     protowire.Number = 8
-	requestConnectionField protowire.Number = 9
-	requestPriorityField   protowire.Number = 10
-	headersMetadataField   protowire.Number = 1
-	answerDictionaryField  protowire.Number = 1
-	answerStreamField      protowire.Number = 2
-	answerConnectionField  protowire.Number = 3
-	connectionIDField      protowire.Number = 1
-	connectionEntriesField protowire.Number = 2
-	priorityUrgencyField   protowire.Number = 1
-	priorityIncrementField protowire.Number = 2
-	dictionaryIDField      protowire.Number = 1
-	dictionaryFingerField  protowire.Number = 2
-	statusCodeField        protowire.Number = 1
-	statusMessageField     protowire.Number = 2
-	statusMetadataField    protowire.Number = 3
-	statusRefusedField     protowire.Number = 4
-	statusDetailsField     protowire.Number = 5
-	detailTypeField        protowire.Number = 1
-	detailValueField       protowire.Number = 2
-	mapEntryKeyField       protowire.Number = 1
-	mapEntryValueField     protowire.Number = 2
+	requestMethodField         protowire.Number = 1
+	requestMetadataField       protowire.Number = 2
+	requestKindField           protowire.Number = 3
+	requestTimeoutField        protowire.Number = 4
+	requestDatagramField       protowire.Number = 5
+	requestAcceptField         protowire.Number = 6
+	requestQueryField          protowire.Number = 7
+	requestStreamField         protowire.Number = 8
+	requestConnectionField     protowire.Number = 9
+	requestPriorityField       protowire.Number = 10
+	requestMessageStreamsField protowire.Number = 11
+	headersMetadataField       protowire.Number = 1
+	answerDictionaryField      protowire.Number = 1
+	answerStreamField          protowire.Number = 2
+	answerConnectionField      protowire.Number = 3
+	answerMessageStreamsField  protowire.Number = 4
+	connectionIDField          protowire.Number = 1
+	connectionEntriesField     protowire.Number = 2
+	priorityUrgencyField       protowire.Number = 1
+	priorityIncrementField     protowire.Number = 2
+	dictionaryIDField          protowire.Number = 1
+	dictionaryFingerField      protowire.Number = 2
+	statusCodeField            protowire.Number = 1
+	statusMessageField         protowire.Number = 2
+	statusMetadataField        protowire.Number = 3
+	statusRefusedField         protowire.Number = 4
+	statusDetailsField         protowire.Number = 5
+	detailTypeField            protowire.Number = 1
+	detailValueField           protowire.Number = 2
+	mapEntryKeyField           protowire.Number = 1
+	mapEntryValueField         protowire.Number = 2
 )
 
 // --- Encoding ---
@@ -328,7 +330,11 @@ func (m *wireRequest) payloadSize() (int, bool) {
 		size += protowire.SizeTag(requestStreamField) + protowire.SizeVarint(uint64(m.StreamCompression))
 	}
 	size += connectionMetadataFieldSize(requestConnectionField, m.ConnectionMetadata)
-	return size + priorityFieldSize(requestPriorityField, m.Priority), true
+	size += priorityFieldSize(requestPriorityField, m.Priority)
+	if m.MessageStreams {
+		size += protowire.SizeTag(requestMessageStreamsField) + 1
+	}
+	return size, true
 }
 
 // appendPayload appends the request in field order. The request must have
@@ -358,7 +364,12 @@ func (m *wireRequest) appendPayload(b []byte) []byte {
 		b = protowire.AppendVarint(b, uint64(m.StreamCompression))
 	}
 	b = appendConnectionMetadata(b, requestConnectionField, m.ConnectionMetadata)
-	return appendPriority(b, requestPriorityField, m.Priority)
+	b = appendPriority(b, requestPriorityField, m.Priority)
+	if m.MessageStreams {
+		b = protowire.AppendTag(b, requestMessageStreamsField, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+	}
+	return b
 }
 
 func (m *wireHeaders) payloadSize() (int, bool) {
@@ -380,6 +391,9 @@ func (m *wireAnswer) payloadSize() int {
 	if m.ConnectionMetadata != 0 {
 		size += protowire.SizeTag(answerConnectionField) + protowire.SizeVarint(uint64(m.ConnectionMetadata))
 	}
+	if m.MessageStreams {
+		size += protowire.SizeTag(answerMessageStreamsField) + 1
+	}
 	return size
 }
 
@@ -392,6 +406,10 @@ func (m *wireAnswer) appendPayload(b []byte) []byte {
 	if m.ConnectionMetadata != 0 {
 		b = protowire.AppendTag(b, answerConnectionField, protowire.VarintType)
 		b = protowire.AppendVarint(b, uint64(m.ConnectionMetadata))
+	}
+	if m.MessageStreams {
+		b = protowire.AppendTag(b, answerMessageStreamsField, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
 	}
 	return b
 }
@@ -656,10 +674,17 @@ func (m *wireRequest) decodeFast(b []byte) bool {
 				return false
 			}
 			b = b[n:]
+		case num == requestMessageStreamsField && typ == protowire.VarintType:
+			value, n := protowire.ConsumeVarint(b)
+			if n < 0 {
+				return false
+			}
+			m.MessageStreams = protowire.DecodeBool(value)
+			b = b[n:]
 		case num == requestMethodField || num == requestMetadataField || num == requestKindField ||
 			num == requestTimeoutField || num == requestDatagramField || num == requestAcceptField ||
 			num == requestQueryField || num == requestStreamField || num == requestConnectionField ||
-			num == requestPriorityField:
+			num == requestPriorityField || num == requestMessageStreamsField:
 			// A known field of an unexpected wire type, an unpacked dictionary
 			// list or the dictionary query, which a client sends once per
 			// connection: all are left to the reflective decoder.
@@ -732,7 +757,14 @@ func (m *wireAnswer) decodeFast(b []byte) bool {
 			}
 			m.ConnectionMetadata = uint32(value)
 			b = b[n:]
-		case num == answerDictionaryField || num == answerStreamField || num == answerConnectionField:
+		case num == answerMessageStreamsField && typ == protowire.VarintType:
+			value, n := protowire.ConsumeVarint(b)
+			if n < 0 {
+				return false
+			}
+			m.MessageStreams = protowire.DecodeBool(value)
+			b = b[n:]
+		case num == answerDictionaryField || num == answerStreamField || num == answerConnectionField || num == answerMessageStreamsField:
 			return false
 		default:
 			n, ok := skipField(num, typ, b)

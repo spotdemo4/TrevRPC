@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Final, TYPE_CHECKING, Unpack
 
-from trevrpc import Method, MethodKind
+from trevrpc import Delivery, Method, MethodKind
 
 from .interop_pb import EchoRequest, EchoResponse
 
@@ -25,8 +25,8 @@ UNRELIABLE_ECHO_BIDI: Final = Method(
     MethodKind.BIDI_STREAMING,
     EchoRequest,
     EchoResponse,
-    unreliable_requests=True,
-    unreliable_responses=True,
+    request_delivery=Delivery.UNRELIABLE,
+    response_delivery=Delivery.UNRELIABLE,
 )
 """
 The trevrpc.interop.v1.UnreliableEcho.Bidi method.

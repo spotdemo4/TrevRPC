@@ -48,6 +48,12 @@ data class RpcRequest(
     val connectionMetadata: ConnectionMetadata? = null,
     /** How the client ranks the call against its other calls, or null for the default. */
     val priority: Priority? = null,
+    /**
+     * The client takes part in message streams on the call's flow. Cronet exposes no datagrams and
+     * no unidirectional streams, so this client never sets it and keeps every message on the call's
+     * stream. The field exists so the codec round-trips what other runtimes send.
+     */
+    val messageStreams: Boolean = false,
 ) {
     val kind: RpcKind?
         get() = RpcKind.fromValue(kindValue)
@@ -90,6 +96,8 @@ data class RpcAnswer(
     val streamCompression: Boolean = false,
     /** The ID of the offered connection metadata the server stored for the connection, or zero. */
     val connectionMetadataId: UInt = 0u,
+    /** The server accepts request message streams on the call. This client never sends any. */
+    val messageStreams: Boolean = false,
 )
 
 /**
@@ -199,6 +207,15 @@ sealed interface ResponseFrame {
      * this client never have a flow, so [CallStream] only checks where it is and drops it.
      */
     class DatagramCount(
+        val count: Long,
+    ) : ResponseFrame
+
+    /**
+     * How many message streams the server ended with FIN in the response direction, right before
+     * STATUS and after any DATAGRAM_COUNT. Calls of this client never negotiate message streams, so
+     * [CallStream] only checks where it is and drops it.
+     */
+    class StreamCount(
         val count: Long,
     ) : ResponseFrame
 

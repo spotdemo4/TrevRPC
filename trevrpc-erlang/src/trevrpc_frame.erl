@@ -21,6 +21,8 @@
     encode_raw/2,
     encode_datagram_count/1,
     decode_datagram_count/1,
+    encode_stream_count/1,
+    decode_stream_count/1,
     type_code/1,
     type_name/1,
     name/1,
@@ -30,6 +32,7 @@
     reader/2,
     charge_messages/2,
     charge/2,
+    charged/1,
     charge_message/2,
     feed/2,
     at_boundary/1
@@ -45,7 +48,8 @@
     | zstd_message
     | zstd_stream_message
     | answer
-    | datagram_count.
+    | datagram_count
+    | stream_count.
 
 -type frame() :: {type(), binary()}.
 
@@ -98,13 +102,28 @@ encode_datagram_count(Count) ->
 %% any valid encoding.
 -spec decode_datagram_count(binary()) -> {ok, non_neg_integer()} | error.
 decode_datagram_count(Payload) ->
+    decode_count(Payload).
+
+%% @doc Encodes a STREAM_COUNT frame: the number of message streams a
+%% direction opened, as a minimal varint.
+-spec encode_stream_count(non_neg_integer()) -> iodata().
+encode_stream_count(Count) ->
+    encode(stream_count, qmux_varint:encode(Count)).
+
+%% @doc The count a STREAM_COUNT payload holds: exactly one varint, in any
+%% valid encoding.
+-spec decode_stream_count(binary()) -> {ok, non_neg_integer()} | error.
+decode_stream_count(Payload) ->
+    decode_count(Payload).
+
+decode_count(Payload) ->
     case qmux_varint:decode(Payload) of
         {Count, <<>>} -> {ok, Count};
         _ -> error
     end.
 
 %% @doc The type code of a known frame type.
--spec type_code(type()) -> 0..7.
+-spec type_code(type()) -> 0..8.
 type_code(message) -> 0;
 type_code(request) -> 1;
 type_code(headers) -> 2;
@@ -112,7 +131,8 @@ type_code(status) -> 3;
 type_code(zstd_message) -> 4;
 type_code(zstd_stream_message) -> 5;
 type_code(answer) -> 6;
-type_code(datagram_count) -> 7.
+type_code(datagram_count) -> 7;
+type_code(stream_count) -> 8.
 
 %% @doc The frame type of a type code, or `unknown' for a code the protocol
 %% does not assign (receivers skip those frames).
@@ -125,6 +145,7 @@ type_name(4) -> zstd_message;
 type_name(5) -> zstd_stream_message;
 type_name(6) -> answer;
 type_name(7) -> datagram_count;
+type_name(8) -> stream_count;
 type_name(Code) when is_integer(Code), Code >= 0 -> unknown.
 
 %% @doc The name of a frame type as the protocol writes it, such as
@@ -187,6 +208,10 @@ charge(Bytes, #reader{max_bytes = Max, charged = Charged} = Reader) ->
         Total when Total > Max -> {error, {body_too_large, Max}};
         Total -> {ok, Reader#reader{charged = Total}}
     end.
+
+%% @doc The bytes charged against the cumulative limit so far.
+-spec charged(reader()) -> non_neg_integer().
+charged(#reader{charged = Charged}) -> Charged.
 
 %% @doc Charges `Bytes', the decompressed size of a compressed message,
 %% against the cumulative limit if messages count towards it.

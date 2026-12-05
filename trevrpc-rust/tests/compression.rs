@@ -26,6 +26,8 @@ const BIDI: &str = "/test.Compressed/Chat";
 /// A bidirectional route that allows stream compression and reports, in its trailing metadata,
 /// how many requests arrived stream-compressed.
 const STREAM: &str = "/test.Compressed/Stream";
+/// `STREAM` with droppable delivery in both directions, which the schema would never stream-compress.
+const DROPPABLE_STREAM: &str = "/test.Compressed/DroppableStream";
 const STREAM_COMPRESSED_KEY: &str = "stream-compressed";
 /// A client-streaming route that allows stream compression, answers with the concatenation of
 /// its requests, and reports, in its trailing metadata, how many arrived stream-compressed.
@@ -230,6 +232,14 @@ async fn spawn_server_with(options: ServerOptions) -> TestResult<(Serving, Count
         STREAM,
         RpcKind::BidirectionalStreaming,
         options.with_compress_stream(CompressStream::BOTH),
+        |context, _body, requests| async move { Ok(echo_and_count(context, requests)) },
+    );
+    server.route_streaming_with_options(
+        DROPPABLE_STREAM,
+        RpcKind::BidirectionalStreaming,
+        options
+            .with_compress_stream(CompressStream::BOTH)
+            .with_delivery(trevrpc::MethodDelivery::DROPPABLE),
         |context, _body, requests| async move { Ok(echo_and_count(context, requests)) },
     );
     server.route_streaming_with_options(
@@ -596,7 +606,7 @@ async fn the_client_queries_then_compresses_its_requests() -> TestResult {
             RpcRequest::new(BIDI).with_kind(RpcKind::BidirectionalStreaming),
             trevrpc::stream::from_iter((0..3).map(|i| prost::Message::encode_to_vec(&sample(i)))),
             trevrpc::client::CallInfo::new(
-                trevrpc::Unreliable::NONE,
+                trevrpc::MethodDelivery::RELIABLE,
                 Some(MessageTypes::new(MESSAGE_TYPE, MESSAGE_TYPE)),
             ),
         )
@@ -790,6 +800,43 @@ async fn a_server_without_stream_compression_memory_neither_answers_nor_compress
             frame_type::MESSAGE,
             frame_type::STATUS,
         ]
+    );
+    drop(connection);
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn a_droppable_route_neither_answers_nor_stream_compresses() -> TestResult {
+    let (server, _) = spawn_server(Compression::new()).await?;
+    let (_endpoint, connection) = quic_connection(server.udp, &server.cert).await?;
+    let mut requests = Vec::new();
+    for i in 0..4 {
+        push_frame(
+            &mut requests,
+            frame_type::MESSAGE,
+            &prost::Message::encode_to_vec(&sample(i)),
+        )?;
+    }
+    let mut request = stream_request(true);
+    request.method = DROPPABLE_STREAM.to_owned();
+    let frames = raw_stream_call(&connection, &request, &requests).await?;
+    // The offer is not answered, and no response is stream-compressed, though the same call to
+    // `STREAM` gets both.
+    ensure_eq!(
+        types(&frames),
+        [
+            frame_type::MESSAGE,
+            frame_type::MESSAGE,
+            frame_type::MESSAGE,
+            frame_type::MESSAGE,
+            frame_type::STATUS,
+        ]
+    );
+    let reliable = raw_stream_call(&connection, &stream_request(true), &requests).await?;
+    ensure!(
+        types(&reliable).contains(&frame_type::ANSWER),
+        "{:?}",
+        types(&reliable)
     );
     drop(connection);
     server.stop(TEST_TIMEOUT).await

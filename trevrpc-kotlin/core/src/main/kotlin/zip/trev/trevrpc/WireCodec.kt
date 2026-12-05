@@ -18,6 +18,7 @@ object WireCodec {
                 int32(8, request.streamCompression.value)
                 connectionMetadata(9, request.connectionMetadata)
                 priority(10, request.priority)
+                bool(11, request.messageStreams)
             }.toByteArray()
 
     fun decodeRequest(bytes: ByteArray): RpcRequest {
@@ -32,6 +33,7 @@ object WireCodec {
         var streamCompression = StreamCompression.NONE
         var connectionMetadata: ConnectionMetadata? = null
         var priority: Priority? = null
+        var messageStreams = false
         while (reader.hasRemaining) {
             val tag = reader.tag()
             when (tag.field) {
@@ -45,6 +47,7 @@ object WireCodec {
                 8 -> streamCompression = reader.streamCompression(tag)
                 9 -> connectionMetadata = reader.connectionMetadata(tag)
                 10 -> priority = reader.priority(tag, priority)
+                11 -> messageStreams = reader.bool(tag)
                 else -> reader.skip(tag)
             }
         }
@@ -59,6 +62,7 @@ object WireCodec {
             streamCompression,
             connectionMetadata,
             priority,
+            messageStreams,
         )
     }
 
@@ -83,6 +87,7 @@ object WireCodec {
                 dictionaries(1, answer.dictionaries)
                 bool(2, answer.streamCompression)
                 uint32(3, answer.connectionMetadataId)
+                bool(4, answer.messageStreams)
             }.toByteArray()
 
     fun decodeAnswer(bytes: ByteArray): RpcAnswer {
@@ -90,16 +95,18 @@ object WireCodec {
         val dictionaries = mutableListOf<DictionaryInfo>()
         var streamCompression = false
         var connectionMetadataId = 0u
+        var messageStreams = false
         while (reader.hasRemaining) {
             val tag = reader.tag()
             when (tag.field) {
                 1 -> dictionaries += reader.dictionaryInfo(tag)
                 2 -> streamCompression = reader.bool(tag)
                 3 -> connectionMetadataId = reader.uint32(tag)
+                4 -> messageStreams = reader.bool(tag)
                 else -> reader.skip(tag)
             }
         }
-        return RpcAnswer(dictionaries, streamCompression, connectionMetadataId)
+        return RpcAnswer(dictionaries, streamCompression, connectionMetadataId, messageStreams)
     }
 
     fun encode(status: RpcStatus): ByteArray =
@@ -137,9 +144,17 @@ object WireCodec {
      * Decodes a DATAGRAM_COUNT payload, which must be exactly one QUIC varint in any encoding; any
      * other payload is an `Internal` protocol error.
      */
-    fun decodeDatagramCount(payload: ByteArray): Long {
+    fun decodeDatagramCount(payload: ByteArray): Long = decodeCount(payload, "DATAGRAM_COUNT")
+
+    /** Decodes a STREAM_COUNT payload, which like DATAGRAM_COUNT is exactly one QUIC varint. */
+    fun decodeStreamCount(payload: ByteArray): Long = decodeCount(payload, "STREAM_COUNT")
+
+    private fun decodeCount(
+        payload: ByteArray,
+        name: String,
+    ): Long {
         if (payload.isEmpty() || QuicVarint.encodedLength(payload[0]) != payload.size) {
-            throw TrevRpcException(Status.internal("DATAGRAM_COUNT payload is not one varint"))
+            throw TrevRpcException(Status.internal("$name payload is not one varint"))
         }
         return QuicVarint.decode(payload)
     }
@@ -182,6 +197,10 @@ object WireCodec {
 
             FrameType.DATAGRAM_COUNT -> {
                 ResponseFrame.DatagramCount(decodeDatagramCount(frame.payload))
+            }
+
+            FrameType.STREAM_COUNT -> {
+                ResponseFrame.StreamCount(decodeStreamCount(frame.payload))
             }
 
             else -> {

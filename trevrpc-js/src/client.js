@@ -4,6 +4,7 @@ import { DatagramCountWaitMs } from "./datagram.js";
 import {
   FrameType,
   decodeDatagramCount,
+  decodeStreamCount,
   decodeWireMessage,
   marshalMessage,
   unmarshalMessage,
@@ -248,6 +249,8 @@ class BidirectionalStreamingCall {
   #flow;
   /** The count a DATAGRAM_COUNT frame announced: the datagrams the server sent; else undefined. */
   #datagramCount;
+  /** Whether a STREAM_COUNT frame was read. Its count is not used: no message streams yet. */
+  #sawStreamCount = false;
   /**
    * The final status, read but not yet reported because datagrams that DATAGRAM_COUNT announced
    * are still missing; undefined otherwise. While it is set the pump waits for them instead of
@@ -754,10 +757,11 @@ class BidirectionalStreamingCall {
 
   /**
    * Applies a response frame. Enforces the response grammar
-   * `[ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT] STATUS`, and that an optimistic call's response
+   * `[ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT] [STREAM_COUNT] STATUS`, and that an optimistic call's response
    * starts with ANSWER or STATUS. A ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE is a MESSAGE,
    * decompressed. ANSWER is not the headers: they settle with the first frame after it.
    * DATAGRAM_COUNT is kept for the final status, which waits for the datagrams it announces.
+   * STREAM_COUNT is checked and dropped: this client opens no message streams to wait for.
    * Returns the MESSAGE or STATUS event the frame is, `Replay` for the
    * refusal of an optimistic call, which the caller replays before it reads on, and undefined for
    * frames that carry no event.
@@ -770,10 +774,14 @@ class BidirectionalStreamingCall {
     ) {
       throw internal("optimistic call answered without an ANSWER frame");
     }
+    if (this.#sawStreamCount && frame.type !== FrameType.Status) {
+      throw internal(`frame of type ${frame.type} after the STREAM_COUNT frame`);
+    }
     if (
       this.#datagramCount !== undefined &&
       frame.type !== FrameType.Status &&
-      frame.type !== FrameType.DatagramCount
+      frame.type !== FrameType.DatagramCount &&
+      frame.type !== FrameType.StreamCount
     ) {
       throw internal(`frame of type ${frame.type} after the DATAGRAM_COUNT frame`);
     }
@@ -821,6 +829,13 @@ class BidirectionalStreamingCall {
           throw internal("DATAGRAM_COUNT payload is not exactly one varint");
         }
         this.#datagramCount = count;
+        return undefined;
+      }
+      case FrameType.StreamCount: {
+        if (decodeStreamCount(frame.payload) === null) {
+          throw internal("STREAM_COUNT payload is not exactly one varint");
+        }
+        this.#sawStreamCount = true;
         return undefined;
       }
       case FrameType.Status: {

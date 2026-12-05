@@ -27,7 +27,7 @@ const file_unreliable_proto_rawDesc = "" +
 	"\n" +
 	"\x10unreliable.proto\x12\x12trevrpc.interop.v1\x1a\rinterop.proto\x1a\x15trevrpc/options.proto2i\n" +
 	"\x0eUnreliableEcho\x12W\n" +
-	"\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\"\b\xba\xb8\x1c\x04\b\x01\x10\x01(\x010\x01b\x06proto3"
+	"\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\"\b\xba\xb8\x1c\x048\x02@\x02(\x010\x01b\x06proto3"
 
 var file_unreliable_proto_goTypes = []any{
 	(*EchoRequest)(nil),  // 0: trevrpc.interop.v1.EchoRequest

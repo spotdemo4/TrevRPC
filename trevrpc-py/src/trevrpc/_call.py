@@ -18,7 +18,7 @@ from ._connection_metadata import CallConnectionMetadata, ConnectionMetadataSour
 from ._datagram import HELD_BYTES, HELD_MESSAGES, DatagramFlow
 from ._frames import FrameType, encode_frame
 from ._metadata import Metadata, MetadataInput, normalize_metadata, validate_metadata
-from ._method import Method, MethodKind
+from ._method import Delivery, Method, MethodKind
 from ._status import Code, TrevRpcError
 from ._validator import MessageValidator
 from ._varint import decode_varint
@@ -170,8 +170,17 @@ def _cancelled() -> TrevRpcError:
     return TrevRpcError(Code.CANCELLED, "call cancelled")
 
 
+def _count(payload: bytes, name: str) -> int:
+    """The count a DATAGRAM_COUNT or STREAM_COUNT frame carries: exactly one varint."""
+    count = decode_varint(payload, 0)
+    if count is None or count[1] != len(payload):
+        raise TrevRpcError(Code.INTERNAL, f"malformed {name}")
+    return count[0]
+
+
 class _Response:
-    """The response stream's grammar: `[ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT] STATUS`."""
+    """The response stream's grammar:
+    `[ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT] [STREAM_COUNT] STATUS`."""
 
     __slots__ = (
         "_answered",
@@ -183,6 +192,7 @@ class _Response:
         "_on_headers",
         "_on_metadata",
         "_seen",
+        "_stream_counted",
         "answer",
         "datagram_count",
         "headers",
@@ -210,6 +220,7 @@ class _Response:
         self._seen = False
         self._answered = False
         self._counted = False
+        self._stream_counted = False
         self.headers: Metadata | None = None
         self.messages = 0
         self.status: RpcStatus | None = None
@@ -222,6 +233,8 @@ class _Response:
         try:
             match frame_type:
                 case FrameType.MESSAGE | FrameType.ZSTD_MESSAGE | FrameType.ZSTD_STREAM_MESSAGE:
+                    if self._stream_counted:
+                        raise TrevRpcError(Code.INTERNAL, "MESSAGE after STREAM_COUNT")
                     if self._counted:
                         raise TrevRpcError(Code.INTERNAL, "MESSAGE after DATAGRAM_COUNT")
                     self._set_headers({})
@@ -239,6 +252,10 @@ class _Response:
                     self._set_headers({})
                     self.status = status
                 case FrameType.HEADERS:
+                    if self._stream_counted:
+                        raise TrevRpcError(Code.INTERNAL, "HEADERS after STREAM_COUNT")
+                    if self._counted:
+                        raise TrevRpcError(Code.INTERNAL, "HEADERS after DATAGRAM_COUNT")
                     if self.headers is not None:
                         raise TrevRpcError(Code.INTERNAL, "HEADERS after a message or HEADERS")
                     headers = RpcHeaders.decode(payload)
@@ -254,14 +271,21 @@ class _Response:
                     self._compression.learn(answer)
                     self._metadata.learn(answer)
                 case FrameType.DATAGRAM_COUNT:
+                    if self._stream_counted:
+                        raise TrevRpcError(Code.INTERNAL, "DATAGRAM_COUNT after STREAM_COUNT")
                     if self._counted:
                         raise TrevRpcError(Code.INTERNAL, "second DATAGRAM_COUNT")
-                    count = decode_varint(payload, 0)
-                    if count is None or count[1] != len(payload):
-                        raise TrevRpcError(Code.INTERNAL, "malformed DATAGRAM_COUNT")
+                    self.datagram_count = _count(payload, "DATAGRAM_COUNT")
                     self._counted = True
                     self._seen = True
-                    self.datagram_count = count[0]
+                case FrameType.STREAM_COUNT:
+                    # The count is for the direction's message streams, which this client does not
+                    # take yet, so it is checked and not used.
+                    if self._stream_counted:
+                        raise TrevRpcError(Code.INTERNAL, "second STREAM_COUNT")
+                    _count(payload, "STREAM_COUNT")
+                    self._stream_counted = True
+                    self._seen = True
                 case _:
                     raise TrevRpcError(Code.INTERNAL, f"frame of type {frame_type} on a response")
         except WireError as error:
@@ -508,8 +532,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
         method = self._method
         requests = method.kind in (MethodKind.CLIENT_STREAMING, MethodKind.BIDI_STREAMING)
         responses = method.kind in (MethodKind.SERVER_STREAMING, MethodKind.BIDI_STREAMING)
-        send = method.unreliable_requests and requests
-        if not (send or (method.unreliable_responses and responses)):
+        send = requests and method.request_delivery is Delivery.UNRELIABLE
+        if not (send or (responses and method.response_delivery is Delivery.UNRELIABLE)):
             return None
         flow = DatagramFlow(
             stream.connection,

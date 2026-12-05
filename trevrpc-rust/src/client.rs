@@ -16,8 +16,8 @@ use crate::response_state::{
 use crate::sync::MutexExt as _;
 use crate::wire::{normalize_metadata_key, validate_metadata};
 use crate::{
-    BoxStream, CompressMessages, CompressStream, Error, Metadata, Priority, ResponseEnvelope,
-    ResponseFrame, Result, RpcKind, RpcRequest, Status, Unreliable,
+    BoxStream, CompressMessages, CompressStream, Error, Metadata, MethodDelivery, Priority,
+    ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest, Status,
 };
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -57,9 +57,9 @@ pub struct CallOptions {
     max_response_stream_body_size: Option<usize>,
     stream_idle_timeout: Option<Duration>,
     metadata: Metadata,
-    /// The directions marked unreliable, or `None` to leave them to the call; see
-    /// [`Call::default_unreliable`].
-    unreliable: Option<Unreliable>,
+    /// The delivery of the streamed messages, or `None` to leave it to the call; see
+    /// [`Call::default_delivery`].
+    delivery: Option<MethodDelivery>,
     /// The method's message types, which the call sets from [`Call::message_types`].
     message_types: Option<MessageTypes>,
     /// The directions that may use stream compression, which the call sets from
@@ -100,8 +100,8 @@ impl MessageTypes {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallInfo {
-    /// The directions marked unreliable; see [`StreamingRpcTransport::streaming_call_with_info`].
-    pub unreliable: Unreliable,
+    /// The delivery of the streamed messages; see [`StreamingRpcTransport::streaming_call_with_info`].
+    pub delivery: MethodDelivery,
     /// The method's message types, when generated code passed them.
     pub message_types: Option<MessageTypes>,
     /// The directions that may use stream compression; see [`CompressStream`].
@@ -111,11 +111,11 @@ pub struct CallInfo {
 }
 
 impl CallInfo {
-    /// Describes a call with these unreliable directions and message types.
+    /// Describes a call with this delivery and these message types.
     #[must_use]
-    pub const fn new(unreliable: Unreliable, message_types: Option<MessageTypes>) -> Self {
+    pub const fn new(delivery: MethodDelivery, message_types: Option<MessageTypes>) -> Self {
         Self {
-            unreliable,
+            delivery,
             message_types,
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
@@ -146,7 +146,7 @@ impl Default for CallOptions {
             max_response_stream_body_size: None,
             stream_idle_timeout: None,
             metadata: Metadata::new(),
-            unreliable: None,
+            delivery: None,
             message_types: None,
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
@@ -201,11 +201,11 @@ impl CallOptions {
         &self.metadata
     }
 
-    /// Returns the directions marked unreliable, or `None` when the options leave them to the call
-    /// (see [`Call::default_unreliable`]).
+    /// Returns the delivery of the streamed messages, or `None` when the options leave it to the call
+    /// (see [`Call::default_delivery`]).
     #[must_use]
-    pub const fn unreliable(&self) -> Option<Unreliable> {
-        self.unreliable
+    pub const fn delivery(&self) -> Option<MethodDelivery> {
+        self.delivery
     }
 
     /// Returns the call's priority, or `None` when the options leave it to the call (see
@@ -273,18 +273,20 @@ impl CallOptions {
         self
     }
 
-    /// Marks the directions of a streaming call that are [`Unreliable`], replacing any marked
-    /// already and the call's default, which generated clients take from the schema (see
-    /// [`Call::default_unreliable`]). `Unreliable::NONE` keeps every message on the stream.
+    /// Sets the [`Delivery`](crate::Delivery) of the streamed messages of a call, replacing the
+    /// call's default, which generated clients take from the schema (see
+    /// [`Call::default_delivery`]). `MethodDelivery::RELIABLE` keeps every message on the stream.
+    /// See "Delivery" in the [protocol specification](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#delivery).
     ///
-    /// When the connection that carries the call supports datagrams, the call gets a datagram
-    /// flow, and the client sends its streamed requests as datagrams if `unreliable.requests` is
-    /// set. The server decides on its own whether to send its responses as datagrams; the call
+    /// When the connection that carries the call supports datagrams, a call with an unreliable
+    /// direction gets a datagram flow, and the client sends its streamed requests as datagrams if
+    /// `delivery.requests` is [`Delivery::Unreliable`](crate::Delivery::Unreliable). Droppable
+    /// directions travel on the call's stream for now, without stream compression. The server decides on its own whether to send its responses as datagrams; the call
     /// receives them either way. Over transports without datagrams, and for a direction that does
     /// not stream, the setting changes nothing.
     #[must_use]
-    pub const fn with_unreliable(mut self, unreliable: Unreliable) -> Self {
-        self.unreliable = Some(unreliable);
+    pub const fn with_delivery(mut self, delivery: MethodDelivery) -> Self {
+        self.delivery = Some(delivery);
         self
     }
 
@@ -356,9 +358,9 @@ pub trait StreamingRpcTransport: RpcTransport {
     /// Sends a streaming request like [`StreamingRpcTransport::streaming_call`], with what the
     /// call layer knows about the call.
     ///
-    /// A transport whose connection carries datagrams gives a call with directions marked
-    /// unreliable in `info.unreliable` a datagram flow (`RpcRequest::datagram_flow`), and sends
-    /// request messages as datagrams if `unreliable.requests` is set. A transport that compresses
+    /// A transport whose connection carries datagrams gives a call with an unreliable direction
+    /// in `info.delivery` a datagram flow (`RpcRequest::datagram_flow`), and sends request
+    /// messages as datagrams if `delivery.requests` is unreliable. A transport that compresses
     /// messages uses `info.message_types` to pick the dictionaries of the call. These decisions
     /// belong to the connection that carries the call, not to the caller: a channel may reach a
     /// different connection after the call began. The default implementation ignores `info`, so
@@ -457,7 +459,7 @@ where
         max_response_stream_body_size: _,
         stream_idle_timeout: _,
         metadata,
-        unreliable: _,
+        delivery: _,
         message_types,
         compress_stream: _,
         compress,
@@ -474,7 +476,7 @@ where
         .with_metadata(metadata)
         .with_timeout_nanos(timeout_nanos)
         .with_priority(priority);
-    let info = CallInfo::new(Unreliable::NONE, message_types).with_compress(compress);
+    let info = CallInfo::new(MethodDelivery::RELIABLE, message_types).with_compress(compress);
     let response = if let Some(timeout) = timeout {
         tokio::time::timeout(timeout, transport.call_with_info(rpc_request, body, info))
             .await
@@ -971,7 +973,7 @@ fn prepare_streaming_request(
         max_response_stream_body_size,
         stream_idle_timeout,
         metadata,
-        unreliable,
+        delivery,
         message_types,
         compress_stream,
         compress,
@@ -980,7 +982,7 @@ fn prepare_streaming_request(
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
-    let info = CallInfo::new(unreliable.unwrap_or_default(), message_types)
+    let info = CallInfo::new(delivery.unwrap_or_default(), message_types)
         .with_compress_stream(compress_stream)
         .with_compress(compress);
 
@@ -1021,7 +1023,7 @@ async fn streaming_call_with_deadline<T>(
 where
     T: StreamingRpcTransport + ?Sized,
 {
-    // The common call without unreliable directions or message types takes the transport's
+    // The common call without delivery or message types takes the transport's
     // plain entry point.
     let call = async {
         if info == CallInfo::default() {

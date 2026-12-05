@@ -19,6 +19,7 @@ export const FrameType = Object.freeze({
   ZstdStreamMessage: 5,
   Answer: 6,
   DatagramCount: 7,
+  StreamCount: 8,
 });
 
 const KnownFrameTypes = new Set(Object.values(FrameType));
@@ -135,9 +136,21 @@ export function encodeOutgoingFrame(message, maxFrameSize = DefaultMaxFrameSize)
  * direction the frame ends, as one minimal QUIC varint.
  */
 export function encodeDatagramCountFrame(count) {
+  return encodeCountFrame(FrameType.DatagramCount, count);
+}
+
+/**
+ * Encodes a STREAM_COUNT frame: how many message streams the sender ended with FIN in the
+ * direction the frame ends, as one minimal QUIC varint.
+ */
+export function encodeStreamCountFrame(count) {
+  return encodeCountFrame(FrameType.StreamCount, count);
+}
+
+function encodeCountFrame(type, count) {
   const payload = new Uint8Array(varintLength(count));
   writeVarint(payload, 0, count);
-  return encodeFrame(FrameType.DatagramCount, payload);
+  return encodeFrame(type, payload);
 }
 
 /**
@@ -145,6 +158,15 @@ export function encodeDatagramCountFrame(count) {
  * unless the payload is exactly one QUIC varint. A varint that is not minimal is accepted.
  */
 export function decodeDatagramCount(payload) {
+  return decodeCount(payload);
+}
+
+/** The count of a STREAM_COUNT payload, with the rules of decodeDatagramCount(). */
+export function decodeStreamCount(payload) {
+  return decodeCount(payload);
+}
+
+function decodeCount(payload) {
   const count = readVarint(payload, 0);
   return count === null || count.next !== payload.byteLength ? null : count.value;
 }
@@ -175,6 +197,8 @@ export class FrameReader {
   #reader;
   /** Bytes received from the reader but not yet consumed. */
   #pending = EmptyBytes;
+  /** The length in bytes of the varint #readVarint() read last, however it was encoded. */
+  #varintSize = 0;
 
   /** Creates a frame reader over a ReadableStream reader. */
   constructor(reader) {
@@ -185,10 +209,18 @@ export class FrameReader {
    * Reads the next known frame as `{ type, payload }`, or returns null when the stream ended
    * cleanly between frames. The declared length of every frame, unknown ones included, is checked
    * against maxFrameSize before any payload is read or allocated.
+   *
+   * `onHeader`, if given, is called once for every frame, unknown ones included, as soon as its
+   * header is known and before its payload is read or skipped, as `onHeader(type, known,
+   * headerLength, payloadLength)`, after the length check. The header length counts the bytes as
+   * they were encoded. If it throws, so does the read.
    */
-  async readFrame(maxFrameSize = DefaultMaxFrameSize) {
+  async readFrame(maxFrameSize = DefaultMaxFrameSize, onHeader) {
     // Frames already buffered in full cost no await.
-    return this.tryReadFrame(maxFrameSize) ?? (await this.#readSplitFrame(maxFrameSize));
+    return (
+      this.tryReadFrame(maxFrameSize, onHeader) ??
+      (await this.#readSplitFrame(maxFrameSize, onHeader))
+    );
   }
 
   /**
@@ -197,9 +229,10 @@ export class FrameReader {
    * from the underlying reader, so it neither learns of the end of the stream nor cancels a read
    * in flight: call it only while no readFrame() is pending. Unknown frames received in full
    * before it are skipped. A frame whose declared length exceeds maxFrameSize throws, as in
-   * readFrame(), and stays unread.
+   * readFrame(), and stays unread. `onHeader` is called as in readFrame(), once the frame is
+   * received in full; a frame it throws for stays unread too.
    */
-  tryReadFrame(maxFrameSize = DefaultMaxFrameSize) {
+  tryReadFrame(maxFrameSize = DefaultMaxFrameSize, onHeader) {
     for (;;) {
       const pending = this.#pending;
       const type = readVarint(pending, 0);
@@ -212,9 +245,11 @@ export class FrameReader {
       if (pending.byteLength < end) {
         return undefined;
       }
-      this.#pending = pending.subarray(end);
       // Types of 2^53 and above are bigints, which are never known.
-      if (KnownFrameTypes.has(type.value)) {
+      const known = KnownFrameTypes.has(type.value);
+      onHeader?.(type.value, known, length.next, length.value);
+      this.#pending = pending.subarray(end);
+      if (known) {
         return { type: type.value, payload: pending.subarray(length.next, end) };
       }
     }
@@ -224,16 +259,19 @@ export class FrameReader {
    * Reads the next known frame when it is not buffered in full, waiting for the chunks that
    * complete it; null at a clean end between frames.
    */
-  async #readSplitFrame(maxFrameSize) {
+  async #readSplitFrame(maxFrameSize, onHeader) {
     for (;;) {
       const type = await this.#readVarint(true);
       if (type === null) {
         return null;
       }
+      const typeSize = this.#varintSize;
       const length = await this.#readVarint(false);
       checkFrameLength(length, maxFrameSize);
-      if (!KnownFrameTypes.has(type)) {
-        // Types of 2^53 and above are bigints, which are never known.
+      // Types of 2^53 and above are bigints, which are never known.
+      const known = KnownFrameTypes.has(type);
+      onHeader?.(type, known, typeSize + this.#varintSize, length);
+      if (!known) {
         await this.#skip(length);
         continue;
       }
@@ -265,6 +303,7 @@ export class FrameReader {
       this.#pending = value;
     }
     const bytes = await this.#readExact(1 << (this.#pending[0] >> 6));
+    this.#varintSize = bytes.byteLength;
     return readVarint(bytes, 0).value;
   }
 

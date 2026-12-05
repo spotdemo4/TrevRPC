@@ -34,14 +34,18 @@ pub mod frame_type {
     pub const ANSWER: u64 = 6;
     /// How many datagrams the sender sent in the direction, as one QUIC variable-length integer:
     /// right before the end of the direction, on calls whose sender sent any. See
-    /// [`crate::Unreliable`].
+    /// [`crate::Delivery::Unreliable`].
     pub const DATAGRAM_COUNT: u64 = 7;
+    /// How many message streams the sender ended with FIN and did not abandon in the direction, as
+    /// one QUIC variable-length integer: right before the end of the direction, after any
+    /// `DATAGRAM_COUNT`, on calls whose sender ended any. See [`crate::Delivery::Droppable`].
+    pub const STREAM_COUNT: u64 = 8;
 }
 
 /// Returns whether `frame_type` is defined by wire version 1.
 #[must_use]
 pub const fn is_known_frame_type(frame_type: u64) -> bool {
-    frame_type <= frame_type::DATAGRAM_COUNT
+    frame_type <= frame_type::STREAM_COUNT
 }
 
 /// A frame of a response stream, the currency between the transports and the call layer.
@@ -104,12 +108,18 @@ where
 /// Appends a `DATAGRAM_COUNT` frame announcing that the sender sent `count` datagrams in its
 /// direction, with a minimal variable-length integer.
 pub fn put_datagram_count_frame(out: &mut impl BufMut, count: u64) -> Result<()> {
-    put_frame_header(
-        out,
-        frame_type::DATAGRAM_COUNT,
-        varint::encoded_len(count),
-        varint::MAX_LEN,
-    )?;
+    put_count_frame(out, frame_type::DATAGRAM_COUNT, count)
+}
+
+/// Appends a `STREAM_COUNT` frame announcing that the sender ended `count` message streams in its
+/// direction, with a minimal variable-length integer.
+pub fn put_stream_count_frame(out: &mut impl BufMut, count: u64) -> Result<()> {
+    put_count_frame(out, frame_type::STREAM_COUNT, count)
+}
+
+/// Appends a frame whose payload is `count` as one minimal variable-length integer.
+fn put_count_frame(out: &mut impl BufMut, frame_type: u64, count: u64) -> Result<()> {
+    put_frame_header(out, frame_type, varint::encoded_len(count), varint::MAX_LEN)?;
     varint::push(out, count)
 }
 
@@ -117,6 +127,17 @@ pub fn put_datagram_count_frame(out: &mut impl BufMut, count: u64) -> Result<()>
 /// valid encoding. `None` when the payload is anything else.
 #[must_use]
 pub fn decode_datagram_count(payload: &[u8]) -> Option<u64> {
+    decode_count(payload)
+}
+
+/// Decodes the payload of a `STREAM_COUNT` frame: exactly one variable-length integer, in any
+/// valid encoding. `None` when the payload is anything else.
+#[must_use]
+pub fn decode_stream_count(payload: &[u8]) -> Option<u64> {
+    decode_count(payload)
+}
+
+fn decode_count(payload: &[u8]) -> Option<u64> {
     let (count, len) = varint::decode(payload)?;
     (len == payload.len()).then_some(count)
 }
@@ -177,8 +198,9 @@ mod tests {
 
     use super::{
         DEFAULT_MAX_FRAME_SIZE, MAX_FRAME_HEADER_LEN, ResponseFrame, decode_datagram_count,
-        decode_payload, encode_frame, encode_message_frame, encode_protobuf_frame, frame_type,
-        is_known_frame_type, put_datagram_count_frame, put_frame_header, validate_payload_len,
+        decode_payload, decode_stream_count, encode_frame, encode_message_frame,
+        encode_protobuf_frame, frame_type, is_known_frame_type, put_datagram_count_frame,
+        put_frame_header, put_stream_count_frame, validate_payload_len,
     };
     use crate::{Code, Metadata, RpcAnswer, RpcHeaders, RpcKind, RpcRequest, RpcStatus, Status};
 
@@ -232,10 +254,10 @@ mod tests {
 
     #[test]
     fn known_frame_types_are_exactly_the_defined_ones() {
-        for known in 0..=7 {
+        for known in 0..=8 {
             assert!(is_known_frame_type(known));
         }
-        for unknown in [8, 0x21, 0x40, 0x5f, u64::MAX] {
+        for unknown in [9, 0x21, 0x40, 0x5f, u64::MAX] {
             assert!(!is_known_frame_type(unknown));
         }
         // The grease types 0x1f * N + 0x21 are all unknown.
@@ -260,6 +282,28 @@ mod tests {
             assert_eq!(decode_datagram_count(&out[2..]), Some(count));
         }
         assert!(put_datagram_count_frame(&mut Vec::new(), crate::varint::MAX + 1).is_err());
+    }
+
+    #[test]
+    fn stream_count_frames_use_minimal_varints() {
+        for (count, frame) in [
+            (0, &[0x08, 0x01, 0x00][..]),
+            (1, &[0x08, 0x01, 0x01]),
+            (63, &[0x08, 0x01, 0x3f]),
+            (300, &[0x08, 0x02, 0x41, 0x2c]),
+            (16384, &[0x08, 0x04, 0x80, 0x00, 0x40, 0x00]),
+        ] {
+            let mut out = Vec::new();
+            put_stream_count_frame(&mut out, count).expect("frame should encode");
+            assert_eq!(out, frame, "count {count}");
+            assert_eq!(decode_stream_count(&out[2..]), Some(count));
+        }
+        assert!(put_stream_count_frame(&mut Vec::new(), crate::varint::MAX + 1).is_err());
+        // Like the datagram count, the payload is exactly one integer in any encoding.
+        assert_eq!(decode_stream_count(&[0x40, 0x03]), Some(3));
+        for payload in [&[][..], &[0x40], &[0x01, 0x01]] {
+            assert_eq!(decode_stream_count(payload), None, "{payload:?}");
+        }
     }
 
     #[test]

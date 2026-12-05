@@ -37,10 +37,10 @@ const SharedWriterMax = 64 * 1024;
 
 /**
  * Encodes the REQUEST payload: `{ method, metadata, kind, timeoutNanos, datagramFlow,
- * acceptDictionaries, dictionaryQuery, streamCompression, connectionMetadata, priority }`. 64-bit
- * fields encode from a bigint, a number or a decimal string; `connectionMetadata` is
- * `{ id, metadata }`, and `priority` `{ urgency, incremental }` with urgency from 0 to 7, each
- * undefined when absent.
+ * acceptDictionaries, dictionaryQuery, streamCompression, connectionMetadata, priority,
+ * messageStreams }`. 64-bit fields encode from a bigint, a number or a decimal string;
+ * `connectionMetadata` is `{ id, metadata }`, and `priority` `{ urgency, incremental }` with
+ * urgency from 0 to 7, each undefined when absent.
  */
 export const RpcRequest = Object.freeze({
   name: "RpcRequest",
@@ -53,7 +53,10 @@ export const RpcHeaders = Object.freeze({
   decode: (bytes) => decodeHeaders(new WireReader(bytes)),
 });
 
-/** Decodes the ANSWER payload: `{ dictionaries, streamCompression, connectionMetadata }`. */
+/**
+ * Decodes the ANSWER payload: `{ dictionaries, streamCompression, connectionMetadata,
+ * messageStreams }`.
+ */
 export const RpcAnswer = Object.freeze({
   name: "RpcAnswer",
   decode: (bytes) => decodeAnswer(new WireReader(bytes)),
@@ -101,6 +104,7 @@ function writeRequest(writer, request) {
     }
     writer.join();
   }
+  writeBool(writer, 11, request.messageStreams);
 }
 
 function decodeHeaders(reader) {
@@ -117,7 +121,12 @@ function decodeHeaders(reader) {
 }
 
 function decodeAnswer(reader) {
-  const answer = { dictionaries: [], streamCompression: false, connectionMetadata: 0 };
+  const answer = {
+    dictionaries: [],
+    streamCompression: false,
+    connectionMetadata: 0,
+    messageStreams: false,
+  };
   while (reader.more()) {
     const tag = reader.tag();
     const wireType = tag & 7;
@@ -130,6 +139,9 @@ function decodeAnswer(reader) {
         break;
       case 3:
         answer.connectionMetadata = reader.uint32(wireType, "connection_metadata");
+        break;
+      case 4:
+        answer.messageStreams = reader.bool(wireType, "message_streams");
         break;
       default:
         reader.skip(tag);
@@ -219,6 +231,12 @@ function emptyMetadata() {
 export function writeString(writer, field, value) {
   if (value != null && value !== "") {
     writer.tag(field, WireType.LengthDelimited).string(value);
+  }
+}
+
+export function writeBool(writer, field, value) {
+  if (value) {
+    writer.tag(field, WireType.Varint).bool(true);
   }
 }
 

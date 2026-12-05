@@ -47,15 +47,18 @@
 %% without stream compression on a new stream, transparently. A send that
 %% would keep more waits for the answer.
 %%
-%% `unreliable' (see {@link trevrpc_datagram:unreliable()}), which generated
-%% code passes from the method's schema option, gives a streaming call a
-%% datagram flow when the connection is native QUIC and its server takes
-%% datagrams. Its requests then travel as datagrams if `requests' is set,
-%% each on the stream instead when it does not fit one, and the server's
-%% response datagrams are accepted whichever directions are set. Datagram
-%% messages can be lost or reordered, but are never duplicated. Such a call
-%% is never optimistic, and does not stream-compress the directions that
-%% travel as datagrams.
+%% `delivery' (see {@link trevrpc_datagram:directions()}), which generated
+%% code passes from the method's schema options, gives a streaming call a
+%% datagram flow when a direction it streams is `unreliable' and the
+%% connection is native QUIC and its server takes datagrams. Its requests
+%% then travel as datagrams if `requests' is `unreliable', each on the stream
+%% instead when it does not fit one, and the server's response datagrams are
+%% accepted whichever directions are set. Datagram messages can be lost or
+%% reordered, but are never duplicated. Such a call is never optimistic.
+%% Neither a call nor a server stream-compresses a `droppable' or
+%% `unreliable' direction: it offers and answers stream compression only for
+%% the others, and its messages are compressed one by one instead. Otherwise
+%% `droppable' directions travel as `reliable' ones do for now.
 %%
 %% `priority' (see {@link trevrpc_priority}), which generated code passes
 %% from the method's schema option, ranks the call against the other calls
@@ -99,7 +102,7 @@
     response_type => binary(),
     compression => trevrpc_zstd:directions(),
     codec => trevrpc_codec:codec(),
-    unreliable => trevrpc_datagram:unreliable(),
+    delivery => trevrpc_datagram:directions(),
     priority => trevrpc_priority:spec(),
     max_response_messages => non_neg_integer() | infinity,
     max_response_stream_body_size => non_neg_integer() | infinity,
@@ -162,6 +165,8 @@
     copy_reserved = 0 :: non_neg_integer(),
     %% The datagrams the server announced with DATAGRAM_COUNT, once read.
     datagram_count :: non_neg_integer() | undefined,
+    %% The message streams the server announced with STREAM_COUNT, once read.
+    stream_count :: non_neg_integer() | undefined,
     %% The channel's connection metadata set when the call started, which
     %% it carries for its whole life, replays included, and whether its
     %% REQUEST offered it, so that its ANSWER may confirm it.
@@ -247,9 +252,9 @@ start(Channel, Method, Kind, Opts, Request) ->
         %% does.
         {ok, Check} ?= request_check(Channel, Method, Opts),
         {ok, First} ?= first(Codec, Check, Request),
-        ok ?= check_unreliable(maps:get(unreliable, Opts, #{})),
+        ok ?= check_delivery(maps:get(delivery, Opts, #{})),
         {ok, Priority} ?= check_priority(maps:get(priority, Opts, undefined)),
-        Unreliable = trevrpc_datagram:effective(maps:get(unreliable, Opts, #{}), Kind),
+        Unreliable = trevrpc_datagram:effective(maps:get(delivery, Opts, #{}), Kind),
         {ok, Info} ?=
             open_stream(Channel, Deadline, datagrams(Unreliable, Kind), Kind =/= unary, Priority),
         #{ref := Ref, max_frame_size := Max} = Info,
@@ -267,7 +272,8 @@ start(Channel, Method, Kind, Opts, Request) ->
         },
         {Requests, Responses} =
             Modes = trevrpc_datagram:compression(
-                trevrpc_zstd:directions(maps:get(compression, Opts, none)), Unreliable
+                trevrpc_zstd:directions(maps:get(compression, Opts, none)),
+                trevrpc_datagram:unordered(maps:get(delivery, Opts, #{}), Kind)
             ),
         {Flow, Stream, Sender} = flow(Info, Kind, Unreliable, new_stream(Info, Channel)),
         #{query := Query, accept := Accept, requests := RequestDict} = trevrpc_zstd:prepare(
@@ -403,10 +409,10 @@ flow(#{flow := {Flow, Credit}}, Kind, {Requests, _}, Stream) ->
         end,
     {Flow, Reading, Sender}.
 
-check_unreliable(Unreliable) ->
-    case trevrpc_datagram:check_unreliable(Unreliable) of
+check_delivery(Delivery) ->
+    case trevrpc_datagram:check_delivery(Delivery) of
         ok -> ok;
-        error -> {error, trevrpc_status:new(invalid_argument, <<"invalid unreliable option">>)}
+        error -> {error, trevrpc_status:new(invalid_argument, <<"invalid delivery option">>)}
     end.
 
 request_frame(#cstate{request = Fields, offer = Offer}, Deadline) ->
@@ -1049,7 +1055,7 @@ single_response(Call) ->
 
 %% Reads response frames up to the next message, the headers, or the call's
 %% end, checking the grammar: [ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT]
-%% STATUS. Datagram messages read on the way are queued (`queued'), once
+%% [STREAM_COUNT] STATUS. Datagram messages read on the way are queued (`queued'), once
 %% the headers are known. While recv/2 waits, running out of time before
 %% the call's deadline returns `waited' and leaves the call as it was.
 read_event(Call, #cstate{stream = Stream, wait = Wait} = State0) ->
@@ -1173,8 +1179,20 @@ flush_early(#cstate{headers = undefined} = State) ->
 flush_early(#cstate{early = Early, pending = Pending} = State) ->
     State#cstate{pending = Pending ++ Early, early = [], early_bytes = 0}.
 
-frame(Call, {Type, _Payload}, #cstate{datagram_count = Count} = State) when
+frame(Call, {Type, _Payload}, #cstate{stream_count = Count} = State) when
     Count =/= undefined, Type =/= status
+->
+    protocol_error(
+        Call,
+        State,
+        iolist_to_binary(
+            io_lib:format("unexpected ~s after STREAM_COUNT on the response stream", [
+                trevrpc_frame:name(Type)
+            ])
+        )
+    );
+frame(Call, {Type, _Payload}, #cstate{datagram_count = Count} = State) when
+    Count =/= undefined, Type =/= status, Type =/= stream_count
 ->
     protocol_error(
         Call,
@@ -1221,6 +1239,16 @@ frame(Call, {datagram_count, Payload}, State) ->
             read_event(Call, Counted);
         error ->
             protocol_error(Call, State, <<"malformed DATAGRAM_COUNT">>)
+    end;
+frame(Call, {stream_count, Payload}, State) ->
+    case trevrpc_frame:decode_stream_count(Payload) of
+        {ok, Count} ->
+            Counted = answered(State#cstate{
+                headers = headers_or_empty(State), stream_count = Count
+            }),
+            read_event(Call, Counted);
+        error ->
+            protocol_error(Call, State, <<"malformed STREAM_COUNT">>)
     end;
 frame(Call, {message, Message}, State) ->
     message(Call, Message, State);

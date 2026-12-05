@@ -606,7 +606,7 @@ prioritize(Stream, Priority, _Route) ->
 flow(undefined, _Kind, _Route, Stream) ->
     {Stream, undefined, undefined};
 flow({Flow, Credit}, Kind, Route, Stream) ->
-    {_, Responses} = trevrpc_datagram:effective(maps:get(unreliable, Route, #{}), Kind),
+    {_, Responses} = trevrpc_datagram:effective(maps:get(delivery, Route, #{}), Kind),
     Sender =
         case Responses of
             true -> trevrpc_datagram_sender:new(Stream, Flow);

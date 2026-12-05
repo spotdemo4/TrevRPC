@@ -26,9 +26,10 @@ import (
 // not stream has no effect. Both peers must allow a direction, and each call
 // negotiates it, within the memory budget of the channel
 // (DialOptions.StreamCompressionMemory) and of the server
-// (ServerOptions.StreamCompressionMemory). A direction marked Unreliable keeps
-// compressing per message, since datagrams cannot carry stream-compressed
-// messages.
+// (ServerOptions.StreamCompressionMemory). A direction that is DeliveryDroppable
+// or DeliveryUnreliable keeps compressing per message, since its messages may
+// travel on message streams or in datagrams, which cannot carry
+// stream-compressed messages.
 //
 // Clients stream-compress requests optimistically, without waiting for the
 // server's answer, except on calls with a datagram flow. A server that cannot
@@ -423,18 +424,19 @@ type serverStreams struct {
 }
 
 // streamCompressesRequests reports whether the route's request messages may
-// be stream-compressed. A direction marked unreliable is left out: its
-// messages may be datagrams, which cannot carry stream-compressed messages.
+// be stream-compressed. A direction that is droppable or unreliable is left out:
+// its messages may leave the call's stream, which stream-compressed messages
+// cannot.
 // The calls of such a route send their ANSWER at dispatch, so a client learns
 // it while it is still uploading.
 func (rt route) streamCompressesRequests() bool {
-	return rt.streamCompression.Requests && !rt.unreliable.Requests
+	return rt.streamCompression.Requests && rt.delivery.requestsMayStreamCompress()
 }
 
 // negotiateStreams answers the request's stream_compression, if it has one,
 // for the directions its route allows. It returns nil when nothing is
-// enabled. A direction marked unreliable is left out: its messages may be
-// datagrams, which cannot carry stream-compressed messages.
+// enabled. A direction that is droppable or unreliable is left out: its messages
+// may leave the call's stream, which stream-compressed messages cannot.
 //
 // refused is set for an optimistic request to a route the server finds, whose
 // stream-compressed requests it does not decode on this call: the route does
@@ -464,7 +466,7 @@ func (r *serverRuntime) negotiateStreams(request *wireRequest) (streams *serverS
 	if optimistic && streams.requests == nil {
 		return nil, true
 	}
-	if route.streamCompression.Responses && !route.unreliable.Responses {
+	if route.streamCompression.Responses && route.delivery.responsesMayStreamCompress() {
 		var per *messageCompressor
 		if request.compression != nil {
 			per = request.compression.responses
@@ -530,15 +532,16 @@ type clientStreams struct {
 // prepareStreams offers stream compression on request for the directions the
 // call may stream-compress, within the channel's budget. accept holds the
 // dictionaries the call accepts on its responses. It returns nil when it
-// offers nothing. A direction marked unreliable is left out, as on servers.
+// offers nothing. A direction that is droppable or unreliable is left out, as on
+// servers.
 func (c *streamClient) prepareStreams(request *wireRequest, accept *dictSet) *clientStreams {
 	allowed := request.streamCompression
 	if c.streams == nil || !allowed.any() {
 		return nil
 	}
-	unreliable := request.unreliable.effective(request.rpcKind())
+	delivery := request.delivery.effective(request.rpcKind())
 	streams := &clientStreams{}
-	if allowed.Responses && !unreliable.Responses {
+	if allowed.Responses && delivery.responsesMayStreamCompress() {
 		// The server may start sending as soon as it reads the offer, so the
 		// memory is set aside now; without it the call offers nothing.
 		reservation := c.streams.reserve(c.streams.decoderCost)
@@ -547,7 +550,7 @@ func (c *streamClient) prepareStreams(request *wireRequest, accept *dictSet) *cl
 		}
 		streams.responses = newStreamInflater(accept.lookupOrNil(), reservation)
 	}
-	if allowed.Requests && !unreliable.Requests {
+	if allowed.Requests && delivery.requestsMayStreamCompress() {
 		streams.requests = newStreamCompressor(c.streams, c.compression.requestCompressor(request.plainCompression.Requests))
 	}
 	if streams.requests == nil && streams.responses == nil {

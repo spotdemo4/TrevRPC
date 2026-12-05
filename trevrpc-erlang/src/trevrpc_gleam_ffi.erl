@@ -31,10 +31,11 @@
 -type result(T) :: {ok, T} | {error, status()}.
 -type codec() :: {codec, fun((term()) -> binary()), fun((binary()) -> {ok, term()} | {error, nil})}.
 -type compression() :: no_compression | message_compression | stream_compression.
+-type delivery() :: reliable | droppable | unreliable.
 -type priority() :: {priority, integer(), boolean()}.
 -type method() ::
     {method, binary(), codec(), codec(), binary(), binary(), compression(), compression(),
-        boolean(), boolean(), option(priority())}.
+        delivery(), delivery(), option(priority())}.
 -type call_options() :: {
     options,
     option(non_neg_integer()),
@@ -609,8 +610,8 @@ sent({error, _}) -> {error, nil}.
 
 %% A method's schema options, as routes and calls take them.
 schema(
-    {method, _Path, _, _, RequestType, ResponseType, RequestMode, ResponseMode, UReq, UResp,
-        Priority}
+    {method, _Path, _, _, RequestType, ResponseType, RequestMode, ResponseMode, RequestDelivery,
+        ResponseDelivery, Priority}
 ) ->
     Options = maps:from_list(
         [{request_type, RequestType} || RequestType =/= <<>>] ++
@@ -619,7 +620,7 @@ schema(
     ),
     Options#{
         compression => #{requests => mode(RequestMode), responses => mode(ResponseMode)},
-        unreliable => #{requests => UReq, responses => UResp}
+        delivery => #{requests => RequestDelivery, responses => ResponseDelivery}
     }.
 
 %% A Gleam `Priority' as the runtime takes one: urgencies below 0 count as

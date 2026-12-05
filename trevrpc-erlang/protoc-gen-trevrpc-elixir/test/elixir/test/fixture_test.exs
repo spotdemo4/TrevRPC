@@ -227,7 +227,7 @@ defmodule FixtureTest do
         assert {:eof, _} = :trevrpc_client.recv(call)
       end
 
-      # The generated client's options make an unreliable call: its requests
+      # The generated client's options make an unreliable-delivery call: its requests
       # travel as datagrams over native QUIC, where some may be lost but none
       # duplicated, and on the stream over QMux.
       test "unreliable", %{channel: channel} do
@@ -287,17 +287,17 @@ defmodule FixtureTest do
                kind: :bidirectional_streaming,
                request_type: "fixture.v1.HelloRequest",
                response_type: "fixture.v1.HelloReply",
-               unreliable: %{requests: true, responses: true},
+               delivery: %{requests: :unreliable, responses: :unreliable},
                codec: %{encode: _, decode: _}
              } = route = routes[@path <> "Telemetry"]
 
       refute Map.has_key?(route, :compression)
       assert %{compression: :stream} = route = routes[@path <> "Compressed"]
-      refute Map.has_key?(route, :unreliable)
+      refute Map.has_key?(route, :delivery)
 
       assert %{kind: :unary} = route = routes[@path <> "SayHello"]
       refute Map.has_key?(route, :compression)
-      refute Map.has_key?(route, :unreliable)
+      refute Map.has_key?(route, :delivery)
       assert %{kind: :client_streaming} = routes[@path <> "Collect"]
       assert %{kind: :server_streaming} = routes[@path <> "Countdown"]
     end

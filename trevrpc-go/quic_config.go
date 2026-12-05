@@ -17,7 +17,7 @@ const (
 
 // clientQUICConfig returns the QUIC configuration for a client connection.
 // Servers never open streams toward clients, so incoming streams are disabled.
-// Datagrams are enabled so that calls can use them (see Unreliable); a call
+// Datagrams are enabled so that calls can use them (see DeliveryUnreliable); a call
 // sets a flow only when the server advertised them as well.
 func clientQUICConfig(base *quic.Config, maxFrameSize int) *quic.Config {
 	config := cloneQUICConfig(base)

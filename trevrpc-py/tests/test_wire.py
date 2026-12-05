@@ -6,7 +6,17 @@ import os
 import unittest
 from pathlib import Path
 
-from trevrpc._frames import FrameReader, encode_frame
+from trevrpc._frames import FrameReader, FrameType, encode_frame
+from trevrpc._message_stream import (
+    IgnoredStream,
+    InvalidMessageStream,
+    MessageStreamReader,
+    MessageStreamResult,
+    OverLimitMessageStream,
+    ReceivedMessageStream,
+    decode_message_stream,
+    encode_message_stream,
+)
 from trevrpc._metadata import normalize_metadata, validate_metadata
 from trevrpc._status import Code, StatusDetail, TrevRpcError
 from trevrpc._varint import MAX_VARINT, decode_varint, encode_varint, varint_len
@@ -34,7 +44,7 @@ def _golden() -> dict[str, bytes]:
         name, _, value = line.partition("=")
         value = value.strip()
         name = name.strip()
-        if name.endswith((".frames", ".messages", ".flow")):
+        if name.endswith((".frames", ".messages", ".flow", ".charge")):
             vectors[name] = value.encode()
         else:
             vectors[name] = bytes.fromhex(value)
@@ -42,6 +52,11 @@ def _golden() -> dict[str, bytes]:
 
 
 GOLDEN = _golden()
+
+
+def _is_frame_stream(name: str) -> bool:
+    """Whether `name` is a `stream.*.stream` entry: a call's frames, not a message stream."""
+    return name.startswith("stream.") and name.endswith(".stream")
 
 
 class VarintTest(unittest.TestCase):
@@ -87,6 +102,13 @@ class GoldenEncodingTest(unittest.TestCase):
             RpcRequest("/svc/m", kind=RpcKind.BIDI_STREAMING, datagram_flow=1).encode(),
         )
         self.check(
+            "request.message_streams",
+            1,
+            RpcRequest(
+                "/svc/m", kind=RpcKind.SERVER_STREAMING, datagram_flow=1, message_streams=True
+            ).encode(),
+        )
+        self.check(
             "request.connection_metadata_offer",
             1,
             RpcRequest(
@@ -109,6 +131,14 @@ class GoldenEncodingTest(unittest.TestCase):
             "request.priority_urgent", 1, RpcRequest("/svc/m", priority=RpcPriority(0)).encode()
         )
 
+    def test_counts(self) -> None:
+        for name, frame_type in (
+            ("datagram_count", FrameType.DATAGRAM_COUNT),
+            ("stream_count", FrameType.STREAM_COUNT),
+        ):
+            self.check(f"{name}.one", frame_type, encode_varint(1))
+            self.check(f"{name}.large", frame_type, encode_varint(300))
+
     def test_messages(self) -> None:
         self.check("message.hi", 0, b"hi")
         self.check("message.empty", 0, b"")
@@ -130,6 +160,10 @@ class GoldenDecodingTest(unittest.TestCase):
         )
         empty = RpcAnswer.decode(GOLDEN["answer.empty.payload"])
         self.assertEqual((empty.dictionaries, empty.stream_compression), ((), False))
+        self.assertFalse(empty.message_streams)
+        streams = RpcAnswer.decode(GOLDEN["answer.message_streams.payload"])
+        self.assertTrue(streams.message_streams)
+        self.assertEqual((streams.dictionaries, streams.connection_metadata), ((), 0))
 
     def test_statuses(self) -> None:
         ok = RpcStatus.decode(GOLDEN["status.ok.payload"])
@@ -145,7 +179,7 @@ class GoldenDecodingTest(unittest.TestCase):
         self.assertEqual(details.details, (StatusDetail("x.Y", bytes.fromhex("0801")),))
 
     def test_streams_yield_their_known_frames_at_every_split(self) -> None:
-        names = sorted(n.removesuffix(".stream") for n in GOLDEN if n.endswith(".stream"))
+        names = sorted(n.removesuffix(".stream") for n in GOLDEN if _is_frame_stream(n))
         self.assertTrue(names)
         for name in names:
             stream = GOLDEN[f"{name}.stream"]
@@ -176,7 +210,7 @@ class GoldenDecodingTest(unittest.TestCase):
         self.assertEqual([t for t, _ in frames], [2, 0, 3])
 
     def test_is_ready_whenever_it_could_read_byte_by_byte(self) -> None:
-        names = sorted(n for n in GOLDEN if n.endswith(".stream"))
+        names = sorted(n for n in GOLDEN if _is_frame_stream(n))
         for name in names:
             stream = GOLDEN[name]
             reader = FrameReader()
@@ -210,6 +244,216 @@ class GoldenDecodingTest(unittest.TestCase):
         # the frame is whole.
         self.assertEqual(readiness, [True, False, False, True])
         self.assertEqual(reader.consumed, len(encode_frame(0, b"a")) + len(frame))
+
+
+def _message_stream_names() -> list[str]:
+    return sorted({n.rpartition(".")[0] for n in GOLDEN if n.startswith("message_stream.")})
+
+
+def _decode_in_pieces(stream: bytes, split: int, budget: int | None = None) -> MessageStreamResult:
+    reader = MessageStreamReader(budget=budget)
+    result = reader.feed(stream[:split])
+    if result is None:
+        result = reader.feed(stream[split:])
+    return reader.finish() if result is None else result
+
+
+class MessageStreamTest(unittest.TestCase):
+    """Every `message_stream.*` entry is a sender's stream, a received one, an invalid one or an
+    ignored one."""
+
+    @staticmethod
+    def flow(name: str) -> int:
+        return int(GOLDEN[f"{name}.flow"].decode(), 16)
+
+    @staticmethod
+    def charge(name: str) -> int:
+        return int(GOLDEN[f"{name}.charge"].decode(), 16)
+
+    def test_encodes_what_a_sender_writes(self) -> None:
+        names = [n for n in _message_stream_names() if f"{n}.stream" in GOLDEN]
+        self.assertTrue(names)
+        for name in names:
+            frame = encode_frame(FrameType.MESSAGE, GOLDEN[f"{name}.message"])
+            self.assertEqual(
+                encode_message_stream(self.flow(name), frame).hex(),
+                GOLDEN[f"{name}.stream"].hex(),
+                name,
+            )
+
+    def test_decodes_what_a_sender_writes_and_a_receiver_accepts_at_every_split(self) -> None:
+        names = [n for n in _message_stream_names() if f"{n}.flow" in GOLDEN]
+        for name in names:
+            expected = ReceivedMessageStream(
+                self.flow(name), 0, GOLDEN[f"{name}.message"], self.charge(name)
+            )
+            streams = [
+                GOLDEN[key] for key in (f"{name}.stream", f"{name}.received") if key in GOLDEN
+            ]
+            self.assertTrue(streams, name)
+            for stream in streams:
+                self.assertEqual(decode_message_stream(stream), expected, name)
+                for split in range(len(stream) + 1):
+                    self.assertEqual(_decode_in_pieces(stream, split), expected, f"{name} {split}")
+                reader = MessageStreamReader()
+                for byte in stream:
+                    self.assertIsNone(reader.feed(bytes((byte,))), name)
+                self.assertEqual(reader.finish(), expected, name)
+                self.assertEqual(reader.flow, expected.flow, name)
+
+    def test_charges_what_the_golden_vectors_say_against_a_budget_at_every_split(self) -> None:
+        names = [n for n in _message_stream_names() if f"{n}.flow" in GOLDEN]
+        self.assertTrue(names)
+        for name in names:
+            charge = self.charge(name)
+            expected = ReceivedMessageStream(self.flow(name), 0, GOLDEN[f"{name}.message"], charge)
+            streams = [
+                GOLDEN[key] for key in (f"{name}.stream", f"{name}.received") if key in GOLDEN
+            ]
+            for stream in streams:
+                self.assertEqual(decode_message_stream(stream, budget=charge), expected, name)
+                if charge:
+                    self.assertIsInstance(
+                        decode_message_stream(stream, budget=charge - 1), OverLimitMessageStream
+                    )
+                for split in range(len(stream) + 1):
+                    self.assertEqual(
+                        _decode_in_pieces(stream, split, charge), expected, f"{name} {split}"
+                    )
+                    if charge:
+                        self.assertIsInstance(
+                            _decode_in_pieces(stream, split, charge - 1),
+                            OverLimitMessageStream,
+                            f"{name} {split}",
+                        )
+
+    def test_rejects_invalid_streams_at_every_split(self) -> None:
+        names = [n for n in _message_stream_names() if f"{n}.invalid" in GOLDEN]
+        self.assertTrue(names)
+        for name in names:
+            stream = GOLDEN[f"{name}.invalid"]
+            for split in range(len(stream) + 1):
+                result = _decode_in_pieces(stream, split)
+                self.assertIsInstance(result, InvalidMessageStream, f"{name} {split}")
+
+    def test_ignores_streams_that_belong_to_no_call_at_every_split(self) -> None:
+        names = [n for n in _message_stream_names() if f"{n}.ignored" in GOLDEN]
+        self.assertTrue(names)
+        for name in names:
+            stream = GOLDEN[f"{name}.ignored"]
+            for split in range(len(stream) + 1):
+                self.assertEqual(
+                    _decode_in_pieces(stream, split), IgnoredStream(), f"{name} {split}"
+                )
+
+    def test_every_entry_has_exactly_one_kind(self) -> None:
+        kinds = ("stream", "received", "invalid", "ignored")
+        for name in _message_stream_names():
+            present = [kind for kind in kinds if f"{name}.{kind}" in GOLDEN]
+            if present == ["stream"] or present == ["received"]:
+                self.assertIn(f"{name}.flow", GOLDEN, name)
+                self.assertIn(f"{name}.charge", GOLDEN, name)
+                self.assertIn(f"{name}.message", GOLDEN, name)
+            else:
+                self.assertIn(present, (["invalid"], ["ignored"]), name)
+                self.assertNotIn(f"{name}.flow", GOLDEN, name)
+        self.assertEqual(
+            {k.rpartition(".")[2] for k in GOLDEN if k.startswith("message_stream.")},
+            {"flow", "message", "charge", *kinds},
+        )
+
+    def test_a_zstd_message_carries_the_message(self) -> None:
+        stream = encode_message_stream(3, encode_frame(FrameType.ZSTD_MESSAGE, b"zz"))
+        self.assertEqual(
+            decode_message_stream(stream),
+            ReceivedMessageStream(3, FrameType.ZSTD_MESSAGE, b"zz", 0),
+        )
+
+    def test_a_compressed_message_is_not_charged(self) -> None:
+        stream = encode_message_stream(
+            3, encode_frame(0x21, b"x") + encode_frame(FrameType.ZSTD_MESSAGE, b"z" * 100)
+        )
+        # Only the unknown frame's header and payload count; the decompressor charges the rest.
+        self.assertEqual(
+            decode_message_stream(stream, budget=3),
+            ReceivedMessageStream(3, FrameType.ZSTD_MESSAGE, b"z" * 100, 3),
+        )
+        self.assertIsInstance(decode_message_stream(stream, budget=2), OverLimitMessageStream)
+
+    def test_decides_as_early_as_the_bytes_allow(self) -> None:
+        reader = MessageStreamReader()
+        self.assertIsNone(reader.flow)
+        self.assertIsNone(reader.feed(bytes.fromhex("00")))
+        self.assertIsNone(reader.flow)
+        self.assertIsNone(reader.feed(bytes.fromhex("4001")))
+        self.assertEqual(reader.flow, 1)
+        # A second message is known from its header, before FIN, and decides the stream.
+        self.assertIsNone(reader.feed(bytes.fromhex("000161")))
+        invalid = reader.feed(bytes.fromhex("000162"))
+        self.assertIsInstance(invalid, InvalidMessageStream)
+        self.assertIs(reader.result, invalid)
+        # Later bytes and the end do not change it.
+        self.assertIs(reader.feed(b"more"), invalid)
+        self.assertIs(reader.finish(), invalid)
+
+        unknown = MessageStreamReader()
+        self.assertEqual(unknown.feed(bytes.fromhex("2101")), IgnoredStream())
+        self.assertIsNone(unknown.flow)
+
+    def test_an_empty_stream_is_ignored(self) -> None:
+        self.assertEqual(decode_message_stream(b""), IgnoredStream())
+
+    def test_an_oversized_frame_is_refused_from_its_header(self) -> None:
+        for header in ("00", "21"):
+            with self.subTest(frame_type=header):
+                reader = MessageStreamReader(max_frame_size=4)
+                result = reader.feed(bytes.fromhex(f"0001{header}05"))
+                self.assertIsInstance(result, OverLimitMessageStream)
+                self.assertIs(reader.finish(), result)
+
+    def test_charges_a_frame_from_its_header_before_its_payload_arrives(self) -> None:
+        # A message of 100 bytes against a budget of 99, and an unknown frame of 100 bytes
+        # against 102: its three-byte header counts.
+        for header, budget in (("004064", 99), ("214064", 102)):
+            with self.subTest(header=header):
+                reader = MessageStreamReader(budget=budget)
+                self.assertIsInstance(
+                    reader.feed(bytes.fromhex("0001" + header)), OverLimitMessageStream
+                )
+        for header, budget in (("004064", 100), ("214064", 103)):
+            reader = MessageStreamReader(budget=budget)
+            self.assertIsNone(reader.feed(bytes.fromhex("0001" + header)))
+
+    def test_many_small_unknown_frames_exhaust_the_budget(self) -> None:
+        frame = encode_frame(0x21, b"x")
+        message = encode_frame(FrameType.MESSAGE, b"hi")
+        count = 1000
+        stream = encode_message_stream(1, frame * count + message)
+        cost = len(frame) * count + 2
+        self.assertEqual(
+            decode_message_stream(stream, budget=cost),
+            ReceivedMessageStream(1, FrameType.MESSAGE, b"hi", cost),
+        )
+        self.assertIsInstance(
+            decode_message_stream(stream, budget=cost - 1), OverLimitMessageStream
+        )
+        # The budget runs out in the middle of the stream, not only at its end, however the
+        # bytes arrive.
+        reader = MessageStreamReader(budget=len(frame) * 10)
+        results = [reader.feed(bytes((byte,))) for byte in stream]
+        self.assertIsInstance(results[-1], OverLimitMessageStream)
+        self.assertIs(reader.result, results[-1])
+        first = next(i for i, r in enumerate(results) if r is not None)
+        self.assertLess(first, len(frame) * 12)
+
+    def test_skips_unknown_frames_without_holding_them(self) -> None:
+        reader = MessageStreamReader()
+        self.assertIsNone(reader.feed(bytes.fromhex("0001") + encode_frame(0x21, b"")[:1]))
+        self.assertIsNone(reader.feed(bytes.fromhex("8000ffff")))
+        for _ in range(100):
+            self.assertIsNone(reader.feed(b"\x00" * 600))
+        # The frame's payload was skipped as it arrived.
+        self.assertLess(len(reader._buffer), 16)  # pyright: ignore[reportPrivateUsage]
 
 
 class FrameLimitTest(unittest.TestCase):

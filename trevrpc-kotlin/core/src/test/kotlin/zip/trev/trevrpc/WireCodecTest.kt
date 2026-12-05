@@ -48,6 +48,15 @@ class WireCodecTest {
                     requestEntry(
                         RpcRequest("/svc/m", kindValue = RpcKind.BIDIRECTIONAL_STREAMING.value, datagramFlow = 1uL),
                     ),
+                "request.message_streams" to
+                    requestEntry(
+                        RpcRequest(
+                            "/svc/m",
+                            kindValue = RpcKind.SERVER_STREAMING.value,
+                            datagramFlow = 1uL,
+                            messageStreams = true,
+                        ),
+                    ),
                 "request.metadata" to requestEntry(RpcRequest("/svc/m", metadata)),
                 "request.connection_metadata_offer" to
                     requestEntry(RpcRequest("/svc/m", connectionMetadata = ConnectionMetadata(1u, metadata))),
@@ -72,6 +81,7 @@ class WireCodecTest {
                 "headers.empty" to headersEntry(RpcHeaders()),
                 "answer.connection_metadata" to answerEntry(RpcAnswer(connectionMetadataId = 1u)),
                 "answer.empty" to answerEntry(RpcAnswer()),
+                "answer.message_streams" to answerEntry(RpcAnswer(messageStreams = true)),
                 "status.ok" to statusEntry(RpcStatus()),
                 "status.unavailable" to statusEntry(RpcStatus.fromStatus(Status.unavailable("down"))),
                 "status.metadata" to
@@ -88,6 +98,8 @@ class WireCodecTest {
                     ),
                 "datagram_count.one" to datagramCountEntry(1),
                 "datagram_count.large" to datagramCountEntry(300),
+                "stream_count.one" to streamCountEntry(1),
+                "stream_count.large" to streamCountEntry(300),
                 "message.hi" to messageEntry("hi".encodeToByteArray()),
                 "message.empty" to messageEntry(byteArrayOf()),
             )
@@ -115,6 +127,26 @@ class WireCodecTest {
     }
 
     @Test
+    fun `a STREAM_COUNT payload is exactly one varint`() {
+        assertEquals(3L, WireCodec.decodeStreamCount(byteArrayOf(0x40, 0x03)))
+        listOf(byteArrayOf(), byteArrayOf(0x40), byteArrayOf(0x01, 0x00)).forEach { payload ->
+            val error = assertThrows(TrevRpcException::class.java) { WireCodec.decodeStreamCount(payload) }
+            assertEquals(Code.INTERNAL, error.status.code)
+            assertTrue(error.status.message.contains("STREAM_COUNT"), error.status.message)
+        }
+        val frame = WireCodec.decodeResponseFrame(Frame(FrameType.STREAM_COUNT, byteArrayOf(0x02)))
+        assertEquals(2L, (frame as ResponseFrame.StreamCount).count)
+    }
+
+    @Test
+    fun `message streams are negotiated with a bool on the request and the answer`() {
+        assertFalse(WireCodec.decodeRequest(WireCodec.encode(RpcRequest("/svc/m"))).messageStreams)
+        assertFalse(WireCodec.decodeAnswer(WireCodec.encode(RpcAnswer())).messageStreams)
+        assertTrue(WireCodec.decodeRequest(WireCodec.encode(RpcRequest("/svc/m", messageStreams = true))).messageStreams)
+        assertTrue(WireCodec.decodeAnswer(WireCodec.encode(RpcAnswer(messageStreams = true))).messageStreams)
+    }
+
+    @Test
     fun `shared datagram vectors are the flow varint then one MESSAGE frame per message`() {
         val vectors = goldenVectors()
         val raw = rawVectors()
@@ -138,7 +170,12 @@ class WireCodecTest {
     fun `shared stream vectors yield the same known frames at every split`() {
         val vectors = goldenVectors()
         val raw = rawVectors()
-        val names = vectors.keys.filter { it.endsWith(".stream") }.map { it.removeSuffix(".stream") }
+        // message_stream.* entries are whole unidirectional streams, not frame sequences. Cronet has no
+        // unidirectional streams, so this client never reads or writes one and has no decoder for them.
+        val names =
+            vectors.keys
+                .filter { it.endsWith(".stream") && !it.startsWith("message_stream.") }
+                .map { it.removeSuffix(".stream") }
         assertTrue(names.size >= 4)
         assertEquals(
             names.toSet(),
@@ -260,7 +297,7 @@ class WireCodecTest {
 
     @Test
     fun `codec skips unknown fields and preserves unknown kinds`() {
-        val request = WireCodec.decodeRequest(byteArrayOf(0x18, 0x63, 0x58, 0x01, 0x60, 0x07, 0x5a, 0x01, 0x7a))
+        val request = WireCodec.decodeRequest(byteArrayOf(0x18, 0x63, 0x78, 0x01, 0x60, 0x07, 0x6a, 0x01, 0x7a))
         assertEquals(99, request.kindValue)
         assertNull(request.kind)
         assertEquals("", request.method)
@@ -334,6 +371,8 @@ class WireCodecTest {
     private fun statusEntry(value: RpcStatus) = Entry(FrameType.STATUS, value, WireCodec::encode, WireCodec::decodeStatus)
 
     private fun datagramCountEntry(value: Long) = Entry(FrameType.DATAGRAM_COUNT, value, QuicVarint::encode, WireCodec::decodeDatagramCount)
+
+    private fun streamCountEntry(value: Long) = Entry(FrameType.STREAM_COUNT, value, QuicVarint::encode, WireCodec::decodeStreamCount)
 
     // Message payloads are the application bytes themselves, so the codec is the identity.
     private fun messageEntry(value: ByteArray) = Entry(FrameType.MESSAGE, value.toList(), { it.toByteArray() }, { it.toList() })

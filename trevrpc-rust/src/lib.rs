@@ -7,8 +7,9 @@
 //! (ALPN [`ALPN`]), ordinary HTTP/3 (`POST /trevrpc`), and `WebTransport` (`/trevrpc`) from one
 //! Quinn endpoint, dispatching on the negotiated ALPN.
 //!
-//! Streaming methods can mark their messages [`Unreliable`], so that they travel in QUIC
-//! datagrams where the connection has them.
+//! Streaming methods can set the [`Delivery`] of their messages: [`Delivery::Unreliable`] messages
+//! travel in QUIC datagrams where the connection has them. See "Delivery" in the protocol
+//! specification (`Protocol-and-Wire-Format.md#delivery`).
 
 extern crate self as trevrpc;
 
@@ -21,6 +22,7 @@ mod congestion;
 mod connection_metadata;
 pub mod crypto;
 mod datagram;
+mod delivery;
 #[cfg(feature = "dev-certificate")]
 mod dev_certificate;
 pub mod error;
@@ -33,6 +35,9 @@ mod http3;
 mod http_admission;
 mod latest;
 mod misdirected;
+// Not used by any transport yet: message streams are wired in by a later change.
+#[allow(dead_code)]
+mod message_stream;
 mod mux;
 mod native;
 mod priority;
@@ -81,7 +86,7 @@ pub use bearer::bearer_metadata;
 /// transports need no `bytes` dependency of their own.
 pub use bytes::Bytes;
 pub use compression::{CompressMessages, CompressStream, Compression, Dictionary};
-pub use datagram::Unreliable;
+pub use delivery::{Delivery, MethodDelivery};
 pub use error::{Error, Result};
 pub use framing::ResponseFrame;
 pub use futures_core::Stream;

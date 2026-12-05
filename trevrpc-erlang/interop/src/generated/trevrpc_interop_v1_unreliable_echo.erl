@@ -44,7 +44,7 @@ routes(Handlers) when is_map(Handlers) ->
                 kind => bidirectional_streaming,
                 request_type => <<"trevrpc.interop.v1.EchoRequest">>,
                 response_type => <<"trevrpc.interop.v1.EchoResponse">>,
-                unreliable => #{requests => true, responses => true},
+                delivery => #{requests => unreliable, responses => unreliable},
                 codec => #{
                     decode => fun(Bin) -> unreliable_pb:decode_msg(Bin, 'trevrpc.interop.v1.EchoRequest') end,
                     encode => fun(Message) -> unreliable_pb:encode_msg(Message, 'trevrpc.interop.v1.EchoResponse') end
@@ -73,7 +73,7 @@ bidi(Channel, Options) ->
     Schema = #{
         request_type => <<"trevrpc.interop.v1.EchoRequest">>,
         response_type => <<"trevrpc.interop.v1.EchoResponse">>,
-        unreliable => #{requests => true, responses => true},
+        delivery => #{requests => unreliable, responses => unreliable},
         codec => #{
             decode => fun(Bin) -> unreliable_pb:decode_msg(Bin, 'trevrpc.interop.v1.EchoResponse') end,
             encode => fun(Message) -> unreliable_pb:encode_msg(Message, 'trevrpc.interop.v1.EchoRequest') end

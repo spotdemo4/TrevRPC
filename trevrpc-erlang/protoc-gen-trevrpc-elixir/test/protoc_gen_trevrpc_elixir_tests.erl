@@ -71,7 +71,8 @@ service() ->
     Has(<<"  def client_stream(channel, options \\\\ %{}) do\n">>),
     Has(<<"    :trevrpc_client.server_stream(\n">>),
     %% The trevrpc.method options of the routes.
-    Has(<<"           unreliable: %{requests: true, responses: true},\n">>),
+    Has(<<"           delivery: %{requests: :unreliable, responses: :unreliable},\n">>),
+    Has(<<"           delivery: %{requests: :droppable},\n">>),
     Has(<<"           compression: %{requests: :none, responses: :stream},\n">>),
     Has(<<"           compression: :message,\n">>),
     Has(<<"           priority: %{urgency: 6, incremental: false},\n">>),
@@ -87,7 +88,7 @@ service() ->
         "        %{\n"
         "          request_type: \"example.methods.v1.Request\",\n"
         "          response_type: \"example.methods.v1.Reply\",\n"
-        "          unreliable: %{requests: true, responses: true},\n"
+        "          delivery: %{requests: :unreliable, responses: :unreliable},\n"
         "          codec: %{\n"
         "            decode: &:methods_pb.decode_msg(&1, :\"example.methods.v1.Reply\"),\n"
         "            encode: &:methods_pb.encode_msg(&1, :\"example.methods.v1.Request\")\n"

@@ -14,11 +14,19 @@ import {
   encodeRequestFrame,
   encodeWireMessage,
   decodeDatagramCount,
+  decodeStreamCount,
   decodeWireMessage,
   encodeDatagramCountFrame,
+  encodeStreamCountFrame,
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
+import {
+  MessageStreamStopCode,
+  MessageStreamType,
+  encodeMessageStream,
+  readMessageStream,
+} from "../src/message-stream.js";
 import {
   MaxMetadataEntries,
   MaxMetadataKeyLen,
@@ -64,6 +72,11 @@ const goldenCases = {
     RpcRequest,
     { ...request, kind: RpcKind.BidirectionalStreaming, datagramFlow: 1 },
   ],
+  "request.message_streams": [
+    FrameType.Request,
+    RpcRequest,
+    { ...request, kind: RpcKind.ServerStreaming, datagramFlow: 1, messageStreams: true },
+  ],
   "request.connection_metadata_offer": [
     FrameType.Request,
     RpcRequest,
@@ -90,8 +103,11 @@ const goldenCases = {
   "headers.empty": [FrameType.Headers, RpcHeaders, {}],
   "answer.connection_metadata": [FrameType.Answer, RpcAnswer, { connectionMetadata: 1 }],
   "answer.empty": [FrameType.Answer, RpcAnswer, {}],
+  "answer.message_streams": [FrameType.Answer, RpcAnswer, { messageStreams: true }],
   "datagram_count.one": [FrameType.DatagramCount, undefined, Uint8Array.of(1)],
   "datagram_count.large": [FrameType.DatagramCount, undefined, Uint8Array.of(0x41, 0x2c)],
+  "stream_count.one": [FrameType.StreamCount, undefined, Uint8Array.of(1)],
+  "stream_count.large": [FrameType.StreamCount, undefined, Uint8Array.of(0x41, 0x2c)],
   "status.ok": [FrameType.Status, RpcStatus, { code: Code.Ok }],
   "status.unavailable": [FrameType.Status, RpcStatus, { code: Code.Unavailable, message: "down" }],
   "status.metadata": [
@@ -116,8 +132,17 @@ test("every golden vector has a documented logical value", async () => {
   const names = new Set();
   const streams = new Set();
   const datagrams = new Set();
+  const messageStreams = new Set();
   for (const key of vectors.keys()) {
     const [name, kind] = [key.slice(0, key.lastIndexOf(".")), key.slice(key.lastIndexOf(".") + 1)];
+    if (name.startsWith("message_stream.")) {
+      messageStreams.add(name);
+      assert.ok(
+        ["flow", "message", "charge", "stream", "received", "invalid", "ignored"].includes(kind),
+        `unknown entry ${key}`,
+      );
+      continue;
+    }
     if (name.startsWith("datagram.")) {
       datagrams.add(name);
       assert.ok(
@@ -142,6 +167,19 @@ test("every golden vector has a documented logical value", async () => {
     assert.ok(vectors.has(`${name}.stream`) && vectors.has(`${name}.frames`), name);
   }
   assert.ok(streams.size > 0);
+  assert.ok(messageStreams.size > 0);
+  for (const name of messageStreams) {
+    // Exactly one of: what a sender writes, what a receiver accepts, and what it rejects or ignores.
+    const outcomes = ["stream", "received", "invalid", "ignored"].filter((kind) =>
+      vectors.has(`${name}.${kind}`),
+    );
+    assert.equal(outcomes.length, 1, name);
+    const carriesMessage = outcomes[0] === "stream" || outcomes[0] === "received";
+    for (const kind of ["flow", "message"]) {
+      assert.equal(vectors.has(`${name}.${kind}`), carriesMessage, `${name}.${kind}`);
+    }
+    assert.ok(!vectors.has(`${name}.charge`) || carriesMessage, `${name}.charge`);
+  }
 });
 
 test("wire encodings match the shared golden vectors and decode back", async () => {
@@ -191,6 +229,12 @@ test("golden payloads decode to their logical fields", async () => {
   assert.equal(flow.kind, RpcKind.BidirectionalStreaming);
   assert.equal(flow.datagramFlow, 1n);
   assert.equal(decode("request.unary", RpcRequest).datagramFlow, 0n);
+  assert.equal(decode("request.unary", RpcRequest).messageStreams, false);
+
+  const streams = decode("request.message_streams", RpcRequest);
+  assert.equal(streams.kind, RpcKind.ServerStreaming);
+  assert.equal(streams.datagramFlow, 1n);
+  assert.equal(streams.messageStreams, true);
 
   assert.equal(
     Buffer.from(decode("request.metadata", RpcRequest).metadata.authorization) + "",
@@ -216,6 +260,8 @@ test("golden payloads decode to their logical fields", async () => {
   assert.equal(decode("answer.connection_metadata", RpcAnswer).connectionMetadata, 1);
   assert.equal(decode("answer.empty", RpcAnswer).connectionMetadata, 0);
   assert.equal(decode("answer.empty", RpcAnswer).streamCompression, false);
+  assert.equal(decode("answer.empty", RpcAnswer).messageStreams, false);
+  assert.equal(decode("answer.message_streams", RpcAnswer).messageStreams, true);
   assert.deepEqual(decode("answer.empty", RpcAnswer).dictionaries, []);
   assert.equal(Buffer.from(decode("headers.metadata", RpcHeaders).metadata["x-a"]) + "", "1");
 
@@ -262,6 +308,99 @@ test("DATAGRAM_COUNT frames are minimal varints that decode back, whatever their
   assert.equal(decodeDatagramCount(Uint8Array.of(0x40)), null, "truncated");
   assert.equal(decodeDatagramCount(Uint8Array.of(0x01, 0x01)), null, "trailing byte");
   assert.equal(decodeDatagramCount(Uint8Array.of(0x41, 0x2c, 0)), null, "trailing byte");
+});
+
+test("STREAM_COUNT frames are minimal varints that decode back, whatever their form", async () => {
+  const vectors = await readGoldenVectors("wire-golden-vectors.txt");
+  assert.equal(hex(encodeStreamCountFrame(1)), vectors.get("stream_count.one.frame"));
+  assert.equal(hex(encodeStreamCountFrame(300)), vectors.get("stream_count.large.frame"));
+  assert.equal(decodeStreamCount(fromHex(vectors.get("stream_count.one.payload"))), 1);
+  assert.equal(decodeStreamCount(fromHex(vectors.get("stream_count.large.payload"))), 300);
+  for (const count of [
+    0,
+    63,
+    64,
+    16383,
+    16384,
+    2 ** 30 - 1,
+    2 ** 30,
+    2 ** 53 - 1,
+    2n ** 62n - 1n,
+  ]) {
+    const frame = encodeStreamCountFrame(count);
+    assert.equal(frame[0], FrameType.StreamCount);
+    assert.equal(frame[1], varintLength(count), `${count} is minimal`);
+    assert.equal(decodeStreamCount(frame.subarray(2)), count);
+  }
+  // Not minimal, but exactly one varint.
+  assert.equal(decodeStreamCount(Uint8Array.of(0x40, 0x03)), 3);
+  assert.equal(decodeStreamCount(Uint8Array.of(0xc0, 0, 0, 0, 0, 0, 0, 3)), 3);
+  // Not exactly one varint.
+  assert.equal(decodeStreamCount(new Uint8Array(0)), null);
+  assert.equal(decodeStreamCount(Uint8Array.of(0x40)), null, "truncated");
+  assert.equal(decodeStreamCount(Uint8Array.of(0x01, 0x01)), null, "trailing byte");
+});
+
+test("message streams match the golden vectors and decode back from every chunking", async () => {
+  const vectors = await readGoldenVectors("wire-golden-vectors.txt");
+  const names = [
+    ...new Set(
+      [...vectors.keys()]
+        .filter((key) => key.startsWith("message_stream."))
+        .map((key) => key.slice(0, key.lastIndexOf("."))),
+    ),
+  ];
+  assert.ok(names.length >= 10);
+  const kinds = new Set();
+  let charged = 0;
+  for (const name of names) {
+    const kind = ["stream", "received", "invalid", "ignored"].find((kind) =>
+      vectors.has(`${name}.${kind}`),
+    );
+    kinds.add(kind);
+    const wire = fromHex(vectors.get(`${name}.${kind}`));
+    if (kind === "stream") {
+      // What a sender writes: the message's frame behind the type and flow ID.
+      const flow = parseInt(vectors.get(`${name}.flow`), 16);
+      const frame = encodeMessageFrame(fromHex(vectors.get(`${name}.message`)));
+      assert.equal(hex(encodeMessageStream(flow, frame)), hex(wire), name);
+    }
+    for (const size of [1, 2, 3, 5, wire.byteLength]) {
+      const result = await readMessageStream(readerOf(chunked(wire, size)));
+      const label = `${name}, chunks of ${size}`;
+      if (kind === "stream" || kind === "received") {
+        assert.equal(result.kind, "message", label);
+        assert.equal(result.flow, parseInt(vectors.get(`${name}.flow`), 16), label);
+        assert.equal(result.frame.type, FrameType.Message, label);
+        assert.equal(hex(result.frame.payload), vectors.get(`${name}.message`), label);
+        if (vectors.has(`${name}.charge`)) {
+          // The stream fits a budget of exactly its charge, and not one byte less.
+          const charge = parseInt(vectors.get(`${name}.charge`), 16);
+          assert.equal(result.charged, charge, label);
+          const exact = await readMessageStream(readerOf(chunked(wire, size)), undefined, charge);
+          assert.equal(exact.kind, "message", label);
+          assert.equal(exact.charged, charge, label);
+          if (charge > 0) {
+            await assert.rejects(
+              readMessageStream(readerOf(chunked(wire, size)), undefined, charge - 1),
+              (error) => error instanceof TrevRpcError && error.code === Code.ResourceExhausted,
+              label,
+            );
+          }
+          charged += 1;
+        }
+      } else {
+        assert.equal(result.kind, kind === "invalid" ? "invalid" : "ignored", label);
+      }
+    }
+  }
+  assert.deepEqual(kinds, new Set(["stream", "received", "invalid", "ignored"]));
+  assert.ok(charged >= 4, "the charge of every vector that has one is checked");
+});
+
+test("message streams are of stream type 0 and stopped with code 1", () => {
+  assert.equal(MessageStreamType, 0);
+  assert.equal(MessageStreamStopCode, 1);
 });
 
 test("datagram payloads match the golden vectors and decode back", async () => {
@@ -327,7 +466,9 @@ test("a datagram whose frames do not exactly fill it decodes to no messages", ()
 
 test("the frame reader yields the golden known frames from every chunking", async () => {
   const vectors = await readGoldenVectors("wire-golden-vectors.txt");
-  const streams = [...vectors.keys()].filter((key) => key.endsWith(".stream"));
+  const streams = [...vectors.keys()].filter(
+    (key) => key.startsWith("stream.") && key.endsWith(".stream"),
+  );
   assert.ok(streams.length > 0);
   for (const key of streams) {
     const name = key.slice(0, -".stream".length);
@@ -356,8 +497,8 @@ test("request frames carry the request message in the same buffer", () => {
 });
 
 test("unknown request fields are ignored when decoding", () => {
-  // Fields 11 (varint) and 16 (bytes), which a later peer may send.
-  const payload = fromHex("0a062f7376632f6d" + "5801" + "820101" + "6d");
+  // Fields 12 (varint) and 16 (bytes), which a later peer may send.
+  const payload = fromHex("0a062f7376632f6d" + "6001" + "820101" + "6d");
   const decoded = decodeWireMessage(RpcRequest, payload);
   assert.equal(decoded.method, "/svc/m");
   assert.equal(hex(encodeWireMessage(RpcRequest, decoded)), "0a062f7376632f6d");
@@ -625,7 +766,7 @@ test("unknown frames are skipped wherever they appear", async () => {
     unknown(0x21), // grease before everything
     encodeMessageFrame(bytes("a")),
     unknown(0x40, 0),
-    unknown(8),
+    unknown(9),
     unknown(2 ** 40), // 8-byte type that still fits a number
     encodeFrame(2n ** 62n - 1n, new Uint8Array(2)), // largest type, a bigint
     encodeMessageFrame(bytes("b")),

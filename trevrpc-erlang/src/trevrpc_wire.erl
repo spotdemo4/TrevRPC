@@ -77,7 +77,8 @@
     dictionary_query => [dictionary_info()],
     stream_compression => stream_compression(),
     connection_metadata => connection_metadata() | undefined,
-    priority => priority() | undefined
+    priority => priority() | undefined,
+    message_streams => boolean()
 }.
 
 -type headers() :: #{metadata => metadata()}.
@@ -85,7 +86,8 @@
 -type answer() :: #{
     dictionaries => [dictionary_info()],
     stream_compression => boolean(),
-    connection_metadata => non_neg_integer()
+    connection_metadata => non_neg_integer(),
+    message_streams => boolean()
 }.
 
 -type status() :: #{
@@ -134,7 +136,8 @@ encode_request(#{method := Method} = Request) ->
         case maps:get(priority, Request, undefined) of
             undefined -> [];
             Priority -> trevrpc_pb:bytes_field(10, encode_priority(Priority))
-        end
+        end,
+        bool_field(11, maps:get(message_streams, Request, false))
     ].
 
 %% @doc Decodes an `RpcRequest'.
@@ -149,7 +152,8 @@ encode_request(#{method := Method} = Request) ->
         dictionary_query := [dictionary_info()],
         stream_compression := stream_compression(),
         connection_metadata := connection_metadata() | undefined,
-        priority := priority() | undefined
+        priority := priority() | undefined,
+        message_streams := boolean()
     }}
     | error.
 decode_request(Bin) ->
@@ -163,7 +167,8 @@ decode_request(Bin) ->
         dictionary_query => [],
         stream_compression => none,
         connection_metadata => undefined,
-        priority => undefined
+        priority => undefined,
+        message_streams => false
     },
     case trevrpc_pb:decode_message(Bin, fun request_field/3, Empty) of
         {ok, #{accept_dictionaries := Accept, dictionary_query := Query} = Request} ->
@@ -222,6 +227,8 @@ request_field(10, {bytes, Bin}, #{priority := Previous} = Request) ->
         {ok, Priority} -> Request#{priority := Priority};
         error -> error
     end;
+request_field(11, {varint, Value}, Request) ->
+    Request#{message_streams := Value =/= 0};
 request_field(_, _, Request) ->
     Request.
 
@@ -324,7 +331,8 @@ encode_answer(Answer) ->
          || Info <- maps:get(dictionaries, Answer, [])
         ],
         bool_field(2, maps:get(stream_compression, Answer, false)),
-        uint_field(3, maps:get(connection_metadata, Answer, 0))
+        uint_field(3, maps:get(connection_metadata, Answer, 0)),
+        bool_field(4, maps:get(message_streams, Answer, false))
     ].
 
 %% @doc Decodes an `RpcAnswer'.
@@ -332,11 +340,17 @@ encode_answer(Answer) ->
     {ok, #{
         dictionaries := [dictionary_info()],
         stream_compression := boolean(),
-        connection_metadata := non_neg_integer()
+        connection_metadata := non_neg_integer(),
+        message_streams := boolean()
     }}
     | error.
 decode_answer(Bin) ->
-    Empty = #{dictionaries => [], stream_compression => false, connection_metadata => 0},
+    Empty = #{
+        dictionaries => [],
+        stream_compression => false,
+        connection_metadata => 0,
+        message_streams => false
+    },
     case trevrpc_pb:decode_message(Bin, fun answer_field/3, Empty) of
         {ok, #{dictionaries := Dictionaries} = Answer} ->
             {ok, Answer#{dictionaries := lists:reverse(Dictionaries)}};
@@ -353,6 +367,8 @@ answer_field(2, {varint, Value}, Answer) ->
     Answer#{stream_compression := Value =/= 0};
 answer_field(3, {varint, Value}, Answer) ->
     Answer#{connection_metadata := trevrpc_pb:to_uint32(Value)};
+answer_field(4, {varint, Value}, Answer) ->
+    Answer#{message_streams := Value =/= 0};
 answer_field(_, _, Answer) ->
     Answer.
 

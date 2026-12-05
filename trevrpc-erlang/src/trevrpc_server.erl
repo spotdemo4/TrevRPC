@@ -277,14 +277,15 @@
 %% {@link trevrpc_zstd:directions()}). With a `codec', handlers get and give
 %% decoded messages; without one, their bytes.
 %%
-%% `unreliable' (see {@link trevrpc_datagram:unreliable()}) lets the
+%% `delivery' (see {@link trevrpc_datagram:directions()}) lets the
 %% responses of a server-streaming or bidirectional method travel as
-%% datagrams, on calls whose client gave them a datagram flow over native
-%% QUIC: they can be lost or reordered, but are never duplicated. Each goes
-%% on the stream instead when it does not fit a datagram. Request datagrams
-%% are accepted on every call with a flow, so `requests' only turns the
-%% route's stream compression of requests into per-message compression, as
-%% the client compresses them.
+%% datagrams when it makes them `unreliable', on calls whose client gave
+%% them a datagram flow over native QUIC: they can be lost or reordered, but
+%% are never duplicated. Each goes on the stream instead when it does not fit
+%% a datagram. Request datagrams are accepted on every call with a flow, so
+%% `requests' only turns the route's stream compression of requests into
+%% per-message compression, as the client compresses them. `droppable'
+%% directions travel as `reliable' ones do for now.
 %%
 %% `priority' (see {@link trevrpc_priority:spec()}) is the default priority
 %% of the route's responses, for calls whose request carries none; a handler
@@ -297,7 +298,7 @@
     response_type => binary(),
     compression => trevrpc_zstd:directions(),
     codec => trevrpc_codec:codec(),
-    unreliable => trevrpc_datagram:unreliable(),
+    delivery => trevrpc_datagram:directions(),
     priority => trevrpc_priority:spec()
 }.
 
@@ -637,10 +638,10 @@ route_errors(Route) ->
             ok -> [];
             error -> [{invalid_codec, maps:get(codec, Route)}]
         end,
-    Unreliable =
-        case trevrpc_datagram:check_unreliable(maps:get(unreliable, Route, #{})) of
+    Delivery =
+        case trevrpc_datagram:check_delivery(maps:get(delivery, Route, #{})) of
             ok -> [];
-            error -> [{invalid_unreliable, maps:get(unreliable, Route)}]
+            error -> [{invalid_delivery, maps:get(delivery, Route)}]
         end,
     Priority =
         case Route of
@@ -652,7 +653,7 @@ route_errors(Route) ->
             #{} ->
                 []
         end,
-    Directions ++ Types ++ Codec ++ Unreliable ++ Priority.
+    Directions ++ Types ++ Codec ++ Delivery ++ Priority.
 
 %% erlang-webtransport finds the stream router of each HTTP/3 connection in
 %% a named table, which the first process that needs it creates, and which
@@ -686,13 +687,13 @@ own_webtransport_routers(Parent) ->
         error:badarg -> ok
     end.
 
-%% Directions whose messages travel as datagrams are never stream-compressed,
+%% Directions that are droppable or unreliable are never stream-compressed,
 %% which needs a stream's ordered delivery: their messages are compressed
 %% one by one instead.
-datagram_route(#{unreliable := Unreliable, kind := Kind} = Route) ->
+datagram_route(#{delivery := Delivery, kind := Kind} = Route) ->
     Directions = trevrpc_zstd:directions(maps:get(compression, Route, none)),
     {Requests, Responses} = trevrpc_datagram:compression(
-        Directions, trevrpc_datagram:effective(Unreliable, Kind)
+        Directions, trevrpc_datagram:unordered(Delivery, Kind)
     ),
     Route#{compression => #{requests => Requests, responses => Responses}};
 datagram_route(Route) ->

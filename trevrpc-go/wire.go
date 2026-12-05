@@ -99,12 +99,15 @@ type wireRequest struct {
 	// Priority is how the client ranks the call against its other calls
 	// (field 10), or nil for the default; see priority.go.
 	Priority *wirePriority `protobuf:"bytes,10,opt,name=priority,proto3" json:"priority,omitempty"`
+	// MessageStreams says the client takes part in message streams on the
+	// call's flow (field 11).
+	MessageStreams bool `protobuf:"varint,11,opt,name=message_streams,json=messageStreams,proto3" json:"message_streams,omitempty"`
 
 	// The fields below are not on the wire.
 	//
-	// unreliable is what the client asks for; the connection generation that
+	// delivery is what the client asks for; the connection generation that
 	// carries the call decides whether it gets a flow.
-	unreliable Unreliable
+	delivery MethodDelivery
 	// flow is the server's registration of DatagramFlow on the connection, or
 	// nil for a call without datagrams.
 	flow *datagramFlow
@@ -274,6 +277,9 @@ type wireAnswer struct {
 	// ConnectionMetadata confirms that the server stored the connection
 	// metadata set the request offered (field 3).
 	ConnectionMetadata uint32 `protobuf:"varint,3,opt,name=connection_metadata,json=connectionMetadata,proto3" json:"connection_metadata,omitempty"`
+	// MessageStreams says the server accepts the call's request message
+	// streams (field 4).
+	MessageStreams bool `protobuf:"varint,4,opt,name=message_streams,json=messageStreams,proto3" json:"message_streams,omitempty"`
 }
 
 // Reset clears the answer for protobuf compatibility.

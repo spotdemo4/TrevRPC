@@ -15,16 +15,15 @@ option java_package = "zip.trev.trevrpc.options";
 // MethodOptions are TrevRPC's per-method settings, set with
 //
 //   rpc Track(stream Position) returns (stream Position) {
-//     option (trevrpc.method) = {unreliable_requests: true, unreliable_responses: true};
+//     option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE, response_delivery: DELIVERY_UNRELIABLE};
 //   }
 message MethodOptions {
-  // Request messages may travel as datagrams: they can be lost or reordered,
-  // but never duplicated or corrupted. Only client-streaming and bidirectional
+  // How the request messages travel. Only client-streaming and bidirectional
   // methods stream requests.
-  bool unreliable_requests = 1;
-  // Response messages may travel as datagrams. Only server-streaming and
-  // bidirectional methods stream responses.
-  bool unreliable_responses = 2;
+  Delivery request_delivery = 7;
+  // How the response messages travel. Only server-streaming and bidirectional
+  // methods stream responses.
+  Delivery response_delivery = 8;
   // How the method's messages may be compressed without a dictionary.
   // Configured dictionaries apply to every method whatever this says.
   Compression compression = 5;
@@ -32,8 +31,30 @@ message MethodOptions {
   // calls are scheduled as urgency 3, incremental.
   Priority priority = 6;
 
-  reserved 3, 4;
-  reserved "compress_stream", "compress";
+  reserved 1, 2, 3, 4;
+  reserved "unreliable_requests", "unreliable_responses", "compress_stream", "compress";
+}
+
+// Delivery is how the messages of a streamed direction travel, set with
+//
+//   rpc Watch(WatchRequest) returns (stream Frame) {
+//     option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+//   }
+//
+// Message streams and datagrams exist only on native QUIC and WebTransport.
+// Everywhere else every message travels in order on the call's stream.
+enum Delivery {
+  // Messages travel reliably, in order on the call's stream.
+  DELIVERY_UNSPECIFIED = 0;
+  // Each message may travel on a unidirectional stream of its own: reliable
+  // alone, but independent of the others, and the sender can abandon those
+  // that have gone stale. Messages can be dropped or reordered, but are never
+  // duplicated or corrupted.
+  DELIVERY_DROPPABLE = 1;
+  // Each message may travel in a datagram when it fits, and otherwise as with
+  // DELIVERY_DROPPABLE. Messages can be lost or reordered, but are never
+  // duplicated or corrupted.
+  DELIVERY_UNRELIABLE = 2;
 }
 
 // Priority is how a method's calls rank against other calls on the same

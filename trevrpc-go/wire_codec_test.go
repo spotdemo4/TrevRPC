@@ -108,7 +108,7 @@ func TestWireCodecMatchesProtobuf(t *testing.T) {
 			return appendHeadersFrame(dst, headers.Metadata, DefaultMaxFrameSize)
 		}, headers, len(headers.Metadata) > 1)
 
-		answer := &wireAnswer{StreamCompression: rng.IntN(2) == 0, ConnectionMetadata: rng.Uint32() >> rng.UintN(33)}
+		answer := &wireAnswer{StreamCompression: rng.IntN(2) == 0, MessageStreams: rng.IntN(2) == 0, ConnectionMetadata: rng.Uint32() >> rng.UintN(33)}
 		if rng.IntN(3) == 0 {
 			answer.Dictionaries = randomDictionaryInfos(rng)
 		}
@@ -168,7 +168,7 @@ func wireRequestEqual(a, b *wireRequest) bool {
 		a.DatagramFlow == b.DatagramFlow && metadataEqual(a.Metadata, b.Metadata) &&
 		slices.Equal(a.AcceptDictionaries, b.AcceptDictionaries) && dictionaryInfosEqual(a.DictionaryQuery, b.DictionaryQuery) &&
 		a.StreamCompression == b.StreamCompression && connectionMetadataEqual(a.ConnectionMetadata, b.ConnectionMetadata) &&
-		reflect.DeepEqual(a.Priority, b.Priority)
+		reflect.DeepEqual(a.Priority, b.Priority) && a.MessageStreams == b.MessageStreams
 }
 
 func dictionaryInfosEqual(a, b []*dictionaryInfo) bool {
@@ -190,6 +190,7 @@ func addRandomDictionaries(rng *rand.Rand, request *wireRequest) {
 	if rng.IntN(3) == 0 {
 		request.Priority = randomPriority(rng)
 	}
+	request.MessageStreams = rng.IntN(2) == 0
 }
 
 // randomPriority returns an RpcPriority with each field sometimes absent, and

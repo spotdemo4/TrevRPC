@@ -155,11 +155,10 @@ impl<C: MuxConnection> NativeTransport<C> {
         let directions = info
             .compress_stream
             .effective(request.rpc_kind())
-            .without_unreliable(info.unreliable);
-        let budget = self
-            .stream_budget
-            .as_ref()
-            .filter(|_| directions.requests && !info.unreliable.any() && self.optimism.get());
+            .without_unreliable_or_droppable(info.delivery);
+        let budget = self.stream_budget.as_ref().filter(|_| {
+            directions.requests && !info.delivery.any_unreliable() && self.optimism.get()
+        });
         let Some(budget) = budget else {
             return self
                 .open_stream(request, request_body, info, set.as_deref(), None)
@@ -210,8 +209,8 @@ impl<C: MuxConnection> NativeTransport<C> {
         self.open_stream(request, requests, info, set, None).await
     }
 
-    /// Opens the call's stream, giving it a datagram flow first if it is unreliable and this
-    /// connection supports datagrams. The decision is made here, on the connection that carries
+    /// Opens the call's stream, giving it a datagram flow first if it has an unreliable
+    /// direction and this connection supports datagrams. The decision is made here, on the connection that carries
     /// the call. `set` is the connection metadata the call carries, and `optimistic` the replay of
     /// an optimistic call and how to open it again.
     async fn open_stream(
@@ -226,7 +225,7 @@ impl<C: MuxConnection> NativeTransport<C> {
         let directions = info
             .compress_stream
             .effective(request.rpc_kind())
-            .without_unreliable(info.unreliable);
+            .without_unreliable_or_droppable(info.delivery);
         let stream = offer_stream(
             &mut request,
             directions,
@@ -244,9 +243,9 @@ impl<C: MuxConnection> NativeTransport<C> {
             }
             None => (None, None),
         };
-        let flow = if info.unreliable.any() {
+        let flow = if info.delivery.any_unreliable() {
             self.demux().and_then(|demux| {
-                demux.open_client_flow(request.rpc_kind(), info.unreliable, call.accept.clone())
+                demux.open_client_flow(request.rpc_kind(), info.delivery, call.accept.clone())
             })
         } else {
             None

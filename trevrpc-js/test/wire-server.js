@@ -9,6 +9,7 @@ import * as client from "../src/wire.js";
 import {
   WireReader,
   encodeWith,
+  writeBool,
   writeDictionaries,
   writeMetadata,
   writeString,
@@ -27,7 +28,7 @@ export const RpcHeaders = Object.freeze({
   encode: (headers) => encodeWith(writeHeaders, headers),
 });
 
-/** The ANSWER payload: `{ dictionaries, streamCompression, connectionMetadata }`. */
+/** The ANSWER payload: `{ dictionaries, streamCompression, connectionMetadata, messageStreams }`. */
 export const RpcAnswer = Object.freeze({
   ...client.RpcAnswer,
   encode: (answer) => encodeWith(writeAnswer, answer),
@@ -62,6 +63,7 @@ function writeAnswer(writer, answer) {
   writeDictionaries(writer, 1, answer.dictionaries);
   writeBool(writer, 2, answer.streamCompression);
   writeUint32(writer, 3, answer.connectionMetadata);
+  writeBool(writer, 4, answer.messageStreams);
 }
 
 function writeStatus(writer, status) {
@@ -79,12 +81,6 @@ function writeStatus(writer, status) {
   }
 }
 
-function writeBool(writer, field, value) {
-  if (value) {
-    writer.tag(field, WireType.Varint).bool(true);
-  }
-}
-
 function decodeRequest(reader) {
   const request = {
     method: "",
@@ -97,6 +93,7 @@ function decodeRequest(reader) {
     streamCompression: 0,
     connectionMetadata: undefined,
     priority: undefined,
+    messageStreams: false,
   };
   while (reader.more()) {
     const tag = reader.tag();
@@ -135,6 +132,9 @@ function decodeRequest(reader) {
         break;
       case 10:
         request.priority = readPriority(reader, wireType, "priority");
+        break;
+      case 11:
+        request.messageStreams = reader.bool(wireType, "message_streams");
         break;
       default:
         reader.skip(tag);

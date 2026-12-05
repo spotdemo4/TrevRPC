@@ -20,14 +20,14 @@ if TYPE_CHECKING:
     from protobuf import DescFile
 
 
-_MethodOptionsFields: TypeAlias = Literal["unreliable_requests", "unreliable_responses", "compression", "priority"]
+_MethodOptionsFields: TypeAlias = Literal["request_delivery", "response_delivery", "compression", "priority"]
 
 class MethodOptions(Message[_MethodOptionsFields]):
     """
     MethodOptions are TrevRPC's per-method settings, set with
 
       rpc Track(stream Position) returns (stream Position) {
-        option (trevrpc.method) = {unreliable_requests: true, unreliable_responses: true};
+        option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE, response_delivery: DELIVERY_UNRELIABLE};
       }
 
     ```proto
@@ -35,20 +35,19 @@ class MethodOptions(Message[_MethodOptionsFields]):
     ```
 
     Attributes:
-        unreliable_requests:
-            Request messages may travel as datagrams: they can be lost or reordered,
-            but never duplicated or corrupted. Only client-streaming and bidirectional
+        request_delivery:
+            How the request messages travel. Only client-streaming and bidirectional
             methods stream requests.
 
             ```proto
-            bool unreliable_requests = 1;
+            trevrpc.Delivery request_delivery = 7;
             ```
-        unreliable_responses:
-            Response messages may travel as datagrams. Only server-streaming and
-            bidirectional methods stream responses.
+        response_delivery:
+            How the response messages travel. Only server-streaming and bidirectional
+            methods stream responses.
 
             ```proto
-            bool unreliable_responses = 2;
+            trevrpc.Delivery response_delivery = 8;
             ```
         compression:
             How the method's messages may be compressed without a dictionary.
@@ -66,22 +65,22 @@ class MethodOptions(Message[_MethodOptionsFields]):
             ```
     """
 
-    __slots__ = ("unreliable_requests", "unreliable_responses", "compression", "priority")
+    __slots__ = ("request_delivery", "response_delivery", "compression", "priority")
 
     if TYPE_CHECKING:
 
         def __init__(
             self,
             *,
-            unreliable_requests: bool = False,
-            unreliable_responses: bool = False,
+            request_delivery: Delivery | None = None,
+            response_delivery: Delivery | None = None,
             compression: Compression | None = None,
             priority: Priority | None = None,
         ) -> None:
             pass
 
-        unreliable_requests: bool
-        unreliable_responses: bool
+        request_delivery: Delivery
+        response_delivery: Delivery
         compression: Compression
         priority: Priority | None
 
@@ -137,6 +136,51 @@ class Priority(Message[_PriorityFields]):
 
         urgency: int
         incremental: bool
+
+class Delivery(Enum):
+    """
+    Delivery is how the messages of a streamed direction travel, set with
+
+      rpc Watch(WatchRequest) returns (stream Frame) {
+        option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+      }
+
+    Message streams and datagrams exist only on native QUIC and WebTransport.
+    Everywhere else every message travels in order on the call's stream.
+
+    ```proto
+    enum trevrpc.Delivery
+    ```
+
+    Attributes:
+        UNSPECIFIED:
+            Messages travel reliably, in order on the call's stream.
+
+            ```proto
+            DELIVERY_UNSPECIFIED = 0
+            ```
+        DROPPABLE:
+            Each message may travel on a unidirectional stream of its own: reliable
+            alone, but independent of the others, and the sender can abandon those
+            that have gone stale. Messages can be dropped or reordered, but are never
+            duplicated or corrupted.
+
+            ```proto
+            DELIVERY_DROPPABLE = 1
+            ```
+        UNRELIABLE:
+            Each message may travel in a datagram when it fits, and otherwise as with
+            DELIVERY_DROPPABLE. Messages can be lost or reordered, but are never
+            duplicated or corrupted.
+
+            ```proto
+            DELIVERY_UNRELIABLE = 2
+            ```
+    """
+
+    UNSPECIFIED = 0
+    DROPPABLE = 1
+    UNRELIABLE = 2
 
 class Compression(Enum):
     """
@@ -198,13 +242,14 @@ extend google.protobuf.MethodOptions { optional trevrpc.MethodOptions method = 5
 
 
 _DESC = file_desc(
-    b'\n\x15trevrpc/options.proto\x12\x07trevrpc\x1a google/protobuf/descriptor.proto"\x81\x02\n\rMethodOptions\x12/\n\x13unreliable_requests\x18\x01 \x01(\x08R\x12unreliableRequests\x121\n\x14unreliable_responses\x18\x02 \x01(\x08R\x13unreliableResponses\x126\n\x0bcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\x0bcompression\x12-\n\x08priority\x18\x06 \x01(\x0b2\x11.trevrpc.PriorityR\x08priorityJ\x04\x08\x03\x10\x04J\x04\x08\x04\x10\x05R\x0fcompress_streamR\x08compress"W\n\x08Priority\x12\x1d\n\x07urgency\x18\x01 \x01(\rH\x00R\x07urgency\x88\x01\x01\x12 \n\x0bincremental\x18\x02 \x01(\x08R\x0bincrementalB\n\n\x08_urgency*[\n\x0bCompression\x12\x1b\n\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n\x12COMPRESSION_STREAM\x10\x02:P\n\x06method\x18\x87\xc7\x03 \x01(\x0b2\x16.trevrpc.MethodOptions\x12\x1e.google.protobuf.MethodOptionsR\x06methodB_\n\x18zip.trev.trevrpc.optionsB\x0cOptionsProtoP\x01Z3trev.zip/llc/trevrpc/trevrpc-go/trevrpcpb;trevrpcpbb\x06proto3',
+    b'\n\x15trevrpc/options.proto\x12\x07trevrpc\x1a google/protobuf/descriptor.proto"\xd2\x02\n\rMethodOptions\x12<\n\x10request_delivery\x18\x07 \x01(\x0e2\x11.trevrpc.DeliveryR\x0frequestDelivery\x12>\n\x11response_delivery\x18\x08 \x01(\x0e2\x11.trevrpc.DeliveryR\x10responseDelivery\x126\n\x0bcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\x0bcompression\x12-\n\x08priority\x18\x06 \x01(\x0b2\x11.trevrpc.PriorityR\x08priorityJ\x04\x08\x01\x10\x02J\x04\x08\x02\x10\x03J\x04\x08\x03\x10\x04J\x04\x08\x04\x10\x05R\x13unreliable_requestsR\x14unreliable_responsesR\x0fcompress_streamR\x08compress"W\n\x08Priority\x12\x1d\n\x07urgency\x18\x01 \x01(\rH\x00R\x07urgency\x88\x01\x01\x12 \n\x0bincremental\x18\x02 \x01(\x08R\x0bincrementalB\n\n\x08_urgency*U\n\x08Delivery\x12\x18\n\x14DELIVERY_UNSPECIFIED\x10\x00\x12\x16\n\x12DELIVERY_DROPPABLE\x10\x01\x12\x17\n\x13DELIVERY_UNRELIABLE\x10\x02*[\n\x0bCompression\x12\x1b\n\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n\x12COMPRESSION_STREAM\x10\x02:P\n\x06method\x18\x87\xc7\x03 \x01(\x0b2\x16.trevrpc.MethodOptions\x12\x1e.google.protobuf.MethodOptionsR\x06methodB_\n\x18zip.trev.trevrpc.optionsB\x0cOptionsProtoP\x01Z3trev.zip/llc/trevrpc/trevrpc-go/trevrpcpb;trevrpcpbb\x06proto3',
     [
         descriptor_pb.desc(),
     ],
     {
         "MethodOptions": MethodOptions,
         "Priority": Priority,
+        "Delivery": Delivery,
         "Compression": Compression,
         "method": ext_method,
     },

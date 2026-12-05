@@ -1,20 +1,22 @@
 # TrevRPC wire golden vectors.
 #
 # Every frame is: type (QUIC varint) | length (QUIC varint) | payload.
-# Frame types: 0 MESSAGE, 1 REQUEST, 2 HEADERS, 3 STATUS, 6 ANSWER, 7 DATAGRAM_COUNT;
+# Frame types: 0 MESSAGE, 1 REQUEST, 2 HEADERS, 3 STATUS, 6 ANSWER, 7 DATAGRAM_COUNT,
+# 8 STREAM_COUNT;
 # 0x1f*N+0x21 grease.
 #
 # Entry kinds (values are lowercase hex; an empty value means zero bytes):
 #   <name>.payload  frame payload bytes (protobuf for REQUEST/HEADERS/STATUS,
 #                   raw message bytes for MESSAGE, a QUIC varint for
-#                   DATAGRAM_COUNT)
+#                   DATAGRAM_COUNT and STREAM_COUNT)
 #   <name>.frame    the complete frame as written by a conforming sender
 #                   (minimal varints)
 #   <name>.stream   a byte stream a conforming receiver must accept
 #   <name>.frames   the known frames a receiver yields from <name>.stream,
 #                   comma separated as <type>:<payload hex>; unknown and grease
-#                   frames are skipped and therefore absent. DATAGRAM_COUNT is
-#                   listed, whether or not a runtime surfaces it to its callers
+#                   frames are skipped and therefore absent. DATAGRAM_COUNT and
+#                   STREAM_COUNT are listed, whether or not a runtime surfaces
+#                   them to its callers
 #
 # Datagram entries (datagram.*) are not frames:
 #   <name>.flow      the flow ID as an unsigned integer in hex
@@ -24,11 +26,34 @@
 #   <name>.received  a datagram payload a conforming receiver decodes to them;
 #                    each entry has either .datagram or .received
 #
+# Message stream entries (message_stream.*) are not frames either. Each is a
+# whole unidirectional stream, from the stream type to FIN (after any
+# WebTransport stream header):
+#   <name>.flow      the flow ID as an unsigned integer in hex
+#   <name>.message   the message
+#   <name>.stream    the message stream a conforming sender writes for them:
+#                    type 0 | flow ID | MESSAGE frame, all minimal
+#   <name>.received  a message stream a conforming receiver decodes to them
+#   <name>.charge    the bytes the stream costs against the call's cumulative
+#                    limit, as an unsigned integer in hex: each unknown frame
+#                    its header and payload, the message its size. A receiver
+#                    accepts the stream with exactly this much of the limit
+#                    left, and, unless it is 0, rejects it as ResourceExhausted
+#                    with one less
+#   <name>.invalid   a message stream a conforming receiver rejects as a
+#                    protocol error (no .flow or .message)
+#   <name>.ignored   a unidirectional stream a conforming receiver ignores:
+#                    one of an unknown type, one that ends before its flow ID,
+#                    or one on flow 0 (no .flow or .message)
+#
 # Logical values:
 #   request.unary          RpcRequest{method:"/svc/m"}
 #   request.bidi_timeout   RpcRequest{method:"/svc/m", kind:3, timeout_nanos:123456}
 #   request.metadata       RpcRequest{method:"/svc/m", metadata:{"authorization":"ok"}}
 #   request.datagram_flow  RpcRequest{method:"/svc/m", kind:3, datagram_flow:1}
+#   request.message_streams
+#                          RpcRequest{method:"/svc/m", kind:2, datagram_flow:1,
+#                          message_streams:true}
 #   request.connection_metadata_offer
 #                          RpcRequest{method:"/svc/m", connection_metadata:{id:1,
 #                          metadata:{"authorization":"ok"}}}
@@ -47,8 +72,11 @@
 #   answer.connection_metadata
 #                          RpcAnswer{connection_metadata:1}
 #   answer.empty           RpcAnswer{}
+#   answer.message_streams RpcAnswer{message_streams:true}
 #   datagram_count.one     DATAGRAM_COUNT 1
 #   datagram_count.large   DATAGRAM_COUNT 300, a two-byte varint
+#   stream_count.one       STREAM_COUNT 1
+#   stream_count.large     STREAM_COUNT 300, a two-byte varint
 #   status.ok              RpcStatus{code:0}
 #   status.unavailable     RpcStatus{code:14, message:"down"}
 #   status.metadata        RpcStatus{code:9, message:"stop", metadata:{"x-t":"2"}}
@@ -66,6 +94,28 @@
 #   stream.datagram_count_response
 #                          HEADERS{}, DATAGRAM_COUNT 3 as a non-minimal two-byte
 #                          varint, grease, STATUS OK
+#   stream.stream_count_request
+#                          REQUEST{method:"/svc/m", kind:3, datagram_flow:1,
+#                          message_streams:true}, MESSAGE "hi", DATAGRAM_COUNT 2,
+#                          STREAM_COUNT 1, end of stream
+#   stream.stream_count_response
+#                          ANSWER{message_streams:true}, HEADERS{}, STREAM_COUNT 3
+#                          as a non-minimal two-byte varint, grease, STATUS OK
+#   message_stream.flow_1  "hi" on flow 1
+#   message_stream.flow_64 "hi" on flow 64, a two-byte varint
+#   message_stream.empty   an empty message on flow 7
+#   message_stream.skipped_frames
+#                          "hi" on flow 1: the stream type as a non-minimal
+#                          two-byte varint, grease, a two-byte grease type, the
+#                          MESSAGE with a non-minimal length, grease
+#   message_stream.no_message       a grease frame and no message
+#   message_stream.two_messages     two MESSAGE frames
+#   message_stream.known_frame      a STATUS frame before the MESSAGE
+#   message_stream.stream_message   a ZSTD_STREAM_MESSAGE (an empty message)
+#   message_stream.truncated        a MESSAGE frame cut short by FIN
+#   message_stream.missing_flow     FIN after the stream type
+#   message_stream.grease_type      stream type 0x21 with a MESSAGE frame
+#   message_stream.flow_zero        "hi" on flow 0, which belongs to no call
 
 request.unary.payload = 0a062f7376632f6d
 request.unary.frame = 01080a062f7376632f6d
@@ -78,6 +128,9 @@ request.metadata.frame = 011d0a062f7376632f6d12130a0d617574686f72697a6174696f6e1
 
 request.datagram_flow.payload = 0a062f7376632f6d18032801
 request.datagram_flow.frame = 010c0a062f7376632f6d18032801
+
+request.message_streams.payload = 0a062f7376632f6d180228015801
+request.message_streams.frame = 010e0a062f7376632f6d180228015801
 
 request.connection_metadata_offer.payload = 0a062f7376632f6d4a17080112130a0d617574686f72697a6174696f6e12026f6b
 request.connection_metadata_offer.frame = 01210a062f7376632f6d4a17080112130a0d617574686f72697a6174696f6e12026f6b
@@ -109,11 +162,20 @@ answer.connection_metadata.frame = 06021801
 answer.empty.payload =
 answer.empty.frame = 0600
 
+answer.message_streams.payload = 2001
+answer.message_streams.frame = 06022001
+
 datagram_count.one.payload = 01
 datagram_count.one.frame = 070101
 
 datagram_count.large.payload = 412c
 datagram_count.large.frame = 0702412c
+
+stream_count.one.payload = 01
+stream_count.one.frame = 080101
+
+stream_count.large.payload = 412c
+stream_count.large.frame = 0802412c
 
 status.ok.payload =
 status.ok.frame = 0300
@@ -151,6 +213,12 @@ stream.datagram_count_request.frames = 1:0a062f7376632f6d18032801,0:6869,7:02
 stream.datagram_count_response.stream = 02000702400321000300
 stream.datagram_count_response.frames = 2:,7:4003,3:
 
+stream.stream_count_request.stream = 010e0a062f7376632f6d18032801580100026869070102080101
+stream.stream_count_request.frames = 1:0a062f7376632f6d180328015801,0:6869,7:02,8:01
+
+stream.stream_count_response.stream = 0602200102000802400321000300
+stream.stream_count_response.frames = 6:2001,2:,8:4003,3:
+
 datagram.flow_1.flow = 01
 datagram.flow_1.messages = 6869
 datagram.flow_1.datagram = 0100026869
@@ -170,3 +238,39 @@ datagram.skipped_frames.received = 0121000002686912010301000000400202ffff
 datagram.truncated.flow = 01
 datagram.truncated.messages =
 datagram.truncated.received = 0100026869000568
+
+message_stream.flow_1.flow = 01
+message_stream.flow_1.message = 6869
+message_stream.flow_1.stream = 000100026869
+message_stream.flow_1.charge = 02
+
+message_stream.flow_64.flow = 40
+message_stream.flow_64.message = 6869
+message_stream.flow_64.stream = 00404000026869
+message_stream.flow_64.charge = 02
+
+message_stream.empty.flow = 07
+message_stream.empty.message =
+message_stream.empty.stream = 00070000
+message_stream.empty.charge = 00
+
+message_stream.skipped_frames.flow = 01
+message_stream.skipped_frames.message = 6869
+message_stream.skipped_frames.received = 4000012100404001aa00400268692101ff
+message_stream.skipped_frames.charge = 0b
+
+message_stream.no_message.invalid = 00012100
+
+message_stream.two_messages.invalid = 0001000268690000
+
+message_stream.known_frame.invalid = 0001030000026869
+
+message_stream.stream_message.invalid = 0001050100
+
+message_stream.truncated.invalid = 000100056869
+
+message_stream.missing_flow.ignored = 00
+
+message_stream.grease_type.ignored = 210100026869
+
+message_stream.flow_zero.ignored = 000000026869

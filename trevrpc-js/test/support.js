@@ -9,6 +9,7 @@ import {
   FrameReader,
   FrameType,
   decodeDatagramCount,
+  decodeStreamCount,
   encodeMessageFrame,
   decodeWireMessage,
   marshalMessage,
@@ -44,6 +45,8 @@ export class ServerStream {
     this.frames = new FrameReader(this.reader);
     /** The count of the request stream's DATAGRAM_COUNT frame, once readMessage() read it. */
     this.datagramCount = undefined;
+    /** The count of the request stream's STREAM_COUNT frame, once readMessage() read it. */
+    this.streamCount = undefined;
     // Settles when the client cancels its read side (STOP_SENDING from the server's view).
     this.responseCancelled = this.writer.closed.then(
       () => false,
@@ -66,12 +69,13 @@ export class ServerStream {
   }
 
   /**
-   * Reads the next request message, null at the end of the request stream. A DATAGRAM_COUNT frame
-   * is not a message: it is kept in `datagramCount`, and nothing but the end may follow it, or
-   * its payload is not one varint, which fail with InvalidArgument as on a real server.
+   * Reads the next request message, null at the end of the request stream. A DATAGRAM_COUNT and a
+   * STREAM_COUNT frame are not messages: they are kept in `datagramCount` and `streamCount`, in
+   * that order, and nothing but the end may follow them, or their payload is not one varint,
+   * which fail with InvalidArgument as on a real server.
    */
   async readMessage(messageType) {
-    const frame = await this.readFrame();
+    let frame = await this.readFrame();
     if (frame === null) {
       return null;
     }
@@ -81,10 +85,24 @@ export class ServerStream {
         throw invalidArgument("DATAGRAM_COUNT payload is not exactly one varint");
       }
       this.datagramCount = count;
+      frame = await this.readFrame();
+      if (frame !== null && frame.type !== FrameType.StreamCount) {
+        throw invalidArgument(`frame of type ${frame.type} after the DATAGRAM_COUNT frame`);
+      }
+    }
+    if (frame?.type === FrameType.StreamCount) {
+      const count = decodeStreamCount(frame.payload);
+      if (count === null) {
+        throw invalidArgument("STREAM_COUNT payload is not exactly one varint");
+      }
+      this.streamCount = count;
       const next = await this.readFrame();
       if (next !== null) {
-        throw invalidArgument(`frame of type ${next.type} after the DATAGRAM_COUNT frame`);
+        throw invalidArgument(`frame of type ${next.type} after the STREAM_COUNT frame`);
       }
+      return null;
+    }
+    if (frame === null) {
       return null;
     }
     if (frame.type !== FrameType.Message) {

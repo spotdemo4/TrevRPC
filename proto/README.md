@@ -2,14 +2,14 @@
 
 Options for [TrevRPC](https://trev.zip/llc/TrevRPC), a protobuf RPC framework over QUIC, HTTP/3, and WebTransport.
 
-`trevrpc/options.proto` defines `(trevrpc.method)`. It marks the streamed requests or responses of a method as unreliable, so they may travel as QUIC or WebTransport datagrams (see [Datagram Messages](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#datagram-messages)), sets how a method's messages may be compressed without a dictionary (`compression`): one at a time (`COMPRESSION_MESSAGE`; see [Compression Without a Dictionary](https://trev.zip/llc/TrevRPC/wiki/Compression#compression-without-a-dictionary)), or also with one zstd context per call on a streaming method (`COMPRESSION_STREAM`; see [Stream Compression](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#stream-compression)), and gives a method's calls a default priority against the other calls on their connection (`priority`, with RFC 9218's urgency and incremental; see [Priority](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#priority)):
+`trevrpc/options.proto` defines `(trevrpc.method)`. It sets how the streamed requests and responses of a method travel (`request_delivery` and `response_delivery`): in order on the call's stream (`DELIVERY_UNSPECIFIED`, the default), each on a QUIC or WebTransport stream of its own that the sender can abandon once it has gone stale (`DELIVERY_DROPPABLE`), or in datagrams where they fit (`DELIVERY_UNRELIABLE`; see [Delivery](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#delivery)). It also sets how a method's messages may be compressed without a dictionary (`compression`): one at a time (`COMPRESSION_MESSAGE`; see [Compression Without a Dictionary](https://trev.zip/llc/TrevRPC/wiki/Compression#compression-without-a-dictionary)), or also with one zstd context per call on a streaming method (`COMPRESSION_STREAM`; see [Stream Compression](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#stream-compression)), and gives a method's calls a default priority against the other calls on their connection (`priority`, with RFC 9218's urgency and incremental; see [Priority](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#priority)):
 
 ```proto
 import "trevrpc/options.proto";
 
 service Telemetry {
   rpc Track(stream Position) returns (stream Position) {
-    option (trevrpc.method) = {unreliable_requests: true, unreliable_responses: true};
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE, response_delivery: DELIVERY_UNRELIABLE};
   }
   rpc Subscribe(SubscribeRequest) returns (stream MetricSample) {
     option (trevrpc.method) = {compression: COMPRESSION_STREAM};

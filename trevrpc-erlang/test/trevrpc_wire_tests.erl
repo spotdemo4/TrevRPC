@@ -75,6 +75,83 @@ datagram_count_payload_test() ->
     ?assertEqual(error, trevrpc_frame:decode_datagram_count(<<1, 0>>)),
     ?assertEqual(error, trevrpc_frame:decode_datagram_count(<<16#40, 3, 0>>)).
 
+stream_count_frame_test() ->
+    ?assertEqual(8, trevrpc_frame:type_code(stream_count)),
+    ?assertEqual(stream_count, trevrpc_frame:type_name(8)),
+    ?assertEqual("STREAM_COUNT", trevrpc_frame:name(stream_count)),
+    %% Counts are written as minimal varints.
+    ?assertEqual(<<8, 1, 0>>, iolist_to_binary(trevrpc_frame:encode_stream_count(0))),
+    ?assertEqual(<<8, 2, 16#40, 64>>, iolist_to_binary(trevrpc_frame:encode_stream_count(64))),
+    %% The reader yields it, and still skips the codes after it.
+    Reader = trevrpc_frame:reader(trevrpc:default_max_frame_size()),
+    ?assertMatch(
+        {ok, [{stream_count, <<16#40, 64>>}, {message, <<"m">>}], _},
+        trevrpc_frame:feed(<<8, 2, 16#40, 64, 9, 1, 0, 0, 1, "m">>, Reader)
+    ).
+
+stream_count_payload_test() ->
+    ?assertEqual({ok, 0}, trevrpc_frame:decode_stream_count(<<0>>)),
+    ?assertEqual({ok, 300}, trevrpc_frame:decode_stream_count(<<16#41, 16#2c>>)),
+    ?assertEqual({ok, 3}, trevrpc_frame:decode_stream_count(<<16#C0, 0, 0, 0, 0, 0, 0, 3>>)),
+    ?assertEqual(error, trevrpc_frame:decode_stream_count(<<>>)),
+    ?assertEqual(error, trevrpc_frame:decode_stream_count(<<16#40>>)),
+    ?assertEqual(error, trevrpc_frame:decode_stream_count(<<1, 0>>)).
+
+%%% The delivery option
+
+delivery_option_test() ->
+    Ok = [
+        #{},
+        #{requests => reliable},
+        #{requests => droppable, responses => unreliable},
+        #{responses => unreliable}
+    ],
+    [?assertEqual(ok, trevrpc_datagram:check_delivery(Delivery)) || Delivery <- Ok],
+    Bad = [
+        #{requests => true},
+        #{responses => false},
+        #{requests => lossy},
+        #{other => reliable},
+        reliable,
+        [{requests, unreliable}]
+    ],
+    [?assertEqual(error, trevrpc_datagram:check_delivery(Delivery)) || Delivery <- Bad].
+
+%% Only an unreliable direction that streams travels as datagrams: droppable
+%% behaves as reliable for now.
+delivery_datagram_directions_test() ->
+    Both = #{requests => unreliable, responses => unreliable},
+    ?assertEqual({true, true}, trevrpc_datagram:effective(Both, bidirectional_streaming)),
+    ?assertEqual({true, false}, trevrpc_datagram:effective(Both, client_streaming)),
+    ?assertEqual({false, true}, trevrpc_datagram:effective(Both, server_streaming)),
+    ?assertEqual({false, false}, trevrpc_datagram:effective(Both, unary)),
+    ?assertEqual({false, false}, trevrpc_datagram:effective(#{}, bidirectional_streaming)),
+    Droppable = #{requests => droppable, responses => droppable},
+    ?assertEqual({false, false}, trevrpc_datagram:effective(Droppable, bidirectional_streaming)),
+    Mixed = #{requests => droppable, responses => unreliable},
+    ?assertEqual({false, true}, trevrpc_datagram:effective(Mixed, bidirectional_streaming)).
+
+%% Droppable and unreliable directions that stream are never
+%% stream-compressed: per-message compression takes over, and the others are
+%% left alone.
+delivery_compression_test() ->
+    Both = #{requests => droppable, responses => unreliable},
+    ?assertEqual({true, true}, trevrpc_datagram:unordered(Both, bidirectional_streaming)),
+    ?assertEqual({true, false}, trevrpc_datagram:unordered(Both, client_streaming)),
+    ?assertEqual({false, true}, trevrpc_datagram:unordered(Both, server_streaming)),
+    ?assertEqual({false, false}, trevrpc_datagram:unordered(Both, unary)),
+    ?assertEqual({false, false}, trevrpc_datagram:unordered(#{}, bidirectional_streaming)),
+    ?assertEqual(
+        {false, true},
+        trevrpc_datagram:unordered(#{responses => droppable}, bidirectional_streaming)
+    ),
+    ?assertEqual(
+        {message, stream},
+        trevrpc_datagram:compression({stream, stream}, {true, false})
+    ),
+    ?assertEqual({message, message}, trevrpc_datagram:compression({message, stream}, {true, true})),
+    ?assertEqual({none, none}, trevrpc_datagram:compression({none, none}, {true, true})).
+
 frame_too_large_test() ->
     Reader = trevrpc_frame:reader(4),
     ?assertMatch({ok, [{message, <<"abcd">>}], _}, trevrpc_frame:feed(<<0, 4, "abcd">>, Reader)),
@@ -205,6 +282,146 @@ datagram_zstd_message_test() ->
         {ok, 3, [{zstd_message, <<"z">>}, {message, <<"m">>}]},
         trevrpc_datagram:decode(<<3, 4, 1, "z", 0, 1, "m">>)
     ).
+
+%%% Message streams
+
+message_stream_encode_test() ->
+    Frame = trevrpc_frame:encode(message, <<"hi">>),
+    ?assertEqual(
+        <<0, 1, 0, 2, "hi">>, iolist_to_binary(trevrpc_message_stream:encode(1, Frame))
+    ),
+    %% The flow is a minimal varint.
+    ?assertEqual(
+        <<0, 16#40, 64, 0, 2, "hi">>, iolist_to_binary(trevrpc_message_stream:encode(64, Frame))
+    ),
+    Zstd = trevrpc_frame:encode(zstd_message, <<"z">>),
+    ?assertEqual(<<0, 3, 4, 1, "z">>, iolist_to_binary(trevrpc_message_stream:encode(3, Zstd))).
+
+message_stream_decode_test() ->
+    Max = 100,
+    ?assertEqual(
+        {ok, 1, {message, <<"hi">>}, 2}, trevrpc_message_stream:decode(<<0, 1, 0, 2, "hi">>, Max)
+    ),
+    ?assertEqual(
+        {ok, 3, {zstd_message, <<"z">>}, 0}, trevrpc_message_stream:decode(<<0, 3, 4, 1, "z">>, Max)
+    ),
+    %% An empty message is a message.
+    ?assertEqual({ok, 5, {message, <<>>}, 0}, trevrpc_message_stream:decode(<<0, 5, 0, 0>>, Max)),
+    %% Unknown frames around the message, of every size, are skipped.
+    ?assertEqual(
+        {ok, 1, {message, <<"hi">>}, 8},
+        trevrpc_message_stream:decode(<<0, 1, 16#21, 0, 0, 2, "hi", 16#40, 16#40, 1, "g">>, Max)
+    ).
+
+message_stream_ignored_test() ->
+    Max = 100,
+    %% Ends before the stream type, or the flow ID is whole.
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<>>, Max)),
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<16#40>>, Max)),
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<0>>, Max)),
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<0, 16#40>>, Max)),
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<0, 0, 0, 2, "hi">>, Max)),
+    %% Any other stream type, whatever follows it.
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<1, 1, 0, 2, "hi">>, Max)),
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<16#21>>, Max)),
+    ?assertEqual(ignored, trevrpc_message_stream:decode(<<16#40, 16#21, 1, 0, 2, "hi">>, Max)).
+
+message_stream_invalid_test() ->
+    Max = 100,
+    %% No message, two, a message cut short, and a frame cut short.
+    ?assertEqual(invalid, trevrpc_message_stream:decode(<<0, 1>>, Max)),
+    ?assertEqual(invalid, trevrpc_message_stream:decode(<<0, 1, 16#21, 0>>, Max)),
+    ?assertEqual(invalid, trevrpc_message_stream:decode(<<0, 1, 0, 1, "a", 4, 1, "b">>, Max)),
+    ?assertEqual(invalid, trevrpc_message_stream:decode(<<0, 1, 0, 5, "hi">>, Max)),
+    ?assertEqual(invalid, trevrpc_message_stream:decode(<<0, 1, 0, 2, "hi", 16#40>>, Max)),
+    %% Every known frame but a message, before and after it.
+    [
+        begin
+            Frame = trevrpc_frame:encode(Type, <<0>>),
+            ?assertEqual(
+                invalid,
+                trevrpc_message_stream:decode(iolist_to_binary([<<0, 1>>, Frame]), Max)
+            ),
+            ?assertEqual(
+                invalid,
+                trevrpc_message_stream:decode(
+                    iolist_to_binary([<<0, 1, 0, 2, "hi">>, Frame]), Max
+                )
+            ),
+            ?assertEqual(
+                invalid,
+                trevrpc_message_stream:decode(
+                    iolist_to_binary([<<0, 1>>, Frame, <<0, 2, "hi">>]), Max
+                )
+            )
+        end
+     || Type <- [
+            request,
+            headers,
+            status,
+            zstd_stream_message,
+            answer,
+            datagram_count,
+            stream_count
+        ]
+    ].
+
+message_stream_limits_test() ->
+    Stream = <<0, 1, 0, 5, "hello">>,
+    ?assertEqual({ok, 1, {message, <<"hello">>}, 5}, trevrpc_message_stream:decode(Stream, 5)),
+    %% Checked from the frame's header, before its payload is read.
+    ?assertEqual({frame_too_large, 5}, trevrpc_message_stream:decode(Stream, 4)),
+    Receiver = trevrpc_message_stream:new(4),
+    ?assertEqual({frame_too_large, 9}, trevrpc_message_stream:feed(<<0, 1, 16#21, 9>>, Receiver)).
+
+%% The cumulative budget charges a message its size and each unknown frame
+%% its header and payload, from the frame's header, before its payload is
+%% read, and reports what it charged.
+message_stream_budget_test() ->
+    Stream = <<0, 1, 0, 5, "hello">>,
+    ?assertEqual({ok, 1, {message, <<"hello">>}, 5}, trevrpc_message_stream:decode(Stream, 100, 5)),
+    ?assertEqual({body_too_large, 4}, trevrpc_message_stream:decode(Stream, 100, 4)),
+    %% The header alone is enough: the payload never arrives.
+    Bounded = trevrpc_message_stream:new(100, 6),
+    ?assertEqual({body_too_large, 6}, trevrpc_message_stream:feed(<<0, 1, 0, 7>>, Bounded)),
+    ?assertEqual(
+        {body_too_large, 6}, trevrpc_message_stream:feed(<<0, 1, 16#21, 5, "abcde">>, Bounded)
+    ),
+    %% 3 for the unknown frame, 3 for the message.
+    ?assertEqual(
+        {ok, 1, {message, <<"abc">>}, 6},
+        trevrpc_message_stream:decode(<<0, 1, 16#21, 1, "g", 0, 3, "abc">>, 100, 6)
+    ),
+    ?assertEqual(
+        {body_too_large, 5},
+        trevrpc_message_stream:decode(<<0, 1, 16#21, 1, "g", 0, 3, "abc">>, 100, 5)
+    ),
+    %% The charge so far, and a ZSTD_MESSAGE's decompressed size on top.
+    {more, Receiver1} = trevrpc_message_stream:feed(<<0, 1, 16#21, 1, "g">>, Bounded),
+    ?assertEqual(3, trevrpc_message_stream:charged(Receiver1)),
+    ?assertEqual({body_too_large, 6}, trevrpc_message_stream:charge(4, Receiver1)),
+    {ok, Receiver2} = trevrpc_message_stream:charge(3, Receiver1),
+    ?assertEqual(6, trevrpc_message_stream:charged(Receiver2)),
+    ?assertEqual(0, trevrpc_message_stream:charged(trevrpc_message_stream:new(100))).
+
+%% A stream is read in chunks that end anywhere, the flow known once it is
+%% whole, and it stops at the first thing that fails it.
+message_stream_incremental_test() ->
+    Receiver0 = trevrpc_message_stream:new(100),
+    ?assertEqual(undefined, trevrpc_message_stream:flow(Receiver0)),
+    {more, Receiver1} = trevrpc_message_stream:feed(<<0>>, Receiver0),
+    ?assertEqual(undefined, trevrpc_message_stream:flow(Receiver1)),
+    {more, Receiver2} = trevrpc_message_stream:feed(<<16#40>>, Receiver1),
+    ?assertEqual(undefined, trevrpc_message_stream:flow(Receiver2)),
+    {more, Receiver3} = trevrpc_message_stream:feed(<<9, 0, 4>>, Receiver2),
+    ?assertEqual({ok, 9}, trevrpc_message_stream:flow(Receiver3)),
+    ?assertEqual(invalid, trevrpc_message_stream:finish(Receiver3)),
+    {more, Receiver4} = trevrpc_message_stream:feed(<<"abcd">>, Receiver3),
+    ?assertEqual({ok, 9, {message, <<"abcd">>}, 4}, trevrpc_message_stream:finish(Receiver4)),
+    %% A second message stops the stream before its end.
+    ?assertEqual(invalid, trevrpc_message_stream:feed(<<0, 0>>, Receiver4)),
+    %% So does a stream of another type, as soon as its type is read.
+    ?assertEqual(ignored, trevrpc_message_stream:feed(<<2>>, trevrpc_message_stream:new(100))).
 
 %%% Protobuf primitives
 

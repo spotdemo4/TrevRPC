@@ -360,7 +360,7 @@ impl ChannelConfig {
     /// those limits are zero.
     ///
     /// The configuration also bounds the datagrams the transport buffers for the connection's
-    /// datagram reader, which datagram messages of [`crate::Unreliable`] methods bypass flow
+    /// datagram reader, which datagram messages of methods with [`crate::Delivery::Unreliable`] messages bypass flow
     /// control for: 128 KiB, after which the oldest datagrams are dropped.
     pub fn quic_config(&self, mut tls: quinn::rustls::ClientConfig) -> Result<quinn::ClientConfig> {
         tls.alpn_protocols = vec![crate::ALPN.to_vec()];

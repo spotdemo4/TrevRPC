@@ -517,7 +517,11 @@ func TestNegotiateStreamsFollowsTheRoute(t *testing.T) {
 	RegisterBidirectionalStreaming(server, testPath("Both"), newStringValue, echo, RouteStreamCompression(StreamCompression{Requests: true, Responses: true}))
 	RegisterBidirectionalStreaming(server, testPath("Requests"), newStringValue, echo, RouteStreamCompression(StreamCompression{Requests: true}))
 	RegisterBidirectionalStreaming(server, testPath("Unreliable"), newStringValue, echo,
-		RouteStreamCompression(StreamCompression{Requests: true, Responses: true}), RouteUnreliable(Unreliable{Requests: true, Responses: true}))
+		RouteStreamCompression(StreamCompression{Requests: true, Responses: true}), RouteDelivery(MethodDelivery{Requests: DeliveryUnreliable, Responses: DeliveryUnreliable}))
+	RegisterBidirectionalStreaming(server, testPath("Droppable"), newStringValue, echo,
+		RouteStreamCompression(StreamCompression{Requests: true, Responses: true}), RouteDelivery(MethodDelivery{Requests: DeliveryDroppable, Responses: DeliveryDroppable}))
+	RegisterBidirectionalStreaming(server, testPath("DroppableResponses"), newStringValue, echo,
+		RouteStreamCompression(StreamCompression{Requests: true, Responses: true}), RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
 	RegisterBidirectionalStreaming(server, testPath("Plain"), newStringValue, echo)
 	runtime := server.freeze()
 	enabled, optimistic := streamCompressionEnabled, streamCompressionOptimistic
@@ -530,12 +534,16 @@ func TestNegotiateStreamsFollowsTheRoute(t *testing.T) {
 		{"Both", streamCompressionNone, false, false, false},
 		{"Requests", enabled, true, false, false},
 		{"Unreliable", enabled, false, false, false},
+		{"Droppable", enabled, false, false, false},
+		// Only the droppable direction is left out.
+		{"DroppableResponses", enabled, true, false, false},
 		{"Plain", enabled, false, false, false},
 		{"Missing", enabled, false, false, false},
 		// An optimistic call is answered or refused, never left waiting.
 		{"Both", optimistic, true, true, false},
 		{"Requests", optimistic, true, false, false},
 		{"Unreliable", optimistic, false, false, true},
+		{"Droppable", optimistic, false, false, true},
 		{"Plain", optimistic, false, false, true},
 		// An unknown route fails as one.
 		{"Missing", optimistic, false, false, false},
@@ -608,7 +616,8 @@ func TestAnswerAtDispatch(t *testing.T) {
 	requestsOnly := RouteStreamCompression(StreamCompression{Requests: true})
 	RegisterClientStreaming(server, testPath("Upload"), newStringValue, upload, requestsOnly)
 	RegisterClientStreaming(server, testPath("Plain"), newStringValue, upload)
-	RegisterClientStreaming(server, testPath("Unreliable"), newStringValue, upload, requestsOnly, RouteUnreliable(Unreliable{Requests: true}))
+	RegisterClientStreaming(server, testPath("Unreliable"), newStringValue, upload, requestsOnly, RouteDelivery(MethodDelivery{Requests: DeliveryUnreliable}))
+	RegisterClientStreaming(server, testPath("Droppable"), newStringValue, upload, requestsOnly, RouteDelivery(MethodDelivery{Requests: DeliveryDroppable}))
 	RegisterClientStreaming(server, testPath("ResponsesOnly"), newStringValue, upload, RouteStreamCompression(StreamCompression{Responses: true}))
 	for _, test := range []struct {
 		method     string
@@ -619,6 +628,7 @@ func TestAnswerAtDispatch(t *testing.T) {
 		{"Upload", false, true},
 		{"Plain", true, false},
 		{"Unreliable", true, false},
+		{"Droppable", true, false},
 		{"ResponsesOnly", true, false},
 	} {
 		t.Run(fmt.Sprintf("%s offer=%v", test.method, test.offer), func(t *testing.T) {
@@ -677,6 +687,41 @@ func TestAnswerAtDispatch(t *testing.T) {
 				t.Fatalf("frames = %#v, want HEADERS, MESSAGE, STATUS(OK)", frames)
 			}
 			requireHeaders(t, "headers", frames[0].Headers, testHeaderKey, "v")
+		})
+	}
+}
+
+// TestPrepareStreamsLeavesOutDroppableAndUnreliableDirections checks that a
+// client offers stream compression only for the directions that are reliable:
+// the messages of the others may leave the call's stream.
+func TestPrepareStreamsLeavesOutDroppableAndUnreliableDirections(t *testing.T) {
+	for _, test := range []struct {
+		name                        string
+		delivery                    MethodDelivery
+		offers, requests, responses bool
+	}{
+		{"reliable", MethodDelivery{}, true, true, true},
+		{"droppable requests", MethodDelivery{Requests: DeliveryDroppable}, true, false, true},
+		{"droppable responses", MethodDelivery{Responses: DeliveryDroppable}, true, true, false},
+		{"unreliable requests", MethodDelivery{Requests: DeliveryUnreliable}, true, false, true},
+		{"unreliable responses", MethodDelivery{Responses: DeliveryUnreliable}, true, true, false},
+		{"droppable both", MethodDelivery{Requests: DeliveryDroppable, Responses: DeliveryDroppable}, false, false, false},
+		{"unreliable both", MethodDelivery{Requests: DeliveryUnreliable, Responses: DeliveryUnreliable}, false, false, false},
+		{"droppable and unreliable", MethodDelivery{Requests: DeliveryDroppable, Responses: DeliveryUnreliable}, false, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &streamClient{streams: newStreamBudget(0, defaultClientStreamCompressionMemory, nil)}
+			request := requestFor("Chat", RPCKindBidirectionalStreaming)
+			request.streamCompression = StreamCompression{Requests: true, Responses: true}
+			request.delivery = test.delivery
+			streams := client.prepareStreams(request, nil)
+			defer streams.close()
+			if offered := request.StreamCompression != streamCompressionNone; offered != test.offers {
+				t.Fatalf("offered = %v (%v), want %v", offered, request.StreamCompression, test.offers)
+			}
+			if (streams.requestCompressor() != nil) != test.requests || (streams.responseInflater() != nil) != test.responses {
+				t.Fatalf("requests compressed = %v, responses inflated = %v; want %v and %v", streams.requestCompressor() != nil, streams.responseInflater() != nil, test.requests, test.responses)
+			}
 		})
 	}
 }

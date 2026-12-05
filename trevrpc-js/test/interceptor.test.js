@@ -5,7 +5,7 @@ import { getOption, hasOption } from "@bufbuild/protobuf";
 
 import { Echo } from "../build/interop/gen/interop_pb.js";
 import * as methods from "../build/test/gen/methods_pb.js";
-import { method as trevrpcMethod } from "../build/test/gen/trevrpc/options_pb.js";
+import { Delivery, method as trevrpcMethod } from "../build/test/gen/trevrpc/options_pb.js";
 import { createClient } from "../src/client.js";
 import { Code, TrevRpcError } from "../src/status.js";
 import { echoHandler } from "./echo-server.js";
@@ -81,7 +81,7 @@ test("interceptors of channels and clients see the method's descriptor and can r
     seen.push({
       who,
       descriptor: call.descriptor,
-      unreliableResponses: options?.unreliableResponses,
+      responseDelivery: options?.responseDelivery,
     });
   };
   transport.interceptors = [record("channel")];
@@ -99,15 +99,15 @@ test("interceptors of channels and clients see the method's descriptor and can r
   await assert.rejects(client.server({ text: "x" }), stop);
   await assert.rejects(client.unary({ text: "x" }), stop);
   assert.deepEqual(
-    seen.map(({ who, descriptor, unreliableResponses }) => [
+    seen.map(({ who, descriptor, responseDelivery }) => [
       who,
       descriptor === methods.Unreliable.method.server,
       descriptor === methods.Unreliable.method.unary,
-      unreliableResponses,
+      responseDelivery,
     ]),
     [
-      ["channel", true, false, true],
-      ["client", true, false, true],
+      ["channel", true, false, Delivery.UNRELIABLE],
+      ["client", true, false, Delivery.UNRELIABLE],
       ["channel", false, true, undefined],
       ["client", false, true, undefined],
     ],

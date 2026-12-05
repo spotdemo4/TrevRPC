@@ -112,6 +112,7 @@ class RpcRequest:
     stream_compression: StreamCompression = StreamCompression.NONE
     connection_metadata: ConnectionMetadata | None = None
     priority: RpcPriority | None = None
+    message_streams: bool = False
 
     def encode(self) -> bytes:
         out = bytearray()
@@ -130,6 +131,7 @@ class RpcRequest:
             out += _len_field(9, self.connection_metadata.encode())
         if self.priority is not None:
             out += _len_field(10, self.priority.encode())
+        out += _varint_field(11, self.message_streams)
         return bytes(out)
 
 
@@ -307,12 +309,14 @@ class RpcAnswer:
     dictionaries: tuple[DictionaryInfo, ...]
     stream_compression: bool
     connection_metadata: int
+    message_streams: bool
 
     @classmethod
     def decode(cls, data: bytes) -> RpcAnswer:
         dictionaries: list[DictionaryInfo] = []
         stream_compression = False
         connection_metadata = 0
+        message_streams = False
         for number, _, value in read_fields(data):
             if number == 1:
                 info_id = 0
@@ -327,4 +331,6 @@ class RpcAnswer:
                 stream_compression = _int(value) != 0
             elif number == 3:
                 connection_metadata = _uint32(value)
-        return cls(tuple(dictionaries), stream_compression, connection_metadata)
+            elif number == 4:
+                message_streams = _int(value) != 0
+        return cls(tuple(dictionaries), stream_compression, connection_metadata, message_streams)

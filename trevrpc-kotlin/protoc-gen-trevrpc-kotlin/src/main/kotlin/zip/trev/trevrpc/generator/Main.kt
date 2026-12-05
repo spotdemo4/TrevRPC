@@ -22,9 +22,9 @@ private const val HEX_DIGITS = "0123456789abcdef"
 
 /** Extension number of `(trevrpc.method)` on `google.protobuf.MethodOptions`, from trevrpc/options.proto. */
 private const val METHOD_OPTION_FIELD = 58247
-private const val UNRELIABLE_REQUESTS_FIELD = 1
-private const val UNRELIABLE_RESPONSES_FIELD = 2
 private const val COMPRESSION_FIELD = 5
+private const val REQUEST_DELIVERY_FIELD = 7
+private const val RESPONSE_DELIVERY_FIELD = 8
 
 /** `trevrpc.Compression` values; `COMPRESSION_UNSPECIFIED` is 0. */
 private const val COMPRESSION_MESSAGE = 1L
@@ -516,7 +516,7 @@ private data class Method(
     val output: TypeRef,
     val clientStreaming: Boolean,
     val serverStreaming: Boolean,
-    val unreliable: TrevRpcMethodOptions,
+    val options: TrevRpcMethodOptions,
     /** The streamed directions that use stream compression. */
     val compressRequests: Boolean,
     val compressResponses: Boolean,
@@ -620,32 +620,33 @@ private fun describeMethod(
     descriptor: MethodDescriptorProto,
     types: TypeIndex,
 ): Method {
-    val unreliable = readMethodOptions(descriptor)
-    if (unreliable.requests && !descriptor.clientStreaming) {
+    val options = readMethodOptions(descriptor)
+    if (options.requestDelivery != Delivery.RELIABLE && !descriptor.clientStreaming) {
         throw GeneratorException(
-            "$serviceName.${descriptor.name}: unreliable_requests requires a client-streaming or bidirectional method",
+            "$serviceName.${descriptor.name}: request_delivery requires a client-streaming or bidirectional method",
         )
     }
-    if (unreliable.responses && !descriptor.serverStreaming) {
+    if (options.responseDelivery != Delivery.RELIABLE && !descriptor.serverStreaming) {
         throw GeneratorException(
-            "$serviceName.${descriptor.name}: unreliable_responses requires a server-streaming or bidirectional method",
+            "$serviceName.${descriptor.name}: response_delivery requires a server-streaming or bidirectional method",
         )
     }
     // COMPRESSION_STREAM includes COMPRESSION_MESSAGE, for the messages outside the stream.
     val (compressStream, compressPlain) =
-        when (unreliable.compression) {
+        when (options.compression) {
             0L -> false to false
             COMPRESSION_MESSAGE -> false to true
             COMPRESSION_STREAM -> true to true
-            else -> throw GeneratorException("$serviceName.${descriptor.name}: unknown compression ${unreliable.compression}")
+            else -> throw GeneratorException("$serviceName.${descriptor.name}: unknown compression ${options.compression}")
         }
     if (compressStream && !descriptor.clientStreaming && !descriptor.serverStreaming) {
         throw GeneratorException("$serviceName.${descriptor.name}: COMPRESSION_STREAM requires a streaming method")
     }
     val input = types.resolve(file, descriptor.inputType)
     val output = types.resolve(file, descriptor.outputType)
-    // Stream compression leaves out directions that are unreliable (their messages are meant for
-    // datagrams, which never use the context) and types with redacted fields. Compression without a
+    // Stream compression leaves out directions that are droppable or unreliable (their messages are
+    // meant for message streams and datagrams, which never use the context) and types with redacted
+    // fields. Compression without a
     // dictionary leaves out only types with redacted fields.
     return Method(
         name = lowerCamel(descriptor.name),
@@ -655,34 +656,52 @@ private fun describeMethod(
         output = output,
         clientStreaming = descriptor.clientStreaming,
         serverStreaming = descriptor.serverStreaming,
-        unreliable = unreliable,
+        options = options,
         compressRequests =
-            compressStream && descriptor.clientStreaming && !unreliable.requests && !types.hasRedactedField(input),
+            compressStream && descriptor.clientStreaming && options.requestDelivery == Delivery.RELIABLE && !types.hasRedactedField(input),
         compressResponses =
-            compressStream && descriptor.serverStreaming && !unreliable.responses && !types.hasRedactedField(output),
+            compressStream && descriptor.serverStreaming && options.responseDelivery == Delivery.RELIABLE &&
+                !types.hasRedactedField(
+                    output,
+                ),
         compressPlainRequests = compressPlain && !types.hasRedactedField(input),
         compressPlainResponses = compressPlain && !types.hasRedactedField(output),
     )
 }
 
+/** `trevrpc.Delivery`: how the messages of a streamed direction travel. A value this generator does not know is reliable. */
+private enum class Delivery(
+    val value: Long,
+    val schemaName: String,
+) {
+    RELIABLE(0, "reliable"),
+    DROPPABLE(1, "droppable"),
+    UNRELIABLE(2, "unreliable"),
+    ;
+
+    companion object {
+        fun fromValue(value: Long): Delivery = entries.firstOrNull { it.value == value } ?: RELIABLE
+    }
+}
+
 /**
- * The `(trevrpc.method)` option of a method: which streamed directions the schema marks unreliable,
- * and its `trevrpc.Compression` value.
+ * The `(trevrpc.method)` option of a method: how its streamed directions are delivered, and its
+ * `trevrpc.Compression` value.
  */
 private data class TrevRpcMethodOptions(
-    val requests: Boolean = false,
-    val responses: Boolean = false,
+    val requestDelivery: Delivery = Delivery.RELIABLE,
+    val responseDelivery: Delivery = Delivery.RELIABLE,
     val compression: Long = 0,
 ) {
-    val any: Boolean
-        get() = requests || responses
+    val anyDelivery: Boolean
+        get() = requestDelivery != Delivery.RELIABLE || responseDelivery != Delivery.RELIABLE
 }
 
 /**
  * Reads `(trevrpc.method)` from the unknown fields of `MethodOptions`: the generator's descriptors
  * carry no extension registry, so protoc's extension bytes stay as raw fields, and decoding the
  * fields by hand avoids shipping generated option classes. Repeated occurrences merge, as protobuf
- * message fields do: the last compression wins.
+ * message fields do: the last value of each field wins.
  */
 private fun readMethodOptions(descriptor: MethodDescriptorProto): TrevRpcMethodOptions {
     val field = descriptor.options.unknownFields.getField(METHOD_OPTION_FIELD)
@@ -696,8 +715,18 @@ private fun readMethodOptions(descriptor: MethodDescriptorProto): TrevRpcMethodO
             }
         result =
             TrevRpcMethodOptions(
-                requests = result.requests || fields.getField(UNRELIABLE_REQUESTS_FIELD).varintList.any { it != 0L },
-                responses = result.responses || fields.getField(UNRELIABLE_RESPONSES_FIELD).varintList.any { it != 0L },
+                requestDelivery =
+                    fields
+                        .getField(REQUEST_DELIVERY_FIELD)
+                        .varintList
+                        .lastOrNull()
+                        ?.let(Delivery::fromValue) ?: result.requestDelivery,
+                responseDelivery =
+                    fields
+                        .getField(RESPONSE_DELIVERY_FIELD)
+                        .varintList
+                        .lastOrNull()
+                        ?.let(Delivery::fromValue) ?: result.responseDelivery,
                 compression = fields.getField(COMPRESSION_FIELD).varintList.lastOrNull() ?: result.compression,
             )
     }
@@ -780,7 +809,7 @@ private fun StringBuilder.generateClientMethod(
     appendLine("    $signature")
     appendLine("        options: $runtime.CallOptions.() -> $runtime.CallOptions = { this },")
     appendLine(if (compression.isEmpty()) "    $call" else "    ${call.removeSuffix(")")}, ${compression.joinToString(", ")})")
-    if (method.unreliable.any) documentUnreliable(method, start)
+    if (method.options.anyDelivery) documentDelivery(method, start)
     appendLine()
 }
 
@@ -798,25 +827,35 @@ private fun directions(
 
 /**
  * Inserts a KDoc block before each public function generated since [start]. The schema marks the
- * method's messages unreliable, but Cronet exposes no datagram API, so every message travels
- * reliably on the HTTP stream.
+ * method's messages droppable or unreliable, but Cronet exposes no datagrams and no unidirectional
+ * streams, so every message travels reliably and in order on the call's stream.
  */
-private fun StringBuilder.documentUnreliable(
+private fun StringBuilder.documentDelivery(
     method: Method,
     start: Int,
 ) {
-    val directions =
-        listOfNotNull(
-            "requests".takeIf { method.unreliable.requests },
-            "responses".takeIf { method.unreliable.responses },
-        ).joinToString(" and ")
+    val requests = method.options.requestDelivery
+    val responses = method.options.responseDelivery
+    val marking =
+        when {
+            requests != Delivery.RELIABLE && requests == responses -> {
+                "requests and responses ${requests.schemaName}"
+            }
+
+            else -> {
+                listOfNotNull(
+                    "requests ${requests.schemaName}".takeIf { requests != Delivery.RELIABLE },
+                    "responses ${responses.schemaName}".takeIf { responses != Delivery.RELIABLE },
+                ).joinToString(" and ")
+            }
+        }
     val generated = substring(start)
     setLength(start)
     for (line in generated.lineSequence()) {
         if (line.startsWith("    public suspend fun ") || line.startsWith("    public fun ")) {
             appendLine("    /**")
-            appendLine("     * The schema marks this method's $directions unreliable (datagram messages). Cronet has no")
-            appendLine("     * datagram API, so this client delivers every message reliably and in order on the stream.")
+            appendLine("     * The schema marks this method's $marking. Cronet has no datagrams and no")
+            appendLine("     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.")
             appendLine("     */")
         }
         append(line).append('\n')

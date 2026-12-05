@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package generator.compat.delivery;
+
+import "trevrpc/options.proto";
+
+option java_multiple_files = true;
+option java_package = "generator.compat.delivery";
+
+message Position {}
+
+service Tracker {
+  rpc Lookup(Position) returns (Position);
+  rpc Upload(stream Position) returns (Position) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+  rpc Watch(Position) returns (stream Position) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
+  }
+  rpc Track(stream Position) returns (stream Position) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  rpc Feed(stream Position) returns (stream Position) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  // Stream compression applies to both streamed directions here.
+  rpc Compressed(stream Position) returns (stream Position) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  // Delivering reliably, or setting nothing, is not droppable or unreliable.
+  rpc Plain(stream Position) returns (stream Position) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNSPECIFIED};
+  }
+}

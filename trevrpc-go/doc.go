@@ -5,10 +5,10 @@
 // stubs. Servers register services on a [Server] and serve them with
 // [Listen]. Failed calls carry a [Status].
 //
-// A method can mark the messages of its streams unreliable in its schema, or
-// with [WithUnreliable] and [RouteUnreliable]; see [Unreliable]. Those
-// messages then travel as QUIC or WebTransport datagrams, and may be lost or
-// reordered.
+// A method can choose how the messages of its streams travel in its schema, or
+// with [WithDelivery] and [RouteDelivery]; see [Delivery]. The messages of an
+// unreliable direction then travel as QUIC or WebTransport datagrams, and may be
+// lost or reordered.
 //
 // Messages can be compressed with zstd: per message with dictionaries both
 // peers hold ([Compression]), per message without a dictionary, which a method

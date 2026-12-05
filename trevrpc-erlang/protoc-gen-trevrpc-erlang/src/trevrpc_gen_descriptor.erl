@@ -19,7 +19,7 @@
 
 -export([decode_request/1, encode_response/1, to_generate/1, descriptor_set/2]).
 
--export_type([request/0, file/0, message/0, service/0, method/0, priority/0, response/0]).
+-export_type([request/0, file/0, message/0, service/0, method/0, delivery/0, priority/0, response/0]).
 
 -type request() :: #{
     files_to_generate := [binary()],
@@ -48,14 +48,18 @@
 
 -type service() :: #{name := binary(), methods := [method()]}.
 
+%% trevrpc.Delivery: DELIVERY_UNSPECIFIED 0, DELIVERY_DROPPABLE 1,
+%% DELIVERY_UNRELIABLE 2.
+-type delivery() :: reliable | droppable | unreliable.
+
 -type method() :: #{
     name := binary(),
     input := binary(),
     output := binary(),
     client_streaming := boolean(),
     server_streaming := boolean(),
-    unreliable_requests := boolean(),
-    unreliable_responses := boolean(),
+    request_delivery := delivery(),
+    response_delivery := delivery(),
     compression := non_neg_integer(),
     priority := priority() | undefined
 }.
@@ -204,14 +208,14 @@ method(Bin) ->
 type_name(<<".", Full/binary>>) -> Full;
 type_name(Name) -> Name.
 
-%% trevrpc.MethodOptions: unreliable_requests 1, unreliable_responses 2,
-%% compression 5, priority 6. Occurrences of a message merge, so its fields
-%% are read from all of them as one.
+%% trevrpc.MethodOptions: compression 5, priority 6, request_delivery 7,
+%% response_delivery 8. Occurrences of a message merge, so its fields are
+%% read from all of them as one.
 method_options(Bin) ->
     Fields = fields(Bin),
     #{
-        unreliable_requests => flag(1, Fields),
-        unreliable_responses => flag(2, Fields),
+        request_delivery => delivery(7, Fields),
+        response_delivery => delivery(8, Fields),
         compression => last([Value || {5, {varint, Value}} <- Fields], 0),
         priority =>
             case [Priority || {6, {bytes, Priority}} <- Fields] of
@@ -230,6 +234,15 @@ priority(Bin) ->
 
 flag(Number, Fields) ->
     last([Value =/= 0 || {N, {varint, Value}} <- Fields, N =:= Number], false).
+
+%% A delivery, where an enum value this generator does not know is
+%% DELIVERY_UNSPECIFIED, as proto3 enums that are not closed have it.
+delivery(Number, Fields) ->
+    case last([Value || {N, {varint, Value}} <- Fields, N =:= Number], 0) of
+        1 -> droppable;
+        2 -> unreliable;
+        _ -> reliable
+    end.
 
 last([], Default) -> Default;
 last(Values, _Default) -> lists:last(Values).

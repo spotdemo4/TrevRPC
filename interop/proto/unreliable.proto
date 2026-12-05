@@ -11,8 +11,8 @@ import "trevrpc/options.proto";
 service UnreliableEcho {
   rpc Bidi(stream EchoRequest) returns (stream EchoResponse) {
     option (trevrpc.method) = {
-      unreliable_requests: true
-      unreliable_responses: true
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
     };
   }
 }

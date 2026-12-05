@@ -1397,3 +1397,63 @@ func TestFrameReaderTakesInADatagramCountOnlyRightBeforeTheEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestFrameReaderTakesInAStreamCountOnlyRightBeforeTheEnd(t *testing.T) {
+	message := rawMessage([]byte("m")).frame
+	datagrams := appendDatagramCountFrame(nil, 2)
+	count := appendStreamCountFrame(nil, 3)
+	status := appendFrameHeader(nil, frameTypeStatus, 0)
+	grease := []byte{0x21, 0x01, 0xff}
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+
+	accepted := map[string][]byte{
+		"before the end":           join(message, count),
+		"before STATUS":            join(message, count, grease, status),
+		"after DATAGRAM_COUNT":     join(message, datagrams, count, status),
+		"with a non-minimal count": join(message, []byte{0x08, 0x02, 0x40, 0x03}, status),
+	}
+	for name, stream := range accepted {
+		t.Run("accepts it "+name, func(t *testing.T) {
+			reader := newFrameReader(bytes.NewReader(stream), DefaultMaxFrameSize, -1)
+			frames, err := readAllFrames(reader)
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("read = %v, want the end of the stream", err)
+			}
+			for _, frame := range frames {
+				if frame.typ == frameTypeStreamCount || frame.typ == frameTypeDatagramCount {
+					t.Fatalf("the reader returned the %s", frame.typ)
+				}
+			}
+			if !reader.streamsCounted || reader.streamCount() != 3 {
+				t.Fatalf("stream count = %d (counted %v), want 3", reader.streamCount(), reader.streamsCounted)
+			}
+		})
+	}
+	if reader := newFrameReader(bytes.NewReader(message), DefaultMaxFrameSize, -1); reader.streamCount() != 0 || reader.streamsCounted {
+		t.Fatal("a stream without STREAM_COUNT counts message streams")
+	}
+
+	rejected := map[string][]byte{
+		"a MESSAGE after it":              join(count, message),
+		"HEADERS after it":                join(count, appendFrameHeader(nil, frameTypeHeaders, 0), status),
+		"DATAGRAM_COUNT after it":         join(count, datagrams, status),
+		"a second count":                  join(count, count, status),
+		"a MESSAGE after both counts":     join(datagrams, count, message),
+		"a second DATAGRAM_COUNT":         join(datagrams, datagrams, count, status),
+		"an empty payload":                join([]byte{0x08, 0x00}, status),
+		"a truncated varint":              join([]byte{0x08, 0x01, 0x40}, status),
+		"a trailing byte":                 join([]byte{0x08, 0x02, 0x01, 0x00}, status),
+		"an oversized payload":            join([]byte{0x08, 0x09}, make([]byte, 9), status),
+		"ZSTD_STREAM_MESSAGE after it":    join(count, appendFrameHeader(nil, frameTypeZstdStreamMessage, 0)),
+		"a message after DATAGRAM_COUNT":  join(datagrams, message),
+		"an empty DATAGRAM_COUNT payload": join([]byte{0x07, 0x00}, count),
+	}
+	for name, stream := range rejected {
+		t.Run("rejects "+name, func(t *testing.T) {
+			_, err := readAllFrames(newFrameReader(bytes.NewReader(stream), DefaultMaxFrameSize, -1))
+			if _, ok := errors.AsType[*frameDecodeError](err); !ok {
+				t.Fatalf("read = %v, want a frame decode error", err)
+			}
+		})
+	}
+}

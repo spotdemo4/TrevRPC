@@ -692,8 +692,8 @@ pub fn decode_failure_test() {
       response_type: "",
       request_compression: schema.NoCompression,
       response_compression: schema.NoCompression,
-      unreliable_requests: False,
-      unreliable_responses: False,
+      request_delivery: schema.Reliable,
+      response_delivery: schema.Reliable,
       priority: None,
     )
   let assert Error(error) = client.unary(ch, typed, <<>>, client.options())
@@ -720,8 +720,8 @@ pub fn raw_route_test() {
 /// The schema options the generator read from the method's trevrpc.method.
 pub fn schema_options_test() {
   let method = greeter_trevrpc.telemetry_method()
-  method.unreliable_requests |> should.be_true
-  method.unreliable_responses |> should.be_true
+  method.request_delivery |> should.equal(schema.Unreliable)
+  method.response_delivery |> should.equal(schema.Unreliable)
   method.request_compression |> should.equal(schema.MessageCompression)
   greeter_trevrpc.say_hello_method().request_compression
   |> should.equal(schema.NoCompression)

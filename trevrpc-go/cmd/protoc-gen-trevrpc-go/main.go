@@ -214,8 +214,8 @@ func methodOptions(method *protogen.Method) *trevrpcpb.MethodOptions {
 	return options
 }
 
-// validateMethodOptions rejects an unreliable direction of a method that does
-// not stream that direction, stream compression on a unary method, and a
+// validateMethodOptions rejects a delivery other than DELIVERY_UNSPECIFIED for a
+// direction of a method that does not stream it, stream compression on a unary method, and a
 // compression this generator does not know.
 func validateMethodOptions(service *protogen.Service) error {
 	for _, method := range service.Methods {
@@ -229,11 +229,11 @@ func validateMethodOptions(service *protogen.Service) error {
 		default:
 			return fmt.Errorf("%s: unknown compression %d", method.Desc.FullName(), compression)
 		}
-		if options.GetUnreliableRequests() && !method.Desc.IsStreamingClient() {
-			return fmt.Errorf("%s: unreliable_requests requires a client-streaming or bidirectional method", method.Desc.FullName())
+		if requestDelivery(options) != deliveryReliable && !method.Desc.IsStreamingClient() {
+			return fmt.Errorf("%s: request_delivery requires a client-streaming or bidirectional method", method.Desc.FullName())
 		}
-		if options.GetUnreliableResponses() && !method.Desc.IsStreamingServer() {
-			return fmt.Errorf("%s: unreliable_responses requires a server-streaming or bidirectional method", method.Desc.FullName())
+		if responseDelivery(options) != deliveryReliable && !method.Desc.IsStreamingServer() {
+			return fmt.Errorf("%s: response_delivery requires a server-streaming or bidirectional method", method.Desc.FullName())
 		}
 		if urgency := options.GetPriority().GetUrgency(); urgency > maxUrgency {
 			return fmt.Errorf("%s: priority urgency %d is above %d", method.Desc.FullName(), urgency, maxUrgency)
@@ -262,14 +262,52 @@ func priorityArguments(method *protogen.Method) string {
 	return fmt.Sprintf("%d, %t", urgency, priority.GetIncremental())
 }
 
-// unreliableLiteral returns the Go expression of the Unreliable value of
-// method, or "" when no direction is marked.
-func (g fileGenerator) unreliableLiteral(method *protogen.Method) string {
+// deliveryReliable is DELIVERY_UNSPECIFIED, which is also what the generator takes
+// every value it does not know for.
+const deliveryReliable = trevrpcpb.Delivery_DELIVERY_UNSPECIFIED
+
+// requestDelivery returns the request_delivery of options, DELIVERY_UNSPECIFIED
+// for a value this generator does not know.
+func requestDelivery(options *trevrpcpb.MethodOptions) trevrpcpb.Delivery {
+	return knownDelivery(options.GetRequestDelivery())
+}
+
+// responseDelivery returns the response_delivery of options, DELIVERY_UNSPECIFIED
+// for a value this generator does not know.
+func responseDelivery(options *trevrpcpb.MethodOptions) trevrpcpb.Delivery {
+	return knownDelivery(options.GetResponseDelivery())
+}
+
+func knownDelivery(delivery trevrpcpb.Delivery) trevrpcpb.Delivery {
+	switch delivery {
+	case trevrpcpb.Delivery_DELIVERY_DROPPABLE, trevrpcpb.Delivery_DELIVERY_UNRELIABLE:
+		return delivery
+	default:
+		return deliveryReliable
+	}
+}
+
+// deliveryConstant returns the Go expression of the runtime's Delivery of d.
+func (g fileGenerator) deliveryConstant(d trevrpcpb.Delivery) string {
+	switch d {
+	case trevrpcpb.Delivery_DELIVERY_DROPPABLE:
+		return g.runtime("DeliveryDroppable")
+	case trevrpcpb.Delivery_DELIVERY_UNRELIABLE:
+		return g.runtime("DeliveryUnreliable")
+	default:
+		return g.runtime("DeliveryReliable")
+	}
+}
+
+// deliveryLiteral returns the Go expression of the MethodDelivery of method, or
+// "" when both directions are reliable.
+func (g fileGenerator) deliveryLiteral(method *protogen.Method) string {
 	options := methodOptions(method)
-	if !options.GetUnreliableRequests() && !options.GetUnreliableResponses() {
+	requests, responses := requestDelivery(options), responseDelivery(options)
+	if requests == deliveryReliable && responses == deliveryReliable {
 		return ""
 	}
-	return fmt.Sprintf("%s{Requests: %t, Responses: %t}", g.runtime("Unreliable"), options.GetUnreliableRequests(), options.GetUnreliableResponses())
+	return fmt.Sprintf("%s{Requests: %s, Responses: %s}", g.runtime("MethodDelivery"), g.deliveryConstant(requests), g.deliveryConstant(responses))
 }
 
 // streamCompressionLiteral returns the Go expression of the StreamCompression
@@ -343,8 +381,8 @@ func hasRedactedField(message protoreflect.MessageDescriptor, seen map[protorefl
 // expressions.
 func (g fileGenerator) schemaCallOptions(method *protogen.Method) []string {
 	var options []string
-	if unreliable := g.unreliableLiteral(method); unreliable != "" {
-		options = append(options, g.runtime("WithUnreliable")+"("+unreliable+")")
+	if delivery := g.deliveryLiteral(method); delivery != "" {
+		options = append(options, g.runtime("WithDelivery")+"("+delivery+")")
 	}
 	if streams := g.streamCompressionLiteral(method); streams != "" {
 		options = append(options, g.runtime("WithStreamCompression")+"("+streams+")")
@@ -364,8 +402,8 @@ func (g fileGenerator) schemaCallOptions(method *protogen.Method) []string {
 // protoreflect.MethodDescriptors of the method's service.
 func (g fileGenerator) schemaRouteOptions(method *protogen.Method, methods string) []string {
 	var options []string
-	if unreliable := g.unreliableLiteral(method); unreliable != "" {
-		options = append(options, g.runtime("RouteUnreliable")+"("+unreliable+")")
+	if delivery := g.deliveryLiteral(method); delivery != "" {
+		options = append(options, g.runtime("RouteDelivery")+"("+delivery+")")
 	}
 	if streams := g.streamCompressionLiteral(method); streams != "" {
 		options = append(options, g.runtime("RouteStreamCompression")+"("+streams+")")
