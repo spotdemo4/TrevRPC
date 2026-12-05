@@ -120,37 +120,73 @@ in
   protovalidate-hex-tarball = hexTarball packages.trevrpc-erlang-protovalidate.gleam;
   autocert-hex-tarball = hexTarball packages.trevrpc-erlang-autocert;
 
-  # The hex tarball watchdog's report reads the crash dump of the Erlang/OTP the checks build with:
-  # a process blocked in a call shows with its name, current function and stack.
+  # The hex tarball watchdog's report reads the threads and the crash dump of the Erlang/OTP the
+  # checks build with: a process blocked in a call shows with its name, current function and
+  # stack; the one dirty I/O scheduler, held by the open of a FIFO that has no writer, shows the
+  # process it runs, and a process queued behind it shows in the dirty I/O run queue; the 4 idle
+  # dirty CPU schedulers share a line, and so do their threads.
   hex-tarball-watchdog = {
     root = ./.;
     files = [ ./hex-tarball-watchdog.sh ];
     packages = [ beamMinimal29Packages.erlang ];
     script = ''
       source hex-tarball-watchdog.sh
-      export ERL_CRASH_DUMP=$TMPDIR/erl_crash.dump
-      READY=$TMPDIR/ready erl -noshell -eval '
+      export ERL_CRASH_DUMP=$TMPDIR/erl_crash.dump FIFO=$TMPDIR/fifo READY=$TMPDIR/ready
+      mkfifo "$FIFO"
+      erl -noshell +S 4 +SDcpu 4 +SDio 1 -eval '
+        Until = fun Until(Done) ->
+          case Done() of
+            true -> ok;
+            false -> timer:sleep(10), Until(Done)
+          end
+        end,
+        % The dirty I/O run queue, last in both lists: the processes it has, running or not,
+        % and the ones waiting in it.
+        DirtyIo = fun() ->
+          {lists:last(erlang:statistics(active_tasks_all)),
+           lists:last(erlang:statistics(run_queue_lengths_all))}
+        end,
         Silent = spawn(fun() -> receive after infinity -> ok end end),
         Waiter = spawn(fun() -> gen_server:call(Silent, never_answered, infinity) end),
         register(watchdog_test, Waiter),
-        Wait = fun Wait() ->
-          case erlang:process_info(Waiter, status) of
-            {status, waiting} -> ok;
-            _ -> timer:sleep(10), Wait()
-          end
-        end,
-        Wait(),
-        ok = file:write_file(os:getenv("READY"), <<>>),
+        Until(fun() -> erlang:process_info(Waiter, status) =:= {status, waiting} end),
+        % Loaded now: once the dirty I/O scheduler is held, loading a module waits for it.
+        timer:sleep(0),
+        os:cmd("true"),
+        Blocked = spawn(fun() -> prim_file:read_file(os:getenv("FIFO")) end),
+        register(blocked, Blocked),
+        % Only Blocked, on the dirty I/O scheduler.
+        Until(fun() -> DirtyIo() =:= {1, 0} end),
+        Queued = spawn(fun() -> prim_file:get_cwd() end),
+        register(queued, Queued),
+        % Queued too, waiting behind Blocked.
+        Until(fun() -> DirtyIo() =:= {2, 1} end),
+        % Not with file, which waits for the dirty I/O scheduler too.
+        os:cmd("touch \"$READY\""),
         receive after infinity -> ok end' &
       erl=$!
       for ((i = 0; i < 600; i++)); do
-        [ -e "$TMPDIR/ready" ] && break
+        [ -e "$READY" ] && break
         sleep 0.1
       done
+      threads=$(watchdogThreads "$erl")
       report=$(watchdogDumpErlang "$erl")
       wait "$erl" || true
+      echo "$threads"
       echo "$report"
+      grep -E '^ +1 erts_dios ' <<<"$threads"
+      grep -E '^ +4 erts_dcpus ' <<<"$threads"
+      grep -E '^ +dirty_cpu_scheduler 5-8: ' <<<"$report"
+      # The normal schedulers' lines, one of them running erl_signal_server, list each of 1-4 once.
+      normal=$(grep -oE '^ +scheduler [0-9,-]+:' <<<"$report" | sed -E 's/^ +scheduler //; s/:$//' |
+        tr ',' '\n' | awk -F- '{ for (i = $1; i <= ($2 == "" ? $1 : $2); i++) print i }' |
+        sort -n | tr '\n' ' ')
+      [ "$normal" = "1 2 3 4 " ]
       grep -E 'watchdog_test, queue 0: gen:do_call/4 \+ [0-9]+ < gen_server:call/3' <<<"$report"
+      blocked=$(grep -oE '<[0-9.]+> Running blocked, queue 0: unknown function < prim_file:read_file/1 .*\| DIRTY_RUNNING\]$' <<<"$report")
+      grep -E "dirty_io_scheduler [0-9]+: running ''${blocked%% *}$" <<<"$report"
+      grep -E 'dirty_io_run_queue: normal 1,' <<<"$report"
+      grep -E 'Scheduled queued, queue 0: unknown function < prim_file:get_cwd/0 .*\| IN_RUNQ \| DIRTY_IO_PROC\]$' <<<"$report"
     '';
   };
 
