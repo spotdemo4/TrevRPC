@@ -597,6 +597,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2427,22 +2428,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "rind"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37c47315f463b429601c472ac6c72bcf2c08d28ac580c8c62d1ad01520cdc9e3"
+dependencies = [
+ "cfg-if",
+ "curve25519-dalek",
+ "fiat-crypto",
+ "getrandom 0.4.3",
+ "libc",
+ "libcrux-hacl-rs",
+ "libcrux-macros",
+ "libcrux-poly1305",
+]
+
+[[package]]
 name = "rind-ring"
 version = "0.17.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7541bb8ec5cdadb1bf364f9e6e6319f1a5728cd58f0e835a6bd9ed1fe5977f2f"
 dependencies = [
- "rind",
+ "rind 0.3.2",
  "untrusted 0.9.0",
 ]
 
 [[package]]
 name = "rind-rustls"
-version = "0.23.3"
+version = "0.23.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91231b092d302751759d46e21a2a710371b6dddf9e9ec333ee795a2ce52dbddd"
+checksum = "6a78b5c3eb25a6779b4aa9c5cc80a93e50481a807d262f305c84d3b78ea1a107"
 dependencies = [
- "rind",
+ "rind 0.4.0",
  "rustls",
 ]
 
@@ -3517,7 +3534,7 @@ dependencies = [
  "kio",
  "quinn",
  "quinn-proto",
- "rind",
+ "rind 0.3.2",
  "rind-rustls",
  "rustls",
  "rustls-platform-verifier",

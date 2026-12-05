@@ -270,7 +270,7 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
 # made default_provider() return the provider instead of a Result. web-transport-quinn 0.14.0, the
 # tests' WebTransport client, asks for any 0.23 but does not build with 0.23.4 either
 # (https://github.com/moq-dev/web-transport/issues/607).
-rind-rustls = { version = "=0.23.3", optional = true }
+rind-rustls = { version = "=0.23.4", optional = true }
 # UDP sockets bound dual-stack, as quinn::Endpoint::client binds them.
 socket2 = "0.6"
 # The development certificate's validity, from SystemTime (rcgen leaves out time's "std").
