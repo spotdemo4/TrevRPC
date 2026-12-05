@@ -234,6 +234,8 @@ class ServerCall:
     """The REQUEST's connection_metadata: the set's ID, and its entries in an offer."""
     stored_metadata: int = 0
     """The offered set the server stored, which its ANSWER confirms."""
+    priority: tuple[int, bool] | None = None
+    """The REQUEST's priority, as (urgency, incremental)."""
     datagram_requests: int = 0
     """Request messages that came as datagrams."""
     client_count: int = 0
@@ -295,6 +297,14 @@ class ServerCall:
                     elif set_number == 2 and isinstance(item, bytes):
                         entries += _len_field(1, item)
                 call.connection_metadata = (set_id, RpcHeaders.decode(entries).metadata)
+            elif number == 10 and isinstance(value, bytes):
+                urgency, incremental = 3, False
+                for priority_number, _, item in read_fields(value):
+                    if priority_number == 1 and isinstance(item, int):
+                        urgency = item
+                    elif priority_number == 2 and isinstance(item, int):
+                        incremental = bool(item)
+                call.priority = (urgency, incremental)
         return call
 
     # The server side of compression

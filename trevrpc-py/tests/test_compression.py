@@ -26,7 +26,7 @@ from trevrpc._compression import DECODER_COST, ENCODER_COST, _redacted  # pyrigh
 from trevrpc._frames import FrameType
 from trevrpc._qmux import QMuxSession
 from trevrpc._stream import Stream
-from trevrpc._wire import StreamCompression
+from trevrpc._wire import RpcPriority, StreamCompression
 from trevrpc._zstd import load_dictionary
 
 from .server import WAIT, TestServer, start_server
@@ -325,14 +325,33 @@ class ReplayTest(CompressionTest):
         open_stream = channel.open_stream
         opened = 0
 
-        async def wrapped(max_frame_size: int) -> Stream:
+        async def wrapped(max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
             nonlocal opened
             opened += 1
             if opened == 2:
                 await on_replay()
-            return await open_stream(max_frame_size)
+            return await open_stream(max_frame_size, priority)
 
         return mock.patch.object(channel, "open_stream", wrapped)
+
+    async def test_the_replay_keeps_the_call_priority(self) -> None:
+        """The replay's REQUEST carries the call's priority, and its stream opens with it."""
+        priorities: list[RpcPriority | None] = []
+        open_stream = self.channel.open_stream
+
+        async def recorded(max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
+            priorities.append(priority)
+            return await open_stream(max_frame_size, priority)
+
+        with mock.patch.object(self.channel, "open_stream", recorded):
+            call = self.channel.client_stream(REFUSE, priority=trevrpc.Priority(1))
+            for i in range(3):
+                await call.send(StringValue(value=record(i)))
+            await call.close_and_recv()
+        refused, replay = self.server.calls
+        self.assertTrue(refused.refused)
+        self.assertEqual([refused.priority, replay.priority], [(1, False), (1, False)])
+        self.assertEqual(priorities, [RpcPriority(1, False), RpcPriority(1, False)])
 
     async def test_the_replay_carries_the_time_left_of_the_deadline(self) -> None:
         call = self.channel.client_stream(REFUSE, timeout=WAIT)

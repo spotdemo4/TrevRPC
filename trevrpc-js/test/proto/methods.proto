@@ -209,3 +209,26 @@ service OneWayUnreliableEcho {
     option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
   }
 }
+
+// Default priorities: urgency 6, not incremental; urgency 3 left unset, incremental; none.
+service Prioritized {
+  rpc Background(trevrpc.interop.v1.EchoRequest) returns (trevrpc.interop.v1.EchoResponse) {
+    option (trevrpc.method) = {
+      priority: {urgency: 6}
+    };
+  }
+  rpc Incremental(trevrpc.interop.v1.EchoRequest) returns (trevrpc.interop.v1.EchoResponse) {
+    option (trevrpc.method) = {
+      priority: {incremental: true}
+    };
+  }
+  rpc Unmarked(trevrpc.interop.v1.EchoRequest) returns (trevrpc.interop.v1.EchoResponse);
+}
+
+service UrgencyAboveSeven {
+  rpc Unary(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {urgency: 8}
+    };
+  }
+}

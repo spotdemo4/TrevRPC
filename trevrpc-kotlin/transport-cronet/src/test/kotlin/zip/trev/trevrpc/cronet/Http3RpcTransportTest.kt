@@ -36,6 +36,7 @@ import zip.trev.trevrpc.FrameType
 import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.MessageCodec
 import zip.trev.trevrpc.Metadata
+import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.QuicVarint
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcClientStream
@@ -87,6 +88,42 @@ class Http3RpcTransportTest {
             val error = runCatching { channel.openStream(RpcRequest("/svc/method"), byteArrayOf(), true) }.exceptionOrNull()
             assertEquals(Code.UNAVAILABLE, (error as TrevRpcException).status.code)
         }
+
+    @Test
+    fun `a call's priority opens its stream and goes in its REQUEST`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val request = RpcRequest("/example.Service/Unary", priority = Priority(urgency = 2, incremental = true))
+            val call = async { transport.openStream(request, byteArrayOf(1), true) }
+
+            runCurrent()
+            assertEquals(listOf<Priority?>(Priority(urgency = 2, incremental = true)), fake.priorities)
+            fake.ready()
+            runCurrent()
+            val written = FrameDecoder().feed(fake.onlyWrite().bytes)
+            assertEquals(Priority(urgency = 2, incremental = true), WireCodec.decodeRequest(written[0].payload).priority)
+            call.cancel()
+        }
+
+    @Test
+    fun `a call without a priority opens its stream without one`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val call = async { transport.openStream(RpcRequest("/example.Service/Unary"), byteArrayOf(1), true) }
+
+            runCurrent()
+            assertEquals(listOf<Priority?>(null), fake.priorities)
+            call.cancel()
+        }
+
+    @Test
+    fun `the priority header is RFC 9218's u and i parameters`() {
+        assertEquals("u=6", priorityHeader(Priority(urgency = 6)))
+        assertEquals("u=0, i", priorityHeader(Priority(urgency = 0, incremental = true)))
+        assertEquals("u=3", priorityHeader(Priority()))
+    }
 
     @Test
     fun `unary writes one request and decodes one response`() =
@@ -1059,7 +1096,10 @@ class Http3RpcTransportTest {
             val transport =
                 Http3RpcTransport(
                     object : DuplexStreamFactory {
-                        override fun open(callback: DuplexCallback): DuplexStream = throw IllegalStateException("factory failed")
+                        override fun open(
+                            callback: DuplexCallback,
+                            priority: Priority?,
+                        ): DuplexStream = throw IllegalStateException("factory failed")
                     },
                     coroutineContext = coroutineContext,
                 )
@@ -1813,8 +1853,15 @@ private class FakeFactory : DuplexStreamFactory {
     val pendingWrites: Int
         get() = stream.writes.size
 
-    override fun open(callback: DuplexCallback): DuplexStream {
+    /** The priority of each stream opened, in order. */
+    val priorities = mutableListOf<Priority?>()
+
+    override fun open(
+        callback: DuplexCallback,
+        priority: Priority?,
+    ): DuplexStream {
         this.callback = callback
+        priorities += priority
         opened.countDown()
         return stream
     }
@@ -1984,7 +2031,10 @@ private class BlockingFactory : DuplexStreamFactory {
     val stream = CancelCompletingStream()
     var openCalls = 0
 
-    override fun open(callback: DuplexCallback): DuplexStream {
+    override fun open(
+        callback: DuplexCallback,
+        priority: Priority?,
+    ): DuplexStream {
         openCalls++
         stream.callback = callback
         entered.countDown()
@@ -2015,7 +2065,10 @@ private class CancelCompletingStream : DuplexStream {
 }
 
 private class StartFailingFactory : DuplexStreamFactory {
-    override fun open(callback: DuplexCallback): DuplexStream =
+    override fun open(
+        callback: DuplexCallback,
+        priority: Priority?,
+    ): DuplexStream =
         object : DuplexStream {
             override fun start(): Unit = throw IllegalStateException("start failed")
 
@@ -2035,7 +2088,10 @@ private class StartFailingFactory : DuplexStreamFactory {
 private class StartBlockingFactory : DuplexStreamFactory {
     val stream = StartBlockingStream()
 
-    override fun open(callback: DuplexCallback): DuplexStream = stream.also { it.callback = callback }
+    override fun open(
+        callback: DuplexCallback,
+        priority: Priority?,
+    ): DuplexStream = stream.also { it.callback = callback }
 }
 
 private class StartBlockingStream : DuplexStream {

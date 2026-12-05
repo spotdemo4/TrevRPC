@@ -18,11 +18,19 @@ from ._connection_metadata import CallConnectionMetadata, ConnectionMetadataSour
 from ._datagram import HELD_BYTES, HELD_MESSAGES, DatagramFlow
 from ._frames import FrameType, encode_frame
 from ._metadata import Metadata, MetadataInput, normalize_metadata, validate_metadata
-from ._method import Delivery, Method, MethodKind
+from ._method import Delivery, Method, MethodKind, Priority
 from ._status import Code, TrevRpcError
 from ._validator import MessageValidator
 from ._varint import decode_varint
-from ._wire import RpcAnswer, RpcHeaders, RpcRequest, RpcStatus, StreamCompression, WireError
+from ._wire import (
+    RpcAnswer,
+    RpcHeaders,
+    RpcPriority,
+    RpcRequest,
+    RpcStatus,
+    StreamCompression,
+    WireError,
+)
 
 if TYPE_CHECKING:
     from ._stream import Stream
@@ -51,6 +59,9 @@ class CallOptions(TypedDict, total=False):
     on_response_metadata: Callable[[Metadata], None]
     """Called with the trailing metadata of a successful call's final status, before its result is
     returned or its responses end. A failed call reports its metadata on the `TrevRpcError`."""
+    priority: Priority
+    """The call's priority (see `Priority`), over its method's default. A priority whose urgency is
+    not a non-negative integer, or whose incremental is not a bool, raises `INVALID_ARGUMENT`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +82,23 @@ class StreamOpener(Protocol):
     connection_metadata: ConnectionMetadataSource
     validator: MessageValidator | None
 
-    async def open_stream(self, max_frame_size: int) -> Stream: ...
+    async def open_stream(
+        self, max_frame_size: int, priority: RpcPriority | None = None
+    ) -> Stream: ...
+
+
+def _priority(method: Method[Message, Message], options: CallOptions) -> RpcPriority | None:
+    """The priority the call's REQUEST carries: its own, or else its method's."""
+    priority = options.get("priority", method.priority)
+    if priority is None:
+        return None
+    urgency = getattr(priority, "urgency", None)
+    incremental = getattr(priority, "incremental", None)
+    if type(urgency) is not int or urgency < 0:
+        raise TrevRpcError(Code.INVALID_ARGUMENT, "priority urgency must be an integer from 0 to 7")
+    if type(incremental) is not bool:
+        raise TrevRpcError(Code.INVALID_ARGUMENT, "priority incremental must be a bool")
+    return RpcPriority(min(urgency, 7), incremental)
 
 
 def _prepare(
@@ -94,7 +121,10 @@ def _prepare(
                 Code.INVALID_ARGUMENT, "RPC timeout does not fit in 64-bit nanoseconds"
             )
         deadline = asyncio.get_running_loop().time() + timeout
-    return RpcRequest(method.path, metadata, method.kind, timeout_nanos), deadline
+    request = RpcRequest(
+        method.path, metadata, method.kind, timeout_nanos, priority=_priority(method, options)
+    )
+    return request, deadline
 
 
 def _negotiate(
@@ -368,7 +398,7 @@ async def unary_call[Req: Message, Resp: Message](
     compression: CallCompression | None = None
     try:
         async with asyncio.timeout_at(deadline):
-            stream = await channel.open_stream(max_frame_size)
+            stream = await channel.open_stream(max_frame_size, base.priority)
             compression, full = _negotiate(channel, stream, method, base, metadata)  # pyright: ignore[reportArgumentType]
             frame = _request_frame(full) + compression.encode(payload)
             try:
@@ -487,7 +517,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
 
     async def _start(self, first: bytes | None) -> Stream:
         try:
-            stream = await self._channel.open_stream(self._max_frame_size)
+            stream = await self._channel.open_stream(self._max_frame_size, self._request.priority)
         except TrevRpcError as error:
             self._fail(error)
             raise
@@ -685,7 +715,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
         self._settled.set()
         refused.fail(_cancelled())
         try:
-            stream = await self._channel.open_stream(self._max_frame_size)
+            stream = await self._channel.open_stream(self._max_frame_size, self._request.priority)
             if self._error is not None:
                 stream.fail(self._error)
                 raise self._error

@@ -790,6 +790,70 @@ class GeneratorTest {
     }
 
     @Test
+    fun `passes the schema priority under the client's and the call's options`() {
+        val file =
+            collisionFile(
+                "api/priority.proto",
+                ServiceDescriptorProto
+                    .newBuilder()
+                    .setName("Svc")
+                    .addMethod(
+                        method("Background", ".collision.Request", ".collision.Reply")
+                            .setOptions(deliveryOptions(priority = 6 to false)),
+                    ).addMethod(
+                        method("Shared", ".collision.Request", ".collision.Reply")
+                            .setServerStreaming(true)
+                            .setOptions(deliveryOptions(priority = null to true)),
+                    ).addMethod(method("Off", ".collision.Request", ".collision.Reply"))
+                    .build(),
+            )
+
+        val response = generate(request(file))
+
+        assertEquals("", response.error)
+        val calls =
+            response.fileList
+                .single()
+                .content
+                .lines()
+                .filter { "client." in it }
+                .associate { line -> Regex("SVC_(\\w+)_PATH").find(line)!!.groupValues[1] to line }
+        assertTrue(
+            "defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 6, incremental = false)).options()" in
+                calls.getValue("BACKGROUND"),
+            calls.getValue("BACKGROUND"),
+        )
+        // An urgency left unset is 3.
+        assertTrue(
+            "defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 3, incremental = true)).options()" in
+                calls.getValue("SHARED"),
+            calls.getValue("SHARED"),
+        )
+        assertTrue("defaultCallOptions.options()" in calls.getValue("OFF"), calls.getValue("OFF"))
+    }
+
+    @Test
+    fun `rejects a priority urgency above 7`() {
+        val response =
+            generate(
+                request(
+                    collisionFile(
+                        "api/urgency.proto",
+                        ServiceDescriptorProto
+                            .newBuilder()
+                            .setName("Svc")
+                            .addMethod(
+                                method("M", ".collision.Request", ".collision.Reply")
+                                    .setOptions(deliveryOptions(priority = 8 to false)),
+                            ).build(),
+                    ),
+                ),
+            )
+        assertTrue(response.fileList.isEmpty())
+        assertEquals("collision.Svc.M: priority urgency 8 is above 7", response.error)
+    }
+
+    @Test
     fun `rejects stream compression on a unary method`() {
         val response =
             generate(
@@ -1061,12 +1125,21 @@ class GeneratorTest {
         requests: Int = DELIVERY_UNSPECIFIED,
         responses: Int = DELIVERY_UNSPECIFIED,
         compression: Int = 0,
+        priority: Pair<Int?, Boolean>? = null,
     ): MethodOptions {
         val bytes = ByteArrayOutputStream()
         val out = CodedOutputStream.newInstance(bytes)
         if (requests != DELIVERY_UNSPECIFIED) out.writeEnum(7, requests)
         if (responses != DELIVERY_UNSPECIFIED) out.writeEnum(8, responses)
         if (compression != 0) out.writeEnum(5, compression)
+        if (priority != null) {
+            val nested = ByteArrayOutputStream()
+            val priorityOut = CodedOutputStream.newInstance(nested)
+            priority.first?.let { priorityOut.writeUInt32(1, it) }
+            if (priority.second) priorityOut.writeBool(2, true)
+            priorityOut.flush()
+            out.writeByteArray(6, nested.toByteArray())
+        }
         out.flush()
         return MethodOptions
             .newBuilder()
@@ -1479,6 +1552,9 @@ class GeneratedCodeCompilationTest {
                 val upload: Position = client.upload(positions)
                 val feed: Flow<Position> = client.feed(positions)
                 val compressed: Flow<Position> = client.compressed(positions)
+                // A call's own priority overrides the schema's.
+                val background: Position = client.background(positions) { copy(priority = zip.trev.trevrpc.Priority(urgency = 1)) }
+                val interactive: Position = client.interactive(position)
             }
             """.trimIndent()
 

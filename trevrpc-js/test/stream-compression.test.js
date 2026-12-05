@@ -537,6 +537,30 @@ test("a replayed call keeps its metadata and the time left before its deadline",
   assert.ok(BigInt(replay.timeoutNanos) < BigInt(first.timeoutNanos));
 });
 
+test("a replayed call keeps its priority, in its REQUEST and its first stream's sendOrder", async () => {
+  const calls = [];
+  const transport = compressedTransport(
+    uploadEcho(calls, { behavior: (i) => (i === 0 ? "after" : "answer") }),
+  );
+  const client = createClient(CompressedEcho, transport);
+  const call = await client.clientStream({ priority: { urgency: 1 } });
+  await call.send({ message: compressible(0) });
+  const { message } = await call.closeAndRecv();
+  assert.equal(message, compressible(0));
+  await transport.settled();
+  assert.equal(calls.length, 2);
+  for (const { request } of calls) {
+    assert.deepEqual(request.priority, { urgency: 1, incremental: false });
+  }
+  // Urgency 1 is two bands above urgency 3. The replay keeps the first stream's send order, so a
+  // call that started after this one still ranks below it.
+  const band = 2 ** 24;
+  assert.deepEqual(transport.streamOptions, [
+    { sendOrder: 2 * band + band - 1 },
+    { sendOrder: 2 * band + band - 1 },
+  ]);
+});
+
 test("a replayed call keeps the connection metadata it started with", async () => {
   const calls = [];
   const transport = compressedTransport(

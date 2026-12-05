@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import zip.trev.trevrpc.Code
 import zip.trev.trevrpc.FrameType
+import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcClientStream
 import zip.trev.trevrpc.RpcKind
@@ -75,7 +76,10 @@ class Http3ExchangeStressTest {
         val stream = RacingStream()
         val opened = CountDownLatch(1)
 
-        override fun open(callback: DuplexCallback): DuplexStream {
+        override fun open(
+            callback: DuplexCallback,
+            priority: Priority?,
+        ): DuplexStream {
             stream.callback = callback
             opened.countDown()
             return stream
@@ -318,7 +322,10 @@ class Http3ExchangeStressTest {
                     val stream = CronetLikeStream(chunks)
                     val factory =
                         object : DuplexStreamFactory {
-                            override fun open(callback: DuplexCallback): DuplexStream = stream.also { it.callback = callback }
+                            override fun open(
+                                callback: DuplexCallback,
+                                priority: Priority?,
+                            ): DuplexStream = stream.also { it.callback = callback }
                         }
                     val transport =
                         Http3RpcTransport(

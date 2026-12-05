@@ -69,6 +69,26 @@ class ClientRuntimeTest {
         }
 
     @Test
+    fun `a call's priority goes in its REQUEST, over the method default, and urgencies above 7 count as 7`() =
+        runBlocking {
+            val transport = SingleStreamTransport(RecordingClientStream(message("reply"), status(Status.ok())))
+            val client = Client(transport)
+            client.unary("/test.Service/Unary", "x", strings, strings, CallOptions(priority = Priority(urgency = 1)))
+            assertEquals(Priority(urgency = 1), transport.requests.single().priority)
+
+            val defaulted = CallOptions().withDefaultPriority(Priority(urgency = 6))
+            assertEquals(Priority(urgency = 6), defaulted.priority)
+            val own = CallOptions(priority = Priority(urgency = 0, incremental = true))
+            assertEquals(own, own.withDefaultPriority(Priority(urgency = 6)))
+            assertNull(CallOptions().priority)
+
+            val clamped = SingleStreamTransport(RecordingClientStream(message("reply"), status(Status.ok())))
+            Client(clamped).unary("/test.Service/Unary", "x", strings, strings, CallOptions(priority = Priority(urgency = 12)))
+            assertEquals(Priority(urgency = 7), clamped.requests.single().priority)
+            assertThrows(IllegalArgumentException::class.java) { Priority(urgency = -1) }
+        }
+
+    @Test
     fun `failed terminal status is thrown and keeps its metadata`() =
         runBlocking {
             val trace = Metadata.of("trace" to byteArrayOf(9))

@@ -122,7 +122,7 @@ runCommand "trevrpc-js-release-check"
     # @trevrpc/qmux ships its modules and declarations, nothing of its tests or the golden vectors.
     printf '%s\n' package/LICENSE package/README.md package/package.json package/src/errors.js \
       package/src/frames.js package/src/index.d.ts package/src/index.js package/src/params.js \
-      package/src/session.js package/src/varint.js | diff -u - "$out/trevrpc-js-qmux.list"
+      package/src/scheduler.js package/src/session.js package/src/varint.js | diff -u - "$out/trevrpc-js-qmux.list"
 
     # The generated module reaches the tarball with the libzstd module in it, not as an empty file.
     wasm="$TMPDIR/unpacked-trevrpc-js/package/src/zstd-wasm.js"

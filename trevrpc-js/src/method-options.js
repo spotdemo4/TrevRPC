@@ -1,15 +1,18 @@
 // How a client calls each method of a protobuf-es service descriptor: the method's kind, and how its
-// `(trevrpc.method)` option (proto/trevrpc/options.proto) has its messages delivered and lets it
-// compress them. protoc-gen-es keeps the option in the descriptors it embeds, where protobuf-es leaves
-// it as an unknown field of the method's options, so it is read from there without the generated
+// `(trevrpc.method)` option (proto/trevrpc/options.proto) has its messages delivered, lets it
+// compress them and ranks its calls. protoc-gen-es keeps the option in the descriptors it embeds,
+// where protobuf-es leaves it as an unknown field of the method's options, so it is read from there without the generated
 // extension.
 import { BinaryReader, WireType } from "@bufbuild/protobuf/wire";
 
+import { DefaultUrgency, MaxUrgency } from "./priority.js";
 import { invalidArgument } from "./status.js";
 import { RpcKind } from "./wire.js";
 
 /** The field number of the `trevrpc.method` extension of google.protobuf.MethodOptions. */
 const MethodOptionField = 58247;
+/** The field number of `priority` in trevrpc.MethodOptions. */
+const PriorityField = 6;
 
 /** The fields of `trevrpc.MethodOptions` this runtime reads, by number; all are enums. */
 const OptionFields = Object.freeze({
@@ -71,8 +74,9 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
  *   undefined.
  * - `compress`, `{ requests, responses }`, the directions whose messages it may compress without a
  *   dictionary, else undefined.
+ * - `priority`, `{ urgency, incremental }`, the default priority of its calls, else undefined.
  *
- * An option the method's kind cannot use throws InvalidArgument.
+ * An option the method's kind cannot use throws InvalidArgument, as does an urgency above 7.
  */
 export function methodSettings(method) {
   const shape = Kinds[method.methodKind];
@@ -87,6 +91,11 @@ export function methodSettings(method) {
   const unreliableRequests = requestDelivery === Delivery.Unreliable;
   const unreliableResponses = responseDelivery === Delivery.Unreliable;
   const compression = compressionDirections(name, shape, options, method);
+  if (options.priority !== undefined && options.priority.urgency > MaxUrgency) {
+    throw invalidArgument(
+      `${name}: priority urgency ${options.priority.urgency} is above ${MaxUrgency}`,
+    );
+  }
   return {
     kind: shape.name,
     rpcKind: shape.rpcKind,
@@ -103,6 +112,7 @@ export function methodSettings(method) {
       compression.streamResponses && responseDelivery === Delivery.Reliable,
     ),
     compress: directions(compression.requests, compression.responses),
+    priority: options.priority,
   };
 }
 
@@ -116,9 +126,12 @@ function deliveryOf(number) {
   return DeliveryByNumber[number] ?? Delivery.Reliable;
 }
 
-/** The method's `(trevrpc.method)` option, with unset fields zero. */
+/**
+ * The method's `(trevrpc.method)` option, with unset fields zero, and `priority` undefined unless
+ * it is set.
+ */
 function trevrpcMethodOptions(method, name) {
-  const options = { requestDelivery: 0, responseDelivery: 0, compression: 0 };
+  const options = { requestDelivery: 0, responseDelivery: 0, compression: 0, priority: undefined };
   for (const field of method.proto?.options?.$unknown ?? []) {
     if (field.no !== MethodOptionField) {
       continue;
@@ -137,6 +150,11 @@ function trevrpcMethodOptions(method, name) {
             throw new Error(`field ${number} has wire type ${wireType}`);
           }
           options[key] = reader.int32();
+        } else if (number === PriorityField) {
+          if (wireType !== WireType.LengthDelimited) {
+            throw new Error(`field ${number} has wire type ${wireType}`);
+          }
+          options.priority = readPriority(reader.bytes(), options.priority);
         } else {
           reader.skip(wireType, number);
         }
@@ -146,6 +164,31 @@ function trevrpcMethodOptions(method, name) {
     }
   }
   return options;
+}
+
+/**
+ * A trevrpc.Priority message, merged over `previous` as protobuf merges a message field that
+ * occurs again: urgency 1 (3 while unset) and incremental 2.
+ */
+function readPriority(bytes, previous = { urgency: DefaultUrgency, incremental: false }) {
+  const priority = { ...previous };
+  const reader = new BinaryReader(bytes);
+  while (reader.pos < reader.len) {
+    const [number, wireType] = reader.tag();
+    if (number === 1 || number === 2) {
+      if (wireType !== WireType.Varint) {
+        throw new Error(`priority field ${number} has wire type ${wireType}`);
+      }
+      if (number === 1) {
+        priority.urgency = reader.uint32();
+      } else {
+        priority.incremental = reader.bool();
+      }
+    } else {
+      reader.skip(wireType, number);
+    }
+  }
+  return priority;
 }
 
 /** Throws if a delivery other than reliable marks a direction that does not stream. */

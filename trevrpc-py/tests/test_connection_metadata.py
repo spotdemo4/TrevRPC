@@ -13,6 +13,7 @@ import trevrpc
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodCompression, MethodKind, TrevRpcError
 from trevrpc._stream import Stream
+from trevrpc._wire import RpcPriority
 
 from .server import WAIT, TestServer, start_server
 
@@ -151,13 +152,15 @@ class ConnectionMetadataTest(unittest.IsolatedAsyncioTestCase):
         open_stream = self.channel.open_stream
         opened = 0
 
-        async def replace_before_the_replay(max_frame_size: int) -> Stream:
+        async def replace_before_the_replay(
+            max_frame_size: int, priority: RpcPriority | None = None
+        ) -> Stream:
             nonlocal opened
             opened += 1
             if opened == 2:
                 # The refused call referred to set 1; it is replaced before the replay.
                 self.channel.set_connection_metadata({"suffix": "#"})
-            return await open_stream(max_frame_size)
+            return await open_stream(max_frame_size, priority)
 
         with mock.patch.object(self.channel, "open_stream", replace_before_the_replay):
             call = self.channel.client_stream(REFUSE)

@@ -89,6 +89,22 @@ export class TrevRpcError extends Error {
   findDetails<Desc extends DescMessage>(schema: Desc): MessageShape<Desc>[];
 }
 
+/**
+ * How a call ranks against the other calls on its connection, with the meaning of RFC 9218's
+ * urgency and incremental parameters. At one urgency, calls that are not incremental go one at a
+ * time, in the order they started, ahead of the incremental calls, which share what is left in
+ * turns. A call without a priority ranks as urgency 3, incremental.
+ */
+export interface Priority {
+  /** From 0, most urgent, to 7, least urgent; larger values count as 7. Defaults to 3. */
+  urgency?: number;
+  /**
+   * Whether the call's messages are useful as they arrive, so it shares bandwidth with the
+   * incremental calls of its urgency. Defaults to false, as in RFC 9218.
+   */
+  incremental?: boolean;
+}
+
 export interface CallOptions {
   /** Deadline for the whole call, from the start of the request to its final status. */
   timeoutMs?: number;
@@ -98,6 +114,13 @@ export interface CallOptions {
   metadata?: MetadataInput;
   /** Cancels the call. */
   signal?: AbortSignal;
+  /**
+   * The call's priority, over its method's `trevrpc.method` default. The call's stream takes it as
+   * its WebTransport `sendOrder`, which QMux over WebSocket honours too, and the REQUEST carries it
+   * to the server, which schedules the response stream by it. A priority that is not one throws
+   * InvalidArgument.
+   */
+  priority?: Priority;
   /**
    * Called with the response headers, empty when the server sent none, as soon as they, the first
    * message or the final status arrive. A callback that throws fails the call.

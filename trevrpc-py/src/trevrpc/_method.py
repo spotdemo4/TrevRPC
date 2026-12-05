@@ -39,6 +39,24 @@ class Delivery(IntEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class Priority:
+    """How a call ranks against the other calls on its connection, with the meaning of RFC 9218's
+    urgency and incremental parameters. At one urgency, calls that are not incremental go one at a
+    time, in the order they started, ahead of the incremental calls, which share what is left in
+    turns. A call without a priority ranks as urgency 3, incremental.
+
+    The client schedules its request stream by it over QMux, and sends it to the server, which
+    schedules the response stream by it. Over native QUIC only the server does: aioquic has no
+    stream priorities."""
+
+    urgency: int = 3
+    """From 0, most urgent, to 7, least urgent; larger values count as 7."""
+    incremental: bool = False
+    """Whether the call's messages are useful as they arrive, so it shares bandwidth with the
+    incremental calls of its urgency. False by default, as in RFC 9218."""
+
+
+@dataclass(frozen=True, slots=True)
 class Method[Req: Message, Resp: Message]:
     """A method of a service: its path, kind, message types and `(trevrpc.method)` options."""
 
@@ -50,3 +68,5 @@ class Method[Req: Message, Resp: Message]:
     request_delivery: Delivery = Delivery.RELIABLE
     response_delivery: Delivery = Delivery.RELIABLE
     compression: MethodCompression = MethodCompression.UNSPECIFIED
+    priority: Priority | None = None
+    """The default priority of the method's calls, which the `priority` call option overrides."""

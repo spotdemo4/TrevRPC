@@ -55,6 +55,8 @@ export function createClient(service, transport, options = {}) {
       datagrams: settings.datagrams,
       compressStream: settings.compressStream,
       compress: settings.compress,
+      // The method's default priority, which a call's `priority` option overrides.
+      priority: settings.priority,
     };
     const resolve = (override) => mergeCallOptions(defaults, override);
     const shape = MethodShapes[settings.kind];

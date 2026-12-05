@@ -27,6 +27,7 @@ from ._quic import QuicTransport
 from ._status import Code, TrevRpcError
 from ._stream import Stream
 from ._validator import MessageValidator, Validator
+from ._wire import RpcPriority
 
 type Transport = Literal["quic", "qmux"]
 """The transport a channel's connection uses: native QUIC, or QMux over TLS."""
@@ -54,7 +55,9 @@ class _Connection(Protocol):
 
     def close(self) -> None: ...
 
-    async def open_stream(self, max_frame_size: int) -> Stream: ...
+    async def open_stream(
+        self, max_frame_size: int, priority: RpcPriority | None = None
+    ) -> Stream: ...
 
 
 class ChannelOptions(TypedDict, total=False):
@@ -311,10 +314,10 @@ class Channel:
             idle_timeout=self._idle_timeout,
         )
 
-    async def open_stream(self, max_frame_size: int) -> Stream:
-        """Opens a stream for a call on the current connection."""
+    async def open_stream(self, max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
+        """Opens a stream for a call of `priority` on the current connection."""
         connection = await self._connected()
-        return await connection.open_stream(max_frame_size)
+        return await connection.open_stream(max_frame_size, priority)
 
     # Calls, which generated clients make
 

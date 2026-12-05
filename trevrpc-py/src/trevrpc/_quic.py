@@ -44,6 +44,7 @@ from ._frames import MAX_FRAME_HEADER_SIZE
 from ._status import Code, TrevRpcError
 from ._stream import CANCEL_CODE, Stream
 from ._varint import decode_varint
+from ._wire import RpcPriority
 
 if TYPE_CHECKING:
     from aioquic.quic.connection import QuicNetworkPath
@@ -621,9 +622,14 @@ class QuicTransport:
         # The CONNECTION_CLOSE is sent, so the calls are over whether or not it arrives.
         self._terminated(TrevRpcError(Code.CANCELLED, "transport closed locally"))
 
-    async def open_stream(self, max_frame_size: int) -> Stream:
+    async def open_stream(
+        self,
+        max_frame_size: int,
+        priority: RpcPriority | None = None,
+    ) -> Stream:
         """Opens a bidirectional stream; it reaches the peer with its first write. aioquic holds
-        streams past the peer's stream limit until it grants more."""
+        streams past the peer's stream limit until it grants more. It has no stream priorities, so
+        `priority` reaches only the server, in the call's REQUEST."""
         if self.error is not None:
             raise self.error
         stream_id = self._quic.get_next_available_stream_id()

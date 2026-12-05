@@ -8,6 +8,7 @@ import org.chromium.net.BidirectionalStream
 import org.chromium.net.CronetEngine
 import org.chromium.net.CronetException
 import org.chromium.net.UrlResponseInfo
+import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.Status
 import zip.trev.trevrpc.TrevRpcException
@@ -189,17 +190,30 @@ internal class CronetDuplexStreamFactory(
     private val url: String,
     private val executor: DrainableSerialExecutor,
 ) : DuplexStreamFactory {
-    override fun open(callback: DuplexCallback): DuplexStream {
+    /**
+     * Cronet hides the QUIC stream, so a call's priority goes in RFC 9218's `priority` request
+     * header, which the server's HTTP/3 stack may apply to the stream, as well as in the REQUEST.
+     */
+    override fun open(
+        callback: DuplexCallback,
+        priority: Priority?,
+    ): DuplexStream {
         val cronetCallback = CronetCallback(callback, executor)
-        val stream =
+        val builder =
             engine
                 .newBidirectionalStreamBuilder(url, cronetCallback, executor)
                 .setHttpMethod("POST")
                 .addHeader("Content-Type", TREV_RPC_CONTENT_TYPE)
-                .build()
-        return CronetDuplexStream(stream).also(cronetCallback::attach)
+        if (priority != null) builder.addHeader("priority", priorityHeader(priority))
+        return CronetDuplexStream(builder.build()).also(cronetCallback::attach)
     }
 }
+
+/**
+ * RFC 9218's `priority` field value of [priority], a Structured Fields dictionary: `u=N`, with `, i`
+ * for an incremental call.
+ */
+internal fun priorityHeader(priority: Priority): String = if (priority.incremental) "u=${priority.urgency}, i" else "u=${priority.urgency}"
 
 private class CronetDuplexStream(
     private val stream: BidirectionalStream,

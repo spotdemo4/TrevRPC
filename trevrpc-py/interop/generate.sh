@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates the interop bindings in gen/ from interop/proto with protoc-gen-py and
 # protoc-gen-trevrpc-py, the plugin's _options_pb.py, which is gen/trevrpc/options_pb.py, and the
-# messages of the runtime's protovalidate tests in ../tests/gen from ../tests/proto. Given two
+# messages and services of the runtime's tests in ../tests/gen from ../tests/proto. Given two
 # directories, writes only the interop and the test bindings, there. Both plugins come from PATH, or
 # from ../protoc-gen-trevrpc-py's uv environment without them.
 set -euo pipefail
@@ -29,8 +29,10 @@ protoc \
 protoc \
 	-I "$here/../tests/proto" \
 	-I "$root/interop/proto" \
+	-I "$root/proto" \
 	--py_out="$tests_out" \
-	rules.proto buf/validate/validate.proto
+	--trevrpc-py_out="$tests_out" \
+	rules.proto prioritized.proto buf/validate/validate.proto trevrpc/options.proto
 
 # The headers name each plugin's version, which a release (bumper) or a dependency update (Renovate)
 # changes without regenerating them, and the trevrpc-py-generated check would then fail. Leave it out.

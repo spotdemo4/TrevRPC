@@ -60,6 +60,12 @@ class MessageCodec<T>(
  * [ServerStreamingCall.protocol] for the others.
  *
  * The callbacks run in the coroutine that reads the response, and one that throws fails the call.
+ *
+ * [priority] ranks the call against the other calls on its connection (see [Priority]): the REQUEST
+ * carries it to the server, which schedules the response stream by it, and Cronet sends it as RFC
+ * 9218's `priority` request header, which the server's HTTP/3 stack may apply before it reads the
+ * REQUEST. An urgency above 7 is sent as 7. Generated clients pass the method's schema default
+ * with [withDefaultPriority]. A call without one ranks as urgency 3, incremental.
  */
 data class CallOptions(
     val timeout: Duration? = null,
@@ -71,7 +77,14 @@ data class CallOptions(
     val onResponseHeaders: ((Metadata) -> Unit)? = null,
     val onResponseMetadata: ((Metadata) -> Unit)? = null,
     val onProtocol: ((HttpProtocol) -> Unit)? = null,
+    val priority: Priority? = null,
 ) {
+    /**
+     * These options with [default], a method's schema priority, unless they set a priority of their
+     * own; generated clients apply it before the caller's options.
+     */
+    fun withDefaultPriority(default: Priority): CallOptions = if (priority == null) copy(priority = default) else this
+
     init {
         require(timeout == null || (timeout.isFinite() && timeout.isPositive())) {
             "timeout must be positive and finite"
@@ -1107,6 +1120,7 @@ private fun request(
         dictionaryQuery = compression?.query.orEmpty(),
         streamCompression = streams?.offer ?: StreamCompression.NONE,
         connectionMetadata = connectionMetadata,
+        priority = options.priority?.clamped(),
     )
 
 private fun timeoutNanos(timeout: Duration?): ULong {

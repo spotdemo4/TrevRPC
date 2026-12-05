@@ -162,9 +162,12 @@ export class Channel {
     this.#connectionMetadata.set(metadata);
   }
 
-  /** Opens a bidirectional stream on the current session. */
-  createBidirectionalStream() {
-    return this.#withSession((session) => session.createBidirectionalStream());
+  /**
+   * Opens a bidirectional stream on the current session, with WebTransport's
+   * `createBidirectionalStream` options, such as `sendOrder`, which QMux over WebSocket takes too.
+   */
+  createBidirectionalStream(options) {
+    return this.#withSession((session) => session.createBidirectionalStream(options));
   }
 
   /**
@@ -174,9 +177,9 @@ export class Channel {
    * here, so that setup belongs to the session that carries them even if the channel reconnects
    * meanwhile.
    */
-  createBidirectionalStreamWithSession() {
+  createBidirectionalStreamWithSession(options) {
     return this.#withSession((session) =>
-      session.createBidirectionalStream().then((stream) => ({ stream, session })),
+      session.createBidirectionalStream(options).then((stream) => ({ stream, session })),
     );
   }
 

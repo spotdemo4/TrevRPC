@@ -61,8 +61,8 @@ data class RpcRequest(
 
 /**
  * How a call ranks against the other calls on its connection, with the meaning of RFC 9218's
- * urgency and incremental parameters: [urgency] runs from 0, most urgent, to 7, least urgent, and
- * an [incremental] call shares bandwidth with the other incremental calls of its urgency, while one
+ * urgency and incremental parameters: [urgency] runs from 0, most urgent, to 7, least urgent
+ * (larger values count as 7, as in every TrevRPC runtime), and an [incremental] call shares bandwidth with the other incremental calls of its urgency, while one
  * that is not goes ahead of them, one call at a time. A call without a priority ranks as urgency 3,
  * incremental. Priority is advisory: senders order the data they have queued by it.
  */
@@ -71,8 +71,11 @@ data class Priority(
     val incremental: Boolean = false,
 ) {
     init {
-        require(urgency in 0..MAX_URGENCY) { "urgency $urgency is not in 0..$MAX_URGENCY" }
+        require(urgency >= 0) { "urgency $urgency is negative" }
     }
+
+    /** This priority as it is sent: an urgency above [MAX_URGENCY] counts as [MAX_URGENCY]. */
+    fun clamped(): Priority = if (urgency <= MAX_URGENCY) this else copy(urgency = MAX_URGENCY)
 
     companion object {
         /** The least urgent urgency. */

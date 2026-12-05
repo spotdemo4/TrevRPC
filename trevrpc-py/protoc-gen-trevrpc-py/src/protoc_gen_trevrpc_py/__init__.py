@@ -37,6 +37,7 @@ _CALL_OPTIONS = _TREVRPC.ident("CallOptions", type_only=True)
 _METHOD = _TREVRPC.ident("Method")
 _METHOD_KIND = _TREVRPC.ident("MethodKind")
 _COMPRESSION = _TREVRPC.ident("MethodCompression")
+_PRIORITY = _TREVRPC.ident("Priority")
 _DELIVERY = _TREVRPC.ident("Delivery")
 _RESPONSE_STREAM = _TREVRPC.ident("ResponseStream", type_only=True)
 _CLIENT_STREAMING_CALL = _TREVRPC.ident("ClientStreamingCall", type_only=True)
@@ -53,6 +54,9 @@ _COMPRESSIONS = {
     Compression.MESSAGE: "MESSAGE",
     Compression.STREAM: "STREAM",
 }
+
+_DEFAULT_URGENCY = 3
+_MAX_URGENCY = 7
 
 _DELIVERIES = {
     Delivery.DROPPABLE: "DROPPABLE",
@@ -147,6 +151,20 @@ def _generate_descriptors(f: File, service: DescService) -> None:
             compression = _COMPRESSIONS.get(settings.compression)
             if compression is not None:
                 f.print("    compression=", _COMPRESSION, ".", compression, ",")
+            priority = settings.priority
+            if priority is not None:
+                urgency = priority.urgency if priority.has_field("urgency") else _DEFAULT_URGENCY
+                if urgency > _MAX_URGENCY:
+                    msg = (
+                        f"{service.type_name}.{method.name}: priority urgency {urgency} is above "
+                        f"{_MAX_URGENCY}"
+                    )
+                    raise ValueError(msg)
+                f.print(
+                    "    priority=",
+                    _PRIORITY,
+                    f"(urgency={urgency}, incremental={priority.incremental}),",
+                )
         f.print(")")
         with f.doc():
             f.print(f"The {service.type_name}.{method.name} method.")

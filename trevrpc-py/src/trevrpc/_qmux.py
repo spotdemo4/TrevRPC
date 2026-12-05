@@ -10,6 +10,8 @@ otherwise fill the connection window with parts that no reader can take. Unread 
 bounded per stream, by its window of one frame and its header, as over QUIC: open calls x
 (`max_frame_size` + `MAX_FRAME_HEADER_SIZE`), where the server's stream limit caps the open calls.
 
+Streams send by their call's priority (see `_SendQueue`), as Go's QMux sender schedules them.
+
 Only bidirectional streams are used. A client lets the server open none; the server role exists for
 tests, which serve TrevRPC over it. Datagrams are refused, so unreliable methods stay on the stream.
 """
@@ -19,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ssl
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import IntEnum
@@ -30,6 +33,7 @@ from ._frames import MAX_FRAME_HEADER_SIZE
 from ._status import Code, TrevRpcError
 from ._stream import CANCEL_CODE, Stream
 from ._varint import MAX_VARINT, decode_varint, encode_varint, varint_len
+from ._wire import RpcPriority
 
 QMUX_ALPN = "qmux-02.trevrpc-1"
 """The TLS ALPN of native TrevRPC over QMux over TLS, wire version 1."""
@@ -73,7 +77,10 @@ _SEND_LOW_WATER = 64 * 1024
 """A write returns once at most this many of the stream's bytes are still unsent."""
 
 _STREAM_QUANTUM = 16 * 1024
-"""How much of one stream a record carries before the next stream with data gets a turn."""
+"""How much of an incremental stream a turn sends before the next one of its urgency gets one."""
+
+_DEFAULT_URGENCY = 3
+_URGENCIES = 8
 
 _CLOSE_GRACE = 1.0
 """How long a closing session may take to send its CONNECTION_CLOSE before the connection is
@@ -375,6 +382,8 @@ class _StreamState:
         "fin_sent",
         "final_size",
         "held",
+        "incremental",
+        "order",
         "pending",
         "read_cancelled",
         "ready",
@@ -386,6 +395,7 @@ class _StreamState:
         "send_max",
         "sent",
         "stream",
+        "urgency",
     )
 
     def __init__(self, stream: Stream, send_max: int, recv_max: int) -> None:
@@ -406,6 +416,11 @@ class _StreamState:
         self.fin_received = False
         self.reset_received = False
         self.read_cancelled = False
+        self.urgency = _DEFAULT_URGENCY
+        """The priority the stream sends by: urgency 3, incremental, unless its call has one."""
+        self.incremental = True
+        self.order = 0
+        """Where the stream ranks among the non-incremental streams of its urgency."""
 
     @property
     def send_done(self) -> bool:
@@ -414,6 +429,72 @@ class _StreamState:
     @property
     def receive_done(self) -> bool:
         return self.final_size is not None and self.received == self.final_size
+
+
+class _Turn(IntEnum):
+    """What one STREAM frame of a stream's turn did."""
+
+    NO_ROOM = 0
+    """The record is full; the stream keeps its place."""
+    MORE = 1
+    """It sent, and has more to send."""
+    BLOCKED = 2
+    """It is blocked on the connection's credit, which MAX_DATA lifts; it stays queued."""
+    DONE = 3
+    """It left the queue: it sent everything, ended, or is blocked on its own credit, which
+    MAX_STREAM_DATA lifts."""
+
+
+class _SendQueue:
+    """The streams that may have something to send, by priority, with the meaning of RFC 9218's
+    urgency and incremental parameters: a more urgent stream always sends first, and at one urgency
+    the streams that are not incremental send one at a time, in the order they were given their
+    priority, ahead of the incremental ones, which take turns of `_STREAM_QUANTUM` bytes. A stream
+    is queued while its `ready` is set; one that ended clears it and is dropped when its turn
+    comes."""
+
+    __slots__ = ("_order", "sequential", "shared")
+
+    def __init__(self) -> None:
+        self.sequential: list[list[_StreamState]] = [[] for _ in range(_URGENCIES)]
+        """Per urgency, the non-incremental streams, by order."""
+        self.shared: list[deque[_StreamState]] = [deque() for _ in range(_URGENCIES)]
+        """Per urgency, the incremental streams, in turn order."""
+        self._order = 0
+
+    def push(self, state: _StreamState) -> None:
+        """Queues the stream by its priority, unless it is queued."""
+        if state.ready:
+            return
+        state.ready = True
+        if state.incremental:
+            self.shared[state.urgency].append(state)
+        else:
+            level = self.sequential[state.urgency]
+            index = len(level)
+            while index > 0 and level[index - 1].order > state.order:
+                index -= 1
+            level.insert(index, state)
+
+    def prioritize(self, state: _StreamState, priority: RpcPriority) -> None:
+        """Gives a stream that is not queued its call's priority."""
+        state.urgency = min(priority.urgency, _URGENCIES - 1)
+        state.incremental = priority.incremental
+        if not priority.incremental:
+            self._order += 1
+            state.order = self._order
+
+    def queued(self) -> Iterator[_StreamState]:
+        """The streams queued, most urgent first."""
+        for urgency in range(_URGENCIES):
+            yield from self.sequential[urgency]
+            yield from self.shared[urgency]
+
+    def clear(self) -> None:
+        for level in self.sequential:
+            level.clear()
+        for turns in self.shared:
+            turns.clear()
 
 
 class QMuxSession:
@@ -456,7 +537,7 @@ class QMuxSession:
         self._send_max_data = False
         self._stream_credit: set[int] = set()
         self._control: list[bytes] = [parameters.encode()]
-        self._ready: dict[int, _StreamState] = {}
+        self._queue = _SendQueue()
         self._blocked: set[_StreamState] = set()
         self._ping_received: int | None = None
         self._send_ping_reply = False
@@ -551,8 +632,9 @@ class QMuxSession:
 
     # Streams
 
-    async def open_stream(self, max_frame_size: int) -> Stream:
-        """Opens a bidirectional stream, waiting for the peer's stream limit."""
+    async def open_stream(self, max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
+        """Opens a bidirectional stream, waiting for the peer's stream limit. The stream sends by
+        `priority`, its call's, or as urgency 3, incremental, without one."""
         while True:
             if self.error is not None:
                 raise self.error
@@ -570,11 +652,14 @@ class QMuxSession:
         peer = self.peer
         assert peer is not None
         stream = Stream(self, stream_id, max_frame_size)
-        self._states[stream_id] = _StreamState(
+        state = _StreamState(
             stream,
             send_max=peer.initial_max_stream_data_bidi_remote,
             recv_max=self.local.initial_max_stream_data_bidi_local,
         )
+        if priority is not None:
+            self._queue.prioritize(state, priority)
+        self._states[stream_id] = state
         return stream
 
     def _local_stream(self, stream_id: int) -> bool:
@@ -629,7 +714,8 @@ class QMuxSession:
         stream_id = state.stream.id
         if self._states.pop(stream_id, None) is None:
             return
-        self._ready.pop(stream_id, None)
+        # The queue drops it when its turn comes.
+        state.ready = False
         self._blocked.discard(state)
         self._stream_credit.discard(stream_id)
         if not self._local_stream(stream_id):
@@ -646,9 +732,7 @@ class QMuxSession:
         state.pending += data
         if end:
             state.fin_requested = True
-        if not state.ready:
-            state.ready = True
-            self._ready[stream.id] = state
+        self._queue.push(state)
         self._wake.set()
         if len(state.pending) <= _SEND_LOW_WATER:
             return True
@@ -691,8 +775,8 @@ class QMuxSession:
             return
         state.reset_sent = True
         state.pending = bytearray()
+        # The queue drops it when its turn comes.
         state.ready = False
-        self._ready.pop(state.stream.id, None)
         self._blocked.discard(state)
         self._control.append(reset_stream_frame(state.stream.id, code, state.sent))
         self._wake.set()
@@ -793,9 +877,7 @@ class QMuxSession:
             if state is not None and frame.maximum > state.send_max:
                 state.send_max = frame.maximum
                 if state.pending or (state.fin_requested and not state.fin_sent):
-                    if not state.ready:
-                        state.ready = True
-                        self._ready[frame.stream_id] = state
+                    self._queue.push(state)
                     self._wake.set()
         elif frame_type == MAX_DATA:
             if frame.maximum > self._conn_send_max:
@@ -1024,50 +1106,94 @@ class QMuxSession:
         return bytes(out) if out else None
 
     def _append_stream_data(self, out: bytearray, limit: int) -> None:
-        """Appends STREAM frames of the streams with data, a quantum each in turn, until the
-        record is full or credit runs out."""
-        again: list[_StreamState] = []
-        progress = False
-        for stream_id, state in list(self._ready.items()):
-            room = limit - len(out) - 32
-            if room <= 0:
+        """Appends STREAM frames of the queued streams by priority (see `_SendQueue`) until the
+        record is full or none may send more: per urgency, the non-incremental streams one at a
+        time, each as much as it may, then the incremental ones in turns of `_STREAM_QUANTUM`."""
+        start = len(out)
+        queue = self._queue
+        for urgency in range(_URGENCIES):
+            if self._append_sequential(out, limit, queue.sequential[urgency]):
                 break
-            del self._ready[stream_id]
-            if state.send_done:
-                state.ready = False
-                continue
-            credit = min(state.send_max - state.sent, self._conn_send_max - self._conn_sent)
-            size = max(0, min(len(state.pending), credit, _STREAM_QUANTUM, room))
-            fin = state.fin_requested and size == len(state.pending)
-            if size == 0 and not fin:
-                if state.pending and state.sent < state.send_max:
-                    # Blocked on the connection limit, which MAX_DATA lifts.
-                    again.append(state)
-                else:
-                    # Nothing to send, or blocked on the stream limit, which MAX_STREAM_DATA lifts.
-                    state.ready = False
-                continue
-            out += stream_frame(stream_id, state.sent, memoryview(state.pending)[:size], fin)
-            progress = True
-            del state.pending[:size]
-            state.sent += size
-            self._conn_sent += size
-            if fin:
-                state.fin_sent = True
-                state.ready = False
-                self._maybe_forget(state)
-            elif state.pending or state.fin_requested:
-                again.append(state)
-            else:
-                state.ready = False
-        for state in again:
-            if state.ready:
-                self._ready[state.stream.id] = state
-        # Another turn for what is left, but only after progress: a stream blocked on the
+            if self._append_shared(out, limit, queue.shared[urgency]):
+                break
+        # Another record for what is left, but only after progress: a stream blocked on the
         # connection's credit waits for MAX_DATA, which wakes the writer. Waking it anyway would
         # spin without yielding, starving the reader that would receive that MAX_DATA.
-        if progress and any(state.pending for state in again):
+        if len(out) > start and any(state.pending for state in queue.queued()):
             self._wake.set()
+
+    def _append_sequential(self, out: bytearray, limit: int, level: list[_StreamState]) -> bool:
+        """Sends the non-incremental streams of one urgency, one at a time, each as much as it may
+        before the next. Returns whether the record is full."""
+        kept: list[_StreamState] = []
+        for index, state in enumerate(level):
+            turn = _Turn.MORE
+            while turn is _Turn.MORE:
+                turn = self._send_turn(out, limit, state, limit)
+            if turn is _Turn.NO_ROOM:
+                level[:] = kept + level[index:]
+                return True
+            if turn is _Turn.BLOCKED:
+                kept.append(state)
+        level[:] = kept
+        return False
+
+    def _append_shared(self, out: bytearray, limit: int, turns: deque[_StreamState]) -> bool:
+        """Sends the incremental streams of one urgency in turns of `_STREAM_QUANTUM`, taking
+        turns until the record is full or none of them may send more. Streams that took their
+        turn go after those whose turn has not come. Returns whether the record is full."""
+        while turns:
+            again: list[_StreamState] = []
+            kept: list[_StreamState] = []
+            while turns:
+                state = turns[0]
+                turn = self._send_turn(out, limit, state, _STREAM_QUANTUM)
+                if turn is _Turn.NO_ROOM:
+                    turns.extendleft(reversed(kept))
+                    turns.extend(again)
+                    return True
+                turns.popleft()
+                if turn is _Turn.MORE:
+                    again.append(state)
+                elif turn is _Turn.BLOCKED:
+                    kept.append(state)
+            turns.extend(kept)
+            turns.extend(again)
+            if not again:
+                break
+        return False
+
+    def _send_turn(self, out: bytearray, limit: int, state: _StreamState, quantum: int) -> _Turn:
+        """Appends one STREAM frame of at most `quantum` bytes of the stream, or its FIN."""
+        room = limit - len(out) - 32
+        if room <= 0:
+            return _Turn.NO_ROOM
+        if not state.ready or state.send_done:
+            # Ended, reset or forgotten while queued.
+            state.ready = False
+            return _Turn.DONE
+        credit = min(state.send_max - state.sent, self._conn_send_max - self._conn_sent)
+        size = max(0, min(len(state.pending), credit, quantum, room))
+        fin = state.fin_requested and size == len(state.pending)
+        if size == 0 and not fin:
+            if state.pending and state.sent < state.send_max:
+                return _Turn.BLOCKED
+            # Nothing to send, or blocked on the stream limit, which MAX_STREAM_DATA lifts.
+            state.ready = False
+            return _Turn.DONE
+        out += stream_frame(state.stream.id, state.sent, memoryview(state.pending)[:size], fin)
+        del state.pending[:size]
+        state.sent += size
+        self._conn_sent += size
+        if fin:
+            state.fin_sent = True
+            state.ready = False
+            self._maybe_forget(state)
+            return _Turn.DONE
+        if state.pending or state.fin_requested:
+            return _Turn.MORE
+        state.ready = False
+        return _Turn.DONE
 
     # Idle timeout
 
@@ -1160,7 +1286,7 @@ class QMuxSession:
             self._timer = None
         states = list(self._states.values())
         self._states.clear()
-        self._ready.clear()
+        self._queue.clear()
         self._blocked.clear()
         self._wake_openers()
         for state in states:

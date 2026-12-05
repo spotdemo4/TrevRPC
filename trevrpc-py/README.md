@@ -69,7 +69,8 @@ async with trevrpc.Channel("example.com:443") as channel:
 
 Every method takes the call options as keyword arguments: `timeout` (seconds), `metadata`,
 `max_frame_size` (at most the channel's, 4 MiB by default; a larger value raises
-`INVALID_ARGUMENT`), and the `on_response_headers` and `on_response_metadata` callbacks. A call that
+`INVALID_ARGUMENT`), `priority` (a `trevrpc.Priority`, over the method's default), and the
+`on_response_headers` and `on_response_metadata` callbacks. A call that
 does not end with an OK status raises `trevrpc.TrevRpcError`, which carries the status's code,
 message, trailing metadata and details (`retry_delay`, `find_details()`).
 

@@ -23,6 +23,7 @@ import zip.trev.trevrpc.DEFAULT_STREAM_COMPRESSION_MEMORY
 import zip.trev.trevrpc.FrameDecoder
 import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.Metadata
+import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.RpcClientStream
@@ -99,7 +100,11 @@ internal data class ResponseHeaders(
 )
 
 internal interface DuplexStreamFactory {
-    fun open(callback: DuplexCallback): DuplexStream
+    /** Opens a request stream of a call of [priority], or of no priority. */
+    fun open(
+        callback: DuplexCallback,
+        priority: Priority?,
+    ): DuplexStream
 }
 
 internal interface DuplexStream {
@@ -357,7 +362,7 @@ internal class Http3Exchange(
     ) {
         val opened =
             try {
-                providerInvocations.invoke { factory.open(this) }
+                providerInvocations.invoke { factory.open(this, request.priority) }
             } catch (error: Throwable) {
                 settleLogical(error, requestNativeCancel = false)
                 lease.nativeDone()

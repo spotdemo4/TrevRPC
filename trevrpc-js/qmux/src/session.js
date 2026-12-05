@@ -28,6 +28,7 @@ import {
   decodeTransportParameters,
   writeTransportParameters,
 } from "./params.js";
+import { SendScheduler } from "./scheduler.js";
 import { varintLength } from "./varint.js";
 
 /** The transport parameters a session advertises unless `options.parameters` overrides them. */
@@ -51,6 +52,8 @@ const DefaultMaxSendRecordSize = 64 * 1024;
 const DatagramQueueLength = 128;
 /** Room a STREAM or DATAGRAM frame header takes at most in a record. */
 const FrameHeaderRoom = 32;
+/** The most bytes a stream sends in one turn, while others of its send order wait. */
+const StreamQuantum = 16 * 1024;
 
 const Bidi = 0;
 const Uni = 1;
@@ -84,6 +87,13 @@ function toBytes(chunk) {
     return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
   }
   return new Uint8Array(chunk);
+}
+
+/** Throws a TypeError for a send order that is not a finite number. */
+function checkSendOrder(sendOrder) {
+  if (typeof sendOrder !== "number" || !Number.isFinite(sendOrder)) {
+    throw new TypeError(`sendOrder must be a finite number, not ${String(sendOrder)}`);
+  }
 }
 
 /** A QMux session over one WebSocket, as a client that dials a URL or over an accepted socket. */
@@ -125,6 +135,11 @@ export class QMuxSession {
   #connConsumed = 0;
   #pending = new FrameWriter();
   #flushScheduled = false;
+  /** The streams with a write to send, by send order, and whether a drain is due. */
+  #scheduler = new SendScheduler();
+  #drainScheduled = false;
+  /** The timer of a drain that waits for the WebSocket to buffer less. */
+  #drainTimer;
   #waiters = new Set();
   /** The highest QX_PING request sequence received, -1 before the first: a peer may start at 0. */
   #pingReceived = -1;
@@ -247,6 +262,9 @@ export class QMuxSession {
   /**
    * Opens a bidirectional stream. It waits for the peer's stream limit unless
    * `options.waitUntilAvailable` is false, which fails at once with a QuotaExceededError.
+   * `options.sendOrder` (default 0) orders its data against the other streams', as in
+   * WebTransport: a stream with a higher send order sends first, and streams of one send order take
+   * turns. `writable.sendOrder` reads and changes it.
    */
   async createBidirectionalStream(options) {
     const stream = await this.#openLocal(Bidi, options);
@@ -287,7 +305,12 @@ export class QMuxSession {
         writeResetStream(this.#pending, stream.id, code, stream.sendOffset);
         this.#scheduleFlush();
       },
-      sendCredit: (stream) => this.#sendCredit(stream),
+      enqueue: (stream, write) => this.#enqueue(stream, write),
+      dropQueued: (stream) => this.#scheduler.remove(stream),
+      reorder: (stream, sendOrder) => {
+        this.#scheduler.reorder(stream, sendOrder);
+        this.#scheduleDrain();
+      },
       sendStream: (stream, data, fin) => this.#sendStream(stream, data, fin),
       completed: (stream) => this.#completed(stream),
       wakeSenders: () => this.#wake(),
@@ -298,7 +321,8 @@ export class QMuxSession {
     };
   }
 
-  async #openLocal(dir, { waitUntilAvailable = true } = {}) {
+  async #openLocal(dir, { waitUntilAvailable = true, sendOrder = 0 } = {}) {
+    checkSendOrder(sendOrder);
     await this.ready;
     for (;;) {
       if (this.#closedError) {
@@ -321,6 +345,7 @@ export class QMuxSession {
           : this.#peer.initialMaxStreamDataUni,
       recvWindow: dir === Bidi ? this.#params.initialMaxStreamDataBidiLocal : null,
       remote: false,
+      sendOrder,
     });
     this.#streams.set(id, stream);
     return stream;
@@ -337,6 +362,7 @@ export class QMuxSession {
           ? this.#params.initialMaxStreamDataBidiRemote
           : this.#params.initialMaxStreamDataUni,
       remote: true,
+      sendOrder: 0,
     });
     this.#streams.set(id, stream);
     if (this.#incoming[dir].refused) {
@@ -620,27 +646,69 @@ export class QMuxSession {
     }
   }
 
-  /** Bytes `stream` may send now, waiting for flow control credit and socket buffer space. */
-  async #sendCredit(stream) {
-    for (;;) {
-      if (stream.writeError) {
-        throw stream.writeError;
+  /**
+   * Queues `write`, the one write a stream has in flight, as `{ data, resolve, reject }`. It is
+   * sent in the stream's turns, by send order, as flow control credit allows and while the
+   * WebSocket buffers at most the send buffer limit, and resolved once all of it is framed.
+   */
+  #enqueue(stream, write) {
+    stream.pendingWrite = write;
+    this.#scheduler.add(stream);
+    this.#scheduleDrain();
+  }
+
+  /**
+   * Frames queued writes until no stream may send or the WebSocket buffers more than the send
+   * buffer limit. Each turn sends from one stream, the first of the highest send order with
+   * credit: a quantum while others of its send order are queued, after which it goes after them.
+   */
+  #drain() {
+    while (!this.#closedError && !this.#scheduler.empty) {
+      if (this.#ws.bufferedAmount > this.#sendBufferLimit) {
+        this.#drainTimer ??= setTimeout(() => {
+          this.#drainTimer = undefined;
+          this.#drain();
+        }, SendBufferPollMs);
+        return;
       }
-      if (this.#closedError) {
-        throw this.#closedError;
+      const stream = this.#scheduler.next((candidate) => this.#credit(candidate) > 0);
+      if (stream === undefined) {
+        // Blocked on flow control: MAX_DATA or MAX_STREAM_DATA drains again.
+        return;
       }
-      const credit = Math.min(
-        stream.sendMax - stream.sendOffset,
-        this.#connSendMax - this.#connSent,
+      const write = stream.pendingWrite;
+      // A stream alone at its send order has nothing to take turns with, so its turn is as long
+      // as credit and the record allow.
+      const size = Math.min(
+        write.data.length,
+        this.#credit(stream),
+        this.#scheduler.shared(stream) ? StreamQuantum : Infinity,
+        this.#recordLimit() - FrameHeaderRoom,
       );
-      if (credit > 0 && this.#ws.bufferedAmount <= this.#sendBufferLimit) {
-        return Math.min(credit, this.#recordLimit() - FrameHeaderRoom);
-      }
-      if (credit > 0) {
-        await new Promise((resolve) => setTimeout(resolve, SendBufferPollMs));
+      this.#sendStream(stream, write.data.subarray(0, size), false);
+      write.data = write.data.subarray(size);
+      if (write.data.length === 0) {
+        stream.pendingWrite = null;
+        this.#scheduler.remove(stream);
+        write.resolve();
       } else {
-        await this.#wait();
+        this.#scheduler.rotate(stream);
       }
+    }
+  }
+
+  /** The stream data `stream` may send now, by its own and the connection's flow control. */
+  #credit(stream) {
+    return Math.min(stream.sendMax - stream.sendOffset, this.#connSendMax - this.#connSent);
+  }
+
+  #scheduleDrain() {
+    if (!this.#drainScheduled) {
+      this.#drainScheduled = true;
+      queueMicrotask(() => {
+        this.#drainScheduled = false;
+        this.#drain();
+      });
     }
   }
 
@@ -710,6 +778,9 @@ export class QMuxSession {
   }
 
   #wake() {
+    if (!this.#scheduler.empty) {
+      this.#scheduleDrain();
+    }
     if (this.#waiters.size === 0) {
       return;
     }
@@ -751,6 +822,7 @@ export class QMuxSession {
     clearInterval(this.#idleTimer);
     clearInterval(this.#keepAliveTimer);
     clearTimeout(this.#handshakeTimer);
+    clearTimeout(this.#drainTimer);
     for (const stream of this.#streams.values()) {
       stream.onSessionClosed(error);
     }
@@ -911,6 +983,10 @@ class QMuxStream {
   sendMax = 0;
   recvMax = 0;
   writeError = null;
+  /** The send order, where the session's scheduler queued the stream, and the queued write. */
+  sendOrder;
+  scheduled = undefined;
+  pendingWrite = null;
 
   #link;
   #recvWindow = 0;
@@ -926,9 +1002,10 @@ class QMuxStream {
   #writeController;
   #released = false;
 
-  constructor(link, id, { sendMax, recvWindow, remote }) {
+  constructor(link, id, { sendMax, recvWindow, remote, sendOrder }) {
     this.id = id;
     this.remote = remote;
+    this.sendOrder = sendOrder;
     this.#link = link;
     if (recvWindow === null) {
       // Send-only: the receive side is complete from the start.
@@ -972,6 +1049,14 @@ class QMuxStream {
         },
         write: (chunk) => this.#write(chunk),
         close: () => this.#endSend(SendState.DataSent),
+      });
+      // As WebTransportSendStream's: changing it reorders the data not sent yet.
+      Object.defineProperty(this.writable, "sendOrder", {
+        get: () => this.sendOrder,
+        set: (sendOrder) => {
+          checkSendOrder(sendOrder);
+          this.#link.reorder(this, sendOrder);
+        },
       });
     }
   }
@@ -1133,26 +1218,29 @@ class QMuxStream {
     this.#maybeComplete();
   }
 
-  async #write(chunk) {
-    let data = toBytes(chunk);
-    while (data.length > 0) {
-      const allowed = await this.#link.sendCredit(this);
-      // The stream may have been reset or the session closed while this write resumed; STREAM
-      // data must not follow a RESET_STREAM, whose final size ends the stream.
-      if (this.#sendState !== SendState.Send) {
-        throw this.writeError;
-      }
-      const piece = data.subarray(0, allowed);
-      this.#link.sendStream(this, piece, false);
-      data = data.subarray(piece.length);
+  /**
+   * Queues the chunk with the session, which frames it in the stream's turns. A reset or the
+   * session's end drops what is not framed yet and fails the write, so STREAM data never follows a
+   * RESET_STREAM, whose final size ends the stream.
+   */
+  #write(chunk) {
+    const data = toBytes(chunk);
+    if (this.#sendState !== SendState.Send) {
+      return Promise.reject(this.writeError);
     }
+    if (data.length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      this.#link.enqueue(this, { data, resolve, reject });
+    });
   }
 
   /**
    * The one transition out of `Send`, to `DataSent` (queue the FIN), `ResetSent` (queue
    * RESET_STREAM with `code`) or `SessionClosed`. The failing states record `error` as the write
-   * error and wake writes parked in sendCredit, which see it and fail. Returns false when the send
-   * side had already ended.
+   * error, drop the write queued with the session and fail it. Returns false when the send side
+   * had already ended.
    */
   #endSend(next, error = null, code = 0) {
     if (this.#sendState !== SendState.Send) {
@@ -1163,9 +1251,13 @@ class QMuxStream {
       this.#link.sendStream(this, new Uint8Array(0), true);
     } else {
       this.writeError ??= error;
+      const write = this.pendingWrite;
+      this.pendingWrite = null;
+      this.#link.dropQueued(this);
       if (next === SendState.ResetSent) {
         this.#link.resetStream(this, code);
       }
+      write?.reject(this.writeError);
       this.#link.wakeSenders();
     }
     this.#maybeComplete();

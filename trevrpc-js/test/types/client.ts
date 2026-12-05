@@ -113,6 +113,11 @@ const unary: EchoResponse = await echo.unary({ message: "hi", failCode: Code.Not
 unary.message satisfies string;
 unary.$typeName satisfies "trevrpc.interop.v1.EchoResponse";
 await echo.unary(create(EchoRequestSchema, { message: "hi" }));
+// A call's priority: urgency and incremental, each optional.
+await echo.unary({ message: "hi" }, { priority: { urgency: 6 } });
+await echo.unary({ message: "hi" }, { priority: { urgency: 0, incremental: true } });
+// @ts-expect-error A priority's urgency is a number.
+await echo.unary({ message: "hi" }, { priority: { urgency: "high" } });
 await echo.unary(
   { message: "hi" },
   {

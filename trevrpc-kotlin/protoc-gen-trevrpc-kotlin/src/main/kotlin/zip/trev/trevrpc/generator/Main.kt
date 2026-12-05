@@ -1,5 +1,6 @@
 package zip.trev.trevrpc.generator
 
+import com.google.protobuf.ByteString
 import com.google.protobuf.DescriptorProtos.DescriptorProto
 import com.google.protobuf.DescriptorProtos.EnumDescriptorProto
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto
@@ -23,8 +24,15 @@ private const val HEX_DIGITS = "0123456789abcdef"
 /** Extension number of `(trevrpc.method)` on `google.protobuf.MethodOptions`, from trevrpc/options.proto. */
 private const val METHOD_OPTION_FIELD = 58247
 private const val COMPRESSION_FIELD = 5
+private const val PRIORITY_FIELD = 6
 private const val REQUEST_DELIVERY_FIELD = 7
 private const val RESPONSE_DELIVERY_FIELD = 8
+
+/** `trevrpc.Priority` fields, and its urgency when it sets none. */
+private const val PRIORITY_URGENCY_FIELD = 1
+private const val PRIORITY_INCREMENTAL_FIELD = 2
+private const val DEFAULT_URGENCY = 3L
+private const val MAX_URGENCY = 7L
 
 /** `trevrpc.Compression` values; `COMPRESSION_UNSPECIFIED` is 0. */
 private const val COMPRESSION_MESSAGE = 1L
@@ -642,6 +650,11 @@ private fun describeMethod(
     if (compressStream && !descriptor.clientStreaming && !descriptor.serverStreaming) {
         throw GeneratorException("$serviceName.${descriptor.name}: COMPRESSION_STREAM requires a streaming method")
     }
+    options.priority?.let { priority ->
+        if (priority.urgency > MAX_URGENCY) {
+            throw GeneratorException("$serviceName.${descriptor.name}: priority urgency ${priority.urgency} is above $MAX_URGENCY")
+        }
+    }
     val input = types.resolve(file, descriptor.inputType)
     val output = types.resolve(file, descriptor.outputType)
     // Stream compression leaves out directions that are droppable or unreliable (their messages are
@@ -685,13 +698,14 @@ private enum class Delivery(
 }
 
 /**
- * The `(trevrpc.method)` option of a method: how its streamed directions are delivered, and its
- * `trevrpc.Compression` value.
+ * The `(trevrpc.method)` option of a method: how its streamed directions are delivered, its
+ * `trevrpc.Compression` value, and its default priority, if it sets one.
  */
 private data class TrevRpcMethodOptions(
     val requestDelivery: Delivery = Delivery.RELIABLE,
     val responseDelivery: Delivery = Delivery.RELIABLE,
     val compression: Long = 0,
+    val priority: MethodPriority? = null,
 ) {
     val anyDelivery: Boolean
         get() = requestDelivery != Delivery.RELIABLE || responseDelivery != Delivery.RELIABLE
@@ -701,7 +715,7 @@ private data class TrevRpcMethodOptions(
  * Reads `(trevrpc.method)` from the unknown fields of `MethodOptions`: the generator's descriptors
  * carry no extension registry, so protoc's extension bytes stay as raw fields, and decoding the
  * fields by hand avoids shipping generated option classes. Repeated occurrences merge, as protobuf
- * message fields do: the last value of each field wins.
+ * message fields do: the last value of each field wins, and priorities merge field by field.
  */
 private fun readMethodOptions(descriptor: MethodDescriptorProto): TrevRpcMethodOptions {
     val field = descriptor.options.unknownFields.getField(METHOD_OPTION_FIELD)
@@ -728,9 +742,43 @@ private fun readMethodOptions(descriptor: MethodDescriptorProto): TrevRpcMethodO
                         .lastOrNull()
                         ?.let(Delivery::fromValue) ?: result.responseDelivery,
                 compression = fields.getField(COMPRESSION_FIELD).varintList.lastOrNull() ?: result.compression,
+                priority =
+                    fields.getField(PRIORITY_FIELD).lengthDelimitedList.fold(result.priority) { previous, priority ->
+                        readPriority(descriptor, priority, previous)
+                    },
             )
     }
     return result
+}
+
+/** A method's `trevrpc.Priority`, its urgency 3 when it sets none. */
+private data class MethodPriority(
+    val urgency: Long,
+    val incremental: Boolean,
+)
+
+/** A `trevrpc.Priority` message, merged over [previous] as protobuf merges a repeated message field. */
+private fun readPriority(
+    descriptor: MethodDescriptorProto,
+    encoded: ByteString,
+    previous: MethodPriority?,
+): MethodPriority {
+    val fields =
+        try {
+            UnknownFieldSet.parseFrom(encoded)
+        } catch (error: InvalidProtocolBufferException) {
+            throw GeneratorException("${descriptor.name}: malformed (trevrpc.method) priority: ${error.message}")
+        }
+    val base = previous ?: MethodPriority(DEFAULT_URGENCY, false)
+    return MethodPriority(
+        urgency = fields.getField(PRIORITY_URGENCY_FIELD).varintList.lastOrNull() ?: base.urgency,
+        incremental =
+            fields
+                .getField(PRIORITY_INCREMENTAL_FIELD)
+                .varintList
+                .lastOrNull()
+                ?.let { it != 0L } ?: base.incremental,
+    )
 }
 
 private fun StringBuilder.generateService(
@@ -775,26 +823,31 @@ private fun StringBuilder.generateClientMethod(
     val outputCodec = checkNotNull(codecNames[method.output.protoName])
     val input = method.input.kotlinType
     val output = method.output.kotlinType
+    // The schema's priority applies under the client's defaults and the call's options.
+    val defaults =
+        method.options.priority?.let {
+            "defaultCallOptions.withDefaultPriority($runtime.Priority(urgency = ${it.urgency}, incremental = ${it.incremental}))"
+        } ?: "defaultCallOptions"
     val (signature, call) =
         when {
             method.clientStreaming && method.serverStreaming -> {
                 "public fun ${method.kotlinName}(\n        requests: Flow<$input>," to
-                    "): Flow<$output> =\n        client.bidirectionalStreaming($pathConstant, requests, $inputCodec, $outputCodec, defaultCallOptions.options())"
+                    "): Flow<$output> =\n        client.bidirectionalStreaming($pathConstant, requests, $inputCodec, $outputCodec, $defaults.options())"
             }
 
             method.clientStreaming -> {
                 "public suspend fun ${method.kotlinName}(\n        requests: Flow<$input>," to
-                    "): $output =\n        client.clientStreaming($pathConstant, requests, $inputCodec, $outputCodec, defaultCallOptions.options())"
+                    "): $output =\n        client.clientStreaming($pathConstant, requests, $inputCodec, $outputCodec, $defaults.options())"
             }
 
             method.serverStreaming -> {
                 "public fun ${method.kotlinName}(\n        request: $input," to
-                    "): Flow<$output> =\n        client.serverStreaming($pathConstant, request, $inputCodec, $outputCodec, defaultCallOptions.options())"
+                    "): Flow<$output> =\n        client.serverStreaming($pathConstant, request, $inputCodec, $outputCodec, $defaults.options())"
             }
 
             else -> {
                 "public suspend fun ${method.kotlinName}(\n        request: $input," to
-                    "): $output =\n        client.unary($pathConstant, request, $inputCodec, $outputCodec, defaultCallOptions.options())"
+                    "): $output =\n        client.unary($pathConstant, request, $inputCodec, $outputCodec, $defaults.options())"
             }
         }
     val compressStream = directions(method.compressRequests, method.compressResponses)

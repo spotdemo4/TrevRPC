@@ -503,3 +503,63 @@ test("a datagram after the readable was cancelled is dropped, and the rest of it
   assert.equal(session.stage, "ready");
   session.close();
 });
+
+test("streams send by send order, and streams of one send order take turns", async () => {
+  const peer = silentPeer();
+  const session = await openScripted(peer);
+  const [socket] = peer.sockets;
+  const opened = [];
+  for (const sendOrder of [5, 5, 0, -3]) {
+    opened.push(await session.createBidirectionalStream({ sendOrder }));
+  }
+  // Written together, before the session frames any of them; 40,000 bytes are three turns.
+  const data = new Uint8Array(40_000);
+  const writes = opened.map(async ({ writable }) => {
+    const writer = writable.getWriter();
+    await writer.write(data);
+    await writer.close();
+  });
+  await Promise.all(writes);
+  const senders = [];
+  for (const frame of socket.received) {
+    if (frame.data !== undefined && frame.data.length > 0 && senders.at(-1) !== frame.streamId) {
+      senders.push(frame.streamId);
+    }
+  }
+  assert.deepEqual(senders, [0, 4, 0, 4, 0, 4, 8, 12]);
+  // Streams taking turns send 16 KiB a turn; a stream alone at its send order sends as much as
+  // the record holds.
+  const largest = (id) =>
+    Math.max(
+      ...socket.received
+        .filter((frame) => frame.streamId === id && frame.data !== undefined)
+        .map((frame) => frame.data.length),
+    );
+  assert.equal(largest(0), 16 * 1024);
+  assert.equal(largest(8), data.length);
+  session.close();
+});
+
+test("writable.sendOrder reorders the data not sent yet", async () => {
+  const peer = silentPeer();
+  const session = await openScripted(peer);
+  const [socket] = peer.sockets;
+  const first = await session.createBidirectionalStream();
+  const second = await session.createBidirectionalStream({ sendOrder: 0 });
+  assert.equal(second.writable.sendOrder, 0);
+  const firstWriter = first.writable.getWriter();
+  const secondWriter = second.writable.getWriter();
+  const written = [firstWriter.write(new Uint8Array(100)), secondWriter.write(new Uint8Array(100))];
+  second.writable.sendOrder = 1;
+  assert.equal(second.writable.sendOrder, 1);
+  await Promise.all(written);
+  const senders = socket.received
+    .filter((frame) => frame.data !== undefined && frame.data.length > 0)
+    .map((frame) => frame.streamId);
+  assert.deepEqual(senders, [4, 0]);
+  assert.throws(() => {
+    second.writable.sendOrder = Number.NaN;
+  }, TypeError);
+  await assert.rejects(session.createBidirectionalStream({ sendOrder: "high" }), TypeError);
+  session.close();
+});

@@ -1,0 +1,25 @@
+// A service whose methods set default priorities, for the runtime's priority tests and the
+// generator's: urgency 6, not incremental; urgency 3 left unset, incremental; none.
+syntax = "proto3";
+
+package prioritized.v1;
+
+import "trevrpc/options.proto";
+
+message Note {
+  string text = 1;
+}
+
+service Prioritized {
+  rpc Background(Note) returns (Note) {
+    option (trevrpc.method) = {
+      priority: {urgency: 6}
+    };
+  }
+  rpc Incremental(stream Note) returns (stream Note) {
+    option (trevrpc.method) = {
+      priority: {incremental: true}
+    };
+  }
+  rpc Unmarked(Note) returns (Note);
+}

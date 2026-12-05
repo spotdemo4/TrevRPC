@@ -22,6 +22,8 @@ from trevrpc._qmux import (
     Parameters,
     QMuxError,
     QMuxSession,
+    _SendQueue,  # pyright: ignore[reportPrivateUsage]
+    _StreamState,  # pyright: ignore[reportPrivateUsage]
     application_close_frame,
     max_data_frame,
     max_stream_data_frame,
@@ -35,6 +37,7 @@ from trevrpc._qmux import (
     transport_close_frame,
 )
 from trevrpc._varint import decode_varint, encode_varint
+from trevrpc._wire import RpcPriority
 
 from .server import WAIT
 
@@ -356,6 +359,40 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         peer.send(max_data_frame(5000))
         self.assertTrue(await asyncio.wait_for(receive(4000), WAIT))
 
+    async def test_streams_send_by_priority(self) -> None:
+        """Writes queued together go out by their streams' priority: the non-incremental stream
+        whole, then the two incremental ones of urgency 3 in turns of 16 KiB, then the least
+        urgent."""
+        session, peer = await self.start(
+            Parameters(
+                initial_max_data=1 << 20,
+                initial_max_stream_data_bidi_remote=1 << 20,
+                initial_max_streams_bidi=4,
+                max_record_size=RECORD_SIZE,
+            )
+        )
+        background = await session.open_stream(1000, RpcPriority(6, True))
+        first = await session.open_stream(1000)
+        second = await session.open_stream(1000)
+        urgent = await session.open_stream(1000, RpcPriority(3, False))
+        # Each write returns without yielding, so all four are queued before the writer runs;
+        # 40,000 bytes are three turns of an incremental stream.
+        for stream in (background, first, second, urgent):
+            await stream.write(b"x" * 40_000, end=True)
+
+        async def senders() -> list[int]:
+            order: list[int] = []
+            fins = 0
+            while fins < 4:
+                for frame_type, frame in await peer.receive():
+                    if 0x08 <= frame_type <= 0x0F:
+                        if frame.data and order[-1:] != [frame.stream_id]:
+                            order.append(frame.stream_id)
+                        fins += frame.fin
+            return order
+
+        self.assertEqual(await asyncio.wait_for(senders(), WAIT), [12, 4, 8, 4, 8, 4, 8, 0])
+
     async def test_close_aborts_a_writer_the_peer_holds_up(self) -> None:
         """A peer that stops reading holds the writer in drain(): close() still ends the
         connection, after its grace period."""
@@ -424,6 +461,40 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TrevRpcError) as caught:
             await session.open_stream(1000)
         self.assertEqual(caught.exception.code, Code.CANCELLED)
+
+
+class SendQueueTest(unittest.TestCase):
+    """The order `_SendQueue` keeps streams in."""
+
+    @staticmethod
+    def state(stream_id: int) -> _StreamState:
+        return _StreamState(mock.Mock(id=stream_id), send_max=0, recv_max=0)
+
+    def test_streams_queue_by_urgency_and_order(self) -> None:
+        queue = _SendQueue()
+        low = self.state(0)
+        default = self.state(4)
+        first = self.state(8)
+        second = self.state(12)
+        queue.prioritize(low, RpcPriority(7, True))
+        queue.prioritize(second, RpcPriority(3, False))
+        queue.prioritize(first, RpcPriority(3, False))
+        # Pushed out of order: non-incremental streams still go by the order they were given
+        # their priority, and every stream is queued once however often it is pushed.
+        for state in (low, first, default, second, default):
+            queue.push(state)
+        self.assertEqual([state.stream.id for state in queue.queued()], [12, 8, 4, 0])
+        self.assertTrue(all(state.ready for state in (low, default, first, second)))
+        queue.prioritize(self.state(16), RpcPriority(9, False))
+        self.assertEqual(queue.sequential[7], [])
+        queue.clear()
+        self.assertEqual(list(queue.queued()), [])
+
+    def test_urgencies_above_seven_count_as_seven(self) -> None:
+        queue = _SendQueue()
+        state = self.state(0)
+        queue.prioritize(state, RpcPriority(12, True))
+        self.assertEqual((state.urgency, state.incremental), (7, True))
 
 
 if __name__ == "__main__":

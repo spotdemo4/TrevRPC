@@ -17,6 +17,7 @@ import {
   encodeRequestFrame,
 } from "./framing.js";
 import { normalizeMetadata, validateMetadata } from "./metadata.js";
+import { checkPriority, sendOrder } from "./priority.js";
 import {
   Code,
   TrevRpcError,
@@ -232,10 +233,16 @@ export class Call {
    * the call send request messages as datagrams, `receive` makes it accept response datagrams.
    * `rpc.compressStream` is `{ requests, responses }`, the directions the call may
    * stream-compress when the transport has compression, and `rpc.compress` the same for
-   * compression without a dictionary.
+   * compression without a dictionary. `rpc.priority` is the method's default priority, which
+   * `options.priority` overrides: the REQUEST carries it, and the call's stream takes it as its
+   * `sendOrder`, which a replay keeps, so the call keeps its place among the calls of its urgency.
    */
   static async open(transport, request, message, options, rpc = {}) {
-    const fields = { ...request, metadata: options.metadata, ...timeoutField(options) };
+    const priority = checkPriority(options.priority) ?? rpc.priority;
+    const prioritized = priority === undefined ? request : { ...request, priority };
+    const streamOptions =
+      priority === undefined ? undefined : { sendOrder: sendOrder(transport, priority) };
+    const fields = { ...prioritized, metadata: options.metadata, ...timeoutField(options) };
     // The call carries the connection metadata that is current as it starts, like its own
     // metadata, until it ends: a change while its stream opens or before a replay is for later
     // calls.
@@ -251,13 +258,14 @@ export class Call {
     let call;
     try {
       const session = perSession ? {} : undefined;
-      const stream = await openStream(transport, scope.signal, session);
+      const stream = await openStream(transport, scope.signal, session, streamOptions);
       call = new Call(stream, scope, options.maxFrameSize);
       call.#setup = {
         transport,
-        request: { ...request, metadata: options.metadata },
+        request: { ...prioritized, metadata: options.metadata },
         rpc,
         connectionMetadata,
+        streamOptions,
       };
       // Compression settings are read once the stream is open: a Channel waiting for them opens
       // none before they are known.
@@ -411,7 +419,7 @@ export class Call {
   }
 
   async #reopen(bodies) {
-    const { transport, request, rpc } = this.#setup;
+    const { transport, request, rpc, streamOptions } = this.#setup;
     const { deadline } = this.#scope;
     // The old stream's failures belong to the refused call, not to this one.
     const replayed = cancelStreamReason("RPC replayed");
@@ -419,7 +427,7 @@ export class Call {
     this.#writer.abort(replayed).catch(() => {});
     this.#releaseSessionState();
     const session = {};
-    const stream = await openStream(transport, this.signal, session);
+    const stream = await openStream(transport, this.signal, session, streamOptions);
     this.#attach(stream);
     this.#uploadFailure = undefined;
     const timeoutMs =
@@ -861,10 +869,12 @@ export class Call {
  * Opens a bidirectional stream. A call whose setup depends on its session passes `session`, which
  * receives that session's `key` and `datagrams` object, so the compression state and datagram flow
  * belong to the connection that carries the call and not to one a reconnect swapped in later. A
- * stream the browser refuses for want of stream credit is opened again (see StreamRefusalRetryMs).
+ * call with a priority passes `streamOptions` with its `sendOrder`; one without leaves the stream
+ * at the default, which ranks as urgency 3, incremental. A stream the browser refuses for want of
+ * stream credit is opened again (see StreamRefusalRetryMs).
  */
-async function openStream(transport, signal, session) {
-  const stream = await openStreamWhenAvailable(transport, signal, session);
+async function openStream(transport, signal, session, streamOptions) {
+  const stream = await openStreamWhenAvailable(transport, signal, session, streamOptions);
   // The signal may have aborted after the stream opened but before this continuation ran, when
   // nothing is attached to the stream yet to tear it down.
   if (signal.aborted) {
@@ -886,12 +896,12 @@ function discardStream(stream) {
  * up to StreamRefusalRetryMs. Rejects with the abort reason as soon as `signal` aborts, and
  * discards a stream that opens after that.
  */
-async function openStreamWhenAvailable(transport, signal, session) {
+async function openStreamWhenAvailable(transport, signal, session, streamOptions) {
   const giveUpAt = Date.now() + StreamRefusalRetryMs;
   let delay = StreamRefusalFirstDelayMs;
   for (;;) {
     signal.throwIfAborted();
-    const opening = startStream(transport, session);
+    const opening = startStream(transport, session, streamOptions);
     opening.then(
       (stream) => {
         if (signal.aborted) {
@@ -945,22 +955,27 @@ function outgoing(body) {
   return body === undefined ? undefined : encodeMessage(body);
 }
 
-/** Opens a stream as openStream() describes; a transport that throws rejects instead. */
-async function startStream(transport, session) {
+/**
+ * Opens a stream as openStream() describes, with `streamOptions`, WebTransport's
+ * `createBidirectionalStream` options; a transport that throws rejects instead.
+ */
+async function startStream(transport, session, streamOptions) {
   if (session === undefined) {
-    return transport.createBidirectionalStream();
+    return transport.createBidirectionalStream(streamOptions);
   }
   if (typeof transport.createBidirectionalStreamWithSession === "function") {
-    return transport.createBidirectionalStreamWithSession().then(({ stream, session: opened }) => {
-      session.key = opened;
-      session.datagrams = opened.datagrams;
-      return stream;
-    });
+    return transport
+      .createBidirectionalStreamWithSession(streamOptions)
+      .then(({ stream, session: opened }) => {
+        session.key = opened;
+        session.datagrams = opened.datagrams;
+        return stream;
+      });
   }
   // A WebTransport session used directly: the stream opened right now belongs to it.
   session.key = transport;
   session.datagrams = transport.datagrams;
-  return transport.createBidirectionalStream();
+  return transport.createBidirectionalStream(streamOptions);
 }
 
 /** Status errors describe themselves; anything else reaching the call is an internal bug. */

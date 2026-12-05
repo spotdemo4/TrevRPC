@@ -175,8 +175,11 @@ export function fakeTransport(handler, { highWaterMark = 16 } = {}) {
   const failures = [];
   const transport = {
     opened: 0,
-    async createBidirectionalStream() {
+    /** The createBidirectionalStream options of each stream opened, in order. */
+    streamOptions: [],
+    async createBidirectionalStream(options) {
       transport.opened += 1;
+      transport.streamOptions.push(options);
       const strategy = { highWaterMark };
       const requests = new TransformStream({}, strategy, strategy);
       const responses = new TransformStream({}, strategy, strategy);

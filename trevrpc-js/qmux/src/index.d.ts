@@ -137,11 +137,24 @@ export interface QMuxStreamOptions {
    * DOMException named QuotaExceededError when the limit is reached.
    */
   waitUntilAvailable?: boolean;
+  /**
+   * Orders the stream's data against the other streams', as in WebTransport: a stream with a
+   * higher send order sends first, and streams of one send order take turns. Defaults to 0.
+   */
+  sendOrder?: number;
+}
+
+/**
+ * A stream's sending side. `sendOrder` reads and changes its send order (see
+ * `QMuxStreamOptions.sendOrder`), for the data not sent yet, as WebTransportSendStream's does.
+ */
+export interface QMuxSendStream extends WritableStream<Uint8Array | ArrayBufferView | ArrayBuffer> {
+  sendOrder: number;
 }
 
 export interface QMuxBidirectionalStream {
   readonly readable: ReadableStream<Uint8Array>;
-  readonly writable: WritableStream<Uint8Array | ArrayBufferView | ArrayBuffer>;
+  readonly writable: QMuxSendStream;
 }
 
 /** Datagrams (RFC 9221), shaped like WebTransportDatagramDuplexStream. */
@@ -200,9 +213,7 @@ export declare class QMuxSession {
   readonly datagrams: QMuxDatagrams | undefined;
   createBidirectionalStream(options?: QMuxStreamOptions): Promise<QMuxBidirectionalStream>;
   /** Opens a unidirectional stream, which only sends. */
-  createUnidirectionalStream(
-    options?: QMuxStreamOptions,
-  ): Promise<WritableStream<Uint8Array | ArrayBufferView | ArrayBuffer>>;
+  createUnidirectionalStream(options?: QMuxStreamOptions): Promise<QMuxSendStream>;
   /**
    * Closes the session with an application CONNECTION_CLOSE carrying the code and the first 256
    * bytes of the reason.
