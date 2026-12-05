@@ -33,6 +33,7 @@
     charge_messages/2,
     charge/2,
     charged/1,
+    remaining/1,
     charge_message/2,
     feed/2,
     at_boundary/1
@@ -212,6 +213,12 @@ charge(Bytes, #reader{max_bytes = Max, charged = Charged} = Reader) ->
 %% @doc The bytes charged against the cumulative limit so far.
 -spec charged(reader()) -> non_neg_integer().
 charged(#reader{charged = Charged}) -> Charged.
+
+%% @doc The bytes the cumulative limit still allows, or `infinity' without
+%% one.
+-spec remaining(reader()) -> non_neg_integer() | infinity.
+remaining(#reader{max_bytes = infinity}) -> infinity;
+remaining(#reader{max_bytes = Max, charged = Charged}) -> max(0, Max - Charged).
 
 %% @doc Charges `Bytes', the decompressed size of a compressed message,
 %% against the cumulative limit if messages count towards it.

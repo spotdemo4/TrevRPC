@@ -58,6 +58,30 @@ pub fn method(call: Call(request, response)) -> String
 @external(erlang, "trevrpc_call", "datagrams_received")
 pub fn datagrams_received(call: Call(request, response)) -> Int
 
+/// How many of the requests read so far arrived on message streams, which
+/// carry the messages of a `schema.Droppable` direction (and those of a
+/// `schema.Unreliable` one that did not fit a datagram) on native QUIC and
+/// WebTransport.
+@external(erlang, "trevrpc_call", "message_streams_received")
+pub fn message_streams_received(call: Call(request, response)) -> Int
+
+/// Abandons the responses that are still being written on message streams,
+/// which a newer response makes worthless, such as a fresh snapshot of state
+/// or the next video frame: each message stream of the response direction
+/// that has not been written to its end yet is reset (QUIC `RESET_STREAM`,
+/// code 1), so the client drops its message, and does not count towards the
+/// STREAM_COUNT that ends the responses. That is the responses sent while
+/// the connection had no room for another stream, or no stream credit; a
+/// stream the connection took, its FIN included, is not reset, even before
+/// the client acknowledged it, so its message still arrives. It affects only
+/// the responses `send` already put on message streams, never those sent
+/// afterwards, and does nothing where the call has no message streams: on a
+/// method whose responses are not `Droppable` or `Unreliable`, when the
+/// client did not ask for message streams, on transports other than native
+/// QUIC, and on WebTransport.
+@external(erlang, "trevrpc_gleam_ffi", "handler_supersede")
+pub fn supersede(call: Call(request, response)) -> Nil
+
 /// What the call travelled over, such as `transport.Quic` for native QUIC
 /// and `transport.Qmux` for the TCP fallback of a client whose network
 /// blocks UDP.

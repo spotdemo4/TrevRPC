@@ -174,3 +174,26 @@ client_holds_nothing_test() ->
     Flows = ?F:dispatch(datagram(1, [<<"a">>]), 0, ?F:new(client, 0)),
     {Ref, _Credit, _} = reg(1, Flows),
     ?assertEqual([], received(Ref)).
+
+%% A call that reads message streams makes its flow's streams its own, until
+%% it ends them; the others' are stopped.
+message_streams_test() ->
+    Ref = make_ref(),
+    Credit = ?F:credit(),
+    {ok, Flows} = ?F:register(5, self(), Ref, Credit, true, true, ?F:new(server, 8)),
+    ?assertEqual({ok, self(), Ref}, ?F:message_streams(5, Flows)),
+    ?assertEqual(error, ?F:message_streams(6, Flows)),
+    %% They end apart from the datagrams, which are still read.
+    ok = ?F:close_streams(Credit),
+    ?assertEqual(error, ?F:message_streams(5, Flows)),
+    Next = ?F:dispatch(datagram(5, [<<"d">>]), 0, Flows),
+    ?assertEqual([[<<"d">>]], received(Ref)),
+    ?assertEqual(error, ?F:message_streams(5, ?F:release(5, Next))).
+
+a_call_without_message_streams_has_none_test() ->
+    {_Ref, _Credit, Flows} = reg(5, ?F:new(server, 8)),
+    ?assertEqual(error, ?F:message_streams(5, Flows)),
+    {Flow, _Credit2, Allocated} = ?F:allocate(self(), make_ref(), true, true, ?F:new(client, 0)),
+    ?assertMatch({ok, _, _}, ?F:message_streams(Flow, Allocated)),
+    {Other, _, Plain} = ?F:allocate(self(), make_ref(), true, ?F:new(client, 0)),
+    ?assertEqual(error, ?F:message_streams(Other, Plain)).

@@ -14,6 +14,11 @@
 %% The reader also closes the credit once its direction ended, after which
 %% nothing more is sent. Receiving never blocks the owner.
 %%
+%% Message streams ride the flows too: {@link trevrpc_message_streams} routes
+%% the unidirectional streams of a flow to its call as
+%% `{trevrpc_uni, Ref, Event}' messages, while the call reads message
+%% streams, which the reader ends with {@link close_streams/1}.
+%%
 %% The owner alone counts the datagrams each flow received, those it
 %% dropped too: the reader of a direction whose DATAGRAM_COUNT announced
 %% more than arrived asks with {@link await/5} to hear once they have.
@@ -26,9 +31,9 @@
 %% holds nothing: its calls register before the server can send.
 -module(trevrpc_datagram_flows).
 
--export([new/2, credit/0, allocate/4, in_use/2, register/6, release/2]).
--export([dispatch/3, await/5, expire/2]).
--export([take/3, close/1]).
+-export([new/2, credit/0, allocate/4, allocate/5, in_use/2, register/6, register/7, release/2]).
+-export([dispatch/3, await/5, expire/2, message_streams/2]).
+-export([take/3, close/1, close_streams/1, uni_epoch/1, raise_uni_epoch/1]).
 
 -export_type([flows/0, credit/0]).
 
@@ -42,6 +47,12 @@
 -define(QUEUED, 1).
 -define(QUEUED_BYTES, 2).
 -define(CLOSED, 3).
+%% Whether the reader's direction ended for message streams, which end apart
+%% from the datagrams: they wait for their own count.
+-define(STREAMS_CLOSED, 4).
+%% How many times the peer granted stream credit since the flow started, as
+%% the connection's owner heard of it (see trevrpc_message_streams).
+-define(UNI_EPOCH, 5).
 
 -opaque credit() :: counters:counters_ref().
 
@@ -52,6 +63,10 @@
     %% Whether the call reads a stream of messages in the direction it
     %% receives; without one, its datagrams are only counted.
     receives :: boolean(),
+    %% Whether the call reads the message streams of the direction it
+    %% receives (see trevrpc_message_streams); those of any other call of
+    %% the flow are stopped.
+    streams = false :: boolean(),
     %% The datagrams of the flow that arrived, delivered or not.
     arrived = 0 :: non_neg_integer(),
     %% How many datagrams its reader waits for, if it waits.
@@ -95,15 +110,25 @@ new(Role, EndedCapacity) ->
 %% @doc A new flow's credit.
 -spec credit() -> credit().
 credit() ->
-    counters:new(3, []).
+    counters:new(5, []).
 
 %% @doc Allocates a client's next flow for the call read by `Pid' with
 %% `Ref'; `Receives' says whether it reads a stream of responses.
 -spec allocate(pid(), reference(), boolean(), flows()) -> {pos_integer(), credit(), flows()}.
-allocate(Pid, Ref, Receives, #flows{role = client, next = Next} = Flows) ->
+allocate(Pid, Ref, Receives, Flows) ->
+    allocate(Pid, Ref, Receives, false, Flows).
+
+%% @doc Allocates a client's next flow as {@link allocate/4} does, for a
+%% call that also reads the response message streams of its flow if
+%% `Streams' is set.
+-spec allocate(pid(), reference(), boolean(), boolean(), flows()) ->
+    {pos_integer(), credit(), flows()}.
+allocate(Pid, Ref, Receives, Streams, #flows{role = client, next = Next} = Flows) ->
     Flow = Next + 1,
     Credit = credit(),
-    {ok, Registered} = register(Flow, Pid, Ref, Credit, Receives, Flows#flows{next = Flow}),
+    {ok, Registered} = register(
+        Flow, Pid, Ref, Credit, Receives, Streams, Flows#flows{next = Flow}
+    ),
     {Flow, Credit, Registered}.
 
 %% @doc Whether `Flow' belongs to a call of the connection.
@@ -115,13 +140,36 @@ in_use(Flow, #flows{flows = Live}) ->
 %% credit `Credit'. The datagrams held for it go to the call.
 -spec register(pos_integer(), pid(), reference(), credit(), boolean(), flows()) ->
     {ok, flows()} | in_use.
-register(Flow, Pid, Ref, Credit, Receives, #flows{flows = Live} = Flows) ->
+register(Flow, Pid, Ref, Credit, Receives, Flows) ->
+    register(Flow, Pid, Ref, Credit, Receives, false, Flows).
+
+%% @doc Makes `Flow' the flow of a call as {@link register/6} does, which
+%% also reads the message streams of its flow, if `Streams' is set.
+-spec register(pos_integer(), pid(), reference(), credit(), boolean(), boolean(), flows()) ->
+    {ok, flows()} | in_use.
+register(Flow, Pid, Ref, Credit, Receives, Streams, #flows{flows = Live} = Flows) ->
     case is_map_key(Flow, Live) of
         true ->
             in_use;
         false ->
-            Record = #flow{pid = Pid, ref = Ref, credit = Credit, receives = Receives},
+            Record = #flow{
+                pid = Pid, ref = Ref, credit = Credit, receives = Receives, streams = Streams
+            },
             {ok, claim(Record, Flow, Flows)}
+    end.
+
+%% @doc The process reading the call of `Flow', and the reference its
+%% events carry, if the call reads the message streams of its flow.
+-spec message_streams(pos_integer(), flows()) -> {ok, pid(), reference()} | error.
+message_streams(Flow, #flows{flows = Live}) ->
+    case Live of
+        #{Flow := #flow{pid = Pid, ref = Ref, streams = true, credit = Credit}} ->
+            case counters:get(Credit, ?STREAMS_CLOSED) of
+                0 -> {ok, Pid, Ref};
+                _ -> error
+            end;
+        #{} ->
+            error
     end.
 
 claim(Record, Flow, #flows{held_count = 0, flows = Live} = Flows) ->
@@ -320,3 +368,23 @@ take(Credit, Messages, Bytes) ->
 -spec close(credit()) -> ok.
 close(Credit) ->
     counters:put(Credit, ?CLOSED, 1).
+
+%% @doc The reader's direction ended for message streams: the owner stops
+%% the streams that arrive from now on instead of routing them.
+-spec close_streams(credit()) -> ok.
+close_streams(Credit) ->
+    counters:put(Credit, ?STREAMS_CLOSED, 1).
+
+%% @doc How many times the peer granted stream credit since the flow was
+%% registered: the senders of its message streams read it before they open
+%% one.
+-spec uni_epoch(credit()) -> non_neg_integer().
+uni_epoch(Credit) ->
+    counters:get(Credit, ?UNI_EPOCH).
+
+%% @doc The peer granted stream credit: raises the epoch of every flow.
+-spec raise_uni_epoch(flows()) -> ok.
+raise_uni_epoch(#flows{flows = Live}) ->
+    maps:foreach(
+        fun(_Flow, #flow{credit = Credit}) -> counters:add(Credit, ?UNI_EPOCH, 1) end, Live
+    ).

@@ -19,13 +19,17 @@
 %% A frame belongs on the stream instead when it does not fit a datagram on
 %% its own, which the caller sees from the shared size and writes itself
 %% (asking the connection again, at most every 100 ms, before it gives up
-%% on a frame for its size), and when its datagram's send fails. erlang_quic
+%% on a frame for its size), and when its datagram's send fails. On a call
+%% that has message streams (see {@link trevrpc_message_stream_sender}) that
+%% is a message stream of its own, for the caller's frames and for the
+%% frames of a datagram that failed, which the process offers to the message
+%% stream sender without waiting for a free slot. erlang_quic
 %% refuses at once a datagram that finds the congestion window full or
-%% pacing ahead, and tells nobody when there is room again, so the process
-%% writes the frames of a datagram that failed on the stream itself, at
-%% once, with {@link trevrpc_stream:send/4}, which waits for a full send
-%% queue as the call's writes do: they arrive late under congestion, but
-%% they arrive. The process and the call each write whole frames, so their
+%% pacing ahead, and tells nobody when there is room again, so without
+%% message streams the process writes the frames of a datagram that failed
+%% on the call's stream itself, at once, with {@link trevrpc_stream:send/4},
+%% which waits for a full send queue as the call's writes do: they arrive
+%% late under congestion, but they arrive. The process and the call each write whole frames, so their
 %% writes interleave frame by frame, in whichever order the connection
 %% takes them, even while both wait for the send queue; the messages of an
 %% unreliable direction may be reordered anyway, and the end of the
@@ -51,7 +55,7 @@
 %% send queue keeps the real clock.
 -module(trevrpc_datagram_sender).
 
--export([new/2, send/3, finish/2, sent/1]).
+-export([new/2, new/3, send/3, finish/2, sent/1]).
 
 -export_type([sender/0]).
 
@@ -82,7 +86,10 @@
     atomics :: atomics:atomics_ref(),
     pid :: pid() | undefined,
     %% When the caller last asked for the largest datagram, if it has.
-    checked :: integer() | undefined
+    checked :: integer() | undefined,
+    %% The sender of the call's message streams, where the frames that do
+    %% not go in a datagram may go instead of the call's stream.
+    fallback :: trevrpc_message_stream_sender:sender() | undefined
 }).
 
 -opaque sender() :: #sender{}.
@@ -100,7 +107,8 @@
     %% Tells whether the deadline passed before a write.
     clock :: fun(() -> integer()),
     %% Monitors the caller.
-    caller :: reference() | undefined
+    caller :: reference() | undefined,
+    fallback :: trevrpc_message_stream_sender:sender() | undefined
 }).
 
 %% @doc The sender of a call's messages on flow `Flow', whose stream is
@@ -108,6 +116,17 @@
 %% before the first frame.
 -spec new(trevrpc_stream:stream(), pos_integer()) -> sender().
 new(Stream, Flow) ->
+    new(Stream, Flow, undefined).
+
+%% @doc The sender of a call's messages on flow `Flow' as {@link new/2}
+%% makes it, whose frames that do not go in a datagram go on message
+%% streams, through `Fallback', for as long as it is enabled.
+-spec new(
+    trevrpc_stream:stream(),
+    pos_integer(),
+    trevrpc_message_stream_sender:sender() | undefined
+) -> sender().
+new(Stream, Flow, Fallback) ->
     Atomics = atomics:new(4, [{signed, true}]),
     atomics:put(Atomics, ?QUEUED, ?CLOSED),
     #sender{
@@ -115,7 +134,8 @@ new(Stream, Flow) ->
         size_age = application:get_env(trevrpc, datagram_size_age, ?MAX_SIZE_AGE),
         transport = trevrpc_stream:transport(Stream),
         prefix = iolist_to_binary(qmux_varint:encode(Flow)),
-        atomics = Atomics
+        atomics = Atomics,
+        fallback = Fallback
     }.
 
 %% @doc Sends `Frame', a MESSAGE or ZSTD_MESSAGE frame, in a datagram.
@@ -241,6 +261,7 @@ hand_over(Frame, Size, Deadline, #sender{atomics = Atomics, pid = Pid} = Sender)
 
 start(Deadline, #sender{stream = Stream, transport = Transport, prefix = Prefix} = Sender) ->
     Proc = #proc{
+        fallback = Sender#sender.fallback,
         stream = Stream,
         transport = Transport,
         prefix = Prefix,
@@ -348,14 +369,27 @@ fill([], _Room, Acc) ->
 %% stream before the end the caller writes after `finish/2'. A stream that
 %% failed is the call's to notice; a caller that went away while the write
 %% waited ends the process.
-stream(Frames, #proc{stream = Stream, deadline = Deadline, caller = Caller, clock = Clock}) ->
+stream(Frames, #proc{
+    stream = Stream, deadline = Deadline, caller = Caller, clock = Clock, fallback = Fallback
+}) ->
     case Deadline =/= infinity andalso Clock() >= Deadline of
         true ->
             ok;
         false ->
-            case trevrpc_stream:send(Stream, Frames, false, Deadline, Caller) of
-                {error, abandoned, _} -> exit(normal);
-                _ -> ok
+            case trevrpc_message_stream_sender:enabled(Fallback) of
+                true ->
+                    %% Each message on a stream of its own, handed over without
+                    %% waiting for a free slot, which would hold back the
+                    %% messages behind that fit a datagram; the message stream
+                    %% sender drops those it has no room for, as a datagram
+                    %% that is lost.
+                    _ = [trevrpc_message_stream_sender:offer(Frame, Fallback) || Frame <- Frames],
+                    ok;
+                false ->
+                    case trevrpc_stream:send(Stream, Frames, false, Deadline, Caller) of
+                        {error, abandoned, _} -> exit(normal);
+                        _ -> ok
+                    end
             end
     end.
 

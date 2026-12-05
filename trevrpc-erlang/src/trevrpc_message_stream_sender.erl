@@ -1,0 +1,495 @@
+%% @private The sender of one direction of a call's message streams: each
+%% message goes on a unidirectional stream of its own, which is written, with
+%% its FIN, in one write.
+%%
+%% Opening a stream waits for the peer's stream credit, and writing it for the
+%% connection's send queue, so both happen in a process of the sender's own,
+%% which also keeps the call from waiting for more than one stream at a time:
+%% a message handed to {@link send/3} takes one of 16 slots, and the call
+%% waits for a free one, within its deadline, rather than fall back to the
+%% call's stream. A message lives in its slot until its stream is written,
+%% which is at once unless the peer's credit or the connection's send queue
+%% has no room. Those are the streams the application can abandon: {@link
+%% supersede/1} resets, with code 1, every stream that is still being written,
+%% and drops the messages that have not got a stream yet. A stream the
+%% connection took, FIN included, is never reset, even before the peer
+%% acknowledged it, since the receiver may have read it already, and it
+%% counts towards the STREAM_COUNT that {@link finish/2} returns. So the count
+%% is exactly the streams the receiver can read to their end.
+%%
+%% The process asks the process that routes the connection's events (the
+%% `Router' of the call's stream, see {@link trevrpc_stream}) to tell it when
+%% the connection's send queue drained, as the writes of the call do, and when
+%% the peer granted stream credit, with
+%% `{trevrpc_await_uni_credit, Pid, Ref}', which the router answers with
+%% `{trevrpc_stream, Ref, uni_credit}' once it hears `{streams_available,
+%% uni}' of the connection (it is asked again after each refusal). erlang_quic
+%% sends that event once per refused open, and the router counts those that
+%% came while nobody waited (see {@link trevrpc_message_streams:credit_await/3}),
+%% so one that came before the sender asked is not lost, and no timer is
+%% needed.
+%%
+%% The call's process owns the sender and is monitored: the sender resets
+%% what it is writing and stops once its owner is gone, at the call's
+%% deadline, when the connection closes, and with {@link stop/1}. Messages
+%% from other processes, as the datagram sender hands over those that did
+%% not go in a datagram, are taken the same way; only the owner may
+%% supersede, set the priority, and finish.
+-module(trevrpc_message_stream_sender).
+
+-export([new/3, enable/1, enabled/1, send/3, offer/2, supersede/1, set_priority/2, finish/2, stop/1]).
+-export([sent/1]).
+
+-export_type([sender/0]).
+
+-define(SLOTS, 16).
+%% How many frames offered without waiting wait for a slot, and how many bytes
+%% they hold: no more than the queue of the datagram sender they come from
+%% holds (128 frames, 64 KiB, see trevrpc_datagram_sender), whose frames are
+%% datagrams' that failed, at most a datagram each. The frames of the 16 slots
+%% are bounded by the slots, a call's own sends by its one send at a time.
+-define(OFFERS, 64).
+-define(OFFER_BYTES, 65536).
+-define(CANCELLED, 1).
+
+%% The atomics slots.
+-define(ENABLED, 1).
+-define(SENT, 2).
+
+-record(sender, {
+    pid :: pid(),
+    atomics :: atomics:atomics_ref()
+}).
+
+-opaque sender() :: #sender{}.
+
+-record(slot, {
+    %% The stream's bytes: its type, the flow ID and the frame.
+    data :: binary(),
+    %% The stream once opened, and whether its write waits for the send queue.
+    id :: non_neg_integer() | undefined
+}).
+
+-record(proc, {
+    transport :: trevrpc_transport:t(),
+    %% The call's stream, whose reference and router the connection's events
+    %% for this process go through.
+    ref :: reference(),
+    router :: pid(),
+    prefix :: binary(),
+    atomics :: atomics:atomics_ref(),
+    %% The call's flow's credit, whose epoch the writer reads before it opens
+    %% a stream.
+    credit :: trevrpc_datagram_flows:credit(),
+    deadline :: trevrpc_stream:deadline(),
+    priority :: trevrpc_priority:priority() | undefined,
+    owner :: reference() | undefined,
+    %% The messages that have a slot, oldest first.
+    slots = [] :: [#slot{}],
+    %% Callers waiting for a slot, oldest first, each with the alias that
+    %% hears when it got one, or `none' for a message offered without
+    %% waiting.
+    waiting = queue:new() :: queue:queue({reference() | none, binary()}),
+    %% How many of them were offered without waiting, and their bytes.
+    offers = 0 :: non_neg_integer(),
+    offer_bytes = 0 :: non_neg_integer(),
+    %% Whether the router was asked for stream credit and for the send
+    %% queue.
+    credit_asked = false :: boolean(),
+    ready_asked = false :: boolean(),
+    %% Callers of finish/2 waiting for the slots to empty.
+    finishing = [] :: [reference()],
+    closed = false :: boolean()
+}).
+
+%% @doc Starts the sender of the messages of the call whose stream is
+%% `Stream', on flow `Flow', for the calling process, the call's owner.
+%% `Options' has the call's `deadline', its `priority', the `credit' of its
+%% flow, and whether it `enabled' sending: a client's calls may not send before the server's
+%% ANSWER accepted message streams (see {@link enable/1}).
+-spec new(
+    trevrpc_stream:stream(),
+    pos_integer(),
+    #{
+        deadline := trevrpc_stream:deadline(),
+        priority => trevrpc_priority:priority() | undefined,
+        credit := trevrpc_datagram_flows:credit(),
+        enabled := boolean()
+    }
+) -> sender().
+new(Stream, Flow, #{deadline := Deadline, credit := Credit, enabled := Enabled} = Options) ->
+    Atomics = atomics:new(2, [{signed, false}]),
+    atomics:put(Atomics, ?ENABLED, bool(Enabled)),
+    Owner = self(),
+    Proc = #proc{
+        transport = trevrpc_stream:transport(Stream),
+        ref = trevrpc_stream:ref(Stream),
+        router = trevrpc_stream:router(Stream),
+        prefix = iolist_to_binary(trevrpc_message_stream:encode(Flow, [])),
+        atomics = Atomics,
+        credit = Credit,
+        deadline = Deadline,
+        priority = maps:get(priority, Options, undefined)
+    },
+    Pid = spawn(fun() -> init(Owner, Proc) end),
+    #sender{pid = Pid, atomics = Atomics}.
+
+bool(true) -> 1;
+bool(false) -> 0.
+
+%% @doc Lets the sender send: the server's ANSWER accepted the call's
+%% message streams.
+-spec enable(sender()) -> ok.
+enable(#sender{atomics = Atomics}) ->
+    atomics:put(Atomics, ?ENABLED, 1).
+
+%% @doc Whether the call may send message streams now.
+-spec enabled(sender() | undefined) -> boolean().
+enabled(undefined) -> false;
+enabled(#sender{atomics = Atomics}) -> atomics:get(Atomics, ?ENABLED) =:= 1.
+
+%% @doc How many streams were written to their end and not abandoned: what
+%% STREAM_COUNT announces.
+-spec sent(sender() | undefined) -> non_neg_integer().
+sent(undefined) -> 0;
+sent(#sender{atomics = Atomics}) -> atomics:get(Atomics, ?SENT).
+
+%% @doc Sends `Frame', an encoded MESSAGE or ZSTD_MESSAGE frame, on a message
+%% stream of its own. Waits, until `Deadline', the call's, for a free slot,
+%% and returns `{error, timeout}' if none frees; `{error, closed}' means the
+%% sender stopped, its call is over. The message may still wait for the
+%% peer's stream credit, or the connection's send queue, in its slot. A
+%% message can take a slot just as the deadline passes, and so still be
+%% written after `{error, timeout}': harmless, as the call fails at its
+%% deadline anyway.
+-spec send(iodata(), trevrpc_stream:deadline(), sender()) -> ok | {error, timeout | closed}.
+send(Frame, Deadline, #sender{pid = Pid}) ->
+    Alias = monitor(process, Pid, [{alias, reply_demonitor}]),
+    Pid ! {?MODULE, send, Alias, iolist_to_binary(Frame)},
+    receive
+        {Alias, Reply} ->
+            Reply;
+        {'DOWN', Alias, process, _, _} ->
+            {error, closed}
+    after trevrpc_stream:timeout(Deadline) ->
+        demonitor(Alias, [flush]),
+        Pid ! {?MODULE, cancel, Alias},
+        {error, timeout}
+    end.
+
+%% @doc Hands `Frame' to the sender without waiting for a free slot: it takes
+%% one if there is one, and else waits for one behind the callers that wait,
+%% unless 64 frames offered so, or 64 KiB of them, wait already (a frame that
+%% finds the queue empty always waits, whatever its size). Past that bound it
+%% is dropped, as a datagram that is lost: the datagram sender offers the
+%% frames of its datagrams that failed, whose messages the application sent as
+%% unreliable ones, so that messages that fit a datagram are not held back
+%% behind messages for the streams. Go and Rust make the caller wait instead.
+-spec offer(iodata(), sender()) -> ok.
+offer(Frame, #sender{pid = Pid}) ->
+    Pid ! {?MODULE, offer, iolist_to_binary(Frame)},
+    ok.
+
+%% @doc Abandons every stream the sender is still writing, and drops the
+%% messages that have no stream yet. A message sent after it is not affected.
+-spec supersede(sender() | undefined) -> ok.
+supersede(undefined) ->
+    ok;
+supersede(#sender{pid = Pid}) ->
+    Pid ! {?MODULE, supersede},
+    ok.
+
+%% @doc Gives the streams the call's priority, those opened from now on and
+%% those that wait for the send queue.
+-spec set_priority(trevrpc_priority:priority(), sender() | undefined) -> ok.
+set_priority(_Priority, undefined) ->
+    ok;
+set_priority(Priority, #sender{pid = Pid}) ->
+    Pid ! {?MODULE, priority, Priority},
+    ok.
+
+%% @doc Ends the direction: waits, until `Deadline', for every message to be
+%% written (or dropped), and returns the STREAM_COUNT of a direction that
+%% ended streams, which goes right before its end. The sender takes no more
+%% messages, and stops.
+-spec finish(trevrpc_stream:deadline(), sender() | undefined) -> iodata().
+finish(_Deadline, undefined) ->
+    [];
+finish(Deadline, #sender{pid = Pid} = Sender) ->
+    Alias = monitor(process, Pid, [{alias, reply_demonitor}]),
+    Pid ! {?MODULE, finish, Alias},
+    receive
+        {Alias, done} ->
+            ok;
+        {'DOWN', Alias, process, _, _} ->
+            ok
+    after trevrpc_stream:timeout(Deadline) ->
+        demonitor(Alias, [flush]),
+        stop_and_wait(Sender)
+    end,
+    count_frame(sent(Sender)).
+
+%% Stops the sender and waits for it to be gone, so that nothing it was
+%% about to write can end a stream after the count is read: a process that
+%% does not stop in a second is killed, which leaves a write it was making
+%% uncounted.
+stop_and_wait(#sender{pid = Pid}) ->
+    Monitor = monitor(process, Pid),
+    Pid ! {?MODULE, stop},
+    receive
+        {'DOWN', Monitor, process, _, _} -> ok
+    after 1000 ->
+        exit(Pid, kill),
+        receive
+            {'DOWN', Monitor, process, _, _} -> ok
+        end
+    end.
+
+count_frame(0) -> [];
+count_frame(Count) -> trevrpc_frame:encode_stream_count(Count).
+
+%% @doc Stops the sender: what it is writing is abandoned.
+-spec stop(sender() | undefined) -> ok.
+stop(undefined) ->
+    ok;
+stop(#sender{pid = Pid}) ->
+    Pid ! {?MODULE, stop},
+    ok.
+
+%%% The process
+
+init(Owner, #proc{deadline = Deadline} = Proc) ->
+    Monitor = monitor(process, Owner),
+    loop(arm_deadline(Deadline, Proc#proc{owner = Monitor})).
+
+arm_deadline(infinity, Proc) ->
+    Proc;
+arm_deadline(Deadline, Proc) ->
+    _ = erlang:send_after(
+        max(0, Deadline - erlang:monotonic_time(millisecond)), self(), {?MODULE, deadline}
+    ),
+    Proc.
+
+loop(#proc{ref = Ref, owner = Owner} = Proc) ->
+    receive
+        {?MODULE, send, Alias, Frame} ->
+            loop(taken(Alias, Frame, Proc));
+        {?MODULE, offer, Frame} ->
+            loop(offered(Frame, Proc));
+        {?MODULE, cancel, Alias} ->
+            loop(Proc#proc{
+                waiting = queue:filter(fun({A, _}) -> A =/= Alias end, Proc#proc.waiting)
+            });
+        {?MODULE, supersede} ->
+            loop(advance(superseded(Proc)));
+        {?MODULE, priority, Priority} ->
+            loop(prioritize(Proc#proc{priority = Priority}));
+        {?MODULE, finish, Alias} ->
+            loop(finishing(Alias, Proc#proc{closed = true}));
+        {?MODULE, stop} ->
+            abandon(Proc);
+        {trevrpc_stream, Ref, uni_credit} ->
+            loop(advance(Proc#proc{credit_asked = false}));
+        {trevrpc_stream, Ref, send_ready} ->
+            loop(advance(Proc#proc{ready_asked = false}));
+        {trevrpc_stream, Ref, closed} ->
+            abandon(Proc);
+        {?MODULE, deadline} ->
+            abandon(Proc);
+        {'DOWN', Owner, process, _, _} ->
+            abandon(Proc);
+        {trevrpc_stream, Ref, _Late} ->
+            %% A wake-up for a wait that ended.
+            loop(Proc);
+        _Other ->
+            loop(Proc)
+    end.
+
+%% A message from a caller takes a slot, or waits for one.
+taken(Alias, _Frame, #proc{closed = true} = Proc) ->
+    Alias ! {Alias, {error, closed}},
+    Proc;
+taken(Alias, Frame, #proc{slots = Slots} = Proc) when length(Slots) < ?SLOTS ->
+    Alias ! {Alias, ok},
+    advance(Proc#proc{slots = Slots ++ [#slot{data = <<(Proc#proc.prefix)/binary, Frame/binary>>}]});
+taken(Alias, Frame, #proc{waiting = Waiting} = Proc) ->
+    Proc#proc{waiting = queue:in({Alias, Frame}, Waiting)}.
+
+%% A frame offered without waiting takes a slot, or a place in the queue of
+%% those that wait while it has room, and is dropped otherwise.
+offered(_Frame, #proc{closed = true} = Proc) ->
+    Proc;
+offered(Frame, #proc{slots = Slots} = Proc) when length(Slots) < ?SLOTS ->
+    advance(Proc#proc{slots = Slots ++ [#slot{data = <<(Proc#proc.prefix)/binary, Frame/binary>>}]});
+offered(Frame, #proc{waiting = Waiting, offers = Offers, offer_bytes = Bytes} = Proc) ->
+    Size = byte_size(Frame),
+    case Offers < ?OFFERS andalso (Offers =:= 0 orelse Bytes + Size =< ?OFFER_BYTES) of
+        true ->
+            Proc#proc{
+                waiting = queue:in({none, Frame}, Waiting),
+                offers = Offers + 1,
+                offer_bytes = Bytes + Size
+            };
+        false ->
+            Proc
+    end.
+
+%% Gives the callers that wait the slots that freed up.
+refill(#proc{slots = Slots, waiting = Waiting} = Proc) when length(Slots) < ?SLOTS ->
+    case queue:out(Waiting) of
+        {{value, {Alias, Frame}}, Rest} ->
+            reply(Alias, ok),
+            Slot = #slot{data = <<(Proc#proc.prefix)/binary, Frame/binary>>},
+            refill(left(Alias, Frame, Proc#proc{slots = Slots ++ [Slot], waiting = Rest}));
+        {empty, _} ->
+            Proc
+    end;
+refill(Proc) ->
+    Proc.
+
+%% A frame left the queue: one offered without waiting is no longer counted.
+left(none, Frame, #proc{offers = Offers, offer_bytes = Bytes} = Proc) ->
+    Proc#proc{offers = Offers - 1, offer_bytes = Bytes - byte_size(Frame)};
+left(_Alias, _Frame, Proc) ->
+    Proc.
+
+%% Opens and writes the streams that can go, in order, and asks for what the
+%% ones that cannot wait for: the stream credit a stream needs to open, and
+%% room in the connection's send queue to be written. Until it hears of
+%% either, it tries neither again, so that a message that comes meanwhile
+%% costs the connection no call for the streams that wait. Callers waiting
+%% for a slot get one as slots free up; a finish completes once none is left.
+advance(Proc) ->
+    #proc{slots = Slots} = Written = write(Proc#proc.slots, [], Proc),
+    Refilled = refill(Written),
+    case Refilled#proc.slots =/= Slots of
+        true -> advance(Refilled);
+        false -> done(Refilled)
+    end.
+
+%% Writes the slots in order. The streams that are open come first: a stream
+%% that waits for credit holds back the opening of those behind it, as a
+%% stream must not overtake an older one.
+write([], Kept, Proc) ->
+    Proc#proc{slots = lists:reverse(Kept)};
+write([#slot{id = undefined} = Slot | Rest] = Slots, Kept, Proc) ->
+    case Proc#proc.credit_asked of
+        true ->
+            Proc#proc{slots = lists:reverse(Kept, Slots)};
+        false ->
+            case open(Slot, Proc) of
+                {ok, Opened} ->
+                    write_open(Opened, Rest, Kept, Proc#proc{credit_asked = false});
+                {no_credit, Epoch} ->
+                    Asked = Proc#proc{credit_asked = ask_credit(Epoch, Proc)},
+                    Asked#proc{slots = lists:reverse(Kept, [Slot | Rest])};
+                failed ->
+                    write(Rest, Kept, Proc)
+            end
+    end;
+write([Slot | Rest], Kept, Proc) ->
+    write_open(Slot, Rest, Kept, Proc).
+
+%% Writes a stream that is open, unless the send queue is known to be full.
+write_open(Slot, Rest, Kept, #proc{ready_asked = true} = Proc) ->
+    write(Rest, [Slot | Kept], Proc);
+write_open(
+    #slot{id = Id, data = Data} = Slot, Rest, Kept, #proc{transport = Transport} = Proc
+) ->
+    case trevrpc_transport:send_data(Transport, Id, Data, true, infinity) of
+        ok ->
+            atomics:add(Proc#proc.atomics, ?SENT, 1),
+            write(Rest, Kept, Proc);
+        {error, send_queue_full} ->
+            write(Rest, [Slot | Kept], Proc#proc{ready_asked = ask_ready(Proc)});
+        {error, _Gone} ->
+            %% The peer stopped it, or the connection is going: the message
+            %% is dropped, and the call has its own way to end.
+            _ = trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED),
+            write(Rest, Kept, Proc)
+    end.
+
+open(#slot{} = Slot, #proc{transport = Transport, credit = Credit} = Proc) ->
+    %% The epoch is read before the open: an event that came after it is one
+    %% this refusal, if there is one, can have been waiting for.
+    Epoch = trevrpc_datagram_flows:uni_epoch(Credit),
+    case trevrpc_transport:open_uni_stream(Transport) of
+        {ok, Id} ->
+            case Proc#proc.priority of
+                undefined -> ok;
+                Priority -> ok = trevrpc_transport:set_priority(Transport, Id, Priority)
+            end,
+            {ok, Slot#slot{id = Id}};
+        {error, stream_limit} ->
+            {no_credit, Epoch};
+        {error, _} ->
+            failed
+    end.
+
+ask_credit(_Epoch, #proc{credit_asked = true}) ->
+    true;
+ask_credit(Epoch, #proc{router = Router, ref = Ref, credit = Credit}) ->
+    Router ! {trevrpc_await_uni_credit, self(), Ref, Credit, Epoch},
+    true.
+
+%% Only a stream that is not waiting for the send queue asks for it.
+ask_ready(#proc{router = Router, ref = Ref}) ->
+    Router ! {trevrpc_send_ready, self(), Ref},
+    true.
+
+%% A finish waits for every slot; the sender stops after it.
+done(#proc{finishing = Finishing, slots = [], waiting = Waiting} = Proc) when Finishing =/= [] ->
+    _ = [Alias ! {Alias, done} || Alias <- Finishing],
+    _ = [reply(Alias, {error, closed}) || {Alias, _} <- queue:to_list(Waiting)],
+    ok = leave(Proc),
+    exit(normal),
+    Proc;
+done(Proc) ->
+    Proc.
+
+finishing(Alias, #proc{finishing = Finishing} = Proc) ->
+    advance(Proc#proc{finishing = [Alias | Finishing]}).
+
+%% Abandons what is being written: the streams opened and not finished are
+%% reset, and the messages that did not get one are dropped, those in the
+%% slots and the frames offered without waiting that wait for a slot. A
+%% caller of send/3 that waits for a slot, which cannot be the owner that
+%% superseded, keeps its place: its send has not returned yet.
+superseded(#proc{slots = Slots, transport = Transport, waiting = Waiting} = Proc) ->
+    _ = [
+        trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED)
+     || #slot{id = Id} <- Slots, Id =/= undefined
+    ],
+    Proc#proc{
+        slots = [],
+        waiting = queue:filter(fun({Alias, _}) -> Alias =/= none end, Waiting),
+        offers = 0,
+        offer_bytes = 0
+    }.
+
+prioritize(#proc{priority = Priority, slots = Slots, transport = Transport} = Proc) ->
+    _ = [
+        trevrpc_transport:set_priority(Transport, Id, Priority)
+     || #slot{id = Id} <- Slots, Id =/= undefined
+    ],
+    Proc.
+
+abandon(#proc{finishing = Finishing, waiting = Waiting} = Proc) ->
+    #proc{} = superseded(Proc),
+    _ = [Alias ! {Alias, done} || Alias <- Finishing],
+    _ = [reply(Alias, {error, closed}) || {Alias, _} <- queue:to_list(Waiting)],
+    atomics:put(Proc#proc.atomics, ?ENABLED, 0),
+    leave(Proc).
+
+%% The router no longer needs to keep the writer that waited for credit.
+leave(#proc{credit_asked = true, router = Router}) ->
+    Router ! {trevrpc_cancel_uni_credit, self()},
+    ok;
+leave(_Proc) ->
+    ok.
+
+reply(none, _Reply) ->
+    ok;
+reply(Alias, Reply) ->
+    Alias ! {Alias, Reply},
+    ok.

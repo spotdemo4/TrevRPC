@@ -1,0 +1,603 @@
+%% trevrpc_message_stream_sender against a stand-in for an erlang_quic
+%% connection, which answers its calls as each test scripts: the streams it
+%% opens and writes, the ones that wait for stream credit or for the send
+%% queue, what supersede resets, and the process's life. The test process is
+%% also the call's router, which the sender asks to say when stream credit or
+%% room in the send queue came.
+-module(trevrpc_message_stream_sender_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+-define(FLOW, 5).
+-define(STREAM, 4).
+-define(CANCELLED, 1).
+
+%%% The stand-in connection
+
+%% Answers open_unidirectional_stream with the next result of its open script
+%% (the next ID, 2, 6, 10 and so on, once the script runs out), and each write
+%% with the next of its write script (ok once it runs out), telling the test
+%% of every write, reset and priority.
+conn() ->
+    flush_mailbox(),
+    Test = self(),
+    spawn_link(fun() ->
+        conn_loop(#{test => Test, next => 2, opens => [], writes => []})
+    end).
+
+conn_loop(#{test := Test} = State) ->
+    receive
+        {'$gen_call', From, open_unidirectional_stream} ->
+            {Result, Next} = open_result(State),
+            gen:reply(From, Result),
+            conn_loop(Next);
+        {'$gen_call', From, {send_data, Id, Data, Fin}} ->
+            {Result, Rest} = next(maps:get(writes, State)),
+            Test ! {write, Id, iolist_to_binary(Data), Fin, Result},
+            gen:reply(From, Result),
+            conn_loop(State#{writes := Rest});
+        {'$gen_call', From, {close_stream, Id, Code}} ->
+            Test ! {reset, Id, Code},
+            gen:reply(From, ok),
+            conn_loop(State);
+        {'$gen_call', From, {set_stream_priority, Id, Urgency, Incremental}} ->
+            Test ! {priority, Id, Urgency, Incremental},
+            gen:reply(From, ok),
+            conn_loop(State);
+        {set, Changes} ->
+            conn_loop(maps:merge(State, Changes))
+    end.
+
+open_result(#{opens := [{ok, Id} = Result | Rest]} = State) ->
+    {Result, State#{opens := Rest, next := Id + 4}};
+open_result(#{opens := [Result | Rest]} = State) ->
+    {Result, State#{opens := Rest}};
+open_result(#{next := Id} = State) ->
+    {{ok, Id}, State#{next := Id + 4}}.
+
+next([]) -> {ok, []};
+next([Result | Rest]) -> {Result, Rest}.
+
+set(Conn, Changes) ->
+    Conn ! {set, Changes},
+    ok.
+
+flush_mailbox() ->
+    receive
+        _ -> flush_mailbox()
+    after 0 -> ok
+    end.
+
+%% The next write: its stream, its message and its result.
+next_write() ->
+    receive
+        {write, Id, Data, true, Result} ->
+            {ok, Frames, _} = trevrpc_frame:feed(
+                strip(Data), trevrpc_frame:reader(1 bsl 20)
+            ),
+            {Id, [Message || {message, Message} <- Frames], Result}
+    after 5000 ->
+        erlang:error(no_write)
+    end.
+
+%% The message stream's type and flow ID in front of the frames.
+strip(<<0, ?FLOW, Frames/binary>>) -> Frames.
+
+next_reset() ->
+    receive
+        {reset, Id, Code} -> {Id, Code}
+    after 5000 ->
+        erlang:error(no_reset)
+    end.
+
+nothing_else() ->
+    receive
+        {write, Id, _, _, _} = Write -> erlang:error({unexpected_write, Id, Write});
+        {reset, Id, _} = Reset -> erlang:error({unexpected_reset, Id, Reset})
+    after 0 ->
+        ok
+    end.
+
+frame(Message) ->
+    trevrpc_frame:encode(message, Message).
+
+stream(Conn) ->
+    trevrpc_stream:new({quic, Conn}, ?STREAM, make_ref(), self(), trevrpc_frame:reader(65536)).
+
+sender(Conn) ->
+    sender(Conn, #{}).
+
+sender(Conn, Options) ->
+    Stream = stream(Conn),
+    Sender = trevrpc_message_stream_sender:new(
+        Stream,
+        ?FLOW,
+        maps:merge(
+            #{deadline => infinity, enabled => true, credit => trevrpc_datagram_flows:credit()},
+            Options
+        )
+    ),
+    {Sender, trevrpc_stream:ref(Stream)}.
+
+%% Waits for `Pid' to exit, within a few seconds.
+await_exit(Pid) ->
+    Ref = monitor(process, Pid),
+    receive
+        {'DOWN', Ref, process, Pid, _} -> ok
+    after 5000 ->
+        erlang:error({still_alive, Pid})
+    end.
+
+%% The sender's process, which a sender handle names.
+pid({sender, Pid, _Atomics}) -> Pid.
+
+send(Message, Sender) ->
+    trevrpc_message_stream_sender:send(frame(Message), infinity, Sender).
+
+%%% Tests
+
+a_message_goes_on_a_stream_of_its_own_test() ->
+    {Sender, _Ref} = sender(conn()),
+    ok = send(<<"one">>, Sender),
+    ok = send(<<"two">>, Sender),
+    ?assertMatch({2, [<<"one">>], ok}, next_write()),
+    ?assertMatch({6, [<<"two">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(2)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    await_exit(pid(Sender)),
+    nothing_else().
+
+a_direction_with_no_streams_has_no_count_test() ->
+    {Sender, _Ref} = sender(conn()),
+    ?assertEqual([], trevrpc_message_stream_sender:finish(infinity, Sender)),
+    await_exit(pid(Sender)),
+    %% It takes no more.
+    ?assertEqual({error, closed}, send(<<"late">>, Sender)).
+
+a_sender_that_is_not_enabled_says_so_test() ->
+    {Sender, _Ref} = sender(conn(), #{enabled => false}),
+    ?assertNot(trevrpc_message_stream_sender:enabled(Sender)),
+    ok = trevrpc_message_stream_sender:enable(Sender),
+    ?assert(trevrpc_message_stream_sender:enabled(Sender)),
+    ?assertNot(trevrpc_message_stream_sender:enabled(undefined)),
+    ok = trevrpc_message_stream_sender:stop(Sender),
+    await_exit(pid(Sender)),
+    ?assertNot(trevrpc_message_stream_sender:enabled(Sender)).
+
+%% A stream waits for the peer's stream credit, and goes once it is granted.
+a_stream_waits_for_credit_test() ->
+    Conn = conn(),
+    set(Conn, #{opens => [{error, stream_limit}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"waits">>, Sender),
+    Pid = pid(Sender),
+    receive
+        {trevrpc_await_uni_credit, Pid, Ref, _Credit, _Epoch} -> ok
+    after 5000 -> erlang:error(no_credit_request)
+    end,
+    Pid ! {trevrpc_stream, Ref, uni_credit},
+    ?assertMatch({2, [<<"waits">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ).
+
+%% erlang_quic tells the owner once per refusal episode, not once per refused
+%% open, so two writers refused in one episode share one event. The router
+%% (the test) answers each from the epoch of its flow, so both proceed whether
+%% the event came before either asked, or between their asks.
+two_writers_in_one_episode_test_() ->
+    [
+        {"the event came before both asks", fun() -> episode(before_both) end},
+        {"the event came between the asks", fun() -> episode(between) end}
+    ].
+
+episode(When) ->
+    Credit = trevrpc_datagram_flows:credit(),
+    {ok, Flows} = trevrpc_datagram_flows:register(
+        1, self(), make_ref(), Credit, true, true, trevrpc_datagram_flows:new(server, 8)
+    ),
+    Refused = [{error, stream_limit}],
+    Conn1 = conn(),
+    Conn2 = conn(),
+    ok = set(Conn1, #{opens => Refused}),
+    ok = set(Conn2, #{opens => Refused}),
+    {Sender1, Ref1} = sender(Conn1, #{credit => Credit}),
+    {Sender2, Ref2} = sender(Conn2, #{credit => Credit}),
+    ok = send(<<"one">>, Sender1),
+    ok = send(<<"two">>, Sender2),
+    Ask1 = receive_ask(pid(Sender1), Ref1),
+    Ask2 = receive_ask(pid(Sender2), Ref2),
+    Router0 = trevrpc_message_streams:new(),
+    Router =
+        case When of
+            before_both ->
+                Seen = trevrpc_message_streams:streams_available(Flows, Router0),
+                ask(Ask2, ask(Ask1, Seen));
+            between ->
+                Parked = ask(Ask1, Router0),
+                ask(Ask2, trevrpc_message_streams:streams_available(Flows, Parked))
+        end,
+    ?assertEqual([], trevrpc_message_streams:credit_waiters(Router)),
+    Writes = lists:sort([element(2, next_write_data()), element(2, next_write_data())]),
+    ?assertEqual([[<<"one">>], [<<"two">>]], Writes),
+    trevrpc_message_stream_sender:stop(Sender1),
+    trevrpc_message_stream_sender:stop(Sender2).
+
+receive_ask(Pid, Ref) ->
+    receive
+        {trevrpc_await_uni_credit, Pid, Ref, Credit, Epoch} -> {Pid, Ref, Credit, Epoch}
+    after 5000 -> erlang:error(no_credit_request)
+    end.
+
+ask({Pid, Ref, Credit, Epoch}, Router) ->
+    trevrpc_message_streams:await_credit(Pid, Ref, Credit, Epoch, Router).
+
+next_write_data() ->
+    {Id, Messages, _Result} = next_write(),
+    {Id, Messages}.
+
+%% A sender that stops while it waits for credit tells the router, which
+%% forgets it: a peer that grants none, and calls that end meanwhile, leave
+%% nothing behind.
+a_waiting_writer_that_stops_leaves_the_router_test() ->
+    Conn = conn(),
+    set(Conn, #{opens => [{error, stream_limit}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"waits">>, Sender),
+    Pid = pid(Sender),
+    Ask = receive_ask(Pid, Ref),
+    Router = ask(Ask, trevrpc_message_streams:new()),
+    ?assertEqual([{Pid, Ref}], trevrpc_message_streams:credit_waiters(Router)),
+    ok = trevrpc_message_stream_sender:stop(Sender),
+    receive
+        {trevrpc_cancel_uni_credit, Pid} ->
+            ?assertEqual(
+                [],
+                trevrpc_message_streams:credit_waiters(
+                    trevrpc_message_streams:cancel_credit(Pid, Router)
+                )
+            )
+    after 5000 -> erlang:error(no_cancel)
+    end.
+
+%% A finish that gives up stops the sender for good before it reads the
+%% count: nothing is written, and counted late, behind it.
+a_finish_that_times_out_waits_for_the_sender_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, _Ref} = sender(Conn),
+    ok = send(<<"parked">>, Sender),
+    ?assertMatch({2, [<<"parked">>], {error, send_queue_full}}, next_write()),
+    %% Its deadline passed: the message never leaves its slot, whatever the
+    %% time it takes.
+    Deadline = erlang:monotonic_time(millisecond) - 1,
+    ?assertEqual([], trevrpc_message_stream_sender:finish(Deadline, Sender)),
+    ?assertNot(is_process_alive(pid(Sender))),
+    ?assertEqual(0, trevrpc_message_stream_sender:sent(Sender)).
+
+%% Offered messages are bounded by their bytes too: 64 KiB wait, and a frame
+%% that finds nobody waiting always does, whatever its size.
+offered_messages_are_bounded_by_bytes_test_() ->
+    Offer = fun(Frames) ->
+        Conn = conn(),
+        set(Conn, #{writes => [{error, send_queue_full}]}),
+        {Sender, Ref} = sender(Conn),
+        [ok = trevrpc_message_stream_sender:offer(Frame, Sender) || Frame <- Frames],
+        ?assertMatch({2, [_], {error, send_queue_full}}, next_write()),
+        pid(Sender) ! {trevrpc_stream, Ref, send_ready},
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    end,
+    Count = fun(N) -> iolist_to_binary(trevrpc_frame:encode_stream_count(N)) end,
+    Of = fun(Size) -> frame(binary:copy(<<"o">>, Size)) end,
+    [
+        %% 16 take slots, 4 of 16003 bytes fit the 64 KiB, the 20 others are lost.
+        ?_assertEqual(Count(20), Offer([Of(16000) || _ <- lists:seq(1, 40)])),
+        %% The first to wait is accepted, though it holds more than 64 KiB;
+        %% nothing fits behind it.
+        ?_assertEqual(
+            Count(17), Offer([Of(10) || _ <- lists:seq(1, 16)] ++ [Of(100000), Of(10), Of(10)])
+        ),
+        %% Small frames are bounded by their count: 16 and 64.
+        ?_assertEqual(Count(80), Offer([Of(10) || _ <- lists:seq(1, 100)]))
+    ].
+
+%% Messages offered without waiting take a slot, wait behind those that wait
+%% (at most 64), and are dropped beyond that, without blocking the offerer:
+%% of 100, 16 take slots, 64 wait, and 20 are lost.
+offered_messages_do_not_wait_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    [
+        ok = trevrpc_message_stream_sender:offer(frame(integer_to_binary(N)), Sender)
+     || N <- lists:seq(1, 100)
+    ],
+    ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
+    pid(Sender) ! {trevrpc_stream, Ref, send_ready},
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(80)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ).
+
+%% A stream opened before one that waits for credit is not held back by it,
+%% and a stream that waits holds the ones behind it back, so that a stream
+%% does not overtake an older one.
+streams_open_in_order_test() ->
+    Conn = conn(),
+    set(Conn, #{opens => [{ok, 2}, {error, stream_limit}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"a">>, Sender),
+    ?assertMatch({2, [<<"a">>], ok}, next_write()),
+    ok = send(<<"b">>, Sender),
+    ok = send(<<"c">>, Sender),
+    Pid = pid(Sender),
+    receive
+        {trevrpc_await_uni_credit, Pid, Ref, _Credit, _Epoch} -> ok
+    after 5000 -> erlang:error(no_credit_request)
+    end,
+    nothing_else(),
+    Pid ! {trevrpc_stream, Ref, uni_credit},
+    ?assertMatch({6, [<<"b">>], ok}, next_write()),
+    ?assertMatch({10, [<<"c">>], ok}, next_write()),
+    trevrpc_message_stream_sender:stop(Sender).
+
+%% A stream the connection refuses for its full send queue is still being
+%% written, until the queue drains.
+a_stream_waits_for_the_send_queue_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"waits">>, Sender),
+    ?assertMatch({2, [<<"waits">>], {error, send_queue_full}}, next_write()),
+    Pid = pid(Sender),
+    receive
+        {trevrpc_send_ready, Pid, Ref} -> ok
+    after 5000 -> erlang:error(no_ready_request)
+    end,
+    ?assertEqual(0, trevrpc_message_stream_sender:sent(Sender)),
+    Pid ! {trevrpc_stream, Ref, send_ready},
+    ?assertMatch({2, [<<"waits">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ).
+
+%% Supersede resets, with code 1, the streams still being written, leaves the
+%% ones the connection took, FIN included, and counts only those; a message
+%% after it goes as usual.
+supersede_resets_only_the_streams_being_written_test() ->
+    Conn = conn(),
+    Full = {error, send_queue_full},
+    set(Conn, #{writes => [ok, ok, Full]}),
+    {Sender, Ref} = sender(Conn),
+    [ok = send(Message, Sender) || Message <- [<<"1">>, <<"2">>, <<"3">>, <<"4">>, <<"5">>]],
+    ?assertMatch({2, [<<"1">>], ok}, next_write()),
+    ?assertMatch({6, [<<"2">>], ok}, next_write()),
+    %% The send queue is full for the third, which the fourth and the fifth
+    %% do not try: they wait for it with their streams open.
+    ?assertMatch({10, [<<"3">>], {error, send_queue_full}}, next_write()),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ?assertEqual(
+        [{10, ?CANCELLED}, {14, ?CANCELLED}, {18, ?CANCELLED}],
+        lists:sort([next_reset(), next_reset(), next_reset()])
+    ),
+    %% The newest message, once the connection has room again.
+    ok = send(<<"6">>, Sender),
+    pid(Sender) ! {trevrpc_stream, Ref, send_ready},
+    ?assertMatch({22, [<<"6">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(3)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    await_exit(pid(Sender)),
+    nothing_else().
+
+%% The messages that wait for credit have no stream to reset: supersede drops
+%% them, and they are never opened.
+supersede_drops_the_messages_that_wait_for_credit_test() ->
+    Conn = conn(),
+    set(Conn, #{opens => [{error, stream_limit}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"stale">>, Sender),
+    ok = send(<<"staler">>, Sender),
+    Pid = pid(Sender),
+    receive
+        {trevrpc_await_uni_credit, Pid, Ref, _Credit, _Epoch} -> ok
+    after 5000 -> erlang:error(no_credit_request)
+    end,
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ok = send(<<"newest">>, Sender),
+    Pid ! {trevrpc_stream, Ref, uni_credit},
+    ?assertMatch({2, [<<"newest">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% The frames offered without waiting that wait for a slot were handed over
+%% before supersede, so it drops them with those in the slots: none is opened
+%% or written once the slots free up.
+supersede_drops_the_offered_messages_that_wait_for_a_slot_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    [
+        ok = trevrpc_message_stream_sender:offer(frame(integer_to_binary(N)), Sender)
+     || N <- lists:seq(1, 20)
+    ],
+    %% 16 take the slots and wait for the send queue, the 4 others for a slot.
+    ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ?assertEqual(
+        [{2 + 4 * N, ?CANCELLED} || N <- lists:seq(0, 15)],
+        lists:sort([next_reset() || _ <- lists:seq(1, 16)])
+    ),
+    ok = send(<<"newest">>, Sender),
+    pid(Sender) ! {trevrpc_stream, Ref, send_ready},
+    ?assertMatch({66, [<<"newest">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% With every slot taken, the call waits for a free one, and the messages that
+%% wait are written in order once the connection has room.
+a_call_waits_for_a_free_slot_test() ->
+    Conn = conn(),
+    Full = {error, send_queue_full},
+    set(Conn, #{writes => [Full]}),
+    {Sender, Ref} = sender(Conn),
+    [ok = send(integer_to_binary(N), Sender) || N <- lists:seq(1, 16)],
+    ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
+    %% The 17th takes a slot once one is free.
+    Test = self(),
+    Caller = spawn_link(fun() ->
+        Test ! {sent, self(), send(<<"17">>, Sender)}
+    end),
+    Pid = pid(Sender),
+    Pid ! {trevrpc_stream, Ref, send_ready},
+    %% The 16 go, in order, then the 17th.
+    Written = [next_write() || _ <- lists:seq(1, 17)],
+    ?assertEqual([2 + 4 * N || N <- lists:seq(0, 16)], [Id || {Id, _, _} <- Written]),
+    ?assertEqual(
+        [integer_to_binary(N) || N <- lists:seq(1, 17)],
+        [Message || {_Id, [Message], ok} <- Written]
+    ),
+    receive
+        {sent, Caller, Result} -> ?assertEqual(ok, Result)
+    after 5000 -> erlang:error(caller_waits)
+    end,
+    trevrpc_message_stream_sender:stop(Sender).
+
+%% A call that finds no free slot waits for one no longer than its deadline,
+%% and its message is dropped.
+a_call_waits_for_a_slot_within_its_deadline_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, _Ref} = sender(Conn),
+    [ok = send(integer_to_binary(N), Sender) || N <- lists:seq(1, 16)],
+    %% The deadline passed, and no slot frees, whatever the time it takes.
+    Deadline = erlang:monotonic_time(millisecond) - 1,
+    ?assertEqual(
+        {error, timeout},
+        trevrpc_message_stream_sender:send(frame(<<"late">>), Deadline, Sender)
+    ),
+    trevrpc_message_stream_sender:stop(Sender).
+
+%% A finish waits for every stream to be written.
+finish_waits_for_every_stream_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"waits">>, Sender),
+    Test = self(),
+    Finisher = spawn_link(fun() ->
+        Test ! {finished, self(), trevrpc_message_stream_sender:finish(infinity, Sender)}
+    end),
+    ?assertMatch({2, [<<"waits">>], {error, send_queue_full}}, next_write()),
+    pid(Sender) ! {trevrpc_stream, Ref, send_ready},
+    ?assertMatch({2, [<<"waits">>], ok}, next_write()),
+    receive
+        {finished, Finisher, Count} ->
+            ?assertEqual(
+                iolist_to_binary(trevrpc_frame:encode_stream_count(1)), iolist_to_binary(Count)
+            )
+    after 5000 -> erlang:error(finish_waits)
+    end.
+
+%% A stream the peer stopped is reset, and its message dropped, uncounted.
+a_stopped_stream_drops_its_message_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, stream_closed}]}),
+    {Sender, _Ref} = sender(Conn),
+    ok = send(<<"stopped">>, Sender),
+    ?assertMatch({2, [<<"stopped">>], {error, stream_closed}}, next_write()),
+    ?assertEqual({2, ?CANCELLED}, next_reset()),
+    ok = send(<<"next">>, Sender),
+    ?assertMatch({6, [<<"next">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ).
+
+%% The streams take the call's priority, and a change reaches those that
+%% wait.
+streams_take_the_calls_priority_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, _Ref} = sender(Conn, #{priority => #{urgency => 1, incremental => true}}),
+    ok = send(<<"a">>, Sender),
+    ?assertEqual({priority, 2, 1, true}, receive_priority()),
+    ?assertMatch({2, [<<"a">>], {error, send_queue_full}}, next_write()),
+    ok = trevrpc_message_stream_sender:set_priority(
+        #{urgency => 6, incremental => false}, Sender
+    ),
+    ?assertEqual({priority, 2, 6, false}, receive_priority()),
+    trevrpc_message_stream_sender:stop(Sender).
+
+receive_priority() ->
+    receive
+        {priority, _, _, _} = Priority -> Priority
+    after 5000 ->
+        erlang:error(no_priority)
+    end.
+
+%% The sender stops with its owner, resetting the streams it was writing.
+the_sender_stops_with_its_owner_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    Test = self(),
+    Owner = spawn(fun() ->
+        {Sender, _Ref} = sender(Conn),
+        ok = send(<<"waits">>, Sender),
+        Test ! {sender, Sender},
+        receive
+            stop -> ok
+        end
+    end),
+    Sender =
+        receive
+            {sender, Handle} -> Handle
+        after 5000 -> erlang:error(no_sender)
+        end,
+    ?assertMatch({2, [<<"waits">>], {error, send_queue_full}}, next_write()),
+    Owner ! stop,
+    await_exit(pid(Sender)),
+    ?assertEqual({2, ?CANCELLED}, next_reset()).
+
+%% The sender stops at the call's deadline, resetting what it was writing, and
+%% no more is sent. The deadline is erlang's timer, whose message the test
+%% sends once the stream waits.
+the_sender_stops_at_the_deadline_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, _Ref} = sender(Conn),
+    ok = send(<<"waits">>, Sender),
+    ?assertMatch({2, [<<"waits">>], {error, send_queue_full}}, next_write()),
+    pid(Sender) ! {trevrpc_message_stream_sender, deadline},
+    await_exit(pid(Sender)),
+    ?assertEqual({2, ?CANCELLED}, next_reset()),
+    ?assertEqual({error, closed}, send(<<"late">>, Sender)).
+
+%% A deadline that passed already stops the sender at once, before it takes a
+%% message.
+a_sender_past_its_deadline_stops_test() ->
+    {Sender, _Ref} = sender(conn(), #{deadline => erlang:monotonic_time(millisecond) - 1}),
+    await_exit(pid(Sender)),
+    ?assertEqual({error, closed}, send(<<"late">>, Sender)),
+    nothing_else().
+
+%% The connection closing ends the sender, as it ends the call's writers.
+the_sender_stops_when_the_connection_closes_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"waits">>, Sender),
+    ?assertMatch({2, [<<"waits">>], {error, send_queue_full}}, next_write()),
+    pid(Sender) ! {trevrpc_stream, Ref, closed},
+    await_exit(pid(Sender)).

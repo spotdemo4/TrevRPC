@@ -21,10 +21,11 @@
 %% How a direction's messages travel, as the method's `trevrpc.method'
 %% schema option says (the Delivery section of the wire format): `reliable'
 %% in order on the call's stream, `droppable' each on a unidirectional stream
-%% of its own, and `unreliable' in a datagram when it fits. Neither
-%% `droppable' nor `unreliable' directions are stream-compressed (see
-%% {@link compression/2}). Only `unreliable' gives a call a datagram flow for
-%% now: `droppable' otherwise behaves as `reliable'.
+%% of its own (a message stream, see {@link trevrpc_message_stream}), and
+%% `unreliable' in a datagram when it fits, and else on a message stream.
+%% Neither `droppable' nor `unreliable' directions are stream-compressed (see
+%% {@link compression/2}). Either gives a call a flow, which ties its
+%% datagrams and message streams to it.
 -type delivery() :: reliable | droppable | unreliable.
 
 %% The `delivery' option of a method: how each direction's messages travel,

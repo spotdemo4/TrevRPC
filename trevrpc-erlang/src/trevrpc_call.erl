@@ -35,13 +35,15 @@
     transport/1,
     request_priority/1,
     set_priority/2,
+    supersede/1,
     recv/1,
     send/2,
     send_headers/2,
     set_trailers/2,
     trailers/1,
     compressed_received/1,
-    datagrams_received/1
+    datagrams_received/1,
+    message_streams_received/1
 ]).
 
 %% Used by trevrpc_server_call.
@@ -111,13 +113,32 @@ request_priority(#call{priority = Priority}) -> Priority.
 set_priority(Call, Spec) ->
     case trevrpc_priority:new(Spec) of
         {ok, Priority} ->
-            #call_state{stream = Stream} = state(Call),
+            #call_state{stream = Stream, message_sender = Sender} = state(Call),
+            ok = trevrpc_message_stream_sender:set_priority(Priority, Sender),
             trevrpc_transport:set_priority(
                 trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
             );
         error ->
             erlang:error(badarg)
     end.
+
+%% @doc Abandons the response messages that are still being written on
+%% message streams, which a newer message makes worthless, such as a fresh
+%% snapshot of state or the next video frame: each message stream of the
+%% response direction that has not been written to its end yet is reset
+%% (QUIC `RESET_STREAM', code 1), so the client drops its message, and
+%% does not count towards the STREAM_COUNT that ends the responses. That is
+%% the messages the call sent while the connection had no room for another
+%% stream, or no stream credit; a stream the connection took, its FIN
+%% included, is not reset, even before the client acknowledged it, so its
+%% message still arrives. It affects only the messages {@link send/2} already
+%% put on message streams, never those it sends afterwards, and does nothing
+%% where the call has no message streams: on a route whose responses are not
+%% `droppable' or `unreliable', when the client did not ask for message
+%% streams, on transports other than native QUIC, and on WebTransport.
+-spec supersede(call()) -> ok.
+supersede(Call) ->
+    trevrpc_message_stream_sender:supersede((state(Call))#call_state.message_sender).
 
 %% @doc Reads the next request message of a client-streaming or
 %% bidirectional call, decoded with the route's codec if it has one.
@@ -217,30 +238,54 @@ send_message(Call, Message) ->
             busy(State),
             {Frame, Encoded} = encode_message(State, Message),
             Sent =
-                case Encoded#call_state.datagram_sender of
-                    undefined -> write(Call, Encoded#call_state{messages_sent = true}, Frame);
-                    _ -> send_datagram(Call, Encoded, Frame)
+                case Encoded of
+                    #call_state{datagram_sender = undefined, message_sender = undefined} ->
+                        write(Call, Encoded#call_state{messages_sent = true}, Frame);
+                    _ ->
+                        send_apart(Call, Encoded, Frame)
                 end,
             waiting(State),
             Sent
     end.
 
-%% A response of a route whose responses travel as datagrams, on a call
-%% with a flow: in a datagram, after the HEADERS (empty if the handler sent
-%% none), so that the client knows the call was accepted; on the stream when
-%% it does not fit one or the datagram cannot be sent.
-send_datagram(Call, #call_state{headers_sent = false} = State, Frame) ->
+%% A response of a route whose responses travel apart from the call's
+%% stream, on a call with a flow: in a datagram if the route is unreliable,
+%% on a message stream if it is droppable or the message does not go in a
+%% datagram, always after the HEADERS (empty if the handler sent none), so
+%% that the client knows the call was accepted. On the stream when the call
+%% has no message streams.
+send_apart(Call, #call_state{headers_sent = false} = State, Frame) ->
     Headers = trevrpc_frame:encode(headers, trevrpc_wire:encode_headers(#{metadata => #{}})),
     case write(Call, State#call_state{headers_sent = true}, Headers) of
-        ok -> send_datagram(Call, state(Call), Frame);
+        ok -> send_apart(Call, state(Call), Frame);
         Error -> Error
     end;
-send_datagram(Call, #call_state{datagram_sender = Sender} = State, Frame) ->
+send_apart(Call, #call_state{datagram_sender = undefined} = State, Frame) ->
+    stream_message(Call, State#call_state{messages_sent = true}, Frame);
+send_apart(Call, #call_state{datagram_sender = Sender} = State, Frame) ->
     case trevrpc_datagram_sender:send(Frame, Call#call.deadline, Sender) of
         {sent, Next} ->
             put_state(Call, State#call_state{datagram_sender = Next, messages_sent = true});
         {stream, Next} ->
-            write(Call, State#call_state{datagram_sender = Next, messages_sent = true}, Frame)
+            Sent = State#call_state{datagram_sender = Next, messages_sent = true},
+            case trevrpc_message_stream_sender:enabled(State#call_state.message_sender) of
+                true -> stream_message(Call, Sent, Frame);
+                false -> write(Call, Sent, Frame)
+            end
+    end.
+
+%% A response on a message stream of its own, which waits for a free slot
+%% within the call's deadline.
+stream_message(Call, #call_state{message_sender = Sender} = State, Frame) ->
+    case trevrpc_message_stream_sender:send(Frame, Call#call.deadline, Sender) of
+        ok ->
+            put_state(Call, State);
+        {error, timeout} ->
+            put_state(Call, State),
+            {error, write_status(timeout)};
+        {error, closed} ->
+            put_state(Call, State),
+            {error, write_status(closed)}
     end.
 
 %% @doc Sends the response headers at once, before any response message.
@@ -289,6 +334,13 @@ compressed_received(Call) ->
 -spec datagrams_received(call()) -> non_neg_integer().
 datagrams_received(Call) ->
     (state(Call))#call_state.datagrams_received.
+
+%% @doc How many of the request messages read so far arrived on message
+%% streams: none on transports without them and on calls that did not
+%% negotiate them.
+-spec message_streams_received(call()) -> non_neg_integer().
+message_streams_received(Call) ->
+    (state(Call))#call_state.message_streams_received.
 
 %% Any ANSWER still waiting goes first.
 write(Call, #call_state{stream = Stream, answer = Answer} = State, Frame) ->
@@ -386,6 +438,13 @@ put_state(#call{ref = Ref}, State) ->
 %% Messages that arrived as datagrams are read in between, counting
 %% towards the same limits. At the end of the stream, the datagrams its
 %% DATAGRAM_COUNT announced that have not arrived yet get 10 ms more.
+%%
+%% So are the messages that arrived on message streams, whose frames count
+%% towards the same limits as those on the stream, and failures end the call.
+%% At the end of the stream, the call keeps reading until it has read as
+%% many message streams as its STREAM_COUNT announced, without a time limit
+%% of its own, and stops the streams that are still being read or arrive
+%% after.
 -spec read(#call_state{}, trevrpc_stream:deadline()) ->
     {{ok, {message, binary()}} | eof | {error, term()}, #call_state{}}.
 read(#call_state{datagram_messages = [{Message, Id} | Rest]} = State, _Deadline) ->
@@ -400,6 +459,24 @@ read(#call_state{stream = Stream, received = Received, max_messages = Max} = Sta
                     drop -> State#call_state{stream = Next}
                 end,
             read(Read, Deadline);
+        {stream_message, Message, Next} ->
+            stream_message(Message, State#call_state{stream = Next});
+        {eof, Next} when State#call_state.reads_streams ->
+            %% The streams its STREAM_COUNT announced, which can arrive after
+            %% the stream's end.
+            Count =
+                case State#call_state.stream_count of
+                    undefined -> 0;
+                    Announced -> Announced
+                end,
+            case trevrpc_stream:next_stream_message(Count, Next, Deadline) of
+                {ok, Message, Following} ->
+                    stream_message(Message, State#call_state{stream = Following});
+                {done, Following} ->
+                    read(State#call_state{stream = Following, reads_streams = false}, Deadline);
+                {error, Reason, Following} ->
+                    {{error, Reason}, State#call_state{stream = Following}}
+            end;
         {eof, Next} when
             State#call_state.datagram_flow =/= undefined, not State#call_state.datagrams_ended
         ->
@@ -454,6 +531,28 @@ read(#call_state{stream = Stream, received = Received, max_messages = Max} = Sta
             {eof, State#call_state{stream = Next}};
         {error, Reason, Next} ->
             {{error, Reason}, State#call_state{stream = Next}}
+    end.
+
+%% A request message that arrived on a message stream: a MESSAGE frame was
+%% charged to the call's byte limit already, and a ZSTD_MESSAGE is as soon
+%% as it is decompressed.
+stream_message(_Message, #call_state{received = Received, max_messages = Max} = State) when
+    Received >= Max
+->
+    {{error, {too_many_messages, Max}}, State};
+stream_message({message, Payload}, #call_state{} = State) ->
+    {{ok, {message, Payload}}, State#call_state{
+        received = State#call_state.received + 1,
+        message_streams_received = State#call_state.message_streams_received + 1
+    }};
+stream_message({zstd_message, Payload}, #call_state{} = State) ->
+    case inflate(Payload, State) of
+        {{ok, _} = Read, Inflated} ->
+            {Read, Inflated#call_state{
+                message_streams_received = Inflated#call_state.message_streams_received + 1
+            }};
+        Failed ->
+            Failed
     end.
 
 %% A request message that arrived in a datagram.
@@ -535,6 +634,8 @@ read_status({too_many_messages, Max}, _State) ->
     exhausted(io_lib:format("request stream exceeded maximum of ~b messages", [Max]));
 read_status({invalid, Message}, _State) ->
     trevrpc_status:new(invalid_argument, Message);
+read_status(invalid_message_stream, _State) ->
+    trevrpc_status:new(invalid_argument, <<"malformed request message stream">>);
 read_status({after_datagram_count, Type}, _State) ->
     trevrpc_status:new(
         invalid_argument,

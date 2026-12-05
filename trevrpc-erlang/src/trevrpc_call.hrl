@@ -84,5 +84,12 @@
     datagrams_ended = false :: boolean(),
     datagram_messages = [] :: [{binary(), non_neg_integer() | raw}],
     datagrams_received = 0 :: non_neg_integer(),
-    datagram_sender :: trevrpc_datagram_sender:sender() | undefined
+    datagram_sender :: trevrpc_datagram_sender:sender() | undefined,
+    %% Message streams: whether the call reads the request message streams
+    %% of its flow and has not ended them, how many request messages arrived
+    %% on them, and the sender of the response message streams when the
+    %% route and the client let responses travel on them.
+    reads_streams = false :: boolean(),
+    message_streams_received = 0 :: non_neg_integer(),
+    message_sender :: trevrpc_message_stream_sender:sender() | undefined
 }).

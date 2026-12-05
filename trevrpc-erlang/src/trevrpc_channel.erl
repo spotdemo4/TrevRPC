@@ -264,6 +264,10 @@
     flows = trevrpc_datagram_flows:new(client, 0) :: trevrpc_datagram_flows:flows(),
     stream_flows = #{} :: #{key() => pos_integer()},
     datagrams :: boolean() | undefined,
+    %% The unidirectional streams the server opened on the own connection,
+    %% which carry the message streams of its calls' flows, and the writers
+    %% waiting for the server to grant more stream credit.
+    uni = trevrpc_message_streams:new() :: trevrpc_message_streams:router(),
     %% Processes waiting for each connection's send queue to drain.
     send_waiters = #{} :: #{pid() => [{pid(), reference()}]},
     %% Over native QUIC, the generation's own connection is number 1 of its
@@ -1025,6 +1029,21 @@ handle_info({timeout, _Timer, {open_timeout, From}}, #state{pending_opens = Pend
     end;
 handle_info({trevrpc_await_datagrams, Pid, Ref, Flow, Count}, #state{flows = Flows} = State) ->
     {noreply, State#state{flows = trevrpc_datagram_flows:await(Flow, Pid, Ref, Count, Flows)}};
+handle_info(
+    {trevrpc_await_uni_credit, Pid, Ref, Credit, Epoch}, #state{uni = Uni, refs = Refs} = State
+) ->
+    case Refs of
+        #{Ref := _} ->
+            {noreply, State#state{
+                uni = trevrpc_message_streams:await_credit(Pid, Ref, Credit, Epoch, Uni)
+            }};
+        #{} ->
+            %% Its stream is gone, with its connection.
+            Pid ! {trevrpc_stream, Ref, closed},
+            {noreply, State}
+    end;
+handle_info({trevrpc_cancel_uni_credit, Pid}, #state{uni = Uni} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:cancel_credit(Pid, Uni)}};
 handle_info({trevrpc_send_ready, Pid, Ref}, #state{send_waiters = Waiters, refs = Refs} = State) ->
     case Refs of
         #{Ref := {Conn, _Id}} ->
@@ -1346,17 +1365,41 @@ retry(#state{delay = Delay} = State0) ->
 %% An event of connection Conn: the generation's own, an extra, or one that
 %% drains.
 connection_event(Conn, {stream_data, Id, Bin, Fin}, State) ->
-    route(Conn, Id, {data, Bin, Fin}, State);
-connection_event(Conn, {stream_reset, Id, Code}, State) ->
-    route(Conn, Id, {reset, Code}, State);
+    case trevrpc_message_streams:handles(Id, conn_transport(Conn, State)) of
+        true -> uni_data(Conn, Id, Bin, Fin, State);
+        false -> route(Conn, Id, {data, Bin, Fin}, State)
+    end;
+connection_event(Conn, {stream_reset, Id, Code}, #state{flows = Flows, uni = Uni} = State) ->
+    case {trevrpc_message_streams:handles(Id, conn_transport(Conn, State)), own(Conn, State)} of
+        {true, true} -> {noreply, State#state{uni = trevrpc_message_streams:reset(Id, Flows, Uni)}};
+        {true, false} -> {noreply, State};
+        {false, _} -> route(Conn, Id, {reset, Code}, State)
+    end;
 connection_event(Conn, {stop_sending, Id, Code}, State) ->
     route(Conn, Id, {stop_sending, Code}, State);
+connection_event(Conn, {stream_opened, Id}, State) when Id band 2 =/= 0 ->
+    %% The server's message streams, which are routed as their bytes arrive
+    %% to the calls of the own connection that read them; no other
+    %% connection has calls with flows.
+    _ =
+        case own(Conn, State) of
+            true -> ok;
+            false -> trevrpc_transport:stop_sending(conn_transport(Conn, State), Id, ?CANCELLED)
+        end,
+    {noreply, State};
 connection_event(Conn, {stream_opened, Id}, State) ->
-    %% Servers open no streams in TrevRPC.
+    %% Servers open no bidirectional streams in TrevRPC.
     _ = trevrpc_transport:stop_sending(conn_transport(Conn, State), Id, ?CANCELLED),
     {noreply, State};
 connection_event(_Conn, {streams_available, bidi}, State) ->
     retry_opens(State);
+connection_event(Conn, {streams_available, uni}, #state{uni = Uni, flows = Flows} = State) ->
+    case own(Conn, State) of
+        true ->
+            {noreply, State#state{uni = trevrpc_message_streams:streams_available(Flows, Uni)}};
+        false ->
+            {noreply, State}
+    end;
 connection_event(Conn, {datagram, Datagram}, #state{flows = Flows} = State) ->
     %% Calls with datagram flows are on the generation's own connection.
     case own(Conn, State) of
@@ -1380,6 +1423,22 @@ connection_event(_Conn, _Event, State) ->
 own(Conn, #state{transport = Transport}) ->
     Transport =/= undefined andalso trevrpc_transport:pid(Transport) =:= Conn.
 
+%% Bytes of a unidirectional stream the server opened: of a message stream
+%% of a call's flow on the own connection, whose call reads them, or of one
+%% to stop.
+uni_data(Conn, Id, Bin, Fin, #state{flows = Flows, uni = Uni} = State) ->
+    Transport = conn_transport(Conn, State),
+    case own(Conn, State) of
+        true ->
+            {noreply, State#state{
+                uni = trevrpc_message_streams:data(Transport, Id, Bin, Fin, Flows, Uni)
+            }};
+        false ->
+            _ = trevrpc_transport:consume(Transport, Id, byte_size(Bin)),
+            _ = trevrpc_transport:stop_sending(Transport, Id, ?CANCELLED),
+            {noreply, State}
+    end.
+
 %% The generation's own connection is gone: fail its calls and reconnect.
 %% Its extras take no new calls and close after their last.
 lost(#state{transport = Transport} = State0) ->
@@ -1396,6 +1455,7 @@ lost(#state{transport = Transport} = State0) ->
         send_waiters = maps:remove(Own, Forgotten#state.send_waiters),
         flows = trevrpc_datagram_flows:new(client, 0),
         stream_flows = #{},
+        uni = trevrpc_message_streams:new(),
         loads = maps:remove(Own, Forgotten#state.loads)
     }).
 
@@ -1428,6 +1488,16 @@ fail_streams(Which, #state{streams = Streams} = State) ->
     _ = [
         Pid ! {trevrpc_stream, Ref, closed}
      || {Conn, _Id} := {Pid, Ref, _Monitor} <- Streams, Which(Conn)
+    ],
+    %% Writers waiting for stream credit wait on the own connection.
+    Own =
+        case State#state.transport of
+            undefined -> undefined;
+            Transport -> trevrpc_transport:pid(Transport)
+        end,
+    _ = [
+        Pid ! {trevrpc_stream, Ref, closed}
+     || {Pid, Ref} <- trevrpc_message_streams:credit_waiters(State#state.uni), Which(Own)
     ],
     fail_send_waiters(Which, State).
 
@@ -1636,19 +1706,24 @@ queue_open(From, Opener, Deadline, State) ->
         end,
     {noreply, pending(State#state.pending_opens ++ [{From, Opener, Timer}], State)}.
 
-%% A datagram flow for stream Key, if its call asked for one and the
-%% connection carries datagrams: native QUIC whose server takes them, which
-%% is asked once per connection.
+%% A flow for stream Key, if its call asked for one and the connection
+%% carries datagrams or message streams: native QUIC whose server takes
+%% datagrams or unidirectional streams, which is asked once per connection.
 flow(_Key, _Owner, _Ref, undefined, State) ->
     {undefined, State};
 flow(Key, Owner, Ref, Receives, #state{datagrams = undefined, transport = Transport} = State) ->
     flow(Key, Owner, Ref, Receives, State#state{
-        datagrams = trevrpc_transport:datagram_max_size(Transport) > 0
+        datagrams =
+            trevrpc_transport:datagram_max_size(Transport) > 0 orelse
+                trevrpc_transport:peer_uni_streams(Transport)
     });
 flow(_Key, _Owner, _Ref, _Receives, #state{datagrams = false} = State) ->
     {undefined, State};
 flow(Key, Owner, Ref, Receives, #state{flows = Flows, stream_flows = StreamFlows} = State) ->
-    {Flow, Credit, Allocated} = trevrpc_datagram_flows:allocate(Owner, Ref, Receives, Flows),
+    %% A call that reads responses reads their message streams too.
+    {Flow, Credit, Allocated} = trevrpc_datagram_flows:allocate(
+        Owner, Ref, Receives, Receives, Flows
+    ),
     {{Flow, Credit}, State#state{flows = Allocated, stream_flows = StreamFlows#{Key => Flow}}}.
 
 %% Stream credit came back: open the waiting streams, in order, while it

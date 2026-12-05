@@ -10,6 +10,15 @@
 %% `{datagram, Payload}'. The first message, `{established, Transport}',
 %% tells the connection process its transport.
 %%
+%% == Message streams ==
+%%
+%% The client's unidirectional streams, which carry the message streams of its
+%% calls, are events of the session like the bidirectional ones: the
+%% connection process tells them apart by their IDs, and the session stops
+%% them at once when asked. The server opens none: erlang-webtransport 0.5.14
+%% does not tell a handler the ID of a stream it opened, so its responses on
+%% WebTransport stay on the calls' streams.
+%%
 %% == Flow control ==
 %%
 %% erlang-webtransport 0.5.13 returns a stream's receive credit when the
@@ -319,17 +328,16 @@ terminate(_Reason, #state{streams = Streams}) ->
 
 %%% Receiving
 
-deliver(Id, uni, _Data, _Fin, State) ->
-    %% TrevRPC uses no unidirectional streams.
-    {ok, State, [{stop_sending, Id, ?CANCELLED}]};
-deliver(Id, bidi, Data, Fin, #state{conn = Conn, streams = Streams} = State) ->
+deliver(Id, Type, Data, Fin, #state{conn = Conn, streams = Streams} = State) ->
     Stream =
         case Streams of
             #{Id := Known} ->
                 Known;
             #{} ->
                 Conn ! {trevrpc_wt, self(), {stream_opened, Id}},
-                #stream{}
+                %% A unidirectional stream the client opened carries a message
+                %% stream: we write nothing on it.
+                #stream{local_done = Type =:= uni}
         end,
     Conn ! {trevrpc_wt, self(), {stream_data, Id, Data, Fin}},
     ok =
@@ -479,6 +487,10 @@ op({reset_stream, Id, Code}, State) ->
     ok = settle_later(Id),
     Done = update(Id, fun(Stream) -> drop_queue(Stream#stream{local_done = true}) end, State),
     {Done, [{reset_stream, Id, Code}]};
+op({stop_sending, Id, Code}, State) when Id band 2 =/= 0 ->
+    %% A message stream, which carries no response a client could lose:
+    %% stopped at once.
+    {State, [{stop_sending, Id, Code}]};
 op({stop_sending, Id, Code}, #state{streams = Streams} = State) ->
     case Streams of
         #{Id := #stream{peer_done = false, stopping = undefined} = Stream} ->

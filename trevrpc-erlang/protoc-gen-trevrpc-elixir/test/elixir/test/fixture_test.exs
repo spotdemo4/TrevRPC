@@ -47,8 +47,9 @@ defmodule Fixture.Handler do
     end
   end
 
-  # Echoes each request; the trailers say how many arrived, and how many as
-  # datagrams, which only a call the client gave a datagram flow sends.
+  # Echoes each request; the trailers say how many arrived, how many as
+  # datagrams, which only a call the client gave a datagram flow sends, and
+  # how many on message streams, which carry the messages that do not fit one.
   @impl true
   def telemetry(call), do: telemetry(call, 0)
 
@@ -61,7 +62,8 @@ defmodule Fixture.Handler do
       :eof ->
         :trevrpc_call.set_trailers(call, %{
           "x-received" => Integer.to_string(received),
-          "x-datagrams" => Integer.to_string(:trevrpc_call.datagrams_received(call))
+          "x-datagrams" => Integer.to_string(:trevrpc_call.datagrams_received(call)),
+          "x-message-streams" => Integer.to_string(:trevrpc_call.message_streams_received(call))
         })
 
       {:error, status} ->
@@ -249,6 +251,28 @@ defmodule FixtureTest do
           :tcp ->
             assert echoed == names
             assert {received, datagrams} == {20, 0}
+        end
+      end
+
+      # An unreliable direction's message that does not fit a datagram travels
+      # on a message stream of its own over native QUIC, once the server's
+      # ANSWER accepted them, and on the stream over QMux.
+      test "message streams", %{channel: channel} do
+        {:ok, call} = Greeter.telemetry(channel)
+        large = String.duplicate("x", 4096)
+        :ok = :trevrpc_client.send(call, %{name: large})
+        # The server's answer comes behind its ANSWER, which the call took.
+        assert {:ok, %{message: ^large}} = :trevrpc_client.recv(call)
+        :ok = :trevrpc_client.send(call, %{name: large})
+        :ok = :trevrpc_client.close_send(call)
+        {echoed, trailers} = drain(call, [])
+        assert echoed == [large]
+        assert trailers["x-received"] == "2"
+        streams = String.to_integer(trailers["x-message-streams"])
+
+        case unquote(transport) do
+          :quic -> assert streams in 1..2
+          :tcp -> assert streams == 0
         end
       end
 

@@ -6,6 +6,7 @@
 -export([connect/2, close/1, set_connection_metadata/2]).
 -export([unary/4, server_stream/4, client_stream/3, bidi/3]).
 -export([send/2, close_send/1, recv/1, recv_within/2, close_and_recv/1, headers/1, cancel/1]).
+-export([supersede/1, handler_supersede/1]).
 -export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
@@ -211,6 +212,24 @@ usable(Fun) ->
                     )
                 )}
     end.
+
+%% A call that does not stream requests has nothing to supersede, which
+%% Gleam's types cannot rule out.
+-spec supersede(trevrpc_client:call()) -> result(nil).
+supersede(Call) ->
+    usable(fun() ->
+        try trevrpc_client:supersede(Call) of
+            ok -> {ok, nil}
+        catch
+            error:badarg ->
+                {error,
+                    status(
+                        trevrpc_status:new(
+                            failed_precondition, <<"call does not stream requests">>
+                        )
+                    )}
+        end
+    end).
 
 -spec cancel(trevrpc_client:call()) -> nil.
 cancel(Call) ->
@@ -543,6 +562,11 @@ set_trailers(Call, Trailers) ->
 -spec set_priority(trevrpc_call:call(), priority()) -> nil.
 set_priority(Call, Priority) ->
     ok = trevrpc_call:set_priority(Call, priority(Priority)),
+    nil.
+
+-spec handler_supersede(trevrpc_call:call()) -> nil.
+handler_supersede(Call) ->
+    ok = trevrpc_call:supersede(Call),
     nil.
 
 -spec request_priority(trevrpc_call:call()) -> option(priority()).

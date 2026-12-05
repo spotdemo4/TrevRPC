@@ -280,12 +280,17 @@
 %% `delivery' (see {@link trevrpc_datagram:directions()}) lets the
 %% responses of a server-streaming or bidirectional method travel as
 %% datagrams when it makes them `unreliable', on calls whose client gave
-%% them a datagram flow over native QUIC: they can be lost or reordered, but
-%% are never duplicated. Each goes on the stream instead when it does not fit
-%% a datagram. Request datagrams are accepted on every call with a flow, so
-%% `requests' only turns the route's stream compression of requests into
-%% per-message compression, as the client compresses them. `droppable'
-%% directions travel as `reliable' ones do for now.
+%% them a flow over native QUIC: they can be lost or reordered, but are never
+%% duplicated. Each goes on a message stream of its own instead when it does
+%% not fit a datagram, if the client's REQUEST asked for message streams, and
+%% else on the call's stream. `droppable' responses all go on message streams
+%% so, where the client asks for them, which a handler may abandon once they
+%% are stale with {@link trevrpc_call:supersede/1}. Message streams are
+%% opened on native QUIC only: on WebTransport the responses stay on the
+%% call's stream. Request datagrams and request message streams are
+%% accepted on every call with a flow, so `requests' only turns the route's
+%% stream compression of requests into per-message compression, as the
+%% client compresses them.
 %%
 %% `priority' (see {@link trevrpc_priority:spec()}) is the default priority
 %% of the route's responses, for calls whose request carries none; a handler
@@ -851,12 +856,6 @@ quic_handlers(Start, _Credentials, _Timeout, #{
 quic_handlers(Start, Credentials, Timeout, Config) ->
     #{
         alpn => [trevrpc:alpn(), ?H3],
-        %% The control and QPACK streams of HTTP/3, and room for the
-        %% unidirectional streams clients send to grease the protocol. They
-        %% apply to native connections too, which stop each unidirectional
-        %% stream and drop what it carried.
-        max_streams_uni => 8,
-        max_stream_data_uni => 16384,
         connection_handler => Start,
         %% erlang_quic tells the ALPN hook nothing of the server name the
         %% client sent, which HTTP/3 requests must name (see
@@ -1051,7 +1050,7 @@ h1_options(Opts) ->
 
 %% WebTransport sessions grant their clients what QUIC connections do,
 %% where their draft has flow control of its own (Safari's, and the latest
-%% drafts'), and take no unidirectional streams, which TrevRPC does not use.
+%% drafts'), and take the unidirectional streams of message streams.
 webtransport_options(#{webtransport := true} = Opts) ->
     MaxFrame = maps:get(max_frame_size, Opts, trevrpc:default_max_frame_size()),
     Streams = 4 * maps:get(max_streams_per_connection, Opts, 64),
@@ -1059,7 +1058,7 @@ webtransport_options(#{webtransport := true} = Opts) ->
         max_data => trevrpc_quic:connection_window(MaxFrame, Streams),
         max_stream_data => trevrpc_quic:stream_window(MaxFrame),
         max_streams_bidi => Streams,
-        max_streams_uni => 0
+        max_streams_uni => Streams
     },
     #{
         path => maps:get(http_path, Opts, ?HTTP_PATH),

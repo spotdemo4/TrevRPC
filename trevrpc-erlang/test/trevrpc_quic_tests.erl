@@ -87,3 +87,19 @@ is_record_tagged(Field, Tag) ->
 min_bin_vheap_size(Conn) ->
     {min_bin_vheap_size, Words} = process_info(Conn, min_bin_vheap_size),
     Words.
+
+%% Unidirectional streams: HTTP/3 needs three of the peer's whatever else the
+%% connection does, and a WebTransport session takes as many as its calls, so
+%% the room is the calls' and eight more, however few the calls are; the window
+%% of each holds a frame, which message streams need, as the transport
+%% parameters are the listener's, whatever ALPN a connection negotiates.
+unidirectional_streams_test_() ->
+    [
+        ?_test(begin
+            #{max_streams_uni := Uni, max_stream_data_uni := Window} =
+                trevrpc_quic:transport_opts(?MAX_FRAME, Streams, 30000),
+            ?assert(Uni >= Streams + 8),
+            ?assert(Window >= ?MAX_FRAME)
+        end)
+     || Streams <- [1, 2, 4, 256]
+    ].

@@ -136,6 +136,24 @@ pub fn close_and_recv(call: Call(request, response)) -> Result(response, Status)
 @external(erlang, "trevrpc_gleam_ffi", "headers")
 pub fn headers(call: Call(request, response)) -> Result(Metadata, Status)
 
+/// Abandons the requests that are still being written on message streams,
+/// which a newer request makes worthless, such as a fresh snapshot of state
+/// or the next video frame: each message stream of the request direction
+/// that has not been written to its end yet is reset (QUIC `RESET_STREAM`,
+/// code 1), so the server drops its message, and does not count towards the
+/// STREAM_COUNT that ends the requests. That is the requests `send` handed
+/// over while the connection had no room for another stream, or no stream
+/// credit; a stream the connection took, its FIN included, is not reset, even
+/// before the server acknowledged it, so its message still arrives. It
+/// affects only the requests already put on message streams, never those sent
+/// afterwards, and does nothing where the call has no message streams: when
+/// the method's requests are not `Droppable` or `Unreliable`, before the
+/// server's ANSWER accepted them, on connections other than native QUIC, and
+/// on servers without them. A call that does not stream requests, or is
+/// finished, returns an error.
+@external(erlang, "trevrpc_gleam_ffi", "supersede")
+pub fn supersede(call: Call(request, response)) -> Result(Nil, Status)
+
 /// Cancels the call.
 @external(erlang, "trevrpc_gleam_ffi", "cancel")
 pub fn cancel(call: Call(request, response)) -> Nil

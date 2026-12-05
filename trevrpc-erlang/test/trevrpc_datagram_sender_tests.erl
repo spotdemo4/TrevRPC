@@ -47,6 +47,16 @@ conn_loop(#{test := Test, max := Max, held := Held, pending := Pending} = State)
             Test ! {stream, iolist_to_binary(Data), Result, Pid},
             gen:reply(From, Result),
             conn_loop(State#{stream_script := Rest});
+        {'$gen_call', From, open_unidirectional_stream} ->
+            %% The message streams of a fallback sender, which take the IDs
+            %% 3, 7 and so on, and are written whole.
+            Uni = maps:get(uni, State, 3),
+            gen:reply(From, {ok, Uni}),
+            conn_loop(State#{uni => Uni + 4});
+        {'$gen_call', From, {send_data, Id, Data, true}} when Id =/= ?STREAM ->
+            Test ! {message_stream, Id, iolist_to_binary(Data)},
+            gen:reply(From, ok),
+            conn_loop(State);
         {set, Changes} ->
             Next = maps:merge(State, Changes),
             case Next of
@@ -244,6 +254,44 @@ failed_send_takes_the_stream_test() ->
     Next = send_all([<<"m4">>], Sender),
     ?assertEqual({[<<"m4">>], ok}, next_datagram()),
     ?assertEqual(count(1), finish(Next)),
+    nothing_else().
+
+%% The frames of a datagram that failed go on message streams, one each, where
+%% the call has them, and on the stream where it does not yet.
+failed_send_takes_message_streams_test() ->
+    Conn = conn(1200),
+    Stream = trevrpc_stream:new(
+        {quic, Conn}, ?STREAM, make_ref(), self(), trevrpc_frame:reader(65536)
+    ),
+    Streams = trevrpc_message_stream_sender:new(Stream, ?FLOW, #{
+        deadline => infinity, enabled => false, credit => trevrpc_datagram_flows:credit()
+    }),
+    Sender0 = trevrpc_datagram_sender:new(Stream, ?FLOW, Streams),
+    set(Conn, #{script => [{error, congestion_limited}, {error, congestion_limited}]}),
+    %% Until the server accepts message streams, the stream takes them.
+    Sender = send_all([<<"early">>], Sender0),
+    ?assertEqual({[<<"early">>], {error, congestion_limited}}, next_datagram()),
+    ?assertEqual({[<<"early">>], ok}, next_write()),
+    ok = trevrpc_message_stream_sender:enable(Streams),
+    Next = send_all([<<"m1">>, <<"m2">>], Sender),
+    ?assertEqual({[<<"m1">>, <<"m2">>], {error, congestion_limited}}, next_datagram()),
+    %% Each on a stream of its own, behind the flow ID.
+    Prefix = <<0, ?FLOW>>,
+    receive
+        {message_stream, 3, <<Prefix:2/binary, Frame1/binary>>} ->
+            ?assertEqual(iolist_to_binary(frame(<<"m1">>)), Frame1)
+    after 5000 -> erlang:error(no_message_stream)
+    end,
+    receive
+        {message_stream, 7, <<Prefix:2/binary, Frame2/binary>>} ->
+            ?assertEqual(iolist_to_binary(frame(<<"m2">>)), Frame2)
+    after 5000 -> erlang:error(no_message_stream)
+    end,
+    ?assertEqual(<<>>, finish(Next)),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(2)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Streams))
+    ),
     nothing_else().
 
 %% A stream write that finds the send queue full asks the router to say

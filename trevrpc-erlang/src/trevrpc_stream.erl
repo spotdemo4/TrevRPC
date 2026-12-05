@@ -26,6 +26,17 @@
 %% stream. They never block the stream: the connection drops datagrams for
 %% a reader that falls behind.
 %%
+%% The message streams of the call's flow reach the reader as
+%% `{trevrpc_uni, Ref, Event}' messages (see {@link trevrpc_message_streams})
+%% once {@link message_streams/3} enabled them, and {@link next_frame/2}
+%% returns their messages as `stream_message', merged with the frames and
+%% datagrams in the order they arrive: `{data, Id, Bytes, Fin}' for a
+%% stream's bytes, and `{reset, Id}' for one the peer reset. Those events are
+%% kept apart from the stream's own, so that reading the stream never takes
+%% a message stream's bytes off the mailbox. The reader reads them as the
+%% call takes its messages, so a call that does not read leaves them in
+%% flow control (see {@link trevrpc_message_stream_reader}).
+%%
 %% The stream is in manual flow control: the peer may send one window past
 %% the bytes returned with `trevrpc_transport:consume/3'. Bytes are returned as they are
 %% read into the frame reader, which is only fed when the decoded frames
@@ -39,6 +50,7 @@
     transport/1,
     id/1,
     ref/1,
+    router/1,
     finished/1,
     peer_finished/1,
     consumed/1,
@@ -46,6 +58,12 @@
     charge_messages/2,
     charge_message/2,
     next_frame/2,
+    message_streams/3,
+    hold_message_streams/2,
+    next_stream_message/3,
+    end_message_streams/1,
+    stop_message_streams/1,
+    message_streams_counted/1,
     deliver_datagram/4,
     peek/1,
     peek/2,
@@ -68,6 +86,7 @@
 -type read_error() ::
     trevrpc_frame:error()
     | truncated
+    | invalid_message_stream
     | {reset, non_neg_integer()}
     | closed
     | timeout.
@@ -94,7 +113,13 @@
     %% The credit of the call's flow while its datagrams are read, and the
     %% datagrams read and not taken yet, as `{Messages, Bytes}'.
     credit :: trevrpc_datagram_flows:credit() | undefined,
-    datagrams = queue:new() :: queue:queue({[trevrpc_datagram:message()], non_neg_integer()})
+    datagrams = queue:new() :: queue:queue({[trevrpc_datagram:message()], non_neg_integer()}),
+    %% The call's message streams while they are read: their reader, the
+    %% credit of the flow that ends them, and whether reading waits (for the
+    %% headers of a client's response).
+    uni :: trevrpc_message_stream_reader:reader() | undefined,
+    uni_credit :: trevrpc_datagram_flows:credit() | undefined,
+    uni_held = false :: boolean()
 }).
 
 -opaque stream() :: #stream{}.
@@ -118,6 +143,10 @@ id(#stream{id = Id}) -> Id.
 
 -spec ref(stream()) -> reference().
 ref(#stream{ref = Ref}) -> Ref.
+
+%% @doc The process that routes the stream's events.
+-spec router(stream()) -> pid().
+router(#stream{router = Router}) -> Router.
 
 %% @doc Whether the peer finished sending and every frame it sent was taken.
 -spec finished(stream()) -> boolean().
@@ -192,6 +221,7 @@ peek(Stream, _Deadline) ->
 -spec next_frame(stream(), deadline()) ->
     {ok, trevrpc_frame:frame(), stream()}
     | {datagram, [trevrpc_datagram:message()], stream()}
+    | {stream_message, trevrpc_datagram:message(), stream()}
     | {eof, stream()}
     | {error, read_error(), stream()}.
 next_frame(#stream{frames = [Frame | Rest]} = Stream, _Deadline) ->
@@ -208,13 +238,41 @@ next_frame(#stream{datagrams = Datagrams, credit = Credit} = Stream, Deadline) -
                 end,
             {datagram, Messages, Stream#stream{datagrams = Rest}};
         {empty, _} ->
-            next_stream_frame(Stream, Deadline)
+            next_message_stream_message(Stream, Deadline)
+    end.
+
+%% A message a message stream completed, if any, before the stream's own
+%% next frame.
+next_message_stream_message(#stream{uni = undefined} = Stream, Deadline) ->
+    next_stream_frame(Stream, Deadline);
+next_message_stream_message(#stream{uni_held = true} = Stream, Deadline) ->
+    next_stream_frame(Stream, Deadline);
+next_message_stream_message(Stream, Deadline) ->
+    case taken(Stream) of
+        {ok, Message, Next} -> {stream_message, Message, Next};
+        {error, Reason, Next} -> fail(Reason, Next);
+        none -> next_stream_frame(Stream, Deadline)
     end.
 
 next_stream_frame(#stream{fin = true, reader = Reader} = Stream, _Deadline) ->
     case trevrpc_frame:at_boundary(Reader) of
         true -> {eof, Stream};
         false -> fail(truncated, Stream)
+    end;
+next_stream_frame(#stream{ref = Ref, uni = Uni, uni_held = false} = Stream, Deadline) when
+    Uni =/= undefined
+->
+    receive
+        {trevrpc_stream, Ref, Event} -> next_frame(event(Event, Stream), Deadline);
+        {trevrpc_uni, Ref, Event} -> next_frame(uni_event(Event, Stream), Deadline)
+    after 0 ->
+        Flushed = flush_credit(Stream),
+        receive
+            {trevrpc_stream, Ref, Event} -> next_frame(event(Event, Flushed), Deadline);
+            {trevrpc_uni, Ref, Event} -> next_frame(uni_event(Event, Flushed), Deadline)
+        after timeout(Deadline) ->
+            {error, timeout, Flushed}
+        end
     end;
 next_stream_frame(#stream{ref = Ref} = Stream, Deadline) ->
     receive
@@ -227,6 +285,119 @@ next_stream_frame(#stream{ref = Ref} = Stream, Deadline) ->
             {error, timeout, Flushed}
         end
     end.
+
+%%% Message streams
+
+%% @doc Reads the message streams of the call's flow, whose credit is
+%% `Credit', from now on: frames of up to `MaxFrameSize' bytes.
+-spec message_streams(trevrpc_datagram_flows:credit(), non_neg_integer(), stream()) -> stream().
+message_streams(Credit, MaxFrameSize, #stream{transport = Transport} = Stream) ->
+    Stream#stream{
+        uni = trevrpc_message_stream_reader:new(Transport, MaxFrameSize), uni_credit = Credit
+    }.
+
+%% @doc Sets whether reading message streams waits: a held stream returns
+%% none of their messages, and leaves their bytes unread, in flow control,
+%% until it is released. The client holds them until it has read the
+%% response's headers.
+-spec hold_message_streams(boolean(), stream()) -> stream().
+hold_message_streams(Held, Stream) ->
+    Stream#stream{uni_held = Held}.
+
+%% @doc How many message streams were read to their end so far.
+-spec message_streams_counted(stream()) -> non_neg_integer().
+message_streams_counted(#stream{uni = undefined}) -> 0;
+message_streams_counted(#stream{uni = Uni}) -> trevrpc_message_stream_reader:counted(Uni).
+
+%% @doc Takes the next message of a message stream, for a direction whose
+%% STREAM_COUNT announced `Count' streams: waiting, until `Deadline', for the
+%% streams that are missing, while the stream's other events (its failure
+%% included) are taken as {@link next_frame/2} takes them. `done' means every
+%% announced stream was read and its message taken, and the direction can
+%% end; the stream stops the streams that arrive after it.
+-spec next_stream_message(non_neg_integer(), stream(), deadline()) ->
+    {ok, trevrpc_datagram:message(), stream()}
+    | {done, stream()}
+    | {error, read_error(), stream()}.
+next_stream_message(_Count, #stream{error = Error} = Stream, _Deadline) when Error =/= undefined ->
+    {error, Error, Stream};
+next_stream_message(Count, #stream{uni = Uni, ref = Ref} = Stream, Deadline) ->
+    case taken(Stream#stream{uni_held = false}) of
+        {ok, Message, Next} ->
+            {ok, Message, Next};
+        {error, Reason, Next} ->
+            fail(Reason, Next);
+        none ->
+            case trevrpc_message_stream_reader:counted(Uni) >= Count of
+                true ->
+                    {done, end_message_streams(Stream)};
+                false ->
+                    receive
+                        {trevrpc_uni, Ref, Event} ->
+                            next_stream_message(Count, uni_event(Event, Stream), Deadline);
+                        {trevrpc_stream, Ref, Event} ->
+                            next_stream_message(Count, event(Event, Stream), Deadline)
+                    after timeout(Deadline) ->
+                        {error, timeout, Stream}
+                    end
+            end
+    end.
+
+%% @doc Ends the call's message streams: those being read and those that
+%% wait are stopped, and so are the ones that arrive after.
+-spec end_message_streams(stream()) -> stream().
+end_message_streams(#stream{uni = undefined} = Stream) ->
+    Stream;
+end_message_streams(#stream{uni = Uni, uni_credit = Credit} = Stream) ->
+    ok = trevrpc_datagram_flows:close_streams(Credit),
+    Stream#stream{uni = trevrpc_message_stream_reader:stop(Uni)}.
+
+%% @doc Ends the call's message streams as {@link end_message_streams/1}
+%% does, and stops those that are on their way to the reader too: the call
+%% is over, and nothing reads the message streams' events that are still
+%% among its messages.
+-spec stop_message_streams(stream()) -> stream().
+stop_message_streams(#stream{uni = undefined} = Stream) ->
+    Stream;
+stop_message_streams(#stream{ref = Ref} = Stream) ->
+    drain_uni(Ref, end_message_streams(Stream)).
+
+drain_uni(Ref, Stream) ->
+    receive
+        {trevrpc_uni, Ref, Event} -> drain_uni(Ref, uni_event(Event, Stream))
+    after 0 ->
+        Stream
+    end.
+
+%% The next message of a message stream the reader has, once it counts
+%% towards the call's cumulative byte limit.
+taken(#stream{uni = Uni, reader = Reader} = Stream) ->
+    case trevrpc_message_stream_reader:take(trevrpc_frame:remaining(Reader), Uni) of
+        {ok, Message, Charged, Next} ->
+            case trevrpc_frame:charge(Charged, Reader) of
+                {ok, Charging} ->
+                    {ok, Message, Stream#stream{uni = Next, reader = Charging}};
+                {error, {body_too_large, _} = Reason} ->
+                    {error, Reason, Stream#stream{uni = Next}}
+            end;
+        none ->
+            none;
+        {error, Failure, Next} ->
+            {error, failure(Failure), Stream#stream{uni = Next}}
+    end.
+
+uni_event(Event, #stream{uni = Uni, reader = Reader} = Stream) ->
+    case trevrpc_message_stream_reader:event(Event, trevrpc_frame:remaining(Reader), Uni) of
+        {ok, Next} -> Stream#stream{uni = Next};
+        {error, Failure, Next} -> (fail_stream(failure(Failure), Stream))#stream{uni = Next}
+    end.
+
+failure(invalid) -> invalid_message_stream;
+failure({frame_too_large, _} = Failure) -> Failure;
+failure({body_too_large, _} = Failure) -> Failure.
+
+fail_stream(Reason, Stream) ->
+    Stream#stream{error = Reason, frames = []}.
 
 %% @doc Sends the process reading the stream `Ref', `Pid', the messages of
 %% a datagram of its call's flow, `Bytes' long, which {@link next_frame/2}
@@ -394,6 +565,7 @@ wait_send_ready(#stream{ref = Ref, router = Router} = Stream, Data, Fin, Deadlin
 abort(#stream{transport = Transport, id = Id} = Stream, Code) ->
     _ = trevrpc_transport:reset_stream(Transport, Id, Code),
     _ = trevrpc_transport:stop_sending(Transport, Id, Code),
+    _ = stop_message_streams(Stream),
     flush_events(Stream).
 
 %% @doc Gives up reading: returns the credit of every byte read or routed
@@ -403,7 +575,8 @@ abort(#stream{transport = Transport, id = Id} = Stream, Code) ->
 %% the connection's receive window while the stream lingers.
 -spec release(stream()) -> ok.
 release(#stream{ref = Ref, unconsumed = Unconsumed} = Stream) ->
-    _ = flush_credit(Stream#stream{unconsumed = Unconsumed + pending_data(Ref, 0)}),
+    Stopped = stop_message_streams(Stream),
+    _ = flush_credit(Stopped#stream{unconsumed = Unconsumed + pending_data(Ref, 0)}),
     ok.
 
 pending_data(Ref, Bytes) ->

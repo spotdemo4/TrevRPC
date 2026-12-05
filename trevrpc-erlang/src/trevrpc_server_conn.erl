@@ -145,6 +145,10 @@
     pending = #{} :: #{non_neg_integer() => binary()},
     %% The datagram flows of the calls, on native QUIC and WebTransport.
     flows :: trevrpc_datagram_flows:flows(),
+    %% The unidirectional streams the client opened, which carry the message
+    %% streams of those flows, and the writers waiting for it to grant more
+    %% stream credit.
+    uni = trevrpc_message_streams:new() :: trevrpc_message_streams:router(),
     %% The connection processes of the WebTransport sessions of an HTTP/3
     %% connection, by their monitors.
     sessions = #{} :: #{reference() => pid()},
@@ -258,14 +262,16 @@ shutdown(Pid) ->
 %% that STATUS, which the call writes; `cancelled' means it was ended
 %% already.
 %%
-%% `Admission' holds the datagram flow the call asks for (0 for none), its
-%% kind and stream compression offer, how its route compresses requests,
-%% and its timeout; and, for a call whose response stream has an idle
-%% timeout, `idle': the timeout. Such a call gets the atomics it keeps its
-%% activity in (see idle/3), which starts busy, as `activity'.
+%% `Admission' holds the datagram flow the call asks for (0 for none) and
+%% whether it asks for message streams, its kind and stream compression
+%% offer, how its route compresses requests, and its timeout; and, for a
+%% call whose response stream has an idle timeout, `idle': the timeout. Such
+%% a call gets the atomics it keeps its activity in (see idle/3), which
+%% starts busy, as `activity'.
 -spec admit(pid(), non_neg_integer(), reference(), map()) ->
     {ok, #{
         flow := {pos_integer(), trevrpc_datagram_flows:credit()} | undefined,
+        message_streams := boolean(),
         stream_requests := boolean(),
         activity := atomics:atomics_ref() | undefined
     }}
@@ -498,6 +504,10 @@ handle_info({timeout, _Timer, trevrpc_datagram_hold}, #state{flows = Flows} = St
     {noreply, State#state{flows = trevrpc_datagram_flows:expire(Now, Flows)}};
 handle_info({trevrpc_await_datagrams, Pid, Ref, Flow, Count}, #state{flows = Flows} = State) ->
     {noreply, State#state{flows = trevrpc_datagram_flows:await(Flow, Pid, Ref, Count, Flows)}};
+handle_info({trevrpc_await_uni_credit, Pid, Ref, Credit, Epoch}, #state{uni = Uni} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:await_credit(Pid, Ref, Credit, Epoch, Uni)}};
+handle_info({trevrpc_cancel_uni_credit, Pid}, #state{uni = Uni} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:cancel_credit(Pid, Uni)}};
 handle_info(
     {trevrpc_send_ready, Pid, Ref}, #state{send_waiters = Waiters, transport = Transport} = State
 ) ->
@@ -560,7 +570,12 @@ terminate(_Reason, #state{streams = Streams, sessions = Sessions} = State) ->
     _ = [report_end(Entry, ended_status(State)) || Entry <- maps:values(Streams)],
     %% Writers waiting for the send queue that outlive their call, as a
     %% call's datagram sender may, stop waiting.
-    _ = [Pid ! {trevrpc_stream, Ref, closed} || {Pid, Ref} <- State#state.send_waiters],
+    _ = [
+        Pid ! {trevrpc_stream, Ref, closed}
+     || {Pid, Ref} <-
+            State#state.send_waiters ++
+                trevrpc_message_streams:credit_waiters(State#state.uni)
+    ],
     _ = [shutdown(Pid) || Pid <- maps:values(Sessions)],
     _ = [exit(Pid, kill) || #entry{pid = Pid} <- maps:values(Streams)],
     Budget = maps:get(stream_budget, State#state.config),
@@ -592,9 +607,17 @@ quic_event({trailers, Id, _Trailers}, #state{streams = Streams} = State) ->
             %% The HTTP mapping has no request trailers: the client broke it.
             maybe_close(abandoned(Id, State))
     end;
-quic_event({stream_reset, Id, _Code}, State) ->
-    %% The STATUS a stopping connection waited on may have gone with it.
-    maybe_close(abandoned(Id, State));
+quic_event({stream_reset, Id, _Code}, #state{transport = Transport} = State) ->
+    case trevrpc_message_streams:handles(Id, Transport) of
+        true ->
+            %% A message stream the client reset: its call drops it.
+            {noreply, State#state{
+                uni = trevrpc_message_streams:reset(Id, State#state.flows, State#state.uni)
+            }};
+        false ->
+            %% The STATUS a stopping connection waited on may have gone with it.
+            maybe_close(abandoned(Id, State))
+    end;
 quic_event({stop_sending, Id, _Code}, State) ->
     maybe_close(abandoned(Id, State));
 quic_event({stream_overflow, Id}, State) ->
@@ -613,6 +636,8 @@ quic_event({send_ready, Id}, #state{transport = {h3, _, _}, pending = Pending} =
 quic_event(send_ready, #state{send_waiters = Waiters} = State) ->
     _ = [Pid ! {trevrpc_stream, Ref, send_ready} || {Pid, Ref} <- Waiters],
     {noreply, State#state{send_waiters = []}};
+quic_event({streams_available, uni}, #state{uni = Uni, flows = Flows} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:streams_available(Flows, Uni)}};
 quic_event({datagram, Datagram}, #state{transport = Transport, flows = Flows} = State) when
     element(1, Transport) =:= quic; element(1, Transport) =:= wt
 ->
@@ -625,8 +650,14 @@ quic_event(_Event, State) ->
     {noreply, State}.
 
 stream_opened(Id, #state{transport = Transport} = State) when Id band 2 =/= 0 ->
-    %% TrevRPC uses no unidirectional streams.
-    _ = trevrpc_transport:stop_sending(Transport, Id, ?CANCELLED),
+    %% Native QUIC and WebTransport carry message streams, which are routed
+    %% as their bytes arrive (see trevrpc_message_streams); no other
+    %% transport uses unidirectional streams.
+    _ =
+        case trevrpc_transport:uni_streams(Transport) of
+            true -> ok;
+            false -> trevrpc_transport:stop_sending(Transport, Id, ?CANCELLED)
+        end,
     State;
 stream_opened(Id, #state{stopping = true} = State) ->
     lone_status(Id, false, trevrpc_status:new(unavailable, <<"server is shutting down">>), State);
@@ -1141,7 +1172,19 @@ transfer(Socket, Conn) ->
             Error
     end.
 
-stream_data(Id, Bin, Fin, #state{streams = Streams} = State) ->
+stream_data(Id, Bin, Fin, #state{transport = Transport} = State) ->
+    case trevrpc_message_streams:handles(Id, Transport) of
+        true ->
+            State#state{
+                uni = trevrpc_message_streams:data(
+                    Transport, Id, Bin, Fin, State#state.flows, State#state.uni
+                )
+            };
+        false ->
+            call_data(Id, Bin, Fin, State)
+    end.
+
+call_data(Id, Bin, Fin, #state{streams = Streams} = State) ->
     case Streams of
         #{Id := #entry{state = Running, ref = Ref, pid = Pid} = Entry} when
             Running =:= starting; Running =:= running
@@ -1300,16 +1343,20 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
     #state{config = #{requests := Requests}, flows = Flows} = State,
     counters:add(Requests, 1, 1),
     %% The call's flow is its own from now on: the datagrams that arrived
-    %% for it before its REQUEST go to it now.
-    {Spec, Registered} =
+    %% for it before its REQUEST go to it now. It reads the message streams
+    %% of its flow if its client asked for them and it reads requests.
+    {Spec, Registered, MessageStreams} =
         case Flow of
             undefined ->
-                {undefined, Flows};
+                {undefined, Flows, false};
             _ ->
                 Credit = trevrpc_datagram_flows:credit(),
                 Receives = trevrpc_wire:streams_requests(Kind),
-                {ok, R} = trevrpc_datagram_flows:register(Flow, Pid, Ref, Credit, Receives, Flows),
-                {{Flow, Credit}, R}
+                Streams = Receives andalso maps:get(message_streams, Admission),
+                {ok, R} = trevrpc_datagram_flows:register(
+                    Flow, Pid, Ref, Credit, Receives, Streams, Flows
+                ),
+                {{Flow, Credit}, R, Streams}
         end,
     Running = Entry#entry{
         state = running,
@@ -1326,9 +1373,16 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
             end
     },
     trevrpc_telemetry:start(Running#entry.started, Running#entry.call),
-    {reply, {ok, #{flow => Spec, stream_requests => Decode, activity => Activity}}, State#state{
-        streams = (State#state.streams)#{Id := Running}, flows = Registered
-    }}.
+    {
+        reply,
+        {ok, #{
+            flow => Spec,
+            message_streams => MessageStreams,
+            stream_requests => Decode,
+            activity => Activity
+        }},
+        State#state{streams = (State#state.streams)#{Id := Running}, flows = Registered}
+    }.
 
 %% Writes a terminal STATUS from this process, which must not block, so it
 %% is queued without the send queue's ceiling, or over HTTP/3, which has

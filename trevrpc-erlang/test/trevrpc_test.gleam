@@ -174,6 +174,10 @@ fn telemetry(call: Call, received: Int) -> Result(Nil, status.Status) {
         metadata.from_list([
           #("x-received", int.to_string(received)),
           #("x-datagrams", int.to_string(handler.datagrams_received(call))),
+          #(
+            "x-message-streams",
+            int.to_string(handler.message_streams_received(call)),
+          ),
         ]),
       )
       Ok(Nil)
@@ -653,6 +657,48 @@ pub fn unreliable_test() {
       #(received, datagrams) |> should.equal(#(20, 0))
     }
   }
+}
+
+/// A message that does not fit a datagram travels on a message stream of its
+/// own over native QUIC, once the server's ANSWER accepted them, and on the
+/// stream over QMux. `supersede` abandons what the call is still writing, which
+/// a call that finished has nothing of, and a call that does not stream
+/// requests cannot do.
+pub fn message_streams_test() {
+  use transport, ch <- both()
+  let assert Ok(call) = greeter_trevrpc.telemetry(ch, client.options())
+  // Too varied for the method's message compression to make it fit a datagram.
+  let large = string.join(list.map(range(1, 4000), int.to_string), ",")
+  let assert Ok(Nil) = client.send(call, hello(large))
+  // The server's answer comes behind its ANSWER, which the call took.
+  let assert Ok(client.Message(reply)) = client.recv(call)
+  reply.message |> should.equal(large)
+  let assert Ok(Nil) = client.send(call, hello(large))
+  let assert Ok(Nil) = client.close_send(call)
+  let #(replies, trailers) = drain(call, [])
+  list.map(replies, fn(reply) { reply.message }) |> should.equal([large])
+  int_trailer(trailers, "x-received") |> should.equal(2)
+  let streams = int_trailer(trailers, "x-message-streams")
+  case transport {
+    channel.Quic -> { streams >= 1 && streams <= 2 } |> should.be_true
+    _ -> streams |> should.equal(0)
+  }
+  // The call is finished.
+  let assert Error(_) = client.supersede(call)
+  // A call that streams requests has none to abandon here.
+  let assert Ok(collecting) = greeter_trevrpc.collect(ch, client.options())
+  let assert Ok(Nil) = client.supersede(collecting)
+  client.cancel(collecting)
+  // A call that streams responses only has no requests to abandon.
+  let assert Ok(counting) =
+    greeter_trevrpc.countdown(
+      ch,
+      HelloRequest(..hello("x"), count: 1),
+      client.options(),
+    )
+  let assert Error(error) = client.supersede(counting)
+  error.code |> should.equal(status.FailedPrecondition)
+  client.cancel(counting)
 }
 
 pub fn unknown_method_test() {

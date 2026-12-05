@@ -17,6 +17,7 @@
 -define(PEER, <<"/test.Echo/Peer">>).
 -define(TRANSPORT, <<"/test.Echo/Transport">>).
 -define(PRIORITY, <<"/test.Echo/Priority">>).
+-define(STREAMS, <<"/test.Echo/Streams">>).
 %% The name a test registers under to hear from the server's interceptor.
 -define(HOOKS, trevrpc_webtransport_tests_hooks).
 %% Small frames, so that a stream's window is small too: 64 KiB.
@@ -50,6 +51,8 @@ webtransport_test_() ->
                 {"a stop waits for the client to read the status", fun stop_test/1},
                 {"a stop comes after a mebibyte the status left unread", fun stop_limit_test/1},
                 {"responses travel as session datagrams", fun datagrams_test/1},
+                {"request message streams are read", fun message_streams_test/1},
+                {"streams of no call are stopped", fun stopped_streams_test/1},
                 {"a connection carries one session", fun second_session_test/1},
                 {"a session ends with its connection process", fun conn_exit_test/1},
                 {"shutdown cuts a session's calls off and closes it", fun shutdown_test/1}
@@ -99,6 +102,11 @@ setup() ->
                     {ok, term_to_binary(trevrpc_test_priority:call_priority(Call))}
                 end
             },
+            ?STREAMS => #{
+                kind => kind(?STREAMS),
+                delivery => #{requests => droppable},
+                handler => fun streams_sink/1
+            },
             ?DATAGRAMS => #{
                 kind => kind(?DATAGRAMS),
                 delivery => #{responses => unreliable},
@@ -119,6 +127,7 @@ kind(?FAIL) -> bidirectional_streaming;
 kind(?STUCK) -> client_streaming;
 kind(?FLOOD) -> bidirectional_streaming;
 kind(?DATAGRAMS) -> server_streaming;
+kind(?STREAMS) -> client_streaming;
 kind(?SLEEP) -> unary;
 kind(?PEER) -> unary;
 kind(?TRANSPORT) -> unary;
@@ -158,6 +167,21 @@ slow(Call, Bytes) ->
             slow(Call, Bytes + byte_size(Message));
         eof ->
             {ok, integer_to_binary(Bytes)};
+        {error, Status} ->
+            {error, Status}
+    end.
+
+%% Answers "<requests>:<on message streams>".
+streams_sink(Call) ->
+    streams_sink(Call, 0).
+
+streams_sink(Call, Received) ->
+    case trevrpc_call:recv(Call) of
+        {ok, _} ->
+            streams_sink(Call, Received + 1);
+        eof ->
+            Streams = trevrpc_call:message_streams_received(Call),
+            {ok, iolist_to_binary(io_lib:format("~b:~b", [Received, Streams]))};
         {error, Status} ->
             {error, Status}
     end.
@@ -494,6 +518,61 @@ datagrams(Session, Acc) ->
     receive
         {webtransport, Session, {datagram, Payload}} -> datagrams(Session, [Payload | Acc])
     after 500 -> lists:reverse(Acc)
+    end.
+
+%% The client's message streams: unidirectional streams of the session, read
+%% by the call of their flow once the server's ANSWER accepted them.
+message_streams_test(#{port := Port}) ->
+    Session = connect(Port, #{compat_mode => latest}),
+    {ok, Stream} = webtransport:open_stream(Session, bidi),
+    Request = trevrpc_frame:encode(
+        request,
+        trevrpc_wire:encode_request(#{
+            method => ?STREAMS, kind => kind(?STREAMS), datagram_flow => 1, message_streams => true
+        })
+    ),
+    ok = send(Session, Stream, Request, nofin),
+    {answer, Answer} = first_frame(Session, Stream),
+    ?assertMatch({ok, #{message_streams := true}}, trevrpc_wire:decode_answer(Answer)),
+    Uni = open_uni(Session),
+    Whole = trevrpc_message_stream:encode(1, trevrpc_frame:encode(message, <<"streamed">>)),
+    ok = send(Session, Uni, Whole, fin),
+    ok = send(Session, Stream, trevrpc_frame:encode_stream_count(1), fin),
+    Frames = response(Session, Stream, trevrpc_frame:reader(?MAX_FRAME), []),
+    ?assertEqual([<<"1:1">>], [M || {message, M} <- Frames]),
+    ?assertMatch(#{code := ok}, status(Frames)),
+    close(Session).
+
+%% A stream of an unknown type, or of a flow no call has, is stopped with
+%% code 1, at once.
+stopped_streams_test(#{port := Port}) ->
+    Session = connect(Port, #{compat_mode => latest}),
+    Header = fun(Type, Flow) -> [qmux_varint:encode(Type), qmux_varint:encode(Flow)] end,
+    Unknown = open_uni(Session),
+    ok = send(Session, Unknown, [Header(trevrpc_frame:grease_type(0), 1), <<"x">>], nofin),
+    NoCall = open_uni(Session),
+    ok = send(Session, NoCall, [Header(0, 99), <<"x">>], nofin),
+    ?assertEqual([1, 1], lists:sort([stopped(Session, Unknown), stopped(Session, NoCall)])),
+    close(Session).
+
+open_uni(Session) ->
+    {ok, Stream} = webtransport:open_stream(Session, uni),
+    Stream.
+
+%% The code the server stopped our stream `Stream' with.
+stopped(Session, Stream) ->
+    receive
+        {webtransport, Session, {stream_closed, Stream, {stop_sending, Code}}} -> Code
+    after 10000 -> error({not_stopped, Stream})
+    end.
+
+%% The first frame the server wrote on `Stream'.
+first_frame(Session, Stream) ->
+    receive
+        {webtransport, Session, {stream, Stream, bidi, Data}} ->
+            {ok, [Frame | _], _} = trevrpc_frame:feed(Data, trevrpc_frame:reader(?MAX_FRAME)),
+            Frame
+    after 10000 -> error(no_frame)
     end.
 
 %% erlang-webtransport's client opens one session per connection, so the

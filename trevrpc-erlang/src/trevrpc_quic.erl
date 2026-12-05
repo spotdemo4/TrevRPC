@@ -39,6 +39,9 @@
 
 -define(MAX_CONNECTION_WINDOW, 16777216).
 -define(MAX_FRAME_HEADER, 16).
+%% The unidirectional streams a connection that may be HTTP/3, or carry
+%% WebTransport, takes besides message streams.
+-define(HTTP3_UNI_STREAMS, 8).
 %% The largest DATAGRAM frame a connection takes, as quinn advertises.
 -define(MAX_DATAGRAM_FRAME_SIZE, 65535).
 %% The shortest recovery period erlang_quic's congestion controllers take, in
@@ -318,8 +321,9 @@ connection_window(MaxFrameSize, Streams) when is_integer(Streams), Streams > 0 -
 
 %% @doc The transport options of a connection: its receive windows, idle
 %% timeout (with keep-alives at half of it, so a healthy connection stays
-%% open), how many concurrent bidirectional streams the peer may open, a
-%% congestion controller that leaves recovery after a round trip, its UDP
+%% open), how many concurrent streams of each kind the peer may open
+%% (bidirectional streams carry calls, unidirectional ones the message
+%% streams of droppable directions), a congestion controller that leaves recovery after a round trip, its UDP
 %% socket backend, and a binary heap minimum that fits its send queue.
 -spec transport_opts(pos_integer(), pos_integer(), pos_integer() | infinity) -> map().
 transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
@@ -333,10 +337,24 @@ transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
     Idle#{
         alpn => [trevrpc:alpn()],
         max_streams_bidi => Streams,
-        max_streams_uni => 0,
+        %% The message streams of droppable directions (see
+        %% trevrpc_message_stream), those of a WebTransport session, and, on
+        %% an HTTP/3 connection, its control and QPACK streams and the
+        %% streams a client opens to grease the protocol: HTTP/3 needs three,
+        %% and a connection that serves both has the sum, so there is always
+        %% room for eight more than the calls have, however few those are.
+        max_streams_uni => Streams + ?HTTP3_UNI_STREAMS,
         max_stream_data_bidi_local => StreamWindow,
         max_stream_data_bidi_remote => StreamWindow,
-        max_stream_data_uni => 0,
+        %% One window for every unidirectional stream, as erlang_quic's
+        %% transport parameters are the listener's, whatever ALPN a
+        %% connection negotiates: a message stream's frame fits it, which a
+        %% WebTransport session of draft-02 browsers, whose streams have no
+        %% flow control of their own, depends on too. HTTP/3's control and
+        %% QPACK streams share it, so a peer's may run a frame ahead of
+        %% their reader where they had 16 KiB, bounded by the connection's
+        %% window all the same.
+        max_stream_data_uni => StreamWindow,
         max_data => ConnectionWindow,
         max_receive_window => ConnectionWindow,
         notify_streams_available => true,

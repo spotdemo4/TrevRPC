@@ -321,6 +321,7 @@ admit(Checked, Stream, Router, Config) ->
         end,
     Admission0 = #{
         flow => maps:get(datagram_flow, Request, 0),
+        message_streams => maps:get(message_streams, Request, false),
         kind => Kind,
         offer => Offer,
         requests => Requests,
@@ -346,7 +347,12 @@ admit(Checked, Stream, Router, Config) ->
         trevrpc_stream:transport(Stream), Id, trevrpc_stream:consumed(Stream)
     ),
     case trevrpc_server_conn:admit(Router, Id, trevrpc_stream:ref(Stream), Admission) of
-        {ok, #{flow := Flow, stream_requests := Decode, activity := Activity}} ->
+        {ok, #{
+            flow := Flow,
+            message_streams := MessageStreams,
+            stream_requests := Decode,
+            activity := Activity
+        }} ->
             Deadline = deadline(Timeout),
             %% Built only for a server with hooks, which alone read it.
             Info =
@@ -365,6 +371,7 @@ admit(Checked, Stream, Router, Config) ->
                         deadline => Deadline,
                         config => Config,
                         flow => Flow,
+                        message_streams => MessageStreams,
                         stream_requests => Decode,
                         activity => Activity
                     });
@@ -526,8 +533,23 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     %% alone; a stream of them by the cumulative body limit too.
     Stream1 = trevrpc_stream:charge_messages(trevrpc_wire:streams_requests(Kind), Stream0),
     %% A call with a datagram flow reads the request datagrams of a request
-    %% stream, and sends its responses as datagrams if the route lets them.
-    {Stream, RequestFlow, Sender} = flow(maps:get(flow, Spec, undefined), Kind, Route, Stream1),
+    %% stream, and sends its responses as datagrams if the route lets them;
+    %% one whose client asked for message streams sends them on those too,
+    %% and reads those of its requests if it accepted them.
+    ResponsePriority = response_priority(maps:get(priority, Request), Route),
+    {Stream, RequestFlow, Sender, MessageSender} = flow(
+        maps:get(flow, Spec, undefined),
+        #{
+            kind => Kind,
+            route => Route,
+            deadline => Deadline,
+            priority => ResponsePriority,
+            max_frame_size => MaxFrame,
+            client_streams => maps:get(message_streams, Request),
+            accepted => maps:get(message_streams, Spec)
+        },
+        Stream1
+    ),
     Call = #call{
         ref = Ref,
         method = Method,
@@ -550,7 +572,12 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         activity = maps:get(activity, Spec),
         compression = Compression,
         response_dict = ResponseDict,
-        answer = answer_frame(Answer, StreamRequests, maps:get(connection_metadata, Spec)),
+        answer = answer_frame(
+            Answer,
+            StreamRequests,
+            maps:get(connection_metadata, Spec),
+            maps:get(message_streams, Spec)
+        ),
         stream_decoder =
             case StreamRequests of
                 true -> trevrpc_zstd_stream:decoder(Compression, all);
@@ -563,6 +590,8 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
             end,
         datagram_flow = RequestFlow,
         datagram_sender = Sender,
+        reads_streams = maps:get(message_streams, Spec),
+        message_sender = MessageSender,
         reserve = fun() ->
             trevrpc_server_conn:reserve(Router, Id, Ref, trevrpc_zstd_stream:encoder_cost())
         end
@@ -570,7 +599,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     case run_interceptors(maps:get(interceptors, Config), Spec, Router, Id, Ref) of
         {ok, Intercepted} ->
             Handled = Call#call{context = Intercepted},
-            prioritize(Stream, maps:get(priority, Request), Route),
+            prioritize(Stream, ResponsePriority),
             %% A client streaming requests learns at once which dictionaries
             %% it may compress them with; other calls carry the ANSWER with
             %% their first response frame.
@@ -586,43 +615,78 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
             finish(Call, Kind, {error, Status}, Router, Id)
     end.
 
-%% The response stream takes the request's priority, or else the route's
-%% default, once the call passed the authorizer and the interceptors and
-%% before anything is written to it: a refused call writes only its status,
-%% which a priority would not help, and so costs the connection nothing.
-%% Without either, the stream stays at the transport's default, which costs
-%% no message to the connection either.
-prioritize(Stream, undefined, #{priority := Default}) ->
-    trevrpc_transport:set_priority(
-        trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Default
-    );
-prioritize(_Stream, undefined, #{}) ->
+%% The priority of the response stream: the request's, or else the route's
+%% default, or none, which leaves the stream at the transport's default.
+response_priority(undefined, #{priority := Default}) -> Default;
+response_priority(Priority, _Route) -> Priority.
+
+%% The response stream takes it once the call passed the authorizer and the
+%% interceptors and before anything is written to it: a refused call writes
+%% only its status, which a priority would not help, and so costs the
+%% connection nothing. Without one, the stream stays at the transport's
+%% default, which costs no message to the connection either.
+prioritize(_Stream, undefined) ->
     ok;
-prioritize(Stream, Priority, _Route) ->
+prioritize(Stream, Priority) ->
     trevrpc_transport:set_priority(
         trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
     ).
 
-flow(undefined, _Kind, _Route, Stream) ->
-    {Stream, undefined, undefined};
-flow({Flow, Credit}, Kind, Route, Stream) ->
-    {_, Responses} = trevrpc_datagram:effective(maps:get(delivery, Route, #{}), Kind),
+%% What a call with a flow reads and sends apart from its stream. Its
+%% request datagrams are read on a request stream, and so are its request
+%% message streams when it accepted them (the ANSWER says so). It sends
+%% response datagrams if the route makes the responses `unreliable', and
+%% response message streams if the route makes them `droppable' or
+%% `unreliable' and the client's REQUEST asked for message streams, on native
+%% QUIC, which alone opens them here; the datagrams of an unreliable route
+%% that do not fit go on them.
+flow(undefined, _Call, Stream) ->
+    {Stream, undefined, undefined, undefined};
+flow({Flow, Credit}, Call, Stream0) ->
+    #{kind := Kind, route := Route, accepted := Accepted, max_frame_size := MaxFrame} = Call,
+    Delivery = maps:get(delivery, Route, #{}),
+    {_, Responses} = trevrpc_datagram:effective(Delivery, Kind),
+    {_, Apart} = trevrpc_datagram:unordered(Delivery, Kind),
+    MessageSender =
+        case
+            Apart andalso maps:get(client_streams, Call) andalso
+                element(1, trevrpc_stream:transport(Stream0)) =:= quic
+        of
+            true ->
+                trevrpc_message_stream_sender:new(Stream0, Flow, #{
+                    deadline => maps:get(deadline, Call),
+                    priority => maps:get(priority, Call),
+                    credit => Credit,
+                    enabled => true
+                });
+            false ->
+                undefined
+        end,
     Sender =
         case Responses of
-            true -> trevrpc_datagram_sender:new(Stream, Flow);
+            true -> trevrpc_datagram_sender:new(Stream0, Flow, MessageSender);
             false -> undefined
         end,
-    case trevrpc_wire:streams_requests(Kind) of
-        true -> {trevrpc_stream:datagrams(Credit, Stream), Flow, Sender};
-        false -> {Stream, undefined, Sender}
-    end.
+    {Reading, RequestFlow} =
+        case trevrpc_wire:streams_requests(Kind) of
+            true ->
+                Datagrams = trevrpc_stream:datagrams(Credit, Stream0),
+                case Accepted of
+                    true -> {trevrpc_stream:message_streams(Credit, MaxFrame, Datagrams), Flow};
+                    false -> {Datagrams, Flow}
+                end;
+            false ->
+                {Stream0, undefined}
+        end,
+    {Reading, RequestFlow, Sender, MessageSender}.
 
 %% The ANSWER the call owes: to a dictionary query, that it decodes
-%% stream-compressed requests, and that the connection stored the
-%% connection metadata set the REQUEST offered.
-answer_frame(undefined, false, 0) ->
+%% stream-compressed requests, that the connection stored the connection
+%% metadata set the REQUEST offered, and that it accepts request message
+%% streams.
+answer_frame(undefined, false, 0, false) ->
     [];
-answer_frame(Dictionaries, StreamRequests, Confirmed) ->
+answer_frame(Dictionaries, StreamRequests, Confirmed, MessageStreams) ->
     Answer = #{
         dictionaries =>
             case Dictionaries of
@@ -630,7 +694,8 @@ answer_frame(Dictionaries, StreamRequests, Confirmed) ->
                 _ -> Dictionaries
             end,
         stream_compression => StreamRequests,
-        connection_metadata => Confirmed
+        connection_metadata => Confirmed,
+        message_streams => MessageStreams
     },
     trevrpc_frame:encode(answer, trevrpc_wire:encode_answer(Answer)).
 
@@ -745,10 +810,14 @@ finish(Call, Kind, Result, Router, Id) ->
     %% The handler returned, so its response stream is no longer idle.
     trevrpc_call:busy(State),
     #call_state{trailers = Trailers, max_frame_size = Max, answer = Answer} = State,
-    %% A call that sent response datagrams announces them before its STATUS.
-    Count = trevrpc_datagram_sender:finish(
-        earliest(Call#call.deadline, ?STATUS_TIMEOUT), State#call_state.datagram_sender
-    ),
+    %% A call that sent response datagrams announces them before its STATUS,
+    %% and one that ended message streams, after, once they all ended.
+    Until = earliest(Call#call.deadline, ?STATUS_TIMEOUT),
+    %% The datagram sender goes first: it hands the frames of a datagram that
+    %% failed to the message stream sender.
+    DatagramCount = trevrpc_datagram_sender:finish(Until, State#call_state.datagram_sender),
+    StreamCount = trevrpc_message_stream_sender:finish(Until, State#call_state.message_sender),
+    Count = [DatagramCount | StreamCount],
     {Frames, Ended, ResponseBytes} =
         case response(Call#call.method, Kind, Result, Max) of
             {ok, Message, Size} ->

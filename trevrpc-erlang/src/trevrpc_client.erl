@@ -49,16 +49,20 @@
 %%
 %% `delivery' (see {@link trevrpc_datagram:directions()}), which generated
 %% code passes from the method's schema options, gives a streaming call a
-%% datagram flow when a direction it streams is `unreliable' and the
-%% connection is native QUIC and its server takes datagrams. Its requests
-%% then travel as datagrams if `requests' is `unreliable', each on the stream
-%% instead when it does not fit one, and the server's response datagrams are
-%% accepted whichever directions are set. Datagram messages can be lost or
-%% reordered, but are never duplicated. Such a call is never optimistic.
-%% Neither a call nor a server stream-compresses a `droppable' or
-%% `unreliable' direction: it offers and answers stream compression only for
-%% the others, and its messages are compressed one by one instead. Otherwise
-%% `droppable' directions travel as `reliable' ones do for now.
+%% flow when a direction it streams is `droppable' or `unreliable' and the
+%% connection is native QUIC and its server takes datagrams or
+%% unidirectional streams. Its requests then travel as datagrams if
+%% `requests' is `unreliable', and each on a message stream of its own if it
+%% is `droppable', or `unreliable' and the message does not fit a datagram,
+%% once the server's ANSWER accepted message streams: until then they go on
+%% the call's stream, as they do on a connection that has none. The server's
+%% response datagrams and message streams are accepted whichever directions
+%% are set. Such messages can be lost or reordered, never duplicated; those
+%% of message streams are lost only if {@link supersede/1} abandoned them.
+%% Such a call is never optimistic. Neither a call nor a server
+%% stream-compresses a `droppable' or `unreliable' direction: it offers and
+%% answers stream compression only for the others, and its messages are
+%% compressed one by one instead.
 %%
 %% `priority' (see {@link trevrpc_priority}), which generated code passes
 %% from the method's schema option, ranks the call against the other calls
@@ -86,6 +90,7 @@
     recv/1,
     recv/2,
     headers/1,
+    supersede/1,
     cancel/1
 ]).
 
@@ -178,6 +183,14 @@
     %% them.
     flow :: pos_integer() | undefined,
     datagram_sender :: trevrpc_datagram_sender:sender() | undefined,
+    %% Message streams: the sender of the request message streams, which
+    %% sends once the server's ANSWER accepted them, whether the call reads
+    %% the response message streams of its flow and has not ended them, and
+    %% the end the call reached while it waits for the streams its
+    %% STREAM_COUNT announced.
+    message_sender :: trevrpc_message_stream_sender:sender() | undefined,
+    reads_streams = false :: boolean(),
+    ending :: terminal() | undefined,
     early = [] :: [binary()],
     early_bytes = 0 :: non_neg_integer(),
     %% While recv/2 waits: when it stops waiting, in
@@ -255,8 +268,9 @@ start(Channel, Method, Kind, Opts, Request) ->
         ok ?= check_delivery(maps:get(delivery, Opts, #{})),
         {ok, Priority} ?= check_priority(maps:get(priority, Opts, undefined)),
         Unreliable = trevrpc_datagram:effective(maps:get(delivery, Opts, #{}), Kind),
+        Unordered = trevrpc_datagram:unordered(maps:get(delivery, Opts, #{}), Kind),
         {ok, Info} ?=
-            open_stream(Channel, Deadline, datagrams(Unreliable, Kind), Kind =/= unary, Priority),
+            open_stream(Channel, Deadline, datagrams(Unordered, Kind), Kind =/= unary, Priority),
         #{ref := Ref, max_frame_size := Max} = Info,
         #{compression := Compression, shared := Shared, generation := Generation} = Info,
         ConnectionSet = maps:get(connection_metadata, Info),
@@ -275,7 +289,13 @@ start(Channel, Method, Kind, Opts, Request) ->
                 trevrpc_zstd:directions(maps:get(compression, Opts, none)),
                 trevrpc_datagram:unordered(maps:get(delivery, Opts, #{}), Kind)
             ),
-        {Flow, Stream, Sender} = flow(Info, Kind, Unreliable, new_stream(Info, Channel)),
+        {Flow, Stream, Sender, MessageSender} = flow(
+            Info,
+            Kind,
+            {Unreliable, Unordered},
+            #{deadline => Deadline, priority => Priority},
+            new_stream(Info, Channel)
+        ),
         #{query := Query, accept := Accept, requests := RequestDict} = trevrpc_zstd:prepare(
             Compression,
             Shared,
@@ -295,7 +315,10 @@ start(Channel, Method, Kind, Opts, Request) ->
                 case Flow of
                     undefined -> 0;
                     _ -> Flow
-                end
+                end,
+            %% It reads the server's message streams on its flow, and takes
+            %% the server's answer that they may carry its requests.
+            message_streams => Flow =/= undefined
         },
         %% A call with a flow is never optimistic: a replay would need
         %% another.
@@ -312,6 +335,8 @@ start(Channel, Method, Kind, Opts, Request) ->
                     false -> undefined
                 end,
             datagram_sender = Sender,
+            message_sender = MessageSender,
+            reads_streams = Flow =/= undefined andalso trevrpc_wire:streams_responses(Kind),
             generation = Generation,
             connection_set = ConnectionSet,
             metadata_offered = Offered,
@@ -387,27 +412,51 @@ check_priority(Spec) ->
 new_stream(#{transport := Transport, id := Id, ref := Ref, max_frame_size := Max}, Channel) ->
     trevrpc_stream:new(Transport, Id, Ref, Channel, trevrpc_frame:reader(Max)).
 
-%% Whether a call asks for a datagram flow: when it marks a direction it
-%% streams, saying whether it reads a stream of responses on it.
+%% Whether a call asks for a flow: when it marks a direction it streams
+%% `droppable' or `unreliable', saying whether it reads a stream of responses
+%% on it.
 datagrams({false, false}, _Kind) -> undefined;
-datagrams(_Unreliable, Kind) -> trevrpc_wire:streams_responses(Kind).
+datagrams(_Unordered, Kind) -> trevrpc_wire:streams_responses(Kind).
 
-%% The call's flow, the stream reading its response datagrams if it streams
-%% responses, and the sender of its request datagrams if they travel so.
-flow(#{flow := undefined}, _Kind, _Unreliable, Stream) ->
-    {undefined, Stream, undefined};
-flow(#{flow := {Flow, Credit}}, Kind, {Requests, _}, Stream) ->
+%% The call's flow, the stream reading its response datagrams and message
+%% streams if it streams responses (those wait for the headers), the sender
+%% of its request datagrams if they travel so, and the sender of its request
+%% message streams if its requests may: those that go on message streams
+%% wait for the ANSWER that accepts them.
+flow(#{flow := undefined}, _Kind, _Directions, _Call, Stream) ->
+    {undefined, Stream, undefined, undefined};
+flow(
+    #{flow := {Flow, Credit}, max_frame_size := MaxFrame},
+    Kind,
+    {{Requests, _}, {Unordered, _}},
+    Call,
+    Stream
+) ->
     Reading =
         case trevrpc_wire:streams_responses(Kind) of
-            true -> trevrpc_stream:datagrams(Credit, Stream);
-            false -> Stream
+            true ->
+                Datagrams = trevrpc_stream:datagrams(Credit, Stream),
+                trevrpc_stream:hold_message_streams(
+                    true, trevrpc_stream:message_streams(Credit, MaxFrame, Datagrams)
+                );
+            false ->
+                Stream
+        end,
+    MessageSender =
+        case Unordered andalso element(1, trevrpc_stream:transport(Stream)) =:= quic of
+            true ->
+                trevrpc_message_stream_sender:new(
+                    Stream, Flow, Call#{credit => Credit, enabled => false}
+                );
+            false ->
+                undefined
         end,
     Sender =
         case Requests of
-            true -> trevrpc_datagram_sender:new(Stream, Flow);
+            true -> trevrpc_datagram_sender:new(Stream, Flow, MessageSender);
             false -> undefined
         end,
-    {Flow, Reading, Sender}.
+    {Flow, Reading, Sender, MessageSender}.
 
 check_delivery(Delivery) ->
     case trevrpc_datagram:check_delivery(Delivery) of
@@ -578,23 +627,50 @@ send(_Call, _Message) ->
 
 send_message(Call, State, Message) ->
     case before_send(Call, State, iolist_size(Message)) of
-        {ok, #cstate{datagram_sender = undefined} = Ready} ->
+        {ok, #cstate{datagram_sender = undefined, message_sender = Streams} = Ready} ->
             {Frame, Encoded} = encode_request(Call, Ready, Message),
-            put_state(Call, keep(Encoded, Message)),
-            write(Call, Frame, false);
-        {ok, #cstate{datagram_sender = Sender} = Ready} ->
-            %% In a datagram, or on the stream when it does not fit one.
+            case trevrpc_message_stream_sender:enabled(Streams) of
+                true ->
+                    %% On a message stream of its own, once the server's
+                    %% ANSWER accepted them.
+                    stream_request(Call, Encoded, Frame);
+                false ->
+                    put_state(Call, keep(Encoded, Message)),
+                    write(Call, Frame, false)
+            end;
+        {ok, #cstate{datagram_sender = Sender, message_sender = Streams} = Ready} ->
+            %% In a datagram, or when it does not fit one, or its send
+            %% failed, on a message stream, and else on the stream.
             {Frame, Encoded} = encode_request(Call, Ready, Message),
             Deadline = Call#client_call.deadline,
             case trevrpc_datagram_sender:send(Frame, Deadline, Sender) of
                 {sent, Next} ->
                     put_state(Call, Encoded#cstate{datagram_sender = Next});
                 {stream, Next} ->
-                    put_state(Call, Encoded#cstate{datagram_sender = Next}),
-                    write(Call, Frame, false)
+                    case trevrpc_message_stream_sender:enabled(Streams) of
+                        true ->
+                            stream_request(Call, Encoded#cstate{datagram_sender = Next}, Frame);
+                        false ->
+                            put_state(Call, Encoded#cstate{datagram_sender = Next}),
+                            write(Call, Frame, false)
+                    end
             end;
         {error, Status} ->
             {error, Status}
+    end.
+
+%% A request message on a message stream of its own, which waits for a free
+%% slot within the call's deadline.
+stream_request(Call, #cstate{message_sender = Sender} = State, Frame) ->
+    put_state(Call, State),
+    case trevrpc_message_stream_sender:send(Frame, Call#client_call.deadline, Sender) of
+        ok ->
+            ok;
+        {error, timeout} ->
+            {error, abort(Call, State, deadline_status())};
+        {error, closed} ->
+            %% The call's end, or the connection's, says why.
+            ended_upload(Call, State)
     end.
 
 %% Takes what the server decided, if it has arrived, and makes room to keep
@@ -703,6 +779,7 @@ check_answer(Call, #cstate{stream = Stream} = State) ->
 waits_for_answer(#cstate{answered = true}) -> false;
 waits_for_answer(#cstate{requests = {pending, _}}) -> true;
 waits_for_answer(#cstate{deciding = true}) -> true;
+waits_for_answer(#cstate{message_sender = Streams}) when Streams =/= undefined -> true;
 waits_for_answer(#cstate{request_sender = Sender}) -> Sender =/= undefined.
 
 %% Waits for the server's decision on an optimistic call, as a send that
@@ -862,9 +939,15 @@ close_send(Call) ->
     case state(Call) of
         #cstate{send_closed = true} ->
             ok;
-        #cstate{terminal = undefined, datagram_sender = Sender} ->
-            End = trevrpc_datagram_sender:finish(Call#client_call.deadline, Sender),
-            write(Call, End, true);
+        #cstate{terminal = undefined, datagram_sender = Sender, message_sender = Streams} ->
+            %% A call that sent request datagrams announces them, and one
+            %% that ended message streams, after, once they all ended.
+            Deadline = Call#client_call.deadline,
+            %% The datagram sender goes first: it hands the frames of a datagram
+            %% that failed to the message stream sender.
+            DatagramCount = trevrpc_datagram_sender:finish(Deadline, Sender),
+            StreamCount = trevrpc_message_stream_sender:finish(Deadline, Streams),
+            write(Call, [DatagramCount | StreamCount], true);
         #cstate{terminal = Terminal} ->
             {error, terminal_status(Terminal)}
     end.
@@ -1009,6 +1092,29 @@ headers(Call) ->
             {ok, Headers}
     end.
 
+%% @doc Abandons the request messages that are still being written on
+%% message streams, which a newer request makes worthless, such as a fresh
+%% snapshot of state or the next video frame: each message stream of the
+%% request direction that has not been written to its end yet is reset (QUIC
+%% `RESET_STREAM', code 1), so the server drops its message, and does not
+%% count towards the STREAM_COUNT that ends the requests. That is the
+%% requests {@link send/2} handed over while the connection had no room for
+%% another stream, or no stream credit; a stream the connection took, its FIN
+%% included, is not reset, even before the server acknowledged it, so its
+%% message still arrives. It affects only the requests already put on message
+%% streams, never those sent afterwards, and does nothing where the call has
+%% no message streams: when its `delivery' does not make the requests
+%% `droppable' or `unreliable', before the server's ANSWER accepted them, on
+%% connections other than native QUIC, and on servers without them. Raises
+%% `badarg' on a call that does not stream requests.
+-spec supersede(call()) -> ok.
+supersede(#client_call{kind = Kind} = Call) when
+    Kind =:= client_streaming; Kind =:= bidirectional_streaming
+->
+    trevrpc_message_stream_sender:supersede((state(Call))#cstate.message_sender);
+supersede(_Call) ->
+    erlang:error(badarg).
+
 %% @doc Cancels the call: resets the request side and stops reading the
 %% response.
 -spec cancel(call()) -> ok.
@@ -1058,8 +1164,10 @@ single_response(Call) ->
 %% [STREAM_COUNT] STATUS. Datagram messages read on the way are queued (`queued'), once
 %% the headers are known. While recv/2 waits, running out of time before
 %% the call's deadline returns `waited' and leaves the call as it was.
-read_event(Call, #cstate{stream = Stream, wait = Wait} = State0) ->
-    #cstate{idle = Idle} = State = idle(State0),
+read_event(Call, #cstate{ending = {_, _} = Terminal} = State) ->
+    read_ending(Call, Terminal, State);
+read_event(Call, #cstate{wait = Wait} = State0) ->
+    #cstate{idle = Idle, stream = Stream} = State = idle(release_streams(State0)),
     Deadline = Call#client_call.deadline,
     %% Numbers sort before atoms, so min/2 and < treat infinity as later
     %% than any deadline.
@@ -1074,12 +1182,81 @@ read_event(Call, #cstate{stream = Stream, wait = Wait} = State0) ->
             with_early(frame(Call, Frame, State#cstate{stream = Next, idle = infinity}));
         {datagram, Messages, Next} ->
             datagram(Call, Messages, State#cstate{stream = Next, idle = infinity});
+        {stream_message, Message, Next} ->
+            stream_message(Call, Message, State#cstate{stream = Next, idle = infinity});
         {eof, Next} ->
             protocol_error(
                 Call, State#cstate{stream = Next}, <<"response stream ended before final status">>
             );
         {error, Reason, Next} ->
             read_failed(Call, Reason, State#cstate{stream = Next})
+    end.
+
+%% The response's message streams are read once its headers are known: until
+%% then their bytes wait unread, in flow control.
+release_streams(
+    #cstate{reads_streams = true, headers = Headers, stream = Stream} = State
+) when Headers =/= undefined ->
+    State#cstate{stream = trevrpc_stream:hold_message_streams(false, Stream)};
+release_streams(State) ->
+    State.
+
+%% A response message that arrived on a message stream, whose frame was
+%% checked against the frame size limit already: queued for recv, counting
+%% towards the response stream's limits.
+stream_message(Call, Message, State) ->
+    case stream_payload(Message, State) of
+        {ok, Payload} ->
+            case charge([Payload], State) of
+                {ok, Charged} ->
+                    {queued, Charged#cstate{pending = Charged#cstate.pending ++ [Payload]}};
+                {error, Status, Accepted} ->
+                    exceeded(Call, Status, Accepted, State)
+            end;
+        {error, {invalid, Reason}} ->
+            protocol_error(Call, State, Reason);
+        {error, Failure} ->
+            read_failed(Call, Failure, State)
+    end.
+
+stream_payload({message, Payload}, _State) ->
+    {ok, Payload};
+stream_payload({zstd_message, Payload}, State) ->
+    #cstate{compression = Compression, accept = Accept, max_frame_size = Max} = State,
+    case trevrpc_zstd:inflate(Compression, Accept, Payload, Max) of
+        {ok, Message, _Id} -> {ok, Message};
+        {error, {too_large, Size}} -> {error, {frame_too_large, Size}};
+        {error, {invalid, _} = Invalid} -> {error, Invalid}
+    end.
+
+%% The call read its STATUS, and ends once it has read as many message
+%% streams as its STREAM_COUNT announced, without a time limit of its own:
+%% the messages of the streams come first, as recv takes them, and the
+%% streams that are still being read, and those that arrive after, are
+%% stopped.
+read_ending(Call, Terminal, #cstate{wait = Wait} = State0) ->
+    #cstate{idle = Idle, stream = Stream} = State = idle(State0),
+    Deadline = Call#client_call.deadline,
+    Count =
+        case State#cstate.stream_count of
+            undefined -> 0;
+            Announced -> Announced
+        end,
+    case trevrpc_stream:next_stream_message(Count, Stream, min(Deadline, min(Wait, Idle))) of
+        {ok, Message, Next} ->
+            stream_message(Call, Message, State#cstate{stream = Next, idle = infinity});
+        {done, Next} ->
+            Ended = State#cstate{stream = Next, ending = undefined},
+            cancel_upload(Ended),
+            {terminal, Terminal, Ended#cstate{terminal = Terminal}};
+        {error, timeout, Next} when Idle =< Wait, Idle < Deadline ->
+            Status = trevrpc_status:new(unavailable, <<"response stream idle timeout">>),
+            Idled = State#cstate{stream = Next},
+            ended(abort(Call, Idled, Status), Idled);
+        {error, timeout, Next} when Wait < Deadline ->
+            {waited, State#cstate{stream = Next}};
+        {error, Reason, Next} ->
+            read_failed(Call, Reason, State#cstate{ending = undefined, stream = Next})
     end.
 
 %% When the stream idle timeout runs out for a read: unchanged while the
@@ -1281,13 +1458,12 @@ frame(Call, {status, Payload}, State) ->
                     Answered = answered(State#cstate{headers = headers_or_empty(State)}),
                     case end_datagrams(Call, Answered) of
                         {ok, Ended} ->
-                            cancel_upload(Ended),
                             Terminal =
                                 case Code of
                                     ok -> {eof, Trailers};
                                     _ -> {error, maps:filter(fun present/2, Status)}
                                 end,
-                            {terminal, Terminal, Ended#cstate{terminal = Terminal}};
+                            end_responses(Call, Terminal, Ended);
                         {error, Exhausted, Accepted, Ended} ->
                             exceeded(Call, Exhausted, Accepted, Ended)
                     end;
@@ -1308,6 +1484,14 @@ frame(Call, {Type, _Payload}, State) ->
         )
     ).
 
+%% The responses ended with `Terminal': a call that reads message streams
+%% waits for the ones its STREAM_COUNT announced first.
+end_responses(Call, Terminal, #cstate{reads_streams = true} = State) ->
+    read_event(Call, State#cstate{ending = Terminal});
+end_responses(_Call, Terminal, State) ->
+    cancel_upload(State),
+    {terminal, Terminal, State#cstate{terminal = Terminal}}.
+
 %% Takes the call's ANSWER: the dictionaries its query confirmed are the
 %% connection's shared set, and the request stream compresses with its
 %% dictionary only if they include it. `stream_compression' enables the
@@ -1321,14 +1505,23 @@ answer(Call, Payload, State) ->
         {ok, #{
             dictionaries := Dictionaries,
             stream_compression := Stream,
-            connection_metadata := Confirmed
+            connection_metadata := Confirmed,
+            message_streams := Accepted
         }} ->
             confirm_metadata(Call, Confirmed, State),
+            accept_streams(Accepted, State),
             Learned = learn(Call, Dictionaries, State),
             {ok, enable_stream(Call, Stream, Learned#cstate{answered = true})};
         error ->
             {error, <<"malformed ANSWER">>}
     end.
+
+%% The server accepts the call's request message streams: they carry its
+%% request messages from now on.
+accept_streams(true, #cstate{message_sender = Sender}) when Sender =/= undefined ->
+    trevrpc_message_stream_sender:enable(Sender);
+accept_streams(_Accepted, _State) ->
+    ok.
 
 %% The server stored the connection metadata set the call offered: the
 %% connection's later calls refer to it.
@@ -1433,6 +1626,8 @@ read_failed(Call, {frame_too_large, Length}, #cstate{max_frame_size = Max} = Sta
     ended(abort(Call, State, trevrpc_status:new(resource_exhausted, Message)), State);
 read_failed(Call, truncated, State) ->
     protocol_error(Call, State, <<"response stream ended inside a frame">>);
+read_failed(Call, invalid_message_stream, State) ->
+    protocol_error(Call, State, <<"malformed response message stream">>);
 read_failed(_Call, {reset, _Code}, State) ->
     ended(trevrpc_status:new(unavailable, <<"stream reset by the server">>), State);
 read_failed(_Call, closed, State) ->
@@ -1468,15 +1663,20 @@ terminal_status({eof, Trailers}) -> #{code => ok, metadata => Trailers};
 terminal_status({error, Status}) -> Status.
 
 %% Abandons the stream, storing `Status' as the call's end; returns it.
-abort(Call, #cstate{stream = Stream} = State, Status) ->
+abort(Call, #cstate{stream = Stream, message_sender = Sender} = State, Status) ->
     _ = trevrpc_stream:abort(Stream, ?CANCELLED),
+    ok = trevrpc_message_stream_sender:stop(Sender),
     put_state(Call, State#cstate{terminal = {error, Status}, send_closed = true}),
     Status.
 
 %% The call is finished: the channel forgets its stream, and what the
 %% stream held.
-done(#client_call{ref = Ref, channel = Channel}, #cstate{stream = Stream}) ->
+done(#client_call{ref = Ref, channel = Channel}, #cstate{stream = Stream, message_sender = Sender}) ->
     trevrpc_channel:stream_done(Channel, trevrpc_stream:id(Stream), trevrpc_stream:ref(Stream)),
+    %% The message streams still being read or written, and their events
+    %% among the calling process's messages, are over with the call.
+    ok = trevrpc_message_stream_sender:stop(Sender),
+    _ = trevrpc_stream:stop_message_streams(Stream),
     trevrpc_stream:flush_events(trevrpc_stream:ref(Stream)),
     erase({trevrpc_client, Ref}),
     ok.

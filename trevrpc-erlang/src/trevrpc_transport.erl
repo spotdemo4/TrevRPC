@@ -35,6 +35,9 @@
     forget/2,
     notify_send_ready/1,
     open_stream/1,
+    open_uni_stream/1,
+    uni_streams/1,
+    peer_uni_streams/1,
     set_priority/3,
     send_datagram/2,
     datagram_max_size/1,
@@ -336,6 +339,36 @@ notify_send_ready(_Transport) ->
 open_stream({quic, Conn}) -> ?SAFE(quic:open_stream(Conn));
 open_stream({qmux, Session, _}) -> qmux:open_stream(Session);
 open_stream(_Transport) -> {error, unsupported}.
+
+%% @doc Opens a unidirectional stream, which carries the message of a
+%% droppable direction (see {@link trevrpc_message_stream}). `{error,
+%% stream_limit}' means the peer's stream credit is used up: erlang_quic
+%% then tells the connection's owner `{streams_available, uni}' once there
+%% is more. Only native QUIC opens them: a WebTransport session's
+%% unidirectional streams are opened by erlang-webtransport's session, which
+%% does not tell its handler the ID of the stream it opened.
+-spec open_uni_stream(t()) -> {ok, non_neg_integer()} | {error, term()}.
+open_uni_stream({quic, Conn}) -> ?SAFE(quic:open_unidirectional_stream(Conn));
+open_uni_stream(_Transport) -> {error, unsupported}.
+
+%% @doc Whether the peer lets this side open unidirectional streams: its
+%% transport parameters grant credit for at least one. Only native QUIC
+%% opens them here.
+-spec peer_uni_streams(t()) -> boolean().
+peer_uni_streams({quic, Conn}) ->
+    case ?SAFE(quic:get_peer_transport_params(Conn)) of
+        {ok, #{} = Params} -> maps:get(initial_max_streams_uni, Params, 0) > 0;
+        _ -> false
+    end;
+peer_uni_streams(_Transport) ->
+    false.
+
+%% @doc Whether the connection receives message streams: native QUIC and
+%% WebTransport carry unidirectional streams here.
+-spec uni_streams(t()) -> boolean().
+uni_streams({quic, _}) -> true;
+uni_streams({wt, _, _, _}) -> true;
+uni_streams(_Transport) -> false.
 
 %% @doc Gives the sending side of stream `Id' a call's priority (see
 %% {@link trevrpc_priority}), for the data written after it. Native QUIC,

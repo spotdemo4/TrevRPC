@@ -23,9 +23,14 @@ pub type Compression {
 /// `trevrpc.method` options say: in order on the call's stream, each on a
 /// unidirectional stream of its own, or in a datagram when it fits. A
 /// `Droppable` or `Unreliable` direction is never stream-compressed; its
-/// messages compress one by one. Only `Unreliable` uses datagrams for now:
-/// `Droppable` otherwise behaves as `Reliable`. A setting for a direction
-/// that does not stream has no effect.
+/// messages compress one by one. A `Droppable` direction sends every message
+/// on a message stream of its own, which `handler.supersede` and
+/// `client.supersede` can abandon once it is stale, and an `Unreliable` one
+/// sends in datagrams, and on message streams what does not fit one.
+/// Message streams, like datagrams, exist on native QUIC only (and the
+/// server receives them on WebTransport): elsewhere the messages stay in
+/// order on the call's stream. A setting for a direction that does not
+/// stream has no effect.
 pub type Delivery {
   Reliable
   Droppable
