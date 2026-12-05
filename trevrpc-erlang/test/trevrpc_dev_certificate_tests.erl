@@ -268,6 +268,15 @@ server_tests(Env) ->
             Version <- [h3, h2, h1]
         ] ++
         [
+            {
+                lists:flatten(
+                    io_lib:format("a refusal ahead of the body is read over ~s", [Version])
+                ),
+                fun() -> refused_body_test(Version, Env) end
+            }
+         || Version <- [h3, h2]
+        ] ++
+        [
             {"it excludes other certificates", fun() -> exclusive_test(Env) end},
             {"it must be running", fun() -> not_running_test(Env) end},
             {"one that stopped fails handshakes, not the server", fun() -> stopped_test(Env) end}
@@ -386,6 +395,36 @@ tcp_hash(Port) ->
     {ok, Der} = ssl:peercert(Socket),
     ssl:close(Socket),
     crypto:hash(sha256, Der).
+
+%% The 405 to a body larger than the request stream's flow control window
+%% ends the stream before the client has sent it all, and the client then
+%% refuses the rest (#874); trevrpc_test_http:exchange/3 reads the refusal
+%% all the same. The body is also larger than the 1 MB erlang_h2 buffers
+%% past the window before it refuses a write that does not wait. The
+%% smallest frame size keeps the window to about one frame, so little of
+%% the body is in flight when the server resets the stream: over HTTP/2,
+%% erlang_h2 answers each late DATA frame with a reset and closes the
+%% connection past 100 of them a second (#884). Over HTTP/1.1
+%% the server closes the connection on a body it has not read, so the
+%% client may not get to read the refusal.
+refused_body_test(Version, #{certificate := Certificate}) ->
+    Server = start_server(#{
+        development_certificate => Certificate,
+        http => true,
+        http_path => <<"/api/rpc/">>,
+        max_frame_size => 16384
+    }),
+    try
+        Client = connect(Version, Server),
+        Body = binary:copy(<<"x">>, 4 bsl 20),
+        {405, Refused, _} = exchange(
+            Client, request(<<"POST">>, <<"/api/rpc/certificate-hashes">>, []), Body
+        ),
+        ?assertEqual(<<"GET, HEAD">>, header(<<"allow">>, Refused)),
+        close(Client)
+    after
+        trevrpc_server:stop(Server)
+    end.
 
 published_test(Version, #{certificate := Certificate}) ->
     Server = start_server(#{

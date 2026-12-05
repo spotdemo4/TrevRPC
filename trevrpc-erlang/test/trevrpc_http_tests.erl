@@ -17,6 +17,18 @@
 -define(MAX_FRAME, 1 bsl 22).
 -define(MEDIA_TYPE, <<"application/trevrpc">>).
 
+-import(trevrpc_test_http, [
+    h3_opts/0,
+    close/1,
+    open/3,
+    cancel/2,
+    send_data/4,
+    exchange/3,
+    response_head/2,
+    body/3,
+    header/2
+]).
+
 %%% Misdirected requests
 
 misdirected_test_() ->
@@ -330,20 +342,20 @@ connection_metadata_test(Env) ->
 
 bidi_test(Env) ->
     Client = connect(Env),
-    {ok, Id} = open(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Id, request_frame(?BIDI, bidirectional_streaming), false),
+    {ok, Id} = open(Client, post(?MEDIA_TYPE), false),
+    ok = send_data(Client, Id, request_frame(?BIDI, bidirectional_streaming), false),
     {200, Headers, <<>>, false} = response_head(Client, Id),
     ?assertEqual(?MEDIA_TYPE, header(<<"content-type">>, Headers)),
     %% Each message comes back before the next is sent.
     lists:foreach(
         fun(N) ->
             Message = integer_to_binary(N),
-            ok = send(Client, Id, trevrpc_frame:encode(message, Message), false),
+            ok = send_data(Client, Id, trevrpc_frame:encode(message, Message), false),
             ?assertEqual([{message, Message}], read_frames(Client, Id, 1))
         end,
         lists:seq(1, 5)
     ),
-    ok = send(Client, Id, <<>>, true),
+    ok = send_data(Client, Id, <<>>, true),
     {Body, true} = body(Client, Id, <<>>),
     ?assertMatch(#{code := ok}, status(frames(Body))),
     close(Client).
@@ -417,8 +429,8 @@ unimplemented_test(Env) ->
 
 reset_test(Env) ->
     Client = connect(Env),
-    {ok, Id} = open(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Id, unary_body(?BLOCK, <<"r">>), true),
+    {ok, Id} = open(Client, post(?MEDIA_TYPE), false),
+    ok = send_data(Client, Id, unary_body(?BLOCK, <<"r">>), true),
     Handler =
         receive
             {blocked, Pid} -> Pid
@@ -438,8 +450,8 @@ stream_limit_test(Env) ->
     Client = connect(Env),
     Ids = [
         begin
-            {ok, Id} = open(Client, post(?MEDIA_TYPE)),
-            ok = send(Client, Id, unary_body(?BLOCK, <<"b">>), true),
+            {ok, Id} = open(Client, post(?MEDIA_TYPE), false),
+            ok = send_data(Client, Id, unary_body(?BLOCK, <<"b">>), true),
             receive
                 {blocked, _} -> ok
             after 5000 -> error(not_started)
@@ -503,7 +515,7 @@ empty_test(Env) ->
     Client = connect(Env),
     %% END_STREAM on the HEADERS: the call fails at once, not at the initial
     %% request timeout.
-    {ok, Id} = open_ended(Client, post(?MEDIA_TYPE)),
+    {ok, Id} = open(Client, post(?MEDIA_TYPE), true),
     {200, _, <<>>, false} = response_head(Client, Id),
     {Body, true} = body(Client, Id, <<>>),
     ?assertMatch(
@@ -516,8 +528,8 @@ flow_control_test(#{credentials := Credentials} = Env) ->
     %% Streams receive one frame ahead: 1 KiB and its header.
     Server = start_server(Credentials, #{max_frame_size => 1024}),
     Client = connect(Env#{port => port(Server), tcp_port => tcp_port(Server)}),
-    {ok, Id} = open(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Id, request_frame(?SINK, client_streaming), false),
+    {ok, Id} = open(Client, post(?MEDIA_TYPE), false),
+    ok = send_data(Client, Id, request_frame(?SINK, client_streaming), false),
     Sink =
         receive
             {blocked, Pid} -> Pid
@@ -597,13 +609,13 @@ slow_reader_test(#{credentials := Credentials, version := Version} = Env) ->
     %% is.
     Count = flood_count(Version),
     {ok, Flood} = open_manual(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Flood, flood_body(Version), true),
+    ok = send_data(Client, Flood, flood_body(Version), true),
     _ = await_waiting(Client, Flood, Version),
     %% A refused call's STATUS, too long to fit what is left of the queue,
     %% waits for it as well.
     Missing = <<"/test.Echo/", (binary:copy(<<"m">>, 1500))/binary>>,
-    {ok, Refused} = open(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Refused, unary_body(Missing, <<"x">>), true),
+    {ok, Refused} = open(Client, post(?MEDIA_TYPE), false),
+    ok = send_data(Client, Refused, unary_body(Missing, <<"x">>), true),
     {Frames, RefusedStatus} = drain(
         Client, Flood, Refused, trevrpc_frame:reader(?MAX_FRAME), [], none
     ),
@@ -701,7 +713,7 @@ blocked_reset_test(#{credentials := Credentials, version := Version} = Env) ->
     Server = start_server(Credentials, #{}),
     Client = connect(Env#{port => port(Server), tcp_port => tcp_port(Server)}),
     {ok, Id} = open_manual(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Id, flood_body(Version), true),
+    ok = send_data(Client, Id, flood_body(Version), true),
     Writer = await_waiting(Client, Id, Version),
     Monitor = monitor(process, Writer),
     cancel(Client, Id),
@@ -716,8 +728,8 @@ blocked_reset_test(#{credentials := Credentials, version := Version} = Env) ->
 shutdown_test(#{credentials := Credentials} = Env) ->
     Server = start_server(Credentials, #{graceful_shutdown_timeout => 300}),
     {Tag, Conn} = Client = connect(Env#{port => port(Server), tcp_port => tcp_port(Server)}),
-    {ok, Running} = open(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Running, unary_body(?TRAP, <<"t">>), true),
+    {ok, Running} = open(Client, post(?MEDIA_TYPE), false),
+    ok = send_data(Client, Running, unary_body(?TRAP, <<"t">>), true),
     Handler =
         receive
             {blocked, Pid} -> Pid
@@ -729,8 +741,8 @@ shutdown_test(#{credentials := Credentials} = Env) ->
     [Owner] = connections(Server),
     ok = sys:suspend(Owner),
     ok = trevrpc_server_conn:shutdown(Owner),
-    {ok, Late} = open(Client, post(?MEDIA_TYPE)),
-    _ = send(Client, Late, unary_body(?UNARY, <<"late">>), true),
+    {ok, Late} = open(Client, post(?MEDIA_TYPE), false),
+    _ = send_data(Client, Late, unary_body(?UNARY, <<"late">>), true),
     ok = await_queued(Owner, 2, 100),
     ok = sys:resume(Owner),
     {503, _, _, _} = response_head(Client, Late),
@@ -758,11 +770,11 @@ stalled_shutdown_test(#{credentials := Credentials} = Env) ->
     %% The client stops reading: the flood fills quic_h3's send queue, and a
     %% refused call's STATUS waits for it to drain.
     {ok, Flood} = open_manual(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Flood, flood_body(h3), true),
+    ok = send_data(Client, Flood, flood_body(h3), true),
     _ = await_waiting(Client, Flood, h3),
     Missing = <<"/test.Echo/", (binary:copy(<<"m">>, 1500))/binary>>,
-    {ok, Refused} = open(Client, post(?MEDIA_TYPE)),
-    ok = send(Client, Refused, unary_body(Missing, <<"x">>), true),
+    {ok, Refused} = open(Client, post(?MEDIA_TYPE), false),
+    ok = send_data(Client, Refused, unary_body(Missing, <<"x">>), true),
     {200, _, _, false} = response_head(Client, Refused),
     %% Shutdown ends the connection at the graceful shutdown timeout, not
     %% when the server gives up on it 5 s later.
@@ -872,19 +884,6 @@ call(Client, Method, Messages) ->
     Body = [request_frame(Method) | [trevrpc_frame:encode(message, M) || M <- Messages]],
     exchange(Client, post(?MEDIA_TYPE), iolist_to_binary(Body)).
 
-%% Sends a request with `Body' and reads the whole response. A refusal can
-%% come, and end the request stream, before the body is sent.
-exchange(Client, Headers, Body) ->
-    {ok, Id} = open(Client, Headers),
-    _ = send(Client, Id, Body, true),
-    case response_head(Client, Id) of
-        {Status, ResponseHeaders, Data, true} ->
-            {Status, ResponseHeaders, Data};
-        {Status, ResponseHeaders, Data, false} ->
-            {Rest, true} = body(Client, Id, Data),
-            {Status, ResponseHeaders, Rest}
-    end.
-
 frames(Body) ->
     {ok, Frames, Reader} = trevrpc_frame:feed(Body, trevrpc_frame:reader(?MAX_FRAME)),
     true = trevrpc_frame:at_boundary(Reader),
@@ -895,38 +894,11 @@ status(Frames) ->
     {ok, Decoded} = trevrpc_wire:decode_status(Status),
     Decoded.
 
-header(Name, Headers) ->
-    case lists:keyfind(Name, 1, Headers) of
-        {_, Value} -> Value;
-        false -> <<>>
-    end.
+%%% Clients: trevrpc_test_http's, which send their events to the test
+%%% process.
 
-%%% Clients: quic_h3 for HTTP/3 and erlang_h2 for HTTP/2, both sending
-%%% their events to the test process.
-
-h3_opts() ->
-    #{verify => verify_none, sync => true}.
-
-connect(#{version := h3, port := Port}) ->
-    {ok, Conn} = quic_h3:connect("127.0.0.1", Port, h3_opts()),
-    {quic_h3, Conn};
-connect(#{version := h2, tcp_port := Port}) ->
-    {ok, Conn} = h2:connect("127.0.0.1", Port, #{verify => verify_none}),
-    %% A connection the server closes exits abnormally, and takes its linked
-    %% caller with it.
-    true = unlink(Conn),
-    ok = h2:wait_connected(Conn),
-    {h2, Conn}.
-
-close({quic_h3, Conn}) -> quic_h3:close(Conn);
-close({h2, Conn}) -> h2:close(Conn).
-
-open({quic_h3, Conn}, Headers) -> quic_h3:request(Conn, Headers, #{end_stream => false});
-open({h2, Conn}, Headers) -> h2:request(Conn, Headers, #{end_stream => false}).
-
-%% A request whose HEADERS end the stream.
-open_ended({quic_h3, Conn}, Headers) -> quic_h3:request(Conn, Headers, #{end_stream => true});
-open_ended({h2, Conn}, Headers) -> h2:request(Conn, Headers, #{end_stream => true}).
+connect(#{version := h3, port := Port}) -> trevrpc_test_http:connect(h3, Port);
+connect(#{version := h2, tcp_port := Port}) -> trevrpc_test_http:connect(h2, Port).
 
 %% A request whose response the client credits only with consume/3.
 open_manual({quic_h3, Conn}, Headers) ->
@@ -936,32 +908,6 @@ open_manual({h2, Conn}, Headers) ->
 
 consume({quic_h3, Conn}, Id, Bytes) -> quic_h3:consume(Conn, Id, Bytes);
 consume({h2, Conn}, Id, Bytes) -> h2:consume(Conn, Id, Bytes).
-
-send({quic_h3, Conn}, Id, Data, Fin) -> quic_h3:send_data(Conn, Id, iolist_to_binary(Data), Fin);
-send({h2, Conn}, Id, Data, Fin) -> h2:send_data(Conn, Id, iolist_to_binary(Data), Fin).
-
-cancel({quic_h3, Conn}, Id) -> quic_h3:cancel(Conn, Id);
-cancel({h2, Conn}, Id) -> h2:cancel(Conn, Id).
-
-%% The response's status and headers, and the body that came with them.
-response_head({Tag, Conn}, Id) ->
-    receive
-        {Tag, Conn, {response, Id, Status, Headers}} ->
-            {Status, Headers, <<>>, false};
-        {Tag, Conn, {stream_reset, Id, Code}} ->
-            error({reset, Code})
-    after 5000 -> error(no_response)
-    end.
-
-%% The rest of the body, after `Acc', up to the end of the stream.
-body({Tag, Conn} = Client, Id, Acc) ->
-    receive
-        {Tag, Conn, {data, Id, Data, true}} -> {<<Acc/binary, Data/binary>>, true};
-        {Tag, Conn, {data, Id, Data, false}} -> body(Client, Id, <<Acc/binary, Data/binary>>);
-        {Tag, Conn, {trailers, Id, _}} -> {Acc, true};
-        {Tag, Conn, {stream_reset, Id, Code}} -> error({reset, Code})
-    after 5000 -> error({no_body, Acc})
-    end.
 
 %% The next `N' frames of the response.
 read_frames(Client, Id, N) ->
