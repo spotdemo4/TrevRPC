@@ -103,9 +103,16 @@ listener_and_channel_sockets_test() ->
                 },
                 trevrpc_test_tls:credentials(),
                 #{
+                    %% The listener closes the connection once this returns,
+                    %% and ssl:getopts fails with einval on a socket whose
+                    %% peer closed it, so the connection stays open until
+                    %% the test has read the client's option.
                     qmux => fun(Socket, _Peer) ->
-                        Self ! {accepted, ssl_user_timeout_of(Socket)},
-                        ok
+                        Self ! {accepted, self(), ssl_user_timeout_of(Socket)},
+                        receive
+                            done -> ok
+                        after 30000 -> ok
+                        end
                     end
                 }
             ),
@@ -114,11 +121,15 @@ listener_and_channel_sockets_test() ->
                 #{verify => false, tcp_user_timeout => 9000}, "localhost"
             ),
             {ok, Client} = ssl:connect({127, 0, 0, 1}, Port, TlsOpts, 5000),
+            Server =
+                receive
+                    {accepted, Pid, Accepted} ->
+                        ?assertEqual(7000, Accepted),
+                        Pid
+                after 5000 -> error(not_accepted)
+                end,
             ?assertEqual(9000, ssl_user_timeout_of(Client)),
-            receive
-                {accepted, Accepted} -> ?assertEqual(7000, Accepted)
-            after 5000 -> error(not_accepted)
-            end,
+            Server ! done,
             ok = ssl:close(Client),
             ok = trevrpc_tcp_listener:stop(Listener);
         _ ->

@@ -20,6 +20,20 @@
 
 %%% Rotation
 
+rotation_test_() ->
+    certificate_cases([
+        fun rotates_to_the_advertised_next_certificate/0,
+        fun starts_afresh_after_both_periods/0,
+        fun validity_period/0,
+        fun validity_after_2049/0
+    ]).
+
+%% Each case starts a development certificate. The first one in a run loads
+%% crypto and the public_key modules that build certificates, which takes
+%% longer than eunit's default 5 s on a loaded machine, so each gets 30 s.
+certificate_cases(Cases) ->
+    [{timeout, 30, Case} || Case <- Cases].
+
 %% A development certificate whose clock the test sets: it reads the
 %% atomics ref `Clock'.
 start_at(Opts) ->
@@ -34,7 +48,7 @@ presented_hash(Certificate) ->
     #{cert := Der} = trevrpc_dev_certificate:credentials(Certificate),
     crypto:hash(sha256, Der).
 
-rotates_to_the_advertised_next_certificate_test() ->
+rotates_to_the_advertised_next_certificate() ->
     {Certificate, Clock} = start_at(#{}),
     [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
     ?assertNotEqual(Current, Next),
@@ -51,7 +65,7 @@ rotates_to_the_advertised_next_certificate_test() ->
     ?assertNotEqual(Next, Third),
     ok = trevrpc_dev_certificate:stop(Certificate).
 
-starts_afresh_after_both_periods_test() ->
+starts_afresh_after_both_periods() ->
     {Certificate, Clock} = start_at(#{}),
     [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
     ok = atomics:put(Clock, 1, ?START + 3 * ?PERIOD),
@@ -68,7 +82,7 @@ starts_afresh_after_both_periods_test() ->
 %% Each certificate is valid from an hour before it is first presented, for
 %% 13 days: within the 14 days browsers allow, and for a week after the
 %% next one replaces it.
-validity_test() ->
+validity_period() ->
     {Certificate, Clock} = start_at(#{}),
     {NotBefore, NotAfter} = validity(Certificate),
     ?assertEqual(?START - 3600, NotBefore),
@@ -82,7 +96,7 @@ validity_test() ->
     ok = trevrpc_dev_certificate:stop(Certificate).
 
 %% Dates from 2050 are GeneralizedTime (RFC 5280 Section 4.1.2.5).
-validity_after_2049_test() ->
+validity_after_2049() ->
     Start = calendar:datetime_to_gregorian_seconds({{2050, 1, 1}, {0, 0, 0}}) - 62167219200,
     {ok, Certificate} = trevrpc_dev_certificate:start_link(#{clock => fun() -> Start end}),
     #{cert := Der} = trevrpc_dev_certificate:credentials(Certificate),
@@ -105,9 +119,12 @@ seconds(Time) ->
 
 %%% What it certifies
 
+certifies_test_() ->
+    certificate_cases([fun defaults/0, fun hosts/0, fun pem/0, fun registered_name/0]).
+
 %% A self-signed ECDSA P-256 server certificate for the default names, with
 %% no subject and no CA rights, as Go and Rust generate.
-defaults_test() ->
+defaults() ->
     {ok, Certificate} = trevrpc_dev_certificate:start_link(),
     #{cert := Der, key := Key, cert_chain := []} = trevrpc_dev_certificate:credentials(Certificate),
     ?assertMatch(#'ECPrivateKey'{parameters = {namedCurve, ?secp256r1}}, Key),
@@ -128,7 +145,7 @@ defaults_test() ->
 
 %% Names that parse as IP addresses become IP address names, and the
 %% defaults stand in for none.
-hosts_test() ->
+hosts() ->
     {ok, Certificate} = trevrpc_dev_certificate:start_link(#{
         hosts => [<<"dev.example">>, "192.0.2.1", "2001:db8::2"]
     }),
@@ -149,7 +166,7 @@ hosts_test() ->
 
 %% The PEM holds the current and the next certificate, whose hashes are the
 %% published ones.
-pem_test() ->
+pem() ->
     {ok, Certificate} = trevrpc_dev_certificate:start_link(),
     Ders = [Der || {'Certificate', Der, not_encrypted} <- pem_decode(Certificate)],
     ?assertEqual(
@@ -157,7 +174,7 @@ pem_test() ->
     ),
     ok = trevrpc_dev_certificate:stop(Certificate).
 
-registered_name_test() ->
+registered_name() ->
     {ok, Pid} = trevrpc_dev_certificate:start_link(#{name => trevrpc_dev_certificate_test}),
     ?assertEqual(
         trevrpc_dev_certificate:hashes(Pid),
@@ -202,7 +219,10 @@ pem_decode(Certificate) ->
 
 %%% Hashes
 
-hashes_json_test() ->
+hashes_test_() ->
+    certificate_cases([fun hashes_responses/0]).
+
+hashes_responses() ->
     {ok, Certificate} = trevrpc_dev_certificate:start_link(),
     [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
     {200, Headers, Body} = trevrpc_dev_certificate:hashes_response(Certificate, <<"GET">>),
