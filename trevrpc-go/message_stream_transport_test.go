@@ -1,0 +1,673 @@
+package trevrpc
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/quicvarint"
+)
+
+const (
+	droppableChatPath      = "/example.Greeter/DroppableChat"
+	droppableBurstPath     = "/example.Greeter/DroppableBurst"
+	droppableSupersedePath = "/example.Greeter/DroppableSupersede"
+	unreliableChatPath     = "/example.Greeter/UnreliableChat"
+
+	droppableBurstSize = 20
+)
+
+var bothDroppable = WithDelivery(MethodDelivery{Requests: DeliveryDroppable, Responses: DeliveryDroppable})
+
+// registerMessageStreamService registers a bidirectional echo whose responses
+// are droppable, one whose responses are unreliable, a server-streaming burst
+// of droppable responses, and a server-streaming call that supersedes its
+// first responses. The echoes take their request messages however they come.
+func registerMessageStreamService(server *Server) {
+	for path, delivery := range map[string]Delivery{droppableChatPath: DeliveryDroppable, unreliableChatPath: DeliveryUnreliable} {
+		RegisterBidirectionalStreaming(server, path, newTestMessage,
+			func(ctx context.Context, requests MessageStream[*testMessage]) (MessageStream[*testMessage], error) {
+				return &datagramChatStream{ctx: ctx, requests: requests}, nil
+			}, RouteDelivery(MethodDelivery{Responses: delivery}))
+	}
+	RegisterServerStreaming(server, droppableBurstPath, newTestMessage,
+		func(context.Context, *testMessage) (MessageStream[*testMessage], error) {
+			messages := make([]*testMessage, droppableBurstSize)
+			for i := range messages {
+				messages[i] = &testMessage{Value: "burst " + strconv.Itoa(i)}
+			}
+			return StreamOf(messages...), nil
+		}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
+	RegisterServerStreaming(server, droppableSupersedePath, newTestMessage,
+		func(ctx context.Context, _ *testMessage) (MessageStream[*testMessage], error) {
+			return &supersedingStream{ctx: ctx}, nil
+		}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
+}
+
+// supersedeOldSize is the size of the old messages of DroppableSupersede: more
+// than the stream receive window of the raw client that calls it, so their
+// streams are still being written when the handler supersedes them.
+const supersedeOldSize = 8 << 10
+
+// supersedingStream sends three large messages, waits for them to be on
+// message streams that are still being written, supersedes them, and sends one
+// more.
+type supersedingStream struct {
+	ctx  context.Context
+	sent int
+}
+
+func (s *supersedingStream) Recv() (*testMessage, error) {
+	s.sent++
+	switch {
+	case s.sent <= 3:
+		return &testMessage{Value: "old " + strconv.Itoa(s.sent) + strings.Repeat(".", supersedeOldSize)}, nil
+	case s.sent == 4:
+		out := s.ctx.Value(handlerContextKey{}).(*callState).request.flow.out
+		if !waitUntil(func() bool { return out.writing() == 3 }) {
+			return nil, Internal("the old messages were never put on message streams")
+		}
+		if err := SupersedeResponses(s.ctx); err != nil {
+			return nil, err
+		}
+		if out.writing() != 0 || out.count() != 0 {
+			return nil, Internal("the old streams are still being written, or count")
+		}
+		return &testMessage{Value: "new"}, nil
+	}
+	return nil, io.EOF
+}
+
+// writing returns how many of the sender's streams are still being written.
+func (s *messageStreamSender) writing() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, stream := range s.active {
+		if stream != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (*supersedingStream) Close() error { return nil }
+
+// streamMessagesOf returns how many messages the client's connection of
+// channel received on message streams.
+func streamMessagesOf(t *testing.T, channel *Channel) int64 {
+	t.Helper()
+	generation, err := channel.currentGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return generation.(*streamGeneration).client.datagrams.streamMessages.Load()
+}
+
+func TestNativeQUICDroppableResponsesTravelOnMessageStreamsAndTheCallWaitsForAllOfThem(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	channel := dialNative(t, pki, listener)
+
+	// The burst ends right behind its last message, so the streams race the
+	// STATUS: STREAM_COUNT makes the client wait for them. Repeat to give the
+	// race a chance.
+	for round := range 10 {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+		before := streamMessagesOf(t, channel)
+		call, err := ServerStreaming[*testMessage, *testMessage](ctx, channel, droppableBurstPath, &testMessage{}, newTestMessage,
+			WithDelivery(MethodDelivery{Responses: DeliveryDroppable}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]bool{}
+		for message, err := range Messages(call) {
+			if err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+			seen[message.Value] = true
+		}
+		cancel()
+		if len(seen) != droppableBurstSize {
+			t.Fatalf("round %d: %d distinct messages arrived, want %d", round, len(seen), droppableBurstSize)
+		}
+		if got := streamMessagesOf(t, channel) - before; got != droppableBurstSize {
+			t.Fatalf("round %d: %d messages arrived on message streams, want %d", round, got, droppableBurstSize)
+		}
+	}
+}
+
+func TestWebTransportDroppableResponsesTravelOnMessageStreams(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	client, _ := dialCountingWebTransport(t, pki, listener)
+
+	for round := range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+		before := client.datagrams.streamMessages.Load()
+		call, err := ServerStreaming[*testMessage, *testMessage](ctx, client, droppableBurstPath, &testMessage{}, newTestMessage,
+			WithDelivery(MethodDelivery{Responses: DeliveryDroppable}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]bool{}
+		for message, err := range Messages(call) {
+			if err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+			seen[message.Value] = true
+		}
+		cancel()
+		if len(seen) != droppableBurstSize {
+			t.Fatalf("round %d: %d distinct messages arrived, want %d", round, len(seen), droppableBurstSize)
+		}
+		if got := client.datagrams.streamMessages.Load() - before; got != droppableBurstSize {
+			t.Fatalf("round %d: %d messages arrived on message streams, want %d", round, got, droppableBurstSize)
+		}
+	}
+}
+
+func TestNativeQUICDroppableRequestsGoOnMessageStreamsOnceTheServerAnswered(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	channel := dialNative(t, pki, listener)
+
+	// The first message may leave before the ANSWER arrives, on the call's
+	// stream; every later one waits for its echo, which came after the ANSWER.
+	const count = 30
+	before := streamMessagesOf(t, channel)
+	trailers := chat2(t, channel, droppableChatPath, numbered(count), bothDroppable)
+	if got := trailerCount(t, trailers, receivedTrailer); got != count {
+		t.Fatalf("server received %d requests, want %d", got, count)
+	}
+	if got := trailerCount(t, trailers, streamsTrailer); got < count-1 {
+		t.Fatalf("%d requests arrived on message streams, want all but the first", got)
+	}
+	if got := trailerCount(t, trailers, datagramsTrailer); got != 0 {
+		t.Fatalf("%d requests arrived as datagrams, want none", got)
+	}
+	if got := streamMessagesOf(t, channel) - before; got != count {
+		t.Fatalf("%d responses arrived on message streams, want %d", got, count)
+	}
+}
+
+func TestWebTransportDroppableRequestsGoOnMessageStreams(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	client, _ := dialCountingWebTransport(t, pki, listener)
+
+	const count = 20
+	trailers := chat2(t, client, droppableChatPath, numbered(count), bothDroppable)
+	if got := trailerCount(t, trailers, receivedTrailer); got != count {
+		t.Fatalf("server received %d requests, want %d", got, count)
+	}
+	if got := trailerCount(t, trailers, streamsTrailer); got < count-1 {
+		t.Fatalf("%d requests arrived on message streams, want all but the first", got)
+	}
+	if got := client.datagrams.streamMessages.Load(); got != count {
+		t.Fatalf("%d responses arrived on message streams, want %d", got, count)
+	}
+}
+
+func TestUnreliableMessagesThatDoNotFitADatagramGoOnMessageStreams(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	channel := dialNative(t, pki, listener)
+
+	large := strings.Repeat("x", 8<<10)
+	before := streamMessagesOf(t, channel)
+	trailers := chat2(t, channel, unreliableChatPath, []string{large, large, large, large}, bothUnreliable)
+	if got := trailerCount(t, trailers, receivedTrailer); got != 4 {
+		t.Fatalf("server received %d requests, want 4", got)
+	}
+	if got := trailerCount(t, trailers, datagramsTrailer); got != 0 {
+		t.Fatalf("%d requests arrived as datagrams, but none fits one", got)
+	}
+	if got := trailerCount(t, trailers, streamsTrailer); got < 3 {
+		t.Fatalf("%d requests arrived on message streams, want all but the first", got)
+	}
+	if got := streamMessagesOf(t, channel) - before; got != 4 {
+		t.Fatalf("%d responses arrived on message streams, want 4", got)
+	}
+}
+
+func TestTransportsWithoutMessageStreamsKeepEveryMessageOnTheCallsStream(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	for _, transport := range testTransports {
+		if transport.kind == TransportQUIC || transport.kind == TransportWebTransport {
+			continue
+		}
+		t.Run(transport.name, func(t *testing.T) {
+			client := transport.dial(t, pki, listener)
+			trailers := chat2(t, client, droppableChatPath, numbered(10), bothDroppable)
+			if got := trailerCount(t, trailers, receivedTrailer); got != 10 {
+				t.Fatalf("server received %d requests, want 10", got)
+			}
+			if got := trailerCount(t, trailers, streamsTrailer); got != 0 {
+				t.Fatalf("%d requests arrived on message streams, want none", got)
+			}
+		})
+	}
+}
+
+func TestSupersedeRequestsAbandonsMessagesAndTheCallStillCompletes(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	channel := dialNative(t, pki, listener)
+
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	call, err := BidirectionalStreaming[*testMessage, *testMessage](ctx, channel, droppableChatPath, newTestMessage, bothDroppable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = call.Close() }()
+	// The first echo tells that the ANSWER arrived. After it, the stale
+	// messages go on message streams, and SupersedeRequests resets whichever of
+	// them is unfinished.
+	if err := call.Send(&testMessage{Value: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := call.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		if err := call.Send(&testMessage{Value: "stale " + strconv.Itoa(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call.SupersedeRequests()
+	if err := call.Send(&testMessage{Value: "final"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := call.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	// The call ends cleanly, however many of the stale messages made it, and
+	// the final one always does: the client resets only streams it is still
+	// writing, which the server cannot have read in full, so its STREAM_COUNT
+	// matches what the server counts and the server waits for the final message.
+	sawFinal := false
+	for {
+		reply, err := call.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if reply.Value == "FINAL" {
+			sawFinal = true
+		}
+	}
+	if status, ok := call.TerminalStatus(); !ok || !status.IsOK() {
+		t.Fatalf("terminal status = %v, %v", status, ok)
+	}
+	if !sawFinal {
+		t.Fatal("the message sent after SupersedeRequests never arrived")
+	}
+}
+
+// chat2 is chat for the method at path.
+func chat2(t *testing.T, transport Transport, path string, messages []string, options ...CallOption) Metadata {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	call, err := BidirectionalStreaming[*testMessage, *testMessage](ctx, transport, path, newTestMessage, options...)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	defer func() { _ = call.Close() }()
+	for _, message := range messages {
+		if err := call.Send(&testMessage{Value: message}); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		reply, err := call.Recv()
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if want := strings.ToUpper(message); reply.Value != want {
+			t.Fatalf("reply = %.20q, want %.20q", reply.Value, want)
+		}
+	}
+	if err := call.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := call.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("Recv at the end = %v, want io.EOF", err)
+	}
+	status, ok := call.TerminalStatus()
+	if !ok || !status.IsOK() {
+		t.Fatalf("terminal status = %v, %v", status, ok)
+	}
+	return status.Metadata
+}
+
+// rawCall opens a call on a raw native connection with a flow that asks for
+// message streams, and returns its stream and the reader of its response.
+func rawCall(t *testing.T, conn *quic.Conn, path string, kind RPCKind, flow uint64) (*quic.Stream, *frameReader) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestRequestFrame(t, stream, &wireRequest{Method: path, Kind: kind, DatagramFlow: flow, MessageStreams: true})
+	return stream, newFrameReader(stream, DefaultMaxFrameSize, -1)
+}
+
+// readUntilStatus reads the response frames to the STATUS, which it returns.
+func readUntilStatus(t *testing.T, reader *frameReader) *Status {
+	t.Helper()
+	for {
+		next, err := reader.next()
+		if err != nil {
+			t.Fatalf("the response ended without a STATUS: %v", err)
+		}
+		if next.typ == frameTypeStatus {
+			status, err := decodeStatus(next.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return status
+		}
+	}
+}
+
+// waitForStop writes to a stream until the peer stops it, and returns the code.
+func waitForStop(t *testing.T, stream *quic.SendStream, what string) quic.StreamErrorCode {
+	t.Helper()
+	deadline := time.Now().Add(rpcTestTimeout)
+	for time.Now().Before(deadline) {
+		if _, err := stream.Write([]byte{0}); err != nil {
+			if streamErr, ok := errors.AsType[*quic.StreamError](err); ok && streamErr.Remote {
+				return streamErr.ErrorCode
+			}
+			t.Fatalf("%s: write failed with %v, not a STOP_SENDING", what, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("%s was not stopped", what)
+	return 0
+}
+
+func TestServerAnswersMessageStreamsAndStopsStreamsOfNoCallWithCode1(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	conn := rawNativeConn(t, pki, listener)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+
+	// Even before any call, streams of an unknown type are stopped.
+	grease, err := conn.OpenUniStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grease.Write(quicvarint.Append(quicvarint.Append(nil, 0x1f*5+0x21), 7)); err != nil {
+		t.Fatal(err)
+	}
+	if code := waitForStop(t, grease, "a stream of an unknown type"); code != streamErrorCancelled {
+		t.Fatalf("STOP_SENDING code = %d, want 1", code)
+	}
+
+	const flow = 7
+	call, reader := rawCall(t, conn, droppableChatPath, RPCKindBidirectionalStreaming, flow)
+	next, err := reader.next()
+	if err != nil || next.typ != frameTypeAnswer {
+		t.Fatalf("first frame = %v, %v; want ANSWER", next.typ, err)
+	}
+	if answer, err := decodeAnswer(next.payload); err != nil || !answer.MessageStreams {
+		t.Fatalf("answer = %+v, %v; want message_streams", answer, err)
+	}
+
+	for name, prefix := range map[string][]byte{
+		"flow 0":          appendMessageStreamPrefix(nil, 0),
+		"an unknown flow": appendMessageStreamPrefix(nil, 99),
+	} {
+		stream, err := conn.OpenUniStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write(prefix); err != nil {
+			t.Fatal(err)
+		}
+		if code := waitForStop(t, stream, name); code != streamErrorCancelled {
+			t.Fatalf("%s: STOP_SENDING code = %d, want 1", name, code)
+		}
+	}
+
+	// A request message stream of the call is delivered, and the call goes on.
+	stream, err := conn.OpenUniStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write(appendMessageStream(nil, flow, rawMessage(mustMarshal(t, &testMessage{Value: "hello"})))); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Its count reaches the server before the stream does: the call waits.
+	if _, err := call.Write(appendStreamCountFrame(nil, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := call.Close(); err != nil {
+		t.Fatal(err)
+	}
+	status := readUntilStatus(t, reader)
+	if !status.IsOK() || string(status.Metadata[receivedTrailer]) != "1" || string(status.Metadata[streamsTrailer]) != "1" {
+		t.Fatalf("status = %v %v; want OK with one request, on a message stream", status, status.Metadata)
+	}
+	// The response was sent on a message stream of the same flow, and counted.
+	if got := reader.streamCount(); got != 1 {
+		t.Fatalf("the response STREAM_COUNT = %d, want 1", got)
+	}
+	response, err := conn.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, message, _, err := decodeMessageStream(data, DefaultMaxFrameSize, -1, nil)
+	if err != nil || id != flow || string(message.payload) != "\x0a\x05HELLO" {
+		t.Fatalf("response stream = flow %d %q, %v", id, message.payload, err)
+	}
+}
+
+func TestACallThatDidNotAskForMessageStreamsGetsNoAnswerAndItsMessageStreamsAreStopped(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	conn := rawNativeConn(t, pki, listener)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+
+	const flow = 9
+	call, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestRequestFrame(t, call, &wireRequest{Method: droppableChatPath, Kind: RPCKindBidirectionalStreaming, DatagramFlow: flow})
+	reader := newFrameReader(call, DefaultMaxFrameSize, -1)
+
+	// The call has a flow, but its REQUEST left message_streams unset: a
+	// message stream for it is stopped.
+	stream, err := conn.OpenUniStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write(messageStreamOf(flow, "hello")); err != nil {
+		t.Fatal(err)
+	}
+	if code := waitForStop(t, stream, "a message stream the call did not negotiate"); code != streamErrorCancelled {
+		t.Fatalf("STOP_SENDING code = %d, want 1", code)
+	}
+	if err := call.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// No ANSWER comes before the STATUS, and no request arrived.
+	for {
+		next, err := reader.next()
+		if err != nil {
+			t.Fatalf("the response ended without a STATUS: %v", err)
+		}
+		if next.typ == frameTypeAnswer {
+			t.Fatal("the server answered message_streams to a REQUEST that did not ask for them")
+		}
+		if next.typ != frameTypeStatus {
+			continue
+		}
+		status, err := decodeStatus(next.payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !status.IsOK() || string(status.Metadata[receivedTrailer]) != "0" {
+			t.Fatalf("status = %v %v; want OK with no request", status, status.Metadata)
+		}
+		return
+	}
+}
+
+// TestAServerSendsToAPeerWithoutDatagramsOnMessageStreamsOnly runs a call with
+// unreliable responses from a client that advertised no datagrams: the server
+// does not try datagrams, and the responses come on message streams.
+func TestAServerSendsToAPeerWithoutDatagramsOnMessageStreamsOnly(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	tlsConfig := pki.client.Clone()
+	tlsConfig.NextProtos = []string{ALPN}
+	conn, err := quic.DialAddr(ctx, listener.Addr().String(), tlsConfig, withTestHandshakeTimeout(&quic.Config{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+	if peerSupportsDatagrams(conn) != conn.ConnectionState().SupportsDatagrams.Remote {
+		t.Fatal("peerSupportsDatagrams disagrees with the connection state")
+	}
+
+	const flow = 4
+	call, reader := rawCall(t, conn, unreliableChatPath, RPCKindBidirectionalStreaming, flow)
+	if _, err := call.Write(rawMessage(mustMarshal(t, &testMessage{Value: "hi"})).frame); err != nil {
+		t.Fatal(err)
+	}
+	if err := call.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if status := readUntilStatus(t, reader); !status.IsOK() {
+		t.Fatalf("status = %v", status)
+	}
+	if got := reader.datagramCount(); got != 0 {
+		t.Fatalf("DATAGRAM_COUNT = %d, want none: the client takes no datagrams", got)
+	}
+	if got := reader.streamCount(); got != 1 {
+		t.Fatalf("STREAM_COUNT = %d, want the response on a message stream", got)
+	}
+	stream, err := conn.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, message, _, err := decodeMessageStream(data, DefaultMaxFrameSize, -1, nil); err != nil || id != flow || string(message.payload) != "\x0a\x02HI" {
+		t.Fatalf("response stream = flow %d %q, %v", id, message.payload, err)
+	}
+}
+
+func TestARequestMessageStreamThatBreaksTheProtocolFailsTheCallWithInvalidArgument(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	conn := rawNativeConn(t, pki, listener)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+
+	const flow = 3
+	_, reader := rawCall(t, conn, droppableChatPath, RPCKindBidirectionalStreaming, flow)
+	if next, err := reader.next(); err != nil || next.typ != frameTypeAnswer {
+		t.Fatalf("first frame = %v, %v; want ANSWER", next.typ, err)
+	}
+	stream, err := conn.OpenUniStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := bytes.Join([][]byte{messageStreamOf(flow, "a"), rawMessage([]byte("b")).frame}, nil)
+	if _, err := stream.Write(two); err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.Close()
+	if status := readUntilStatus(t, reader); status.Code != CodeInvalidArgument {
+		t.Fatalf("status = %v, want InvalidArgument", status)
+	}
+}
+
+func TestSupersedeResetsTheResponseStreamsBeingWrittenAndTheCountLeavesThemOut(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	// A stream receive window smaller than an old message keeps the old
+	// messages' streams being written until the client reads them.
+	conn := rawNativeConnWith(t, pki, listener, &quic.Config{
+		EnableDatagrams:                true,
+		InitialStreamReceiveWindow:     1 << 10,
+		MaxStreamReceiveWindow:         1 << 10,
+		InitialConnectionReceiveWindow: 1 << 20,
+		MaxConnectionReceiveWindow:     1 << 20,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+
+	// The raw client reads no message stream before the response ended, so the
+	// server's resets are all in by the time it looks.
+	call, reader := rawCall(t, conn, droppableSupersedePath, RPCKindServerStreaming, 2)
+	if _, err := call.Write(rawMessage(mustMarshal(t, &testMessage{})).frame); err != nil {
+		t.Fatal(err)
+	}
+	if err := call.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if status := readUntilStatus(t, reader); !status.IsOK() {
+		t.Fatalf("status = %v", status)
+	}
+	if got := reader.streamCount(); got != 1 {
+		t.Fatalf("STREAM_COUNT = %d, want 1: the superseded streams are not counted", got)
+	}
+	var delivered, reset []string
+	for range 4 {
+		stream, err := conn.AcceptUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(stream)
+		if err != nil {
+			streamErr, ok := errors.AsType[*quic.StreamError](err)
+			if !ok || streamErr.ErrorCode != streamErrorCancelled {
+				t.Fatalf("stream failed with %v, want a reset with code 1", err)
+			}
+			reset = append(reset, "")
+			continue
+		}
+		_, message, _, err := decodeMessageStream(data, DefaultMaxFrameSize, -1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply testMessage
+		if err := unmarshalMessage(message.payload, &reply); err != nil {
+			t.Fatal(err)
+		}
+		delivered = append(delivered, reply.Value)
+	}
+	if len(delivered) != 1 || delivered[0] != "new" || len(reset) != 3 {
+		t.Fatalf("delivered %q and reset %d streams; want only \"new\" delivered and the three old ones reset", delivered, len(reset))
+	}
+}

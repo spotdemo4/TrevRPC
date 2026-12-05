@@ -8,14 +8,15 @@ use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 
 use crate::compression::{
-    ClientCall, ClientCompression, CompressionConfig, DEFAULT_CLIENT_MEMORY, MessageEncoder,
-    StreamBudget, offer_stream,
+    CallDict, ClientCall, ClientCompression, CompressionConfig, DEFAULT_CLIENT_MEMORY,
+    MessageEncoder, StreamBudget, offer_stream,
 };
 use crate::connection_metadata::{
     ClientConnectionMetadata, ConnectionMetadataSet, ConnectionMetadataSource, OfferedSet,
 };
-use crate::datagram::{ClientFlow, Demux, FlowSender, MergedResponses};
-use crate::framed::{self, ResponseReading};
+use crate::datagram::{ClientFlow, Demux, MergedResponses};
+use crate::framed::{self, RequestFlow, ResponseReading};
+use crate::message_flow::Accepted;
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::priority::PriorityOrder;
 use crate::response_state::UnaryResponse;
@@ -70,18 +71,22 @@ impl<C: MuxConnection> NativeTransport<C> {
         }
     }
 
-    /// Opens the stream of a call of `request` and gives it the request's priority. A request
-    /// without one leaves the stream at the transport's default, which ranks as
+    /// Opens the stream of a call of `request` and gives it the request's priority, which it
+    /// returns as the stream priority too, for the call's message streams. A request without one
+    /// leaves the stream at the transport's default, which ranks as
     /// [`Priority::DEFAULT`](crate::Priority::DEFAULT).
     async fn open_prioritized(
         &self,
         request: &RpcRequest,
-    ) -> Result<(C::SendStream, C::RecvStream)> {
+    ) -> Result<(C::SendStream, C::RecvStream, Option<i32>)> {
         let (mut send, recv) = self.connection.open_stream().await?;
-        if let Some(priority) = request.priority() {
-            send.set_priority(self.order.order(priority));
+        let order = request
+            .priority()
+            .map(|priority| self.order.order(priority));
+        if let Some(order) = order {
+            send.set_priority(order);
         }
-        Ok((send, recv))
+        Ok((send, recv, order))
     }
 
     /// Gives the connection the dictionaries of `config`, which it negotiates afresh; `None`
@@ -133,9 +138,13 @@ impl<C: MuxConnection> NativeTransport<C> {
     fn demux(&self) -> Option<&Demux> {
         self.datagrams
             .get_or_init(|| {
-                self.connection
-                    .datagrams()
-                    .map(|transport| Demux::client(transport, self.max_frame_size))
+                self.connection.datagrams().map(|transport| {
+                    Demux::client(
+                        transport,
+                        self.connection.message_streams(),
+                        self.max_frame_size,
+                    )
+                })
             })
             .as_ref()
     }
@@ -144,7 +153,7 @@ impl<C: MuxConnection> NativeTransport<C> {
     /// the connection is: it compresses them without waiting for the server's answer, and is
     /// replayed without stream compression if the server refuses it.
     ///
-    /// Calls with a datagram flow are never optimistic, since a replay would need a second flow.
+    /// Calls with a flow are never optimistic, since a replay would need a second flow.
     async fn open_call(
         &self,
         request: RpcRequest,
@@ -156,9 +165,10 @@ impl<C: MuxConnection> NativeTransport<C> {
             .compress_stream
             .effective(request.rpc_kind())
             .without_unreliable_or_droppable(info.delivery);
-        let budget = self.stream_budget.as_ref().filter(|_| {
-            directions.requests && !info.delivery.any_unreliable() && self.optimism.get()
-        });
+        let budget = self
+            .stream_budget
+            .as_ref()
+            .filter(|_| directions.requests && !info.delivery.uses_flow() && self.optimism.get());
         let Some(budget) = budget else {
             return self
                 .open_stream(request, request_body, info, set.as_deref(), None)
@@ -169,10 +179,17 @@ impl<C: MuxConnection> NativeTransport<C> {
         let original = request.clone();
         let started = Instant::now();
         let replayed_set = set.clone();
+        let replayed_info = info.clone();
         let retry: Retry = Box::new(move |requests| {
             Box::pin(async move {
                 transport
-                    .replay(original, requests, info, replayed_set.as_deref(), started)
+                    .replay(
+                        original,
+                        requests,
+                        replayed_info,
+                        replayed_set.as_deref(),
+                        started,
+                    )
                     .await
             })
         });
@@ -209,10 +226,10 @@ impl<C: MuxConnection> NativeTransport<C> {
         self.open_stream(request, requests, info, set, None).await
     }
 
-    /// Opens the call's stream, giving it a datagram flow first if it has an unreliable
-    /// direction and this connection supports datagrams. The decision is made here, on the connection that carries
-    /// the call. `set` is the connection metadata the call carries, and `optimistic` the replay of
-    /// an optimistic call and how to open it again.
+    /// Opens the call's stream, giving it a flow first if it has an unreliable or droppable
+    /// direction and this connection supports datagrams or message streams. The decision is made
+    /// here, on the connection that carries the call. `set` is the connection metadata the call
+    /// carries, and `optimistic` the replay of an optimistic call and how to open it again.
     async fn open_stream(
         &self,
         mut request: RpcRequest,
@@ -243,32 +260,27 @@ impl<C: MuxConnection> NativeTransport<C> {
             }
             None => (None, None),
         };
-        let flow = if info.delivery.any_unreliable() {
+        let flow = if info.delivery.uses_flow() {
             self.demux().and_then(|demux| {
-                demux.open_client_flow(request.rpc_kind(), info.delivery, call.accept.clone())
+                demux.open_client_flow_with(
+                    request.rpc_kind(),
+                    info.delivery,
+                    call.accept.clone(),
+                    info.limits,
+                    info.supersede.as_ref(),
+                )
             })
         } else {
             None
         };
         if let Some(flow) = &flow {
             request.datagram_flow = flow.flow;
+            request.message_streams = flow.message_streams;
         }
 
-        let (send, recv) = self.open_prioritized(&request).await?;
+        let (send, recv, priority) = self.open_prioritized(&request).await?;
         let max_frame_size = self.max_frame_size;
-        let (requests, responses) = match flow {
-            Some(ClientFlow {
-                requests,
-                responses,
-                expected,
-                guard,
-                ..
-            }) => (
-                requests.map(|sender| sender.with_compression(call.requests.clone())),
-                Some((responses, expected, guard)),
-            ),
-            None => (None, None),
-        };
+        let (requests, responses, accepted) = split_flow(flow, &call.requests, priority);
         let encoder = MessageEncoder::new(call.requests.clone()).with_stream(stream.requests);
         let upload = UploadWriter::spawn(async move {
             write_streaming_request(
@@ -299,6 +311,11 @@ impl<C: MuxConnection> NativeTransport<C> {
                     .as_ref()
                     .map(|(_, expected, _)| expected.announced())
                     .unwrap_or_default(),
+                streams: responses
+                    .as_ref()
+                    .map(|(_, expected, _)| expected.announced_streams())
+                    .unwrap_or_default(),
+                accepted,
                 ..ResponseReading::default()
             },
             complete: false,
@@ -328,7 +345,7 @@ impl<C: MuxConnection> RpcTransport for NativeTransport<C> {
     ) -> Result<ResponseEnvelope<Bytes>> {
         let set = self.connection_metadata_set();
         let (negotiated, offered) = self.prepare(&mut request, &info, set.as_deref());
-        let (send, recv) = self.open_prioritized(&request).await?;
+        let (send, recv, _) = self.open_prioritized(&request).await?;
         let mut call = UnaryCall {
             send,
             recv,
@@ -387,6 +404,51 @@ impl<C: MuxConnection> StreamingRpcTransport for NativeTransport<C> {
     }
 }
 
+/// What a call does with its flow: how it sends its requests that do not go on the call's stream,
+/// what it receives of its responses beside the call's stream, and whether the server's ANSWER
+/// accepted request message streams. The requests are compressed with `dict`, and their message
+/// streams take `priority`.
+#[allow(clippy::type_complexity)]
+fn split_flow(
+    flow: Option<ClientFlow>,
+    dict: &CallDict,
+    priority: Option<i32>,
+) -> (
+    Option<RequestFlow>,
+    Option<(
+        Option<crate::queue::Receiver<Bytes>>,
+        crate::datagram::Expected,
+        crate::datagram::FlowGuard,
+    )>,
+    Option<Accepted>,
+) {
+    let Some(ClientFlow {
+        requests,
+        mut request_streams,
+        accepted,
+        responses,
+        expected,
+        guard,
+        ..
+    }) = flow
+    else {
+        return (None, None, None);
+    };
+    if let Some(streams) = &mut request_streams {
+        streams.set_priority(priority);
+    }
+    let request_flow = RequestFlow {
+        datagrams: requests.map(|sender| sender.with_compression(dict.clone())),
+        streams: request_streams.map(|streams| streams.with_compression(dict.clone())),
+        accepted: accepted.clone(),
+    };
+    (
+        Some(request_flow).filter(|flow| flow.datagrams.is_some() || flow.streams.is_some()),
+        Some((responses, expected, guard)),
+        Some(accepted),
+    )
+}
+
 /// Resets both halves of a unary call's stream if the call is dropped before completing.
 struct UnaryCall<S: MuxSendStream, R: MuxRecvStream> {
     send: S,
@@ -422,21 +484,21 @@ async fn write_streaming_request<S: MuxSendStream>(
     request: RpcRequest,
     mut request_body: BoxStream<Vec<u8>>,
     max_frame_size: usize,
-    datagrams: Option<FlowSender>,
+    mut flow: Option<RequestFlow>,
     mut encoder: MessageEncoder,
 ) -> Result<()> {
     let mut upload = UploadStream {
         send,
         complete: false,
     };
-    match &datagrams {
-        Some(datagrams) => {
-            framed::write_request_stream_datagrams(
+    match &mut flow {
+        Some(flow) => {
+            framed::write_request_stream_flow(
                 &mut upload.send,
                 &request,
                 &mut request_body,
                 max_frame_size,
-                datagrams,
+                flow,
                 &mut encoder,
             )
             .await?;
@@ -577,20 +639,23 @@ mod tests {
         let expected = PriorityOrder::default();
         for priority in [Priority::new(6, true), Priority::new(1, false)] {
             let request = RpcRequest::new("/svc/m").with_priority(Some(priority));
-            let (send, _recv) = transport
+            let (send, _recv, order) = transport
                 .open_prioritized(&request)
                 .await
                 .expect("a stream");
+            // The order is the one the stream took, and the call's message streams take it too.
+            assert_eq!(order, send.stream.priority().ok(), "{priority:?}");
             assert_eq!(
                 send.stream.priority().ok(),
                 Some(expected.order(priority)),
                 "{priority:?}"
             );
         }
-        let (send, _recv) = transport
+        let (send, _recv, order) = transport
             .open_prioritized(&RpcRequest::new("/svc/m"))
             .await
             .expect("a stream");
         assert_eq!(send.stream.priority().ok(), Some(0));
+        assert_eq!(order, None);
     }
 }

@@ -1050,8 +1050,8 @@ func TestWebTransportAdvertisesSessionFlowControl(t *testing.T) {
 	if got := settings[settingWTInitialMaxStreamsBidi]; got != 40 {
 		t.Errorf("WT_INITIAL_MAX_STREAMS_BIDI = %d, want four times the per-connection limit", got)
 	}
-	if got, ok := settings[settingWTInitialMaxStreamsUni]; !ok || got != 0 {
-		t.Errorf("WT_INITIAL_MAX_STREAMS_UNI = %d (sent %t), want an explicit 0", got, ok)
+	if got := settings[settingWTInitialMaxStreamsUni]; got != 40 {
+		t.Errorf("WT_INITIAL_MAX_STREAMS_UNI = %d, want four times the per-connection limit, for message streams", got)
 	}
 	if got := settings[settingWTInitialMaxData]; got != 4096 {
 		t.Errorf("WT_INITIAL_MAX_DATA = %d, want the connection receive window", got)

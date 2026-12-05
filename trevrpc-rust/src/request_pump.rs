@@ -169,10 +169,14 @@ pub trait RequestPumpReader: FrameRead + Send + Sized + 'static {
             budget.stream = stream;
             match frame? {
                 RequestFrame::Message(body) => Ok(Some(body)),
-                RequestFrame::End(count) => {
-                    // The handler's requests end once the datagrams the count announces are in.
-                    if let Some(count) = count {
+                RequestFrame::End(counts) => {
+                    // The handler's requests end once the datagrams and message streams the
+                    // counts announce are in.
+                    if let Some(count) = counts.datagrams {
                         budget.datagrams.set(count);
+                    }
+                    if let Some(count) = counts.streams {
+                        budget.streams.set(count);
                     }
                     Ok(None)
                 }
@@ -535,6 +539,8 @@ async fn run_streaming_pump<R>(
 where
     R: RequestPumpReader,
 {
+    // A request message stream that fails the call, which only the tasks reading them can see.
+    let stream_failure = budget.stream_failure.take();
     loop {
         // The pump reads the stream only once the consumer has room for the next body. Transport
         // events are watched solely while it waits for that room, so a consumer that keeps up never
@@ -554,6 +560,10 @@ where
                     reader.settled = true;
                     return RequestPumpOutcome::LocallyStopped;
                 }
+            }
+            error = stream_failed(stream_failure.as_ref()) => {
+                let failure = RequestPumpFailure::Protocol(error.into_status());
+                return fail_and_wait(reader, failure, state_tx, settle_rx, None).await;
             }
             event = reader.reader().backpressure_event() => {
                 match event {
@@ -589,6 +599,10 @@ where
                 return settle_reader(reader, settle_rx.borrow_and_update().unwrap_or(RequestPumpSettle::ResponseStopped));
             }
             frame = reader.reader().read_request_frame(max_frame_size, &mut budget) => frame,
+            error = stream_failed(stream_failure.as_ref()) => {
+                let failure = RequestPumpFailure::Protocol(error.into_status());
+                return fail_and_wait(reader, failure, state_tx, settle_rx, Some(permit)).await;
+            }
         };
 
         match frame {
@@ -619,6 +633,15 @@ where
                 .await;
             }
         }
+    }
+}
+
+/// Resolves with the failure of a call's request message streams when they fail it, never
+/// without them.
+async fn stream_failed(failure: Option<&crate::message_flow::Failure>) -> Error {
+    match failure {
+        Some(failure) => failure.failed().await,
+        None => pending().await,
     }
 }
 

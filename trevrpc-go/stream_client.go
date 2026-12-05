@@ -167,23 +167,42 @@ func (c *streamClient) call(
 	return response, nil
 }
 
-// openFlow gives the call a datagram flow if the connection has datagrams and
-// the call asks for them, and records its ID in request. The decision is made
-// here, inside the connection that carries the call. It returns nil for a call
-// without a flow.
+// openFlow gives the call a flow if the connection has datagrams or message
+// streams and the call asks for them, and records its ID in request. The
+// decision is made here, inside the connection that carries the call. It returns
+// nil for a call without a flow.
+//
+// A call on a connection with message streams also asks to receive them, which
+// is how the server learns it may send them, and takes them for its responses
+// right away. It sends its own request message streams only once the server's
+// ANSWER accepted them (see acceptMessageStreams).
 func (c *streamClient) openFlow(request *wireRequest, accept *dictSet) *datagramFlow {
-	if c.datagrams == nil {
+	mux := c.datagrams
+	if mux == nil {
 		return nil
 	}
 	kind := request.rpcKind()
-	if !request.delivery.effective(kind).anyUnreliable() {
+	delivery := request.delivery.effective(kind)
+	usesDatagrams := delivery.anyUnreliable() && !mux.noDatagrams
+	usesStreams := delivery.anyOffStream() && mux.uni != nil
+	if !usesDatagrams && !usesStreams {
 		return nil
 	}
-	flow := c.datagrams.allocate(kind.streamsResponses(), c.maxFrameSize, accept.lookupOrNil())
+	flow := mux.allocate(kind.streamsResponses(), c.maxFrameSize, accept.lookupOrNil())
 	if flow == nil {
 		return nil
 	}
 	request.DatagramFlow = flow.id
+	if mux.uni != nil {
+		request.MessageStreams = true
+		flow.enableMessageStreams(c.maxFrameSize, nil)
+		if delivery.Requests != DeliveryReliable {
+			flow.enableMessageStreamSending(false)
+		}
+	}
+	if priority, ok := request.priority(); ok {
+		flow.setPriority(priority)
+	}
 	return flow
 }
 
@@ -271,8 +290,11 @@ func (c *streamClient) streamingCall(
 	var sender *datagramSender
 	if flow != nil {
 		response.sink = flow.sink
-		if request.delivery.effective(request.rpcKind()).unreliableRequests() {
-			sender = &datagramSender{flow: flow, ctx: uploadCtx}
+		// The requests leave the call's stream only if the connection can
+		// carry them another way.
+		if delivery := request.delivery.effective(request.rpcKind()).Requests; delivery != DeliveryReliable &&
+			(flow.out != nil || (delivery == DeliveryUnreliable && !flow.mux.noDatagrams)) {
+			sender = &datagramSender{flow: flow, ctx: uploadCtx, delivery: delivery}
 		}
 	}
 	go func() {
@@ -503,6 +525,11 @@ type transportResponseStream struct {
 
 func (s *transportResponseStream) trevrpcContextCancelsRecv() bool { return true }
 
+// supersedeRequests implements requestSuperseder.
+func (s *transportResponseStream) supersedeRequests() {
+	s.flow.supersedeMessageStreams()
+}
+
 // startPump makes the stream a pumped one, for a call whose response is read
 // ahead of Recv without a writer goroutine.
 func (s *transportResponseStream) startPump() {
@@ -565,6 +592,10 @@ func (s *transportResponseStream) pump() {
 			}
 		}
 		err := item.err
+		if err == nil && item.frame.typ == frameTypeAnswer && item.answerErr == nil && item.answer.MessageStreams {
+			// The server takes the call's request message streams, from now on.
+			s.flow.acceptMessageStreams()
+		}
 		switch {
 		case err == nil && item.frame.typ == frameTypeAnswer && item.answerErr == nil && s.streams.requestCompressor() != nil:
 			// The answer enables compressed requests, so it is read here, as
@@ -586,9 +617,9 @@ func (s *transportResponseStream) pump() {
 			if item.statusErr == nil {
 				s.endUpload(uploadEndError(item.status))
 			}
-			// The response direction ends once the datagrams the STATUS
-			// counted arrived: later ones are dropped.
-			s.flow.endReceive(s.ctx, s.reader.datagramCount(), s.pumpStop)
+			// The response direction ends once the datagrams and message
+			// streams the STATUS counted arrived: later ones are dropped.
+			s.flow.endReceiveCounts(s.ctx, s.reader.datagramCount(), s.reader.streamCount(), s.pumpStop)
 		}
 		s.queued.Add(int64(len(item.frame.payload)))
 		select {
@@ -689,6 +720,11 @@ func (s *transportResponseStream) takeFrame(item pumpedFrame) {
 // ended were dropped by the pump.
 func (s *transportResponseStream) nextMergedFrame() (pumpedFrame, error) {
 	for {
+		if err := s.sink.failed(); err != nil {
+			// A message stream broke the protocol: the call fails, and what is
+			// queued is not delivered. The failure is the item's error.
+			return pumpedFrame{err: err}, nil //nolint:nilerr // the failure is the item's error
+		}
 		if s.held != nil {
 			if message, ok := s.sink.pop(); ok {
 				return datagramMessageFrame(message), nil
@@ -726,6 +762,7 @@ func (s *transportResponseStream) nextMergedFrame() (pumpedFrame, error) {
 			if message, ok := s.sink.pop(); ok {
 				return datagramMessageFrame(message), nil
 			}
+		case <-s.sink.failedSignal:
 		case <-s.ctx.Done():
 			return pumpedFrame{}, statusFromContextError(s.ctx.Err())
 		}

@@ -20,6 +20,13 @@
 //!   stream's direction ends with a `DATAGRAM_COUNT` that announces more datagrams than the
 //!   demultiplexer has received for the flow, they hold the end back for a moment, so datagrams
 //!   that a transport hands over after the stream data are not lost.
+//!
+//! The demultiplexer also routes the connection's message streams (see [`crate::message_flow`]),
+//! which belong to the same flows: it accepts the connection's incoming unidirectional streams,
+//! reads each on a task of its own, and delivers their messages to the same queues as the
+//! datagram messages, so a direction's messages arrive merged in the order they arrive. A
+//! `STREAM_COUNT` holds the end of a direction back until the streams it announces are read, with
+//! no time limit, since each of them is reliable.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -37,9 +44,16 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 
 use crate::compression::{Accept, CallDict, inflate};
+use crate::limits::SharedTally;
+use crate::message_flow::{
+    Accepted, Failure, Inbox, Incoming, Lookup, Router, StreamLink, StreamSender, Supersede,
+};
+use crate::server::RequestBudget;
 use crate::sync::MutexExt as _;
 use crate::wake_gate::Gated;
-use crate::{BoxStream, MethodDelivery, ResponseFrame, Result, RpcKind, queue, varint};
+use crate::{
+    BoxStream, Delivery, MethodDelivery, ResponseFrame, Result, RpcKind, Status, queue, varint,
+};
 
 /// The most datagrams a server holds for flows it has not seen yet, per connection.
 pub const MAX_HELD_DATAGRAMS: usize = 64;
@@ -491,23 +505,30 @@ enum Role {
 /// How many datagrams the demultiplexer has received for a flow, and the call that may wait for
 /// the rest of them.
 #[derive(Default)]
-struct Arrivals {
+pub(crate) struct Arrivals {
     received: AtomicU64,
     waiter: AtomicWaker,
 }
 
 impl Arrivals {
-    /// Counts `datagrams` more as received, and wakes the call waiting for them. Their messages
-    /// are queued first, so a call that sees the count also sees the messages.
-    fn record(&self, datagrams: u64) {
+    /// Counts `datagrams` (or message streams) more as received, and wakes the call waiting for
+    /// them. Their messages are queued first, so a call that sees the count also sees the
+    /// messages.
+    pub(crate) fn record(&self, datagrams: u64) {
         if datagrams > 0 {
             self.received.fetch_add(datagrams, Ordering::Release);
             self.waiter.wake();
         }
     }
 
-    fn received(&self) -> u64 {
+    pub(crate) fn received(&self) -> u64 {
         self.received.load(Ordering::Acquire)
+    }
+
+    /// Wakes the call waiting for arrivals without counting one, so that it sees what else
+    /// changed: a message stream failed the call.
+    pub(crate) fn wake(&self) {
+        self.waiter.wake();
     }
 }
 
@@ -518,6 +539,10 @@ struct Slot {
     accept: Accept,
     /// The datagrams received for the flow, in the direction its call receives.
     arrivals: Arc<Arrivals>,
+    /// What the call keeps to take message streams in the direction it receives, if it does.
+    inbox: Option<Arc<Inbox>>,
+    /// Counts the messages that were queued for the call as datagrams.
+    datagram_messages: MessageCount,
 }
 
 struct State {
@@ -534,6 +559,21 @@ struct Shared {
     max_frame_size: usize,
     /// The next flow ID a client allocates.
     next_flow: AtomicU64,
+    /// How the connection opens and accepts message streams, `None` when it has none.
+    streams: Option<StreamLink>,
+}
+
+impl Router for Shared {
+    fn route(&self, flow: u64) -> Lookup {
+        let state = self.state.lock_unpoisoned();
+        match state.flows.get(&flow) {
+            None => Lookup::Unknown,
+            Some(slot) => slot
+                .inbox
+                .as_ref()
+                .map_or(Lookup::Refused, |inbox| Lookup::Takes(Arc::clone(inbox))),
+        }
+    }
 }
 
 impl Shared {
@@ -561,7 +601,9 @@ impl Shared {
                 for message in messages {
                     let size = message.len();
                     // A full queue or a finished direction drops the message.
-                    let _ = sink.try_send(message, size);
+                    if sink.try_send(message, size).is_ok() {
+                        slot.datagram_messages.add();
+                    }
                 }
             }
             // Whatever became of its messages, the datagram arrived.
@@ -611,16 +653,21 @@ impl Drop for Demux {
 }
 
 impl Demux {
-    /// Demultiplexes a server connection's datagrams.
+    /// Demultiplexes a server connection's datagrams, and its message streams if it has
+    /// `streams`.
     ///
     /// `max_streams` is the connection's stream limit, which sizes the memory of ended flows.
     ///
-    /// The reader starts at once when the peer accepts datagrams, so that a datagram is held for
-    /// its REQUEST from the moment it arrives and not from the moment its call opens. A peer that
-    /// accepts none costs no task.
+    /// The reader starts at once when the peer accepts datagrams, or when the demultiplexer
+    /// accepts the connection's unidirectional streams, so that a datagram is held for its REQUEST
+    /// from the moment it arrives and not from the moment its call opens, and no stream of an
+    /// unknown kind waits unread. On native QUIC the demultiplexer accepts the streams, so the
+    /// task always runs: one per connection. Only a connection with neither (a `WebTransport`
+    /// session whose peer accepts no datagrams) costs none.
     #[must_use]
     pub fn server<T: DatagramTransport>(
         transport: T,
+        streams: Option<StreamLink>,
         max_streams: Option<usize>,
         max_frame_size: usize,
     ) -> Self {
@@ -628,21 +675,27 @@ impl Demux {
             .unwrap_or(UNLIMITED_STREAMS_ASSUMED)
             .saturating_mul(ENDED_FLOWS_PER_STREAM)
             .max(MIN_ENDED_FLOWS);
-        let demux = Self::new(transport, Role::Server, capacity, max_frame_size);
-        if demux.supported() {
+        let demux = Self::new(transport, streams, Role::Server, capacity, max_frame_size);
+        if demux.supported() || demux.accepts_streams() {
             demux.ensure_reader();
         }
         demux
     }
 
-    /// Demultiplexes a client connection's datagrams.
+    /// Demultiplexes a client connection's datagrams, and its message streams if it has
+    /// `streams`.
     #[must_use]
-    pub fn client<T: DatagramTransport>(transport: T, max_frame_size: usize) -> Self {
-        Self::new(transport, Role::Client, 0, max_frame_size)
+    pub fn client<T: DatagramTransport>(
+        transport: T,
+        streams: Option<StreamLink>,
+        max_frame_size: usize,
+    ) -> Self {
+        Self::new(transport, streams, Role::Client, 0, max_frame_size)
     }
 
     fn new<T: DatagramTransport>(
         transport: T,
+        streams: Option<StreamLink>,
         role: Role,
         ended_capacity: usize,
         max_frame_size: usize,
@@ -660,9 +713,10 @@ impl Demux {
             }),
             max_frame_size,
             next_flow: AtomicU64::new(1),
+            streams,
         });
         let starter: ReaderStarter =
-            Box::new(move |shared| tokio::spawn(read_datagrams(transport, shared)));
+            Box::new(move |shared| tokio::spawn(read_flows(transport, shared)));
         Self {
             shared,
             starter: Mutex::new(Some(starter)),
@@ -685,6 +739,34 @@ impl Demux {
         self.shared.link.max_size().is_some()
     }
 
+    /// Returns whether the connection has message streams, so calls can have a flow even where
+    /// the peer accepts no datagrams.
+    #[must_use]
+    pub fn streams_supported(&self) -> bool {
+        self.shared.streams.is_some()
+    }
+
+    /// Returns whether this demultiplexer accepts the connection's unidirectional streams.
+    fn accepts_streams(&self) -> bool {
+        self.shared
+            .streams
+            .as_ref()
+            .is_some_and(StreamLink::accepts)
+    }
+
+    /// Hands the demultiplexer a unidirectional stream that something else accepted, which is a
+    /// `WebTransport` session's, since its HTTP/3 connection accepts them. Each is read on a
+    /// task of its own.
+    pub(crate) fn accept_stream(&self, incoming: Incoming) {
+        Shared::spawn_stream(&self.shared, incoming);
+    }
+
+    /// A sender of message streams for `flow`, if the connection has them.
+    fn stream_sender(&self, flow: u64, supersede: Option<&Supersede>) -> Option<StreamSender> {
+        let link = self.shared.streams.clone()?;
+        StreamSender::new(link, flow, self.shared.max_frame_size, supersede)
+    }
+
     fn sender(&self, flow: u64) -> Option<FlowSender> {
         Some(FlowSender {
             link: Arc::clone(&self.shared.link),
@@ -705,21 +787,26 @@ impl Demux {
     }
 
     /// Allocates a flow for a client call of `kind` and registers it, or returns `None` when the
-    /// call gets no flow: it has no unreliable streaming direction, or the peer accepts no
-    /// datagrams.
+    /// call gets no flow: it has no unreliable or droppable streaming direction, or the
+    /// connection carries neither datagrams nor message streams.
     ///
     /// Open the flow before writing the call's REQUEST, so no datagram of the server can arrive
     /// before the flow exists. `accept` holds the dictionaries the call accepts on compressed
-    /// response messages.
+    /// response messages, and `limits` the response limits that its message streams count
+    /// toward. `supersede` is the handle that abandons the call's request streams, if the call
+    /// has one.
     #[must_use]
-    pub(crate) fn open_client_flow(
+    pub(crate) fn open_client_flow_with(
         &self,
         kind: RpcKind,
         delivery: MethodDelivery,
         accept: Accept,
+        limits: ResponseLimits,
+        supersede: Option<&Supersede>,
     ) -> Option<ClientFlow> {
         let delivery = delivery.effective(kind);
-        if !delivery.any_unreliable() || !self.supported() {
+        let streams = self.streams_supported();
+        if !delivery.uses_flow() || !(streams || self.supported()) {
             return None;
         }
         let flow = self.shared.next_flow.fetch_add(1, Ordering::Relaxed);
@@ -728,19 +815,43 @@ impl Demux {
         }
         let sender = self.sender(flow)?;
         let (sink, responses) = Self::sink(kind.streams_responses());
-        let expected = Expected::default();
+        // A client takes the response message streams of any call that has them.
+        let takes_streams = streams && kind.streams_responses();
+        let expected = Expected::new(takes_streams);
+        let inbox = sink.clone().filter(|_| takes_streams).map(|sink| {
+            Arc::new(Inbox::new(
+                sink,
+                SharedTally::new("response", limits.max_messages, limits.max_body_size),
+                expected.failure.clone(),
+                Arc::clone(&expected.counted),
+                accept.clone(),
+                Status::internal,
+                MessageCount::default(),
+            ))
+        });
+        let request_streams =
+            if streams && kind.streams_requests() && !delivery.requests.is_reliable() {
+                self.stream_sender(flow, supersede)
+            } else {
+                None
+            };
         self.shared.state.lock_unpoisoned().flows.insert(
             flow,
             Slot {
                 sink,
                 accept,
                 arrivals: Arc::clone(&expected.arrivals),
+                inbox,
+                datagram_messages: MessageCount::default(),
             },
         );
         self.ensure_reader();
         Some(ClientFlow {
             flow,
+            message_streams: streams,
             requests: delivery.requests.is_unreliable().then_some(sender),
+            request_streams,
+            accepted: Accepted::default(),
             responses,
             expected,
             guard: FlowGuard {
@@ -754,19 +865,46 @@ impl Demux {
     /// before its REQUEST.
     ///
     /// Fails when the flow is zero, too large, or already live on the connection. `accept` holds
-    /// the dictionaries the server accepts on compressed request messages.
-    pub(crate) fn open_server_flow(
+    /// the dictionaries the server accepts on compressed request messages. `streams` says the
+    /// REQUEST asked for message streams, which the call takes in its requests if they stream
+    /// and sends in its responses if they stream and `responses` is not reliable; the call's
+    /// request `budget` is then shared with the streams that are read apart from its own.
+    pub(crate) fn open_server_flow_with(
         &self,
         flow: u64,
         kind: RpcKind,
         accept: &Accept,
+        budget: &mut RequestBudget,
+        streams: bool,
+        responses: Delivery,
     ) -> std::result::Result<ServerFlow, FlowInUse> {
         if flow == 0 || flow > varint::MAX {
             return Err(FlowInUse);
         }
         let sender = self.sender(flow).ok_or(FlowInUse)?;
         let (sink, requests) = Self::sink(kind.streams_requests());
-        let expected = Expected::default();
+        let streams = streams && self.streams_supported();
+        let takes_streams = streams && kind.streams_requests();
+        let expected = Expected::new(takes_streams);
+        let stream_messages = MessageCount::new();
+        let inbox = sink.clone().filter(|_| takes_streams).map(|sink| {
+            budget.stream_failure = Some(expected.failure.clone());
+            Arc::new(Inbox::new(
+                sink,
+                budget.share_tally(),
+                expected.failure.clone(),
+                Arc::clone(&expected.counted),
+                accept.clone(),
+                Status::invalid_argument,
+                stream_messages.clone(),
+            ))
+        });
+        let response_streams = if streams && kind.streams_responses() && !responses.is_reliable() {
+            self.stream_sender(flow, None)
+        } else {
+            None
+        };
+        let datagram_messages = MessageCount::new();
         let held = {
             let mut state = self.shared.state.lock_unpoisoned();
             if state.flows.contains_key(&flow) {
@@ -780,6 +918,8 @@ impl Demux {
                     sink: sink.clone(),
                     accept: accept.clone(),
                     arrivals: Arc::clone(&expected.arrivals),
+                    inbox,
+                    datagram_messages: datagram_messages.clone(),
                 },
             );
             held
@@ -789,7 +929,9 @@ impl Demux {
             for messages in held.messages {
                 for message in messages.inflate(accept, max_frame_size).unwrap_or_default() {
                     let size = message.len();
-                    let _ = sink.try_send(message, size);
+                    if sink.try_send(message, size).is_ok() {
+                        datagram_messages.add();
+                    }
                 }
             }
         }
@@ -799,6 +941,10 @@ impl Demux {
         Ok(ServerFlow {
             requests,
             sender,
+            answers_streams: takes_streams,
+            streams: response_streams,
+            datagram_messages,
+            stream_messages,
             expected,
             guard: FlowGuard {
                 shared: Arc::clone(&self.shared),
@@ -808,10 +954,83 @@ impl Demux {
     }
 }
 
-/// Reads a connection's datagrams until it ends.
-async fn read_datagrams<T: DatagramTransport>(transport: Arc<T>, shared: Arc<Shared>) {
-    while let Some(datagram) = transport.recv().await {
-        shared.dispatch(datagram);
+impl Shared {
+    /// Reads `incoming` on a task of its own.
+    fn spawn_stream(this: &Arc<Self>, incoming: Incoming) {
+        let shared = Arc::clone(this);
+        tokio::spawn(async move {
+            let max_frame_size = shared.max_frame_size;
+            crate::message_flow::read_stream(&*shared, incoming, max_frame_size).await;
+        });
+    }
+}
+
+impl Demux {
+    /// A client flow without message stream limits or a handle to supersede the request streams.
+    #[cfg(test)]
+    pub(crate) fn open_client_flow(
+        &self,
+        kind: RpcKind,
+        delivery: MethodDelivery,
+        accept: Accept,
+    ) -> Option<ClientFlow> {
+        self.open_client_flow_with(kind, delivery, accept, ResponseLimits::default(), None)
+    }
+
+    /// A server flow for a REQUEST that asked for no message streams.
+    #[cfg(test)]
+    pub(crate) fn open_server_flow(
+        &self,
+        flow: u64,
+        kind: RpcKind,
+        accept: &Accept,
+    ) -> std::result::Result<ServerFlow, FlowInUse> {
+        self.open_server_flow_with(
+            flow,
+            kind,
+            accept,
+            &mut RequestBudget::new(None, None),
+            false,
+            Delivery::Reliable,
+        )
+    }
+}
+
+/// The limits on a client call's response messages that its message streams are charged to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResponseLimits {
+    /// The most messages the response may have.
+    pub(crate) max_messages: Option<usize>,
+    /// The most bytes the response's messages may add up to.
+    pub(crate) max_body_size: Option<usize>,
+}
+
+/// Reads a connection's datagrams, and accepts its message streams if the demultiplexer does,
+/// until it ends.
+async fn read_flows<T: DatagramTransport>(transport: Arc<T>, shared: Arc<Shared>) {
+    loop {
+        tokio::select! {
+            datagram = transport.recv() => {
+                let Some(datagram) = datagram else {
+                    break;
+                };
+                shared.dispatch(datagram);
+            }
+            incoming = accept_stream(shared.streams.as_ref()) => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                Shared::spawn_stream(&shared, incoming);
+            }
+        }
+    }
+}
+
+/// Accepts the connection's next unidirectional stream, or never when it has none to accept.
+async fn accept_stream(link: Option<&StreamLink>) -> Option<Incoming> {
+    match link {
+        Some(link) if link.accepts() => link.accept().await,
+        _ => std::future::pending().await,
     }
 }
 
@@ -831,9 +1050,18 @@ impl Drop for FlowGuard {
 pub struct ClientFlow {
     /// The ID to send in REQUEST.
     pub flow: u64,
+    /// Whether to set `message_streams` in REQUEST: the connection has message streams, which the
+    /// call takes in its responses.
+    pub message_streams: bool,
     /// Sends the call's request messages, if the call's requests are unreliable.
     pub requests: Option<FlowSender>,
-    /// The call's datagram response messages, if its responses stream.
+    /// Sends the call's request messages that go on message streams, if its requests are
+    /// unreliable or droppable. It is used only once the server's ANSWER has accepted them,
+    /// which `accepted` records.
+    pub(crate) request_streams: Option<StreamSender>,
+    /// Set when the call's ANSWER accepts request message streams.
+    pub(crate) accepted: Accepted,
+    /// The call's datagram and message stream response messages, if its responses stream.
     pub responses: Option<queue::Receiver<Bytes>>,
     /// The datagrams the response direction is owed; see [`Expected`].
     pub expected: Expected,
@@ -843,10 +1071,19 @@ pub struct ClientFlow {
 
 /// The server side of a call's datagram flow.
 pub struct ServerFlow {
-    /// The call's datagram request messages, if its requests stream.
+    /// The call's datagram and message stream request messages, if its requests stream.
     pub requests: Option<queue::Receiver<Bytes>>,
     /// Sends the call's response messages.
     pub sender: FlowSender,
+    /// Whether the call takes request message streams, which its ANSWER accepts.
+    pub(crate) answers_streams: bool,
+    /// Sends the call's response messages that go on message streams, if its responses are
+    /// unreliable or droppable and the client accepts them.
+    pub(crate) streams: Option<StreamSender>,
+    /// Counts the request messages that arrived as datagrams.
+    pub(crate) datagram_messages: MessageCount,
+    /// Counts the request messages that arrived on message streams.
+    pub(crate) stream_messages: MessageCount,
     /// The datagrams the request direction is owed; see [`Expected`].
     pub expected: Expected,
     /// Unregisters the flow when dropped.
@@ -857,7 +1094,14 @@ pub struct ServerFlow {
 /// datagrams the peer sent in the direction. It stays unset on a direction that has none, and
 /// the default records nothing, for calls without a datagram flow.
 #[derive(Clone, Debug, Default)]
-pub struct Announced(Option<Arc<OnceLock<u64>>>);
+pub struct Announced(Option<Arc<AnnouncedCell>>);
+
+#[derive(Debug, Default)]
+struct AnnouncedCell {
+    count: OnceLock<u64>,
+    /// Wakes whoever waits for the count.
+    recorded: tokio::sync::Notify,
+}
 
 impl Announced {
     /// A cell that records nothing.
@@ -866,43 +1110,88 @@ impl Announced {
     }
 
     fn new() -> Self {
-        Self(Some(Arc::new(OnceLock::new())))
+        Self(Some(Arc::default()))
     }
 
     /// Records the count. The first one stands.
     pub(crate) fn set(&self, count: u64) {
         if let Some(cell) = &self.0 {
-            let _ = cell.set(count);
+            let _ = cell.count.set(count);
+            cell.recorded.notify_waiters();
         }
     }
 
     pub(crate) fn get(&self) -> Option<u64> {
-        self.0.as_ref().and_then(|cell| cell.get().copied())
+        self.0.as_ref().and_then(|cell| cell.count.get().copied())
     }
-}
 
-/// What a call knows of the datagrams its receiving direction is owed: the count the stream
-/// announced, and how many the demultiplexer has received for the flow so far.
-#[derive(Clone)]
-pub struct Expected {
-    announced: Announced,
-    arrivals: Arc<Arrivals>,
-}
-
-impl Default for Expected {
-    fn default() -> Self {
-        Self {
-            announced: Announced::new(),
-            arrivals: Arc::default(),
+    /// Resolves with the count once it is recorded, which a cell that records nothing never is.
+    pub(crate) async fn recorded(&self) -> u64 {
+        let Some(cell) = &self.0 else {
+            return std::future::pending().await;
+        };
+        loop {
+            let recorded = cell.recorded.notified();
+            tokio::pin!(recorded);
+            // Registered before the count is read, so a count recorded in between wakes it.
+            recorded.as_mut().enable();
+            if let Some(count) = cell.count.get() {
+                return *count;
+            }
+            recorded.await;
         }
     }
 }
 
+/// What a call knows of the datagrams and message streams its receiving direction is owed: the
+/// counts the stream announced, and how many the demultiplexer has received for the flow so far.
+#[derive(Clone)]
+pub struct Expected {
+    announced: Announced,
+    arrivals: Arc<Arrivals>,
+    /// Whether the direction takes message streams, which makes a `STREAM_COUNT` count.
+    streams: bool,
+    announced_streams: Announced,
+    /// The message streams of the flow that were read to FIN or stopped.
+    counted: Arc<Arrivals>,
+    /// Set when a message stream fails the call.
+    failure: Failure,
+}
+
+impl Default for Expected {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
 impl Expected {
+    /// What a call is owed, with `streams` set when its direction takes message streams.
+    pub(crate) fn new(streams: bool) -> Self {
+        Self {
+            announced: Announced::new(),
+            arrivals: Arc::default(),
+            streams,
+            announced_streams: Announced::new(),
+            counted: Arc::default(),
+            failure: Failure::default(),
+        }
+    }
+
     /// Where the reader of the direction's stream records its `DATAGRAM_COUNT`.
     #[must_use]
     pub fn announced(&self) -> Announced {
         self.announced.clone()
+    }
+
+    /// Where the reader of the direction's stream records its `STREAM_COUNT`. A direction that
+    /// does not take message streams ignores the count, so it records nothing.
+    #[must_use]
+    pub(crate) fn announced_streams(&self) -> Announced {
+        if self.streams {
+            self.announced_streams.clone()
+        } else {
+            Announced::none()
+        }
     }
 }
 
@@ -925,25 +1214,54 @@ impl Stragglers {
         }
     }
 
-    /// Whether no datagram is awaited any more: none was announced, every announced one has
-    /// arrived, or the wait has run out. A pending poll wakes when a datagram arrives.
+    /// Whether nothing is awaited any more: no datagram is (none was announced, every announced
+    /// one has arrived, or the wait has run out), and no message stream is (none was announced,
+    /// every announced one has been counted, or a stream failed the call). A pending poll wakes
+    /// when a datagram arrives or a stream is counted.
     ///
     /// Take what the flow's queue holds only after this returns, so that every message of the
-    /// datagrams counted by now is in it.
+    /// datagrams and streams counted by now is in it.
     fn poll_over(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // Both are polled, so both register their wakers.
+        let streams = self.streams_over(cx);
+        let datagrams = self.datagrams_over(cx);
+        if streams && datagrams {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn datagrams_over(&mut self, cx: &mut Context<'_>) -> bool {
         let Some(announced) = self.expected.announced.get() else {
-            return Poll::Ready(());
+            return true;
         };
         let arrivals = &self.expected.arrivals;
         // Registered before the count is read, so an arrival in between wakes the call.
         arrivals.waiter.register(cx.waker());
         if arrivals.received() >= announced {
-            return Poll::Ready(());
+            return true;
         }
         self.timer
             .get_or_insert_with(|| Box::pin(tokio::time::sleep(DATAGRAM_COUNT_WAIT)))
             .as_mut()
             .poll(cx)
+            .is_ready()
+    }
+
+    /// Whether the message streams the direction announced have all been counted. There is no
+    /// time limit: each is reliable, and the call's cancellation, deadline or reset ends the wait.
+    fn streams_over(&self, cx: &Context<'_>) -> bool {
+        let Some(announced) = self.expected.announced_streams.get() else {
+            return true;
+        };
+        if self.expected.failure.is_set() {
+            return true;
+        }
+        let counted = &self.expected.counted;
+        // Registered before the count is read, so a stream counted in between wakes the call.
+        counted.waiter.register(cx.waker());
+        counted.received() >= announced
     }
 }
 
@@ -1095,7 +1413,7 @@ impl FlowSender {
     }
 }
 
-/// How many request messages of a call arrived as datagrams.
+/// How many request messages of a call arrived as datagrams, counted as they were queued for it.
 #[derive(Clone, Debug, Default)]
 pub struct MessageCount(Option<Arc<AtomicU64>>);
 
@@ -1133,27 +1451,28 @@ pub struct MergedRequests {
     requests: Gated<BoxStream<Bytes>>,
     datagrams: Option<queue::Receiver<Bytes>>,
     stragglers: Stragglers,
-    count: MessageCount,
+    /// Set when a message stream fails the call, which the end of the request side surfaces: the
+    /// request pump watches it only while it reads the call's stream.
+    failure: Failure,
     requests_done: bool,
     /// Alternates which source is polled first, so neither starves the other.
     datagrams_first: bool,
 }
 
 impl MergedRequests {
-    /// Merges `requests` with the datagram messages in `datagrams`, counting the latter in
-    /// `count` as they are delivered. The datagrams `expected` says the request side is owed are
-    /// waited for when it ends.
+    /// Merges `requests` with the datagram and message stream messages in `datagrams`. The
+    /// datagrams and message streams `expected` says the request side is owed are waited for when
+    /// it ends.
     pub fn boxed(
         requests: BoxStream<Bytes>,
         datagrams: queue::Receiver<Bytes>,
         expected: Expected,
-        count: MessageCount,
     ) -> BoxStream<Bytes> {
         Box::pin(Self {
             requests: Gated::new(requests),
             datagrams: Some(datagrams),
+            failure: expected.failure.clone(),
             stragglers: Stragglers::new(expected),
-            count,
             requests_done: false,
             datagrams_first: false,
         })
@@ -1184,10 +1503,7 @@ impl MergedRequests {
             return Poll::Pending;
         };
         match datagrams.poll_recv(cx) {
-            Poll::Ready(Some(message)) => {
-                self.count.add();
-                Poll::Ready(Some(Ok(message)))
-            }
+            Poll::Ready(Some(message)) => Poll::Ready(Some(Ok(message))),
             Poll::Ready(None) => {
                 self.datagrams = None;
                 Poll::Pending
@@ -1197,16 +1513,20 @@ impl MergedRequests {
     }
 
     /// The request side has ended: delivers the datagram messages that are queued, and ends once
-    /// no announced datagram is awaited any more.
+    /// no announced datagram or message stream is awaited any more. A message stream that fails
+    /// the call meanwhile ends the requests with its error.
     fn poll_ending(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes>>> {
         let Some(datagrams) = &mut self.datagrams else {
             // The call failed: nothing more is delivered.
             return Poll::Ready(None);
         };
+        if let Some(error) = self.failure.get() {
+            self.datagrams = None;
+            return Poll::Ready(Some(Err(error)));
+        }
         // The wait is polled first: the messages of every datagram it has counted are queued.
         let over = self.stragglers.poll_over(cx).is_ready();
         if let Some(message) = datagrams.try_recv() {
-            self.count.add();
             return Poll::Ready(Some(Ok(message)));
         }
         if over {
@@ -1275,6 +1595,10 @@ pub struct MergedResponses {
     headers_read: bool,
     phase: ResponsePhase,
     datagrams_first: bool,
+    /// Set when a message stream fails the call.
+    failure: Failure,
+    /// The failure has been returned: the call ends with it.
+    failed: bool,
 }
 
 impl MergedResponses {
@@ -1290,11 +1614,13 @@ impl MergedResponses {
         Box::pin(Self {
             frames: Gated::new(frames),
             datagrams,
+            failure: expected.failure.clone(),
             stragglers: Stragglers::new(expected),
             _guard: guard,
             headers_read: false,
             phase: ResponsePhase::Open,
             datagrams_first: false,
+            failed: false,
         })
     }
 
@@ -1362,6 +1688,15 @@ impl Stream for MergedResponses {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        if this.failed {
+            return Poll::Ready(None);
+        }
+        // A message stream that fails the call ends the response with its error.
+        if let Poll::Ready(error) = this.failure.poll(cx) {
+            this.failed = true;
+            this.datagrams = None;
+            return Poll::Ready(Some(Err(error)));
+        }
         this.datagrams_first = !this.datagrams_first;
         loop {
             match this.phase {
@@ -1542,7 +1877,7 @@ mod tests {
     const MAX_FRAME: usize = crate::framing::DEFAULT_MAX_FRAME_SIZE;
 
     fn server(fake: &Fake) -> Demux {
-        Demux::server(fake.clone(), None, MAX_FRAME)
+        Demux::server(fake.clone(), None, None, MAX_FRAME)
     }
 
     fn drain(receiver: &mut queue::Receiver<Bytes>) -> Vec<Vec<u8>> {
@@ -1793,7 +2128,7 @@ mod tests {
     async fn ended_flows_are_remembered_up_to_twice_the_stream_limit() {
         let fake = Fake::new(&[], 1200);
         // A stream limit of 10 remembers 20 flows, but never fewer than the minimum.
-        let demux = Demux::server(fake.clone(), Some(10), MAX_FRAME);
+        let demux = Demux::server(fake.clone(), None, Some(10), MAX_FRAME);
         let capacity = (10 * ENDED_FLOWS_PER_STREAM).max(MIN_ENDED_FLOWS);
         let flows = u64::try_from(capacity).unwrap() + 5;
         for flow in 1..=flows {
@@ -1962,7 +2297,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn messages_over_the_maximum_frame_size_stay_off_datagrams() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::server(fake.clone(), None, 8);
+        let demux = Demux::server(fake.clone(), None, None, 8);
         let flow = demux.open_server_flow(1, BIDI, &Accept::None).unwrap();
 
         let on_stream = send_all(&flow.sender, &[&[1; 8], &[2; 9]]).await;
@@ -2056,7 +2391,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn client_flows_count_up_from_one_on_every_connection() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake, MAX_FRAME);
+        let demux = Demux::client(fake, None, MAX_FRAME);
 
         let first = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
@@ -2069,7 +2404,7 @@ mod tests {
         assert!(first.responses.is_some());
 
         // A reconnect has a fresh demultiplexer, and so a fresh allocator.
-        let reconnected = Demux::client(Fake::new(&[], 1200), MAX_FRAME);
+        let reconnected = Demux::client(Fake::new(&[], 1200), None, MAX_FRAME);
         assert_eq!(
             reconnected
                 .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
@@ -2082,7 +2417,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_call_gets_a_flow_only_when_it_could_use_one() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
 
         assert!(
             demux
@@ -2128,7 +2463,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_does_not_hold_datagrams_for_unknown_flows() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         let _flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2172,7 +2507,7 @@ mod tests {
         // A peer without datagrams costs no task, and neither does a client without flows.
         let refusing = server(&Fake::new(&[], 0));
         assert!(refusing.reader.lock_unpoisoned().is_none());
-        let client = Demux::client(Fake::new(&[], 1200), MAX_FRAME);
+        let client = Demux::client(Fake::new(&[], 1200), None, MAX_FRAME);
         assert!(client.reader.lock_unpoisoned().is_none());
         let _flow = client
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
@@ -2195,9 +2530,8 @@ mod tests {
         let demux = server(&fake);
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
-        let count = MessageCount::new();
-        let mut merged =
-            MergedRequests::boxed(stream, requests, flow.expected.clone(), count.clone());
+        let count = flow.datagram_messages.clone();
+        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
 
         stream_tx.send(Ok(Bytes::from_static(b"s1"))).unwrap();
         fake.arrive_for(1, b"d1");
@@ -2226,8 +2560,7 @@ mod tests {
         let demux = server(&fake);
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
-        let mut merged =
-            MergedRequests::boxed(stream, requests, flow.expected.clone(), MessageCount::new());
+        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
 
         fake.arrive_for(1, b"queued");
         settle().await;
@@ -2254,8 +2587,7 @@ mod tests {
         let demux = server(&fake);
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
-        let mut merged =
-            MergedRequests::boxed(stream, requests, flow.expected.clone(), MessageCount::new());
+        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
 
         stream_tx
             .send(Err(Error::from(Status::cancelled("reset"))))
@@ -2286,8 +2618,7 @@ mod tests {
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
         let announced = flow.expected.announced();
-        let merged =
-            MergedRequests::boxed(stream, requests, flow.expected.clone(), MessageCount::new());
+        let merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
         MergedCall {
             fake,
             _demux: demux,
@@ -2434,8 +2765,7 @@ mod tests {
         let (requests, flow) = requests_of(demux.open_server_flow(9, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
         flow.expected.announced().set(2);
-        let mut merged =
-            MergedRequests::boxed(stream, requests, flow.expected.clone(), MessageCount::new());
+        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
         drop(stream_tx);
 
         let (delivered, elapsed) = read_to_end(&mut merged).await;
@@ -2474,7 +2804,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_wait_for_the_announced_datagrams_ahead_of_the_status() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         let flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2519,7 +2849,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_end_at_once_when_the_announced_datagrams_have_arrived() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         let flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2553,7 +2883,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_give_up_on_missing_datagrams_after_the_bound() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         let flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2579,7 +2909,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_that_do_not_deliver_datagrams_ignore_the_count() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         // A client-streaming call has one response, which has no datagrams to wait for.
         let flow = demux
             .open_client_flow(
@@ -2627,7 +2957,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_deliver_datagram_messages_only_after_the_headers() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         let flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2654,7 +2984,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_deliver_queued_datagram_messages_before_the_status() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         let flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2690,7 +3020,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_without_headers_or_with_an_error_drop_queued_datagrams() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         let flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2710,7 +3040,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_response_stream_holds_the_flow_until_it_is_dropped() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake, MAX_FRAME);
+        let demux = Demux::client(fake, None, MAX_FRAME);
         let flow = demux
             .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
             .unwrap();
@@ -2727,7 +3057,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_response_stream_that_does_not_stream_still_holds_its_flow() {
         let fake = Fake::new(&[], 1200);
-        let demux = Demux::client(fake.clone(), MAX_FRAME);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
         // A client-streaming call has one response: only the requests are unreliable.
         let flow = demux
             .open_client_flow(
@@ -2750,5 +3080,104 @@ mod tests {
         assert_eq!(merged.next().await.unwrap().unwrap(), headers());
         assert_eq!(merged.next().await.unwrap().unwrap(), message(b"only"));
         assert_eq!(merged.next().await.unwrap().unwrap(), ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_wait_without_a_limit_for_the_message_streams_their_count_announces() {
+        let fake = Fake::new(&[], 1200);
+        let demux = server(&fake);
+        let (requests, _flow) =
+            requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
+        let expected = Expected::new(true);
+        let (stream_tx, stream) = channel_stream::<Bytes>();
+        let mut merged = MergedRequests::boxed(stream, requests, expected.clone());
+        expected.announced_streams().set(2);
+        drop(stream_tx);
+        let reading = tokio::spawn(async move { read_to_end(&mut merged).await });
+
+        // Far longer than the bound on datagrams: streams are reliable, so the end waits.
+        tokio::time::sleep(DATAGRAM_COUNT_WAIT * 1000).await;
+        assert!(!reading.is_finished());
+        expected.counted.record(1);
+        tokio::time::sleep(DATAGRAM_COUNT_WAIT * 1000).await;
+        assert!(!reading.is_finished());
+        expected.counted.record(1);
+        let (delivered, _) = reading.await.unwrap();
+        assert_eq!(delivered, Vec::<Bytes>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_message_stream_ends_the_wait_for_the_streams() {
+        let fake = Fake::new(&[], 1200);
+        let demux = server(&fake);
+        let (requests, _flow) =
+            requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
+        let expected = Expected::new(true);
+        let (stream_tx, stream) = channel_stream::<Bytes>();
+        let mut merged = MergedRequests::boxed(stream, requests, expected.clone());
+        expected.announced_streams().set(2);
+        drop(stream_tx);
+        let reading = tokio::spawn(async move {
+            // The end of the requests is the failure of the stream that came after it.
+            merged
+                .next()
+                .await
+                .expect("an item")
+                .expect_err("the failure")
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!reading.is_finished());
+        expected
+            .failure
+            .fail(crate::Error::from(crate::Status::internal("a bad stream")));
+        // The task that fails the call wakes the one that waits for its streams.
+        expected.counted.wake();
+        let error = reading.await.unwrap();
+        assert_eq!(error.status().code(), crate::Code::Internal);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_message_stream_ends_the_response_with_its_error() {
+        let fake = Fake::new(&[], 1200);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
+        let flow = demux
+            .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
+            .unwrap();
+        let failure = flow.expected.failure.clone();
+        let (frames_tx, frames) = channel_stream::<ResponseFrame>();
+        let mut merged = MergedResponses::boxed(frames, flow.responses, flow.expected, flow.guard);
+        frames_tx.send(Ok(headers())).unwrap();
+        assert_eq!(merged.next().await.unwrap().unwrap(), headers());
+
+        failure.fail(crate::Error::from(crate::Status::internal("a bad stream")));
+        let error = merged.next().await.unwrap().unwrap_err();
+        assert_eq!(error.status().code(), crate::Code::Internal);
+        // The response ends there, whatever the call's stream still holds.
+        frames_tx.send(Ok(ok())).unwrap();
+        assert!(merged.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_announced_count_wakes_whoever_waits_for_it() {
+        let announced = Announced::new();
+        let waiting = {
+            let announced = announced.clone();
+            tokio::spawn(async move { announced.recorded().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        announced.set(7);
+        assert_eq!(waiting.await.unwrap(), 7);
+        // A count recorded before the wait is there at once, and the first one stands.
+        announced.set(9);
+        assert_eq!(announced.recorded().await, 7);
+        // A cell that records nothing never resolves.
+        let none = Announced::none();
+        none.set(1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), none.recorded())
+                .await
+                .is_err()
+        );
     }
 }

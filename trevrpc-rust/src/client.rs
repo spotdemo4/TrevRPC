@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -8,7 +8,9 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 
 use crate::codec::{Decode, Encode, EncodeError, Prost};
+use crate::datagram::ResponseLimits;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
+use crate::message_flow::Supersede;
 use crate::queue;
 use crate::response_state::{
     ResponseEvent, ResponseState, ResponseStateFailure, UnaryResponse, require_end,
@@ -97,7 +99,7 @@ impl MessageTypes {
 }
 
 /// What the call layer knows about a call besides its request, for the transport that carries it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallInfo {
     /// The delivery of the streamed messages; see [`StreamingRpcTransport::streaming_call_with_info`].
@@ -108,6 +110,10 @@ pub struct CallInfo {
     pub compress_stream: CompressStream,
     /// The directions that may be compressed without a dictionary; see [`CompressMessages`].
     pub compress: CompressMessages,
+    /// The limits on the response's messages that its message streams are charged to.
+    pub(crate) limits: ResponseLimits,
+    /// Abandons the call's request message streams, for the call's sender.
+    pub(crate) supersede: Option<Supersede>,
 }
 
 impl CallInfo {
@@ -119,7 +125,26 @@ impl CallInfo {
             message_types,
             compress_stream: CompressStream::NONE,
             compress: CompressMessages::NONE,
+            limits: ResponseLimits {
+                max_messages: None,
+                max_body_size: None,
+            },
+            supersede: None,
         }
+    }
+
+    /// Counts the call's response message streams toward these limits of the response.
+    #[must_use]
+    pub(crate) const fn with_limits(
+        mut self,
+        max_messages: Option<usize>,
+        max_body_size: Option<usize>,
+    ) -> Self {
+        self.limits = ResponseLimits {
+            max_messages,
+            max_body_size,
+        };
+        self
     }
 
     /// Lets the directions `directions` sets use stream compression.
@@ -278,12 +303,18 @@ impl CallOptions {
     /// [`Call::default_delivery`]). `MethodDelivery::RELIABLE` keeps every message on the stream.
     /// See "Delivery" in the [protocol specification](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#delivery).
     ///
-    /// When the connection that carries the call supports datagrams, a call with an unreliable
-    /// direction gets a datagram flow, and the client sends its streamed requests as datagrams if
-    /// `delivery.requests` is [`Delivery::Unreliable`](crate::Delivery::Unreliable). Droppable
-    /// directions travel on the call's stream for now, without stream compression. The server decides on its own whether to send its responses as datagrams; the call
-    /// receives them either way. Over transports without datagrams, and for a direction that does
-    /// not stream, the setting changes nothing.
+    /// When the connection that carries the call supports datagrams or message streams, a call
+    /// with an unreliable or droppable direction gets a flow, and the client sends its streamed
+    /// requests as datagrams if `delivery.requests` is
+    /// [`Delivery::Unreliable`](crate::Delivery::Unreliable), and on a message stream of their own
+    /// each if it is [`Delivery::Droppable`](crate::Delivery::Droppable), or Unreliable and the
+    /// message does not fit a datagram, once the server's ANSWER has accepted request message
+    /// streams (until then, and where the server does not, they travel in order on the call's
+    /// stream). Droppable and unreliable directions are never stream-compressed. The server
+    /// decides on its own how to send its responses; the call receives datagrams and message
+    /// streams either way. Over transports without them (`QMux`, HTTP), and for a direction that
+    /// does not stream, the setting changes nothing. See
+    /// [`RequestSender::supersede_requests`] to abandon request messages that have gone stale.
     #[must_use]
     pub const fn with_delivery(mut self, delivery: MethodDelivery) -> Self {
         self.delivery = Some(delivery);
@@ -542,12 +573,13 @@ where
     Res: Send + 'static,
     C: Encode<Req> + Decode<Res>,
 {
-    let prepared = prepare_streaming_request(method, RpcKind::ClientStreaming, options)?;
+    let mut prepared = prepare_streaming_request(method, RpcKind::ClientStreaming, options)?;
     let (sender, requests, call_end) = request_channel(
         codec.clone(),
         prepared.deadline,
         prepared.request_check.clone(),
     );
+    prepared.attach_supersede(&sender.state);
     let response =
         open_response_stream(transport, prepared, requests, Some(call_end), codec).await?;
 
@@ -590,12 +622,13 @@ where
     Res: Send + 'static,
     C: Encode<Req> + Decode<Res>,
 {
-    let prepared = prepare_streaming_request(method, RpcKind::BidirectionalStreaming, options)?;
+    let mut prepared = prepare_streaming_request(method, RpcKind::BidirectionalStreaming, options)?;
     let (sender, requests, call_end) = request_channel(
         codec.clone(),
         prepared.deadline,
         prepared.request_check.clone(),
     );
+    prepared.attach_supersede(&sender.state);
     let response =
         open_response_stream(transport, prepared, requests, Some(call_end), codec).await?;
 
@@ -674,6 +707,7 @@ fn request_channel<T, C>(
                 sender: Mutex::new(Some(sender)),
                 call_end: call_end_watch,
                 request_check,
+                supersede: OnceLock::new(),
             }),
             control,
             finished: false,
@@ -694,6 +728,9 @@ struct RequestSenderState {
     call_end: call_end::EndWatch,
     /// Rejects the messages that break the rules of the request type before they are queued.
     request_check: Option<RequestCheck>,
+    /// Abandons the call's request message streams. Made when the call gets message streams, so
+    /// that a call without them allocates nothing for it.
+    supersede: OnceLock<Supersede>,
 }
 
 /// The independently movable request half of a streaming call.
@@ -732,6 +769,28 @@ where
 }
 
 impl<T, C> RequestSender<T, C> {
+    /// Abandons the request message that is still being written to its message stream, so that a
+    /// server that has fallen behind does not wait for a message that a newer one has made stale.
+    /// It is for a call whose [`CallOptions::with_delivery`] makes the requests droppable or
+    /// unreliable, over a connection and a server that accept message streams.
+    ///
+    /// Only a message whose stream is not finished yet, one that flow control holds up, is
+    /// affected: its stream is reset with the cancelled code, and it counts no more in the
+    /// request stream's `STREAM_COUNT`. A message whose stream was finished arrives, however long
+    /// it takes, and stays counted, since the server may have read it already: the server never
+    /// ends the requests before the newest message.
+    ///
+    /// A message that is still queued in the call, or waits for stream credit or for room among
+    /// the call's open streams, is not affected, and is sent afterwards, like every message sent
+    /// after this call. So are messages that travel on the call's stream (before the server's
+    /// ANSWER, or where it accepts no message streams) and datagrams, which cannot be taken back.
+    /// It does nothing for a call without request message streams.
+    pub fn supersede_requests(&self) {
+        if let Some(supersede) = self.state.supersede.get() {
+            supersede.supersede();
+        }
+    }
+
     /// Gracefully finishes the request stream after all accepted messages.
     pub fn finish(mut self) -> Result<()> {
         self.finish_in_place();
@@ -865,6 +924,12 @@ where
         Ok(())
     }
 
+    /// Abandons the request message that is still being written to its message stream; see
+    /// [`RequestSender::supersede_requests`].
+    pub fn supersede_requests(&self) {
+        self.sender.supersede_requests();
+    }
+
     /// Waits for the server's response headers; see [`ResponseStream::headers`].
     pub async fn headers(&mut self) -> Result<&Metadata> {
         self.response.headers().await
@@ -925,6 +990,12 @@ where
         Ok(())
     }
 
+    /// Abandons the request message that is still being written to its message stream; see
+    /// [`RequestSender::supersede_requests`].
+    pub fn supersede_requests(&self) {
+        self.sender.supersede_requests();
+    }
+
     /// Waits for the server's response headers; see [`ResponseStream::headers`].
     pub async fn headers(&mut self) -> Result<&Metadata> {
         self.response.headers().await
@@ -947,6 +1018,18 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.response.poll_next_unpin(cx)
+    }
+}
+
+impl PreparedStreamingCall {
+    /// Lets the call's sender abandon its request message streams, if the call's requests are
+    /// not reliable: a call that has none keeps the transport's plain entry point.
+    fn attach_supersede(&mut self, state: &RequestSenderState) {
+        let kind = self.request.rpc_kind();
+        if !self.info.delivery.effective(kind).requests.is_reliable() {
+            let supersede = state.supersede.get_or_init(Supersede::new);
+            self.info.supersede = Some(supersede.clone());
+        }
     }
 }
 
@@ -984,7 +1067,8 @@ fn prepare_streaming_request(
     let timeout_nanos = timeout_nanos(timeout)?;
     let info = CallInfo::new(delivery.unwrap_or_default(), message_types)
         .with_compress_stream(compress_stream)
-        .with_compress(compress);
+        .with_compress(compress)
+        .with_limits(max_response_messages, max_response_stream_body_size);
 
     Ok(PreparedStreamingCall {
         request: RpcRequest::new(method)

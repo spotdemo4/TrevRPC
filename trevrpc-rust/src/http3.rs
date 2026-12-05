@@ -22,6 +22,7 @@ use crate::http_admission::{
     admission_headers, rejection_head, rpc_response_head, validate_http_request,
     validate_webtransport_admission,
 };
+use crate::message_flow::{Incoming, StreamLink};
 use crate::misdirected::HostCheck;
 use crate::priority::PriorityOrder;
 use crate::quic::{ServerConnection, SessionDatagrams, server_name};
@@ -421,17 +422,22 @@ async fn handle_webtransport_session(
     // The session's datagrams are framed here, on the raw connection; see `SessionDatagrams`.
     // Nothing may call `session.datagram_reader()` or `session.datagram_sender()`: quinn's
     // `read_datagram` has a single consumer.
-    let demux = SessionDatagrams::new(
-        quinn::Connection::clone(&connection),
-        h3::quic::StreamId::from(session_id).into_inner(),
-    )
-    .map(|datagrams| {
-        Arc::new(Demux::server(
-            datagrams,
-            server.options().max_concurrent_streams_per_connection(),
-            server.max_frame_size(),
-        ))
-    });
+    // The session's message streams are opened on the raw connection too, after the session's
+    // stream header, and its incoming ones come from the session, which HTTP/3 accepts them for.
+    let session_stream_id = h3::quic::StreamId::from(session_id).into_inner();
+    let demux = SessionDatagrams::new(quinn::Connection::clone(&connection), session_stream_id)
+        .map(|datagrams| {
+            Arc::new(Demux::server(
+                datagrams,
+                StreamLink::webtransport(
+                    quinn::Connection::clone(&connection),
+                    session_stream_id,
+                    CANCELLED_STREAM_CODE,
+                ),
+                server.options().max_concurrent_streams_per_connection(),
+                server.max_frame_size(),
+            ))
+        });
     let session_state = Arc::new(WebTransportSessionState {
         demux,
         connection_metadata: ConnectionMetadataStore::default(),
@@ -455,6 +461,23 @@ async fn handle_webtransport_session(
                         ));
                     }
                     Ok(None) => break,
+                    Err(error) => {
+                        let message = error.to_string();
+                        connection.close(0_u32.into(), message.as_bytes());
+                        break;
+                    }
+                }
+            }
+            accepted = session.accept_uni(), if !*shutdown.borrow() => {
+                match accepted {
+                    Ok(Some((id, mut recv))) => match &session_state.demux {
+                        Some(demux) if id == session_id => {
+                            demux.accept_stream(Incoming::webtransport(recv, CANCELLED_STREAM_CODE));
+                        }
+                        // A stream of another session, or of a session without message streams.
+                        _ => h3::quic::RecvStream::stop_sending(&mut recv, CANCELLED_STREAM_CODE),
+                    },
+                    Ok(None) => {}
                     Err(error) => {
                         let message = error.to_string();
                         connection.close(0_u32.into(), message.as_bytes());
@@ -706,6 +729,10 @@ impl BodySink for WebTransportSink {
 
     fn set_priority(&mut self, priority: Priority) {
         h3::quic::SendStream::set_priority(&mut self.0, self.1.order(priority));
+    }
+
+    fn stream_priority(&self) -> Option<i32> {
+        h3::quic::SendStream::priority(&self.0)
     }
 }
 

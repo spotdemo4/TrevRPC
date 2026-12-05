@@ -406,7 +406,7 @@ mod tests {
     use crate::compression::Accept;
     use crate::datagram::Expected;
     use crate::framed::{
-        RequestFrame, ResponseReading, next_known_header, read_payload, read_request,
+        Counts, RequestFrame, ResponseReading, next_known_header, read_payload, read_request,
         read_request_end, read_request_frame, read_response_frame,
     };
     use crate::framing::{
@@ -1079,7 +1079,13 @@ mod tests {
                 RequestFrame::Message(Bytes::from_static(b"hi"))
             );
             // The count comes with the end of the stream.
-            assert_eq!(next().await, RequestFrame::End(Some(2)));
+            assert_eq!(
+                next().await,
+                RequestFrame::End(Counts {
+                    datagrams: Some(2),
+                    streams: None
+                })
+            );
         }
 
         // A reader that expects no more messages takes the same stream to its end.
@@ -1160,9 +1166,14 @@ mod tests {
                 next().await,
                 RequestFrame::Message(Bytes::from_static(b"hi"))
             );
-            // The datagram count comes with the end of the stream, and the stream count, which
-            // follows it, is ignored.
-            assert_eq!(next().await, RequestFrame::End(Some(2)));
+            // The counts come with the end of the stream.
+            assert_eq!(
+                next().await,
+                RequestFrame::End(Counts {
+                    datagrams: Some(2),
+                    streams: Some(1)
+                })
+            );
         }
 
         // A reader that expects no more messages takes the same stream to its end.
@@ -1190,9 +1201,11 @@ mod tests {
         let wire = vectors.get("stream.stream_count_response.stream");
 
         for read_size in [1, 3, 4096] {
-            let announced = Expected::default().announced();
+            let expected = Expected::new(true);
+            let announced = expected.announced();
             let mut reading = ResponseReading {
                 datagrams: announced.clone(),
+                streams: expected.announced_streams(),
                 ..ResponseReading::default()
             };
             let mut recv = Script::with_read_size(wire.to_vec(), read_size);
@@ -1205,7 +1218,8 @@ mod tests {
                 frames.push(frame);
             }
             // The ANSWER and the count, a non-minimal 3, are no frames of the response, and the
-            // response announced no datagrams.
+            // response announced no datagrams but three message streams.
+            assert_eq!(expected.announced_streams().get(), Some(3));
             assert_eq!(
                 frames,
                 [

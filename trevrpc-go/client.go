@@ -72,6 +72,24 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	CloseAndRecv() (Res, error)
 	// Close releases call resources without waiting for a response.
 	Close() error
+	// SupersedeRequests abandons the request messages that the runtime is
+	// still writing: every message stream of the request direction whose
+	// message has not all been handed to QUIC yet is reset (QUIC RESET_STREAM
+	// with code 1), so the server drops those messages and the client stops
+	// sending them. Use it when a newer message makes the older ones worthless,
+	// before sending it.
+	//
+	// It affects only the messages Send already handed to the runtime and that
+	// went on message streams, which is to say the requests of a method whose
+	// request delivery is DeliveryDroppable or DeliveryUnreliable, once the
+	// server accepted message streams. Messages Send is given afterwards are
+	// sent as usual, and so are those that travel as datagrams or on the call's
+	// stream. quic-go does not report when the peer acknowledged a stream, so a
+	// message whose bytes were all handed to QUIC is not reset, and QUIC keeps
+	// retransmitting what of it is lost: the server gets it. Streams reset this
+	// way are left out of the STREAM_COUNT that ends the requests. It does
+	// nothing where the call does not use message streams.
+	SupersedeRequests()
 	// Headers returns the response headers. It blocks until the first response
 	// frame (headers, the response, or the final status) arrives and returns
 	// empty metadata if the server sent no headers. It does not consume the
@@ -99,6 +117,24 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	CloseSend() error
 	// Close releases call resources without waiting for more responses.
 	Close() error
+	// SupersedeRequests abandons the request messages that the runtime is
+	// still writing: every message stream of the request direction whose
+	// message has not all been handed to QUIC yet is reset (QUIC RESET_STREAM
+	// with code 1), so the server drops those messages and the client stops
+	// sending them. Use it when a newer message makes the older ones worthless,
+	// before sending it.
+	//
+	// It affects only the messages Send already handed to the runtime and that
+	// went on message streams, which is to say the requests of a method whose
+	// request delivery is DeliveryDroppable or DeliveryUnreliable, once the
+	// server accepted message streams. Messages Send is given afterwards are
+	// sent as usual, and so are those that travel as datagrams or on the call's
+	// stream. quic-go does not report when the peer acknowledged a stream, so a
+	// message whose bytes were all handed to QUIC is not reset, and QUIC keeps
+	// retransmitting what of it is lost: the server gets it. Streams reset this
+	// way are left out of the STREAM_COUNT that ends the requests. It does
+	// nothing where the call does not use message streams.
+	SupersedeRequests()
 	// TerminalStatus returns the server's final status, including its
 	// metadata, once the status frame has been consumed.
 	TerminalStatus() (*Status, bool)
@@ -366,6 +402,10 @@ func (c *clientStreamingCall[Req, Res]) CloseAndRecv() (Res, error) {
 	return readSingleResponse(c.responses)
 }
 
+func (c *clientStreamingCall[Req, Res]) SupersedeRequests() {
+	c.responses.supersedeRequests()
+}
+
 func (c *clientStreamingCall[Req, Res]) Close() error {
 	c.cancel()
 	return errors.Join(c.requests.Close(), closeMessageStream(c.responses))
@@ -386,6 +426,10 @@ func (c *bidirectionalStreamingCall[Req, Res]) Send(request Req) error {
 
 func (c *bidirectionalStreamingCall[Req, Res]) Recv() (Res, error) {
 	return c.responses.Recv()
+}
+
+func (c *bidirectionalStreamingCall[Req, Res]) SupersedeRequests() {
+	c.responses.supersedeRequests()
 }
 
 func (c *bidirectionalStreamingCall[Req, Res]) CloseSend() error {
@@ -624,6 +668,14 @@ type responseMessageStream[T ProtoMessage] struct {
 
 func newResponseMessageStream[T ProtoMessage](ctx context.Context, inner frameStream, newMessage func() T, config callConfig, cancel context.CancelFunc) *responseMessageStream[T] {
 	return &responseMessageStream[T]{inner: inner, newMessage: newMessage, config: config, ctx: ctx, cancel: cancel}
+}
+
+// supersedeRequests abandons the call's unfinished request message streams, if
+// the transport has any.
+func (s *responseMessageStream[T]) supersedeRequests() {
+	if superseder, ok := s.inner.(requestSuperseder); ok {
+		superseder.supersedeRequests()
+	}
 }
 
 func (s *responseMessageStream[T]) loadPhase() responsePhase {

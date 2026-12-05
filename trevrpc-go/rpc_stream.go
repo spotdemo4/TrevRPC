@@ -21,9 +21,10 @@ const maxMessageFrameBatch = 16
 // before the caller has anything to send.
 //
 // A non-nil datagrams sends the messages that fit as datagrams instead, and
-// only the others as frames. Its header always goes out first, on its own,
-// because a datagram must not overtake the REQUEST by more than the network
-// reorders it.
+// those that do not on message streams once the call has them, and only the
+// others as frames. Its header always goes out first, on its own, because a
+// datagram must not overtake the REQUEST by more than the network reorders it,
+// and a message stream must come after the REQUEST it belongs to.
 func writeRequestFrames(ctx context.Context, writer io.Writer, header []byte, requests encodedStream, datagrams *datagramSender, maxFrameSize int) error {
 	nonBlocking := isNonBlockingStream(requests)
 	if (!nonBlocking || datagrams != nil) && len(header) > 0 {
@@ -95,23 +96,22 @@ func writeRequestFrames(ctx context.Context, writer io.Writer, header []byte, re
 			clear(batch[:count])
 		}
 		if done {
-			return writeDatagramCount(writer, datagrams)
+			return writeFlowCounts(ctx, writer, datagrams)
 		}
 	}
 }
 
-// writeDatagramCount writes the DATAGRAM_COUNT that ends a request whose
-// messages went out as datagrams, if any did, before the caller ends the
-// stream.
-func writeDatagramCount(writer io.Writer, datagrams *datagramSender) error {
-	if datagrams == nil {
-		return nil
-	}
-	if count := datagrams.flow.appendDatagramCount(nil); len(count) > 0 {
-		_, err := writer.Write(count)
+// writeFlowCounts writes the DATAGRAM_COUNT and the STREAM_COUNT that end a
+// request whose messages went out as datagrams or on message streams, if any
+// did, before the caller ends the stream. It first waits for the message
+// streams that are still being written, so that the count is final.
+func writeFlowCounts(ctx context.Context, writer io.Writer, datagrams *datagramSender) error {
+	counts, err := datagrams.finish(ctx)
+	if err != nil || len(counts) == 0 {
 		return err
 	}
-	return nil
+	_, err = writer.Write(counts)
+	return err
 }
 
 // messageFramesWriter is a writer that decides itself how header and messages
@@ -195,6 +195,30 @@ type rpcStream interface {
 	Close() error
 }
 
+// openMessageStreams gives the call's flow its message streams, on a connection
+// that has them, when the client asked for them (RpcRequest.message_streams).
+// A call whose requests stream then takes request message streams, sharing the
+// call's cumulative body limit with the reader of its stream, and answers so
+// (see wireRequest.answer); the responses go on message streams in a direction
+// the route sends as droppable or unreliable. The flow's priority is the
+// response's.
+func openMessageStreams(flow *datagramFlow, request *wireRequest, route route, reader *frameReader, options ServerOptions) {
+	kind := request.rpcKind()
+	if request.MessageStreams && kind.streamsRequests() {
+		budget := newBodyBudget(options.MaxStreamBodySize, reader.chargedBytes())
+		reader.budget = budget
+		flow.enableMessageStreams(options.MaxFrameSize, budget)
+	}
+	if request.MessageStreams && route.delivery.effective(kind).Responses != DeliveryReliable {
+		flow.enableMessageStreamSending(true)
+	}
+	if priority, ok := request.priority(); ok {
+		flow.setPriority(priority)
+	} else if route.priority != nil {
+		flow.setPriority(*route.priority)
+	}
+}
+
 // handleRPCStream runs one RPC on stream. slot is the connection's stream slot
 // the RPC occupies, or nil. It is released before the terminal STATUS is
 // written, so a client that sees the call complete finds the slot free.
@@ -254,6 +278,7 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 				// The flow ends with the call, whichever way it ends.
 				defer flow.release()
 				request.flow = flow
+				openMessageStreams(flow, request, route, reader, options)
 			}
 		}
 	}
@@ -654,11 +679,11 @@ func (m *requestMerge) readLoop(reader *frameReader) {
 		next, err := reader.next()
 		terminal := err != nil || next.typ != frameTypeMessage
 		if terminal {
-			var count uint64
+			var datagrams, streams uint64
 			if errors.Is(err, io.EOF) {
-				count = reader.datagramCount()
+				datagrams, streams = reader.datagramCount(), reader.streamCount()
 			}
-			m.flow.endReceive(m.ctx, count, m.stop)
+			m.flow.endReceiveCounts(m.ctx, datagrams, streams, m.stop)
 		}
 		select {
 		case m.items <- requestItem{frame: next, err: err}:
@@ -683,9 +708,13 @@ func (s *rpcRequestStream) recvMerged() ([]byte, error) {
 		go m.readLoop(s.reader)
 	}
 	for {
+		if err := sink.failed(); err != nil {
+			// A message stream broke the protocol: the call fails, and what is
+			// queued is not delivered.
+			return nil, s.end(requestReadStatus(s.ctx, err))
+		}
 		if m.terminal != nil {
-			if message, ok := sink.pop(); ok {
-				m.flow.received.Add(1)
+			if message, ok := m.flow.takeMessage(); ok {
 				return message, nil
 			}
 			item := *m.terminal
@@ -703,8 +732,7 @@ func (s *rpcRequestStream) recvMerged() ([]byte, error) {
 			}
 			m.terminal = &item
 		case <-sink.wake:
-			if message, ok := sink.pop(); ok {
-				m.flow.received.Add(1)
+			if message, ok := m.flow.takeMessage(); ok {
 				return message, nil
 			}
 		case <-m.stop:

@@ -443,6 +443,12 @@ impl CompressionConfig {
         config.map_or(1, |config| config.level)
     }
 
+    /// Compression without a dictionary, for tests of the senders that compress.
+    #[cfg(test)]
+    pub(crate) const fn plain_dict(&self) -> &Arc<Dict> {
+        &self.plain
+    }
+
     fn dict_for_type(&self, name: Option<&str>) -> Option<&Arc<Dict>> {
         self.by_type.get(name?)
     }

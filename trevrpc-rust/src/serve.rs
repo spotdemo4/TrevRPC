@@ -358,8 +358,11 @@ fn apply_transport_limits(config: &mut quinn::TransportConfig, options: &ServerO
     if let Some(max_streams) = limits.max_concurrent_bidi_streams {
         config.max_concurrent_bidi_streams(varint(max_streams));
     }
-    // Unidirectional streams stay at Quinn's default: HTTP/3 needs its three control streams and
-    // `WebTransport` opens more, and the connection window bounds what native peers can buffer.
+    // Unidirectional streams carry the message streams of calls (native QUIC and `WebTransport`)
+    // and HTTP/3's three control streams. The credit is Quinn's default, stated here because it
+    // bounds how many streams a client can have open at once; the connection window bounds what
+    // they can buffer.
+    config.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());
 }
 
 /// The connection receive window when the stream body limit sets no smaller one.

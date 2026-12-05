@@ -10,8 +10,8 @@ use crate::RpcKind;
 /// How the messages of one streaming direction travel.
 ///
 /// Message streams and datagrams exist only on native QUIC and `WebTransport`; over every other
-/// transport (`QMux`, HTTP/2, HTTP/3 request streams) every message stays in order on the call's
-/// stream, whatever the delivery.
+/// transport (`QMux`, HTTP/2, HTTP/3 request streams), and with a peer that does not implement
+/// message streams, every message stays in order on the call's stream, whatever the delivery.
 ///
 /// The variants are ordered by how little they promise: `Reliable < Droppable < Unreliable`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -19,18 +19,19 @@ pub enum Delivery {
     /// Messages travel in order on the call's stream.
     #[default]
     Reliable,
-    /// Each message may travel on a unidirectional stream of its own: reliable alone, but
-    /// independent of the others. Messages can be dropped or reordered, but are never duplicated
-    /// or corrupted.
+    /// Each message travels on a unidirectional stream of its own, a message stream: reliable
+    /// alone, but independent of the others, and the sender can abandon it once it has gone
+    /// stale (see `supersede_requests` and `supersede_responses`). Messages can be dropped or
+    /// reordered, but are never duplicated or corrupted.
     ///
-    /// This runtime does not send message streams yet, so a droppable direction travels in order
-    /// on the call's stream, like a reliable one, except that it is never stream-compressed
-    /// (see [`crate::CompressStream`]): a stream-compression context needs ordered delivery. Its
-    /// messages may still be compressed one by one.
+    /// A direction is never stream-compressed (see [`crate::CompressStream`]): a
+    /// stream-compression context needs ordered delivery. Its messages may still be compressed
+    /// one by one. On a call that did not negotiate message streams, the messages travel in
+    /// order on the call's stream.
     Droppable,
     /// Each message may travel in a datagram when it fits, and otherwise as with
-    /// [`Delivery::Droppable`]. Messages can be lost or reordered, but are never duplicated or
-    /// corrupted.
+    /// [`Delivery::Droppable`]: on a message stream, or on the call's stream where the call has
+    /// none. Messages can be lost or reordered, but are never duplicated or corrupted.
     Unreliable,
 }
 
@@ -97,10 +98,17 @@ impl MethodDelivery {
         }
     }
 
-    /// Returns whether either direction is unreliable, so that a call needs a datagram flow.
+    /// Returns whether either direction is unreliable.
     #[must_use]
     pub const fn any_unreliable(self) -> bool {
         self.requests.is_unreliable() || self.responses.is_unreliable()
+    }
+
+    /// Returns whether either direction is unreliable or droppable, so that a call needs a flow:
+    /// the ID that ties its datagrams and message streams to it.
+    #[must_use]
+    pub const fn uses_flow(self) -> bool {
+        !self.requests.is_reliable() || !self.responses.is_reliable()
     }
 
     /// Returns the least reliable delivery of each direction of `self` and `other`.
@@ -160,6 +168,14 @@ mod tests {
         assert!(MethodDelivery::UNRELIABLE_RESPONSES.any_unreliable());
         assert!(MethodDelivery::UNRELIABLE.any_unreliable());
         assert!(MethodDelivery::new(Delivery::Droppable, Delivery::Unreliable).any_unreliable());
+    }
+
+    #[test]
+    fn any_direction_that_is_not_reliable_needs_a_flow() {
+        assert!(!MethodDelivery::RELIABLE.uses_flow());
+        assert!(MethodDelivery::DROPPABLE.uses_flow());
+        assert!(MethodDelivery::UNRELIABLE_REQUESTS.uses_flow());
+        assert!(MethodDelivery::new(Delivery::Reliable, Delivery::Droppable).uses_flow());
     }
 
     #[test]

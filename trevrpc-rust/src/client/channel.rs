@@ -356,8 +356,11 @@ impl ChannelConfig {
     /// Builds the Quinn client configuration for an endpoint used by a [`Channel`].
     ///
     /// The configuration advertises [`crate::ALPN`] and sizes the QUIC stream windows for this
-    /// configuration's maximum frame size. Native clients never accept peer-initiated streams, so
-    /// those limits are zero.
+    /// configuration's maximum frame size. Native clients never accept peer-initiated
+    /// bidirectional streams, so that limit is zero; the server may open unidirectional streams,
+    /// which carry the response message streams of the calls that use
+    /// [`Delivery::Droppable`](crate::Delivery::Droppable) or
+    /// [`Delivery::Unreliable`](crate::Delivery::Unreliable) responses, up to 100 at once.
     ///
     /// The configuration also bounds the datagrams the transport buffers for the connection's
     /// datagram reader, which datagram messages of methods with [`crate::Delivery::Unreliable`] messages bypass flow
@@ -374,7 +377,7 @@ impl ChannelConfig {
         transport.receive_window(crate::quic::varint(window));
         transport.datagram_receive_buffer_size(Some(crate::datagram::DATAGRAM_RECEIVE_BUFFER));
         transport.max_concurrent_bidi_streams(0_u8.into());
-        transport.max_concurrent_uni_streams(0_u8.into());
+        transport.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());
         config.transport_config(Arc::new(transport));
         Ok(config)
     }

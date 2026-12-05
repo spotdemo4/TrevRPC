@@ -399,6 +399,11 @@ type frameReader struct {
 	// is negative for no limit.
 	maxBytes int
 	charged  int
+	// budget, when set, replaces maxBytes: the reader charges the cumulative
+	// limit it shares with the other readers of the same call, such as the
+	// readers of its message streams. charged still counts this reader's own
+	// charges.
+	budget *bodyBudget
 	// chargeMessages counts MESSAGE payloads towards maxBytes. A request that
 	// is a single message is bounded by the frame size alone; a stream of
 	// messages is bounded cumulatively.
@@ -531,8 +536,7 @@ func (fr *frameReader) datagramCount() uint64 { return fr.datagrams }
 
 // streamCount returns how many message streams the sender said it ended with
 // FIN in the direction, zero if the stream carried no STREAM_COUNT. It is
-// meaningful once the direction ended. Nothing uses it yet: the runtime does not
-// open message streams.
+// meaningful once the direction ended.
 func (fr *frameReader) streamCount() uint64 { return fr.streams }
 
 // readCompressed reads the payload of a ZSTD_MESSAGE frame and returns the
@@ -587,8 +591,11 @@ func (fr *frameReader) readStreamCompressed(size int) (frame, error) {
 // maxBytes lifts. The bytes are counted either way; see chargedBytes.
 func (fr *frameReader) charge(n int) error {
 	fr.charged = saturatingAdd(fr.charged, n)
+	if fr.budget != nil {
+		return fr.budget.charge(n)
+	}
 	if fr.maxBytes >= 0 && fr.charged > fr.maxBytes {
-		return ResourceExhausted(fmt.Sprintf("request stream exceeded maximum body size of %d bytes", fr.maxBytes))
+		return errRequestBodyLimit(int64(fr.maxBytes))
 	}
 	return nil
 }
@@ -658,6 +665,16 @@ func (fr *frameReader) discard(n int) error {
 		return unexpectedEOF(err, 1)
 	}
 	return nil
+}
+
+// ReadByte reads one byte, which makes the reader the io.ByteReader that the
+// prefix of a message stream is read with, without taking bytes of the frames
+// behind it out of the reader's buffer.
+func (fr *frameReader) ReadByte() (byte, error) {
+	if err := fr.readFull(fr.header[:1]); err != nil {
+		return 0, err
+	}
+	return fr.header[0], nil
 }
 
 // readHeader reads a frame header: a type and a length, each a QUIC varint.
