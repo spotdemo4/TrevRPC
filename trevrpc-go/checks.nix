@@ -1,50 +1,32 @@
-# The Go modules' checks, which the flake names trevrpc-go-<name>. The packages run the tests.
+# The Go modules' checks, which the flake names trevrpc-go-<name>: each module's lint and tests.
 {
   golangci-lint,
+  lib,
   stdenv,
   self,
 }:
 let
   packages = self.packages.${stdenv.hostPlatform.system};
+  modules = {
+    "" = packages.trevrpc-go;
+    qmux- = packages.trevrpc-go-qmux;
+    otel- = packages.trevrpc-go-otel;
+    interop- = packages.trevrpc-go-interop;
+    protovalidate- = packages.trevrpc-go-protovalidate;
+  };
 in
-{
-  lint = {
-    src = packages.trevrpc-go;
+lib.concatMapAttrs (prefix: package: {
+  "${prefix}lint" = {
+    src = package;
     packages = [ golangci-lint ];
     script = ''
       golangci-lint run ./...
     '';
   };
 
-  qmux-lint = {
-    src = packages.trevrpc-go-qmux;
-    packages = [ golangci-lint ];
-    script = ''
-      golangci-lint run ./...
-    '';
+  # The module's tests, on the package's source and dependency cache (see ./module.nix).
+  "${prefix}test" = {
+    src = package;
+    script = package.testScript;
   };
-
-  otel-lint = {
-    src = packages.trevrpc-go-otel;
-    packages = [ golangci-lint ];
-    script = ''
-      golangci-lint run ./...
-    '';
-  };
-
-  interop-lint = {
-    src = packages.trevrpc-go-interop;
-    packages = [ golangci-lint ];
-    script = ''
-      golangci-lint run ./...
-    '';
-  };
-
-  protovalidate-lint = {
-    src = packages.trevrpc-go-protovalidate;
-    packages = [ golangci-lint ];
-    script = ''
-      golangci-lint run ./...
-    '';
-  };
-}
+}) modules

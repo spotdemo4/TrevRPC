@@ -1,6 +1,8 @@
-# Builds one of the repository's Go modules with mkGoModule and checks it: its tests, a vet for
-# 32-bit targets and any benchmarks, then its module path and main program. What differs between
-# the modules is passed in; other arguments go to mkGoModule as they are.
+# Builds one of the repository's Go modules with mkGoModule and checks its module path and main
+# program. Its tests, a vet for 32-bit targets and any benchmarks are passthru.testScript, which
+# the module's test check runs on the package, so that what needs only its executables doesn't wait
+# for them. What differs between the modules is passed in; other arguments go to mkGoModule as they
+# are.
 {
   lib,
   mkGoModule,
@@ -31,6 +33,16 @@ let
   # The module's directory within the repository, which its module path ends with.
   path = lib.removePrefix "./" (lib.path.removePrefix root directory);
   mainProgram = meta.mainProgram or null;
+
+  testScript =
+    tests
+    + lib.optionalString vet32Bit ''
+      # int is 32 bits wide on 386 and arm. A cgo build would need a 32-bit C
+      # toolchain, and PIE needs cgo there. GOOS is pinned because the host's
+      # may have no 32-bit port (darwin/386 does not exist).
+      CGO_ENABLED=0 GOOS=linux GOARCH=386 go vet -buildmode=default ./...
+    ''
+    + benchmarks;
 in
 mkGoModule (
   final:
@@ -52,22 +64,16 @@ mkGoModule (
     sourceRoot = "${final.src.name}/${path}";
     modules = directory + "/gomod2nix.toml";
 
-    doCheck = true;
-    checkPhase = ''
-      runHook preCheck
-      export HOME=$(mktemp -d)
-    ''
-    + tests
-    + lib.optionalString vet32Bit ''
-      # int is 32 bits wide on 386 and arm. A cgo build would need a 32-bit C
-      # toolchain, and PIE needs cgo there. GOOS is pinned because the host's
-      # may have no 32-bit port (darwin/386 does not exist).
-      CGO_ENABLED=0 GOOS=linux GOARCH=386 go vet -buildmode=default ./...
-    ''
-    + benchmarks
-    + ''
-      runHook postCheck
-    '';
+    # The test check runs testScript. The dependencies of the tests are still built with the
+    # others, which mkGoModule only does for a package that runs its tests.
+    doCheck = false;
+    goCacheArgs = {
+      buildTestDeps = true;
+    };
+    passthru = {
+      inherit testScript;
+    }
+    // args.passthru or { };
 
     doInstallCheck = true;
     installCheckPhase = ''

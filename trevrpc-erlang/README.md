@@ -81,7 +81,7 @@ rebar3 dialyzer
 elp lint --no-connect --severity warning --path src   # and --path test; the Nix check fails on any diagnostic it prints
 ```
 
-`nix build .#trevrpc-erlang` runs them all; ELP skips files marked `@generated`, and a finding that is no problem takes a `% elp:ignore` comment saying why. `nix fmt` formats the sources with erlfmt, and the Gleam sources with `gleam format`; the `trevrpc-erlang-lint` check runs erlfmt. The same commands work in `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/` and `protoc-gen-trevrpc-elixir/`, whose tests also need `protoc`, and `nix build .#trevrpc-erlang` runs them too, as it builds the plugins it provides.
+The `trevrpc-erlang-test` check (`nix build .#checks.x86_64-linux.trevrpc-erlang-test`) runs them all; the package build itself only compiles. ELP skips files marked `@generated`, and a finding that is no problem takes a `% elp:ignore` comment saying why. `nix fmt` formats the sources with erlfmt, and the Gleam sources with `gleam format`; the `trevrpc-erlang-lint` check runs erlfmt. The same commands work in `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/` and `protoc-gen-trevrpc-elixir/`, whose tests also need `protoc`, and `nix build .#trevrpc-erlang` runs them too, as it builds the plugins it provides.
 
 ```sh
 ./gleam-test.sh   # gleam-generate.sh, which generates the Gleam tests' service with protoc-gen-trevrpc-gleam, then gleam test

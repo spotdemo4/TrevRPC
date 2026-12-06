@@ -15,15 +15,26 @@ let
   inherit (beamMinimal29Packages) buildRebar3;
   # The package's Hex dependencies and the runtime's, which its lock holds one level deeper.
   lock = callPackage ../deps.nix { } ./rebar.lock;
-  elpLint = callPackage ../elp-lint.nix { };
-  # Shell commands that put every dependency in _checkouts: the locked Hex packages, the runtime
-  # and qmux.
-  checkouts = ''
-    ${lock.checkouts}
-    cp -R ${trevrpc-erlang.src}/trevrpc-erlang _checkouts/trevrpc
-    cp -R ${qmux.src}/trevrpc-erlang/qmux _checkouts/qmux
-    chmod -R u+w _checkouts
-  '';
+  # The test check's script, which rebar3 runs with every dependency in _checkouts: the locked Hex
+  # packages, the runtime and qmux.
+  checks = callPackage ../rebar3-checks.nix { } {
+    name = "trevrpc_protovalidate";
+    root = ../..;
+    directory = ./.;
+    hexCheckouts = lock.checkouts;
+    pathCheckouts = [
+      {
+        name = "trevrpc";
+        src = "${trevrpc-erlang.src}/trevrpc-erlang";
+        directory = ../.;
+      }
+      {
+        name = "qmux";
+        src = "${qmux.src}/trevrpc-erlang/qmux";
+        directory = ../qmux;
+      }
+    ];
+  };
 in
 (buildRebar3 (final: {
   name = "trevrpc_protovalidate";
@@ -52,19 +63,10 @@ in
   # The direct dependencies; the rest come with them.
   beamDeps = [ trevrpc-erlang ] ++ lock.direct;
 
+  # The trevrpc-erlang-protovalidate-test check runs the tests, which write the descriptor sets of
+  # test/proto with protoc.
   nativeCheckInputs = [ protobuf ];
-  doCheck = true;
-  # rebar3 takes the dependencies from _checkouts instead of fetching them.
-  checkPhase = ''
-    runHook preCheck
-    export HOME=$(mktemp -d)
-    ${checkouts}
-    rebar3 eunit
-    rebar3 xref
-    rebar3 dialyzer
-    ${lib.getExe elpLint} src test
-    runHook postCheck
-  '';
+  doCheck = false;
 
   meta = {
     description = "protovalidate request validation with CEL rules for TrevRPC";
@@ -77,6 +79,7 @@ in
   (
     previous: {
       passthru = previous.passthru // {
+        inherit (checks) testScript;
         gleam = callPackage ./gleam.nix { inherit (previous) version; };
       };
     }

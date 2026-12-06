@@ -11,13 +11,21 @@
 let
   inherit (beamMinimal29Packages) buildRebar3;
   lock = callPackage ./deps.nix { } ./rebar.lock;
-  elpLint = callPackage ./elp-lint.nix { };
-  # Shell commands that put every dependency in _checkouts: the locked Hex packages and qmux.
-  checkouts = ''
-    ${lock.checkouts}
-    cp -R ${qmux.src}/trevrpc-erlang/qmux _checkouts/qmux
-    chmod -R u+w _checkouts
-  '';
+  # The test check's script, which rebar3 runs with every dependency in _checkouts: the locked Hex
+  # packages and qmux.
+  checks = callPackage ./rebar3-checks.nix { } {
+    name = "trevrpc";
+    root = ../.;
+    directory = ./.;
+    hexCheckouts = lock.checkouts;
+    pathCheckouts = [
+      {
+        name = "qmux";
+        src = "${qmux.src}/trevrpc-erlang/qmux";
+        directory = ./qmux;
+      }
+    ];
+  };
   # protoc-gen-trevrpc-erlang, protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir, which this
   # package provides like the other runtimes' packages provide their plugins. Each is an escript of
   # its own, built and tested in its own derivation.
@@ -44,6 +52,7 @@ in
           ./deps.nix
           ./elp-lint.nix
           ./gleam.nix
+          ./rebar3-checks.nix
           # The hex tarball check and its watchdog, which this build does not use.
           ./hex-tarball.nix
           ./hex-tarball-watchdog.sh
@@ -74,18 +83,8 @@ in
   # The direct dependencies; the rest come with them.
   beamDeps = lock.direct ++ [ qmux ];
 
-  doCheck = true;
-  # rebar3 takes the dependencies from _checkouts instead of fetching them.
-  checkPhase = ''
-    runHook preCheck
-    export HOME=$(mktemp -d)
-    ${checkouts}
-    rebar3 eunit
-    rebar3 xref
-    rebar3 dialyzer
-    ${lib.getExe elpLint} src test
-    runHook postCheck
-  '';
+  # The trevrpc-erlang-test check runs the tests.
+  doCheck = false;
 
   postInstall = ''
     mkdir -p $out/bin
@@ -107,6 +106,7 @@ in
   (
     previous: {
       passthru = previous.passthru // {
+        inherit (checks) testScript;
         inherit
           protocGen
           protocGenGleam

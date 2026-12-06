@@ -1,4 +1,4 @@
-# The Rust workspace's checks, which the flake names trevrpc-rust-<name>. The package runs the tests.
+# The Rust workspace's checks, which the flake names trevrpc-rust-<name>.
 {
   clippy,
   rustfmt,
@@ -9,6 +9,13 @@ let
   package = self.packages.${stdenv.hostPlatform.system}.trevrpc-rust;
 in
 {
+  # The workspace's tests, on the package's source and dependency artifacts. A check of its own, so
+  # that what needs only the executables doesn't wait for them.
+  test = {
+    src = package;
+    script = package.testCommands;
+  };
+
   lint = {
     src = package;
     packages = [
@@ -17,14 +24,7 @@ in
     ];
     script = ''
       cargo fmt --all --check
-      cargo clippy --workspace --all-targets --offline -- -D warnings
-      cargo clippy --workspace --all-targets --all-features --offline -- -D warnings
-      ${package.eachOtherProvider "clippy --all-targets" "-- -D warnings"}
-      # Rustdoc's lints, such as broken intra-doc links. trevrpc also on its own with its default
-      # features, where its links must resolve without the buffa feature that other crates in the
-      # workspace turn on.
-      export RUSTDOCFLAGS="-D warnings"
-      ${package.docCommands}
+      ${package.lintCommands}
     '';
   };
 }

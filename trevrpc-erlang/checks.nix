@@ -1,5 +1,4 @@
 # The Erlang runtime's and the Gleam binding's checks, which the flake names trevrpc-erlang-<name>.
-# The packages run the tests.
 {
   beamMinimal29Packages,
   callPackage,
@@ -37,8 +36,24 @@ let
   # The library the hex tarball checks' exports run with preloaded, or "" where there is none.
   watchdogPreload = lib.optionalString (ptracer != null) "${ptracer}/lib/libptracer.so";
   hexTarball = callPackage ./hex-tarball.nix { inherit watchdogPreload; };
+  # The tests of a rebar3 package, with its xref, Dialyzer and ELP runs (see ./rebar3-checks.nix),
+  # on the package's source. Checks of their own, so that what needs only the built applications,
+  # such as the interop matrix, doesn't wait for them.
+  test = package: {
+    src = package;
+    script = package.testScript;
+  };
 in
 {
+  test = test packages.trevrpc-erlang;
+  qmux-test = test packages.trevrpc-erlang-qmux;
+  protovalidate-test = test packages.trevrpc-erlang-protovalidate;
+  # The interop executable's application.
+  interop-test = {
+    src = packages.trevrpc-erlang-interop.app;
+    script = packages.trevrpc-erlang-interop.testScript;
+  };
+
   lint = {
     src = packages.trevrpc-erlang;
     packages = [ erlfmt ];

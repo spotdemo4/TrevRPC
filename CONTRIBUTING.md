@@ -60,6 +60,12 @@ nix fmt
 nix flake check
 ```
 
+The Go, Rust and rebar3 packages only build; their tests run in `test` checks of their own, such as `trevrpc-go-test`, `trevrpc-rust-test` and `trevrpc-erlang-test`, so that the interop and bench checks, which need only the executables, start without waiting for them. To run one:
+
+```sh
+nix build .#checks.x86_64-linux.trevrpc-rust-test
+```
+
 with [go](https://go.dev/) and [golangci-lint](https://golangci-lint.run/), in `trevrpc-go/`:
 
 ```sh

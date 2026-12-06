@@ -12,7 +12,39 @@ let
   inherit (beamMinimal29Packages) buildRebar3 erlang;
   # The Hex dependencies of the runtime and of trevrpc_protovalidate, which rebar.lock holds.
   lock = callPackage ../deps.nix { } ./rebar.lock;
-  elpLint = callPackage ../elp-lint.nix { };
+
+  # The test check's script: xref, dialyzer, which checks the generated bindings' specs against the
+  # runtime's types, and the tests, which check the bench client's records payload against
+  # bench/payload.py. rebar3 takes the runtime, trevrpc_protovalidate and their dependencies from
+  # _checkouts instead of fetching them.
+  checks = callPackage ../rebar3-checks.nix { } {
+    name = "trevrpc_interop";
+    root = ./.;
+    directory = ./.;
+    hexCheckouts = lock.checkouts;
+    pathCheckouts = [
+      {
+        name = "trevrpc";
+        src = "${trevrpc-erlang.src}/trevrpc-erlang";
+        directory = ../.;
+      }
+      {
+        name = "qmux";
+        src = "${qmux.src}/trevrpc-erlang/qmux";
+        directory = ../qmux;
+      }
+      {
+        name = "trevrpc_protovalidate";
+        src = "${trevrpc-erlang-protovalidate.src}/trevrpc-erlang/protovalidate";
+        directory = ../protovalidate;
+      }
+    ];
+    commands = [
+      "xref"
+      "dialyzer"
+      "eunit"
+    ];
+  };
 
   app = buildRebar3 {
     name = "trevrpc_interop";
@@ -31,26 +63,8 @@ let
       trevrpc-erlang-protovalidate
     ];
 
-    # xref, dialyzer, which checks the generated bindings' specs against the runtime's types, and
-    # the tests, which check the bench client's records payload against bench/payload.py.
-    # rebar3 takes the runtime, trevrpc_protovalidate and their dependencies from _checkouts
-    # instead of fetching them.
-    doCheck = true;
-    checkPhase = ''
-      runHook preCheck
-      export HOME=$(mktemp -d)
-      ${lock.checkouts}
-      cp -R ${trevrpc-erlang.src}/trevrpc-erlang _checkouts/trevrpc
-      cp -R ${qmux.src}/trevrpc-erlang/qmux _checkouts/qmux
-      cp -R ${trevrpc-erlang-protovalidate.src}/trevrpc-erlang/protovalidate \
-        _checkouts/trevrpc_protovalidate
-      chmod -R u+w _checkouts
-      rebar3 xref
-      rebar3 dialyzer
-      rebar3 eunit
-      ${lib.getExe elpLint} src test
-      runHook postCheck
-    '';
+    # The trevrpc-erlang-interop-test check runs checks.testScript.
+    doCheck = false;
   };
 
   # Every application the executable loads.
@@ -105,6 +119,12 @@ stdenvNoCC.mkDerivation {
     ERL_LIBS=${erlLibs} ${erlang}/bin/erl -noshell -eval ${lib.escapeShellArg nifCheck}
     runHook postInstallCheck
   '';
+
+  # The application, which the test check checks with testScript.
+  passthru = {
+    inherit app;
+    inherit (checks) testScript;
+  };
 
   meta = {
     mainProgram = "trevrpc-interop-erlang";

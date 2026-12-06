@@ -1,16 +1,25 @@
-# The baselines' checks, which the flake names trevrpc-bench-baseline-<name>. The package runs the
-# tests.
+# The baselines' checks, which the flake names trevrpc-bench-baseline-<name>.
 {
   golangci-lint,
   stdenv,
   self,
 }:
+let
+  package = self.packages.${stdenv.hostPlatform.system}.trevrpc-bench-baseline;
+in
 {
   lint = {
-    src = self.packages.${stdenv.hostPlatform.system}.trevrpc-bench-baseline;
+    src = package;
     packages = [ golangci-lint ];
     script = ''
       golangci-lint run ./...
     '';
+  };
+
+  # The baselines' tests, on the package's source and dependency cache (see
+  # ../../trevrpc-go/module.nix).
+  test = {
+    src = package;
+    script = package.testScript;
   };
 }

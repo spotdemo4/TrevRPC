@@ -14,8 +14,7 @@
 }:
 let
   # `cargo COMMAND ... ARGS` on trevrpc with each crypto provider but the default one, rind, on its
-  # own, with every other feature: --all-features enables all three, and rind wins. The lint check
-  # uses it too.
+  # own, with every other feature: --all-features enables all three, and rind wins.
   eachOtherProvider = command: args: ''
     for provider in aws-lc-rs ring; do
       cargo ${command} -p trevrpc --offline --no-default-features \
@@ -23,11 +22,33 @@ let
     done
   '';
 
-  # The documentation builds of the lint check, which denies rustdoc's warnings.
-  docCommands = ''
+  # Clippy's and rustdoc's runs, which the trevrpc-rust-lint check runs after rustfmt's. The
+  # dependency derivation runs them as they are, so that the check finds its artifacts fresh: Clippy
+  # checks a crate again when its arguments change. It ignores their failures, which are the lint
+  # check's to report, so that a warning doesn't fail the package and its tests too.
+  lintCommands = ''
+    cargo clippy --workspace --all-targets --offline -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --offline -- -D warnings
+    ${eachOtherProvider "clippy --all-targets" "-- -D warnings"}
+    # Rustdoc's lints, such as broken intra-doc links. trevrpc also on its own with its default
+    # features, where its links must resolve without the buffa feature that other crates in the
+    # workspace turn on.
+    export RUSTDOCFLAGS="-D warnings"
     cargo doc --workspace --no-deps --offline
     cargo doc --workspace --no-deps --all-features --offline
     cargo doc -p trevrpc --no-deps --offline
+  '';
+
+  # The tests, which the trevrpc-rust-test check runs, so that the interop and bench checks start
+  # once the package has built the executables instead of after the tests.
+  testCommands = ''
+    cargo test --workspace --all-features --offline
+    # Run every benchmark once so they keep compiling and working; the numbers are not checked.
+    # Without --bench in its arguments Divan runs each benchmark once, as a test, so they are
+    # built in the test profile next to the tests instead of a third time, optimized, by
+    # `cargo bench`. A separate run, because --all-targets would leave out the doctests.
+    cargo test --workspace --all-features --offline --bench '*'
+    ${eachOtherProvider "test" ""}
   '';
 in
 mkRustPackage (final: {
@@ -56,29 +77,21 @@ mkRustPackage (final: {
   # system ones that cargoSetupHook would otherwise make the -sys crates link.
   dontCargoUseSystemLibs = true;
 
-  doCheck = true;
+  # The trevrpc-rust-test check runs testCommands.
+  doCheck = false;
   # The tests and benchmarks bind loopback UDP sockets and run the interop executable against itself.
   __darwinAllowLocalNetworking = true;
-  # The generator tests format its output to compare against the checked-in bindings, and the ACME
-  # test gets a certificate from Pebble.
+  # The test check's: the generator tests format its output to compare against the checked-in
+  # bindings, and the ACME test gets a certificate from Pebble.
   nativeCheckInputs = [
     rustfmt
     pebble
   ];
-  checkPhase = ''
-    runHook preCheck
-    cargo test --workspace --all-features --offline
-    # Run every benchmark once so they keep compiling and working; the numbers are not checked.
-    # Without --bench in its arguments Divan runs each benchmark once, as a test, so they are
-    # built in the test profile next to the tests instead of a third time, optimized, by
-    # `cargo bench`. A separate run, because --all-targets would leave out the doctests.
-    cargo test --workspace --all-features --offline --bench '*'
-    ${eachOtherProvider "test" ""}
-    runHook postCheck
-  '';
 
-  # The dependencies are also built for Clippy and rustdoc, which run in the trevrpc-rust-lint check.
+  # The dependencies of the tests, and of Clippy and rustdoc, which run in the trevrpc-rust-lint
+  # check. doCheck, as this derivation takes the package's otherwise.
   cargoArtifactsArgs = {
+    doCheck = true;
     nativeCheckInputs = [
       rustfmt
       clippy
@@ -86,13 +99,12 @@ mkRustPackage (final: {
     ];
     checkPhase = ''
       runHook preCheck
-      cargo test --workspace --all-features --offline
-      cargo test --workspace --all-features --offline --bench '*'
-      cargo clippy --workspace --all-targets --offline
-      cargo clippy --workspace --all-targets --all-features --offline
-      ${eachOtherProvider "test" ""}
-      ${eachOtherProvider "clippy --all-targets" ""}
-      ${docCommands}
+      ${testCommands}
+      # In a subshell left by ||, where errexit is off: each command runs, and none fails the
+      # build (see lintCommands).
+      (
+        ${lintCommands}
+      ) || true
       runHook postCheck
     '';
   };
@@ -106,7 +118,7 @@ mkRustPackage (final: {
     runHook postInstall
   '';
 
-  passthru = { inherit eachOtherProvider docCommands; };
+  passthru = { inherit lintCommands testCommands; };
 
   doInstallCheck = true;
   nativeInstallCheckInputs = [ gnugrep ];

@@ -8,9 +8,14 @@
 }:
 let
   inherit (beamMinimal29Packages) buildRebar3;
-  elpLint = callPackage ../elp-lint.nix { };
+  # The test check's script.
+  checks = callPackage ../rebar3-checks.nix { } {
+    name = "qmux";
+    root = ../../.;
+    directory = ./.;
+  };
 in
-buildRebar3 (final: {
+(buildRebar3 (final: {
   name = "qmux";
   version = "1.13.0";
 
@@ -29,16 +34,8 @@ buildRebar3 (final: {
   };
   sourceRoot = "${final.src.name}/trevrpc-erlang/qmux";
 
-  doCheck = true;
-  checkPhase = ''
-    runHook preCheck
-    export HOME=$(mktemp -d)
-    rebar3 eunit
-    rebar3 xref
-    rebar3 dialyzer
-    ${lib.getExe elpLint} src test
-    runHook postCheck
-  '';
+  # The trevrpc-erlang-qmux-test check runs the tests.
+  doCheck = false;
 
   meta = {
     description = "QMux (draft-ietf-quic-qmux) for Erlang: QUIC streams and datagrams over TLS or WebSocket";
@@ -46,4 +43,12 @@ buildRebar3 (final: {
     homepage = "https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-erlang/qmux";
     downloadPage = "https://trev.zip/llc/TrevRPC/releases";
   };
-})
+})).overrideAttrs
+  # buildRebar3 sets passthru itself.
+  (
+    previous: {
+      passthru = previous.passthru // {
+        inherit (checks) testScript;
+      };
+    }
+  )
