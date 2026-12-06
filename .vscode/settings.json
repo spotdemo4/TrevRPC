@@ -120,7 +120,7 @@
   "nix.serverSettings": {
     "nixd": {
       "nixpkgs": {
-        "expr": "(builtins.getFlake (builtins.toString ./.)).outputs.nixpkgs.${builtins.currentSystem}"
+        "expr": "(builtins.getFlake \"git+file://${builtins.toString ./.}\").outputs.nixpkgs.${builtins.currentSystem}"
       },
       "formatting": {
         "command": ["nixfmt"]
