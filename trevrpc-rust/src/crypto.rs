@@ -8,7 +8,10 @@
 //! | ------------------ | ---------------------------------------------- | --------------------------- |
 //! | `rind` (default)   | [rind](https://github.com/kixel-ai/rind)'s     | `X25519MLKEM768`            |
 //! | `aws-lc-rs`        | rustls's on aws-lc-rs; FIPS with rustls `fips` | `X25519MLKEM768`            |
-//! | `ring`             | rustls's on ring                               | `X25519`, no post-quantum   |
+//! | `ring`             | rustls's on ring                               | rustls's, no post-quantum   |
+//!
+//! rustls orders ring's groups `P-384` first since 0.23.48 and `X25519` first before. The other two
+//! offer `X25519` right after the hybrid group, when the provider has it (see [`provider`]).
 //!
 //! At least one is required. With several, which Cargo's feature unification can give, the first
 //! in the table wins. The provider is fixed at compile time and never taken from rustls's
@@ -67,23 +70,36 @@ fn selected() -> CryptoProvider {
     }
 }
 
-/// aws-lc-rs's provider, with the hybrid group first whatever rustls's features.
+/// aws-lc-rs's provider, with the hybrid group first and `X25519` second whatever rustls's
+/// version and features.
 #[cfg(all(feature = "aws-lc-rs", not(feature = "rind")))]
 fn selected() -> CryptoProvider {
+    use quinn::rustls::NamedGroup;
+
     let mut provider = quinn::rustls::crypto::aws_lc_rs::default_provider();
-    // rustls puts the hybrid group first only when some crate in the build enables its
-    // `prefer-post-quantum` feature. Reordering the provider's own groups, rather than listing
-    // them, keeps the set it chose: with rustls's `fips` feature, only the FIPS-approved ones,
-    // which leaves out X25519, so that the provider's `fips()` stays true.
-    provider
-        .kx_groups
-        .sort_by_key(|group| group.name() != quinn::rustls::NamedGroup::X25519MLKEM768);
+    // rustls 0.23.48 always puts the hybrid group first, and earlier releases only when some crate
+    // in the build enables its `prefer-post-quantum` feature. 0.23.48 also puts P-384 before
+    // X25519. A client sends key shares for the hybrid group and its X25519 component only, and a
+    // rustls server without the hybrid group picks the first group in the client's order that it
+    // has, so with P-384 second it would ask for a P-384 share with a HelloRetryRequest: another
+    // round trip. X25519 second, as rind orders them, saves it. Reordering the provider's own
+    // groups, rather than listing them, keeps the set it chose: with rustls's `fips` feature, only
+    // the FIPS-approved ones, which leaves out X25519, so that the provider's `fips()` stays true.
+    provider.kx_groups.sort_by_key(|group| match group.name() {
+        NamedGroup::X25519MLKEM768 => 0,
+        NamedGroup::X25519 => 1,
+        _ => 2,
+    });
     provider
 }
 
 /// ring's provider, as it comes.
 #[cfg(all(feature = "ring", not(any(feature = "rind", feature = "aws-lc-rs"))))]
 fn selected() -> CryptoProvider {
+    // rustls 0.23.48 deprecates ring's provider for having no post-quantum key exchange, which the
+    // `ring` feature documents. Not `expect`: an application that locks an earlier rustls would
+    // get an unfulfilled expectation.
+    #[allow(deprecated)]
     quinn::rustls::crypto::ring::default_provider()
 }
 
@@ -104,10 +120,12 @@ static SHA256: LazyLock<&'static dyn Hash> = LazyLock::new(|| {
 /// feature picks (see the [module documentation](self)).
 ///
 /// With `rind` and `aws-lc-rs`, it offers the hybrid post-quantum key exchange `X25519MLKEM768`
-/// first and falls back to `X25519`, `P-256` and `P-384` with peers that lack it, or to `P-384` and
-/// `P-256` only in a FIPS build of `aws-lc-rs`. A client that offers `X25519MLKEM768` alongside
-/// `X25519` also sends an `X25519` key share, so a server without the hybrid group picks `X25519`
-/// without another round trip.
+/// first and falls back to `X25519` and then `P-256` and `P-384` with peers that lack it (with
+/// `aws-lc-rs`, `P-256` and `P-384` in rustls's order: `P-384` first since rustls 0.23.48), or to
+/// `P-384` and `P-256` only in a FIPS build of `aws-lc-rs`. A client that offers `X25519MLKEM768`
+/// alongside `X25519` also sends an `X25519` key share, so a server without the hybrid group picks
+/// `X25519` without another round trip. With `ring`, it offers rustls's classical groups in
+/// rustls's order, `P-384` first since 0.23.48, and sends a key share for the first.
 ///
 /// # Panics
 ///
@@ -211,34 +229,63 @@ mod tests {
     }
 
     /// aws-lc-rs's default provider's groups, whichever they are (a FIPS build leaves out
-    /// `X25519`), with the hybrid group moved first and the rest in their order. Comparing with
-    /// the default provider keeps the provider's `fips()`, which needs every group approved, equal
-    /// to the default's; `TrevRPC`'s CI does not build rustls's `fips` feature, so it never sees the
-    /// groups differ.
+    /// `X25519`), with the hybrid group first, `X25519` second when the provider has it, and the
+    /// rest in their order. Comparing with the default provider keeps the provider's `fips()`,
+    /// which needs every group approved, equal to the default's; `TrevRPC`'s CI does not build
+    /// rustls's `fips` feature, so it never sees the groups differ.
     #[cfg(all(feature = "aws-lc-rs", not(feature = "rind")))]
     fn expected_groups() -> Vec<NamedGroup> {
         let default = names(&quinn::rustls::crypto::aws_lc_rs::default_provider());
         let mut groups = vec![NamedGroup::X25519MLKEM768];
+        if default.contains(&NamedGroup::X25519) {
+            groups.push(NamedGroup::X25519);
+        }
         groups.extend(
             default
                 .into_iter()
-                .filter(|name| *name != NamedGroup::X25519MLKEM768),
+                .filter(|name| *name != NamedGroup::X25519MLKEM768 && *name != NamedGroup::X25519),
         );
         groups
     }
 
+    #[cfg(any(feature = "rind", feature = "aws-lc-rs"))]
+    #[test]
+    fn offers_the_selected_providers_groups_in_order() {
+        assert_eq!(names(&provider()), expected_groups());
+    }
+
+    /// With aws-lc-rs and without rustls's `fips` feature, which CI builds, the hybrid group's
+    /// `X25519` component comes right after it, so a server without the hybrid group can pick the
+    /// share the client sent.
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "rind")))]
+    #[test]
+    fn offers_x25519_right_after_the_hybrid_group() {
+        if provider().fips() {
+            return;
+        }
+        assert_eq!(
+            names(&provider())[..2],
+            [NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+        );
+    }
+
+    /// ring's provider offers ring's three classical groups and no post-quantum one, in rustls's
+    /// order, which changed in 0.23.48.
     #[cfg(not(any(feature = "rind", feature = "aws-lc-rs")))]
-    fn expected_groups() -> Vec<NamedGroup> {
-        vec![
+    #[test]
+    fn offers_rings_classical_groups() {
+        let mut groups: Vec<u16> = names(&provider()).into_iter().map(u16::from).collect();
+        groups.sort_unstable();
+        let mut expected: Vec<u16> = [
             NamedGroup::X25519,
             NamedGroup::secp256r1,
             NamedGroup::secp384r1,
         ]
-    }
-
-    #[test]
-    fn offers_the_selected_providers_groups_in_order() {
-        assert_eq!(names(&provider()), expected_groups());
+        .into_iter()
+        .map(u16::from)
+        .collect();
+        expected.sort_unstable();
+        assert_eq!(groups, expected);
     }
 
     #[cfg(all(feature = "aws-lc-rs", not(feature = "rind")))]
