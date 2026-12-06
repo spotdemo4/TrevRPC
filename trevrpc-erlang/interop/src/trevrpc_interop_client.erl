@@ -468,8 +468,7 @@ droppable_echoes(Counts, Larges) ->
     ),
     Unexpected = [
         {abbreviate(Message), Index, N}
-     || {{Message, Index}, N} <- maps:to_list(Counts),
-        N > 1 orelse not is_map_key({Message, Index}, Sent)
+     || {Message, Index} := N <- Counts, N > 1 orelse not is_map_key({Message, Index}, Sent)
     ],
     Missing = [
         Key

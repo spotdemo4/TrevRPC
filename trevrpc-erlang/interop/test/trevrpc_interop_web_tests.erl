@@ -18,7 +18,7 @@ file_path_test_() ->
             ok = filelib:ensure_path(filename:join(Root, "sub")),
             Root
         end,
-        fun(Root) -> file:del_dir_r(Root) end, fun(Root) ->
+        fun file:del_dir_r/1, fun(Root) ->
             [
                 ?_assertEqual({ok, bin_join([Root, "index.html"])}, file_path(Root, <<"/">>)),
                 ?_assertEqual({ok, bin_join([Root, "page.js"])}, file_path(Root, <<"/page.js">>)),

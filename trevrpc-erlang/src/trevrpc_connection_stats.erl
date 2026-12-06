@@ -146,7 +146,7 @@ parse_tcp_info(Info, Stats) ->
         {bytes_lost, U64(208)},
         {packets_lost, U32(100)}
     ],
-    maps:merge(Stats, maps:from_list([{Key, Value} || {Key, {ok, Value}} <- Fields])).
+    maps:merge(Stats, #{Key => Value || {Key, {ok, Value}} <- Fields}).
 
 %% The native-endian unsigned integer of `Bits` bits at byte `Offset` of
 %% `Info`, if `Info` reaches that far.

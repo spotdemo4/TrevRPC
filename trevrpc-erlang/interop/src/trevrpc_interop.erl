@@ -256,12 +256,12 @@ routes() ->
     %% ValidatedEcho and ValidationBench answer as Echo does; the validator
     %% checks their requests first.
     Validated = #{unary => fun unary/2, client_stream => fun client_stream/1},
-    Bench = maps:merge(Validated, #{
+    Bench = Validated#{
         standard_unary => fun unary/2,
         standard_client_stream => fun client_stream/1,
         cel_unary => fun unary/2,
         cel_client_stream => fun client_stream/1
-    }),
+    },
     lists:foldl(fun maps:merge/2, #{}, [
         trevrpc_interop_v1_echo:routes(Echo),
         trevrpc_interop_v1_compressed_echo:routes(Compressed),

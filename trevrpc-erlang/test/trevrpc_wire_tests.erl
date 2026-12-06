@@ -660,7 +660,7 @@ metadata_valid_test() ->
     ?assertEqual(ok, trevrpc_metadata:validate(#{<<"a.b_c-9">> => <<0, 255>>})).
 
 metadata_limits_test() ->
-    Entries = maps:from_list([{integer_to_binary(N), <<>>} || N <- lists:seq(1, 65)]),
+    Entries = #{integer_to_binary(N) => <<>> || N <- lists:seq(1, 65)},
     ?assertEqual(
         {error, <<"metadata has 65 entries, maximum is 64">>}, trevrpc_metadata:validate(Entries)
     ),
@@ -672,7 +672,7 @@ metadata_limits_test() ->
         trevrpc_metadata:validate(#{<<"k">> => binary:copy(<<0>>, 8193)})
     ),
     %% Eight 8 KiB values with one-byte keys total 65544 bytes.
-    Big = maps:from_list([{<<C>>, binary:copy(<<0>>, 8192)} || C <- lists:seq($a, $h)]),
+    Big = #{<<C>> => binary:copy(<<0>>, 8192) || C <- lists:seq($a, $h)},
     ?assertEqual(
         {error, <<"metadata is 65544 bytes, maximum is 65536">>}, trevrpc_metadata:validate(Big)
     ).

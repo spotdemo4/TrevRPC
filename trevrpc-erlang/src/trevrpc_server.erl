@@ -1246,7 +1246,7 @@ shutdown(#state{counters = Counters, connections = Connections, name = Name} = S
 close_quic(Name, Deadline) ->
     case quic:get_server_connections(Name) of
         {ok, Conns} ->
-            Monitors = maps:from_list([{monitor(process, Conn), Conn} || Conn <- Conns]),
+            Monitors = #{monitor(process, Conn) => Conn || Conn <- Conns},
             _ = [quic:close(Conn, 0) || Conn <- Conns],
             Wait = min(Deadline, erlang:monotonic_time(millisecond) + ?QUIC_DRAIN_WAIT),
             Left = await_connections(Monitors, Wait),

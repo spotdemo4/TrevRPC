@@ -136,10 +136,10 @@ header_records(Application, Header) ->
         [] -> ok;
         Errors -> error({header_errors, Path, Errors})
     end,
-    maps:from_list([
-        {Name, [field_name(Field) || Field <- Fields]}
+    #{
+        Name => [field_name(Field) || Field <- Fields]
      || {attribute, _, record, {Name, Fields}} <- Forms
-    ]).
+    }.
 
 field_name({typed_record_field, Field, _Type}) -> field_name(Field);
 field_name({record_field, _, {atom, _, Name}}) -> Name;

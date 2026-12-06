@@ -154,13 +154,11 @@ files(#{files_to_generate := Names, files := Files, file_set := FileSet} = Reque
         {ok, Defs} ?= trevrpc_gen_messages:defs(FileSet),
         {ok, World} ?= world(Defs, [Name || #{name := Name} <- Files]),
         Descriptors = #{
-            descriptors => maps:from_list([{Name, File} || #{name := Name} = File <- Files]),
+            descriptors => #{Name => File || #{name := Name} = File <- Files},
             %% The descriptor set of each file to generate whose rules a
             %% protovalidate validator can read.
-            descriptor_sets => maps:from_list([
-                {Name, trevrpc_gen_descriptor:descriptor_set(Request, Name)}
-             || Name <- Names
-            ]),
+            descriptor_sets =>
+                #{Name => trevrpc_gen_descriptor:descriptor_set(Request, Name) || Name <- Names},
             %% Every message of the request, for the fields marked
             %% debug_redact, as trevrpc_gen_service:modes/2 takes them.
             descriptor_messages => Messages
@@ -180,20 +178,18 @@ generate([Name | Rest], Defs, World, Acc) ->
 %% and the names each file gives them in Gleam. gpb names a file by its base
 %% name, which `ProtoPaths`, the files' paths, give back.
 world(Defs, ProtoPaths) ->
-    Paths = maps:from_list([{trevrpc_gen_messages:gpb_name(P), P} || P <- ProtoPaths]),
-    Files = maps:from_list([
-        {Key, maps:get(unicode:characters_to_binary(Name), Paths)}
-     || {file, {Key, Name}} <- Defs
-    ]),
-    Packages = maps:from_list([
-        {Key, atom_to_binary(Package)}
-     || {{pkg_containment, Key}, Package} <- Defs
-    ]),
+    Paths = #{trevrpc_gen_messages:gpb_name(P) => P || P <- ProtoPaths},
+    Files =
+        #{
+            Key => maps:get(unicode:characters_to_binary(Name), Paths)
+         || {file, {Key, Name}} <- Defs
+        },
+    Packages = #{Key => atom_to_binary(Package) || {{pkg_containment, Key}, Package} <- Defs},
     Owners = maps:from_list(
         [{Name, Key} || {{Kind, Key}, Names} <- Defs, contains(Kind), Name <- Names]
     ),
-    Messages = maps:from_list([{Name, Fields} || {{msg, Name}, Fields} <- Defs]),
-    Enums = maps:from_list([{Name, Values} || {{enum, Name}, Values} <- Defs]),
+    Messages = #{Name => Fields || {{msg, Name}, Fields} <- Defs},
+    Enums = #{Name => Values || {{enum, Name}, Values} <- Defs},
     Base = #{
         files => Files,
         packages => Packages,
@@ -296,13 +292,10 @@ file_names(Key, #{owners := Owners, messages := Messages, enums := Enums} = Worl
                 messages => maps:from_list(MessageNames),
                 enums => maps:from_list(EnumNames),
                 oneofs => maps:from_list(Oneofs),
-                enum_constructors => maps:from_list(
-                    [{{Enum, Value}, C} || {Enum, Value, C} <- EnumConstructors]
-                ),
+                enum_constructors => #{{Enum, Value} => C || {Enum, Value, C} <- EnumConstructors},
                 unrecognized => maps:from_list(Unrecognized),
-                oneof_constructors => maps:from_list(
-                    [{{Oneof, Field}, C} || {Oneof, Field, C} <- OneofConstructors]
-                )
+                oneof_constructors =>
+                    #{{Oneof, Field} => C || {Oneof, Field, C} <- OneofConstructors}
             }}}
     end.
 

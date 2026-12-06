@@ -209,7 +209,7 @@ gpb_key(File, Defs) ->
 
 %% `Names` and the messages and enums they use, all the way down.
 needed(Names, Defs) ->
-    Types = maps:from_list([{Name, Fields} || {{Kind, Name}, Fields} <- Defs, type_kind(Kind)]),
+    Types = #{Name => Fields || {{Kind, Name}, Fields} <- Defs, type_kind(Kind)},
     needed(Names, Types, #{}).
 
 needed([], _Types, Seen) ->
@@ -245,7 +245,7 @@ refs(_Term) ->
 %% entries.
 keep(File, Needed, Defs) ->
     Key = gpb_key(File, Defs),
-    Types = maps:from_list([{Name, Kind} || {{Kind, Name}, _} <- Defs, type_kind(Kind)]),
+    Types = #{Name => Kind || {{Kind, Name}, _} <- Defs, type_kind(Kind)},
     Files = maps:from_list(
         [{Key, true}] ++
             [

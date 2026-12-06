@@ -87,7 +87,7 @@ frames_test_() ->
                 )
             }
         ]
-     || {Name, Frame} <- maps:to_list(frames())
+     || Name := Frame <- frames()
     ]).
 
 parameters_test_() ->
@@ -151,8 +151,7 @@ record_limits_test() ->
 invalid_test_() ->
     [
         {Name, ?_test(check_invalid(Name, Bin))}
-     || {Name, Bin} <- maps:to_list(vectors()),
-        binary:match(Name, <<"invalid.">>) =:= {0, 8}
+     || Name := Bin <- vectors(), binary:match(Name, <<"invalid.">>) =:= {0, 8}
     ].
 
 check_invalid(<<"invalid.frame_encoding.", _/binary>>, Bin) ->

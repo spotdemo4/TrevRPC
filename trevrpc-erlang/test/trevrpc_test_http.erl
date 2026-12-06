@@ -35,7 +35,7 @@ application(h1) -> h1.
 %% none from quic_h3 and erlang_h1 to an IP address, the address itself from
 %% erlang_h2.
 connect_started(h3, Port, Sni) ->
-    Quic = maps:from_list([{server_name, Name} || {server_name_indication, Name} <- Sni]),
+    Quic = #{server_name => Name || {server_name_indication, Name} <- Sni},
     {ok, Conn} = quic_h3:connect("127.0.0.1", Port, (h3_opts())#{quic_opts => Quic}),
     {quic_h3, Conn};
 connect_started(h2, Port, Sni) ->

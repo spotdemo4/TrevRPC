@@ -88,7 +88,7 @@ the request by full name, which the methods' compression looks into.
 """.
 -spec to_generate(request()) -> {[file()], #{binary() => message()}}.
 to_generate(#{files_to_generate := Names, files := Files}) ->
-    ByName = maps:from_list([{Name, File} || #{name := Name} = File <- Files]),
+    ByName = #{Name => File || #{name := Name} = File <- Files},
     Messages = maps:from_list([
         {Name, Message}
      || #{messages := Ms} <- Files, #{name := Name} = Message <- Ms
@@ -105,7 +105,7 @@ info, which only documentation needs, is left out.
 """.
 -spec descriptor_set(request(), binary()) -> {ok, binary()} | none.
 descriptor_set(#{files := Files}, Name) ->
-    ByName = maps:from_list([{FileName, File} || #{name := FileName} = File <- Files]),
+    ByName = #{FileName => File || #{name := FileName} = File <- Files},
     Closure = imports([Name], ByName, #{}),
     case is_map_key(?VALIDATE_PROTO, Closure) of
         true ->

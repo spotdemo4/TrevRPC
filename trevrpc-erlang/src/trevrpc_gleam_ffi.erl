@@ -855,7 +855,7 @@ format(Reason) ->
 
 %% Options set to `{some, Value}` added to `Map`.
 options(Map, Options) ->
-    maps:merge(Map, maps:from_list([{Key, Value} || {Key, {some, Value}} <- Options])).
+    maps:merge(Map, #{Key => Value || {Key, {some, Value}} <- Options}).
 
 map_option(none, _Fun) -> none;
 map_option({some, Value}, Fun) -> {some, Fun(Value)}.

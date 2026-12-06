@@ -136,14 +136,14 @@ payloads_encode_test_() ->
     Payloads = with_suffix(all_vectors(), <<"payload">>),
     [
         {Name, ?_assertEqual(hex(maps:get(Name, Payloads)), iolist_to_binary(encode(Kind, Value)))}
-     || {Name, {Kind, Value}} <- maps:to_list(logical())
+     || Name := {Kind, Value} <- logical()
     ].
 
 payloads_decode_test_() ->
     Payloads = with_suffix(all_vectors(), <<"payload">>),
     [
         {Name, ?_assertEqual({ok, full(Kind, Value)}, decode(Kind, hex(maps:get(Name, Payloads))))}
-     || {Name, {Kind, Value}} <- maps:to_list(logical())
+     || Name := {Kind, Value} <- logical()
     ].
 
 %% Every logical entry is covered: the fixture names no control message the
@@ -240,8 +240,7 @@ frames_test_() ->
     Frames = with_suffix(Vectors, <<"frame">>),
     lists:append([
         frame_cases(Name, hex(Payload), hex(maps:get(Name, Frames)))
-     || {Name, Payload} <- maps:to_list(Payloads),
-        maps:is_key(Name, Frames)
+     || Name := Payload <- Payloads, maps:is_key(Name, Frames)
     ]).
 
 frame_cases(Name, Payload, Frame) ->
@@ -283,7 +282,7 @@ streams_test_() ->
                  || Size <- lists:seq(1, byte_size(Bin))
                 ]
             end)}
-     || {Name, Stream} <- maps:to_list(Streams)
+     || Name := Stream <- Streams
     ].
 
 %% Every stream.* entry has its frames, and the other way round.
@@ -325,10 +324,7 @@ read_chunked(Bin, Size, Reader, Acc) ->
 datagrams_test_() ->
     Vectors = vectors("wire-golden-vectors.txt"),
     Flows = with_prefix(with_suffix(Vectors, <<"flow">>), <<"datagram.">>),
-    [
-        datagram_cases(Name, Vectors, binary_to_integer(Flow, 16))
-     || {Name, Flow} <- maps:to_list(Flows)
-    ].
+    [datagram_cases(Name, Vectors, binary_to_integer(Flow, 16)) || Name := Flow <- Flows].
 
 datagram_cases(Name, Vectors, Flow) ->
     Messages = split_messages(maps:get(<<Name/binary, ".messages">>, Vectors)),

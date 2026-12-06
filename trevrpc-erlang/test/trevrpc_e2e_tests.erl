@@ -1309,10 +1309,7 @@ checked_sets_test(Env) ->
     ),
     %% The limits apply to the merged map.
     Half = fun(Prefix) ->
-        maps:from_list([
-            {<<Prefix/binary, (integer_to_binary(I))/binary>>, <<>>}
-         || I <- lists:seq(1, 40)
-        ])
+        #{<<Prefix/binary, (integer_to_binary(I))/binary>> => <<>> || I <- lists:seq(1, 40)}
     end,
     ?assertMatch(
         [{status, #{code := invalid_argument, message := <<"metadata has 80 entries", _/binary>>}}],
