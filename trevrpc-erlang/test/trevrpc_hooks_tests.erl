@@ -19,7 +19,6 @@
 -define(STATS, <<"/test.Hooks/Stats">>).
 -define(UNKNOWN, <<"/test.Hooks/Unknown">>).
 -define(CRASH, <<"/test.Hooks/Crash">>).
--define(BIG, <<"/test.Hooks/Big">>).
 -define(PANIC, <<"/test.Hooks/Panic">>).
 -define(GARBAGE, <<"/test.Hooks/Garbage">>).
 -define(TRAP, <<"/test.Hooks/Trap">>).
@@ -81,12 +80,6 @@ routes() ->
                 timer:sleep(infinity),
                 {ok, <<>>}
             end
-        },
-        %% Answers with more than a client that does not read takes, so that
-        %% writing its end blocks.
-        ?BIG => #{
-            kind => client_streaming,
-            handler => fun(_Call) -> {ok, binary:copy(<<0>>, 1 bsl 21)} end
         },
         %% Hand their process to the test, then answer once it releases
         %% them: one with a single response, one with a single request.
@@ -824,22 +817,52 @@ closed_connection() ->
     end).
 
 %% A call that the end of the graceful shutdown stops while it writes its
-%% end, to a client that does not read it, reports the shutdown. The
-%% channel's small frames make its receive window 64 KiB, which the 2 MiB
-%% response overflows, so that the write waits for credit that never comes.
+%% end reports the shutdown, not the `ok` it gave in its finish request.
 stopped_writing() ->
-    Opts = #{
-        interceptors => [recorder(a)],
-        graceful_shutdown_timeout => 200,
-        channel => #{max_frame_size => 65536}
-    },
+    Opts = #{interceptors => [recorder(a)], graceful_shutdown_timeout => 200},
     with_server(Opts, fun(#{channel := Channel, server := Server}) ->
-        {ok, Call} = trevrpc_client:client_stream(Channel, ?BIG, #{timeout => 10000}),
-        ok = trevrpc_client:close_send(Call),
-        _ = intercepted(a),
-        ok = trevrpc_server:stop(Server),
-        ?assertMatch(#{status := #{code := unavailable}}, finished(a))
+        stop_while_writing(Channel, Server, fun() ->
+            _ = intercepted(a),
+            ?assertMatch(#{status := #{code := unavailable}}, finished(a))
+        end)
     end).
+
+%% Stops `Server` while a call to ?HOLD writes its end, and runs `Check`
+%% before the write can complete. A client that leaves the response unread
+%% cannot hold the write back: erlang_quic queues up to 16 MiB beyond the
+%% peer's window and returns at once. So the test suspends the server's
+%% QUIC connection before it releases the handler, and waits until the
+%% call's write is queued there. The call has asked to finish by then, so
+%% only the end of the grace period stops it. The connection resumes once
+%% `Check` returns, and the server's stop, which waits for the connection,
+%% completes.
+stop_while_writing(Channel, Server, Check) ->
+    Test = self(),
+    Opts = #{metadata => #{<<"x-test">> => term_to_binary(Test)}, timeout => 10000},
+    {ok, Call} = trevrpc_client:client_stream(Channel, ?HOLD, Opts),
+    ok = trevrpc_client:close_send(Call),
+    Handler =
+        receive
+            {holding, Pid} -> Pid
+        after 5000 -> error(not_holding)
+        end,
+    [Quic] = [Q || {quic, Q} <- tuple_to_list(sys:get_state(server_conn(Handler))), is_pid(Q)],
+    ok = sys:suspend(Quic),
+    try
+        Handler ! release,
+        queued(Quic, fun
+            ({'$gen_call', _, {send_data, _, _, true}}) -> true;
+            (_) -> false
+        end),
+        _ = spawn_link(fun() -> Test ! {stopped, trevrpc_server:stop(Server)} end),
+        Check()
+    after
+        sys:resume(Quic)
+    end,
+    receive
+        {stopped, Stopped} -> ok = Stopped
+    after 10000 -> error(not_stopped)
+    end.
 
 %%% Telemetry
 
@@ -1050,22 +1073,13 @@ telemetry_instant_deadline() ->
 %% the `ok` it gave in its finish request, which its client never got.
 telemetry_stopped_writing() ->
     with_events(fun() ->
-        Opts = #{
-            telemetry => true,
-            graceful_shutdown_timeout => 200,
-            channel => #{max_frame_size => 65536}
-        },
+        Opts = #{telemetry => true, graceful_shutdown_timeout => 200},
         with_server(Opts, fun(#{channel := Channel, server := Server}) ->
-            {ok, Call} = trevrpc_client:client_stream(Channel, ?BIG, #{timeout => 10000}),
-            ok = trevrpc_client:close_send(Call),
-            receive
-                {telemetry, start, _, _} = Started -> self() ! Started
-            after 5000 -> error(no_start)
-            end,
-            ok = trevrpc_server:stop(Server),
-            {_, _, _, Status} = events(),
-            ?assertMatch(#{code := unavailable}, Status),
-            no_more_events()
+            stop_while_writing(Channel, Server, fun() ->
+                {_, _, _, Status} = events(),
+                ?assertMatch(#{code := unavailable}, Status),
+                no_more_events()
+            end)
         end)
     end).
 
@@ -1116,13 +1130,7 @@ unsent(Call, Bytes) ->
             {holding, Pid} -> Pid
         after 5000 -> error(not_holding)
         end,
-    {links, Links} = process_info(Handler, links),
-    [Conn] = [
-        P
-     || P <- Links,
-        is_pid(P),
-        proc_lib:translate_initial_call(P) =:= {trevrpc_server_conn, init, 1}
-    ],
+    Conn = server_conn(Handler),
     ok = sys:suspend(Conn),
     Handler ! release,
     queued(Conn, fun
@@ -1141,6 +1149,17 @@ unsent(Call, Bytes) ->
     ?assertEqual(Bytes, maps:with([request_body_len, response_body_len], Stop)),
     #{status := Finished} = finished(a),
     ?assertMatch(Cancelled, maps:with([code, message], Finished)).
+
+%% The connection process of the call process `Handler`, which links them.
+server_conn(Handler) ->
+    {links, Links} = process_info(Handler, links),
+    [Conn] = [
+        P
+     || P <- Links,
+        is_pid(P),
+        proc_lib:translate_initial_call(P) =:= {trevrpc_server_conn, init, 1}
+    ],
+    Conn.
 
 %% Waits until the queue of `Pid`, which is suspended, holds a message that
 %% `Match` takes.
