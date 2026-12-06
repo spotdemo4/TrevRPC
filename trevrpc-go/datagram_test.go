@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -294,34 +295,52 @@ func TestDatagramMuxHoldsDatagramsThatOvertakeTheirRequest(t *testing.T) {
 	}
 }
 
+// TestDatagramMuxHeldDatagramsExpire runs on the fake clock of a synctest
+// bubble, so the datagram is seen held, and seen expired, at exact instants
+// however loaded the machine is.
 func TestDatagramMuxHeldDatagramsExpire(t *testing.T) {
-	conn := newFakeDatagramConn()
-	mux := newServerMux(conn)
-	defer mux.close()
-	mux.holdTime = 30 * time.Millisecond
-	anchor, err := mux.register(99, false, 1024, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer anchor.release()
+	synctest.Test(t, func(t *testing.T) {
+		conn := newFakeDatagramConn()
+		mux := newServerMux(conn)
+		defer mux.close()
+		const holdTime = 30 * time.Millisecond
+		mux.holdTime = holdTime
+		anchor, err := mux.register(99, false, 1024, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer anchor.release()
 
-	conn.deliver(5, "too late")
-	eventually(t, "the datagram to be held", func() bool { return mux.heldCount() == 1 })
-	eventually(t, "the datagram to expire", func() bool { return mux.heldCount() == 0 })
+		conn.deliver(5, "too late")
+		synctest.Wait()
+		if held := mux.heldCount(); held != 1 {
+			t.Fatalf("held = %d once the reader took the datagram, want 1", held)
+		}
+		time.Sleep(holdTime - time.Nanosecond)
+		synctest.Wait()
+		if held := mux.heldCount(); held != 1 {
+			t.Fatalf("held = %d just before the hold time ran out, want 1", held)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if held := mux.heldCount(); held != 0 {
+			t.Fatalf("held = %d once the hold time ran out, want 0", held)
+		}
 
-	flow, err := mux.register(5, true, 1024, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if message, ok := flow.sink.pop(); ok {
-		t.Fatalf("an expired datagram %q was claimed", message)
-	}
-	mux.mu.Lock()
-	timer := mux.holdTimer
-	mux.mu.Unlock()
-	if timer != nil {
-		t.Fatal("the hold timer outlived the held datagrams")
-	}
+		flow, err := mux.register(5, true, 1024, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if message, ok := flow.sink.pop(); ok {
+			t.Fatalf("an expired datagram %q was claimed", message)
+		}
+		mux.mu.Lock()
+		timer := mux.holdTimer
+		mux.mu.Unlock()
+		if timer != nil {
+			t.Fatal("the hold timer outlived the held datagrams")
+		}
+	})
 }
 
 func TestDatagramMuxHoldingAreaIsBounded(t *testing.T) {
