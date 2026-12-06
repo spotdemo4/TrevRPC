@@ -114,6 +114,16 @@ fn h3_stream(error: &h3::error::StreamError) -> TransportFailure {
             Status::cancelled(error.to_string()),
             Some(TransportFailureKind::PeerReset),
         ),
+        // h3-webtransport fails to open a stream on a session that has ended, which is what
+        // losing the connection is to a call over it.
+        h3::error::StreamError::StreamError { code, .. }
+            if *code == h3::error::Code::from(h3_webtransport::WT_SESSION_GONE) =>
+        {
+            TransportFailure::new(
+                transport_unavailable(error),
+                Some(TransportFailureKind::ConnectionLost),
+            )
+        }
         h3::error::StreamError::StreamError { .. }
         | h3::error::StreamError::HeaderTooBig { .. } => TransportFailure::new(
             Status::internal(error.to_string()),
@@ -184,4 +194,29 @@ fn io_status(error: &io::Error) -> Status {
 
 fn transport_unavailable(error: &dyn fmt::Display) -> Status {
     Status::unavailable(format!("transport unavailable: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TransportFailureKind, classify};
+    use crate::Code;
+
+    /// h3-webtransport refuses to open a stream on a session that has ended, which reads as a
+    /// lost connection.
+    #[tokio::test]
+    async fn opening_a_stream_on_an_ended_webtransport_session_is_a_lost_connection() {
+        let (_endpoints, server, client) = crate::test_io::webtransport_pair().await;
+        server.close(0, "done").await.expect("a close");
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), client.closed())
+            .await
+            .expect("the session to end");
+        assert_eq!(closed.expect("a clean close").reason, "done");
+
+        let Err(error) = client.open_bi(client.session_id()).await else {
+            panic!("a stream opened on an ended session");
+        };
+        let failure = classify(&error);
+        assert_eq!(failure.status.code(), Code::Unavailable);
+        assert_eq!(failure.kind, Some(TransportFailureKind::ConnectionLost));
+    }
 }

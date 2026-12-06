@@ -244,9 +244,9 @@ bytes = "1"
 futures-core = "0.3"
 futures-util = "0.3"
 h2 = "0.4"
-h3 = { package = "trev-h3", version = "0.3.2" }
-h3-quinn = { package = "trev-h3-quinn", version = "0.3.2", features = ["datagram"] }
-h3-webtransport = { package = "trev-h3-webtransport", version = "0.3.2" }
+h3 = { package = "trev-h3", version = "0.3.3" }
+h3-quinn = { package = "trev-h3-quinn", version = "0.3.3", features = ["datagram"] }
+h3-webtransport = { package = "trev-h3-webtransport", version = "0.3.3" }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -271,9 +271,7 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
   "pem",
 ] }
 # The "rind" crypto provider. Held at 0.23.3: rind ships API changes in patch releases, and 0.23.4
-# made default_provider() return the provider instead of a Result. web-transport-quinn 0.14.0, the
-# tests' WebTransport client, asks for any 0.23 but does not build with 0.23.4 either
-# (https://github.com/moq-dev/web-transport/issues/607).
+# made default_provider() return the provider instead of a Result.
 rind-rustls = { version = "=0.23.3", optional = true }
 # UDP sockets bound dual-stack, as quinn::Endpoint::client binds them, and TCP_NOTSENT_LOWAT on
 # TCP connections, which takes "all".
@@ -311,9 +309,6 @@ tokio = { version = "1.48.0", features = [
 ] }
 # The current span in tests of interceptor spans.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-# Test-only WebTransport client; the library itself ships no WebTransport or HTTP/3 client.
-url = "2"
-web-transport-quinn = "0.14.0"
 
 # ring's name on rind, for every crate in the workspace's builds that calls ring itself.
 [patch.crates-io]

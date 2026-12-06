@@ -252,8 +252,8 @@ async fn connect_qmux(server: &Serving) -> TestResult<QmuxTransport> {
 enum Wire {
     Quic(#[allow(dead_code)] quinn::Endpoint, quinn::Connection),
     WebTransport(
-        #[allow(dead_code)] web_transport_quinn::Client,
-        web_transport_quinn::Session,
+        #[allow(dead_code)] support::webtransport::Client,
+        support::webtransport::Session,
     ),
 }
 
@@ -285,11 +285,12 @@ impl Wire {
         })
     }
 
-    fn close(&self) {
+    async fn close(&self) -> TestResult {
         match self {
             Self::Quic(_, connection) => connection.close(0_u32.into(), b"done"),
-            Self::WebTransport(_, session) => session.close(0, b"done"),
+            Self::WebTransport(_, session) => session.close(0, "done").await?,
         }
+        Ok(())
     }
 }
 
@@ -339,7 +340,7 @@ async fn write_message_stream(send: &mut WireSend, flow: u64, message: &[u8]) ->
         trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
     )?);
     support::write_raw(send, &bytes).await?;
-    send.finish()?;
+    send.finish().await?;
     Ok(())
 }
 
@@ -412,7 +413,7 @@ async fn a_droppable_server_sends_each_response_on_a_stream_of_its_own(
     let wire = connect_wire(&server, webtransport).await?;
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(PUSH, 1)).await?;
-    send.finish()?;
+    send.finish().await?;
 
     let mut messages = Vec::new();
     for _ in 0..5 {
@@ -441,7 +442,7 @@ async fn a_droppable_server_sends_each_response_on_a_stream_of_its_own(
     ensure_eq!(call.stream_count, Some(5));
     ensure_eq!(call.status.code(), trevrpc::Code::Ok);
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -464,7 +465,7 @@ async fn a_client_that_asks_for_no_message_streams_gets_none() -> TestResult {
     let (mut send, mut recv) = wire.open_bi().await?;
     let request = droppable_request(PUSH, 1).with_message_streams(false);
     support::write_request(&mut send, &request).await?;
-    send.finish()?;
+    send.finish().await?;
 
     let call = read_call_stream(&mut recv).await?;
     ensure_eq!(call.stream_count, None);
@@ -484,7 +485,7 @@ async fn a_client_that_asks_for_no_message_streams_gets_none() -> TestResult {
     // All five messages arrived on the call's stream, and each message is sent exactly once, so
     // none went on a message stream; the count a server writes for message streams is absent too.
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -515,7 +516,7 @@ async fn a_droppable_client_sends_on_streams_once_the_server_accepted_them(
     let mut count = Vec::new();
     trevrpc::framing::put_stream_count_frame(&mut count, 4)?;
     support::write_raw(&mut send, &count).await?;
-    send.finish()?;
+    send.finish().await?;
 
     let call = read_call_stream(&mut recv).await?;
     ensure_eq!(
@@ -544,7 +545,7 @@ async fn a_droppable_client_sends_on_streams_once_the_server_accepted_them(
     ensure_eq!(echoed, expected);
     ensure_eq!(call.stream_count, Some(5));
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -572,7 +573,7 @@ async fn the_end_of_the_requests_waits_for_the_streams_its_count_announces() -> 
     let mut count = Vec::new();
     trevrpc::framing::put_stream_count_frame(&mut count, 2)?;
     support::write_raw(&mut send, &count).await?;
-    send.finish()?;
+    send.finish().await?;
 
     // The first stream arrives once the server has read the count and the FIN on the call's
     // stream, and the second only once the handler has the first one: the requests have ended
@@ -594,7 +595,7 @@ async fn the_end_of_the_requests_waits_for_the_streams_its_count_announces() -> 
     ensure_eq!(trailer(call.status.metadata(), "received")?, 2);
     ensure_eq!(trailer(call.status.metadata(), "streams")?, 2);
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -608,7 +609,7 @@ async fn a_stream_after_the_end_of_its_direction_is_stopped() -> TestResult {
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
     read_answer(&mut recv).await?;
     // No streams were sent, so no count: the requests end at once.
-    send.finish()?;
+    send.finish().await?;
     let call = read_call_stream(&mut recv).await?;
     ensure_eq!(call.status.code(), trevrpc::Code::Ok);
 
@@ -626,7 +627,7 @@ async fn a_stream_after_the_end_of_its_direction_is_stopped() -> TestResult {
         "{written:?}"
     );
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -668,7 +669,7 @@ async fn streams_that_belong_to_no_call_are_stopped_and_the_call_goes_on() -> Te
 
     // The call is unharmed.
     support::write_message(&mut send, b"still here").await?;
-    send.finish()?;
+    send.finish().await?;
     let call = read_call_stream(&mut recv).await?;
     ensure_eq!(
         call.status.code(),
@@ -678,7 +679,7 @@ async fn streams_that_belong_to_no_call_are_stopped_and_the_call_goes_on() -> Te
     );
     ensure_eq!(trailer(call.status.metadata(), "received")?, 1);
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -702,7 +703,7 @@ async fn a_malformed_request_stream_fails_the_call_with_invalid_argument() -> Te
         )?);
     }
     support::write_raw(&mut stream, &bytes).await?;
-    stream.finish()?;
+    stream.finish().await?;
 
     let call = read_call_stream(&mut recv).await?;
     ensure_eq!(
@@ -712,7 +713,7 @@ async fn a_malformed_request_stream_fails_the_call_with_invalid_argument() -> Te
         call.status.message()
     );
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -740,7 +741,7 @@ async fn request_streams_share_the_calls_message_limit() -> TestResult {
         call.status.message()
     );
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -764,7 +765,7 @@ async fn a_stream_that_fails_after_the_request_fin_fails_the_call(
     let mut count = Vec::new();
     trevrpc::framing::put_stream_count_frame(&mut count, 2)?;
     support::write_raw(&mut send, &count).await?;
-    send.finish()?;
+    send.finish().await?;
 
     // The streams come once the server has read the count and the FIN on the call's stream, the
     // bad one once the handler has the good one: the requests have ended and the call waits.
@@ -774,12 +775,12 @@ async fn a_stream_that_fails_after_the_request_fin_fails_the_call(
     within!(TEST_TIMEOUT, signals.first_request.notified())?;
     let mut bad = wire.open_uni().await?;
     support::write_raw(&mut bad, &second).await?;
-    bad.finish()?;
+    bad.finish().await?;
 
     let call = read_call_stream(&mut recv).await?;
     ensure_eq!(call.status.code(), code, "{}", call.status.message());
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -836,7 +837,7 @@ async fn sixteen_concurrent_large_streams_complete_on_a_small_window() -> TestRe
     let mut count = Vec::new();
     trevrpc::framing::put_stream_count_frame(&mut count, 16)?;
     support::write_raw(&mut send, &count).await?;
-    send.finish()?;
+    send.finish().await?;
 
     let Wire::Quic(_, connection) = &wire else {
         return Err("a native connection".into());
@@ -910,7 +911,7 @@ async fn sixteen_concurrent_large_streams_complete_on_a_small_window() -> TestRe
     );
     ensure_eq!(trailer(call.status.metadata(), "received")?, 16);
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -930,7 +931,7 @@ async fn superseding_responses_resets_the_unfinished_streams_and_leaves_them_out
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(PUSH_AND_SUPERSEDE, 1)).await?;
-    send.finish()?;
+    send.finish().await?;
 
     // The first stream is the big response; nothing reads it until it has been reset. It is half
     // written as soon as it has arrived, so that is when the handler gives up on it.
@@ -953,7 +954,7 @@ async fn superseding_responses_resets_the_unfinished_streams_and_leaves_them_out
     // Only the stream that finished is counted.
     ensure_eq!(call.stream_count, Some(1));
 
-    wire.close();
+    wire.close().await?;
     server.stop(TEST_TIMEOUT).await
 }
 

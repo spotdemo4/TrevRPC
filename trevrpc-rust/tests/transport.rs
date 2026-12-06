@@ -297,7 +297,7 @@ async fn webtransport_calls_see_webtransport() -> TestResult {
         TransportKind::WebTransport,
     )
     .await?;
-    session.close(0, b"done");
+    session.close(0, "done").await?;
     server.stop(TEST_TIMEOUT).await
 }
 
@@ -503,12 +503,12 @@ async fn an_unreadable_request_over_webtransport_is_reported_with_its_transport(
     let (_client, session) = support::connect_webtransport(&server).await?;
     let (mut send, mut recv) = session.open_bi().await?;
     send.write_all(&MALFORMED_REQUEST).await?;
-    send.finish()?;
+    send.finish().await?;
     let response = within!(TEST_TIMEOUT, recv.read_all())??;
     ensure!(!response.is_empty(), "the server sent no STATUS");
     recorder
         .ensure_unreadable_request_reported_over(TransportKind::WebTransport)
         .await?;
-    session.close(0, b"done");
+    session.close(0, "done").await?;
     server.stop(TEST_TIMEOUT).await
 }

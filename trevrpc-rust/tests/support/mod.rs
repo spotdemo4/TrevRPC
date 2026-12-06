@@ -11,6 +11,7 @@ mod serving;
 mod wire;
 #[macro_use]
 mod within;
+pub mod webtransport;
 
 pub use ensure::AssertionFailed;
 pub use serving::{Serving, client_tls, self_signed, self_signed_key, serve, serve_with};
@@ -60,13 +61,13 @@ impl RawSend for quinn::SendStream {
     }
 }
 
-impl RawRecv for web_transport_quinn::RecvStream {
+impl RawRecv for webtransport::RecvStream {
     async fn read_some(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
         self.read(buf).await.map_err(Error::transport)
     }
 }
 
-impl RawSend for web_transport_quinn::SendStream {
+impl RawSend for webtransport::SendStream {
     async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         Self::write_all(self, bytes).await.map_err(Error::transport)
     }
@@ -329,25 +330,25 @@ pub async fn write_grease<S: RawSend>(send: &mut S, payload: &[u8]) -> Result<()
 /// A test-only `WebTransport` client transport over one established session.
 #[derive(Clone)]
 pub struct WebTransportRpc {
-    session: web_transport_quinn::Session,
+    session: webtransport::Session,
 }
 
 impl WebTransportRpc {
-    pub const fn new(session: web_transport_quinn::Session) -> Self {
+    pub const fn new(session: webtransport::Session) -> Self {
         Self { session }
     }
 }
 
 /// Resets a send stream when dropped before it finished cleanly.
 struct ResetOnDrop {
-    stream: web_transport_quinn::SendStream,
+    stream: webtransport::SendStream,
     finished: bool,
 }
 
 impl Drop for ResetOnDrop {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.stream.reset(CANCELLED_STREAM_CODE);
+            self.stream.reset(CANCELLED_STREAM_CODE);
         }
     }
 }
@@ -384,7 +385,7 @@ impl StreamingRpcTransport for WebTransportRpc {
             while let Some(body) = request_body.next().await.transpose()? {
                 write_message(send, &body).await?;
             }
-            send.finish().map_err(Error::transport)?;
+            send.finish().await.map_err(Error::transport)?;
             // Finished cleanly: nothing left to reset.
             guard.finished = true;
             Ok::<_, Error>(())
@@ -432,7 +433,7 @@ impl StreamingRpcTransport for WebTransportRpc {
 }
 
 struct ResponseState {
-    recv: Option<web_transport_quinn::RecvStream>,
+    recv: Option<webtransport::RecvStream>,
     upload: Option<JoinHandle<Result<()>>>,
     complete: bool,
 }
@@ -455,7 +456,7 @@ impl Drop for ResponseState {
         if !self.complete
             && let Some(recv) = &mut self.recv
         {
-            let _ = recv.stop(CANCELLED_STREAM_CODE);
+            recv.stop(CANCELLED_STREAM_CODE);
         }
     }
 }
@@ -464,12 +465,11 @@ impl Drop for ResponseState {
 /// certificate. The client must outlive the session.
 pub async fn connect_webtransport(
     server: &Serving,
-) -> TestResult<(web_transport_quinn::Client, web_transport_quinn::Session)> {
-    let client = web_transport_quinn::ClientBuilder::new()
-        .with_server_certificates(vec![server.cert.clone()])?;
-    let url: url::Url = format!("https://127.0.0.1:{}/trevrpc", server.udp.port()).parse()?;
+) -> TestResult<(webtransport::Client, webtransport::Session)> {
+    let client = webtransport::Client::new(&server.cert)?;
+    let uri = format!("https://127.0.0.1:{}/trevrpc", server.udp.port()).parse()?;
     let session = client
-        .connect(web_transport_quinn::proto::ConnectRequest::new(url))
+        .connect(webtransport::ConnectRequest::new(uri))
         .await?;
     Ok((client, session))
 }

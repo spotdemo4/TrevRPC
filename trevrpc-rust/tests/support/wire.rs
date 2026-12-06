@@ -62,17 +62,18 @@ macro_rules! over_each_wire {
 }
 
 /// The send side of a raw stream over native QUIC or `WebTransport`.
+#[allow(clippy::large_enum_variant, reason = "a test holds a few")]
 pub enum WireSend {
     Quic(quinn::SendStream),
-    WebTransport(web_transport_quinn::SendStream),
+    WebTransport(super::webtransport::SendStream),
 }
 
 impl WireSend {
     /// Ends the stream cleanly.
-    pub fn finish(&mut self) -> Result<()> {
+    pub async fn finish(&mut self) -> Result<()> {
         match self {
             Self::Quic(send) => send.finish().map_err(Error::transport),
-            Self::WebTransport(send) => send.finish().map_err(Error::transport),
+            Self::WebTransport(send) => send.finish().await.map_err(Error::transport),
         }
     }
 
@@ -80,7 +81,10 @@ impl WireSend {
     pub fn reset(&mut self, code: u32) -> Result<()> {
         match self {
             Self::Quic(send) => send.reset(code.into()).map_err(Error::transport),
-            Self::WebTransport(send) => send.reset(code).map_err(Error::transport),
+            Self::WebTransport(send) => {
+                send.reset(code);
+                Ok(())
+            }
         }
     }
 }
@@ -97,7 +101,7 @@ impl RawSend for WireSend {
 /// The receive side of a raw stream over native QUIC or `WebTransport`.
 pub enum WireRecv {
     Quic(quinn::RecvStream),
-    WebTransport(web_transport_quinn::RecvStream),
+    WebTransport(super::webtransport::RecvStream),
 }
 
 impl RawRecv for WireRecv {

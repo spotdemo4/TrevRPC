@@ -214,7 +214,7 @@ async fn webtransport_calls_read_the_stats_of_their_connection() -> TestResult {
     let (_client, session) = support::connect_webtransport(&server).await?;
     call_twice(support::WebTransportRpc::new(session.clone())).await?;
     ensure_stats(&recorder.take(), TransportKind::WebTransport)?;
-    session.close(0, b"done");
+    session.close(0, "done").await?;
     server.stop(TEST_TIMEOUT).await
 }
 

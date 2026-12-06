@@ -211,3 +211,61 @@ pub async fn quic_pair() -> (
     let server_connection = accepted.await.expect("the accept task");
     (client, server, connection, server_connection)
 }
+
+/// The server side of a `WebTransport` session over h3-quinn.
+pub type ServerSession = h3_webtransport::server::WebTransportSession<h3_quinn::Connection, Bytes>;
+
+/// The client side of a `WebTransport` session over h3-quinn.
+pub type ClientSession = h3_webtransport::client::WebTransportSession<h3_quinn::Connection, Bytes>;
+
+/// A `WebTransport` session between an h3-webtransport client and server on loopback, and the
+/// endpoints that keep its connection open.
+pub async fn webtransport_pair() -> (
+    (quinn::Endpoint, quinn::Endpoint),
+    ServerSession,
+    ClientSession,
+) {
+    use h3_webtransport::client::Connected;
+    use h3_webtransport::server::Accepted;
+
+    let (client, server, connection, server_connection) = quic_pair().await;
+    let serving = tokio::spawn(async move {
+        let mut builder = h3::server::builder();
+        builder
+            .enable_extended_connect(true)
+            .enable_datagram(true)
+            .enable_webtransport(true);
+        let mut h3 = builder
+            .build(h3_quinn::Connection::new(server_connection))
+            .await
+            .expect("an HTTP/3 connection");
+        let (request, stream) = h3
+            .accept()
+            .await
+            .expect("a CONNECT")
+            .expect("a CONNECT")
+            .resolve_request()
+            .await
+            .expect("its headers");
+        let Ok(Accepted::Session(session)) =
+            ServerSession::accept(request, stream, h3, http::HeaderMap::new()).await
+        else {
+            panic!("expected a WebTransport session");
+        };
+        session
+    });
+    let (h3, send_request) = h3::client::builder()
+        .enable_webtransport(true)
+        .enable_datagram(true)
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(connection))
+        .await
+        .expect("an HTTP/3 client");
+    let uri = http::Uri::from_static("https://localhost/trevrpc");
+    let Ok(Connected::Session(client_session)) =
+        ClientSession::connect(h3, send_request, uri, http::HeaderMap::new()).await
+    else {
+        panic!("expected a WebTransport session");
+    };
+    let server_session = serving.await.expect("the server task");
+    ((client, server), server_session, client_session)
+}

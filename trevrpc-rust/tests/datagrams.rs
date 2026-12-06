@@ -762,7 +762,7 @@ async fn webtransport_carries_unreliable_messages_in_session_datagrams_both_ways
     }
     // Wait until the server has them, then end the request.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    send.finish()?;
+    send.finish().await?;
 
     let mut status = None;
     while status.is_none() {
@@ -794,6 +794,6 @@ async fn webtransport_carries_unreliable_messages_in_session_datagrams_both_ways
     let expected: Vec<Vec<u8>> = (0..10_u8).map(|index| vec![b'a' + index]).collect();
     ensure_delivered_at_most_once(&expected, &echoed)?;
 
-    session.close(0, b"done");
+    session.close(0, "done").await?;
     server.stop(TEST_TIMEOUT).await
 }

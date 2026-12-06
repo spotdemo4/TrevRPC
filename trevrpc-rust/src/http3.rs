@@ -915,7 +915,8 @@ mod priority_tests {
     use std::sync::Arc;
 
     use h3::quic::{BidiStream as _, SendStream as _};
-    use h3_webtransport::server::{Accepted, AcceptedBi, WebTransportSession};
+    use h3_webtransport::server::AcceptedBi;
+    use tokio::io::AsyncWriteExt as _;
 
     use super::{H3Sink, WebTransportSink};
     use crate::Priority;
@@ -987,60 +988,17 @@ mod priority_tests {
     /// given.
     #[tokio::test]
     async fn a_webtransport_rpc_response_takes_the_mapped_priority() {
-        let (endpoint, cert) = crate::test_io::quic_server(&[b"h3"]);
-        let addr = endpoint.local_addr().expect("the server's address");
-        let serving = tokio::spawn(async move {
-            let connection = endpoint
-                .accept()
-                .await
-                .expect("a connection")
-                .await
-                .expect("a handshake");
-            let mut builder = h3::server::builder();
-            builder
-                .enable_extended_connect(true)
-                .enable_datagram(true)
-                .enable_webtransport(true);
-            let mut h3 = builder
-                .build(h3_quinn::Connection::new(connection))
-                .await
-                .expect("an HTTP/3 connection");
-            let (request, stream) = h3
-                .accept()
-                .await
-                .expect("a CONNECT")
-                .expect("a CONNECT")
-                .resolve_request()
-                .await
-                .expect("its headers");
-            let Ok(Accepted::Session(session)) =
-                WebTransportSession::accept(request, stream, h3, http::HeaderMap::new()).await
-            else {
-                panic!("expected a WebTransport session");
-            };
-            let resolver = session
-                .accept_bi()
-                .await
-                .expect("a stream")
-                .expect("a stream");
-            let Ok(AcceptedBi::BidiStream(_, stream)) = resolver.resolve().await else {
-                panic!("expected a WebTransport stream");
-            };
-            (endpoint, session, stream)
-        });
-        let client = web_transport_quinn::ClientBuilder::new()
-            .with_server_certificates(vec![cert])
-            .expect("a WebTransport client");
-        let url: url::Url = format!("https://127.0.0.1:{}/trevrpc", addr.port())
-            .parse()
-            .expect("a URL");
-        let session = client
-            .connect(web_transport_quinn::proto::ConnectRequest::new(url))
-            .await
-            .expect("a session");
-        let (mut send, _recv) = session.open_bi().await.expect("a stream");
+        let (_endpoints, session, client) = crate::test_io::webtransport_pair().await;
+        let mut send = client.open_bi(client.session_id()).await.expect("a stream");
         send.write_all(b"x").await.expect("a write");
-        let (_endpoint, _session, stream) = serving.await.expect("the server task");
+        let resolver = session
+            .accept_bi()
+            .await
+            .expect("a stream")
+            .expect("a stream");
+        let Ok(AcceptedBi::BidiStream(_, stream)) = resolver.resolve().await else {
+            panic!("expected a WebTransport stream");
+        };
 
         let (send, _recv) = stream.split();
         let mut sink = WebTransportSink(send, Arc::new(PriorityOrder::default()));

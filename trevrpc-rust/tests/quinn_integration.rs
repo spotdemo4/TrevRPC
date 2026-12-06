@@ -986,7 +986,7 @@ async fn request_reset_cancels_handler_that_is_not_reading_the_body(wire: Wire) 
 /// Calls `SayHello` on a new stream of `session`, offering or referring to connection metadata
 /// set 1, and returns the set its HEADERS confirmed (zero for none) and its status.
 async fn say_hello_with_connection_metadata(
-    session: &web_transport_quinn::Session,
+    session: &support::webtransport::Session,
     offered: Option<trevrpc::Metadata>,
 ) -> TestResult<(u32, Status)> {
     let (mut send, mut recv) = session.open_bi().await?;
@@ -1006,7 +1006,7 @@ async fn say_hello_with_connection_metadata(
         .encode_to_vec(),
     )
     .await?;
-    send.finish()?;
+    send.finish().await?;
     let mut confirmed = 0;
     loop {
         let frame = within!(
@@ -1121,10 +1121,10 @@ async fn direct_http3_rejects_webtransport_connect_without_disabling_post() -> T
 
     let client = make_webtransport_client(&server)?;
     let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
     assert_webtransport_connect_rejected(
         expect_webtransport_connect_error(&client, request).await?,
-        web_transport_quinn::http::StatusCode::FORBIDDEN,
+        http::StatusCode::FORBIDDEN,
     )?;
 
     server.shutdown().await
@@ -1154,7 +1154,7 @@ async fn webtransport_is_opt_in_while_http3_post_works() -> TestResult {
 
     let client = make_webtransport_client(&server)?;
     let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
     // The server does not advertise WebTransport, so the session cannot be established.
     expect_webtransport_connect_error(&client, request).await?;
 
@@ -1314,7 +1314,8 @@ async fn h3_shutdown_is_bounded_with_active_http3_and_webtransport_rpcs() -> Tes
     );
 
     within!(TEST_TIMEOUT, server.shutdown()).expect("h3 shutdown should be bounded")?;
-    within!(TEST_TIMEOUT, session.closed())
+    // How it closed does not matter, only that it did.
+    let _ = within!(TEST_TIMEOUT, session.closed())
         .expect("WebTransport session should close during shutdown");
     within!(TEST_TIMEOUT, http3_connection.closed())
         .expect("HTTP/3 connection should close during shutdown");
@@ -1516,12 +1517,11 @@ async fn http3_stop_sending_reports_peer_reset_to_request_context() -> TestResul
 async fn webtransport_rejects_unexpected_path() -> TestResult {
     let server = spawn_greeter_server(|_| {})?;
     let client = make_webtransport_client(&server)?;
-    let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/wrong")?);
+    let request = support::webtransport::ConnectRequest::new(webtransport_url(&server, "/wrong")?);
 
     let error = expect_webtransport_connect_error(&client, request).await?;
 
-    assert_webtransport_connect_rejected(error, web_transport_quinn::http::StatusCode::NOT_FOUND)?;
+    assert_webtransport_connect_rejected(error, http::StatusCode::NOT_FOUND)?;
     server.shutdown().await
 }
 
@@ -1542,7 +1542,7 @@ async fn webtransport_and_http3_calls_carry_their_priority() -> TestResult {
     })?;
     let client = make_webtransport_client(&server)?;
     let session = client
-        .connect(web_transport_quinn::proto::ConnectRequest::new(
+        .connect(support::webtransport::ConnectRequest::new(
             webtransport_url(&server, "/trevrpc")?,
         ))
         .await?;
@@ -1586,12 +1586,12 @@ async fn say_hello_over_webtransport_offering(
     })?;
     let client = make_webtransport_client(&server)?;
     let mut request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
     for protocol in protocols {
-        request = request.with_protocol(*protocol);
+        request = request.with_protocol(protocol);
     }
     let session = client.connect(request).await?;
-    ensure_eq!(session.protocol(), selected);
+    ensure_eq!(session.protocol().as_deref(), selected);
     let greeter_client =
         greeter::GreeterClient::new(support::WebTransportRpc::new(session.clone()));
 
@@ -1612,15 +1612,12 @@ async fn webtransport_rejects_an_offer_without_trevrpc_1() -> TestResult {
     let server = spawn_greeter_server(|_| {})?;
     let client = make_webtransport_client(&server)?;
     let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
             .with_protocol("trevrpc-2");
 
     let error = expect_webtransport_connect_error(&client, request).await?;
 
-    assert_webtransport_connect_rejected(
-        error,
-        web_transport_quinn::http::StatusCode::BAD_REQUEST,
-    )?;
+    assert_webtransport_connect_rejected(error, http::StatusCode::BAD_REQUEST)?;
     server.shutdown().await
 }
 
@@ -1629,16 +1626,13 @@ async fn webtransport_rejects_a_list_of_offers_without_trevrpc_1() -> TestResult
     let server = spawn_greeter_server(|_| {})?;
     let client = make_webtransport_client(&server)?;
     let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
             .with_protocol("trevrpc-2")
             .with_protocol("other");
 
     let error = expect_webtransport_connect_error(&client, request).await?;
 
-    assert_webtransport_connect_rejected(
-        error,
-        web_transport_quinn::http::StatusCode::BAD_REQUEST,
-    )?;
+    assert_webtransport_connect_rejected(error, http::StatusCode::BAD_REQUEST)?;
     server.shutdown().await
 }
 
@@ -1662,15 +1656,15 @@ async fn webtransport_rejects_browser_origin_without_allowlist() -> TestResult {
     let server = spawn_greeter_server(|_| {})?;
     let client = make_webtransport_client(&server)?;
     let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
             .with_header(
-                web_transport_quinn::http::header::ORIGIN,
-                web_transport_quinn::http::HeaderValue::from_static("https://example.invalid"),
+                http::header::ORIGIN,
+                http::HeaderValue::from_static("https://example.invalid"),
             );
 
     let error = expect_webtransport_connect_error(&client, request).await?;
 
-    assert_webtransport_connect_rejected(error, web_transport_quinn::http::StatusCode::FORBIDDEN)?;
+    assert_webtransport_connect_rejected(error, http::StatusCode::FORBIDDEN)?;
     server.shutdown().await
 }
 
@@ -1687,10 +1681,10 @@ async fn webtransport_allows_configured_browser_origin() -> TestResult {
     })?;
     let client = make_webtransport_client(&server)?;
     let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
             .with_header(
-                web_transport_quinn::http::header::ORIGIN,
-                web_transport_quinn::http::HeaderValue::from_static("https://example.invalid"),
+                http::header::ORIGIN,
+                http::HeaderValue::from_static("https://example.invalid"),
             );
     let session = client.connect(request).await?;
     let transport = support::WebTransportRpc::new(session.clone());
@@ -1717,18 +1711,17 @@ async fn webtransport_admission_receives_generic_request_headers() -> TestResult
         server.set_authorizer(MetadataValueAuthorizer::bearer(AUTH_TOKEN));
     })?;
     let client = make_webtransport_client(&server)?;
-    let denied =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
+    let denied = support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
     assert_webtransport_connect_rejected(
         expect_webtransport_connect_error(&client, denied).await?,
-        web_transport_quinn::http::StatusCode::FORBIDDEN,
+        http::StatusCode::FORBIDDEN,
     )?;
 
     let allowed =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
             .with_header(
-                web_transport_quinn::http::HeaderName::from_static("x-trevrpc-admission"),
-                web_transport_quinn::http::HeaderValue::from_static("allowed"),
+                http::HeaderName::from_static("x-trevrpc-admission"),
+                http::HeaderValue::from_static("allowed"),
             );
     let session = client.connect(allowed).await?;
     let rpc = greeter::GreeterClient::new(support::WebTransportRpc::new(session.clone()));
@@ -1756,11 +1749,11 @@ async fn webtransport_rejects_unexpected_authority_when_allowlist_is_set() -> Te
     })?;
     let client = make_webtransport_client(&server)?;
     let request =
-        web_transport_quinn::proto::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
+        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
 
     let error = expect_webtransport_connect_error(&client, request).await?;
 
-    assert_webtransport_connect_rejected(error, web_transport_quinn::http::StatusCode::FORBIDDEN)?;
+    assert_webtransport_connect_rejected(error, http::StatusCode::FORBIDDEN)?;
     server.shutdown().await
 }
 
@@ -1940,7 +1933,7 @@ async fn webtransport_stream_concurrency_limit_returns_unavailable() -> TestResu
         .encode_to_vec(),
     )
     .await?;
-    send.finish()?;
+    send.finish().await?;
     let status = read_raw_status(&mut recv).await?;
     ensure_eq!(status.code(), Code::Unavailable);
 
@@ -1960,7 +1953,7 @@ async fn webtransport_stream_concurrency_limit_returns_unavailable() -> TestResu
         .encode_to_vec(),
     )
     .await?;
-    send.finish()?;
+    send.finish().await?;
     let status = support::read_lone_status(&mut recv).await?;
     ensure_eq!(status.code(), Code::Unavailable);
 
@@ -2255,7 +2248,7 @@ async fn webtransport_request_reset_is_contained() -> TestResult {
     expect_probe_ready(&mut recv).await?;
 
     // Contain the reset to this RPC and preserve the session.
-    send.reset(1)?;
+    send.reset(1);
     let reply = greeter_client
         .say_hello(&greeter::HelloRequest {
             name: "after cancellation".to_owned(),
@@ -2283,7 +2276,7 @@ async fn webtransport_stop_sending_reports_peer_reset_to_request_context() -> Te
     support::write_request_and_message(&mut send, &request, &[]).await?;
     expect_probe_ready(&mut recv).await?;
 
-    recv.stop(1)?;
+    recv.stop(1);
 
     let source = within!(TEST_TIMEOUT, source_rx.recv())?
         .expect("WebTransport probe should report a cancellation source");
@@ -2308,13 +2301,9 @@ async fn webtransport_shutdown_closes_the_session() -> TestResult {
     ensure_eq!(reply.message, "hello, before shutdown");
 
     within!(TEST_TIMEOUT, server.shutdown())??;
-    let error = within!(TEST_TIMEOUT, session.closed())?;
-    let web_transport_quinn::SessionError::WebTransportError(
-        web_transport_quinn::WebTransportError::Closed(code, reason),
-    ) = error
-    else {
-        return Err(format!("session should end with a WebTransport close, got {error}").into());
-    };
+    let closed = within!(TEST_TIMEOUT, session.closed())?;
+    let support::webtransport::CloseInfo { code, reason } = closed
+        .map_err(|error| format!("session should end with a WebTransport close, got {error}"))?;
     ensure_eq!(code, 0);
     ensure_eq!(reason, "server shutdown");
     drop(client);
@@ -2335,11 +2324,18 @@ async fn webtransport_connection_close_reports_connection_loss() -> TestResult {
     support::write_request_and_message(&mut send, &request, &[]).await?;
     expect_probe_ready(&mut recv).await?;
 
-    quinn::Connection::close(&session, 7_u32.into(), b"adversarial connection close");
+    session
+        .connection()
+        .close(7_u32.into(), b"adversarial connection close");
     let source = within!(TEST_TIMEOUT, source_rx.recv())?
         .expect("WebTransport probe should report a cancellation source");
     ensure_eq!(source, CancellationSource::ConnectionLost);
-    within!(TEST_TIMEOUT, session.closed()).expect("client session should close");
+    // The connection closed under the session, so its CONNECT stream failed.
+    ensure!(
+        within!(TEST_TIMEOUT, session.closed())
+            .expect("client session should close")
+            .is_err()
+    );
     drop((client, send, recv));
 
     server.shutdown().await
@@ -2605,7 +2601,7 @@ async fn webtransport_open_request_side_is_drained_not_stopped_after_handler_fai
             .is_err(),
         "server stopped the request side while the client was still sending"
     );
-    send.finish()?;
+    send.finish().await?;
     ensure_eq!(within!(TEST_TIMEOUT, send.stopped())??, None);
 
     close_webtransport_client(client, session).await?;
@@ -2920,7 +2916,8 @@ async fn webtransport_shutdown_closes_active_sessions() -> TestResult {
     assert_greeter_ready(&greeter_client).await?;
 
     server.shutdown().await?;
-    within!(TEST_TIMEOUT, session.closed())
+    // How it closed does not matter, only that it did.
+    let _ = within!(TEST_TIMEOUT, session.closed())
         .expect("client should observe WebTransport server shutdown");
 
     let error = greeter_client
@@ -2930,10 +2927,8 @@ async fn webtransport_shutdown_closes_active_sessions() -> TestResult {
         .options(|_| CallOptions::new().with_timeout(Duration::from_millis(100)))
         .await
         .expect_err("RPC on drained WebTransport session should fail");
-    ensure!(matches!(
-        error.into_status().code(),
-        Code::Cancelled | Code::Unavailable
-    ));
+    // The client cannot open a stream on the ended session, which reads as a lost connection.
+    ensure_eq!(error.into_status().code(), Code::Unavailable);
 
     close_webtransport_client(client, session).await?;
     Ok(())
@@ -3107,7 +3102,7 @@ async fn malformed_request_frames_return_invalid_argument_status(wire: Wire) -> 
 
     // A REQUEST frame whose payload is a truncated protobuf varint.
     support::write_raw(&mut send, &[0x01, 0x02, 0xff, 0xff]).await?;
-    send.finish()?;
+    send.finish().await?;
 
     let status = support::read_lone_status(&mut recv).await?;
 
@@ -3655,14 +3650,14 @@ async fn connect_client(
 async fn connect_webtransport_client(
     server: &RunningServer,
 ) -> TestResult<(
-    web_transport_quinn::Client,
-    web_transport_quinn::Session,
+    support::webtransport::Client,
+    support::webtransport::Session,
     greeter::GreeterClient<support::WebTransportRpc>,
 )> {
     wait_for_server_ready(&server.ready).await?;
     let webtransport_client = make_webtransport_client(server)?;
     let session = webtransport_client
-        .connect(web_transport_quinn::proto::ConnectRequest::new(
+        .connect(support::webtransport::ConnectRequest::new(
             webtransport_url(server, "/trevrpc")?,
         ))
         .await?;
@@ -3740,22 +3735,21 @@ fn validate_http3_response(response: &http::Response<()>) -> trevrpc::Result<()>
     Ok(())
 }
 
-fn make_webtransport_client(server: &RunningServer) -> TestResult<web_transport_quinn::Client> {
-    Ok(web_transport_quinn::ClientBuilder::new()
-        .with_server_certificates(vec![server.cert_der.clone()])?)
+fn make_webtransport_client(server: &RunningServer) -> TestResult<support::webtransport::Client> {
+    support::webtransport::Client::new(&server.cert_der)
 }
 
-fn webtransport_url(server: &RunningServer, path: &str) -> TestResult<url::Url> {
+fn webtransport_url(server: &RunningServer, path: &str) -> TestResult<http::Uri> {
     Ok(format!("https://127.0.0.1:{}{path}", server.addr.port()).parse()?)
 }
 
 async fn expect_webtransport_connect_error(
-    client: &web_transport_quinn::Client,
-    request: web_transport_quinn::proto::ConnectRequest,
-) -> TestResult<web_transport_quinn::ClientError> {
+    client: &support::webtransport::Client,
+    request: support::webtransport::ConnectRequest,
+) -> TestResult<support::webtransport::ConnectError> {
     match client.connect(request).await {
         Ok(session) => {
-            session.close(0, b"unexpected test session");
+            session.close(0, "unexpected test session").await?;
             Err("WebTransport connect should have failed".into())
         }
         Err(error) => Ok(error),
@@ -3763,19 +3757,14 @@ async fn expect_webtransport_connect_error(
 }
 
 fn assert_webtransport_connect_rejected(
-    error: web_transport_quinn::ClientError,
-    expected: web_transport_quinn::http::StatusCode,
+    error: support::webtransport::ConnectError,
+    expected: http::StatusCode,
 ) -> TestResult {
     match error {
-        web_transport_quinn::ClientError::HttpError(
-            web_transport_quinn::ConnectError::ErrorStatus(response),
-        ) => ensure_eq!(response.status, expected),
-        web_transport_quinn::ClientError::HttpError(
-            web_transport_quinn::ConnectError::ProtoError(_),
-        ) => {}
-        other => {
+        support::webtransport::ConnectError::Rejected(status) => ensure_eq!(status, expected),
+        support::webtransport::ConnectError::Failed(error) => {
             return Err(
-                format!("expected WebTransport HTTP status {expected}, got {other:?}").into(),
+                format!("expected WebTransport HTTP status {expected}, got {error}").into(),
             );
         }
     }
@@ -3783,11 +3772,13 @@ fn assert_webtransport_connect_rejected(
 }
 
 async fn close_webtransport_client(
-    _client: web_transport_quinn::Client,
-    session: web_transport_quinn::Session,
+    _client: support::webtransport::Client,
+    session: support::webtransport::Session,
 ) -> TestResult {
-    session.close(0, b"test complete");
-    within!(TEST_TIMEOUT, session.closed())?;
+    // The server may have closed the session first, so neither the close nor how the session
+    // ended matters, only that it did.
+    let _ = session.close(0, "test complete").await;
+    let _ = within!(TEST_TIMEOUT, session.closed())?;
     Ok(())
 }
 
@@ -3801,7 +3792,10 @@ async fn close_client(endpoint: quinn::Endpoint, connection: quinn::Connection) 
 #[allow(clippy::large_enum_variant, reason = "a test holds one or two")]
 enum WireClient {
     Quic(quinn::Endpoint, quinn::Connection),
-    WebTransport(web_transport_quinn::Client, web_transport_quinn::Session),
+    WebTransport(
+        support::webtransport::Client,
+        support::webtransport::Session,
+    ),
 }
 
 /// A greeter client over any transport.
