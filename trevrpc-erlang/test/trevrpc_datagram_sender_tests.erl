@@ -154,10 +154,14 @@ send_all(Messages, Deadline, Sender) ->
 %% connection holds its datagram, so that what follows queues behind it,
 %% with the process sending it.
 send_held(Conn, Message) ->
+    send_held(Conn, Message, sender(Conn)).
+
+%% ... through `Sender`.
+send_held(Conn, Message, Sender) ->
     set(Conn, #{held => true}),
-    Sender = send_all([Message], sender(Conn)),
+    Next = send_all([Message], Sender),
     receive
-        {holding, Pid} -> {Sender, Pid}
+        {holding, Pid} -> {Next, Pid}
     after 5000 -> erlang:error(not_holding)
     end.
 
@@ -267,13 +271,18 @@ failed_send_takes_message_streams_test() ->
         deadline => infinity, enabled => false, credit => trevrpc_datagram_flows:credit()
     }),
     Sender0 = trevrpc_datagram_sender:new(Stream, ?FLOW, Streams),
-    set(Conn, #{script => [{error, congestion_limited}, {error, congestion_limited}]}),
+    set(Conn, #{script => [{error, congestion_limited}, ok, {error, congestion_limited}]}),
     %% Until the server accepts message streams, the stream takes them.
     Sender = send_all([<<"early">>], Sender0),
     ?assertEqual({[<<"early">>], {error, congestion_limited}}, next_datagram()),
     ?assertEqual({[<<"early">>], ok}, next_write()),
     ok = trevrpc_message_stream_sender:enable(Streams),
-    Next = send_all([<<"m1">>, <<"m2">>], Sender),
+    %% m1 and m2 queue behind a datagram the connection holds, so that they
+    %% leave together.
+    {Held, _} = send_held(Conn, <<"lead">>, Sender),
+    Next = send_all([<<"m1">>, <<"m2">>], Held),
+    set(Conn, #{held => false}),
+    ?assertEqual({[<<"lead">>], ok}, next_datagram()),
     ?assertEqual({[<<"m1">>, <<"m2">>], {error, congestion_limited}}, next_datagram()),
     %% Each on a stream of its own, behind the flow ID.
     Prefix = <<0, ?FLOW>>,
@@ -287,7 +296,7 @@ failed_send_takes_message_streams_test() ->
             ?assertEqual(iolist_to_binary(frame(<<"m2">>)), Frame2)
     after 5000 -> erlang:error(no_message_stream)
     end,
-    ?assertEqual(<<>>, finish(Next)),
+    ?assertEqual(count(1), finish(Next)),
     ?assertEqual(
         iolist_to_binary(trevrpc_frame:encode_stream_count(2)),
         iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Streams))
