@@ -232,6 +232,10 @@ dev-certificate = ["dep:rcgen", "dep:time"]
 # The Mozilla roots that Channel::builder verifies servers with by default.
 webpki-roots = ["dep:webpki-roots"]
 
+# docs.rs documents the default features otherwise. The other crypto providers add no API.
+[package.metadata.docs.rs]
+features = ["buffa", "dev-certificate"]
+
 [dependencies]
 async-trait = "0.1.89"
 # The messages of codec::Buffa, behind the "buffa" feature.

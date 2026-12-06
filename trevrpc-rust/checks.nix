@@ -21,8 +21,8 @@ in
       cargo clippy --workspace --all-targets --all-features --offline -- -D warnings
       ${package.eachOtherProvider "clippy --all-targets" "-- -D warnings"}
       # Rustdoc's lints, such as broken intra-doc links. trevrpc also on its own with its default
-      # features, as docs.rs builds it, since in the workspace other crates turn on its buffa
-      # feature.
+      # features, where its links must resolve without the buffa feature that other crates in the
+      # workspace turn on.
       export RUSTDOCFLAGS="-D warnings"
       ${package.docCommands}
     '';

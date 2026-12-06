@@ -1,6 +1,8 @@
 // The one exception is the getsockopt that reads TCP_INFO in connection_stats.
 #![deny(unsafe_code)]
 #![allow(clippy::missing_errors_doc, clippy::module_name_repetitions)]
+// docs.rs builds with nightly and sets docsrs; doc_cfg labels the items that need a feature.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 //! `TrevRPC`: protobuf RPC over QUIC.
 //!
