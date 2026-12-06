@@ -806,22 +806,26 @@ where
 }
 
 impl<T, C> RequestSender<T, C> {
-    /// Abandons the request message that is still being written to its message stream, so that a
-    /// server that has fallen behind does not wait for a message that a newer one has made stale.
-    /// It is for a call whose [`CallOptions::with_delivery`] makes the requests droppable or
-    /// unreliable, over a connection and a server that accept message streams.
+    /// Abandons the request messages that the call's writer took and has not finished a message
+    /// stream for, so that a server that has fallen behind does not wait for messages that a newer
+    /// one has made stale. It is for a call whose [`CallOptions::with_delivery`] makes the
+    /// requests droppable or unreliable, over a connection and a server that accept message
+    /// streams. Call it before sending the newer message.
     ///
-    /// Only a message whose stream is not finished yet, one that flow control holds up, is
-    /// affected: its stream is reset with the cancelled code, and it counts no more in the
-    /// request stream's `STREAM_COUNT`. A message whose stream was finished arrives, however long
-    /// it takes, and stays counted, since the server may have read it already: the server never
-    /// ends the requests before the newest message.
+    /// The writer holds a message back while the call's streams that are finished and not yet
+    /// acknowledged add up to about two congestion windows: quinn would take it into its buffer at
+    /// once, and its stream could not be abandoned any more however long it then waited there. A
+    /// message that is held back, or waits for stream credit, is dropped, and the stream of one
+    /// being written, which flow control may hold up, is reset with the cancelled code. Neither
+    /// counts in the request stream's `STREAM_COUNT`. A message whose stream was finished
+    /// arrives, however long it takes, and stays counted, since the server may have read it
+    /// already: the server never ends the requests before the newest message.
     ///
-    /// A message that is still queued in the call, or waits for stream credit or for room among
-    /// the call's open streams, is not affected, and is sent afterwards, like every message sent
-    /// after this call. So are messages that travel on the call's stream (before the server's
-    /// ANSWER, or where it accepts no message streams) and datagrams, which cannot be taken back.
-    /// It does nothing for a call without request message streams.
+    /// A message still queued in the call, which the writer has not taken yet, is not affected,
+    /// and neither is a message sent after this call. Neither are messages that travel on the
+    /// call's stream (before the server's ANSWER, or where it accepts no message streams) and
+    /// datagrams, which cannot be taken back. It does nothing for a call without request message
+    /// streams.
     pub fn supersede_requests(&self) {
         if let Some(supersede) = self.state.supersede.get() {
             supersede.supersede();
@@ -961,7 +965,7 @@ where
         Ok(())
     }
 
-    /// Abandons the request message that is still being written to its message stream; see
+    /// Abandons the request messages that no message stream was finished for yet; see
     /// [`RequestSender::supersede_requests`].
     pub fn supersede_requests(&self) {
         self.sender.supersede_requests();
@@ -1034,7 +1038,7 @@ where
         Ok(())
     }
 
-    /// Abandons the request message that is still being written to its message stream; see
+    /// Abandons the request messages that no message stream was finished for yet; see
     /// [`RequestSender::supersede_requests`].
     pub fn supersede_requests(&self) {
         self.sender.supersede_requests();

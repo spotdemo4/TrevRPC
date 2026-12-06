@@ -173,17 +173,26 @@ fn register_routes(server: &mut Server, signals: &Signals) {
             let supersede = Arc::clone(&supersede);
             async move {
                 drop(requests);
-                let superseding = context.clone();
-                tokio::spawn(async move {
-                    // The first response is larger than the client's receive window for it, which
-                    // nothing reads: it is half written when the test says to give up on it.
-                    supersede.notified().await;
-                    superseding.supersede_responses();
-                });
-                Ok(trevrpc::stream::from_iter(vec![
-                    vec![1_u8; 200 * 1024],
-                    b"final".to_vec(),
-                ]))
+                // The first response is larger than the client's receive window for it, which
+                // nothing reads: it is half written when the test says to give up on it. The
+                // handler supersedes it then, and sends the final response after that.
+                let responses: trevrpc::stream::BoxStream<Vec<u8>> =
+                    Box::pin(futures_util::stream::unfold(0_u8, move |step| {
+                        let supersede = Arc::clone(&supersede);
+                        let context = context.clone();
+                        async move {
+                            match step {
+                                0 => Some((Ok(vec![1_u8; 200 * 1024]), 1)),
+                                1 => {
+                                    supersede.notified().await;
+                                    context.supersede_responses();
+                                    Some((Ok(b"final".to_vec()), 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }));
+                Ok(responses)
             }
         },
     );

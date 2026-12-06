@@ -1,7 +1,8 @@
 //! Loopback benchmarks of the four call shapes over native QUIC and `QMux` over TLS.
 //!
 //! Each benchmark builds its own tokio runtime, server and connection outside the timed region,
-//! then times `block_on` of one operation: a unary round trip, one server-streaming call, one
+//! then times `block_on` of one operation: a unary round trip, one server-streaming call (over
+//! native QUIC also with droppable responses, each on a message stream of its own), one
 //! client-streaming call (both of [`support::MESSAGES`] messages), or one ping-pong round trip on
 //! a bidirectional stream that stays open across iterations. The `raw` service isolates runtime
 //! overhead; the `greeter` service adds the generated protobuf codec and dispatch.
@@ -37,6 +38,9 @@ static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
 /// Payload sizes: a small message, a typical one, and one that spans many QUIC packets.
 const SIZES: [usize; 3] = [16, 1024, 64 * 1024];
 
+/// Payload sizes of droppable responses, each on a message stream of its own.
+const DROPPABLE_SIZES: [usize; 4] = [1024, 4 * 1024, 16 * 1024, 60 * 1024];
+
 fn main() {
     divan::main();
 }
@@ -45,6 +49,7 @@ fn main() {
 enum Shape {
     Unary,
     ServerStream,
+    DroppableStream,
     ClientStream,
     Bidi,
 }
@@ -86,6 +91,10 @@ where
             .counter(ItemsCount::new(MESSAGES))
             .counter(BytesCount::new(size * MESSAGES))
             .bench_local(|| runtime.block_on(client.server_stream())),
+        Shape::DroppableStream => bencher
+            .counter(ItemsCount::new(MESSAGES))
+            .counter(BytesCount::new(size * MESSAGES))
+            .bench_local(|| runtime.block_on(client.droppable_stream())),
         Shape::ClientStream => bencher
             .counter(ItemsCount::new(MESSAGES))
             .counter(BytesCount::new(size * MESSAGES))
@@ -137,6 +146,18 @@ mod quic {
     mod raw {
         use super::*;
         shapes!(Transport::Quic, Variant::Raw);
+
+        /// A server-streaming call whose responses are droppable: message streams.
+        #[divan::bench(args = DROPPABLE_SIZES)]
+        fn droppable_server_stream(bencher: Bencher, size: usize) {
+            run(
+                bencher,
+                Transport::Quic,
+                Variant::Raw,
+                Shape::DroppableStream,
+                size,
+            );
+        }
     }
 
     mod greeter {

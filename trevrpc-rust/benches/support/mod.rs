@@ -20,8 +20,8 @@ use trevrpc::client::{
     BidirectionalCall, CallOptions, ChannelConfig, QmuxTransport, QuicTransport,
     StreamingRpcTransport,
 };
-use trevrpc::server::{RequestContext, Server, ServerOptions};
-use trevrpc::{BoxStream, RpcKind, Status};
+use trevrpc::server::{RequestContext, RouteOptions, Server, ServerOptions};
+use trevrpc::{BoxStream, MethodDelivery, RpcKind, Status};
 
 #[allow(dead_code)]
 #[path = "../../examples/shared/greeter.rs"]
@@ -36,6 +36,7 @@ pub const MESSAGES: usize = 100;
 
 const RAW_UNARY: &str = "/bench.Raw/Unary";
 const RAW_SERVER_STREAM: &str = "/bench.Raw/ServerStream";
+const RAW_DROPPABLE_STREAM: &str = "/bench.Raw/DroppableStream";
 const RAW_CLIENT_STREAM: &str = "/bench.Raw/ClientStream";
 const RAW_BIDI: &str = "/bench.Raw/Bidi";
 
@@ -71,6 +72,17 @@ fn register_raw(server: &mut Server) {
         RAW_SERVER_STREAM,
         RpcKind::ServerStreaming,
         |body, _requests| async move {
+            Ok(trevrpc::stream::from_iter(
+                (0..MESSAGES).map(move |_| body.to_vec()),
+            ))
+        },
+    );
+    // The server stream again, each response on a message stream of its own.
+    server.route_streaming_with_options(
+        RAW_DROPPABLE_STREAM,
+        RpcKind::ServerStreaming,
+        RouteOptions::new().with_delivery(MethodDelivery::DROPPABLE),
+        |_context, body, _requests| async move {
             Ok(trevrpc::stream::from_iter(
                 (0..MESSAGES).map(move |_| body.to_vec()),
             ))
@@ -414,6 +426,31 @@ where
                     received += 1;
                 }
             }
+        }
+        assert_eq!(received, MESSAGES);
+    }
+
+    /// One server-streaming call of the `Raw` service whose [`MESSAGES`] responses are droppable,
+    /// each on a message stream of its own, reading them all.
+    pub async fn droppable_stream(&self) {
+        let (transport, request) = match self {
+            Self::Raw { transport, request } => Some((transport, request)),
+            Self::Greeter { .. } => None,
+        }
+        .expect("droppable responses are a call of the raw service");
+        let mut responses = trevrpc::client::server_streaming::<_, _, Blob, _>(
+            transport,
+            RAW_DROPPABLE_STREAM,
+            request,
+            options().with_delivery(MethodDelivery::DROPPABLE),
+            trevrpc::codec::Prost,
+        )
+        .await
+        .unwrap();
+        let mut received = 0_usize;
+        while let Some(response) = responses.next().await {
+            response.unwrap();
+            received += 1;
         }
         assert_eq!(received, MESSAGES);
     }

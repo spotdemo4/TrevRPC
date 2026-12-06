@@ -507,7 +507,11 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
         }
     }
     // The server waits for the datagrams and the streams that the FIN may overtake.
-    let streams_finished = flow.streams.as_ref().map_or(0, StreamSender::seal);
+    let streams_finished = match &flow.streams {
+        // Dropping the upload cancels the call, which also ends the wait for the writer.
+        Some(streams) => streams.seal(never.as_mut()).await,
+        None => 0,
+    };
     if datagrams_sent > 0 || streams_finished > 0 {
         let mut chunks = FrameChunks::with_capacity(max_frame_size, MAX_FRAME_HEADER_LEN * 2);
         if datagrams_sent > 0 {

@@ -1123,8 +1123,13 @@ impl ResponseFlow {
         if let Some(streams) = &self.streams
             && other.iter().any(ResponseFrame::is_status)
         {
-            // The STATUS ends the direction: no stream is opened or abandoned after the count.
-            let count = streams.seal();
+            // The STATUS ends the direction: no stream is opened or abandoned after the count. The
+            // wait for the writer ends as the sends' waits do.
+            let count = {
+                let cancelled = stream_waits_end(send, cancellation);
+                tokio::pin!(cancelled);
+                streams.seal(cancelled.as_mut()).await
+            };
             send.codec().streams = count;
         }
         frames_on_stream.append(&mut other);
@@ -1148,12 +1153,7 @@ impl ResponseFlow {
             return Ok(());
         };
         streams.set_priority(send.stream_priority());
-        let cancelled = async {
-            tokio::select! {
-                _ = cancellation.cancelled() => {}
-                _ = send.stopped() => {}
-            }
-        };
+        let cancelled = stream_waits_end(send, cancellation);
         tokio::pin!(cancelled);
         for message in messages.drain(..) {
             if self.cancelled {
@@ -1164,6 +1164,16 @@ impl ResponseFlow {
             }
         }
         Ok(())
+    }
+}
+
+/// Resolves when the waits of a call's response message streams end: the waits of the sends for
+/// room, and the wait of the STATUS for the direction's writer. That is when the call is cancelled,
+/// or the client stops reading the call's stream.
+async fn stream_waits_end<W: ResponseWriter>(send: &mut W, cancellation: &CancellationToken) {
+    tokio::select! {
+        _ = cancellation.cancelled() => {}
+        _ = send.stopped() => {}
     }
 }
 

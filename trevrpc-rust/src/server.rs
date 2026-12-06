@@ -672,25 +672,27 @@ impl RequestContext {
         }
     }
 
-    /// Abandons the response message that is still being written to its message stream, so that
-    /// a receiver that has fallen behind does not wait for a message that a newer one has made
-    /// stale. It is for a method whose response delivery is
+    /// Abandons the response messages that the runtime took from the handler and has not
+    /// finished a message stream for, so that a receiver that has fallen behind does not wait for
+    /// messages that a newer one has made stale. It is for a method whose response delivery is
     /// [`Delivery::Droppable`](crate::Delivery::Droppable) or
     /// [`Delivery::Unreliable`](crate::Delivery::Unreliable), on a call whose client accepts
-    /// message streams.
+    /// message streams. Call it before returning the newer message.
     ///
-    /// Only a message whose stream is not finished yet, one that flow control holds up, is
-    /// affected: its stream is reset with the cancelled code, and it counts no more in the
-    /// response's `STREAM_COUNT`. A message whose stream was finished arrives, however long it
-    /// takes, and stays counted, since the receiver may have read it already: the receiver never
-    /// ends the responses before the newest message.
+    /// The runtime holds a message back while the call's streams that are finished and not yet
+    /// acknowledged add up to about two congestion windows: quinn would take it into its buffer at
+    /// once, and its stream could not be abandoned any more however long it then waited there. A
+    /// message that is held back, or waits for stream credit, is dropped, and the stream of one
+    /// being written, which flow control may hold up, is reset with the cancelled code. Neither
+    /// counts in the response's `STREAM_COUNT`. A message whose stream was finished arrives,
+    /// however long it takes, and stays counted, since the receiver may have read it already: the
+    /// receiver never ends the responses before the newest message.
     ///
-    /// A message the runtime has not yet started to send (still queued in the call, or waiting
-    /// for stream credit) is not affected, and is sent afterwards, like every message the handler
-    /// returns after this call, and so are datagrams, which cannot be taken back. It does
-    /// nothing for a call without response message streams: reliable responses, a client or
-    /// transport that has none (`QMux`, HTTP, a peer that predates them), and contexts made with
-    /// [`RequestContext::new`].
+    /// Messages still in the handler's own stream, which the runtime has not taken yet, are not
+    /// affected, and neither is any message the handler returns after this call, nor datagrams,
+    /// which cannot be taken back. It does nothing for a call without response message streams:
+    /// reliable responses, a client or transport that has none (`QMux`, HTTP, a peer that predates
+    /// them), and contexts made with [`RequestContext::new`].
     pub fn supersede_responses(&self) {
         if let Some(supersede) = &self.supersede {
             supersede.supersede();
