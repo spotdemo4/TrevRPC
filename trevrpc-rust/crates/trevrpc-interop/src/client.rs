@@ -7,14 +7,14 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, try_join};
 use trevrpc::client::{CallOptions, Channel, TransportKind};
 use trevrpc::{Code, Error, Metadata, Priority};
 
 use crate::proto::validate::{FieldPathElement, Violations};
 use crate::proto::{
-    CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, PlainMessage, RefusingEchoClient,
-    UnreliableEchoClient, ValidatedEchoClient, ValidatedRequest,
+    CompressedEchoClient, DroppableEchoClient, EchoClient, EchoRequest, EchoResponse, PlainMessage,
+    RefusingEchoClient, UnreliableEchoClient, ValidatedEchoClient, ValidatedRequest,
 };
 use crate::{BoxError, Flags, connect};
 
@@ -25,12 +25,13 @@ const SCENARIO_BACKSTOP: Duration = Duration::from_secs(15);
 type Scenario = Result<(), String>;
 type Echo = EchoClient<Channel>;
 type UnreliableEcho = UnreliableEchoClient<Channel>;
+type DroppableEcho = DroppableEchoClient<Channel>;
 type CompressedEcho = CompressedEchoClient<Channel>;
 type RefusingEcho = RefusingEchoClient<Channel>;
 type ValidatedEcho = ValidatedEchoClient<Channel>;
 
 /// Every scenario, in the order they run.
-const SCENARIOS: [&str; 21] = [
+const SCENARIOS: [&str; 22] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -44,6 +45,7 @@ const SCENARIOS: [&str; 21] = [
     "unary-headers",
     "server-stream-headers",
     "unreliable",
+    "droppable",
     "compressed",
     "compressed-stream",
     "refused-stream",
@@ -95,11 +97,19 @@ pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, Bo
     }
     let client = EchoClient::new(channel.clone());
     let unreliable = UnreliableEchoClient::new(channel.clone());
+    let droppable = DroppableEchoClient::new(channel.clone());
     let compressed = CompressedEchoClient::new(channel.clone());
     let refusing = RefusingEchoClient::new(channel.clone());
 
     let mut passed = true;
-    for (name, scenario) in scenarios(&client, &unreliable, &compressed, &refusing, &channel) {
+    let clients = Clients {
+        echo: &client,
+        unreliable: &unreliable,
+        droppable: &droppable,
+        compressed: &compressed,
+        refusing: &refusing,
+    };
+    for (name, scenario) in scenarios(&clients, &channel) {
         passed &= report(name, scenario, selected).await;
     }
     passed &= report("connection-metadata", connection_metadata(flags), selected).await;
@@ -141,13 +151,23 @@ async fn report(
 
 type Named<'a> = (&'static str, BoxFuture<'a, Scenario>);
 
-fn scenarios<'a>(
-    client: &'a Echo,
-    unreliable_client: &'a UnreliableEcho,
-    compressed_client: &'a CompressedEcho,
-    refusing_client: &'a RefusingEcho,
-    channel: &'a Channel,
-) -> Vec<Named<'a>> {
+/// The clients of the services the scenarios call, all on one channel.
+struct Clients<'a> {
+    echo: &'a Echo,
+    unreliable: &'a UnreliableEcho,
+    droppable: &'a DroppableEcho,
+    compressed: &'a CompressedEcho,
+    refusing: &'a RefusingEcho,
+}
+
+fn scenarios<'a>(clients: &Clients<'a>, channel: &'a Channel) -> Vec<Named<'a>> {
+    let Clients {
+        echo: client,
+        unreliable: unreliable_client,
+        droppable: droppable_client,
+        compressed: compressed_client,
+        refusing: refusing_client,
+    } = *clients;
     vec![
         ("unary", Box::pin(unary(client))),
         ("unary-metadata", Box::pin(unary_metadata(client))),
@@ -168,6 +188,7 @@ fn scenarios<'a>(
             "unreliable",
             Box::pin(unreliable(unreliable_client, channel)),
         ),
+        ("droppable", Box::pin(droppable(droppable_client, channel))),
         ("compressed", Box::pin(compressed(client))),
         (
             "compressed-stream",
@@ -978,6 +999,130 @@ async fn unreliable(client: &UnreliableEcho, channel: &Channel) -> Scenario {
         && connection.stats().frame_rx.datagram <= before
     {
         return Err("the connection received no DATAGRAM frame from the server".to_owned());
+    }
+    Ok(())
+}
+
+/// The large requests the `droppable` scenario sends without waiting.
+const DROPPABLE_REQUESTS: usize = 20;
+/// The size of each of them.
+const DROPPABLE_SIZE: usize = 16384;
+/// The responses of the `droppable` scenario of one request: `(message, index)`.
+type DroppableResponse = (String, u32);
+
+/// The `droppable` scenario of `interop/README.md`.
+async fn droppable(client: &DroppableEcho, channel: &Channel) -> Scenario {
+    let (sender, mut responses) = client
+        .bidi()
+        .options(|_| options())
+        .await
+        .map_err(rpc)?
+        .split();
+
+    // Every response that can arrive, and none did yet. The large messages are distinct, so that
+    // a repeated response is told from a repeated request.
+    let large: Vec<String> = (0..DROPPABLE_REQUESTS)
+        .map(|index| {
+            let text = incompressible(DROPPABLE_SIZE);
+            format!("{index:02}{}", text.get(2..).unwrap_or_default())
+        })
+        .collect();
+    let mut unseen: HashSet<DroppableResponse> = large
+        .iter()
+        .map(|message| (message.clone(), 0))
+        .chain((0..3).map(|index| ("last".to_owned(), index)))
+        .chain([("first".to_owned(), 0)])
+        .collect();
+    let mut delivered = 0_usize;
+    let mut take = |response: EchoResponse| {
+        if !unseen.remove(&(response.message.clone(), response.index)) {
+            return Err(format!(
+                "response ({:?}, {}) was not sent or arrived twice",
+                short(&response.message),
+                response.index
+            ));
+        }
+        delivered = delivered.saturating_add(1);
+        Ok(())
+    };
+
+    // The first response proves that the server accepted message streams, so that the requests
+    // after it travel on them.
+    sender
+        .send(EchoRequest {
+            count: 1,
+            ..message("first")
+        })
+        .await
+        .map_err(rpc)?;
+    let first = responses
+        .next()
+        .await
+        .ok_or("the stream ended before the first response")?;
+    take(first.map_err(rpc)?)?;
+
+    // Read the responses while the requests are sent, so that neither side waits for the other
+    // on a transport with a single stream per call.
+    let send = async {
+        for part in &large {
+            let request = EchoRequest {
+                count: 1,
+                ..message(part)
+            };
+            sender.send(request).await.map_err(rpc)?;
+        }
+        sender.supersede_requests();
+        sender
+            .send(EchoRequest {
+                count: 3,
+                supersede: true,
+                ..message("last")
+            })
+            .await
+            .map_err(rpc)?;
+        sender.finish().map_err(rpc)
+    };
+    let receive = async {
+        while let Some(response) = responses.next().await {
+            take(response.map_err(rpc)?)?;
+        }
+        Ok::<_, String>(())
+    };
+    try_join(send, receive).await?;
+
+    // The server sends these after the supersede that could drop the others, and `first` was
+    // awaited.
+    for (message, index) in [("first", 0), ("last", 0), ("last", 1), ("last", 2)] {
+        if unseen.contains(&(message.to_owned(), index)) {
+            return Err(format!("the response ({message:?}, {index}) is missing"));
+        }
+    }
+
+    let trailers = responses
+        .terminal_metadata()
+        .ok_or("the stream ended without a terminal status")?;
+    let received = counter(trailers, "interop-received")?;
+    let streams = counter(trailers, "interop-message-streams-received")?;
+    let total = DROPPABLE_REQUESTS + 2;
+    if channel.transport() == Some(TransportKind::Qmux) {
+        // No message streams: everything travels on the call's stream, reliably.
+        let responses = total + 2;
+        if delivered != responses || received != total || streams != 0 {
+            return Err(format!(
+                "over QMux expected {responses} responses, {total} requests received and 0 on \
+                 message streams, got {delivered}, {received} and {streams}"
+            ));
+        }
+        return Ok(());
+    }
+
+    if !(2..=total).contains(&received) {
+        return Err(format!(
+            "interop-received was {received}, want between 2 and {total}"
+        ));
+    }
+    if streams == 0 {
+        return Err("no request arrived on a message stream".to_owned());
     }
     Ok(())
 }

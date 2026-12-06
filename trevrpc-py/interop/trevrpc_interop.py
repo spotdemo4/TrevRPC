@@ -27,7 +27,7 @@ from gen.compressed_pb import PlainMessage
 from gen.compressed_trevrpc import CompressedEchoClient, RefusingEchoClient
 from gen.interop_pb import EchoRequest, EchoResponse
 from gen.interop_trevrpc import EchoClient
-from gen.unreliable_trevrpc import UnreliableEchoClient
+from gen.unreliable_trevrpc import DroppableEchoClient, UnreliableEchoClient
 from gen.validated_pb import ValidatedRequest
 from gen.validated_trevrpc import ValidatedEchoClient
 from trevrpc import Code, TrevRpcError
@@ -48,6 +48,7 @@ class Clients:
     compressed: CompressedEchoClient
     refusing: RefusingEchoClient
     unreliable: UnreliableEchoClient
+    droppable: DroppableEchoClient
     validated: ValidatedEchoClient
 
 
@@ -405,6 +406,72 @@ async def unreliable(clients: Clients) -> None:
         )
 
 
+DROPPABLE_REQUESTS = 20
+DROPPABLE_LARGE_SIZE = 16384
+
+
+async def droppable(clients: Clients) -> None:
+    """Twenty large requests sent without waiting, then superseded, then a last one that has the
+    server supersede the large responses it is still writing. Which large messages are dropped
+    depends on timing: every response must be one that was sent, at most once, and "first" and
+    "last", which nothing supersedes, must be there."""
+    # Distinct messages of the full size, so that a repeated response is told from a repeated
+    # request.
+    digits = incompressible(DROPPABLE_LARGE_SIZE)[2:]
+    larges = [f"{i:02d}{digits}" for i in range(DROPPABLE_REQUESTS)]
+    requests = 2 + DROPPABLE_REQUESTS
+    total = 1 + DROPPABLE_REQUESTS + 3
+    counts: dict[tuple[str, int], int] = {}
+
+    async with clients.droppable.bidi() as call:
+
+        async def recv() -> bool:
+            response = await call.recv()
+            if response is None:
+                return False
+            key = (response.message, response.index)
+            counts[key] = counts.get(key, 0) + 1
+            return True
+
+        await call.send(EchoRequest(message="first", count=1))
+        if not await recv():
+            raise ScenarioError("the stream ended before the first response")
+        for large in larges:
+            await call.send(EchoRequest(message=large, count=1))
+        call.supersede_requests()
+        await call.send(EchoRequest(message="last", count=3, supersede=True))
+        await call.close_send()
+        while await recv():
+            pass
+        status = await call.status()
+
+    sent = {("first", 0), ("last", 0), ("last", 1), ("last", 2)} | {(large, 0) for large in larges}
+    for (message, index), times in counts.items():
+        if times > 1 or (message, index) not in sent:
+            raise ScenarioError(
+                f"unexpected or repeated response ({message[:32]!r}, {index}) x{times}"
+            )
+    if missing := [
+        key for key in (("first", 0), ("last", 0), ("last", 1), ("last", 2)) if key not in counts
+    ]:
+        raise ScenarioError(f"responses missing: {missing}")
+    received = metadata_count(status.metadata, "interop-received")
+    streams = metadata_count(status.metadata, "interop-message-streams-received")
+    responses = sum(counts.values())
+    if clients.channel.transport != "quic":
+        expect(
+            (total, requests, 0),
+            (responses, received, streams),
+            "responses, received, message streams",
+        )
+        return
+    if not 2 <= received <= requests or streams < 1:
+        raise ScenarioError(
+            f"on QUIC: interop-received = {received}, interop-message-streams-received = "
+            f"{streams}; want 2..{requests} and at least 1"
+        )
+
+
 async def connection_metadata(clients: Clients) -> None:
     """The server merges the channel's connection metadata into every call, the later calls
     referring to the set it confirmed, and the call's own entry wins."""
@@ -539,6 +606,7 @@ SCENARIOS: dict[str, Scenario] = {
     "unary-headers": on_echo(unary_headers),
     "server-stream-headers": on_echo(server_stream_headers),
     "unreliable": unreliable,
+    "droppable": droppable,
     "compressed": compressed,
     "compressed-stream": compressed_stream,
     "refused-stream": refused_stream,
@@ -595,6 +663,7 @@ async def run(args: argparse.Namespace) -> int:
             CompressedEchoClient(channel),
             RefusingEchoClient(channel),
             UnreliableEchoClient(channel),
+            DroppableEchoClient(channel),
             ValidatedEchoClient(channel),
         )
         passed = True

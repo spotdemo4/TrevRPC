@@ -1,4 +1,4 @@
-//! Messages and the `Echo`, `UnreliableEcho`, `CompressedEcho`, `RefusingEcho`, `ValidatedEcho`
+//! Messages and the `Echo`, `UnreliableEcho`, `DroppableEcho`, `CompressedEcho`, `RefusingEcho`, `ValidatedEcho`
 //! and `ValidationBench` services generated from `interop/proto`.
 
 #![allow(dead_code, clippy::pedantic)]

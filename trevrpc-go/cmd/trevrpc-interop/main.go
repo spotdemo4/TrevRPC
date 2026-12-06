@@ -1,6 +1,6 @@
 // Command trevrpc-interop is the Go entry point of the cross-runtime interop
 // suite described in interop/README.md. It serves or calls the Echo,
-// UnreliableEcho and CompressedEcho services.
+// UnreliableEcho, DroppableEcho and CompressedEcho services.
 //
 //	trevrpc-interop server --cert cert.pem --key key.pem [--host 127.0.0.1] [--port 0]
 //	                       [--web-root dir]

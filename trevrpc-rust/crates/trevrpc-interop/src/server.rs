@@ -22,9 +22,9 @@ use trevrpc::tcp::TcpFallback;
 use trevrpc::{BoxStream, Code, Error, RpcKind, Status};
 
 use crate::proto::{
-    self, BenchRequest, CelBenchRequest, CompressedEcho, Echo, EchoRequest, EchoResponse,
-    PlainMessage, StandardBenchRequest, UnreliableEcho, ValidatedEcho, ValidatedRequest,
-    ValidationBench,
+    self, BenchRequest, CelBenchRequest, CompressedEcho, DroppableEcho, Echo, EchoRequest,
+    EchoResponse, PlainMessage, StandardBenchRequest, UnreliableEcho, ValidatedEcho,
+    ValidatedRequest, ValidationBench,
 };
 use crate::{BoxError, Flags, connect};
 
@@ -407,6 +407,65 @@ fn register_refusing_echo(server: &mut Server) {
 
 const RECEIVED_METADATA_KEY: &str = "interop-received";
 const DATAGRAMS_RECEIVED_METADATA_KEY: &str = "interop-datagrams-received";
+const MESSAGE_STREAMS_RECEIVED_METADATA_KEY: &str = "interop-message-streams-received";
+
+/// Sets the trailing metadata of a bidirectional call whose request stream has ended, given how
+/// many requests it received.
+type ReportReceived = fn(&RequestContext, u64) -> Result<(), Status>;
+
+/// Sends `count` responses for each request of `UnreliableEcho.Bidi` and `DroppableEcho.Bidi`, in
+/// order, as it arrives, and `report`s the requests received once the request stream has ended.
+/// With `supersede`, a request that sets its `supersede` first supersedes the responses still
+/// being written.
+fn echo_requests(
+    context: RequestContext,
+    requests: BoxStream<EchoRequest>,
+    supersede: bool,
+    report: ReportReceived,
+) -> BoxStream<EchoResponse> {
+    // `(requests, received, context)`: the context is gone once the stream has failed or
+    // reported its counts.
+    let responses = futures_util::stream::unfold(
+        (requests, 0_u64, Some(context)),
+        move |(mut requests, received, context)| async move {
+            let context = context?;
+            match requests.next().await {
+                Some(Ok(EchoRequest {
+                    message,
+                    count,
+                    supersede: superseding,
+                    ..
+                })) => {
+                    if supersede && superseding {
+                        context.supersede_responses();
+                    }
+                    let echoes = (0..count).map(move |index| {
+                        Ok(EchoResponse {
+                            message: message.clone(),
+                            index,
+                        })
+                    });
+                    Some((
+                        Either::Left(futures_util::stream::iter(echoes)),
+                        (requests, received.saturating_add(1), Some(context)),
+                    ))
+                }
+                Some(Err(error)) => Some((
+                    Either::Right(futures_util::stream::once(ready(Err(error)))),
+                    (requests, received, None),
+                )),
+                None => report(&context, received).err().map(|status| {
+                    (
+                        Either::Right(futures_util::stream::once(ready(Err(Error::from(status))))),
+                        (requests, received, None),
+                    )
+                }),
+            }
+        },
+    )
+    .flatten();
+    Box::pin(responses)
+}
 
 struct UnreliableEchoService;
 
@@ -421,51 +480,53 @@ impl UnreliableEcho for UnreliableEchoService {
         requests: BoxStream<EchoRequest>,
     ) -> Result<BoxStream<EchoResponse>, Status> {
         answer_header(&context)?;
-        // `(requests, received, context)`: the context is gone once the stream has failed or
-        // reported its counts.
-        let responses = futures_util::stream::unfold(
-            (requests, 0_u64, Some(context)),
-            |(mut requests, received, context)| async move {
-                let context = context?;
-                match requests.next().await {
-                    Some(Ok(EchoRequest { message, count, .. })) => {
-                        let echoes = (0..count).map(move |index| {
-                            Ok(EchoResponse {
-                                message: message.clone(),
-                                index,
-                            })
-                        });
-                        Some((
-                            Either::Left(futures_util::stream::iter(echoes)),
-                            (requests, received.saturating_add(1), Some(context)),
-                        ))
-                    }
-                    Some(Err(error)) => Some((
-                        Either::Right(futures_util::stream::once(ready(Err(error)))),
-                        (requests, received, None),
-                    )),
-                    None => report_received(&context, received).err().map(|status| {
-                        (
-                            Either::Right(futures_util::stream::once(ready(Err(Error::from(
-                                status,
-                            ))))),
-                            (requests, received, None),
-                        )
-                    }),
-                }
-            },
-        )
-        .flatten();
-        Ok(Box::pin(responses))
+        Ok(echo_requests(
+            context,
+            requests,
+            false,
+            report_datagrams_received,
+        ))
     }
 }
 
 /// Sets the trailing metadata of an `UnreliableEcho.Bidi` call whose request stream has ended.
-fn report_received(context: &RequestContext, received: u64) -> Result<(), Status> {
+fn report_datagrams_received(context: &RequestContext, received: u64) -> Result<(), Status> {
     context.set_response_metadata(RECEIVED_METADATA_KEY, received.to_string())?;
     context.set_response_metadata(
         DATAGRAMS_RECEIVED_METADATA_KEY,
         context.datagram_requests_received().to_string(),
+    )
+}
+
+struct DroppableEchoService;
+
+#[trevrpc::async_trait]
+impl DroppableEcho for DroppableEchoService {
+    /// Sends `count` responses for each request, in order, as it arrives, after superseding the
+    /// responses still being written when the request asks for it. The trailing metadata counts
+    /// the requests, and how many of them arrived on message streams, so it is set once the
+    /// request stream has ended.
+    async fn bidi(
+        &self,
+        context: RequestContext,
+        requests: BoxStream<EchoRequest>,
+    ) -> Result<BoxStream<EchoResponse>, Status> {
+        answer_header(&context)?;
+        Ok(echo_requests(
+            context,
+            requests,
+            true,
+            report_message_streams_received,
+        ))
+    }
+}
+
+/// Sets the trailing metadata of a `DroppableEcho.Bidi` call whose request stream has ended.
+fn report_message_streams_received(context: &RequestContext, received: u64) -> Result<(), Status> {
+    context.set_response_metadata(RECEIVED_METADATA_KEY, received.to_string())?;
+    context.set_response_metadata(
+        MESSAGE_STREAMS_RECEIVED_METADATA_KEY,
+        context.message_stream_requests_received().to_string(),
     )
 }
 
@@ -516,6 +577,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     );
     proto::register_echo(&mut server, EchoService);
     proto::register_unreliable_echo(&mut server, UnreliableEchoService);
+    proto::register_droppable_echo(&mut server, DroppableEchoService);
     proto::register_compressed_echo(&mut server, CompressedEchoService);
     proto::register_validated_echo(&mut server, ValidatedEchoService);
     proto::register_validation_bench(&mut server, ValidationBenchService);

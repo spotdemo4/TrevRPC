@@ -8,8 +8,11 @@ import {
 } from "../build/interop/gen/compressed_trevrpc.js";
 import { Echo } from "../build/interop/gen/interop_pb.js";
 import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
-import { UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
-import { UnreliableEchoCodecs } from "../build/interop/gen/unreliable_trevrpc.js";
+import { DroppableEcho, UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
+import {
+  DroppableEchoCodecs,
+  UnreliableEchoCodecs,
+} from "../build/interop/gen/unreliable_trevrpc.js";
 import { ValidatedEcho } from "../build/interop/gen/validated_pb.js";
 import { ValidatedEchoCodecs } from "../build/interop/gen/validated_trevrpc.js";
 import { Code, TrevRpcError, codeName, createClient } from "../src/index.js";
@@ -22,6 +25,9 @@ const DeadlineMs = 10_000;
 /** The `unreliable` scenario sends this many short requests, then one that cannot be a datagram. */
 const UnreliableShortRequests = 50;
 const UnreliableLargeSize = 4096;
+/** The `droppable` scenario sends this many large requests, of this many characters each. */
+const DroppableLargeRequests = 20;
+const DroppableLargeSize = 16384;
 /** How many messages the `compressed` scenario streams. */
 const CompressedMessages = 3;
 /** How many messages the `compressed-stream` scenario echoes. */
@@ -66,7 +72,7 @@ function incompressible(n) {
 
 /**
  * Scenarios take the Echo client and a context: `unreliable` is the UnreliableEcho client,
- * `compressed` the CompressedEcho client, `validated` the ValidatedEcho client, `transport` the transport ("webtransport" or
+ * `droppable` the DroppableEcho client, `compressed` the CompressedEcho client, `validated` the ValidatedEcho client, `transport` the transport ("webtransport" or
  * "websocket") the channel connected over, and `open(options)` connects another channel to the
  * same server, which the scenario closes.
  */
@@ -260,12 +266,10 @@ const Scenarios = {
     }
     expect(seen.has(requests.at(-1)), "the large response is missing");
 
-    const metadata = Object.fromEntries(
-      ["interop-received", "interop-datagrams-received"].map((key) => [
-        key,
-        Number(new TextDecoder().decode(status.metadata[key] ?? new Uint8Array())),
-      ]),
-    );
+    const metadata = numericMetadata(status.metadata, [
+      "interop-received",
+      "interop-datagrams-received",
+    ]);
     const total = requests.length;
     if (transport === "webtransport") {
       expect(
@@ -286,6 +290,104 @@ const Scenarios = {
         metadata["interop-datagrams-received"] === 0,
         `interop-datagrams-received ${metadata["interop-datagrams-received"]}, want 0`,
       );
+    }
+  },
+
+  // Droppable requests and responses, superseded on both sides: which messages are dropped depends
+  // on timing, so only what holds whatever is dropped is checked (see interop/README.md).
+  async droppable(_echo, { droppable, transport }) {
+    const call = await droppable.bidi();
+    // Twenty distinct messages that zstd cannot shrink: the index as two decimal digits, then the
+    // generator's digits, as in the Go client.
+    const filler = incompressible(DroppableLargeSize).slice(2);
+    const large = Array.from(
+      { length: DroppableLargeRequests },
+      (_, index) => String(index).padStart(2, "0") + filler,
+    );
+    const counts = new Map([["first", 1], ["last", 3], ...large.map((message) => [message, 1])]);
+
+    // Responses are read while the requests go out, so the server never waits for the client.
+    const received = [];
+    let gotFirst;
+    const firstResponse = new Promise((resolve) => (gotFirst = resolve));
+    const reading = (async () => {
+      for await (const response of call) {
+        received.push(response);
+        if (response.message === "first") {
+          gotFirst();
+        }
+      }
+    })();
+    // A failed send is reported through the responses too; do not leave that rejection unhandled.
+    reading.catch(() => {});
+    await call.send({ message: "first", count: 1 });
+    // The server's ANSWER accepted message streams before its first response, so the requests
+    // below go on message streams on a transport that has them. A stream that ends first fails
+    // below.
+    await Promise.race([firstResponse, reading.catch(() => {})]);
+
+    // Not waited for one by one: the call has at most 16 streams open, so some are still being
+    // written, or wait for a stream, when they are superseded. Which ones are dropped depends on
+    // timing. A turn of the event loop lets the first of them start, which only makes it likelier
+    // that some are being written when the supersede comes: the checks below hold either way.
+    const sends = large.map((message) => call.send({ message, count: 1 }));
+    for (const send of sends) {
+      send.catch(() => {});
+    }
+    await new Promise((resolve) => setTimeout(resolve));
+    call.supersedeRequests();
+    await call.send({ message: "last", count: 3, supersede: true });
+    await Promise.all(sends);
+    await call.closeSend();
+    await reading;
+    const status = await call.status;
+    expect(status.code === Code.Ok, "stream did not end with OK");
+
+    const seen = new Map();
+    for (const { message, index } of received) {
+      const count = counts.get(message);
+      expect(
+        count !== undefined && index < count,
+        `received a response that was never requested: ${summary(message, index)}`,
+      );
+      const indexes = seen.get(message) ?? new Set();
+      seen.set(message, indexes);
+      expect(!indexes.has(index), `received the response ${summary(message, index)} twice`);
+      indexes.add(index);
+    }
+    // The server sends these after the supersede that could drop what it sent before.
+    for (const [message, index] of [
+      ["first", 0],
+      ["last", 0],
+      ["last", 1],
+      ["last", 2],
+    ]) {
+      expect(seen.get(message)?.has(index), `the response ${summary(message, index)} is missing`);
+    }
+
+    const metadata = numericMetadata(status.metadata, [
+      "interop-received",
+      "interop-message-streams-received",
+    ]);
+    const handled = metadata["interop-received"];
+    const streams = metadata["interop-message-streams-received"];
+    // The requests the server can receive: first, the large ones and last.
+    const requests = large.length + 2;
+    if (transport === "webtransport") {
+      expect(
+        handled >= 2 && handled <= requests,
+        `interop-received ${handled}, want 2 to ${requests}`,
+      );
+      expect(streams >= 1, `interop-message-streams-received ${streams}, want at least 1`);
+    } else {
+      // Everything stays on the call's stream: every request arrives, and every response with it.
+      const responses = requests + 2;
+      expect(
+        received.length === responses,
+        `received ${received.length} responses, want ${responses}`,
+      );
+      expect(handled === requests, `interop-received ${handled}, want ${requests}`);
+      expect(streams === 0, `interop-message-streams-received ${streams}, want 0`);
     }
   },
 
@@ -600,6 +702,7 @@ export async function runScenarios({
     const echo = client(Echo, EchoCodecs);
     const context = {
       unreliable: client(UnreliableEcho, UnreliableEchoCodecs),
+      droppable: client(DroppableEcho, DroppableEchoCodecs),
       compressed: client(CompressedEcho, CompressedEchoCodecs),
       refusing: client(RefusingEcho, RefusingEchoCodecs),
       validated: client(ValidatedEcho, ValidatedEchoCodecs),
@@ -626,6 +729,13 @@ for (const name of ScenarioNames) {
   if (typeof Scenarios[name] !== "function") {
     throw new Error(`missing interop scenario ${name}`);
   }
+}
+
+/** The decimal trailing metadata `keys` of a status, as numbers: 0 for a key that is missing. */
+function numericMetadata(metadata, keys) {
+  return Object.fromEntries(
+    keys.map((key) => [key, Number(new TextDecoder().decode(metadata?.[key] ?? new Uint8Array()))]),
+  );
 }
 
 /** Checks that the server received at least `least` requests of the call stream-compressed. */

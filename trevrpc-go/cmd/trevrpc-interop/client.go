@@ -154,6 +154,7 @@ var transportPolicies = map[string]trevrpc.TransportPolicy{
 type scenarioEnv struct {
 	echo       *interoppb.EchoClient
 	unreliable *interoppb.UnreliableEchoClient
+	droppable  *interoppb.DroppableEchoClient
 	compressed *interoppb.CompressedEchoClient
 	refusing   *interoppb.RefusingEchoClient
 	validated  *interoppb.ValidatedEchoClient
@@ -204,6 +205,7 @@ func runClient(ctx context.Context, config clientConfig, out io.Writer) (bool, e
 	env := &scenarioEnv{
 		echo:             interoppb.NewEchoClient(channel),
 		unreliable:       interoppb.NewUnreliableEchoClient(channel),
+		droppable:        interoppb.NewDroppableEchoClient(channel),
 		compressed:       interoppb.NewCompressedEchoClient(channel),
 		refusing:         interoppb.NewRefusingEchoClient(channel),
 		validated:        interoppb.NewValidatedEchoClient(channel),
@@ -419,6 +421,7 @@ var scenarios = []scenario{
 		return expectMetadata("trailing metadata", status.Metadata, "interop-trailer", "h")
 	}},
 	{"unreliable", runUnreliable},
+	{"droppable", runDroppable},
 	{"compressed", runCompressed},
 	{"compressed-stream", runCompressedStream},
 	{"refused-stream", runRefusedStream},
@@ -924,6 +927,139 @@ func runUnreliable(ctx context.Context, env *scenarioEnv) error {
 	}
 	if env.datagramFrames != nil && env.datagramFrames() == 0 {
 		return errors.New("the connection received no DATAGRAM frames, so the server sent no response as a datagram")
+	}
+	return nil
+}
+
+// Parameters of the droppable scenario: the number of large requests sent
+// without waiting, and their size.
+const (
+	droppableRequests = 20
+	droppableSize     = 16384
+)
+
+// droppableResponse identifies a response of the droppable scenario.
+type droppableResponse struct {
+	message string
+	index   uint32
+}
+
+// runDroppable is the droppable scenario of interop/README.md.
+func runDroppable(ctx context.Context, env *scenarioEnv) error {
+	call, err := env.droppable.Bidi(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(call)
+
+	// Every response that can arrive, and none did yet.
+	pending := map[droppableResponse]bool{{"first", 0}: true}
+	large := make([]string, droppableRequests)
+	for i := range large {
+		// Distinct messages of the full size, so that a repeated response is
+		// told from a repeated request.
+		large[i] = fmt.Sprintf("%02d", i) + incompressible(droppableSize)[2:]
+		pending[droppableResponse{large[i], 0}] = true
+	}
+	for index := range uint32(3) {
+		pending[droppableResponse{"last", index}] = true
+	}
+	responses := 0
+	received := make(map[droppableResponse]bool)
+	// recv takes the next response, and reports false at the end of the stream.
+	recv := func() (bool, error) {
+		response, err := call.Recv()
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("response %d: %w", responses, err)
+		}
+		key := droppableResponse{response.Message, response.Index}
+		if !pending[key] || received[key] {
+			return false, fmt.Errorf("unexpected or repeated response (%.32q, %d)", response.Message, response.Index)
+		}
+		received[key] = true
+		responses++
+		return true, nil
+	}
+
+	// The first response proves that the server accepted message streams, so
+	// that the requests after it travel on them.
+	if err := call.Send(&interoppb.EchoRequest{Message: "first", Count: 1}); err != nil {
+		return err
+	}
+	if more, err := recv(); err != nil {
+		return err
+	} else if !more {
+		return errors.New("the stream ended before the first response")
+	}
+
+	// Read the responses while the requests are sent, so that neither side
+	// waits for the other on a transport with a single stream per call.
+	done := make(chan error, 1)
+	go func() {
+		for {
+			more, err := recv()
+			if err != nil || !more {
+				done <- err
+				return
+			}
+		}
+	}()
+	sendErr := func() error {
+		for _, message := range large {
+			if err := call.Send(&interoppb.EchoRequest{Message: message, Count: 1}); err != nil {
+				return err
+			}
+		}
+		call.SupersedeRequests()
+		if err := call.Send(&interoppb.EchoRequest{Message: "last", Count: 3, Supersede: true}); err != nil {
+			return err
+		}
+		return call.CloseSend()
+	}()
+	if sendErr != nil {
+		// Let the receiver finish. A send fails once the call ended, whose
+		// status the receiver reads, so report that when there is one.
+		closeQuietly(call)
+		if recvErr := <-done; recvErr != nil {
+			return recvErr
+		}
+		return sendErr
+	}
+	if err := <-done; err != nil {
+		return err
+	}
+
+	// The server sends these after the supersede that could drop the others.
+	for _, key := range []droppableResponse{{"first", 0}, {"last", 0}, {"last", 1}, {"last", 2}} {
+		if !received[key] {
+			return fmt.Errorf("the response (%s, %d), which the server sends after the supersede, is missing", key.message, key.index)
+		}
+	}
+
+	status, ok := call.TerminalStatus()
+	if !ok {
+		return errors.New("no terminal status after the end of the stream")
+	}
+	requests, err := metadataCount(status.Metadata, receivedKey)
+	if err != nil {
+		return err
+	}
+	streams, err := metadataCount(status.Metadata, messageStreamsReceivedKey)
+	if err != nil {
+		return err
+	}
+	total := droppableRequests + 2
+	if env.transport != trevrpc.TransportQUIC {
+		if want := total + 2; responses != want || requests != total || streams != 0 {
+			return fmt.Errorf("on %s: %d responses, %s = %d, %s = %d; want %d, %d, 0", env.transport, responses, receivedKey, requests, messageStreamsReceivedKey, streams, want, total)
+		}
+		return nil
+	}
+	if requests < 2 || requests > total || streams < 1 {
+		return fmt.Errorf("on QUIC: %s = %d, %s = %d; want 2..%d and at least 1", receivedKey, requests, messageStreamsReceivedKey, streams, total)
 	}
 	return nil
 }

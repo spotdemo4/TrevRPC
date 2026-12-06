@@ -18,6 +18,9 @@ message EchoRequest {
   // Non-zero: terminate the call with this status code.
   uint32 fail_code = 3;
   string fail_message = 4;
+  // DroppableEcho.Bidi: supersede the responses still being written before
+  // sending this request's responses.
+  bool supersede = 5;
 }
 
 message EchoResponse {

@@ -56,3 +56,53 @@ func RegisterUnreliableEchoServer(server *trevrpc_go.Server, implementation Unre
 	methods := File_unreliable_proto.Services().ByName("UnreliableEcho").Methods()
 	trevrpc_go.RegisterBidirectionalStreaming[*EchoRequest, *EchoResponse](server, UnreliableEcho_Bidi_FullMethodName, func() *EchoRequest { return &EchoRequest{} }, implementation.Bidi, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryUnreliable, Responses: trevrpc_go.DeliveryUnreliable}), trevrpc_go.RouteMethodDescriptor(methods.ByName("Bidi")))
 }
+
+// Full method paths ("/package.Service/Method") of the DroppableEcho service.
+const (
+	DroppableEcho_Bidi_FullMethodName = "/trevrpc.interop.v1.DroppableEcho/Bidi"
+)
+
+// DroppableEchoServer handles the DroppableEcho service.
+type DroppableEchoServer interface {
+	// Bidi handles the Bidi RPC.
+	Bidi(context.Context, trevrpc_go.MessageStream[*EchoRequest]) (trevrpc_go.MessageStream[*EchoResponse], error)
+}
+
+// DroppableEchoClient calls the DroppableEcho service.
+type DroppableEchoClient struct {
+	transport trevrpc_go.Transport
+	options   []trevrpc_go.CallOption
+}
+
+// NewDroppableEchoClient creates a client for the DroppableEcho service.
+func NewDroppableEchoClient(transport trevrpc_go.Transport, options ...trevrpc_go.CallOption) *DroppableEchoClient {
+	return &DroppableEchoClient{transport: transport, options: options}
+}
+
+// mergedCallOptions puts the options of the schema first, then those of the client, then the call's own.
+func (c *DroppableEchoClient) mergedCallOptions(overrides []trevrpc_go.CallOption, schema ...trevrpc_go.CallOption) []trevrpc_go.CallOption {
+	if len(schema) == 0 {
+		if len(c.options) == 0 {
+			return overrides
+		}
+		if len(overrides) == 0 {
+			return c.options
+		}
+	}
+	merged := make([]trevrpc_go.CallOption, 0, len(schema)+len(c.options)+len(overrides))
+	merged = append(merged, schema...)
+	merged = append(merged, c.options...)
+	merged = append(merged, overrides...)
+	return merged
+}
+
+// Bidi calls the Bidi RPC.
+func (c *DroppableEchoClient) Bidi(ctx context.Context, options ...trevrpc_go.CallOption) (trevrpc_go.BidirectionalStreamingCall[*EchoRequest, *EchoResponse], error) {
+	return trevrpc_go.BidirectionalStreaming[*EchoRequest, *EchoResponse](ctx, c.transport, DroppableEcho_Bidi_FullMethodName, func() *EchoResponse { return &EchoResponse{} }, c.mergedCallOptions(options, trevrpc_go.WithDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryDroppable, Responses: trevrpc_go.DeliveryDroppable}))...)
+}
+
+// RegisterDroppableEchoServer registers handlers for the DroppableEcho service.
+func RegisterDroppableEchoServer(server *trevrpc_go.Server, implementation DroppableEchoServer) {
+	methods := File_unreliable_proto.Services().ByName("DroppableEcho").Methods()
+	trevrpc_go.RegisterBidirectionalStreaming[*EchoRequest, *EchoResponse](server, DroppableEcho_Bidi_FullMethodName, func() *EchoRequest { return &EchoRequest{} }, implementation.Bidi, trevrpc_go.RouteDelivery(trevrpc_go.MethodDelivery{Requests: trevrpc_go.DeliveryDroppable, Responses: trevrpc_go.DeliveryDroppable}), trevrpc_go.RouteMethodDescriptor(methods.ByName("Bidi")))
+}

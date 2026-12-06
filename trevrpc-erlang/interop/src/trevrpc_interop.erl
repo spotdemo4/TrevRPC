@@ -50,6 +50,7 @@ server_scenarios() ->
         <<"unary-headers">>,
         <<"server-stream-headers">>,
         <<"unreliable">>,
+        <<"droppable">>,
         <<"compressed">>,
         <<"compressed-stream">>,
         <<"refused-stream">>,
@@ -260,6 +261,7 @@ routes() ->
         trevrpc_interop_v1_compressed_echo:routes(Compressed),
         Refusing,
         trevrpc_interop_v1_unreliable_echo:routes(#{bidi => fun unreliable/1}),
+        trevrpc_interop_v1_droppable_echo:routes(#{bidi => fun droppable/1}),
         trevrpc_interop_v1_validated_echo:routes(Validated),
         trevrpc_interop_v1_validation_bench:routes(Bench)
     ]).
@@ -449,6 +451,37 @@ unreliable(Call, Received) ->
                 <<"interop-received">> => integer_to_binary(Received),
                 <<"interop-datagrams-received">> =>
                     integer_to_binary(trevrpc_call:datagrams_received(Call))
+            }),
+            ok;
+        {error, Status} ->
+            {error, Status}
+    end.
+
+%% DroppableEcho.Bidi: `count' responses per request as it arrives, after
+%% superseding the responses still being written if the request says so, then
+%% how many requests arrived, and how many of them on message streams. Over
+%% WebTransport the responses stay on the call's stream, which has nothing to
+%% supersede.
+droppable(Call) ->
+    droppable(Call, 0).
+
+droppable(Call, Received) ->
+    case trevrpc_call:recv(Call) of
+        {ok, #{message := Message, count := Count, supersede := Supersede}} ->
+            ok =
+                case Supersede of
+                    true -> trevrpc_call:supersede(Call);
+                    false -> ok
+                end,
+            case send_all(Call, [response(Message, Index) || Index <- lists:seq(0, Count - 1)]) of
+                ok -> droppable(Call, Received + 1);
+                Error -> Error
+            end;
+        eof ->
+            trevrpc_call:set_trailers(Call, #{
+                <<"interop-received">> => integer_to_binary(Received),
+                <<"interop-message-streams-received">> =>
+                    integer_to_binary(trevrpc_call:message_streams_received(Call))
             }),
             ok;
         {error, Status} ->

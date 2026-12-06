@@ -9,11 +9,15 @@
 -define(COMPRESSED_ECHO, trevrpc_interop_v1_compressed_echo).
 -define(REFUSING_ECHO, trevrpc_interop_v1_refusing_echo).
 -define(UNRELIABLE_ECHO, trevrpc_interop_v1_unreliable_echo).
+-define(DROPPABLE_ECHO, trevrpc_interop_v1_droppable_echo).
 -define(VALIDATED_ECHO, trevrpc_interop_v1_validated_echo).
 %% The unreliable scenario's small requests, and the size of the one that
 %% cannot be a datagram.
 -define(UNRELIABLE_REQUESTS, 50).
 -define(UNRELIABLE_LARGE, 4096).
+%% The droppable scenario's large requests, and their size.
+-define(DROPPABLE_REQUESTS, 20).
+-define(DROPPABLE_LARGE, 16384).
 -define(STREAM_RECEIVED, <<"interop-stream-compressed-received">>).
 -define(DEADLINE, 10000).
 %% The message of the plain.records compression golden vector: a JSON
@@ -45,6 +49,7 @@ scenarios() ->
         {<<"unary-headers">>, fun unary_headers/1},
         {<<"server-stream-headers">>, fun server_stream_headers/1},
         {<<"unreliable">>, fun unreliable/1},
+        {<<"droppable">>, fun droppable/1},
         {<<"compressed">>, fun compressed/1},
         {<<"compressed-stream">>, fun compressed_stream/1},
         {<<"refused-stream">>, fun refused_stream/1},
@@ -366,6 +371,117 @@ unreliable(Channel) ->
     else
         true -> {error, <<"the 4096-byte echo, which cannot be a datagram, is missing">>};
         Error -> describe(Error)
+    end.
+
+%% "first", awaiting its response, then twenty 16384-character requests
+%% without waiting, so that some are still being written when the client
+%% supersedes them, then "last", which has the server supersede the large
+%% responses still being written before it sends the last ones. Which large
+%% messages are dropped depends on timing: every response must be one that
+%% was sent, at most once, and those nothing supersedes, "first" and "last",
+%% must be there. Over QMux all 24 responses come back; over QUIC the large
+%% requests go on message streams, which the trailing metadata counts.
+droppable(Channel) ->
+    Larges = droppable_messages(),
+    Requests = 2 + ?DROPPABLE_REQUESTS,
+    Responses = 1 + ?DROPPABLE_REQUESTS + 3,
+    maybe
+        {ok, Call} ?= ?DROPPABLE_ECHO:bidi(Channel, opts()),
+        ok ?= trevrpc_client:send(Call, #{message => <<"first">>, count => 1}),
+        {ok, First} ?= trevrpc_client:recv(Call),
+        ok ?= expect_response(First, <<"first">>, 0),
+        ok ?= send_each(Call, Larges),
+        ok ?= trevrpc_client:supersede(Call),
+        ok ?= trevrpc_client:send(Call, #{message => <<"last">>, count => 3, supersede => true}),
+        ok ?= trevrpc_client:close_send(Call),
+        {ok, Counts, Trailers} ?= droppable_responses(Call, #{{<<"first">>, 0} => 1}),
+        ok ?= droppable_echoes(Counts, Larges),
+        {ok, Received} ?= count(Trailers, <<"interop-received">>),
+        {ok, Streams} ?= count(Trailers, <<"interop-message-streams-received">>),
+        Echoed = lists:sum(maps:values(Counts)),
+        case trevrpc_channel:transport(Channel) of
+            quic when Received < 2; Received > Requests; Streams < 1 ->
+                {error,
+                    iolist_to_binary(
+                        io_lib:format(
+                            "on QUIC: interop-received = ~b, interop-message-streams-received = ~b; "
+                            "want 2..~b and at least 1",
+                            [Received, Streams, Requests]
+                        )
+                    )};
+            quic ->
+                ok;
+            _ when Echoed =/= Responses; Received =/= Requests; Streams =/= 0 ->
+                {error,
+                    iolist_to_binary(
+                        io_lib:format(
+                            "on QMux: ~b responses, interop-received = ~b, "
+                            "interop-message-streams-received = ~b; want ~b, ~b, 0",
+                            [Echoed, Received, Streams, Responses, Requests]
+                        )
+                    )};
+            _ ->
+                ok
+        end
+    else
+        Error -> describe(Error)
+    end.
+
+%% Reads the responses up to the end of the call, counting how many of each
+%% (message, index) came back.
+droppable_responses(Call, Counts) ->
+    case trevrpc_client:recv(Call) of
+        {ok, #{message := Message, index := Index}} ->
+            droppable_responses(
+                Call, maps:update_with({Message, Index}, fun(N) -> N + 1 end, 1, Counts)
+            );
+        {eof, Trailers} ->
+            {ok, Counts, Trailers};
+        Other ->
+            Other
+    end.
+
+%% The twenty large requests, which differ from each other: the request's
+%% index as two decimal digits, then base64 digits from the xorshift
+%% generator.
+droppable_messages() ->
+    <<_:2/binary, Digits/binary>> = incompressible(?DROPPABLE_LARGE),
+    [
+        <<(iolist_to_binary(io_lib:format("~2..0b", [Index])))/binary, Digits/binary>>
+     || Index <- lists:seq(0, ?DROPPABLE_REQUESTS - 1)
+    ].
+
+%% Every response is one that was sent, with an index below its request's
+%% count, and arrived at most once; those the server sends after the
+%% supersede are there.
+droppable_echoes(Counts, Larges) ->
+    Sent = maps:from_keys(
+        [{<<"first">>, 0}, {<<"last">>, 0}, {<<"last">>, 1}, {<<"last">>, 2}] ++
+            [{Large, 0} || Large <- Larges],
+        true
+    ),
+    Unexpected = [
+        {abbreviate(Message), Index, N}
+     || {{Message, Index}, N} <- maps:to_list(Counts),
+        N > 1 orelse not is_map_key({Message, Index}, Sent)
+    ],
+    Missing = [
+        Key
+     || Key <- [{<<"first">>, 0}, {<<"last">>, 0}, {<<"last">>, 1}, {<<"last">>, 2}],
+        not is_map_key(Key, Counts)
+    ],
+    case {Unexpected, Missing} of
+        {[], []} ->
+            ok;
+        {[], _} ->
+            {error, iolist_to_binary(io_lib:format("responses missing: ~0p", [Missing]))};
+        {_, _} ->
+            {error,
+                iolist_to_binary(
+                    io_lib:format("unexpected or repeated responses (message, index, times): ~0p", [
+                        Unexpected
+                    ])
+                )}
     end.
 
 send_each(_Call, []) ->

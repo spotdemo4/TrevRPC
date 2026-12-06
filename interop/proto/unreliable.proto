@@ -5,14 +5,24 @@ package trevrpc.interop.v1;
 import "interop.proto";
 import "trevrpc/options.proto";
 
-// UnreliableEcho exercises datagram messages. It lives apart from Echo so the
-// gRPC baseline, which compiles only interop.proto, needs no TrevRPC options.
-// See interop/README.md for the exact server behavior.
+// UnreliableEcho exercises datagram messages, and DroppableEcho message
+// streams. They live apart from Echo so the gRPC baseline, which compiles only
+// interop.proto, needs no TrevRPC options. See interop/README.md for the exact
+// server behavior.
 service UnreliableEcho {
   rpc Bidi(stream EchoRequest) returns (stream EchoResponse) {
     option (trevrpc.method) = {
       request_delivery: DELIVERY_UNRELIABLE
       response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+}
+
+service DroppableEcho {
+  rpc Bidi(stream EchoRequest) returns (stream EchoResponse) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_DROPPABLE
     };
   }
 }

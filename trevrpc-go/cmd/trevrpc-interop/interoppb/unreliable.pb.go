@@ -27,7 +27,9 @@ const file_unreliable_proto_rawDesc = "" +
 	"\n" +
 	"\x10unreliable.proto\x12\x12trevrpc.interop.v1\x1a\rinterop.proto\x1a\x15trevrpc/options.proto2i\n" +
 	"\x0eUnreliableEcho\x12W\n" +
-	"\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\"\b\xba\xb8\x1c\x048\x02@\x02(\x010\x01b\x06proto3"
+	"\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\"\b\xba\xb8\x1c\x048\x02@\x02(\x010\x012h\n" +
+	"\rDroppableEcho\x12W\n" +
+	"\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\"\b\xba\xb8\x1c\x048\x01@\x01(\x010\x01b\x06proto3"
 
 var file_unreliable_proto_goTypes = []any{
 	(*EchoRequest)(nil),  // 0: trevrpc.interop.v1.EchoRequest
@@ -35,9 +37,11 @@ var file_unreliable_proto_goTypes = []any{
 }
 var file_unreliable_proto_depIdxs = []int32{
 	0, // 0: trevrpc.interop.v1.UnreliableEcho.Bidi:input_type -> trevrpc.interop.v1.EchoRequest
-	1, // 1: trevrpc.interop.v1.UnreliableEcho.Bidi:output_type -> trevrpc.interop.v1.EchoResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
+	0, // 1: trevrpc.interop.v1.DroppableEcho.Bidi:input_type -> trevrpc.interop.v1.EchoRequest
+	1, // 2: trevrpc.interop.v1.UnreliableEcho.Bidi:output_type -> trevrpc.interop.v1.EchoResponse
+	1, // 3: trevrpc.interop.v1.DroppableEcho.Bidi:output_type -> trevrpc.interop.v1.EchoResponse
+	2, // [2:4] is the sub-list for method output_type
+	0, // [0:2] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -57,7 +61,7 @@ func file_unreliable_proto_init() {
 			NumEnums:      0,
 			NumMessages:   0,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_unreliable_proto_goTypes,
 		DependencyIndexes: file_unreliable_proto_depIdxs,

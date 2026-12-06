@@ -14,7 +14,7 @@ import org.gradle.process.ExecOperations
 import javax.inject.Inject
 
 /**
- * Generates the Echo, UnreliableEcho, CompressedEcho and ValidatedEcho clients from the shared interop schemas with
+ * Generates the Echo, UnreliableEcho, DroppableEcho, CompressedEcho and ValidatedEcho clients from the shared interop schemas with
  * `protoc` from `PATH`, and the `buf.validate` messages of ValidatedEcho's violations from the copy of
  * `buf/validate/validate.proto` beside them. The schemas are the single source of truth for every runtime, so this module references
  * them instead of keeping copies. The task is not cacheable because its output depends on the

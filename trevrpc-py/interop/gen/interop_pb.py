@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from protobuf import DescFile
 
 
-_EchoRequestFields: TypeAlias = Literal["message", "count", "fail_code", "fail_message"]
+_EchoRequestFields: TypeAlias = Literal["message", "count", "fail_code", "fail_message", "supersede"]
 
 class EchoRequest(Message[_EchoRequestFields]):
     """
@@ -47,9 +47,16 @@ class EchoRequest(Message[_EchoRequestFields]):
             ```proto
             string fail_message = 4;
             ```
+        supersede:
+            DroppableEcho.Bidi: supersede the responses still being written before
+            sending this request's responses.
+
+            ```proto
+            bool supersede = 5;
+            ```
     """
 
-    __slots__ = ("message", "count", "fail_code", "fail_message")
+    __slots__ = ("message", "count", "fail_code", "fail_message", "supersede")
 
     if TYPE_CHECKING:
 
@@ -60,6 +67,7 @@ class EchoRequest(Message[_EchoRequestFields]):
             count: int = 0,
             fail_code: int = 0,
             fail_message: str = "",
+            supersede: bool = False,
         ) -> None:
             pass
 
@@ -67,6 +75,7 @@ class EchoRequest(Message[_EchoRequestFields]):
         count: int
         fail_code: int
         fail_message: str
+        supersede: bool
 
 _EchoResponseFields: TypeAlias = Literal["message", "index"]
 
@@ -104,7 +113,7 @@ class EchoResponse(Message[_EchoResponseFields]):
 
 
 _DESC = file_desc(
-    b'\n\rinterop.proto\x12\x12trevrpc.interop.v1"}\n\x0bEchoRequest\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n\tfail_code\x18\x03 \x01(\rR\x08failCode\x12!\n\x0cfail_message\x18\x04 \x01(\tR\x0bfailMessage">\n\x0cEchoResponse\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n\x04Echo\x12J\n\x05Unary\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\x12S\n\x0cClientStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x01\x12S\n\x0cServerStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse0\x01\x12M\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x010\x01b\x06proto3',
+    b'\n\rinterop.proto\x12\x12trevrpc.interop.v1"\x9b\x01\n\x0bEchoRequest\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n\tfail_code\x18\x03 \x01(\rR\x08failCode\x12!\n\x0cfail_message\x18\x04 \x01(\tR\x0bfailMessage\x12\x1c\n\tsupersede\x18\x05 \x01(\x08R\tsupersede">\n\x0cEchoResponse\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n\x04Echo\x12J\n\x05Unary\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\x12S\n\x0cClientStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x01\x12S\n\x0cServerStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse0\x01\x12M\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x010\x01b\x06proto3',
     [],
     {
         "EchoRequest": EchoRequest,

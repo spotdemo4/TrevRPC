@@ -73,7 +73,7 @@ func runServer(ctx context.Context, config serverConfig, out, log io.Writer) err
 	return listener.Serve(ctx)
 }
 
-// newServer binds a listener for the Echo and UnreliableEcho services. Every browser session is
+// newServer binds a listener for the Echo, UnreliableEcho and DroppableEcho services. Every browser session is
 // admitted because browsers connect from arbitrary origins. A non-empty webRoot
 // is served through the HTTP fallback on the same ports. The server's
 // diagnostics go to logger.
@@ -96,6 +96,7 @@ func newServer(addr string, tlsConfig *tls.Config, webRoot string, compression *
 	interoppb.RegisterValidatedEchoServer(server, validatedEchoServer{})
 	interoppb.RegisterValidationBenchServer(server, validationBenchServer{})
 	interoppb.RegisterUnreliableEchoServer(server, unreliableEchoServer{})
+	interoppb.RegisterDroppableEchoServer(server, droppableEchoServer{})
 	interoppb.RegisterCompressedEchoServer(server, compressedEchoServer{})
 	// RefusingEcho is registered by hand, without the stream compression its
 	// schema allows, as a server built from a schema without it would be.
@@ -390,6 +391,75 @@ func (s *unreliableEcho) setTrailers() error {
 }
 
 func (s *unreliableEcho) Close() error { return s.requests.Close() }
+
+// messageStreamsReceivedKey is the trailing metadata key of DroppableEcho.Bidi,
+// next to receivedKey.
+const messageStreamsReceivedKey = "interop-message-streams-received"
+
+// droppableEchoServer implements DroppableEcho in interop/README.md.
+type droppableEchoServer struct{}
+
+func (droppableEchoServer) Bidi(ctx context.Context, requests trevrpc.MessageStream[*interoppb.EchoRequest]) (trevrpc.MessageStream[*interoppb.EchoResponse], error) {
+	if err := answerHeader(ctx); err != nil {
+		return nil, err
+	}
+	return &droppableEcho{ctx: ctx, requests: requests}, nil
+}
+
+// droppableEcho answers each request with request.count echoes, in order,
+// after superseding the responses still being written when the request asks
+// for it, and ends with the number of requests received, and how many of them
+// arrived on message streams, in its trailing metadata.
+type droppableEcho struct {
+	ctx      context.Context
+	requests trevrpc.MessageStream[*interoppb.EchoRequest]
+	current  *interoppb.EchoRequest
+	sent     uint32
+	received int
+}
+
+func (s *droppableEcho) Recv() (*interoppb.EchoResponse, error) {
+	for {
+		if s.current != nil && s.sent < s.current.Count {
+			response := &interoppb.EchoResponse{Message: s.current.Message, Index: s.sent}
+			s.sent++
+			return response, nil
+		}
+		request, err := s.requests.Recv()
+		if errors.Is(err, io.EOF) {
+			if err := s.setTrailers(); err != nil {
+				return nil, err
+			}
+			return nil, io.EOF
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.received++
+		s.current, s.sent = request, 0
+		// The runtime has taken every earlier response from this stream, so
+		// the ones still being written are exactly those to supersede.
+		if request.Supersede {
+			if err := trevrpc.SupersedeResponses(s.ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+// setTrailers sets the trailing metadata of a request stream that ended.
+func (s *droppableEcho) setTrailers() error {
+	var streams int64
+	if info, ok := trevrpc.HandlerContextFromContext(s.ctx); ok {
+		streams = info.RequestMessageStreams()
+	}
+	if err := trevrpc.SetResponseMetadata(s.ctx, receivedKey, []byte(strconv.Itoa(s.received))); err != nil {
+		return err
+	}
+	return trevrpc.SetResponseMetadata(s.ctx, messageStreamsReceivedKey, []byte(strconv.FormatInt(streams, 10)))
+}
+
+func (s *droppableEcho) Close() error { return s.requests.Close() }
 
 // streamCompressedReceivedKey is the trailing metadata key of the streaming
 // methods of CompressedEcho.

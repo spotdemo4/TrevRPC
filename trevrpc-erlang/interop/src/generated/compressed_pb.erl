@@ -57,7 +57,8 @@
       #{message                 => unicode:chardata(), % = 1, optional
         count                   => non_neg_integer(), % = 2, optional, 32 bits
         fail_code               => non_neg_integer(), % = 3, optional, 32 bits
-        fail_message            => unicode:chardata() % = 4, optional
+        fail_message            => unicode:chardata(), % = 4, optional
+        supersede               => boolean() | 0 | 1 % = 5, optional
        }.
 
 -type 'trevrpc.interop.v1.EchoResponse'() ::
@@ -132,16 +133,26 @@ encode_msg(Msg, MsgName, Opts) ->
                  end;
              _ -> B2
          end,
+    B4 = case M of
+             #{fail_message := F4} ->
+                 begin
+                     TrF4 = id(F4, TrUserData),
+                     case is_empty_string(TrF4) of
+                         true -> B3;
+                         false -> e_type_string(TrF4, <<B3/binary, 34>>, TrUserData)
+                     end
+                 end;
+             _ -> B3
+         end,
     case M of
-        #{fail_message := F4} ->
+        #{supersede := F5} ->
             begin
-                TrF4 = id(F4, TrUserData),
-                case is_empty_string(TrF4) of
-                    true -> B3;
-                    false -> e_type_string(TrF4, <<B3/binary, 34>>, TrUserData)
+                TrF5 = id(F5, TrUserData),
+                if TrF5 =:= false -> B4;
+                   true -> e_type_bool(TrF5, <<B4/binary, 40>>, TrUserData)
                 end
             end;
-        _ -> B3
+        _ -> B4
     end.
 
 'encode_msg_trevrpc.interop.v1.EchoResponse'(Msg, TrUserData) -> 'encode_msg_trevrpc.interop.v1.EchoResponse'(Msg, <<>>, TrUserData).
@@ -321,75 +332,84 @@ decode_msg_2_doit('trevrpc.interop.v1.PlainMessage', Bin, TrUserData) -> id('dec
 
 
 
-'decode_msg_trevrpc.interop.v1.EchoRequest'(Bin, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Bin, 0, 0, 0, id(<<>>, TrUserData), id(0, TrUserData), id(0, TrUserData), id(<<>>, TrUserData), TrUserData).
+'decode_msg_trevrpc.interop.v1.EchoRequest'(Bin, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Bin, 0, 0, 0, id(<<>>, TrUserData), id(0, TrUserData), id(0, TrUserData), id(<<>>, TrUserData), id(false, TrUserData), TrUserData).
 
-'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_message'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_count'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_code'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_message'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, _) -> #{message => F@_1, count => F@_2, fail_code => F@_3, fail_message => F@_4};
-'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
+'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_message'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_count'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_code'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_message'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'd_field_trevrpc.interop.v1.EchoRequest_supersede'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, _) -> #{message => F@_1, count => F@_2, fail_code => F@_3, fail_message => F@_4, supersede => F@_5};
+'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
 
-'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 32 - 7 ->
-    'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
+'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 32 - 7 ->
+    'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        10 -> 'd_field_trevrpc.interop.v1.EchoRequest_message'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
-        16 -> 'd_field_trevrpc.interop.v1.EchoRequest_count'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
-        24 -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_code'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
-        34 -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_message'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
+        10 -> 'd_field_trevrpc.interop.v1.EchoRequest_message'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        16 -> 'd_field_trevrpc.interop.v1.EchoRequest_count'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        24 -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_code'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        34 -> 'd_field_trevrpc.interop.v1.EchoRequest_fail_message'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        40 -> 'd_field_trevrpc.interop.v1.EchoRequest_supersede'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> 'skip_varint_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
-                1 -> 'skip_64_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
-                2 -> 'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
-                3 -> 'skip_group_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
-                5 -> 'skip_32_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData)
+                0 -> 'skip_varint_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                1 -> 'skip_64_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                2 -> 'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                3 -> 'skip_group_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                5 -> 'skip_32_trevrpc.interop.v1.EchoRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData)
             end
     end;
-'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, _) -> #{message => F@_1, count => F@_2, fail_code => F@_3, fail_message => F@_4}.
+'dg_read_field_def_trevrpc.interop.v1.EchoRequest'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, _) -> #{message => F@_1, count => F@_2, fail_code => F@_3, fail_message => F@_4, supersede => F@_5}.
 
-'d_field_trevrpc.interop.v1.EchoRequest_message'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
-    'd_field_trevrpc.interop.v1.EchoRequest_message'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'d_field_trevrpc.interop.v1.EchoRequest_message'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, TrUserData) ->
+'d_field_trevrpc.interop.v1.EchoRequest_message'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.EchoRequest_message'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'d_field_trevrpc.interop.v1.EchoRequest_message'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, TrUserData).
 
-'d_field_trevrpc.interop.v1.EchoRequest_count'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 -> 'd_field_trevrpc.interop.v1.EchoRequest_count'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'d_field_trevrpc.interop.v1.EchoRequest_count'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, TrUserData) ->
+'d_field_trevrpc.interop.v1.EchoRequest_count'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.EchoRequest_count'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'d_field_trevrpc.interop.v1.EchoRequest_count'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, TrUserData).
 
-'d_field_trevrpc.interop.v1.EchoRequest_fail_code'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
-    'd_field_trevrpc.interop.v1.EchoRequest_fail_code'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'d_field_trevrpc.interop.v1.EchoRequest_fail_code'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, TrUserData) ->
+'d_field_trevrpc.interop.v1.EchoRequest_fail_code'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.EchoRequest_fail_code'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'d_field_trevrpc.interop.v1.EchoRequest_fail_code'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, TrUserData).
 
-'d_field_trevrpc.interop.v1.EchoRequest_fail_message'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
-    'd_field_trevrpc.interop.v1.EchoRequest_fail_message'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'d_field_trevrpc.interop.v1.EchoRequest_fail_message'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, TrUserData) ->
+'d_field_trevrpc.interop.v1.EchoRequest_fail_message'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.EchoRequest_fail_message'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'d_field_trevrpc.interop.v1.EchoRequest_fail_message'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, TrUserData).
 
-'skip_varint_trevrpc.interop.v1.EchoRequest'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'skip_varint_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'skip_varint_trevrpc.interop.v1.EchoRequest'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
+'d_field_trevrpc.interop.v1.EchoRequest_supersede'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.EchoRequest_supersede'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'d_field_trevrpc.interop.v1.EchoRequest_supersede'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, TrUserData) ->
+    {NewFValue, RestF} = {id(X bsl N + Acc =/= 0, TrUserData), Rest},
+    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, TrUserData).
 
-'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
-    'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
-'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
+'skip_varint_trevrpc.interop.v1.EchoRequest'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'skip_varint_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'skip_varint_trevrpc.interop.v1.EchoRequest'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 ->
+    'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+'skip_length_delimited_trevrpc.interop.v1.EchoRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
 
-'skip_group_trevrpc.interop.v1.EchoRequest'(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
+'skip_group_trevrpc.interop.v1.EchoRequest'(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
 
-'skip_32_trevrpc.interop.v1.EchoRequest'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
+'skip_32_trevrpc.interop.v1.EchoRequest'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
 
-'skip_64_trevrpc.interop.v1.EchoRequest'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
+'skip_64_trevrpc.interop.v1.EchoRequest'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
 
 'decode_msg_trevrpc.interop.v1.EchoResponse'(Bin, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.EchoResponse'(Bin, 0, 0, 0, id(<<>>, TrUserData), id(0, TrUserData), TrUserData).
 
@@ -572,10 +592,15 @@ merge_msgs(Prev, New, MsgName, Opts) ->
              {#{fail_code := PFfail_code}, _} -> S3#{fail_code => PFfail_code};
              _ -> S3
          end,
+    S5 = case {PMsg, NMsg} of
+             {_, #{fail_message := NFfail_message}} -> S4#{fail_message => NFfail_message};
+             {#{fail_message := PFfail_message}, _} -> S4#{fail_message => PFfail_message};
+             _ -> S4
+         end,
     case {PMsg, NMsg} of
-        {_, #{fail_message := NFfail_message}} -> S4#{fail_message => NFfail_message};
-        {#{fail_message := PFfail_message}, _} -> S4#{fail_message => PFfail_message};
-        _ -> S4
+        {_, #{supersede := NFsupersede}} -> S5#{supersede => NFsupersede};
+        {#{supersede := PFsupersede}, _} -> S5#{supersede => PFsupersede};
+        _ -> S5
     end.
 
 -compile({nowarn_unused_function,'merge_msg_trevrpc.interop.v1.EchoResponse'/3}).
@@ -633,10 +658,15 @@ verify_msg(Msg, MsgName, Opts) ->
         #{fail_message := F4} -> v_type_string(F4, [fail_message | Path], TrUserData);
         _ -> ok
     end,
+    case M of
+        #{supersede := F5} -> v_type_bool(F5, [supersede | Path], TrUserData);
+        _ -> ok
+    end,
     lists:foreach(fun (message) -> ok;
                       (count) -> ok;
                       (fail_code) -> ok;
                       (fail_message) -> ok;
+                      (supersede) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
@@ -684,6 +714,14 @@ verify_msg(Msg, MsgName, Opts) ->
 v_type_uint32(N, _Path, _TrUserData) when is_integer(N), 0 =< N, N =< 4294967295 -> ok;
 v_type_uint32(N, Path, _TrUserData) when is_integer(N) -> mk_type_error({value_out_of_range, uint32, unsigned, 32}, N, Path);
 v_type_uint32(X, Path, _TrUserData) -> mk_type_error({bad_integer, uint32, unsigned, 32}, X, Path).
+
+-compile({nowarn_unused_function,v_type_bool/3}).
+-dialyzer({nowarn_function,v_type_bool/3}).
+v_type_bool(false, _Path, _TrUserData) -> ok;
+v_type_bool(true, _Path, _TrUserData) -> ok;
+v_type_bool(0, _Path, _TrUserData) -> ok;
+v_type_bool(1, _Path, _TrUserData) -> ok;
+v_type_bool(X, Path, _TrUserData) -> mk_type_error(bad_boolean_value, X, Path).
 
 -compile({nowarn_unused_function,v_type_string/3}).
 -dialyzer({nowarn_function,v_type_string/3}).
@@ -738,7 +776,8 @@ get_msg_defs() ->
       [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => [{json_name, [109, 101, 115, 115, 97, 103, 101]}]},
        #{name => count, fnum => 2, rnum => 3, type => uint32, occurrence => optional, opts => [{json_name, [99, 111, 117, 110, 116]}]},
        #{name => fail_code, fnum => 3, rnum => 4, type => uint32, occurrence => optional, opts => [{json_name, [102, 97, 105, 108, 67, 111, 100, 101]}]},
-       #{name => fail_message, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => [{json_name, [102, 97, 105, 108, 77, 101, 115, 115, 97, 103, 101]}]}]},
+       #{name => fail_message, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => [{json_name, [102, 97, 105, 108, 77, 101, 115, 115, 97, 103, 101]}]},
+       #{name => supersede, fnum => 5, rnum => 6, type => bool, occurrence => optional, opts => [{json_name, [115, 117, 112, 101, 114, 115, 101, 100, 101]}]}]},
      {{msg, 'trevrpc.interop.v1.EchoResponse'},
       [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => [{json_name, [109, 101, 115, 115, 97, 103, 101]}]},
        #{name => index, fnum => 2, rnum => 3, type => uint32, occurrence => optional, opts => [{json_name, [105, 110, 100, 101, 120]}]}]},
@@ -772,7 +811,8 @@ find_msg_def('trevrpc.interop.v1.EchoRequest') ->
     [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => [{json_name, [109, 101, 115, 115, 97, 103, 101]}]},
      #{name => count, fnum => 2, rnum => 3, type => uint32, occurrence => optional, opts => [{json_name, [99, 111, 117, 110, 116]}]},
      #{name => fail_code, fnum => 3, rnum => 4, type => uint32, occurrence => optional, opts => [{json_name, [102, 97, 105, 108, 67, 111, 100, 101]}]},
-     #{name => fail_message, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => [{json_name, [102, 97, 105, 108, 77, 101, 115, 115, 97, 103, 101]}]}];
+     #{name => fail_message, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => [{json_name, [102, 97, 105, 108, 77, 101, 115, 115, 97, 103, 101]}]},
+     #{name => supersede, fnum => 5, rnum => 6, type => bool, occurrence => optional, opts => [{json_name, [115, 117, 112, 101, 114, 115, 101, 100, 101]}]}];
 find_msg_def('trevrpc.interop.v1.EchoResponse') ->
     [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => [{json_name, [109, 101, 115, 115, 97, 103, 101]}]},
      #{name => index, fnum => 2, rnum => 3, type => uint32, occurrence => optional, opts => [{json_name, [105, 110, 100, 101, 120]}]}];

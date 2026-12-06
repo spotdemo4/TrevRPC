@@ -61,7 +61,7 @@ impl Drop for Slot<'_> {
         self.0.freed.notify_one();
     }
 }
-const SCENARIOS: [&str; 21] = [
+const SCENARIOS: [&str; 22] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -75,6 +75,7 @@ const SCENARIOS: [&str; 21] = [
     "unary-headers",
     "server-stream-headers",
     "unreliable",
+    "droppable",
     "compressed",
     "compressed-stream",
     "refused-stream",

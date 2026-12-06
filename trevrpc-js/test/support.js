@@ -350,6 +350,8 @@ export function fakeUnidirectionalStreams() {
     attempts: 0,
     refusals: 0,
     failWrites: false,
+    /** Called with the record of each stream the client opens, once it was opened. */
+    onOpen: /** @type {((record: object) => void) | undefined} */ (undefined),
     /** While pending, holds back the end (FIN) of the streams that are open, as a full send queue. */
     closeGate: /** @type {Promise<unknown> | undefined} */ (undefined),
     gate: /** @type {Promise<unknown> | undefined} */ (undefined),
@@ -379,6 +381,7 @@ export function fakeUnidirectionalStreams() {
         },
       };
       uni.opened.push(record);
+      uni.onOpen?.(record);
       const writable = new WritableStream({
         async write(chunk, controller) {
           if (uni.writeGate !== undefined) {

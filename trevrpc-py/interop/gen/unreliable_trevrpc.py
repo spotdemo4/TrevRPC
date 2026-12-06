@@ -34,9 +34,10 @@ The trevrpc.interop.v1.UnreliableEcho.Bidi method.
 
 class UnreliableEchoClient:
     """
-    UnreliableEcho exercises datagram messages. It lives apart from Echo so the
-    gRPC baseline, which compiles only interop.proto, needs no TrevRPC options.
-    See interop/README.md for the exact server behavior.
+    UnreliableEcho exercises datagram messages, and DroppableEcho message
+    streams. They live apart from Echo so the gRPC baseline, which compiles only
+    interop.proto, needs no TrevRPC options. See interop/README.md for the exact
+    server behavior.
     """
 
     __slots__ = ("channel",)
@@ -46,3 +47,28 @@ class UnreliableEchoClient:
 
     def bidi(self, /, **options: Unpack[CallOptions]) -> BidiStreamingCall[EchoRequest, EchoResponse]:
         return self.channel.bidi_stream(UNRELIABLE_ECHO_BIDI, **options)
+
+DROPPABLE_ECHO_BIDI: Final = Method(
+    "/trevrpc.interop.v1.DroppableEcho/Bidi",
+    MethodKind.BIDI_STREAMING,
+    EchoRequest,
+    EchoResponse,
+    request_delivery=Delivery.DROPPABLE,
+    response_delivery=Delivery.DROPPABLE,
+)
+"""
+The trevrpc.interop.v1.DroppableEcho.Bidi method.
+"""
+
+class DroppableEchoClient:
+    """
+    A client of trevrpc.interop.v1.DroppableEcho.
+    """
+
+    __slots__ = ("channel",)
+
+    def __init__(self, channel: Channel) -> None:
+        self.channel = channel
+
+    def bidi(self, /, **options: Unpack[CallOptions]) -> BidiStreamingCall[EchoRequest, EchoResponse]:
+        return self.channel.bidi_stream(DROPPABLE_ECHO_BIDI, **options)

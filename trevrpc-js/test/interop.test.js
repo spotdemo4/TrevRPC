@@ -22,7 +22,7 @@ import { runScenarios } from "../interop-browser/scenarios.js";
 import { encodeMessageFrame } from "../src/framing.js";
 import { Code } from "../src/status.js";
 import { createEchoHandler, echoHandler } from "./echo-server.js";
-import { fakeDatagrams, fakeTransport } from "./support.js";
+import { fakeDatagrams, fakeTransport, fakeUnidirectionalStreams } from "./support.js";
 
 const cli = fileURLToPath(new URL("../interop-browser/cli.js", import.meta.url));
 const pageBundle = new URL("../build/interop/page.js", import.meta.url);
@@ -38,6 +38,8 @@ function withWebTransport(handler, body) {
       this.ready = Promise.resolve();
       this.closed = new Promise(() => {});
       this.datagrams = fakeDatagrams();
+      this.uni = fakeUnidirectionalStreams();
+      this.incomingUnidirectionalStreams = this.uni.incomingUnidirectionalStreams;
       this.streams = fakeTransport((stream) => handler(stream, this));
       sessions.push(this);
     }
@@ -46,6 +48,10 @@ function withWebTransport(handler, body) {
 
     createBidirectionalStream() {
       return this.streams.createBidirectionalStream();
+    }
+
+    createUnidirectionalStream(options) {
+      return this.uni.createUnidirectionalStream(options);
     }
   }
 
@@ -161,7 +167,7 @@ test("the transport scenario fails when the server saw another transport than th
     );
   }));
 
-test("the unreliable scenario needs datagrams on WebTransport", async () => {
+test("the unreliable and droppable scenarios need datagrams and message streams on WebTransport", async () => {
   class NoDatagramsWebTransport {
     ready = Promise.resolve();
     closed = new Promise(() => {});
@@ -175,11 +181,13 @@ test("the unreliable scenario needs datagrams on WebTransport", async () => {
   try {
     const results = await runScenarios({ url });
     const failed = results.filter((result) => !result.ok);
+    // Without unidirectional streams either, the droppable scenario sees no message stream.
     assert.deepEqual(
       failed.map((result) => result.name),
-      ["unreliable"],
+      ["unreliable", "droppable"],
     );
     assert.match(failed[0].reason, /the server received no request as a datagram/);
+    assert.match(failed[1].reason, /interop-message-streams-received 0, want at least 1/);
   } finally {
     delete globalThis.WebTransport;
   }

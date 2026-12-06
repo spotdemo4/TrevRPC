@@ -19,6 +19,7 @@ import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 import trevrpc.interop.v1.Compressed.PlainMessage
 import trevrpc.interop.v1.CompressedEchoClient
+import trevrpc.interop.v1.DroppableEchoClient
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
@@ -73,6 +74,7 @@ class EchoScenarioTest(
                         ValidatedEchoClient(channel, options),
                         { connectionMetadata -> newChannel(connectionMetadata) },
                         channel,
+                        DroppableEchoClient(channel, options),
                     ),
                 )
             }
@@ -165,6 +167,7 @@ private data class Clients(
     val newChannel: (Metadata) -> RpcChannel,
     /** The shared channel the clients above call through, which tells the protocol of its latest response. */
     val channel: CronetChannel,
+    val droppable: DroppableEchoClient,
 )
 
 /** The i-th message of the compressed scenarios: like the documents the interop dictionary was trained on. */
@@ -328,6 +331,48 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             expectCounter(response.trailers, "interop-received", sent.size.toString())
             expectCounter(response.trailers, "interop-datagrams-received", "0")
         },
+        "droppable" to { clients ->
+            // Cronet has no unidirectional streams, so the schema's droppable marking changes nothing:
+            // HTTP/3 and HTTP/2 keep every message on the call's stream, which is a reliable transport
+            // for this scenario. Nothing is lost and the server sees no message stream. This client has
+            // no way to supersede its requests (there is no supersede API), so the step is left out;
+            // the `last` request still asks the server to supersede its responses, which does nothing
+            // to a call whose responses are all on the stream.
+            //
+            // The large messages are distinct (the index as two digits, padded with 'x'), so that every response can be matched to its request.
+            val large = (0 until 20).map { "%02d".format(it).padEnd(16384, 'x') }
+            val counts = mapOf("first" to 1, "last" to 3) + large.associateWith { 1 }
+            val requests = Channel<EchoRequest>(Channel.UNLIMITED)
+            requests.send(request("first", count = 1))
+            val response = ResponseMetadata()
+            val received = mutableListOf<EchoResponse>()
+            clients.droppable.bidi(requests.consumeAsFlow()) { response.capture(this) }.collect { echo ->
+                received += echo
+                // The large requests go out without waiting for their echoes, once the first one came back.
+                if (received.size == 1) {
+                    for (message in large) requests.send(request(message, count = 1))
+                    requests.send(request("last", count = 3, supersede = true))
+                    requests.close()
+                }
+            }
+            val seen = mutableSetOf<Pair<String, Int>>()
+            for (echo in received) {
+                val count = counts[echo.message]
+                expect(
+                    count != null && echo.index < count,
+                ) { "received a response that was never requested: ${echo.message.take(16)} ${echo.index}" }
+                expect(seen.add(echo.message to echo.index)) { "received the response ${echo.message.take(16)} ${echo.index} twice" }
+            }
+            for ((message, index) in listOf("first" to 0, "last" to 0, "last" to 1, "last" to 2)) {
+                expect((message to index) in seen) { "the response ($message, $index) is missing" }
+            }
+            // A reliable transport: every request arrives, every response comes back, and none of
+            // them on a message stream.
+            val total = counts.values.sum()
+            expect(received.size == total) { "expected $total responses, got ${received.size}" }
+            expectCounter(response.trailers, "interop-received", (large.size + 2).toString())
+            expectCounter(response.trailers, "interop-message-streams-received", "0")
+        },
         "compressed-stream" to { (_, _, client) ->
             // Requests compress optimistically from the third message, without waiting for the answer,
             // and the handler still sends its headers.
@@ -458,6 +503,7 @@ private fun request(
     count: Int = 0,
     failCode: Int = 0,
     failMessage: String = "",
+    supersede: Boolean = false,
 ): EchoRequest =
     EchoRequest
         .newBuilder()
@@ -465,6 +511,7 @@ private fun request(
         .setCount(count)
         .setFailCode(failCode)
         .setFailMessage(failMessage)
+        .setSupersede(supersede)
         .build()
 
 private fun expect(

@@ -7,7 +7,8 @@ use prost::Message;
 use prost_types::compiler::CodeGeneratorResponse;
 
 /// The interop services, shared by every runtime. `interop.proto` has the reliable `Echo`,
-/// `unreliable.proto` the `UnreliableEcho` service with datagram messages, `compressed.proto`
+/// `unreliable.proto` the `UnreliableEcho` service with datagram messages and the `DroppableEcho`
+/// service with message streams, `compressed.proto`
 /// the `CompressedEcho` service with stream compression and compression without a dictionary,
 /// `validated.proto` the `ValidatedEcho` service, whose requests carry `buf.validate` rules
 /// from `buf/validate/validate.proto`, vendored in the same directory, and

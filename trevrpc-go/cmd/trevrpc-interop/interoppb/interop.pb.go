@@ -27,8 +27,11 @@ type EchoRequest struct {
 	// ServerStream: number of responses to send.
 	Count uint32 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
 	// Non-zero: terminate the call with this status code.
-	FailCode      uint32 `protobuf:"varint,3,opt,name=fail_code,json=failCode,proto3" json:"fail_code,omitempty"`
-	FailMessage   string `protobuf:"bytes,4,opt,name=fail_message,json=failMessage,proto3" json:"fail_message,omitempty"`
+	FailCode    uint32 `protobuf:"varint,3,opt,name=fail_code,json=failCode,proto3" json:"fail_code,omitempty"`
+	FailMessage string `protobuf:"bytes,4,opt,name=fail_message,json=failMessage,proto3" json:"fail_message,omitempty"`
+	// DroppableEcho.Bidi: supersede the responses still being written before
+	// sending this request's responses.
+	Supersede     bool `protobuf:"varint,5,opt,name=supersede,proto3" json:"supersede,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -91,6 +94,13 @@ func (x *EchoRequest) GetFailMessage() string {
 	return ""
 }
 
+func (x *EchoRequest) GetSupersede() bool {
+	if x != nil {
+		return x.Supersede
+	}
+	return false
+}
+
 type EchoResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Message       string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
@@ -147,12 +157,13 @@ var File_interop_proto protoreflect.FileDescriptor
 
 const file_interop_proto_rawDesc = "" +
 	"\n" +
-	"\rinterop.proto\x12\x12trevrpc.interop.v1\"}\n" +
+	"\rinterop.proto\x12\x12trevrpc.interop.v1\"\x9b\x01\n" +
 	"\vEchoRequest\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n" +
 	"\tfail_code\x18\x03 \x01(\rR\bfailCode\x12!\n" +
-	"\ffail_message\x18\x04 \x01(\tR\vfailMessage\">\n" +
+	"\ffail_message\x18\x04 \x01(\tR\vfailMessage\x12\x1c\n" +
+	"\tsupersede\x18\x05 \x01(\bR\tsupersede\">\n" +
 	"\fEchoResponse\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n" +

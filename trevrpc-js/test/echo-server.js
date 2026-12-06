@@ -7,7 +7,7 @@ import {
   RefusingEcho,
 } from "../build/interop/gen/compressed_pb.js";
 import { Echo, EchoRequestSchema, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
-import { UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
+import { DroppableEcho, UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
 import { ValidatedEcho, ValidatedRequestSchema } from "../build/interop/gen/validated_pb.js";
 import { encodeMessage, inflateMessage } from "../src/compression.js";
 import { decodeDatagram, encodeDatagram } from "../src/datagram.js";
@@ -17,15 +17,17 @@ import {
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
+import { readMessageStream } from "../src/message-stream.js";
 import { validateMetadata } from "../src/metadata.js";
 import { Code, TrevRpcError, invalidArgument } from "../src/status.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
-import { ServerStreams, parseMethodPath } from "./support.js";
+import { ServerStreams, parseMethodPath, readerOf } from "./support.js";
 import { encodeStatusFrame } from "./wire-server.js";
 
 const EchoService = Echo.typeName;
 const UnreliableEchoService = UnreliableEcho.typeName;
+const DroppableEchoService = DroppableEcho.typeName;
 const CompressedEchoService = CompressedEcho.typeName;
 const RefusingEchoService = RefusingEcho.typeName;
 const ValidatedEchoService = ValidatedEcho.typeName;
@@ -38,7 +40,8 @@ const MaxDatagramResponse = 1000;
  * Serves Echo streams. Tests can replace the unary implementation to simulate a faulty server.
  * `transport` is the transport name the server answers `interop-transport` with: the fake streams
  * stand in for a WebTransport session unless a test says otherwise. The handler takes the stream
- * and, for UnreliableEcho, the session whose `datagrams` it serves.
+ * and, for UnreliableEcho and DroppableEcho, the session whose `datagrams` and unidirectional
+ * streams (`uni`, see fakeUnidirectionalStreams()) it serves.
  */
 export function createEchoHandler({ unary = echoUnary, transport = "webtransport" } = {}) {
   return async (stream, session) => {
@@ -158,12 +161,17 @@ async function serve(stream, request, unary, session, transport) {
     await stream.refuse();
     return;
   }
+  // DroppableEcho accepts message streams, at dispatch and before anything else.
+  if (path.service === DroppableEchoService && request.messageStreams && session?.uni) {
+    answer.messageStreams = true;
+  }
   // The server answers at dispatch, so a client-streaming call learns the answer while uploading.
   if (Object.keys(answer).length > 0) {
     await stream.writeAnswer(answer);
   }
   // The interop-header rule: echo the value as response header and, on success, as trailer.
-  // UnreliableEcho.Bidi sends HEADERS before its first datagram even without it.
+  // UnreliableEcho.Bidi sends HEADERS before its first datagram even without it, and so does
+  // DroppableEcho.Bidi.
   const marker = request.metadata["interop-header"];
   const trailers = marker === undefined ? {} : { "interop-trailer": new Uint8Array(marker) };
   // The interop-transport rule: Echo.Unary names the transport the call arrived over.
@@ -185,7 +193,11 @@ async function serve(stream, request, unary, session, transport) {
       priority === undefined ? "none" : `u=${priority.urgency}${priority.incremental ? ", i" : ""}`;
     trailers["interop-priority"] = new TextEncoder().encode(answer);
   }
-  if (marker !== undefined || (path.service === UnreliableEchoService && path.method === "Bidi")) {
+  if (
+    marker !== undefined ||
+    ((path.service === UnreliableEchoService || path.service === DroppableEchoService) &&
+      path.method === "Bidi")
+  ) {
     await stream.writeHeaders(
       marker === undefined ? {} : { "interop-header": new Uint8Array(marker) },
     );
@@ -207,6 +219,8 @@ async function serve(stream, request, unary, session, transport) {
     await clientStream(stream, done);
   } else if (path.service === UnreliableEchoService && path.method === "Bidi") {
     await unreliableBidi(stream, request, session);
+  } else if (path.service === DroppableEchoService && path.method === "Bidi") {
+    await droppableBidi(stream, session);
   } else if (path.service === ValidatedEchoService && path.method === "Unary") {
     await validatedUnary(stream, done);
   } else if (path.service === ValidatedEchoService && path.method === "ClientStream") {
@@ -466,5 +480,58 @@ async function unreliableBidi(stream, request, session) {
   await stream.writeStatus(Code.Ok, "", {
     "interop-received": new TextEncoder().encode(String(counts.received)),
     "interop-datagrams-received": new TextEncoder().encode(String(counts.datagrams)),
+  });
+}
+
+/**
+ * DroppableEcho.Bidi as the interop README specifies, for a call whose requests arrive on the
+ * call's stream and on the message streams the client opens on `session.uni`. Nothing of the
+ * responses is still being written when a request asks to supersede them, so that has nothing to
+ * drop, and the responses all go on the call's stream, as the Erlang server's do over WebTransport.
+ * A message stream the client reset is dropped, and the request ends once every one it ended was
+ * read, which is what its STREAM_COUNT announces.
+ */
+async function droppableBidi(stream, session) {
+  const counts = { received: 0, streams: 0 };
+  let work = Promise.resolve();
+  const handle = (message, onMessageStream) => {
+    counts.received += 1;
+    counts.streams += onMessageStream ? 1 : 0;
+    work = work.then(async () => {
+      for (let index = 0; index < message.count; index += 1) {
+        await stream.writeMessage(EchoResponseSchema, { message: message.message, index });
+      }
+    });
+  };
+
+  const uni = session?.uni;
+  const readers = [];
+  const watch = (record) =>
+    readers.push(
+      record.ended.then(async () => {
+        if (!record.closed) {
+          return;
+        }
+        const result = await readMessageStream(readerOf([record.bytes]));
+        if (result.kind === "message") {
+          handle(unmarshalMessage(EchoRequestSchema, result.frame.payload), true);
+        }
+      }),
+    );
+  if (uni !== undefined) {
+    uni.opened.forEach(watch);
+    uni.onOpen = watch;
+  }
+  for (let message; (message = await stream.readMessage(EchoRequestSchema)) !== null;) {
+    handle(message, false);
+  }
+  await Promise.all(readers);
+  if (uni !== undefined) {
+    uni.onOpen = undefined;
+  }
+  await work;
+  await stream.writeStatus(Code.Ok, "", {
+    "interop-received": new TextEncoder().encode(String(counts.received)),
+    "interop-message-streams-received": new TextEncoder().encode(String(counts.streams)),
   });
 }
