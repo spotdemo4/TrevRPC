@@ -14,6 +14,13 @@ aioquic's own asyncio streams neither pause writers nor hold back the peer, so t
   `MAX_FRAME_HEADER_SIZE`), where the server's stream limit caps the open calls (aioquic's
   default is 128, so 512 MiB at the default 4 MiB frame size). A connection-wide cap would have to
   hold back credit that some call is waiting for, which is the stall above.
+- Message streams, the unidirectional streams the server opens, are routed to their call by the
+  flow ID that follows their type (see `_message_flow`). aioquic gives the server 128 of them at a
+  time, each with a window of one frame and its header, the same as the other streams, and returns
+  that credit as each stream ends. `_CreditConnection` holds the credit of a stream back until its
+  call has taken its message, so the streams a call has not taken are bounded as well. Streams the
+  client opens for its own message streams are opened only with the server's credit, since aioquic
+  would otherwise queue their data without limit until the server grants more.
 """
 
 from __future__ import annotations
@@ -41,13 +48,18 @@ from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
 from ._datagram import MAX_DATAGRAM_FRAME_SIZE, SEND_QUEUE, DatagramReceiver
 from ._frames import MAX_FRAME_HEADER_SIZE
+from ._message_flow import MessageStreamIntake
+from ._message_stream import IgnoredStream, message_stream_flow
 from ._status import Code, TrevRpcError
 from ._stream import CANCEL_CODE, Stream
 from ._varint import decode_varint
 from ._wire import RpcPriority
 
 if TYPE_CHECKING:
-    from aioquic.quic.connection import QuicNetworkPath
+    from collections.abc import Callable
+
+    from aioquic._buffer import Buffer
+    from aioquic.quic.connection import QuicNetworkPath, QuicReceiveContext
     from aioquic.quic.packet_builder import QuicPacketBuilder
     from aioquic.quic.recovery import QuicPacketSpace
     from aioquic.quic.stream import QuicStream
@@ -128,6 +140,14 @@ class _CreditConnection(QuicConnection):
         self._held: dict[int, int] = {}
         self._credit_due: set[int] = set()
         """Streams whose credit may need a MAX_STREAM_DATA frame."""
+        self._pinned: set[int] = set()
+        """The server's unidirectional streams that a call has not taken yet: aioquic's credit for
+        a stream that ended is held back until `unpin`."""
+        self.on_uni_credit: Callable[[], None] | None = None
+        """Called when the server raises the number of unidirectional streams this side may open."""
+        self.on_uni_stop: Callable[[int], None] | None = None
+        """Called with the ID of a unidirectional stream this side opened when the server stops it
+        (STOP_SENDING), after aioquic reset it."""
         self._stream_window = stream_window
         self._half_window = stream_window // 2
 
@@ -149,6 +169,53 @@ class _CreditConnection(QuicConnection):
         """Counts every held byte of a stream as read, for a stream nobody will read again."""
         self._held.pop(stream_id, None)
         self._credit_due.discard(stream_id)
+
+    def pin(self, stream_id: int) -> None:
+        """Holds back the credit for a unidirectional stream of the server's until `unpin`, once
+        it has ended."""
+        self._pinned.add(stream_id)
+
+    def unpin(self, stream_id: int) -> None:
+        """Lets aioquic return the credit for the stream when it has ended."""
+        self._pinned.discard(stream_id)
+
+    def consumed(self, stream_id: int) -> None:
+        """Counts the data delivered on a stream so far as consumed: aioquic would, on delivery,
+        but this class holds credit back until told otherwise. For a stream whose frames the
+        call skips as they arrive, which would otherwise stop at its first window."""
+        if stream_id in self._streams:
+            self._credit_due.add(stream_id)
+
+    def has_uni_credit(self) -> bool:
+        """Whether the server's limit lets this side open another unidirectional stream. aioquic
+        accepts a stream past the limit and holds its data until the server raises it."""
+        return self.get_next_available_stream_id(is_unidirectional=True) // 4 < (
+            self._remote_max_streams_uni
+        )
+
+    @override
+    def _handle_max_streams_uni_frame(
+        self, context: QuicReceiveContext, frame_type: int, buf: Buffer
+    ) -> None:
+        before = self._remote_max_streams_uni
+        super()._handle_max_streams_uni_frame(context, frame_type, buf)
+        if self.on_uni_credit is not None and self._remote_max_streams_uni > before:
+            self.on_uni_credit()
+
+    @override
+    def _handle_stop_sending_frame(
+        self, context: QuicReceiveContext, frame_type: int, buf: Buffer
+    ) -> None:
+        # aioquic answers a STOP_SENDING with a RESET_STREAM, which drops what of the stream is
+        # unsent, but reports it only for a stream whose sending part is not ended yet. A message
+        # stream is written with its end, so it is never reported, and would stay open until
+        # the reset was acknowledged, and then count as sent.
+        position = buf.tell()
+        stream_id = buf.pull_uint_var()
+        buf.seek(position)
+        super()._handle_stop_sending_frame(context, frame_type, buf)
+        if stream_id & 3 == 2 and self.on_uni_stop is not None:
+            self.on_uni_stop(stream_id)
 
     def unsent(self, stream_id: int) -> int:
         """The stream's bytes written but not sent yet, or 0 for a stream aioquic forgot."""
@@ -214,7 +281,7 @@ class _CreditConnection(QuicConnection):
             sender = stream.sender
             receiver = stream.receiver
             # `stream.is_finished`, without the property calls.
-            if receiver.is_finished and sender.is_finished:
+            if receiver.is_finished and sender.is_finished and stream.stream_id not in self._pinned:
                 self._logger.debug("Stream %d discarded", stream.stream_id)
                 stream_id = cast("int", stream.stream_id)
                 self._streams.pop(stream_id)
@@ -425,10 +492,22 @@ class _CreditConnection(QuicConnection):
         self._write_connection_limits(builder=builder, space=space)
 
 
+class _UniStream:
+    """A unidirectional stream of the server's, until its flow ID has arrived and a call's intake
+    has it: the start of the stream, which holds its type and flow ID."""
+
+    __slots__ = ("head", "intake")
+
+    def __init__(self) -> None:
+        self.head = bytearray()
+        self.intake: MessageStreamIntake | None = None
+
+
 class QuicTransport:
     """A client QUIC connection and its streams, on a connected UDP socket of its own."""
 
     kind: Literal["quic"] = "quic"
+    message_streams = True
 
     def __init__(
         self,
@@ -458,6 +537,16 @@ class QuicTransport:
         self.connection_metadata = ConnectionMetadataState()
         self._flows: dict[int, DatagramReceiver] = {}
         self._next_flow = 1
+        self._uni: dict[int, _UniStream] = {}
+        """The server's unidirectional streams that have not ended."""
+        self._stopped_uni: set[int] = set()
+        """The ones this side stopped, whose data is ignored until they end."""
+        self._unsent_streams: dict[int, tuple[Callable[[int], None], Callable[[int], None]]] = {}
+        """The message streams this side opened that have not gone out entirely, with what to call
+        when they have and when the server stops one first."""
+        self._credit_wakeups: set[Callable[[], None]] = set()
+        self._quic.on_uni_credit = self._on_uni_credit
+        self._quic.on_uni_stop = self._on_uni_stop
         self.datagrams_received = 0
         """DATAGRAM frames the connection received, for diagnostics."""
         self.bytes_sent = 0
@@ -637,12 +726,13 @@ class QuicTransport:
         self._streams[stream_id] = stream
         return stream
 
-    # Datagrams
+    # Datagrams and message streams
 
     def open_flow(self, receiver: DatagramReceiver) -> int | None:
-        """Registers a datagram flow, when the server accepts datagrams. IDs count up from 1 and
-        are never reused on the connection."""
-        if self.error is not None or self._quic.get_datagram_frame_capacity() is None:
+        """Registers a flow. A server that accepts no datagrams still takes message streams, which
+        the call finds out from its ANSWER. IDs count up from 1 and are never reused on the
+        connection."""
+        if self.error is not None:
             return None
         flow_id = self._next_flow
         self._next_flow += 1
@@ -664,10 +754,129 @@ class QuicTransport:
         self.transmit_soon()
         return True
 
+    def write_message_stream(
+        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+    ) -> int | None:
+        if self.error is not None:
+            raise self.error
+        quic = self._quic
+        if not quic.has_uni_credit():
+            return None
+        stream_id = quic.get_next_available_stream_id(is_unidirectional=True)
+        quic.send_stream_data(stream_id, data, end_stream=True)
+        self._unsent_streams[stream_id] = (on_sent, on_stopped)
+        self.transmit_soon()
+        return stream_id
+
+    def reset_message_stream(self, stream_id: int) -> bool:
+        callbacks = self._unsent_streams.pop(stream_id, None)
+        if callbacks is None:
+            return False
+        if self.error is not None:
+            return True
+        if self._quic.unsent(stream_id) == 0:
+            # The end went out since the last look: the receiver may have read it.
+            callbacks[0](stream_id)
+            return False
+        self._quic.reset_stream(stream_id, CANCEL_CODE)
+        self.transmit_soon()
+        return True
+
+    def wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        self._credit_wakeups.add(wake)
+
+    def cancel_wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        self._credit_wakeups.discard(wake)
+
+    def _on_uni_stop(self, stream_id: int) -> None:
+        """The server stopped a stream of this side's, which aioquic reset: if its end had not gone
+        out, the message is dropped and the stream is not counted. One whose end went out is
+        counted, since the server may have read it."""
+        callbacks = self._unsent_streams.pop(stream_id, None)
+        if callbacks is None:
+            return
+        # The reset keeps the unsent bytes in aioquic's count, so this still tells.
+        callbacks[0 if self._quic.unsent(stream_id) == 0 else 1](stream_id)
+
+    def _on_uni_credit(self) -> None:
+        wakeups, self._credit_wakeups = self._credit_wakeups, set()
+        for wake in wakeups:
+            wake()
+
+    def _on_uni_data(self, stream_id: int, data: bytes, end: bool) -> None:
+        """Takes data of a unidirectional stream of the server's: its start names the flow, which
+        decides what call gets the stream. A stream that belongs to no call is stopped."""
+        if stream_id in self._stopped_uni:
+            if end:
+                self._stopped_uni.discard(stream_id)
+            return
+        state = self._uni.get(stream_id)
+        if state is None:
+            state = self._uni[stream_id] = _UniStream()
+            self._quic.pin(stream_id)
+        intake = state.intake
+        if intake is None:
+            head = state.head
+            head += data
+            flow = message_stream_flow(head)
+            if flow is None:
+                if end:
+                    # Ended before its flow ID: it belongs to no call.
+                    self._forget_uni(stream_id)
+                return
+            receiver = None if isinstance(flow, IgnoredStream) else self._flows.get(flow)
+            intake = receiver.streams if receiver is not None else None
+            if intake is None or not intake.accepts():
+                # An unknown type (grease included), flow 0, an unknown or ended flow, a direction
+                # that takes no message streams.
+                if end:
+                    self._forget_uni(stream_id)
+                else:
+                    self.stop_uni_stream(stream_id)
+                return
+            state.intake = intake
+            data = bytes(head)
+            state.head = bytearray()
+        if end:
+            del self._uni[stream_id]
+        intake.on_data(stream_id, data, end)
+
+    def _on_uni_reset(self, stream_id: int) -> None:
+        self._stopped_uni.discard(stream_id)
+        state = self._uni.pop(stream_id, None)
+        if state is not None and state.intake is not None:
+            state.intake.on_reset(stream_id)
+        else:
+            self._forget_uni(stream_id)
+
+    def _forget_uni(self, stream_id: int) -> None:
+        self._uni.pop(stream_id, None)
+        self.release_uni_stream(stream_id)
+
+    def stop_uni_stream(self, stream_id: int) -> None:
+        if self._uni.pop(stream_id, None) is not None and self.error is None:
+            self._stopped_uni.add(stream_id)
+            self._quic.stop_stream(stream_id, CANCEL_CODE)
+        self.release_uni_stream(stream_id)
+
+    def release_uni_stream(self, stream_id: int) -> None:
+        self._quic.unpin(stream_id)
+        self.transmit_soon()
+
+    def consume_uni_stream(self, stream_id: int) -> None:
+        self._quic.consumed(stream_id)
+        self.transmit_soon()
+
     def _process_events(self) -> None:
         quic = self._quic
         while (event := quic.next_event()) is not None:
             match event:
+                case events.StreamDataReceived(stream_id=stream_id, data=data, end_stream=end) if (
+                    stream_id & 2
+                ):
+                    self._on_uni_data(stream_id, data, end)
+                case events.StreamReset(stream_id=stream_id) if stream_id & 2:
+                    self._on_uni_reset(stream_id)
                 case events.StreamDataReceived(stream_id=stream_id, data=data, end_stream=end):
                     stream = self._streams.get(stream_id)
                     if stream is None:
@@ -720,7 +929,16 @@ class QuicTransport:
         streams = list(self._streams.values())
         self._streams.clear()
         self._blocked.clear()
+        flows = list(self._flows.values())
         self._flows.clear()
+        self._uni.clear()
+        self._stopped_uni.clear()
+        self._unsent_streams.clear()
+        self._on_uni_credit()
+        for flow in flows:
+            # A call that waits for message streams of a response that ended will not get them.
+            if flow.streams is not None:
+                flow.streams.end(error)
         for stream in streams:
             stream.on_connection_error(error)
         self._close_socket()
@@ -742,6 +960,10 @@ class QuicTransport:
         for data, _ in self._quic.datagrams_to_send(now=now):
             self.bytes_sent += len(data)
             self._send(data)
+        if self._unsent_streams:
+            quic = self._quic
+            for stream_id in [i for i in self._unsent_streams if quic.unsent(i) == 0]:
+                self._unsent_streams.pop(stream_id)[0](stream_id)
         if self._blocked:
             for stream in list(self._blocked):
                 if self._quic.unsent(stream.id) <= _SEND_LOW_WATER:

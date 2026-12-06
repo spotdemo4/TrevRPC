@@ -1,0 +1,391 @@
+"""Message streams on a call: each message of a droppable direction, and each message of an
+unreliable direction that does not fit a datagram, travels on a unidirectional stream of its own.
+See [Message Streams](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#message-streams).
+
+The client sends the messages of a client-streaming or bidirectional call's requests
+(`MessageStreamSender`) and receives the messages of a server-streaming or bidirectional call's
+responses (`MessageStreamIntake`). A call's flow (see `DatagramFlow`) owns both, and its connection
+(`QuicTransport`) opens the streams and routes the incoming ones by flow ID.
+
+Both bound a call to `MESSAGE_STREAM_LIMIT` streams at a time, like the Go and Rust runtimes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Protocol
+
+from ._frames import FrameType, encode_frame
+from ._message_stream import (
+    IgnoredStream,
+    InvalidMessageStream,
+    MessageStreamReader,
+    OverLimitMessageStream,
+    ReceivedMessageStream,
+    encode_message_stream,
+)
+from ._status import Code, TrevRpcError
+from ._varint import encode_varint
+
+MESSAGE_STREAM_LIMIT = 16
+"""How many message streams a call has open in a direction at once, and how many it reads at once.
+A sender with more waits; a receiver reading fewer than its peer's sender opens could stall."""
+
+
+class MessageStreamWriter(Protocol):
+    """What a call's sender needs of its connection."""
+
+    def write_message_stream(
+        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+    ) -> int | None:
+        """Opens a unidirectional stream and writes `data` and its end on it, and returns its ID;
+        `None` when the peer has granted no stream credit. `on_sent` is called with the ID once
+        the end has gone out in a packet, or `on_stopped` instead if the peer stopped the stream
+        (STOP_SENDING) before: the connection resets it, and its message is dropped."""
+        ...
+
+    def reset_message_stream(self, stream_id: int) -> bool:
+        """Resets a stream `write_message_stream` opened with the cancel code, unless its end has
+        gone out already, and returns whether it did. A stream whose end has gone out has called
+        `on_sent` by now."""
+        ...
+
+    def wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        """Calls `wake` once, when the peer next grants stream credit or the connection ends."""
+        ...
+
+    def cancel_wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        """Forgets a `wake_on_stream_credit` that has not been called."""
+        ...
+
+
+class MessageStreamSender:
+    """The message streams of one call's request direction.
+
+    A message goes on a stream of its own, written whole with its end in one go. The stream is
+    open until that end has gone out in a packet; up to `MESSAGE_STREAM_LIMIT` are open at a time,
+    and a message waits for a free one, or for the peer's stream credit, instead of going on the
+    call's stream. A stream whose end has gone out is out of the sender's reach: the receiver may
+    have read it, so it is never reset and always counts in STREAM_COUNT.
+
+    The sender is enabled once the server's ANSWER accepted request message streams, and closed
+    once the request side ended.
+    """
+
+    __slots__ = (
+        "_closed",
+        "_connection",
+        "_enabled",
+        "_open",
+        "_waiter",
+        "epoch",
+        "finished",
+    )
+
+    def __init__(self, connection: MessageStreamWriter) -> None:
+        self._connection = connection
+        self._enabled = False
+        self._closed = False
+        self._open: dict[int, None] = {}
+        """The streams whose end has not gone out yet, oldest first, which `supersede` resets."""
+        self.finished = 0
+        """Streams whose end went out: part of what STREAM_COUNT reports."""
+        self.epoch = 0
+        """Counts `supersede` calls: a message waiting for a stream when it changes is dropped."""
+        self._waiter: asyncio.Future[None] | None = None
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the call may send its messages on message streams now."""
+        return self._enabled and not self._closed
+
+    def enable(self) -> None:
+        """The server's ANSWER accepted request message streams."""
+        self._enabled = True
+
+    def try_send(self, flow_id: int, frame: bytes) -> bool:
+        """Sends a message frame (MESSAGE or ZSTD_MESSAGE) on a stream of its own; `False` while
+        the call has `MESSAGE_STREAM_LIMIT` streams open or the peer has granted no credit, in
+        which case `wait` then tries again."""
+        if len(self._open) >= MESSAGE_STREAM_LIMIT:
+            return False
+        stream_id = self._connection.write_message_stream(
+            encode_message_stream(flow_id, frame), self._sent, self._stopped
+        )
+        if stream_id is None:
+            return False
+        self._open[stream_id] = None
+        return True
+
+    async def wait(self) -> None:
+        """Waits until a stream may be free or the peer may have granted credit, or the sender
+        was superseded or closed: the caller checks again."""
+        waiter = self._waiter = asyncio.get_running_loop().create_future()
+        self._connection.wake_on_stream_credit(self._wake)
+        try:
+            await waiter
+        finally:
+            self._waiter = None
+            # A wait that ended for another reason, a free slot or the call's end, must not leave
+            # the sender referenced by the connection until its next grant.
+            self._connection.cancel_wake_on_stream_credit(self._wake)
+
+    def _wake(self) -> None:
+        if self._waiter is not None and not self._waiter.done():
+            self._waiter.set_result(None)
+
+    def _stopped(self, stream_id: int) -> None:
+        """The server stopped a stream before its end went out: its message is dropped, and it
+        counts neither as open nor in STREAM_COUNT, which only has streams the server can read."""
+        if stream_id in self._open:
+            del self._open[stream_id]
+            self._wake()
+
+    def _sent(self, stream_id: int) -> None:
+        if stream_id in self._open:
+            del self._open[stream_id]
+            self.finished += 1
+            self._wake()
+
+    def supersede(self) -> None:
+        """Resets the streams whose end has not gone out, and drops the messages that wait for a
+        stream; see `ClientStreamingCall.supersede_requests`. Does nothing without message
+        streams, and after the request side ended."""
+        if not self.enabled:
+            return
+        self.epoch += 1
+        self._reset_open()
+        self._wake()
+
+    def _reset_open(self) -> None:
+        for stream_id in tuple(self._open):
+            # A stream whose end went out meanwhile reports it through `_sent` instead.
+            if self._connection.reset_message_stream(stream_id):
+                del self._open[stream_id]
+
+    def end(self) -> bytes:
+        """Ends the direction normally: the STREAM_COUNT to write before the request's end, if
+        any stream was ended and not abandoned. Streams still open count: their ends are on
+        their way, and nothing resets them now."""
+        self._closed = True
+        self._wake()
+        count = self.finished + len(self._open)
+        return encode_frame(FrameType.STREAM_COUNT, encode_varint(count)) if count else b""
+
+    def abandon(self) -> None:
+        """The call is over: resets the streams whose end has not gone out, and sends no more."""
+        self._closed = True
+        self._reset_open()
+        self._wake()
+
+
+class UniStreamControl(Protocol):
+    """What a call's intake needs of its connection."""
+
+    def stop_uni_stream(self, stream_id: int) -> None:
+        """Stops a received stream (STOP_SENDING, code 1) unless it ended, ignores what still
+        arrives on it, and lets the peer open another."""
+        ...
+
+    def release_uni_stream(self, stream_id: int) -> None:
+        """Lets the peer open another stream for one the call is done with. The connection holds
+        that credit back for each stream until then, so that streams the call has not taken yet
+        stay bounded."""
+        ...
+
+    def consume_uni_stream(self, stream_id: int) -> None:
+        """Lets the peer send more on a stream: what arrived of it was read. The stream's window
+        is a frame and its header, so a stream whose unknown frames the call skips would stop at
+        it otherwise. A stream the call has not started reading, because it reads as many as it
+        may, keeps its window, which bounds what the intake holds of it."""
+        ...
+
+
+@dataclass(slots=True)
+class _Parked:
+    """A stream of a call that already reads `MESSAGE_STREAM_LIMIT`: what arrived of it waits."""
+
+    data: bytearray
+    end: bool
+
+
+class MessageStreamIntake:
+    """The message streams of one call's response direction, which the connection hands over by
+    stream ID: the data of each stream as it arrives, and its reset.
+
+    Each stream is read by its own `MessageStreamReader`, so a stream that is slow does not hold up
+    another. At most `MESSAGE_STREAM_LIMIT` streams are read, or complete and waiting to be
+    delivered, at a time; what arrives on others waits as received, which the stream's flow
+    control bounds, and the connection does not let the peer open more streams in their place.
+
+    A completed stream's message is delivered to the call, in the order the streams completed,
+    once the call has read the response's HEADERS (`open`) and `has_room` says its queue has room;
+    otherwise the stream waits, and `drain` delivers it when the call takes a message. A delivered
+    stream counts toward the response's STREAM_COUNT (see `await_streams`). A stream that breaks
+    the protocol fails the call; one that is reset is dropped silently.
+    """
+
+    __slots__ = (
+        "_connection",
+        "_counted",
+        "_deliver",
+        "_ended",
+        "_error",
+        "_fail",
+        "_has_room",
+        "_max_frame_size",
+        "_open",
+        "_parked",
+        "_ready",
+        "_streams",
+        "_waiter",
+    )
+
+    def __init__(
+        self,
+        connection: UniStreamControl,
+        *,
+        max_frame_size: int,
+        deliver: Callable[[int, bytes], None],
+        has_room: Callable[[], bool],
+        fail: Callable[[TrevRpcError], None],
+    ) -> None:
+        self._connection = connection
+        self._max_frame_size = max_frame_size
+        self._deliver = deliver
+        """Takes a message's frame type and payload; raises a `TrevRpcError` for one the call
+        cannot accept, which fails the call."""
+        self._has_room = has_room
+        self._fail = fail
+        self._streams: dict[int, MessageStreamReader] = {}
+        self._parked: dict[int, _Parked] = {}
+        self._ready: deque[tuple[int, int, bytes]] = deque()
+        """Completed streams, by ID, frame type and payload, waiting to be delivered."""
+        self._counted = 0
+        self._open = False
+        self._ended = False
+        self._error: TrevRpcError | None = None
+        """Why the direction ended, when the connection did."""
+        self._waiter: asyncio.Future[None] | None = None
+
+    @property
+    def counted(self) -> int:
+        """The message streams of the direction counted so far: those read to their end and
+        delivered."""
+        return self._counted
+
+    def accepts(self) -> bool:
+        """Whether the direction still takes message streams."""
+        return not self._ended
+
+    def open(self) -> None:
+        """The call read the response's HEADERS, or its first other frame: completed streams are
+        delivered, and later ones as they complete."""
+        if not self._open:
+            self._open = True
+            self.drain()
+
+    def on_data(self, stream_id: int, data: bytes, end: bool) -> None:
+        """Takes what arrived of a stream, starting with its type and flow ID, and whether it
+        ended."""
+        reader = self._streams.get(stream_id)
+        if reader is None:
+            parked = self._parked.get(stream_id)
+            if parked is not None:
+                parked.data += data
+                parked.end = parked.end or end
+                return
+            if len(self._streams) + len(self._ready) >= MESSAGE_STREAM_LIMIT:
+                self._parked[stream_id] = _Parked(bytearray(data), end)
+                return
+            reader = self._streams[stream_id] = MessageStreamReader(self._max_frame_size)
+        self._read(stream_id, reader, data, end)
+        self.drain()
+
+    def on_reset(self, stream_id: int) -> None:
+        """A stream was reset by the peer: it is dropped, and the call goes on."""
+        if self._streams.pop(stream_id, None) is None and self._parked.pop(stream_id, None) is None:
+            return
+        self._connection.release_uni_stream(stream_id)
+        self.drain()
+
+    def _read(self, stream_id: int, reader: MessageStreamReader, data: bytes, end: bool) -> None:
+        result = reader.feed(data) if data else None
+        if result is None and end:
+            result = reader.finish()
+        if result is None:
+            self._connection.consume_uni_stream(stream_id)
+            return
+        del self._streams[stream_id]
+        match result:
+            case ReceivedMessageStream(frame_type=frame_type, payload=payload):
+                self._ready.append((stream_id, frame_type, payload))
+            case InvalidMessageStream(reason=reason):
+                self._connection.stop_uni_stream(stream_id)
+                self._fail(TrevRpcError(Code.INTERNAL, f"invalid message stream: {reason}"))
+            case OverLimitMessageStream(reason=reason):
+                self._connection.stop_uni_stream(stream_id)
+                self._fail(TrevRpcError(Code.RESOURCE_EXHAUSTED, reason))
+            case IgnoredStream():
+                self._connection.stop_uni_stream(stream_id)
+
+    def drain(self) -> None:
+        """Delivers the messages of completed streams while the call has room, and starts reading
+        streams that waited for a place."""
+        ready = self._ready
+        while not self._ended:
+            if ready and self._open and self._has_room():
+                stream_id, frame_type, payload = ready.popleft()
+                self._connection.release_uni_stream(stream_id)
+                try:
+                    self._deliver(frame_type, payload)
+                except TrevRpcError as error:
+                    self._fail(error)
+                    return
+                self._counted += 1
+            elif self._parked and len(self._streams) + len(ready) < MESSAGE_STREAM_LIMIT:
+                stream_id = next(iter(self._parked))
+                parked = self._parked.pop(stream_id)
+                reader = self._streams[stream_id] = MessageStreamReader(self._max_frame_size)
+                self._read(stream_id, reader, bytes(parked.data), parked.end)
+            else:
+                break
+        self._wake()
+
+    async def await_streams(self, count: int) -> None:
+        """Waits until the call counted `count` message streams, with no time limit: each is
+        reliable. The call ending, failing or being cancelled ends the wait early, returning. The
+        connection ending first raises its error, also for a wait that starts afterwards: the
+        streams still missing will never come, and the responses are not complete."""
+        while self._counted < count and not self._ended:
+            waiter = self._waiter = asyncio.get_running_loop().create_future()
+            try:
+                await waiter
+            finally:
+                self._waiter = None
+        if self._counted < count and self._error is not None:
+            raise self._error
+
+    def _wake(self) -> None:
+        if self._waiter is not None and not self._waiter.done():
+            self._waiter.set_result(None)
+
+    def end(self, error: TrevRpcError | None = None) -> None:
+        """Ends the direction: streams still being read are stopped, completed ones that were not
+        delivered are dropped, and later streams are stopped as they arrive. `error` is the
+        connection's, when it ended: `await_streams` raises it."""
+        if self._ended:
+            return
+        self._ended = True
+        self._error = error
+        for stream_id in (*self._streams, *self._parked):
+            self._connection.stop_uni_stream(stream_id)
+        for stream_id, _, _ in self._ready:
+            self._connection.release_uni_stream(stream_id)
+        self._streams.clear()
+        self._parked.clear()
+        self._ready.clear()
+        self._wake()

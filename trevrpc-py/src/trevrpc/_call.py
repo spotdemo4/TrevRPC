@@ -17,6 +17,7 @@ from ._compression import CallCompression, Compression, StreamBudget
 from ._connection_metadata import CallConnectionMetadata, ConnectionMetadataSource
 from ._datagram import HELD_BYTES, HELD_MESSAGES, DatagramFlow
 from ._frames import FrameType, encode_frame
+from ._message_flow import MessageStreamIntake, MessageStreamSender
 from ._metadata import Metadata, MetadataInput, normalize_metadata, validate_metadata
 from ._method import Delivery, Method, MethodKind, Priority
 from ._status import Code, TrevRpcError
@@ -136,7 +137,7 @@ def _negotiate(
     flow: DatagramFlow | None = None,
 ) -> tuple[CallCompression, RpcRequest]:
     """The call's compression on the stream's connection, and its REQUEST with the negotiation
-    fields, its connection metadata and its datagram flow."""
+    fields, its connection metadata, its flow and whether the flow takes message streams."""
     compression = CallCompression(
         channel.compression,
         stream.compression,
@@ -150,6 +151,7 @@ def _negotiate(
         dictionary_query=compression.dictionary_query,
         stream_compression=compression.stream_compression,
         datagram_flow=flow.id if flow is not None else 0,
+        message_streams=flow is not None and stream.connection.message_streams,
         connection_metadata=metadata.prepare(stream.connection.connection_metadata),
     )
     return compression, request
@@ -228,6 +230,7 @@ class _Response:
         "headers",
         "messages",
         "status",
+        "stream_count",
     )
 
     def __init__(
@@ -245,6 +248,8 @@ class _Response:
         self.answer: RpcAnswer | None = None
         self.datagram_count = 0
         """The datagrams the server sent, from DATAGRAM_COUNT."""
+        self.stream_count = 0
+        """The message streams the server ended, from STREAM_COUNT."""
         self._on_headers = options.get("on_response_headers")
         self._on_metadata = options.get("on_response_metadata")
         self._seen = False
@@ -309,11 +314,9 @@ class _Response:
                     self._counted = True
                     self._seen = True
                 case FrameType.STREAM_COUNT:
-                    # The count is for the direction's message streams, which this client does not
-                    # take yet, so it is checked and not used.
                     if self._stream_counted:
                         raise TrevRpcError(Code.INTERNAL, "second STREAM_COUNT")
-                    _count(payload, "STREAM_COUNT")
+                    self.stream_count = _count(payload, "STREAM_COUNT")
                     self._stream_counted = True
                     self._seen = True
                 case _:
@@ -557,32 +560,62 @@ class _StreamingCall[Req: Message, Resp: Message]:
         return stream
 
     def _open_flow(self, stream: Stream) -> DatagramFlow | None:
-        """A datagram flow, when the schema marks a streamed direction unreliable and the
-        connection has datagrams. Response datagrams are accepted whenever the responses stream."""
+        """A flow, when the schema marks a streamed direction droppable or unreliable and the
+        connection has datagrams or message streams. Responses are accepted as datagrams and on
+        message streams whenever they stream, and requests are sent on message streams once the
+        server's ANSWER accepts them (see `MessageStreamSender`)."""
         method = self._method
         requests = method.kind in (MethodKind.CLIENT_STREAMING, MethodKind.BIDI_STREAMING)
         responses = method.kind in (MethodKind.SERVER_STREAMING, MethodKind.BIDI_STREAMING)
-        send = requests and method.request_delivery is Delivery.UNRELIABLE
-        if not (send or (responses and method.response_delivery is Delivery.UNRELIABLE)):
+        streamed = (Delivery.DROPPABLE, Delivery.UNRELIABLE)
+        send_streams = requests and method.request_delivery in streamed
+        if not (send_streams or (responses and method.response_delivery in streamed)):
             return None
+        connection = stream.connection
         flow = DatagramFlow(
-            stream.connection,
-            send=send,
+            connection,
+            send=requests and method.request_delivery is Delivery.UNRELIABLE,
             receive=responses,
-            decode=self._decode_datagram_message,
+            decode=self._decode_message,
             deliver=self._deliver_datagrams,
         )
-        flow_id = stream.connection.open_flow(flow)
+        flow_id = connection.open_flow(flow)
         if flow_id is None:
             return None
         flow.id = flow_id
+        if connection.message_streams:
+            if send_streams:
+                flow.messages = MessageStreamSender(connection)
+            if responses:
+                flow.streams = MessageStreamIntake(
+                    connection,
+                    max_frame_size=self._max_frame_size,
+                    deliver=self._deliver_stream_message,
+                    has_room=self._has_room,
+                    fail=self._fail,
+                )
         self._flow = flow
         return flow
 
-    def _decode_datagram_message(self, frame_type: int, payload: bytes) -> bytes:
+    def _decode_message(self, frame_type: int, payload: bytes) -> bytes:
         compression = self._compression
         assert compression is not None
         return compression.decode(frame_type, payload, self._max_frame_size)
+
+    def _has_room(self) -> bool:
+        """Whether the read-ahead queue takes another message."""
+        return len(self._queue) < _READ_AHEAD_MESSAGES and self._queued_bytes < _READ_AHEAD_BYTES
+
+    def _deliver_stream_message(self, frame_type: int, payload: bytes) -> None:
+        """Queues the message of a message stream, behind the messages that arrived before it.
+        Raises a `TrevRpcError` for one the call cannot accept."""
+        if self._end is not None or self._error is not None:
+            return
+        data = self._decode_message(frame_type, payload)
+        message = _decode(self._method.response, data)
+        self._queue.append((message, len(data), False))
+        self._queued_bytes += len(data)
+        self._wake_reader()
 
     def _deliver_datagrams(self, payloads: list[bytes]) -> None:
         """Queues datagram messages with the stream's, in arrival order, while the call holds
@@ -642,9 +675,19 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 if self._headers.done() is False and response.headers is not None:
                     self._headers.set_result(response.headers)
                 flow = self._flow
-                if flow is not None and received[0] != FrameType.ANSWER:
-                    # Datagram messages are delivered once the response's HEADERS were read.
-                    flow.open()
+                if flow is not None:
+                    if received[0] == FrameType.ANSWER:
+                        answer = response.answer
+                        if (
+                            flow.messages is not None
+                            and answer is not None
+                            and answer.message_streams
+                        ):
+                            flow.messages.enable()
+                    else:
+                        # Datagram messages and message streams are delivered once the response's
+                        # HEADERS were read.
+                        flow.open()
                 if payload is not None:
                     message = _decode(self._method.response, payload)
                     while (
@@ -672,8 +715,11 @@ class _StreamingCall[Req: Message, Resp: Message]:
                     break
             if self._flow is not None:
                 # The responses end once the datagrams DATAGRAM_COUNT announced arrived, or after
-                # a short wait for them; later ones are dropped.
+                # a short wait for them, and the message streams STREAM_COUNT announced were
+                # counted, however long that takes; later ones are dropped.
                 await self._flow.await_count(response.datagram_count)
+                if self._flow.streams is not None:
+                    await self._flow.streams.await_streams(response.stream_count)
                 self._flow.close()
                 if self._error is not None:
                     return
@@ -906,6 +952,10 @@ class _StreamingCall[Req: Message, Resp: Message]:
     def _take_room(self) -> None:
         if self._room is not None and not self._room.done():
             self._room.set_result(None)
+        flow = self._flow
+        if flow is not None and flow.streams is not None:
+            # Streams whose messages waited for room.
+            flow.streams.drain()
 
     async def headers(self) -> Metadata:
         """The response headers, empty when the server sent none, once they, the first message or
@@ -920,6 +970,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
 
     async def send(self, request: Req) -> None:
         """Sends one request message, waiting while the transport is not ready for more."""
+        flow = self._flow
+        epoch = flow.messages.epoch if flow is not None and flow.messages is not None else 0
         async with self._send_lock:
             if self._upload_ended:
                 raise self._upload_error(
@@ -940,8 +992,13 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 kept = not compression.settled
                 frame = compression.encode(payload)
                 flow = self._flow
-                if flow is not None and flow.send(frame):
-                    return
+                if flow is not None:
+                    if flow.send(frame):
+                        return
+                    messages = flow.messages
+                    if messages is not None and messages.enabled:
+                        await self._send_message_stream(messages, flow.id, frame, epoch)
+                        return
                 try:
                     await stream.write(frame)
                 except TrevRpcError as error:
@@ -958,6 +1015,29 @@ class _StreamingCall[Req: Message, Resp: Message]:
                         await self._outcome_or_stall()
                     raise self._upload_error(error) from None
                 return
+
+    async def _send_message_stream(
+        self, messages: MessageStreamSender, flow_id: int, frame: bytes, epoch: int
+    ) -> None:
+        """Sends a request on a message stream of its own, waiting while the call has as many
+        open as it may or the server has granted no stream credit; never falls back to the call's
+        stream. The wait ends with the call, and a `supersede_requests` that comes meanwhile drops
+        the message."""
+        while True:
+            if self._end is not None or self._error is not None:
+                raise self._upload_error(_cancelled())
+            if messages.epoch != epoch:
+                return
+            if messages.try_send(flow_id, frame):
+                return
+            await messages.wait()
+
+    def supersede_requests(self) -> None:
+        """Abandons the request messages sent on message streams that are still being written; see
+        `ClientStreamingCall.supersede_requests`."""
+        flow = self._flow
+        if flow is not None and flow.messages is not None:
+            flow.messages.supersede()
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
         """Sends every message of `requests`, then closes the request stream. If the server ended
@@ -1115,6 +1195,24 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         """Sends every message of `requests`, then closes the request stream."""
         await self._call.send_all(requests)
 
+    def supersede_requests(self) -> None:
+        """Abandons the request messages that the runtime is still sending on message streams,
+        because newer ones make them worthless, such as a fresh snapshot of state or a newer video
+        frame. Call it before sending the newer message.
+
+        It resets (code 1) every message stream of the requests whose end has not gone out in a
+        packet yet, which the server then drops, and drops the messages `send()` still holds back
+        for a stream, which wait for the server's stream credit or for one of the call's 16 open
+        streams. The streams it resets are left out of the STREAM_COUNT that ends the requests,
+        so the server never waits for them. A stream whose end has gone out is never reset: the
+        server may have read it, and QUIC keeps retransmitting what of it is lost.
+
+        It affects only messages already handed to `send()`: later ones are sent as usual. It
+        does nothing where the call has no message streams: on a method whose requests are
+        neither `DROPPABLE` nor `UNRELIABLE`, over QMux, or before the server's ANSWER accepted
+        them, and for a request that travels as a datagram or on the call's stream."""
+        self._call.supersede_requests()
+
     async def close_and_recv(self) -> Resp:
         """Closes the request stream and returns the response."""
         await self._call.close_send()
@@ -1165,6 +1263,24 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
         """Sends every message of `requests`, then closes the request stream."""
         await self._bidi.send_all(requests)
+
+    def supersede_requests(self) -> None:
+        """Abandons the request messages that the runtime is still sending on message streams,
+        because newer ones make them worthless, such as a fresh snapshot of state or a newer video
+        frame. Call it before sending the newer message.
+
+        It resets (code 1) every message stream of the requests whose end has not gone out in a
+        packet yet, which the server then drops, and drops the messages `send()` still holds back
+        for a stream, which wait for the server's stream credit or for one of the call's 16 open
+        streams. The streams it resets are left out of the STREAM_COUNT that ends the requests,
+        so the server never waits for them. A stream whose end has gone out is never reset: the
+        server may have read it, and QUIC keeps retransmitting what of it is lost.
+
+        It affects only messages already handed to `send()`: later ones are sent as usual. It
+        does nothing where the call has no message streams: on a method whose requests are
+        neither `DROPPABLE` nor `UNRELIABLE`, over QMux, or before the server's ANSWER accepted
+        them, and for a request that travels as a datagram or on the call's stream."""
+        self._bidi.supersede_requests()
 
     async def close_send(self) -> None:
         """Closes the request stream while the responses stay readable."""

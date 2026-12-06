@@ -279,12 +279,23 @@ export interface StreamCompressionBudget {
 /**
  * Anything that opens a bidirectional byte stream per call, such as a Channel or WebTransport.
  * Calls to methods that mark a direction `DELIVERY_UNRELIABLE` use the `datagrams` of the session
- * that opens their stream, when it has them.
+ * that opens their stream, when it has them, and calls to methods that mark a direction
+ * `DELIVERY_DROPPABLE` or `DELIVERY_UNRELIABLE` use its unidirectional streams for message streams,
+ * when it has them (`createUnidirectionalStream()` and `incomingUnidirectionalStreams`).
  */
 export interface Transport {
   createBidirectionalStream(): Promise<TransportStream>;
   /** Datagrams of the session that the next stream opens on; absent without datagrams. */
   readonly datagrams?: DatagramTransport;
+  /**
+   * The unidirectional streams the server opens on the session that the next stream opens on, which
+   * carry the response message streams; absent without message streams.
+   */
+  readonly incomingUnidirectionalStreams?: ReadableStream<ReadableStream<Uint8Array>>;
+  /** Opens a unidirectional stream, which carries a request message stream; absent without. */
+  createUnidirectionalStream?(options?: {
+    sendOrder?: number;
+  }): Promise<WritableStream<Uint8Array>>;
   /** Compression settings for calls on this transport; absent without compression. */
   readonly compression?: Compression;
   /**
@@ -311,8 +322,21 @@ export interface Transport {
    */
   createBidirectionalStreamWithSession?(): Promise<{
     stream: TransportStream;
-    session: { readonly datagrams?: DatagramTransport };
+    session: MessageSession;
   }>;
+}
+
+/**
+ * The session that opened a call's stream, as `createBidirectionalStreamWithSession()` reports it:
+ * a WebTransport session, whose `datagrams` and unidirectional streams carry the call's datagrams
+ * and message streams.
+ */
+export interface MessageSession {
+  readonly datagrams?: DatagramTransport;
+  readonly incomingUnidirectionalStreams?: ReadableStream<ReadableStream<Uint8Array>>;
+  createUnidirectionalStream?(options?: {
+    sendOrder?: number;
+  }): Promise<WritableStream<Uint8Array>>;
 }
 
 /** The final status of a call that ended with OK. */
@@ -381,6 +405,26 @@ export interface ClientStreamingCall<TRequest, TResponse> {
   sendAll(requests: Iterable<TRequest> | AsyncIterable<TRequest>): Promise<void>;
   /** Settles with the final status, or rejects with the error that ended the call. */
   readonly status: Promise<StreamStatus>;
+  /**
+   * Abandons the request messages that newer ones made stale, such as a fresh snapshot of state or
+   * a newer video frame, so that a server that has fallen behind does not wait for them. It is for
+   * a call whose method sets `request_delivery` to `DELIVERY_DROPPABLE` or `DELIVERY_UNRELIABLE`,
+   * on a session with message streams (WebTransport) and a server that accepted them in its
+   * ANSWER.
+   *
+   * It affects only the messages already handed to the runtime that travel on message streams:
+   * every message stream that has not been ended yet, which is one still being written or waiting
+   * for stream credit, is reset with code 1, so the server drops its message and it is left out of
+   * the STREAM_COUNT that ends the requests; and a message that has no stream yet, because the
+   * call has as many open as it may (16) or the session has no credit, is dropped. A message whose
+   * stream was ended is never reset, even before the server has read it: it arrives, however long
+   * it takes, and stays counted, so the server never ends the requests before the newest message.
+   * Messages sent after this call are not affected, and neither are datagrams, which cannot be
+   * taken back, nor messages that travel on the call's stream (before the server's ANSWER, over
+   * QMux, or to a server without message streams). It does nothing for a call without request
+   * message streams.
+   */
+  supersedeRequests(): void;
   /** Closes the request stream and returns the final response. */
   closeAndRecv(): Promise<TResponse>;
   /** Cancels the call unless it already finished. */
@@ -392,11 +436,23 @@ export interface ClientStreamingCall<TRequest, TResponse> {
  * (`request_delivery` or `response_delivery`; see "Delivery" in the wiki's Protocol and Wire
  * Format), a call on a session with datagrams may send its request messages, and receive its
  * response messages, as datagrams: they can be lost or reordered, never duplicated. A direction
- * marked `DELIVERY_DROPPABLE` still travels on the call's stream: this client does not use message
- * streams yet.
+ * marked `DELIVERY_DROPPABLE`, and the messages of an unreliable one that do not fit a datagram,
+ * travel on message streams instead (below).
  * Response datagrams are delivered after the response headers, merged with the stream's messages
  * in arrival order, and dropped when the call's queue is full (32 messages or 1 MiB) or the call
  * has ended. Without datagrams, such as over WebSocket, everything stays on the stream.
+ *
+ * Message streams (see "Message Streams" in the wiki's Protocol and Wire Format) carry each message
+ * of a `DELIVERY_DROPPABLE` direction, and each message of a `DELIVERY_UNRELIABLE` one that fits
+ * no datagram, on a unidirectional stream of its own, on a WebTransport session. Request messages
+ * go on message streams once the server's ANSWER accepted them, and on the call's stream before
+ * that; at most 16 are open at a time, and a send waits for stream credit, honouring cancellation
+ * and the deadline. `supersedeRequests()` abandons those that went stale. Response message
+ * streams are read 16 at a time, delivered after the headers and merged with the other messages
+ * in arrival order; a call whose queue is full stops reading them instead of dropping messages.
+ * A message stream that is not valid fails the call with `Code.Internal`, one that is reset is
+ * dropped, and a final status that follows a STREAM_COUNT frame waits, without a time limit, for
+ * the message streams it announces. Over WebSocket nothing changes: everything stays on the stream.
  *
  * A direction that sent datagrams ends with a DATAGRAM_COUNT frame, which says how many, so the
  * receiver can tell a late datagram from a lost one. A call writes it right before the end of its
@@ -466,6 +522,26 @@ export interface BidirectionalStreamingCall<TRequest, TResponse> extends AsyncIt
    * loop early cancels the call.
    */
   batches(): AsyncIterableIterator<TResponse[]>;
+  /**
+   * Abandons the request messages that newer ones made stale, such as a fresh snapshot of state or
+   * a newer video frame, so that a server that has fallen behind does not wait for them. It is for
+   * a call whose method sets `request_delivery` to `DELIVERY_DROPPABLE` or `DELIVERY_UNRELIABLE`,
+   * on a session with message streams (WebTransport) and a server that accepted them in its
+   * ANSWER.
+   *
+   * It affects only the messages already handed to the runtime that travel on message streams:
+   * every message stream that has not been ended yet, which is one still being written or waiting
+   * for stream credit, is reset with code 1, so the server drops its message and it is left out of
+   * the STREAM_COUNT that ends the requests; and a message that has no stream yet, because the
+   * call has as many open as it may (16) or the session has no credit, is dropped. A message whose
+   * stream was ended is never reset, even before the server has read it: it arrives, however long
+   * it takes, and stays counted, so the server never ends the requests before the newest message.
+   * Messages sent after this call are not affected, and neither are datagrams, which cannot be
+   * taken back, nor messages that travel on the call's stream (before the server's ANSWER, over
+   * QMux, or to a server without message streams). It does nothing for a call without request
+   * message streams.
+   */
+  supersedeRequests(): void;
   /**
    * Closes the request stream while keeping the response stream readable. Resolves if the server
    * already ended the call; its final status is reported by `recv()` and `status`.
@@ -729,7 +805,7 @@ export class Channel implements Transport {
   /** Opens a stream together with the session that carries it. */
   createBidirectionalStreamWithSession(): Promise<{
     stream: TransportStream;
-    session: { readonly datagrams?: DatagramTransport };
+    session: MessageSession;
   }>;
   /** Resolves once the channel is ready, immediately if it already is. */
   waitUntilReady(): Promise<void>;

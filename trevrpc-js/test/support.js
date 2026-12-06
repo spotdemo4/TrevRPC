@@ -316,6 +316,161 @@ export function fakeDatagrams({ maxDatagramSize, outgoingHighWaterMark = 16 } = 
 }
 
 /**
+ * The unidirectional streams of a fake WebTransport session, for message streams.
+ *
+ * Streams the client opens (`createUnidirectionalStream`) are recorded in `opened`, in order, as
+ * `{ options, chunks, bytes, closed, aborted, ended }`: what was written, whether it was ended with
+ * FIN, the reason it was reset with, and a promise that settles once either happened. `gate`, while
+ * it is a pending promise, holds back the opening of streams, as a session without stream credit
+ * does, `writeGate` holds back the writes of the streams that are open, as flow control does, and
+ * `refusals` makes that many openings fail with a NetworkError first, as Chromium does without
+ * credit, `failWrites` makes the writes of the streams that are open fail, as those the peer
+ * stopped do, and `closeGate` holds back their end. `abortCalls` lists the aborts the client asked
+ * for, which only reach `aborted` while the stream is still open. A reset takes effect at once, even while a write waits for `writeGate`.
+ *
+ * Streams the server opens are made with `incoming()`: a handle to write, end (`close()`) and reset
+ * (`reset(error)`) the stream, whose `stopped` promise settles with the reason the client
+ * stopped reading it with (STOP_SENDING), and whose `reads` counts how often the client asked for
+ * more of its bytes than were written. A stream that was ended cannot be stopped, as in the
+ * streams standard, so tests of stopped streams leave them open. `push(bytes)` makes a whole one,
+ * which ends once it was read. `end()` ends the session's incoming streams.
+ */
+export function fakeUnidirectionalStreams() {
+  let accept;
+  const uni = {
+    incomingUnidirectionalStreams: new ReadableStream(
+      {
+        start(controller) {
+          accept = controller;
+        },
+      },
+      { highWaterMark: 1000 },
+    ),
+    opened: [],
+    attempts: 0,
+    refusals: 0,
+    failWrites: false,
+    /** While pending, holds back the end (FIN) of the streams that are open, as a full send queue. */
+    closeGate: /** @type {Promise<unknown> | undefined} */ (undefined),
+    gate: /** @type {Promise<unknown> | undefined} */ (undefined),
+    writeGate: /** @type {Promise<unknown> | undefined} */ (undefined),
+    async createUnidirectionalStream(options) {
+      uni.attempts += 1;
+      if (uni.refusals > 0) {
+        uni.refusals -= 1;
+        throw Object.assign(new Error("Failed to create unidirectional stream"), {
+          name: "NetworkError",
+        });
+      }
+      if (uni.gate !== undefined) {
+        await uni.gate;
+      }
+      const ended = deferred();
+      const record = {
+        options,
+        chunks: [],
+        closed: false,
+        aborted: undefined,
+        /** The reasons the client called abort() with, even where the stream was ended already. */
+        abortCalls: [],
+        ended: ended.promise,
+        get bytes() {
+          return concatBytes(record.chunks);
+        },
+      };
+      uni.opened.push(record);
+      const writable = new WritableStream({
+        async write(chunk, controller) {
+          if (uni.writeGate !== undefined) {
+            const aborted = new Promise((resolve) =>
+              controller.signal.addEventListener("abort", resolve, { once: true }),
+            );
+            await Promise.race([uni.writeGate, aborted]);
+          }
+          if (uni.failWrites) {
+            ended.resolve();
+            throw new Error("the peer stopped the stream");
+          }
+          if (!controller.signal.aborted) {
+            record.chunks.push(chunk);
+          }
+        },
+        async close() {
+          if (uni.closeGate !== undefined) {
+            await uni.closeGate;
+          }
+          record.closed = true;
+          ended.resolve();
+        },
+        abort(reason) {
+          record.aborted = reason;
+          ended.resolve();
+        },
+      });
+      const getWriter = writable.getWriter.bind(writable);
+      writable.getWriter = () => {
+        const writer = getWriter();
+        const abort = writer.abort.bind(writer);
+        writer.abort = (reason) => {
+          record.abortCalls.push(reason);
+          return abort(reason);
+        };
+        return writer;
+      };
+      return writable;
+    },
+    /**
+     * Opens a stream from the server; see above. With `closeOnPull` the stream ends when the client
+     * asks for more bytes than were written, as the end of a stream that came with its data does.
+     */
+    incoming({ closeOnPull = false } = {}) {
+      let controller;
+      const stopped = deferred();
+      const handle = { reads: 0 };
+      // A high water mark of 0 pulls only for a read that waits.
+      const readable = new ReadableStream(
+        {
+          start(readableController) {
+            controller = readableController;
+          },
+          pull() {
+            handle.reads += 1;
+            if (closeOnPull) {
+              controller.close();
+            }
+          },
+          cancel(reason) {
+            stopped.resolve(reason);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      accept.enqueue(readable);
+      return Object.assign(handle, {
+        stopped: stopped.promise,
+        write: (bytes) => controller.enqueue(bytes),
+        close: () => controller.close(),
+        reset: (error) => controller.error(error),
+      });
+    },
+    /** Ends the incoming streams: the session is gone. */
+    end() {
+      accept.close();
+    },
+    /**
+     * Opens a stream from the server that holds `bytes` and ends, once the client read them: its
+     * `reads` is 0 for a stream the client has not read.
+     */
+    push(bytes) {
+      const stream = uni.incoming({ closeOnPull: true });
+      stream.write(bytes);
+      return stream;
+    },
+  };
+  return uni;
+}
+
+/**
  * Reads a shared golden vector file from testdata/ as a map from vector name to its raw text.
  * Values are hex, except `.frames` and `.messages` lists and decimal `.id`s.
  */

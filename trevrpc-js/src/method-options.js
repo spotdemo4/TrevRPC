@@ -70,6 +70,11 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
  *   undefined: `send` for request messages, which needs `request_delivery: DELIVERY_UNRELIABLE`,
  *   and `receive` for response messages, which every such method with a streaming response
  *   accepts. A droppable direction has no datagrams.
+ * - `messageStreams`, `{ send, receive }` for a method that marks a direction droppable or
+ *   unreliable, else undefined: `send` for request messages, which need `request_delivery` other
+ *   than reliable, and `receive` for response messages, which every such method with a streaming
+ *   response accepts. A direction that is unreliable sends a message that does not fit a
+ *   datagram on a message stream as well.
  * - `compressStream`, `{ requests, responses }`, the directions it may stream-compress, else
  *   undefined.
  * - `compress`, `{ requests, responses }`, the directions whose messages it may compress without a
@@ -105,6 +110,10 @@ export function methodSettings(method) {
     datagrams:
       unreliableRequests || unreliableResponses
         ? { send: unreliableRequests, receive: shape.streamsResponse }
+        : undefined,
+    messageStreams:
+      requestDelivery !== Delivery.Reliable || responseDelivery !== Delivery.Reliable
+        ? { send: requestDelivery !== Delivery.Reliable, receive: shape.streamsResponse }
         : undefined,
     // Directions that are not reliable travel out of order, so they are not stream-compressed.
     compressStream: directions(

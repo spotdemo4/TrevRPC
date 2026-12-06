@@ -1,11 +1,21 @@
-// Unreliable RPC messages over WebTransport datagrams. One DatagramEndpoint per session owns the
-// session's single datagram reader loop, its single shared writer, the flow ID allocator, and the
-// demultiplexer from flow IDs to calls. Calls that stream an unreliable direction open a
-// DatagramFlow on the endpoint of the session that carries them. QMux over WebSocket has no
-// datagrams, so those calls never get a flow and everything stays on the stream.
+// The messages of droppable and unreliable directions, which travel apart from the call's stream:
+// as WebTransport datagrams, and on unidirectional streams of their own (message streams, see
+// message-stream.js). One FlowEndpoint per session owns the session's single datagram reader loop,
+// its single shared writer, its single loop that accepts unidirectional streams, the flow ID
+// allocator, and the demultiplexer from flow IDs to calls. Calls to methods with a droppable or
+// unreliable direction open a CallFlow on the endpoint of the session that carries them. QMux over
+// WebSocket has neither datagrams nor message streams, so those calls never get a flow and
+// everything stays on the stream.
+import { QMuxSession } from "@trevrpc/qmux";
+
 import { abortable } from "./async.js";
 import { byteView } from "./bytes.js";
 import { FrameType } from "./framing.js";
+import { MessageStreamIntake, stopStream } from "./message-stream-intake.js";
+import { MessageStreamSender } from "./message-stream-sender.js";
+import { MessageStreamReader, encodeOutgoingMessageStream } from "./message-stream.js";
+import { cancelStreamReason } from "./status.js";
+import { openWhenAvailable } from "./stream-open.js";
 import { readVarint, varintLength, writeVarint } from "./varint.js";
 
 /**
@@ -93,51 +103,96 @@ export function decodeDatagram(datagram) {
 const endpoints = new WeakMap();
 
 /**
- * The shared endpoint of a session's `datagrams` object, or undefined if the session has none or
- * its datagram reader is unusable. The endpoint lives as long as the object does.
+ * The shared endpoint of `session`, the WebTransport session that carries a call, or undefined if
+ * it can neither read datagrams nor take message streams. The endpoint lives as long as the
+ * session's `datagrams` object does, or its `incomingUnidirectionalStreams` if it has none.
  */
-export function datagramEndpoint(datagrams) {
-  if (datagrams == null || typeof datagrams !== "object") {
+export function flowEndpoint(session) {
+  const key = [session?.datagrams, session?.incomingUnidirectionalStreams].find(
+    (candidate) => candidate !== null && typeof candidate === "object",
+  );
+  if (key === undefined) {
     return undefined;
   }
-  let endpoint = endpoints.get(datagrams);
+  let endpoint = endpoints.get(key);
   if (endpoint === undefined) {
-    endpoint = new DatagramEndpoint(datagrams);
-    endpoints.set(datagrams, endpoint);
+    endpoint = new FlowEndpoint(session);
+    endpoints.set(key, endpoint);
   }
   return endpoint.usable ? endpoint : undefined;
 }
 
-class DatagramEndpoint {
+/**
+ * Whether `session` opens and accepts unidirectional streams, as a WebTransport session does. QMux
+ * over WebSocket does as well, but its calls never use message streams: they stay on the stream.
+ */
+function hasUnidirectionalStreams(session) {
+  return (
+    !(session instanceof QMuxSession) &&
+    typeof session.createUnidirectionalStream === "function" &&
+    typeof session.incomingUnidirectionalStreams?.getReader === "function"
+  );
+}
+
+class FlowEndpoint {
+  #session;
   #datagrams;
-  /** Flows that accept datagrams, by ID. */
+  /** Flows that accept messages, by ID. */
   #flows = new Map();
   #nextFlow = 1;
-  #reading = false;
-  #closed;
+  #readingDatagrams = false;
+  #acceptingStreams = false;
+  #datagramsClosed;
+  #streamsClosed;
   /** The shared writer: undefined until first needed, null once unavailable. */
   #writer;
 
-  constructor(datagrams) {
-    this.#datagrams = datagrams;
-    this.#closed = typeof datagrams.readable?.getReader !== "function";
+  constructor(session) {
+    this.#session = session;
+    this.#datagrams = session.datagrams;
+    this.#datagramsClosed = typeof this.#datagrams?.readable?.getReader !== "function";
+    this.#streamsClosed = !hasUnidirectionalStreams(session);
   }
 
   get usable() {
-    return !this.#closed;
+    return !this.#datagramsClosed || !this.#streamsClosed;
   }
 
   /**
-   * Allocates the next flow of this session. A flow that `receive`s is registered with the
-   * reader, so datagrams for its ID reach it; `inflate` maps each received `{ type, payload }`
-   * message to its payload, decompressed, and throws if it is invalid. Returns undefined if the
-   * session cannot read datagrams.
+   * Allocates the next flow of this session, for a call to a method with a droppable or unreliable
+   * direction, and starts the loops that read what the flow receives. Returns undefined if the
+   * session can carry nothing for the call: a session without message streams needs `unreliable`,
+   * true for a method with an unreliable direction, and has to be able to read datagrams.
+   *
+   * - `receive` says the call streams responses: its flow takes datagram messages, and message
+   *   streams if the session has them, delivered to the sink that connect() takes.
+   * - `send` says the call's requests are droppable or unreliable: its flow sends message streams,
+   *   once accept() says the server takes them, if the session has them. They open with
+   *   `sendOptions`, such as the call's `sendOrder`.
+   * - `inflate` maps each received `{ type, payload }` message to its payload, decompressed, and
+   *   throws if it is invalid. `maxFrameSize` is the call's limit, and `fail(error)` fails the call.
    */
-  openFlow({ receive, inflate }) {
-    if (!this.#start()) {
+  openFlow({ unreliable, receive, send, inflate, maxFrameSize, sendOptions, fail }) {
+    const useStreams = this.#startStreams();
+    const useDatagrams = (unreliable || receive) && this.#startDatagrams();
+    if (!useStreams && !(unreliable && useDatagrams)) {
       return undefined;
     }
-    const flow = new DatagramFlow(this, this.#nextFlow, inflate);
+    const intake =
+      useStreams && receive ? new MessageStreamIntake({ inflate, maxFrameSize, fail }) : undefined;
+    const flow = new CallFlow(this, this.#nextFlow, {
+      inflate,
+      maxFrameSize,
+      intake,
+      streams: useStreams,
+      sender:
+        useStreams && send
+          ? new MessageStreamSender({
+              open: (signal, stale) => this.openUnidirectional(sendOptions, signal, stale),
+              fail,
+            })
+          : undefined,
+    });
     this.#nextFlow += 1;
     if (receive) {
       this.#flows.set(flow.id, flow);
@@ -145,7 +200,7 @@ class DatagramEndpoint {
     return flow;
   }
 
-  /** Stops routing datagrams to a flow; its ID is never reused. */
+  /** Stops routing what arrives for a flow to it; its ID is never reused. */
   closeFlow(id) {
     this.#flows.delete(id);
   }
@@ -186,32 +241,69 @@ class DatagramEndpoint {
     }
   }
 
+  /**
+   * Opens a unidirectional stream of the session, which resolves to its writable. A browser that
+   * refuses it for want of credit is asked again until the stream opens: the wait ends when
+   * `signal` aborts, which rejects, or when `stale()` says the stream is not wanted, which resolves
+   * to undefined.
+   */
+  openUnidirectional(options, signal, stale) {
+    return openWhenAvailable({
+      start: () => this.#session.createUnidirectionalStream(options),
+      discard: (writable) =>
+        writable.abort(cancelStreamReason("message stream not needed")).catch(ignore),
+      signal,
+      retryMs: Infinity,
+      stale,
+    });
+  }
+
   /** The largest datagram payload the session accepts right now, flow ID included. */
   get maxDatagramSize() {
     const size = this.#datagrams.maxDatagramSize;
     return Number.isFinite(size) && size > 0 ? size : FallbackMaxDatagramSize;
   }
 
-  #start() {
-    if (this.#closed) {
+  /** Starts the datagram reader loop once; false if the session cannot read datagrams. */
+  #startDatagrams() {
+    if (this.#datagramsClosed) {
       return false;
     }
-    if (!this.#reading) {
+    if (!this.#readingDatagrams) {
       let reader;
       try {
         reader = this.#datagrams.readable.getReader();
       } catch {
-        this.#closed = true;
+        this.#datagramsClosed = true;
         return false;
       }
-      this.#reading = true;
-      void this.#read(reader);
+      this.#readingDatagrams = true;
+      void this.#readDatagrams(reader);
     }
     return true;
   }
 
-  /** The reader loop. It never blocks on a call: delivery is a synchronous, bounded push. */
-  async #read(reader) {
+  /** Starts the loop that accepts unidirectional streams once; false if it cannot. */
+  #startStreams() {
+    if (this.#streamsClosed) {
+      return false;
+    }
+    if (!this.#acceptingStreams) {
+      let reader;
+      try {
+        reader = this.#session.incomingUnidirectionalStreams.getReader();
+      } catch {
+        this.#streamsClosed = true;
+        return false;
+      }
+      this.#acceptingStreams = true;
+      void this.#acceptStreams(reader);
+    }
+    return true;
+  }
+
+  /** The datagram reader loop. It never blocks on a call: delivery is a synchronous, bounded push. */
+  async #readDatagrams(reader) {
     try {
       for (;;) {
         const { value, done } = await reader.read();
@@ -226,8 +318,59 @@ class DatagramEndpoint {
     } catch {
       // A failed session ends its calls through their streams.
     } finally {
-      this.#closed = true;
-      this.#flows.clear();
+      this.#datagramsClosed = true;
+    }
+  }
+
+  /**
+   * The loop that accepts the session's unidirectional streams as the peer opens them, each of which
+   * is read apart from the others, until the session ends.
+   */
+  async #acceptStreams(reader) {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        void this.#serveStream(value);
+      }
+    } catch {
+      // A failed session ends its calls through their streams.
+    } finally {
+      this.#streamsClosed = true;
+      // A call that waits for streams that can no longer arrive would wait for ever.
+      for (const flow of this.#flows.values()) {
+        flow.sessionClosed();
+      }
+    }
+  }
+
+  /**
+   * Reads the prefix of a unidirectional stream the peer opened and gives the stream to its call.
+   * A stream that is not a message stream of any call, and one whose call does not take message
+   * streams (an unknown or ended flow, a call that did not negotiate them), is stopped and
+   * ignored. It runs apart from the other streams, so a slow one holds up none.
+   */
+  async #serveStream(readable) {
+    let reader;
+    try {
+      reader = readable.getReader();
+    } catch {
+      return;
+    }
+    const stream = new MessageStreamReader(reader);
+    let header;
+    try {
+      header = await stream.readHeader();
+    } catch {
+      return; // reset before its prefix arrived
+    }
+    const flow = header.kind === "flow" ? this.#flows.get(header.flow) : undefined;
+    if (flow?.receivesStreams) {
+      await flow.receiveStream(reader, stream);
+    } else {
+      stopStream(reader);
     }
   }
 
@@ -258,14 +401,17 @@ class DatagramEndpoint {
 }
 
 /**
- * One call's datagram flow. Datagrams for the flow wait in a bounded buffer until the call
- * connects, then go straight to its handler. The flow counts the datagrams it sent and received,
- * for DATAGRAM_COUNT. The call releases the flow when it ends.
+ * One call's flow. Datagrams for the flow wait in a bounded buffer until the call connects, then
+ * go straight to its sink; so do the messages of its message streams, which wait unread instead of
+ * being dropped. The flow counts the datagrams it sent and received, for DATAGRAM_COUNT, and the
+ * message streams it sent and received, for STREAM_COUNT. The call releases the flow when it ends.
  */
-class DatagramFlow {
+class CallFlow {
   #endpoint;
   #inflate;
-  #handler;
+  #intake;
+  #sender;
+  #sink;
   #buffered = [];
   #bufferedBytes = 0;
   #released = false;
@@ -273,11 +419,17 @@ class DatagramFlow {
   #received = 0;
   /** Waits of waitForReceived(), each `{ count, done }`. */
   #waiters = new Set();
+  #maxFrameSize;
 
-  constructor(endpoint, id, inflate) {
+  constructor(endpoint, id, { inflate, maxFrameSize, intake, sender, streams }) {
     this.#endpoint = endpoint;
     this.#inflate = inflate;
+    this.#maxFrameSize = maxFrameSize;
+    this.#intake = intake;
+    this.#sender = sender;
     this.id = id;
+    /** Whether the session has message streams: the REQUEST then asks for them. */
+    this.streams = streams;
   }
 
   /** How many datagrams the flow sent: those the session accepted. */
@@ -291,6 +443,26 @@ class DatagramFlow {
    */
   get received() {
     return this.#received;
+  }
+
+  /** Whether the call takes the message streams of its responses. */
+  get receivesStreams() {
+    return this.#intake !== undefined && !this.#released;
+  }
+
+  /** Whether the call may send request message streams: it has them and the server accepted. */
+  get sendsStreams() {
+    return this.#sender?.accepted === true && !this.#released;
+  }
+
+  /** How many message streams the flow sent: those ended with FIN and not abandoned. */
+  get streamsSent() {
+    return this.#sender?.count ?? 0;
+  }
+
+  /** How many message streams of the flow the call counted, for STREAM_COUNT. */
+  get streamsCounted() {
+    return this.#intake?.counted ?? 0;
   }
 
   /**
@@ -332,6 +504,14 @@ class DatagramFlow {
   }
 
   /**
+   * Resolves with whether the call counted `count` message streams, at once if it has, once it
+   * has, or with false when `signal` aborts or the flow is released. It has no time limit.
+   */
+  waitForStreams(count, signal) {
+    return this.#intake.waitForCount(count, signal);
+  }
+
+  /**
    * Delivers the messages of one received datagram, decompressed. A datagram with an invalid
    * message is dropped whole.
    */
@@ -348,12 +528,12 @@ class DatagramFlow {
   }
 
   /**
-   * Delivers one received message. It must not block or throw. Without a handler it is buffered,
-   * and dropped when the buffer is full.
+   * Delivers one received datagram message. It must not block or throw. Without a sink it is
+   * buffered, and dropped when the buffer is full.
    */
   #deliver(message) {
-    if (this.#handler !== undefined) {
-      this.#handler(message);
+    if (this.#sink !== undefined) {
+      this.#sink.datagram(message);
     } else if (
       this.#buffered.length < FlowQueueMessages &&
       this.#bufferedBytes + message.byteLength <= FlowQueueBytes
@@ -363,26 +543,48 @@ class DatagramFlow {
     }
   }
 
-  /** Hands the buffered messages, then all later ones, to `handler`. Only the first call counts. */
-  connect(handler) {
-    if (this.#handler !== undefined || this.#released) {
+  /**
+   * Hands the buffered messages, then all later ones, to `sink`, which `datagram(payload)`s and
+   * `stream(payload)`s. `sink.datagram` never blocks: it drops a message it has no room for.
+   * `sink.stream` returns whether it took the message; one it did not take stays with its stream,
+   * which stays unread beyond the limit, until the call says it has room again (roomAvailable).
+   * Only the first call counts.
+   */
+  connect(sink) {
+    if (this.#sink !== undefined || this.#released) {
       return;
     }
-    this.#handler = handler;
+    this.#sink = sink;
     const buffered = this.#buffered;
     this.#buffered = [];
     this.#bufferedBytes = 0;
     for (const message of buffered) {
-      handler(message);
+      sink.datagram(message);
     }
+    this.#intake?.connect(sink);
   }
 
-  /** See DatagramEndpoint.frameRoom; 0 once the flow is released. */
+  /** Says the sink has room for the messages of message streams that it did not take. */
+  roomAvailable() {
+    this.#intake?.drain();
+  }
+
+  /** See MessageStreamIntake.receive(). */
+  receiveStream(reader, stream) {
+    return this.#intake.receive(reader, stream);
+  }
+
+  /** The session ended: a call that waits for message streams fails, as they cannot arrive. */
+  sessionClosed() {
+    this.#intake?.sessionClosed();
+  }
+
+  /** See FlowEndpoint.frameRoom; 0 once the flow is released. */
   get frameRoom() {
     return this.#released ? 0 : this.#endpoint.frameRoom(this.id);
   }
 
-  /** See DatagramEndpoint.send; a datagram that was sent counts. */
+  /** See FlowEndpoint.send; a datagram that was sent counts. */
   async send(messages, signal) {
     if (this.#released) {
       return false;
@@ -392,16 +594,49 @@ class DatagramFlow {
     return sent;
   }
 
-  /** Ends the flow: later datagrams for it are dropped. */
+  /** Records that the server takes the call's request message streams (its ANSWER said so). */
+  acceptMessageStreams() {
+    this.#sender?.accept();
+  }
+
+  /**
+   * Sends `message`, an outgoing message `{ type, payload, size }`, on a message stream of its own;
+   * see MessageStreamSender.send(), and encodeOutgoingMessageStream() for what throws.
+   */
+  sendMessageStream(message, signal) {
+    return this.#sender.send(
+      encodeOutgoingMessageStream(this.id, message, this.#maxFrameSize),
+      signal,
+    );
+  }
+
+  /** Abandons the request message streams that are still being written; see supersede(). */
+  supersedeMessageStreams() {
+    this.#sender?.supersede();
+  }
+
+  /**
+   * Ends the sending direction's message streams: waits for the ones still being written and opens
+   * no more. A flow that sends none is done at once.
+   */
+  finishMessageStreams(signal) {
+    return this.#sender === undefined ? Promise.resolve() : this.#sender.finish(signal);
+  }
+
+  /** Ends the flow: later messages for it are dropped, and message streams are stopped. */
   release() {
     if (!this.#released) {
       this.#released = true;
-      this.#handler = undefined;
+      this.#sink = undefined;
       this.#buffered = [];
       this.#endpoint.closeFlow(this.id);
+      this.#intake?.end();
+      this.#sender?.close();
       for (const waiter of this.#waiters) {
         waiter.done();
       }
     }
   }
 }
+
+function ignore() {}

@@ -4,7 +4,7 @@
 // exactly one is a MESSAGE or ZSTD_MESSAGE frame. This module only encodes and decodes the bytes;
 // it opens, accepts, stops and resets no streams.
 import { byteView } from "./bytes.js";
-import { FrameReader, FrameType } from "./framing.js";
+import { FrameReader, FrameType, checkFrameLength } from "./framing.js";
 import { DefaultMaxFrameSize } from "./limits.js";
 import { Code, resourceExhausted } from "./status.js";
 import { readVarint, varintLength, writeVarint } from "./varint.js";
@@ -26,6 +26,25 @@ export function encodeMessageStream(flow, frame) {
   const bytes = new Uint8Array(1 + varintLength(flow) + frame.byteLength);
   const offset = writeVarint(bytes, writeVarint(bytes, 0, MessageStreamType), flow);
   bytes.set(frame, offset);
+  return bytes;
+}
+
+/**
+ * Encodes the message stream of an outgoing message, `{ type, payload, size }` from
+ * encodeMessage: the stream type, the flow ID, and the message's frame, in one buffer, so that the
+ * stream is written, and ended, in one go. The message size counts against `maxFrameSize`, as in
+ * encodeOutgoingFrame().
+ */
+export function encodeOutgoingMessageStream(flow, message, maxFrameSize = DefaultMaxFrameSize) {
+  checkFrameLength(message.size, maxFrameSize);
+  const { type, payload } = message;
+  const prefix = 1 + varintLength(flow);
+  const bytes = new Uint8Array(
+    prefix + varintLength(type) + varintLength(payload.byteLength) + payload.byteLength,
+  );
+  let offset = writeVarint(bytes, writeVarint(bytes, 0, MessageStreamType), flow);
+  offset = writeVarint(bytes, writeVarint(bytes, offset, type), payload.byteLength);
+  bytes.set(payload, offset);
   return bytes;
 }
 

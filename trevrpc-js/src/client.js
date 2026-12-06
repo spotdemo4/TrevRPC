@@ -53,6 +53,7 @@ export function createClient(service, transport, options = {}) {
       requestFields: { method: path, kind: settings.rpcKind },
       streamsRequest: settings.streamsRequest,
       datagrams: settings.datagrams,
+      messageStreams: settings.messageStreams,
       compressStream: settings.compressStream,
       compress: settings.compress,
       // The method's default priority, which a call's `priority` option overrides.
@@ -245,18 +246,24 @@ class BidirectionalStreamingCall {
   #outcomeSettled = false;
   #pumping = false;
   /**
-   * The call's datagram flow when its responses may arrive as datagrams, else undefined. The flow
-   * connects once HEADERS (or the first frame that implies them) was read; until then it buffers.
+   * The call's flow when its responses may arrive as datagrams or on message streams, else
+   * undefined. The flow connects once HEADERS (or the first frame that implies them) was read;
+   * until then datagrams buffer and message streams stay unread beyond a limit.
    */
   #flow;
+  /** What the flow delivers into: the datagrams and the message streams of the responses. */
+  #sink = {
+    datagram: (payload) => this.#onDatagram(payload),
+    stream: (payload) => this.#onStreamMessage(payload),
+  };
   /** The count a DATAGRAM_COUNT frame announced: the datagrams the server sent; else undefined. */
   #datagramCount;
-  /** Whether a STREAM_COUNT frame was read. Its count is not used: no message streams yet. */
-  #sawStreamCount = false;
+  /** The count a STREAM_COUNT frame announced: the message streams the server ended; else undefined. */
+  #streamCount;
   /**
-   * The final status, read but not yet reported because datagrams that DATAGRAM_COUNT announced
-   * are still missing; undefined otherwise. While it is set the pump waits for them instead of
-   * reading.
+   * The final status, read but not yet reported because datagrams or message streams that the
+   * counts announced are still missing; undefined otherwise. While it is set the pump waits for
+   * them instead of reading.
    */
   #ending;
   /** Receivers waiting for a frame. */
@@ -285,7 +292,7 @@ class BidirectionalStreamingCall {
     this.#streamsRequest = rpc.streamsRequest;
     this.#onResponseHeaders = options.onResponseHeaders;
     this.#onResponseMetadata = options.onResponseMetadata;
-    this.#flow = rpc.datagrams?.receive ? call.flow : undefined;
+    this.#flow = rpc.messageStreams?.receive ? call.flow : undefined;
     this.status.catch(() => {});
     this.#headers.promise.catch(() => {});
     call.signal.addEventListener(
@@ -323,19 +330,42 @@ class BidirectionalStreamingCall {
    */
   async send(message) {
     // Each message goes out in a MESSAGE frame of its own, which can be written in front of it,
-    // unless the method sends request messages as datagrams, which copy them.
+    // unless the method sends request messages as datagrams or on message streams, which copy them.
     const body = marshalMessage(
       this.#rpc.requestType,
       message,
       this.#rpc.validate,
       this.#rpc.requestCodec,
-      !this.#rpc.datagrams?.send,
+      !this.#rpc.messageStreams?.send,
     );
     try {
       await this.#call.sendMessage(body);
     } catch (error) {
       throw await this.#explainUploadFailure(error);
     }
+  }
+
+  /**
+   * Abandons the request messages that the client still holds on their way to the server, because
+   * newer ones made them worthless, such as a fresh snapshot of state or a newer video frame. It
+   * is for a call whose method has `request_delivery` `DELIVERY_DROPPABLE` or
+   * `DELIVERY_UNRELIABLE`, on a session with message streams and a server that accepted them in
+   * its ANSWER (see "Message Streams" in the wiki's Protocol and Wire Format).
+   *
+   * It affects only the messages already handed to the runtime that travel on message streams:
+   * every message stream that has not been ended yet, which is one still being written or
+   * waiting for stream credit, is reset with code 1, so the server drops its message and it is
+   * left out of the STREAM_COUNT that ends the requests; and a message that has no stream yet,
+   * because the call has as many open as it may or the session has no credit, is dropped. A
+   * message whose stream was ended is never reset, even before the server has read it: it
+   * arrives, however long it takes, and stays counted, so the server never ends the requests
+   * before the newest message. Messages sent after this call are not affected, and neither are
+   * datagrams, which cannot be taken back, nor messages that travel on the call's stream (before
+   * the server's ANSWER, over QMux, with a server without message streams). It does nothing for a
+   * call without request message streams.
+   */
+  supersedeRequests() {
+    this.#call.supersedeRequests();
   }
 
   /**
@@ -527,14 +557,16 @@ class BidirectionalStreamingCall {
         const payloads = this.#queue;
         this.#queue = [];
         this.#queuedBytes = 0;
-        // Room for more read-ahead.
+        // Room for more read-ahead, and for the messages of message streams that wait.
+        this.#flow?.roomAvailable();
         this.#kick();
         return { payloads };
       }
       const payload = this.#queue.shift();
       if (payload !== undefined) {
         this.#queuedBytes -= payload.byteLength;
-        // Room for more read-ahead.
+        // Room for more read-ahead, and for the messages of message streams that wait.
+        this.#flow?.roomAvailable();
         this.#kick();
         return { payload };
       }
@@ -592,7 +624,7 @@ class BidirectionalStreamingCall {
     try {
       while (this.#wantsRead()) {
         if (this.#ending !== undefined) {
-          await this.#endAfterDatagrams();
+          await this.#endAfterArrivals();
           continue;
         }
         let event;
@@ -619,13 +651,13 @@ class BidirectionalStreamingCall {
 
   /**
    * Queues a message event, or ends the response with a status event: at once, or, if the server
-   * announced datagrams that have not arrived, once the pump waited for them.
+   * announced datagrams or message streams that have not arrived, once the pump waited for them.
    */
   #enqueue(event) {
     if (event.type === FrameType.Message) {
       this.#queue.push(event.payload);
       this.#queuedBytes += event.payload.byteLength;
-    } else if (this.#datagramsMissing()) {
+    } else if (this.#datagramsMissing() || this.#streamsMissing()) {
       this.#ending = event.status;
     } else {
       this.#endWithStatus(event.status);
@@ -642,15 +674,34 @@ class BidirectionalStreamingCall {
   }
 
   /**
-   * Waits for the announced datagrams, which are delivered as they arrive, for at most
-   * DatagramCountWaitMs; the call's cancellation or deadline ends the wait too. Then it reports
-   * the final status, unless the call failed meanwhile.
+   * Whether the server's STREAM_COUNT announced more message streams than the call counted. The
+   * count means nothing to a call without message streams.
    */
-  async #endAfterDatagrams() {
+  #streamsMissing() {
+    return (
+      this.#flow?.receivesStreams === true &&
+      this.#streamCount !== undefined &&
+      this.#streamCount > this.#flow.streamsCounted
+    );
+  }
+
+  /**
+   * Waits for the announced datagrams, which are delivered as they arrive, for at most
+   * DatagramCountWaitMs, and then for the announced message streams, which each deliver their
+   * message, for as long as it takes; the call's cancellation or deadline ends the waits too. Then
+   * it reports the final status, unless the call failed meanwhile.
+   */
+  async #endAfterArrivals() {
     const status = this.#ending;
-    await this.#flow.waitForReceived(this.#datagramCount, DatagramCountWaitMs, this.#call.signal);
+    const { signal } = this.#call;
+    if (this.#datagramsMissing()) {
+      await this.#flow.waitForReceived(this.#datagramCount, DatagramCountWaitMs, signal);
+    }
+    if (this.#streamsMissing()) {
+      await this.#flow.waitForStreams(this.#streamCount, signal);
+    }
     this.#ending = undefined;
-    if (this.#failure === undefined) {
+    if (this.#failure === undefined && this.#terminal === undefined) {
       this.#endWithStatus(status);
     }
   }
@@ -750,7 +801,7 @@ class BidirectionalStreamingCall {
         await this.#call.replay();
         // A call with a datagram flow is never optimistic, but its replay, on a session that may
         // differ after a reconnect, can get one.
-        this.#flow = this.#rpc.datagrams?.receive ? this.#call.flow : undefined;
+        this.#flow = this.#rpc.messageStreams?.receive ? this.#call.flow : undefined;
       } else if (event !== undefined) {
         return event;
       }
@@ -763,7 +814,7 @@ class BidirectionalStreamingCall {
    * starts with ANSWER or STATUS. A ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE is a MESSAGE,
    * decompressed. ANSWER is not the headers: they settle with the first frame after it.
    * DATAGRAM_COUNT is kept for the final status, which waits for the datagrams it announces.
-   * STREAM_COUNT is checked and dropped: this client opens no message streams to wait for.
+   * STREAM_COUNT is kept as well: the final status waits for the message streams it announces.
    * Returns the MESSAGE or STATUS event the frame is, `Replay` for the
    * refusal of an optimistic call, which the caller replays before it reads on, and undefined for
    * frames that carry no event.
@@ -776,7 +827,7 @@ class BidirectionalStreamingCall {
     ) {
       throw internal("optimistic call answered without an ANSWER frame");
     }
-    if (this.#sawStreamCount && frame.type !== FrameType.Status) {
+    if (this.#streamCount !== undefined && frame.type !== FrameType.Status) {
       throw internal(`frame of type ${frame.type} after the STREAM_COUNT frame`);
     }
     if (
@@ -810,7 +861,7 @@ class BidirectionalStreamingCall {
         validateResponseMetadata(headers.metadata, "headers");
         this.#sawHeaders = true;
         this.#settleHeaders(headers.metadata);
-        this.#flow?.connect(this.#onDatagram);
+        this.#flow?.connect(this.#sink);
         return undefined;
       }
       case FrameType.Message:
@@ -819,7 +870,7 @@ class BidirectionalStreamingCall {
         const payload = this.#call.receivedMessage(frame);
         this.#sawMessage = true;
         this.#settleHeaders({});
-        this.#flow?.connect(this.#onDatagram);
+        this.#flow?.connect(this.#sink);
         return { type: FrameType.Message, payload };
       }
       case FrameType.DatagramCount: {
@@ -834,10 +885,11 @@ class BidirectionalStreamingCall {
         return undefined;
       }
       case FrameType.StreamCount: {
-        if (decodeStreamCount(frame.payload) === null) {
+        const count = decodeStreamCount(frame.payload);
+        if (count === null) {
           throw internal("STREAM_COUNT payload is not exactly one varint");
         }
-        this.#sawStreamCount = true;
+        this.#streamCount = count;
         return undefined;
       }
       case FrameType.Status: {
@@ -849,7 +901,7 @@ class BidirectionalStreamingCall {
         }
         validateResponseMetadata(status.metadata, "trailing metadata");
         this.#settleHeaders({});
-        this.#flow?.connect(this.#onDatagram);
+        this.#flow?.connect(this.#sink);
         return { type: FrameType.Status, status };
       }
       default:
@@ -861,7 +913,7 @@ class BidirectionalStreamingCall {
    * Queues a response message that arrived as a datagram, in arrival order with the stream's
    * messages. It never blocks: a message is dropped when the call ended or its queue is full.
    */
-  #onDatagram = (payload) => {
+  #onDatagram(payload) {
     if (
       this.#terminal !== undefined ||
       this.#failure !== undefined ||
@@ -874,7 +926,30 @@ class BidirectionalStreamingCall {
     this.#queue.push(payload);
     this.#queuedBytes += payload.byteLength;
     this.#notify();
-  };
+  }
+
+  /**
+   * Queues a response message that arrived on a message stream, in arrival order with the others,
+   * if the queue has room, and returns whether it took the message: a stream keeps what is not
+   * taken, and the flow asks again once the queue has room (see roomAvailable()), so that no
+   * message is dropped. A message is taken, and dropped, once the call ended. An empty queue takes
+   * any message, as one frame may exceed the byte bound by itself.
+   */
+  #onStreamMessage(payload) {
+    if (this.#terminal !== undefined || this.#failure !== undefined) {
+      return true;
+    }
+    if (
+      this.#queue.length > 0 &&
+      (this.#queue.length >= ReadAheadFrames || this.#queuedBytes >= ReadAheadBytes)
+    ) {
+      return false;
+    }
+    this.#queue.push(payload);
+    this.#queuedBytes += payload.byteLength;
+    this.#notify();
+    return true;
+  }
 
   /** Ends the call out of order: receivers fail with `error` without draining the queue. */
   #settleFailure(error) {
@@ -950,6 +1025,11 @@ class ClientStreamingCall {
   /** Sends every message of requests, then closes the request stream; see the bidirectional call. */
   sendAll(requests) {
     return this.#call.sendAll(requests);
+  }
+
+  /** Abandons the request messages that newer ones made stale; see the bidirectional call. */
+  supersedeRequests() {
+    this.#call.supersedeRequests();
   }
 
   /** Closes the request stream and returns the final response. */

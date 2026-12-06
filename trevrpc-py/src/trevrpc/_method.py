@@ -30,8 +30,10 @@ class Delivery(IntEnum):
     in datagrams where they fit (`UNRELIABLE`). See
     [Delivery](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format#delivery).
 
-    This version sends and accepts the messages of a `DROPPABLE` direction on the call's stream, as
-    it does `RELIABLE` ones, but does not stream-compress them."""
+    On native QUIC the client sends and accepts the messages of a `DROPPABLE` direction on message
+    streams, and those of an `UNRELIABLE` one that do not travel as datagrams; elsewhere, and
+    until the server accepts message streams, they go on the call's stream, as `RELIABLE` ones do.
+    Neither is stream-compressed."""
 
     RELIABLE = 0
     DROPPABLE = 1

@@ -1,12 +1,15 @@
-"""Datagram messages: the messages of a method's unreliable directions, which may travel in QUIC
-datagrams instead of MESSAGE frames, on native QUIC where the server accepts datagrams.
+"""Flows: the datagrams and message streams of a call, on native QUIC.
 
-A call gets a datagram flow when its schema marks a streamed direction unreliable and its
-connection supports datagrams. The flow's ID is the first thing in each of its datagrams, then
-TrevRPC frames to the end of the datagram. The client sends a request message as a datagram when
-it fits and the connection takes it, and on the stream otherwise; it accepts the server's datagram
-messages on a call whose responses stream. A direction that sent datagrams ends with
-DATAGRAM_COUNT, so the receiver can wait a little for those still on their way.
+A call gets a flow when its schema marks a streamed direction droppable or unreliable and its
+connection has datagrams or unidirectional streams. The flow's ID is the first thing in each of its
+datagrams, then TrevRPC frames to the end of the datagram, and follows the type of each of its
+message streams (see `_message_flow`). The client sends the message of an unreliable request
+direction as a datagram when it fits and the connection takes it, otherwise on a message stream
+once the server's ANSWER accepted them, and on the call's stream when neither works; the messages
+of a droppable request direction go on message streams, or on the stream. It accepts the server's
+datagram messages and message streams on a call whose responses stream. A direction that sent
+datagrams ends with DATAGRAM_COUNT, so the receiver can wait a little for those still on their way,
+and one that ended message streams with STREAM_COUNT.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from collections.abc import Callable
 from typing import Protocol
 
 from ._frames import FrameType, encode_frame
+from ._message_flow import MessageStreamIntake, MessageStreamSender
 from ._varint import decode_varint, encode_varint
 
 MAX_DATAGRAM_FRAME_SIZE = 65535
@@ -47,6 +51,13 @@ class DatagramConnection(Protocol):
 
 
 class DatagramReceiver(Protocol):
+    """What a connection needs of a registered flow."""
+
+    @property
+    def streams(self) -> MessageStreamIntake | None:
+        """The call's message stream intake, `None` for a call that takes none."""
+        ...
+
     def on_datagram(self, payload: bytes) -> None:
         """Takes a datagram of the flow, after its flow ID. It must never block."""
         ...
@@ -77,11 +88,12 @@ def datagram_frames(payload: bytes | memoryview) -> list[tuple[int, bytes]] | No
 
 
 class DatagramFlow:
-    """One call's datagram flow.
+    """One call's flow: its datagrams, and the message streams of `messages` (requests) and
+    `streams` (responses), when it has them.
 
-    Messages that arrive before the call has read the response's HEADERS (or its first other
-    frame) are held, within `HELD_MESSAGES` and `HELD_BYTES`, then delivered in arrival order. Every
-    datagram of the flow counts toward DATAGRAM_COUNT, including those dropped whole.
+    Datagram messages that arrive before the call has read the response's HEADERS (or its first
+    other frame) are held, within `HELD_MESSAGES` and `HELD_BYTES`, then delivered in arrival order.
+    Every datagram of the flow counts toward DATAGRAM_COUNT, including those dropped whole.
     """
 
     __slots__ = (
@@ -94,10 +106,12 @@ class DatagramFlow:
         "_open",
         "_waiter",
         "id",
+        "messages",
         "received",
         "receiving",
         "sending",
         "sent",
+        "streams",
     )
 
     def __init__(
@@ -128,6 +142,10 @@ class DatagramFlow:
         self._held: list[bytes] = []
         self._held_bytes = 0
         self._waiter: asyncio.Future[None] | None = None
+        self.messages: MessageStreamSender | None = None
+        """Sends the requests on message streams, once the server's ANSWER accepted them."""
+        self.streams: MessageStreamIntake | None = None
+        """Receives the responses' message streams."""
 
     # Requests
 
@@ -141,12 +159,15 @@ class DatagramFlow:
         return True
 
     def end_send(self) -> bytes:
-        """Ends the request direction normally: the DATAGRAM_COUNT to write before its end, if any
-        datagram was sent."""
+        """Ends the request direction normally: the DATAGRAM_COUNT, then the STREAM_COUNT, to
+        write before its end, for the datagrams and message streams it sent."""
         self.sending = False
-        if not self.sent:
-            return b""
-        return encode_frame(FrameType.DATAGRAM_COUNT, encode_varint(self.sent))
+        count = (
+            encode_frame(FrameType.DATAGRAM_COUNT, encode_varint(self.sent)) if self.sent else b""
+        )
+        if self.messages is not None:
+            count += self.messages.end()
+        return count
 
     # Responses
 
@@ -175,14 +196,16 @@ class DatagramFlow:
             self._held_bytes += len(message)
 
     def open(self) -> None:
-        """The call read the response's HEADERS, or its first other frame: held messages are
-        delivered, and later ones as they arrive."""
+        """The call read the response's HEADERS, or its first other frame: held messages and
+        completed message streams are delivered, and later ones as they arrive."""
         if self._open:
             return
         self._open = True
         held, self._held, self._held_bytes = self._held, [], 0
         if held:
             self._deliver(held)
+        if self.streams is not None:
+            self.streams.open()
 
     async def await_count(self, count: int) -> None:
         """Waits until `count` datagrams have arrived, at most `COUNT_WAIT`, or the flow closes."""
@@ -203,11 +226,17 @@ class DatagramFlow:
             self._waiter.set_result(None)
 
     def close(self) -> None:
-        """Ends the flow: no more datagrams are sent, and later ones are dropped."""
+        """Ends the flow: no more datagrams or message streams are sent, the request message
+        streams not yet sent are reset, the response message streams still being read are stopped,
+        and later datagrams and streams are dropped."""
         if self._closed:
             return
         self._closed = True
         self.sending = False
         self._held, self._held_bytes = [], 0
+        if self.messages is not None:
+            self.messages.abandon()
+        if self.streams is not None:
+            self.streams.end()
         self._connection.close_flow(self.id)
         self._wake()

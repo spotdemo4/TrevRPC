@@ -84,7 +84,7 @@ class FlowTest(DatagramTest):
         # Loopback loses nothing.
         self.assertEqual((call.datagram_requests, call.client_count), (5, 5))
         self.assertEqual(call.datagrams_sent, 5)
-        self.assertEqual(status.metadata, {"received": b"5", "datagrams": b"5"})
+        self.assertEqual(status.metadata, {"received": b"5", "datagrams": b"5", "streams": b"0"})
 
     async def test_flows_count_up_on_the_connection(self) -> None:
         await self.echo(["a"])
@@ -216,11 +216,12 @@ class NoFlowTest(DatagramTest):
         self.assertEqual(reply.value, "u")
         self.assertEqual([c.flow for c in self.server.calls], [0, 0])
 
-    async def test_droppable_directions_get_no_flow_yet(self) -> None:
+    async def test_droppable_directions_send_no_datagrams(self) -> None:
         droppable = method(requests=Delivery.DROPPABLE, responses=Delivery.DROPPABLE)
         responses, _ = await self.echo(["a", "b"], droppable)
-        self.assertEqual(responses, ["a", "b"])
-        self.assertEqual(self.server.calls[0].flow, 0)
+        self.assertCountEqual(responses, ["a", "b"])
+        # They have a flow, for their message streams, and no datagrams.
+        self.assertEqual(self.server.calls[0].flow, 1)
         self.assertEqual(self.server.calls[0].datagram_requests, 0)
 
     async def test_droppable_directions_are_not_stream_compressed(self) -> None:

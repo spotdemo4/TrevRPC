@@ -1,4 +1,4 @@
-import { abortable, deferred, sleep } from "./async.js";
+import { deferred } from "./async.js";
 import {
   encodeMessage,
   mayCompress,
@@ -7,14 +7,16 @@ import {
   transportCompression,
 } from "./compression.js";
 import { transportConnectionMetadata } from "./connection-metadata.js";
-import { datagramEndpoint, messageFrameSize } from "./datagram.js";
+import { flowEndpoint, messageFrameSize } from "./datagram.js";
 import {
   DefaultMaxFrameSize,
   FrameReader,
   FrameType,
+  checkFrameLength,
   encodeDatagramCountFrame,
   encodeOutgoingFrame,
   encodeRequestFrame,
+  encodeStreamCountFrame,
 } from "./framing.js";
 import { normalizeMetadata, validateMetadata } from "./metadata.js";
 import { checkPriority, sendOrder } from "./priority.js";
@@ -31,6 +33,7 @@ import {
   statusFromTransportError,
 } from "./status.js";
 import { CallStreams, ReplayCopies, streamBudget } from "./stream-compression.js";
+import { openWhenAvailable } from "./stream-open.js";
 
 /** Longest delay setTimeout can represent; it fires immediately beyond this. */
 const MaxTimerDelayMs = 2_147_483_647;
@@ -172,10 +175,18 @@ export class Call {
   #pendingUploads = new Set();
   /** The transport error that made the request side fail on its own, or undefined. */
   #uploadFailure;
-  /** The call's datagram flow, or undefined if its messages all travel on the stream. */
+  /**
+   * The call's flow, for its datagrams and message streams, or undefined if its messages all travel
+   * on the stream.
+   */
   #flow;
   /** Whether request messages are sent as datagrams when they fit. */
   #sendDatagrams = false;
+  /**
+   * Whether request messages go through the queue that the flush loop sends from, because they may
+   * travel as datagrams or on message streams.
+   */
+  #queueing = false;
   /** The compression state of the session that carries the call, or undefined without one. */
   #compression;
   /** The connection metadata state of the session that carries the call, or undefined without. */
@@ -195,8 +206,10 @@ export class Call {
   #queried = false;
   /** The call's stream compression, or undefined if its method or transport has none. */
   #streams;
-  /** Request messages of a call that uses datagrams, queued for the flush loop, in order. */
+  /** Request messages of a call that queues them, for the flush loop, in order. */
   #unsent = [];
+  /** How often supersedeRequests() ran, to tell the messages it overtook, which it drops. */
+  #supersedes = 0;
   /** Settles when the flush loop has sent everything queued so far. */
   #sendTail = Promise.resolve();
   #flushing = false;
@@ -227,10 +240,14 @@ export class Call {
    *
    * `rpc` describes the method. `rpc.types` holds the full names of its request and response
    * message types, which pick the dictionaries when the transport has compression. `rpc.datagrams`
-   * is `{ send, receive }` for a method that marks a direction unreliable: the call gets a
-   * datagram flow if the session that carries it has datagrams. Both depend on that session, which
-   * is only known once the stream is open, so then the REQUEST is encoded after that. `send` makes
-   * the call send request messages as datagrams, `receive` makes it accept response datagrams.
+   * is `{ send, receive }` for a method that marks a direction unreliable, and `rpc.messageStreams`
+   * the same for a method that marks a direction droppable or unreliable: the call gets a flow if
+   * the session that carries it has datagrams, or message streams. Both depend on that session,
+   * which is only known once the stream is open, so then the REQUEST is encoded after that. In
+   * `datagrams`, `send` makes the call send request messages as datagrams when they fit, and
+   * `receive` makes it accept response datagrams. In `messageStreams`, `send` makes it send
+   * request messages on message streams of their own once the server's ANSWER accepted them, and
+   * `receive` makes it accept response message streams, and the datagrams of its flow.
    * `rpc.compressStream` is `{ requests, responses }`, the directions the call may
    * stream-compress when the transport has compression, and `rpc.compress` the same for
    * compression without a dictionary. `rpc.priority` is the method's default priority, which
@@ -248,9 +265,12 @@ export class Call {
     // calls.
     const connectionMetadata = transportConnectionMetadata(transport)?.current;
     // The REQUEST depends on the session that carries the call if it negotiates compression, opens
-    // a datagram flow or carries connection metadata.
+    // a flow or carries connection metadata.
     const perSession =
-      rpc.datagrams !== undefined || mayCompress(transport) || connectionMetadata !== undefined;
+      rpc.datagrams !== undefined ||
+      rpc.messageStreams !== undefined ||
+      mayCompress(transport) ||
+      connectionMetadata !== undefined;
     const header = perSession
       ? null
       : encodeRequestFrame(fields, outgoing(message), options.maxFrameSize);
@@ -284,23 +304,33 @@ export class Call {
 
   /**
    * Sets the call up on the session that carries it, negotiating compression and opening its
-   * datagram flow as the method needs, and encodes the REQUEST with the connection metadata the
+   * flow as the method needs, and encodes the REQUEST with the connection metadata the
    * call carries, offered or referred to as the session needs. A call whose requests may be
    * stream-compressed offers optimistically while the session allows it, unless `replay` says this
    * is the replay of a refused call or the call has a datagram flow, which a replay would need to
    * open again.
    */
   #requestOnSession(fields, message, session, compression, transport, rpc, replay = false) {
-    const { types, datagrams, compressStream, compress } = rpc;
+    const { types, datagrams, messageStreams, compressStream, compress } = rpc;
     const request = { ...fields };
-    if (datagrams !== undefined) {
-      this.#flow = datagramEndpoint(session.datagrams)?.openFlow({
-        receive: datagrams.receive,
+    if (datagrams !== undefined || messageStreams !== undefined) {
+      this.#flow = flowEndpoint(session.key)?.openFlow({
+        unreliable: datagrams !== undefined,
+        receive: Boolean((messageStreams ?? datagrams).receive),
+        send: Boolean(messageStreams?.send),
         inflate: (frame) => this.receivedMessage(frame),
+        maxFrameSize: this.#maxFrameSize,
+        sendOptions: this.#setup.streamOptions,
+        fail: (error) => this.fail(error),
       });
-      this.#sendDatagrams = this.#flow !== undefined && datagrams.send;
-      if (this.#flow !== undefined) {
-        request.datagramFlow = this.#flow.id;
+      const flow = this.#flow;
+      this.#sendDatagrams = flow !== undefined && Boolean(datagrams?.send);
+      this.#queueing =
+        this.#sendDatagrams || (flow?.streams === true && Boolean(messageStreams?.send));
+      if (flow !== undefined) {
+        request.datagramFlow = flow.id;
+        // Asks the server to send response message streams, and to accept request ones.
+        request.messageStreams = flow.streams;
       }
     }
     if (compression !== undefined) {
@@ -380,6 +410,9 @@ export class Call {
   learnAnswers(answer) {
     if (this.#copies !== undefined && !answer.streamCompression) {
       throw internal("ANSWER of an optimistic call did not accept stream compression");
+    }
+    if (answer.messageStreams) {
+      this.#flow?.acceptMessageStreams();
     }
     this.#connectionMetadata?.learn(this.#offeredMetadata, answer);
     if (this.#queried) {
@@ -501,7 +534,7 @@ export class Call {
     return this.#maxFrameSize;
   }
 
-  /** The call's datagram flow, or undefined if its messages all travel on the stream. */
+  /** The call's flow, or undefined if its messages all travel on the stream. */
   get flow() {
     return this.#flow;
   }
@@ -509,8 +542,11 @@ export class Call {
   /**
    * Sends one streaming request message; writes are ordered and apply backpressure. Fails with
    * the error that ended the upload, if any, even while the transport itself is still blocked.
-   * On a call that sends datagrams the message goes out as one if it fits, and on the stream
-   * otherwise.
+   * On a call that sends datagrams the message goes out as one if it fits. Otherwise it goes on a
+   * message stream of its own, once the server accepted them, and on the call's stream before that
+   * and without them. Of a call that sends message streams, the promise settles once the message
+   * has a stream to open, which waits while the call has as many as it may, and for the session's
+   * stream credit.
    */
   sendMessage(body) {
     if (this.#uploadEnded !== undefined) {
@@ -523,10 +559,15 @@ export class Call {
       return this.#inOrder((issued) => this.#sendOptimistic(body, issued));
     }
     const message = this.#encode(body);
-    if (this.#sendDatagrams) {
+    if (this.#queueing) {
+      try {
+        checkFrameLength(message.size, this.#maxFrameSize);
+      } catch (error) {
+        return Promise.reject(error);
+      }
       return this.#upload(
         new Promise((resolve, reject) => {
-          this.#unsent.push({ message, resolve, reject });
+          this.#unsent.push({ message, resolve, reject, superseded: this.#supersedes });
           if (!this.#flushing) {
             this.#flushing = true;
             // Messages sent in the same turn are packed together; nothing waits for a timer.
@@ -540,9 +581,9 @@ export class Call {
 
   /**
    * Sends the queued request messages in order: as many as fit into one datagram go together, a
-   * message that cannot be a datagram goes on the stream, and so does every message of a datagram
-   * that failed to send. Messages queued while a datagram waits for send-buffer space join the
-   * next one.
+   * message that cannot be a datagram goes on a message stream or, where the call has none, on the
+   * call's stream, and so does every message of a datagram that failed to send. Messages queued
+   * while a datagram waits for send-buffer space join the next one.
    */
   async #flush() {
     let inFlight = [];
@@ -556,10 +597,17 @@ export class Call {
           inFlight.length === 0 ||
           !(await this.#flow.send(inFlight.map(messageOf), this.signal))
         ) {
-          // Not a datagram: a head message that never fits, or a datagram that failed to send.
+          // Not a datagram: a head message that never fits, a datagram that failed to send, or a
+          // direction without datagrams.
           inFlight = inFlight.length > 0 ? inFlight : [this.#unsent.shift()];
-          for (const { message } of inFlight) {
-            await this.#writer.write(encodeOutgoingFrame(message, this.#maxFrameSize));
+          for (const { message, superseded } of inFlight) {
+            if (!this.#flow.sendsStreams) {
+              await this.#writer.write(encodeOutgoingFrame(message, this.#maxFrameSize));
+            } else if (superseded === this.#supersedes) {
+              await this.#flow.sendMessageStream(message, this.signal);
+            }
+            // A message that supersedeRequests() overtook while it was in a datagram that failed,
+            // or behind another message waiting for its stream, has no stream, and is dropped.
           }
         }
         for (const item of inFlight) {
@@ -578,9 +626,12 @@ export class Call {
 
   /**
    * Removes the longest run of queued messages from the front that fits one datagram, at least
-   * one if the head fits alone; empty if the head can only go on the stream.
+   * one if the head fits alone; empty if the call sends no datagrams, or the head cannot be one.
    */
   #takeBatch() {
+    if (!this.#sendDatagrams) {
+      return [];
+    }
     let room = this.#flow.frameRoom;
     let count = 0;
     while (count < this.#unsent.length) {
@@ -676,8 +727,8 @@ export class Call {
         this.#closeCompleted = true;
       });
     }
-    // Datagram sends in flight go first, so the stream does not end before them.
-    const closing = this.#sendDatagrams
+    // Sends in flight go first, so the stream does not end before them.
+    const closing = this.#queueing
       ? this.#sendTail.then(() => this.#closeRequest())
       : this.#closeRequest();
     return this.#upload(closing).then(() => {
@@ -686,14 +737,68 @@ export class Call {
   }
 
   /**
-   * Ends the request stream normally. A call that sent datagrams writes DATAGRAM_COUNT right
-   * before the end, so the server waits for those still on their way instead of dropping them.
+   * Ends the request stream normally, once the message streams are all ended. A call that sent
+   * datagrams writes DATAGRAM_COUNT right before the end, and one that ended message streams
+   * STREAM_COUNT after it, in one write, so the server waits for those still on their way instead
+   * of dropping them.
    */
   #closeRequest() {
-    const sent = this.#flow?.sent ?? 0;
-    return sent === 0
-      ? this.#writer.close()
-      : Promise.all([this.#writer.write(encodeDatagramCountFrame(sent)), this.#writer.close()]);
+    const finishing = this.#flow?.finishMessageStreams(this.signal);
+    return finishing === undefined
+      ? this.#closeStream()
+      : finishing.then(() => this.#closeStream());
+  }
+
+  #closeStream() {
+    const datagrams = this.#flow?.sent ?? 0;
+    const streams = this.#flow?.streamsSent ?? 0;
+    if (datagrams === 0 && streams === 0) {
+      return this.#writer.close();
+    }
+    const counts = [];
+    if (datagrams > 0) {
+      counts.push(encodeDatagramCountFrame(datagrams));
+    }
+    if (streams > 0) {
+      counts.push(encodeStreamCountFrame(streams));
+    }
+    return Promise.all([this.#writer.write(joined(counts)), this.#writer.close()]);
+  }
+
+  /**
+   * Abandons the call's request messages that the runtime holds but did not send yet: the message
+   * streams that are still being written are reset with code 1, and the messages that wait for a
+   * slot among the call's streams or for stream credit, which have no stream yet, are dropped.
+   * Streams that were ended with FIN are left alone, and stay counted. Messages sent afterwards
+   * are not affected, nor are datagrams, which cannot be taken back, and messages that travel on
+   * the call's stream. It does nothing for a call that has no message streams (yet).
+   */
+  supersedeRequests() {
+    const flow = this.#flow;
+    if (flow === undefined || !flow.sendsStreams) {
+      return;
+    }
+    this.#supersedes += 1;
+    // Queued messages that would go on a message stream have no stream yet.
+    const kept = [];
+    for (const item of this.#unsent) {
+      if (this.#fitsDatagram(item.message)) {
+        kept.push(item);
+      } else {
+        item.resolve();
+      }
+    }
+    this.#unsent = kept;
+    flow.supersedeMessageStreams();
+  }
+
+  /** Whether `message` alone goes in a datagram, if the call has any. */
+  #fitsDatagram(message) {
+    return (
+      this.#sendDatagrams &&
+      message.size <= this.#maxFrameSize &&
+      messageFrameSize(message) <= this.#flow.frameRoom
+    );
   }
 
   /**
@@ -867,14 +972,18 @@ export class Call {
 
 /**
  * Opens a bidirectional stream. A call whose setup depends on its session passes `session`, which
- * receives that session's `key` and `datagrams` object, so the compression state and datagram flow
- * belong to the connection that carries the call and not to one a reconnect swapped in later. A
+ * receives that session as its `key`, so the compression state and the flow belong to the
+ * connection that carries the call and not to one a reconnect swapped in later. A
  * call with a priority passes `streamOptions` with its `sendOrder`; one without leaves the stream
  * at the default, which ranks as urgency 3, incremental. A stream the browser refuses for want of
- * stream credit is opened again (see StreamRefusalRetryMs).
+ * stream credit is opened again (see openWhenAvailable).
  */
 async function openStream(transport, signal, session, streamOptions) {
-  const stream = await openStreamWhenAvailable(transport, signal, session, streamOptions);
+  const stream = await openWhenAvailable({
+    start: () => startStream(transport, session, streamOptions),
+    discard: discardStream,
+    signal,
+  });
   // The signal may have aborted after the stream opened but before this continuation ran, when
   // nothing is attached to the stream yet to tear it down.
   if (signal.aborted) {
@@ -891,63 +1000,22 @@ function discardStream(stream) {
   stream.writable.abort(reason).catch(() => {});
 }
 
-/**
- * Opens a stream, and opens it again while the browser refuses it for want of stream credit, for
- * up to StreamRefusalRetryMs. Rejects with the abort reason as soon as `signal` aborts, and
- * discards a stream that opens after that.
- */
-async function openStreamWhenAvailable(transport, signal, session, streamOptions) {
-  const giveUpAt = Date.now() + StreamRefusalRetryMs;
-  let delay = StreamRefusalFirstDelayMs;
-  for (;;) {
-    signal.throwIfAborted();
-    const opening = startStream(transport, session, streamOptions);
-    opening.then(
-      (stream) => {
-        if (signal.aborted) {
-          // The caller gave up while the stream was opening; do not leak it.
-          discardStream(stream);
-        }
-      },
-      () => {},
-    );
-    try {
-      return await abortable(opening, signal);
-    } catch (error) {
-      if (signal.aborted) {
-        throw signal.reason;
-      }
-      if (!isStreamRefusal(error) || Date.now() + delay > giveUpAt) {
-        throw statusFromTransportError(error);
-      }
-    }
-    // Nothing reached the server, so opening the stream again is safe.
-    await sleep(delay, signal);
-    delay = Math.min(delay * 2, StreamRefusalMaxDelayMs);
-  }
-}
-
-/**
- * How long a call keeps opening a stream the browser refused, and how long it waits between
- * attempts. Chromium refuses a new WebTransport stream at once while the server's stream credit is
- * used up, where the WebTransport spec has it wait for more. Credit comes back about two round
- * trips after a stream opens, so the call waits for it itself, doubling the delay from 1 ms.
- */
-const StreamRefusalRetryMs = 2000;
-const StreamRefusalFirstDelayMs = 1;
-const StreamRefusalMaxDelayMs = 64;
-
-/**
- * Whether opening a stream failed because the browser refused it for now: Chromium's NetworkError
- * "Failed to create bidirectional stream". A closed session fails differently, and a channel
- * without a session fails with a status.
- */
-function isStreamRefusal(error) {
-  return !(error instanceof TrevRpcError) && error?.name === "NetworkError";
-}
-
 function messageOf(item) {
   return item.message;
+}
+
+/** The bytes of `parts` one after the other; a single part is returned as it is. */
+function joined(parts) {
+  if (parts.length === 1) {
+    return parts[0];
+  }
+  const bytes = new Uint8Array(parts.reduce((size, part) => size + part.byteLength, 0));
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.byteLength;
+  }
+  return bytes;
 }
 
 /** A request message body as an uncompressed outgoing message, or undefined. */
@@ -968,13 +1036,11 @@ async function startStream(transport, session, streamOptions) {
       .createBidirectionalStreamWithSession(streamOptions)
       .then(({ stream, session: opened }) => {
         session.key = opened;
-        session.datagrams = opened.datagrams;
         return stream;
       });
   }
   // A WebTransport session used directly: the stream opened right now belongs to it.
   session.key = transport;
-  session.datagrams = transport.datagrams;
   return transport.createBidirectionalStream(streamOptions);
 }
 

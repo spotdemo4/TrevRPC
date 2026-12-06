@@ -619,7 +619,9 @@ class QMuxSession:
     def is_open(self) -> bool:
         return self.error is None
 
-    # Datagrams: QMux has none, so every message stays on the stream.
+    # Datagrams and message streams: QMux has neither, so every message stays on the stream.
+
+    message_streams = False
 
     def open_flow(self, receiver: object) -> int | None:
         return None
@@ -628,6 +630,29 @@ class QMuxSession:
         return False
 
     def close_flow(self, flow_id: int) -> None:
+        pass
+
+    def write_message_stream(
+        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+    ) -> int | None:
+        return None
+
+    def reset_message_stream(self, stream_id: int) -> bool:
+        return False
+
+    def wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        pass
+
+    def cancel_wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        pass
+
+    def stop_uni_stream(self, stream_id: int) -> None:
+        pass
+
+    def release_uni_stream(self, stream_id: int) -> None:
+        pass
+
+    def consume_uni_stream(self, stream_id: int) -> None:
         pass
 
     # Streams

@@ -6,8 +6,8 @@ which are exactly one MESSAGE or ZSTD_MESSAGE frame and any unknown frames. See
 
 A stream's cost counts toward the call's cumulative limit, which the reader checks as it reads.
 
-This module only codes the format. `MessageStreamReader` takes a stream's bytes as they arrive, so
-a transport can later run one per received unidirectional stream.
+This module only codes the format. `MessageStreamReader` takes a stream's bytes as they arrive, and
+the transport runs one per received unidirectional stream (see `_message_flow`).
 """
 
 from __future__ import annotations
@@ -65,6 +65,22 @@ def encode_message_stream(flow: int, frame: bytes | bytearray | memoryview) -> b
     """The bytes of a message stream, from the stream type to FIN: `frame` is the message's
     complete, encoded MESSAGE or ZSTD_MESSAGE frame."""
     return b"".join((encode_varint(MESSAGE_STREAM_TYPE), encode_varint(flow), frame))
+
+
+def message_stream_flow(head: bytes | bytearray | memoryview) -> int | IgnoredStream | None:
+    """The flow a unidirectional stream belongs to, from the first bytes it received: the flow ID
+    of a message stream, `IgnoredStream` for a stream that is not one for any call (another type,
+    or flow 0), and `None` while the stream's type and flow ID have not arrived in full."""
+    decoded = decode_varint(head, 0)
+    if decoded is None:
+        return None
+    stream_type, pos = decoded
+    if stream_type != MESSAGE_STREAM_TYPE:
+        return IgnoredStream()
+    decoded = decode_varint(head, pos)
+    if decoded is None:
+        return None
+    return decoded[0] or IgnoredStream()
 
 
 class MessageStreamReader:
@@ -252,4 +268,5 @@ __all__ = [
     "ReceivedMessageStream",
     "decode_message_stream",
     "encode_message_stream",
+    "message_stream_flow",
 ]

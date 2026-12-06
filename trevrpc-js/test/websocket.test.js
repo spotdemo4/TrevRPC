@@ -5,8 +5,12 @@ import test from "node:test";
 
 import { QMuxSession } from "@trevrpc/qmux";
 
+import { Droppable, PlainSchema, Unreliable } from "../build/test/gen/methods_pb.js";
 import { connect } from "../src/channel.js";
+import { createClient } from "../src/client.js";
+import { FrameType, unmarshalMessage } from "../src/framing.js";
 import { Code } from "../src/status.js";
+import { ServerStream } from "./support.js";
 
 const QMuxProtocol = "qmux-02.trevrpc-1";
 
@@ -23,7 +27,12 @@ async function readAll(readable) {
  * every stream. `opens: false` leaves the sockets opening, `handshake: false` opens them with no
  * session behind them, and `protocol` is the subprotocol the server selects.
  */
-function qmuxServer({ opens = true, handshake = true, protocol = QMuxProtocol } = {}) {
+function qmuxServer({
+  opens = true,
+  handshake = true,
+  protocol = QMuxProtocol,
+  serve = echo,
+} = {}) {
   const sockets = [];
   class MemoryWebSocket {
     binaryType = "blob";
@@ -76,7 +85,7 @@ function qmuxServer({ opens = true, handshake = true, protocol = QMuxProtocol } 
         end.protocol = protocol;
       }
       if (handshake) {
-        echo(new QMuxSession(server, { role: "server" }));
+        serve(new QMuxSession(server, { role: "server" }));
       }
       queueMicrotask(() => this.onopen?.());
     }
@@ -271,4 +280,66 @@ test("a cancelled connection says how far the WebSocket session got", async () =
     });
     assert.equal(server.sockets[0].readyState, 3, `${progress}: the WebSocket is closed`);
   }
+});
+
+/**
+ * Serves calls like a TrevRPC server: it keeps each REQUEST and the frames that follow it on the
+ * request stream, sends HEADERS, and ends the call with STATUS once the requests ended.
+ */
+function recording(calls) {
+  return (session) => {
+    void (async () => {
+      for await (const incoming of session.incomingBidirectionalStreams) {
+        void (async () => {
+          const stream = new ServerStream(incoming);
+          const call = { request: await stream.readRequest(), frames: [] };
+          calls.push(call);
+          await stream.writeHeaders();
+          for (let frame; (frame = await stream.readFrame()) !== null;) {
+            call.frames.push(frame);
+          }
+          await stream.writeStatus();
+          await stream.finish();
+        })().catch(() => {});
+      }
+    })().catch(() => {});
+  };
+}
+
+test("calls over QMux over WebSocket get no flow and no message streams, though the session has unidirectional streams", async () => {
+  const calls = [];
+  const server = qmuxServer({ serve: recording(calls) });
+  const channel = await connect("https://example.test/trevrpc", {
+    transports: ["websocket"],
+    WebSocket: server.WebSocket,
+  });
+  // A QMux session offers the same unidirectional stream API as a WebTransport session does.
+  const { session } = await channel.createBidirectionalStreamWithSession();
+  assert.equal(typeof session.createUnidirectionalStream, "function");
+  assert.equal(typeof session.incomingUnidirectionalStreams.getReader, "function");
+
+  for (const call of [
+    await createClient(Droppable, channel).bidi(),
+    await createClient(Unreliable, channel).bidi(),
+  ]) {
+    await call.send({ text: "a" });
+    await call.send({ text: "L".repeat(5000) });
+    await call.closeSend();
+    assert.equal(await call.recv(), undefined);
+  }
+  assert.equal(calls.length, 2);
+  for (const { request, frames } of calls) {
+    assert.equal(Number(request.datagramFlow), 0);
+    assert.equal(request.messageStreams, false);
+    // Every message went on the call's stream, in order, and no STREAM_COUNT ended it.
+    assert.deepEqual(
+      frames.map(({ type }) => type),
+      [FrameType.Message, FrameType.Message],
+    );
+    assert.deepEqual(
+      frames.map(({ payload }) => unmarshalMessage(PlainSchema, payload).text.length),
+      [1, 5000],
+    );
+  }
+  channel.close();
 });

@@ -138,13 +138,33 @@ descriptors carry them as a `trevrpc.Delivery`: `RELIABLE`, `DROPPABLE` or `UNRE
 
 On native QUIC, the messages of an `UNRELIABLE` direction may travel as QUIC datagrams: they can be
 lost or reordered, but never duplicated, and applications that need ordering add sequence numbers.
-A request that does not fit a datagram, or finds the connection's datagram queue full, goes on the
-stream, as every message does over QMux over TLS. Datagram responses are held until the response
-headers have been read, and a call whose responses ended waits up to 10 ms for the datagrams the
-server said it sent.
+A request that does not fit a datagram, or finds the connection's datagram queue full, goes on a
+message stream, or on the call's stream where the call has none, as every message does over QMux
+over TLS. Datagram responses are held until the response headers have been read, and a call whose
+responses ended waits up to 10 ms for the datagrams the server said it sent.
 
-The client does not use message streams yet: the messages of a `DROPPABLE` direction travel on the
-call's stream, as `RELIABLE` ones do, and are not stream-compressed.
+Each message of a `DROPPABLE` direction travels on a unidirectional QUIC stream of its own, a
+message stream: reliable alone, independent of the other messages, and abandoned by the sender once
+it has gone stale. The client sends request message streams once the server's ANSWER accepted them,
+at most 16 at a time per call, waiting for a free one or for the server's stream credit instead of
+using the call's stream, and reads at most 16 response message streams per call at a time, holding
+the server back through flow control when the call does not take its messages. A call whose
+responses end waits for the message streams the server counted. Neither direction is
+stream-compressed.
+
+To drop request messages that went stale, call `supersede_requests()` on a client-streaming or
+bidirectional call before sending the newer message:
+
+```python
+call.supersede_requests()
+await call.send(newest)
+```
+
+It resets the request message streams whose end has not gone out in a packet yet, and drops the
+messages `send()` still holds back for a stream. It affects only messages already handed to
+`send()`, and does nothing where the call has no message streams (QMux over TLS, a server that
+does not answer them, a request on the call's stream or in a datagram). aioquic has no stream
+priorities, so message streams do not take the call's priority.
 
 ## Compression
 

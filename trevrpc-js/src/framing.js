@@ -367,7 +367,7 @@ export class FrameReader {
 }
 
 /** Rejects payload lengths above the limit; length may be a bigint for huge varints. */
-function checkFrameLength(length, maxFrameSize) {
+export function checkFrameLength(length, maxFrameSize) {
   if (length > maxFrameSize) {
     throw resourceExhausted(`frame length ${length} exceeds maximum ${maxFrameSize}`);
   }

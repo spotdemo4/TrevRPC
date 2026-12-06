@@ -4,6 +4,7 @@ cancel semantics of the protocol, whatever the transport (native QUIC or QMux)."
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
 from ._frames import FrameReader
@@ -27,9 +28,12 @@ class StreamTransport(Protocol):
     connection_metadata: ConnectionMetadataState
     """Which connection metadata set the connection's server confirmed."""
 
+    message_streams: bool
+    """Whether the connection has unidirectional streams, which message streams travel on."""
+
     def open_flow(self, receiver: DatagramReceiver) -> int | None:
-        """Registers a datagram flow and returns its ID, or `None` when the connection has no
-        datagrams."""
+        """Registers a flow and returns its ID, or `None` when the connection has neither
+        datagrams nor message streams."""
         ...
 
     def send_datagram(self, data: bytes) -> bool:
@@ -38,6 +42,40 @@ class StreamTransport(Protocol):
         ...
 
     def close_flow(self, flow_id: int) -> None: ...
+
+    def write_message_stream(
+        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+    ) -> int | None:
+        """Opens a unidirectional stream, writes `data` and its end on it and returns its ID;
+        `None` when the peer has granted no stream credit. `on_sent` is called with the ID once
+        the end has gone out in a packet, or `on_stopped` if the peer stopped the stream first."""
+        ...
+
+    def reset_message_stream(self, stream_id: int) -> bool:
+        """Resets a stream `write_message_stream` opened, unless its end has gone out already, and
+        returns whether it did."""
+        ...
+
+    def wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        """Calls `wake` once, when the peer next grants stream credit or the connection ends."""
+        ...
+
+    def cancel_wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
+        """Forgets a `wake_on_stream_credit` that has not been called."""
+        ...
+
+    def stop_uni_stream(self, stream_id: int) -> None:
+        """Stops a received unidirectional stream, unless it ended, and ignores what still
+        arrives on it."""
+        ...
+
+    def release_uni_stream(self, stream_id: int) -> None:
+        """Lets the peer open another unidirectional stream for one a call is done with."""
+        ...
+
+    def consume_uni_stream(self, stream_id: int) -> None:
+        """Lets the peer send more on a received unidirectional stream: a call read what it has."""
+        ...
 
     def write(self, stream: Stream, data: bytes, end: bool) -> bool:
         """Queues data, and the end of the stream with `end`; returns whether the stream has

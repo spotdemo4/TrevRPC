@@ -139,6 +139,7 @@ const upload = await echo.clientStream();
 upload satisfies ClientStreamingCall<{ message?: string }, EchoResponse>;
 await upload.send({ message: "a" });
 await upload.sendAll([{ message: "b" }]);
+upload.supersedeRequests() satisfies void;
 (await upload.closeAndRecv()) satisfies EchoResponse;
 (await upload.status) satisfies StreamStatus;
 
@@ -152,6 +153,7 @@ await bidi.sendAll(
 );
 (await bidi.recv()) satisfies EchoResponse | undefined;
 (await bidi.headers)["x"] satisfies Uint8Array;
+bidi.supersedeRequests() satisfies void;
 await bidi.closeSend();
 
 try {

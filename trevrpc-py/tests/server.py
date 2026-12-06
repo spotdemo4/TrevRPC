@@ -58,6 +58,18 @@ it received and how many came as datagrams. `TestServer.datagram_before_headers`
 echo before HEADERS, `TestServer.malformed_datagrams` sends two malformed datagrams first, and
 `TestServer.datagram_count_extra` announces more datagrams than were sent.
 
+Message streams, on native QUIC: `/test.Echo/Droppable` is `Bidi` for droppable directions, and
+`Unreliable` falls back to them for messages too large for a datagram. A server that accepts them
+(`TestServer.message_streams`) answers a REQUEST that asks for them with `message_streams` in its
+ANSWER, receives the client's request message streams (waiting for the STREAM_COUNT's streams
+before the requests end), and sends each echo as a message stream of its own, ending its responses
+with STREAM_COUNT. `TestServer.answer_gate` holds the ANSWER back until it is set. Its OK status
+carries trailing metadata `received`, `datagrams` and `streams`. `/test.Echo/Scripted` runs
+`TestServer.script` after the first request, which sends frames on the call's stream
+(`ServerCall.send`) and opens streams of any content (`ServerCall.open_stream`) as the test says.
+`TestServer.stopped_streams` and `reset_streams` record what the client stopped and reset, and
+`TestServer.stop_client_stream` stops a request message stream of the client's.
+
 Connection metadata follows the server side of the protocol: each connection stores up to 4 offered
 sets, merges the set an offer or a reference names into the call's metadata (the call's own entries
 winning), confirms a stored offer in the call's ANSWER, and fails a reference to a set it does not
@@ -74,7 +86,7 @@ import datetime
 import ipaddress
 import ssl
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, cast
@@ -92,6 +104,11 @@ from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import TrevRpcError
 from trevrpc._datagram import datagram_frames
 from trevrpc._frames import FrameReader, FrameType, encode_frame
+from trevrpc._message_stream import (
+    MessageStreamReader,
+    ReceivedMessageStream,
+    encode_message_stream,
+)
 from trevrpc._qmux import (
     QMUX_ALPN,
     RECORD_SIZE,
@@ -242,6 +259,23 @@ class ServerCall:
     """The request stream's DATAGRAM_COUNT."""
     datagrams_received: int = 0
     datagrams_sent: int = 0
+    message_streams: bool = False
+    """The REQUEST's message_streams."""
+    streams_accepted: bool = False
+    """Whether the server answers the REQUEST's message_streams."""
+    answer_held: bool = False
+    answer_gate: asyncio.Event | None = None
+    stream_requests: int = 0
+    """Request messages that came on message streams."""
+    client_stream_count: int = 0
+    """The request stream's STREAM_COUNT."""
+    streams_sent: int = 0
+    """Response messages the server sent on message streams."""
+    values: list[str] = field(default_factory=list[str])
+    """Each request message's value, in arrival order."""
+    requests_ended: bool = False
+    queue_ended: bool = False
+    wire: _Wire | None = None
     refused: bool = False
     refusing: bool = False
     """Refuses once enough requests arrived (`BoundedEcho`)."""
@@ -305,7 +339,61 @@ class ServerCall:
                     elif priority_number == 2 and isinstance(item, int):
                         incremental = bool(item)
                 call.priority = (urgency, incremental)
+            elif number == 11 and isinstance(value, int):
+                call.message_streams = bool(value)
+        call.streams_accepted = (
+            server.message_streams
+            and call.message_streams
+            and call.flow != 0
+            and call.kind in (1, 3)
+        )
+        call.answer_gate = server.answer_gate
         return call
+
+    # What scripts do
+
+    def send(self, data: bytes, end: bool = False) -> None:
+        """Writes `data` on the call's stream."""
+        assert self.wire is not None
+        self.wire.send(data, end)
+
+    def open_stream(self, data: bytes, end: bool = True) -> int:
+        """Opens a unidirectional stream to the client with `data`, and returns its ID."""
+        assert self.wire is not None
+        return self.wire.open_stream(data, end)
+
+    def write_stream(self, stream_id: int, data: bytes, end: bool = False) -> None:
+        """Writes more on a stream `open_stream` opened."""
+        assert self.wire is not None
+        self.wire.write_stream(stream_id, data, end)
+
+    def drop(self) -> None:
+        """Closes the whole connection."""
+        assert self.wire is not None
+        self.wire.drop()
+
+    def send_headers(self) -> None:
+        """Writes HEADERS without metadata."""
+        self.send(_headers_frame({}))
+
+    def send_status(self, *, stream_count: int = 0, code: int = 0, message: str = "") -> None:
+        """Writes a STREAM_COUNT if `stream_count` is not 0, and a STATUS, which ends the stream."""
+        count = (
+            encode_frame(FrameType.STREAM_COUNT, encode_varint(stream_count))
+            if stream_count
+            else b""
+        )
+        self.send(count + _status_frame(code, message), end=True)
+
+    def reset_stream(self, stream_id: int, code: int) -> None:
+        """Resets a stream `open_stream` opened."""
+        assert self.wire is not None
+        self.wire.reset_stream(stream_id, code)
+
+    def message_stream(self, frame: bytes) -> int:
+        """Opens a message stream of the call's flow with a message frame, and returns its ID."""
+        self.streams_sent += 1
+        return self.open_stream(encode_message_stream(self.flow, frame))
 
     # The server side of compression
 
@@ -330,6 +418,9 @@ class ServerCall:
 
     def opening(self) -> bytes:
         """What the server sends at dispatch: a refusal, an ANSWER, or nothing."""
+        if self.streams_accepted and self.answer_gate is not None and not self.answer_gate.is_set():
+            self.answer_held = True
+            return b""
         if self.stream_compression == 2 and self.name in _REFUSE:
             self.refused = True
             return REFUSAL
@@ -341,7 +432,12 @@ class ServerCall:
         return self.answer()
 
     def answer(self) -> bytes:
-        if not self.query and not self._stream_requests and not self.stored_metadata:
+        if (
+            not self.query
+            and not self._stream_requests
+            and not self.stored_metadata
+            and not self.streams_accepted
+        ):
             return b""
         payload = b"".join(
             _len_field(1, _varint_field(1, i) + (_len_field(2, d.fingerprint) if d else b""))
@@ -351,6 +447,8 @@ class ServerCall:
             payload += _varint_field(2, 1)
         if self.stored_metadata:
             payload += _varint_field(3, self.stored_metadata)
+        if self.streams_accepted:
+            payload += _varint_field(4, 1)
         return encode_frame(FrameType.ANSWER, payload)
 
     def resolve_metadata(self, store: dict[int, dict[str, bytes]]) -> bool:
@@ -388,7 +486,9 @@ class ServerCall:
             if self._inflater is None:
                 self._inflater = StreamDecompressor(self._lookup)  # pyright: ignore[reportArgumentType]
             payload = self._inflater.decompress(payload, MAX_FRAME)
-        return StringValue.from_binary(payload).value
+        value = StringValue.from_binary(payload).value
+        self.values.append(value)
+        return value
 
     def message(self, value: str) -> bytes:
         """A response message's frame, compressed as the call accepts."""
@@ -438,6 +538,14 @@ class _Wire(Protocol):
     def send_datagram(self, payload: bytes) -> bool:
         """Sends a datagram of the call's flow; `False` without datagrams."""
         ...
+
+    def open_stream(self, data: bytes, end: bool) -> int:
+        """Opens a unidirectional stream to the client."""
+        ...
+
+    def write_stream(self, stream_id: int, data: bytes, end: bool) -> None: ...
+
+    def reset_stream(self, stream_id: int, code: int) -> None: ...
 
 
 class Connection(Protocol):
@@ -511,8 +619,14 @@ async def _handle(
                 await queue.get()
                 frame = encode_frame(FrameType.ZSTD_STREAM_MESSAGE, UNASKED_STREAM)
                 wire.send(frame + _status_frame(), end=True)
-            case "Unreliable":
-                await _unreliable(server, call, wire, queue)
+            case "Unreliable" | "Droppable":
+                await _flowing(server, call, wire, queue, echo=True)
+            case "Sink":
+                await _flowing(server, call, wire, queue, echo=False)
+            case "Scripted":
+                await queue.get()
+                assert server.script is not None
+                await server.script(call)
             case "Bidi" | "BoundedEcho":
                 while (value := await queue.get()) is not None:
                     if value.startswith("fail:"):
@@ -551,9 +665,17 @@ async def _handle(
         pass
 
 
-async def _unreliable(
-    server: TestServer, call: ServerCall, wire: _Wire, queue: asyncio.Queue[str | None]
+async def _flowing(
+    server: TestServer,
+    call: ServerCall,
+    wire: _Wire,
+    queue: asyncio.Queue[str | None],
+    *,
+    echo: bool,
 ) -> None:
+    """Echoes each request: as a datagram when the method is unreliable and it fits, else on a
+    message stream when the client asked for them, else on the call's stream. `Sink` echoes
+    nothing, and answers a client-streaming call with its requests joined."""
     received = 0
     headers_sent = False
 
@@ -563,16 +685,31 @@ async def _unreliable(
             headers_sent = True
             wire.send(_headers_frame({}))
 
+    if call.answer_held:
+        assert call.answer_gate is not None
+        await call.answer_gate.wait()
+        wire.send(call.answer())
+        headers()
+    if not server.datagram_before_headers:
+        headers()
     if server.malformed_datagrams and call.flow:
         headers()
         wire.send_datagram(b"\x00\x05ab")  # a MESSAGE frame longer than the datagram
         wire.send_datagram(encode_frame(FrameType.ZSTD_STREAM_MESSAGE, UNASKED_STREAM))
+    unreliable = call.name == "Unreliable"
     while (value := await queue.get()) is not None:
         received += 1
+        if not echo:
+            continue
         frame = call.message(value)
         if not server.datagram_before_headers:
             headers()
-        if not wire.send_datagram(frame):
+        if unreliable and wire.send_datagram(frame):
+            pass
+        elif call.message_streams and call.flow:
+            headers()
+            call.message_stream(frame)
+        else:
             headers()
             wire.send(frame)
         headers()
@@ -583,9 +720,16 @@ async def _unreliable(
     trailers = {
         "received": str(received).encode(),
         "datagrams": str(call.datagram_requests).encode(),
+        "streams": str(call.stream_requests).encode(),
     }
     count = call.datagrams_sent + server.datagram_count_extra
-    frames = encode_frame(FrameType.DATAGRAM_COUNT, encode_varint(count)) if count else b""
+    frames = b""
+    if not echo and call.kind == 1:
+        frames = call.message(",".join(call.values))
+    if count:
+        frames += encode_frame(FrameType.DATAGRAM_COUNT, encode_varint(count))
+    if call.streams_sent:
+        frames += encode_frame(FrameType.STREAM_COUNT, encode_varint(call.streams_sent))
     wire.send(frames + _status_frame(0, "", trailers), end=True)
 
 
@@ -599,6 +743,7 @@ def _dispatch(
     """Starts a call: its connection metadata, its refusal or ANSWER at dispatch, then its
     handler."""
     server.calls.append(call)
+    call.wire = wire
     if not call.resolve_metadata(metadata_sets):
         call.refused = True
         wire.send(_status_frame(3, "unknown connection metadata set"), end=True)
@@ -716,6 +861,21 @@ class _QuicWire:
         call.datagrams_sent += 1
         return True
 
+    def open_stream(self, data: bytes, end: bool) -> int:
+        quic = self._protocol._quic
+        stream_id = quic.get_next_available_stream_id(is_unidirectional=True)
+        quic.send_stream_data(stream_id, data, end_stream=end)
+        self._protocol._transmit_soon()
+        return stream_id
+
+    def write_stream(self, stream_id: int, data: bytes, end: bool) -> None:
+        self._protocol._quic.send_stream_data(stream_id, data, end_stream=end)
+        self._protocol._transmit_soon()
+
+    def reset_stream(self, stream_id: int, code: int) -> None:
+        self._protocol._quic.reset_stream(stream_id, code)
+        self._protocol._transmit_soon()
+
     def flow(self) -> tuple[int, int, int] | None:
         stream = self._protocol._quic._streams.get(self._id)
         if stream is None:
@@ -741,6 +901,9 @@ class _QuicProtocol(QuicConnectionProtocol):
         self.metadata_sets: dict[int, dict[str, bytes]] = {}
         self._early: list[bytes] = []
         """Datagrams that overtook their REQUEST."""
+        self._uni_readers: dict[int, MessageStreamReader] = {}
+        """The client's message streams being read, by stream ID."""
+        self._uni_done: set[int] = set()
 
     def datagram_received(self, data: bytes | str, addr: object) -> None:
         super().datagram_received(data, addr)  # pyright: ignore[reportArgumentType]
@@ -748,13 +911,22 @@ class _QuicProtocol(QuicConnectionProtocol):
 
     def quic_event_received(self, event: events.QuicEvent) -> None:
         match event:
+            case events.StreamDataReceived(stream_id=stream_id, data=data, end_stream=end) if (
+                stream_id & 2
+            ):
+                self._uni_data(stream_id, data, end)
+            case events.StreamReset(stream_id=stream_id, error_code=code) if stream_id & 2:
+                self._uni_readers.pop(stream_id, None)
+                self._uni_done.add(stream_id)
+                self.server.reset_streams[stream_id] = code
             case events.StreamDataReceived(stream_id=stream_id, data=data, end_stream=end):
                 reader = self._readers.setdefault(stream_id, FrameReader())
                 reader.feed(data)
                 while (frame := reader.next()) is not None:
                     self._frame(stream_id, *frame)
-                if end and stream_id in self._queues:
-                    self._queues[stream_id].put_nowait(None)
+                if end and (call := self._calls.get(stream_id)) is not None:
+                    call.requests_ended = True
+                    self._end_requests(stream_id)
             case events.DatagramFrameReceived(data=data):
                 self._datagram(data)
             case events.StreamReset(stream_id=stream_id, error_code=code):
@@ -762,12 +934,61 @@ class _QuicProtocol(QuicConnectionProtocol):
                     call.reset_code = code
                 if stream_id in self._queues:
                     self._queues[stream_id].put_nowait(None)
+            case events.StopSendingReceived(stream_id=stream_id, error_code=code) if stream_id & 2:
+                self.server.stopped_streams[stream_id] = code
             case events.StopSendingReceived(stream_id=stream_id, error_code=code):
                 if (call := self._calls.get(stream_id)) is not None:
                     call.stop_code = code
             case _:
                 pass
         self.server.changed.notify()
+
+    def _uni_data(self, stream_id: int, data: bytes, end: bool) -> None:
+        """Reads a message stream of the client's: its message goes to its call like one on the
+        call's stream."""
+        if stream_id in self._uni_done:
+            return
+        reader = self._uni_readers.get(stream_id)
+        if reader is None:
+            reader = self._uni_readers[stream_id] = MessageStreamReader(MAX_FRAME)
+        result = reader.feed(data) if data else None
+        if result is None and end:
+            result = reader.finish()
+        if result is None:
+            return
+        del self._uni_readers[stream_id]
+        self._uni_done.add(stream_id)
+        if not isinstance(result, ReceivedMessageStream):
+            self.server.bad_streams.append(result)
+            return
+        call_stream = self._flows.get(result.flow)
+        if call_stream is None:
+            self.server.bad_streams.append(result)
+            return
+        call = self._calls[call_stream]
+        call.stream_requests += 1
+        _receive(
+            self.server,
+            call,
+            result.frame_type,
+            result.payload,
+            self._queues[call_stream],
+            _QuicWire(self, call_stream),
+        )
+        self._end_requests(call_stream)
+
+    def _end_requests(self, stream_id: int) -> None:
+        """Ends the call's requests once its stream ended and every message stream its
+        STREAM_COUNT announced arrived."""
+        call = self._calls.get(stream_id)
+        if (
+            call is not None
+            and call.requests_ended
+            and not call.queue_ended
+            and call.stream_requests >= call.client_stream_count
+        ):
+            call.queue_ended = True
+            self._queues[stream_id].put_nowait(None)
 
     def _datagram(self, data: bytes) -> None:
         decoded = decode_varint(data, 0)
@@ -797,6 +1018,10 @@ class _QuicProtocol(QuicConnectionProtocol):
             count = decode_varint(payload, 0)
             if (call := self._calls.get(stream_id)) is not None and count is not None:
                 call.client_count = count[0]
+        if frame_type == FrameType.STREAM_COUNT:
+            count = decode_varint(payload, 0)
+            if (call := self._calls.get(stream_id)) is not None and count is not None:
+                call.client_stream_count = count[0]
         if frame_type == FrameType.REQUEST:
             call = ServerCall.from_request(stream_id, payload, self.server)
             queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -866,6 +1091,15 @@ class _QMuxWire:
 
     def send_datagram(self, payload: bytes) -> bool:
         return False
+
+    def open_stream(self, data: bytes, end: bool) -> int:
+        raise NotImplementedError("QMux has no message streams")
+
+    def write_stream(self, stream_id: int, data: bytes, end: bool) -> None:
+        raise NotImplementedError("QMux has no message streams")
+
+    def reset_stream(self, stream_id: int, code: int) -> None:
+        raise NotImplementedError("QMux has no message streams")
 
 
 class _QMuxServerSession(QMuxSession):
@@ -954,8 +1188,29 @@ class TestServer:
     malformed_datagrams: bool = False
     datagram_count_extra: int = 0
     refuse_now: asyncio.Event = field(default_factory=asyncio.Event)
+    message_streams: bool = True
+    """Whether the server answers the message streams a REQUEST asks for."""
+    answer_gate: asyncio.Event | None = None
+    """When set to an event, a call that gets an ANSWER for message streams waits for it."""
+    script: Callable[[ServerCall], Awaitable[None]] | None = None
+    """What `Scripted` calls do after their first request."""
+    stopped_streams: dict[int, int] = field(default_factory=dict[int, int])
+    """The server's unidirectional streams the client stopped, by stream ID, and the code."""
+    reset_streams: dict[int, int] = field(default_factory=dict[int, int])
+    """The client's message streams it reset, by stream ID, and the code."""
+    bad_streams: list[object] = field(default_factory=list[object])
+    """The client's message streams that were not a complete message of a known flow."""
     changed: Signal = field(default_factory=Signal)
     close: Callable[[], None] = lambda: None
+
+    def stop_client_stream(self, stream_id: int, code: int = 1) -> None:
+        """Sends STOP_SENDING for a unidirectional stream of the client's, as a server does that
+        does not want its message. aioquic only knows streams it has data of, so the stream is
+        opened here first, which also opens the lower ones, as the first bytes of it would."""
+        protocol = next(c for c in self.connections if isinstance(c, _QuicProtocol))
+        protocol._quic._get_or_create_stream(0, stream_id)
+        protocol._quic.stop_stream(stream_id, code)
+        protocol._transmit_soon()
 
     async def call(self, index: int = 0) -> ServerCall:
         """The server's `index`th call, once it arrived."""
@@ -1003,11 +1258,13 @@ def _certificate(directory: Path) -> tuple[Path, Path]:
 async def start_server(
     *,
     max_streams: int | None = None,
+    max_uni_streams: int | None = None,
     dictionaries: tuple[LoadedDictionary, ...] = (),
     qmux_stream_window: int = 4 * 1024 * 1024 + 16,
 ) -> TestServer:
     """Starts the server on loopback ports; `max_streams` lowers how many bidirectional streams
-    the client may have open at once (128 by default), and `qmux_stream_window` how much of a
+    the client may have open at once (128 by default), `max_uni_streams` how many unidirectional
+    streams it may (128 by default), and `qmux_stream_window` how much of a
     request stream the QMux server receives before it reads."""
     directory = tempfile.TemporaryDirectory()
     cert, key = _certificate(Path(directory.name))
@@ -1025,6 +1282,9 @@ async def start_server(
             # Read into the transport parameters at the handshake, which comes later.
             limit = protocol._quic._local_max_streams_bidi
             limit.value = limit.sent = max_streams
+        if max_uni_streams is not None:
+            limit = protocol._quic._local_max_streams_uni
+            limit.value = limit.sent = max_uni_streams
         test_server.connections.append(protocol)
         return protocol
 
