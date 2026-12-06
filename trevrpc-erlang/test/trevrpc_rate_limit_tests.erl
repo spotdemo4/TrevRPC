@@ -412,8 +412,14 @@ invalid_options_test_() ->
         ]
     ].
 
-%% The shortest window that works: a nanosecond for each request.
-nanosecond_window_test() ->
+%% The shortest window that works: a nanosecond for each request. Its bucket
+%% holds a million tokens and a call takes one, so emptying it takes a
+%% million calls, well under a second on an idle machine but more than
+%% eunit's default 5 s on a loaded CI runner.
+nanosecond_window_test_() ->
+    {timeout, 60, fun nanosecond_window/0}.
+
+nanosecond_window() ->
     {_, Now} = clock(),
     {Limit, _} = limiter(#{default => #{requests => 1000000, window => 1}, clock => Now}),
     allowed(Limit, ?SEARCH, {192, 0, 2, 1}, 1000000),
