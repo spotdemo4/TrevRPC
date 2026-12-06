@@ -172,9 +172,12 @@ func (connectEcho) Bidi(ctx context.Context, stream echopbconnect.EchoBidiServer
 		if req.GetFailCode() != 0 {
 			return connectFailure(req)
 		}
+		// Each request asks for max(count, 1) echoes.
 		resp.Message, resp.Index = req.GetMessage(), i
-		if err := stream.Send(resp); err != nil {
-			return err
+		for range max(req.GetCount(), 1) {
+			if err := stream.Send(resp); err != nil {
+				return err
+			}
 		}
 	}
 }

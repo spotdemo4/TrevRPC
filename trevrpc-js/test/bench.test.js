@@ -7,24 +7,69 @@ import { createServer as createNetServer } from "node:net";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { Echo } from "../build/interop/gen/interop_pb.js";
 import { parseBenchArguments } from "../interop-browser/bench-cli.js";
-import { measure, measureLive, percentile, runBench, summarize } from "../interop-browser/bench.js";
+import {
+  echoOperations,
+  measure,
+  measureLive,
+  percentile,
+  runBench,
+  summarize,
+} from "../interop-browser/bench.js";
 import { createJsonClient, jsonLines } from "../interop-browser/json-client.js";
 import { framesLost, measureCalls, stalenessSamples } from "../interop-browser/live.js";
 import { Records, newPayload } from "../interop-browser/records.js";
+import { createClient } from "../src/client.js";
+import { echoHandler } from "./echo-server.js";
+import { fakeTransport } from "./support.js";
 
 const cli = fileURLToPath(new URL("../interop-browser/cli.js", import.meta.url));
 const benchBundle = new URL("../build/interop/bench.js", import.meta.url);
 const pageBundle = new URL("../build/interop/page.js", import.meta.url);
 
 /**
- * A clock that only operations advance, an operation that takes durationMs of it, and one that
- * moves count messages one by one, stepMs apart.
+ * A clock that only operations and sleeps advance, an operation that takes durationMs of it, one
+ * that moves count messages one by one, stepMs apart, and a burst operation: a stream that is
+ * opened before a burst of count echoes stepMs apart, which fails its burst number failBurst
+ * (counting from 0, on the stream) after its first echo and closes, so that the next burst opens
+ * another. `opens` counts the streams it opened.
  */
 function fakeClock() {
   let time = 0;
   return {
     now: () => time,
+    sleep: async (ms) => {
+      time += ms;
+    },
+    burst: (count, stepMs, failBurst) => {
+      let open = false;
+      let bursts = 0;
+      const operation = {
+        opens: 0,
+        async open() {
+          if (!open) {
+            open = true;
+            operation.opens++;
+            bursts = 0;
+          }
+        },
+        async run(moved) {
+          const burst = bursts++;
+          for (let i = 0; i < count; i++) {
+            time += stepMs;
+            if (burst === failBurst && i === 1) {
+              open = false;
+              throw new Error("failed");
+            }
+            moved();
+          }
+          return count;
+        },
+        close() {},
+      };
+      return operation;
+    },
     operation: (durationMs, carried, fails = () => false) => ({
       async run() {
         const began = time;
@@ -305,6 +350,136 @@ test("the result line has the native clients' fields", () => {
     () => summarize({ ...input, duration: 1 }, { latencies: [], messages: 0, errors: 3 }),
     /no operation completed in the 1s measured window \(3 failed\)/,
   );
+});
+
+test("bursts count the echoes that arrive inside the window and only the time in bursts", async () => {
+  const clock = fakeClock();
+  // Bursts of 4 echoes 10 ms apart, with 100 ms pauses, over the window [150, 450) ms. The first
+  // burst, 0 to 40, is before the window; the second, 140 to 180, straddles its start; the third
+  // starts at 280 and fails on its second echo at 300, after which the worker backs off 1 ms,
+  // pauses, and runs the fourth on a new stream, 401 to 441; the fifth would start after the
+  // window.
+  const operation = clock.burst(4, 10, 2);
+  const measured = await measure({
+    operations: [operation],
+    start: 150,
+    end: 450,
+    now: clock.now,
+    sleep: clock.sleep,
+    pauseMs: 100,
+    timelineMs: 100,
+    slowUs: 25_000,
+  });
+  const echoes = [10_000, 20_000, 30_000, 40_000];
+  assert.deepEqual(measured, {
+    latencies: [...echoes, ...echoes],
+    messages: 8,
+    errors: 1,
+    ops: 2,
+    busy: 70,
+    slow: 4,
+    timeline: { start_unix_us: 150_000, bucket_ms: 100, msgs: [4, 0, 4] },
+  });
+  assert.equal(operation.opens, 2);
+  // The last pause ends with the window.
+  assert.equal(clock.now(), 450);
+
+  const input = {
+    scenario: "burst-stream",
+    transport: "webtransport",
+    size: 64,
+    metadataSize: 0,
+    concurrency: 1,
+    duration: 0.3,
+    pause: 0.1,
+    payload: "repeat",
+    compression: "none",
+  };
+  const result = summarize(input, measured);
+  assert.equal(result.ops, 2);
+  assert.equal(result.msgs, 8);
+  assert.equal(result.ops_per_sec, 2 / 0.3);
+  assert.equal(result.msgs_per_sec, 8 / 0.07);
+  assert.equal(result.bytes_per_sec, (8 / 0.07) * 64);
+  assert.equal(result.pause_s, 0.1);
+  assert.equal(result.busy_s, 0.07);
+  assert.equal("rate" in result, false);
+  assert.deepEqual(Object.keys(result.latency_us), ["p50", "p90", "p99", "p999"]);
+  // The workers' busy time is summed, and msgs_per_sec divides it by their number.
+  const two = summarize({ ...input, concurrency: 2 }, { ...measured, busy: 140 });
+  assert.equal(two.msgs_per_sec, 8 / 0.07);
+  assert.equal(two.busy_s, 0.14);
+  // No time in bursts, no rate.
+  assert.equal(summarize(input, { ...measured, busy: 0 }).msgs_per_sec, 0);
+  // Other scenarios have neither field, and their rate is over the window.
+  const unary = summarize({ ...input, scenario: "unary" }, { ...measured, busy: undefined });
+  assert.equal("pause_s" in unary || "busy_s" in unary, false);
+  assert.equal(unary.msgs_per_sec, 8 / 0.3);
+});
+
+test("a worker whose stream does not open counts one error, then pauses and retries", async () => {
+  const clock = fakeClock();
+  let opens = 0;
+  const bursts = clock.burst(2, 5);
+  const operation = {
+    async open() {
+      if (opens++ === 0) {
+        throw new Error("no stream");
+      }
+    },
+    run: (moved) => bursts.run(moved),
+    close() {},
+  };
+  const measured = await measure({
+    operations: [operation],
+    start: 0,
+    end: 100,
+    now: clock.now,
+    sleep: clock.sleep,
+    pauseMs: 40,
+  });
+  // The first open fails at 0, which counts; the worker backs off to 1, pauses to 41 and bursts
+  // 41 to 51; it pauses to 91 and bursts again, whose first echo at 96 is inside the window and
+  // whose second, at 101, is not: that burst does not finish inside it, and 9 ms of it do.
+  assert.equal(measured.errors, 1);
+  assert.equal(measured.ops, 1);
+  assert.equal(measured.messages, 3);
+  assert.equal(measured.latencies.length, 2);
+  assert.equal(measured.busy, 10 + 9);
+});
+
+test("burst-stream numbers its echoes by request and checks them, against the echo server", async () => {
+  const echo = createClient(Echo, fakeTransport(echoHandler));
+  const operation = echoOperations(echo, {})["burst-stream"](newPayload("repeat", 16, 0), 5);
+  const arrivals = [];
+  for (let burst = 0; burst < 3; burst++) {
+    await operation.open();
+    assert.equal(await operation.run(() => arrivals.push(burst)), 5);
+  }
+  assert.equal(arrivals.length, 15);
+  operation.close();
+
+  // Under measure, on a clock that moves a millisecond each time it is read and through each
+  // pause, so that a loaded machine cannot leave the window without a burst: bursts of 3 echoes
+  // take a few milliseconds, then pause 30.
+  let clock = 0;
+  const pausing = echoOperations(echo, {})["burst-stream"](newPayload("repeat", 16, 0), 3);
+  const measured = await measure({
+    operations: [pausing],
+    start: 0,
+    end: 200,
+    now: () => clock++,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    pauseMs: 30,
+  });
+  assert.equal(measured.errors, 0);
+  assert.ok(measured.ops >= 3, `${measured.ops} bursts`);
+  assert.equal(measured.latencies.length, measured.ops * 3);
+  // Only a burst that ends after the window can have echoes outside it.
+  assert.ok(measured.messages >= measured.ops * 3 && measured.messages <= measured.ops * 3 + 2);
+  assert.ok(measured.busy > 0 && measured.busy < 200, `busy ${measured.busy}`);
 });
 
 /** A call the server started at origin microseconds, whose frames arrived 100 µs after they were due. */
@@ -735,6 +910,7 @@ test("the bench command validates its arguments before launching a browser", asy
   assert.equal(parsed.dictionary, undefined);
   assert.equal(parsed.duration, 5);
   assert.equal(parsed.rate, 100);
+  assert.equal(parsed.pause, 1);
   assert.equal(parsed.slowUs, 0);
   assert.equal(parsed.timelineMs, 0);
   const measuring = await parseBenchArguments([
@@ -755,6 +931,30 @@ test("the bench command validates its arguments before launching a browser", asy
       const live = await parseBenchArguments([...lane, "--scenario", scenario, "--rate", "60.5"]);
       assert.equal(live.scenario, scenario);
       assert.equal(live.rate, 60.5);
+    }
+  }
+
+  // burst-stream runs over the TrevRPC lanes, which leave --pause open to 0 and to fractions.
+  for (const lane of [
+    webtransport,
+    webtransport.map((v) => (v === "webtransport" ? "websocket" : v)),
+  ]) {
+    for (const [pause, want] of [
+      ["0", 0],
+      ["0.25", 0.25],
+    ]) {
+      const burst = await parseBenchArguments([
+        ...lane,
+        "--scenario",
+        "burst-stream",
+        "--pause",
+        pause,
+        "--messages",
+        "10",
+      ]);
+      assert.equal(burst.scenario, "burst-stream");
+      assert.equal(burst.pause, want);
+      assert.equal(burst.messages, 10);
     }
   }
 
@@ -793,6 +993,17 @@ test("the bench command validates its arguments before launching a browser", asy
       [...webtransport, "--scenario", "live-droppable", "--compression", "stream"],
       /^--compression stream runs unary, client-stream, bidi/,
     ],
+    [[...webtransport, "--pause=-1"], /^--pause must be between 0 and 86400 seconds/],
+    [[...webtransport, "--pause", "Infinity"], /^--pause must be between 0 and 86400/],
+    [[...webtransport, "--pause", "soon"], /^--pause must be between 0 and 86400/],
+    [[...webtransport, "--pause", "86400.5"], /^--pause must be between 0 and 86400/],
+    [
+      [...webtransport, "--scenario", "burst-stream", "--compression", "stream"],
+      /^--compression stream runs unary, client-stream, bidi/,
+    ],
+    [connect("connect-web", "--scenario", "burst-stream"), /^the connect-web lane runs/],
+    [connect("grpc-web", "--scenario", "burst-stream"), /^the grpc-web lane runs/],
+    [connect("json-h3", "--scenario", "burst-stream"), /^the json-h3 lane runs/],
     [connect("connect-web", "--scenario", "live"), /^the connect-web lane runs/],
     [connect("json", "--scenario", "live-droppable"), /^the json lane runs/],
     [[...webtransport, "--rate", "0"], /^--rate must be a positive number/],

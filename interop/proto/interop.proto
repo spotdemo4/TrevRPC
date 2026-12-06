@@ -13,7 +13,8 @@ service Echo {
 
 message EchoRequest {
   string message = 1;
-  // ServerStream: number of responses to send.
+  // ServerStream: number of responses to send. Bidi: number of responses to
+  // send for this request, where 0 sends one.
   uint32 count = 2;
   // Non-zero: terminate the call with this status code.
   uint32 fail_code = 3;

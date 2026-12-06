@@ -371,16 +371,19 @@ server_stream(#{message := Message, count := Count} = Request, Call) ->
         {Error, _} -> Error
     end.
 
+%% Echo.Bidi (and CompressedEcho.Bidi): max(count, 1) responses per request,
+%% each `{message, index}` with `index` the number of the request, counting
+%% from 0.
 bidi(Call) ->
     start(Call),
     bidi(Call, 0).
 
 bidi(Call, Index) ->
     case trevrpc_call:recv(Call) of
-        {ok, #{message := Message} = Request} ->
+        {ok, #{message := Message, count := Count} = Request} ->
             case failure(Request) of
                 none ->
-                    case trevrpc_call:send(Call, response(Message, Index)) of
+                    case send_copies(Call, response(Message, Index), max(Count, 1)) of
                         ok -> bidi(Call, Index + 1);
                         Error -> Error
                     end;
@@ -391,6 +394,15 @@ bidi(Call, Index) ->
             ok(Call);
         {error, Status} ->
             {error, Status}
+    end.
+
+%% Sends `Response` `Count` times.
+send_copies(_Call, _Response, 0) ->
+    ok;
+send_copies(Call, Response, Count) ->
+    case trevrpc_call:send(Call, Response) of
+        ok -> send_copies(Call, Response, Count - 1);
+        Error -> Error
     end.
 
 %% Sends `Count` responses carrying `Message`, numbered from 0, making each

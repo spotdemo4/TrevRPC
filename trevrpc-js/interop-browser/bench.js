@@ -11,7 +11,7 @@ import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
 import { LiveBench } from "../build/interop/gen/live_bench_pb.js";
 import { LiveBenchCodecs } from "../build/interop/gen/live_bench_trevrpc.js";
 import { createClient } from "../src/index.js";
-import { BenchLanes, Compressions, LiveScenarios } from "./bench-lanes.js";
+import { BenchLanes, BurstScenarios, Compressions, LiveScenarios } from "./bench-lanes.js";
 import { interopCompression } from "./compression.js";
 import { createJsonClient } from "./json-client.js";
 import { connectLane } from "./lane.js";
@@ -38,7 +38,8 @@ const PadKey = "bench-pad";
 /**
  * Runs the benchmark that input describes: { transport (the lane), url, webSocketUrl, certHash,
  * scenario, size, metadataSize, concurrency, duration, warmup (seconds), messages, rate (the
- * frames per second of the live scenarios), payload, compression, dictionary (the trained
+ * frames per second of the live scenarios), pause (the seconds a burst scenario's worker leaves
+ * its stream idle between bursts), payload, compression, dictionary (the trained
  * dictionary in base64, for the modes that use it), slowUs and timelineMs (0 leaves the result's
  * slow count and timeline out) }.
  * Resolves with the result line's fields. onError sees the first operation that fails. now is the
@@ -88,6 +89,7 @@ export async function runBench(
               input.messages,
             ),
           ),
+          ...(BurstScenarios.includes(input.scenario) && { pauseMs: input.pause * 1000 }),
         });
     clearTimeout(stop);
     return summarize(input, measured);
@@ -111,6 +113,15 @@ export async function runBench(
  * messages counted in each interval of that many milliseconds of [start, end), where they moved.
  * timeOrigin is the zero of now by the wall clock, in milliseconds since the Unix epoch, for the
  * timeline's start.
+ *
+ * With pauseMs, the operations are bursts (bench/README.md, burst-stream): each worker waits
+ * pauseMs after a burst, or until the end of the window if that comes first, before the next, and
+ * an operation's open(), if it has one, runs after the wait and before the burst begins. A burst
+ * counts as one operation when it finishes inside the window; the latencies are the echoes', one
+ * each, from the start of the burst to their arrival; and the part of each successful burst inside
+ * the window adds to busy, the milliseconds the workers spent in bursts, summed over them. The
+ * result then also has ops, the bursts that finished inside the window, and busy. sleep(ms)
+ * resolves after that many milliseconds, for the pauses and the backoff.
  */
 export async function measure({
   operations,
@@ -120,11 +131,15 @@ export async function measure({
   timeOrigin = 0,
   slowUs = 0,
   timelineMs = 0,
+  pauseMs,
   backoffMs = ErrorBackoffMs,
+  sleep = delay,
   onError = () => {},
 }) {
   const latencies = [];
   let slow = 0;
+  let ops = 0;
+  let busy = 0;
   const buckets =
     timelineMs > 0 ? Math.ceil(Math.round((end - start) * 1000) / 1000 / timelineMs) : 0;
   const timeline = Array.from({ length: buckets }, () => 0);
@@ -132,6 +147,13 @@ export async function measure({
   let errors = 0;
   let failed = false;
   const inside = (at) => at >= start && at < end;
+  /** Records the latency in microseconds of a counted operation, or of a burst's echo. */
+  const record = (latency) => {
+    latencies.push(latency);
+    if (latency > slowUs) {
+      slow++;
+    }
+  };
   /** Counts carried messages that moved at the instant at, if the window holds it. */
   const count = (at, carried) => {
     if (!inside(at)) {
@@ -150,14 +172,20 @@ export async function measure({
         moments.push(now());
       };
       try {
-        for (;;) {
-          const began = now();
-          if (began >= end) {
-            return;
+        for (let first = true; ; first = false) {
+          // A pause that would outlast the window ends with it.
+          if (pauseMs !== undefined && !first) {
+            await sleep(Math.max(Math.min(pauseMs, end - now()), 0));
           }
-          moments.length = 0;
+          let began;
           let carried;
           try {
+            await operation.open?.();
+            began = now();
+            if (began >= end) {
+              return;
+            }
+            moments.length = 0;
             carried = await operation.run(moved);
           } catch (error) {
             if (!failed) {
@@ -167,16 +195,20 @@ export async function measure({
             if (inside(now())) {
               errors++;
             }
-            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            await sleep(backoffMs);
             continue;
           }
           const finished = now();
-          if (inside(finished)) {
-            const latency = (finished - began) * 1000;
-            latencies.push(latency);
-            if (latency > slowUs) {
-              slow++;
+          if (pauseMs !== undefined) {
+            busy += Math.max(Math.min(finished, end) - Math.max(began, start), 0);
+            if (inside(finished)) {
+              ops++;
+              for (const at of moments) {
+                record((at - began) * 1000);
+              }
             }
+          } else if (inside(finished)) {
+            record((finished - began) * 1000);
           }
           if (moments.length > 0) {
             for (const at of moments) {
@@ -195,6 +227,7 @@ export async function measure({
     latencies,
     messages,
     errors,
+    ...(pauseMs !== undefined && { ops, busy }),
     ...(slowUs > 0 && { slow }),
     ...(timelineMs > 0 && {
       timeline: {
@@ -204,6 +237,11 @@ export async function measure({
       },
     }),
   };
+}
+
+/** Resolves after ms milliseconds. */
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Runs cancel after delayMs, unless the cancel function this returns runs first. */
@@ -277,7 +315,7 @@ export async function measureLive({
             if (now() >= start && now() < end) {
               errors++;
             }
-            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            await delay(backoffMs);
           }
         } finally {
           cancel();
@@ -320,10 +358,14 @@ export async function measureLive({
   };
 }
 
-/** The result line of what measure found, with input's description of the run. */
+/**
+ * The result line of what measure found, with input's description of the run. A burst scenario's
+ * messages per second are those of the time in bursts: the messages over each worker's mean busy
+ * time, the rate of all the workers while they all burst.
+ */
 export function summarize(
   input,
-  { latencies, messages, errors, slow, timeline, ops = latencies.length, lost = 0 },
+  { latencies, messages, errors, slow, timeline, ops = latencies.length, busy = 0, lost = 0 },
 ) {
   if (latencies.length === 0 && messages === 0) {
     throw new Error(
@@ -332,6 +374,9 @@ export function summarize(
   }
   const sorted = Float64Array.from(latencies).sort();
   const seconds = input.duration;
+  const burst = BurstScenarios.includes(input.scenario);
+  const msgsPerSec =
+    burst && busy === 0 ? 0 : messages / (burst ? busy / 1000 / input.concurrency : seconds);
   return {
     scenario: input.scenario,
     transport: input.transport,
@@ -345,8 +390,8 @@ export function summarize(
     msgs: messages,
     errors,
     ops_per_sec: ops / seconds,
-    msgs_per_sec: messages / seconds,
-    bytes_per_sec: (messages / seconds) * input.size,
+    msgs_per_sec: msgsPerSec,
+    bytes_per_sec: msgsPerSec * input.size,
     // Left out when no operation finished inside the window, only messages moved there.
     ...(sorted.length > 0 && {
       latency_us: {
@@ -362,6 +407,7 @@ export function summarize(
     ...(slow !== undefined && { slow }),
     ...(timeline !== undefined && { timeline }),
     ...(LiveScenarios.includes(input.scenario) && { rate: input.rate }),
+    ...(burst && { pause_s: input.pause, busy_s: busy / 1000 }),
   };
 }
 
@@ -373,6 +419,97 @@ export function percentile(sorted, p) {
 /** The bench-pad entry as a string, or no metadata. */
 function padValue(input) {
   return input.metadataSize > 0 ? "x".repeat(input.metadataSize) : undefined;
+}
+
+/**
+ * The scenarios' operations on an Echo client, each made for a worker from its payload and its
+ * messages per streaming call or burst: `run` calls it and resolves with the messages it carried
+ * (see measure). options go to every call.
+ */
+export function echoOperations(echo, options) {
+  return {
+    unary: (payload) =>
+      once(async () => {
+        const message = payload.next();
+        expectLength(await echo.unary({ message }, options), message);
+        return 1;
+      }),
+    "server-stream": (payload, count) =>
+      once(async (moved) => {
+        const message = payload.next();
+        const stream = await echo.serverStream({ message, count }, options);
+        let received = 0;
+        for await (const response of stream) {
+          expectLength(response, message);
+          received++;
+          moved();
+        }
+        return expectCount(received, count);
+      }),
+    "client-stream": (payload, count) =>
+      once(async (moved) => {
+        const call = await echo.clientStream(options);
+        for (let i = 0; i < count; i++) {
+          await call.send({ message: payload.next() });
+          moved();
+        }
+        const response = await call.closeAndRecv();
+        expectCount(response.index, count);
+        return count;
+      }),
+    bidi: (payload) => {
+      const stream = keptBidi(() => echo.bidi(options));
+      return {
+        async run() {
+          try {
+            const call = await stream.open();
+            const message = payload.next();
+            await call.send({ message });
+            const response = await call.recv();
+            if (response === undefined) {
+              throw new Error("the stream ended");
+            }
+            expectLength(response, message);
+            return 1;
+          } catch (error) {
+            stream.close();
+            throw error;
+          }
+        },
+        close: stream.close,
+      };
+    },
+    // One request asks for the whole burst, {message, count}; the stream is opened before the
+    // burst begins, which measure times.
+    "burst-stream": (payload, count) => {
+      const stream = keptBidi(() => echo.bidi(options));
+      return {
+        open: stream.open,
+        async run(moved) {
+          try {
+            const call = await stream.open();
+            const message = payload.next();
+            const request = stream.nextRequest();
+            await call.send({ message, count });
+            for (let i = 0; i < count; i++) {
+              const response = await call.recv();
+              if (response === undefined) {
+                throw new Error("the stream ended inside a burst");
+              }
+              expectLength(response, message);
+              expectIndex(response, request);
+              moved();
+            }
+            return count;
+          } catch (error) {
+            stream.close();
+            throw error;
+          }
+        },
+        close: stream.close,
+      };
+    },
+  };
 }
 
 /**
@@ -406,64 +543,7 @@ async function trevrpcTarget(input, signal) {
   const live = createClient(LiveBench, channel, { codecs: LiveBenchCodecs });
   const pad = padValue(input);
   const options = { signal, ...(pad && { metadata: { [PadKey]: pad } }) };
-  const operations = {
-    unary: (payload) =>
-      once(async () => {
-        const message = payload.next();
-        expectLength(await echo.unary({ message }, options), message);
-        return 1;
-      }),
-    "server-stream": (payload, count) =>
-      once(async (moved) => {
-        const message = payload.next();
-        const stream = await echo.serverStream({ message, count }, options);
-        let received = 0;
-        for await (const response of stream) {
-          expectLength(response, message);
-          received++;
-          moved();
-        }
-        return expectCount(received, count);
-      }),
-    "client-stream": (payload, count) =>
-      once(async (moved) => {
-        const call = await echo.clientStream(options);
-        for (let i = 0; i < count; i++) {
-          await call.send({ message: payload.next() });
-          moved();
-        }
-        const response = await call.closeAndRecv();
-        expectCount(response.index, count);
-        return count;
-      }),
-    bidi: (payload) => {
-      // One stream per worker, open across operations and opened again after a failure.
-      let call;
-      const close = () => {
-        call?.close().catch(() => {});
-        call = undefined;
-      };
-      return {
-        async run() {
-          try {
-            call ??= await echo.bidi(options);
-            const message = payload.next();
-            await call.send({ message });
-            const response = await call.recv();
-            if (response === undefined) {
-              throw new Error("the stream ended");
-            }
-            expectLength(response, message);
-            return 1;
-          } catch (error) {
-            close();
-            throw error;
-          }
-        },
-        close,
-      };
-    },
-  };
+  const operations = echoOperations(echo, options);
   // The live scenarios' calls, which each worker keeps for the whole run: Frames on the call's
   // stream, DroppableFrames with its frames droppable.
   const frames = {
@@ -573,6 +653,29 @@ async function connecting(connect) {
   }
 }
 
+/**
+ * A worker's Bidi stream, open across operations and opened again by the open that follows a
+ * close.
+ */
+function keptBidi(openCall) {
+  let call;
+  // The requests sent on the current stream, which number its echoes' indexes.
+  let sent = 0;
+  return {
+    open: async () => {
+      call ??= await openCall();
+      return call;
+    },
+    /** The number of the request about to be sent. */
+    nextRequest: () => sent++,
+    close: () => {
+      call?.close().catch(() => {});
+      call = undefined;
+      sent = 0;
+    },
+  };
+}
+
 /** An operation that holds nothing across runs. */
 function once(run) {
   return { run, close: () => {} };
@@ -581,6 +684,12 @@ function once(run) {
 function expectLength(response, message) {
   if (response.message.length !== message.length) {
     throw new Error(`response has ${response.message.length} bytes, want ${message.length}`);
+  }
+}
+
+function expectIndex(response, request) {
+  if (response.index !== request) {
+    throw new Error(`echo of request ${response.index}, want request ${request}`);
   }
 }
 

@@ -37,6 +37,10 @@ const benchErrorBackoff = time.Millisecond
 // traffic, so it counts as lost.
 const pacedDeadline = 500 * time.Millisecond
 
+// benchMaxPause is the longest --pause: a day, far longer than any window,
+// and well inside what a time.Duration holds.
+const benchMaxPause = 24 * time.Hour
+
 const (
 	// benchPadKey is the request metadata key of --metadata-size.
 	benchPadKey = "bench-pad"
@@ -57,6 +61,9 @@ type benchConfig struct {
 	connections int
 	messages    int
 	rate        float64
+	// pause is --pause: the seconds a burst-stream worker leaves its stream
+	// idle between bursts.
+	pause       float64
 	duration    float64
 	warmup      float64
 	payload     string
@@ -75,14 +82,15 @@ type benchConfig struct {
 
 func (c *benchConfig) register(flags *flag.FlagSet) {
 	c.connectionConfig.register(flags, "transport: quic or tcp (QMux over TLS)")
-	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, validation-unary, validation-client-stream, live or live-droppable")
+	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, burst-stream, validation-unary, validation-client-stream, live or live-droppable")
 	flags.IntVar(&c.size, "size", 64, "length of EchoRequest.message in bytes")
 	flags.IntVar(&c.metadata, "metadata-size", 0, "bytes of the bench-pad request metadata entry sent with every call; 0 sends none")
 	flags.StringVar(&c.metadataScope, "metadata-scope", "call", "call (the bench-pad entry goes with every call) or connection (as connection metadata)")
 	flags.IntVar(&c.connections, "connections", 1, "channels, each with its own connection, that the workers spread over in turn")
 	flags.IntVar(&c.concurrency, "concurrency", 1, "workers, each with one call or stream in flight")
-	flags.IntVar(&c.messages, "messages", 100, "messages per streaming call")
+	flags.IntVar(&c.messages, "messages", 100, "messages per streaming call, or per burst of burst-stream")
 	flags.Float64Var(&c.rate, "rate", 100, "messages per second each worker of a paced scenario sends, or frames per second a live scenario asks for")
+	flags.Float64Var(&c.pause, "pause", 1, "seconds a burst-stream worker leaves its stream idle between bursts")
 	flags.Float64Var(&c.duration, "duration", 5, "measured seconds")
 	flags.Float64Var(&c.warmup, "warmup", 1, "seconds run before measuring")
 	flags.StringVar(&c.payload, "payload", "repeat", "EchoRequest.message: repeat (x repeated) or records (a new log-records message per request)")
@@ -158,6 +166,8 @@ func (c *benchConfig) validate() error {
 		return errors.New("bench: --messages must be between 1 and 2^32-1")
 	case !(c.rate > 0) || time.Duration(float64(time.Second)/c.rate) < 1:
 		return errors.New("bench: --rate must be positive and at most 10^9")
+	case !(c.pause >= 0) || c.pause > benchMaxPause.Seconds():
+		return fmt.Errorf("bench: --pause must be between 0 and %g", benchMaxPause.Seconds())
 	case !(c.duration > 0):
 		return errors.New("bench: --duration must be positive")
 	case !(c.warmup >= 0):
@@ -192,6 +202,9 @@ func (c *benchConfig) bulkOptions() ([]trevrpc.CallOption, bool) {
 	}
 	return nil, false
 }
+
+// burst reports whether the scenario sends bursts separated by pauses.
+func (c *benchConfig) burst() bool { return c.scenario == "burst-stream" }
 
 // validated reports whether the scenario calls ValidationBench.
 func (c *benchConfig) validated() bool {
@@ -372,6 +385,9 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 	},
 	"paced-background": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return &pacedWorkload{open: clients.echo.Bidi, options: config.callOptions(), payload: payload, interval: config.interval()}
+	},
+	"burst-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
+		return &burstWorkload{open: clients.echo.Bidi, options: config.callOptions(), payload: payload, count: config.messages, pause: time.Duration(config.pause * float64(time.Second))}
 	},
 	"validation-unary": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return operationLoop{operation: &unaryOperation[*interoppb.BenchRequest]{call: clients.validationUnary(config), request: newBenchRequest, options: config.callOptions(), payload: payload}}
@@ -784,6 +800,145 @@ func pacedSequence(message string) (int, bool) {
 	return sequence, err == nil && sequence >= 0
 }
 
+// burstWorkload keeps one Echo.Bidi stream open and asks for a burst of count
+// echoes with one request, {message, count}, reads them, then leaves the
+// stream idle for pause before the next request, as a watch or a feed that
+// delivers a batch of changes after a quiet spell does. Each burst is one
+// operation, from its request to its last echo, counted when it finishes
+// inside the window; its echoes count in msgs when they arrive there, and
+// each has a latency from the request to its arrival. Only the time in
+// bursts counts towards msgs_per_sec: the part of each successful burst
+// inside the window adds to the worker's busy time. A failed burst counts
+// one error, and the worker opens a new stream.
+type burstWorkload struct {
+	open    openBidi
+	options []trevrpc.CallOption
+	payload benchPayload
+	count   int
+	pause   time.Duration
+	// now reads the time and sleep waits until an instant, or are nil for
+	// time.Now and sleepUntil.
+	now   func() time.Time
+	sleep func(ctx context.Context, until time.Time) error
+}
+
+func (b *burstWorkload) work(ctx context.Context, w *benchWorker, start, end time.Time) {
+	now, sleep := b.now, b.sleep
+	if now == nil {
+		now = time.Now
+	}
+	if sleep == nil {
+		sleep = sleepUntil
+	}
+	moments := newBenchMoments(w, now)
+	var call trevrpc.BidirectionalStreamingCall[*interoppb.EchoRequest, *interoppb.EchoResponse]
+	defer func() { closeBurstCall(call) }()
+	// sent counts the requests on the current stream, which numbers the index
+	// of their echoes.
+	var sent uint32
+	for first := true; ; first = false {
+		// A pause that would outlast the window ends with it.
+		if wake := now().Add(b.pause); !first && sleep(ctx, minTime(wake, end)) != nil {
+			return
+		}
+		if call == nil {
+			var err error
+			if call, err = b.open(ctx, b.options...); err != nil {
+				call = nil
+				if at := now(); !at.Before(start) && at.Before(end) {
+					w.errors++
+				}
+				if !now().Before(end) || sleep(ctx, now().Add(benchErrorBackoff)) != nil {
+					return
+				}
+				continue
+			}
+			sent = 0
+		}
+		began := now()
+		w.sampler.observe(began)
+		if !began.Before(end) {
+			return
+		}
+		moments.times = moments.times[:0]
+		err := b.burst(call, sent, moments)
+		sent++
+		finished := now()
+		inWindow := !finished.Before(start) && finished.Before(end)
+		if err != nil {
+			closeBurstCall(call)
+			call = nil
+			if inWindow {
+				w.errors++
+			}
+			if sleep(ctx, now().Add(benchErrorBackoff)) != nil {
+				return
+			}
+			continue
+		}
+		w.count(moments.times, start, end)
+		w.busy += overlap(began, finished, start, end)
+		if inWindow {
+			w.operations++
+			for _, at := range moments.times {
+				w.record(at.Sub(began))
+			}
+		}
+	}
+}
+
+// burst sends the request of burst number index on call and reads its count
+// echoes, noting when each arrived.
+func (b *burstWorkload) burst(call trevrpc.BidirectionalStreamingCall[*interoppb.EchoRequest, *interoppb.EchoResponse], index uint32, moments *benchMoments) error {
+	message := b.payload.next()
+	if err := call.Send(&interoppb.EchoRequest{Message: message, Count: uint32(b.count)}); err != nil {
+		return err
+	}
+	for range b.count {
+		response, err := call.Recv()
+		if errors.Is(err, io.EOF) {
+			return errors.New("the stream ended inside a burst")
+		}
+		if err != nil {
+			return err
+		}
+		if len(response.Message) != len(message) || response.Index != index {
+			return fmt.Errorf("echo of request %d has %d bytes, want request %d and %d bytes",
+				response.Index, len(response.Message), index, len(message))
+		}
+		moments.moved()
+	}
+	return nil
+}
+
+// closeBurstCall ends a burst-stream worker's stream, if it has one.
+func closeBurstCall(call trevrpc.BidirectionalStreamingCall[*interoppb.EchoRequest, *interoppb.EchoResponse]) {
+	if call == nil {
+		return
+	}
+	_ = call.CloseSend()
+	closeQuietly(call)
+}
+
+// minTime returns the earlier of two instants.
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// overlap returns how much of [from, to) lies inside [start, end).
+func overlap(from, to, start, end time.Time) time.Duration {
+	if from.Before(start) {
+		from = start
+	}
+	if to.After(end) {
+		to = end
+	}
+	return max(to.Sub(from), 0)
+}
+
 // bidiOperation keeps one Bidi stream open across operations, opening it again
 // after a failure.
 type bidiOperation struct {
@@ -855,6 +1010,11 @@ type benchWorker struct {
 	// sampler is told when the worker starts an operation or sends a paced
 	// message, or nil.
 	sampler *wireSampler
+	// operations counts the bursts of burst-stream that finished inside the
+	// window, whose latencies are one per echo, and busy is the time its
+	// successful bursts spent inside the window.
+	operations uint64
+	busy       time.Duration
 }
 
 // count counts the messages that moved at times inside [start, end).
@@ -1032,6 +1192,11 @@ type benchResult struct {
 	// Rate is the messages per second each worker sends, which only the paced
 	// scenarios have.
 	Rate float64 `json:"rate,omitempty"`
+	// PauseS is the seconds between bursts, and BusyS the seconds the
+	// workers spent in bursts inside the window, summed over the workers,
+	// which only burst-stream reports.
+	PauseS *float64 `json:"pause_s,omitempty"`
+	BusyS  *float64 `json:"busy_s,omitempty"`
 	// BulkMsgs counts the responses the bulk calls of paced-bulk and
 	// paced-background received over the whole run, warmup included, which
 	// only those scenarios report.
@@ -1275,7 +1440,8 @@ func connectedTransport(pinned string, kinds []trevrpc.TransportKind) (trevrpc.T
 // summarize turns what the workers measured into the result line.
 func summarize(config benchConfig, transport trevrpc.TransportKind, window time.Duration, workers []benchWorker) (benchResult, error) {
 	var latencies []time.Duration
-	var messages, lost, failures, slow uint64
+	var messages, lost, failures, slow, operations uint64
+	var busy time.Duration
 	var timeline *benchTimelineResult
 	for i := range workers {
 		w := &workers[i]
@@ -1292,6 +1458,8 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		messages += w.messages
 		lost += w.lost
 		failures += w.errors
+		operations += w.operations
+		busy += w.busy
 	}
 	if len(latencies) == 0 && messages == 0 {
 		return benchResult{}, fmt.Errorf("no operation completed in the %s measured window (%d failed)", window, failures)
@@ -1303,6 +1471,20 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 	ops := uint64(len(latencies))
 	if config.live() {
 		ops = messages
+	}
+	// A burst's latencies are its echoes', and only the time in bursts counts
+	// towards its messages per second: the messages over each worker's mean
+	// busy time, the rate of all the workers while they all burst.
+	msgsPerSec := float64(messages) / seconds
+	var pause, busySeconds *float64
+	if config.burst() {
+		ops = operations
+		msgsPerSec = 0
+		if busy > 0 {
+			msgsPerSec = float64(messages) / (busy.Seconds() / float64(config.concurrency))
+		}
+		pause, busySeconds = &config.pause, new(float64)
+		*busySeconds = busy.Seconds()
 	}
 	var rate float64
 	if config.paced() || config.live() {
@@ -1329,6 +1511,8 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		Msgs:          messages,
 		Lost:          lost,
 		Rate:          rate,
+		PauseS:        pause,
+		BusyS:         busySeconds,
 		Payload:       config.payload,
 		Compression:   config.compression,
 		Validation:    validation,
@@ -1336,8 +1520,8 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		Timeline:      timeline,
 		Errors:        failures,
 		OpsPerSec:     float64(ops) / seconds,
-		MsgsPerSec:    float64(messages) / seconds,
-		BytesPerSec:   float64(messages) / seconds * float64(config.size),
+		MsgsPerSec:    msgsPerSec,
+		BytesPerSec:   msgsPerSec * float64(config.size),
 		LatencyUS:     latencyPercentiles(latencies),
 	}, nil
 }

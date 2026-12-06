@@ -5,7 +5,7 @@
 //   trevrpc-interop-browser bench --browser chromium|firefox --transport <lane> --url <url>
 //       [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]
 //       [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]
-//       [--rate N] [--payload repeat|records] [--compression MODE] [--dictionary <file>]
+//       [--rate N] [--pause S] [--payload repeat|records] [--compression MODE] [--dictionary <file>]
 //       [--slow-us N] [--timeline-ms N]
 //
 // The lanes are webtransport and websocket, the TrevRPC transports (--url is the WebTransport URL
@@ -18,6 +18,10 @@
 // and no compression: each worker makes one call for the whole run, and --rate is the frames per
 // second the server sends on it. They measure staleness by the wall clock, which is the page's
 // performance.timeOrigin plus performance.now(), so the server must run on this machine.
+//
+// The burst-stream scenario runs over the TrevRPC lanes with no compression: each worker keeps one
+// Echo.Bidi stream open and, after each burst of --messages echoes, leaves it idle for --pause
+// seconds (default 1; 0 is allowed).
 //
 // Only the TrevRPC lanes compress: --compression is none, dictionary, stream or
 // stream-dictionary, and the dictionary modes compress Echo messages with the zstd dictionary
@@ -41,7 +45,7 @@ export const BenchUsage =
   "usage: trevrpc-interop-browser bench --browser chromium|firefox --transport <lane> --url <url>" +
   " [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]" +
   " [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]" +
-  " [--rate N] [--payload repeat|records] [--compression MODE] [--dictionary <file>]" +
+  " [--rate N] [--pause S] [--payload repeat|records] [--compression MODE] [--dictionary <file>]" +
   " [--slow-us N] [--timeline-ms N]";
 const BenchBundle = new URL("../build/interop/bench.js", import.meta.url);
 /**
@@ -97,6 +101,7 @@ export async function parseBenchArguments(args) {
     warmup: { type: "string", default: "1" },
     messages: { type: "string", default: "100" },
     rate: { type: "string", default: "100" },
+    pause: { type: "string", default: "1" },
     payload: { type: "string", default: "repeat" },
     compression: { type: "string", default: "none" },
     dictionary: { type: "string" },
@@ -168,6 +173,7 @@ export async function parseBenchArguments(args) {
     concurrency: integer(values, "concurrency", 1),
     messages: integer(values, "messages", 1),
     rate: positive(values, "rate"),
+    pause: pauseSeconds(values),
     duration: seconds(values, "duration", false),
     warmup: seconds(values, "warmup", true),
     payload: values.payload,
@@ -195,6 +201,17 @@ function positive(values, name) {
   }
   return value;
 }
+
+/** --pause, from 0 to a day, far longer than any window, as every bench client takes it. */
+function pauseSeconds(values) {
+  const value = Number(values.pause);
+  if (!(value >= 0 && value <= MaxPauseSeconds)) {
+    throw new UsageError(`--pause must be between 0 and ${MaxPauseSeconds} seconds`);
+  }
+  return value;
+}
+
+const MaxPauseSeconds = 86400;
 
 function seconds(values, name, zero) {
   const value = Number(values[name]);

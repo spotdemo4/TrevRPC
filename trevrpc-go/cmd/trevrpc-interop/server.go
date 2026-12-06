@@ -309,23 +309,34 @@ func (echoServer) Bidi(ctx context.Context, requests trevrpc.MessageStream[*inte
 	return &bidiEcho{requests: requests}, nil
 }
 
-// bidiEcho answers each request in order and ends when the requests end.
+// bidiEcho answers each request in order, with max(count, 1) echoes, and ends
+// when the requests end.
 type bidiEcho struct {
 	requests trevrpc.MessageStream[*interoppb.EchoRequest]
-	index    uint32
+	// index is the number of the request being answered, counting from 0.
+	index uint32
+	// current is the request being answered, and pending how many more echoes
+	// of it are to be sent.
+	current *interoppb.EchoRequest
+	pending uint32
 }
 
 func (s *bidiEcho) Recv() (*interoppb.EchoResponse, error) {
-	request, err := s.requests.Recv()
-	if err != nil {
-		return nil, err
+	if s.pending == 0 {
+		request, err := s.requests.Recv()
+		if err != nil {
+			return nil, err
+		}
+		if request.FailCode != 0 {
+			return nil, failure(request)
+		}
+		if s.current != nil {
+			s.index++
+		}
+		s.current, s.pending = request, max(request.Count, 1)
 	}
-	if request.FailCode != 0 {
-		return nil, failure(request)
-	}
-	response := &interoppb.EchoResponse{Message: request.Message, Index: s.index}
-	s.index++
-	return response, nil
+	s.pending--
+	return &interoppb.EchoResponse{Message: s.current.Message, Index: s.index}, nil
 }
 
 func (s *bidiEcho) Close() error { return s.requests.Close() }

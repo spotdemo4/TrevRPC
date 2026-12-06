@@ -218,7 +218,7 @@ func TestBenchScenariosReportTheContractFields(t *testing.T) {
 		{"quic", "quic", true},
 		{"tcp", "qmux", false},
 	} {
-		for _, scenario := range []string{"unary", "server-stream", "client-stream", "bidi", "unreliable-server-stream", "unreliable-client-stream", "paced", "unreliable-paced"} {
+		for _, scenario := range []string{"unary", "server-stream", "client-stream", "bidi", "unreliable-server-stream", "unreliable-client-stream", "paced", "unreliable-paced", "burst-stream"} {
 			// A metadata size of 0 sends no metadata; the others send one entry
 			// of that many bytes, the largest being the limit.
 			for _, metadataSize := range []int{0, 300, benchMaxMetadataSize} {
@@ -238,6 +238,7 @@ func TestBenchScenariosReportTheContractFields(t *testing.T) {
 						"--metadata-size", strconv.Itoa(metadataSize),
 						"--messages", strconv.Itoa(messages),
 						"--rate", "1000",
+						"--pause", "0.02",
 						"--concurrency", "2",
 						"--duration", "0.2",
 						"--warmup", "0.05",
@@ -678,7 +679,7 @@ func checkBenchLine(t *testing.T, output, scenario, transport string, size, meta
 	// their operation finishes.
 	slack := 0.0
 	switch scenario {
-	case "server-stream", "client-stream", "validation-client-stream", "unreliable-server-stream":
+	case "server-stream", "client-stream", "validation-client-stream", "unreliable-server-stream", "burst-stream":
 		slack = 2 * perOp
 	}
 	switch {
@@ -711,10 +712,22 @@ func checkBenchLine(t *testing.T, output, scenario, transport string, size, meta
 	if want := ops / 0.2; number("ops_per_sec") != want {
 		t.Errorf("ops_per_sec = %v, want %v", got["ops_per_sec"], want)
 	}
-	if want := msgs / 0.2; number("msgs_per_sec") != want {
+	// burst-stream counts only the time in bursts, which the run reports
+	// summed over its 2 workers, and with --pause 0.02 they spend most of the
+	// window idle.
+	window := 0.2
+	if scenario == "burst-stream" {
+		window = number("busy_s") / 2
+		if window <= 0 || window >= 0.2 || number("pause_s") != 0.02 {
+			t.Errorf("busy_s, pause_s = %v, %v, want each worker busy for part of the window, and 0.02", got["busy_s"], got["pause_s"])
+		}
+	} else if got["busy_s"] != nil || got["pause_s"] != nil {
+		t.Errorf("busy_s, pause_s = %v, %v, want none outside burst-stream", got["busy_s"], got["pause_s"])
+	}
+	if want := msgs / window; math.Abs(number("msgs_per_sec")-want) > want*1e-9 {
 		t.Errorf("msgs_per_sec = %v, want %v", got["msgs_per_sec"], want)
 	}
-	if want := msgs / 0.2 * float64(size); number("bytes_per_sec") != want {
+	if want := number("msgs_per_sec") * float64(size); number("bytes_per_sec") != want {
 		t.Errorf("bytes_per_sec = %v, want %v", got["bytes_per_sec"], want)
 	}
 	latency, ok := got["latency_us"].(map[string]any)
@@ -861,6 +874,11 @@ func TestBenchCommandLineErrors(t *testing.T) {
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "unary", "--payload", "bogus"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "unary", "--slow-us", "-1"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "unary", "--timeline-ms", "-1"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "burst-stream", "--pause", "-1"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "burst-stream", "--pause", "+Inf"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "burst-stream", "--pause", "1e10"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "burst-stream", "--pause", "86401"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "burst-stream", "--compression", "dictionary", "--dictionary", "d"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "unary", "--compression", "gzip"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "server-stream", "--compression", "stream"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "server-stream", "--compression", "dictionary", "--dictionary", "d"},
@@ -1406,6 +1424,108 @@ func TestOperationLoopCountsNoMessageOfAFailedOperation(t *testing.T) {
 
 	if w.errors != 1 || w.messages != 10 || !slices.Equal(w.latencies, []time.Duration{100 * time.Millisecond}) {
 		t.Errorf("errors, messages, latencies = %d, %d, %v, want 1, 10, [100ms]", w.errors, w.messages, w.latencies)
+	}
+}
+
+// fakeBurstBidi is a Bidi call that answers each request with its count
+// echoes, step apart on a fake clock, numbered by the requests of the call. A
+// call with fail set fails the burst of request number failRequest after its
+// first echo.
+type fakeBurstBidi struct {
+	trevrpc.BidirectionalStreamingCall[*interoppb.EchoRequest, *interoppb.EchoResponse]
+	clock       *fakeBenchClock
+	step        time.Duration
+	fail        bool
+	failRequest uint32
+	requests    uint32
+	pending     []*interoppb.EchoResponse
+	closed      bool
+}
+
+func (c *fakeBurstBidi) Send(request *interoppb.EchoRequest) error {
+	for range request.Count {
+		c.pending = append(c.pending, &interoppb.EchoResponse{Message: request.Message, Index: c.requests})
+	}
+	c.requests++
+	return nil
+}
+
+func (c *fakeBurstBidi) Recv() (*interoppb.EchoResponse, error) {
+	if len(c.pending) == 0 {
+		return nil, io.EOF
+	}
+	c.clock.at = c.clock.at.Add(c.step)
+	response := c.pending[0]
+	if c.fail && response.Index == c.failRequest && len(c.pending) < 4 {
+		return nil, errors.New("scripted failure")
+	}
+	c.pending = c.pending[1:]
+	return response, nil
+}
+
+func (c *fakeBurstBidi) CloseSend() error { return nil }
+
+func (c *fakeBurstBidi) Close() error {
+	c.closed = true
+	return nil
+}
+
+// TestBurstWorkloadCountsOnlyTheTimeInBursts runs bursts of 4 echoes 10 ms
+// apart with 100 ms pauses over the window [150 ms, 450 ms). The first burst,
+// at 0 to 40 ms, is before the window; the second, at 140 to 180 ms,
+// straddles its start; the third fails at 300 ms, in place of its second
+// echo, and after the backoff and the pause the fourth runs on a new stream at
+// 401 to 441 ms; the fifth would start after the window.
+func TestBurstWorkloadCountsOnlyTheTimeInBursts(t *testing.T) {
+	clock := newFakeBenchClock()
+	start, end := clock.in(150*time.Millisecond), clock.in(450*time.Millisecond)
+	var calls []*fakeBurstBidi
+	workload := &burstWorkload{
+		open: func(context.Context, ...trevrpc.CallOption) (trevrpc.BidirectionalStreamingCall[*interoppb.EchoRequest, *interoppb.EchoResponse], error) {
+			// The first stream fails its third burst.
+			call := &fakeBurstBidi{clock: clock, step: 10 * time.Millisecond, fail: len(calls) == 0, failRequest: 2}
+			calls = append(calls, call)
+			return call, nil
+		},
+		payload: newBenchPayload("repeat", 64, 0),
+		count:   4,
+		pause:   100 * time.Millisecond,
+		now:     clock.now,
+		sleep: func(_ context.Context, until time.Time) error {
+			clock.at = until
+			return nil
+		},
+	}
+	workers := make([]benchWorker, 1)
+	w := &workers[0]
+	w.timeline = newBenchTimeline(start, end, 100*time.Millisecond)
+	workload.work(t.Context(), w, start, end)
+
+	if len(calls) != 2 || !calls[0].closed || !calls[1].closed {
+		t.Fatalf("opened %d streams, want 2, each closed", len(calls))
+	}
+	echoes := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 30 * time.Millisecond, 40 * time.Millisecond}
+	if want := slices.Concat(echoes, echoes); !slices.Equal(w.latencies, want) {
+		t.Errorf("latencies = %v, want %v", w.latencies, want)
+	}
+	if w.operations != 2 || w.errors != 1 || w.messages != 8 || w.busy != 70*time.Millisecond {
+		t.Errorf("operations, errors, messages, busy = %d, %d, %d, %v, want 2, 1, 8, 70ms", w.operations, w.errors, w.messages, w.busy)
+	}
+	// Every echo but the failed burst's counts as delivered, in the window or
+	// not, and the timeline counts those of the window by their arrival.
+	if want := []uint64{4, 0, 4}; w.delivered.Load() != 13 || !slices.Equal(w.timeline.msgs, want) {
+		t.Errorf("delivered, timeline = %d, %v, want 13, %v", w.delivered.Load(), w.timeline.msgs, want)
+	}
+
+	result, err := summarize(benchConfig{scenario: "burst-stream", size: 64, concurrency: 1, pause: 0.1}, trevrpc.TransportQUIC, end.Sub(start), workers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Ops != 2 || result.Msgs != 8 || math.Abs(result.MsgsPerSec-8/0.07) > 1e-9 || math.Abs(result.OpsPerSec-2/0.3) > 1e-9 {
+		t.Errorf("ops, msgs, msgs/s, ops/s = %d, %d, %g, %g, want 2, 8, %g, %g", result.Ops, result.Msgs, result.MsgsPerSec, result.OpsPerSec, 8/0.07, 2/0.3)
+	}
+	if result.PauseS == nil || *result.PauseS != 0.1 || result.BusyS == nil || math.Abs(*result.BusyS-0.07) > 1e-9 {
+		t.Errorf("pause_s, busy_s = %v, %v, want 0.1, 0.07", result.PauseS, result.BusyS)
 	}
 }
 

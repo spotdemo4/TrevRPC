@@ -32,7 +32,8 @@ class EchoRequest(Message[_EchoRequestFields]):
             string message = 1;
             ```
         count:
-            ServerStream: number of responses to send.
+            ServerStream: number of responses to send. Bidi: number of responses to
+            send for this request, where 0 sends one.
 
             ```proto
             uint32 count = 2;

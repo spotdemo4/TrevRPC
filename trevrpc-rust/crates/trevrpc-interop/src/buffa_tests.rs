@@ -86,9 +86,17 @@ impl pb::Echo for BuffaEcho {
         _context: RequestContext,
         requests: BoxStream<pb::EchoRequest>,
     ) -> Result<BoxStream<pb::EchoResponse>, Status> {
-        Ok(Box::pin(
-            requests.map(|request| request.map(|request| echo(&request, 0))),
-        ))
+        Ok(Box::pin(requests.enumerate().flat_map(
+            |(index, request)| {
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                futures_util::stream::iter(match request {
+                    Ok(request) => (0..request.count.max(1))
+                        .map(|_| Ok(echo(&request, index)))
+                        .collect(),
+                    Err(error) => vec![Err(error)],
+                })
+            },
+        )))
     }
 }
 
@@ -162,9 +170,17 @@ impl pb::views::Echo for ViewEcho {
         _context: RequestContext,
         requests: BoxStream<BuffaViewHandle<pb::EchoRequest>>,
     ) -> Result<BoxStream<pb::EchoResponse>, Status> {
-        Ok(Box::pin(requests.map(|request| {
-            request.map(|request| echo_view(&request, 0))
-        })))
+        Ok(Box::pin(requests.enumerate().flat_map(
+            |(index, request)| {
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                futures_util::stream::iter(match request {
+                    Ok(request) => (0..request.count().max(1))
+                        .map(|_| Ok(echo_view(&request, index)))
+                        .collect(),
+                    Err(error) => vec![Err(error)],
+                })
+            },
+        )))
     }
 }
 
@@ -226,6 +242,12 @@ async fn buffa_client_calls(channel: Channel) {
         chat.send(buffa_request(part, 0)).await.unwrap();
         let reply = chat.recv().await.unwrap().expect("one reply per request");
         assert_eq!(reply.message, part);
+    }
+    // A request that asks for three echoes gets them all, numbered as the request is.
+    chat.send(buffa_request("z", 3)).await.unwrap();
+    for _ in 0..3 {
+        let reply = chat.recv().await.unwrap().expect("three replies");
+        assert_eq!((reply.message.as_str(), reply.index), ("z", 2));
     }
     chat.close_send().unwrap();
     assert!(chat.recv().await.unwrap().is_none());
@@ -354,6 +376,12 @@ async fn view_client_calls(channel: Channel) {
         chat.send(buffa_request(part, 0)).await.unwrap();
         let reply = chat.recv().await.unwrap().expect("one reply per request");
         assert_eq!(reply.message(), part);
+    }
+    // A request that asks for three echoes gets them all, numbered as the request is.
+    chat.send(buffa_request("z", 3)).await.unwrap();
+    for _ in 0..3 {
+        let reply = chat.recv().await.unwrap().expect("three replies");
+        assert_eq!((reply.message(), reply.index()), ("z", 2));
     }
     chat.close_send().unwrap();
     assert!(chat.recv().await.unwrap().is_none());

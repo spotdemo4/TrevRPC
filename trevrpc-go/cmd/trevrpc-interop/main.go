@@ -12,10 +12,11 @@
 //	                       --scenario unary|server-stream|client-stream|bidi|
 //	                                  unreliable-server-stream|unreliable-client-stream|
 //	                                  paced|unreliable-paced|paced-bulk|paced-background|
-//	                                  validation-unary|validation-client-stream|
+//	                                  burst-stream|validation-unary|validation-client-stream|
 //	                                  live|live-droppable
 //	                       [--size 64] [--concurrency 1] [--duration 5] [--warmup 1]
-//	                       [--messages 100] [--rate 100] [--payload repeat|records]
+//	                       [--messages 100] [--rate 100] [--pause 1]
+//	                       [--payload repeat|records]
 //	                       [--compression none|dictionary|stream|stream-dictionary]
 //	                       [--dictionary file]
 //

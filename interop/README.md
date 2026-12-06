@@ -119,7 +119,7 @@ Servers implement it exactly as follows.
 | `Unary`        | If `fail_code != 0`, fail with status `fail_code` / `fail_message`. Otherwise respond `{message: request.message + suffix, index: 0}`, where `suffix` is the UTF-8 value of request metadata key `interop-suffix`, or empty. |
 | `ClientStream` | Read requests until EOF. If a request has `fail_code != 0`, fail immediately with that status. At EOF respond `{message: concatenation of every request.message, index: number of requests}`.                                |
 | `ServerStream` | Send `count` responses `{message: request.message, index: i}` for `i` in `0..count`. Then end with status `fail_code` / `fail_message` if `fail_code != 0`, otherwise `OK`.                                                  |
-| `Bidi`         | For the `i`-th request: if `fail_code != 0`, end with that status; otherwise send `{message: request.message, index: i}`. End with `OK` at request EOF.                                                                      |
+| `Bidi`         | For the `i`-th request: if `fail_code != 0`, end with that status; otherwise send `max(count, 1)` responses `{message: request.message, index: i}`. End with `OK` at request EOF.                                            |
 
 Every failure of `Echo` with `fail_code` 8 (`RESOURCE_EXHAUSTED`) also carries a
 [`google.rpc.RetryInfo`](../wiki/Operations-Limits-and-Security.md#rate-limiting) status detail

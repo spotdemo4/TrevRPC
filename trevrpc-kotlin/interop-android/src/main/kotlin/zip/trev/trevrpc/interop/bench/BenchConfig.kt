@@ -1,7 +1,7 @@
 package zip.trev.trevrpc.interop.bench
 
 /** The scenarios the Android client runs; see bench/README.md. */
-val BENCH_SCENARIOS = listOf("unary", "server-stream", "client-stream", "bidi", "paced")
+val BENCH_SCENARIOS = listOf("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream")
 
 /** The transports, as the result's `transport` names them: Cronet over HTTP/3, or HTTP/2 with QUIC off. */
 val BENCH_TRANSPORTS = listOf("http3", "http2")
@@ -9,7 +9,7 @@ val BENCH_TRANSPORTS = listOf("http3", "http2")
 /**
  * One benchmark cell, from the instrumentation arguments the host's `trevrpc-bench-android` passes
  * (`am instrument -e NAME VALUE`), named as the client contract's flags are without their dashes:
- * `scenario`, `transport`, `size`, `concurrency`, `messages`, `rate`, `duration`, `warmup`,
+ * `scenario`, `transport`, `size`, `concurrency`, `messages`, `rate`, `pause`, `duration`, `warmup`,
  * `metadata-size`, `metadata-scope`, `slow-us` and `timeline-ms`.
  */
 data class BenchConfig(
@@ -20,6 +20,8 @@ data class BenchConfig(
     val messages: Int = 100,
     /** Messages per second each paced worker sends. */
     val rate: Double = 100.0,
+    /** Seconds each burst-stream worker leaves its stream idle between bursts. */
+    val pauseSeconds: Double = 1.0,
     val durationSeconds: Double = 5.0,
     val warmupSeconds: Double = 1.0,
     val metadataSize: Int = 0,
@@ -37,6 +39,7 @@ data class BenchConfig(
         require(concurrency >= 1) { "concurrency must be at least 1" }
         require(messages >= 1) { "messages must be at least 1" }
         require(rate > 0 && rate.isFinite()) { "rate must be positive" }
+        require(pauseSeconds in 0.0..MAX_PAUSE_SECONDS) { "pause must be between 0 and $MAX_PAUSE_SECONDS" }
         require(durationSeconds > 0 && durationSeconds.isFinite()) { "duration must be positive" }
         require(warmupSeconds >= 0 && warmupSeconds.isFinite()) { "warmup must not be negative" }
         require(metadataSize in 0..MAX_METADATA_SIZE) { "metadata-size must be between 0 and $MAX_METADATA_SIZE" }
@@ -48,9 +51,15 @@ data class BenchConfig(
     val paced: Boolean
         get() = scenario == "paced"
 
+    val burst: Boolean
+        get() = scenario == "burst-stream"
+
     companion object {
         /** The largest metadata value TrevRPC allows, the most `metadata-size` may be. */
         const val MAX_METADATA_SIZE = 8 * 1024
+
+        /** The longest `pause`: a day, far longer than any window, so its nanoseconds stay well inside a Long. */
+        const val MAX_PAUSE_SECONDS = 86_400.0
 
         /** The cell the arguments describe; [argument] returns an argument's value, or null for its default. */
         fun parse(argument: (String) -> String?): BenchConfig {
@@ -66,6 +75,7 @@ data class BenchConfig(
                 concurrency = value("concurrency", String::toIntOrNull) ?: defaults.concurrency,
                 messages = value("messages", String::toIntOrNull) ?: defaults.messages,
                 rate = value("rate", String::toDoubleOrNull) ?: defaults.rate,
+                pauseSeconds = value("pause", String::toDoubleOrNull) ?: defaults.pauseSeconds,
                 durationSeconds = value("duration", String::toDoubleOrNull) ?: defaults.durationSeconds,
                 warmupSeconds = value("warmup", String::toDoubleOrNull) ?: defaults.warmupSeconds,
                 metadataSize = value("metadata-size", String::toIntOrNull) ?: defaults.metadataSize,

@@ -1,9 +1,17 @@
 // The browser lanes of the load benchmark (bench/README.md), and the scenarios each runs. The
-// TrevRPC lanes run the Echo scenarios and the live ones; connect-web, gRPC-Web and plain JSON reach their server
-// through fetch, which cannot stream a request, so they run the unary and server-streaming ones.
+// TrevRPC lanes run the Echo scenarios, the burst one and the live ones; connect-web, gRPC-Web and
+// plain JSON reach their server through fetch, which cannot stream a request, so they run the unary
+// and server-streaming ones.
 const EchoScenarios = Object.freeze(["unary", "server-stream", "client-stream", "bidi"]);
 /** The live scenarios, which call LiveBench: one call for the whole run (bench/README.md). */
 export const LiveScenarios = Object.freeze(["live", "live-droppable"]);
+/**
+ * The burst scenarios, which keep one Echo.Bidi stream open and leave it idle for --pause between
+ * bursts (bench/README.md).
+ */
+export const BurstScenarios = Object.freeze(["burst-stream"]);
+/** What the TrevRPC lanes run, without compression. */
+const TrevRpcScenarios = Object.freeze([...EchoScenarios, ...BurstScenarios, ...LiveScenarios]);
 const FetchScenarios = Object.freeze(["unary", "server-stream"]);
 const CompressedScenarios = Object.freeze(["unary", "client-stream", "bidi"]);
 
@@ -12,8 +20,8 @@ const CompressedScenarios = Object.freeze(["unary", "client-stream", "bidi"]);
  * protocol (Connect, gRPC-Web, or JSON with no RPC protocol) and HTTP version it calls with.
  */
 export const BenchLanes = Object.freeze({
-  webtransport: { scenarios: [...EchoScenarios, ...LiveScenarios], transport: "webtransport" },
-  websocket: { scenarios: [...EchoScenarios, ...LiveScenarios], transport: "websocket" },
+  webtransport: { scenarios: TrevRpcScenarios, transport: "webtransport" },
+  websocket: { scenarios: TrevRpcScenarios, transport: "websocket" },
   "connect-web": { scenarios: FetchScenarios, protocol: "connect", http: "h2" },
   "connect-web-h3": { scenarios: FetchScenarios, protocol: "connect", http: "h3" },
   "grpc-web": { scenarios: FetchScenarios, protocol: "grpc-web", http: "h2" },
@@ -30,7 +38,7 @@ export const Payloads = Object.freeze(["repeat", "records"]);
  * than none run the scenarios in which every message differs.
  */
 export const Compressions = Object.freeze({
-  none: { scenarios: [...EchoScenarios, ...LiveScenarios] },
+  none: { scenarios: TrevRpcScenarios },
   dictionary: { scenarios: CompressedScenarios, dictionary: true },
   stream: { scenarios: CompressedScenarios, stream: true },
   "stream-dictionary": { scenarios: CompressedScenarios, dictionary: true, stream: true },

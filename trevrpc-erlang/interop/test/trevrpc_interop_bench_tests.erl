@@ -18,12 +18,14 @@
     "unreliable-paced",
     "paced-bulk",
     "paced-background",
+    "burst-stream",
     "live",
     "live-droppable"
 ]).
 -define(CONCURRENCY, 2).
 -define(RATE, 200).
 -define(DURATION, 0.5).
+-define(PAUSE, 0.02).
 -define(WARMUP, 0.1).
 %% How many times measured/1 runs a bench that completes no operation in its
 %% window, in all: 1 + RETRIES in bench/run.py. Keep RETRIES in step with
@@ -48,6 +50,8 @@ bench_test_() ->
                 {"the validation scenarios, with each rule set",
                     {timeout, 60, fun() -> validation(Env) end}},
                 {"what the runtime cannot do is a usage error", fun() -> refusals(Env) end},
+                {"Echo.Bidi answers a request with max(count, 1) echoes of its number",
+                    {timeout, 60, fun() -> bidi_counts(Env) end}},
                 {"the slow count and the timeline are absent unless asked for",
                     {timeout, 60, fun() -> extras_off(Env) end}},
                 {"slow counts the operations and messages over the limit",
@@ -85,6 +89,7 @@ setup() ->
         "concurrency" => integer_to_list(?CONCURRENCY),
         "messages" => "5",
         "rate" => integer_to_list(?RATE),
+        "pause" => float_to_list(?PAUSE, [short]),
         "duration" => float_to_list(?DURATION, [short]),
         "warmup" => float_to_list(?WARMUP, [short])
     },
@@ -216,8 +221,11 @@ scenario(#{flags := Flags}, Transport, Scenario) ->
         "paced" ++ _ -> paced(Result);
         "unreliable-paced" -> paced(Result);
         "live" ++ _ -> live(Result);
+        "burst-stream" -> burst(Result);
         _ -> ?assertEqual(0, Lost)
     end,
+    ?assertEqual(Scenario =:= "burst-stream", is_map_key(pause_s, Result)),
+    ?assertEqual(Scenario =:= "burst-stream", is_map_key(busy_s, Result)),
     %% A run whose bulk call never moved would pass for paced.
     case lists:member(Scenario, ["paced-bulk", "paced-background"]) of
         true -> ?assert(maps:get(bulk_msgs, Result) > 0);
@@ -233,6 +241,27 @@ paced(#{msgs := Messages, lost := Lost, rate := Rate}) ->
     Scheduled = Messages + Lost,
     ?assert(Scheduled >= ?CONCURRENCY * (PerWorker - 1)),
     ?assert(Scheduled =< ?CONCURRENCY * (PerWorker + 1)).
+
+%% A burst worker sends a burst of 5 echoes every PAUSE seconds, and only the
+%% time it spends in bursts counts towards msgs_per_sec, which the result
+%% reports as msgs over each worker's mean busy time. A burst takes far less
+%% than the window, so the workers are busy for part of it.
+burst(#{ops := Ops, msgs := Messages, lost := Lost} = Result) ->
+    #{msgs_per_sec := PerSec, pause_s := Pause, busy_s := Busy, latency_us := Latency} = Result,
+    ?assertEqual(0, Lost),
+    ?assertEqual(?PAUSE, Pause),
+    ?assert(Busy > 0),
+    ?assert(Busy < ?CONCURRENCY * ?DURATION),
+    ?assert(abs(PerSec - Messages / (Busy / ?CONCURRENCY)) =< PerSec * 1.0e-9),
+    ?assertEqual(Ops / ?DURATION, maps:get(ops_per_sec, Result)),
+    %% Each worker has about DURATION / PAUSE bursts in the window, at most,
+    %% and each carries 5 echoes, of which those of the burst straddling the
+    %% window's start are not in it, and those of the one straddling its end
+    %% are.
+    ?assert(Ops =< ?CONCURRENCY * (round(?DURATION / ?PAUSE) + 1)),
+    ?assert(Messages =< 5 * (Ops + ?CONCURRENCY)),
+    ?assert(Messages >= 5 * (Ops - ?CONCURRENCY)),
+    ?assert(maps:get(p50, Latency) > 0).
 
 %% A live worker's frames are its operations, and the result has no wire
 %% bytes. Its messages arrived inside the window and its lost frames were due
@@ -323,11 +352,48 @@ refusals(#{flags := Flags}) ->
     Refused(#{"scenario" => "server-stream", "compression" => "stream"}),
     Refused(#{"scenario" => "unary", "compression" => "dictionary"}),
     Refused(#{"scenario" => "nope"}),
+    %% burst-stream runs without compression only, and its pause must be a
+    %% number from 0 to a day.
+    Refused(#{"scenario" => "burst-stream", "pause" => "-1"}),
+    Refused(#{"scenario" => "burst-stream", "pause" => "-0.5"}),
+    Refused(#{"scenario" => "burst-stream", "pause" => "soon"}),
+    Refused(#{"scenario" => "burst-stream", "pause" => "inf"}),
+    Refused(#{"scenario" => "burst-stream", "pause" => "86400.5"}),
+    Refused(#{"scenario" => "burst-stream", "compression" => "stream"}),
+    Refused(#{"scenario" => "burst-stream", "compression" => "dictionary", "dictionary" => "d"}),
     %% The live scenarios run the repeat payload without compression only,
     %% and their frames are at most 4 MiB.
     Refused(#{"scenario" => "live", "payload" => "records"}),
     Refused(#{"scenario" => "live-droppable", "compression" => "stream"}),
     Refused(#{"scenario" => "live", "size" => "4194305"}).
+
+%% Echo.Bidi and CompressedEcho.Bidi send max(count, 1) echoes of a request,
+%% each numbered by the request, however many came before.
+bidi_counts(#{flags := Flags}) ->
+    {ok, Channel} = trevrpc_interop_client:connect(Flags, quic, #{}),
+    try
+        [
+            begin
+                {ok, Call} = Service:bidi(Channel, #{}),
+                Ask = fun(Message, Count, Echoes) ->
+                    ok = trevrpc_client:send(Call, #{message => Message, count => Count}),
+                    [
+                        {ok, #{message := Message, index := Echoes}} = trevrpc_client:recv(Call)
+                     || _ <- lists:seq(1, max(Count, 1))
+                    ]
+                end,
+                Ask(<<"a">>, 3, 0),
+                Ask(<<"b">>, 0, 1),
+                Ask(<<"c">>, 1, 2),
+                Ask(<<"d">>, 2, 3),
+                ok = trevrpc_client:close_send(Call),
+                ?assertMatch({eof, _}, trevrpc_client:recv(Call))
+            end
+         || Service <- [trevrpc_interop_v1_echo, trevrpc_interop_v1_compressed_echo]
+        ]
+    after
+        trevrpc_channel:close(Channel)
+    end.
 
 %% Without --slow-us and --timeline-ms the result has neither field.
 extras_off(#{flags := Flags}) ->
@@ -816,4 +882,133 @@ live_summary_test() ->
     ?assertMatch(
         {error, {unmeasured, _}},
         trevrpc_interop_bench:summarize(Config, window(0, 1000), quic, [#tally{}])
+    ).
+
+%% A burst-stream worker over the window [150, 450) ms, with bursts of 4
+%% echoes 10 ms apart and pauses of 100 ms. The first burst, at 0 to 40 ms, is
+%% before the window; the second, at 140 to 180 ms, straddles its start; the
+%% third fails after its first echo, 300 ms in, and after the 1 ms backoff and
+%% the pause the fourth runs on a new stream, at 401 to 441 ms; the fifth
+%% would begin after the window. A failed burst is not busy and moves no
+%% message.
+burst_loop_counts_only_the_time_in_bursts_test() ->
+    Window = window(150, 450),
+    Tally = bursts(window(150, 450), 100),
+    %% Two bursts count, with the latencies of their 4 echoes each.
+    Echoes = [10 * ?MS, 20 * ?MS, 30 * ?MS, 40 * ?MS],
+    ?assertEqual(lists:sort(Echoes ++ Echoes), lists:sort(Tally#tally.latencies)),
+    ?assertEqual(2, Tally#tally.operations),
+    ?assertEqual(1, Tally#tally.errors),
+    ?assertEqual(#{<<"scripted">> => 1}, Tally#tally.failures),
+    ?assertEqual(8, Tally#tally.messages),
+    ?assertEqual(70 * ?MS, Tally#tally.busy),
+    ?assertEqual(#{0 => 4, 2 => 4}, Tally#tally.timeline),
+    ?assertEqual([1, 2], lists:sort(get(closed))),
+    ?assertEqual(2, get(streams)),
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "burst-stream", "duration" => "0.3", "pause" => "0.1", "size" => "64"
+    }),
+    {ok, Result} = trevrpc_interop_bench:summarize(Config, Window, quic, [Tally]),
+    ?assertMatch(
+        #{ops := 2, msgs := 8, errors := 1, pause_s := 0.1, scenario := <<"burst-stream">>},
+        Result
+    ),
+    ?assertEqual(2 / 0.3, maps:get(ops_per_sec, Result)),
+    ?assert(abs(maps:get(busy_s, Result) - 0.07) < 1.0e-9),
+    ?assert(abs(maps:get(msgs_per_sec, Result) - 8 / 0.07) < 1.0e-6),
+    ?assert(abs(maps:get(bytes_per_sec, Result) - 8 / 0.07 * 64) < 1.0e-4),
+    %% One latency per echo: the 8 of 10, 20, 30 and 40 ms, twice.
+    ?assertEqual(20000.0, maps:get(p50, maps:get(latency_us, Result))),
+    ?assertNot(is_map_key(rate, Result)).
+
+%% With more workers, msgs_per_sec is the messages over each worker's mean
+%% busy time: 3 workers that were busy for 70 ms each, and carried 8 messages
+%% each, deliver 24 messages in 70 ms each.
+burst_summary_uses_the_mean_busy_time_test() ->
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "burst-stream",
+        "duration" => "0.3",
+        "concurrency" => "3",
+        "pause" => "0",
+        "size" => "10"
+    }),
+    Worker = #tally{operations = 2, messages = 8, busy = 70 * ?MS, latencies = [1000, 2000]},
+    {ok, Result} = trevrpc_interop_bench:summarize(Config, window(0, 300), quic, [
+        Worker, Worker, Worker
+    ]),
+    ?assertMatch(#{ops := 6, msgs := 24, pause_s := +0.0}, Result),
+    ?assert(abs(maps:get(busy_s, Result) - 0.21) < 1.0e-9),
+    ?assert(abs(maps:get(msgs_per_sec, Result) - 24 / 0.07) < 1.0e-6).
+
+%% A worker that was never busy, which only had failed bursts, reports no
+%% messages per second, not a division by zero.
+burst_summary_without_busy_time_has_no_rate_test() ->
+    Config = trevrpc_interop_bench:config(#{"scenario" => "burst-stream"}),
+    {ok, Result} = trevrpc_interop_bench:summarize(
+        Config, window(0, 1000), quic, [#tally{messages = 3, latencies = [1000]}]
+    ),
+    ?assertMatch(#{msgs := 3, msgs_per_sec := +0.0, bytes_per_sec := +0.0, busy_s := +0.0}, Result).
+
+%% With a pause of 0 a worker bursts back to back, and a pause that would
+%% outlast the window ends with it: this one sleeps to 250 ms, not 1 s.
+burst_pause_ends_with_the_window_test() ->
+    Tally = bursts(window(0, 250), 1000),
+    ?assertEqual(1, Tally#tally.operations),
+    ?assertEqual(40 * ?MS, Tally#tally.busy),
+    ?assertEqual(250 * ?MS, get(fake_now)),
+    ?assertEqual([1], get(closed)),
+    Back = bursts(window(0, 100), 0),
+    ?assertEqual(2, Back#tally.operations),
+    ?assertEqual(80 * ?MS, Back#tally.busy).
+
+%% Runs burst_loop on the fake clock, with a pause of `PauseMs`: each burst
+%% takes 4 echoes 10 ms apart, and the first stream fails the burst numbered 2
+%% after its second echo. Which streams opened and which were closed are in
+%% the process dictionary.
+bursts(Window, PauseMs) ->
+    put(streams, 0),
+    put(closed, []),
+    Open = fun
+        (#{call := undefined} = State) ->
+            Stream = get(streams) + 1,
+            put(streams, Stream),
+            {ok, State#{call := Stream, sent := 0}};
+        (State) ->
+            {ok, State}
+    end,
+    Burst = fun(#{call := Stream, sent := Sent} = State) ->
+        Failing = Stream =:= 1 andalso Sent =:= 2,
+        Moments = [
+            begin
+                advance(10 * ?MS),
+                get(fake_now)
+            end
+         || _ <- lists:seq(
+                1,
+                case Failing of
+                    true -> 2;
+                    false -> 4
+                end
+            )
+        ],
+        case Failing of
+            true ->
+                put(closed, [Stream | get(closed)]),
+                {error, <<"scripted">>, State#{call := undefined}};
+            false ->
+                {ok, Moments, State#{sent := Sent + 1}}
+        end
+    end,
+    Close = fun
+        (#{call := undefined}) -> ok;
+        (#{call := Stream}) -> put(closed, [Stream | get(closed)])
+    end,
+    trevrpc_interop_bench:burst_loop(
+        #{open => Open, burst => Burst, close => Close},
+        PauseMs * ?MS,
+        #{call => undefined, sent => 0},
+        Window,
+        #tally{},
+        fake_clock(),
+        true
     ).

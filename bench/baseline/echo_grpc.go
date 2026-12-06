@@ -148,9 +148,12 @@ func (echoServer) Bidi(stream grpc.BidiStreamingServer[echopb.EchoRequest, echop
 		if req.GetFailCode() != 0 {
 			return failure(req)
 		}
+		// Each request asks for max(count, 1) echoes.
 		resp.Message, resp.Index = req.GetMessage(), i
-		if err := stream.Send(resp); err != nil {
-			return err
+		for range max(req.GetCount(), 1) {
+			if err := stream.Send(resp); err != nil {
+				return err
+			}
 		}
 	}
 }

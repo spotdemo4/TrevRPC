@@ -4,7 +4,10 @@
 %% What one worker measured: latencies in nanoseconds, its failed operations
 %% and how many failed with each reason, how many latencies exceed
 %% --slow-us, and the messages delivered in each bucket of the timeline, by
-%% the bucket's index (empty buckets are absent).
+%% the bucket's index (empty buckets are absent). A burst-stream worker also
+%% counts its bursts that finished inside the window, whose latencies are one
+%% per echo, and `busy`, the nanoseconds its successful bursts spent inside
+%% it.
 -record(tally, {
     latencies = [] :: [non_neg_integer()],
     messages = 0 :: non_neg_integer(),
@@ -12,7 +15,9 @@
     errors = 0 :: non_neg_integer(),
     failures = #{} :: #{binary() => pos_integer()},
     slow = 0 :: non_neg_integer(),
-    timeline = #{} :: #{non_neg_integer() => pos_integer()}
+    timeline = #{} :: #{non_neg_integer() => pos_integer()},
+    operations = 0 :: non_neg_integer(),
+    busy = 0 :: non_neg_integer()
 }).
 
 %% The window every worker measures, in erlang:monotonic_time(nanosecond)

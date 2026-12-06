@@ -555,6 +555,51 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual("go-quic-to-go-validation-client-stream-standard-64-md0-c1", cells[0][0])
         self.assertEqual(["--validation", "standard"], cast(list[str], cells[0][-1])[-2:])
 
+    def test_burst_cells_pass_the_pause_and_run_on_trevrpc_only(self) -> None:
+        self.assertIn("burst-stream", run.SCENARIOS)
+        matrix = run.Matrix(["unary", "burst-stream"], [64], [0], [1], 1, 0.5, 100, pause=0.25)
+        runner = run.Runner(matrix, Path("/"))
+        cells: list[tuple[object, ...]] = []
+
+        def run_one(*cell: object) -> None:
+            cells.append(cell)
+
+        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_matrix("go", "go", ["go"], "tcp", [], "delay 10ms")
+        runner.run_matrix("chromium", "go", run.BROWSER_COMMAND, "websocket", [], None)
+
+        self.assertEqual(
+            ["go-tcp-to-go-unary-64-md0-c1-delay_10ms",
+             "go-tcp-to-go-burst-stream-64-md0-c1-delay_10ms",
+             "chromium-websocket-to-go-unary-64-md0-c1",
+             "chromium-websocket-to-go-burst-stream-64-md0-c1"],
+            [cell[0] for cell in cells],
+        )  # fmt: skip
+        commands = [cast(list[str], cell[-1]) for cell in cells]
+        for command in commands[::2]:
+            self.assertNotIn("--pause", command)
+        for command in commands[1::2]:
+            self.assertEqual(["--pause", "0.25"], command[command.index("--pause") :][:2])
+            self.assertEqual(["--messages", "100"], command[command.index("--messages") :][:2])
+            # A burst takes as long as its messages need, so no late count.
+            self.assertNotIn("--slow-us", command)
+        # The baselines have no burst client, and fetch cannot stream a request.
+        self.assertEqual(1, len(matrix.cells("grpc", "grpc", "grpc", None)))
+        self.assertEqual(1, len(matrix.cells("chromium", "connect", "connect-web", None)))
+
+    def test_pause_defaults_to_a_second_and_must_not_be_negative(self) -> None:
+        self.assertEqual(1.0, run.build_matrix(run.parse_args(["--baseline", "b"])).pause)
+        args = run.parse_args(["--baseline", "b", "--pause", "0"])
+        self.assertEqual(0.0, run.build_matrix(args).pause)
+        self.assertEqual(86400.0, run.parse_args(["--baseline", "b", "--pause", "86400"]).pause)
+        for pause in ("-1", "inf", "soon", "86400.5"):
+            with (
+                self.subTest(pause=pause),
+                self.assertRaises(SystemExit),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                _ = run.parse_args(["--baseline", "b", "--pause", pause])
+
     def test_rates_must_be_positive(self) -> None:
         for rates in ("0", "10,-1", "fast"):
             with (

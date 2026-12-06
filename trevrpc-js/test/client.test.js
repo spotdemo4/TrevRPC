@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { CompressedEcho } from "../build/interop/gen/compressed_pb.js";
 import { Echo, EchoRequestSchema, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
 import { createClient } from "../src/client.js";
 import { encodeMessage } from "../src/compression.js";
@@ -1181,6 +1182,46 @@ test("bidirectional streaming interleaves sends and receives", async () => {
   assert.equal((await call.status).code, Code.Ok);
   assert.equal(await call.recv(), undefined);
   await transport.settled();
+});
+
+test("Echo.Bidi answers a request with max(count, 1) echoes, numbered by the request", async () => {
+  const { echo, transport } = setup(echoHandler);
+  const call = await echo.bidi();
+  await call.send({ message: "a", count: 3 });
+  await call.send({ message: "b" });
+  await call.send({ message: "c", count: 2 });
+  await call.closeSend();
+  const echoes = [];
+  for (let response; (response = await call.recv()) !== undefined;) {
+    echoes.push([response.message, response.index]);
+  }
+  assert.deepEqual(echoes, [
+    ["a", 0],
+    ["a", 0],
+    ["a", 0],
+    ["b", 1],
+    ["c", 2],
+    ["c", 2],
+  ]);
+  assert.equal((await call.status).code, Code.Ok);
+  await transport.settled();
+});
+
+test("CompressedEcho.Bidi answers like Echo.Bidi, with max(count, 1) echoes per request", async () => {
+  const call = await createClient(CompressedEcho, fakeTransport(echoHandler)).bidi();
+  await call.send({ message: "a", count: 2 });
+  await call.send({ message: "b" });
+  await call.closeSend();
+  const echoes = [];
+  for (let response; (response = await call.recv()) !== undefined;) {
+    echoes.push([response.message, response.index]);
+  }
+  assert.deepEqual(echoes, [
+    ["a", 0],
+    ["a", 0],
+    ["b", 1],
+  ]);
+  assert.equal((await call.status).code, Code.Ok);
 });
 
 test("bidirectional streaming reports a server error raised mid-conversation", async () => {

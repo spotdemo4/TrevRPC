@@ -57,7 +57,7 @@ class Table:
 
 # The scenarios the Android client runs (trevrpc-kotlin/interop-android/bench.py): Cronet has no
 # datagrams, so unreliable-paced would be paced again.
-ANDROID_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced")
+ANDROID_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream")
 
 
 def refused(cell: Cell) -> bool:

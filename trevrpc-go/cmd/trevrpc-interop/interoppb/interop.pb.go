@@ -24,7 +24,8 @@ const (
 type EchoRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Message string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
-	// ServerStream: number of responses to send.
+	// ServerStream: number of responses to send. Bidi: number of responses to
+	// send for this request, where 0 sends one.
 	Count uint32 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
 	// Non-zero: terminate the call with this status code.
 	FailCode    uint32 `protobuf:"varint,3,opt,name=fail_code,json=failCode,proto3" json:"fail_code,omitempty"`

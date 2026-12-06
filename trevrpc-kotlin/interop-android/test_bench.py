@@ -81,7 +81,27 @@ class CellTest(unittest.TestCase):
         self.assertEqual("3", pairs["warmup"])
         self.assertEqual("5", pairs["duration"])
         self.assertEqual("68000", pairs["slow-us"])
+        self.assertEqual("1.0", pairs["pause"])
         self.assertEqual(3 + 5 + bench.INSTRUMENTATION_SLACK, cell.timeout)
+
+    def test_burst_stream_passes_its_pause_and_messages(self) -> None:
+        args = bench.parse_args(
+            bench_args("--scenario", "burst-stream", "--pause", "0.25", "--messages", "8")
+        )
+
+        arguments = bench.cell(args).arguments()
+        pairs = dict(zip(arguments[1::3], arguments[2::3], strict=True))
+
+        self.assertEqual("burst-stream", pairs["scenario"])
+        self.assertEqual("0.25", pairs["pause"])
+        self.assertEqual("8", pairs["messages"])
+
+    def test_a_pause_of_zero_is_allowed(self) -> None:
+        args = bench.parse_args(bench_args("--scenario", "burst-stream", "--pause", "0"))
+
+        arguments = bench.cell(args).arguments()
+
+        self.assertEqual("0.0", arguments[arguments.index("pause") + 1])
 
     def test_tcp_calls_over_http2_at_the_tcp_address(self) -> None:
         args = bench.parse_args(
@@ -109,6 +129,10 @@ class CellTest(unittest.TestCase):
             ["--server-name", "other.example.com"],
             ["--metadata-size", "8193"],
             ["--duration", "0"],
+            ["--scenario", "burst-stream", "--pause", "-1"],
+            ["--scenario", "burst-stream", "--pause", "inf"],
+            ["--scenario", "burst-stream", "--pause", "nan"],
+            ["--scenario", "burst-stream", "--pause", "86401"],
         ):
             with self.subTest(extra=extra), self.assertRaises(bench.Refused):
                 _ = bench.cell(bench.parse_args(bench_args(*extra)))

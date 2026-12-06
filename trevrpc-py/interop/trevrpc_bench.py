@@ -4,6 +4,7 @@
                              [--server-name localhost] --transport quic|tcp --scenario <name>
                              [--size BYTES] [--concurrency N] [--connections N]
                              [--duration SECONDS] [--warmup SECONDS] [--messages N] [--rate N]
+                             [--pause SECONDS]
                              [--metadata-size BYTES] [--metadata-scope call|connection]
                              [--payload repeat|records] [--compression MODE] [--dictionary FILE]
                              [--validation none|standard|cel] [--slow-us MICROSECONDS]
@@ -55,6 +56,7 @@ SCENARIOS = (
     "unreliable-paced",
     "paced-bulk",
     "paced-background",
+    "burst-stream",
     "validation-unary",
     "validation-client-stream",
     "live",
@@ -80,6 +82,7 @@ BULK_PRIORITIES: dict[str, trevrpc.Priority | None] = {
 # server always has response data queued.
 BULK_MESSAGE_SIZE = 16 * 1024
 BULK_MESSAGES = 1 << 20
+BURST_SCENARIO = "burst-stream"
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
 LIVE_SCENARIOS = ("live", "live-droppable")
 # The interval of the staleness samples of the live scenarios, in microseconds: one per millisecond
@@ -93,6 +96,8 @@ LIVE_DRAIN = 0.5
 GRACE = 10.0
 # How long a channel may take to connect.
 CONNECT_TIMEOUT = 10.0
+# The longest --pause: a day, far longer than any window, as every bench client takes it.
+MAX_PAUSE = 86400.0
 # How long a worker pauses after a failed operation, so a dead connection is not a busy loop.
 ERROR_BACKOFF = 0.001
 # How long after its send a paced message's echo may arrive and still count as delivered.
@@ -261,6 +266,11 @@ class Worker:
     messages: int = 0
     lost: int = 0
     errors: int = 0
+    operations: int = 0
+    """The bursts of burst-stream that finished inside the window, whose latencies are one per
+    echo."""
+    busy: float = 0.0
+    """Seconds the successful bursts of burst-stream spent inside the window."""
     delivered: int = 0
     """Messages that moved, or paced echoes that arrived in time, in the window or not, for the
     wire sampler to read at the same instants as the bytes."""
@@ -353,10 +363,16 @@ class Config:
     validation: str
     slow_us: int = 0
     timeline_ms: int = 0
+    pause: float = 1.0
+    """Seconds a burst-stream worker leaves its stream idle between bursts."""
 
     @property
     def live(self) -> bool:
         return self.scenario in LIVE_SCENARIOS
+
+    @property
+    def burst(self) -> bool:
+        return self.scenario == BURST_SCENARIO
 
     @property
     def stream_compressed(self) -> bool:
@@ -773,6 +789,105 @@ class PacedWorkload:
         return next_message
 
 
+def overlap(began: float, finished: float, start: float, end: float) -> float:
+    """How much of [began, finished) lies inside the window [start, end)."""
+    return max(min(finished, end) - max(began, start), 0.0)
+
+
+@dataclass
+class BurstWorkload:
+    """Keeps one Bidi stream open and asks for a burst of `count` echoes with one request,
+    {message, count}, reads them, then leaves the stream idle for `pause` before the next request,
+    as a watch or a feed that delivers a batch of changes after a quiet spell does. Each burst is
+    one operation, from its request to its last echo, counted when it finishes inside the window;
+    its echoes count in msgs when they arrive there, and each has a latency from the request to its
+    arrival. Only the time in bursts counts towards msgs_per_sec: the part of each successful burst
+    inside the window adds to the worker's busy time. A failed burst counts one error, and the
+    worker opens a new stream."""
+
+    start_call: Callable[..., trevrpc.BidiStreamingCall[EchoRequest, EchoResponse]]
+    options: dict[str, Any]
+    payload: Payload
+    count: int
+    pause: float
+    sampler: WireSampler | None
+    clock: Clock | None = None
+
+    async def work(self, worker: Worker, start: float, end: float) -> None:
+        clock = self.clock or loop_clock()
+        moments = Moments(clock.now, worker)
+        call: trevrpc.BidiStreamingCall[EchoRequest, EchoResponse] | None = None
+        # The requests sent on the current stream, which number the index of their echoes.
+        sent = 0
+        try:
+            first = True
+            while True:
+                # A pause that would outlast the window ends with it, and so does the worker.
+                over = False
+                if not first:
+                    now = clock.now()
+                    over = now + self.pause >= end
+                    await clock.sleep(max(min(self.pause, end - now), 0.0))
+                first = False
+                # The stream is opened before the burst begins, as the other runtimes open theirs;
+                # the call sends its headers with its first request, though, so the first burst on
+                # each stream still carries them.
+                if call is None:
+                    call = self.start_call(**self.options)
+                    sent = 0
+                began = clock.now()
+                if self.sampler is not None:
+                    self.sampler.observe(began)
+                if over or began >= end:
+                    return
+                moments.times.clear()
+                try:
+                    await self._burst(call, sent, moments)
+                except TrevRpcError, BenchError:
+                    failed = True
+                else:
+                    failed = False
+                sent += 1
+                finished = clock.now()
+                in_window = start <= finished < end
+                if failed:
+                    await call.aclose()
+                    call = None
+                    if in_window:
+                        worker.errors += 1
+                    await clock.sleep(ERROR_BACKOFF)
+                    continue
+                worker.count(moments.times, start, end)
+                worker.busy += overlap(began, finished, start, end)
+                if in_window:
+                    worker.operations += 1
+                    worker.latencies.extend(at - began for at in moments.times)
+        finally:
+            if call is not None:
+                await call.aclose()
+
+    async def _burst(
+        self,
+        call: trevrpc.BidiStreamingCall[EchoRequest, EchoResponse],
+        index: int,
+        moments: Moments,
+    ) -> None:
+        """Sends the request of burst number `index` on `call` and reads its `count` echoes, noting
+        when each arrived."""
+        message = self.payload.next()
+        await call.send(EchoRequest(message=message, count=self.count))
+        for _ in range(self.count):
+            response = await call.recv()
+            if response is None:
+                raise BenchError("the stream ended inside a burst")
+            if len(response.message) != len(message) or response.index != index:
+                raise BenchError(
+                    f"echo of request {response.index} has {len(response.message)} bytes, "
+                    f"want request {index} and {len(message)} bytes"
+                )
+            moments.moved()
+
+
 # Live frames
 
 # One frame's arrival: (arrived_us, due_us, index), the first two in microseconds since the Unix
@@ -985,6 +1100,10 @@ def workload(
                 clients.unreliable.bidi if scenario == "unreliable-paced" else clients.echo.bidi
             )
             return PacedWorkload(start_paced, options, payload, 1 / config.rate, sampler)
+        case "burst-stream":
+            return BurstWorkload(
+                clients.echo.bidi, options, payload, config.messages, config.pause, sampler
+            )
         case "validation-unary":
             method = VALIDATION_METHODS[config.validation][0]
             channel = clients.channel
@@ -1032,8 +1151,16 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         raise BenchError(
             f"no operation completed in the {config.duration:g}s measured window ({errors} failed)"
         )
-    # A live frame is an operation of its own; the latencies are the staleness samples.
+    # A live frame is an operation of its own; the latencies are the staleness samples. A burst is
+    # one, and its latencies are its echoes'.
     ops = messages if config.live else len(latencies)
+    msgs_per_sec = messages / config.duration
+    busy = sum(worker.busy for worker in workers)
+    if config.burst:
+        ops = sum(worker.operations for worker in workers)
+        # Only the time in bursts counts: the messages over each worker's mean busy time, the rate
+        # of all the workers while they all burst.
+        msgs_per_sec = messages / (busy / config.concurrency) if busy > 0 else 0.0
     result: dict[str, object] = {
         "scenario": config.scenario,
         "transport": transport,
@@ -1047,8 +1174,8 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         "msgs": messages,
         "errors": errors,
         "ops_per_sec": ops / config.duration,
-        "msgs_per_sec": messages / config.duration,
-        "bytes_per_sec": messages / config.duration * config.size,
+        "msgs_per_sec": msgs_per_sec,
+        "bytes_per_sec": msgs_per_sec * config.size,
         "lost": sum(worker.lost for worker in workers),
         "payload": config.payload,
         "compression": config.compression,
@@ -1062,6 +1189,9 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         }
     if config.scenario in PACED_SCENARIOS or config.live:
         result["rate"] = config.rate
+    if config.burst:
+        result["pause_s"] = config.pause
+        result["busy_s"] = busy
     if config.scenario in VALIDATION_SCENARIOS:
         result["validation"] = config.validation
     if config.slow_us > 0:
@@ -1087,6 +1217,7 @@ async def run(args: argparse.Namespace) -> int:
         validation=args.validation,
         slow_us=args.slow_us,
         timeline_ms=args.timeline_ms,
+        pause=args.pause,
     )
     options: dict[str, Any] = {
         "ca": args.ca,
@@ -1211,6 +1342,7 @@ def add_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     bench.add_argument("--warmup", type=float, default=1.0)
     bench.add_argument("--messages", type=int, default=100)
     bench.add_argument("--rate", type=float, default=100.0)
+    bench.add_argument("--pause", type=float, default=1.0)
     bench.add_argument("--metadata-size", type=int, default=0)
     bench.add_argument("--metadata-scope", choices=("call", "connection"), default="call")
     bench.add_argument("--payload", choices=("repeat", "records"), default="repeat")
@@ -1244,6 +1376,8 @@ def check(args: argparse.Namespace) -> str | None:
         return "--messages must be between 1 and 2^32-1"
     if not (args.rate > 0 and math.isfinite(args.rate)):
         return "--rate must be positive"
+    if not 0 <= args.pause <= MAX_PAUSE:
+        return f"--pause must be between 0 and {MAX_PAUSE:g} seconds"
     if not (args.duration > 0 and math.isfinite(args.duration)):
         return "--duration must be positive"
     if not (args.warmup >= 0 and math.isfinite(args.warmup)):

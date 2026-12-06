@@ -8,7 +8,8 @@ grpc-go and connect-go baselines and the browsers' lanes; see README.md.
            [--concurrency LIST] [--connections LIST]
            [--payload repeat|records] [--compressions LIST]
            [--duration SECONDS] [--warmup SECONDS] [--messages N] [--rates LIST]
-           [--validations LIST] [--repeat N] [--tolerance PERCENT] [--netem PROFILE...] [--out DIR]
+           [--pause SECONDS] [--validations LIST] [--repeat N] [--tolerance PERCENT]
+           [--netem PROFILE...] [--out DIR]
     run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
            --client NAME=CMD... [--table NAME] [the matrix options above, but --netem]
 """
@@ -69,6 +70,7 @@ SCENARIOS = (
     "unreliable-paced",
     "paced-bulk",
     "paced-background",
+    "burst-stream",
     "validation-unary",
     "validation-client-stream",
     "live",
@@ -83,6 +85,9 @@ PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background"
 LIVE_SCENARIOS = ("live", "live-droppable")
 # The scenarios that run once per rate in --rates.
 RATED_SCENARIOS = (*PACED_SCENARIOS, *LIVE_SCENARIOS)
+# The scenarios whose workers leave their stream idle for --pause between bursts. Their
+# msgs_per_sec counts only the time in bursts, which their clients report as busy_s.
+BURST_SCENARIOS = ("burst-stream",)
 # The paced scenarios that run a bulk call on every connection next to the workers. Their clients
 # report the bulk call's responses as bulk_msgs, and a result without any fails: the run measured
 # paced alone.
@@ -96,7 +101,7 @@ VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
 # The rules of the validation scenarios' request types: none, standard rules, standard and CEL.
 VALIDATIONS = ("none", "standard", "cel")
 # The baseline's transports, each served on the port of the same name. They have no datagram
-# messages, so they skip the unreliable-* scenarios, and no paced or live client.
+# messages, so they skip the unreliable-* scenarios, and no paced, burst or live client.
 BASELINE_TRANSPORTS = ("grpc", "connect")
 # The TrevRPC transports, as the clients' --transport names them.
 NATIVE_TRANSPORTS = ("quic", "tcp")
@@ -110,7 +115,9 @@ FETCH_TRANSPORTS = ("connect-web", "connect-web-h3", "grpc-web", "json", "json-h
 BROWSER_TRANSPORTS = (*TREVRPC_BROWSER_TRANSPORTS, *FETCH_TRANSPORTS)
 ECHO_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 BROWSER_SCENARIOS = {
-    **dict.fromkeys(TREVRPC_BROWSER_TRANSPORTS, (*ECHO_SCENARIOS, *LIVE_SCENARIOS)),
+    **dict.fromkeys(
+        TREVRPC_BROWSER_TRANSPORTS, (*ECHO_SCENARIOS, *BURST_SCENARIOS, *LIVE_SCENARIOS)
+    ),
     **dict.fromkeys(FETCH_TRANSPORTS, ECHO_SCENARIOS[:2]),
 }
 # The baseline port each fetch lane calls: Connect over HTTP/3 is on the UDP port of the number.
@@ -194,6 +201,8 @@ class Matrix:
     # The messages per second each paced worker sends, or the frames per second a live server
     # sends, one cell per rate.
     rates: tuple[int, ...] = (1000,)
+    # The seconds each burst worker leaves its stream idle between bursts.
+    pause: float = 1.0
     # The rules of the validation scenarios' requests, one cell per rule set.
     validations: tuple[str, ...] = ("none",)
     # Where the metadata goes, one cell per scope: "call" or "connection".
@@ -560,7 +569,8 @@ def runs(compression: str, transport: str, scenario: str) -> bool:
     if transport not in COMPRESSIONS[compression]:
         return False
     if transport in BASELINE_TRANSPORTS and (
-        scenario.startswith("unreliable-") or scenario in (*PACED_SCENARIOS, *LIVE_SCENARIOS)
+        scenario.startswith("unreliable-")
+        or scenario in (*PACED_SCENARIOS, *BURST_SCENARIOS, *LIVE_SCENARIOS)
     ):
         return False
     if scenario in VALIDATION_SCENARIOS and transport not in NATIVE_TRANSPORTS:
@@ -685,6 +695,8 @@ class Runner:
                 mode += ["--dictionary", str(m.dictionary)]
             if cell.rate is not None:
                 mode += ["--rate", str(cell.rate)]
+            if cell.scenario in BURST_SCENARIOS:
+                mode += ["--pause", plain(m.pause)]
             if cell.validation is not None:
                 mode += ["--validation", cell.validation]
             if cell.metadata_scope != "call":
@@ -981,6 +993,17 @@ def seconds(value: str) -> float:
     return parsed
 
 
+# The longest --pause: a day, far longer than any window, as every bench client takes it.
+MAX_PAUSE = 86400.0
+
+
+def pause_seconds(value: str) -> float:
+    parsed = seconds(value)
+    if parsed > MAX_PAUSE:
+        raise argparse.ArgumentTypeError(f"expected at most {MAX_PAUSE:g} seconds: {value!r}")
+    return parsed
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     # A table's options become the defaults, so that explicit flags still win.
     table_parser = argparse.ArgumentParser(add_help=False)
@@ -1075,6 +1098,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         metavar="LIST",
         help="messages per second each paced worker sends, or frames per second the server sends "
         "each live worker, one cell per rate",
+    )
+    _ = parser.add_argument(
+        "--pause",
+        type=pause_seconds,
+        default=1.0,
+        metavar="SECONDS",
+        help="seconds each burst-stream worker leaves its stream idle between bursts",
     )
     _ = parser.add_argument(
         "--validations",
@@ -1193,6 +1223,7 @@ def build_matrix(args: argparse.Namespace, dictionary: Path | None = None) -> Ma
         warmup=args.warmup,
         messages=args.messages,
         rates=tuple(args.rates),
+        pause=args.pause,
         validations=tuple(args.validations),
         metadata_scopes=tuple(args.metadata_scopes),
         connections=tuple(args.connections),

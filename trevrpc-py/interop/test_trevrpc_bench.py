@@ -130,6 +130,34 @@ class SummaryTest(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "no operation completed"):
             summarize(config(scenario="live-droppable"), "quic", [Worker(errors=1)])
 
+    def test_a_burst_stream_that_never_burst_inside_the_window_has_no_rate(self) -> None:
+        result = summarize(
+            config(scenario="burst-stream", pause=0.5),
+            "quic",
+            [Worker(latencies=[0.001], messages=1, operations=1)],
+        )
+        self.assertEqual(0.0, result["msgs_per_sec"])
+        self.assertEqual(0.0, result["bytes_per_sec"])
+        self.assertEqual(0.0, result["busy_s"])
+        self.assertEqual(0.5, result["pause_s"])
+
+    def test_burst_stream_reports_the_mean_busy_time_of_its_workers(self) -> None:
+        workers = [
+            Worker(latencies=[0.001] * 10, messages=10, operations=1, busy=0.25),
+            Worker(latencies=[0.002] * 10, messages=10, operations=1, busy=0.75),
+        ]
+        result = summarize(config(scenario="burst-stream", concurrency=2), "quic", workers)
+        self.assertEqual(2, result["ops"])
+        self.assertEqual(2.0, result["ops_per_sec"])
+        # 20 messages over a mean busy time of 0.5 s.
+        self.assertEqual(40.0, result["msgs_per_sec"])
+        self.assertEqual(1.0, result["busy_s"])
+
+    def test_the_other_scenarios_report_no_pause(self) -> None:
+        result = summarize(config(), "quic", [Worker(latencies=[1.0], messages=1)])
+        self.assertNotIn("pause_s", result)
+        self.assertNotIn("busy_s", result)
+
     def test_no_slow_count_without_the_flag(self) -> None:
         result = summarize(config(), "quic", [Worker(latencies=[1.0], messages=1)])
         self.assertNotIn("slow", result)
@@ -703,6 +731,164 @@ class PacedWorkloadTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(call.closed)
 
 
+class FakeBurstCall:
+    """A bidirectional call that answers each request with `count` echoes numbered by the requests
+    of the call, `step` seconds apart on the fake clock. With `fail_request` set, the burst of that
+    request fails with its second echo, as soon as the first has been read."""
+
+    def __init__(self, clock: FakeClock, step: float, fail_request: int | None = None) -> None:
+        self.clock = clock
+        self.step = step
+        self.fail_request = fail_request
+        self.requests = 0
+        self.pending: list[EchoResponse] = []
+        self.closed = False
+
+    async def send(self, request: EchoRequest) -> None:
+        self.pending.extend(
+            EchoResponse(message=request.message, index=self.requests) for _ in range(request.count)
+        )
+        self.requests += 1
+
+    async def recv(self) -> EchoResponse | None:
+        if not self.pending:
+            return None
+        if self.fail_request == self.pending[0].index and len(self.pending) < 4:
+            raise TrevRpcError(Code.UNAVAILABLE, "scripted failure")
+        await self.clock.sleep(self.step)
+        return self.pending.pop(0)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class BurstWorkloadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_counts_only_the_time_in_bursts(self) -> None:
+        # One unit of the fake clock is a millisecond. Bursts of 4 echoes 10 apart, 100 apart in
+        # their pauses, over the window [150, 450). The first burst, 0 to 40, is before the window;
+        # the second, 140 to 180, straddles its start; the third fails after its first echo at
+        # 290, and after the backoff and the pause the fourth runs on a new stream, 390.001 to
+        # 430.001; the fifth would start after the window.
+        clock = FakeClock()
+        calls: list[FakeBurstCall] = []
+
+        def start_call(**_: object) -> FakeBurstCall:
+            # The first stream fails its third burst.
+            call = FakeBurstCall(clock, 10.0, fail_request=2 if not calls else None)
+            calls.append(call)
+            return call
+
+        workload = trevrpc_bench.BurstWorkload(
+            start_call,  # pyright: ignore[reportArgumentType]
+            {},
+            trevrpc_bench.new_payload("repeat", 64, 0),
+            4,
+            100.0,
+            None,
+            clock.clock,
+        )
+        # The timeline's buckets are in milliseconds of seconds, so 100 units are 100_000.
+        timeline = trevrpc_bench.Timeline.of(150.0, 300.0, 100_000)
+        worker = Worker(timeline=timeline)
+        await workload.work(worker, 150.0, 450.0)
+
+        self.assertEqual(2, len(calls))
+        self.assertTrue(all(call.closed for call in calls))
+        # The first stream carried the first three bursts, and the new one the fourth as its first
+        # request, whose echoes are numbered 0.
+        self.assertEqual(3, calls[0].requests)
+        self.assertEqual(1, calls[1].requests)
+        self.assertEqual(
+            [10.0, 20.0, 30.0, 40.0] * 2, [round(latency, 6) for latency in worker.latencies]
+        )
+        self.assertEqual(2, worker.operations)
+        self.assertEqual(1, worker.errors)
+        self.assertEqual(8, worker.messages)
+        self.assertAlmostEqual(70.0, worker.busy)
+        # Every echo but the failed burst's later ones was delivered, in the window or not, and
+        # the timeline counts those of the window by their arrival.
+        self.assertEqual(13, worker.delivered)
+        self.assertEqual([4, 0, 4], timeline.msgs)
+
+        result = summarize(
+            config(scenario="burst-stream", duration=300.0, pause=100.0), "quic", [worker]
+        )
+        self.assertEqual(2, result["ops"])
+        self.assertEqual(8, result["msgs"])
+        self.assertAlmostEqual(2 / 300.0, cast(float, result["ops_per_sec"]))
+        self.assertAlmostEqual(8 / 70.0, cast(float, result["msgs_per_sec"]))
+        self.assertAlmostEqual(8 / 70.0 * 64, cast(float, result["bytes_per_sec"]))
+        self.assertEqual(100.0, result["pause_s"])
+        self.assertAlmostEqual(70.0, cast(float, result["busy_s"]))
+        self.assertNotIn("rate", result)
+
+    async def test_a_wrong_echo_fails_the_burst(self) -> None:
+        clock = FakeClock()
+        call = FakeBurstCall(clock, 1.0)
+        workload = trevrpc_bench.BurstWorkload(
+            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            {},
+            trevrpc_bench.new_payload("repeat", 8, 0),
+            2,
+            10.0,
+            None,
+            clock.clock,
+        )
+        # An echo of the wrong request: the stream is at its request 0, so index 5 is a bug.
+        call.requests = 5
+        with self.assertRaisesRegex(BenchError, "want request 0 and 8 bytes"):
+            await workload._burst(  # pyright: ignore[reportPrivateUsage]
+                call,  # pyright: ignore[reportArgumentType]
+                0,
+                Moments(clock.now, Worker()),
+            )
+
+    async def test_a_stream_that_ends_inside_a_burst_is_an_error(self) -> None:
+        clock = FakeClock()
+
+        class Short(FakeBurstCall):
+            async def send(self, request: EchoRequest) -> None:
+                await super().send(EchoRequest(message=request.message, count=1))
+
+        call = Short(clock, 1.0)
+        workload = trevrpc_bench.BurstWorkload(
+            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            {},
+            trevrpc_bench.new_payload("repeat", 8, 0),
+            2,
+            10.0,
+            None,
+            clock.clock,
+        )
+        with self.assertRaisesRegex(BenchError, "ended inside a burst"):
+            await workload._burst(  # pyright: ignore[reportPrivateUsage]
+                call,  # pyright: ignore[reportArgumentType]
+                0,
+                Moments(clock.now, Worker()),
+            )
+
+    async def test_a_pause_that_outlasts_the_window_ends_with_it(self) -> None:
+        clock = FakeClock()
+        call = FakeBurstCall(clock, 1.0)
+        workload = trevrpc_bench.BurstWorkload(
+            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            {},
+            trevrpc_bench.new_payload("repeat", 8, 0),
+            2,
+            1000.0,
+            None,
+            clock.clock,
+        )
+        worker = Worker()
+        await workload.work(worker, 0.0, 50.0)
+
+        # One burst at 0, then the pause is cut at the window's end and no second burst starts.
+        self.assertEqual(1, call.requests)
+        self.assertEqual(1, worker.operations)
+        self.assertEqual(50.0, clock.now())
+        self.assertTrue(call.closed)
+
+
 class BidiOperationTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_round_trip_closes_the_stream_and_the_next_opens_another(
         self,
@@ -915,6 +1101,22 @@ class CheckTest(unittest.TestCase):
             self.assertIn("--payload records", trevrpc_bench.check(args) or "")
             args = self.parse("--scenario", scenario, "--compression", "stream")
             self.assertIn(f"does not run the {scenario} scenario", trevrpc_bench.check(args) or "")
+
+    def test_burst_stream(self) -> None:
+        self.assertIsNone(trevrpc_bench.check(self.parse("--scenario", "burst-stream")))
+        self.assertIsNone(
+            trevrpc_bench.check(self.parse("--scenario", "burst-stream", "--pause", "0"))
+        )
+        args = self.parse("--scenario", "burst-stream", "--compression", "stream")
+        self.assertIn("does not run the burst-stream scenario", trevrpc_bench.check(args) or "")
+
+    def test_pause_is_between_0_and_a_day(self) -> None:
+        self.assertIsNone(
+            trevrpc_bench.check(self.parse("--scenario", "burst-stream", "--pause", "86400"))
+        )
+        for pause in ("-1", "inf", "nan", "86400.5", "1e10"):
+            args = self.parse("--scenario", "burst-stream", "--pause", pause)
+            self.assertIn("--pause", trevrpc_bench.check(args) or "")
 
     def test_more_connections_than_workers(self) -> None:
         args = self.parse("--scenario", "unary", "--connections", "2")

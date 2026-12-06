@@ -8,12 +8,13 @@
 //! staleness of its newest frame instead; see `live`.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use trevrpc::client::{
     BidirectionalCall, CallOptions, Channel, ClientStreamingCall, StreamingRpcTransport,
     TransportKind,
@@ -48,6 +49,13 @@ const STRAGGLER_GRACE: Duration = Duration::from_secs(10);
 /// is measured by then, and the server learns of the close from the first copy that gets through.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
+/// The longest `--pause`: a day, far longer than any window, as every bench client takes it.
+const MAX_PAUSE: Duration = Duration::from_hours(24);
+
+/// How long a worker pauses after a failed operation, so that it does not spin on a dead
+/// connection.
+const ERROR_BACKOFF: Duration = Duration::from_millis(1);
+
 /// How long after its send a paced message's echo may arrive and still count as delivered. A
 /// later echo is too late for real-time traffic, so it counts as lost.
 const PACED_DEADLINE: Duration = Duration::from_millis(500);
@@ -71,6 +79,9 @@ enum Scenario {
     PacedBulk,
     /// `PacedBulk` with the bulk call at urgency 7, incremental.
     PacedBackground,
+    /// Bursts of `messages` echoes, each asked for by one request on a stream that stays open and
+    /// idle for `--pause` between them.
+    BurstStream,
     /// `Unary` on the `ValidationBench` method of `--validation`.
     ValidationUnary,
     /// `ClientStream` on the `ValidationBench` method of `--validation`.
@@ -94,6 +105,7 @@ impl Scenario {
             "unreliable-paced" => Ok(Self::UnreliablePaced),
             "paced-bulk" => Ok(Self::PacedBulk),
             "paced-background" => Ok(Self::PacedBackground),
+            "burst-stream" => Ok(Self::BurstStream),
             "validation-unary" => Ok(Self::ValidationUnary),
             "validation-client-stream" => Ok(Self::ValidationClientStream),
             "live" => Ok(Self::Live),
@@ -114,6 +126,7 @@ impl Scenario {
             Self::UnreliablePaced => "unreliable-paced",
             Self::PacedBulk => "paced-bulk",
             Self::PacedBackground => "paced-background",
+            Self::BurstStream => "burst-stream",
             Self::ValidationUnary => "validation-unary",
             Self::ValidationClientStream => "validation-client-stream",
             Self::Live => "live",
@@ -127,6 +140,11 @@ impl Scenario {
             self,
             Self::Paced | Self::UnreliablePaced | Self::PacedBulk | Self::PacedBackground
         )
+    }
+
+    /// Whether the scenario sends bursts separated by `--pause`.
+    const fn burst(self) -> bool {
+        matches!(self, Self::BurstStream)
     }
 
     /// Whether a bulk call runs on every connection next to the paced workers.
@@ -278,6 +296,8 @@ struct Params {
     rate: f64,
     /// The time between them: one over `rate`.
     interval: Duration,
+    /// How long a `burst-stream` worker leaves its stream idle after each burst.
+    pause: Duration,
     payload: Payload,
     compression: CompressionMode,
     /// The rules of the requests of the validation scenarios.
@@ -361,6 +381,7 @@ impl Params {
             .ok()
             .filter(|interval| rate > 0.0 && !interval.is_zero())
             .ok_or_else(|| format!("--rate {rate} must be positive and at most 10^9"))?;
+        let pause = pause(flags)?;
         let duration = seconds(flags, "duration", 5.0)?;
         if duration.is_zero() {
             return Err("--duration must be positive".into());
@@ -381,6 +402,7 @@ impl Params {
             messages,
             rate,
             interval,
+            pause,
             payload,
             compression,
             validation,
@@ -423,6 +445,19 @@ fn number(flags: &Flags, name: &str, default: usize) -> Result<usize, BoxError> 
             .parse()
             .map_err(|_| format!("invalid --{name} {value:?}").into())
     })
+}
+
+/// `--pause`, from 0 to `MAX_PAUSE`.
+fn pause(flags: &Flags) -> Result<Duration, BoxError> {
+    let pause = seconds(flags, "pause", 1.0)?;
+    if pause > MAX_PAUSE {
+        return Err(format!(
+            "--pause must be between 0 and {} seconds",
+            MAX_PAUSE.as_secs()
+        )
+        .into());
+    }
+    Ok(pause)
 }
 
 fn seconds(flags: &Flags, name: &str, default: f64) -> Result<Duration, BoxError> {
@@ -548,6 +583,12 @@ impl Window {
         at >= self.start && at < self.end
     }
 
+    /// How much of the span from `from` to `to` lies inside the window.
+    fn overlap(self, from: Instant, to: Instant) -> Duration {
+        to.min(self.end)
+            .saturating_duration_since(from.max(self.start))
+    }
+
     /// When an operation still running counts as hung.
     fn straggler_deadline(self) -> Instant {
         self.end.checked_add(STRAGGLER_GRACE).unwrap_or(self.end)
@@ -641,6 +682,11 @@ struct WorkerResult {
     messages: u64,
     /// The messages the measured operations lost.
     lost: u64,
+    /// The bursts of `burst-stream` that finished inside the window, whose `latencies` are one per
+    /// echo, not per burst.
+    operations: u64,
+    /// The time the successful bursts of `burst-stream` spent inside the window.
+    busy: Duration,
     /// Failures by message, reported on stderr to explain a non-zero error count.
     errors: BTreeMap<String, u64>,
 }
@@ -663,10 +709,7 @@ impl WorkerResult {
         let moved = match outcome {
             Ok(moved) => moved,
             Err(message) => {
-                if measured {
-                    let count = self.errors.entry(message).or_default();
-                    *count = count.saturating_add(1);
-                }
+                self.fail(window, finished, message);
                 return;
             }
         };
@@ -687,11 +730,57 @@ impl WorkerResult {
             }
             return;
         }
+        self.count_moments(window, moments);
+    }
+
+    /// Counts the messages that moved at `moments` inside the window.
+    fn count_moments(&mut self, window: Window, moments: &[Instant]) {
         for &at in moments.iter().filter(|&&at| window.contains(at)) {
             self.messages = self.messages.saturating_add(1);
             if let Some(timeline) = self.timeline.as_mut() {
                 timeline.record(at, 1);
             }
+        }
+    }
+
+    /// Counts a failure `message` that happened at `at`, if that is inside the window.
+    fn fail(&mut self, window: Window, at: Instant, message: String) {
+        if window.contains(at) {
+            let count = self.errors.entry(message).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// Counts a burst of `burst-stream` that ran from `began` to `finished`, with the echoes that
+    /// arrived at `moments`. A failure is the message it failed with. A success adds the echoes
+    /// that arrived inside the window, and the part of the burst inside it to the busy time; if it
+    /// also finished inside, it is an operation, and each echo's latency, from `began` to its
+    /// arrival, is a sample.
+    fn count_burst(
+        &mut self,
+        window: Window,
+        began: Instant,
+        finished: Instant,
+        outcome: Result<(), String>,
+        moments: &[Instant],
+        slow: Option<Duration>,
+    ) {
+        if let Err(message) = outcome {
+            self.fail(window, finished, message);
+            return;
+        }
+        self.count_moments(window, moments);
+        self.busy = self.busy.saturating_add(window.overlap(began, finished));
+        if !window.contains(finished) {
+            return;
+        }
+        self.operations = self.operations.saturating_add(1);
+        for &at in moments {
+            let latency = at.saturating_duration_since(began);
+            if slow.is_some_and(|slow| latency > slow) {
+                self.slow = self.slow.saturating_add(1);
+            }
+            self.latencies.push(latency);
         }
     }
 }
@@ -776,6 +865,8 @@ struct Worker<T> {
     options: CallOptions,
     messages: usize,
     interval: Duration,
+    /// How long a `burst-stream` worker leaves its stream idle after each burst.
+    pause: Duration,
     bidi: Option<BidirectionalCall<EchoRequest, EchoResponse>>,
     /// The latency above which a counted operation is slow, with `--slow-us`.
     slow: Option<Duration>,
@@ -837,9 +928,10 @@ where
             | Scenario::UnreliablePaced
             | Scenario::PacedBulk
             | Scenario::PacedBackground
+            | Scenario::BurstStream
             | Scenario::Live
             | Scenario::LiveDroppable => Err(Error::from(trevrpc::Status::internal(
-                "the paced and live scenarios run on a schedule, not in operations",
+                "the paced, burst and live scenarios run on a schedule, not in operations",
             ))),
         }
     }
@@ -1160,6 +1252,8 @@ where
 {
     if worker.scenario.paced() {
         paced(worker, window).await
+    } else if worker.scenario.burst() {
+        burst_stream(worker, window).await
     } else {
         operations(worker, window).await
     }
@@ -1220,6 +1314,7 @@ where
         messages: count_of(analysis.arrived.len()),
         lost: analysis.lost,
         errors: recording.errors,
+        ..WorkerResult::default()
     }
 }
 
@@ -1269,7 +1364,7 @@ where
         if failed >= window.straggler_deadline() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        sleep(ERROR_BACKOFF).await;
         // The messages whose time passed while the stream was down are lost, not sent late.
         let due = Instant::now()
             .saturating_duration_since(base)
@@ -1344,8 +1439,188 @@ where
         if failed {
             worker.bidi = None;
             // Do not spin on a dead connection.
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            sleep(ERROR_BACKOFF).await;
         }
+    }
+}
+
+/// The stream of a `burst-stream` worker, which a test replaces.
+trait BurstStream: Send {
+    fn send(&mut self, request: EchoRequest) -> impl Future<Output = Result<(), Error>> + Send;
+    fn recv(&mut self) -> impl Future<Output = Result<Option<EchoResponse>, Error>> + Send;
+}
+
+impl BurstStream for BidirectionalCall<EchoRequest, EchoResponse> {
+    fn send(&mut self, request: EchoRequest) -> impl Future<Output = Result<(), Error>> + Send {
+        Self::send(self, request)
+    }
+
+    fn recv(&mut self) -> impl Future<Output = Result<Option<EchoResponse>, Error>> + Send {
+        Self::recv(self)
+    }
+}
+
+/// What a `burst-stream` worker needs besides its stream.
+struct BurstRun {
+    messages_source: Messages,
+    /// The echoes of a burst.
+    count: usize,
+    /// How long the stream stays idle after a burst.
+    pause: Duration,
+    slow: Option<Duration>,
+    timeline: Option<Timeline>,
+    /// The worker's `delivered`, and when each echo of the running burst arrived.
+    moments: Moments,
+}
+
+/// Runs a `burst-stream` worker on its `Echo.Bidi` stream.
+async fn burst_stream<T>(worker: Worker<T>, window: Window) -> WorkerResult
+where
+    T: StreamingRpcTransport + Clone,
+{
+    let Worker {
+        client,
+        options,
+        messages_source,
+        messages,
+        pause,
+        slow,
+        timeline,
+        moments,
+        ..
+    } = worker;
+    let run = BurstRun {
+        messages_source,
+        count: messages,
+        pause,
+        slow,
+        timeline,
+        moments,
+    };
+    burst_work(
+        move || {
+            let (client, options) = (client.clone(), options.clone());
+            async move { client.bidi().options(|_| options.clone()).await }
+        },
+        run,
+        window,
+    )
+    .await
+}
+
+/// Keeps one stream that `open` makes and sends bursts on it until the window ends: one request,
+/// `{message, count: messages}`, asks for the whole burst, which the worker reads, and then the
+/// stream stays idle for `pause`, or until the window ends if that comes first. The stream is
+/// opened before a burst begins, so a burst is timed from its request. Each burst is one
+/// operation, from its request to its last echo, counted when it finishes inside the window; its
+/// echoes count in `messages` when they arrive there, and each has a latency from the request to
+/// its arrival. Only the time in bursts counts towards `msgs_per_sec`: the part of each successful
+/// burst inside the window adds to the worker's busy time. A failed burst counts one error, and
+/// the worker opens a new stream.
+async fn burst_work<S, O, F>(mut open: O, mut run: BurstRun, window: Window) -> WorkerResult
+where
+    S: BurstStream,
+    O: FnMut() -> F + Send,
+    F: Future<Output = Result<S, Error>> + Send,
+{
+    let mut result = WorkerResult {
+        timeline: run.timeline.take(),
+        ..WorkerResult::default()
+    };
+    let mut call: Option<S> = None;
+    // The requests sent on the current stream, which number the echoes' indexes.
+    let mut sent = 0_u32;
+    let mut resting = false;
+    loop {
+        if resting {
+            // A pause that would outlast the window ends with it.
+            let wake = Instant::now()
+                .checked_add(run.pause)
+                .map_or(window.end, |wake| wake.min(window.end));
+            sleep_until(wake).await;
+        }
+        resting = true;
+        let stream = match &mut call {
+            Some(stream) => stream,
+            empty @ None => match within_straggler_deadline(window, open()).await {
+                Ok(stream) => {
+                    sent = 0;
+                    empty.insert(stream)
+                }
+                Err(message) => {
+                    let failed = Instant::now();
+                    result.fail(window, failed, message);
+                    if failed >= window.end {
+                        return result;
+                    }
+                    sleep(ERROR_BACKOFF).await;
+                    continue;
+                }
+            },
+        };
+        let began = Instant::now();
+        if began >= window.end {
+            return result;
+        }
+        run.moments.times.clear();
+        let outcome = within_straggler_deadline(window, burst(stream, &mut run, sent)).await;
+        sent = sent.saturating_add(1);
+        let finished = Instant::now();
+        let failed = outcome.is_err();
+        result.count_burst(
+            window,
+            began,
+            finished,
+            outcome,
+            &run.moments.times,
+            run.slow,
+        );
+        if failed {
+            // A failed stream is gone; the next burst opens a fresh one.
+            call = None;
+            sleep(ERROR_BACKOFF).await;
+        }
+    }
+}
+
+/// Sends burst number `index` of its stream, and reads its echoes, each of which must be of
+/// the request, noting when it arrived.
+async fn burst<S: BurstStream>(call: &mut S, run: &mut BurstRun, index: u32) -> Result<(), Error> {
+    let message = run.messages_source.next();
+    let length = message.len();
+    call.send(EchoRequest {
+        message,
+        count: u32::try_from(run.count).unwrap_or(u32::MAX),
+        ..EchoRequest::default()
+    })
+    .await?;
+    for _ in 0..run.count {
+        let response = call.recv().await?.ok_or_else(|| {
+            Error::from(trevrpc::Status::unavailable(
+                "the stream ended inside a burst",
+            ))
+        })?;
+        if response.message.len() != length || response.index != index {
+            return Err(Error::from(trevrpc::Status::internal(format!(
+                "echo of request {} has {} bytes, want request {index} and {length} bytes",
+                response.index,
+                response.message.len()
+            ))));
+        }
+        run.moments.moved();
+    }
+    Ok(())
+}
+
+/// Waits for `work`, which fails with its error's message, or with a timeout if it runs on past
+/// the window's straggler deadline, so a hung stream cannot stall the run.
+async fn within_straggler_deadline<R>(
+    window: Window,
+    work: impl Future<Output = Result<R, Error>>,
+) -> Result<R, String> {
+    match timeout_at(window.straggler_deadline(), work).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Err("operation timed out".to_owned()),
     }
 }
 
@@ -1436,6 +1711,7 @@ where
                     options: params.call_options(),
                     messages: params.messages,
                     interval: params.interval,
+                    pause: params.pause,
                     bidi: None,
                     slow: params.slow,
                     timeline,
@@ -1560,7 +1836,7 @@ where
         };
         if failed {
             // Do not spin on a dead connection.
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            sleep(ERROR_BACKOFF).await;
         }
     }
 }
@@ -1622,6 +1898,15 @@ struct Report {
     /// The responses the bulk calls received over the whole run, warmup included, for the
     /// scenarios that run them.
     bulk_msgs: Option<u64>,
+    /// The pause between bursts, and the time the workers spent in bursts inside the window summed
+    /// over them, for `burst-stream`.
+    burst: Option<BurstReport>,
+}
+
+/// What only `burst-stream` reports.
+struct BurstReport {
+    pause: Duration,
+    busy: Duration,
 }
 
 impl Report {
@@ -1674,15 +1959,27 @@ impl Report {
         } else {
             None
         };
+        let burst = params.scenario.burst().then(|| BurstReport {
+            pause: params.pause,
+            busy: results.iter().fold(Duration::ZERO, |total, result| {
+                total.saturating_add(result.busy)
+            }),
+        });
+        let operations = results.iter().fold(0_u64, |total, result| {
+            total.saturating_add(result.operations)
+        });
         let mut latencies: Vec<Duration> = results
             .into_iter()
             .flat_map(|result| result.latencies)
             .collect();
         latencies.sort_unstable();
         // A live worker's samples are staleness, one per millisecond, not operations: its
-        // operations are the frames it received.
+        // operations are the frames it received. A burst's are one per echo, and its operations
+        // the bursts that finished in the window.
         let ops = if params.scenario.live() {
             msgs
+        } else if burst.is_some() {
+            operations
         } else {
             u64::try_from(latencies.len())?
         };
@@ -1713,6 +2010,7 @@ impl Report {
             slow,
             timeline,
             bulk_msgs: None,
+            burst,
         })
     }
 
@@ -1730,8 +2028,23 @@ impl Report {
             .map_or(0.0, |latency| latency.as_secs_f64() * 1e6)
     }
 
-    fn json(&self) -> String {
+    /// The messages per second: over the window, except for `burst-stream`, which counts only the
+    /// time in bursts, the messages over each worker's mean busy time, the rate of all the workers
+    /// while they all burst.
+    fn msgs_per_sec(&self) -> f64 {
         let msgs = count(self.msgs);
+        let Some(burst) = &self.burst else {
+            return msgs / self.duration;
+        };
+        let busy = burst.busy.as_secs_f64();
+        if busy > 0.0 {
+            msgs / (busy / count(u64::try_from(self.concurrency).unwrap_or(u64::MAX)))
+        } else {
+            0.0
+        }
+    }
+
+    fn json(&self) -> String {
         // No operation finished inside the window, though messages moved there: there is no
         // latency to report.
         let latency = if self.latencies.is_empty() {
@@ -1745,7 +2058,7 @@ impl Report {
                 self.percentile(999),
             )
         };
-        let msgs_per_sec = msgs / self.duration;
+        let msgs_per_sec = self.msgs_per_sec();
         // Nothing delivered leaves no message to divide the wire bytes by.
         let wire = self
             .wire
@@ -1771,12 +2084,19 @@ impl Report {
         let bulk_msgs = self
             .bulk_msgs
             .map_or_else(String::new, |bulk| format!(r#","bulk_msgs":{bulk}"#));
+        let burst = self.burst.as_ref().map_or_else(String::new, |burst| {
+            format!(
+                r#","pause_s":{:?},"busy_s":{:?}"#,
+                burst.pause.as_secs_f64(),
+                burst.busy.as_secs_f64()
+            )
+        });
         format!(
             concat!(
                 r#"{{"scenario":"{}","transport":"{}","size":{},"metadata_size":{},"metadata_scope":"{}","#,
                 r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
-                r#""bytes_per_sec":{:.1}{}{},"lost":{}{},"#,
+                r#""bytes_per_sec":{:.1}{}{},"lost":{}{}{},"#,
                 r#""payload":"{}","compression":"{}"{}{}{}{}}}"#,
             ),
             self.scenario.name(),
@@ -1801,6 +2121,7 @@ impl Report {
             wire,
             self.lost,
             rate,
+            burst,
             self.payload.name(),
             self.compression.name(),
             validation,
@@ -1819,9 +2140,10 @@ const fn count(value: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
+    use std::future::Future;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tokio::time::Instant;
@@ -1830,10 +2152,12 @@ mod tests {
     use trevrpc::client::ChannelConfig;
 
     use super::{
-        Moments, Outcome, PACED_DEADLINE, Params, Report, Timeline, Window, WireSample,
-        WorkerResult, drain, error_breakdown, record_echo,
+        BurstRun, BurstStream, Messages, Moments, Outcome, PACED_DEADLINE, Params, Payload, Report,
+        Timeline, Window, WireSample, WorkerResult, burst_work, drain, error_breakdown,
+        record_echo,
     };
-    use crate::Flags;
+    use crate::proto::{EchoRequest, EchoResponse};
+    use crate::{BoxError, Flags};
 
     /// A client endpoint whose one connection never drains: it is still trying to reach a socket
     /// that reads nothing, which the caller keeps open.
@@ -1970,7 +2294,7 @@ mod tests {
         assert_eq!(delivered.load(Ordering::Relaxed), 2);
     }
 
-    fn params(flags: &[(&'static str, &str)]) -> Result<Params, crate::BoxError> {
+    fn params(flags: &[(&'static str, &str)]) -> Result<Params, BoxError> {
         let mut flags: HashMap<_, _> = flags
             .iter()
             .map(|&(name, value)| (name, value.to_owned()))
@@ -2237,5 +2561,224 @@ mod tests {
         assert_eq!(delivered.load(Ordering::Relaxed), 2);
         assert_eq!(moments.times.len(), 2);
         assert!(moments.times.iter().all(|&at| at >= before));
+    }
+
+    #[test]
+    fn pause_defaults_to_a_second_and_rejects_unusable_values() {
+        let default = params(&[("scenario", "burst-stream")]).unwrap();
+        assert_eq!(default.pause, Duration::from_secs(1));
+        for (value, pause) in [("0", Duration::ZERO), ("0.02", Duration::from_millis(20))] {
+            let params = params(&[("scenario", "burst-stream"), ("pause", value)]).unwrap();
+            assert_eq!(params.pause, pause, "--pause {value}");
+        }
+
+        let day = params(&[("scenario", "burst-stream"), ("pause", "86400")]).unwrap();
+        assert_eq!(day.pause, Duration::from_hours(24));
+        for value in [
+            "-1", "-0.5", "nan", "inf", "+inf", "soon", "", "86400.5", "1e10",
+        ] {
+            assert!(
+                params(&[("scenario", "burst-stream"), ("pause", value)]).is_err(),
+                "--pause {value:?}"
+            );
+        }
+        // No compression runs on burst-stream, as on server-stream.
+        assert!(params(&[("scenario", "burst-stream"), ("compression", "stream")]).is_err());
+    }
+
+    /// A `burst-stream` stream that answers a request with its count of echoes, `step` apart on
+    /// the clock, and counts how many were opened and dropped.
+    struct FakeBurst {
+        step: Duration,
+        /// The request whose burst fails on its second echo.
+        fail_request: Option<u32>,
+        requests: u32,
+        pending: VecDeque<EchoResponse>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl BurstStream for FakeBurst {
+        fn send(
+            &mut self,
+            request: EchoRequest,
+        ) -> impl Future<Output = Result<(), trevrpc::Error>> + Send {
+            for _ in 0..request.count {
+                self.pending.push_back(EchoResponse {
+                    message: request.message.clone(),
+                    index: self.requests,
+                });
+            }
+            self.requests = self.requests.saturating_add(1);
+            std::future::ready(Ok(()))
+        }
+
+        async fn recv(&mut self) -> Result<Option<EchoResponse>, trevrpc::Error> {
+            let Some(index) = self.pending.front().map(|response| response.index) else {
+                return Ok(None);
+            };
+            tokio::time::sleep(self.step).await;
+            if self.fail_request == Some(index) && self.pending.len() < 4 {
+                return Err(trevrpc::Status::internal("scripted failure").into());
+            }
+            Ok(self.pending.pop_front())
+        }
+    }
+
+    impl Drop for FakeBurst {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Bursts of 4 echoes 10 ms apart, with 100 ms pauses, over the window from 150 ms to 450 ms.
+    /// The first burst, at 0 to 40 ms, is before the window; the second, at 140 to 180 ms,
+    /// straddles its start; the third fails at its second echo, at 300 ms, and after the backoff
+    /// and the pause the fourth runs on a new stream at 401 to 441 ms; the fifth would start
+    /// after the window.
+    #[tokio::test(start_paused = true)]
+    async fn burst_worker_counts_only_the_time_in_bursts() {
+        let base = Instant::now();
+        let window = window(base, 150, 450);
+        let (opened, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let delivered = Arc::new(AtomicU64::new(0));
+        let run = BurstRun {
+            messages_source: Messages::new(Payload::Repeat, 64, 0),
+            count: 4,
+            pause: Duration::from_millis(100),
+            slow: Some(Duration::from_millis(25)),
+            timeline: Some(timeline(window.start, 300, 100)),
+            moments: Moments::new(Arc::clone(&delivered)),
+        };
+        let open = {
+            let (opened, dropped) = (Arc::clone(&opened), Arc::clone(&dropped));
+            move || {
+                // The first stream fails its third burst.
+                let first = opened.fetch_add(1, Ordering::Relaxed) == 0;
+                let stream = FakeBurst {
+                    step: Duration::from_millis(10),
+                    fail_request: first.then_some(2),
+                    requests: 0,
+                    pending: VecDeque::new(),
+                    dropped: Arc::clone(&dropped),
+                };
+                async move { Ok(stream) }
+            }
+        };
+
+        let result = burst_work(open, run, window).await;
+
+        assert_eq!(
+            (
+                opened.load(Ordering::Relaxed),
+                dropped.load(Ordering::Relaxed)
+            ),
+            (2, 2),
+            "two streams, each closed"
+        );
+        let echoes = [10, 20, 30, 40].map(Duration::from_millis);
+        assert_eq!(result.latencies, [echoes, echoes].concat());
+        assert_eq!(result.operations, 2);
+        assert_eq!(result.errors.values().sum::<u64>(), 1);
+        assert_eq!(result.messages, 8);
+        assert_eq!(result.busy, Duration::from_millis(70));
+        // The echoes over 25 ms of the two bursts.
+        assert_eq!(result.slow, 4);
+        // Every echo but the failed burst's second counts as delivered, in the window or not, and
+        // the timeline counts those of the window by their arrival.
+        assert_eq!(delivered.load(Ordering::Relaxed), 13);
+        assert_eq!(result.timeline.as_ref().unwrap().buckets, [4, 0, 4]);
+
+        let params = params(&[
+            ("scenario", "burst-stream"),
+            ("pause", "0.1"),
+            ("duration", "0.3"),
+            ("size", "64"),
+        ])
+        .unwrap();
+        let json = Report::new(&params, "quic", vec![result], None)
+            .unwrap()
+            .json();
+        for field in [
+            r#""ops":2,"msgs":8,"errors":1,"ops_per_sec":6.7,"msgs_per_sec":114.3,"#,
+            r#""bytes_per_sec":7314.3"#,
+            r#""pause_s":0.1,"busy_s":0.07,"payload""#,
+        ] {
+            assert!(json.contains(field), "{field} is not in {json}");
+        }
+        assert!(!json.contains(r#""rate""#), "{json}");
+    }
+
+    /// `msgs_per_sec` is the messages over each worker's mean busy time, and `busy_s` is their
+    /// sum; no burst that finished in the window leaves no rate, and the other scenarios report
+    /// neither field.
+    #[test]
+    fn burst_report_divides_the_messages_by_the_mean_busy_time_of_the_workers() {
+        let worker = |busy_ms, messages, operations| WorkerResult {
+            latencies: vec![Duration::from_millis(1); usize::try_from(messages).unwrap()],
+            messages,
+            operations,
+            busy: Duration::from_millis(busy_ms),
+            ..WorkerResult::default()
+        };
+        let burst = params(&[
+            ("scenario", "burst-stream"),
+            ("pause", "0.02"),
+            ("concurrency", "2"),
+            ("duration", "0.5"),
+            ("size", "10"),
+        ])
+        .unwrap();
+        let json = Report::new(
+            &burst,
+            "quic",
+            vec![worker(50, 10, 1), worker(150, 30, 3)],
+            None,
+        )
+        .unwrap()
+        .json();
+        // 40 messages over the 100 ms each worker is busy on average.
+        for field in [
+            r#""ops":4,"msgs":40,"errors":0,"ops_per_sec":8.0,"msgs_per_sec":400.0,"#,
+            r#""bytes_per_sec":4000.0"#,
+            r#""pause_s":0.02,"busy_s":0.2,"#,
+        ] {
+            assert!(json.contains(field), "{field} is not in {json}");
+        }
+
+        // Bursts that never finished in the window leave no latency or operation, but the echoes
+        // that arrived there count, over the time they took.
+        let error = Report::new(&burst, "quic", vec![worker(0, 0, 0)], None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "no operation completed in the measured window (0 failed)"
+        );
+        let json = Report::new(
+            &burst,
+            "quic",
+            vec![WorkerResult {
+                messages: 3,
+                ..WorkerResult::default()
+            }],
+            None,
+        )
+        .unwrap()
+        .json();
+        assert!(
+            json.contains(r#""ops":0,"msgs":3,"errors":0,"ops_per_sec":0.0,"msgs_per_sec":0.0,"#)
+                && json.contains(r#""busy_s":0.0,"#)
+                && !json.contains("latency_us"),
+            "{json}"
+        );
+
+        let unary = params(&[("pause", "0.02")]).unwrap();
+        let json = Report::new(&unary, "quic", vec![worker(50, 10, 1)], None)
+            .unwrap()
+            .json();
+        assert!(
+            !json.contains("pause_s") && !json.contains("busy_s"),
+            "{json}"
+        );
     }
 }

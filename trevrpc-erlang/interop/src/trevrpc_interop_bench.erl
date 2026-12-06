@@ -12,7 +12,7 @@ UDP payload the other clients count.
 -export([run/1, bench/1]).
 
 -ifdef(TEST).
--export([config/1, loop/5, paced_tally/5, summarize/4, live_tally/4]).
+-export([config/1, loop/5, burst_loop/7, paced_tally/5, summarize/4, live_tally/4]).
 -export([connected_transport/2, watch/3, unwatch/1, failure/1, failures/1, failure_report/1]).
 -endif.
 
@@ -49,6 +49,9 @@ UDP payload the other clients count.
 -define(FAILURE_BREAKDOWN_LEN, 5).
 -define(RECEIVED, <<"interop-received">>).
 -define(SECOND, 1000000000).
+%% The longest --pause, in seconds: a day, far longer than any window, as every
+%% bench client takes it.
+-define(MAX_PAUSE, 86400).
 
 -define(SCENARIOS, [
     "unary",
@@ -61,6 +64,7 @@ UDP payload the other clients count.
     "unreliable-paced",
     "paced-bulk",
     "paced-background",
+    "burst-stream",
     "validation-unary",
     "validation-client-stream",
     "live",
@@ -78,6 +82,7 @@ UDP payload the other clients count.
     connections :: pos_integer(),
     messages :: pos_integer(),
     rate :: float(),
+    pause :: float(),
     duration :: float(),
     warmup :: float(),
     payload :: repeat | records,
@@ -148,6 +153,7 @@ config(Flags) ->
         connections = integer(Flags, "connections", 1),
         messages = integer(Flags, "messages", 100),
         rate = number(Flags, "rate", 100.0),
+        pause = number(Flags, "pause", 1.0),
         duration = number(Flags, "duration", 5.0),
         warmup = number(Flags, "warmup", 1.0),
         payload =
@@ -211,6 +217,10 @@ validate(#config{scenario = Scenario} = Config) ->
             Config#config.rate > 0 andalso Config#config.rate =< 1.0e9,
             "--rate must be positive and at most 10^9"
         },
+        {
+            Config#config.pause >= 0 andalso Config#config.pause =< ?MAX_PAUSE,
+            "--pause must be between 0 and 86400 seconds"
+        },
         {Config#config.duration > 0, "--duration must be positive"},
         {Config#config.warmup >= 0, "--warmup must not be negative"},
         {Config#config.slow_us >= 0, "--slow-us must not be negative"},
@@ -247,6 +257,10 @@ bulk_options(#config{scenario = "paced-background"} = Config, Window) ->
     (options(Config, Window))#{priority => #{urgency => 7, incremental => true}};
 bulk_options(#config{}, _Window) ->
     none.
+
+%% Whether the scenario sends bursts separated by pauses.
+burst(#config{scenario = Scenario}) ->
+    Scenario =:= "burst-stream".
 
 live(#config{scenario = Scenario}) ->
     Scenario =:= "live" orelse Scenario =:= "live-droppable".
@@ -576,17 +590,24 @@ failures(Tallies) ->
 
 %% What one worker runs and measures.
 work(Config, Channel, Payload, Window) ->
-    case {paced(Config), live(Config)} of
-        {true, false} ->
+    case {paced(Config), live(Config), burst(Config)} of
+        {true, false, false} ->
             paced(Config, Channel, Payload, Window);
-        {false, true} ->
+        {false, true, false} ->
             live(Config, Channel, Window);
-        {false, false} ->
-            loop(operation(Config, Channel, Window), init(Config, Payload), Window, #tally{}, #{
-                now => fun() -> erlang:monotonic_time(nanosecond) end,
-                sleep => fun timer:sleep/1
-            })
+        {false, false, true} ->
+            bursts(Config, Channel, Payload, Window);
+        {false, false, false} ->
+            loop(
+                operation(Config, Channel, Window), init(Config, Payload), Window, #tally{}, clock()
+            )
     end.
+
+%% The monotonic time in nanoseconds (`now`) and a sleep in milliseconds
+%% (`sleep`), which the loops read time and wait with, so that tests can
+%% run them on a made-up clock.
+clock() ->
+    #{now => fun() -> erlang:monotonic_time(nanosecond) end, sleep => fun timer:sleep/1}.
 
 %% A worker's state between operations: its payload, the fixed message of
 %% the unreliable scenarios, and the Bidi call it keeps open.
@@ -982,6 +1003,158 @@ received(#{?RECEIVED := Value}) ->
 received(#{}) ->
     {error, <<"no ", ?RECEIVED/binary, " count in the trailers">>}.
 
+%%% The burst-stream scenario
+
+%% A burst worker keeps one Echo.Bidi stream open, opened outside the timed
+%% bursts, and asks for a burst of `messages` echoes with one request,
+%% `{message, count}`, reads them, then leaves the stream idle for --pause
+%% before the next request.
+bursts(Config, Channel, Payload, Window) ->
+    Options = options(Config, Window),
+    Open = fun
+        (#{call := undefined} = State) ->
+            case ?ECHO:bidi(Channel, Options) of
+                {ok, Call} -> {ok, State#{call := Call, sent := 0}};
+                Error -> {error, failure(Error), State}
+            end;
+        (State) ->
+            {ok, State}
+    end,
+    burst_loop(
+        #{open => Open, burst => burst_operation(Config#config.messages), close => fun close/1},
+        round(Config#config.pause * ?SECOND),
+        #{payload => Payload, call => undefined, sent => 0},
+        Window,
+        #tally{},
+        clock(),
+        true
+    ).
+
+%% Runs bursts, each after a pause of `Pause` nanoseconds that a window's end
+%% cuts short, until one would begin after the window.
+%%
+%% `Ops` has three operations on the worker's state: `open` makes sure its
+%% stream is open, returning the state or why it could not (see failure/1),
+%% `close` ends its stream, if it has one, and `burst` sends a request on it and reads the echoes, returning when
+%% each arrived, or why it failed, in the state with no stream open. A burst
+%% is one operation, from its request to its last echo, counted when it
+%% finishes inside the window. Its echoes count as messages when they arrive
+%% inside it, and each has a latency from the request to its arrival. The part of
+%% each successful burst inside the window adds to the worker's busy time,
+%% the only time that counts towards msgs_per_sec. A failed burst, or a
+%% stream that did not open, counts one error if it ended inside the window,
+%% and its messages do not count.
+burst_loop(Ops, Pause, State, #window{'end' = End} = Window, Tally, Clock, First) ->
+    #{now := Now, sleep := Sleep} = Clock,
+    #{open := Open, close := Close} = Ops,
+    First orelse sleep_until(Clock, min(Now() + Pause, End)),
+    case Open(State) of
+        {ok, Opened} ->
+            burst_run(Ops, Pause, Opened, Window, Tally, Clock);
+        {error, Reason, Next} ->
+            At = Now(),
+            Failed =
+                case At >= Window#window.start andalso At < End of
+                    true -> failed(Reason, Tally);
+                    false -> Tally
+                end,
+            case Now() >= End of
+                true ->
+                    Close(Next),
+                    Failed;
+                false ->
+                    Sleep(?ERROR_BACKOFF_MS),
+                    burst_loop(Ops, Pause, Next, Window, Failed, Clock, false)
+            end
+    end.
+
+burst_run(Ops, Pause, State, #window{start = Start, 'end' = End} = Window, Tally, Clock) ->
+    #{now := Now, sleep := Sleep} = Clock,
+    #{burst := Burst, close := Close} = Ops,
+    Began = Now(),
+    case Began >= End of
+        true ->
+            Close(State),
+            Tally;
+        false ->
+            Result = Burst(State),
+            Finished = Now(),
+            Inside = Finished >= Start andalso Finished < End,
+            case Result of
+                {ok, Moments, Next} ->
+                    Busy = max(min(Finished, End) - max(Began, Start), 0),
+                    Moved = moved(Window, Moments, Tally#tally{busy = Tally#tally.busy + Busy}),
+                    Counted =
+                        case Inside of
+                            true ->
+                                lists:foldl(
+                                    fun(At, Acc) ->
+                                        Latency = At - Began,
+                                        slow(Window, Latency, Acc#tally{
+                                            latencies = [Latency | Acc#tally.latencies]
+                                        })
+                                    end,
+                                    Moved#tally{operations = Moved#tally.operations + 1},
+                                    Moments
+                                );
+                            false ->
+                                Moved
+                        end,
+                    burst_loop(Ops, Pause, Next, Window, Counted, Clock, false);
+                {error, Reason, Next} ->
+                    Failed =
+                        case Inside of
+                            true -> failed(Reason, Tally);
+                            false -> Tally
+                        end,
+                    Sleep(?ERROR_BACKOFF_MS),
+                    burst_loop(Ops, Pause, Next, Window, Failed, Clock, false)
+            end
+    end.
+
+%% Sleeps until the monotonic time `Until`, if it is after now.
+sleep_until(#{now := Now, sleep := Sleep}, Until) ->
+    case Until - Now() of
+        Left when Left > 0 -> Sleep((Left + 999999) div 1000000);
+        _ -> ok
+    end.
+
+%% The burst of `Count` echoes on the open stream of the state: the request
+%% is the number `sent` on the stream, and its echoes must carry that index
+%% and the size of its message. A stream that failed is cancelled, and the
+%% state has none.
+burst_operation(Count) ->
+    fun(#{payload := Payload, call := Call, sent := Sent} = State) ->
+        {Message, Next} = trevrpc_interop_payload:next(Payload),
+        Result =
+            case trevrpc_client:send(Call, #{message => Message, count => Count}) of
+                ok -> burst_receive(Call, Count, byte_size(Message), Sent, []);
+                Error -> {error, failure(Error)}
+            end,
+        case Result of
+            {ok, Moments} ->
+                {ok, Moments, State#{payload := Next, sent := Sent + 1}};
+            {error, Reason} ->
+                close(State),
+                {error, Reason, State#{payload := Next, call := undefined}}
+        end
+    end.
+
+%% Reads `Left` echoes of the request number `Index`, of `Size` bytes, noting
+%% when each arrived. The stream ending inside the burst is a failure.
+burst_receive(_Call, 0, _Size, _Index, Moments) ->
+    {ok, Moments};
+burst_receive(Call, Left, Size, Index, Moments) ->
+    case trevrpc_client:recv(Call) of
+        {ok, #{message := <<_:Size/binary>>, index := Index}} ->
+            At = erlang:monotonic_time(nanosecond),
+            burst_receive(Call, Left - 1, Size, Index, [At | Moments]);
+        {ok, #{}} ->
+            {error, <<"an echo of another request or of another size">>};
+        Other ->
+            {error, failure(Other)}
+    end.
+
 %%% Paced scenarios
 
 %% A paced worker keeps one Bidi stream open, on UnreliableEcho, whose
@@ -1355,6 +1528,8 @@ summarize(Config, Window, Transport, Tallies) ->
     Messages = lists:sum([T#tally.messages || T <- Tallies]),
     Lost = lists:sum([T#tally.lost || T <- Tallies]),
     Errors = lists:sum([T#tally.errors || T <- Tallies]),
+    Operations = lists:sum([T#tally.operations || T <- Tallies]),
+    Busy = lists:sum([T#tally.busy || T <- Tallies]) / ?SECOND,
     Seconds = Config#config.duration,
     Samples = length(Latencies),
     case {Samples, Messages} of
@@ -1369,10 +1544,21 @@ summarize(Config, Window, Transport, Tallies) ->
         {_, _} ->
             %% A live worker's samples are staleness, one per millisecond,
             %% not operations: its operations are the frames it received.
+            %% A burst worker's samples are one per echo, and its operations
+            %% the bursts. Only the time in bursts counts towards its
+            %% messages per second: the messages over each worker's mean
+            %% busy time, the rate of all the workers while they all burst.
             Ops =
-                case live(Config) of
-                    true -> Messages;
-                    false -> Samples
+                case {live(Config), burst(Config)} of
+                    {true, false} -> Messages;
+                    {false, true} -> Operations;
+                    {false, false} -> Samples
+                end,
+            MsgsPerSec =
+                case burst(Config) of
+                    false -> Messages / Seconds;
+                    true when Busy > 0 -> Messages / (Busy / Config#config.concurrency);
+                    true -> 0.0
                 end,
             Fields = #{
                 scenario => list_to_binary(Config#config.scenario),
@@ -1388,8 +1574,8 @@ summarize(Config, Window, Transport, Tallies) ->
                 errors => Errors,
                 lost => Lost,
                 ops_per_sec => Ops / Seconds,
-                msgs_per_sec => Messages / Seconds,
-                bytes_per_sec => Messages / Seconds * Config#config.size,
+                msgs_per_sec => MsgsPerSec,
+                bytes_per_sec => MsgsPerSec * Config#config.size,
                 payload => atom_to_binary(Config#config.payload),
                 compression => list_to_binary(Config#config.compression)
             },
@@ -1415,10 +1601,15 @@ summarize(Config, Window, Transport, Tallies) ->
                     true -> Result#{rate => Config#config.rate};
                     false -> Result
                 end,
+            Bursts =
+                case burst(Config) of
+                    true -> Paced#{pause_s => Config#config.pause, busy_s => Busy};
+                    false -> Paced
+                end,
             Validated =
                 case validated(Config) of
-                    true -> Paced#{validation => list_to_binary(Config#config.validation)};
-                    false -> Paced
+                    true -> Bursts#{validation => list_to_binary(Config#config.validation)};
+                    false -> Bursts
                 end,
             Slow =
                 case Window#window.slow_ns of

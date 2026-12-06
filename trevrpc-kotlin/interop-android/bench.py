@@ -6,7 +6,7 @@
     trevrpc-bench-android bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
                                 [--server-name HOST] --transport quic|tcp --scenario <name>
                                 [--size BYTES] [--concurrency N] [--duration SECONDS]
-                                [--warmup SECONDS] [--messages N] [--rate N]
+                                [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS]
                                 [--metadata-size BYTES] [--metadata-scope call|connection]
                                 [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 
@@ -21,10 +21,10 @@ result names them `http3` and `http2`.
 Cronet trusts what the device trusts, which is why `--ca` is accepted but not used: the server
 needs a certificate the device trusts without root, such as one from ACME on a public host, and the
 client connects to `https://<server-name>:<port>`, so `--addr` must name the same host. The client
-runs the scenarios unary, server-stream, client-stream, bidi and paced (unreliable-paced would be
-paced again: Cronet has no datagrams; live and live-droppable measure message streams, which it
-has none of), one connection, the repeat payload and no compression, and refuses other cells with
-exit status 2. It reports no `wire_bytes_per_msg`: Cronet exposes no
+runs the scenarios unary, server-stream, client-stream, bidi, paced and burst-stream
+(unreliable-paced would be paced again: Cronet has no datagrams; live and live-droppable measure
+message streams, which it has none of), one connection, the repeat payload and no compression, and
+refuses other cells with exit status 2. It reports no `wire_bytes_per_msg`: Cronet exposes no
 connection byte counts.
 
 `emulator` boots an emulator for bench/run.py --android-emulator, inside the runner's network
@@ -90,12 +90,15 @@ CONTRACT_SCENARIOS = (
     "unreliable-client-stream",
     "paced",
     "unreliable-paced",
+    "burst-stream",
     "validation-unary",
     "validation-client-stream",
     "live",
     "live-droppable",
 )
-SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced")
+SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream")
+# The longest --pause, as the client takes it: a day, far longer than any window.
+MAX_PAUSE = 86400.0
 # Cronet's protocol for each of the contract's transports.
 TRANSPORTS = {"quic": "http3", "tcp": "http2"}
 # Where the digests of the installed APKs are kept on the device, so that a run installs them only
@@ -132,6 +135,7 @@ class Cell:
     concurrency: int
     messages: int
     rate: float
+    pause: float
     duration: float
     warmup: float
     metadata_size: int
@@ -151,6 +155,7 @@ class Cell:
             "concurrency": str(self.concurrency),
             "messages": str(self.messages),
             "rate": f"{self.rate:g}",
+            "pause": repr(self.pause),
             "duration": f"{self.duration:g}",
             "warmup": f"{self.warmup:g}",
             "metadata-size": str(self.metadata_size),
@@ -204,6 +209,7 @@ def cell(args: argparse.Namespace) -> Cell:
         (args.concurrency >= 1, "--concurrency must be at least 1"),
         (args.messages >= 1, "--messages must be at least 1"),
         (args.rate > 0 and math.isfinite(args.rate), "--rate must be positive"),
+        (0 <= args.pause <= MAX_PAUSE, f"--pause must be between 0 and {MAX_PAUSE:g}"),
         (args.duration > 0 and math.isfinite(args.duration), "--duration must be positive"),
         (args.warmup >= 0 and math.isfinite(args.warmup), "--warmup must not be negative"),
         (args.slow_us >= 0, "--slow-us must not be negative"),
@@ -221,6 +227,7 @@ def cell(args: argparse.Namespace) -> Cell:
         concurrency=args.concurrency,
         messages=args.messages,
         rate=args.rate,
+        pause=args.pause,
         duration=args.duration,
         warmup=args.warmup,
         metadata_size=args.metadata_size,
@@ -346,6 +353,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     _ = bench.add_argument("--warmup", type=float, default=1.0)
     _ = bench.add_argument("--messages", type=int, default=100)
     _ = bench.add_argument("--rate", type=float, default=100.0)
+    _ = bench.add_argument("--pause", type=float, default=1.0)
     _ = bench.add_argument("--metadata-size", type=int, default=0)
     _ = bench.add_argument("--metadata-scope", choices=("call", "connection"), default="call")
     _ = bench.add_argument("--payload", choices=("repeat", "records"), default="repeat")

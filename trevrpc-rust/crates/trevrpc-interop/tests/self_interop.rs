@@ -306,7 +306,11 @@ fn assert_passed(client: &Output) {
 fn moved_tolerance(scenario: &str, concurrency: f64, per_op: f64) -> f64 {
     if matches!(
         scenario,
-        "server-stream" | "client-stream" | "validation-client-stream" | "unreliable-server-stream"
+        "server-stream"
+            | "client-stream"
+            | "validation-client-stream"
+            | "unreliable-server-stream"
+            | "burst-stream"
     ) {
         concurrency * per_op
     } else {
@@ -644,6 +648,13 @@ fn bench_rejects_unusable_flags() {
         &["--scenario", "validation-unary", "--validation", "nope"],
         // --validation picks the request type of the validation scenarios only.
         &["--scenario", "unary", "--validation", "cel"],
+        // The pause between bursts is a finite number of seconds, not negative, and the bursts
+        // run without compression.
+        &["--scenario", "burst-stream", "--pause", "-1"],
+        &["--scenario", "burst-stream", "--pause", "inf"],
+        &["--scenario", "burst-stream", "--pause", "NaN"],
+        &["--scenario", "burst-stream", "--pause", "soon"],
+        &["--scenario", "burst-stream", "--compression", "stream"],
         &["--scenario", "unary", "--slow-us", "-1"],
         &["--scenario", "unary", "--slow-us", "soon"],
         &["--scenario", "unary", "--timeline-ms", "-50"],
@@ -738,6 +749,80 @@ fn bench_runs_the_paced_scenarios_next_to_a_bulk_call() {
         // A run whose bulk call never moved would pass for paced.
         assert!(number(&json, "bulk_msgs") >= 1.0, "{json}");
     }
+    server.finish();
+}
+
+/// `burst-stream` keeps one `Echo.Bidi` stream per worker, asks for a burst of `--messages` echoes
+/// with one request and rests for `--pause` between bursts, over both transports. Its bursts are
+/// the operations and its echoes the messages, and only the time in bursts counts towards
+/// `msgs_per_sec`: `msgs` over each worker's mean busy time, with the workers' `busy_s` summed.
+#[test]
+fn bench_runs_burst_stream_counting_only_the_time_in_bursts() {
+    let server = Server::start("bench-burst");
+    let cells: Vec<Vec<&str>> = ["quic", "tcp"]
+        .into_iter()
+        .map(|transport| {
+            vec![
+                "--transport",
+                transport,
+                "--scenario",
+                "burst-stream",
+                "--pause",
+                "0.02",
+                "--slow-us",
+                "1",
+            ]
+        })
+        .collect();
+    for (flags, json) in cells.iter().zip(bench_json_each(&server, &cells)) {
+        let (ops, msgs, duration) = (
+            number(&json, "ops"),
+            number(&json, "msgs"),
+            number(&json, "duration_s"),
+        );
+        // Five echoes of 512 bytes a burst, two workers: a burst that straddles an edge of the
+        // window moves some of its echoes outside it.
+        assert_close(
+            msgs,
+            ops * 5.0,
+            moved_tolerance("burst-stream", 2.0, 5.0),
+            &json,
+        );
+        assert_close(number(&json, "lost"), 0.0, 1e-9, &json);
+        assert_close(number(&json, "ops_per_sec"), ops / duration, 0.05, &json);
+        assert_close(number(&json, "pause_s"), 0.02, 1e-9, &json);
+        let busy = number(&json, "busy_s");
+        assert!(0.0 < busy && busy < 2.0 * duration, "{json}");
+        assert_close(
+            number(&json, "msgs_per_sec"),
+            msgs / (busy / 2.0),
+            0.05,
+            &json,
+        );
+        assert_close(
+            number(&json, "bytes_per_sec"),
+            number(&json, "msgs_per_sec") * 512.0,
+            512.0 * 0.05,
+            &json,
+        );
+        // One latency sample for every echo of the bursts that finished in the window, which a
+        // threshold of a microsecond makes slow.
+        assert_close(number(&json, "slow"), ops * 5.0, 1e-9, &json);
+        let (p50, p99) = (number(&json, "p50"), number(&json, "p99"));
+        assert!(0.0 < p50 && p50 <= p99, "{flags:?}: {json}");
+        assert!(!json.contains(r#""rate""#), "{json}");
+        assert_eq!(
+            json.contains("wire_bytes_per_msg"),
+            flags[1] == "quic",
+            "{json}"
+        );
+    }
+    // The other scenarios report neither.
+    let json = bench_json(&server, &["--scenario", "unary", "--pause", "0.02"]);
+    assert!(
+        !json.contains("pause_s") && !json.contains("busy_s"),
+        "{json}"
+    );
     server.finish();
 }
 

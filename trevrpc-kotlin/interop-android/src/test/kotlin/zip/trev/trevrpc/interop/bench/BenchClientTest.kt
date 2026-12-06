@@ -7,6 +7,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.takeWhile
@@ -124,10 +125,17 @@ private open class FakeEcho(
             .build()
     }
 
+    /** As the contract says: `max(count, 1)` echoes of each request, numbered by the request. */
     override fun bidi(requests: Flow<EchoRequest>): Flow<EchoResponse> =
-        requests.map {
-            delay(latency)
-            echo(it)
+        flow {
+            var index = 0
+            requests.collect { request ->
+                repeat(maxOf(request.count, 1)) {
+                    delay(latency)
+                    emit(echo(request, index))
+                }
+                index++
+            }
         }
 }
 
@@ -142,6 +150,17 @@ class BenchConfigTest {
     }
 
     @Test
+    fun parsesThePauseOfBurstStream() {
+        val arguments = mapOf("scenario" to "burst-stream", "transport" to "http3", "pause" to "0.25", "messages" to "8")
+        val config = BenchConfig.parse(arguments::get)
+
+        assertEquals(BenchConfig(scenario = "burst-stream", transport = "http3", messages = 8, pauseSeconds = 0.25), config)
+        assertTrue(config.burst)
+        assertEquals(1.0, BenchConfig.parse(mapOf("scenario" to "burst-stream", "transport" to "http2")::get).pauseSeconds)
+        assertEquals(0.0, BenchConfig.parse(arguments.plus("pause" to "0")::get).pauseSeconds)
+    }
+
+    @Test
     fun rejectsInvalidArguments() {
         assertThrows<IllegalArgumentException> { BenchConfig.parse(mapOf("scenario" to "unary")::get) }
         assertThrows<IllegalArgumentException> {
@@ -152,6 +171,11 @@ class BenchConfigTest {
         }
         assertThrows<IllegalArgumentException> {
             BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "http3", "metadata-size" to "8193")::get)
+        }
+        for (pause in listOf("-1", "Infinity", "NaN", "soon", "86401", "1e10")) {
+            assertThrows<IllegalArgumentException>(pause) {
+                BenchConfig.parse(mapOf("scenario" to "burst-stream", "transport" to "http3", "pause" to pause)::get)
+            }
         }
     }
 }
@@ -420,6 +444,85 @@ class ScenariosTest {
         }
 
     @Test
+    fun burstStreamKeepsItsStreamAndChecksTheEchoesOfEachBurst() =
+        runTest {
+            val clock = clock()
+            val config = BenchConfig(scenario = "burst-stream", transport = "http3", size = 8, messages = 3, pauseSeconds = 0.05)
+            coroutineScope {
+                val workload = workloads(config, FakeEcho(), this, clock).single()
+                assertTrue(workload is BurstWorkload)
+                // Echoes 10 ms apart: bursts at 0, 80, 160 and 240 ms each take 30 ms, and the pause
+                // after the last ends with the window.
+                val window = Window(0, 300 * MS)
+                val tally = Tally(window)
+                workload.work(tally, window)
+
+                assertEquals(0, tally.errors)
+                assertEquals(4, tally.bursts)
+                assertEquals(12, tally.messages)
+                assertEquals(120 * MS, tally.busy)
+                assertEquals(List(4) { listOf(10 * MS, 20 * MS, 30 * MS) }.flatten(), tally.latencies.toLongArray().toList())
+            }
+        }
+
+    @Test
+    fun burstStreamFailsABurstWhoseEchoIsWrong() =
+        runTest {
+            val clock = clock()
+            // Stream 1 answers its second request with the first one's index, as a server that
+            // lost track of the requests would; the worker then opens stream 2.
+            var streams = 0
+            val bidi = { requests: Flow<EchoRequest> ->
+                val stream = ++streams
+                flow {
+                    var index = 0
+                    requests.collect { request ->
+                        delay(5)
+                        emit(echo(request, if (stream == 1 && index == 1) 0 else index))
+                        index++
+                    }
+                }
+            }
+            val window = Window(0, 100 * MS)
+            val tally = Tally(window)
+
+            coroutineScope { BurstWorkload(bidi, "xyz", 1, 10 * MS, this, clock).work(tally, window) }
+
+            assertEquals(2, streams)
+            assertEquals(1, tally.errors)
+            assertTrue(tally.bursts > 1)
+            assertEquals(tally.bursts, tally.messages)
+        }
+
+    @Test
+    fun burstStreamCountsAStreamThatEndsInsideABurstAsAnError() =
+        runTest {
+            val clock = clock()
+            var streams = 0
+            val bidi = { requests: Flow<EchoRequest> ->
+                if (++streams == 1) {
+                    // The first stream ends after one echo of a burst of two.
+                    flow { emit(echo(requests.first())) }
+                } else {
+                    flow {
+                        var index = 0
+                        requests.collect { request ->
+                            repeat(2) { emit(echo(request, index)) }
+                            index++
+                        }
+                    }
+                }
+            }
+            val window = Window(0, 100 * MS)
+            val tally = Tally(window)
+
+            coroutineScope { BurstWorkload(bidi, "x", 2, 10 * MS, this, clock).work(tally, window) }
+
+            assertEquals(2, streams)
+            assertEquals(1, tally.errors)
+        }
+
+    @Test
     fun pacedMessagesCarryTheirNumber() {
         assertEquals("12 xxxx", pacedMessage(12, "xxxxxxx"))
         assertEquals("123 ", pacedMessage(123, "xx"))
@@ -537,4 +640,95 @@ class PacedWorkloadTest {
             assertEquals(9, tally.messages)
             assertEquals(1, tally.lost)
         }
+}
+
+class BurstWorkloadTest {
+    /**
+     * An Echo.Bidi that answers each request with its count of echoes, 10 ms apart and numbered
+     * by the request. The first stream fails with the second echo of its third request.
+     */
+    private fun bidi(streams: MutableList<Int>) =
+        { requests: Flow<EchoRequest> ->
+            val stream = streams.size + 1
+            streams.add(stream)
+            flow {
+                var index = 0
+                requests.collect { request ->
+                    repeat(request.count) { echoed ->
+                        delay(10)
+                        if (stream == 1 && index == 2 && echoed == 1) throw unavailable()
+                        emit(echo(request, index))
+                    }
+                    index++
+                }
+            }
+        }
+
+    /**
+     * Runs bursts of 4 echoes 10 ms apart with 100 ms pauses over the window [150 ms, 450 ms). The
+     * first burst, at 0 to 40 ms, is before the window; the second, at 140 to 180 ms, straddles its
+     * start; the third fails with its second echo at 300 ms, and after the backoff and the pause
+     * the fourth runs on a new stream at 401 to 441 ms; the fifth would start after the window.
+     */
+    @Test
+    fun countsOnlyTheTimeInBursts() =
+        runTest {
+            val clock = clock()
+            val window = Window(150 * MS, 450 * MS, timelineMillis = 100)
+            val tally = Tally(window)
+            val streams = mutableListOf<Int>()
+
+            coroutineScope { BurstWorkload(bidi(streams), "x".repeat(64), 4, 100 * MS, this, clock).work(tally, window) }
+
+            assertEquals(2, streams.size)
+            val echoes = listOf(10 * MS, 20 * MS, 30 * MS, 40 * MS)
+            assertEquals(echoes + echoes, tally.latencies.toLongArray().toList())
+            assertEquals(2, tally.bursts)
+            assertEquals(1, tally.errors)
+            assertEquals(8, tally.messages)
+            assertEquals(70 * MS, tally.busy)
+            assertEquals(listOf(4L, 0L, 4L), tally.timeline.toList())
+
+            val config =
+                BenchConfig(scenario = "burst-stream", transport = "http3", size = 64, durationSeconds = 0.3, pauseSeconds = 0.1)
+            val json = summarize(config, Measured(window, listOf(tally)), 0)
+            assertTrue(json.contains(""""ops":2,"msgs":8,"errors":1,"ops_per_sec":${2 / 0.3},"msgs_per_sec":${8 / 0.07},"""), json)
+            assertTrue(json.contains(""""bytes_per_sec":${8 / 0.07 * 64},"""), json)
+            assertTrue(json.contains(""""payload":"repeat","compression":"none","pause_s":0.1,"busy_s":0.07}"""), json)
+        }
+
+    @Test
+    fun msgsPerSecondIsOverTheMeanBusyTimeOfTheWorkers() =
+        runTest {
+            val clock = clock()
+            // Two workers, each busy for 40 ms of the window [0, 100) with 4 echoes in a burst of 40 ms.
+            val config =
+                BenchConfig(
+                    scenario = "burst-stream",
+                    transport = "http3",
+                    concurrency = 2,
+                    messages = 4,
+                    durationSeconds = 0.1,
+                    warmupSeconds = 0.0,
+                    pauseSeconds = 0.06,
+                )
+            val measured = coroutineScope { measure(config, workloads(config, FakeEcho(), this, clock), clock) }
+            val json = summarize(config, measured, 0)
+
+            // Bursts at 0 to 40 ms; the pause ends at 100 ms, which ends the window.
+            assertTrue(json.contains(""""ops":2,"msgs":8,"errors":0,"ops_per_sec":20.0,"msgs_per_sec":${8 / (0.08 / 2)},"""), json)
+            assertTrue(json.contains(""""pause_s":0.06,"busy_s":0.08"""), json)
+        }
+
+    @Test
+    fun withoutBurstsInTheWindowMsgsPerSecondIsZero() {
+        val window = Window(0, 100 * MS)
+        val tally = Tally(window).apply { latencies.add(5 * MS) }
+        val config = BenchConfig(scenario = "burst-stream", transport = "http3", durationSeconds = 0.1)
+
+        val json = summarize(config, Measured(window, listOf(tally)), 0)
+
+        assertTrue(json.contains(""""ops":0,"msgs":0,"errors":0,"ops_per_sec":0.0,"msgs_per_sec":0.0,"bytes_per_sec":0.0,"""), json)
+        assertTrue(json.contains(""""busy_s":0.0"""), json)
+    }
 }

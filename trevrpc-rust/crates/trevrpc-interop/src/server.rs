@@ -183,32 +183,45 @@ async fn concatenate(mut requests: BoxStream<EchoRequest>) -> Result<EchoRespons
     })
 }
 
-/// `Echo.Bidi`: echoes each request as it arrives, with its index, until one asks to fail.
+/// `Echo.Bidi`: answers each request as it arrives with `max(count, 1)` echoes of it, all with
+/// the request's number as their index, until one asks to fail.
 fn echo_each(
     requests: BoxStream<EchoRequest>,
 ) -> impl futures_util::Stream<Item = Result<EchoResponse, Error>> + Send {
-    // `(requests, next index, finished)`: a failing request ends the stream with its status.
+    // `(requests, number of the next request, finished)`: a failing request ends the stream with
+    // its status.
     futures_util::stream::unfold(
         (requests, 0_u32, false),
         |(mut requests, index, finished)| async move {
             if finished {
                 return None;
             }
-            match requests.next().await? {
-                Err(error) => Some((Err(error), (requests, index, true))),
-                Ok(request) => match requested_failure(&request) {
-                    Some(status) => Some((Err(Error::from(status)), (requests, index, true))),
-                    None => Some((
-                        Ok(EchoResponse {
-                            message: request.message,
-                            index,
-                        }),
-                        (requests, index.saturating_add(1), false),
-                    )),
-                },
-            }
+            let (answer, finished) = match requests.next().await? {
+                Err(error) => (Either::Right(failed(error)), true),
+                Ok(request) => {
+                    if let Some(status) = requested_failure(&request) {
+                        (Either::Right(failed(Error::from(status))), true)
+                    } else {
+                        let EchoRequest { message, count, .. } = request;
+                        let echoes = (0..count.max(1)).map(move |_| {
+                            Ok(EchoResponse {
+                                message: message.clone(),
+                                index,
+                            })
+                        });
+                        (Either::Left(futures_util::stream::iter(echoes)), false)
+                    }
+                }
+            };
+            Some((answer, (requests, index.saturating_add(1), finished)))
         },
     )
+    .flatten()
+}
+
+/// A stream of the one failure `error`.
+fn failed(error: Error) -> impl futures_util::Stream<Item = Result<EchoResponse, Error>> {
+    futures_util::stream::once(ready(Err(error)))
 }
 
 /// `ValidatedEcho`, whose requests the generated registration checks against their
@@ -694,4 +707,45 @@ async fn termination_signal() {
 #[cfg(not(unix))]
 async fn termination_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+    use trevrpc::Code;
+
+    use super::{EchoRequest, echo_each};
+
+    fn request(message: &str, count: u32, fail_code: u32) -> EchoRequest {
+        EchoRequest {
+            message: message.to_owned(),
+            count,
+            fail_code,
+            ..EchoRequest::default()
+        }
+    }
+
+    /// `Echo.Bidi` answers the `i`-th request with `max(count, 1)` echoes, each with index `i`,
+    /// and ends with the status of the first request that asks to fail.
+    #[tokio::test]
+    async fn bidi_answers_each_request_with_as_many_echoes_as_it_asks_for_and_at_least_one() {
+        let requests = trevrpc::stream::from_iter([
+            request("a", 3, 0),
+            request("b", 0, 0),
+            request("c", 1, 0),
+            request("d", 2, Code::NotFound.as_u32()),
+            request("e", 1, 0),
+        ]);
+        let mut responses: Vec<_> = echo_each(requests).collect().await;
+        let failure = responses.pop().unwrap().unwrap_err().into_status();
+        let echoes: Vec<_> = responses
+            .iter()
+            .map(|response| {
+                let response = response.as_ref().unwrap();
+                (response.message.as_str(), response.index)
+            })
+            .collect();
+        assert_eq!(echoes, [("a", 0), ("a", 0), ("a", 0), ("b", 1), ("c", 2)]);
+        assert_eq!(failure.code(), Code::NotFound);
+    }
 }

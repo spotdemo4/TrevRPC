@@ -596,12 +596,18 @@ func TestGRPCEchoSemantics(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for i, m := range []string{"1", "2", "3"} {
-			if err := stream.Send(&echopb.EchoRequest{Message: m}); err != nil {
+		// Each request asks for max(count, 1) echoes, numbered by the request.
+		for i, request := range []struct {
+			message       string
+			count, echoes uint32
+		}{{"1", 0, 1}, {"2", 3, 3}, {"3", 1, 1}} {
+			if err := stream.Send(&echopb.EchoRequest{Message: request.message, Count: request.count}); err != nil {
 				t.Fatal(err)
 			}
-			if resp, err := stream.Recv(); err != nil || resp.GetMessage() != m || int(resp.GetIndex()) != i {
-				t.Fatalf("resp = %v, err = %v", resp, err)
+			for range request.echoes {
+				if resp, err := stream.Recv(); err != nil || resp.GetMessage() != request.message || int(resp.GetIndex()) != i {
+					t.Fatalf("resp = %v, err = %v", resp, err)
+				}
 			}
 		}
 		if err := stream.CloseSend(); err != nil {

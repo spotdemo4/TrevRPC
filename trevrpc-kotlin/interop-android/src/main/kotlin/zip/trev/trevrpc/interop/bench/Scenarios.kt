@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
@@ -51,7 +52,8 @@ fun EchoClient.calls(): EchoCalls {
 
 /**
  * One workload per worker for [config]'s scenario. The payload is `size` times the letter x, the
- * same in every request. A bidi worker keeps its stream open across operations, under [scope].
+ * same in every request. A bidi, paced or burst-stream worker keeps its stream open across
+ * operations, under [scope].
  */
 fun workloads(
     config: BenchConfig,
@@ -61,21 +63,27 @@ fun workloads(
 ): List<Workload> {
     val message = "x".repeat(config.size)
     return List(config.concurrency) {
-        if (config.paced) {
-            PacedWorkload(echo::bidi, message, (1e9 / config.rate).roundToLong(), clock)
-        } else {
-            val operation =
-                when (config.scenario) {
-                    "unary" -> UnaryOperation(echo, message)
-                    "server-stream" -> ServerStreamOperation(echo, message, config.messages)
-                    "client-stream" -> ClientStreamOperation(echo, message, config.messages)
-                    "bidi" -> BidiOperation(echo::bidi, message, scope)
-                    else -> throw IllegalArgumentException("no operation for ${config.scenario}")
-                }
-            OperationLoop(operation, clock)
+        when {
+            config.paced -> PacedWorkload(echo::bidi, message, (1e9 / config.rate).roundToLong(), clock)
+            config.burst -> BurstWorkload(echo::bidi, message, config.messages, (config.pauseSeconds * 1e9).roundToLong(), scope, clock)
+            else -> OperationLoop(operation(config, echo, message, scope), clock)
         }
     }
 }
+
+private fun operation(
+    config: BenchConfig,
+    echo: EchoCalls,
+    message: String,
+    scope: CoroutineScope,
+): Operation =
+    when (config.scenario) {
+        "unary" -> UnaryOperation(echo, message)
+        "server-stream" -> ServerStreamOperation(echo, message, config.messages)
+        "client-stream" -> ClientStreamOperation(echo, message, config.messages)
+        "bidi" -> BidiOperation(echo::bidi, message, scope)
+        else -> throw IllegalArgumentException("no operation for ${config.scenario}")
+    }
 
 private fun request(
     message: String,
@@ -217,6 +225,95 @@ class BidiOperation(
         val open = call ?: return
         call = null
         open.close()
+    }
+}
+
+/**
+ * Keeps one `Bidi` stream open and asks for a burst of [count] echoes with one request,
+ * `{message, count}`, reads them, then leaves the stream idle for [pauseNanos] before the next
+ * request, as a watch or a feed that delivers a batch of changes after a quiet spell does. Each
+ * burst is one operation, from its request to its last echo, counted when it finishes inside the
+ * window; its echoes count in `msgs` when they arrive there, and each has a latency from the
+ * request to its arrival. Only the time in bursts counts towards `msgs_per_sec`: the part of each
+ * successful burst inside the window adds to the worker's busy time. A failed burst counts one
+ * error when it finished inside the window, and the worker opens a new stream.
+ */
+class BurstWorkload(
+    private val bidi: (Flow<EchoRequest>) -> Flow<EchoResponse>,
+    private val message: String,
+    private val count: Int,
+    private val pauseNanos: Long,
+    private val scope: CoroutineScope,
+    private val clock: BenchClock,
+) : Workload {
+    private val request = request(message, count)
+
+    override suspend fun work(
+        tally: Tally,
+        window: Window,
+    ) {
+        val moments = Moments(clock)
+        var call: OpenBidi? = null
+        // The requests sent on the current stream, which number the index of their echoes.
+        var sent = 0
+        try {
+            var first = true
+            while (true) {
+                // A pause that would outlast the window ends with it.
+                if (!first) clock.sleepUntil(minOf(clock.nanoTime() + pauseNanos, window.end))
+                first = false
+                // A new stream's call starts in its own coroutine: let it start before the burst
+                // begins, so the burst is timed from its request, as in the other runtimes.
+                val open =
+                    call ?: OpenBidi(scope, bidi).also {
+                        call = it
+                        yield()
+                    }
+                val began = clock.nanoTime()
+                if (began >= window.end) return
+                moments.times.clear()
+                try {
+                    burst(open, sent, moments)
+                } catch (error: Exception) {
+                    if (!isOperationFailure(error)) throw error
+                    withContext(NonCancellable) { open.close() }
+                    call = null
+                    sent = 0
+                    if (window.contains(clock.nanoTime())) tally.errors++
+                    delay(ERROR_BACKOFF)
+                    continue
+                }
+                sent++
+                val finished = clock.nanoTime()
+                tally.moved(moments.times)
+                tally.busy += window.overlap(began, finished)
+                if (window.contains(finished)) {
+                    tally.bursts++
+                    for (index in 0 until moments.times.size) tally.latencies.add(moments.times[index] - began)
+                }
+            }
+        } finally {
+            withContext(NonCancellable) { call?.close() }
+        }
+    }
+
+    /** Sends the request of burst number [index] on [open] and reads its echoes, noting when each arrived. */
+    private suspend fun burst(
+        open: OpenBidi,
+        index: Int,
+        moments: Moments,
+    ) {
+        open.requests.send(request)
+        repeat(count) {
+            val response = open.receive()
+            if (response.message.length != message.length || response.index != index) {
+                throw BenchException(
+                    "echo of request ${response.index} has ${response.message.length} bytes, " +
+                        "want request $index and ${message.length} bytes",
+                )
+            }
+            moments.moved()
+        }
     }
 }
 

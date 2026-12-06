@@ -342,6 +342,11 @@ async function serverStream(stream, request, done) {
   await done(request.failCode, request.failMessage);
 }
 
+/** How many echoes Echo.Bidi sends for a request: its count, but at least one. */
+function echoes(request) {
+  return Math.max(request.count, 1);
+}
+
 async function bidi(stream, done) {
   for (
     let index = 0, request;
@@ -352,7 +357,9 @@ async function bidi(stream, done) {
       await done(request.failCode, request.failMessage);
       return;
     }
-    await stream.writeMessage(EchoResponseSchema, { message: request.message, index });
+    for (let i = 0; i < echoes(request); i += 1) {
+      await stream.writeMessage(EchoResponseSchema, { message: request.message, index });
+    }
   }
   await done();
 }
@@ -369,8 +376,10 @@ async function compressedBidi(stream, streams, done) {
         await stream.writeStatus(message.failCode, message.failMessage);
         return;
       }
-      const response = marshalMessage(EchoResponseSchema, { message: message.message, index });
-      await stream.write(encodeOutgoingFrame(streams.encode(response)));
+      for (let i = 0; i < echoes(message); i += 1) {
+        const response = marshalMessage(EchoResponseSchema, { message: message.message, index });
+        await stream.write(encodeOutgoingFrame(streams.encode(response)));
+      }
     }
     await done(Code.Ok, "", {
       "interop-stream-compressed-received": new TextEncoder().encode(String(streams.received)),

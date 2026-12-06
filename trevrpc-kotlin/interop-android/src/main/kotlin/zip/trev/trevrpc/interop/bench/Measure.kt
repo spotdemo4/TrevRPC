@@ -71,6 +71,12 @@ class Window(
      */
     fun contains(at: Long): Boolean = at >= start && at < end
 
+    /** How much of [from] to [to] lies inside the window, in nanoseconds. */
+    fun overlap(
+        from: Long,
+        to: Long,
+    ): Long = (minOf(to, end) - maxOf(from, start)).coerceAtLeast(0)
+
     /** The timeline interval [at] falls in, or -1 outside the window or without a timeline. */
     fun bucket(at: Long): Int {
         if (bucketNanos <= 0 || at < start) return -1
@@ -130,6 +136,12 @@ class Tally(
     var errors = 0L
     var lost = 0L
 
+    /** The bursts of burst-stream that finished inside the window, whose latencies are one per echo. */
+    var bursts = 0L
+
+    /** The nanoseconds the successful bursts of burst-stream spent inside the window. */
+    var busy = 0L
+
     /** The messages delivered in each interval of the window, with a timeline. */
     val timeline = LongArray(window.buckets)
 
@@ -153,6 +165,11 @@ class Tally(
         if (!window.contains(at)) return
         this.messages += messages
         delivered(at, messages)
+    }
+
+    /** Counts a message that moved at each of [times], those inside the window. */
+    fun moved(times: Samples) {
+        for (index in 0 until times.size) moved(times[index], 1)
     }
 }
 
@@ -211,7 +228,7 @@ class OperationLoop(
                 if (times.size == 0) {
                     tally.moved(finished, messages)
                 } else {
-                    for (index in 0 until times.size) tally.moved(times[index], 1)
+                    tally.moved(times)
                 }
             }
         } finally {
@@ -284,6 +301,17 @@ fun summarize(
         throw BenchException("no operation completed in the ${config.durationSeconds}s measured window ($errors failed)")
     }
     val seconds = config.durationSeconds
+    // A burst's latencies are its echoes', and only the time in bursts counts towards its messages
+    // per second: the messages over each worker's mean busy time, the rate of all the workers
+    // while they all burst.
+    val busySeconds = tallies.sumOf { it.busy } / 1e9
+    val ops = if (config.burst) tallies.sumOf { it.bursts } else latencies.size.toLong()
+    val messagesPerSecond =
+        when {
+            !config.burst -> messages / seconds
+            busySeconds > 0 -> messages / (busySeconds / config.concurrency)
+            else -> 0.0
+        }
     val json =
         JsonObject()
             .put("scenario", config.scenario)
@@ -294,12 +322,12 @@ fun summarize(
             .put("concurrency", config.concurrency)
             .put("connections", 1)
             .put("duration_s", seconds)
-            .put("ops", latencies.size)
+            .put("ops", ops)
             .put("msgs", messages)
             .put("errors", errors)
-            .put("ops_per_sec", latencies.size / seconds)
-            .put("msgs_per_sec", messages / seconds)
-            .put("bytes_per_sec", messages / seconds * config.size)
+            .put("ops_per_sec", ops / seconds)
+            .put("msgs_per_sec", messagesPerSecond)
+            .put("bytes_per_sec", messagesPerSecond * config.size)
     if (latencies.isNotEmpty()) {
         json.put(
             "latency_us",
@@ -315,6 +343,7 @@ fun summarize(
         .put("payload", "repeat")
         .put("compression", "none")
     if (config.paced) json.put("rate", config.rate)
+    if (config.burst) json.put("pause_s", config.pauseSeconds).put("busy_s", busySeconds)
     if (config.slowMicros > 0) {
         val threshold = config.slowMicros * 1000
         json.put("slow", latencies.size - latencies.upperBound(threshold))

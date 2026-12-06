@@ -23,7 +23,7 @@ bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline CMD] [--brows
              [--scenarios LIST] [--sizes LIST] [--concurrency LIST] [--connections LIST]
              [--metadata-sizes LIST] [--metadata-scopes LIST] [--payload repeat|records]
              [--compressions LIST] [--duration SECONDS] [--warmup SECONDS]
-             [--messages N] [--rates LIST] [--validations LIST] [--repeat N]
+             [--messages N] [--rates LIST] [--pause SECONDS] [--validations LIST] [--repeat N]
              [--tolerance PERCENT] [--netem PROFILE...] [--out DIR]
 bench/run.py ... --client android=CMD --android-emulator
 bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
@@ -41,7 +41,7 @@ client runs every scenario and compression mode, and reports no `wire_B/msg`. A 
 lane is skipped against a server that does not serve its transport.
 `run.py` starts each server once, then runs every client over every transport
 for every combination of scenario, size, metadata size and scope, and concurrency, and
-runs the paced scenarios (`paced`, `unreliable-paced`, `paced-bulk` and `paced-background`) and the [live](#live-frames) ones once per rate in `--rates` (default 1000), and the
+runs the paced scenarios (`paced`, `unreliable-paced`, `paced-bulk` and `paced-background`) and the [live](#live-frames) ones once per rate in `--rates` (default 1000), `burst-stream` with the pause of `--pause` (default 1 second), and the
 [validation scenarios](#validation) once per rule set in `--validations` (default `none`). It prints a summary
 table and writes one JSON object per run to `DIR/results.jsonl`; without
 `--out`, `DIR` is a new `trevrpc-bench.*` directory under `$TMPDIR`. A run fails
@@ -464,18 +464,19 @@ tethered traffic apart from the phone's own, so note the plan.
 browser with Playwright, runs one cell there, and prints the [client](#client)
 result line. Its lanes, as the `transport` column names them:
 
-| Lane             | Client                         | Server                                  | Scenarios            |
-| ---------------- | ------------------------------ | --------------------------------------- | -------------------- |
-| `webtransport`   | trevrpc-js over WebTransport   | every TrevRPC server                    | the four Echo        |
-| `websocket`      | trevrpc-js, QMux on WebSocket  | every TrevRPC server                    | the four Echo        |
-| `connect-web`    | connect-web, HTTP/2            | the baseline's Connect server (connect) | unary, server-stream |
-| `connect-web-h3` | connect-web, HTTP/3            | the baseline's Connect server (connect) | unary, server-stream |
-| `grpc-web`       | connect-web's gRPC-Web, HTTP/2 | the baseline's Connect server (connect) | unary, server-stream |
-| `json`           | `fetch` and JSON, HTTP/2       | the baseline's JSON API (connect)       | unary, server-stream |
-| `json-h3`        | `fetch` and JSON, HTTP/3       | the baseline's JSON API (connect)       | unary, server-stream |
+| Lane             | Client                         | Server                                  | Scenarios                         |
+| ---------------- | ------------------------------ | --------------------------------------- | --------------------------------- |
+| `webtransport`   | trevrpc-js over WebTransport   | every TrevRPC server                    | the four Echo, burst-stream, live |
+| `websocket`      | trevrpc-js, QMux on WebSocket  | every TrevRPC server                    | the four Echo, burst-stream, live |
+| `connect-web`    | connect-web, HTTP/2            | the baseline's Connect server (connect) | unary, server-stream              |
+| `connect-web-h3` | connect-web, HTTP/3            | the baseline's Connect server (connect) | unary, server-stream              |
+| `grpc-web`       | connect-web's gRPC-Web, HTTP/2 | the baseline's Connect server (connect) | unary, server-stream              |
+| `json`           | `fetch` and JSON, HTTP/2       | the baseline's JSON API (connect)       | unary, server-stream              |
+| `json-h3`        | `fetch` and JSON, HTTP/3       | the baseline's JSON API (connect)       | unary, server-stream              |
 
 - The four Echo scenarios are `unary`, `server-stream`, `client-stream`, and
-  `bidi`. connect-web, gRPC-Web and JSON call through `fetch`, which cannot
+  `bidi`; the TrevRPC lanes also run `burst-stream` and the
+  [live](#live-frames) scenarios. connect-web, gRPC-Web and JSON call through `fetch`, which cannot
   stream a request, so they run `unary` and `server-stream` only.
 - The JSON lanes are how most web apps get data from their server, with no RPC
   framework: the page posts `JSON.stringify` of the request and reads
@@ -525,9 +526,9 @@ for the whole run.
 ```text
 <binary> bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
                [--server-name localhost] --transport quic|tcp|grpc|connect
-               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|validation-unary|validation-client-stream|live|live-droppable
+               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|burst-stream|validation-unary|validation-client-stream|live|live-droppable
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
-               [--warmup SECONDS] [--messages N] [--rate N] [--metadata-size BYTES]
+               [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS] [--metadata-size BYTES]
                [--metadata-scope call|connection] [--payload repeat|records] [--compression MODE] [--dictionary FILE]
                [--validation none|standard|cel] [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 ```
@@ -550,7 +551,7 @@ for the whole run.
   [Real networks](#real-networks)), where it connects to `--server-name`,
   which must be the host of the address, or on an emulator the runner boots
   (see [Android emulator](#android-emulator)). It runs `unary`, `server-stream`,
-  `client-stream`, `bidi` and `paced` over one connection with the `repeat`
+  `client-stream`, `bidi`, `paced` and `burst-stream` over one connection with the `repeat`
   payload and no compression, refuses other cells with exit status 2, and
   reports no `wire_B/msg`.
 - `--size` (default 64) is the length of `EchoRequest.message` in bytes.
@@ -586,9 +587,9 @@ for the whole run.
   The baseline only takes `call`. `run.py --metadata-scopes` runs
   `connection` only for cells with metadata, on the TrevRPC transports, and
   marks their metadata size with a `c` in its summary.
-- `--messages` (default 100) is the number of messages per streaming call. The
-  `client-stream` response is `messages × size` bytes, so that product must stay
-  under the 4 MiB frame limit.
+- `--messages` (default 100) is the number of messages per streaming call, and
+  per burst of `burst-stream`. The `client-stream` response is
+  `messages × size` bytes, so that product must stay under the 4 MiB frame limit.
 - `--min-quic-connections` (Rust and Erlang clients, default 1) sets
   `ChannelConfig::with_min_quic_connections`, or the Erlang channel's
   `min_quic_connections`: the channel opens that many QUIC connections when it
@@ -603,6 +604,10 @@ for the whole run.
   its runtime's timers allow: tokio's tick every millisecond, so faster rates
   leave in bursts. A worker that falls behind sends the messages it owes at
   once.
+- `--pause` (default 1) is the number of seconds a `burst-stream` worker
+  leaves its stream idle after each burst, before it asks for the next.
+  Fractions are allowed, and so is 0; the most is 86400, a day. A pause that
+  would outlast the window ends with it.
 - `--validation` (default `none`) is the rule set of the
   [validation scenarios](#validation): which `ValidationBench` methods they call. A client exits
   non-zero for a value other than `none` with any other scenario.
@@ -639,12 +644,15 @@ for the whole run.
 | `unreliable-paced`         | `paced` on `UnreliableEcho.Bidi`                                                                                               | 1 if echoed in time    |
 | `paced-bulk`               | `paced`, next to a bulk call on every connection at the default priority                                                       | 1 if echoed in time    |
 | `paced-background`         | `paced-bulk` with the bulk call at urgency 7, incremental                                                                      | 1 if echoed in time    |
+| `burst-stream`             | One burst on a `Bidi` stream that each worker keeps open: send `{message, count: messages}`, read its echoes, then `--pause`   | `messages`             |
 | `validation-unary`         | `unary` on the `ValidationBench` unary method of `--validation`, with a `BenchRequest`                                         | 1                      |
 | `validation-client-stream` | `client-stream` on the `ValidationBench` client-streaming method of `--validation`, sending `BenchRequest`s                    | `messages`             |
 | `live`                     | `LiveBench.Frames {size, rate}` for the whole run, reading every frame (see [Live frames](#live-frames))                       | frames received        |
 | `live-droppable`           | `live` on `LiveBench.DroppableFrames`                                                                                          | frames received        |
 
 `paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust and Erlang channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show. It leaves out Erlang's `paced-bulk` over QUIC, where no paced echo arrives in the window next to a bulk call of the same urgency ([#893](https://trev.zip/llc/TrevRPC/issues/893)).
+
+`burst-stream` measures how a transport delivers a burst after an idle pause on a warm stream, the way a watch that is quiet for seconds delivers a batch of changes, or a feed a page at a time. `Echo.Bidi` answers a request with `count` echoes (see [`interop/README.md`](../interop/README.md#service)), so one request asks for the whole burst, and the stream is idle in both directions during the pause. Each worker opens its stream when it starts and keeps it until the end of the window, opening a new one after a failed burst, which counts one error. A stream is opened before its first burst begins, but where a call sends its headers with its first request, as Python's does, that burst carries them; the first burst on a stream normally falls in the warmup. A burst is one operation, from its request to its last echo, and counts when it finishes inside the window; each echo counts in `msgs` when it arrives inside the window, and its latency is the time from the request to its arrival, so `latency_us` is per message, with `p50` about half a burst. Only the time in bursts counts towards `msgs_per_sec`: the part of each successful burst inside the window adds to the workers' `busy_s`, and `msgs_per_sec` is `msgs` over each worker's mean busy time, `msgs / (busy_s / concurrency)`, the rate of all the workers while they all burst. `ops_per_sec` counts bursts over the whole window. The baselines do not run `burst-stream`, and the browsers run it on their TrevRPC lanes.
 
 The `unreliable-*` scenarios measure [datagram messages](../wiki/Protocol-and-Wire-Format.md#datagram-messages): over `quic` the streamed messages travel as datagrams and may be lost, while over `tcp` they stay on the QMux stream. The baselines have no equivalent and do not run them.
 
@@ -718,11 +726,14 @@ non-zero if it could not connect or measure:
   `call`.
 - `msgs` counts application messages: responses for `unary` and
   `server-stream`, requests for `client-stream`, round trips for `bidi`,
-  messages echoed in time for the paced scenarios.
+  messages echoed in time for the paced scenarios, echoes for `burst-stream`.
+- `msgs_per_sec` is `msgs` over the window, except for `burst-stream`, which
+  counts only the time in bursts (see `busy_s`).
 - `bytes_per_sec` is `msgs_per_sec × size`.
 - `latency_us` holds percentiles of whole-operation latency in microseconds,
   of the operations that finished inside the window; for the paced scenarios, of
-  each delivered message's round trip. It is omitted when no operation finished
+  each delivered message's round trip; for `burst-stream`, of each echo of the
+  bursts that finished inside the window, from the burst's request. It is omitted when no operation finished
   inside the window but messages moved there, as when every call is longer than
   the window; `ops` is then 0.
 - `wire_bytes_per_msg` is the bytes the client's connection sent and received
@@ -742,6 +753,10 @@ non-zero if it could not connect or measure:
   scenarios it includes echoes that arrived too late, so even a reliable stream
   can lose messages.
 - `rate` echoes `--rate`, for the paced and live scenarios only.
+- `pause_s` echoes `--pause`, and `busy_s` is the seconds the workers spent in
+  bursts inside the window, summed over the workers, for `burst-stream` only.
+  A burst is busy from its request to its last echo, and a failed one not at
+  all.
 - `slow`, with `--slow-us`, counts the operations the window counts, or for
   the paced scenarios the messages delivered in time, that took longer than
   `--slow-us`. Without it the field is omitted.

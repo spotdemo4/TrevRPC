@@ -15,7 +15,7 @@ runCommand "trevrpc-bench-check"
   ''
     export HOME=$TMPDIR
     # Every scenario over every lane, with several workers.
-    trevrpc-bench --out "$out/plain" --duration 0.2 --warmup 0 --concurrency 4 --messages 10
+    trevrpc-bench --out "$out/plain" --duration 0.2 --warmup 0 --concurrency 4 --messages 10 --pause 0.05
     # Every compression mode, on a unary and a streaming scenario.
     trevrpc-bench --out "$out/compression" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
       --scenarios unary,bidi --payload records \
