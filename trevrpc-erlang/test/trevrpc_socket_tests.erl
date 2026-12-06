@@ -2,9 +2,36 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% The tests run after warm/0, which no timeout covers, so that none of
+%% them is the first of the run to load crypto, ssl and QUIC.
+socket_test_() ->
+    {setup, fun warm/0, [
+        {"TCP_USER_TIMEOUT reaches the sockets", fun user_timeout/0},
+        {"TCP_NOTSENT_LOWAT reaches the sockets", fun not_sent_lowat/0},
+        {"tcp_user_timeout is checked", fun check_user_timeout/0},
+        {"a channel rejects a bad tcp_user_timeout", fun channel_rejects_bad_user_timeout/0},
+        {"a server rejects a bad tcp_user_timeout", fun server_rejects_bad_user_timeout/0},
+        {"the server's TCP listener options", fun server_listener_options/0},
+        {"the listener's and the channel's sockets", fun listener_and_channel_sockets/0}
+    ]}.
+
+%% Starts trevrpc's applications and loads all of their modules. Loading
+%% them on demand, one at a time, takes about 0.1 s on an idle machine but
+%% has taken over 20 s on a loaded one, each load waiting on file reads
+%% that wait for a CPU (#925): long enough to time out whichever test
+%% came first, or a 5 s wait inside it.
+warm() ->
+    {ok, _} = application:ensure_all_started(trevrpc),
+    {ok, Deps} = application:get_key(trevrpc, applications),
+    Modules = lists:append([
+        Modules
+     || App <- [trevrpc | Deps], {ok, Modules} <- [application:get_key(App, modules)]
+    ]),
+    ok = code:ensure_modules_loaded(Modules).
+
 %% TCP_USER_TIMEOUT reaches a connected socket, and the sockets a listener
 %% accepts, which inherit it; there is none for `infinity` or off Linux.
-user_timeout_test() ->
+user_timeout() ->
     ?assertEqual([], trevrpc_socket:user_timeout(infinity)),
     case os:type() of
         {unix, linux} ->
@@ -30,7 +57,7 @@ user_timeout_of(Socket) ->
 
 %% TCP_NOTSENT_LOWAT reaches a connected socket, and the sockets a listener
 %% accepts, which inherit it; there is none off Linux and Darwin.
-not_sent_lowat_test() ->
+not_sent_lowat() ->
     case os:type() of
         {unix, linux} ->
             Local = {ip, {127, 0, 0, 1}},
@@ -58,7 +85,7 @@ not_sent_lowat_of(Module, Socket) ->
 
 %% tcp_user_timeout is infinity or a positive number of milliseconds that
 %% fits the socket option.
-check_user_timeout_test() ->
+check_user_timeout() ->
     [
         ?assertEqual(ok, trevrpc_socket:check_user_timeout(Opts))
      || Opts <- [
@@ -78,14 +105,14 @@ check_user_timeout_test() ->
 
 %% A channel refuses to start with a bad tcp_user_timeout, rather than
 %% crashing when it connects.
-channel_rejects_bad_user_timeout_test() ->
+channel_rejects_bad_user_timeout() ->
     ?assertEqual(
         {error, {invalid_option, tcp_user_timeout}},
         trevrpc_channel:start(#{host => "localhost", port => 1, tcp_user_timeout => 0})
     ).
 
 %% Nor does a server.
-server_rejects_bad_user_timeout_test() ->
+server_rejects_bad_user_timeout() ->
     #{cert := Cert, key := Key} = trevrpc_test_tls:credentials(),
     ?assertEqual(
         {error, {invalid_option, tcp_user_timeout}},
@@ -96,7 +123,7 @@ server_rejects_bad_user_timeout_test() ->
 
 %% The server's TCP listener gets the connection idle timeout as its
 %% TCP_USER_TIMEOUT unless tcp_user_timeout says otherwise.
-server_listener_options_test() ->
+server_listener_options() ->
     UserTimeout = fun(Opts) ->
         maps:get(user_timeout, trevrpc_server:tcp_listener_options(Opts, 4433))
     end,
@@ -109,7 +136,7 @@ server_listener_options_test() ->
 %% sockets it accepts, through ssl:listen, and a channel on its QMux
 %% connection, through gen_tcp:connect with its TCP options; by default the
 %% channel takes its idle timeout.
-listener_and_channel_sockets_test() ->
+listener_and_channel_sockets() ->
     case os:type() of
         {unix, linux} ->
             {ok, _} = application:ensure_all_started(ssl),
