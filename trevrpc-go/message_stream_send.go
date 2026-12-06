@@ -13,8 +13,32 @@ import (
 // in one go. The application can then abandon the streams that went stale, with
 // SupersedeResponses and the SupersedeRequests method of the client calls.
 
-// messageStreamScratch is the largest buffer a sender keeps between messages.
+// messageStreamScratch is the largest buffer a sender keeps between messages,
+// and the largest that goes back to messageStreamBuffers.
 const messageStreamScratch = 64 * 1024
+
+// messageStreamBuffers holds the buffers of message streams that were written
+// on a goroutine of their own (see writeSlow), for the senders to take the
+// place of the scratch buffer they gave away: a *[]byte each.
+var messageStreamBuffers sync.Pool
+
+// takeMessageStreamBuffer returns an empty buffer from messageStreamBuffers,
+// or nil if it has none.
+func takeMessageStreamBuffer() []byte {
+	if buf, ok := messageStreamBuffers.Get().(*[]byte); ok {
+		return (*buf)[:0]
+	}
+	return nil
+}
+
+// releaseMessageStreamBuffer puts buf in messageStreamBuffers once nothing
+// refers to it, unless it is larger than messageStreamScratch.
+func releaseMessageStreamBuffer(buf []byte) {
+	if cap(buf) <= messageStreamScratch {
+		buf = buf[:0]
+		messageStreamBuffers.Put(&buf)
+	}
+}
 
 // messageStreamSender sends the messages of one direction of one call on
 // message streams. The messages are sent by one goroutine at a time, the one
@@ -162,18 +186,22 @@ func (s *messageStreamSender) sendOne(ctx context.Context, message encodedMessag
 		s.finish(slot, counted)
 		return nil
 	}
-	// The write may have to wait for flow control: a stream of its own, so the
-	// messages behind it do not wait.
-	s.scratch = nil
+	// The write may have to wait for flow control, or for QUIC to send it: a
+	// goroutine of its own, so the messages behind it do not wait. buf goes
+	// with it, and a pooled buffer takes its place.
+	s.scratch = takeMessageStreamBuffer()
 	go s.writeSlow(ctx, slot, stream, buf)
 	return nil
 }
 
-// writeSlow writes buf, a whole message stream, and finishes the stream.
+// writeSlow writes buf, a whole message stream, and finishes the stream. It
+// releases buf to messageStreamBuffers once the write returned, after which
+// the transport no longer refers to it.
 func (s *messageStreamSender) writeSlow(ctx context.Context, slot int, stream uniSendStream, buf []byte) {
 	// The call ending abandons the stream, which unblocks the write.
 	stop := context.AfterFunc(ctx, stream.abandon)
 	_, err := stream.Write(buf)
+	releaseMessageStreamBuffer(buf)
 	counted := err == nil && s.commit(slot)
 	if counted {
 		err = stream.Close()
