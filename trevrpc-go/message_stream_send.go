@@ -41,6 +41,9 @@ type messageStreamSender struct {
 	// streams the receiver can read to FIN. quic-go does not report when the
 	// peer acknowledged a stream, so a stream whose whole message was handed to
 	// QUIC is left alone rather than reset after the receiver may have read it.
+	// The transport takes a message larger than a packet only as it sends it
+	// (see uniSendStream.tryWrite), so the streams that wait behind the
+	// congestion window are still here.
 	active [messageStreamLimit]uniSendStream
 	// finished counts the streams that were finished with FIN and not
 	// abandoned: what STREAM_COUNT announces.
@@ -300,11 +303,11 @@ func (f *datagramFlow) supersedeMessageStreams() {
 
 // SupersedeResponses abandons the response messages of the call that ctx, a
 // handler's context, belongs to that the runtime is still writing: every
-// message stream of the response direction whose message has not all been
-// handed to QUIC yet is reset (QUIC RESET_STREAM with code 1), so the client
-// drops those messages and the server stops sending them. Use it when a newer
-// message makes the older ones worthless, such as a fresh snapshot of state or a
-// newer video frame, before sending it.
+// message stream of the response direction whose message QUIC has not sent
+// yet is reset (QUIC RESET_STREAM with code 1), so the client drops those
+// messages and the server stops sending them. Use it when a newer message makes
+// the older ones worthless, such as a fresh snapshot of state or a newer video
+// frame, before sending it.
 //
 // It affects only the messages the runtime has already taken from the
 // handler's response stream and put on message streams, which is to say the
@@ -313,9 +316,10 @@ func (f *datagramFlow) supersedeMessageStreams() {
 // that are still queued in the handler's own stream, or that the handler returns
 // afterwards, are sent as usual, and so are messages that travel as datagrams
 // or on the call's stream. quic-go does not report when the peer acknowledged a
-// stream, so a message whose bytes were all handed to QUIC is not reset, and
-// QUIC keeps retransmitting what of it is lost: the client gets it. Streams
-// reset this way are left out of the STREAM_COUNT that ends the response.
+// stream, so a message is not reset once QUIC has sent all of it but at most its
+// last packet, or queued the whole of a message that fits in one: QUIC keeps
+// retransmitting what of it is lost, and the client gets it. Streams reset this
+// way are left out of the STREAM_COUNT that ends the response.
 //
 // It does nothing where the call does not use message streams, and ErrNoHandlerContext
 // is returned for a context that is not a handler's.

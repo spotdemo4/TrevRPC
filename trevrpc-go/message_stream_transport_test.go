@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,7 +48,7 @@ func registerMessageStreamService(server *Server) {
 		}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
 	RegisterServerStreaming(server, droppableSupersedePath, newTestMessage,
 		func(ctx context.Context, _ *testMessage) (MessageStream[*testMessage], error) {
-			return &supersedingStream{ctx: ctx}, nil
+			return &supersedingStream{ctx: ctx, size: supersedeOldSize}, nil
 		}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
 }
 
@@ -55,19 +57,21 @@ func registerMessageStreamService(server *Server) {
 // streams are still being written when the handler supersedes them.
 const supersedeOldSize = 8 << 10
 
-// supersedingStream sends three large messages, waits for them to be on
-// message streams that are still being written, supersedes them, and sends one
-// more.
+// supersedingStream sends three messages of size bytes, waits for them to be
+// on message streams that are still being written, supersedes them, closes
+// superseded if it has one, and sends one more.
 type supersedingStream struct {
-	ctx  context.Context
-	sent int
+	ctx        context.Context
+	size       int
+	superseded chan<- struct{}
+	sent       int
 }
 
 func (s *supersedingStream) Recv() (*testMessage, error) {
 	s.sent++
 	switch {
 	case s.sent <= 3:
-		return &testMessage{Value: "old " + strconv.Itoa(s.sent) + strings.Repeat(".", supersedeOldSize)}, nil
+		return &testMessage{Value: "old " + strconv.Itoa(s.sent) + strings.Repeat(".", s.size)}, nil
 	case s.sent == 4:
 		out := s.ctx.Value(handlerContextKey{}).(*callState).request.flow.out
 		if !waitUntil(func() bool { return out.writing() == 3 }) {
@@ -78,6 +82,9 @@ func (s *supersedingStream) Recv() (*testMessage, error) {
 		}
 		if out.writing() != 0 || out.count() != 0 {
 			return nil, Internal("the old streams are still being written, or count")
+		}
+		if s.superseded != nil {
+			close(s.superseded)
 		}
 		return &testMessage{Value: "new"}, nil
 	}
@@ -624,18 +631,107 @@ func TestSupersedeResetsTheResponseStreamsBeingWrittenAndTheCountLeavesThemOut(t
 		InitialConnectionReceiveWindow: 1 << 20,
 		MaxConnectionReceiveWindow:     1 << 20,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
-	defer cancel()
-
 	// The raw client reads no message stream before the response ended, so the
 	// server's resets are all in by the time it looks.
-	call, reader := rawCall(t, conn, droppableSupersedePath, RPCKindServerStreaming, 2)
+	reader := callSuperseding(t, conn, droppableSupersedePath)
+	checkSuperseded(t, conn, reader)
+}
+
+// droppableSupersedeSentPath is a DroppableSupersede whose old messages are
+// larger than QUIC's initial congestion window together.
+const droppableSupersedeSentPath = "/example.Greeter/DroppableSupersedeSent"
+
+// TestSupersedeResetsTheResponseStreamsQUICHasNotSent checks that a message
+// stream stays abandonable while its message waits behind the congestion
+// window, not only while it waits for flow control credit: the peer's windows
+// take every old message here, but it receives nothing until the handler
+// superseded them, so QUIC can send no more than its initial congestion window.
+func TestSupersedeResetsTheResponseStreamsQUICHasNotSent(t *testing.T) {
+	pki := newTestPKI(t)
+	superseded := make(chan struct{})
+	listener := startTestListenerWith(t, pki, nil, func(server *Server) {
+		RegisterServerStreaming(server, droppableSupersedeSentPath, newTestMessage,
+			func(ctx context.Context, _ *testMessage) (MessageStream[*testMessage], error) {
+				return &supersedingStream{ctx: ctx, size: 64 << 10, superseded: superseded}, nil
+			}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
+	})
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udp.Close() })
+	deaf := &deafPacketConn{PacketConn: udp, udp: udp}
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	tlsConfig := pki.client.Clone()
+	tlsConfig.NextProtos = []string{ALPN}
+	conn, err := quic.Dial(ctx, deaf, listener.Addr(), tlsConfig, withTestHandshakeTimeout(&quic.Config{
+		EnableDatagrams:                true,
+		InitialStreamReceiveWindow:     1 << 20,
+		MaxStreamReceiveWindow:         1 << 20,
+		InitialConnectionReceiveWindow: 4 << 20,
+		MaxConnectionReceiveWindow:     4 << 20,
+	}))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+
+	deaf.deaf.Store(true)
+	reader := callSuperseding(t, conn, droppableSupersedeSentPath)
+	select {
+	case <-superseded:
+	case <-ctx.Done():
+		t.Fatal("the handler never superseded its old messages")
+	}
+	deaf.deaf.Store(false)
+	checkSuperseded(t, conn, reader)
+}
+
+// deafPacketConn drops every packet it receives while deaf is set, as a link
+// that lost them would. It hides the methods of *net.UDPConn that quic-go
+// would read with instead of ReadFrom, but sizes the socket's buffers as
+// quic-go asks.
+type deafPacketConn struct {
+	net.PacketConn
+	udp  *net.UDPConn
+	deaf atomic.Bool
+}
+
+func (c *deafPacketConn) SetReadBuffer(bytes int) error  { return c.udp.SetReadBuffer(bytes) }
+func (c *deafPacketConn) SetWriteBuffer(bytes int) error { return c.udp.SetWriteBuffer(bytes) }
+
+func (c *deafPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(p)
+		if err != nil || !c.deaf.Load() {
+			return n, addr, err
+		}
+	}
+}
+
+// callSuperseding calls path, a server-streaming method that supersedes the
+// three old messages it sent and then sends "new" (see supersedingStream), on
+// conn, and returns the reader of its call stream.
+func callSuperseding(t *testing.T, conn *quic.Conn, path string) *frameReader {
+	t.Helper()
+	call, reader := rawCall(t, conn, path, RPCKindServerStreaming, 2)
 	if _, err := call.Write(rawMessage(mustMarshal(t, &testMessage{})).frame); err != nil {
 		t.Fatal(err)
 	}
 	if err := call.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return reader
+}
+
+// checkSuperseded checks that the call of callSuperseding succeeded, that its
+// STREAM_COUNT left out the three old messages, and that of its four message
+// streams the old ones were reset with code 1 and only "new" was delivered.
+func checkSuperseded(t *testing.T, conn *quic.Conn, reader *frameReader) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
 	if status := readUntilStatus(t, reader); !status.IsOK() {
 		t.Fatalf("status = %v", status)
 	}
