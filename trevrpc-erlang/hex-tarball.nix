@@ -7,13 +7,22 @@
 # build and every other check. flake-release replaces path dependencies with their Hex versions
 # first, which the sandbox cannot resolve, so a package with path dependencies passes when Gleam
 # refuses only those.
-{ jq }:
+{
+  gdb,
+  jq,
+  lib,
+  # The library that lets the watchdog's gdb attach to the processes the export starts, or ""
+  # where there is none.
+  watchdogPreload,
+}:
 
 package:
 package.overrideAttrs (old: {
   pname = "${old.pname}-hex-tarball";
 
-  nativeBuildInputs = old.nativeBuildInputs ++ [ jq ];
+  nativeBuildInputs = old.nativeBuildInputs ++ [ jq ] ++ lib.optional (watchdogPreload != "") gdb;
+
+  inherit watchdogPreload;
 
   # Seconds gleam export hex-tarball gets before the watchdog stops it, under the 900 seconds of
   # silence after which CI's nix flake check stops a build without its log. The export takes well

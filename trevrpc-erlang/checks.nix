@@ -4,9 +4,12 @@
   beamMinimal29Packages,
   callPackage,
   erlfmt,
+  gdb,
+  lib,
   pkgs,
   protobuf,
   python3,
+  runCommandCC,
   stdenv,
   self,
 }:
@@ -14,7 +17,26 @@ let
   packages = self.packages.${stdenv.hostPlatform.system};
   # trevrpc/options.proto, which the Elixir fixture's proto imports.
   trevrpcProto = ../proto;
-  hexTarball = callPackage ./hex-tarball.nix { };
+  # A library that lets any process of the same user trace a process that preloads it, as
+  # prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY) does, so that the hex tarball watchdog's gdb can
+  # attach to the Erlang VMs gleam export hex-tarball starts where Yama's ptrace_scope is 1, which
+  # allows a process to trace only its descendants. Linux only, as are Yama and prctl.
+  ptracer =
+    if stdenv.hostPlatform.isLinux then
+      runCommandCC "hex-tarball-ptracer" { } ''
+        mkdir -p "$out/lib"
+        cc -shared -fPIC -O2 -x c -o "$out/lib/libptracer.so" - <<'EOF'
+        #include <sys/prctl.h>
+        __attribute__((constructor)) static void ptracer_any(void) {
+          prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        }
+        EOF
+      ''
+    else
+      null;
+  # The library the hex tarball checks' exports run with preloaded, or "" where there is none.
+  watchdogPreload = lib.optionalString (ptracer != null) "${ptracer}/lib/libptracer.so";
+  hexTarball = callPackage ./hex-tarball.nix { inherit watchdogPreload; };
 in
 {
   lint = {
@@ -120,20 +142,27 @@ in
   protovalidate-hex-tarball = hexTarball packages.trevrpc-erlang-protovalidate.gleam;
   autocert-hex-tarball = hexTarball packages.trevrpc-erlang-autocert;
 
-  # The hex tarball watchdog's report reads the threads and the crash dump of the Erlang/OTP the
-  # checks build with: a process blocked in a call shows with its name, current function and
-  # stack; the one dirty I/O scheduler, held by the open of a FIFO that has no writer, shows the
-  # process it runs, and a process queued behind it shows in the dirty I/O run queue; the 4 idle
-  # dirty CPU schedulers share a line, and so do their threads.
+  # The hex tarball watchdog's report reads the threads, the CPU use, the gdb stacks and the crash
+  # dump of the Erlang/OTP the checks build with: a process blocked in a call shows with its name,
+  # current function and stack; the one dirty I/O scheduler, held by the open of a FIFO that has no
+  # writer, shows the process it runs, its thread's stack shows the open, and a process queued
+  # behind it shows in the dirty I/O run queue; the scheduler a process that never stops runs on
+  # uses CPU; the 4 idle dirty CPU schedulers share a line, and so do their threads. A command that
+  # stalls, run as the hex tarball checks run gleam export hex-tarball, fails the build, and the
+  # report has its VM's stacks.
   hex-tarball-watchdog = {
     root = ./.;
     files = [ ./hex-tarball-watchdog.sh ];
-    packages = [ beamMinimal29Packages.erlang ];
+    packages = [
+      beamMinimal29Packages.erlang
+    ]
+    ++ lib.optional (watchdogPreload != "") gdb;
     script = ''
       source hex-tarball-watchdog.sh
+      watchdogPreload=${watchdogPreload}
       export ERL_CRASH_DUMP=$TMPDIR/erl_crash.dump FIFO=$TMPDIR/fifo READY=$TMPDIR/ready
       mkfifo "$FIFO"
-      erl -noshell +S 4 +SDcpu 4 +SDio 1 -eval '
+      LD_PRELOAD=$watchdogPreload erl -noshell +S 4 +SDcpu 4 +SDio 1 -eval '
         Until = fun Until(Done) ->
           case Done() of
             true -> ok;
@@ -150,6 +179,7 @@ in
         Waiter = spawn(fun() -> gen_server:call(Silent, never_answered, infinity) end),
         register(watchdog_test, Waiter),
         Until(fun() -> erlang:process_info(Waiter, status) =:= {status, waiting} end),
+        register(spinner, spawn(fun Spin() -> Spin() end)),
         % Loaded now: once the dirty I/O scheduler is held, loading a module waits for it.
         timer:sleep(0),
         os:cmd("true"),
@@ -170,10 +200,18 @@ in
         sleep 0.1
       done
       threads=$(watchdogThreads "$erl")
+      busy=$(watchdogBusyThreads 2 "$erl")
+      stacks=$(watchdogBacktraces "$erl")
       report=$(watchdogDumpErlang "$erl")
       wait "$erl" || true
       echo "$threads"
+      echo "$busy"
+      echo "$stacks"
       echo "$report"
+      grep -E "^ +$erl erts_sched_[0-9]+ [RS], [0-9]+% of a CPU$" <<<"$busy"
+      ${lib.optionalString (watchdogPreload != "") ''
+        grep -E '^ +1 erts_dios 1: .*efile_open < read_file_nif < ' <<<"$stacks"
+      ''}
       grep -E '^ +1 erts_dios ' <<<"$threads"
       grep -E '^ +4 erts_dcpus ' <<<"$threads"
       grep -E '^ +dirty_cpu_scheduler 5-8: ' <<<"$report"
@@ -187,6 +225,22 @@ in
       grep -E "dirty_io_scheduler [0-9]+: running ''${blocked%% *}$" <<<"$report"
       grep -E 'dirty_io_run_queue: normal 1,' <<<"$report"
       grep -E 'Scheduled queued, queue 0: unknown function < prim_file:get_cwd/0 .*\| IN_RUNQ \| DIRTY_IO_PROC\]$' <<<"$report"
+
+      # runWithWatchdog exits the shell when the command stalls.
+      stalled=0
+      (runWithWatchdog 5 "$TMPDIR/stall.log" erl -noshell -eval 'receive after infinity -> ok end') \
+        >"$TMPDIR/stall.out" 2>&1 || stalled=$?
+      cat "$TMPDIR/stall.out"
+      [ "$stalled" -ne 0 ]
+      grep -E ' stalled; the build fails$' "$TMPDIR/stall.out"
+      grep -E '^  Stacks of [0-9]+.s threads, from gdb:$' "$TMPDIR/stall.out"
+      ${lib.optionalString (watchdogPreload != "") ''
+        grep -E '^ +[0-9]+ erts_sched [0-9,-]+: .* < scheduler_wait < erts_schedule' "$TMPDIR/stall.out"
+        # Not with !, whose inverted status errexit ignores.
+        if grep -iE 'ptrace|not permitted' "$TMPDIR/stall.out"; then
+          exit 1
+        fi
+      ''}
     '';
   };
 
