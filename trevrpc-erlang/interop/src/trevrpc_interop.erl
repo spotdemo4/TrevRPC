@@ -364,7 +364,7 @@ client_stream(Call, Messages, Count) ->
 
 server_stream(#{message := Message, count := Count} = Request, Call) ->
     start(Call),
-    Sent = send_all(Call, [response(Message, Index) || Index <- lists:seq(0, Count - 1)]),
+    Sent = send_responses(Call, Message, Count),
     case {Sent, failure(Request)} of
         {ok, none} -> ok(Call);
         {ok, Status} -> {error, Status};
@@ -393,11 +393,18 @@ bidi(Call, Index) ->
             {error, Status}
     end.
 
-send_all(_Call, []) ->
+%% Sends `Count` responses carrying `Message`, numbered from 0, making each
+%% as it goes: the bench's bulk call asks for a million, and a list of them
+%% all would take the handler hundreds of milliseconds and a heap of tens of
+%% megabytes to build before the first one left.
+send_responses(Call, Message, Count) ->
+    send_responses(Call, Message, 0, Count).
+
+send_responses(_Call, _Message, Index, Count) when Index >= Count ->
     ok;
-send_all(Call, [Response | Rest]) ->
-    case trevrpc_call:send(Call, Response) of
-        ok -> send_all(Call, Rest);
+send_responses(Call, Message, Index, Count) ->
+    case trevrpc_call:send(Call, response(Message, Index)) of
+        ok -> send_responses(Call, Message, Index + 1, Count);
         Error -> Error
     end.
 
@@ -449,7 +456,7 @@ unreliable(Call) ->
 unreliable(Call, Received) ->
     case trevrpc_call:recv(Call) of
         {ok, #{message := Message, count := Count}} ->
-            case send_all(Call, [response(Message, Index) || Index <- lists:seq(0, Count - 1)]) of
+            case send_responses(Call, Message, Count) of
                 ok -> unreliable(Call, Received + 1);
                 Error -> Error
             end;
@@ -480,7 +487,7 @@ droppable(Call, Received) ->
                     true -> trevrpc_call:supersede(Call);
                     false -> ok
                 end,
-            case send_all(Call, [response(Message, Index) || Index <- lists:seq(0, Count - 1)]) of
+            case send_responses(Call, Message, Count) of
                 ok -> droppable(Call, Received + 1);
                 Error -> Error
             end;
