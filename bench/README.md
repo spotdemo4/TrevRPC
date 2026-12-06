@@ -41,7 +41,7 @@ client runs every scenario and compression mode, and reports no `wire_B/msg`. A 
 lane is skipped against a server that does not serve its transport.
 `run.py` starts each server once, then runs every client over every transport
 for every combination of scenario, size, metadata size and scope, and concurrency, and
-runs the paced scenarios (`paced`, `unreliable-paced`, `paced-bulk` and `paced-background`) once per rate in `--rates` (default 1000), and the
+runs the paced scenarios (`paced`, `unreliable-paced`, `paced-bulk` and `paced-background`) and the [live](#live-frames) ones once per rate in `--rates` (default 1000), and the
 [validation scenarios](#validation) once per rule set in `--validations` (default `none`). It prints a summary
 table and writes one JSON object per run to `DIR/results.jsonl`; without
 `--out`, `DIR` is a new `trevrpc-bench.*` directory under `$TMPDIR`. A run fails
@@ -82,7 +82,7 @@ reads, with that table's options (scenarios, sizes, concurrency, payload,
 compression modes, netem profiles, messages, duration) as defaults; explicit
 flags still override them. The tables are in [`tables.py`](tables.py):
 `comparison`, `compression`, `link`, `lossy`, `metadata`, `datagrams`,
-`validation`, `browser`, `browser-compression`, `browser-lossy`, `access`, `coverage`, and `priority`.
+`validation`, `browser`, `browser-compression`, `browser-lossy`, `access`, `coverage`, `priority` and `live`.
 They refer to the packaged servers and clients
 by name (`go`, `rust`, `python`, the baseline's `grpc` and `connect`, and `chromium`) and
 run each native TrevRPC client against its own runtime's server only, and the Python
@@ -147,6 +147,56 @@ each cell once per rule set:
   `trevrpc_protovalidate`, which decodes only the fields the rules read.
 - Only the TrevRPC native clients run them, over `quic` and `tcp`, without compression; the
   baselines have no validation and the browsers' lanes do not run them.
+
+## Live frames
+
+`live` and `live-droppable` measure [message streams](../wiki/Protocol-and-Wire-Format.md#message-streams)
+the way live video or state snapshots use them: a server sends a large frame on a fixed schedule,
+each new frame makes the older ones worthless, and what counts is how stale the newest frame the
+client has is, not how many frames arrive. They call `trevrpc.interop.v1.LiveBench`
+([`live_bench.proto`](../interop/proto/live_bench.proto)) with `LiveRequest {size, rate}` from
+`--size` and `--rate`: `live` its `Frames` method, whose frames stay on the call's stream, and
+`live-droppable` its `DroppableFrames` method, whose frames are droppable.
+
+- The server sends frame `i`, `Frame {index: i, due_unix_us, payload: size bytes}`, at `i / rate`
+  seconds after the call started, `due_unix_us` being that time by its wall clock. A server
+  behind its schedule sends the frames it owes at once, in order, each with its own
+  `due_unix_us`; on `Frames` a send that waits for flow control holds the frames behind it back,
+  as a live application writing to a reliable stream does. On `DroppableFrames` it supersedes
+  the frames still being written right before sending each frame, so a frame that a loss holds
+  up is abandoned once a newer one is due. It sends until the client cancels the call, and
+  never ends it with a status of its own. It refuses a `rate` outside 0.001 to 1,000,000 frames
+  per second, or a `size` above 4 MiB, with `INVALID_ARGUMENT`.
+- Each worker makes one call for the whole run, from the start of the warmup until 500 ms after
+  the end of the window, so that the frames due at the end of the window can still arrive, then
+  cancels it. A call that fails counts one error, and the worker makes a new one.
+- The client records, for every frame it receives, when it arrived by its wall clock and the
+  frame's `due_unix_us`. After the run it computes the newest frame's staleness at every
+  millisecond `t` of the measured window: `t` minus the largest `due_unix_us` among the frames
+  that arrived by `t`. A frame older than one already received does not change it, and the
+  instants before a worker's first frame arrived give no sample. So
+  staleness is the age of the freshest frame the application could show, including the link's
+  delay and the time a 100 KB frame takes to cross it, and a loss shows as a ramp that lasts
+  until a newer frame gets through. The client and the server must share a wall clock, so these
+  scenarios run on one machine only: `run.py` refuses them with `--remote`.
+- `latency_us` holds the percentiles of those staleness samples, one per millisecond of the
+  window per worker. `ops` and `msgs` count the frames that arrived inside the window, `lost`
+  every frame due inside the window that had not arrived when the call was cancelled, whether it
+  was superseded, reset, or still queued behind others (with the indices, over every call the
+  worker made), and `slow` the samples staler than `--slow-us`. `rate` echoes `--rate`. `timeline` counts the frames that
+  arrived in each interval. The result has no `wire_bytes_per_msg`.
+- They run over `quic` and `tcp` and in the browsers' `webtransport` and `websocket` lanes,
+  with `--compression none` and `--payload repeat` only. Over `tcp` and `websocket`, and from
+  the Android client, which refuses them, frames have no message streams: `live-droppable`
+  stays on the call's stream there and measures what `live` does. The baselines do not run
+  them.
+
+The `live` table runs both with one worker at two loads that one connection on these links carries
+on average, about 1 MB/s, so that loss bursts rather than overload decide how stale frames get:
+100 KiB frames at 10 per second and 16 KiB frames at 60 per second. It runs the TrevRPC
+native clients over `quic` against their own server and Chromium over `webtransport`, over
+`delay 10ms` and the `lossy` table's two burst-loss profiles; see the wiki's Benchmarks page
+for what they show.
 
 ## Network emulation
 
@@ -456,7 +506,7 @@ result line. Its lanes, as the `transport` column names them:
 ## Server
 
 Servers are the interop executables' `server` subcommand (see
-[`interop/README.md`](../interop/README.md)) serving `trevrpc.interop.v1.Echo`, `trevrpc.interop.v1.UnreliableEcho`, `trevrpc.interop.v1.CompressedEcho` and `trevrpc.interop.v1.ValidationBench`,
+[`interop/README.md`](../interop/README.md)) serving `trevrpc.interop.v1.Echo`, `trevrpc.interop.v1.UnreliableEcho`, `trevrpc.interop.v1.CompressedEcho`, `trevrpc.interop.v1.ValidationBench` and `trevrpc.interop.v1.LiveBench`,
 started with `--dictionary` and the [trained dictionary](#compression).
 The baseline ([`bench/baseline`](baseline/README.md)) follows the same
 contract: it serves the same `Echo` service over gRPC with grpc-go and over the
@@ -475,7 +525,7 @@ for the whole run.
 ```text
 <binary> bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
                [--server-name localhost] --transport quic|tcp|grpc|connect
-               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|validation-unary|validation-client-stream
+               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|validation-unary|validation-client-stream|live|live-droppable
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
                [--warmup SECONDS] [--messages N] [--rate N] [--metadata-size BYTES]
                [--metadata-scope call|connection] [--payload repeat|records] [--compression MODE] [--dictionary FILE]
@@ -591,6 +641,8 @@ for the whole run.
 | `paced-background`         | `paced-bulk` with the bulk call at urgency 7, incremental                                                                      | 1 if echoed in time    |
 | `validation-unary`         | `unary` on the `ValidationBench` unary method of `--validation`, with a `BenchRequest`                                         | 1                      |
 | `validation-client-stream` | `client-stream` on the `ValidationBench` client-streaming method of `--validation`, sending `BenchRequest`s                    | `messages`             |
+| `live`                     | `LiveBench.Frames {size, rate}` for the whole run, reading every frame (see [Live frames](#live-frames))                       | frames received        |
+| `live-droppable`           | `live` on `LiveBench.DroppableFrames`                                                                                          | frames received        |
 
 `paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust and Erlang channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show. It leaves out Erlang's `paced-bulk` over QUIC, where no paced echo arrives in the window next to a bulk call of the same urgency ([#893](https://trev.zip/llc/TrevRPC/issues/893)).
 
@@ -689,7 +741,7 @@ non-zero if it could not connect or measure:
   paced scenarios only (`0` elsewhere). Loss is not an error. For the paced
   scenarios it includes echoes that arrived too late, so even a reliable stream
   can lose messages.
-- `rate` echoes `--rate`, for the paced scenarios only.
+- `rate` echoes `--rate`, for the paced and live scenarios only.
 - `slow`, with `--slow-us`, counts the operations the window counts, or for
   the paced scenarios the messages delivered in time, that took longer than
   `--slow-us`. Without it the field is omitted.

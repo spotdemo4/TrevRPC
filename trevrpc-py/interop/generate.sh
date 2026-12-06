@@ -23,7 +23,7 @@ protoc \
 	-I "$root/proto" \
 	--py_out="$out" \
 	--trevrpc-py_out="$out" \
-	interop.proto compressed.proto unreliable.proto validated.proto validation_bench.proto \
+	interop.proto compressed.proto unreliable.proto validated.proto validation_bench.proto live_bench.proto \
 	buf/validate/validate.proto \
 	trevrpc/options.proto
 protoc \

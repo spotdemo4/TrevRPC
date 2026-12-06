@@ -23,10 +23,10 @@ use trevrpc::{BoxStream, Code, Error, RpcKind, Status};
 
 use crate::proto::{
     self, BenchRequest, CelBenchRequest, CompressedEcho, DroppableEcho, Echo, EchoRequest,
-    EchoResponse, PlainMessage, StandardBenchRequest, UnreliableEcho, ValidatedEcho,
-    ValidatedRequest, ValidationBench,
+    EchoResponse, Frame, LiveBench, LiveRequest, PlainMessage, StandardBenchRequest,
+    UnreliableEcho, ValidatedEcho, ValidatedRequest, ValidationBench,
 };
-use crate::{BoxError, Flags, connect};
+use crate::{BoxError, Flags, connect, live};
 
 const SUFFIX_METADATA_KEY: &str = "interop-suffix";
 const HEADER_METADATA_KEY: &str = "interop-header";
@@ -530,6 +530,53 @@ fn report_message_streams_received(context: &RequestContext, received: u64) -> R
     )
 }
 
+/// `LiveBench`: frames of `size` bytes at `rate` per second until the client cancels the call,
+/// whose schedule and stamps are `live`'s.
+struct LiveBenchService;
+
+/// The stream of a `LiveBench` call: its schedule starts now, and `before_send` runs right
+/// before each frame goes out.
+fn live_frames(
+    request: &LiveRequest,
+    before_send: impl Fn() + Send + 'static,
+) -> Result<BoxStream<Frame>, Status> {
+    let size = usize::try_from(request.size)
+        .ok()
+        .filter(|&size| size <= live::MAX_PAYLOAD)
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "size {} exceeds the {}-byte limit",
+                request.size,
+                live::MAX_PAYLOAD
+            ))
+        })?;
+    let schedule = live::Schedule::start(request.rate)?;
+    Ok(live::frames(schedule, size, before_send))
+}
+
+#[trevrpc::async_trait]
+impl LiveBench for LiveBenchService {
+    /// Every frame on the call's stream, in order: a frame whose write waits for flow control
+    /// holds the later ones back.
+    async fn frames(
+        &self,
+        _context: RequestContext,
+        request: LiveRequest,
+    ) -> Result<BoxStream<Frame>, Status> {
+        live_frames(&request, || {})
+    }
+
+    /// Every frame on a message stream of its own, after superseding the frames still being
+    /// written.
+    async fn droppable_frames(
+        &self,
+        context: RequestContext,
+        request: LiveRequest,
+    ) -> Result<BoxStream<Frame>, Status> {
+        live_frames(&request, move || context.supersede_responses())
+    }
+}
+
 /// Browsers connect from arbitrary origins, so any session on the shared path is admitted.
 const fn admit_webtransport(_request: &WebTransportAdmissionRequest<'_>) -> bool {
     true
@@ -581,6 +628,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     proto::register_compressed_echo(&mut server, CompressedEchoService);
     proto::register_validated_echo(&mut server, ValidatedEchoService);
     proto::register_validation_bench(&mut server, ValidationBenchService);
+    proto::register_live_bench(&mut server, LiveBenchService);
     register_refusing_echo(&mut server);
 
     let tls = trevrpc::crypto::server_config_builder()

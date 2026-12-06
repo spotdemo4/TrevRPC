@@ -17,7 +17,9 @@
     "paced",
     "unreliable-paced",
     "paced-bulk",
-    "paced-background"
+    "paced-background",
+    "live",
+    "live-droppable"
 ]).
 -define(CONCURRENCY, 2).
 -define(RATE, 200).
@@ -112,13 +114,23 @@ cleanup(#{server := Server, dir := Dir}) ->
 %% (see bench/README.md), a run in which no operation completed inside the
 %% window runs again, up to ATTEMPTS runs in all: on a machine busy with
 %% other work, the VM can stall for longer than a call has in a window this
-%% short. Every other error fails at once, naming the run.
+%% short. So does a run that measured something but counted no operation,
+%% such as a live run whose frames all arrived before the window, which
+%% still has staleness samples. Every other error fails at once, naming the
+%% run.
 measured(Flags) ->
     measured(fun trevrpc_interop_bench:bench/1, Flags, 1).
 
 measured(Bench, Flags, Attempt) ->
     Run = maps:with(["transport", "scenario"], Flags),
     case Bench(Flags) of
+        {ok, #{ops := 0}} when Attempt < ?ATTEMPTS ->
+            io:format(
+                standard_error, "~p: run ~b of ~b: no operation counted; running it again~n", [
+                    Run, Attempt, ?ATTEMPTS
+                ]
+            ),
+            measured(Bench, Flags, Attempt + 1);
         {ok, Result} ->
             Result;
         {error, {unmeasured, Message}} when Attempt < ?ATTEMPTS ->
@@ -157,6 +169,16 @@ measured_test_() ->
             ?assertEqual(#{ops => 1}, measured(Bench, Flags, 1)),
             ?assertEqual(?ATTEMPTS, Runs())
         end},
+        {"runs that counted no operation run again", fun() ->
+            {Bench, Runs} = Scripted([{ok, #{ops => 0}}, Unmeasured, {ok, #{ops => 1}}]),
+            ?assertEqual(#{ops => 1}, measured(Bench, Flags, 1)),
+            ?assertEqual(?ATTEMPTS, Runs())
+        end},
+        {"the last run that counted no operation is the result", fun() ->
+            {Bench, Runs} = Scripted([Unmeasured, Unmeasured, {ok, #{ops => 0}}]),
+            ?assertEqual(#{ops => 0}, measured(Bench, Flags, 1)),
+            ?assertEqual(?ATTEMPTS, Runs())
+        end},
         {"the last run that measured nothing fails, naming the run", fun() ->
             {Bench, Runs} = Scripted([Unmeasured, Unmeasured, Unmeasured, {ok, #{}}]),
             ?assertError(
@@ -193,6 +215,7 @@ scenario(#{flags := Flags}, Transport, Scenario) ->
     case Scenario of
         "paced" ++ _ -> paced(Result);
         "unreliable-paced" -> paced(Result);
+        "live" ++ _ -> live(Result);
         _ -> ?assertEqual(0, Lost)
     end,
     %% A run whose bulk call never moved would pass for paced.
@@ -210,6 +233,24 @@ paced(#{msgs := Messages, lost := Lost, rate := Rate}) ->
     Scheduled = Messages + Lost,
     ?assert(Scheduled >= ?CONCURRENCY * (PerWorker - 1)),
     ?assert(Scheduled =< ?CONCURRENCY * (PerWorker + 1)).
+
+%% A live worker's frames are its operations, and the result has no wire
+%% bytes. Its messages arrived inside the window and its lost frames were due
+%% inside it and never arrived, so they are distinct frames that were due
+%% between the start of its call, after the start of the warmup, and the end
+%% of the window: at most (WARMUP + DURATION) * RATE of each worker's, give
+%% or take the one at the edge. There is no lower bound: a frame due inside
+%% the window that arrives after it counts in neither, so a stall at the end
+%% of the window takes its frames out of both. trevrpc_interop_live_tests
+%% checks the counts exactly, with an injected clock.
+live(#{ops := Ops, msgs := Messages, lost := Lost} = Result) ->
+    ?assertEqual(Messages, Ops),
+    Due = ?CONCURRENCY * (round((?WARMUP + ?DURATION) * ?RATE) + 1),
+    ?assert(Messages + Lost =< Due),
+    ?assert(Lost =< ?CONCURRENCY * (round(?DURATION * ?RATE) + 1)),
+    ?assert(maps:get(p50, maps:get(latency_us, Result)) > 0),
+    ?assertEqual(float(?RATE), maps:get(rate, Result)),
+    ?assertNot(is_map_key(wire_bytes_per_msg, Result)).
 
 options(#{flags := Flags}) ->
     [
@@ -281,7 +322,12 @@ refusals(#{flags := Flags}) ->
     Refused(#{"scenario" => "validation-unary", "validation" => "nope"}),
     Refused(#{"scenario" => "server-stream", "compression" => "stream"}),
     Refused(#{"scenario" => "unary", "compression" => "dictionary"}),
-    Refused(#{"scenario" => "nope"}).
+    Refused(#{"scenario" => "nope"}),
+    %% The live scenarios run the repeat payload without compression only,
+    %% and their frames are at most 4 MiB.
+    Refused(#{"scenario" => "live", "payload" => "records"}),
+    Refused(#{"scenario" => "live-droppable", "compression" => "stream"}),
+    Refused(#{"scenario" => "live", "size" => "4194305"}).
 
 %% Without --slow-us and --timeline-ms the result has neither field.
 extras_off(#{flags := Flags}) ->
@@ -703,4 +749,71 @@ extras_refusals(#{flags := Flags}) ->
     ?assertThrow(
         {usage, _},
         trevrpc_interop_bench:bench(Flags#{"scenario" => "unary", "timeline-ms" => "x"})
+    ).
+
+%% A live worker's tally, over the window [100, 300) ms, which starts at
+%% 5_100_000 us by the wall clock (the milliseconds below are after 5_000_000
+%% us): two calls, the first of which failed at 170 ms, at 100 frames a
+%% second. Frame i is due i * 10 ms after its call's start, and arrives 2 ms
+%% after.
+live_tally_test() ->
+    Window = (window(100, 300))#window{start_unix_us = 5100000, bucket_ns = 100 * ?MS},
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "live", "rate" => "100", "duration" => "0.2", "slow-us" => "6000"
+    }),
+    Ms = 1000,
+    Frame = fun(Index, StartMs) ->
+        {5000000 + (StartMs + 10 * Index + 2) * Ms, Index, 5000000 + (StartMs + 10 * Index) * Ms}
+    end,
+    %% The first call started at 100 ms and delivered frames 0 to 5 (100 to
+    %% 150 ms), not 6, which was due at 160 ms, before it failed at 170 ms.
+    First = #{
+        started_us => 5000000 + 100 * Ms,
+        ended_us => 5000000 + 170 * Ms,
+        arrivals => [Frame(I, 100) || I <- lists:seq(0, 5)]
+    },
+    %% The second started at 200 ms, and delivered frames 0, 1 and 3 of the
+    %% 10 due before the window ended.
+    Second = #{
+        started_us => 5000000 + 200 * Ms,
+        ended_us => undefined,
+        arrivals => [Frame(I, 200) || I <- [0, 1, 3]]
+    },
+    Tally = trevrpc_interop_bench:live_tally(Config, Window, [First, Second], #tally{errors = 1}),
+    %% 6 + 3 frames arrived inside the window.
+    ?assertEqual(9, Tally#tally.messages),
+    %% Frame 6 of the first call, and frames 2 and 4 to 9 of the second.
+    ?assertEqual(1 + 7, Tally#tally.lost),
+    ?assertEqual(1, Tally#tally.errors),
+    %% One sample every ms from the first frame's arrival, at 102 ms, when
+    %% the frame is 2 ms stale; a sample counts as slow above 6 ms.
+    ?assertEqual(198, length(Tally#tally.latencies)),
+    ?assertEqual(2 * ?MS, hd(Tally#tally.latencies)),
+    ?assert(Tally#tally.slow > 0),
+    %% The timeline counts the frames of each 100 ms bucket: 6 in the first
+    %% (100 to 150 ms) and 3 in the second.
+    ?assertEqual(#{0 => 6, 1 => 3}, Tally#tally.timeline).
+
+%% A live result reports the frames that arrived as its operations, even
+%% though its samples are staleness, and echoes the rate.
+live_summary_test() ->
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "live-droppable", "rate" => "100", "duration" => "1"
+    }),
+    Tally = #tally{latencies = [1000, 2000, 3000], messages = 7, lost = 2},
+    {ok, Result} = trevrpc_interop_bench:summarize(Config, window(0, 1000), quic, [Tally]),
+    ?assertMatch(#{ops := 7, msgs := 7, lost := 2, scenario := <<"live-droppable">>}, Result),
+    ?assertMatch(#{latency_us := #{p50 := 2.0, p999 := 3.0}}, Result),
+    ?assertEqual(100.0, maps:get(rate, Result)),
+    ?assertNot(is_map_key(wire_bytes_per_msg, Result)),
+    %% No frame arrived, but a sample exists: still a measurement.
+    ?assertMatch(
+        {ok, #{ops := 0, msgs := 0}},
+        trevrpc_interop_bench:summarize(Config, window(0, 1000), quic, [
+            #tally{latencies = [1000]}
+        ])
+    ),
+    ?assertMatch(
+        {error, {unmeasured, _}},
+        trevrpc_interop_bench:summarize(Config, window(0, 1000), quic, [#tally{}])
     ).

@@ -4,7 +4,8 @@
 //! run for a warmup period and then a measured window. An operation counts when it finishes inside
 //! the window, whenever it started; the messages of one that succeeds count when they moved inside
 //! it, whenever it finished. The client prints one JSON line with the throughput and latency
-//! percentiles.
+//! percentiles. The live scenarios keep one call per worker for the whole run and measure the
+//! staleness of its newest frame instead; see `live`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,8 +21,9 @@ use trevrpc::client::{
 use trevrpc::wire::MAX_METADATA_VALUE_LEN;
 use trevrpc::{Error, Metadata, Priority};
 
+use crate::live::{self, WallWindow};
 use crate::proto::{
-    CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, UnreliableEchoClient,
+    CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, LiveRequest, UnreliableEchoClient,
 };
 use crate::records::{Records, WORKER_SEED};
 use crate::validation::{Validation, bench_request};
@@ -73,6 +75,10 @@ enum Scenario {
     ValidationUnary,
     /// `ClientStream` on the `ValidationBench` method of `--validation`.
     ValidationClientStream,
+    /// `LiveBench.Frames` for the whole run, measuring the staleness of the newest frame.
+    Live,
+    /// `Live` on `LiveBench.DroppableFrames`.
+    LiveDroppable,
 }
 
 impl Scenario {
@@ -90,6 +96,8 @@ impl Scenario {
             "paced-background" => Ok(Self::PacedBackground),
             "validation-unary" => Ok(Self::ValidationUnary),
             "validation-client-stream" => Ok(Self::ValidationClientStream),
+            "live" => Ok(Self::Live),
+            "live-droppable" => Ok(Self::LiveDroppable),
             other => Err(format!("unknown --scenario {other:?}").into()),
         }
     }
@@ -108,6 +116,8 @@ impl Scenario {
             Self::PacedBackground => "paced-background",
             Self::ValidationUnary => "validation-unary",
             Self::ValidationClientStream => "validation-client-stream",
+            Self::Live => "live",
+            Self::LiveDroppable => "live-droppable",
         }
     }
 
@@ -130,6 +140,11 @@ impl Scenario {
             Self::PacedBackground => Some(Priority::new(7, true)),
             _ => None,
         }
+    }
+
+    /// Whether the scenario keeps one call of `LiveBench` per worker and measures staleness.
+    const fn live(self) -> bool {
+        matches!(self, Self::Live | Self::LiveDroppable)
     }
 
     /// Whether the scenario calls `ValidationBench`.
@@ -286,6 +301,14 @@ impl Params {
             )
             .into());
         }
+        if scenario.live() && payload != Payload::Repeat {
+            return Err(format!(
+                "--payload {} does not run --scenario {}",
+                payload.name(),
+                scenario.name()
+            )
+            .into());
+        }
         if compression.uses_dictionary() != flags.get("dictionary").is_some() {
             return Err(
                 "--dictionary is required by, and only used with, --compression dictionary and stream-dictionary"
@@ -301,6 +324,13 @@ impl Params {
             .into());
         }
         let size = number(flags, "size", 64)?;
+        if scenario.live() && (size > live::MAX_PAYLOAD || u32::try_from(size).is_err()) {
+            return Err(format!(
+                "--size {size} exceeds the {}-byte limit of a frame",
+                live::MAX_PAYLOAD
+            )
+            .into());
+        }
         let metadata_size = number(flags, "metadata-size", 0)?;
         if metadata_size > MAX_METADATA_VALUE_LEN {
             return Err(format!(
@@ -806,8 +836,10 @@ where
             Scenario::Paced
             | Scenario::UnreliablePaced
             | Scenario::PacedBulk
-            | Scenario::PacedBackground => Err(Error::from(trevrpc::Status::internal(
-                "the paced scenarios run on a schedule, not in operations",
+            | Scenario::PacedBackground
+            | Scenario::Live
+            | Scenario::LiveDroppable => Err(Error::from(trevrpc::Status::internal(
+                "the paced and live scenarios run on a schedule, not in operations",
             ))),
         }
     }
@@ -1133,6 +1165,64 @@ where
     }
 }
 
+/// What a live worker needs.
+struct LiveRun {
+    /// Whether it calls `DroppableFrames` rather than `Frames`.
+    droppable: bool,
+    request: LiveRequest,
+    options: CallOptions,
+    slow: Option<Duration>,
+    timeline: Option<Timeline>,
+    /// The measured window by the wall clock, which the frames' stamps are on.
+    wall_window: WallWindow,
+}
+
+/// Makes one call of `LiveBench` for the whole run and reads its frames until the window ends, then
+/// cancels it. Afterwards it turns the arrivals into the staleness of the newest frame at every
+/// millisecond of the window (the worker's `latencies`), the frames that arrived inside the window
+/// (`messages`) and the frames due inside it that never did (`lost`). A call that fails counts an
+/// error, and a new one replaces it.
+async fn live_work<T>(transport: T, run: LiveRun, window: Window) -> WorkerResult
+where
+    T: StreamingRpcTransport + Clone,
+{
+    let LiveRun {
+        droppable,
+        request,
+        options,
+        slow,
+        timeline,
+        wall_window,
+    } = run;
+    let rate = request.rate;
+    let recording = live::record(
+        transport,
+        droppable,
+        request,
+        options,
+        window.start,
+        window.end,
+    )
+    .await;
+    let analysis = live::analyze(&recording.calls, wall_window, rate, slow);
+    let mut timeline = timeline;
+    if let Some(timeline) = timeline.as_mut() {
+        for &arrived in &analysis.arrived {
+            if let Some(at) = window.start.checked_add(arrived) {
+                timeline.record(at, 1);
+            }
+        }
+    }
+    WorkerResult {
+        latencies: analysis.staleness,
+        slow: analysis.slow,
+        timeline,
+        messages: count_of(analysis.arrived.len()),
+        lost: analysis.lost,
+        errors: recording.errors,
+    }
+}
+
 /// Sends a message that asks for one echo every `interval`, as real-time traffic does, and reads
 /// the echoes as they arrive. Sending goes on past the window, so the echoes of its last messages
 /// arrive under the same load. Each message scheduled inside the window is one operation:
@@ -1261,6 +1351,7 @@ where
 
 /// Runs the workers and the wire-byte sampling over `transport`, and returns with them the
 /// responses the bulk calls received, for the scenarios that run them.
+#[allow(clippy::too_many_lines)]
 async fn measure<T>(
     transports: Vec<T>,
     params: &Params,
@@ -1280,9 +1371,8 @@ where
             .checked_add(params.duration)
             .ok_or("--duration is too long")?,
     };
-    let start_unix_us = params
-        .timeline
-        .map(|_| {
+    let start_unix_us = (params.timeline.is_some() || params.scenario.live())
+        .then(|| {
             wall.checked_add(params.warmup)
                 .ok_or_else(|| BoxError::from("--warmup is too long"))
                 .and_then(unix_micros)
@@ -1298,10 +1388,41 @@ where
         }
         BulkCalls::spawn(&transports, &options)
     });
+    let wall_window = start_unix_us
+        .map(|start_us| -> Result<WallWindow, BoxError> {
+            let window_us = i64::try_from(params.duration.as_micros())?;
+            let start_us = i64::try_from(start_us)?;
+            Ok(WallWindow {
+                start_us,
+                end_us: start_us.saturating_add(window_us),
+            })
+        })
+        .transpose()?;
     let workers: Vec<_> = (0..params.concurrency)
         .zip(transports.iter().cycle())
         .zip(&delivered)
         .map(|((index, transport), delivered)| {
+            let timeline = params
+                .timeline
+                .zip(start_unix_us)
+                .map(|(bucket, unix_us)| Timeline::new(window, unix_us, bucket));
+            if let Some(wall_window) = wall_window.filter(|_| params.scenario.live()) {
+                return tokio::spawn(live_work(
+                    transport.clone(),
+                    LiveRun {
+                        droppable: params.scenario == Scenario::LiveDroppable,
+                        request: LiveRequest {
+                            size: u32::try_from(params.size).unwrap_or(u32::MAX),
+                            rate: params.rate,
+                        },
+                        options: params.call_options(),
+                        slow: params.slow,
+                        timeline,
+                        wall_window,
+                    },
+                    window,
+                ));
+            }
             tokio::spawn(work(
                 Worker {
                     transport: transport.clone(),
@@ -1317,10 +1438,7 @@ where
                     interval: params.interval,
                     bidi: None,
                     slow: params.slow,
-                    timeline: params
-                        .timeline
-                        .zip(start_unix_us)
-                        .map(|(bucket, unix_us)| Timeline::new(window, unix_us, bucket)),
+                    timeline,
                     delivered: Arc::clone(delivered),
                     moments: Moments::new(Arc::clone(delivered)),
                 },
@@ -1338,7 +1456,10 @@ where
         })
     };
     // The bulk calls' bytes would count against the paced messages.
-    let wire_bytes = || link.wire_bytes().filter(|_| bulk.is_none());
+    let wire_bytes = || {
+        link.wire_bytes()
+            .filter(|_| bulk.is_none() && !params.scenario.live())
+    };
     tokio::time::sleep_until(window.start).await;
     let before = wire_bytes().map(|bytes| (bytes, delivered_so_far()));
     tokio::time::sleep_until(window.end).await;
@@ -1472,7 +1593,7 @@ fn error_breakdown(results: &[WorkerResult]) -> Vec<(&str, u64)> {
 
 struct Report {
     scenario: Scenario,
-    /// Messages per second per worker, for the paced scenarios.
+    /// Messages per second per worker, for the paced and live scenarios.
     rate: Option<f64>,
     payload: Payload,
     compression: CompressionMode,
@@ -1525,8 +1646,9 @@ impl Report {
         let lost = results
             .iter()
             .fold(0_u64, |total, result| total.saturating_add(result.lost));
-        // The wire bytes are divided by the messages delivered in the same interval.
-        let wire = wire.map(|sample| {
+        // The wire bytes are divided by the messages delivered in the same interval. The live
+        // scenarios report none.
+        let wire = wire.filter(|_| !params.scenario.live()).map(|sample| {
             let wire_msgs = if sample.delivered > 0 {
                 sample.delivered
             } else {
@@ -1557,15 +1679,21 @@ impl Report {
             .flat_map(|result| result.latencies)
             .collect();
         latencies.sort_unstable();
-        let ops = u64::try_from(latencies.len())?;
-        if ops == 0 && msgs == 0 {
+        // A live worker's samples are staleness, one per millisecond, not operations: its
+        // operations are the frames it received.
+        let ops = if params.scenario.live() {
+            msgs
+        } else {
+            u64::try_from(latencies.len())?
+        };
+        if latencies.is_empty() && msgs == 0 {
             return Err(
                 format!("no operation completed in the measured window ({errors} failed)").into(),
             );
         }
         Ok(Self {
             scenario: params.scenario,
-            rate: paced.then_some(params.rate),
+            rate: (paced || params.scenario.live()).then_some(params.rate),
             payload: params.payload,
             compression: params.compression,
             validation: params.scenario.validated().then_some(params.validation),

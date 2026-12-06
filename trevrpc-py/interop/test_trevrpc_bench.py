@@ -7,22 +7,28 @@ import asyncio
 import hashlib
 import unittest
 from types import SimpleNamespace
+from typing import cast
 
 import trevrpc_bench
 from gen.interop_pb import EchoRequest, EchoResponse
+from gen.live_bench_pb import Frame, LiveRequest
 from trevrpc import Code, TrevRpcError
 from trevrpc_bench import (
     BenchError,
     Clock,
     Config,
+    LiveCall,
     Moments,
     OperationLoop,
     RecordsPayload,
     WireSampler,
     Worker,
+    frames_lost,
+    measure_live,
     paced_message,
     paced_sequence,
     percentile_us,
+    staleness_samples,
     summarize,
 )
 
@@ -106,6 +112,24 @@ class SummaryTest(unittest.TestCase):
         result = summarize(config(slow_us=40_000), "quic", workers)
         self.assertEqual(3 - 1, result["slow"])
 
+    def test_a_live_frame_is_an_operation_and_the_latencies_are_staleness_samples(self) -> None:
+        workers = [Worker(latencies=[0.001, 0.002, 0.050, 0.060], messages=7, lost=2)]
+        result = summarize(config(scenario="live", slow_us=10_000), "quic", workers)
+        self.assertEqual(7, result["ops"])
+        self.assertEqual(7, result["msgs"])
+        self.assertEqual(7.0, result["ops_per_sec"])
+        self.assertEqual(2, result["lost"])
+        self.assertEqual(2, result["slow"])
+        latency = cast(dict[str, float], result["latency_us"])
+        self.assertAlmostEqual(2000.0, latency["p50"])
+        self.assertNotIn("wire_bytes_per_msg", result)
+        self.assertEqual(100.0, result["rate"])
+        self.assertNotIn("rate", summarize(config(), "quic", [Worker(latencies=[1.0], messages=1)]))
+
+    def test_no_live_frame_arrived(self) -> None:
+        with self.assertRaisesRegex(BenchError, "no operation completed"):
+            summarize(config(scenario="live-droppable"), "quic", [Worker(errors=1)])
+
     def test_no_slow_count_without_the_flag(self) -> None:
         result = summarize(config(), "quic", [Worker(latencies=[1.0], messages=1)])
         self.assertNotIn("slow", result)
@@ -155,6 +179,304 @@ class TimelineTest(unittest.TestCase):
         timeline.add(10.249, 4)
         timeline.add(10.3, 6)  # after the window
         self.assertEqual([3, 3, 4], timeline.msgs)
+
+
+class StalenessTest(unittest.TestCase):
+    def test_the_age_of_the_newest_frame_at_every_millisecond(self) -> None:
+        window = 1_000_000
+        arrivals = [
+            (window - 500, window - 1000),  # before the window: the first samples start from it
+            (window + 2500, window + 2000),
+            # An older frame that arrives later changes nothing.
+            (window + 2600, window + 1000),
+        ]
+        self.assertEqual(
+            [1000, 2000, 3000, 1000, 2000], staleness_samples(arrivals, window, window + 5000)
+        )
+
+    def test_an_instant_before_the_first_arrival_has_no_sample(self) -> None:
+        window = 1_000_000
+        arrivals = [(window + 2500, window + 2000)]
+        self.assertEqual([1000, 2000], staleness_samples(arrivals, window, window + 5000))
+        self.assertEqual([], staleness_samples([], window, window + 5000))
+
+    def test_a_frame_arriving_at_the_instant_counts(self) -> None:
+        self.assertEqual([0, 1000], staleness_samples([(1000, 1000)], 0, 3000))
+
+    def test_the_window_end_is_exclusive_and_ends_a_partial_millisecond(self) -> None:
+        arrivals = [(0, 0)]
+        self.assertEqual([0, 1000], staleness_samples(arrivals, 0, 2000))
+        self.assertEqual([0, 1000, 2000], staleness_samples(arrivals, 0, 2001))
+
+
+def live_call(
+    origin: int, indices: list[int], rate: float = 100.0, *, ended_us: int | None = None
+) -> LiveCall:
+    """A call the server started at `origin` microseconds, whose frames `indices` arrived 100
+    microseconds after they were due."""
+    due = [origin + round(index * 1e6 / rate) for index in indices]
+    return LiveCall(
+        origin,
+        ended_us,
+        [(at + 100, at, index) for at, index in zip(due, indices, strict=True)],
+    )
+
+
+class FramesLostTest(unittest.TestCase):
+    window = 1_000_000
+
+    def test_the_frames_due_in_the_window_that_never_arrived(self) -> None:
+        # Frames due every 10 ms from 25 ms before the window: 3 to 12 are due inside its 100 ms.
+        call = live_call(self.window - 25_000, [0, 1, 2, 3, 4, 5, 8, 9])
+        self.assertEqual(5, frames_lost(call, 100.0, self.window, self.window + 100_000))
+
+    def test_a_call_that_ended_early_is_held_to_the_frames_due_before_it_ended(self) -> None:
+        call = live_call(self.window - 25_000, [3, 4, 5], ended_us=self.window + 50_000)
+        # 3 to 7 are due inside the window and before the end of the call.
+        self.assertEqual(2, frames_lost(call, 100.0, self.window, self.window + 100_000))
+
+    def test_frames_still_queued_behind_the_newest_one_received_are_lost(self) -> None:
+        # Frames 0 to 2 arrived; 3 to 12 are due in the window and none arrived, though no later
+        # frame arrived to show a gap.
+        call = live_call(self.window - 25_000, [0, 1, 2])
+        self.assertEqual(10, frames_lost(call, 100.0, self.window, self.window + 100_000))
+
+    def test_a_call_that_received_nothing_lost_every_frame_due_in_the_window(self) -> None:
+        call = LiveCall(self.window - 25_000)
+        self.assertEqual(10, frames_lost(call, 100.0, self.window, self.window + 100_000))
+
+    def test_a_call_over_before_the_window_lost_nothing_in_it(self) -> None:
+        call = live_call(0, [0, 2], ended_us=500_000)
+        self.assertEqual(0, frames_lost(call, 100.0, self.window, self.window + 100_000))
+
+    def test_a_late_frame_that_arrived_after_the_window_arrived(self) -> None:
+        call = live_call(self.window, [0, 1, 2])
+        call.arrivals[2] = (self.window + 900_000, self.window + 20_000, 2)
+        self.assertEqual(0, frames_lost(call, 100.0, self.window, self.window + 30_000))
+
+    def test_fractional_rates(self) -> None:
+        # One frame every 400 ms: 0, 1 and 2 are due at 0, 0.4 and 0.8 s.
+        call = live_call(self.window, [0, 2], rate=2.5)
+        self.assertEqual(1, frames_lost(call, 2.5, self.window, self.window + 1_000_000))
+
+
+class MeasureLiveTest(unittest.TestCase):
+    def test_staleness_follows_the_newest_frame_across_calls(self) -> None:
+        window = 1_000_000
+        first = live_call(window - 5000, [0], ended_us=window + 1500)
+        second = live_call(window + 1000, [0, 1])
+        measured = measure_live([first, second], 100.0, window, window + 4000)
+        # Call 1's frame is due at window - 5000 and arrives 100 microseconds later; call 2's
+        # frames are due at window + 1000 and +11000, and arrive 100 microseconds after that.
+        self.assertEqual([5000, 6000, 1000, 2000], measured.samples_us)
+        self.assertEqual([window + 1100], measured.arrived_us)
+
+    def test_only_arrivals_inside_the_window_count(self) -> None:
+        call = live_call(0, [0, 1, 2, 3])
+        measured = measure_live([call], 100.0, 10_000, 30_000)
+        self.assertEqual([10_100, 20_100], measured.arrived_us)
+
+
+class FakeWall:
+    """The wall clock in microseconds, which moves only when a test says."""
+
+    def __init__(self, at: int) -> None:
+        self.at = at
+
+    def __call__(self) -> int:
+        return self.at
+
+
+class LiveClock:
+    """A clock whose long sleeps, such as the wait for the end of the window, last until the test
+    ends the window; the short ones, a backoff, only move it."""
+
+    def __init__(self) -> None:
+        self.at = 0.0
+        self.over = asyncio.Event()
+        self.waits: list[float] = []
+        self.clock = Clock(self.now, self.sleep)
+
+    def now(self) -> float:
+        return self.at
+
+    async def sleep(self, delay: float) -> None:
+        if delay > trevrpc_bench.ERROR_BACKOFF:
+            self.waits.append(delay)
+            await self.over.wait()
+        else:
+            self.at += delay
+            await asyncio.sleep(0)
+
+
+class FakeFrames:
+    """A server-streaming call that yields scripted frames, each after the wall clock moved to its
+    arrival, then fails with `error` at clock time `error_at`, or waits until it is cancelled."""
+
+    def __init__(
+        self,
+        wall: FakeWall,
+        clock: LiveClock,
+        script: list[tuple[int, Frame]],
+        error: BaseException | None = None,
+        error_at: tuple[int, float] = (0, 0.0),
+    ) -> None:
+        self.wall = wall
+        self.clock = clock
+        self.script = list(script)
+        self.error = error
+        self.error_at = error_at
+        self.drained = asyncio.Event()
+        self.closed = False
+
+    async def __aenter__(self) -> FakeFrames:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self.closed = True
+
+    def __aiter__(self) -> FakeFrames:
+        return self
+
+    async def __anext__(self) -> Frame:
+        await asyncio.sleep(0)
+        if self.script:
+            self.wall.at, frame = self.script.pop(0)
+            return frame
+        if self.error is not None:
+            self.wall.at, self.clock.at = self.error_at
+            raise self.error
+        self.drained.set()
+        await asyncio.get_running_loop().create_future()
+        raise AssertionError("unreachable")
+
+
+def frame(index: int, due_us: int, size: int = 4) -> Frame:
+    return Frame(index=index, due_unix_us=due_us, payload=b"x" * size)
+
+
+class LiveWorkloadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_failed_call_counts_an_error_and_the_next_call_goes_on(self) -> None:
+        window = 5_000_000
+        wall = FakeWall(window)
+        clock = LiveClock()
+        # A 50 ms window at 100 frames per second. The first call loses frame 1 and fails at 30
+        # ms; the second starts at once, and its frames are due 1 ms and 11 ms after it began.
+        first = FakeFrames(
+            wall,
+            clock,
+            [(window + 300, frame(0, window)), (window + 21_000, frame(2, window + 20_000))],
+            TrevRpcError(Code.UNAVAILABLE, "reset"),
+            error_at=(window + 30_000, 0.03),
+        )
+        second = FakeFrames(
+            wall,
+            clock,
+            [
+                (window + 31_400, frame(0, window + 31_000)),
+                (window + 41_100, frame(1, window + 41_000)),
+            ],
+        )
+        calls = iter([first, second])
+        requests: list[LiveRequest] = []
+
+        def start_call(request: LiveRequest, **_: object) -> FakeFrames:
+            requests.append(request)
+            return next(calls)
+
+        request = LiveRequest(size=4, rate=100.0)
+        workload = trevrpc_bench.LiveWorkload(
+            start_call,  # pyright: ignore[reportArgumentType]
+            {},
+            request,
+            100.0,
+            wall,
+            clock.clock,
+        )
+        timeline = trevrpc_bench.Timeline.of(0.0, 0.05, 25)
+        worker = Worker(timeline=timeline)
+        task = asyncio.get_running_loop().create_task(workload.work(worker, 0.0, 0.05))
+        _ = await second.drained.wait()
+        # The call stays open 0.5 s past the window's end, so that the frames due at its end can
+        # still arrive.
+        # (The second call starts after the 1 ms backoff.)
+        self.assertEqual([0.55, 0.519], [round(delay, 9) for delay in clock.waits])
+        clock.at = 0.55
+        wall.at = window + 550_000
+        clock.over.set()
+        await task
+
+        self.assertEqual([request, request], requests)
+        self.assertEqual(1, worker.errors)
+        self.assertEqual(4, worker.messages)
+        # Frame 1 of the first call was never delivered.
+        self.assertEqual(1, worker.lost)
+        # Nothing arrives before 300 us, so the first sample is at 1 ms; the staleness grows to
+        # 20 ms before frame 2 arrives, and again over the second call's first frame.
+        samples = [round(latency * 1e6) for latency in worker.latencies]
+        self.assertEqual(49, len(samples))
+        self.assertEqual(1000, samples[0])
+        self.assertEqual(20_000, samples[19])
+        self.assertEqual(1000, samples[20])
+        self.assertEqual(11_000, samples[30])
+        self.assertEqual(8000, samples[48])
+        self.assertEqual([2, 2], timeline.msgs)
+        self.assertTrue(first.closed and second.closed)
+
+    async def test_a_frame_of_the_wrong_size_fails_the_call(self) -> None:
+        wall = FakeWall(1_000_000)
+        clock = LiveClock()
+        bad = FakeFrames(wall, clock, [(1_000_100, frame(0, 1_000_000, size=3))])
+        good = FakeFrames(wall, clock, [(1_000_300, frame(0, 1_000_200))])
+        calls = iter([bad, good])
+        workload = trevrpc_bench.LiveWorkload(
+            lambda *_, **__: next(calls),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            {},
+            LiveRequest(size=4, rate=100.0),
+            100.0,
+            wall,
+            clock.clock,
+        )
+        worker = Worker()
+        task = asyncio.get_running_loop().create_task(workload.work(worker, 0.0, 0.01))
+        _ = await good.drained.wait()
+        clock.at = 0.01
+        wall.at = 1_010_000
+        clock.over.set()
+        await task
+
+        self.assertEqual(1, worker.errors)
+        self.assertEqual(1, worker.messages)
+
+    async def test_a_call_that_ends_by_itself_is_an_error(self) -> None:
+        wall = FakeWall(0)
+        clock = LiveClock()
+
+        class Ended(FakeFrames):
+            async def __anext__(self) -> Frame:
+                raise StopAsyncIteration
+
+        second = FakeFrames(wall, clock, [])
+        calls = iter([Ended(wall, clock, []), second])
+        workload = trevrpc_bench.LiveWorkload(
+            lambda *_, **__: next(calls),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            {},
+            LiveRequest(size=4, rate=100.0),
+            100.0,
+            wall,
+            clock.clock,
+        )
+        worker = Worker()
+        task = asyncio.get_running_loop().create_task(workload.work(worker, 0.0, 0.01))
+        # The second call is opened after the first one's error.
+        _ = await second.drained.wait()
+        clock.at = 0.01
+        clock.over.set()
+        await task
+
+        self.assertEqual(1, worker.errors)
+        self.assertEqual(0, worker.messages)
+        self.assertEqual([], worker.latencies)
 
 
 class FakeClock:
@@ -582,6 +904,17 @@ class CheckTest(unittest.TestCase):
     def test_rules_only_for_the_validation_scenarios(self) -> None:
         args = self.parse("--scenario", "unary", "--validation", "cel")
         self.assertIn("validation scenarios only", trevrpc_bench.check(args) or "")
+
+    def test_live_scenarios(self) -> None:
+        for scenario in ("live", "live-droppable"):
+            self.assertIsNone(trevrpc_bench.check(self.parse("--scenario", scenario)))
+
+    def test_live_scenarios_run_only_the_repeat_payload_without_compression(self) -> None:
+        for scenario in ("live", "live-droppable"):
+            args = self.parse("--scenario", scenario, "--payload", "records")
+            self.assertIn("--payload records", trevrpc_bench.check(args) or "")
+            args = self.parse("--scenario", scenario, "--compression", "stream")
+            self.assertIn(f"does not run the {scenario} scenario", trevrpc_bench.check(args) or "")
 
     def test_more_connections_than_workers(self) -> None:
         args = self.parse("--scenario", "unary", "--connections", "2")

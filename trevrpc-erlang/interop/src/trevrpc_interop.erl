@@ -269,7 +269,8 @@ routes() ->
         trevrpc_interop_v1_unreliable_echo:routes(#{bidi => fun unreliable/1}),
         trevrpc_interop_v1_droppable_echo:routes(#{bidi => fun droppable/1}),
         trevrpc_interop_v1_validated_echo:routes(Validated),
-        trevrpc_interop_v1_validation_bench:routes(Bench)
+        trevrpc_interop_v1_validation_bench:routes(Bench),
+        trevrpc_interop_v1_live_bench:routes(trevrpc_interop_live)
     ]).
 
 unary(#{message := Message} = Request, Call) ->

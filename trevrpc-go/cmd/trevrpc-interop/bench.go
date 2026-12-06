@@ -75,14 +75,14 @@ type benchConfig struct {
 
 func (c *benchConfig) register(flags *flag.FlagSet) {
 	c.connectionConfig.register(flags, "transport: quic or tcp (QMux over TLS)")
-	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, validation-unary or validation-client-stream")
+	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, validation-unary, validation-client-stream, live or live-droppable")
 	flags.IntVar(&c.size, "size", 64, "length of EchoRequest.message in bytes")
 	flags.IntVar(&c.metadata, "metadata-size", 0, "bytes of the bench-pad request metadata entry sent with every call; 0 sends none")
 	flags.StringVar(&c.metadataScope, "metadata-scope", "call", "call (the bench-pad entry goes with every call) or connection (as connection metadata)")
 	flags.IntVar(&c.connections, "connections", 1, "channels, each with its own connection, that the workers spread over in turn")
 	flags.IntVar(&c.concurrency, "concurrency", 1, "workers, each with one call or stream in flight")
 	flags.IntVar(&c.messages, "messages", 100, "messages per streaming call")
-	flags.Float64Var(&c.rate, "rate", 100, "messages per second each worker of a paced scenario sends")
+	flags.Float64Var(&c.rate, "rate", 100, "messages per second each worker of a paced scenario sends, or frames per second a live scenario asks for")
 	flags.Float64Var(&c.duration, "duration", 5, "measured seconds")
 	flags.Float64Var(&c.warmup, "warmup", 1, "seconds run before measuring")
 	flags.StringVar(&c.payload, "payload", "repeat", "EchoRequest.message: repeat (x repeated) or records (a new log-records message per request)")
@@ -130,6 +130,8 @@ func (c *benchConfig) validate() error {
 		return fmt.Errorf("bench: --compression %s and --dictionary go together", c.compression)
 	case c.payload != "repeat" && c.payload != "records":
 		return fmt.Errorf("bench: unknown --payload %q", c.payload)
+	case c.live() && c.payload != "repeat":
+		return fmt.Errorf("bench: --payload %s does not run the %s scenario", c.payload, c.scenario)
 	case c.metadataScope != "call" && c.metadataScope != "connection":
 		return fmt.Errorf("bench: unknown --metadata-scope %q", c.metadataScope)
 	}
@@ -142,6 +144,10 @@ func (c *benchConfig) validate() error {
 	switch {
 	case c.size < 0:
 		return errors.New("bench: --size must not be negative")
+	case c.live() && c.size > liveMaxSize:
+		return fmt.Errorf("bench: --size must be at most %d for the %s scenario", liveMaxSize, c.scenario)
+	case c.live() && !(c.rate >= liveMinRate && c.rate <= liveMaxRate):
+		return fmt.Errorf("bench: --rate must be between %g and %g for the %s scenario", liveMinRate, liveMaxRate, c.scenario)
 	case c.metadata < 0 || c.metadata > benchMaxMetadataSize:
 		return fmt.Errorf("bench: --metadata-size must be between 0 and %d", benchMaxMetadataSize)
 	case c.concurrency < 1:
@@ -273,6 +279,7 @@ type benchClients struct {
 	echo       *interoppb.EchoClient
 	unreliable *interoppb.UnreliableEchoClient
 	compressed *interoppb.CompressedEchoClient
+	live       *interoppb.LiveBenchClient
 }
 
 // The calls of Echo and CompressedEcho, which have the same messages, and of
@@ -371,6 +378,12 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 	},
 	"validation-client-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return operationLoop{operation: &clientStreamOperation[*interoppb.BenchRequest]{open: clients.validationClientStream(config), request: newBenchRequest, options: config.callOptions(), payload: payload, count: config.messages}}
+	},
+	"live": func(clients benchClients, config benchConfig, _ benchPayload) benchWorkload {
+		return &liveWorkload{open: openLive(clients.live.Frames), options: config.callOptions(), request: config.liveRequest(), grace: liveGrace}
+	},
+	"live-droppable": func(clients benchClients, config benchConfig, _ benchPayload) benchWorkload {
+		return &liveWorkload{open: openLive(clients.live.DroppableFrames), options: config.callOptions(), request: config.liveRequest(), grace: liveGrace}
 	},
 }
 
@@ -1078,6 +1091,7 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 			echo:       interoppb.NewEchoClient(channel),
 			unreliable: interoppb.NewUnreliableEchoClient(channel),
 			compressed: interoppb.NewCompressedEchoClient(channel),
+			live:       interoppb.NewLiveBenchClient(channel),
 		}
 	}
 	// The result reports the transport the channels connected over, not the
@@ -1101,8 +1115,9 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 	workers := make([]benchWorker, config.concurrency)
 	var sampler *wireSampler
 	bulkOptions, bulk := config.bulkOptions()
-	// The bulk calls' bytes would count against the paced messages.
-	if wire != nil && !bulk {
+	// The bulk calls' bytes would count against the paced messages, and the live
+	// scenarios report no wire bytes.
+	if wire != nil && !bulk && !config.live() {
 		sampler = &wireSampler{wire: wire, workers: workers, start: start, end: end}
 	}
 	var bulkReceived atomic.Uint64
@@ -1283,9 +1298,14 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 	}
 	slices.Sort(latencies)
 	seconds := window.Seconds()
+	// A live scenario's latencies are the staleness samples, one per millisecond
+	// of the window; its operations are the frames that arrived.
 	ops := uint64(len(latencies))
+	if config.live() {
+		ops = messages
+	}
 	var rate float64
-	if config.paced() {
+	if config.paced() || config.live() {
 		rate = config.rate
 	}
 	var validation string

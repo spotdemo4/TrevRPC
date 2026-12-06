@@ -35,7 +35,8 @@ class Cell:
     concurrency: int
     # How many channels the workers spread over; TrevRPC clients only.
     connections: int
-    # Messages per second per worker, for the paced scenarios only.
+    # Messages per second per worker, for the paced scenarios, or frames per second, for the live
+    # ones; None for the others.
     rate: int | None
     # The rules of the requests, for the validation scenarios only: none, standard or cel.
     validation: str | None
@@ -140,6 +141,24 @@ def priority(cell: Cell) -> bool:
     paced echo arrives in its window next to a bulk call of the same urgency (#893)."""
     starved = cell.client == "erlang" and cell.transport == "quic" and cell.scenario == "paced-bulk"
     return own_server(cell) and (cell.size, cell.rate) in ((64, 100), (65536, 10)) and not starved
+
+
+# The (size, rate) loads of the live table: 100 KiB frames at 10 a second and 16 KiB frames at 60,
+# each about what one connection carries on these links, so that loss bursts rather than overload
+# decide how stale a frame gets. Their cross product would also run 100 KiB at 60 a second, which
+# these links cannot carry: staleness there only grows (#850).
+LIVE_LOADS = ((102400, 10), (16384, 60))
+
+
+def live(cell: Cell) -> bool:
+    """Live frames at the two loads of LIVE_LOADS: each runtime's client over QUIC against its own
+    server, and for reference Chromium over WebTransport, which has them too. The Android client
+    refuses them (see `refused`)."""
+    if (cell.size, cell.rate) not in LIVE_LOADS:
+        return False
+    if cell.client == "chromium":
+        return cell.transport == "webtransport"
+    return own_server(cell) and cell.transport == "quic"
 
 
 def validation(cell: Cell) -> bool:
@@ -389,6 +408,20 @@ TABLES: dict[str, Table] = {
             "validations": ["none", "standard", "cel"],
         },
         validation,
+    ),
+    "live": Table(
+        "Live frames on a lossy link",
+        {
+            "scenarios": ["live", "live-droppable"],
+            # Live video, where each frame makes the older ones worthless: the sizes and rates
+            # run as the pairs of LIVE_LOADS, not as a cross product.
+            "sizes": [size for size, _ in LIVE_LOADS],
+            "concurrency": [1],
+            "rates": [rate for _, rate in LIVE_LOADS],
+            **IMPAIRED_WINDOW,
+            "netem": ["delay 10ms", *GILBERT_ELLIOTT],
+        },
+        live,
     ),
     "datagrams": Table(
         "Datagram messages",

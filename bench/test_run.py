@@ -54,6 +54,14 @@ class ParseResultTest(unittest.TestCase):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 _ = run.parse_result("go", "rust", line)
 
+    def test_a_live_result_is_a_valid_result_without_wire_bytes(self) -> None:
+        for scenario in run.LIVE_SCENARIOS:
+            result = run.parse_result("go", "go", json.dumps({**LIVE, "scenario": scenario}))
+
+            self.assertEqual((scenario, 60.0, 10.0), (result.scenario, result.rate, result.lost))
+            self.assertEqual((35000, 240000), (result.p50_us, result.p99_us))
+            self.assertIsNone(result.wire_bytes_per_msg)
+
     def test_a_bulk_scenario_needs_the_bulk_calls_responses(self) -> None:
         # Without them the run measured paced alone.
         for scenario in run.BULK_SCENARIOS:
@@ -78,7 +86,35 @@ class ParseResultTest(unittest.TestCase):
         )
 
 
+LIVE = {
+    **RESULT,
+    "scenario": "live-droppable",
+    "size": 102400,
+    "concurrency": 1,
+    "rate": 60,
+    "ops": 290,
+    "msgs": 290,
+    "lost": 10,
+    "ops_per_sec": 14.5,
+    "msgs_per_sec": 14.5,
+    "bytes_per_sec": 14.5 * 102400,
+    # The staleness of the newest frame, in microseconds.
+    "latency_us": {"p50": 35000, "p90": 90000, "p99": 240000, "p999": 410000},
+}
+
+
 class SummaryTest(unittest.TestCase):
+    def test_a_live_row_shows_staleness_and_its_rate_and_no_wire_bytes_or_late_share(self) -> None:
+        result = run.parse_result("go", "go", json.dumps({**LIVE, "slow": 100}))
+
+        row = run.summary([result]).splitlines()[1].split()
+
+        self.assertEqual(["live-droppable", "102400", "0", "1", "1", "60"], row[:6])
+        # ops/s, msgs/s, MB/s, p50us, p99us, wire_B/msg, lost%, late%
+        self.assertEqual(["14", "14", "1.48", "35000", "240000", "-", "3.33", "-"], row[11:19])
+        self.assertIsNone(result.wire_bytes_per_msg)
+        self.assertIsNone(result.late_percent)
+
     def test_formats_and_sorts_rows(self) -> None:
         results = [
             run.parse_result("go", "go", json.dumps({**RESULT, "scenario": "bidi"})),
@@ -215,6 +251,19 @@ class BrowserTest(unittest.TestCase):
         self.assertTrue(run.runs("none", "webtransport", "bidi"))
         self.assertTrue(run.runs("none", "websocket", "client-stream"))
         self.assertFalse(run.runs("none", "webtransport", "unreliable-paced"))
+        for scenario in run.LIVE_SCENARIOS:
+            self.assertTrue(run.runs("none", "webtransport", scenario))
+            self.assertTrue(run.runs("none", "websocket", scenario))
+            self.assertTrue(run.runs("none", "quic", scenario))
+            self.assertTrue(run.runs("none", "tcp", scenario))
+            # The baselines have no live service, and fetch has no WebTransport.
+            self.assertFalse(run.runs("none", "grpc", scenario))
+            self.assertFalse(run.runs("none", "connect", scenario))
+            self.assertFalse(run.runs("none", "connect-web-h3", scenario))
+            self.assertFalse(run.runs("none", "json", scenario))
+            # Frames are the repeat payload's, uncompressed.
+            self.assertFalse(run.runs("stream", "webtransport", scenario))
+            self.assertFalse(run.runs("dictionary", "quic", scenario))
         self.assertTrue(run.runs("none", "connect-web-h3", "server-stream"))
         self.assertFalse(run.runs("none", "connect-web", "client-stream"))
         self.assertFalse(run.runs("none", "grpc-web", "bidi"))
@@ -384,6 +433,70 @@ class MatrixTest(unittest.TestCase):
         )
         self.assertEqual([], matrix.cells("grpc", "grpc", "grpc", None)[1:])
 
+    def test_live_cells_run_once_per_rate_with_the_repeat_payload_on_trevrpc_only(self) -> None:
+        matrix = run.Matrix(
+            ["unary", "live", "live-droppable"], [102400], [0], [1], 0.2, 0, 10, rates=(30, 60)
+        )
+
+        cells = matrix.cells("go", "go", "quic", None)
+
+        self.assertEqual(
+            [("unary", None), ("live", 30), ("live", 60), ("live-droppable", 30),
+             ("live-droppable", 60)],
+            [(cell.scenario, cell.rate) for cell in cells],
+        )  # fmt: skip
+        self.assertEqual(1, len(matrix.cells("grpc", "grpc", "grpc", None)))
+        self.assertEqual(1, len(matrix.cells("connect", "connect", "connect", None)))
+        # Both browser lanes run them, and the fetch lanes do not.
+        self.assertEqual(5, len(matrix.cells("chromium", "go", "webtransport", None)))
+        self.assertEqual(5, len(matrix.cells("chromium", "go", "websocket", None)))
+        self.assertEqual(1, len(matrix.cells("chromium", "connect", "json", None)))
+        records = replace(matrix, payload="records")
+        self.assertEqual(
+            [("unary", None)],
+            [(cell.scenario, cell.rate) for cell in records.cells("go", "go", "quic", None)],
+        )
+
+    def test_live_scenarios_run_by_default_and_a_live_cell_passes_its_rate(self) -> None:
+        self.assertIn("live", run.SCENARIOS)
+        self.assertIn("live-droppable", run.SCENARIOS)
+        matrix = run.Matrix(["live"], [102400], [0], [1], 1, 0.5, 10, rates=(60,))
+        runner = run.Runner(matrix, Path("/"))
+        cells: list[tuple[object, ...]] = []
+
+        def run_one(*cell: object) -> None:
+            cells.append(cell)
+
+        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_matrix("go", "go", ["go"], "quic", [], "delay 10ms")
+
+        self.assertEqual(1, len(cells))
+        self.assertEqual("go-quic-to-go-live-102400-md0-c1-r60-delay_10ms", cells[0][0])
+        command = cast(list[str], cells[0][-1])
+        self.assertEqual(["--scenario", "live", "--size", "102400"], command[4:8])
+        self.assertEqual(["--rate", "60"], command[command.index("--rate") :][:2])
+        # Staleness is not a round trip, so no late count.
+        self.assertNotIn("--slow-us", command)
+
+    def test_a_live_cell_of_a_browser_lane_passes_its_rate(self) -> None:
+        matrix = run.Matrix(["live-droppable"], [16384], [0], [1], 1, 0.5, 10, rates=(60,))
+        runner = run.Runner(matrix, Path("/"))
+        commands: list[list[str]] = []
+
+        def run_one(*cell: object) -> None:
+            commands.append(cast(list[str], cell[-1]))
+
+        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        flags = ["--browser", "chromium", "--url", "https://127.0.0.1:1"]
+        runner.run_matrix("chromium", "go", run.BROWSER_COMMAND, "webtransport", flags, None)
+
+        self.assertEqual(1, len(commands))
+        command = commands[0]
+        self.assertEqual(["trevrpc-interop-browser", "bench"], command[:2])
+        self.assertEqual(["--scenario", "live-droppable", "--size", "16384"],
+                         command[command.index("--scenario") :][:4])  # fmt: skip
+        self.assertEqual(["--rate", "60"], command[command.index("--rate") :][:2])
+
     def test_bulk_cells_leave_the_bulk_call_a_stream(self) -> None:
         # The bulk call takes a stream next to the workers', and the servers allow 64.
         matrix = run.Matrix(["paced", *run.BULK_SCENARIOS], [64], [0], [1, 63, 64], 0.2, 0, 10)
@@ -548,6 +661,12 @@ class TableTest(unittest.TestCase):
         )  # fmt: skip
         # Validation runs each native client against its own server over QUIC.
         self.assertEqual({("go", "quic"): 24, ("rust", "quic"): 24}, self.cells("validation"))
+        # Live frames run both scenarios at two loads over the three links, for each native client
+        # over QUIC against its own server, and for Chromium over WebTransport against both.
+        self.assertEqual(
+            {("go", "quic"): 12, ("rust", "quic"): 12, ("chromium", "webtransport"): 24},
+            self.cells("live"),
+        )  # fmt: skip
         # Connection metadata runs with metadata, on TrevRPC only.
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 12, ("rust", "quic"): 12, ("rust", "tcp"): 12,
@@ -576,6 +695,7 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 12, "tcp": 12}, cells("metadata"))
         # Priority leaves out paced-bulk over QUIC, which completes nothing on Erlang (#893).
         self.assertEqual({"quic": 4, "tcp": 6}, cells("priority"))
+        self.assertEqual({"quic": 12, "tcp": 0}, cells("live"))
 
     def test_tables_run_the_python_client_against_the_go_server(self) -> None:
         def cells(table: str, server: str) -> dict[str, int]:
@@ -597,6 +717,24 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 0, "tcp": 0}, cells("comparison", "rust"))
         self.assertEqual({"quic": 18, "tcp": 15}, cells("lossy", "go"))
         self.assertEqual({"quic": 24, "tcp": 0}, cells("validation", "go"))
+        self.assertEqual({"quic": 12, "tcp": 0}, cells("live", "go"))
+        self.assertEqual({"quic": 0, "tcp": 0}, cells("live", "rust"))
+
+    def test_the_live_table_runs_two_loads_not_their_cross_product_over_three_links(self) -> None:
+        args = run.parse_args(["--table", "live", "--baseline", "b"])
+
+        self.assertEqual(["live", "live-droppable"], args.scenarios)
+        self.assertEqual([1], args.concurrency)
+        self.assertEqual(["delay 10ms", *tables.GILBERT_ELLIOTT], args.netem)
+        self.assertEqual((20.0, 3.0), (args.duration, args.warmup))
+        matrix = run.build_matrix(args)
+        cells = matrix.cells("go", "go", "quic", None)
+        # 100 KiB at 60 a second, which the links cannot carry, is not one of them.
+        self.assertEqual(
+            [("live", 16384, 60), ("live", 102400, 10),
+             ("live-droppable", 16384, 60), ("live-droppable", 102400, 10)],
+            sorted((cell.scenario, cell.size, cell.rate) for cell in cells),
+        )  # fmt: skip
 
     def test_explicit_flags_override_the_table(self) -> None:
         args = run.parse_args(
@@ -612,9 +750,10 @@ class TableTest(unittest.TestCase):
         access = run.parse_args(["--table", "access", "--baseline", "b"])
 
         browser = run.parse_args(["--table", "browser-lossy", "--baseline", "b"])
+        live = run.parse_args(["--table", "live", "--baseline", "b"])
 
         # Burst loss, deep queues and outages every 5 s all need long windows.
-        for table in (lossy, access, browser):
+        for table in (lossy, access, browser, live):
             self.assertEqual((20.0, 3.0), (table.duration, table.warmup))
 
 
@@ -695,6 +834,8 @@ class RemoteTest(unittest.TestCase):
             [*remote, "--client", "go=go", "--server", "go=go"],
             [*remote, "--client", "go=go", "--browser", "chromium"],
             [*remote, "--client", "go=go", "--netem", "delay 10ms"],
+            [*remote, "--client", "go=go", "--scenarios", "unary,live"],
+            [*remote, "--client", "go=go", "--table", "live"],
             [*remote, "--client", "go=go", "--payload", "records", "--compressions", "dictionary"],
             ["--remote", "go=bench.example.com", "--ca", "ca.pem", "--client", "go=go"],
             ["--server", "go=go", "--client", "go=go", "--ca", "ca.pem"],
@@ -706,6 +847,21 @@ class RemoteTest(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 _ = run.parse_args(argv)
+
+    def test_a_remote_run_leaves_the_live_scenarios_out_of_the_default_ones(self) -> None:
+        # The client and the server of a live scenario must share a wall clock.
+        args = run.parse_args(
+            ["--remote", "go=bench.example.com:4433", "--ca", "ca.pem", "--client", "go=go"]
+        )
+
+        self.assertEqual(
+            [scenario for scenario in run.SCENARIOS if scenario not in run.LIVE_SCENARIOS],
+            args.scenarios,
+        )
+        _ = run.parse_args(
+            ["--remote", "go=bench.example.com:4433", "--ca", "ca.pem", "--client", "go=go",
+             "--scenarios", "unary"]
+        )  # fmt: skip
 
     def test_remote_addresses_take_ipv6_hosts(self) -> None:
         remote = run.remote_server("go=[2001:db8::1]:4433")
@@ -880,6 +1036,8 @@ class AndroidClientTest(unittest.TestCase):
                 for transport in run.NATIVE_TRANSPORTS
             }
 
+        # It runs neither live scenario.
+        self.assertEqual({"quic": 0, "tcp": 0}, cells("live"))
         # The compression tables' uncompressed cells send records, which the client refuses.
         self.assertEqual({"quic": 0, "tcp": 0}, cells("compression"))
         self.assertEqual({"quic": 0, "tcp": 0}, cells("browser-compression"))
@@ -909,6 +1067,9 @@ class TailTest(unittest.TestCase):
         # A paced message that never arrived in time is late too.
         self.assertEqual(15.0, run.parse_result("go", "go", json.dumps(paced)).late_percent)
         self.assertIsNone(run.parse_result("go", "go", json.dumps(RESULT)).late_percent)
+        # The slow count of a live run is of staleness samples, which the result has no count of.
+        live = {**LIVE, "slow": 100}
+        self.assertIsNone(run.parse_result("go", "go", json.dumps(live)).late_percent)
 
     def test_recovery_runs_from_the_outage_to_the_rate_coming_back(self) -> None:
         # 100 ms buckets from t=100: ten a bucket, nothing during the outage from 101.0 to

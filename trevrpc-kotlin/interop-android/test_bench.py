@@ -101,6 +101,8 @@ class CellTest(unittest.TestCase):
         for extra in (
             ["--scenario", "unreliable-paced"],
             ["--scenario", "validation-unary", "--validation", "cel"],
+            ["--scenario", "live", "--rate", "60"],
+            ["--scenario", "live-droppable", "--rate", "60"],
             ["--connections", "2", "--concurrency", "2"],
             ["--payload", "records"],
             ["--compression", "dictionary", "--dictionary", "records.dict"],
@@ -118,6 +120,15 @@ class CellTest(unittest.TestCase):
 
         self.assertEqual(2, status)
         self.assertIn("does not run the unreliable-paced scenario", stderr.getvalue())
+
+    def test_main_refuses_the_live_scenarios_by_name_with_status_2(self) -> None:
+        for scenario in ("live", "live-droppable"):
+            stderr = io.StringIO()
+            with self.subTest(scenario=scenario), contextlib.redirect_stderr(stderr):
+                status = bench.main(bench_args("--scenario", scenario, "--rate", "60"))
+
+                self.assertEqual(2, status)
+                self.assertIn(f"does not run the {scenario} scenario", stderr.getvalue())
 
 
 class AliasTest(unittest.TestCase):

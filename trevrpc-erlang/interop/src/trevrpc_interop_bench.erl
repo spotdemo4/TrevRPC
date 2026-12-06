@@ -12,7 +12,7 @@ UDP payload the other clients count.
 -export([run/1, bench/1]).
 
 -ifdef(TEST).
--export([config/1, loop/5, paced_tally/5, summarize/4]).
+-export([config/1, loop/5, paced_tally/5, summarize/4, live_tally/4]).
 -export([connected_transport/2, watch/3, unwatch/1, failure/1, failures/1, failure_report/1]).
 -endif.
 
@@ -22,6 +22,12 @@ UDP payload the other clients count.
 -define(COMPRESSED_ECHO, trevrpc_interop_v1_compressed_echo).
 -define(UNRELIABLE_ECHO, trevrpc_interop_v1_unreliable_echo).
 -define(VALIDATION_BENCH, trevrpc_interop_v1_validation_bench).
+-define(LIVE_BENCH, trevrpc_interop_v1_live_bench).
+%% The most a frame's payload may hold, as the server allows.
+-define(MAX_FRAME_PAYLOAD, 4194304).
+%% How long past the end of the window a live call stays open, so that the
+%% frames due at the end of the window can still arrive, in nanoseconds.
+-define(LIVE_GRACE, 500000000).
 %% How long operations still running when the window ends get to finish
 %% before their deadline cancels them, in milliseconds.
 -define(GRACE_MS, 10000).
@@ -56,7 +62,9 @@ UDP payload the other clients count.
     "paced-bulk",
     "paced-background",
     "validation-unary",
-    "validation-client-stream"
+    "validation-client-stream",
+    "live",
+    "live-droppable"
 ]).
 
 -record(config, {
@@ -177,8 +185,14 @@ validate(#config{scenario = Scenario} = Config) ->
         usage("unknown --validation ~p", [Config#config.validation]),
     Config#config.validation =:= "none" orelse validated(Config) orelse
         usage("--validation ~s runs the validation scenarios only", [Config#config.validation]),
+    live(Config) andalso Config#config.payload =/= repeat andalso
+        usage("--payload records does not run the ~s scenario", [Scenario]),
     Checks = [
         {Config#config.size >= 0, "--size must not be negative"},
+        {
+            not live(Config) orelse Config#config.size =< ?MAX_FRAME_PAYLOAD,
+            "--size must be at most 4194304 for the live scenarios"
+        },
         {
             Config#config.metadata >= 0 andalso Config#config.metadata =< ?MAX_METADATA_SIZE,
             "--metadata-size must be between 0 and 8192"
@@ -233,6 +247,9 @@ bulk_options(#config{scenario = "paced-background"} = Config, Window) ->
     (options(Config, Window))#{priority => #{urgency => 7, incremental => true}};
 bulk_options(#config{}, _Window) ->
     none.
+
+live(#config{scenario = Scenario}) ->
+    Scenario =:= "live" orelse Scenario =:= "live-droppable".
 
 validated(#config{scenario = Scenario}) ->
     Scenario =:= "validation-unary" orelse Scenario =:= "validation-client-stream".
@@ -559,10 +576,12 @@ failures(Tallies) ->
 
 %% What one worker runs and measures.
 work(Config, Channel, Payload, Window) ->
-    case paced(Config) of
-        true ->
+    case {paced(Config), live(Config)} of
+        {true, false} ->
             paced(Config, Channel, Payload, Window);
-        false ->
+        {false, true} ->
+            live(Config, Channel, Window);
+        {false, false} ->
             loop(operation(Config, Channel, Window), init(Config, Payload), Window, #tally{}, #{
                 now => fun() -> erlang:monotonic_time(nanosecond) end,
                 sleep => fun timer:sleep/1
@@ -1200,6 +1219,135 @@ paced_sequence(Echo) ->
             error
     end.
 
+%%% Live scenarios
+
+%% A live worker makes one call of LiveBench for the whole run, from the
+%% start of the warmup until LIVE_GRACE after the end of the window, so that
+%% the frames due at the end of the window can still arrive, and reads its
+%% frames, then cancels it. A call that fails counts an error if it
+%% did so inside the window, and a new one replaces it. Afterwards the
+%% arrivals become the staleness of the newest frame at every millisecond of
+%% the window (the worker's latencies), the frames that arrived inside the
+%% window (its messages) and the frames due inside it that never did (its
+%% lost); see trevrpc_interop_live:analyze/4.
+live(#config{size = Size, rate = Rate} = Config, Channel, Window) ->
+    Open =
+        case Config#config.scenario of
+            "live" -> fun ?LIVE_BENCH:frames/3;
+            "live-droppable" -> fun ?LIVE_BENCH:droppable_frames/3
+        end,
+    Request = #{size => Size, rate => Rate},
+    {Calls, Failed} = live_calls(
+        Open, Channel, Request, options(Config, Window), Window, [], #tally{}
+    ),
+    live_tally(Config, Window, Calls, Failed).
+
+live_calls(Open, Channel, Request, Options, #window{'end' = End} = Window, Calls, Failed) ->
+    case erlang:monotonic_time(nanosecond) >= End + ?LIVE_GRACE of
+        true ->
+            {lists:reverse(Calls), Failed};
+        false ->
+            StartedUs = erlang:system_time(microsecond),
+            case Open(Channel, Request, Options) of
+                {ok, Call} ->
+                    #{size := Size} = Request,
+                    case live_receive(Call, Size, End + ?LIVE_GRACE, []) of
+                        {stopped, Arrivals} ->
+                            trevrpc_client:cancel(Call),
+                            Ended = #{
+                                started_us => StartedUs,
+                                ended_us => undefined,
+                                arrivals => lists:reverse(Arrivals)
+                            },
+                            {lists:reverse([Ended | Calls]), Failed};
+                        {failed, Reason, Arrivals} ->
+                            trevrpc_client:cancel(Call),
+                            Ended = #{
+                                started_us => StartedUs,
+                                ended_us => erlang:system_time(microsecond),
+                                arrivals => lists:reverse(Arrivals)
+                            },
+                            live_failed(
+                                Open,
+                                Channel,
+                                Request,
+                                Options,
+                                Window,
+                                [Ended | Calls],
+                                Failed,
+                                Reason
+                            )
+                    end;
+                Error ->
+                    live_failed(
+                        Open, Channel, Request, Options, Window, Calls, Failed, failure(Error)
+                    )
+            end
+    end.
+
+live_failed(Open, Channel, Request, Options, Window, Calls, Failed, Reason) ->
+    #window{start = Start, 'end' = End} = Window,
+    Now = erlang:monotonic_time(nanosecond),
+    Counted =
+        case Now >= Start andalso Now =< End of
+            true -> failed(Reason, Failed);
+            false -> Failed
+        end,
+    %% A dead connection must not turn into a busy loop.
+    timer:sleep(?ERROR_BACKOFF_MS),
+    live_calls(Open, Channel, Request, Options, Window, Calls, Counted).
+
+%% Reads the frames of `Call` until the monotonic time `End`, noting when each
+%% arrived by the wall clock, newest first, or until the call fails.
+live_receive(Call, Size, End, Arrivals) ->
+    case End - erlang:monotonic_time(nanosecond) of
+        Left when Left > 0 ->
+            %% Rounded up, so that the worker waits instead of spinning
+            %% through the last fraction of a millisecond.
+            case trevrpc_client:recv(Call, (Left + 999999) div 1000000) of
+                timeout ->
+                    live_receive(Call, Size, End, Arrivals);
+                {ok, #{index := Index, due_unix_us := Due, payload := Payload}} ->
+                    At = erlang:system_time(microsecond),
+                    case Payload of
+                        <<_:Size/binary>> ->
+                            live_receive(Call, Size, End, [{At, Index, Due} | Arrivals]);
+                        _ ->
+                            Reason = iolist_to_binary(
+                                io_lib:format("frame ~b carries ~b bytes, want ~b", [
+                                    Index, byte_size(Payload), Size
+                                ])
+                            ),
+                            {failed, Reason, Arrivals}
+                    end;
+                Ended ->
+                    {failed, failure(Ended), Arrivals}
+            end;
+        _ ->
+            {stopped, Arrivals}
+    end.
+
+%% A live worker's tally: `Failed`, which counts its failed calls, with the
+%% staleness samples (in nanoseconds), frames and losses of `Calls`.
+live_tally(Config, #window{start = Start, 'end' = End} = Window, Calls, Failed) ->
+    StartUs = Window#window.start_unix_us,
+    Analysis = trevrpc_interop_live:analyze(
+        Calls,
+        {StartUs, StartUs + (End - Start) div 1000},
+        Config#config.rate,
+        Config#config.slow_us
+    ),
+    #{staleness := Staleness, slow := Slow, arrived := Arrived, lost := Lost} = Analysis,
+    Tally = Failed#tally{
+        latencies = [Age * 1000 || Age <- Staleness],
+        messages = length(Arrived),
+        lost = Lost,
+        slow = Slow
+    },
+    lists:foldl(
+        fun(Offset, Acc) -> timeline(Window, Start + Offset * 1000, 1, Acc) end, Tally, Arrived
+    ).
+
 %%% Result
 
 summarize(Config, Window, Transport, Tallies) ->
@@ -1208,7 +1356,8 @@ summarize(Config, Window, Transport, Tallies) ->
     Lost = lists:sum([T#tally.lost || T <- Tallies]),
     Errors = lists:sum([T#tally.errors || T <- Tallies]),
     Seconds = Config#config.duration,
-    case {length(Latencies), Messages} of
+    Samples = length(Latencies),
+    case {Samples, Messages} of
         {0, 0} ->
             {error,
                 {unmeasured,
@@ -1217,7 +1366,14 @@ summarize(Config, Window, Transport, Tallies) ->
                             float_to_list(Seconds, [short]), Errors
                         ]
                     )}};
-        {Ops, _} ->
+        {_, _} ->
+            %% A live worker's samples are staleness, one per millisecond,
+            %% not operations: its operations are the frames it received.
+            Ops =
+                case live(Config) of
+                    true -> Messages;
+                    false -> Samples
+                end,
             Fields = #{
                 scenario => list_to_binary(Config#config.scenario),
                 transport => atom_to_binary(Transport),
@@ -1240,7 +1396,7 @@ summarize(Config, Window, Transport, Tallies) ->
             %% Without an operation that finished inside the window there is
             %% no latency, only the messages that moved there.
             Result =
-                case Ops of
+                case Samples of
                     0 ->
                         Fields;
                     _ ->
@@ -1255,7 +1411,7 @@ summarize(Config, Window, Transport, Tallies) ->
                         }
                 end,
             Paced =
-                case paced(Config) of
+                case paced(Config) orelse live(Config) of
                     true -> Result#{rate => Config#config.rate};
                     false -> Result
                 end,

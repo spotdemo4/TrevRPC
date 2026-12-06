@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package trevrpc.interop.v1;
+
+import "trevrpc/options.proto";
+
+// LiveBench measures live traffic, such as video frames or state snapshots,
+// whose newest message makes the older ones worthless: see the live scenarios
+// of bench/README.md. The server sends a frame on a fixed schedule until the
+// client cancels the call. It is a separate file for the same reason as
+// unreliable.proto: the gRPC baseline compiles only interop.proto.
+service LiveBench {
+  // Every frame on the call's stream, in order.
+  rpc Frames(LiveRequest) returns (stream Frame);
+  // Every frame on a message stream of its own; the server supersedes the
+  // frames still being written before it sends each one.
+  rpc DroppableFrames(LiveRequest) returns (stream Frame) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+  }
+}
+
+message LiveRequest {
+  // The length of each frame's payload in bytes.
+  uint32 size = 1;
+  // Frames per second, from 0.001 to 1,000,000. A server refuses a rate
+  // outside that range, or a size above 4 MiB, with INVALID_ARGUMENT.
+  double rate = 2;
+}
+
+message Frame {
+  // The frame's number, counting from 0 per call.
+  uint64 index = 1;
+  // When the frame was due, in microseconds since the Unix epoch by the
+  // server's wall clock: the call's start plus index / rate seconds.
+  int64 due_unix_us = 2;
+  bytes payload = 3;
+}

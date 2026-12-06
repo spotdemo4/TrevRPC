@@ -8,8 +8,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { parseBenchArguments } from "../interop-browser/bench-cli.js";
-import { measure, percentile, runBench, summarize } from "../interop-browser/bench.js";
+import { measure, measureLive, percentile, runBench, summarize } from "../interop-browser/bench.js";
 import { createJsonClient, jsonLines } from "../interop-browser/json-client.js";
+import { framesLost, measureCalls, stalenessSamples } from "../interop-browser/live.js";
 import { Records, newPayload } from "../interop-browser/records.js";
 
 const cli = fileURLToPath(new URL("../interop-browser/cli.js", import.meta.url));
@@ -306,6 +307,376 @@ test("the result line has the native clients' fields", () => {
   );
 });
 
+/** A call the server started at origin microseconds, whose frames arrived 100 µs after they were due. */
+function liveCall(origin, indices, { rate = 100, ended } = {}) {
+  return {
+    began: origin,
+    ended,
+    arrivals: indices.map((index) => {
+      const due = origin + Math.round((index * 1e6) / rate);
+      return [due + 100, due, index];
+    }),
+  };
+}
+
+test("staleness is the age of the newest frame at every millisecond of the window", () => {
+  const window = 1_000_000;
+  const arrivals = [
+    // Before the window: the first sample starts from it.
+    [window - 500, window - 1000],
+    [window + 2500, window + 2000],
+    // An older frame that arrives later changes nothing.
+    [window + 2600, window + 1000],
+  ];
+  assert.deepEqual(
+    stalenessSamples(arrivals, window, window + 5000),
+    [1000, 2000, 3000, 1000, 2000],
+  );
+  // The order the arrivals come in does not matter.
+  assert.deepEqual(
+    stalenessSamples([...arrivals].reverse(), window, window + 5000),
+    [1000, 2000, 3000, 1000, 2000],
+  );
+});
+
+test("an instant before the first arrival has no staleness sample", () => {
+  const window = 1_000_000;
+  assert.deepEqual(
+    stalenessSamples([[window + 2500, window + 2000]], window, window + 5000),
+    [1000, 2000],
+  );
+  assert.deepEqual(stalenessSamples([], window, window + 5000), []);
+});
+
+test("a frame that arrives at the instant counts, and the end of the window does not", () => {
+  assert.deepEqual(stalenessSamples([[1000, 1000]], 0, 3000), [0, 1000]);
+  assert.deepEqual(stalenessSamples([[0, 0]], 0, 2000), [0, 1000]);
+  assert.deepEqual(stalenessSamples([[0, 0]], 0, 2001), [0, 1000, 2000]);
+});
+
+test("the frames lost are those due inside the window that never arrived", () => {
+  const window = 1_000_000;
+  const end = window + 100_000;
+  // Frames are due every 10 ms from 25 ms before the window: 3 to 12 are due inside its 100 ms.
+  assert.equal(
+    framesLost(liveCall(window - 25_000, [0, 1, 2, 3, 4, 5, 8, 9]), 100, window, end),
+    5,
+  );
+  // A call that ended early is held to the frames due before it ended: 3 to 7 here.
+  assert.equal(
+    framesLost(liveCall(window - 25_000, [3, 4, 5], { ended: window + 50_000 }), 100, window, end),
+    2,
+  );
+  // A call that received nothing lost every frame due in the window.
+  assert.equal(framesLost({ began: window - 25_000, arrivals: [] }, 100, window, end), 10);
+  // A call that ended before the window lost nothing in it.
+  assert.equal(framesLost(liveCall(0, [0, 2], { ended: 500_000 }), 100, window, end), 0);
+  // A frame that arrived late, after the window, arrived.
+  const late = liveCall(window, [0, 1, 2]);
+  late.arrivals[2] = [window + 900_000, window + 20_000, 2];
+  assert.equal(framesLost(late, 100, window, window + 30_000), 0);
+  // A fractional rate: one frame every 400 ms, 0, 1 and 2 due at 0, 0.4 and 0.8 s.
+  assert.equal(
+    framesLost(liveCall(window, [0, 2], { rate: 2.5 }), 2.5, window, window + 1_000_000),
+    1,
+  );
+});
+
+test("staleness follows the newest frame across a worker's calls", () => {
+  const window = 1_000_000;
+  const first = liveCall(window - 5000, [0], { ended: window + 1500 });
+  const second = liveCall(window + 1000, [0, 1]);
+  const measured = measureCalls([first, second], 100, window, window + 4000);
+  // The first call's frame is due at window - 5000 and arrives 100 µs later; the second call's
+  // are due at window + 1000 and + 11000, and arrive 100 µs after that.
+  assert.deepEqual(measured.samples, [5000, 6000, 1000, 2000]);
+  assert.deepEqual(measured.arrived, [window + 1100]);
+  // Only the arrivals inside the window count.
+  assert.deepEqual(
+    measureCalls([liveCall(0, [0, 1, 2, 3])], 100, 10_000, 30_000).arrived,
+    [10_100, 20_100],
+  );
+});
+
+const LiveOrigin = 1_700_000_000_000;
+
+/**
+ * A clock of milliseconds that only the frames advance, and a timer that runs its callbacks when
+ * the test says the window's end has come.
+ */
+function liveClock() {
+  const timers = new Set();
+  const clock = {
+    time: 0,
+    delays: [],
+    now: () => clock.time,
+    timer: (callback, delayMs) => {
+      clock.delays.push(delayMs);
+      const timer = { callback };
+      timers.add(timer);
+      return () => timers.delete(timer);
+    },
+    fire() {
+      for (const timer of timers) {
+        timers.delete(timer);
+        timer.callback();
+      }
+    },
+  };
+  return clock;
+}
+
+/**
+ * A worker's call: the frames of script, each as [clock time in ms, index, due in µs since the
+ * window's start], then `error` thrown at `failAt` ms, or a wait for the call to be cancelled
+ * (resolves drained once it waits). The window starts at LiveOrigin ms on the clock.
+ */
+function liveSource(clock, script, { error, failAt, size = 4, rejectOnAbort = false } = {}) {
+  let drain;
+  const drained = new Promise((resolve) => (drain = resolve));
+  const open = async function* (signal) {
+    for (const [at, index, due] of script) {
+      await Promise.resolve();
+      clock.time = at;
+      yield {
+        index: BigInt(index),
+        dueUnixUs: BigInt(LiveOrigin * 1000 + due),
+        payload: new Uint8Array(size),
+      };
+    }
+    if (error !== undefined) {
+      clock.time = failAt;
+      throw error;
+    }
+    await new Promise((resolve, reject) => {
+      drain();
+      signal.addEventListener("abort", () => (rejectOnAbort ? reject(signal.reason) : resolve()), {
+        once: true,
+      });
+    });
+  };
+  return { open, drained };
+}
+
+test("a live worker keeps one call for the window, and a failed call counts an error", async () => {
+  const clock = liveClock();
+  // A 50 ms window at 100 frames per second. The first call loses frame 1 and fails at 30 ms; the
+  // second starts at once, and its frames are due 1 ms and 11 ms after it began.
+  const first = liveSource(
+    clock,
+    [
+      [0.3, 0, 0],
+      [21, 2, 20_000],
+    ],
+    { error: new Error("reset"), failAt: 30 },
+  );
+  const second = liveSource(clock, [
+    [31.4, 0, 31_000],
+    [41.1, 1, 41_000],
+  ]);
+  const sources = [first, second];
+  const errors = [];
+  const run = measureLive({
+    workers: [(signal) => sources.shift().open(signal)],
+    size: 4,
+    rate: 100,
+    start: 0,
+    end: 50,
+    now: clock.now,
+    timeOrigin: LiveOrigin,
+    slowUs: 10_000,
+    timelineMs: 25,
+    backoffMs: 0,
+    timer: clock.timer,
+    onError: (error) => errors.push(error.message),
+  });
+  await second.drained;
+  // Each call stays open 500 ms past the window's end, so that the frames due at its end can still
+  // arrive; the second call started at 30 ms.
+  assert.deepEqual(clock.delays, [550, 520]);
+  clock.time = 550;
+  clock.fire();
+  const measured = await run;
+
+  assert.deepEqual(errors, ["reset"]);
+  assert.equal(measured.errors, 1);
+  assert.equal(measured.messages, 4);
+  assert.equal(measured.ops, 4);
+  // Frame 1 of the first call never arrived.
+  assert.equal(measured.lost, 1);
+  // Nothing has arrived at the first millisecond, so the samples start at the second. The
+  // staleness grows to 20 ms until frame 2 arrives, and again over the second call's first frame.
+  const { latencies } = measured;
+  assert.equal(latencies.length, 49);
+  assert.equal(latencies[0], 1000);
+  assert.equal(latencies[19], 20_000);
+  assert.equal(latencies[20], 1000);
+  assert.equal(latencies[30], 11_000);
+  assert.equal(latencies[31], 1000);
+  assert.equal(latencies[48], 8000);
+  assert.equal(measured.slow, latencies.filter((latency) => latency > 10_000).length);
+  assert.deepEqual(measured.timeline, {
+    start_unix_us: LiveOrigin * 1000,
+    bucket_ms: 25,
+    msgs: [2, 2],
+  });
+  assert.equal(sources.length, 0);
+});
+
+test("a frame due inside the window that arrives while the call drains is not lost", async () => {
+  const clock = liveClock();
+  // Frames are due every 10 ms from the start of the window, which is 50 ms long: the last, due at
+  // 40 ms, arrives at 52 ms. Frame 5 is due at the window's end, not inside it, and never arrives.
+  const source = liveSource(clock, [
+    [1, 0, 0],
+    [11, 1, 10_000],
+    [21, 2, 20_000],
+    [31, 3, 30_000],
+    [52, 4, 40_000],
+  ]);
+  const run = measureLive({
+    workers: [source.open],
+    size: 4,
+    rate: 100,
+    start: 0,
+    end: 50,
+    now: clock.now,
+    timeOrigin: LiveOrigin,
+    timer: clock.timer,
+  });
+  await source.drained;
+  clock.time = 550;
+  clock.fire();
+  const measured = await run;
+  assert.equal(measured.lost, 0);
+  // The frame that arrived at 52 ms is after the window.
+  assert.equal(measured.messages, 4);
+});
+
+test("a worker's frames still queued when its call is cancelled are lost", async () => {
+  const clock = liveClock();
+  // Frames 0 and 1 arrive; frames 2 to 4 are due inside the 50 ms window and never do, with no
+  // later frame to show the gap.
+  const source = liveSource(clock, [
+    [1, 0, 0],
+    [11, 1, 10_000],
+  ]);
+  const run = measureLive({
+    workers: [source.open],
+    size: 4,
+    rate: 100,
+    start: 0,
+    end: 50,
+    now: clock.now,
+    timeOrigin: LiveOrigin,
+    timer: clock.timer,
+  });
+  await source.drained;
+  clock.time = 550;
+  clock.fire();
+  assert.equal((await run).lost, 3);
+});
+
+test("the end of the window cancelling a call is not an error, however the call ends", async () => {
+  for (const rejectOnAbort of [false, true]) {
+    const clock = liveClock();
+    const source = liveSource(clock, [[1, 0, 0]], { rejectOnAbort });
+    const errors = [];
+    const run = measureLive({
+      workers: [source.open, source.open],
+      size: 4,
+      rate: 100,
+      start: 0,
+      end: 5,
+      now: clock.now,
+      timeOrigin: LiveOrigin,
+      timer: clock.timer,
+      onError: (error) => errors.push(error),
+    });
+    await source.drained;
+    clock.time = 505;
+    clock.fire();
+    const measured = await run;
+    assert.deepEqual(errors, []);
+    assert.equal(measured.errors, 0);
+    assert.equal(measured.messages, 2);
+    assert.equal("slow" in measured || "timeline" in measured, false);
+  }
+});
+
+test("a frame of the wrong size and a call that ends by itself fail the call", async () => {
+  const clock = liveClock();
+  const wrongSize = liveSource(clock, [[1, 0, 0]], { size: 3 });
+  const ended = { open: async function* () {} };
+  const good = liveSource(clock, [[2, 0, 1000]]);
+  const sources = [wrongSize, ended, good];
+  const errors = [];
+  const run = measureLive({
+    workers: [(signal) => sources.shift().open(signal)],
+    size: 4,
+    rate: 100,
+    start: 0,
+    end: 5,
+    now: clock.now,
+    timeOrigin: LiveOrigin,
+    backoffMs: 0,
+    timer: clock.timer,
+    onError: (error) => errors.push(error.message),
+  });
+  await good.drained;
+  clock.time = 505;
+  clock.fire();
+  const measured = await run;
+
+  // Only the first failure is reported, and both count.
+  assert.deepEqual(errors, ["frame has 3 bytes, want 4"]);
+  assert.equal(measured.errors, 2);
+  assert.equal(measured.messages, 1);
+});
+
+test("the result line of a live scenario counts frames as operations, and has the frames lost", () => {
+  const input = {
+    scenario: "live-droppable",
+    transport: "webtransport",
+    rate: 60,
+    size: 102_400,
+    metadataSize: 0,
+    concurrency: 1,
+    duration: 2,
+    payload: "repeat",
+    compression: "none",
+  };
+  const result = summarize(input, {
+    latencies: [1000, 2000, 50_000, 60_000],
+    messages: 7,
+    ops: 7,
+    errors: 0,
+    lost: 2,
+    slow: 2,
+  });
+  assert.equal(result.ops, 7);
+  assert.equal(result.msgs, 7);
+  assert.equal(result.ops_per_sec, 3.5);
+  assert.equal(result.lost, 2);
+  assert.equal(result.slow, 2);
+  assert.deepEqual(result.latency_us, { p50: 2000, p90: 60_000, p99: 60_000, p999: 60_000 });
+  assert.equal(result.rate, 60);
+  assert.equal("wire_bytes_per_msg" in result, false);
+  // Only the live scenarios echo the rate here.
+  assert.equal(
+    "rate" in
+      summarize(
+        { ...input, scenario: "unary", rate: 60 },
+        { latencies: [1], messages: 1, errors: 0 },
+      ),
+    false,
+  );
+  assert.throws(
+    () => summarize(input, { latencies: [], messages: 0, ops: 0, errors: 1 }),
+    /no operation completed/,
+  );
+});
+
 test("records messages are bench/payload.py's, byte for byte", () => {
   // GOLDEN_SHA256 of bench/payload.py: worker 0's messages of these sizes, in turn.
   const records = new Records(0);
@@ -363,6 +734,7 @@ test("the bench command validates its arguments before launching a browser", asy
   );
   assert.equal(parsed.dictionary, undefined);
   assert.equal(parsed.duration, 5);
+  assert.equal(parsed.rate, 100);
   assert.equal(parsed.slowUs, 0);
   assert.equal(parsed.timelineMs, 0);
   const measuring = await parseBenchArguments([
@@ -374,6 +746,17 @@ test("the bench command validates its arguments before launching a browser", asy
   ]);
   assert.equal(measuring.slowUs, 200000);
   assert.equal(measuring.timelineMs, 50);
+  // The live scenarios run over the TrevRPC lanes, at a rate of frames per second.
+  for (const scenario of ["live", "live-droppable"]) {
+    for (const lane of [
+      webtransport,
+      webtransport.map((v) => (v === "webtransport" ? "websocket" : v)),
+    ]) {
+      const live = await parseBenchArguments([...lane, "--scenario", scenario, "--rate", "60.5"]);
+      assert.equal(live.scenario, scenario);
+      assert.equal(live.rate, 60.5);
+    }
+  }
 
   // The message pins the check each case fails; cases with the same message fail different parts
   // of its condition.
@@ -402,6 +785,18 @@ test("the bench command validates its arguments before launching a browser", asy
       /^--dictionary: ENOENT/,
     ],
     [[...webtransport, "--payload", "random"], /^--payload must be/],
+    [
+      [...webtransport, "--scenario", "live", "--payload", "records"],
+      /^the live scenario runs --payload repeat only/,
+    ],
+    [
+      [...webtransport, "--scenario", "live-droppable", "--compression", "stream"],
+      /^--compression stream runs unary, client-stream, bidi/,
+    ],
+    [connect("connect-web", "--scenario", "live"), /^the connect-web lane runs/],
+    [connect("json", "--scenario", "live-droppable"), /^the json lane runs/],
+    [[...webtransport, "--rate", "0"], /^--rate must be a positive number/],
+    [[...webtransport, "--rate", "fast"], /^--rate must be a positive number/],
     [connect("connect-web", "--payload", "records", "--compression", "stream"), /not compress/],
     [[...webtransport, "--duration", "0"], /^--duration must be a positive/],
     // "--warmup -1" would fail as an ambiguous option before reaching the check.

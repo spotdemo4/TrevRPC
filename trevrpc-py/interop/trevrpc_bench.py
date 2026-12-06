@@ -26,7 +26,7 @@ import json
 import math
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -35,6 +35,8 @@ import trevrpc
 from gen.compressed_trevrpc import CompressedEchoClient
 from gen.interop_pb import EchoRequest, EchoResponse
 from gen.interop_trevrpc import EchoClient
+from gen.live_bench_pb import Frame, LiveRequest
+from gen.live_bench_trevrpc import LiveBenchClient
 from gen.unreliable_trevrpc import UnreliableEchoClient
 from gen.validation_bench_pb import BenchRequest
 from trevrpc import Method, MethodKind, TrevRpcError
@@ -55,6 +57,8 @@ SCENARIOS = (
     "paced-background",
     "validation-unary",
     "validation-client-stream",
+    "live",
+    "live-droppable",
 )
 # The scenarios each compression mode runs; None is every scenario. The stream modes call
 # CompressedEcho, whose streaming methods allow stream compression and whose Unary allows
@@ -77,6 +81,13 @@ BULK_PRIORITIES: dict[str, trevrpc.Priority | None] = {
 BULK_MESSAGE_SIZE = 16 * 1024
 BULK_MESSAGES = 1 << 20
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
+LIVE_SCENARIOS = ("live", "live-droppable")
+# The interval of the staleness samples of the live scenarios, in microseconds: one per millisecond
+# of the measured window.
+LIVE_SAMPLE_US = 1000
+# How long a live call stays open past the end of the window, so that the frames due at its end can
+# still arrive.
+LIVE_DRAIN = 0.5
 
 # How long operations still running when the window ends get to finish before they are cancelled.
 GRACE = 10.0
@@ -245,6 +256,8 @@ class Worker:
     """What one worker measured."""
 
     latencies: list[float] = field(default_factory=list[float])
+    """Seconds: an operation's latency, a paced message's round trip, or for the live scenarios the
+    newest frame's staleness at each millisecond of the window."""
     messages: int = 0
     lost: int = 0
     errors: int = 0
@@ -342,6 +355,10 @@ class Config:
     timeline_ms: int = 0
 
     @property
+    def live(self) -> bool:
+        return self.scenario in LIVE_SCENARIOS
+
+    @property
     def stream_compressed(self) -> bool:
         return self.compression in ("stream", "stream-dictionary")
 
@@ -359,6 +376,7 @@ class Clients:
     echo: EchoClient
     unreliable: UnreliableEchoClient
     compressed: CompressedEchoClient
+    live: LiveBenchClient
 
 
 class Moments:
@@ -755,6 +773,160 @@ class PacedWorkload:
         return next_message
 
 
+# Live frames
+
+# One frame's arrival: (arrived_us, due_us, index), the first two in microseconds since the Unix
+# epoch by the wall clock.
+Arrival = tuple[int, int, int]
+
+
+def wall_us() -> int:
+    """The wall clock in whole microseconds since the Unix epoch."""
+    return time.time_ns() // 1000
+
+
+@dataclass
+class LiveCall:
+    """The frames one live call received, in the order they arrived, and when the call began and
+    ended by the wall clock."""
+
+    began_us: int
+    ended_us: int | None = None
+    arrivals: list[Arrival] = field(default_factory=list[Arrival])
+
+
+def staleness_samples(arrivals: Iterable[tuple[int, int]], start_us: int, end_us: int) -> list[int]:
+    """The staleness in microseconds of the newest frame at every millisecond of the window
+    [start_us, end_us): the instant `t` minus the largest due time among the frames that arrived by
+    `t`, given as (arrived_us, due_us). A frame older than one already received changes nothing, and
+    an instant before the first arrival has no sample."""
+    ordered = sorted(arrivals)
+    newest: int | None = None
+    next_arrival = 0
+    samples: list[int] = []
+    for t in range(start_us, end_us, LIVE_SAMPLE_US):
+        while next_arrival < len(ordered) and ordered[next_arrival][0] <= t:
+            due = ordered[next_arrival][1]
+            newest = due if newest is None else max(newest, due)
+            next_arrival += 1
+        if newest is not None:
+            samples.append(t - newest)
+    return samples
+
+
+def frames_lost(call: LiveCall, rate: float, start_us: int, end_us: int) -> int:
+    """The frames of `call` that were due inside the window [start_us, end_us) and never arrived.
+    Frame `i` was due `i / rate` seconds after the server started the call, which any frame that
+    arrived gives away (the call's own start, if none did); a call that ended early is held to the
+    frames due before it ended, since the frames a failed call would have sent are not the next
+    call's."""
+    if call.arrivals:
+        _, due, index = call.arrivals[0]
+        origin = due - index * 1e6 / rate
+    else:
+        origin = float(call.began_us)
+    last = end_us if call.ended_us is None else min(end_us, call.ended_us)
+    first_due = max(math.ceil((start_us - origin) * rate / 1e6), 0)
+    after_last = math.ceil((last - origin) * rate / 1e6)
+    if after_last <= first_due:
+        return 0
+    received = {index for _, _, index in call.arrivals if first_due <= index < after_last}
+    return after_last - first_due - len(received)
+
+
+@dataclass(frozen=True)
+class LiveMeasure:
+    """What a worker's live calls measured in the window."""
+
+    samples_us: list[int]
+    arrived_us: list[int]
+    """When each frame that arrived inside the window did."""
+    lost: int
+
+
+def measure_live(calls: list[LiveCall], rate: float, start_us: int, end_us: int) -> LiveMeasure:
+    """The staleness samples, the arrivals and the lost frames of one worker's calls, over the
+    window [start_us, end_us). Staleness follows the newest frame across the worker's calls."""
+    arrivals = [(arrived, due) for call in calls for arrived, due, _ in call.arrivals]
+    return LiveMeasure(
+        staleness_samples(arrivals, start_us, end_us),
+        sorted(arrived for arrived, _ in arrivals if start_us <= arrived < end_us),
+        sum(frames_lost(call, rate, start_us, end_us) for call in calls),
+    )
+
+
+@dataclass
+class LiveWorkload:
+    """Makes one call for the whole run, from the start of the warmup until LIVE_DRAIN after the end
+    of the window, and records when each frame arrives, by the wall clock, and when it was due. A
+    call that fails counts one error, and the worker makes another. The staleness is computed after
+    the run, from the recorded arrivals, so that nothing but the receiving runs during it."""
+
+    start_call: Callable[..., trevrpc.ResponseStream[Frame]]
+    options: dict[str, Any]
+    request: LiveRequest
+    rate: float
+    wall: Callable[[], int] = wall_us
+    clock: Clock | None = None
+
+    async def work(self, worker: Worker, start: float, end: float) -> None:
+        clock = self.clock or loop_clock()
+        # The window on the wall clock, from two readings of the clocks taken together.
+        now = clock.now()
+        start_us = self.wall() + round((start - now) * 1e6)
+        end_us = start_us + round((end - start) * 1e6)
+        calls: list[LiveCall] = []
+        try:
+            while clock.now() < end:
+                call = LiveCall(self.wall())
+                calls.append(call)
+                try:
+                    await self._call(clock, call, end)
+                except TrevRpcError, BenchError:
+                    if start <= clock.now() <= end:
+                        worker.errors += 1
+                    await clock.sleep(ERROR_BACKOFF)
+                finally:
+                    call.ended_us = self.wall()
+        finally:
+            # Also when the run cancels a call that outlives the grace period: what arrived counts.
+            measured = measure_live(calls, self.rate, start_us, end_us)
+            worker.latencies.extend(sample / 1e6 for sample in measured.samples_us)
+            worker.messages += len(measured.arrived_us)
+            worker.lost += measured.lost
+            if worker.timeline is not None:
+                for arrived in measured.arrived_us:
+                    worker.timeline.add(start + (arrived - start_us) / 1e6, 1)
+
+    async def _call(self, clock: Clock, call: LiveCall, end: float) -> None:
+        """Receives the frames of one call until LIVE_DRAIN after the window ends, when it cancels
+        the call, or the call fails."""
+        loop = asyncio.get_running_loop()
+        size = self.request.size
+        async with self.start_call(self.request, **self.options) as stream:
+
+            async def receive() -> None:
+                async for frame in stream:
+                    arrived = self.wall()
+                    if len(frame.payload) != size:
+                        raise BenchError(f"frame has {len(frame.payload)} bytes, want {size}")
+                    call.arrivals.append((arrived, frame.due_unix_us, frame.index))
+                raise BenchError("the call ended; the server sends frames until it is cancelled")
+
+            receiver = loop.create_task(receive())
+            deadline = asyncio.ensure_future(clock.sleep(max(end + LIVE_DRAIN - clock.now(), 0)))
+            try:
+                await asyncio.wait({receiver, deadline}, return_when=asyncio.FIRST_COMPLETED)
+                if receiver.done():
+                    receiver.result()
+            finally:
+                for task in (receiver, deadline):
+                    if not task.done():
+                        _ = task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, TrevRpcError, BenchError):
+                            await task
+
+
 @dataclass
 class BulkCount:
     """The responses the bulk calls received, which the result reports as bulk_msgs so that a run
@@ -833,6 +1005,14 @@ def workload(
             operation = ClientStreamOperation(
                 validated_client_stream, bench_request, options, payload, config.messages
             )
+        case "live" | "live-droppable":
+            start_live = (
+                clients.live.droppable_frames
+                if scenario == "live-droppable"
+                else clients.live.frames
+            )
+            request = LiveRequest(size=config.size, rate=config.rate)
+            return LiveWorkload(start_live, options, request, config.rate)
         case _:
             raise AssertionError(scenario)
     return OperationLoop(operation, sampler)
@@ -852,6 +1032,8 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         raise BenchError(
             f"no operation completed in the {config.duration:g}s measured window ({errors} failed)"
         )
+    # A live frame is an operation of its own; the latencies are the staleness samples.
+    ops = messages if config.live else len(latencies)
     result: dict[str, object] = {
         "scenario": config.scenario,
         "transport": transport,
@@ -861,10 +1043,10 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         "connections": config.connections,
         "concurrency": config.concurrency,
         "duration_s": config.duration,
-        "ops": len(latencies),
+        "ops": ops,
         "msgs": messages,
         "errors": errors,
-        "ops_per_sec": len(latencies) / config.duration,
+        "ops_per_sec": ops / config.duration,
         "msgs_per_sec": messages / config.duration,
         "bytes_per_sec": messages / config.duration * config.size,
         "lost": sum(worker.lost for worker in workers),
@@ -878,7 +1060,7 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
             "p99": percentile_us(latencies, 0.99),
             "p999": percentile_us(latencies, 0.999),
         }
-    if config.scenario in PACED_SCENARIOS:
+    if config.scenario in PACED_SCENARIOS or config.live:
         result["rate"] = config.rate
     if config.scenario in VALIDATION_SCENARIOS:
         result["validation"] = config.validation
@@ -943,16 +1125,16 @@ async def run(args: argparse.Namespace) -> int:
         )
         workers = [Worker(timeline=timeline) for _ in range(config.concurrency)]
         # Only the QUIC connection counts its bytes; QMux runs on asyncio's TLS streams. The bulk
-        # calls' bytes would count against the paced messages.
+        # calls' bytes would count against the paced messages, and the live scenarios report none.
         bulk = config.scenario in BULK_PRIORITIES
         sampler = (
             WireSampler(wire.total, workers, start, end, track=wire.track)
-            if transport == "quic" and not bulk
+            if transport == "quic" and not bulk and not config.live
             else None
         )
         clients = [
             Clients(channel, EchoClient(channel), UnreliableEchoClient(channel),
-                    CompressedEchoClient(channel))
+                    CompressedEchoClient(channel), LiveBenchClient(channel))
             for channel in channels
         ]  # fmt: skip
         bulk_tasks: list[asyncio.Task[None]] = []
@@ -1048,6 +1230,8 @@ def check(args: argparse.Namespace) -> str | None:
         return f"--compression {args.compression} and --dictionary go together"
     if args.validation != "none" and args.scenario not in VALIDATION_SCENARIOS:
         return f"--validation {args.validation} runs the validation scenarios only"
+    if args.scenario in LIVE_SCENARIOS and args.payload != "repeat":
+        return f"--payload {args.payload} does not run the {args.scenario} scenario"
     if args.size < 0:
         return "--size must not be negative"
     if not 0 <= args.metadata_size <= MAX_METADATA_SIZE:

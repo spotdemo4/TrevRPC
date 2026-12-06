@@ -71,9 +71,18 @@ SCENARIOS = (
     "paced-background",
     "validation-unary",
     "validation-client-stream",
+    "live",
+    "live-droppable",
 )
 # The scenarios that send at a fixed rate per worker, once per rate in --rates.
 PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background")
+# The scenarios that read the frames a server sends at a fixed rate, once per rate in --rates. Their
+# latency_us is the staleness of the newest frame, they report no wire_bytes_per_msg, and they run
+# only with the repeat payload and no compression, on one machine: the client and the server must
+# share a wall clock, so --remote refuses them. The baselines have no such service.
+LIVE_SCENARIOS = ("live", "live-droppable")
+# The scenarios that run once per rate in --rates.
+RATED_SCENARIOS = (*PACED_SCENARIOS, *LIVE_SCENARIOS)
 # The paced scenarios that run a bulk call on every connection next to the workers. Their clients
 # report the bulk call's responses as bulk_msgs, and a result without any fails: the run measured
 # paced alone.
@@ -87,7 +96,7 @@ VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
 # The rules of the validation scenarios' request types: none, standard rules, standard and CEL.
 VALIDATIONS = ("none", "standard", "cel")
 # The baseline's transports, each served on the port of the same name. They have no datagram
-# messages, so they skip the unreliable-* scenarios, and no paced client.
+# messages, so they skip the unreliable-* scenarios, and no paced or live client.
 BASELINE_TRANSPORTS = ("grpc", "connect")
 # The TrevRPC transports, as the clients' --transport names them.
 NATIVE_TRANSPORTS = ("quic", "tcp")
@@ -101,7 +110,7 @@ FETCH_TRANSPORTS = ("connect-web", "connect-web-h3", "grpc-web", "json", "json-h
 BROWSER_TRANSPORTS = (*TREVRPC_BROWSER_TRANSPORTS, *FETCH_TRANSPORTS)
 ECHO_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 BROWSER_SCENARIOS = {
-    **dict.fromkeys(TREVRPC_BROWSER_TRANSPORTS, ECHO_SCENARIOS),
+    **dict.fromkeys(TREVRPC_BROWSER_TRANSPORTS, (*ECHO_SCENARIOS, *LIVE_SCENARIOS)),
     **dict.fromkeys(FETCH_TRANSPORTS, ECHO_SCENARIOS[:2]),
 }
 # The baseline port each fetch lane calls: Connect over HTTP/3 is on the UDP port of the number.
@@ -182,7 +191,8 @@ class Matrix:
     duration: float
     warmup: float
     messages: int
-    # The messages per second each paced worker sends, one cell per rate.
+    # The messages per second each paced worker sends, or the frames per second a live server
+    # sends, one cell per rate.
     rates: tuple[int, ...] = (1000,)
     # The rules of the validation scenarios' requests, one cell per rule set.
     validations: tuple[str, ...] = ("none",)
@@ -210,10 +220,11 @@ class Matrix:
     ) -> list[tables.Cell]:
         """The cells this client runs against this server over the transport and netem profile:
         every combination that runs (see `runs`) and that `keep` keeps. The bulk scenarios run
-        with at most BULK_WORKERS workers."""
+        with at most BULK_WORKERS workers, and the live scenarios only with the repeat payload."""
         return [
             cell
             for scenario in self.scenarios
+            if self.payload == "repeat" or scenario not in LIVE_SCENARIOS
             for compression in self.compressions
             if runs(compression, transport, scenario)
             for size in self.sizes
@@ -224,7 +235,7 @@ class Matrix:
             if workers <= BULK_WORKERS or scenario not in BULK_SCENARIOS
             for conns in self.connections
             if conns == 1 or (transport in NATIVE_TRANSPORTS and conns <= workers)
-            for rate in (self.rates if scenario in PACED_SCENARIOS else (None,))
+            for rate in (self.rates if scenario in RATED_SCENARIOS else (None,))
             for validation in (self.validations if scenario in VALIDATION_SCENARIOS else (None,))
             if self.keep(
                 cell := tables.Cell(
@@ -261,7 +272,8 @@ class Result:
     metadata_scope: str
     concurrency: int
     connections: int
-    # Messages per second per worker, for the paced scenarios.
+    # Messages per second per worker, for the paced scenarios, or frames per second, for the live
+    # ones.
     rate: float | None
     # The rules of the requests, for the validation scenarios.
     validation: str | None
@@ -288,8 +300,9 @@ class Result:
     @property
     def late_percent(self) -> float | None:
         """The share of operations, or for the paced scenarios of messages, that took longer than
-        --slow-us, counting a paced message that never arrived in time as late too."""
-        if self.slow is None:
+        --slow-us, counting a paced message that never arrived in time as late too. The live
+        scenarios count staleness samples, which the result has no count of, so none."""
+        if self.slow is None or self.scenario in LIVE_SCENARIOS:
             return None
         if self.scenario in PACED_SCENARIOS:
             total = self.msgs + self.lost
@@ -547,7 +560,7 @@ def runs(compression: str, transport: str, scenario: str) -> bool:
     if transport not in COMPRESSIONS[compression]:
         return False
     if transport in BASELINE_TRANSPORTS and (
-        scenario.startswith("unreliable-") or scenario in PACED_SCENARIOS
+        scenario.startswith("unreliable-") or scenario in (*PACED_SCENARIOS, *LIVE_SCENARIOS)
     ):
         return False
     if scenario in VALIDATION_SCENARIOS and transport not in NATIVE_TRANSPORTS:
@@ -1060,7 +1073,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=positive_int_list,
         default=[1000],
         metavar="LIST",
-        help="messages per second each paced worker sends, one cell per rate",
+        help="messages per second each paced worker sends, or frames per second the server sends "
+        "each live worker, one cell per rate",
     )
     _ = parser.add_argument(
         "--validations",
@@ -1158,6 +1172,15 @@ def check_remote(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
         parser.error("--remote needs --ca")
     if dictionary := set(args.compressions) & set(DICTIONARY_COMPRESSIONS):
         parser.error(f"--remote runs no dictionary modes: {', '.join(sorted(dictionary))}")
+    # The default scenarios include the live ones, which a remote run leaves out; naming them is
+    # an error.
+    if args.scenarios == list(SCENARIOS):
+        args.scenarios = [scenario for scenario in args.scenarios if scenario not in LIVE_SCENARIOS]
+    elif live := set(args.scenarios) & set(LIVE_SCENARIOS):
+        parser.error(
+            f"--remote runs no live scenarios, which need the client and the server to share a "
+            f"clock: {', '.join(sorted(live))}"
+        )
 
 
 def build_matrix(args: argparse.Namespace, dictionary: Path | None = None) -> Matrix:

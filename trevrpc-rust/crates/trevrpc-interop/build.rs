@@ -12,14 +12,16 @@ use prost_types::compiler::CodeGeneratorResponse;
 /// the `CompressedEcho` service with stream compression and compression without a dictionary,
 /// `validated.proto` the `ValidatedEcho` service, whose requests carry `buf.validate` rules
 /// from `buf/validate/validate.proto`, vendored in the same directory, and
-/// `validation_bench.proto` the `ValidationBench` service of the validation benchmarks.
+/// `validation_bench.proto` the `ValidationBench` service of the validation benchmarks, and
+/// `live_bench.proto` the `LiveBench` service of the live frame benchmarks.
 const INTEROP_PROTO_DIR: &str = "../../../interop/proto";
-const INTEROP_PROTOS: [&str; 5] = [
+const INTEROP_PROTOS: [&str; 6] = [
     "interop.proto",
     "unreliable.proto",
     "compressed.proto",
     "validated.proto",
     "validation_bench.proto",
+    "live_bench.proto",
 ];
 /// The directory holding `trevrpc/options.proto`, which the other files import.
 const TREVRPC_PROTO_DIR: &str = "../../../proto";
@@ -58,7 +60,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     compiler.include_imports(true);
     compiler.open_files(INTEROP_PROTOS)?;
 
-    prost_build::Config::new().compile_fds(compiler.file_descriptor_set())?;
+    // A live frame's payload is one buffer that every frame of a call shares.
+    prost_build::Config::new()
+        .bytes([".trevrpc.interop.v1.Frame.payload"])
+        .compile_fds(compiler.file_descriptor_set())?;
 
     // The `(trevrpc.method)` options are extensions that `prost_types` drops, so the plugin gets
     // the encoded descriptors, which keep them.

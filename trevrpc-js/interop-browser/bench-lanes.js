@@ -1,7 +1,9 @@
 // The browser lanes of the load benchmark (bench/README.md), and the scenarios each runs. The
-// TrevRPC lanes run the Echo scenarios; connect-web, gRPC-Web and plain JSON reach their server
+// TrevRPC lanes run the Echo scenarios and the live ones; connect-web, gRPC-Web and plain JSON reach their server
 // through fetch, which cannot stream a request, so they run the unary and server-streaming ones.
 const EchoScenarios = Object.freeze(["unary", "server-stream", "client-stream", "bidi"]);
+/** The live scenarios, which call LiveBench: one call for the whole run (bench/README.md). */
+export const LiveScenarios = Object.freeze(["live", "live-droppable"]);
 const FetchScenarios = Object.freeze(["unary", "server-stream"]);
 const CompressedScenarios = Object.freeze(["unary", "client-stream", "bidi"]);
 
@@ -10,8 +12,8 @@ const CompressedScenarios = Object.freeze(["unary", "client-stream", "bidi"]);
  * protocol (Connect, gRPC-Web, or JSON with no RPC protocol) and HTTP version it calls with.
  */
 export const BenchLanes = Object.freeze({
-  webtransport: { scenarios: EchoScenarios, transport: "webtransport" },
-  websocket: { scenarios: EchoScenarios, transport: "websocket" },
+  webtransport: { scenarios: [...EchoScenarios, ...LiveScenarios], transport: "webtransport" },
+  websocket: { scenarios: [...EchoScenarios, ...LiveScenarios], transport: "websocket" },
   "connect-web": { scenarios: FetchScenarios, protocol: "connect", http: "h2" },
   "connect-web-h3": { scenarios: FetchScenarios, protocol: "connect", http: "h3" },
   "grpc-web": { scenarios: FetchScenarios, protocol: "grpc-web", http: "h2" },
@@ -28,7 +30,7 @@ export const Payloads = Object.freeze(["repeat", "records"]);
  * than none run the scenarios in which every message differs.
  */
 export const Compressions = Object.freeze({
-  none: { scenarios: EchoScenarios },
+  none: { scenarios: [...EchoScenarios, ...LiveScenarios] },
   dictionary: { scenarios: CompressedScenarios, dictionary: true },
   stream: { scenarios: CompressedScenarios, stream: true },
   "stream-dictionary": { scenarios: CompressedScenarios, dictionary: true, stream: true },

@@ -22,8 +22,9 @@ Cronet trusts what the device trusts, which is why `--ca` is accepted but not us
 needs a certificate the device trusts without root, such as one from ACME on a public host, and the
 client connects to `https://<server-name>:<port>`, so `--addr` must name the same host. The client
 runs the scenarios unary, server-stream, client-stream, bidi and paced (unreliable-paced would be
-paced again: Cronet has no datagrams), one connection, the repeat payload and no compression, and
-refuses other cells with exit status 2. It reports no `wire_bytes_per_msg`: Cronet exposes no
+paced again: Cronet has no datagrams; live and live-droppable measure message streams, which it
+has none of), one connection, the repeat payload and no compression, and refuses other cells with
+exit status 2. It reports no `wire_bytes_per_msg`: Cronet exposes no
 connection byte counts.
 
 `emulator` boots an emulator for bench/run.py --android-emulator, inside the runner's network
@@ -91,6 +92,8 @@ CONTRACT_SCENARIOS = (
     "unreliable-paced",
     "validation-unary",
     "validation-client-stream",
+    "live",
+    "live-droppable",
 )
 SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced")
 # Cronet's protocol for each of the contract's transports.

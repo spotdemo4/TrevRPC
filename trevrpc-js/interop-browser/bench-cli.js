@@ -5,7 +5,7 @@
 //   trevrpc-interop-browser bench --browser chromium|firefox --transport <lane> --url <url>
 //       [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]
 //       [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]
-//       [--payload repeat|records] [--compression MODE] [--dictionary <file>]
+//       [--rate N] [--payload repeat|records] [--compression MODE] [--dictionary <file>]
 //       [--slow-us N] [--timeline-ms N]
 //
 // The lanes are webtransport and websocket, the TrevRPC transports (--url is the WebTransport URL
@@ -14,6 +14,11 @@
 // HTTP/3, and json and json-h3, which call the baseline's JSON API at --url with plain fetch. The
 // HTTP/3 lanes need --cert to trust the certificate for HTTP/3.
 //
+// The live scenarios (live and live-droppable) run over the TrevRPC lanes with --payload repeat
+// and no compression: each worker makes one call for the whole run, and --rate is the frames per
+// second the server sends on it. They measure staleness by the wall clock, which is the page's
+// performance.timeOrigin plus performance.now(), so the server must run on this machine.
+//
 // Only the TrevRPC lanes compress: --compression is none, dictionary, stream or
 // stream-dictionary, and the dictionary modes compress Echo messages with the zstd dictionary
 // in --dictionary, as the native clients do.
@@ -21,7 +26,7 @@
 // The page is cross-origin isolated, so its timers resolve to microseconds; servers reached
 // through fetch must answer CORS requests.
 import { parseCertHash, parseOptions, UsageError } from "./arguments.js";
-import { BenchLanes, Compressions, Payloads } from "./bench-lanes.js";
+import { BenchLanes, Compressions, LiveScenarios, Payloads } from "./bench-lanes.js";
 import {
   Browsers,
   describe,
@@ -36,7 +41,7 @@ export const BenchUsage =
   "usage: trevrpc-interop-browser bench --browser chromium|firefox --transport <lane> --url <url>" +
   " [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]" +
   " [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]" +
-  " [--payload repeat|records] [--compression MODE] [--dictionary <file>]" +
+  " [--rate N] [--payload repeat|records] [--compression MODE] [--dictionary <file>]" +
   " [--slow-us N] [--timeline-ms N]";
 const BenchBundle = new URL("../build/interop/bench.js", import.meta.url);
 /**
@@ -91,6 +96,7 @@ export async function parseBenchArguments(args) {
     duration: { type: "string", default: "5" },
     warmup: { type: "string", default: "1" },
     messages: { type: "string", default: "100" },
+    rate: { type: "string", default: "100" },
     payload: { type: "string", default: "repeat" },
     compression: { type: "string", default: "none" },
     dictionary: { type: "string" },
@@ -114,6 +120,9 @@ export async function parseBenchArguments(args) {
   }
   if (!Payloads.includes(values.payload)) {
     throw new UsageError(`--payload must be one of ${Payloads.join(", ")}`);
+  }
+  if (LiveScenarios.includes(values.scenario) && values.payload !== "repeat") {
+    throw new UsageError(`the ${values.scenario} scenario runs --payload repeat only`);
   }
   const mode = Compressions[values.compression];
   if (mode === undefined) {
@@ -158,6 +167,7 @@ export async function parseBenchArguments(args) {
     metadataSize: integer(values, "metadata-size", 0),
     concurrency: integer(values, "concurrency", 1),
     messages: integer(values, "messages", 1),
+    rate: positive(values, "rate"),
     duration: seconds(values, "duration", false),
     warmup: seconds(values, "warmup", true),
     payload: values.payload,
@@ -174,6 +184,14 @@ function integer(values, name, least) {
   const value = Number(values[name]);
   if (!Number.isSafeInteger(value) || value < least) {
     throw new UsageError(`--${name} must be an integer of at least ${least}`);
+  }
+  return value;
+}
+
+function positive(values, name) {
+  const value = Number(values[name]);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new UsageError(`--${name} must be a positive number`);
   }
   return value;
 }

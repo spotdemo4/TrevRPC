@@ -648,6 +648,12 @@ fn bench_rejects_unusable_flags() {
         &["--scenario", "unary", "--slow-us", "soon"],
         &["--scenario", "unary", "--timeline-ms", "-50"],
         &["--scenario", "unary", "--timeline-ms", "often"],
+        // The live scenarios run the repeat payload without compression only, and their frames
+        // are at most 4 MiB.
+        &["--scenario", "live", "--payload", "records"],
+        &["--scenario", "live-droppable", "--compression", "stream"],
+        &["--scenario", "live", "--size", "4194305"],
+        &["--scenario", "live", "--rate", "0"],
         &[
             "--scenario",
             "validation-client-stream",
@@ -731,6 +737,78 @@ fn bench_runs_the_paced_scenarios_next_to_a_bulk_call() {
         assert!(!json.contains("wire_bytes_per_msg"), "{json}");
         // A run whose bulk call never moved would pass for paced.
         assert!(number(&json, "bulk_msgs") >= 1.0, "{json}");
+    }
+    server.finish();
+}
+
+/// `live` and `live-droppable` call `LiveBench` for the whole run over both transports and report
+/// the staleness of the newest frame: the frames that arrived are the operations and the messages,
+/// there is a staleness sample for every millisecond of the window, and no wire bytes.
+#[test]
+fn bench_runs_the_live_scenarios() {
+    let server = Server::start("bench-live");
+    let cells: Vec<Vec<&str>> = ["quic", "tcp"]
+        .into_iter()
+        .flat_map(|transport| {
+            ["live", "live-droppable"].map(|scenario| {
+                vec![
+                    "--transport",
+                    transport,
+                    "--scenario",
+                    scenario,
+                    "--size",
+                    "2048",
+                    "--rate",
+                    "100",
+                    "--concurrency",
+                    "2",
+                    "--duration",
+                    "0.6",
+                    "--warmup",
+                    "0.1",
+                    "--slow-us",
+                    "1",
+                    "--timeline-ms",
+                    "200",
+                ]
+            })
+        })
+        .collect();
+    for (flags, output) in cells.iter().zip(server.bench_each(&cells)) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flags:?} failed: {stderr}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json = stdout.lines().next().expect("one JSON line");
+        let scenario = flags[3];
+        assert!(
+            json.contains(&format!("\"scenario\":\"{scenario}\"")),
+            "{json}"
+        );
+        // Two workers at 100 frames per second for 0.6 s are due about 120 frames in the window.
+        let (msgs, lost) = (number(json, "msgs"), number(json, "lost"));
+        assert_close(msgs, number(json, "ops"), 1e-9, json);
+        assert_close(msgs + lost, 120.0, 30.0, json);
+        assert!(msgs >= 40.0, "{json}");
+        assert_close(number(json, "errors"), 0.0, 1e-9, json);
+        // `bytes_per_sec` is the frames' bytes over the window, rounded to one decimal; computing
+        // it from `msgs_per_sec`, itself rounded, could be off by up to 0.05 times the size.
+        assert_close(
+            number(json, "bytes_per_sec"),
+            msgs * 2048.0 / number(json, "duration_s"),
+            0.05,
+            json,
+        );
+        // A staleness sample for every millisecond of the window once a frame has arrived, every
+        // one of them slower than a microsecond.
+        assert!(
+            number(json, "p50") > 0.0 && number(json, "p50") <= 600_000.0,
+            "{json}"
+        );
+        assert!(number(json, "p999") >= number(json, "p50"), "{json}");
+        assert!(number(json, "slow") >= 2.0 * 500.0, "{json}");
+        assert!(!json.contains("wire_bytes_per_msg"), "{json}");
+        assert_close(number(json, "rate"), 100.0, 1e-9, json);
+        assert!(json.contains(r#""bucket_ms":200"#), "{json}");
     }
     server.finish();
 }
