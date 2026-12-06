@@ -146,7 +146,7 @@ func Dial(ctx context.Context, addr string, options DialOptions) (*Channel, erro
 		compression:  compression,
 		streams:      streams,
 		metadata:     connectionMetadata,
-		dialer:       tcpUserTimeoutDialer(userTimeout),
+		dialer:       tcpDialer(userTimeout),
 	}
 	var connector channelConnector
 	switch options.Transport {

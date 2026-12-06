@@ -271,8 +271,9 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
 # tests' WebTransport client, asks for any 0.23 but does not build with 0.23.4 either
 # (https://github.com/moq-dev/web-transport/issues/607).
 rind-rustls = { version = "=0.23.3", optional = true }
-# UDP sockets bound dual-stack, as quinn::Endpoint::client binds them.
-socket2 = "0.6"
+# UDP sockets bound dual-stack, as quinn::Endpoint::client binds them, and TCP_NOTSENT_LOWAT on
+# TCP connections, which takes "all".
+socket2 = { version = "0.6", features = ["all"] }
 # The development certificate's validity, from SystemTime (rcgen leaves out time's "std").
 time = { version = "0.3", optional = true }
 tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

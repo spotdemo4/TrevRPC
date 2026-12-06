@@ -4,8 +4,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpStream;
-
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::mux::MuxConnection as _;
 use crate::qmux_conn::{QmuxConnection, client_config};
@@ -70,10 +68,9 @@ impl QmuxTransport {
         tls.alpn_protocols = vec![crate::QMUX_ALPN.to_vec()];
         let server_name = quinn::rustls::pki_types::ServerName::try_from(server_name.to_owned())
             .map_err(|_| Error::from(Status::invalid_argument("invalid TLS server name")))?;
-        let stream = TcpStream::connect(remote_addr)
+        let stream = crate::tcp::connect(remote_addr)
             .await
             .map_err(Error::transport)?;
-        let _ = stream.set_nodelay(true);
         let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
             .connect(server_name, stream)
             .await

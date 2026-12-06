@@ -45,7 +45,7 @@ func (l *Listener) listenTCP(addr string, options ListenOptions) (connSource, er
 	if err != nil {
 		return connSource{}, err
 	}
-	lc := tcpUserTimeoutListenConfig(userTimeout)
+	lc := tcpListenConfig(userTimeout)
 	ln, err := lc.Listen(l.ctx, "tcp", tcpAddr)
 	if err != nil {
 		return connSource{}, err
@@ -91,12 +91,14 @@ func (l *Listener) listenTCP(addr string, options ListenOptions) (connSource, er
 }
 
 // acceptWithBackoff accepts the next connection, retrying failures that do
-// not come from closing the listener.
+// not come from closing the listener, and gives it TCP_NOTSENT_LOWAT, as
+// configureAcceptedTCP explains.
 func acceptWithBackoff(ctx context.Context, ln net.Listener) (net.Conn, error) {
 	backoff := minAcceptBackoff
 	for {
 		conn, err := ln.Accept()
 		if err == nil {
+			configureAcceptedTCP(conn)
 			return conn, nil
 		}
 		if errors.Is(err, net.ErrClosed) {

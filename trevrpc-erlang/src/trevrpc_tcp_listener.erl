@@ -122,7 +122,8 @@ init(Parent, Opts, Credentials, Accept) ->
         {nodelay, true},
         {backlog, 1024},
         {ip, maps:get(ip, Opts, {0, 0, 0, 0})}
-        | trevrpc_socket:user_timeout(maps:get(user_timeout, Opts, infinity))
+        | trevrpc_socket:not_sent_lowat() ++
+            trevrpc_socket:user_timeout(maps:get(user_timeout, Opts, infinity))
     ],
     case gen_tcp:listen(maps:get(port, Opts, 0), Listen) of
         {ok, Socket} ->

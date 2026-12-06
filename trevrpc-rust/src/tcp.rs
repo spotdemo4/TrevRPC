@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use http::HeaderValue;
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
 use crate::connection_stats::StatsStream;
@@ -27,6 +27,40 @@ use crate::{TransportKind, http1, http2, native};
 /// Bounds the PROXY header and TLS handshake of a TCP connection, and the `QMux` handshake or
 /// HTTP request head that follows them.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The `TCP_NOTSENT_LOWAT` of every TCP connection, client and server: the most bytes the kernel
+/// holds that it has not sent yet before the socket stops taking writes. Without it, Linux grows
+/// the send buffer up to `net.ipv4.tcp_wmem`'s maximum, 4 MiB by default, and a call that writes
+/// as fast as it can keeps it full, so everything the `QMux` or HTTP/2 scheduler picks next waits
+/// behind that much of the call's data, whatever its priority: over a 50 Mbit/s link, about
+/// 170 ms. With 16 KiB the order on the wire stays with the scheduler, and the bytes in flight,
+/// which do not count against it, keep the link busy.
+pub(crate) const NOT_SENT_LOWAT: u32 = 16 * 1024;
+
+/// Accepts the next connection of a server's TCP listener, with [`configure_stream`]'s options.
+pub(crate) async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept().await?;
+    configure_stream(&stream);
+    Ok((stream, peer))
+}
+
+/// Opens a client's TCP connection, with [`configure_stream`]'s options.
+pub(crate) async fn connect(remote_addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(remote_addr).await?;
+    configure_stream(&stream);
+    Ok(stream)
+}
+
+/// Sets the socket options of a TCP connection, client or server: `TCP_NODELAY`, since `QMux`
+/// and HTTP/2 frame their own writes, and [`NOT_SENT_LOWAT`] where the platform has it (Linux and
+/// Android). Either failing leaves the connection as it was.
+fn configure_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        let _ = socket2::SockRef::from(stream).set_tcp_notsent_lowat(NOT_SENT_LOWAT);
+    }
+}
 
 const H2_ALPN: &[u8] = b"h2";
 const HTTP1_ALPN: &[u8] = b"http/1.1";
@@ -262,7 +296,6 @@ pub(crate) async fn handle_connection(
     request_limit: Option<Arc<Semaphore>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let _ = stream.set_nodelay(true);
     let peer = canonical_addr(peer);
     let log = ConnectionLog::opened("tcp", peer);
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
@@ -371,6 +404,28 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    /// The connections a server accepts and the ones a client opens, which the server's accept
+    /// loop and `QmuxTransport` get from `accept` and `connect`, have `TCP_NODELAY` and
+    /// `TCP_NOTSENT_LOWAT`.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[tokio::test]
+    async fn accepted_and_connected_streams_get_nodelay_and_not_sent_lowat() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            super::connect(listener.local_addr().unwrap()),
+            super::accept(&listener)
+        );
+        let client = client.unwrap();
+        let (server, _) = accepted.unwrap();
+        for stream in [&client, &server] {
+            assert!(stream.nodelay().unwrap());
+            assert_eq!(
+                socket2::SockRef::from(stream).tcp_notsent_lowat().unwrap(),
+                super::NOT_SENT_LOWAT
+            );
+        }
     }
 
     #[test]

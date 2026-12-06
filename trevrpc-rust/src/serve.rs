@@ -310,9 +310,7 @@ async fn accept_tcp(
     tcp: Option<&TcpFallback>,
 ) -> std::io::Result<(TcpStream, SocketAddr, &TcpFallback)> {
     match tcp {
-        Some(fallback) => fallback
-            .listener
-            .accept()
+        Some(fallback) => tcp::accept(&fallback.listener)
             .await
             .map(|(stream, peer)| (stream, peer, fallback)),
         None => pending().await,

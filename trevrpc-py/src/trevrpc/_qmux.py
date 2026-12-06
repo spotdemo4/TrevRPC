@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import ssl
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -497,6 +498,27 @@ class _SendQueue:
             turns.clear()
 
 
+# The TCP_NOTSENT_LOWAT of the session's socket: the most bytes the kernel holds that it has not
+# sent yet before the socket stops taking writes. Without it, Linux grows the send buffer up to
+# net.ipv4.tcp_wmem's maximum, 4 MiB by default, and a call that writes as fast as it can keeps it
+# full, so everything _SendQueue picks next waits behind that much of the call's data, whatever its
+# priority. With 16 KiB the order on the wire stays with the queue, and the bytes in flight, which
+# do not count against it, keep the link busy. Python names the option where the platform has it
+# (Linux and Darwin).
+NOT_SENT_LOWAT = 16 * 1024
+_TCP_NOTSENT_LOWAT: int | None = getattr(socket, "TCP_NOTSENT_LOWAT", None)
+
+
+def _limit_unsent(writer: asyncio.StreamWriter) -> None:
+    """Sets NOT_SENT_LOWAT on the writer's TCP socket, where the platform has the option. A socket
+    that refuses it, or a transport without one, stays as it was."""
+    sock = writer.get_extra_info("socket")
+    if sock is None or _TCP_NOTSENT_LOWAT is None:
+        return
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.IPPROTO_TCP, _TCP_NOTSENT_LOWAT, NOT_SENT_LOWAT)
+
+
 class QMuxSession:
     """A QMux session over a TLS connection, and the TrevRPC streams on it."""
 
@@ -516,6 +538,7 @@ class QMuxSession:
         self._loop = loop
         self._reader = reader
         self._writer = writer
+        _limit_unsent(writer)
         self._client = client
         self.local = parameters
         self.peer: Parameters | None = None

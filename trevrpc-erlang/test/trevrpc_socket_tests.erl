@@ -28,6 +28,34 @@ user_timeout_of(Socket) ->
     {ok, [{raw, 6, 18, <<Ms:32/native>>}]} = inet:getopts(Socket, [{raw, 6, 18, 4}]),
     Ms.
 
+%% TCP_NOTSENT_LOWAT reaches a connected socket, and the sockets a listener
+%% accepts, which inherit it; there is none off Linux and Darwin.
+not_sent_lowat_test() ->
+    case os:type() of
+        {unix, linux} ->
+            Local = {ip, {127, 0, 0, 1}},
+            {ok, Listen} = gen_tcp:listen(0, [
+                binary, {active, false}, Local | trevrpc_socket:not_sent_lowat()
+            ]),
+            {ok, Port} = inet:port(Listen),
+            {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [
+                binary, {active, false} | trevrpc_socket:not_sent_lowat()
+            ]),
+            {ok, Server} = gen_tcp:accept(Listen, 5000),
+            ?assertEqual(16384, not_sent_lowat_of(inet, Server)),
+            ?assertEqual(16384, not_sent_lowat_of(inet, Client)),
+            [ok = gen_tcp:close(Socket) || Socket <- [Client, Server, Listen]];
+        {unix, darwin} ->
+            ?assertMatch([{raw, 6, 16#201, <<_:32>>}], trevrpc_socket:not_sent_lowat());
+        _ ->
+            ?assertEqual([], trevrpc_socket:not_sent_lowat())
+    end.
+
+%% Reads TCP_NOTSENT_LOWAT back from a Linux socket, through inet or ssl.
+not_sent_lowat_of(Module, Socket) ->
+    {ok, [{raw, 6, 25, <<Bytes:32/native>>}]} = Module:getopts(Socket, [{raw, 6, 25, 4}]),
+    Bytes.
+
 %% tcp_user_timeout is infinity or a positive number of milliseconds that
 %% fits the socket option.
 check_user_timeout_test() ->
@@ -77,9 +105,10 @@ server_listener_options_test() ->
     ?assertEqual(infinity, UserTimeout(#{connection_idle_timeout => infinity})),
     ?assertEqual(7000, UserTimeout(#{connection_idle_timeout => 5000, tcp_user_timeout => 7000})).
 
-%% The TCP listener sets TCP_USER_TIMEOUT on the sockets it accepts, through
-%% ssl:listen, and a channel on its QMux connection, through ssl:connect with
-%% its TLS options; by default the channel takes its idle timeout.
+%% The TCP listener sets TCP_USER_TIMEOUT and TCP_NOTSENT_LOWAT on the
+%% sockets it accepts, through ssl:listen, and a channel on its QMux
+%% connection, through ssl:connect with its TLS options; by default the
+%% channel takes its idle timeout.
 listener_and_channel_sockets_test() ->
     case os:type() of
         {unix, linux} ->
@@ -108,7 +137,9 @@ listener_and_channel_sockets_test() ->
                     %% peer closed it, so the connection stays open until
                     %% the test has read the client's option.
                     qmux => fun(Socket, _Peer, _Tcp) ->
-                        Self ! {accepted, self(), ssl_user_timeout_of(Socket)},
+                        Self !
+                            {accepted, self(), ssl_user_timeout_of(Socket),
+                                not_sent_lowat_of(ssl, Socket)},
                         receive
                             done -> ok
                         after 30000 -> ok
@@ -123,12 +154,14 @@ listener_and_channel_sockets_test() ->
             {ok, Client} = ssl:connect({127, 0, 0, 1}, Port, TlsOpts, 5000),
             Server =
                 receive
-                    {accepted, Pid, Accepted} ->
+                    {accepted, Pid, Accepted, AcceptedLowat} ->
                         ?assertEqual(7000, Accepted),
+                        ?assertEqual(16384, AcceptedLowat),
                         Pid
                 after 5000 -> error(not_accepted)
                 end,
             ?assertEqual(9000, ssl_user_timeout_of(Client)),
+            ?assertEqual(16384, not_sent_lowat_of(ssl, Client)),
             Server ! done,
             ok = ssl:close(Client),
             ok = trevrpc_tcp_listener:stop(Listener);

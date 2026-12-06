@@ -753,7 +753,7 @@ tls_opts(Opts, Host) ->
         {nodelay, true},
         {versions, ['tlsv1.3', 'tlsv1.2']},
         {alpn_advertised_protocols, [trevrpc:qmux_alpn()]}
-        | Trust ++ Identity ++
+        | Trust ++ Identity ++ trevrpc_socket:not_sent_lowat() ++
             trevrpc_socket:user_timeout(
                 maps:get(tcp_user_timeout, Opts, maps:get(idle_timeout, Opts, 30000))
             )

@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import socket
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +16,7 @@ from trevrpc import Code, TrevRpcError
 from trevrpc._qmux import (
     APPLICATION_CLOSE,
     CONNECTION_CLOSE,
+    NOT_SENT_LOWAT,
     PING,
     PING_RESPONSE,
     RECORD_SIZE,
@@ -208,6 +211,14 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(session.closed, WAIT)
         assert session.error is not None
         self.assertEqual(session.error.code, Code.UNAVAILABLE)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads TCP_NOTSENT_LOWAT back on Linux")
+    async def test_limits_the_bytes_the_socket_holds_unsent(self) -> None:
+        session, _ = await self.start()
+        sock = session._writer.get_extra_info("socket")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(
+            NOT_SENT_LOWAT, sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT)
+        )
 
     async def test_first_frame_must_be_the_parameters(self) -> None:
         accepted: asyncio.Future[RawPeer] = asyncio.get_running_loop().create_future()
