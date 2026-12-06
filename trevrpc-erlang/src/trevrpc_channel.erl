@@ -48,7 +48,7 @@ through, never waits on the connection for them.
 -behaviour(gen_server).
 
 -ifdef(TEST).
--export([tls_opts/2]).
+-export([tcp_opts/1, tls_opts/2, connect_tls/6]).
 -endif.
 
 -export([
@@ -58,6 +58,7 @@ through, never waits on the connection for them.
     wait_until_ready/2,
     generation/1,
     transport/1,
+    connection_stats/1,
     datagram_stats/1,
     subscribe/1,
     unsubscribe/1,
@@ -183,12 +184,14 @@ through, never waits on the connection for them.
 %% A stream, by its connection's process and its ID on that connection.
 -type key() :: {pid(), non_neg_integer()}.
 
-%% A connection attempt: its transport kind, its connection once known, and
-%% for QUIC the process the connection is linked to (see quic_attempt/2).
+%% A connection attempt: its transport kind, its connection once known,
+%% for QUIC the process the connection is linked to (see quic_attempt/2),
+%% and for QMux the TCP socket under its TLS once connected.
 -type attempt() :: #{
     kind := trevrpc_transport:kind(),
     transport := trevrpc_transport:t() | undefined,
-    parent := pid() | undefined
+    parent := pid() | undefined,
+    tcp => inet:socket()
 }.
 
 -type extra() :: #{
@@ -216,6 +219,7 @@ through, never waits on the connection for them.
     %% Until when reconnects use QMux directly, after it won a race.
     fallback_until :: integer() | undefined,
     quic_opts :: map(),
+    tcp_opts :: [gen_tcp:connect_option()],
     tls_opts :: [ssl:tls_client_option()],
     qmux_opts :: qmux:options(),
     max_frame_size :: pos_integer(),
@@ -315,7 +319,10 @@ through, never waits on the connection for them.
     %% connection of the pool.
     connection_metadata :: connection_set() | undefined,
     metadata_ids = 0 :: non_neg_integer(),
-    confirmed = #{} :: #{pid() => pos_integer()}
+    confirmed = #{} :: #{pid() => pos_integer()},
+    %% The TCP socket under the TLS of the last QMux session that won, by
+    %% the session, which connection_stats/1 reads TCP_INFO from.
+    qmux_socket :: {pid(), inet:socket()} | undefined
 }).
 
 -doc """
@@ -377,6 +384,39 @@ now travel over it.
 -spec transport(pid()) -> quic | qmux | none.
 transport(Channel) ->
     gen_server:call(Channel, transport).
+
+-doc """
+A snapshot of the stats of the current connection, read now: its
+round-trip time, congestion window, and what the client sent and lost,
+as `trevrpc_call:connection_stats/1` gives a server call's (see
+`t:trevrpc_connection_stats:stats/0`), or `none` while connecting and
+once closed.
+
+It asks the channel for its connection, with a call that exits on a
+timeout, like `transport/1`, then makes the reads in the calling
+process, so the channel and its calls never wait on them. Over native
+QUIC it reads the generation's own connection, the first of its pool,
+with two synchronous calls to that connection's process, which also
+handles every packet of the connection, without a timeout; read them on
+a timer, such as every 100 ms or every second, rather than for every
+message. Over QMux over TLS it is one getsockopt of `TCP_INFO`, on Linux
+only.
+""".
+-spec connection_stats(pid()) -> trevrpc_connection_stats:stats() | none.
+connection_stats(Channel) ->
+    try gen_server:call(Channel, connection_stats_source) of
+        {Source, Transport} -> trevrpc_connection_stats:read(Source, Transport);
+        none -> none
+    catch
+        %% A closed channel has no connection.
+        exit:{Reason, _} when
+            Reason =:= noproc;
+            Reason =:= normal;
+            Reason =:= shutdown;
+            is_tuple(Reason), element(1, Reason) =:= shutdown
+        ->
+            none
+    end.
 
 -doc """
 The datagram counters of the current connection, when it is native
@@ -675,6 +715,7 @@ init(Opts, Compression) ->
         fallback_delay = maps:get(fallback_delay, Opts, 300),
         reprobe_interval = maps:get(reprobe_interval, Opts, 300000),
         quic_opts = QuicOpts,
+        tcp_opts = tcp_opts(Opts),
         tls_opts = tls_opts(Opts, TcpHost),
         qmux_opts = #{
             parameters => trevrpc_quic:qmux_parameters(MaxFrame, 64, 0, Idle),
@@ -750,14 +791,50 @@ tls_opts(Opts, Host) ->
     [
         binary,
         {active, false},
-        {nodelay, true},
         {versions, ['tlsv1.3', 'tlsv1.2']},
         {alpn_advertised_protocols, [trevrpc:qmux_alpn()]}
-        | Trust ++ Identity ++ trevrpc_socket:not_sent_lowat() ++
+        | Trust ++ Identity
+    ].
+
+%% The options of the TCP connection under QMux's TLS. ssl:connect/3 does
+%% not set socket options on a socket it upgrades, so they go to
+%% gen_tcp:connect/4.
+tcp_opts(Opts) ->
+    [
+        binary,
+        {active, false},
+        {nodelay, true}
+        | trevrpc_socket:not_sent_lowat() ++
             trevrpc_socket:user_timeout(
                 maps:get(tcp_user_timeout, Opts, maps:get(idle_timeout, Opts, 30000))
             )
     ].
+
+%% Connects TLS over a TCP connection the channel opens itself, so that it
+%% keeps the TCP socket, whose TCP_INFO connection_stats/1 reads; the TLS
+%% connection owns and closes it. `Timeout` bounds both.
+-spec connect_tls(
+    inet:hostname() | inet:ip_address(),
+    inet:port_number(),
+    [gen_tcp:connect_option()],
+    [ssl:tls_client_option()],
+    pos_integer(),
+    integer()
+) -> {ok, ssl:sslsocket(), inet:socket()} | {error, term()}.
+connect_tls(Host, Port, TcpOpts, TlsOpts, Timeout, Start) ->
+    case gen_tcp:connect(Host, Port, TcpOpts, Timeout) of
+        {ok, Tcp} ->
+            Left = max(1, Timeout - (erlang:monotonic_time(millisecond) - Start)),
+            case ssl:connect(Tcp, TlsOpts, Left) of
+                {ok, Socket} ->
+                    {ok, Socket, Tcp};
+                Error ->
+                    _ = gen_tcp:close(Tcp),
+                    Error
+            end;
+        Error ->
+            Error
+    end.
 
 %% Trust in the certificates `Trusted`, which may include a self-signed
 %% server certificate itself, as Go and Rust clients allow. ssl refuses every
@@ -807,6 +884,16 @@ handle_call(generation, _From, #state{generation = Generation} = State) ->
 handle_call(transport, _From, #state{status = ready, transport = Transport} = State) ->
     {reply, trevrpc_transport:name(Transport), State};
 handle_call(transport, _From, State) ->
+    {reply, none, State};
+handle_call(connection_stats_source, _From, #state{status = ready, transport = Transport} = State) ->
+    Source =
+        case {Transport, State#state.qmux_socket} of
+            {{quic, Conn}, _} -> {quic, Conn};
+            {{qmux, Session, _Queue}, {Session, Socket}} -> {tcp, Socket};
+            _ -> undefined
+        end,
+    {reply, {Source, trevrpc_transport:name(Transport)}, State};
+handle_call(connection_stats_source, _From, State) ->
     {reply, none, State};
 handle_call(datagram_stats, _From, #state{status = ready, transport = {quic, Conn}} = State) ->
     Stats =
@@ -944,6 +1031,29 @@ handle_info({Tag, Pid, Event}, State) when Tag =:= quic; Tag =:= qmux ->
             adopt(quic, Pid, Event, State);
         error ->
             adopt(qmux, Pid, Event, State)
+    end;
+handle_info({qmux_tcp, Ref, Helper, Tcp}, #state{attempts = Attempts} = State) ->
+    %% The TCP socket under a QMux attempt's TLS, which its helper hands
+    %% over before it starts the session, so the channel has it before any
+    %% of the session's events.
+    Helper ! {qmux_tcp_taken, Ref},
+    case Attempts of
+        #{Ref := Attempt} ->
+            {noreply, State#state{attempts = Attempts#{Ref := Attempt#{tcp => Tcp}}}};
+        #{} ->
+            {noreply, State}
+    end;
+handle_info({connect_result, Ref, {ok, Transport} = Result, Tcp}, State) ->
+    %% The session's own socket, for the case in which a session adopted
+    %% from its events was another attempt's: the socket follows the
+    %% session while it is the channel's connection or an attempt's.
+    {noreply, Next} = handle_info({connect_result, Ref, Result}, State),
+    Session = trevrpc_transport:pid(Transport),
+    Known =
+        Transport =:= Next#state.transport orelse find_attempt(Session, Next) =/= error,
+    case Known of
+        true -> {noreply, Next#state{qmux_socket = {Session, Tcp}}};
+        false -> {noreply, Next}
     end;
 handle_info({connect_result, Ref, Result}, #state{attempts = Attempts} = State) ->
     case {Attempts, Result} of
@@ -1208,6 +1318,7 @@ tcp_attempt(
     #state{
         tcp_host = Host,
         tcp_port = Port,
+        tcp_opts = TcpOpts,
         tls_opts = TlsOpts,
         qmux_opts = QmuxOpts,
         connect_timeout = Timeout
@@ -1216,30 +1327,46 @@ tcp_attempt(
     Ref = make_ref(),
     Self = self(),
     _ = spawn_link(fun() ->
-        Result =
-            case ssl:connect(Host, Port, TlsOpts, Timeout) of
-                {ok, Socket} ->
-                    Qmux = trevrpc:qmux_alpn(),
-                    case ssl:negotiated_protocol(Socket) of
-                        {ok, Qmux} ->
-                            case qmux:start({qmux_ssl, Socket}, client, Self, QmuxOpts) of
-                                {ok, Session, Queue} ->
-                                    {ok, {qmux, Session, Queue}};
-                                Error ->
-                                    _ = ssl:close(Socket),
-                                    Error
-                            end;
-                        _ ->
-                            _ = ssl:close(Socket),
-                            {error, no_application_protocol}
-                    end;
-                Error ->
-                    Error
-            end,
-        Self ! {connect_result, Ref, Result}
+        Start = erlang:monotonic_time(millisecond),
+        case connect_tls(Host, Port, TcpOpts, TlsOpts, Timeout, Start) of
+            {ok, Socket, Tcp} ->
+                Qmux = trevrpc:qmux_alpn(),
+                case ssl:negotiated_protocol(Socket) of
+                    {ok, Qmux} ->
+                        %% The channel keeps the TCP socket for TCP_INFO;
+                        %% the TLS connection owns and closes it. A channel
+                        %% that stopped meanwhile, which a normal exit does
+                        %% through the link unnoticed, gets no session.
+                        Channel = monitor(process, Self),
+                        Self ! {qmux_tcp, Ref, self(), Tcp},
+                        receive
+                            {qmux_tcp_taken, Ref} ->
+                                demonitor(Channel, [flush]),
+                                start_qmux(Ref, Socket, Tcp, Self, QmuxOpts);
+                            {'DOWN', Channel, process, Self, _Reason} ->
+                                _ = ssl:close(Socket)
+                        end;
+                    _ ->
+                        _ = ssl:close(Socket),
+                        Self ! {connect_result, Ref, {error, no_application_protocol}}
+                end;
+            Error ->
+                Self ! {connect_result, Ref, Error}
+        end
     end),
     erlang:start_timer(Timeout, self(), {attempt_timeout, Ref}),
     add_attempt(Ref, #{kind => qmux, transport => undefined, parent => undefined}, State).
+
+%% A QMux session over an attempt's TLS connection, reported to the channel
+%% with the TCP socket under it.
+start_qmux(Ref, Socket, Tcp, Channel, QmuxOpts) ->
+    case qmux:start({qmux_ssl, Socket}, client, Channel, QmuxOpts) of
+        {ok, Session, Queue} ->
+            Channel ! {connect_result, Ref, {ok, {qmux, Session, Queue}}, Tcp};
+        Error ->
+            _ = ssl:close(Socket),
+            Channel ! {connect_result, Ref, Error}
+    end.
 
 add_attempt(Ref, Attempt, #state{attempts = Attempts} = State) ->
     State#state{attempts = Attempts#{Ref => Attempt}}.
@@ -1301,7 +1428,7 @@ attempt_event(_Ref, _Event, State) ->
 %% The first ready connection becomes the generation; the race's other
 %% attempts close.
 won(Ref, Transport, Kind, #state{attempts = Attempts} = State) ->
-    #{Ref := #{parent := Parent}} = Attempts,
+    #{Ref := #{parent := Parent} = Attempt} = Attempts,
     Stopped = stop_attempts(State#state{attempts = maps:remove(Ref, Attempts)}),
     %% QMux winning a race against QUIC opens the window in which reconnects
     %% skip QUIC; reconnects within it leave it as it is.
@@ -1312,6 +1439,14 @@ won(Ref, Transport, Kind, #state{attempts = Attempts} = State) ->
             _ -> undefined
         end,
     Conn = trevrpc_transport:pid(Transport),
+    %% The socket its helper handed over, unless the session's own result
+    %% came first.
+    QmuxSocket =
+        case {State#state.qmux_socket, Attempt} of
+            {{Conn, _} = Known, _} -> Known;
+            {_, #{tcp := Tcp}} -> {Conn, Tcp};
+            _ -> undefined
+        end,
     notify(
         start_pool(Kind, Stopped#state{
             pool_settling = true,
@@ -1329,7 +1464,8 @@ won(Ref, Transport, Kind, #state{attempts = Attempts} = State) ->
             flows = trevrpc_datagram_flows:new(client, 0),
             datagrams = undefined,
             loads = (Stopped#state.loads)#{Conn => 0},
-            extra_delays = #{}
+            extra_delays = #{},
+            qmux_socket = QmuxSocket
         })
     ).
 

@@ -74,7 +74,7 @@ pub struct QmuxConnection {
     remote_addr: Option<SocketAddr>,
     /// What carries the session: [`TransportKind::Qmux`] or [`TransportKind::WebSocket`].
     transport: TransportKind,
-    /// Where the stats of the TCP connection under the session come from, on the server side.
+    /// Where the stats of the TCP connection under the session come from, when they are known.
     stats: Option<StatsSource>,
 }
 

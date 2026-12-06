@@ -1,37 +1,40 @@
 -module(trevrpc_connection_stats).
 -moduledoc """
-The stats of the connection a server call runs on, which
-`trevrpc_call:connection_stats/1` reads: its round-trip time, congestion
-window, and what the server sent and lost. Every runtime reports the same
-fields (see the wiki's Connection Stats section).
+The stats of a connection, as this end sees them: its round-trip time,
+congestion window, and what this end sent and lost.
+`trevrpc_call:connection_stats/1` reads them for the connection a server
+call runs on, and `trevrpc_channel:connection_stats/1` for a channel's
+current connection. Every runtime reports the same fields (see the
+wiki's Connection Stats section).
 
-Native QUIC, HTTP/3 and WebTransport calls read their QUIC connection's
-stats from erlang_quic, which has the RTTs (in whole milliseconds), the
+Native QUIC, HTTP/3 and WebTransport connections read their QUIC
+connection's stats from erlang_quic, which has the RTTs (in whole milliseconds), the
 congestion window and the packets sent, but neither the bytes sent nor
-any loss. Calls over the TCP fallbacks (QMux over TLS, HTTP/2 and QMux
-over WebSocket) read the kernel's `TCP_INFO` on Linux, which has every
-field but the latest RTT; elsewhere, and once their socket has closed,
-they report only the transport.
+any loss. The TCP fallbacks (QMux over TLS, HTTP/2 and QMux over
+WebSocket) read the kernel's `TCP_INFO` on Linux, which has every field
+but the latest RTT; elsewhere, and once their socket has closed, they
+report only the transport.
 
 A TCP read is one getsockopt, but a QUIC read is two synchronous calls to
 the connection's process, the one that handles its packets, so handlers
-should sample QUIC stats on a timer rather than per message (see
-`trevrpc_call:connection_stats/1`).
+and clients should sample QUIC stats on a timer rather than per message
+(see `trevrpc_call:connection_stats/1`).
 """.
 
 -export([read/2, parse_tcp_info/2]).
 
 -export_type([source/0, stats/0]).
 
-%% Where a call's connection stats come from: the QUIC connection that
-%% native QUIC, HTTP/3 and WebTransport calls share, or the TCP socket
-%% under a TCP fallback's TLS.
+%% Where a connection's stats come from: the QUIC connection that native
+%% QUIC, HTTP/3 and WebTransport calls share, or the TCP socket under a TCP
+%% fallback's TLS.
 -type source() :: {quic, pid()} | {tcp, inet:socket()} | undefined.
 
 %% A snapshot of the stats. RTTs are in microseconds. A field the
 %% transport does not know is missing.
 -type stats() :: #{
-    %% The transport the call runs on, as `trevrpc_call:transport/1`.
+    %% The transport of the connection, as `trevrpc_call:transport/1` or
+    %% `trevrpc_channel:transport/1`.
     transport := trevrpc:transport(),
     %% The smoothed round-trip time (RFC 9002, Section 5.3; on TCP, the
     %% kernel's srtt).
@@ -42,13 +45,13 @@ should sample QUIC stats on a timer rather than per message (see
     latest_rtt => non_neg_integer(),
     %% The variation of the round-trip time samples (rttvar).
     rtt_variation => non_neg_integer(),
-    %% The server's congestion window toward the client, in bytes: how much
-    %% it may have in flight.
+    %% This end's congestion window toward the peer, in bytes: how much it
+    %% may have in flight.
     congestion_window => non_neg_integer(),
-    %% The bytes the server sent on the connection, retransmissions
+    %% The bytes this end sent on the connection, retransmissions
     %% included: TCP payload bytes.
     bytes_sent => non_neg_integer(),
-    %% The QUIC packets or TCP segments the server sent, lost ones
+    %% The QUIC packets or TCP segments this end sent, lost ones
     %% included.
     packets_sent => non_neg_integer(),
     %% The bytes sent that were declared lost: on TCP, the bytes
@@ -66,7 +69,7 @@ should sample QUIC stats on a timer rather than per message (see
 -define(TCP_INFO, 11).
 -define(TCP_INFO_LEN, 216).
 
--doc "Reads the stats of the connection `Source` of a call over `Transport`.".
+-doc "Reads the stats of the connection `Source` over `Transport`.".
 -spec read(source(), trevrpc:transport()) -> stats().
 read({quic, Conn}, Transport) ->
     quic_stats(Conn, #{transport => Transport});

@@ -107,7 +107,7 @@ server_listener_options_test() ->
 
 %% The TCP listener sets TCP_USER_TIMEOUT and TCP_NOTSENT_LOWAT on the
 %% sockets it accepts, through ssl:listen, and a channel on its QMux
-%% connection, through ssl:connect with its TLS options; by default the
+%% connection, through gen_tcp:connect with its TCP options; by default the
 %% channel takes its idle timeout.
 listener_and_channel_sockets_test() ->
     case os:type() of
@@ -117,7 +117,7 @@ listener_and_channel_sockets_test() ->
             ?assert(
                 lists:member(
                     Raw(12000),
-                    trevrpc_channel:tls_opts(#{verify => false, idle_timeout => 12000}, "localhost")
+                    trevrpc_channel:tcp_opts(#{verify => false, idle_timeout => 12000})
                 )
             ),
             process_flag(trap_exit, true),
@@ -148,10 +148,15 @@ listener_and_channel_sockets_test() ->
                 }
             ),
             {ok, Port} = trevrpc_tcp_listener:port(Listener),
-            TlsOpts = trevrpc_channel:tls_opts(
-                #{verify => false, tcp_user_timeout => 9000}, "localhost"
+            ChannelOpts = #{verify => false, tcp_user_timeout => 9000},
+            {ok, Client, _Tcp} = trevrpc_channel:connect_tls(
+                {127, 0, 0, 1},
+                Port,
+                trevrpc_channel:tcp_opts(ChannelOpts),
+                trevrpc_channel:tls_opts(ChannelOpts, "localhost"),
+                5000,
+                erlang:monotonic_time(millisecond)
             ),
-            {ok, Client} = ssl:connect({127, 0, 0, 1}, Port, TlsOpts, 5000),
             Server =
                 receive
                     {accepted, Pid, Accepted, AcceptedLowat} ->

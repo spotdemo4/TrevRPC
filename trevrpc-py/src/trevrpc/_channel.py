@@ -19,6 +19,7 @@ from ._call import (
 )
 from ._compression import DEFAULT_STREAM_COMPRESSION_MEMORY, Compression, StreamBudget
 from ._connection_metadata import ConnectionMetadataSource
+from ._connection_stats import ConnectionStats
 from ._frames import DEFAULT_MAX_FRAME_SIZE
 from ._metadata import MetadataInput
 from ._method import Method, MethodKind
@@ -49,6 +50,8 @@ class _Connection(Protocol):
 
     @property
     def is_open(self) -> bool: ...
+
+    def connection_stats(self) -> ConnectionStats: ...
 
     @property
     def closed(self) -> asyncio.Future[None]: ...
@@ -171,6 +174,16 @@ class Channel:
         """The transport of the current connection, or `None` while there is none."""
         connection = self._connection
         return connection.kind if connection is not None and connection.is_open else None
+
+    def connection_stats(self) -> ConnectionStats | None:
+        """A snapshot of the stats of the current connection, read now: its round-trip time,
+        congestion window and loss, as the client sees them (see `ConnectionStats`), or `None`
+        while there is none. It reads a few attributes, or makes one getsockopt call over QMux, so
+        it is cheap enough to call for every message."""
+        connection = self._connection
+        if connection is None or not connection.is_open:
+            return None
+        return connection.connection_stats()
 
     def set_connection_metadata(self, metadata: MetadataInput | None) -> None:
         """Replaces the channel's connection metadata, for example when a token is refreshed;

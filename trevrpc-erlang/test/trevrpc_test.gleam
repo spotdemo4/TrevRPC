@@ -19,6 +19,7 @@ import greet/v1/greeter_trevrpc
 import trevrpc/bearer
 import trevrpc/channel
 import trevrpc/client
+import trevrpc/connection_stats
 import trevrpc/dev_certificate
 import trevrpc/handler
 import trevrpc/http_request
@@ -92,7 +93,12 @@ fn say_hello(
 
 /// The transport and the names of the connection stats the call knows.
 fn known_stats(call: Call) -> String {
-  let handler.ConnectionStats(
+  known_fields(handler.connection_stats(call))
+}
+
+/// The transport and the names of the fields `stats` knows.
+fn known_fields(stats: connection_stats.ConnectionStats) -> String {
+  let connection_stats.ConnectionStats(
     transport:,
     smoothed_rtt:,
     min_rtt:,
@@ -103,7 +109,7 @@ fn known_stats(call: Call) -> String {
     packets_sent:,
     bytes_lost:,
     packets_lost:,
-  ) = handler.connection_stats(call)
+  ) = stats
   [
     #("smoothed_rtt", smoothed_rtt),
     #("min_rtt", min_rtt),
@@ -548,21 +554,23 @@ pub fn priority_test() {
   |> should.equal("none")
 }
 
-/// Handlers read the stats of their connection: erlang_quic's RTTs,
-/// congestion window and packets over QUIC, and TCP_INFO over QMux, where
-/// the platform has it.
+/// Handlers and channels read the stats of their connection: erlang_quic's
+/// RTTs, congestion window and packets over QUIC, and TCP_INFO over QMux,
+/// where the platform has it.
 pub fn connection_stats_test() {
   use transport, ch <- both()
-  let assert Ok(client.Reply(message: HelloReply(message:, ..), ..)) =
-    greeter_trevrpc.say_hello(ch, hello("stats"), client.options())
-  message
-  |> should.equal(case transport, has_tcp_info() {
+  let known = case transport, has_tcp_info() {
     channel.Quic, _ ->
       "quic smoothed_rtt min_rtt latest_rtt rtt_variation congestion_window packets_sent"
     _, True ->
       "qmux smoothed_rtt min_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
     _, False -> "qmux"
-  })
+  }
+  let assert Ok(client.Reply(message: HelloReply(message:, ..), ..)) =
+    greeter_trevrpc.say_hello(ch, hello("stats"), client.options())
+  message |> should.equal(known)
+  let assert Some(stats) = channel.connection_stats(ch)
+  known_fields(stats) |> should.equal(known)
 }
 
 /// Whether the platform reports the stats of TCP connections, which only

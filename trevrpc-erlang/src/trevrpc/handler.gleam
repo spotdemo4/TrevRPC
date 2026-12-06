@@ -4,6 +4,7 @@
 //// shutdown.
 
 import gleam/option.{type Option}
+import trevrpc/connection_stats
 import trevrpc/metadata.{type Metadata}
 import trevrpc/schema.{type Priority}
 import trevrpc/status.{type Status}
@@ -88,48 +89,9 @@ pub fn supersede(call: Call(request, response)) -> Nil
 @external(erlang, "trevrpc_gleam_ffi", "handler_transport")
 pub fn transport(call: Call(request, response)) -> Transport
 
-/// A snapshot of the stats of the connection a call runs on, which
-/// `connection_stats` reads. RTTs are in microseconds, and a field the
-/// transport does not know is `None`.
-///
-/// Native QUIC, HTTP/3 and WebTransport calls read their QUIC connection's
-/// stats, which have the RTTs (in whole milliseconds, so one under a
-/// millisecond reads 0), the congestion window and the packets sent, but
-/// neither the bytes sent nor any loss. Calls over the TCP fallbacks (QMux
-/// over TLS, HTTP/2 and QMux over WebSocket) read the kernel's `TCP_INFO` on
-/// Linux, which has every field but the latest RTT, and counts the bytes and
-/// segments retransmitted as lost; elsewhere they report only the
-/// transport. Behind a trusted proxy the stats describe the connection from
-/// the proxy, not from the client.
-pub type ConnectionStats {
-  ConnectionStats(
-    /// The transport the call runs on, as `transport`.
-    transport: Transport,
-    /// The smoothed round-trip time (RFC 9002, Section 5.3; on TCP, the
-    /// kernel's srtt).
-    smoothed_rtt: Option(Int),
-    /// The smallest round-trip time seen on the connection's path.
-    min_rtt: Option(Int),
-    /// The most recent round-trip time sample.
-    latest_rtt: Option(Int),
-    /// The variation of the round-trip time samples (rttvar).
-    rtt_variation: Option(Int),
-    /// The server's congestion window toward the client, in bytes.
-    congestion_window: Option(Int),
-    /// The bytes the server sent on the connection, retransmissions included.
-    bytes_sent: Option(Int),
-    /// The QUIC packets or TCP segments the server sent, lost ones included.
-    packets_sent: Option(Int),
-    /// The bytes sent that were declared lost.
-    bytes_lost: Option(Int),
-    /// The packets sent that were declared lost.
-    packets_lost: Option(Int),
-  )
-}
-
 /// Reads a snapshot of the stats of the connection the call runs on: its
 /// round-trip time, congestion window, and what the server sent and lost
-/// (see `ConnectionStats`).
+/// (see `connection_stats.ConnectionStats`).
 ///
 /// Over TCP a read is one getsockopt. Over QUIC it is two synchronous calls
 /// to the connection's process, which also handles every packet of the
@@ -137,4 +99,6 @@ pub type ConnectionStats {
 /// that process is busy. Read the stats of a QUIC call on a timer, such as
 /// every 100 ms or every second, rather than for every message.
 @external(erlang, "trevrpc_gleam_ffi", "connection_stats")
-pub fn connection_stats(call: Call(request, response)) -> ConnectionStats
+pub fn connection_stats(
+  call: Call(request, response),
+) -> connection_stats.ConnectionStats

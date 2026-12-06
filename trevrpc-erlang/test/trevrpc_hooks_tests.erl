@@ -247,6 +247,14 @@ hooks_test_() ->
             {"handler knows its transport over QMux", fun() -> handler_transport(tcp) end},
             {"handler reads its connection's stats over QUIC", fun() -> connection_stats(quic) end},
             {"handler reads its connection's stats over QMux", fun() -> connection_stats(tcp) end},
+            {"channel reads its connection's stats over QUIC", fun() ->
+                channel_connection_stats(quic)
+            end},
+            {"channel reads its connection's stats over QMux", fun() ->
+                channel_connection_stats(tcp)
+            end},
+            {"a channel stopping during a QMux socket handover leaves nothing behind",
+                fun qmux_handover_after_stop/0},
             {"authorizer runs on an admitted call", fun admitted_first/0},
             {"hook failures do not log the call's metadata", fun hook_logs/0},
             {"authorizer and interceptors pass a context on", fun context/0},
@@ -341,6 +349,83 @@ handler_transport(Transport) ->
         ?assertEqual(
             {ok, atom_to_binary(expected_transport(Transport))}, unary(Channel, ?TRANSPORT)
         )
+    end).
+
+%% A channel that stops while a QMux attempt's helper waits for it to take
+%% the attempt's TCP socket leaves neither the helper nor its connection
+%% behind. The test's own TLS server holds the handshake until the channel
+%% is suspended, so the helper's handover is queued when the channel stops,
+%% normally, which the link alone does not pass on.
+qmux_handover_after_stop() ->
+    {ok, _} = application:ensure_all_started(ssl),
+    #{cert := Cert, key := Key, cacerts := CaCerts} = trevrpc_test_tls:credentials(),
+    KeyType = element(1, Key),
+    {ok, Listen} = ssl:listen(0, [
+        binary,
+        {active, false},
+        {ip, {127, 0, 0, 1}},
+        {alpn_preferred_protocols, [trevrpc:qmux_alpn()]},
+        {certs_keys, [#{cert => [Cert], key => {KeyType, public_key:der_encode(KeyType, Key)}}]}
+    ]),
+    {ok, {_, Port}} = ssl:sockname(Listen),
+    {ok, Channel} = trevrpc_channel:start(#{
+        host => {127, 0, 0, 1},
+        port => Port,
+        transport => tcp,
+        server_name => "localhost",
+        cacerts => CaCerts
+    }),
+    {ok, Accepted} = ssl:transport_accept(Listen, 5000),
+    ok = sys:suspend(Channel),
+    {ok, _Server} = ssl:handshake(Accepted, 5000),
+    {Helper, Tcp} = await_handover(Channel, erlang:monotonic_time(millisecond) + 5000),
+    Monitor = monitor(process, Helper),
+    ok = sys:terminate(Channel, normal),
+    receive
+        {'DOWN', Monitor, process, Helper, _} -> ok
+    after 5000 -> error(helper_left)
+    end,
+    ?assertEqual(undefined, erlang:port_info(Tcp)),
+    ok = ssl:close(Listen).
+
+await_handover(Channel, Deadline) ->
+    {messages, Messages} = process_info(Channel, messages),
+    case [{Helper, Tcp} || {qmux_tcp, _Ref, Helper, Tcp} <- Messages] of
+        [Handover | _] ->
+            Handover;
+        [] ->
+            ?assert(erlang:monotonic_time(millisecond) < Deadline),
+            timer:sleep(5),
+            await_handover(Channel, Deadline)
+    end.
+
+%% A channel reads the stats of its connection, which grow with what it sent
+%% in between: a 64 KiB request. A closed channel has none.
+channel_connection_stats(Transport) ->
+    with_server(Transport, #{}, fun(#{channel := Channel}) ->
+        Read = fun() ->
+            trevrpc_test_stats:check(
+                trevrpc_channel:connection_stats(Channel), expected_transport(Transport)
+            )
+        end,
+        First = Read(),
+        Size = 64 * 1024,
+        %% The server answers once it has the whole request.
+        {ok, _, _} = trevrpc_client:unary(
+            Channel, ?TRANSPORT, binary:copy(<<"x">>, Size), #{timeout => 5000}
+        ),
+        Second = Read(),
+        %% Off Linux, a QMux channel knows only its transport.
+        _ = [
+            ?assert(maps:get(packets_sent, Second) > maps:get(packets_sent, First))
+         || is_map_key(packets_sent, First)
+        ],
+        _ = [
+            ?assert(maps:get(bytes_sent, Second) >= maps:get(bytes_sent, First) + Size)
+         || is_map_key(bytes_sent, First)
+        ],
+        ok = trevrpc_channel:close(Channel),
+        ?assertEqual(none, trevrpc_channel:connection_stats(Channel))
     end).
 
 %% Two calls read the stats of their connection, which grow with what the

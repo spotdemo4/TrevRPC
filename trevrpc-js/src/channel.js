@@ -4,6 +4,7 @@ import { settledOrAborted, sleep } from "./async.js";
 import { certificateHashesUrl, fetchServerCertificateHashes } from "./certificate-hashes.js";
 import { CompressionPending } from "./compression.js";
 import { ConnectionMetadataSource } from "./connection-metadata.js";
+import { readConnectionStats } from "./connection-stats.js";
 import { interceptorList } from "./interceptor.js";
 import { DefaultMaxFrameSize } from "./limits.js";
 import { closeQuietly, dialRace } from "./race.js";
@@ -123,6 +124,18 @@ export class Channel {
    */
   get transport() {
     return this.#transport;
+  }
+
+  /**
+   * A snapshot of the stats of the current session's connection, read now; undefined while the
+   * channel is not ready. See `ConnectionStats` in index.d.ts.
+   */
+  async connectionStats() {
+    const session = this.#session;
+    if (this.#state !== "ready" || session === undefined) {
+      return undefined;
+    }
+    return readConnectionStats(session, this.#transport);
   }
 
   /**

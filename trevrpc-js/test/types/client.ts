@@ -15,6 +15,7 @@ import {
   type ChannelStateChange,
   type ClientStreamingCall,
   type Compression,
+  type ConnectionStats,
   type RequestValidator,
   type ResponseStream,
   type StreamStatus,
@@ -49,6 +50,12 @@ createChannel("https://localhost:4433/trevrpc", {
 )[0]?.value satisfies ArrayBuffer | ArrayBufferView | undefined;
 channel.state satisfies "connecting" | "ready" | "reconnecting" | "closed";
 channel.transport satisfies "webtransport" | "websocket" | undefined;
+const stats: ConnectionStats | undefined = await channel.connectionStats();
+if (stats !== undefined) {
+  stats.transport satisfies "webtransport" | "websocket";
+  stats.smoothedRtt satisfies number | undefined;
+  stats.packetsLost satisfies number | undefined;
+}
 await channel.waitUntilReady();
 
 const authenticate: CallInterceptor = async (call) => {

@@ -13,6 +13,7 @@
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
 -export([certificate_from_pem/2, certificate_from_dynamic/1]).
 -export([handler_transport/1, connection_stats/1, channel_transport/1]).
+-export([channel_connection_stats/1]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
 -export([set_priority/2, request_priority/1]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
@@ -541,14 +542,26 @@ unless_down(Call, Down) ->
 -spec handler_transport(trevrpc_call:call()) -> transport().
 handler_transport(Call) -> transport(trevrpc_call:transport(Call)).
 
-%% trevrpc/handler.ConnectionStats.
--spec connection_stats(trevrpc_call:call()) ->
+%% trevrpc/connection_stats.ConnectionStats.
+-type connection_stats() ::
     {connection_stats, transport(), option(non_neg_integer()), option(non_neg_integer()),
         option(non_neg_integer()), option(non_neg_integer()), option(non_neg_integer()),
         option(non_neg_integer()), option(non_neg_integer()), option(non_neg_integer()),
         option(non_neg_integer())}.
+
+-spec connection_stats(trevrpc_call:call()) -> connection_stats().
 connection_stats(Call) ->
-    #{transport := Transport} = Stats = trevrpc_call:connection_stats(Call),
+    gleam_connection_stats(trevrpc_call:connection_stats(Call)).
+
+-spec channel_connection_stats(pid()) -> option(connection_stats()).
+channel_connection_stats(Channel) ->
+    case trevrpc_channel:connection_stats(Channel) of
+        none -> none;
+        Stats -> {some, gleam_connection_stats(Stats)}
+    end.
+
+-spec gleam_connection_stats(trevrpc_connection_stats:stats()) -> connection_stats().
+gleam_connection_stats(#{transport := Transport} = Stats) ->
     Get = fun(Key) ->
         case Stats of
             #{Key := Value} -> {some, Value};

@@ -2,6 +2,7 @@
 //// QUIC, QMux over TLS where UDP is blocked, or whichever connects first.
 
 import gleam/option.{type Option, None}
+import trevrpc/connection_stats.{type ConnectionStats}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/status.{type Status}
 import trevrpc/transport
@@ -82,6 +83,19 @@ pub fn connect(config: Config, timeout: Int) -> Result(Channel, Status)
 /// channel is configured with, which `Auto` leaves open.
 @external(erlang, "trevrpc_gleam_ffi", "channel_transport")
 pub fn transport(channel: Channel) -> Option(transport.Transport)
+
+/// Reads a snapshot of the stats of the channel's current connection: its
+/// round-trip time, congestion window, and what the client sent and lost
+/// (see `ConnectionStats`); `None` while it connects.
+///
+/// Over QMux over TLS a read is one getsockopt. Over QUIC it reads the
+/// channel's own connection with two synchronous calls to that connection's
+/// process, which also handles every packet of the connection, without a
+/// timeout; read them on a timer, such as every 100 ms or every second,
+/// rather than for every message. The calling process makes the reads, so
+/// the channel and its calls never wait on them.
+@external(erlang, "trevrpc_gleam_ffi", "channel_connection_stats")
+pub fn connection_stats(channel: Channel) -> Option(ConnectionStats)
 
 /// Closes the channel, ending its calls.
 @external(erlang, "trevrpc_gleam_ffi", "close")

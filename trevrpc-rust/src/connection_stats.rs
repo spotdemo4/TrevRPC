@@ -1,5 +1,6 @@
-//! What a handler can learn about the connection its call runs on; see
-//! [`crate::server::RequestContext::connection_stats`].
+//! What handlers and channels can learn about their connection; see
+//! [`crate::server::RequestContext::connection_stats`] and
+//! [`crate::client::Channel::connection_stats`].
 
 use std::io;
 use std::pin::Pin;
@@ -13,26 +14,30 @@ use tokio::net::TcpStream;
 use crate::TransportKind;
 use crate::sync::MutexExt;
 
-/// A snapshot of what the transport knows about the connection a call runs on: its round-trip
-/// time, congestion window and loss, read by
-/// [`RequestContext::connection_stats`](crate::server::RequestContext::connection_stats). Every
-/// runtime reports the same fields (see the wiki's Connection Stats section).
+/// A snapshot of what the transport knows about a connection: its round-trip time, congestion
+/// window and loss, as this end sees them.
+/// [`RequestContext::connection_stats`](crate::server::RequestContext::connection_stats) reads
+/// one for the connection a call runs on, and
+/// [`Channel::connection_stats`](crate::client::Channel::connection_stats) for a channel's
+/// current connection. Every runtime reports the same fields (see the wiki's Connection Stats
+/// section).
 ///
 /// Each field is `None` when the transport does not know it:
 ///
-/// - Native QUIC, HTTP/3 and `WebTransport` calls read their QUIC connection's stats from quinn,
-///   which has no latest RTT sample or RTT variation.
-/// - Calls over the TCP fallbacks (`QMux` over TLS, HTTP/2 and `QMux` over `WebSocket`) read the
-///   kernel's `TCP_INFO` on Linux, which has no latest RTT sample. Elsewhere, and once their
-///   socket has closed, they report only the transport.
+/// - Native QUIC, HTTP/3 and `WebTransport` connections read their QUIC connection's stats from
+///   quinn, which has no latest RTT sample or RTT variation.
+/// - The TCP fallbacks (`QMux` over TLS, HTTP/2 and `QMux` over `WebSocket`) read the kernel's
+///   `TCP_INFO` on Linux, which has no latest RTT sample. Elsewhere, and once their socket has
+///   closed, they report only the transport.
 ///
-/// Behind a trusted proxy (see [`crate::tcp::TcpFallback::trusted_proxies`]) the stats describe
-/// the connection from the proxy, not from the client.
+/// On a server behind a trusted proxy (see [`crate::tcp::TcpFallback::trusted_proxies`]) the
+/// stats describe the connection from the proxy, not from the client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnectionStats {
-    /// The transport the call runs on, the same as
-    /// [`RequestContext::transport`](crate::server::RequestContext::transport).
+    /// The transport of the connection, the same as
+    /// [`RequestContext::transport`](crate::server::RequestContext::transport) or
+    /// [`Channel::transport`](crate::client::Channel::transport).
     pub transport: Option<TransportKind>,
     /// The smoothed round-trip time (RFC 9002, Section 5.3; on TCP, the kernel's srtt).
     pub smoothed_rtt: Option<Duration>,
@@ -43,13 +48,12 @@ pub struct ConnectionStats {
     /// The variation of the round-trip time samples (RFC 9002's rttvar; on TCP, the kernel's
     /// rttvar).
     pub rtt_variation: Option<Duration>,
-    /// The server's congestion window toward the client, in bytes: how much it may have in
-    /// flight.
+    /// This end's congestion window toward the peer, in bytes: how much it may have in flight.
     pub congestion_window: Option<u64>,
-    /// The bytes the server has sent on the connection, retransmissions included: QUIC packet
+    /// The bytes this end has sent on the connection, retransmissions included: QUIC packet
     /// bytes without UDP and IP headers, or TCP payload bytes.
     pub bytes_sent: Option<u64>,
-    /// The packets the server has sent on the connection, lost ones included: QUIC packets, or
+    /// The packets this end has sent on the connection, lost ones included: QUIC packets, or
     /// TCP segments.
     pub packets_sent: Option<u64>,
     /// The bytes sent that were declared lost. On TCP, the bytes retransmitted, which also
@@ -60,12 +64,27 @@ pub struct ConnectionStats {
     pub packets_lost: Option<u64>,
 }
 
-/// Where the stats of a call's connection come from.
+impl ConnectionStats {
+    /// Reads a snapshot of the stats of a connection over `transport` from `source`, or of only
+    /// the transport without one.
+    pub(crate) fn read(transport: Option<TransportKind>, source: Option<&StatsSource>) -> Self {
+        let mut stats = Self {
+            transport,
+            ..Self::default()
+        };
+        if let Some(source) = source {
+            source.read(&mut stats);
+        }
+        stats
+    }
+}
+
+/// Where the stats of a connection come from.
 #[derive(Clone, Debug)]
 pub(crate) enum StatsSource {
     /// The QUIC connection that native QUIC, HTTP/3 and `WebTransport` calls share.
     Quic(quinn::Connection),
-    /// The TCP socket under a TCP fallback's TLS.
+    /// The TCP socket under a TCP fallback's TLS, on either end.
     Tcp(TcpStats),
 }
 

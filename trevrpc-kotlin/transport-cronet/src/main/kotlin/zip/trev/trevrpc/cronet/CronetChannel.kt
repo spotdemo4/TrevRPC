@@ -1,5 +1,6 @@
 package zip.trev.trevrpc.cronet
 
+import zip.trev.trevrpc.ConnectionStats
 import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.RpcChannel
 
@@ -18,6 +19,13 @@ interface CronetChannel : RpcChannel {
      * through [zip.trev.trevrpc.CallOptions.onProtocol] or its call object when the call matters.
      */
     val protocol: HttpProtocol?
+
+    /**
+     * A snapshot of the stats of the channel's connection, which Cronet does not expose: the
+     * [ConnectionStats] carry only [protocol] as their transport, and every other field is null. It
+     * is null before any response arrived, when [protocol] is null, and once the channel is closed.
+     */
+    fun connectionStats(): ConnectionStats?
 }
 
 /**

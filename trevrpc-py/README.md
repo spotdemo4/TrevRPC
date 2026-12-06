@@ -123,7 +123,9 @@ channel = trevrpc.Channel(
 )
 ```
 
-`channel.transport` says which one the current connection uses (`"quic"` or `"qmux"`).
+`channel.transport` says which one the current connection uses (`"quic"` or `"qmux"`), and
+`channel.connection_stats()` reads its round-trip time, congestion window and loss as a
+`ConnectionStats`.
 
 Native QUIC reads its UDP socket with `loop.add_reader`, which asyncio's selector event loop and
 uvloop provide. On an event loop without it, such as the proactor loop that is the default on

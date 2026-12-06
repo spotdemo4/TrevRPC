@@ -4,11 +4,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::connection_stats::StatsStream;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::mux::MuxConnection as _;
 use crate::qmux_conn::{QmuxConnection, client_config};
 use crate::{
-    BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status, TransportKind,
+    BoxStream, ConnectionStats, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status,
+    TransportKind,
 };
 
 use bytes::Bytes;
@@ -71,6 +73,7 @@ impl QmuxTransport {
         let stream = crate::tcp::connect(remote_addr)
             .await
             .map_err(Error::transport)?;
+        let (stream, stats) = StatsStream::new(stream);
         let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
             .connect(server_name, stream)
             .await
@@ -89,7 +92,7 @@ impl QmuxTransport {
             .await
             .map_err(Error::transport)?;
         Ok(Self(Arc::new(NativeTransport::new(
-            QmuxConnection::new(session, None, TransportKind::Qmux, None),
+            QmuxConnection::new(session, None, TransportKind::Qmux, Some(stats)),
             max_frame_size,
         ))))
     }
@@ -140,6 +143,17 @@ impl QmuxTransport {
     #[must_use]
     pub fn max_frame_size(&self) -> usize {
         self.0.max_frame_size
+    }
+
+    /// Returns a snapshot of the stats of the connection, as the client sees them; see
+    /// [`ConnectionStats`]. They come from the kernel's `TCP_INFO` on Linux, which has no latest
+    /// RTT sample; elsewhere only the transport is known.
+    #[must_use]
+    pub fn connection_stats(&self) -> ConnectionStats {
+        ConnectionStats::read(
+            Some(TransportKind::Qmux),
+            self.0.connection.connection_stats().as_ref(),
+        )
     }
 
     /// Resolves with the reason once the connection has ended.

@@ -645,6 +645,41 @@ export interface WebTransportSessionLike extends Transport {
 /** How a channel reaches the server: WebTransport, or QMux over WebSocket as the fallback. */
 export type TransportKind = "webtransport" | "websocket";
 
+/**
+ * A snapshot of what the browser knows about a channel's connection, as the client sees it, which
+ * `Channel.connectionStats()` reads. Every TrevRPC runtime reports the same fields (see the wiki's
+ * Connection Stats section), here in camelCase. RTTs are in milliseconds, and a field the
+ * transport does not know is absent.
+ *
+ * Over WebTransport they come from the browser's `WebTransport.getStats()`, which has no latest
+ * RTT sample or congestion window, and whose fields vary by browser: Chromium has them, Firefox
+ * and Safari may not. Its `bytesSent` counts payload bytes, without retransmissions, unlike the
+ * other runtimes' QUIC packet bytes. QMux over WebSocket, and a browser without `getStats()`,
+ * report only the transport.
+ */
+export interface ConnectionStats {
+  /** The transport of the connection, the same as `Channel.transport`. */
+  transport: TransportKind;
+  /** The smoothed round-trip time (RFC 9002, Section 5.3), in milliseconds. */
+  smoothedRtt?: number;
+  /** The smallest round-trip time seen on the connection, in milliseconds. */
+  minRtt?: number;
+  /** The most recent round-trip time sample, in milliseconds; browsers do not report it. */
+  latestRtt?: number;
+  /** The variation of the round-trip time samples (rttvar), in milliseconds. */
+  rttVariation?: number;
+  /** The client's congestion window toward the server, in bytes; browsers do not report it. */
+  congestionWindow?: number;
+  /** The payload bytes the client sent on the connection, without framing or retransmissions. */
+  bytesSent?: number;
+  /** The QUIC packets the client sent, lost ones included. */
+  packetsSent?: number;
+  /** The bytes sent that were declared lost; it may decrease when a lost packet arrives. */
+  bytesLost?: number;
+  /** The packets sent that were declared lost; it may decrease when a lost packet arrives. */
+  packetsLost?: number;
+}
+
 export interface ConnectOptions {
   /**
    * Transports to use, in order of preference. The default, `["webtransport", "websocket"]`,
@@ -781,6 +816,13 @@ export class Channel implements Transport {
   readonly state: ChannelState;
   /** The transport of the current or last session; undefined before the first. */
   readonly transport: TransportKind | undefined;
+  /**
+   * Reads a snapshot of the stats of the current session's connection: its round-trip time and
+   * loss, as the client sees them (see `ConnectionStats`). Resolves with undefined while the
+   * channel is not ready. It never rejects: a browser whose `getStats()` fails reports only the
+   * transport.
+   */
+  connectionStats(): Promise<ConnectionStats | undefined>;
   /**
    * The compression settings from the connect options; undefined until a promise of them resolves,
    * and if it rejects.

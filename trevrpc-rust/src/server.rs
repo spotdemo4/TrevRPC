@@ -649,14 +649,7 @@ impl RequestContext {
     /// reports only its [`RequestContext::transport`].
     #[must_use]
     pub fn connection_stats(&self) -> ConnectionStats {
-        let mut stats = ConnectionStats {
-            transport: self.transport,
-            ..ConnectionStats::default()
-        };
-        if let Some(source) = &self.stats {
-            source.read(&mut stats);
-        }
-        stats
+        ConnectionStats::read(self.transport, self.stats.as_ref())
     }
 
     /// Returns the priority the client gave the call, or `None` when its request carries none.

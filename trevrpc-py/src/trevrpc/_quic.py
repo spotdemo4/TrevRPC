@@ -46,6 +46,7 @@ from aioquic.quic.recovery import QuicPacketPacer
 
 from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
+from ._connection_stats import ConnectionStats, quic_stats
 from ._datagram import MAX_DATAGRAM_FRAME_SIZE, SEND_QUEUE, DatagramReceiver
 from ._frames import MAX_FRAME_HEADER_SIZE
 from ._message_flow import MessageStreamIntake
@@ -700,6 +701,10 @@ class QuicTransport:
     @property
     def is_open(self) -> bool:
         return self.error is None
+
+    def connection_stats(self) -> ConnectionStats:
+        """A snapshot of the connection's stats, as the client sees them."""
+        return quic_stats(self._quic)
 
     def close(self) -> None:
         """Closes the connection; its calls fail with `CANCELLED`."""

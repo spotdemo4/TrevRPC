@@ -21,8 +21,8 @@ use crate::sync::MutexExt as _;
 use bytes::Bytes;
 
 use crate::{
-    BoxStream, Error, Metadata, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status,
-    TransportKind,
+    BoxStream, ConnectionStats, Error, Metadata, ResponseEnvelope, ResponseFrame, Result,
+    RpcRequest, Status, TransportKind,
 };
 
 const EVENT_CAPACITY: usize = 32;
@@ -616,6 +616,24 @@ impl Channel {
     #[must_use]
     pub fn transport(&self) -> Option<TransportKind> {
         self.snapshot().ok().map(|transport| transport.kind())
+    }
+
+    /// Returns a snapshot of the stats of the current connection, read when it is called: its
+    /// round-trip time, congestion window and loss, as the client sees them; see
+    /// [`ConnectionStats`]. Like
+    /// [`RequestContext::connection_stats`](crate::server::RequestContext::connection_stats), it
+    /// reads a few counters, or makes one `getsockopt` call over `QMux`, so it is cheap enough to
+    /// call for every message.
+    ///
+    /// Over QUIC it reads the generation's own connection. With
+    /// [`ChannelConfig::with_max_quic_connections`] above 1, calls may also run on the others of
+    /// [`Self::quic_connections`], whose [`quinn::Connection::stats`] tell about each. While the
+    /// channel is not ready, every field, the transport included, is `None`.
+    #[must_use]
+    pub fn connection_stats(&self) -> ConnectionStats {
+        self.snapshot()
+            .map(|transport| transport.connection_stats())
+            .unwrap_or_default()
     }
 
     /// Returns the current generation's QUIC connection, or `None` while not ready or when the

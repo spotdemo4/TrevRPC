@@ -1563,6 +1563,40 @@ class Http3RpcTransportTest {
         }
 
     @Test
+    fun `the channel's connection stats carry only the protocol of its latest response`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            assertNull(transport.connectionStats())
+            val call = async { Client(transport, coroutineContext).unary("/svc/m", "x", strings, strings) }
+            runCurrent()
+            fake.ready()
+            runCurrent()
+            fake.completeWrite()
+            fake.headers(validHeaders(protocol = HttpProtocol.HTTP3))
+            fake.deliverRead(messageFrame("r".encodeToByteArray()) + statusFrame(Status.ok()), endOfStream = true)
+            runCurrent()
+            assertEquals("r", call.await())
+
+            val stats = requireNotNull(transport.connectionStats())
+            assertEquals(HttpProtocol.HTTP3, stats.transport)
+            // Cronet has no per-connection stats.
+            assertNull(stats.smoothedRtt)
+            assertNull(stats.minRtt)
+            assertNull(stats.congestionWindow)
+            assertNull(stats.bytesSent)
+            assertNull(stats.packetsLost)
+            assertEquals("ConnectionStats(transport=HTTP3)", stats.toString())
+
+            // The finished call cancels its native stream, which Cronet confirms before close returns.
+            assertTrue(fake.awaitCancel())
+            fake.cancelCallback()
+            runCurrent()
+            transport.close()
+            assertNull(transport.connectionStats())
+        }
+
+    @Test
     fun `server-streaming, client-streaming and bidirectional calls report their protocol`() =
         runTest {
             for (negotiated in HttpProtocol.entries) {

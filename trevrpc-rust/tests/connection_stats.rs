@@ -1,6 +1,6 @@
 //! The stats of the connection a call runs on, which handlers read from the call's context on
 //! every serving path: native QUIC, `QMux` over TLS, HTTP/3, HTTP/2, `WebTransport` and `QMux`
-//! over `WebSocket`.
+//! over `WebSocket`; and those of a channel's current connection, over QUIC and `QMux`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How big a reply the handler sends when asked to, so that the next call on the connection sees
-/// the bytes sent grow.
+/// the bytes sent grow, and how big a request the channel tests send.
 const BIG_REPLY: u64 = 64 << 10;
 
 /// The name that asks for a big reply.
@@ -106,19 +106,30 @@ fn ensure_stats(recorded: &[ConnectionStats], transport: TransportKind) -> TestR
     let [first, second] = recorded else {
         return Err(format!("recorded {} calls' stats, want 2", recorded.len()).into());
     };
+    ensure_growth(first, second, transport)
+}
+
+/// Checks two snapshots of the stats of one loopback connection over `transport`, between which
+/// [`BIG_REPLY`] bytes went out: that they have the fields the transport reports, and that the
+/// bytes and packets sent grew.
+fn ensure_growth(
+    first: &ConnectionStats,
+    second: &ConnectionStats,
+    transport: TransportKind,
+) -> TestResult {
     for stats in [first, second] {
         ensure_fields(stats, transport)?;
     }
     if let (Some(before), Some(after)) = (first.bytes_sent, second.bytes_sent) {
         ensure!(
             after.saturating_sub(before) >= BIG_REPLY,
-            "bytes sent went from {before} to {after} across a {BIG_REPLY}-byte reply"
+            "bytes sent went from {before} to {after} across {BIG_REPLY} bytes"
         );
     }
     if let (Some(before), Some(after)) = (first.packets_sent, second.packets_sent) {
         ensure!(
             after > before,
-            "packets sent went from {before} to {after} across a reply"
+            "packets sent went from {before} to {after} across {BIG_REPLY} bytes"
         );
     }
     Ok(())
@@ -255,6 +266,52 @@ async fn qmux_over_websocket_calls_read_the_stats_of_their_connection() -> TestR
     }
     ensure_stats(&recorder.take(), TransportKind::WebSocket)?;
     session.close(0, "done");
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn channels_read_the_stats_of_their_connection() -> TestResult {
+    let (server, _recorder) = spawn_server().await?;
+    for (policy, transport) in [
+        (TransportPolicy::QuicOnly, TransportKind::Quic),
+        (TransportPolicy::TcpOnly, TransportKind::Qmux),
+    ] {
+        let channel = channel(
+            &server,
+            server.udp,
+            ChannelConfig::new().with_transport_policy(policy),
+        )
+        .await?;
+        let first = channel.connection_stats();
+        // The server replies once it has the whole request, so the channel has sent it by the
+        // time the call returns.
+        let name = "x".repeat(usize::try_from(BIG_REPLY)?);
+        within!(
+            TEST_TIMEOUT,
+            greeter::GreeterClient::new(channel.clone()).say_hello(&greeter::HelloRequest { name })
+        )??;
+        let second = channel.connection_stats();
+        ensure_growth(&first, &second, transport)?;
+
+        channel.close();
+        ensure_eq!(channel.connection_stats(), ConnectionStats::default());
+    }
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn qmux_transports_read_the_stats_of_their_connection() -> TestResult {
+    let (server, _recorder) = spawn_server().await?;
+    let transport = within!(
+        TEST_TIMEOUT,
+        QmuxTransport::connect(
+            server.tcp,
+            "localhost",
+            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
+        ),
+    )??;
+    ensure_fields(&transport.connection_stats(), TransportKind::Qmux)?;
+    transport.close();
     server.stop(TEST_TIMEOUT).await
 }
 

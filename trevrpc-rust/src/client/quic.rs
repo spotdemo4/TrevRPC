@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
+use crate::connection_stats::StatsSource;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
-use crate::{BoxStream, ResponseEnvelope, ResponseFrame, Result, RpcRequest};
+use crate::{
+    BoxStream, ConnectionStats, ResponseEnvelope, ResponseFrame, Result, RpcRequest, TransportKind,
+};
 
 use bytes::Bytes;
 
@@ -74,6 +77,21 @@ impl QuicTransport {
     pub const fn max_frame_size(&self) -> usize {
         self.0.max_frame_size
     }
+
+    /// Returns a snapshot of the stats of the connection, as the client sees them; see
+    /// [`ConnectionStats`]. quinn has no latest RTT sample or RTT variation.
+    #[must_use]
+    pub fn connection_stats(&self) -> ConnectionStats {
+        quic_connection_stats(&self.0.connection)
+    }
+}
+
+/// Reads a snapshot of the stats of a client's QUIC connection.
+pub(crate) fn quic_connection_stats(connection: &quinn::Connection) -> ConnectionStats {
+    ConnectionStats::read(
+        Some(TransportKind::Quic),
+        Some(&StatsSource::Quic(connection.clone())),
+    )
 }
 
 #[crate::async_trait]

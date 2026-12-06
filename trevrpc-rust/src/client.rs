@@ -39,7 +39,7 @@ mod request_check;
 mod resolve;
 mod upload;
 
-pub use crate::TransportKind;
+pub use crate::{ConnectionStats, TransportKind};
 pub use builder::ChannelBuilder;
 pub use call::{Call, bidirectional_streaming, client_streaming, server_streaming, unary};
 pub use channel::{

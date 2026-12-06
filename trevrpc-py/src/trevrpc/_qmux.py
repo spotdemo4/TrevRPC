@@ -30,6 +30,7 @@ from typing import Literal
 
 from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
+from ._connection_stats import ConnectionStats, tcp_stats
 from ._frames import MAX_FRAME_HEADER_SIZE
 from ._status import Code, TrevRpcError
 from ._stream import CANCEL_CODE, Stream
@@ -641,6 +642,11 @@ class QMuxSession:
     @property
     def is_open(self) -> bool:
         return self.error is None
+
+    def connection_stats(self) -> ConnectionStats:
+        """A snapshot of the stats of the TCP connection under the session's TLS, as this end
+        sees them."""
+        return tcp_stats(self._writer.get_extra_info("socket"))
 
     # Datagrams and message streams: QMux has neither, so every message stays on the stream.
 

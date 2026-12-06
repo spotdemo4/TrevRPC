@@ -21,6 +21,7 @@ from ._call import (
 )
 from ._channel import Channel, ChannelOptions, Transport, TransportPolicy, connect
 from ._compression import Compression, Dictionary
+from ._connection_stats import ConnectionStats
 from ._frames import DEFAULT_MAX_FRAME_SIZE
 from ._metadata import Metadata, MetadataInput
 from ._method import Delivery, Method, MethodCompression, MethodKind, Priority
@@ -40,6 +41,7 @@ __all__ = [
     "ClientStreamingCall",
     "Code",
     "Compression",
+    "ConnectionStats",
     "Delivery",
     "Dictionary",
     "MessageValidator",

@@ -18,6 +18,7 @@ import kotlinx.coroutines.withTimeout
 import zip.trev.trevrpc.Compression
 import zip.trev.trevrpc.ConnectionMetadata
 import zip.trev.trevrpc.ConnectionMetadataSource
+import zip.trev.trevrpc.ConnectionStats
 import zip.trev.trevrpc.DEFAULT_MAX_FRAME_SIZE
 import zip.trev.trevrpc.DEFAULT_STREAM_COMPRESSION_MEMORY
 import zip.trev.trevrpc.FrameDecoder
@@ -180,6 +181,11 @@ internal class Http3RpcTransport(
     @Volatile
     override var protocol: HttpProtocol? = null
         private set
+
+    override fun connectionStats(): ConnectionStats? {
+        if (synchronized(closeLock) { closeResult } != null) return null
+        return protocol?.let(::ConnectionStats)
+    }
 
     override val compression: Compression?
         get() = options.compression

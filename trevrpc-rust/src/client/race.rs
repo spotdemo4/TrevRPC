@@ -16,7 +16,8 @@ use crate::sync::MutexExt as _;
 use bytes::Bytes;
 
 use crate::{
-    BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status, TransportKind,
+    BoxStream, ConnectionStats, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status,
+    TransportKind,
 };
 
 pub const DEFAULT_FALLBACK_DELAY: Duration = Duration::from_millis(300);
@@ -49,6 +50,15 @@ impl GenerationTransport {
         match self {
             Self::Quic(_) => TransportKind::Quic,
             Self::Qmux(_) => TransportKind::Qmux,
+        }
+    }
+
+    /// Reads a snapshot of the stats of the generation's connection: over QUIC, of the
+    /// generation's own connection, the first of its pool.
+    pub(crate) fn connection_stats(&self) -> ConnectionStats {
+        match self {
+            Self::Quic(pool) => super::quic::quic_connection_stats(pool.primary()),
+            Self::Qmux(transport) => transport.connection_stats(),
         }
     }
 
