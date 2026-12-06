@@ -47,7 +47,9 @@ fallback of the server that serves the web app.
 
 -export_type([certificate/0, options/0]).
 
-%% The certificate records, whose fields public_key leaves untyped.
+%% The certificate records, whose fields public_key leaves untyped, which
+%% warn_untyped_record would fail the build over.
+% elp:ignore W0054 (no_nowarn_suppressions)
 -compile(nowarn_untyped_record).
 -include_lib("public_key/include/public_key.hrl").
 

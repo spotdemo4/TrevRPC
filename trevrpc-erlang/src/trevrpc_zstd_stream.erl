@@ -188,7 +188,7 @@ encode(Encoder, Message) ->
                         case Start of
                             true ->
                                 <<Magic:4/binary, Rest/binary>> = Chunk,
-                                Magic = ?FRAME_MAGIC,
+                                ?FRAME_MAGIC = Magic,
                                 Rest;
                             false ->
                                 Chunk

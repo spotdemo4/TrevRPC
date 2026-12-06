@@ -51,6 +51,9 @@ underscore).
 """.
 -spec atom(binary()) -> iodata().
 atom(Name) ->
+    %% The plugin is a short-lived escript, and every name it makes an atom of
+    %% becomes source anyway.
+    % elp:ignore W0023 (atoms_exhaustion)
     io_lib:write_atom(binary_to_atom(Name, utf8)).
 
 -doc """

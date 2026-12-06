@@ -69,7 +69,7 @@ QUIC packets are TRANSPORT_PARAMETER_ERRORs.
 -define(OFF, 16#04).
 
 -define(DEFAULT_MAX_RECORD_SIZE, 16382).
--define(MAX_STREAMS, 1 bsl 60).
+-define(MAX_STREAMS, (1 bsl 60)).
 
 -type frame() ::
     {stream, non_neg_integer(), non_neg_integer(), binary(), boolean()}

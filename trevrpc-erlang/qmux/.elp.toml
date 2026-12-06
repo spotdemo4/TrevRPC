@@ -1,0 +1,3 @@
+# Makes this package an ELP project of its own, as its check lints it, rather
+# than part of the runtime's rebar3 project above. ELP reads the rest from
+# rebar.config.

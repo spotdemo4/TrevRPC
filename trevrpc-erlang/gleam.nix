@@ -26,6 +26,7 @@ mkGleamPackage (finalAttrs: {
           ./checks.nix
           ./default.nix
           ./deps.nix
+          ./elp-lint.nix
           ./gleam.nix
           # The hex tarball check and its watchdog, which this build does not use.
           ./hex-tarball.nix

@@ -32,7 +32,9 @@ with the same base name cannot be generated together.
 """.
 -spec defs(binary()) -> {ok, defs()} | {error, binary()}.
 defs(FileSet) ->
-    %% Version 2 represents proto3 optional fields.
+    %% Version 2 represents proto3 optional fields. gpb builds gpb_parse_descr
+    %% from descr_src, which ELP does not look in.
+    % elp:ignore W0017 (undefined_function)
     case gpb_parse_descr:defs_from_descriptors(FileSet, [use_packages, {proto_defs_version, 2}]) of
         {ok, Defs} ->
             Names = [unicode:characters_to_binary(Name) || {file, {_, Name}} <- Defs],
@@ -47,6 +49,7 @@ defs(FileSet) ->
                     >>}
             end;
         {error, Reason} ->
+            % elp:ignore W0017 (undefined_function)
             {error, iolist_to_binary(gpb_parse_descr:format_error(Reason))}
     end.
 
@@ -94,6 +97,8 @@ generate(File, Module, Defs, Format) ->
             {records, Names} -> rename(Kept, Names);
             _ -> Kept
         end,
+    %% gpb takes the module as an atom; the plugin is a short-lived escript.
+    % elp:ignore W0023 (atoms_exhaustion)
     Result = gpb_compile:proto_defs(binary_to_atom(Module, utf8), Named, Opts),
     Files = written(Ref, []),
     case Result of
@@ -213,8 +218,8 @@ needed([Name | Rest], Types, Seen) when is_map_key(Name, Seen) ->
     needed(Rest, Types, Seen);
 needed([Name | Rest], Types, Seen) ->
     Used =
-        case maps:find(Name, Types) of
-            {ok, Fields} when is_list(Fields) -> refs(Fields);
+        case Types of
+            #{Name := Fields} when is_list(Fields) -> refs(Fields);
             _ -> []
         end,
     needed(Used ++ Rest, Types, Seen#{Name => true}).

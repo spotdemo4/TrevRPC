@@ -135,7 +135,6 @@
 }).
 
 -define(PROTOCOL, <<"trevrpc-1">>).
--define(CANCELLED, 1).
 %% How long a write the session refused waits before it is tried again.
 -define(RETRY_INTERVAL, 5).
 %% How long, and how many bytes, a stopped stream is read before

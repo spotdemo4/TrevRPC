@@ -62,6 +62,7 @@ Not supported: 0-RTT, and the RESET_STREAM_AT extension (draft-02 §9.2). Neithe
 rebar3 eunit      # the shared golden vectors in ../../testdata, and sessions against a hand-written peer over TLS and TCP
 rebar3 xref
 rebar3 dialyzer
+elp lint --no-connect --severity warning --path src   # and --path test; the Nix check fails on any diagnostic it prints
 ```
 
-`nix build .#trevrpc-erlang-qmux` runs all three, and the `trevrpc-erlang-qmux-lint` check runs erlfmt. `trevrpc` depends on this package through `_checkouts/qmux` (rebar3) and a path dependency (Gleam); when this package is released with `trevrpc`, flake-release publishes it to Hex first with rebar3, and otherwise `trevrpc` requires the version it is already released at; either way the path dependency becomes a Hex requirement.
+`nix build .#trevrpc-erlang-qmux` runs them all, and the `trevrpc-erlang-qmux-lint` check runs erlfmt. `trevrpc` depends on this package through `_checkouts/qmux` (rebar3) and a path dependency (Gleam); when this package is released with `trevrpc`, flake-release publishes it to Hex first with rebar3, and otherwise `trevrpc` requires the version it is already released at; either way the path dependency becomes a Hex requirement.

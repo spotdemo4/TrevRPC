@@ -9,6 +9,7 @@
 let
   inherit (beamMinimal29Packages) erlang rebar3;
   lock = callPackage ../deps.nix { } ./rebar.lock;
+  elpLint = callPackage ../elp-lint.nix { };
   # protoc-gen-trevrpc-erlang, which this builds on: its modules, the test helpers and protos
   # the tests share, and its rebar.config, with which rebar3 compiles it.
   erlangPlugin = ../protoc-gen-trevrpc-erlang;
@@ -71,6 +72,7 @@ stdenv.mkDerivation (final: {
     rebar3 eunit
     rebar3 xref
     rebar3 dialyzer
+    ${lib.getExe elpLint} src test
     runHook postCheck
   '';
 

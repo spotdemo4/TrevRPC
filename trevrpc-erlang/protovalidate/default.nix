@@ -15,6 +15,7 @@ let
   inherit (beamMinimal29Packages) buildRebar3;
   # The package's Hex dependencies and the runtime's, which its lock holds one level deeper.
   lock = callPackage ../deps.nix { } ./rebar.lock;
+  elpLint = callPackage ../elp-lint.nix { };
   # Shell commands that put every dependency in _checkouts: the locked Hex packages, the runtime
   # and qmux.
   checkouts = ''
@@ -61,6 +62,7 @@ in
     rebar3 eunit
     rebar3 xref
     rebar3 dialyzer
+    ${lib.getExe elpLint} src test
     runHook postCheck
   '';
 

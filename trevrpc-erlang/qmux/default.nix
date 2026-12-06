@@ -2,11 +2,13 @@
 # lock; its tests read the shared QMux golden vectors.
 {
   lib,
+  callPackage,
   beamMinimal29Packages,
   qmuxGolden,
 }:
 let
   inherit (beamMinimal29Packages) buildRebar3;
+  elpLint = callPackage ../elp-lint.nix { };
 in
 buildRebar3 (final: {
   name = "qmux";
@@ -34,6 +36,7 @@ buildRebar3 (final: {
     rebar3 eunit
     rebar3 xref
     rebar3 dialyzer
+    ${lib.getExe elpLint} src test
     runHook postCheck
   '';
 

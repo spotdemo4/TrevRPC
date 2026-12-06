@@ -12,7 +12,9 @@
 
 -export_type([key/0, certificate/0]).
 
-%% The certificate records, whose fields public_key leaves untyped.
+%% The certificate records, whose fields public_key leaves untyped, which
+%% warn_untyped_record would fail the build over.
+% elp:ignore W0054 (no_nowarn_suppressions)
 -compile(nowarn_untyped_record).
 -include_lib("public_key/include/public_key.hrl").
 
@@ -29,7 +31,7 @@
 -define(EXTENSION_REQUEST, {1, 2, 840, 113549, 1, 9, 14}).
 %% The challenge certificate's validity: the certificate authority checks it
 %% within moments of the request.
--define(CHALLENGE_LIFETIME, 7 * 86400).
+-define(CHALLENGE_LIFETIME, (7 * 86400)).
 %% Seconds between 0000-01-01 and the Unix epoch, which calendar counts in.
 -define(UNIX_EPOCH, 62167219200).
 

@@ -95,6 +95,7 @@ with [rebar3](https://rebar3.org/) and [erlfmt](https://github.com/WhatsApp/erlf
 rebar3 eunit
 rebar3 xref
 rebar3 dialyzer
+elp lint --no-connect --severity warning --path src   # and --path test; the Nix check fails on any diagnostic it prints
 erlfmt --check rebar.config src/*.erl src/*.app.src test/*.erl
 ```
 

@@ -812,6 +812,8 @@ start_quic(Port, Opts) ->
     start_quic(1, Port, Opts).
 
 start_quic(N, Port, Opts) ->
+    %% Bounded by the servers ever running at once, as above.
+    % elp:ignore W0023 (atoms_exhaustion)
     Name = list_to_atom("trevrpc_server_" ++ integer_to_list(N)),
     %% The registry forgets a listener once it has seen it exit, so a name
     %% it no longer holds is free to take. Taken names are skipped here,

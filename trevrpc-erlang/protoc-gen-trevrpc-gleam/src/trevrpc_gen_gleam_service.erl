@@ -81,7 +81,7 @@ label(#{name := Name}) -> trevrpc_gen_gleam:label(Name).
 %% The modules of the methods' messages, and the Gleam binding's.
 imports(Methods, #{modules := Modules, owners := Owners}) ->
     Keys = lists:usort([
-        maps:get(binary_to_atom(Type), Owners)
+        maps:get(binary_to_existing_atom(Type), Owners)
      || #{input := Input, output := Output} <- Methods, Type <- [Input, Output]
     ]),
     Messages = [
@@ -113,7 +113,7 @@ imports(Methods, #{modules := Modules, owners := Owners}) ->
 %% A message's type, and the names of its encoder and decoder, qualified
 %% with its module's alias.
 message(Type, #{modules := Modules, owners := Owners} = Context) ->
-    Name = binary_to_atom(Type),
+    Name = binary_to_existing_atom(Type),
     Alias = trevrpc_gen_gleam:alias(maps:get(Name, Owners), Modules),
     Gleam = trevrpc_gen_gleam:type_name_of(Name, Context),
     Snake = trevrpc_gen_gleam:gleam_snake(Gleam),

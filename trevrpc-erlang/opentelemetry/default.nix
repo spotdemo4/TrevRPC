@@ -3,10 +3,13 @@
 # dependencies, from the source beside it. Its tests read spans and metrics back from the SDKs.
 {
   lib,
+  callPackage,
   beamMinimal29Packages,
   mkGleamPackage,
 }:
-
+let
+  elpLint = callPackage ../elp-lint.nix { };
+in
 mkGleamPackage (finalAttrs: {
   pname = "trevrpc-erlang-otel";
   version = "0.1.1";
@@ -45,6 +48,7 @@ mkGleamPackage (finalAttrs: {
       || [ $? -eq 2 ]
     dialyzer --plt "$TMPDIR/plt" -Werror_handling -Wmissing_return -Wunmatched_returns \
       $erlang/trevrpc_opentelemetry/ebin/trevrpc_opentelemetry{,_gleam_ffi}.beam
+    ${lib.getExe elpLint} src test
   '';
 
   meta = {

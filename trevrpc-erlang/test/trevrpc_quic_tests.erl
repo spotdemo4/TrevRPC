@@ -4,7 +4,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--define(MAX_FRAME, 1 bsl 22).
+-define(MAX_FRAME, (1 bsl 22)).
 
 %% Both ends of a connection get the options, which this checks reach them:
 %%

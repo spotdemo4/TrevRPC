@@ -1,0 +1,5 @@
+# ELP's view of this package, which Gleam builds without a rebar.config: its
+# Erlang modules and their tests, which need only OTP. It also makes this the
+# project root, rather than the runtime's rebar.config above.
+[build_info]
+apps = [{ name = "autocert", dir = ".", src_dirs = ["src"], extra_src_dirs = ["test"] }]

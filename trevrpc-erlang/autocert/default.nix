@@ -3,11 +3,14 @@
 # and tests it, as gleam publish builds it; its tests get a certificate from Pebble.
 {
   lib,
+  callPackage,
   beamMinimal29Packages,
   mkGleamPackage,
   pebble,
 }:
-
+let
+  elpLint = callPackage ../elp-lint.nix { };
+in
 mkGleamPackage (finalAttrs: {
   pname = "autocert";
   version = "0.1.1";
@@ -40,6 +43,7 @@ mkGleamPackage (finalAttrs: {
       --apps erts kernel stdlib crypto public_key ssl inets asn1 || [ $? -eq 2 ]
     dialyzer --plt "$TMPDIR/plt" -Werror_handling -Wmissing_return -Wunmatched_returns \
       $ebin/autocert{,_acme,_x509,_cache,_gleam_ffi}.beam
+    ${lib.getExe elpLint} src test
   '';
 
   meta = {

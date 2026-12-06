@@ -12,6 +12,7 @@ let
   inherit (beamMinimal29Packages) buildRebar3 erlang;
   # The Hex dependencies of the runtime and of trevrpc_protovalidate, which rebar.lock holds.
   lock = callPackage ../deps.nix { } ./rebar.lock;
+  elpLint = callPackage ../elp-lint.nix { };
 
   app = buildRebar3 {
     name = "trevrpc_interop";
@@ -47,6 +48,7 @@ let
       rebar3 xref
       rebar3 dialyzer
       rebar3 eunit
+      ${lib.getExe elpLint} src test
       runHook postCheck
     '';
   };

@@ -53,6 +53,7 @@ rebar3 and Gleam both build and test the package, as they do `trevrpc`, with `tr
 rebar3 eunit      # the checks the validator binds to request types, and a server and channel on loopback
 rebar3 xref
 rebar3 dialyzer
+elp lint --no-connect --severity warning --path src   # and --path test; the Nix check fails on any diagnostic it prints
 gleam test        # the Gleam binding
 ```
 
