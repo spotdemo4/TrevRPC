@@ -1,4 +1,4 @@
-%% @private The order a session's streams send in: by priority, with the
+%% The order a session's streams send in: by priority, with the
 %% meaning of RFC 9218's urgency and incremental parameters, as quic-go
 %% schedules QUIC streams.
 %%
@@ -14,6 +14,7 @@
 %% send, for lack of data or credit, leaves the queue, and the session
 %% queues it again once it can.
 -module(qmux_sched).
+-moduledoc false.
 
 -export([new/0, is_empty/1, push/2, set_priority/4, priority/2, forget/2, take/4]).
 
@@ -37,9 +38,9 @@
 
 -opaque t() :: #sched{}.
 
-%% What a stream's turn did: `no_room' when the record is full, which ends
-%% the record with the stream still queued; `more' when it sent and has more
-%% to send, and stays queued; `done' when it leaves the queue, having sent
+%% What a stream's turn did: `no_room` when the record is full, which ends
+%% the record with the stream still queued; `more` when it sent and has more
+%% to send, and stays queued; `done` when it leaves the queue, having sent
 %% all it may.
 -type result() :: no_room | more | done.
 
@@ -47,21 +48,23 @@
 new() ->
     #sched{}.
 
-%% @doc Whether no stream is queued.
+-doc "Whether no stream is queued.".
 -spec is_empty(t()) -> boolean().
 is_empty(#sched{queued = Queued}) ->
     map_size(Queued) =:= 0.
 
-%% @doc Queues stream `Id' by its priority, unless it is queued.
+-doc "Queues stream `Id` by its priority, unless it is queued.".
 -spec push(non_neg_integer(), t()) -> t().
 push(Id, #sched{queued = Queued} = Sched) when is_map_key(Id, Queued) ->
     Sched;
 push(Id, #sched{levels = Levels, queued = Queued} = Sched) ->
     Sched#sched{levels = insert(Id, entry(Id, Sched), Levels), queued = Queued#{Id => true}}.
 
-%% @doc Sets the priority of stream `Id', for the data it has not sent. A
-%% queued stream moves to its new place; a stream given a non-incremental
-%% priority goes after the other non-incremental streams of its urgency.
+-doc """
+Sets the priority of stream `Id`, for the data it has not sent. A
+queued stream moves to its new place; a stream given a non-incremental
+priority goes after the other non-incremental streams of its urgency.
+""".
 -spec set_priority(non_neg_integer(), 0..7, boolean(), t()) -> t().
 set_priority(Id, Urgency, Incremental, Sched) ->
     case entry(Id, Sched) of
@@ -88,13 +91,13 @@ set_priority(Id, Urgency, Incremental, Sched) ->
             Sched#sched{levels = Levels, priorities = Priorities, order = Order}
     end.
 
-%% @doc The priority of stream `Id', as `{Urgency, Incremental}'.
+-doc "The priority of stream `Id`, as `{Urgency, Incremental}`.".
 -spec priority(non_neg_integer(), t()) -> {0..7, boolean()}.
 priority(Id, Sched) ->
     {Urgency, Incremental, _} = entry(Id, Sched),
     {Urgency, Incremental}.
 
-%% @doc Forgets stream `Id', which is gone.
+-doc "Forgets stream `Id`, which is gone.".
 -spec forget(non_neg_integer(), t()) -> t().
 forget(Id, #sched{queued = Queued, priorities = Priorities} = Sched) ->
     Levels =
@@ -106,10 +109,12 @@ forget(Id, #sched{queued = Queued, priorities = Priorities} = Sched) ->
         levels = Levels, queued = maps:remove(Id, Queued), priorities = maps:remove(Id, Priorities)
     }.
 
-%% @doc Gives the queued streams their turns, by priority, until one finds
-%% the record full or none may send more: `Send(Id, Quantum, Acc)' sends
-%% up to `Quantum' bytes of stream `Id', or as much as it may for
-%% `infinity', and returns its {@link result()}.
+-doc """
+Gives the queued streams their turns, by priority, until one finds
+the record full or none may send more: `Send(Id, Quantum, Acc)` sends
+up to `Quantum` bytes of stream `Id`, or as much as it may for
+`infinity`, and returns its `t:result/0`.
+""".
 -spec take(
     t(),
     pos_integer(),

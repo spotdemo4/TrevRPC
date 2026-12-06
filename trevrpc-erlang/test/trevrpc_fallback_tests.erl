@@ -610,7 +610,7 @@ shutdown_h1_test(#{credentials := Credentials} = Env) ->
 
 %% erlang_h1's writes wait as long as the socket does: a client that stops
 %% reading holds the handler's write until the kernel drops the connection
-%% after `tcp_user_timeout' (TCP_USER_TIMEOUT, which only Linux has). The
+%% after `tcp_user_timeout` (TCP_USER_TIMEOUT, which only Linux has). The
 %% write then fails, unless the connection's process, seeing the socket
 %% close between two writes, kills the handler first.
 stalled_reader_test(#{credentials := Credentials}) ->
@@ -640,7 +640,7 @@ stalled_reader(Credentials) ->
         Start = erlang:monotonic_time(millisecond),
         %% Under 5 s, so that a call timeout of that length would fail the
         %% test: the drop takes about 0.9 s. A call that timed out would
-        %% fail the write with `{error, closed}' too (trevrpc_transport's
+        %% fail the write with `{error, closed}` too (trevrpc_transport's
         %% ?SAFE), so the reason cannot tell them apart.
         receive
             {flood_failed, Handler, _} -> ok;
@@ -735,12 +735,12 @@ request(Method, Path, Extra, Query) ->
 connect(#{version := h3, port := Port}) -> trevrpc_test_http:connect(h3, Port);
 connect(#{version := Version, tcp_port := Port}) -> trevrpc_test_http:connect(Version, Port).
 
-%% A client like connect/1 that sends `ServerName' as the TLS server name.
+%% A client like connect/1 that sends `ServerName` as the TLS server name.
 connect(#{version := h3, port := Port}, ServerName) ->
     trevrpc_test_http:connect(h3, Port, ServerName);
 connect(#{version := Version, tcp_port := Port}, ServerName) ->
     trevrpc_test_http:connect(Version, Port, ServerName).
 
-%% `Request' for `Authority'.
+%% `Request` for `Authority`.
 for(Authority, Request) ->
     lists:keystore(<<":authority">>, 1, Request, {<<":authority">>, Authority}).

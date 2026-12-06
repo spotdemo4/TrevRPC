@@ -138,7 +138,7 @@ wait_for_certificate(_Manager, _Timeout) ->
 %%% Pebble
 
 %% Runs Pebble and its mock DNS server, Pebble validating TLS-ALPN-01
-%% challenges on `ValidationPort' of 127.0.0.1, and returns its directory
+%% challenges on `ValidationPort` of 127.0.0.1, and returns its directory
 %% URL, the ssl options that trust it, and the roots of what it issues.
 start_pebble(Dir, ValidationPort) ->
     Dns = free_port(udp),

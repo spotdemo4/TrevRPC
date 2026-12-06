@@ -1,18 +1,18 @@
-%% @private The message streams of one call's flow, as the process that reads
+%% The message streams of one call's flow, as the process that reads
 %% the call reads them: the receivers of the streams being read, the streams
 %% waiting their turn, and the messages read and not taken yet.
 %%
-%% {@link trevrpc_message_streams} routes a stream's bytes to the call as they
-%% come off the connection, and {@link trevrpc_stream} hands them here as it
+%% `m:trevrpc_message_streams` routes a stream's bytes to the call as they
+%% come off the connection, and `m:trevrpc_stream` hands them here as it
 %% takes its events. At most 16 streams are read at a time, as many as a
 %% sender has open per direction: fewer could stall a connection, since the
 %% streams that are not read hold the connection's flow control credit. The
 %% bytes of the others wait unread, with their credit, until a stream ends and
 %% leaves room, so the call's receive queue bounds how many messages are read
-%% ahead and nothing is dropped: only {@link take/2} ends a stream, and only
+%% ahead and nothing is dropped: only `take/2` ends a stream, and only
 %% when the call takes its message does the next stream start.
 %%
-%% Each stream goes through a {@link trevrpc_message_stream} receiver, which
+%% Each stream goes through a `m:trevrpc_message_stream` receiver, which
 %% checks its frames against the call's limits: the frame size, and a budget
 %% for its bytes, what is left of the call's cumulative limit. The bytes a
 %% stream was charged are returned with its message, for the call to deduct
@@ -20,9 +20,10 @@
 %%
 %% Every byte read is returned to the connection as credit at once. A
 %% stream the call stops reading (its direction ended, the call ended, a
-%% limit broke) is stopped with `STOP_SENDING' code 1 and ignored from then
+%% limit broke) is stopped with `STOP_SENDING` code 1 and ignored from then
 %% on, and so is any that arrives after.
 -module(trevrpc_message_stream_reader).
+-moduledoc false.
 
 -export([new/2, event/3, take/2, stop/1, counted/1]).
 
@@ -63,20 +64,24 @@
 
 -opaque reader() :: #reader{}.
 
-%% @doc A reader of the message streams of a call on `Transport', whose
-%% frames may be up to `MaxFrameSize' bytes.
+-doc """
+A reader of the message streams of a call on `Transport`, whose
+frames may be up to `MaxFrameSize` bytes.
+""".
 -spec new(trevrpc_transport:t(), non_neg_integer()) -> reader().
 new(Transport, MaxFrameSize) ->
     #reader{transport = Transport, max_frame = MaxFrameSize}.
 
-%% @doc How many streams were read to FIN.
+-doc "How many streams were read to FIN.".
 -spec counted(reader()) -> non_neg_integer().
 counted(#reader{counted = Counted}) -> Counted.
 
-%% @doc Takes an event the router sent: the bytes of a stream, or its reset.
-%% `Budget' is what is left of the call's cumulative byte limit, for the
-%% receiver of a stream that starts. A failure ends the call: the stream is
-%% stopped, and the reader must read no more.
+-doc """
+Takes an event the router sent: the bytes of a stream, or its reset.
+`Budget` is what is left of the call's cumulative byte limit, for the
+receiver of a stream that starts. A failure ends the call: the stream is
+stopped, and the reader must read no more.
+""".
 -spec event(event(), non_neg_integer() | infinity, reader()) ->
     {ok, reader()} | {error, failure(), reader()}.
 event({data, Id, Bin, Fin}, _Budget, #reader{done = true} = Reader) ->
@@ -132,7 +137,7 @@ read_all(Id, [{Bin, Fin} | Rest], Receiver, Reader) ->
             Error
     end.
 
-%% Reads `Bin' of stream `Id', whose receiver is `Receiver'.
+%% Reads `Bin` of stream `Id`, whose receiver is `Receiver`.
 read(Id, Bin, Fin, Receiver, #reader{active = Active, transport = Transport} = Reader) ->
     case trevrpc_message_stream:feed(Bin, Receiver) of
         {more, Next} ->
@@ -211,9 +216,11 @@ pump(Budget, #reader{done = false, active = Active, waiting = Waiting, ready = R
 pump(_Budget, Reader) ->
     {ok, Reader}.
 
-%% @doc Stops reading: the streams being read and those that wait are
-%% stopped, and so is every stream that arrives from now on. The messages
-%% already read stay for {@link take/2}.
+-doc """
+Stops reading: the streams being read and those that wait are
+stopped, and so is every stream that arrives from now on. The messages
+already read stay for `take/2`.
+""".
 -spec stop(reader()) -> reader().
 stop(#reader{done = true} = Reader) ->
     Reader;
@@ -237,7 +244,7 @@ stop(#reader{active = Active, held = Held, stopped = Stopped, transport = Transp
         done = true
     }.
 
-%% The peer reset stream `Id': it is dropped, whatever was read of it.
+%% The peer reset stream `Id`: it is dropped, whatever was read of it.
 forget(
     Id,
     #reader{
@@ -262,7 +269,7 @@ forget(
             Reader
     end.
 
-%% Drops `Bin', the bytes of a stream that is not read any more, and stops
+%% Drops `Bin`, the bytes of a stream that is not read any more, and stops
 %% the stream, once, unless it ended.
 drop(Id, Bin, Fin, #reader{transport = Transport, stopped = Stopped} = Reader) ->
     case trevrpc_message_streams:discard(Transport, Id, Bin, Fin, is_map_key(Id, Stopped)) of

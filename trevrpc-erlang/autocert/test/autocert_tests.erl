@@ -421,7 +421,7 @@ cache_dir_case(_Env) ->
 
 %%% Helpers
 
-%% A certificate for `Name', valid for `Lifetime' seconds from now, as a
+%% A certificate for `Name`, valid for `Lifetime` seconds from now, as a
 %% certificate authority would issue it, with an authority key identifier.
 issued(Name, Lifetime) ->
     issued(Name, Lifetime, [Name]).

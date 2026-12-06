@@ -1,28 +1,30 @@
-%% @doc A server call, as its handler sees it.
-%%
-%% A handler runs in a process of its own, and only that process can read
-%% and write the call. The server ends the process when the call's deadline
-%% passes, when the client cancels it, when the server shuts down (giving
-%% handlers that trap exits its graceful shutdown timeout first), and, with
-%% a `stream_idle_timeout', when a streaming handler sends no response
-%% message for that long, not counting its waits for requests.
-%%
-%% ```
-%% %% A bidirectional handler echoing every request.
-%% fun(Call) -> echo(Call) end.
-%%
-%% echo(Call) ->
-%%     case trevrpc_call:recv(Call) of
-%%         {ok, Request} ->
-%%             ok = trevrpc_call:send(Call, Request),
-%%             echo(Call);
-%%         eof ->
-%%             ok;
-%%         {error, Status} ->
-%%             {error, Status}
-%%     end.
-%% '''
 -module(trevrpc_call).
+-moduledoc """
+A server call, as its handler sees it.
+
+A handler runs in a process of its own, and only that process can read
+and write the call. The server ends the process when the call's deadline
+passes, when the client cancels it, when the server shuts down (giving
+handlers that trap exits its graceful shutdown timeout first), and, with
+a `stream_idle_timeout`, when a streaming handler sends no response
+message for that long, not counting its waits for requests.
+
+```erlang
+%% A bidirectional handler echoing every request.
+fun(Call) -> echo(Call) end.
+
+echo(Call) ->
+    case trevrpc_call:recv(Call) of
+        {ok, Request} ->
+            ok = trevrpc_call:send(Call, Request),
+            echo(Call);
+        eof ->
+            ok;
+        {error, Status} ->
+            {error, Status}
+    end.
+```
+""".
 
 -include("trevrpc_call.hrl").
 
@@ -64,51 +66,57 @@
 %% Opaque to handlers; trevrpc_server_call builds it.
 -type call() :: #call{}.
 
-%% @doc The method path, `/package.Service/Method'.
+-doc "The method path, `/package.Service/Method`.".
 -spec method(call()) -> binary().
 method(#call{method = Method}) -> Method.
 
-%% @doc The request metadata, with the connection metadata merged in.
+-doc "The request metadata, with the connection metadata merged in.".
 -spec metadata(call()) -> trevrpc_metadata:metadata().
 metadata(#call{metadata = Metadata}) -> Metadata.
 
-%% @doc The call's deadline in `erlang:monotonic_time(millisecond)' units,
-%% or `infinity'.
+-doc """
+The call's deadline in `erlang:monotonic_time(millisecond)` units,
+or `infinity`.
+""".
 -spec deadline(call()) -> trevrpc_stream:deadline().
 deadline(#call{deadline = Deadline}) -> Deadline.
 
-%% @doc What the server's authorizer and interceptors passed on to the
-%% handler, such as the user an authorizer found for the request's
-%% credentials: the maps they returned, merged in the order they ran, so
-%% a later one wins for a key both have. Empty without them; see
-%% {@link trevrpc_server:authorizer()}.
+-doc """
+What the server's authorizer and interceptors passed on to the
+handler, such as the user an authorizer found for the request's
+credentials: the maps they returned, merged in the order they ran, so
+a later one wins for a key both have. Empty without them; see
+`t:trevrpc_server:authorizer/0`.
+""".
 -spec context(call()) -> map().
 context(#call{context = Context}) -> Context.
 
-%% @doc The client's address: the source address of its QUIC or TCP
-%% connection, or `undefined' when the transport does not know it.
+-doc """
+The client's address: the source address of its QUIC or TCP
+connection, or `undefined` when the transport does not know it.
+""".
 -spec peer(call()) -> {inet:ip_address(), inet:port_number()} | undefined.
 peer(#call{peer = Peer}) -> Peer.
 
-%% @doc What the call travelled over: `quic' or `qmux' for native TrevRPC,
-%% `http3' or `http2' for the HTTP mapping, `webtransport' for browsers
-%% with WebTransport and `websocket' for QMux over WebSocket (see {@link
-%% trevrpc:transport()}). `qmux', `http2' and `websocket' are TCP
-%% fallbacks, so a handler can tell a client that fell back from UDP.
+-doc """
+What the call travelled over: `quic` or `qmux` for native TrevRPC,
+`http3` or `http2` for the HTTP mapping, `webtransport` for browsers
+with WebTransport and `websocket` for QMux over WebSocket (see `t:trevrpc:transport/0`). `qmux`, `http2` and `websocket` are TCP
+fallbacks, so a handler can tell a client that fell back from UDP.
+""".
 -spec transport(call()) -> trevrpc:transport().
 transport(#call{transport = Transport}) -> Transport.
 
-%% @doc The priority the client gave the call (see {@link
-%% trevrpc_priority}), or `undefined' when its request carries none.
+-doc "The priority the client gave the call (see `m:trevrpc_priority`), or `undefined` when its request carries none.".
 -spec request_priority(call()) -> trevrpc_priority:priority() | undefined.
 request_priority(#call{priority = Priority}) -> Priority.
 
-%% @doc Changes the priority of the call's response stream (see {@link
-%% trevrpc_priority}), for the response data not sent yet, so it matters to
-%% streaming responses; it may be called any number of times. The response
-%% starts with the request's priority, or else the route's default. HTTP/2
-%% ignores it. Raises `badarg' for a priority that is not a {@link
-%% trevrpc_priority:spec()}.
+-doc """
+Changes the priority of the call's response stream (see `m:trevrpc_priority`), for the response data not sent yet, so it matters to
+streaming responses; it may be called any number of times. The response
+starts with the request's priority, or else the route's default. HTTP/2
+ignores it. Raises `badarg` for a priority that is not a `t:trevrpc_priority:spec/0`.
+""".
 -spec set_priority(call(), trevrpc_priority:spec()) -> ok.
 set_priority(Call, Spec) ->
     case trevrpc_priority:new(Spec) of
@@ -122,32 +130,35 @@ set_priority(Call, Spec) ->
             erlang:error(badarg)
     end.
 
-%% @doc Abandons the response messages that are still being written on
-%% message streams, which a newer message makes worthless, such as a fresh
-%% snapshot of state or the next video frame: each message stream of the
-%% response direction that has not been written to its end yet is reset
-%% (QUIC `RESET_STREAM', code 1), so the client drops its message, and
-%% does not count towards the STREAM_COUNT that ends the responses. That is
-%% the messages the call sent while the connection had no room for another
-%% stream, or no stream credit; a stream the connection took, its FIN
-%% included, is not reset, even before the client acknowledged it, so its
-%% message still arrives. It affects only the messages {@link send/2} already
-%% put on message streams, never those it sends afterwards, and does nothing
-%% where the call has no message streams: on a route whose responses are not
-%% `droppable' or `unreliable', when the client did not ask for message
-%% streams, on transports other than native QUIC, and on WebTransport.
+-doc """
+Abandons the response messages that are still being written on
+message streams, which a newer message makes worthless, such as a fresh
+snapshot of state or the next video frame: each message stream of the
+response direction that has not been written to its end yet is reset
+(QUIC `RESET_STREAM`, code 1), so the client drops its message, and
+does not count towards the STREAM_COUNT that ends the responses. That is
+the messages the call sent while the connection had no room for another
+stream, or no stream credit; a stream the connection took, its FIN
+included, is not reset, even before the client acknowledged it, so its
+message still arrives. It affects only the messages `send/2` already
+put on message streams, never those it sends afterwards, and does nothing
+where the call has no message streams: on a route whose responses are not
+`droppable` or `unreliable`, when the client did not ask for message
+streams, on transports other than native QUIC, and on WebTransport.
+""".
 -spec supersede(call()) -> ok.
 supersede(Call) ->
     trevrpc_message_stream_sender:supersede((state(Call))#call_state.message_sender).
 
-%% @doc Reads the next request message of a client-streaming or
-%% bidirectional call, decoded with the route's codec if it has one.
-%% `eof' means the client sent every request. A message the codec cannot
-%% decode returns an `invalid_argument' status, and one the server's
-%% validator rejects returns the status the validator gave (see {@link
-%% trevrpc_validator}); either way, the call can go on reading. With a
-%% `stream_idle_timeout', a message that does not come within it ends the
-%% request side with an `unavailable' status.
+-doc """
+Reads the next request message of a client-streaming or
+bidirectional call, decoded with the route's codec if it has one.
+`eof` means the client sent every request. A message the codec cannot
+decode returns an `invalid_argument` status, and one the server's
+validator rejects returns the status the validator gave (see `m:trevrpc_validator`); either way, the call can go on reading. With a
+`stream_idle_timeout`, a message that does not come within it ends the
+request side with an `unavailable` status.
+""".
 -spec recv(call()) -> {ok, term()} | eof | {error, trevrpc_status:status()}.
 recv(#call{kind = Kind} = Call) when Kind =:= client_streaming; Kind =:= bidirectional_streaming ->
     State = state(Call),
@@ -170,9 +181,10 @@ recv(#call{kind = Kind} = Call) when Kind =:= client_streaming; Kind =:= bidirec
 recv(_Call) ->
     erlang:error(badarg).
 
-%% @private Decodes a request message with the route's codec, and checks
-%% it with the route's validation if it has one; `Failure' is the status
+%% Decodes a request message with the route's codec, and checks
+%% it with the route's validation if it has one; `Failure` is the status
 %% message of one the codec cannot decode.
+-doc false.
 -spec decode(call(), binary(), binary()) -> {ok, term()} | {error, trevrpc_status:status()}.
 decode(#call{codec = Codec, validate = Validate, method = Method}, Message, Failure) ->
     case trevrpc_codec:decode(Codec, Message) of
@@ -186,7 +198,7 @@ decode(#call{codec = Codec, validate = Validate, method = Method}, Message, Fail
     end.
 
 %% Reads within the stream idle timeout, if it comes before the deadline:
-%% a read that runs out of it is `idle'.
+%% a read that runs out of it is `idle`.
 read_within(#call_state{idle_timeout = infinity} = State, Deadline) ->
     read(State, Deadline);
 read_within(#call_state{idle_timeout = Timeout} = State, Deadline) ->
@@ -208,10 +220,12 @@ ended(eof, State) ->
 ended({error, Reason}, State) ->
     State#call_state{request_end = {error, read_status(Reason, State)}}.
 
-%% @doc Sends a response message of a server-streaming or bidirectional
-%% call, after the headers if they are waiting. With a codec, `Response' is
-%% encoded with it first, and one it cannot encode returns an `internal'
-%% status without sending anything; without one, it is the message's bytes.
+-doc """
+Sends a response message of a server-streaming or bidirectional
+call, after the headers if they are waiting. With a codec, `Response` is
+encoded with it first, and one it cannot encode returns an `internal`
+status without sending anything; without one, it is the message's bytes.
+""".
 -spec send(call(), term()) -> ok | {error, trevrpc_status:status()}.
 send(#call{kind = Kind, codec = Codec} = Call, Response) when
     Kind =:= server_streaming; Kind =:= bidirectional_streaming
@@ -288,8 +302,10 @@ stream_message(Call, #call_state{message_sender = Sender} = State, Frame) ->
             {error, write_status(closed)}
     end.
 
-%% @doc Sends the response headers at once, before any response message.
-%% They can be sent once, and only before the first response message.
+-doc """
+Sends the response headers at once, before any response message.
+They can be sent once, and only before the first response message.
+""".
 -spec send_headers(call(), trevrpc_metadata:metadata()) -> ok | {error, trevrpc_status:status()}.
 send_headers(Call, Metadata) ->
     State = state(Call),
@@ -308,19 +324,21 @@ send_headers(Call, Metadata) ->
             end
     end.
 
-%% @doc Sets the trailing metadata the call's terminal status carries.
+-doc "Sets the trailing metadata the call's terminal status carries.".
 -spec set_trailers(call(), trevrpc_metadata:metadata()) -> ok.
 set_trailers(Call, Metadata) ->
     put_state(Call, (state(Call))#call_state{trailers = Metadata}).
 
-%% @doc The trailing metadata set so far.
+-doc "The trailing metadata set so far.".
 -spec trailers(call()) -> trevrpc_metadata:metadata().
 trailers(Call) ->
     (state(Call))#call_state.trailers.
 
-%% @doc How many of the request messages read so far arrived compressed
-%% with a dictionary (`dictionary'), without one (`plain'), and with the
-%% request stream's context (`stream').
+-doc """
+How many of the request messages read so far arrived compressed
+with a dictionary (`dictionary`), without one (`plain`), and with the
+request stream's context (`stream`).
+""".
 -spec compressed_received(call()) ->
     #{dictionary := non_neg_integer(), plain := non_neg_integer(), stream := non_neg_integer()}.
 compressed_received(Call) ->
@@ -329,15 +347,19 @@ compressed_received(Call) ->
     } = state(Call),
     #{dictionary => Dictionary, plain => Plain, stream => Stream}.
 
-%% @doc How many of the request messages read so far arrived as datagrams:
-%% none on transports without datagrams and on calls without a flow.
+-doc """
+How many of the request messages read so far arrived as datagrams:
+none on transports without datagrams and on calls without a flow.
+""".
 -spec datagrams_received(call()) -> non_neg_integer().
 datagrams_received(Call) ->
     (state(Call))#call_state.datagrams_received.
 
-%% @doc How many of the request messages read so far arrived on message
-%% streams: none on transports without them and on calls that did not
-%% negotiate them.
+-doc """
+How many of the request messages read so far arrived on message
+streams: none on transports without them and on calls that did not
+negotiate them.
+""".
 -spec message_streams_received(call()) -> non_neg_integer().
 message_streams_received(Call) ->
     (state(Call))#call_state.message_streams_received.
@@ -358,10 +380,11 @@ write_status(_Reason) -> trevrpc_status:new(cancelled, <<"client stopped reading
 
 %%% Shared with trevrpc_server_call
 
-%% @private The frame of a response message: a ZSTD_STREAM_MESSAGE once the
+%% The frame of a response message: a ZSTD_STREAM_MESSAGE once the
 %% response stream's context runs, else a ZSTD_MESSAGE when the call
 %% negotiated a dictionary for its responses and it makes the message
 %% shorter, else a MESSAGE.
+-doc false.
 -spec encode_message(#call_state{}, iodata()) -> {iodata(), #call_state{}}.
 encode_message(#call_state{response_sender = undefined} = State, Message) ->
     {per_message(State, Message), State};
@@ -389,7 +412,8 @@ per_message(#call_state{response_dict = Id, compression = Compression}, Message)
         none -> trevrpc_frame:encode(message, Message)
     end.
 
-%% @private Sends the call's ANSWER now, if one is waiting.
+%% Sends the call's ANSWER now, if one is waiting.
+-doc false.
 -spec send_answer(call()) -> ok | {error, trevrpc_status:status()}.
 send_answer(Call) ->
     case state(Call) of
@@ -397,37 +421,39 @@ send_answer(Call) ->
         State -> write(Call, State, [])
     end.
 
-%% @private The call no longer waits on its handler for a response message,
+%% The call no longer waits on its handler for a response message,
 %% which its stream idle timeout does not count (see
 %% trevrpc_server_conn:idle/3).
+-doc false.
 -spec busy(#call_state{}) -> ok.
 busy(#call_state{activity = undefined}) ->
     ok;
 busy(#call_state{activity = Activity}) ->
     atomics:put(Activity, 1, ?BUSY).
 
-%% @private The call waits on its handler for a response message from now
+%% The call waits on its handler for a response message from now
 %% on, which its stream idle timeout counts.
+-doc false.
 -spec waiting(#call_state{}) -> ok.
 waiting(#call_state{activity = undefined}) ->
     ok;
 waiting(#call_state{activity = Activity}) ->
     atomics:put(Activity, 1, erlang:monotonic_time(millisecond)).
 
-%% @private
+-doc false.
 -spec state(call()) -> #call_state{}.
 state(#call{ref = Ref, owner = Owner}) when Owner =:= self() ->
     get({trevrpc_call, Ref});
 state(#call{}) ->
     erlang:error(not_owner).
 
-%% @private
+-doc false.
 -spec put_state(call(), #call_state{}) -> ok.
 put_state(#call{ref = Ref}, State) ->
     put({trevrpc_call, Ref}, State),
     ok.
 
-%% @private Reads the next request message, counting messages against the
+%% Reads the next request message, counting messages against the
 %% limit and decompressing ZSTD_MESSAGE frames. A DATAGRAM_COUNT and a
 %% STREAM_COUNT are taken and checked here: each appears once, the
 %% STREAM_COUNT after any DATAGRAM_COUNT, and only the end of the stream
@@ -445,6 +471,7 @@ put_state(#call{ref = Ref}, State) ->
 %% many message streams as its STREAM_COUNT announced, without a time limit
 %% of its own, and stops the streams that are still being read or arrive
 %% after.
+-doc false.
 -spec read(#call_state{}, trevrpc_stream:deadline()) ->
     {{ok, {message, binary()}} | eof | {error, term()}, #call_state{}}.
 read(#call_state{datagram_messages = [{Message, Id} | Rest]} = State, _Deadline) ->
@@ -623,8 +650,9 @@ count_compressed(0, #call_state{plain_received = Plain} = State) ->
 count_compressed(_Id, #call_state{dictionary_received = Dictionary} = State) ->
     State#call_state{dictionary_received = Dictionary + 1}.
 
-%% @private The status a failed read of the request stream ends the call
+%% The status a failed read of the request stream ends the call
 %% with.
+-doc false.
 -spec read_status(term(), #call_state{}) -> trevrpc_status:status().
 read_status({frame_too_large, Length}, #call_state{max_frame_size = Max}) ->
     exhausted(io_lib:format("frame length ~b exceeds maximum ~b", [Length, Max]));

@@ -1,20 +1,22 @@
-%% @doc TrevRPC frames: a QUIC varint type, a QUIC varint payload length,
-%% and the payload.
-%%
-%% {@link reader/2} and {@link feed/2} turn the bytes of a stream, in chunks
-%% of any size, into the frames they hold. The reader checks each frame's
-%% declared length against the frame size limit before it buffers anything,
-%% and skips frames of unknown type (grease included) without buffering
-%% them.
-%%
-%% A reader can also bound the cumulative bytes a stream may carry, as
-%% servers bound request streams: skipped frames always count (headers
-%% included), and MESSAGE payloads count once {@link charge_messages/2} turns
-%% them on. Like the frame size limit, this is checked from a frame's header,
-%% before its payload is read. Compressed messages count at their
-%% decompressed size, which the reader does not know, so whoever decompresses
-%% them charges it with {@link charge/2}.
 -module(trevrpc_frame).
+-moduledoc """
+TrevRPC frames: a QUIC varint type, a QUIC varint payload length,
+and the payload.
+
+`reader/2` and `feed/2` turn the bytes of a stream, in chunks
+of any size, into the frames they hold. The reader checks each frame's
+declared length against the frame size limit before it buffers anything,
+and skips frames of unknown type (grease included) without buffering
+them.
+
+A reader can also bound the cumulative bytes a stream may carry, as
+servers bound request streams: skipped frames always count (headers
+included), and MESSAGE payloads count once `charge_messages/2` turns
+them on. Like the frame size limit, this is checked from a frame's header,
+before its payload is read. Compressed messages count at their
+decompressed size, which the reader does not know, so whoever decompresses
+them charges it with `charge/2`.
+""".
 
 -export([
     encode/2,
@@ -66,11 +68,11 @@
     %% The cumulative byte limit, and the bytes charged against it.
     max_bytes = infinity :: non_neg_integer() | infinity,
     charged = 0 :: non_neg_integer(),
-    %% Whether MESSAGE payloads count towards `max_bytes'.
+    %% Whether MESSAGE payloads count towards `max_bytes`.
     charge_messages = false :: boolean(),
     %% The bytes of a frame header that is not complete yet (at most 15).
     buf = <<>> :: binary(),
-    %% `header' between frames; otherwise the frame being read, with the
+    %% `header` between frames; otherwise the frame being read, with the
     %% number of payload bytes still missing.
     state = header ::
         header
@@ -80,39 +82,49 @@
 
 -opaque reader() :: #reader{}.
 
-%% @doc Encodes a frame of a known type.
+-doc "Encodes a frame of a known type.".
 -spec encode(type(), iodata()) -> iodata().
 encode(Type, Payload) ->
     Length = iolist_size(Payload),
     [<<(type_code(Type)), (qmux_varint:encode(Length))/binary>> | Payload].
 
-%% @doc Encodes a frame of any type code, such as an extension or a grease
-%% type.
+-doc """
+Encodes a frame of any type code, such as an extension or a grease
+type.
+""".
 -spec encode_raw(non_neg_integer(), iodata()) -> iodata().
 encode_raw(Code, Payload) ->
     Length = iolist_size(Payload),
     [<<(qmux_varint:encode(Code))/binary, (qmux_varint:encode(Length))/binary>> | Payload].
 
-%% @doc Encodes a DATAGRAM_COUNT frame: the number of datagrams a direction
-%% sent, as a minimal varint.
+-doc """
+Encodes a DATAGRAM_COUNT frame: the number of datagrams a direction
+sent, as a minimal varint.
+""".
 -spec encode_datagram_count(non_neg_integer()) -> iodata().
 encode_datagram_count(Count) ->
     encode(datagram_count, qmux_varint:encode(Count)).
 
-%% @doc The count a DATAGRAM_COUNT payload holds: exactly one varint, in
-%% any valid encoding.
+-doc """
+The count a DATAGRAM_COUNT payload holds: exactly one varint, in
+any valid encoding.
+""".
 -spec decode_datagram_count(binary()) -> {ok, non_neg_integer()} | error.
 decode_datagram_count(Payload) ->
     decode_count(Payload).
 
-%% @doc Encodes a STREAM_COUNT frame: the number of message streams a
-%% direction opened, as a minimal varint.
+-doc """
+Encodes a STREAM_COUNT frame: the number of message streams a
+direction opened, as a minimal varint.
+""".
 -spec encode_stream_count(non_neg_integer()) -> iodata().
 encode_stream_count(Count) ->
     encode(stream_count, qmux_varint:encode(Count)).
 
-%% @doc The count a STREAM_COUNT payload holds: exactly one varint, in any
-%% valid encoding.
+-doc """
+The count a STREAM_COUNT payload holds: exactly one varint, in any
+valid encoding.
+""".
 -spec decode_stream_count(binary()) -> {ok, non_neg_integer()} | error.
 decode_stream_count(Payload) ->
     decode_count(Payload).
@@ -123,7 +135,7 @@ decode_count(Payload) ->
         _ -> error
     end.
 
-%% @doc The type code of a known frame type.
+-doc "The type code of a known frame type.".
 -spec type_code(type()) -> 0..8.
 type_code(message) -> 0;
 type_code(request) -> 1;
@@ -135,8 +147,10 @@ type_code(answer) -> 6;
 type_code(datagram_count) -> 7;
 type_code(stream_count) -> 8.
 
-%% @doc The frame type of a type code, or `unknown' for a code the protocol
-%% does not assign (receivers skip those frames).
+-doc """
+The frame type of a type code, or `unknown` for a code the protocol
+does not assign (receivers skip those frames).
+""".
 -spec type_name(non_neg_integer()) -> type() | unknown.
 type_name(0) -> message;
 type_name(1) -> request;
@@ -149,39 +163,45 @@ type_name(7) -> datagram_count;
 type_name(8) -> stream_count;
 type_name(Code) when is_integer(Code), Code >= 0 -> unknown.
 
-%% @doc The name of a frame type as the protocol writes it, such as
-%% `"ZSTD_MESSAGE"', for error messages.
+-doc """
+The name of a frame type as the protocol writes it, such as
+`"ZSTD_MESSAGE"`, for error messages.
+""".
 -spec name(type()) -> unicode:chardata().
 name(Type) ->
     string:uppercase(atom_to_list(Type)).
 
-%% @doc Whether `Code' is a grease type, `0x1f * N + 0x21', which is never
-%% assigned.
+-doc """
+Whether `Code` is a grease type, `0x1f * N + 0x21`, which is never
+assigned.
+""".
 -spec is_grease(non_neg_integer()) -> boolean().
 is_grease(Code) when is_integer(Code), Code >= 16#21 -> (Code - 16#21) rem 16#1f =:= 0;
 is_grease(Code) when is_integer(Code), Code >= 0 -> false.
 
-%% @doc The `N'th grease type, `0x1f * N + 0x21'.
+-doc "The `N`th grease type, `0x1f * N + 0x21`.".
 -spec grease_type(non_neg_integer()) -> pos_integer().
 grease_type(N) when is_integer(N), N >= 0 -> 16#1f * N + 16#21.
 
-%% @doc A reader for one stream, rejecting frames whose payload is longer
-%% than `MaxFrameSize' bytes, with no cumulative limit.
+-doc """
+A reader for one stream, rejecting frames whose payload is longer
+than `MaxFrameSize` bytes, with no cumulative limit.
+""".
 -spec reader(non_neg_integer()) -> reader().
 reader(MaxFrameSize) ->
     reader(MaxFrameSize, #{}).
 
-%% @doc A reader for one stream, rejecting frames whose payload is longer
-%% than `MaxFrameSize' bytes. Options:
-%%
-%% <ul>
-%%   <li>`max_bytes': the cumulative bytes the stream may carry, or
-%%       `infinity' (the default).</li>
-%%   <li>`charge_messages': whether MESSAGE payloads count towards
-%%       `max_bytes' from the start (default `false'). Servers turn it on for
-%%       request streams of many messages, since the frame size limit alone
-%%       bounds a single message.</li>
-%% </ul>
+-doc """
+A reader for one stream, rejecting frames whose payload is longer
+than `MaxFrameSize` bytes. Options:
+
+- `max_bytes`: the cumulative bytes the stream may carry, or
+  `infinity` (the default).
+- `charge_messages`: whether MESSAGE payloads count towards
+  `max_bytes` from the start (default `false`). Servers turn it on for
+  request streams of many messages, since the frame size limit alone
+  bounds a single message.
+""".
 -spec reader(non_neg_integer(), #{
     max_bytes => non_neg_integer() | infinity, charge_messages => boolean()
 }) -> reader().
@@ -192,14 +212,18 @@ reader(MaxFrameSize, Options) when is_integer(MaxFrameSize), MaxFrameSize >= 0 -
         charge_messages = maps:get(charge_messages, Options, false)
     }.
 
-%% @doc Sets whether MESSAGE payloads read from now on count towards the
-%% cumulative limit.
+-doc """
+Sets whether MESSAGE payloads read from now on count towards the
+cumulative limit.
+""".
 -spec charge_messages(boolean(), reader()) -> reader().
 charge_messages(Enabled, Reader) when is_boolean(Enabled) ->
     Reader#reader{charge_messages = Enabled}.
 
-%% @doc Charges `Bytes' against the cumulative limit, such as the
-%% decompressed size of a compressed message.
+-doc """
+Charges `Bytes` against the cumulative limit, such as the
+decompressed size of a compressed message.
+""".
 -spec charge(non_neg_integer(), reader()) ->
     {ok, reader()} | {error, {body_too_large, non_neg_integer()}}.
 charge(_Bytes, #reader{max_bytes = infinity} = Reader) ->
@@ -210,18 +234,22 @@ charge(Bytes, #reader{max_bytes = Max, charged = Charged} = Reader) ->
         Total -> {ok, Reader#reader{charged = Total}}
     end.
 
-%% @doc The bytes charged against the cumulative limit so far.
+-doc "The bytes charged against the cumulative limit so far.".
 -spec charged(reader()) -> non_neg_integer().
 charged(#reader{charged = Charged}) -> Charged.
 
-%% @doc The bytes the cumulative limit still allows, or `infinity' without
-%% one.
+-doc """
+The bytes the cumulative limit still allows, or `infinity` without
+one.
+""".
 -spec remaining(reader()) -> non_neg_integer() | infinity.
 remaining(#reader{max_bytes = infinity}) -> infinity;
 remaining(#reader{max_bytes = Max, charged = Charged}) -> max(0, Max - Charged).
 
-%% @doc Charges `Bytes', the decompressed size of a compressed message,
-%% against the cumulative limit if messages count towards it.
+-doc """
+Charges `Bytes`, the decompressed size of a compressed message,
+against the cumulative limit if messages count towards it.
+""".
 -spec charge_message(non_neg_integer(), reader()) ->
     {ok, reader()} | {error, {body_too_large, non_neg_integer()}}.
 charge_message(Bytes, #reader{charge_messages = true} = Reader) ->
@@ -229,10 +257,12 @@ charge_message(Bytes, #reader{charge_messages = true} = Reader) ->
 charge_message(_Bytes, Reader) ->
     {ok, Reader}.
 
-%% @doc Reads the frames `Data' completes, in order. Frames of unknown type
-%% are skipped. A frame longer than the frame size limit, or one that takes
-%% the stream past its cumulative limit, is an error, and the reader must not
-%% be used after one.
+-doc """
+Reads the frames `Data` completes, in order. Frames of unknown type
+are skipped. A frame longer than the frame size limit, or one that takes
+the stream past its cumulative limit, is an error, and the reader must not
+be used after one.
+""".
 -spec feed(binary(), reader()) -> {ok, [frame()], reader()} | {error, error()}.
 feed(Data, #reader{state = header, buf = <<>>} = Reader) ->
     parse(Data, Reader, []);
@@ -255,8 +285,10 @@ feed(Data, #reader{state = {skip, Need}} = Reader) ->
             {ok, [], Reader#reader{state = {skip, Need - byte_size(Data)}}}
     end.
 
-%% @doc Whether the reader is between frames, so the stream may end here.
-%% A stream that ends anywhere else ends inside a frame.
+-doc """
+Whether the reader is between frames, so the stream may end here.
+A stream that ends anywhere else ends inside a frame.
+""".
 -spec at_boundary(reader()) -> boolean().
 at_boundary(#reader{state = header, buf = <<>>}) -> true;
 at_boundary(#reader{}) -> false.

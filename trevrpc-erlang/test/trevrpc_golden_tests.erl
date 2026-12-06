@@ -110,7 +110,7 @@ entry(Line) ->
 
 hex(Value) -> binary:decode_hex(Value).
 
-%% Entries named `<Base>.<Suffix>', as Base => Value.
+%% Entries named `<Base>.<Suffix>`, as Base => Value.
 with_suffix(Vectors, Suffix) ->
     maps:fold(
         fun(Name, Value, Acc) ->
@@ -123,7 +123,7 @@ with_suffix(Vectors, Suffix) ->
         Vectors
     ).
 
-%% The entries whose names start with `Prefix'.
+%% The entries whose names start with `Prefix`.
 with_prefix(Entries, Prefix) ->
     maps:filter(fun(Name, _) -> string:prefix(Name, Prefix) =/= nomatch end, Entries).
 

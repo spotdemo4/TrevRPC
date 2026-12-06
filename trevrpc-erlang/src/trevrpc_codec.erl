@@ -1,20 +1,22 @@
-%% @doc How a method's messages turn into bytes and back.
-%%
-%% The runtime moves messages as binaries. A route or a call that has a
-%% codec moves terms instead: handlers and callers get decoded messages
-%% from `recv' and give terms to `send', which the codec encodes. Code that
-%% protoc-gen-trevrpc-erlang generates sets one on every route and call;
-%% without one, messages stay binaries.
-%%
-%% `encode' turns a message into its bytes, and `decode' turns bytes into
-%% a message. A server encodes responses and decodes requests, and a client
-%% the other way round. A codec that raises cannot encode or decode the
-%% message, and the call gets a status saying so. A failed encode is a bug
-%% of this side, logged as an error; a failed decode is more likely a bad
-%% peer, logged at debug level. Either way the report ({@link trevrpc_log})
-%% has the exception's class, its reason's tag and where it was raised,
-%% never the message or its bytes.
 -module(trevrpc_codec).
+-moduledoc """
+How a method's messages turn into bytes and back.
+
+The runtime moves messages as binaries. A route or a call that has a
+codec moves terms instead: handlers and callers get decoded messages
+from `recv` and give terms to `send`, which the codec encodes. Code that
+protoc-gen-trevrpc-erlang generates sets one on every route and call;
+without one, messages stay binaries.
+
+`encode` turns a message into its bytes, and `decode` turns bytes into
+a message. A server encodes responses and decodes requests, and a client
+the other way round. A codec that raises cannot encode or decode the
+message, and the call gets a status saying so. A failed encode is a bug
+of this side, logged as an error; a failed decode is more likely a bad
+peer, logged at debug level. Either way the report (`m:trevrpc_log`)
+has the exception's class, its reason's tag and where it was raised,
+never the message or its bytes.
+""".
 
 -export([check/1, encode/2, decode/2]).
 
@@ -25,7 +27,7 @@
     decode := fun((binary()) -> term())
 }.
 
-%% @doc Checks that `Codec' is a codec, or `undefined' (none).
+-doc "Checks that `Codec` is a codec, or `undefined` (none).".
 -spec check(term()) -> ok | error.
 check(undefined) ->
     ok;
@@ -36,7 +38,7 @@ check(#{encode := Encode, decode := Decode}) when
 check(_Codec) ->
     error.
 
-%% @doc Encodes `Message', which is already bytes without a codec.
+-doc "Encodes `Message`, which is already bytes without a codec.".
 -spec encode(codec() | undefined, term()) -> {ok, iodata()} | error.
 encode(undefined, Message) ->
     {ok, Message};
@@ -47,7 +49,7 @@ encode(#{encode := Encode}, Message) ->
         Class:Reason:Stack -> failed(error, encode, Class, Reason, Stack)
     end.
 
-%% @doc Decodes `Bin', which stays a binary without a codec.
+-doc "Decodes `Bin`, which stays a binary without a codec.".
 -spec decode(codec() | undefined, binary()) -> {ok, term()} | error.
 decode(undefined, Bin) ->
     {ok, Bin};

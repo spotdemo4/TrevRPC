@@ -1,13 +1,13 @@
-%% @private The WebTransport session handler of a TrevRPC server: the
-%% `webtransport_handler' of each session erlang-webtransport accepts, run
+%% The WebTransport session handler of a TrevRPC server: the
+%% `webtransport_handler` of each session erlang-webtransport accepts, run
 %% in the session's process, and the functions the rest of the server uses
 %% to write to the session.
 %%
-%% The session's events go to the session's `trevrpc_server_conn' as
-%% `{trevrpc_wt, Session, Event}' messages, with the events of the other
-%% transports: `{stream_opened, Id}', `{stream_data, Id, Data, Fin}',
-%% `{stream_reset, Id, Code}', `{stop_sending, Id, Code}' and
-%% `{datagram, Payload}'. The first message, `{established, Transport}',
+%% The session's events go to the session's `trevrpc_server_conn` as
+%% `{trevrpc_wt, Session, Event}` messages, with the events of the other
+%% transports: `{stream_opened, Id}`, `{stream_data, Id, Data, Fin}`,
+%% `{stream_reset, Id, Code}`, `{stop_sending, Id, Code}` and
+%% `{datagram, Payload}`. The first message, `{established, Transport}`,
 %% tells the connection process its transport.
 %%
 %% == Message streams ==
@@ -24,7 +24,7 @@
 %% erlang-webtransport 0.5.13 returns a stream's receive credit when the
 %% handler's callback returns, and every stream of the session shares the
 %% session's process. So the callback blocks while its stream holds more
-%% than a stream window of bytes its call has not read (`consume/3'), or
+%% than a stream window of bytes its call has not read (`consume/3`), or
 %% the session more than a connection window: that bounds what a session
 %% buffers, as on the other transports, but holds up the session's other
 %% streams meanwhile. Asking upstream for credit that
@@ -32,14 +32,14 @@
 %%
 %% Nothing the server does waits on the session while the callback blocks,
 %% or the two could wait on each other: writes are messages, handled by
-%% {@link handle_info/2} as the session's actions, never calls into the
+%% `handle_info/2` as the session's actions, never calls into the
 %% session. A writer waits for its write to be taken, so the callback also
 %% stops blocking as soon as a write arrives, and takes it, at the cost of
 %% one more chunk of credit for the stream it waited on. Writes could so
 %% let a stream run ahead of its call without end, so a stream four stream
 %% windows ahead, or one more than a window ahead while the session is four
-%% connection windows ahead, fails its call with `resource_exhausted': the
-%% connection process gets `{stream_overflow, Id}', and the stream's bytes
+%% connection windows ahead, fails its call with `resource_exhausted`: the
+%% connection process gets `{stream_overflow, Id}`, and the stream's bytes
 %% no longer count. Datagrams written while the callback blocks are
 %% dropped, as when a QUIC connection's congestion window is full.
 %%
@@ -49,14 +49,15 @@
 %% it has not read yet included. So a stop is deferred, as by the Go and Rust
 %% servers: what the client still sends is read and dropped until it
 %% finishes or resets its side, and STOP_SENDING goes out only after a
-%% second, or a mebibyte, of it. The `webtransport_stop_timeout'
-%% application variable of `trevrpc' changes the second, for tests.
+%% second, or a mebibyte, of it. The `webtransport_stop_timeout`
+%% application variable of `trevrpc` changes the second, for tests.
 %%
 %% A write the session refuses because its send queue is full waits in its
 %% stream's queue, behind which the stream's later writes wait, and is
 %% tried again shortly after: erlang-webtransport tells a handler no more
 %% than that it failed.
 -module(trevrpc_webtransport).
+-moduledoc false.
 
 -behaviour(webtransport_handler).
 
@@ -87,10 +88,10 @@
 
 -export_type([options/0]).
 
-%% `conn': the session's connection process; `window' and
-%% `connection_window': the bytes a stream, and all of them, may hold unread
-%% before the session waits for their calls; `quic': the QUIC connection;
-%% `session_id': the CONNECT stream's ID.
+%% `conn`: the session's connection process; `window` and
+%% `connection_window`: the bytes a stream, and all of them, may hold unread
+%% before the session waits for their calls; `quic`: the QUIC connection;
+%% `session_id`: the CONNECT stream's ID.
 -type options() :: #{
     conn := pid(),
     window := pos_integer(),
@@ -147,12 +148,14 @@
 
 %%% Writing to a session
 
-%% @doc The WebTransport protocol TrevRPC version 1 is negotiated as.
+-doc "The WebTransport protocol TrevRPC version 1 is negotiated as.".
 -spec protocol() -> binary().
 protocol() -> ?PROTOCOL.
 
-%% @doc Writes `Data' to stream `Id' of `Session', finishing it with `Fin',
-%% and waits up to `Timeout' for the session to take it.
+-doc """
+Writes `Data` to stream `Id` of `Session`, finishing it with `Fin`,
+and waits up to `Timeout` for the session to take it.
+""".
 -spec send(pid(), non_neg_integer(), iodata(), boolean(), timeout()) -> ok | {error, term()}.
 send(Session, Id, Data, Fin, Timeout) ->
     Alias = monitor(process, Session, [{alias, reply_demonitor}]),
@@ -169,13 +172,13 @@ send(Session, Id, Data, Fin, Timeout) ->
         {error, timeout}
     end.
 
-%% @doc Writes `Data' to stream `Id' without waiting.
+-doc "Writes `Data` to stream `Id` without waiting.".
 -spec send_async(pid(), non_neg_integer(), iodata(), boolean()) -> ok.
 send_async(Session, Id, Data, Fin) ->
     Session ! {trevrpc_wt, {send, noack, Id, iolist_to_binary(Data), Fin}},
     ok.
 
-%% @doc The call read `Bytes' more of stream `Id'.
+-doc "The call read `Bytes` more of stream `Id`.".
 -spec consume(pid(), non_neg_integer(), non_neg_integer()) -> ok.
 consume(_Session, _Id, 0) ->
     ok;
@@ -183,8 +186,10 @@ consume(Session, Id, Bytes) ->
     Session ! {trevrpc_wt, {consume, Id, Bytes}},
     ok.
 
-%% @doc Nothing reads stream `Id' any more: what it holds no longer holds
-%% the session back.
+-doc """
+Nothing reads stream `Id` any more: what it holds no longer holds
+the session back.
+""".
 -spec forget(pid(), non_neg_integer()) -> ok.
 forget(Session, Id) ->
     Session ! {trevrpc_wt, {forget, Id}},
@@ -200,21 +205,25 @@ stop_sending(Session, Id, Code) ->
     Session ! {trevrpc_wt, {stop_sending, Id, Code}},
     ok.
 
-%% @doc Sends a session datagram, without waiting: one the connection
-%% cannot send is dropped.
+-doc """
+Sends a session datagram, without waiting: one the connection
+cannot send is dropped.
+""".
 -spec send_datagram(pid(), iodata()) -> ok.
 send_datagram(Session, Payload) ->
     Session ! {trevrpc_wt, {send_datagram, iolist_to_binary(Payload)}},
     ok.
 
-%% @doc Tells the client that the session takes no more calls
-%% (WT_DRAIN_SESSION).
+-doc """
+Tells the client that the session takes no more calls
+(WT_DRAIN_SESSION).
+""".
 -spec drain(pid()) -> ok.
 drain(Session) ->
     Session ! {trevrpc_wt, drain},
     ok.
 
-%% @doc Closes the session.
+-doc "Closes the session.".
 -spec close(pid()) -> ok.
 close(Session) ->
     Session ! {trevrpc_wt, close},
@@ -241,13 +250,13 @@ quarter_size(SessionId) ->
 
 %% The server's admission decided on the request before erlang-webtransport
 %% saw it; without this callback, erlang-webtransport would refuse every
-%% request with an `Origin', which browsers always send.
+%% request with an `Origin`, which browsers always send.
 -spec origin_check([{binary(), binary()}], options()) -> accept.
 origin_check(_Headers, _Opts) ->
     accept.
 
 %% A client that offers protocols must offer TrevRPC's; one that offers
-%% none is a browser without the `protocols' option, taken as version 1.
+%% none is a browser without the `protocols` option, taken as version 1.
 -spec select_protocol([binary()], options()) -> {ok, binary()} | none | {reject, 400}.
 select_protocol([], _Opts) ->
     none;
@@ -371,7 +380,7 @@ deliver(Id, Type, Data, Fin, #state{conn = Conn, streams = Streams} = State) ->
         {ok, Next, More} -> {ok, Next, Actions ++ More}
     end.
 
-%% Whether stream `Id' ran too far ahead of its call.
+%% Whether stream `Id` ran too far ahead of its call.
 overflowed(Id, #state{streams = Streams, window = Window} = State) ->
     case Streams of
         #{Id := #stream{tracked = true, unconsumed = Unconsumed}} ->
@@ -393,7 +402,7 @@ dropped(Id, Bytes, false, {Code, Dropped}) when Dropped + Bytes > ?STOP_LIMIT ->
 dropped(_Id, Bytes, false, {Code, Dropped}) ->
     {{Code, Dropped + Bytes}, []}.
 
-%% Returns once stream `Id' holds no more than a window unread and the
+%% Returns once stream `Id` holds no more than a window unread and the
 %% session no more than a connection window, or some process may be waiting
 %% on the session: a writer, whose write it takes, or one whose write waits
 %% for the session's send queue.
@@ -599,7 +608,7 @@ update(Id, Fun, #state{streams = Streams} = State) ->
 store(Id, Stream, #state{streams = Streams} = State) ->
     State#state{streams = Streams#{Id => Stream}}.
 
-%% Asks to forget stream `Id' once the actions of this callback ran, if
+%% Asks to forget stream `Id` once the actions of this callback ran, if
 %% both sides are finished by then with nothing left to write: a FIN the
 %% session refused is written again first.
 settle_later(Id) ->
@@ -622,7 +631,7 @@ settle(Id, #state{streams = Streams} = State) ->
             State
     end.
 
-%% What stream `Id' holds unread no longer counts.
+%% What stream `Id` holds unread no longer counts.
 untrack(Id, #state{streams = Streams, unconsumed = Total} = State) ->
     case Streams of
         #{Id := #stream{tracked = true, unconsumed = Unconsumed} = Stream} ->

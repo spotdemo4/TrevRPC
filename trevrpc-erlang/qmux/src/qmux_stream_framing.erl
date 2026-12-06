@@ -1,6 +1,8 @@
-%% @doc The default `qmux_framing': records prefixed with their Size over a
-%% byte stream, such as QMux over TLS (draft-ietf-quic-qmux-02 Section 4).
 -module(qmux_stream_framing).
+-moduledoc """
+The default `qmux_framing`: records prefixed with their Size over a
+byte stream, such as QMux over TLS (draft-ietf-quic-qmux-02 Section 4).
+""".
 
 -behaviour(qmux_framing).
 

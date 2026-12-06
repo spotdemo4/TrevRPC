@@ -1,4 +1,4 @@
-%% @private The PROXY protocol
+%% The PROXY protocol
 %% (https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt), with which
 %% a load balancer that passes TLS through tells the server the address of
 %% the client it forwards: a header, version 1 (text) or 2 (binary), in
@@ -6,6 +6,7 @@
 %% each connection from a trusted proxy, before the TLS handshake; a
 %% connection from anywhere else is never read for one.
 -module(trevrpc_proxy_protocol).
+-moduledoc false.
 
 -export([prefixes/1, trusted/2, read/2, parse_v1/1, parse_v2/2]).
 
@@ -16,14 +17,14 @@
 -endif.
 
 %% A network as the server's options take it: an address and the length of
-%% its prefix in bits, or the same in CIDR notation, as `"10.0.0.0/8"'.
+%% its prefix in bits, or the same in CIDR notation, as `"10.0.0.0/8"`.
 -type prefix() :: {inet:ip_address(), 0..128} | unicode:chardata().
 
 %% Trusted networks, checked and masked.
 -opaque prefixes() :: [{4 | 6, non_neg_integer(), 0..128}].
 
-%% The client a header names, or `local' for one that names none: a
-%% version 2 `LOCAL' header, as health checks send, a version 1 `UNKNOWN'
+%% The client a header names, or `local` for one that names none: a
+%% version 2 `LOCAL` header, as health checks send, a version 1 `UNKNOWN`
 %% one, or one for an address family other than IPv4 or IPv6 over the
 %% transport. The connection's own address stands then.
 -type source() :: {inet:ip_address(), inet:port_number()} | local.
@@ -33,12 +34,14 @@
 -define(V2_SIGNATURE, "\r\n\r\n\0\r\nQUIT\n").
 %% The version 2 signature's length, which no valid header of either
 %% version is shorter than: the shortest version 1 header,
-%% `PROXY UNKNOWN\r\n', has 15 bytes.
+%% `PROXY UNKNOWN\r\n`, has 15 bytes.
 -define(START_LENGTH, 12).
 
-%% @doc Checks and masks trusted networks. IPv4 networks written as
-%% IPv4-mapped IPv6 ones count as IPv4, so that they match the IPv4
-%% addresses that clients are reported with.
+-doc """
+Checks and masks trusted networks. IPv4 networks written as
+IPv4-mapped IPv6 ones count as IPv4, so that they match the IPv4
+addresses that clients are reported with.
+""".
 -spec prefixes(term()) -> {ok, prefixes()} | error.
 prefixes(Prefixes) when is_list(Prefixes) ->
     Checked = [prefix(Prefix) || Prefix <- Prefixes],
@@ -83,7 +86,7 @@ prefix(_) ->
 network(Family, Address, Bits, Size) ->
     {Family, Address bsr (Size - Bits), Bits}.
 
-%% @doc Whether `Ip', a TCP peer's address, belongs to a trusted network.
+-doc "Whether `Ip`, a TCP peer's address, belongs to a trusted network.".
 -spec trusted(prefixes(), inet:ip_address()) -> boolean().
 trusted([], _Ip) ->
     false;
@@ -98,15 +101,17 @@ trusted(Prefixes, Ip) ->
         Prefixes
     ).
 
-%% @doc Reads the PROXY header, version 1 or 2, that must begin `Socket', a
-%% passive `gen_tcp' socket in binary mode with no packet type, within
-%% `Timeout' milliseconds. Not a byte past the header is read, so the
-%% connection's own data, such as a TLS handshake, follows on the socket.
+-doc """
+Reads the PROXY header, version 1 or 2, that must begin `Socket`, a
+passive `gen_tcp` socket in binary mode with no packet type, within
+`Timeout` milliseconds. Not a byte past the header is read, so the
+connection's own data, such as a TLS handshake, follows on the socket.
+""".
 -spec read(gen_tcp:socket(), timeout()) -> {ok, source()} | {error, term()}.
 read(Socket, Timeout) ->
     read(Socket, Timeout, fun inet:setopts/2).
 
-%% `SetOpts' changes the socket's options: inet:setopts/2, but for the tests
+%% `SetOpts` changes the socket's options: inet:setopts/2, but for the tests
 %% of its failures.
 read(Socket, Timeout, SetOpts) ->
     Deadline = deadline(Timeout),
@@ -118,7 +123,7 @@ read(Socket, Timeout, SetOpts) ->
     end.
 
 %% A text line: the rest of it, up to its LF and within the longest
-%% header, is a packet of the `line' type. The socket goes back to no
+%% header, is a packet of the `line` type. The socket goes back to no
 %% packet type for the connection's own data, or the connection fails: a
 %% peer that is gone can fail either change.
 read_v1(Socket, Start, Deadline, SetOpts) ->
@@ -160,9 +165,11 @@ read_v2(Socket, Start, Deadline) ->
 parsed({ok, Source}) -> {ok, Source};
 parsed(error) -> {error, invalid_header}.
 
-%% @doc Parses a version 1 header, the text line
-%% `PROXY TCP4|TCP6 <source> <destination> <source port> <destination port>'
-%% or `PROXY UNKNOWN ...', with its CRLF.
+-doc """
+Parses a version 1 header, the text line
+`PROXY TCP4|TCP6 <source> <destination> <source port> <destination port>`
+or `PROXY UNKNOWN ...`, with its CRLF.
+""".
 -spec parse_v1(binary()) -> {ok, source()} | error.
 parse_v1(Line) when byte_size(Line) =< ?V1_MAX_LENGTH ->
     Size = byte_size(Line) - 2,
@@ -229,9 +236,11 @@ v1_port(<<First, _/binary>> = Text) when First >= $1, First =< $9, byte_size(Tex
 v1_port(_) ->
     error.
 
-%% @doc Parses the version 2 header that begins `Data', for the
-%% `Transport' it came over (TCP's `stream' or UDP's `dgram'), and returns
-%% the bytes after it. Type-length-value extensions are skipped.
+-doc """
+Parses the version 2 header that begins `Data`, for the
+`Transport` it came over (TCP's `stream` or UDP's `dgram`), and returns
+the bytes after it. Type-length-value extensions are skipped.
+""".
 -spec parse_v2(binary(), stream | dgram) -> {ok, source(), binary()} | error.
 parse_v2(<<?V2_SIGNATURE, 2:4, Command:4, Family, Length:16, Rest/binary>>, Transport) when
     Command =< 1, byte_size(Rest) >= Length

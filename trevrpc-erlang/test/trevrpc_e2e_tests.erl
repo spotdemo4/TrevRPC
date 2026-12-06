@@ -25,7 +25,7 @@
 -define(STREAM_BIDI, <<"/test.Streamed/Bidi">>).
 %% A route that allows stream compression, but whose requests are droppable.
 -define(DROPPABLE_CLIENT_STREAM, <<"/test.Streamed/DroppableClientStream">>).
-%% The response of a request stream the server refused with `invalid_argument'.
+%% The response of a request stream the server refused with `invalid_argument`.
 -define(INVALID(Text), [{status, #{code := invalid_argument, message := Text}}]).
 %% The message type the golden dictionary compresses.
 -define(TEXT, <<"test.Text">>).
@@ -166,7 +166,7 @@ server_stream(Request, Call) ->
         [] -> ok
     end.
 
-%% "<count>:<milliseconds>": sends `count' messages, each that long after
+%% "<count>:<milliseconds>": sends `count` messages, each that long after
 %% the one before.
 tick(Request, Call) ->
     [Count, Interval] = binary:split(Request, <<":">>),
@@ -246,8 +246,8 @@ ports(Server) ->
     {ok, TcpPort} = trevrpc_server:tcp_port(Server),
     #{port => Port, tcp_port => TcpPort}.
 
-%% A channel to the server over the transport the fixture names: `quic'
-%% (the default) or `tcp' for QMux over TLS. It keeps one QUIC connection,
+%% A channel to the server over the transport the fixture names: `quic`
+%% (the default) or `tcp` for QMux over TLS. It keeps one QUIC connection,
 %% as these tests look at the server's connection; pool_test_/0 tests the
 %% pool.
 connect(Credentials, Server) ->
@@ -910,8 +910,8 @@ datagram_count_response_test(#{channel := Channel}) ->
     Status = trevrpc_frame:encode(status, trevrpc_wire:encode_status(#{code => ok})),
     Count = trevrpc_frame:encode_datagram_count(2),
     Internal = fun(Text) -> {error, #{code => internal, message => Text}} end,
-    %% Plays `Frames' as the response of a call whose server sends none, and
-    %% reads it to its end. `Fin' ends the response stream after them.
+    %% Plays `Frames` as the response of a call whose server sends none, and
+    %% reads it to its end. `Fin` ends the response stream after them.
     PlayFin = fun(Frames, Fin) ->
         {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 5000}),
         self() ! {trevrpc_stream, call_ref(Call), {data, iolist_to_binary(Frames), Fin}},
@@ -1226,8 +1226,8 @@ metadata_channel(#{credentials := Credentials, server := Server}, Opts) ->
 offer(Id, Suffix) ->
     #{id => Id, metadata => #{<<"interop-suffix">> => Suffix}}.
 
-%% A unary call written by hand, with the connection metadata `Set' and the
-%% call's own `Metadata'.
+%% A unary call written by hand, with the connection metadata `Set` and the
+%% call's own `Metadata`.
 raw_unary(Channel, Message, Set, Metadata) ->
     raw_frames(Channel, [
         request(#{method => ?UNARY, metadata => Metadata, connection_metadata => Set}),
@@ -1320,7 +1320,7 @@ checked_sets_test(Env) ->
     ),
     trevrpc_channel:close(Channel).
 
-%% The connection metadata of the REQUESTs `Fun' encodes: an offer of a set,
+%% The connection metadata of the REQUESTs `Fun` encodes: an offer of a set,
 %% a reference to one, or none.
 traced_requests(Fun) ->
     Self = self(),
@@ -1764,7 +1764,7 @@ stream_count({ok, _, #{trailers := #{<<"x-stream">> := Count}}}) -> Count.
 eight() ->
     [<<(small())/binary, (integer_to_binary(I))/binary>> || I <- lists:seq(1, 8)].
 
-%% A client-streaming call sending `Messages' without waiting; returns the
+%% A client-streaming call sending `Messages` without waiting; returns the
 %% response and its trailers.
 upload(Channel, Method, Messages) ->
     {ok, Call} = trevrpc_client:client_stream(Channel, Method, stream_opts()),
@@ -1893,7 +1893,7 @@ droppable_stream_test(Env) ->
     ),
     trevrpc_channel:close(Channel).
 
-%% The `stream_compression' offers that the calls of `Fun', which runs in a
+%% The `stream_compression` offers that the calls of `Fun`, which runs in a
 %% process of its own, made, and its result.
 traced_offers(Fun) ->
     Self = self(),
@@ -2081,7 +2081,7 @@ copy_cap_test(Env) ->
     ?assertMatch({eof, _}, trevrpc_client:recv(Call)),
     trevrpc_channel:close(Channel).
 
-%% Waits until `Pid' is blocked in a receive inside `Function'.
+%% Waits until `Pid` is blocked in a receive inside `Function`.
 await_blocked(Pid, Function) ->
     case erlang:process_info(Pid, [status, current_function]) of
         [{status, waiting}, {current_function, Function}] ->
@@ -2213,7 +2213,7 @@ stream_limits(Transport) ->
 -define(IDLE(Side), #{code := unavailable, message := <<Side, " stream idle timeout">>}).
 
 %% A client-streaming handler waiting for a request that does not come
-%% gets an `unavailable' status, which ends the call.
+%% gets an `unavailable` status, which ends the call.
 quiet_requests_test(#{channel := Channel}) ->
     {ok, Call} = trevrpc_client:client_stream(Channel, ?CLIENT_STREAM, #{timeout => 10000}),
     ok = trevrpc_client:send(Call, <<"a">>),
@@ -2843,7 +2843,7 @@ consumed(Pid, Total) ->
     end.
 
 %% Subscribers get every change once, however often they subscribed, and a
-%% last `closed'; an exited subscriber is forgotten and an unsubscribed one
+%% last `closed`; an exited subscriber is forgotten and an unsubscribed one
 %% gets nothing. A later call to the channel returns only after every state
 %% message the channel sent before it, so an empty mailbox then means none
 %% was sent.
@@ -2956,8 +2956,8 @@ listeners_share_the_port(Credentials) ->
     end.
 
 %% Without the option, the server runs 4 listeners, at most one per
-%% scheduler, where erlang_quic runs connections on OTP's `socket' module,
-%% and 1 on `gen_udp'.
+%% scheduler, where erlang_quic runs connections on OTP's `socket` module,
+%% and 1 on `gen_udp`.
 default_listeners(Credentials) ->
     Expected =
         case quic_socket:detect_capabilities() of
@@ -2996,7 +2996,7 @@ calls_over_listeners(Credentials) ->
         trevrpc_server:stop(Server)
     end.
 
-%% `N' channels to `Server', closing the ones already started should one
+%% `N` channels to `Server`, closing the ones already started should one
 %% fail to start.
 start_channels(_Server, _Credentials, 0, Channels) ->
     Channels;
@@ -3041,7 +3041,7 @@ address_validation_test_() ->
             ]
         end}.
 
-%% With `validate_all_addresses', the server answers a client's first
+%% With `validate_all_addresses`, the server answers a client's first
 %% Initial with a Retry, and the call goes through once the client sent it
 %% back with the Retry's token. The next connection carries the NEW_TOKEN
 %% token the first one got, which skips the Retry.
@@ -3109,7 +3109,7 @@ port(Server) ->
     {ok, Port} = trevrpc_server:port(Server),
     Port.
 
-%% Makes a unary call on a channel of its own through `Relay', and returns
+%% Makes a unary call on a channel of its own through `Relay`, and returns
 %% the type of the first Initial or Retry packet the server sent it.
 relayed_call(Relay, Credentials) ->
     ok = trevrpc_test_relay:watch(Relay),
@@ -3197,8 +3197,8 @@ reported_peer() ->
     after 5000 -> error(no_peer)
     end.
 
-%% A QMux call through a proxy that sends `Header' gets the client `Peer'
-%% the header names, or with `proxy' the proxy's own address.
+%% A QMux call through a proxy that sends `Header` gets the client `Peer`
+%% the header names, or with `proxy` the proxy's own address.
 proxied_peer(Credentials, Header, Peer) ->
     Server = start_server(Credentials, #{
         trusted_tcp_proxies => [<<"127.0.0.0/8">>], authorizer => peer_reporter()
@@ -3288,7 +3288,7 @@ trusted_tcp_proxies_checked(Credentials) ->
     ],
     ok.
 
-%% A QMux channel to the server through the TCP port `TcpPort'.
+%% A QMux channel to the server through the TCP port `TcpPort`.
 tcp_channel(Server, TcpPort, Credentials) ->
     {ok, Channel} = trevrpc_channel:start(#{
         host => {127, 0, 0, 1},
@@ -3300,9 +3300,9 @@ tcp_channel(Server, TcpPort, Credentials) ->
     }),
     Channel.
 
-%% A TCP load balancer in front of the server's TCP port `TcpPort' that
-%% starts each connection it forwards with `Header': `apart' sends it on its
-%% own as soon as it connects, and `together' sends it with the client's
+%% A TCP load balancer in front of the server's TCP port `TcpPort` that
+%% starts each connection it forwards with `Header`: `apart` sends it on its
+%% own as soon as it connects, and `together` sends it with the client's
 %% first bytes, its TLS ClientHello, in one segment, which the server reads
 %% past the header in one go.
 tcp_proxy(TcpPort, Header) ->
@@ -3372,7 +3372,7 @@ stop_test_() ->
             ]
         end}.
 
-%% stop/1 returns once the server is down, and it exits `normal'.
+%% stop/1 returns once the server is down, and it exits `normal`.
 stop_exits(Credentials) ->
     Server = start_server(Credentials, #{}),
     Monitor = monitor(process, Server),
@@ -3460,7 +3460,7 @@ exit_signal_stops(Credentials) ->
     %% supervisor has exited.
     ?assertNot(is_process_alive(Listener)).
 
-%% An exit signal with reason `normal' leaves the server alone.
+%% An exit signal with reason `normal` leaves the server alone.
 normal_exit_signal_ignored(Credentials) ->
     Server = start_server(Credentials, #{}),
     exit(Server, normal),
@@ -3471,8 +3471,8 @@ normal_exit_signal_ignored(Credentials) ->
     end.
 
 %% An 'EXIT' the TCP listener sent just before the server stopped it, still
-%% queued behind the `stop' request, is never handled: the server stops
-%% normally. The server is suspended while the `stop' request and the 'EXIT'
+%% queued behind the `stop` request, is never handled: the server stops
+%% normally. The server is suspended while the `stop` request and the 'EXIT'
 %% after it reach it, so it handles them in that order.
 stale_listener_exit(Credentials) ->
     Server = start_server(Credentials, #{}),
@@ -3521,7 +3521,7 @@ quic_listener(Server) ->
     Listener.
 
 %% Waits until erlang_quic's registry no longer lists the stopped listener
-%% `Name', which it does once it has handled the listener's 'DOWN'.
+%% `Name`, which it does once it has handled the listener's 'DOWN'.
 await_unregistered(Name) ->
     case quic:get_server_info(Name) of
         {error, not_found} ->

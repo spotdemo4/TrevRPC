@@ -1,32 +1,34 @@
-%% @doc The runtime's diagnostics: structured logger reports.
-%%
-%% Every event the runtime logs is a report map with a `phase', named as the
-%% Go server's diagnostic phases are where one matches (`handler_panic',
-%% `internal_error', `tls_handshake_failed', ...), and the fields that
-%% describe it, such as the call's `method'. Reports carry the logger domain
-%% `[trevrpc, server]', `[trevrpc, client]', `[trevrpc, codec]' or
-%% `[trevrpc, validator]' (the last two serve clients and servers), so that an
-%% application routes or filters them with ordinary logger handlers and
-%% filters, which have overload protection of their own:
-%%
-%% ```
-%% logger:add_handler(trevrpc_diagnostics, my_handler, #{
-%%     filters => [{trevrpc, {fun logger_filters:domain/2, {log, sub, [trevrpc]}}}]
-%% }).
-%% '''
-%%
-%% Levels follow the Go server's: `error' for crashes of handlers and hooks,
-%% internal errors, invalid responses and incomplete shutdowns, `warning'
-%% for refusals an operator should see, and `debug' for what clients cause,
-%% such as failed TLS handshakes, browser session events and misdirected
-%% requests.
-%%
-%% Reports never hold request or response messages, metadata or HTTP
-%% headers, which may carry credentials: an exception is reported by its
-%% class, its reason's tag and the stack's functions without their
-%% arguments ({@link exception/3}), and a value a callback returned by its
-%% shape ({@link shape/1}).
 -module(trevrpc_log).
+-moduledoc """
+The runtime's diagnostics: structured logger reports.
+
+Every event the runtime logs is a report map with a `phase`, named as the
+Go server's diagnostic phases are where one matches (`handler_panic`,
+`internal_error`, `tls_handshake_failed`, ...), and the fields that
+describe it, such as the call's `method`. Reports carry the logger domain
+`[trevrpc, server]`, `[trevrpc, client]`, `[trevrpc, codec]` or
+`[trevrpc, validator]` (the last two serve clients and servers), so that an
+application routes or filters them with ordinary logger handlers and
+filters, which have overload protection of their own:
+
+```erlang
+logger:add_handler(trevrpc_diagnostics, my_handler, #{
+    filters => [{trevrpc, {fun logger_filters:domain/2, {log, sub, [trevrpc]}}}]
+}).
+```
+
+Levels follow the Go server's: `error` for crashes of handlers and hooks,
+internal errors, invalid responses and incomplete shutdowns, `warning`
+for refusals an operator should see, and `debug` for what clients cause,
+such as failed TLS handshakes, browser session events and misdirected
+requests.
+
+Reports never hold request or response messages, metadata or HTTP
+headers, which may carry credentials: an exception is reported by its
+class, its reason's tag and the stack's functions without their
+arguments (`exception/3`), and a value a callback returned by its
+shape (`shape/1`).
+""".
 
 -export([log/4, format/1, exception/3, shape/1]).
 
@@ -45,18 +47,21 @@
 -type location() ::
     {module(), atom(), arity(), [{file, string()} | {line, pos_integer()}]} | unknown.
 
-%% @doc Logs the report of `Phase' with `Fields' at `Level', in the domain
-%% `[trevrpc, Side]'.
+-doc """
+Logs the report of `Phase` with `Fields` at `Level`, in the domain
+`[trevrpc, Side]`.
+""".
 -spec log(logger:level(), side(), atom(), map()) -> ok.
 log(Level, Side, Phase, Fields) ->
     logger:log(Level, Fields#{phase => Phase}, #{
         domain => [trevrpc, Side], report_cb => fun ?MODULE:format/1
     }).
 
-%% @private The report callback: `trevrpc <phase>: key=value ...'. Some
+%% The report callback: `trevrpc <phase>: key=value ...`. Some
 %% values are the client's, such as an HTTP authority, so text is printed
 %% with its control characters escaped, and a binary that is not UTF-8 as a
 %% binary: a value cannot add lines to a text log.
+-doc false.
 -spec format(map()) -> {io:format(), [term()]}.
 format(#{phase := Phase} = Report) ->
     Fields = lists:sort(maps:to_list(maps:remove(phase, Report))),
@@ -79,9 +84,11 @@ escape($\\) -> "\\\\";
 escape(C) when C < 16#20; C =:= 16#7F -> io_lib:format("\\x~2.16.0B", [C]);
 escape(C) -> C.
 
-%% @doc What an exception was, and where, for a report that must not hold
-%% what it was raised on: its class, its reason's tag, and the functions of
-%% its stack, without their arguments, with their files and lines.
+-doc """
+What an exception was, and where, for a report that must not hold
+what it was raised on: its class, its reason's tag, and the functions of
+its stack, without their arguments, with their files and lines.
+""".
 -spec exception(error | exit | throw, term(), [tuple()]) -> exception().
 exception(Class, Reason, Stack) ->
     Frames = [frame(Frame) || Frame <- Stack],
@@ -129,8 +136,10 @@ place(Info) when is_list(Info) ->
 place(_Info) ->
     [].
 
-%% @doc What a term is, without what it holds: an atom, the tag and size of
-%% a tagged tuple, or its type.
+-doc """
+What a term is, without what it holds: an atom, the tag and size of
+a tagged tuple, or its type.
+""".
 -spec shape(term()) -> term().
 shape(Term) when is_atom(Term) -> Term;
 shape(Term) when tuple_size(Term) > 0, is_atom(element(1, Term)) ->

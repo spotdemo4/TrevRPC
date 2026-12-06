@@ -1,7 +1,8 @@
-%% @private The Gleam binding's calls into trevrpc_protovalidate: its
-%% validator as a Gleam one, whose checks answer `{ok, nil}' or a Gleam
+%% The Gleam binding's calls into trevrpc_protovalidate: its
+%% validator as a Gleam one, whose checks answer `{ok, nil}` or a Gleam
 %% status.
 -module(trevrpc_protovalidate_gleam_ffi).
+-moduledoc false.
 
 -export([new/2]).
 

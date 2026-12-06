@@ -1,11 +1,13 @@
-%% @doc Metadata: maps from lowercase ASCII keys to byte values.
-%%
-%% Request metadata, response headers and trailing metadata share these
-%% rules. Keys are non-empty, at most 128 bytes of lowercase ASCII letters,
-%% digits, `.', `_' and `-', and do not start with the reserved prefix
-%% `trevrpc-'. A map holds at most 64 entries, each value is at most 8 KiB,
-%% and keys and values total at most 64 KiB.
 -module(trevrpc_metadata).
+-moduledoc """
+Metadata: maps from lowercase ASCII keys to byte values.
+
+Request metadata, response headers and trailing metadata share these
+rules. Keys are non-empty, at most 128 bytes of lowercase ASCII letters,
+digits, `.`, `_` and `-`, and do not start with the reserved prefix
+`trevrpc-`. A map holds at most 64 entries, each value is at most 8 KiB,
+and keys and values total at most 64 KiB.
+""".
 
 -export([validate/1, validate_key/1, normalize_key/1, merge/2]).
 
@@ -19,7 +21,7 @@
 -define(MAX_TOTAL_SIZE, 65536).
 -define(RESERVED_PREFIX, "trevrpc-").
 
-%% @doc Checks a metadata map against the key rules and size limits.
+-doc "Checks a metadata map against the key rules and size limits.".
 -spec validate(metadata()) -> ok | {error, binary()}.
 validate(Metadata) when map_size(Metadata) > ?MAX_ENTRIES ->
     {error,
@@ -56,7 +58,7 @@ validate_entries(Iterator, Total) ->
             end
     end.
 
-%% @doc Checks one key against the key rules.
+-doc "Checks one key against the key rules.".
 -spec validate_key(binary()) -> ok | {error, binary()}.
 validate_key(<<>>) ->
     {error, <<"metadata key is empty">>};
@@ -111,8 +113,10 @@ quote_byte($\\) -> "\\\\";
 quote_byte(C) when C >= 16#20, C < 16#7F -> C;
 quote_byte(C) -> io_lib:format("\\x~2.16.0b", [C]).
 
-%% @doc Lowercases the ASCII letters of a key, as keys in received maps must
-%% be.
+-doc """
+Lowercases the ASCII letters of a key, as keys in received maps must
+be.
+""".
 -spec normalize_key(binary()) -> binary().
 normalize_key(Key) ->
     <<<<(lower(C))>> || <<C>> <= Key>>.
@@ -120,7 +124,9 @@ normalize_key(Key) ->
 lower(C) when C >= $A, C =< $Z -> C + 32;
 lower(C) -> C.
 
-%% @doc Merges a base map, such as a connection metadata set, under a call's
-%% own entries: the call's entry wins for a key both have.
+-doc """
+Merges a base map, such as a connection metadata set, under a call's
+own entries: the call's entry wins for a key both have.
+""".
 -spec merge(metadata(), metadata()) -> metadata().
 merge(Base, Own) -> maps:merge(Base, Own).

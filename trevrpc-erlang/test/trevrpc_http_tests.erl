@@ -213,8 +213,8 @@ routes() ->
                 end
             end
         },
-        %% Sends `Count' responses of `Size' bytes once told to go, reporting
-        %% its start, and response number `Report' before it sends it (0 for
+        %% Sends `Count` responses of `Size` bytes once told to go, reporting
+        %% its start, and response number `Report` before it sends it (0 for
         %% none). It reports one response, not each: tens of thousands of
         %% reports would pile up in the test's mailbox, and every receive
         %% while it drains the flood would have to scan past them.
@@ -585,7 +585,7 @@ acked(Quic, N) ->
 max_delivered(#{version := h2}) -> 2048;
 max_delivered(#{version := h3}) -> trevrpc_quic:stream_window(1024).
 
-%% Sends `Chunk' up to `N' times, and says whether the client was held
+%% Sends `Chunk` up to `N` times, and says whether the client was held
 %% back before it sent them all: its send queue full (HTTP/3), or a send
 %% that waited 500 ms for the window (HTTP/2).
 push(_Client, _Id, _Chunk, 0) ->
@@ -639,7 +639,7 @@ flood_count(h2) -> 200.
 flood_report(h3) -> 0;
 flood_report(h2) -> 66.
 
-%% Starts the flood on `Id' and returns once its writer waits. Over HTTP/3
+%% Starts the flood on `Id` and returns once its writer waits. Over HTTP/3
 %% it waits for quic_h3's send queue, which a trace of the writer shows: the
 %% client's receive window, by which the queue drains, is erlang_quic's
 %% default. Over HTTP/2 it waits for the client's 64 KiB window once it
@@ -678,8 +678,8 @@ await_waiting(Client, Id, Version) ->
             Writer
     end.
 
-%% Reads the whole response of `Flood', returning its credit as it goes, and
-%% the STATUS of `Refused' when it comes. The frames gather in reverse, as
+%% Reads the whole response of `Flood`, returning its credit as it goes, and
+%% the STATUS of `Refused` when it comes. The frames gather in reverse, as
 %% appending each chunk's to tens of thousands read before would take time
 %% quadratic in the flood.
 drain(Client, Flood, Refused, Reader, Acc, RefusedStatus) ->
@@ -785,7 +785,7 @@ stalled_shutdown_test(#{credentials := Credentials} = Env) ->
     close(Client).
 
 %% The processes that own the server's connections. The server's state is
-%% `#state{name, config, counters, connections, tcp}'.
+%% `#state{name, config, counters, connections, tcp}`.
 connections(Server) ->
     maps:values(element(5, sys:get_state(Server))).
 
@@ -879,7 +879,7 @@ unary_body(Method, Message) ->
 unary_body(Method, Message, Kind) ->
     iolist_to_binary([request_frame(Method, Kind), trevrpc_frame:encode(message, Message)]).
 
-%% A call at the HTTP path that sends `Messages' and finishes.
+%% A call at the HTTP path that sends `Messages` and finishes.
 call(Client, Method, Messages) ->
     Body = [request_frame(Method) | [trevrpc_frame:encode(message, M) || M <- Messages]],
     exchange(Client, post(?MEDIA_TYPE), iolist_to_binary(Body)).
@@ -909,7 +909,7 @@ open_manual({h2, Conn}, Headers) ->
 consume({quic_h3, Conn}, Id, Bytes) -> quic_h3:consume(Conn, Id, Bytes);
 consume({h2, Conn}, Id, Bytes) -> h2:consume(Conn, Id, Bytes).
 
-%% The next `N' frames of the response.
+%% The next `N` frames of the response.
 read_frames(Client, Id, N) ->
     read_frames(Client, Id, N, trevrpc_frame:reader(?MAX_FRAME), []).
 

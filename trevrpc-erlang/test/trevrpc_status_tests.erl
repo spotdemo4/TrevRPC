@@ -1,4 +1,4 @@
-%% Statuses: the `google.rpc.RetryInfo' detail, against the encodings the
+%% Statuses: the `google.rpc.RetryInfo` detail, against the encodings the
 %% Go, Rust, JavaScript and Python runtimes' tests use.
 -module(trevrpc_status_tests).
 

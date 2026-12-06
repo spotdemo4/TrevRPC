@@ -1,38 +1,40 @@
-%% @doc A self-signed ECDSA P-256 certificate for local development that
-%% rotates itself, as the Go and Rust runtimes have, so that a server works
-%% without any certificate setup and browsers can trust it through the
-%% WebTransport `serverCertificateHashes' option, which accepts only
-%% certificates valid for at most 14 days. Production servers use a
-%% certificate from a certificate authority instead.
-%%
-%% Each certificate is valid for 13 days and presented for 6, and the next
-%% one is generated a period ahead. {@link hashes/1} and the JSON a server
-%% publishes list both, so a page that fetched them before a rotation still
-%% trusts the certificate presented after it; {@link pem/1} has both too,
-%% for native clients to trust as roots.
-%%
-%% A development certificate is a process that holds its certificates, so
-%% it starts before the servers that present it:
-%%
-%% ```
-%% {ok, Certificate} = trevrpc_dev_certificate:start_link(),
-%% {ok, Server} = trevrpc_server:start_link(#{
-%%     port => 4433, development_certificate => Certificate, webtransport => true,
-%%     routes => Routes
-%% }),
-%% ok = file:write_file("trevrpc-cert.pem", trevrpc_dev_certificate:pem(Certificate)).
-%% '''
-%%
-%% A server with `development_certificate' presents the certificate over
-%% QUIC and TCP, so it takes no `cert', `certfile', `key' or `keyfile', and
-%% it answers `GET' and `HEAD' requests for its HTTP path followed by
-%% `/certificate-hashes' with the hashes as JSON, such as
-%% `[{"algorithm":"sha-256","value":"<hex>"}]', over every HTTP version it
-%% speaks, for the JavaScript client's `fetchServerCertificateHashes'
-%% option: a web app mounts and proxies nothing. {@link handler/1} answers
-%% the same, for publishing the hashes elsewhere, such as from the HTTP
-%% fallback of the server that serves the web app.
 -module(trevrpc_dev_certificate).
+-moduledoc """
+A self-signed ECDSA P-256 certificate for local development that
+rotates itself, as the Go and Rust runtimes have, so that a server works
+without any certificate setup and browsers can trust it through the
+WebTransport `serverCertificateHashes` option, which accepts only
+certificates valid for at most 14 days. Production servers use a
+certificate from a certificate authority instead.
+
+Each certificate is valid for 13 days and presented for 6, and the next
+one is generated a period ahead. `hashes/1` and the JSON a server
+publishes list both, so a page that fetched them before a rotation still
+trusts the certificate presented after it; `pem/1` has both too,
+for native clients to trust as roots.
+
+A development certificate is a process that holds its certificates, so
+it starts before the servers that present it:
+
+```erlang
+{ok, Certificate} = trevrpc_dev_certificate:start_link(),
+{ok, Server} = trevrpc_server:start_link(#{
+    port => 4433, development_certificate => Certificate, webtransport => true,
+    routes => Routes
+}),
+ok = file:write_file("trevrpc-cert.pem", trevrpc_dev_certificate:pem(Certificate)).
+```
+
+A server with `development_certificate` presents the certificate over
+QUIC and TCP, so it takes no `cert`, `certfile`, `key` or `keyfile`, and
+it answers `GET` and `HEAD` requests for its HTTP path followed by
+`/certificate-hashes` with the hashes as JSON, such as
+`[{"algorithm":"sha-256","value":"<hex>"}]`, over every HTTP version it
+speaks, for the JavaScript client's `fetchServerCertificateHashes`
+option: a web app mounts and proxies nothing. `handler/1` answers
+the same, for publishing the hashes elsewhere, such as from the HTTP
+fallback of the server that serves the web app.
+""".
 
 -behaviour(gen_server).
 
@@ -52,8 +54,8 @@
 %% The process, or the name it was registered under.
 -type certificate() :: pid() | atom().
 
-%% `hosts': the DNS names and IP addresses the certificates cover, `localhost',
-%% `127.0.0.1' and `::1' by default. `name': the name to register the process
+%% `hosts`: the DNS names and IP addresses the certificates cover, `localhost`,
+%% `127.0.0.1` and `::1` by default. `name`: the name to register the process
 %% under.
 -type options() :: #{hosts => [unicode:chardata(), ...], name => atom()}.
 
@@ -97,26 +99,34 @@
     next :: #generated{}
 }).
 
-%% @doc Starts a development certificate for `localhost', `127.0.0.1' and
-%% `::1', linked to the calling process.
+-doc """
+Starts a development certificate for `localhost`, `127.0.0.1` and
+`::1`, linked to the calling process.
+""".
 -spec start_link() -> {ok, pid()} | ignore | {error, term()}.
 start_link() ->
     start_link(#{}).
 
-%% @doc Starts a development certificate, linked to the calling process. An
-%% error says which option is invalid.
+-doc """
+Starts a development certificate, linked to the calling process. An
+error says which option is invalid.
+""".
 -spec start_link(options()) -> {ok, pid()} | ignore | {error, term()}.
 start_link(Opts) ->
     start(start_link, Opts).
 
-%% @doc Starts a development certificate for `localhost', `127.0.0.1' and
-%% `::1', not linked to the calling process.
+-doc """
+Starts a development certificate for `localhost`, `127.0.0.1` and
+`::1`, not linked to the calling process.
+""".
 -spec start() -> {ok, pid()} | ignore | {error, term()}.
 start() ->
     start(#{}).
 
-%% @doc Starts a development certificate, not linked to the calling
-%% process.
+-doc """
+Starts a development certificate, not linked to the calling
+process.
+""".
 -spec start(options()) -> {ok, pid()} | ignore | {error, term()}.
 start(Opts) ->
     start(start, Opts).
@@ -145,32 +155,40 @@ start(_Start, _Opts) ->
 stop(Certificate) ->
     gen_server:stop(Certificate).
 
-%% @doc The certificate being presented, rotated first when its period is
-%% over, with its key, as `trevrpc_server' and erlang_quic take them.
+-doc """
+The certificate being presented, rotated first when its period is
+over, with its key, as `trevrpc_server` and erlang_quic take them.
+""".
 -spec credentials(certificate()) -> #{cert := binary(), key := term(), cert_chain := []}.
 credentials(Certificate) ->
     gen_server:call(Certificate, credentials).
 
-%% @doc The SHA-256 hashes of the current and the next certificate, for
-%% `serverCertificateHashes'.
+-doc """
+The SHA-256 hashes of the current and the next certificate, for
+`serverCertificateHashes`.
+""".
 -spec hashes(certificate()) -> [<<_:256>>, ...].
 hashes(Certificate) ->
     gen_server:call(Certificate, hashes).
 
-%% @doc The current and the next certificate PEM-encoded, for native clients
-%% to trust as roots. A client that loads them keeps trusting the server
-%% across one rotation.
+-doc """
+The current and the next certificate PEM-encoded, for native clients
+to trust as roots. A client that loads them keeps trusting the server
+across one rotation.
+""".
 -spec pem(certificate()) -> binary().
 pem(Certificate) ->
     gen_server:call(Certificate, pem).
 
-%% @doc An HTTP fallback handler (see {@link trevrpc_http_request}) that
-%% answers `GET' and `HEAD' requests with the hashes as JSON, as a server
-%% with `development_certificate' answers them at its HTTP path followed by
-%% `/certificate-hashes'. Its responses allow any origin to read them. Use
-%% it only to publish the hashes elsewhere, such as on the server that
-%% serves the web app, and point the client's `serverCertificateHashesUrl'
-%% option at it.
+-doc """
+An HTTP fallback handler (see `m:trevrpc_http_request`) that
+answers `GET` and `HEAD` requests with the hashes as JSON, as a server
+with `development_certificate` answers them at its HTTP path followed by
+`/certificate-hashes`. Its responses allow any origin to read them. Use
+it only to publish the hashes elsewhere, such as on the server that
+serves the web app, and point the client's `serverCertificateHashesUrl`
+option at it.
+""".
 -spec handler(certificate()) -> trevrpc_http_request:handler().
 handler(Certificate) ->
     fun(Req) ->
@@ -178,19 +196,21 @@ handler(Certificate) ->
         trevrpc_http_request:reply(Req, Status, Headers, Body)
     end.
 
-%% @private The path of the hashes on a server whose HTTP path is
-%% `HttpPath'.
+%% The path of the hashes on a server whose HTTP path is
+%% `HttpPath`.
+-doc false.
 -spec hashes_path(binary()) -> binary().
 hashes_path(HttpPath) ->
     <<(string:trim(HttpPath, trailing, "/"))/binary, ?HASHES_SUFFIX/binary>>.
 
-%% @private The answer to a request with `Method' for the hashes: the
-%% hashes of `Certificate', or a `404' without one, which tells the
+%% The answer to a request with `Method` for the hashes: the
+%% hashes of `Certificate`, or a `404` without one, which tells the
 %% JavaScript client that the browser trusts the server's certificate
 %% already. Every answer allows any origin to read it, as a development web
 %% server such as Vite serves the page from another origin than the TrevRPC
 %% server. The hashes are no secret: any client that connects sees the
 %% certificate.
+-doc false.
 -spec hashes_response(certificate() | undefined, binary()) ->
     {100..599, [{binary(), binary()}], binary()}.
 hashes_response(undefined, _Method) ->
@@ -299,12 +319,12 @@ name([_ | _] = Host) ->
             {dNSName, Host}
     end.
 
-%% A certificate presented from `Now' and the one after it.
+%% A certificate presented from `Now` and the one after it.
 generate_pair(Names, Now) ->
     Current = generate(Names, Now),
     {Current, generate(Names, Current#generated.present_until)}.
 
-%% A certificate presented from `PresentFrom' for one period: self-signed,
+%% A certificate presented from `PresentFrom` for one period: self-signed,
 %% for no subject but the names, which is what Go and Rust generate.
 generate(Names, PresentFrom) ->
     Key = public_key:generate_key({namedCurve, ?secp256r1}),

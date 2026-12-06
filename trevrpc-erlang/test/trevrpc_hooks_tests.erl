@@ -141,8 +141,8 @@ echo(Call) ->
 with_server(Opts, Test) ->
     with_server(quic, Opts, Test).
 
-%% The same over `Transport', `quic' or `tcp' (QMux over TLS). The
-%% channel's own options go under `channel'.
+%% The same over `Transport`, `quic` or `tcp` (QMux over TLS). The
+%% channel's own options go under `channel`.
 with_server(Transport, Opts0, Test) ->
     {ChannelOpts, Opts} =
         case maps:take(channel, Opts0) of
@@ -200,7 +200,7 @@ unary(Channel, Method, Opts) ->
     end.
 
 %% An interceptor that reports each call it sees, and how it ended, to the
-%% test process, tagged with `Name'.
+%% test process, tagged with `Name`.
 recorder(Name) ->
     Test = self(),
     fun(Info) ->
@@ -489,7 +489,7 @@ shutdown() ->
 
 crashing_finish() ->
     Crash = fun(_) -> {ok, fun(_) -> error(boom) end} end,
-    %% `a' registers first, so its finish runs after the crashing one.
+    %% `a` registers first, so its finish runs after the crashing one.
     with_server(#{interceptors => [recorder(a), Crash]}, fun(#{channel := Channel}) ->
         ?assertEqual({ok, <<"hi">>}, unary(Channel, ?UNARY)),
         _ = intercepted(a),
@@ -625,7 +625,7 @@ log(#{level := Level, msg := {report, #{phase := Phase} = Report}, meta := Meta}
 log(_Event, _Config) ->
     ok.
 
-%% The next report of `Phase', skipping others.
+%% The next report of `Phase`, skipping others.
 report(Phase) ->
     receive
         {report, Phase, Report, Meta, Text} -> {Report, Meta, Text}
@@ -686,7 +686,7 @@ hook_logs() ->
         ?assertMatch(#{reason := oops}, Intercept)
     end).
 
-%% A call process that something stopped from outside ends with `internal'.
+%% A call process that something stopped from outside ends with `internal`.
 crashed_call() ->
     with_server(#{interceptors => [recorder(a)]}, fun(#{channel := Channel}) ->
         Test = self(),
@@ -939,7 +939,7 @@ telemetry_instant_deadline() ->
 
 %% A call that the end of the graceful shutdown stops while it writes its
 %% end reports once, from the connection, with the shutdown's status, not
-%% the `ok' it gave in its finish request, which its client never got.
+%% the `ok` it gave in its finish request, which its client never got.
 telemetry_stopped_writing() ->
     with_events(fun() ->
         Opts = #{
@@ -979,7 +979,7 @@ telemetry_closed_connection() ->
     end).
 
 %% A call whose client stops reading before the call writes its end
-%% reports `cancelled', with the bytes of its messages, from its stop event
+%% reports `cancelled`, with the bytes of its messages, from its stop event
 %% and to its finish functions: the write fails, and the call says so with
 %% unsent/3. The test holds the connection while the call asks it to finish
 %% and the client cancels, so that the write meets a stream that erlang_quic
@@ -1034,8 +1034,8 @@ unsent(Call, Bytes) ->
     #{status := Finished} = finished(a),
     ?assertMatch(Cancelled, maps:with([code, message], Finished)).
 
-%% Waits until the queue of `Pid', which is suspended, holds a message that
-%% `Match' takes.
+%% Waits until the queue of `Pid`, which is suspended, holds a message that
+%% `Match` takes.
 queued(Pid, Match) ->
     queued(Pid, Match, 500).
 

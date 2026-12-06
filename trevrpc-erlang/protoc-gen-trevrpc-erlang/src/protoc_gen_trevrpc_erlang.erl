@@ -1,35 +1,41 @@
-%% @doc protoc-gen-trevrpc-erlang: the protoc plugin that generates Erlang
-%% code for TrevRPC services.
-%%
-%% For every proto file it generates a gpb module that encodes and decodes
-%% its messages (see {@link trevrpc_gen_messages}), and for every service a
-%% module with its behaviour, routes and client functions, and the
-%% descriptors of its file's `buf.validate' rules when it has any (see
-%% {@link trevrpc_gen_service}). Every file goes to the root of the output
-%% directory, as Erlang modules share one namespace.
-%%
-%% Parameters, as `--trevrpc-erlang_opt=name=value,...':
-%%
-%% - `msg_format': `maps' (the default) or `records';
-%% - `module_prefix': put before every module name (none by default);
-%% - `pb_suffix': put after the names of message modules (`_pb');
-%% - `service_suffix': put after the names of service modules (none).
-%%
-%% The plugin protocol and the modules protoc-gen-trevrpc-gleam and
-%% protoc-gen-trevrpc-elixir build on are shared with them: see
-%% {@link trevrpc_gen_plugin}.
 -module(protoc_gen_trevrpc_erlang).
+-moduledoc """
+protoc-gen-trevrpc-erlang: the protoc plugin that generates Erlang
+code for TrevRPC services.
+
+For every proto file it generates a gpb module that encodes and decodes
+its messages (see `m:trevrpc_gen_messages`), and for every service a
+module with its behaviour, routes and client functions, and the
+descriptors of its file's `buf.validate` rules when it has any (see
+`m:trevrpc_gen_service`). Every file goes to the root of the output
+directory, as Erlang modules share one namespace.
+
+Parameters, as `--trevrpc-erlang_opt=name=value,...`:
+
+- `msg_format`: `maps` (the default) or `records`;
+- `module_prefix`: put before every module name (none by default);
+- `pb_suffix`: put after the names of message modules (`_pb`);
+- `service_suffix`: put after the names of service modules (none).
+
+The plugin protocol and the modules protoc-gen-trevrpc-gleam and
+protoc-gen-trevrpc-elixir build on are shared with them: see
+`m:trevrpc_gen_plugin`.
+""".
 
 -export([main/1, generate/1]).
 
-%% @doc Runs the plugin: reads a `CodeGeneratorRequest' from standard input
-%% and writes the `CodeGeneratorResponse'.
+-doc """
+Runs the plugin: reads a `CodeGeneratorRequest` from standard input
+and writes the `CodeGeneratorResponse`.
+""".
 -spec main([string()]) -> no_return().
 main(_Args) ->
     trevrpc_gen_plugin:main(fun files/1).
 
-%% @doc The `CodeGeneratorResponse' to a `CodeGeneratorRequest'. Failures
-%% go in its `error' field, as protoc expects.
+-doc """
+The `CodeGeneratorResponse` to a `CodeGeneratorRequest`. Failures
+go in its `error` field, as protoc expects.
+""".
 -spec generate(binary()) -> iodata().
 generate(Bin) ->
     trevrpc_gen_plugin:generate(fun files/1, Bin).

@@ -1,21 +1,23 @@
-%% @doc Reads the protoc plugin request and writes its response.
-%%
-%% Decodes the parts of `CodeGeneratorRequest' the generator needs, by hand:
-%% gpb decodes descriptors only without the extensions on their options,
-%% and the `trevrpc.method' method option is one. What it reads:
-%%
-%% - the files to generate and the plugin parameter;
-%% - per file, its name, package and services;
-%% - per message, the types of its fields and whether they are marked
-%%   `debug_redact', for the compression of the methods that carry it;
-%% - per method, its types, whether each side streams, and its
-%%   `trevrpc.method' option.
-%%
-%% The proto files also come back whole, as a `FileDescriptorSet', which
-%% gpb compiles the messages from, and file by file, extensions included,
-%% for the descriptor sets that generated code embeds (see
-%% descriptor_set/2).
 -module(trevrpc_gen_descriptor).
+-moduledoc """
+Reads the protoc plugin request and writes its response.
+
+Decodes the parts of `CodeGeneratorRequest` the generator needs, by hand:
+gpb decodes descriptors only without the extensions on their options,
+and the `trevrpc.method` method option is one. What it reads:
+
+- the files to generate and the plugin parameter;
+- per file, its name, package and services;
+- per message, the types of its fields and whether they are marked
+  `debug_redact`, for the compression of the methods that carry it;
+- per method, its types, whether each side streams, and its
+  `trevrpc.method` option.
+
+The proto files also come back whole, as a `FileDescriptorSet`, which
+gpb compiles the messages from, and file by file, extensions included,
+for the descriptor sets that generated code embeds (see
+descriptor_set/2).
+""".
 
 -export([decode_request/1, encode_response/1, to_generate/1, descriptor_set/2]).
 
@@ -29,8 +31,8 @@
 }.
 
 %% Messages are flattened, nested ones included, and named by their full
-%% names, without the leading dot. `dependencies' are the names of the
-%% files it imports, and `raw' its encoded `FileDescriptorProto', without
+%% names, without the leading dot. `dependencies` are the names of the
+%% files it imports, and `raw` its encoded `FileDescriptorProto`, without
 %% its source code info.
 -type file() :: #{
     name := binary(),
@@ -64,7 +66,7 @@
     priority := priority() | undefined
 }.
 
-%% A method's `priority' option, its urgency 3 when it sets none. The
+%% A method's `priority` option, its urgency 3 when it sets none. The
 %% urgency is as the schema has it, which check/2 bounds.
 -type priority() :: #{urgency := non_neg_integer(), incremental := boolean()}.
 
@@ -74,14 +76,16 @@
     files => [{binary(), iodata()}]
 }.
 
-%% The extension field of `trevrpc.method' on google.protobuf.MethodOptions.
+%% The extension field of `trevrpc.method` on google.protobuf.MethodOptions.
 -define(TREVRPC_METHOD, 58247).
 
-%% The file that declares the `buf.validate' rules.
+%% The file that declares the `buf.validate` rules.
 -define(VALIDATE_PROTO, <<"buf/validate/validate.proto">>).
 
-%% @doc The files of a request to generate, in order, and every message of
-%% the request by full name, which the methods' compression looks into.
+-doc """
+The files of a request to generate, in order, and every message of
+the request by full name, which the methods' compression looks into.
+""".
 -spec to_generate(request()) -> {[file()], #{binary() => message()}}.
 to_generate(#{files_to_generate := Names, files := Files}) ->
     ByName = maps:from_list([{Name, File} || #{name := Name} = File <- Files]),
@@ -91,12 +95,14 @@ to_generate(#{files_to_generate := Names, files := Files}) ->
     ]),
     {[maps:get(Name, ByName) || Name <- Names], Messages}.
 
-%% @doc The encoded `FileDescriptorSet' of the file `Name' and every file it
-%% imports, however indirectly, in the request's order, which lists a file
-%% after its imports, or `none' when none of them is
-%% `buf/validate/validate.proto': the descriptors a protovalidate validator
-%% reads the `buf.validate' rules of the file's messages from. Source code
-%% info, which only documentation needs, is left out.
+-doc """
+The encoded `FileDescriptorSet` of the file `Name` and every file it
+imports, however indirectly, in the request's order, which lists a file
+after its imports, or `none` when none of them is
+`buf/validate/validate.proto`: the descriptors a protovalidate validator
+reads the `buf.validate` rules of the file's messages from. Source code
+info, which only documentation needs, is left out.
+""".
 -spec descriptor_set(request(), binary()) -> {ok, binary()} | none.
 descriptor_set(#{files := Files}, Name) ->
     ByName = maps:from_list([{FileName, File} || #{name := FileName} = File <- Files]),
@@ -121,7 +127,7 @@ imports([Name | Rest], ByName, Seen) ->
     #{dependencies := Dependencies} = maps:get(Name, ByName),
     imports(Dependencies ++ Rest, ByName, Seen#{Name => true}).
 
-%% @doc Decodes a `CodeGeneratorRequest'.
+-doc "Decodes a `CodeGeneratorRequest`.".
 -spec decode_request(binary()) -> {ok, request()} | {error, binary()}.
 decode_request(Bin) ->
     try fields(Bin) of
@@ -283,7 +289,7 @@ next_field(Bin) ->
         end,
     {Number, Value, Next}.
 
-%% A message's encoding without the occurrences of field `Number', its
+%% A message's encoding without the occurrences of field `Number`, its
 %% other fields kept byte for byte.
 without_field(Number, Bin) ->
     iolist_to_binary(kept_fields(Number, Bin)).
@@ -316,8 +322,10 @@ encode_varint(Value) ->
 bytes_field(Number, Payload) ->
     [encode_varint((Number bsl 3) bor 2), encode_varint(iolist_size(Payload)), Payload].
 
-%% @doc Encodes a `CodeGeneratorResponse': error 1, supported_features 2,
-%% and file 15 (File: name 1, content 15).
+-doc """
+Encodes a `CodeGeneratorResponse`: error 1, supported_features 2,
+and file 15 (File: name 1, content 15).
+""".
 -spec encode_response(response()) -> iodata().
 encode_response(Response) ->
     [

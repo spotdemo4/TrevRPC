@@ -1,12 +1,13 @@
-%% @doc Datagram messages: their payload (a call's flow ID as a QUIC varint,
-%% then one or more TrevRPC frames to the end of the datagram), the
-%% `delivery' option whose `unreliable' lets a streaming direction's messages
-%% travel in them, and the receiving that client and server calls share; {@link
-%% trevrpc_datagram_sender} sends them.
-%%
-%% Native QUIC carries the payload in a DATAGRAM frame; WebTransport carries
-%% it as a session datagram after the session's quarter stream ID.
 -module(trevrpc_datagram).
+-moduledoc """
+Datagram messages: their payload (a call's flow ID as a QUIC varint,
+then one or more TrevRPC frames to the end of the datagram), the
+`delivery` option whose `unreliable` lets a streaming direction's messages
+travel in them, and the receiving that client and server calls share; `m:trevrpc_datagram_sender` sends them.
+
+Native QUIC carries the payload in a DATAGRAM frame; WebTransport carries
+it as a session datagram after the session's quarter stream ID.
+""".
 
 -export([encode/2, encode_messages/2, decode/1, parse/1]).
 -export([check_delivery/1, effective/2, unordered/2, compression/2]).
@@ -18,19 +19,19 @@
 %% receiver still has to decompress.
 -type message() :: {message | zstd_message, binary()}.
 
-%% How a direction's messages travel, as the method's `trevrpc.method'
-%% schema option says (the Delivery section of the wire format): `reliable'
-%% in order on the call's stream, `droppable' each on a unidirectional stream
-%% of its own (a message stream, see {@link trevrpc_message_stream}), and
-%% `unreliable' in a datagram when it fits, and else on a message stream.
-%% Neither `droppable' nor `unreliable' directions are stream-compressed (see
-%% {@link compression/2}). Either gives a call a flow, which ties its
+%% How a direction's messages travel, as the method's `trevrpc.method`
+%% schema option says (the Delivery section of the wire format): `reliable`
+%% in order on the call's stream, `droppable` each on a unidirectional stream
+%% of its own (a message stream, see `m:trevrpc_message_stream`), and
+%% `unreliable` in a datagram when it fits, and else on a message stream.
+%% Neither `droppable` nor `unreliable` directions are stream-compressed (see
+%% `compression/2`). Either gives a call a flow, which ties its
 %% datagrams and message streams to it.
 -type delivery() :: reliable | droppable | unreliable.
 
-%% The `delivery' option of a method: how each direction's messages travel,
-%% `reliable' for a direction it does not name. `requests' applies to
-%% client-streaming and bidirectional methods and `responses' to
+%% The `delivery` option of a method: how each direction's messages travel,
+%% `reliable` for a direction it does not name. `requests` applies to
+%% client-streaming and bidirectional methods and `responses` to
 %% server-streaming and bidirectional ones; a setting for a direction that
 %% does not stream has no effect.
 -type directions() :: #{requests => delivery(), responses => delivery()}.
@@ -39,28 +40,30 @@
 %% DATAGRAM_COUNT announced that have not arrived.
 -define(COUNT_WAIT, 10).
 
-%% @doc Encodes a datagram payload from frames already encoded.
+-doc "Encodes a datagram payload from frames already encoded.".
 -spec encode(non_neg_integer(), [iodata()]) -> iodata().
 encode(Flow, Frames) ->
     [qmux_varint:encode(Flow) | Frames].
 
-%% @doc Encodes a datagram payload carrying each message in a MESSAGE frame.
+-doc "Encodes a datagram payload carrying each message in a MESSAGE frame.".
 -spec encode_messages(non_neg_integer(), [iodata()]) -> iodata().
 encode_messages(Flow, Messages) ->
     encode(Flow, [trevrpc_frame:encode(message, Message) || Message <- Messages]).
 
-%% @doc Decodes a datagram payload into its flow ID and messages, in order.
-%%
-%% Every other frame type, known or not, is skipped, except
-%% ZSTD_STREAM_MESSAGE, which needs a stream's ordered delivery. The whole
-%% datagram is dropped (`error') when it has no flow ID or flow 0, which no
-%% call has, when its frames do not exactly fill it, or when it holds a
-%% ZSTD_STREAM_MESSAGE.
-%%
-%% Frames are not checked against the frame size limit, as the Go runtime
-%% does not check them: a datagram is bounded by the path MTU, far below any
-%% limit. A ZSTD_MESSAGE is still checked at its decompressed size by
-%% whoever decompresses it.
+-doc """
+Decodes a datagram payload into its flow ID and messages, in order.
+
+Every other frame type, known or not, is skipped, except
+ZSTD_STREAM_MESSAGE, which needs a stream's ordered delivery. The whole
+datagram is dropped (`error`) when it has no flow ID or flow 0, which no
+call has, when its frames do not exactly fill it, or when it holds a
+ZSTD_STREAM_MESSAGE.
+
+Frames are not checked against the frame size limit, as the Go runtime
+does not check them: a datagram is bounded by the path MTU, far below any
+limit. A ZSTD_MESSAGE is still checked at its decompressed size by
+whoever decompresses it.
+""".
 -spec decode(binary()) -> {ok, pos_integer(), [message()]} | error.
 decode(Payload) ->
     case parse(Payload) of
@@ -68,10 +71,12 @@ decode(Payload) ->
         _ -> error
     end.
 
-%% @doc Decodes a datagram payload as {@link decode/1} does, telling a
-%% datagram of a flow whose frames are malformed (`{malformed, Flow}'),
-%% which still counts towards the call's DATAGRAM_COUNT, from one without a
-%% flow (`error').
+-doc """
+Decodes a datagram payload as `decode/1` does, telling a
+datagram of a flow whose frames are malformed (`{malformed, Flow}`),
+which still counts towards the call's DATAGRAM_COUNT, from one without a
+flow (`error`).
+""".
 -spec parse(binary()) -> {ok, pos_integer(), [message()]} | {malformed, pos_integer()} | error.
 parse(Payload) ->
     case qmux_varint:decode(Payload) of
@@ -107,7 +112,7 @@ frames(Bin, Acc) ->
 
 %%% The delivery option
 
-%% @doc Checks a `delivery' option.
+-doc "Checks a `delivery` option.".
 -spec check_delivery(term()) -> ok | error.
 check_delivery(#{} = Delivery) ->
     case
@@ -131,9 +136,11 @@ check_delivery(#{} = Delivery) ->
 check_delivery(_) ->
     error.
 
-%% @doc The directions of a call of `Kind' that `Delivery' sends as
-%% datagrams, as `{Requests, Responses}': only directions that stream, and
-%% only those that are `unreliable'.
+-doc """
+The directions of a call of `Kind` that `Delivery` sends as
+datagrams, as `{Requests, Responses}`: only directions that stream, and
+only those that are `unreliable`.
+""".
 -spec effective(directions(), trevrpc_wire:kind()) -> {boolean(), boolean()}.
 effective(Delivery, Kind) ->
     {
@@ -143,9 +150,11 @@ effective(Delivery, Kind) ->
             trevrpc_wire:streams_responses(Kind)
     }.
 
-%% @doc The directions of a call of `Kind' whose messages do not all travel
-%% in order on the call's stream, `droppable' and `unreliable' ones, as
-%% `{Requests, Responses}': only directions that stream.
+-doc """
+The directions of a call of `Kind` whose messages do not all travel
+in order on the call's stream, `droppable` and `unreliable` ones, as
+`{Requests, Responses}`: only directions that stream.
+""".
 -spec unordered(directions(), trevrpc_wire:kind()) -> {boolean(), boolean()}.
 unordered(Delivery, Kind) ->
     {
@@ -155,12 +164,14 @@ unordered(Delivery, Kind) ->
             trevrpc_wire:streams_responses(Kind)
     }.
 
-%% @doc The compression of a method's directions without a dictionary, with
-%% stream compression, which needs a stream's ordered delivery, turned into
-%% per-message compression for the directions `unordered/2' returns. Their
-%% messages mostly travel in datagrams or on message streams, which never use
-%% the context, so a call neither offers, answers nor compresses with it for
-%% them.
+-doc """
+The compression of a method's directions without a dictionary, with
+stream compression, which needs a stream's ordered delivery, turned into
+per-message compression for the directions `unordered/2` returns. Their
+messages mostly travel in datagrams or on message streams, which never use
+the context, so a call neither offers, answers nor compresses with it for
+them.
+""".
 -spec compression({trevrpc_zstd:mode(), trevrpc_zstd:mode()}, {boolean(), boolean()}) ->
     {trevrpc_zstd:mode(), trevrpc_zstd:mode()}.
 compression({Requests, Responses}, {UnorderedRequests, UnorderedResponses}) ->
@@ -171,19 +182,23 @@ per_message(Mode, _Unordered) -> Mode.
 
 %%% Receiving
 
-%% @doc Until when the end of a direction waits for the datagrams its
-%% DATAGRAM_COUNT announced: 10 ms, within the call's `Deadline'.
+-doc """
+Until when the end of a direction waits for the datagrams its
+DATAGRAM_COUNT announced: 10 ms, within the call's `Deadline`.
+""".
 -spec count_wait(trevrpc_stream:deadline()) -> integer().
 count_wait(infinity) ->
     erlang:monotonic_time(millisecond) + ?COUNT_WAIT;
 count_wait(Deadline) ->
     min(Deadline, erlang:monotonic_time(millisecond) + ?COUNT_WAIT).
 
-%% @doc The messages of a datagram, ZSTD_MESSAGE payloads decompressed with
-%% the dictionaries `Accept' allows, each with the dictionary it used (0 for
-%% none) or `raw'. A message that would be larger than `Max', the frame size
-%% limit, is dropped; a ZSTD_MESSAGE that cannot be decompressed drops the
-%% whole datagram (`drop').
+-doc """
+The messages of a datagram, ZSTD_MESSAGE payloads decompressed with
+the dictionaries `Accept` allows, each with the dictionary it used (0 for
+none) or `raw`. A message that would be larger than `Max`, the frame size
+limit, is dropped; a ZSTD_MESSAGE that cannot be decompressed drops the
+whole datagram (`drop`).
+""".
 -spec messages([message()], trevrpc_zstd:config(), trevrpc_zstd:accept(), pos_integer()) ->
     {ok, [{binary(), non_neg_integer() | raw}]} | drop.
 messages(Messages, Compression, Accept, Max) ->

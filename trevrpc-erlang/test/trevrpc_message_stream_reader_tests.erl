@@ -16,13 +16,13 @@
 reader() ->
     trevrpc_message_stream_reader:new({quic, trevrpc_test_message_streams:conn()}, ?MAX_FRAME).
 
-%% The bytes of a stream carrying `Message'.
+%% The bytes of a stream carrying `Message`.
 stream_bytes(Message) ->
     iolist_to_binary(
         trevrpc_message_stream:encode(?FLOW, trevrpc_frame:encode(message, Message))
     ).
 
-%% Gives the reader the whole of stream `Id'.
+%% Gives the reader the whole of stream `Id`.
 whole(Id, Message, Reader) ->
     {ok, Next} = trevrpc_message_stream_reader:event(
         {data, Id, stream_bytes(Message), true}, infinity, Reader
@@ -210,7 +210,7 @@ a_failed_streams_later_bytes_are_dropped_test() ->
 router_conn() ->
     {quic, trevrpc_test_message_streams:conn()}.
 
-%% Registers a call that reads message streams on `Flow', whose events come to
+%% Registers a call that reads message streams on `Flow`, whose events come to
 %% the test.
 flows(Flow, Streams) ->
     Ref = make_ref(),
@@ -346,7 +346,7 @@ wake(Ref) ->
     after 0 -> false
     end.
 
-%% A flow registered with credit `Credit', and the router.
+%% A flow registered with credit `Credit`, and the router.
 router(Credit) ->
     {ok, Flows} = trevrpc_datagram_flows:register(
         ?FLOW, self(), make_ref(), Credit, true, true, trevrpc_datagram_flows:new(server, 8)

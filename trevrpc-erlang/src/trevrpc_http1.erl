@@ -1,17 +1,18 @@
-%% @private The WebSocket upgrades of HTTP/1.1 on the server's TCP listener,
-%% the connections that negotiated `http/1.1', or no ALPN at all, which
-%% `trevrpc_server_conn' serves through erlang_h1.
+%% The WebSocket upgrades of HTTP/1.1 on the server's TCP listener,
+%% the connections that negotiated `http/1.1`, or no ALPN at all, which
+%% `trevrpc_server_conn` serves through erlang_h1.
 %%
-%% A WebSocket upgrade (a `GET' with `Upgrade: websocket') at the HTTP path
-%% that offers subprotocol `qmux-02.trevrpc-1', and that the admission
+%% A WebSocket upgrade (a `GET` with `Upgrade: websocket`) at the HTTP path
+%% that offers subprotocol `qmux-02.trevrpc-1`, and that the admission
 %% accepts, carries a QMux session (QMux over WebSocket, for browsers). The
 %% checks here answer the others, in the order the Go and Rust servers
-%% check them: `505' for a request at the HTTP path that is not a WebSocket
-%% upgrade (TrevRPC over HTTP needs HTTP/2 or HTTP/3), `400' for an upgrade
-%% without the subprotocol or with invalid WebSocket headers, `403' for one
-%% the admission refused and `500' when the admission failed. Requests off
-%% the HTTP path go to the HTTP fallback, or get `404' without one.
+%% check them: `505` for a request at the HTTP path that is not a WebSocket
+%% upgrade (TrevRPC over HTTP needs HTTP/2 or HTTP/3), `400` for an upgrade
+%% without the subprotocol or with invalid WebSocket headers, `403` for one
+%% the admission refused and `500` when the admission failed. Requests off
+%% the HTTP path go to the HTTP fallback, or get `404` without one.
 -module(trevrpc_http1).
+-moduledoc false.
 
 -export([check_upgrade/5, fields/1, refuse_session/1]).
 
@@ -19,10 +20,12 @@
 %% its upgrade.
 -define(TRY_AGAIN_LATER, 1013).
 
-%% @doc Checks a request at the HTTP path for a WebSocket session, with the
-%% WebTransport options (`path' and `admission'): `{ok, Headers, Request}'
-%% with the headers of its `101', or `{refuse, Status, Message, Request}',
-%% with the request the admission saw, or would have.
+-doc """
+Checks a request at the HTTP path for a WebSocket session, with the
+WebTransport options (`path` and `admission`): `{ok, Headers, Request}`
+with the headers of its `101`, or `{refuse, Status, Message, Request}`,
+with the request the admission saw, or would have.
+""".
 -spec check_upgrade(
     binary(),
     binary(),
@@ -85,14 +88,18 @@ check(Method, Headers, Request, #{admission := Admission}) ->
             end
     end.
 
-%% @doc The peer and origin of an upgrade's request, for its reports:
-%% never its other headers, which may hold credentials.
+-doc """
+The peer and origin of an upgrade's request, for its reports:
+never its other headers, which may hold credentials.
+""".
 -spec fields(map()) -> #{peer := term(), origin := binary() | undefined}.
 fields(Request) ->
     #{peer => maps:get(peer, Request, undefined), origin => maps:get(origin, Request, undefined)}.
 
-%% @doc Closes the upgraded socket of a session that could not start, with
-%% WebSocket close code 1013.
+-doc """
+Closes the upgraded socket of a session that could not start, with
+WebSocket close code 1013.
+""".
 -spec refuse_session(ssl:sslsocket()) -> ok.
 refuse_session(Socket) ->
     Close = ws_frame:encode({close, ?TRY_AGAIN_LATER, <<>>}, server),

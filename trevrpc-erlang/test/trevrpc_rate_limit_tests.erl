@@ -28,7 +28,7 @@ limiter(Options) ->
     {trevrpc_rate_limit:interceptor(Pid), Pid}.
 
 %% Runs Interceptor for a call to Method from Address, an IP address, or
-%% `undefined' for an unknown one.
+%% `undefined` for an unknown one.
 call(Interceptor, Method, Address) ->
     call(Interceptor, Method, Address, #{}).
 
@@ -55,7 +55,7 @@ allowed(Interceptor, Method, Address, Calls) ->
     [?assertEqual(ok, call(Interceptor, Method, Address)) || _ <- lists:seq(1, Calls)],
     ok.
 
-%% The next call fails with `resource_exhausted' and says to retry after
+%% The next call fails with `resource_exhausted` and says to retry after
 %% Delay milliseconds.
 rejected(Interceptor, Method, Address, Delay) ->
     {error, Status} = call(Interceptor, Method, Address),

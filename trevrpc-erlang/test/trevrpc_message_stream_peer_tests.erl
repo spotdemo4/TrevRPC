@@ -14,12 +14,12 @@
 
 %%% A raw QUIC server and a channel to it
 
-%% Runs `Fun(Channel, ServerConnection)' against a server whose connection's
+%% Runs `Fun(Channel, ServerConnection)` against a server whose connection's
 %% events come to the calling process.
 with_peer(Fun) ->
     with_peer(#{}, Fun).
 
-%% As with_peer/1, with `ServerOptions' for the server's QUIC listener, whose
+%% As with_peer/1, with `ServerOptions` for the server's QUIC listener, whose
 %% streams the test reads as it returns their credit if the options hold
 %% them.
 with_peer(ServerOptions, Fun) ->
@@ -88,7 +88,7 @@ request_and_rest(Conn) ->
         erlang:error(no_request)
     end.
 
-%% The frames the client wrote on stream `Id' from now on, up to its end.
+%% The frames the client wrote on stream `Id` from now on, up to its end.
 frames(Conn, Id) ->
     frames(Conn, Id, trevrpc_frame:reader(?MAX_FRAME), []).
 
@@ -113,7 +113,7 @@ headers(Metadata) ->
 status(Code) ->
     trevrpc_frame:encode(status, trevrpc_wire:encode_status(#{code => Code, metadata => #{}})).
 
-%% A whole message stream on flow `Flow'.
+%% A whole message stream on flow `Flow`.
 message_stream(Conn, Flow, Message) ->
     stream(Conn, trevrpc_message_stream:encode(Flow, trevrpc_frame:encode(message, Message)), true).
 
@@ -122,7 +122,7 @@ stream(Conn, Bytes, Fin) ->
     ok = quic:send_data(Conn, Id, Bytes, Fin),
     Id.
 
-%% Waits for the client to stop stream `Id', and returns its code.
+%% Waits for the client to stop stream `Id`, and returns its code.
 stopped(Conn, Id) ->
     receive
         {quic, Conn, {stop_sending, Id, Code}} -> Code
@@ -131,7 +131,7 @@ stopped(Conn, Id) ->
     end.
 
 %% Waits until the calling process, a client, has an event of the stream
-%% `Tag' routes among its messages, unread.
+%% `Tag` routes among its messages, unread.
 await_event(Tag, Ref) ->
     receive
         {Tag, Ref, _} = Event -> self() ! Event
@@ -151,7 +151,7 @@ drain(Call, Acc) ->
         Ended -> {lists:sort(Acc), Ended}
     end.
 
-%% Tells `To' how many message streams the calling process's client waits for
+%% Tells `To` how many message streams the calling process's client waits for
 %% as it starts to wait for them, which is when it read the STATUS.
 trace_waits(To) ->
     Wait = {trevrpc_stream, next_stream_message, 3},
@@ -199,7 +199,7 @@ streams_wait_for_the_headers_test() ->
         ?assertEqual({[<<"early">>], {eof, #{}}}, drain(Call, []))
     end).
 
-%% A response stream that breaks the protocol fails the call, `internal' on
+%% A response stream that breaks the protocol fails the call, `internal` on
 %% the client.
 a_malformed_stream_fails_the_call_test_() ->
     Frame = trevrpc_frame:encode(message, <<"m">>),
@@ -336,7 +336,7 @@ requests_follow_the_answer_test() ->
         ?assertEqual({[], {eof, #{}}}, drain(Call, []))
     end).
 
-%% The next message on stream `Id', among the frames `Frames' that were read
+%% The next message on stream `Id`, among the frames `Frames` that were read
 %% already, or among those to come.
 receive_message(_Conn, _Id, [{message, _} = Message | _]) ->
     Message;

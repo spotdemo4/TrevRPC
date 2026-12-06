@@ -1,4 +1,4 @@
-%% @private The files a manager keeps in its cache directory, so that a
+%% The files a manager keeps in its cache directory, so that a
 %% restart neither registers a new account nor orders a new certificate:
 %% the account key of each directory, and the certificate, with its chain
 %% and key, of each directory and set of names, in one file, so that the
@@ -6,10 +6,11 @@
 %% to a temporary file that is renamed over the old one, and only the owner
 %% may read them.
 -module(autocert_cache).
+-moduledoc false.
 
 -export([account_key/2, store_account_key/3, certificate/3, store_certificate/4]).
 
-%% @doc The account key for `Directory'.
+-doc "The account key for `Directory`.".
 -spec account_key(file:filename_all(), binary()) -> {ok, autocert_x509:key()} | {error, term()}.
 account_key(Dir, Directory) ->
     maybe
@@ -21,8 +22,10 @@ account_key(Dir, Directory) ->
 store_account_key(Dir, Directory, Key) ->
     write(account_file(Dir, Directory), autocert_x509:encode_key(Key)).
 
-%% @doc The certificate for `Names' from `Directory', with its chain and
-%% key.
+-doc """
+The certificate for `Names` from `Directory`, with its chain and
+key.
+""".
 -spec certificate(file:filename_all(), binary(), [binary()]) ->
     {ok, autocert_x509:certificate()} | {error, term()}.
 certificate(Dir, Directory, Names) ->

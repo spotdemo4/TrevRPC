@@ -1,10 +1,10 @@
-%% @private The server's TCP listener: TLS connections, dispatched on the
-%% negotiated ALPN. `qmux-02.trevrpc-1' carries TrevRPC over QMux. When the
-%% server serves the HTTP mapping or an HTTP fallback, `h2' is HTTP/2. When
-%% it serves browsers or an HTTP fallback, `http/1.1' (or no ALPN at all) is
+%% The server's TCP listener: TLS connections, dispatched on the
+%% negotiated ALPN. `qmux-02.trevrpc-1` carries TrevRPC over QMux. When the
+%% server serves the HTTP mapping or an HTTP fallback, `h2` is HTTP/2. When
+%% it serves browsers or an HTTP fallback, `http/1.1` (or no ALPN at all) is
 %% HTTP/1.1, where a WebSocket upgrade carries QMux.
 %%
-%% With `acme => true', `acme-tls/1' is offered last, for the TLS-ALPN-01
+%% With `acme => true`, `acme-tls/1` is offered last, for the TLS-ALPN-01
 %% challenge of an ACME certificate authority (RFC 8737): a handshake whose
 %% client offers it and none of the others asks the credentials, which then
 %% must be a resolver, for the challenge certificate, and the connection is
@@ -12,22 +12,23 @@
 %% nothing more. QUIC never offers it, as certificate authorities validate
 %% that challenge over TCP only.
 %%
-%% A connection from a network in `trusted_proxies' must begin with a PROXY
+%% A connection from a network in `trusted_proxies` must begin with a PROXY
 %% protocol header, version 1 or 2, before its TLS handshake and within its
-%% timeout (see {@link trevrpc_proxy_protocol}): the client the header names
+%% timeout (see `m:trevrpc_proxy_protocol`): the client the header names
 %% is the connection's peer, unless the header names none, as health checks'
 %% do, and a connection without a valid header is closed and logged as
-%% `proxy_header_failed'. Connections from anywhere else are never read for
+%% `proxy_header_failed`. Connections from anywhere else are never read for
 %% a header. So the listener accepts plain TCP connections and starts TLS
 %% on each itself.
 %%
 %% Each connection's handshake runs in a process of its own, bounded by the
 %% handshake timeout, so a slow client holds up no other. At most
-%% `max_handshakes' run at once: past that, connections wait in the kernel's
+%% `max_handshakes` run at once: past that, connections wait in the kernel's
 %% backlog, so half-open handshakes cannot take every file descriptor. Once
 %% its handshake completed, a connection counts against the server's
 %% connections instead.
 -module(trevrpc_tcp_listener).
+-moduledoc false.
 
 -export([start_link/3, port/1, stop/1]).
 
@@ -35,9 +36,9 @@
 
 -define(ACME_ALPN, <<"acme-tls/1">>).
 
-%% What serves each protocol: `qmux' takes over the socket of each QMux
+%% What serves each protocol: `qmux` takes over the socket of each QMux
 %% connection, as its controlling process, once its handshake completed,
-%% `h2', when present, that of each HTTP/2 connection, and `http1', when
+%% `h2`, when present, that of each HTTP/2 connection, and `http1`, when
 %% present, that of each HTTP/1.1 connection, each with the connection's
 %% peer. They run in the handshake's process.
 -type accept() :: #{
@@ -51,12 +52,14 @@
 %% The client: the TCP peer, or the client its PROXY header named.
 -type peer() :: {inet:ip_address(), inet:port_number()} | unknown.
 
-%% @doc Starts listening on `port' at `ip' with the TLS `Credentials', linked
-%% to the caller, with at most `max_handshakes' handshakes of at most
-%% `handshake_timeout' milliseconds at once, serving what `Accept' has.
-%% A resolver is asked for the certificate of each handshake, once its
-%% ClientHello arrived. Connections from `trusted_proxies' (none by
-%% default) start with a PROXY header.
+-doc """
+Starts listening on `port` at `ip` with the TLS `Credentials`, linked
+to the caller, with at most `max_handshakes` handshakes of at most
+`handshake_timeout` milliseconds at once, serving what `Accept` has.
+A resolver is asked for the certificate of each handshake, once its
+ClientHello arrived. Connections from `trusted_proxies` (none by
+default) start with a PROXY header.
+""".
 -spec start_link(map(), trevrpc_quic:credentials(), accept()) -> {ok, pid()} | {error, term()}.
 start_link(Opts, Credentials, Accept) ->
     Self = self(),
@@ -65,7 +68,7 @@ start_link(Opts, Credentials, Accept) ->
         {Pid, Result} -> Result
     end.
 
-%% @doc The TCP port the listener is bound to.
+-doc "The TCP port the listener is bound to.".
 -spec port(pid()) -> {ok, inet:port_number()} | {error, term()}.
 port(Listener) ->
     Ref = make_ref(),
@@ -75,9 +78,11 @@ port(Listener) ->
     after 5000 -> {error, timeout}
     end.
 
-%% @doc Stops accepting connections, returning once the listening socket is
-%% closed, so that a next listener can bind its port at once. Those already
-%% accepted stay open.
+-doc """
+Stops accepting connections, returning once the listening socket is
+closed, so that a next listener can bind its port at once. Those already
+accepted stay open.
+""".
 -spec stop(pid()) -> ok.
 stop(Listener) ->
     Monitor = monitor(process, Listener),
@@ -281,7 +286,7 @@ serve(Socket, Peer, #{accept := Accept} = Handshake, Timeout) ->
 
 %% A resolver gets what the ClientHello tells of the certificate the client
 %% wants, and supplies it: the handshake pauses after the ClientHello for
-%% that, all of it within `Timeout'.
+%% that, all of it within `Timeout`.
 tls_handshake(Socket, #{credentials := Resolver, tls := Tls} = Handshake, Timeout) when
     is_function(Resolver, 1)
 ->
@@ -305,8 +310,8 @@ tls_handshake(Socket, #{credentials := Resolver, tls := Tls} = Handshake, Timeou
 tls_handshake(Socket, #{tls := Tls}, Timeout) ->
     ssl:handshake(Socket, Tls, Timeout).
 
-%% A client that offers `acme-tls/1' and none of the protocols served
-%% negotiates `acme-tls/1', which comes last: that is the TLS-ALPN-01
+%% A client that offers `acme-tls/1` and none of the protocols served
+%% negotiates `acme-tls/1`, which comes last: that is the TLS-ALPN-01
 %% challenge.
 client_hello(Extensions, #{served := Served, acme := Acme}) ->
     ServerName =

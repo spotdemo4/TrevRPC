@@ -1,46 +1,48 @@
-%% @doc A request of the HTTP fallback: an HTTP request on the server's
-%% sockets that TrevRPC does not claim, such as one for the static content
-%% of a web application served from the same port.
-%%
-%% With `http_fallback => Handler', the server serves HTTP/3 on its UDP
-%% socket, and HTTP/2 and HTTP/1.1 on its TCP listener, even with `http' and
-%% `webtransport' off. TrevRPC claims the HTTP path while either of them is
-%% on; every other request goes to `Handler', a fun of one argument run in
-%% a process of its own, which answers with the functions here:
-%%
-%% ```
-%% Fallback = fun(Req) ->
-%%     case trevrpc_http_request:path(Req) of
-%%         <<"/">> ->
-%%             trevrpc_http_request:reply(
-%%                 Req, 200, [{<<"content-type">>, <<"text/html">>}], Html
-%%             );
-%%         _ ->
-%%             trevrpc_http_request:reply(Req, 404, [], <<>>)
-%%     end
-%% end,
-%% trevrpc_server:start_link(#{..., http_fallback => Fallback}).
-%% '''
-%%
-%% A request takes a stream slot of its connection like a call, so a
-%% connection at `max_streams_per_connection' answers it with `503' without
-%% running the handler, as does a server that is shutting down. It does not
-%% count toward `max_concurrent_requests', and the admissions do not apply
-%% to it. On shutdown, a request in flight gets the graceful shutdown
-%% timeout to finish before its process is killed and its stream reset.
-%%
-%% The handler answers with {@link reply/4}, or with {@link stream_reply/3}
-%% and then {@link stream_body/3}. A handler that returns without answering
-%% gets `204'; one that fails before it answered, `500'; and one that fails
-%% while it streams a response body, or returns before it ended the body,
-%% has the body ended for it, or the stream reset when it failed. A client
-%% that resets the stream kills the handler's process. HTTP/1.1 and HTTP/2
-%% responses advertise HTTP/3 through `Alt-Svc' unless the handler set the
-%% header itself.
-%%
-%% The request is only for the process that runs the handler: the
-%% functions fail with `badarg' in any other.
 -module(trevrpc_http_request).
+-moduledoc """
+A request of the HTTP fallback: an HTTP request on the server's
+sockets that TrevRPC does not claim, such as one for the static content
+of a web application served from the same port.
+
+With `http_fallback => Handler`, the server serves HTTP/3 on its UDP
+socket, and HTTP/2 and HTTP/1.1 on its TCP listener, even with `http` and
+`webtransport` off. TrevRPC claims the HTTP path while either of them is
+on; every other request goes to `Handler`, a fun of one argument run in
+a process of its own, which answers with the functions here:
+
+```erlang
+Fallback = fun(Req) ->
+    case trevrpc_http_request:path(Req) of
+        <<"/">> ->
+            trevrpc_http_request:reply(
+                Req, 200, [{<<"content-type">>, <<"text/html">>}], Html
+            );
+        _ ->
+            trevrpc_http_request:reply(Req, 404, [], <<>>)
+    end
+end,
+trevrpc_server:start_link(#{..., http_fallback => Fallback}).
+```
+
+A request takes a stream slot of its connection like a call, so a
+connection at `max_streams_per_connection` answers it with `503` without
+running the handler, as does a server that is shutting down. It does not
+count toward `max_concurrent_requests`, and the admissions do not apply
+to it. On shutdown, a request in flight gets the graceful shutdown
+timeout to finish before its process is killed and its stream reset.
+
+The handler answers with `reply/4`, or with `stream_reply/3`
+and then `stream_body/3`. A handler that returns without answering
+gets `204`; one that fails before it answered, `500`; and one that fails
+while it streams a response body, or returns before it ended the body,
+has the body ended for it, or the stream reset when it failed. A client
+that resets the stream kills the handler's process. HTTP/1.1 and HTTP/2
+responses advertise HTTP/3 through `Alt-Svc` unless the handler set the
+header itself.
+
+The request is only for the process that runs the handler: the
+functions fail with `badarg` in any other.
+""".
 
 -export([
     method/1,
@@ -83,8 +85,8 @@
 
 -type handler() :: fun((req()) -> term()).
 
-%% `length': the bytes read_body/2 collects before it returns, at least
-%% one chunk; `timeout': the milliseconds it waits for them.
+%% `length`: the bytes read_body/2 collects before it returns, at least
+%% one chunk; `timeout`: the milliseconds it waits for them.
 -type read_opts() :: #{length => pos_integer(), timeout => timeout()}.
 
 %% The response so far, in the process dictionary of the request's process.
@@ -110,21 +112,25 @@
 -spec method(req()) -> binary().
 method(Req) -> get(method, Req).
 
-%% @doc The path of the request target, without its query.
+-doc "The path of the request target, without its query.".
 -spec path(req()) -> binary().
 path(Req) -> get(path, Req).
 
-%% @doc The query of the request target, without its `?': empty when
-%% there is none.
+-doc """
+The query of the request target, without its `?`: empty when
+there is none.
+""".
 -spec qs(req()) -> binary().
 qs(Req) -> get(qs, Req).
 
-%% @doc The request's header fields, pseudo-headers left out, with names
-%% in lower case.
+-doc """
+The request's header fields, pseudo-headers left out, with names
+in lower case.
+""".
 -spec headers(req()) -> headers().
 headers(Req) -> get(headers, Req).
 
-%% @doc The first value of header `Name' (in lower case), or `undefined'.
+-doc "The first value of header `Name` (in lower case), or `undefined`.".
 -spec header(binary(), req()) -> binary() | undefined.
 header(Name, Req) -> header(Name, Req, undefined).
 
@@ -135,15 +141,17 @@ header(Name, Req, Default) ->
         false -> Default
     end.
 
-%% @doc The request's `:authority', or its `Host' header.
+-doc "The request's `:authority`, or its `Host` header.".
 -spec authority(req()) -> binary().
 authority(Req) -> get(authority, Req).
 
-%% @doc `<<"HTTP/3.0">>', `<<"HTTP/2.0">>' or `<<"HTTP/1.1">>'.
+-doc """
+`<<"HTTP/3.0">>`, `<<"HTTP/2.0">>` or `<<"HTTP/1.1">>`.
+""".
 -spec protocol(req()) -> binary().
 protocol(Req) -> get(protocol, Req).
 
-%% @doc The client's address, when known.
+-doc "The client's address, when known.".
 -spec peer(req()) -> {inet:ip_address(), inet:port_number()} | undefined.
 peer(Req) -> get(peer, Req).
 
@@ -152,16 +160,18 @@ get(_Key, Req) -> error(badarg, [Req]).
 
 %%% Request bodies
 
-%% @doc Reads the request body, with the default options.
+-doc "Reads the request body, with the default options.".
 -spec read_body(req()) -> {ok, binary(), req()} | {more, binary(), req()} | {error, term()}.
 read_body(Req) ->
     read_body(Req, #{}).
 
-%% @doc Reads the request body: `{ok, Data, Req}' with the rest of it,
-%% `{more, Data, Req}' with at least `length' bytes (8 MB by default) of
-%% it, or with what arrived within `timeout' (15 s by default), and
-%% `{error, timeout}' if nothing did. The client may send a window past
-%% what the handler read, so a handler that reads slowly holds it back.
+-doc """
+Reads the request body: `{ok, Data, Req}` with the rest of it,
+`{more, Data, Req}` with at least `length` bytes (8 MB by default) of
+it, or with what arrived within `timeout` (15 s by default), and
+`{error, timeout}` if nothing did. The client may send a window past
+what the handler read, so a handler that reads slowly holds it back.
+""".
 -spec read_body(req(), read_opts()) ->
     {ok, binary(), req()} | {more, binary(), req()} | {error, term()}.
 read_body(Req, Opts) ->
@@ -206,9 +216,11 @@ collect(Req, Stream, Length, Deadline, Acc, Size) ->
 
 %%% Responses
 
-%% @doc Answers with the whole response. The response to a `HEAD' request
-%% leaves `Body' out, and keeps the headers that describe it, such as
-%% `content-length'.
+-doc """
+Answers with the whole response. The response to a `HEAD` request
+leaves `Body` out, and keeps the headers that describe it, such as
+`content-length`.
+""".
 -spec reply(req(), 100..599, headers(), iodata()) -> ok | {error, term()}.
 reply(Req, Status, Headers, Body) ->
     Stream = get(stream, Req),
@@ -234,9 +246,11 @@ head(Transport, Id, Status, Headers) ->
         trevrpc_transport:send_data(Transport, Id, <<>>, true, infinity)
     end.
 
-%% @doc Answers with the response head, whose body follows with
-%% {@link stream_body/3}. Over HTTP/1.1, a response without
-%% `content-length' is sent chunked.
+-doc """
+Answers with the response head, whose body follows with
+`stream_body/3`. Over HTTP/1.1, a response without
+`content-length` is sent chunked.
+""".
 -spec stream_reply(req(), 100..599, headers()) -> ok | {error, term()}.
 stream_reply(Req, Status, Headers) ->
     Stream = get(stream, Req),
@@ -253,9 +267,11 @@ stream_reply(Req, Status, Headers) ->
             error(response_already_sent, [Req, Status, Headers])
     end.
 
-%% @doc Sends part of the response body, the last part with `fin'. It
-%% waits for a client that reads slowly, and returns an error once the
-%% client is gone.
+-doc """
+Sends part of the response body, the last part with `fin`. It
+waits for a client that reads slowly, and returns an error once the
+client is gone.
+""".
 -spec stream_body(req(), iodata(), fin | nofin) -> ok | {error, term()}.
 stream_body(Req, Data, IsFin) ->
     Stream = get(stream, Req),
@@ -285,7 +301,7 @@ stream_body(Req, Data, IsFin) ->
             error(badarg, [Req, Data, IsFin])
     end.
 
-%% Over HTTP/1.1 and HTTP/2, `Alt-Svc' advertises HTTP/3 unless the handler
+%% Over HTTP/1.1 and HTTP/2, `Alt-Svc` advertises HTTP/3 unless the handler
 %% set it; HTTP/2 and HTTP/3 drop the headers they forbid.
 response_headers(Headers, #{protocol := Protocol, alt_svc := AltSvc}) ->
     Lower = [{string:lowercase(iolist_to_binary(Name)), Value} || {Name, Value} <- Headers],
@@ -306,9 +322,11 @@ response_headers(Headers, #{protocol := Protocol, alt_svc := AltSvc}) ->
 
 %%% The request's process
 
-%% @doc Starts the process of a request, linked to the caller, the
-%% connection's process, which routes the stream's events to it tagged with
-%% `ref' and is `router'. `request' has what the accessors return.
+-doc """
+Starts the process of a request, linked to the caller, the
+connection's process, which routes the stream's events to it tagged with
+`ref` and is `router`. `request` has what the accessors return.
+""".
 -spec start(#{
     transport := trevrpc_transport:t(),
     id := non_neg_integer(),

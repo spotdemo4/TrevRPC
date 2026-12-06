@@ -1,4 +1,4 @@
-%% @private How a channel spreads its calls over its pool of QUIC
+%% How a channel spreads its calls over its pool of QUIC
 %% connections, and when the pool grows.
 %%
 %% An erlang_quic connection is one process, which every stream operation
@@ -34,6 +34,7 @@
 %% connection of the pool, by number, its calls and streaming calls in
 %% flight and its round trip time.
 -module(trevrpc_quic_pool).
+-moduledoc false.
 
 -export([new/1, reset/2, reset_slot/2]).
 -export([queued/1, set_queued/2, version/1, set_version/2]).

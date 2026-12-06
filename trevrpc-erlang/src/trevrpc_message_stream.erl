@@ -1,42 +1,43 @@
-%% @doc Message streams: the unidirectional stream a droppable direction's
-%% message travels on, which is the stream type (varint 0), the call's flow
-%% ID as a varint, and TrevRPC frames to FIN, exactly one of which is a
-%% MESSAGE or ZSTD_MESSAGE. Unknown frames are skipped.
-%%
-%% {@link encode/2} writes one. A {@link receiver()} reads one in chunks of
-%% any size, as they come off a QUIC receive stream (after the WebTransport
-%% stream header, if any): {@link feed/2} until it stops the stream or the
-%% stream ends, and then {@link finish/1}. {@link decode/2} does both for a
-%% stream already read whole. Nothing here sends or receives a stream: that
-%% is the transports' job.
-%%
-%% A receiver can enforce the call's cumulative byte limit, as the frame
-%% reader does for the call's own stream ({@link trevrpc_frame:reader/2}
-%% with `max_bytes' and `charge_messages'): a MESSAGE costs its size and
-%% each unknown frame it skips its header and payload, charged when the
-%% frame's header is known, before its payload is read. The budget is what
-%% is left of the call's limit, and the bytes charged are reported with the
-%% message, for the call to deduct from the limit its message streams share.
-%% A ZSTD_MESSAGE costs nothing here: whoever decompresses it charges its
-%% decompressed size with {@link charge/2}.
-%%
-%% What a receiver makes of a stream:
-%% <ul>
-%%   <li>`ok': the flow, the message frame, `{message, Payload}' or
-%%       `{zstd_message, Payload}' as {@link trevrpc_datagram:message()}, and
-%%       the bytes charged.</li>
-%%   <li>`ignored': a stream of an unknown type, one that ends before its
-%%       flow ID, or one on flow 0. It belongs to no call: the receiver stops
-%%       it (QUIC `STOP_SENDING' code 1) and goes on.</li>
-%%   <li>`invalid': a protocol error that fails the call: a stream that ends
-%%       without exactly one message frame, ends inside a frame, or holds any
-%%       other known frame, ZSTD_STREAM_MESSAGE included.</li>
-%%   <li>`{frame_too_large, Length}': a frame longer than the frame size
-%%       limit.</li>
-%%   <li>`{body_too_large, Budget}': the stream would cost more than the
-%%       budget (`resource_exhausted').</li>
-%% </ul>
 -module(trevrpc_message_stream).
+-moduledoc """
+Message streams: the unidirectional stream a droppable direction's
+message travels on, which is the stream type (varint 0), the call's flow
+ID as a varint, and TrevRPC frames to FIN, exactly one of which is a
+MESSAGE or ZSTD_MESSAGE. Unknown frames are skipped.
+
+`encode/2` writes one. A `t:receiver/0` reads one in chunks of
+any size, as they come off a QUIC receive stream (after the WebTransport
+stream header, if any): `feed/2` until it stops the stream or the
+stream ends, and then `finish/1`. `decode/2` does both for a
+stream already read whole. Nothing here sends or receives a stream: that
+is the transports' job.
+
+A receiver can enforce the call's cumulative byte limit, as the frame
+reader does for the call's own stream (`trevrpc_frame:reader/2`
+with `max_bytes` and `charge_messages`): a MESSAGE costs its size and
+each unknown frame it skips its header and payload, charged when the
+frame's header is known, before its payload is read. The budget is what
+is left of the call's limit, and the bytes charged are reported with the
+message, for the call to deduct from the limit its message streams share.
+A ZSTD_MESSAGE costs nothing here: whoever decompresses it charges its
+decompressed size with `charge/2`.
+
+What a receiver makes of a stream:
+
+- `ok`: the flow, the message frame, `{message, Payload}` or
+  `{zstd_message, Payload}` as `t:trevrpc_datagram:message/0`, and
+  the bytes charged.
+- `ignored`: a stream of an unknown type, one that ends before its
+  flow ID, or one on flow 0. It belongs to no call: the receiver stops
+  it (QUIC `STOP_SENDING` code 1) and goes on.
+- `invalid`: a protocol error that fails the call: a stream that ends
+  without exactly one message frame, ends inside a frame, or holds any
+  other known frame, ZSTD_STREAM_MESSAGE included.
+- `{frame_too_large, Length}`: a frame longer than the frame size
+  limit.
+- `{body_too_large, Budget}`: the stream would cost more than the
+  budget (`resource_exhausted`).
+""".
 
 -export([encode/2, new/1, new/2, feed/2, finish/1, flow/1, charged/1, charge/2, decode/2, decode/3]).
 
@@ -55,7 +56,7 @@
 -record(receiver, {
     max :: non_neg_integer(),
     budget :: non_neg_integer() | infinity,
-    %% `header' while the stream type and flow ID are being read, with the
+    %% `header` while the stream type and flow ID are being read, with the
     %% bytes of them so far (at most 16); then the frames.
     state = {header, <<>>} ::
         {header, binary()} | {frames, non_neg_integer(), trevrpc_frame:reader()},
@@ -65,21 +66,27 @@
 
 -opaque receiver() :: #receiver{}.
 
-%% @doc The bytes of a message stream: its type, the flow ID, and `Frame',
-%% an encoded MESSAGE or ZSTD_MESSAGE frame.
+-doc """
+The bytes of a message stream: its type, the flow ID, and `Frame`,
+an encoded MESSAGE or ZSTD_MESSAGE frame.
+""".
 -spec encode(non_neg_integer(), iodata()) -> iodata().
 encode(Flow, Frame) ->
     [qmux_varint:encode(?TYPE), qmux_varint:encode(Flow), Frame].
 
-%% @doc A receiver for one stream, rejecting frames whose payload is longer
-%% than `MaxFrameSize' bytes, with no cumulative limit.
+-doc """
+A receiver for one stream, rejecting frames whose payload is longer
+than `MaxFrameSize` bytes, with no cumulative limit.
+""".
 -spec new(non_neg_integer()) -> receiver().
 new(MaxFrameSize) ->
     new(MaxFrameSize, infinity).
 
-%% @doc A receiver for one stream, rejecting frames whose payload is longer
-%% than `MaxFrameSize' bytes, and a stream that costs more than `Budget'
-%% bytes.
+-doc """
+A receiver for one stream, rejecting frames whose payload is longer
+than `MaxFrameSize` bytes, and a stream that costs more than `Budget`
+bytes.
+""".
 -spec new(non_neg_integer(), non_neg_integer() | infinity) -> receiver().
 new(MaxFrameSize, Budget) when
     is_integer(MaxFrameSize), MaxFrameSize >= 0, Budget =:= infinity;
@@ -87,14 +94,16 @@ new(MaxFrameSize, Budget) when
 ->
     #receiver{max = MaxFrameSize, budget = Budget}.
 
-%% @doc The flow ID of the stream, once it has been read.
+-doc "The flow ID of the stream, once it has been read.".
 -spec flow(receiver()) -> {ok, non_neg_integer()} | undefined.
 flow(#receiver{flow = undefined}) -> undefined;
 flow(#receiver{flow = Flow}) -> {ok, Flow}.
 
-%% @doc Reads the next bytes of the stream. The result is the receiver to
-%% feed the bytes after these to, or why the stream is not read further: the
-%% receiver must not be used after that.
+-doc """
+Reads the next bytes of the stream. The result is the receiver to
+feed the bytes after these to, or why the stream is not read further: the
+receiver must not be used after that.
+""".
 -spec feed(binary(), receiver()) -> {more, receiver()} | stop().
 feed(Data, #receiver{state = {header, Buf}} = Receiver) ->
     header(<<Buf/binary, Data/binary>>, Receiver);
@@ -149,13 +158,15 @@ known(_Frames, #receiver{}) ->
     %% A second message, or another known frame.
     invalid.
 
-%% @doc The bytes charged against the budget so far.
+-doc "The bytes charged against the budget so far.".
 -spec charged(receiver()) -> non_neg_integer().
 charged(#receiver{state = {header, _}}) -> 0;
 charged(#receiver{state = {frames, _, Reader}}) -> trevrpc_frame:charged(Reader).
 
-%% @doc Charges `Bytes', the decompressed size of a ZSTD_MESSAGE, against
-%% the budget.
+-doc """
+Charges `Bytes`, the decompressed size of a ZSTD_MESSAGE, against
+the budget.
+""".
 -spec charge(non_neg_integer(), receiver()) ->
     {ok, receiver()} | {body_too_large, non_neg_integer()}.
 charge(Bytes, #receiver{state = {frames, Flow, Reader}} = Receiver) ->
@@ -164,8 +175,10 @@ charge(Bytes, #receiver{state = {frames, Flow, Reader}} = Receiver) ->
         {error, {body_too_large, _} = Reason} -> Reason
     end.
 
-%% @doc The message of a stream that ended with FIN after the bytes fed so
-%% far, with the flow and the bytes it was charged.
+-doc """
+The message of a stream that ended with FIN after the bytes fed so
+far, with the flow and the bytes it was charged.
+""".
 -spec finish(receiver()) ->
     {ok, non_neg_integer(), trevrpc_datagram:message(), non_neg_integer()} | ignored | invalid.
 finish(#receiver{state = {header, _}}) ->
@@ -176,15 +189,13 @@ finish(#receiver{state = {frames, Flow, Reader}, message = Message}) ->
         _ -> invalid
     end.
 
-%% @doc Reads a stream that was received whole, as {@link feed/2} and {@link
-%% finish/1} do, with no cumulative limit.
+-doc "Reads a stream that was received whole, as `feed/2` and `finish/1` do, with no cumulative limit.".
 -spec decode(binary(), non_neg_integer()) ->
     {ok, non_neg_integer(), trevrpc_datagram:message(), non_neg_integer()} | stop().
 decode(Stream, MaxFrameSize) ->
     decode(Stream, MaxFrameSize, infinity).
 
-%% @doc Reads a stream that was received whole, as {@link feed/2} and {@link
-%% finish/1} do, within `Budget' bytes.
+-doc "Reads a stream that was received whole, as `feed/2` and `finish/1` do, within `Budget` bytes.".
 -spec decode(binary(), non_neg_integer(), non_neg_integer() | infinity) ->
     {ok, non_neg_integer(), trevrpc_datagram:message(), non_neg_integer()} | stop().
 decode(Stream, MaxFrameSize, Budget) ->

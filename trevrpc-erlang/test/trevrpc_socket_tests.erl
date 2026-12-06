@@ -3,7 +3,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 %% TCP_USER_TIMEOUT reaches a connected socket, and the sockets a listener
-%% accepts, which inherit it; there is none for `infinity' or off Linux.
+%% accepts, which inherit it; there is none for `infinity` or off Linux.
 user_timeout_test() ->
     ?assertEqual([], trevrpc_socket:user_timeout(infinity)),
     case os:type() of

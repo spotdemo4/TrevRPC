@@ -1,5 +1,5 @@
 %% Test helpers that protoc-gen-trevrpc-erlang's, protoc-gen-trevrpc-gleam's
-%% and protoc-gen-trevrpc-elixir's tests share: a `CodeGeneratorRequest' built
+%% and protoc-gen-trevrpc-elixir's tests share: a `CodeGeneratorRequest` built
 %% from the descriptors protoc writes, and the files or error of a
 %% response.
 %%
@@ -13,7 +13,7 @@
 %% How long a test that generates code may take, in seconds.
 -define(GENERATING_TIMEOUT, 60).
 
-%% `Tests', each under a timeout long enough for a test that runs protoc
+%% `Tests`, each under a timeout long enough for a test that runs protoc
 %% and the generator. gpb compiles the generated code, and its modules load
 %% on first use, which on a loaded machine can outlast eunit's 5 s default
 %% for a test. A list's tests each get the timeout, because a group's
@@ -23,14 +23,14 @@ generating(Tests) when is_list(Tests) ->
 generating(Test) ->
     {timeout, ?GENERATING_TIMEOUT, Test}.
 
-%% The directory of trevrpc/options.proto: TREVRPC_PROTO, or `Default'.
+%% The directory of trevrpc/options.proto: TREVRPC_PROTO, or `Default`.
 options_dir(Default) ->
     case os:getenv("TREVRPC_PROTO") of
         false -> Default;
         Dir -> Dir
     end.
 
-%% A CodeGeneratorRequest for `Protos', found in the directories `Dirs'.
+%% A CodeGeneratorRequest for `Protos`, found in the directories `Dirs`.
 request(Protos, Parameter, Dirs) ->
     Set = filename:join(scratch(), "set.bin"),
     Protoc = os:find_executable("protoc"),

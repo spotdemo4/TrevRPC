@@ -471,7 +471,7 @@ scripted(Script) ->
         end
     end.
 
-%% An operation that moves `Count' messages one by one, 10 ms apart, noting
+%% An operation that moves `Count` messages one by one, 10 ms apart, noting
 %% when each moved, then fails or succeeds, as its script says, and after it
 %% succeeds.
 streamed(Count, Script) ->
@@ -610,7 +610,7 @@ connected_transport_test_() ->
     ].
 
 %% The watcher logs a channel's changes of state and not its state when
-%% subscribed, skips a channel it cannot subscribe to, and logs `unknown'
+%% subscribed, skips a channel it cannot subscribe to, and logs `unknown`
 %% for the transport of a channel that does not answer.
 watch_test() ->
     Self = self(),

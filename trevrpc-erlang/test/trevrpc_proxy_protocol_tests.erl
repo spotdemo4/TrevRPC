@@ -231,11 +231,11 @@ read_test_() ->
     ].
 
 %% Reads a header with a timeout of 200 milliseconds in a process of its
-%% own while each of `Segments' is sent with a send of its own, then keeps
+%% own while each of `Segments` is sent with a send of its own, then keeps
 %% the connection open or closes it, and returns the result and what the
 %% socket then holds. TCP may still deliver segments together: read/2 reads
 %% exact lengths and a line, so it does not depend on how the bytes arrive.
-%% With `Failing' `line' or `raw', changing the socket to that packet type
+%% With `Failing` `line` or `raw`, changing the socket to that packet type
 %% fails.
 read(Segments) ->
     read(Segments, keep).

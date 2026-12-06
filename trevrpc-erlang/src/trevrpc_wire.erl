@@ -1,15 +1,17 @@
-%% @doc The control messages: the payloads of REQUEST (`RpcRequest'),
-%% HEADERS (`RpcHeaders'), ANSWER (`RpcAnswer') and STATUS (`RpcStatus')
-%% frames.
-%%
-%% They are encoded and decoded by hand, so the runtime depends on no
-%% protobuf library. Encoders accept maps that leave out any field but the
-%% request's `method' and take proto3 defaults for the rest. Decoders return
-%% every field, follow protobuf's rules (unknown fields are skipped, the last
-%% value of a scalar wins, repeated fields accept packed and unpacked
-%% encodings, a repeated embedded message merges) and reject strings that are
-%% not valid UTF-8.
 -module(trevrpc_wire).
+-moduledoc """
+The control messages: the payloads of REQUEST (`RpcRequest`),
+HEADERS (`RpcHeaders`), ANSWER (`RpcAnswer`) and STATUS (`RpcStatus`)
+frames.
+
+They are encoded and decoded by hand, so the runtime depends on no
+protobuf library. Encoders accept maps that leave out any field but the
+request's `method` and take proto3 defaults for the rest. Decoders return
+every field, follow protobuf's rules (unknown fields are skipped, the last
+value of a scalar wins, repeated fields accept packed and unpacked
+encodings, a repeated embedded message merges) and reject strings that are
+not valid UTF-8.
+""".
 
 -export([
     streams_requests/1,
@@ -42,7 +44,7 @@
 
 -type metadata() :: trevrpc_metadata:metadata().
 
-%% The RPC kind. Values the protocol does not define decode as `{unknown, N}';
+%% The RPC kind. Values the protocol does not define decode as `{unknown, N}`;
 %% servers reject them.
 -type kind() ::
     unary
@@ -52,7 +54,7 @@
     | {unknown, integer()}.
 
 %% Whether a client takes part in stream compression. Values the protocol does
-%% not define decode as `{unknown, N}'; servers reject them.
+%% not define decode as `{unknown, N}`; servers reject them.
 -type stream_compression() :: none | enabled | optimistic | {unknown, integer()}.
 
 -type dictionary_info() :: #{id => non_neg_integer(), fingerprint => binary()}.
@@ -100,13 +102,13 @@
 
 -define(UINT64_MASK, 16#FFFFFFFFFFFFFFFF).
 
-%% @doc Whether a call of `Kind' streams its requests.
+-doc "Whether a call of `Kind` streams its requests.".
 -spec streams_requests(kind()) -> boolean().
 streams_requests(client_streaming) -> true;
 streams_requests(bidirectional_streaming) -> true;
 streams_requests(_) -> false.
 
-%% @doc Whether a call of `Kind' streams its responses.
+-doc "Whether a call of `Kind` streams its responses.".
 -spec streams_responses(kind()) -> boolean().
 streams_responses(server_streaming) -> true;
 streams_responses(bidirectional_streaming) -> true;
@@ -114,7 +116,7 @@ streams_responses(_) -> false.
 
 %%% Request
 
-%% @doc Encodes an `RpcRequest'.
+-doc "Encodes an `RpcRequest`.".
 -spec encode_request(request()) -> iodata().
 encode_request(#{method := Method} = Request) ->
     [
@@ -140,7 +142,7 @@ encode_request(#{method := Method} = Request) ->
         bool_field(11, maps:get(message_streams, Request, false))
     ].
 
-%% @doc Decodes an `RpcRequest'.
+-doc "Decodes an `RpcRequest`.".
 -spec decode_request(binary()) ->
     {ok, #{
         method := binary(),
@@ -263,8 +265,10 @@ encode_connection_metadata(Set) ->
         metadata_field(2, maps:get(metadata, Set, #{}))
     ].
 
-%% @doc The service and method names of a method path,
-%% `/package.Service/Method', or empty ones for anything else.
+-doc """
+The service and method names of a method path,
+`/package.Service/Method`, or empty ones for anything else.
+""".
 -spec method_names(binary()) -> {binary(), binary()}.
 method_names(<<$/, Path/binary>>) ->
     case binary:split(Path, <<"/">>) of
@@ -274,7 +278,7 @@ method_names(<<$/, Path/binary>>) ->
 method_names(_Method) ->
     {<<>>, <<>>}.
 
-%% @doc The wire value of an RPC kind.
+-doc "The wire value of an RPC kind.".
 -spec kind_to_int(kind()) -> integer().
 kind_to_int(unary) -> 0;
 kind_to_int(client_streaming) -> 1;
@@ -282,7 +286,7 @@ kind_to_int(server_streaming) -> 2;
 kind_to_int(bidirectional_streaming) -> 3;
 kind_to_int({unknown, Value}) when is_integer(Value) -> Value.
 
-%% @doc The RPC kind of a wire value.
+-doc "The RPC kind of a wire value.".
 -spec kind_from_int(integer()) -> kind().
 kind_from_int(0) -> unary;
 kind_from_int(1) -> client_streaming;
@@ -302,12 +306,12 @@ stream_compression_from_int(Value) -> {unknown, Value}.
 
 %%% Headers
 
-%% @doc Encodes an `RpcHeaders'.
+-doc "Encodes an `RpcHeaders`.".
 -spec encode_headers(headers()) -> iodata().
 encode_headers(Headers) ->
     metadata_field(1, maps:get(metadata, Headers, #{})).
 
-%% @doc Decodes an `RpcHeaders'.
+-doc "Decodes an `RpcHeaders`.".
 -spec decode_headers(binary()) -> {ok, #{metadata := metadata()}} | error.
 decode_headers(Bin) ->
     trevrpc_pb:decode_message(Bin, fun headers_field/3, #{metadata => #{}}).
@@ -322,7 +326,7 @@ headers_field(_, _, Headers) ->
 
 %%% Answer
 
-%% @doc Encodes an `RpcAnswer'.
+-doc "Encodes an `RpcAnswer`.".
 -spec encode_answer(answer()) -> iodata().
 encode_answer(Answer) ->
     [
@@ -335,7 +339,7 @@ encode_answer(Answer) ->
         bool_field(4, maps:get(message_streams, Answer, false))
     ].
 
-%% @doc Decodes an `RpcAnswer'.
+-doc "Decodes an `RpcAnswer`.".
 -spec decode_answer(binary()) ->
     {ok, #{
         dictionaries := [dictionary_info()],
@@ -390,7 +394,7 @@ dictionary_info_field(_, _, Info) ->
 
 %%% Status
 
-%% @doc Encodes an `RpcStatus'. An OK status with nothing else is empty.
+-doc "Encodes an `RpcStatus`. An OK status with nothing else is empty.".
 -spec encode_status(status()) -> iodata().
 encode_status(Status) ->
     [
@@ -404,8 +408,10 @@ encode_status(Status) ->
         ]
     ].
 
-%% @doc Decodes an `RpcStatus'. Codes the protocol does not define decode as
-%% `unknown'.
+-doc """
+Decodes an `RpcStatus`. Codes the protocol does not define decode as
+`unknown`.
+""".
 -spec decode_status(binary()) ->
     {ok, #{
         code := trevrpc_status:code(),

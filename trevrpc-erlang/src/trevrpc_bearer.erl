@@ -1,29 +1,33 @@
-%% @doc Bearer credentials in the `authorization' metadata, as RFC 6750
-%% defines them: a server's parser ({@link token/1}) and a client's builder
-%% ({@link metadata/1}) share the token syntax, as Go's `BearerToken' and
-%% `BearerMetadata' and Rust's `bearer_token' and `bearer_metadata' do.
-%%
-%% ```
-%% {ok, Authorization} = trevrpc_bearer:metadata(Token),
-%% {ok, Channel} = trevrpc_channel:connect(#{connection_metadata => Authorization, ...}, 5000),
-%%
-%% say_hello(Request, Call) ->
-%%     case trevrpc_bearer:token(trevrpc_call:metadata(Call)) of
-%%         {ok, Token} -> ...;
-%%         {error, Status} -> {error, Status}
-%%     end.
-%% '''
 -module(trevrpc_bearer).
+-moduledoc """
+Bearer credentials in the `authorization` metadata, as RFC 6750
+defines them: a server's parser (`token/1`) and a client's builder
+(`metadata/1`) share the token syntax, as Go's `BearerToken` and
+`BearerMetadata` and Rust's `bearer_token` and `bearer_metadata` do.
+
+```erlang
+{ok, Authorization} = trevrpc_bearer:metadata(Token),
+{ok, Channel} = trevrpc_channel:connect(#{connection_metadata => Authorization, ...}, 5000),
+
+say_hello(Request, Call) ->
+    case trevrpc_bearer:token(trevrpc_call:metadata(Call)) of
+        {ok, Token} -> ...;
+        {error, Status} -> {error, Status}
+    end.
+```
+""".
 
 -export([token/1, metadata/1]).
 
 -define(KEY, <<"authorization">>).
 
-%% @doc The token of the `authorization' metadata, which must hold bearer
-%% credentials as RFC 6750 defines them: the case-insensitive scheme
-%% `Bearer', one or more spaces, and the token. An `unauthenticated' status
-%% when the metadata is missing or holds anything else, with a message that
-%% tells the two apart.
+-doc """
+The token of the `authorization` metadata, which must hold bearer
+credentials as RFC 6750 defines them: the case-insensitive scheme
+`Bearer`, one or more spaces, and the token. An `unauthenticated` status
+when the metadata is missing or holds anything else, with a message that
+tells the two apart.
+""".
 -spec token(trevrpc_metadata:metadata()) -> {ok, binary()} | {error, trevrpc_status:status()}.
 token(#{?KEY := <<Scheme:6/binary, $\s, Credentials/binary>>}) ->
     Token = skip_spaces(Credentials),
@@ -36,16 +40,18 @@ token(#{?KEY := _}) ->
 token(Metadata) when is_map(Metadata) ->
     {error, trevrpc_status:new(unauthenticated, <<"missing bearer token">>)}.
 
-%% @doc The request metadata that carries `Token' as bearer credentials:
-%% the key `authorization' and the value `Bearer <Token>', for a call's
-%% `metadata' option or a channel's `connection_metadata'
-%% ({@link trevrpc_channel:set_connection_metadata/2}). It accepts the
-%% tokens {@link token/1} parses, RFC 6750's `b64token' syntax: one or more
-%% ASCII letters, digits and the characters `-._~+/', followed by any
-%% number of `='. An `invalid_argument' status for any other token, such as
-%% an empty one or one with whitespace, which a server would reject as
-%% unauthenticated, and which a client could not tell from an expired
-%% session.
+-doc """
+The request metadata that carries `Token` as bearer credentials:
+the key `authorization` and the value `Bearer <Token>`, for a call's
+`metadata` option or a channel's `connection_metadata`
+(`trevrpc_channel:set_connection_metadata/2`). It accepts the
+tokens `token/1` parses, RFC 6750's `b64token` syntax: one or more
+ASCII letters, digits and the characters `-._~+/`, followed by any
+number of `=`. An `invalid_argument` status for any other token, such as
+an empty one or one with whitespace, which a server would reject as
+unauthenticated, and which a client could not tell from an expired
+session.
+""".
 -spec metadata(binary()) -> {ok, trevrpc_metadata:metadata()} | {error, trevrpc_status:status()}.
 metadata(Token) when is_binary(Token) ->
     case b64token(Token) of
@@ -70,8 +76,8 @@ lowercase(Bin) ->
      || <<C>> <= Bin
     >>.
 
-%% Whether `Token' matches RFC 6750's `b64token':
-%% `1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="'.
+%% Whether `Token` matches RFC 6750's `b64token`:
+%% `1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="`.
 b64token(<<C, _/binary>> = Token) when C =/= $= -> b64token_chars(Token);
 b64token(_) -> false.
 

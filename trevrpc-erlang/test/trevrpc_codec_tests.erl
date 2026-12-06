@@ -17,7 +17,7 @@
 
 %%% The codec
 
-%% Erlang terms; the server's codec raises on `unencodable'.
+%% Erlang terms; the server's codec raises on `unencodable`.
 client_codec() ->
     #{encode => fun term_to_binary/1, decode => fun(Bin) -> binary_to_term(Bin, [safe]) end}.
 

@@ -1,11 +1,12 @@
-%% @private QMux over WebSocket (draft-lcurley-qmux-websocket-00): the
-%% `qmux_framing' of a session over a TLS connection that upgraded to a
+%% QMux over WebSocket (draft-lcurley-qmux-websocket-00): the
+%% `qmux_framing` of a session over a TLS connection that upgraded to a
 %% WebSocket, one record per binary message, where message boundaries
 %% replace the Size field and text messages are forbidden.
 %%
 %% Pings are answered here, and the closing handshake replaces QMux's
 %% draining: a session that ends sends a Close frame after its last record.
 -module(trevrpc_qmux_websocket).
+-moduledoc false.
 
 -behaviour(qmux_framing).
 
@@ -16,7 +17,7 @@
 -record(websocket, {
     role :: client | server,
     parser :: ws_frame:parser(),
-    %% The code of the Close frame that ends the session, or `sent' once
+    %% The code of the Close frame that ends the session, or `sent` once
     %% one went out.
     close = 1000 :: 1000..4999 | sent
 }).
@@ -38,8 +39,10 @@ init(Role, MaxRecordSize) ->
         })
     }.
 
-%% @doc Takes the records out of bytes that arrived, with the Pongs and the
-%% Close that answer the peer's Pings and Close.
+-doc """
+Takes the records out of bytes that arrived, with the Pongs and the
+Close that answer the peer's Pings and Close.
+""".
 -spec decode(binary(), state()) -> qmux_framing:decoded(state()).
 decode(Bin, #websocket{parser = Parser} = Framing) ->
     case ws_frame:parse(Parser, Bin) of
@@ -74,13 +77,15 @@ messages([Close | _], Framing, Records, Replies) when
     {closed, websocket_closed, lists:reverse(Records),
         lists:reverse([ws_close(?WS_NORMAL, Framing) | Replies]), Framing#websocket{close = sent}}.
 
-%% @doc A binary message carrying `Frames'.
+-doc "A binary message carrying `Frames`.".
 -spec encode(iodata(), state()) -> iodata().
 encode(Frames, #websocket{role = Role}) ->
     ws_frame:encode({binary, Frames}, Role).
 
-%% @doc The last record, carrying `Frame' unless it is `none', then a Close
-%% frame, unless one already answered the peer's.
+-doc """
+The last record, carrying `Frame` unless it is `none`, then a Close
+frame, unless one already answered the peer's.
+""".
 -spec close(iodata() | none, state()) -> iodata().
 close(Frame, #websocket{close = Code} = Framing) ->
     Record =

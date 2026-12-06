@@ -24,7 +24,7 @@ routes() ->
             handler => fun(Call) -> sink(Call, 0) end,
             delivery => #{requests => unreliable}
         },
-        %% "<count>:<size>": sends `count' responses of `size' bytes.
+        %% "<count>:<size>": sends `count` responses of `size` bytes.
         ?FLOOD => #{
             kind => server_streaming, handler => fun flood/2, delivery => #{responses => unreliable}
         },
@@ -311,7 +311,7 @@ late_limit_test(#{transport := quic} = Env) ->
 late_limit_test(#{transport := tcp}) ->
     ok.
 
-%% Waits until the stream `Ref''s data that ends it is among the calling
+%% Waits until the stream `Ref`'s data that ends it is among the calling
 %% process's messages, unread (see trevrpc_stream).
 await_end(Ref, Deadline) ->
     {messages, Messages} = process_info(self(), messages),
@@ -459,7 +459,7 @@ conn(Channel) ->
     trevrpc_channel:stream_done(Channel, Id, Ref),
     Conn.
 
-%% Opens a raw stream and writes `Frames' on it, without finishing it.
+%% Opens a raw stream and writes `Frames` on it, without finishing it.
 open(Channel, Frames) ->
     {ok, #{transport := Transport, id := Id, ref := Ref}} = trevrpc_channel:open_stream(
         Channel, infinity
@@ -468,7 +468,7 @@ open(Channel, Frames) ->
     {ok, Sent} = trevrpc_stream:send(Stream, Frames, false, infinity),
     Sent.
 
-%% Finishes a raw stream with `Frames', and reads the response, which may
+%% Finishes a raw stream with `Frames`, and reads the response, which may
 %% have ended the stream already.
 finish(Channel, Stream, Frames) ->
     Sent =

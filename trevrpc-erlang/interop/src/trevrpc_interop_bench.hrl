@@ -16,9 +16,9 @@
 }).
 
 %% The window every worker measures, in erlang:monotonic_time(nanosecond)
-%% units, and the deadline of every call, in millisecond units. `start_unix_us'
+%% units, and the deadline of every call, in millisecond units. `start_unix_us`
 %% is the start by the wall clock, in microseconds since the Unix epoch;
-%% `slow_ns' and `bucket_ns' are --slow-us and --timeline-ms in nanoseconds,
+%% `slow_ns` and `bucket_ns` are --slow-us and --timeline-ms in nanoseconds,
 %% 0 when off.
 -record(window, {
     start :: integer(),

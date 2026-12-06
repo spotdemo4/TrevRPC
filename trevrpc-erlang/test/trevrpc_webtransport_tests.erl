@@ -559,14 +559,14 @@ open_uni(Session) ->
     {ok, Stream} = webtransport:open_stream(Session, uni),
     Stream.
 
-%% The code the server stopped our stream `Stream' with.
+%% The code the server stopped our stream `Stream` with.
 stopped(Session, Stream) ->
     receive
         {webtransport, Session, {stream_closed, Stream, {stop_sending, Code}}} -> Code
     after 10000 -> error({not_stopped, Stream})
     end.
 
-%% The first frame the server wrote on `Stream'.
+%% The first frame the server wrote on `Stream`.
 first_frame(Session, Stream) ->
     receive
         {webtransport, Session, {stream, Stream, bidi, Data}} ->
@@ -663,8 +663,8 @@ until_closed(Session, Acc) ->
 %%% Server processes
 
 %% A new session, and the server's processes for it: the session, the
-%% HTTP/3 connection's and the session's connection processes (`conns'),
-%% and the latter (`conn').
+%% HTTP/3 connection's and the session's connection processes (`conns`),
+%% and the latter (`conn`).
 session(Port) ->
     Before = processes(),
     Session = connect(Port, #{compat_mode => legacy_browser_compat}),
@@ -720,10 +720,10 @@ close(Session) ->
     _ = webtransport:close_session(Session),
     ok.
 
-%% Calls `Method' with `Messages' on a stream of its own, and returns the
+%% Calls `Method` with `Messages` on a stream of its own, and returns the
 %% messages of the response, or the status it ended with. The stream's
 %% events come to the calling process: the session's owner, or the process
-%% `route/3' hands them to.
+%% `route/3` hands them to.
 call(Session, Method, Messages) ->
     Frames = call_frames(Session, #{method => Method}, Messages),
     case status(Frames) of
@@ -731,7 +731,7 @@ call(Session, Method, Messages) ->
         Status -> {error, Status}
     end.
 
-%% The frames of the response to a call whose REQUEST has `Fields'.
+%% The frames of the response to a call whose REQUEST has `Fields`.
 call_frames(Session, #{method := Method} = Fields, Messages) ->
     {ok, Stream} = webtransport:open_stream(Session, bidi),
     register_stream(Session, Stream),
@@ -784,7 +784,7 @@ register_stream(Session, Stream) ->
         Router -> Router ! {stream, self(), Session, Stream}
     end.
 
-%% Hands the stream events this process gets to the calls of `Pids', until
+%% Hands the stream events this process gets to the calls of `Pids`, until
 %% each returned.
 route(_Session, Pids, Results) when map_size(Results) =:= length(Pids) ->
     Results;
@@ -813,7 +813,7 @@ route(Session, Pids, Results) ->
 %%% The session's handler, called as erlang-webtransport would
 
 %% A handler whose connection process is this one, with stream windows of
-%% `Window' bytes and a connection window of `ConnectionWindow'.
+%% `Window` bytes and a connection window of `ConnectionWindow`.
 handler(Window, ConnectionWindow) ->
     {ok, State} = trevrpc_webtransport:init(self(), #{}, #{
         conn => self(),
@@ -825,7 +825,7 @@ handler(Window, ConnectionWindow) ->
     _ = mailbox(),
     State.
 
-%% Delivers `Bytes' bytes on stream `Id'. A flush the handler posts itself
+%% Delivers `Bytes` bytes on stream `Id`. A flush the handler posts itself
 %% lets it go on if it would wait.
 deliver(Id, Bytes, State) ->
     self() ! {trevrpc_wt, flush},

@@ -1,4 +1,4 @@
-%% @private The process of one server call: reads and checks the stream's
+%% The process of one server call: reads and checks the stream's
 %% REQUEST, runs the handler, and writes the response.
 %%
 %% Once admitted, a call is authorized, if the server has an authorizer,
@@ -8,15 +8,16 @@
 %% kept by the connection, which runs them once the call ended, however it
 %% ended: this process reports the status it wrote.
 %%
-%% `trevrpc_server_conn' starts it as soon as the stream opens and routes
+%% `trevrpc_server_conn` starts it as soon as the stream opens and routes
 %% the stream's events to it. Once the REQUEST passed its checks, the call
-%% asks the connection to admit it ({@link trevrpc_server_conn:admit/4}),
+%% asks the connection to admit it (`trevrpc_server_conn:admit/4`),
 %% which takes its slot in the server's request limit and, for its deadline,
 %% stops it if it runs too long. A stream refused before then ends with a
 %% lone STATUS the call writes. Reading the REQUEST here, with the stream's
 %% flow control and credit, keeps that work and the blocking calls into the
 %% transport out of the connection process, which every call goes through.
 -module(trevrpc_server_call).
+-moduledoc false.
 
 -include("trevrpc_call.hrl").
 
@@ -26,12 +27,14 @@
 %% How long a terminal STATUS may wait for the send queue to drain.
 -define(STATUS_TIMEOUT, 30000).
 
-%% @doc Starts the process of the call on stream `Id' of connection
-%% `Transport', whose events `Router', the caller, routes to it tagged with
-%% `Ref', linked to and monitored by the caller. The connection stops its
-%% calls when it exits however it can; if it is killed, the link takes them
-%% down too, unless a handler traps exits, which then only gets an `'EXIT''
-%% message.
+-doc """
+Starts the process of the call on stream `Id` of connection
+`Transport`, whose events `Router`, the caller, routes to it tagged with
+`Ref`, linked to and monitored by the caller. The connection stops its
+calls when it exits however it can; if it is killed, the link takes them
+down too, unless a handler traps exits, which then only gets an `'EXIT'`
+message.
+""".
 -spec start(map()) -> {pid(), reference()}.
 start(Spec) ->
     {Pid, Monitor} = spawn_opt(fun() -> run(Spec) end, [link, monitor]),
@@ -635,9 +638,9 @@ prioritize(Stream, Priority) ->
 %% What a call with a flow reads and sends apart from its stream. Its
 %% request datagrams are read on a request stream, and so are its request
 %% message streams when it accepted them (the ANSWER says so). It sends
-%% response datagrams if the route makes the responses `unreliable', and
-%% response message streams if the route makes them `droppable' or
-%% `unreliable' and the client's REQUEST asked for message streams, on native
+%% response datagrams if the route makes the responses `unreliable`, and
+%% response message streams if the route makes them `droppable` or
+%% `unreliable` and the client's REQUEST asked for message streams, on native
 %% QUIC, which alone opens them here; the datagrams of an unreliable route
 %% that do not fit go on them.
 flow(undefined, _Call, Stream) ->
@@ -709,7 +712,7 @@ handle(_Kind, Handler, Call, _Config) ->
     invoke(Call, fun() -> encoded(Call, Handler(Call)) end).
 
 %% A single response, encoded with the route's codec. One it cannot encode
-%% ends the call with an `internal' status, which the client sees as an
+%% ends the call with an `internal` status, which the client sees as an
 %% internal server error, as for a crashing handler.
 encoded(#call{kind = Kind, codec = Codec}, {ok, Response}) when
     Kind =:= unary; Kind =:= client_streaming
@@ -914,11 +917,13 @@ log_internal(Method, #{code := internal} = Status) ->
 log_internal(_Method, _Status) ->
     ok.
 
-%% @doc The STATUS frame of a call's end. An `internal' status reaches the
-%% client as "internal server error", without details, so a handler's own
-%% message does not leak. A status too large for a frame goes without its
-%% details, then without its trailing metadata and with its message cut to
-%% fit, so the call still ends with its code.
+-doc """
+The STATUS frame of a call's end. An `internal` status reaches the
+client as "internal server error", without details, so a handler's own
+message does not leak. A status too large for a frame goes without its
+details, then without its trailing metadata and with its message cut to
+fit, so the call still ends with its code.
+""".
 -spec status_frame(trevrpc_status:status(), pos_integer()) -> iodata().
 status_frame(#{code := internal} = Status, Max) ->
     fit(Status#{message => <<"internal server error">>, details => []}, Max);

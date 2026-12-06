@@ -1,4 +1,4 @@
-%% @private The ACME client (RFC 8555): the requests an order of a
+%% The ACME client (RFC 8555): the requests an order of a
 %% certificate takes, signed with the account key (JWS ES256), over httpc,
 %% and the certificate's ACME Renewal Information (RFC 9773).
 %%
@@ -6,6 +6,7 @@
 %% nonce of the last response. A request refused for a bad nonce is sent
 %% again with the nonce of the refusal, as RFC 8555 Section 6.5 asks.
 -module(autocert_acme).
+-moduledoc false.
 
 -export([connect/2, register/2, obtain/4, renewal_window/2, ssl_options/1]).
 
@@ -21,8 +22,8 @@
     nonce := binary() | undefined
 }.
 
-%% Publishes the challenge certificate of a name (`{publish, Name, Cert}'),
-%% and withdraws it (`{withdraw, Name}') once its authorization is done.
+%% Publishes the challenge certificate of a name (`{publish, Name, Cert}`),
+%% and withdraws it (`{withdraw, Name}`) once its authorization is done.
 -type challenges() :: fun(
     ({publish, binary(), autocert_x509:certificate()} | {withdraw, binary()}) -> ok
 ).
@@ -36,8 +37,10 @@
 -define(SETTLE_TIMEOUT, 120000).
 -define(MAX_POLL_INTERVAL, 10000).
 
-%% @doc The `ssl' options that verify a directory as an HTTPS client should:
-%% against `CaCerts', and its host name.
+-doc """
+The `ssl` options that verify a directory as an HTTPS client should:
+against `CaCerts`, and its host name.
+""".
 -spec ssl_options([public_key:der_encoded()]) -> [ssl:tls_client_option()].
 ssl_options(CaCerts) ->
     [
@@ -46,7 +49,7 @@ ssl_options(CaCerts) ->
         {customize_hostname_check, [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}
     ].
 
-%% @doc Fetches the directory at `Url'.
+-doc "Fetches the directory at `Url`.".
 -spec connect(binary(), map()) -> {ok, client()} | {error, term()}.
 connect(Url, #{key := Key, ssl := Ssl}) ->
     Http = [{ssl, Ssl}, {timeout, 30000}, {connect_timeout, 10000}, {autoredirect, false}],
@@ -63,8 +66,10 @@ connect(Url, #{key := Key, ssl := Ssl}) ->
         {error, _} = Error -> Error
     end.
 
-%% @doc Registers the account of the client's key, agreeing to the
-%% certificate authority's terms of service, or finds it if it exists.
+-doc """
+Registers the account of the client's key, agreeing to the
+certificate authority's terms of service, or finds it if it exists.
+""".
 -spec register(client(), [binary()]) -> {ok, client()} | {error, term()}.
 register(#{directory := #{<<"newAccount">> := Url}} = Client0, Contact) ->
     Payload = #{<<"termsOfServiceAgreed">> => true, <<"contact">> => Contact},
@@ -80,10 +85,12 @@ register(#{directory := #{<<"newAccount">> := Url}} = Client0, Contact) ->
             Error
     end.
 
-%% @doc Orders a certificate for `Names' with the certificate key `Key',
-%% answering each authorization's TLS-ALPN-01 challenge with a certificate
-%% `Challenges' publishes while the certificate authority validates it, and
-%% returns the issued chain, leaf first.
+-doc """
+Orders a certificate for `Names` with the certificate key `Key`,
+answering each authorization's TLS-ALPN-01 challenge with a certificate
+`Challenges` publishes while the certificate authority validates it, and
+returns the issued chain, leaf first.
+""".
 -spec obtain(client(), [binary(), ...], autocert_x509:key(), challenges()) ->
     {ok, [public_key:der_encoded(), ...], client()} | {error, term()}.
 obtain(#{directory := #{<<"newOrder">> := NewOrder}} = Client0, Names, Key, Challenges) ->
@@ -162,7 +169,7 @@ answer(
 answer(_Client, _Url, Authorization, _Challenges) ->
     {error, {authorization, Authorization}}.
 
-%% Looks at the resource at `Url' until its status leaves `Waiting': `valid'
+%% Looks at the resource at `Url` until its status leaves `Waiting`: `valid`
 %% returns it, anything else is an error.
 settle(Client0, Url, Waiting, Deadline) ->
     maybe
@@ -207,9 +214,11 @@ retry_after(Headers) ->
         end,
     min(?MAX_POLL_INTERVAL, max(1000, Seconds * 1000)).
 
-%% @doc The window in which the certificate authority suggests renewing the
-%% certificate `Der', in seconds of system time, if it offers ACME Renewal
-%% Information.
+-doc """
+The window in which the certificate authority suggests renewing the
+certificate `Der`, in seconds of system time, if it offers ACME Renewal
+Information.
+""".
 -spec renewal_window(client(), public_key:der_encoded()) ->
     {ok, {integer(), integer()}} | {error, term()}.
 renewal_window(#{directory := #{<<"renewalInfo">> := Base}, http := Http}, Der) ->
@@ -235,7 +244,7 @@ rfc3339(Time) ->
 post_as_get(Client, Url) ->
     post(Client, Url, <<>>).
 
-%% A signed POST of `Payload', a map, or `<<>>' for POST-as-GET, with the
+%% A signed POST of `Payload`, a map, or `<<>>` for POST-as-GET, with the
 %% next nonce, sent again with the refusal's nonce if it is refused for a
 %% bad one.
 post(Client, Url, Payload) ->

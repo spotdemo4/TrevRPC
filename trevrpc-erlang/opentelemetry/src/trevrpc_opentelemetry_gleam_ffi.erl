@@ -1,5 +1,6 @@
-%% @private The Gleam binding's calls into trevrpc_opentelemetry.
+%% The Gleam binding's calls into trevrpc_opentelemetry.
 -module(trevrpc_opentelemetry_gleam_ffi).
+-moduledoc false.
 
 -export([interceptor/1, attach_metrics/0, detach_metrics/0, inject/1]).
 

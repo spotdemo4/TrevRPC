@@ -9,7 +9,7 @@ vectors() -> trevrpc_zstd_tests:vectors().
 
 config() -> trevrpc_zstd_tests:config().
 
-%% The payloads and messages of the golden sequence `Name', in order.
+%% The payloads and messages of the golden sequence `Name`, in order.
 sequence(Name) ->
     Vectors = vectors(),
     sequence(Name, 0, Vectors).
@@ -129,7 +129,7 @@ message(I) ->
         )
     ).
 
-%% Sends `Messages' through `Sender', decoding what goes stream-compressed,
+%% Sends `Messages` through `Sender`, decoding what goes stream-compressed,
 %% and returns how many did.
 round_trip(Sender0, Messages, Reserve) ->
     Config = config(),

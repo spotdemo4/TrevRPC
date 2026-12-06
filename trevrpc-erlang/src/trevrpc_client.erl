@@ -1,83 +1,85 @@
-%% @doc Calls on a {@link trevrpc_channel}.
-%%
-%% ```
-%% {ok, Reply, #{headers := Headers, trailers := Trailers}} =
-%%     trevrpc_client:unary(Channel, <<"/pkg.Svc/Unary">>, Request, #{timeout => 5000}),
-%%
-%% {ok, Call} = trevrpc_client:bidi(Channel, <<"/pkg.Svc/Bidi">>, #{}),
-%% ok = trevrpc_client:send(Call, Request),
-%% {ok, Response} = trevrpc_client:recv(Call),
-%% ok = trevrpc_client:close_send(Call),
-%% {eof, Trailers} = trevrpc_client:recv(Call).
-%% '''
-%%
-%% Messages are binaries, unless the call has a `codec' (see
-%% {@link trevrpc_codec}): then requests are terms it encodes and responses
-%% terms it decoded. Code that protoc-gen-trevrpc-erlang generates passes
-%% one. A response the codec cannot decode ends the call with an `internal'
-%% status.
-%%
-%% A channel with a `validator' checks the requests of calls that name their
-%% `request_type', as generated code's do, before they are sent (see
-%% {@link trevrpc_validator}): a unary or server-streaming call whose
-%% request breaks its rules fails with the validator's status, normally
-%% `invalid_argument' with a `buf.validate.Violations' detail, without
-%% reaching the server, and {@link send/2} returns `{invalid, Status}' for
-%% a streamed one, which is not sent, while the call goes on.
-%%
-%% A call is read and written by the process that started it, which owns
-%% its stream; if that process exits first, the channel cancels the call. A
-%% call is finished once {@link recv/1} returns `{eof, Trailers}' or
-%% `{error, Status}', or after {@link cancel/1}. {@link recv/2} waits for a
-%% response only so long, so that the process can also send on a schedule.
-%%
-%% Options: `timeout' (milliseconds) or `deadline' (in
-%% `erlang:monotonic_time(millisecond)' units), sent to the server and
-%% enforced locally, and `metadata', the request metadata. `request_type'
-%% and `response_type' are the protobuf full names of the method's
-%% messages, which pick their compression dictionaries, and `compression'
-%% says how its messages may be compressed without one (see
-%% {@link trevrpc_zstd:directions()}), as the method's schema options do.
-%%
-%% With `compression => stream', a call offers stream compression for the
-%% directions it streams. Its requests are compressed optimistically, before
-%% the server answers, while the connection's server accepts that: the call
-%% keeps a copy of up to 1 MiB of its requests until the answer arrives, and
-%% if the server refuses the call before its handler runs, replays it
-%% without stream compression on a new stream, transparently. A send that
-%% would keep more waits for the answer.
-%%
-%% `delivery' (see {@link trevrpc_datagram:directions()}), which generated
-%% code passes from the method's schema options, gives a streaming call a
-%% flow when a direction it streams is `droppable' or `unreliable' and the
-%% connection is native QUIC and its server takes datagrams or
-%% unidirectional streams. Its requests then travel as datagrams if
-%% `requests' is `unreliable', and each on a message stream of its own if it
-%% is `droppable', or `unreliable' and the message does not fit a datagram,
-%% once the server's ANSWER accepted message streams: until then they go on
-%% the call's stream, as they do on a connection that has none. The server's
-%% response datagrams and message streams are accepted whichever directions
-%% are set. Such messages can be lost or reordered, never duplicated; those
-%% of message streams are lost only if {@link supersede/1} abandoned them.
-%% Such a call is never optimistic. Neither a call nor a server
-%% stream-compresses a `droppable' or `unreliable' direction: it offers and
-%% answers stream compression only for the others, and its messages are
-%% compressed one by one instead.
-%%
-%% `priority' (see {@link trevrpc_priority}), which generated code passes
-%% from the method's schema option, ranks the call against the other calls
-%% on its connection: the call's stream takes it as it opens, and the
-%% REQUEST carries it to the server, which schedules the response stream by
-%% it. A call without one ranks as urgency 3, incremental.
-%%
-%% A call's response stream has no limits of its own by default, so that
-%% long and quiet streams work: `max_response_messages' and
-%% `max_response_stream_body_size' end a call whose responses go past that
-%% many messages or (decompressed) bytes with `resource_exhausted', and
-%% `stream_idle_timeout' (milliseconds) one that waits that long for its
-%% next response frame with `unavailable', as the Rust client's call
-%% options do. A call that ends for them cancels its stream.
 -module(trevrpc_client).
+-moduledoc """
+Calls on a `m:trevrpc_channel`.
+
+```erlang
+{ok, Reply, #{headers := Headers, trailers := Trailers}} =
+    trevrpc_client:unary(Channel, <<"/pkg.Svc/Unary">>, Request, #{timeout => 5000}),
+
+{ok, Call} = trevrpc_client:bidi(Channel, <<"/pkg.Svc/Bidi">>, #{}),
+ok = trevrpc_client:send(Call, Request),
+{ok, Response} = trevrpc_client:recv(Call),
+ok = trevrpc_client:close_send(Call),
+{eof, Trailers} = trevrpc_client:recv(Call).
+```
+
+Messages are binaries, unless the call has a `codec` (see
+`m:trevrpc_codec`): then requests are terms it encodes and responses
+terms it decoded. Code that protoc-gen-trevrpc-erlang generates passes
+one. A response the codec cannot decode ends the call with an `internal`
+status.
+
+A channel with a `validator` checks the requests of calls that name their
+`request_type`, as generated code's do, before they are sent (see
+`m:trevrpc_validator`): a unary or server-streaming call whose
+request breaks its rules fails with the validator's status, normally
+`invalid_argument` with a `buf.validate.Violations` detail, without
+reaching the server, and `send/2` returns `{invalid, Status}` for
+a streamed one, which is not sent, while the call goes on.
+
+A call is read and written by the process that started it, which owns
+its stream; if that process exits first, the channel cancels the call. A
+call is finished once `recv/1` returns `{eof, Trailers}` or
+`{error, Status}`, or after `cancel/1`. `recv/2` waits for a
+response only so long, so that the process can also send on a schedule.
+
+Options: `timeout` (milliseconds) or `deadline` (in
+`erlang:monotonic_time(millisecond)` units), sent to the server and
+enforced locally, and `metadata`, the request metadata. `request_type`
+and `response_type` are the protobuf full names of the method's
+messages, which pick their compression dictionaries, and `compression`
+says how its messages may be compressed without one (see
+`t:trevrpc_zstd:directions/0`), as the method's schema options do.
+
+With `compression => stream`, a call offers stream compression for the
+directions it streams. Its requests are compressed optimistically, before
+the server answers, while the connection's server accepts that: the call
+keeps a copy of up to 1 MiB of its requests until the answer arrives, and
+if the server refuses the call before its handler runs, replays it
+without stream compression on a new stream, transparently. A send that
+would keep more waits for the answer.
+
+`delivery` (see `t:trevrpc_datagram:directions/0`), which generated
+code passes from the method's schema options, gives a streaming call a
+flow when a direction it streams is `droppable` or `unreliable` and the
+connection is native QUIC and its server takes datagrams or
+unidirectional streams. Its requests then travel as datagrams if
+`requests` is `unreliable`, and each on a message stream of its own if it
+is `droppable`, or `unreliable` and the message does not fit a datagram,
+once the server's ANSWER accepted message streams: until then they go on
+the call's stream, as they do on a connection that has none. The server's
+response datagrams and message streams are accepted whichever directions
+are set. Such messages can be lost or reordered, never duplicated; those
+of message streams are lost only if `supersede/1` abandoned them.
+Such a call is never optimistic. Neither a call nor a server
+stream-compresses a `droppable` or `unreliable` direction: it offers and
+answers stream compression only for the others, and its messages are
+compressed one by one instead.
+
+`priority` (see `m:trevrpc_priority`), which generated code passes
+from the method's schema option, ranks the call against the other calls
+on its connection: the call's stream takes it as it opens, and the
+REQUEST carries it to the server, which schedules the response stream by
+it. A call without one ranks as urgency 3, incremental.
+
+A call's response stream has no limits of its own by default, so that
+long and quiet streams work: `max_response_messages` and
+`max_response_stream_body_size` end a call whose responses go past that
+many messages or (decompressed) bytes with `resource_exhausted`, and
+`stream_idle_timeout` (milliseconds) one that waits that long for its
+next response frame with `unavailable`, as the Rust client's call
+options do. A call that ends for them cancels its stream.
+""".
 
 -export([
     unary/4,
@@ -222,7 +224,7 @@
 -define(EARLY_MESSAGES, 128).
 -define(EARLY_BYTES, 65536).
 
-%% @doc A unary call. `trailers' is the trailing metadata of the OK status.
+-doc "A unary call. `trailers` is the trailing metadata of the OK status.".
 -spec unary(pid(), binary(), term(), options()) ->
     {ok, term(), #{
         headers := trevrpc_metadata:metadata(), trailers := trevrpc_metadata:metadata()
@@ -234,20 +236,24 @@ unary(Channel, Method, Request, Opts) ->
         Error -> Error
     end.
 
-%% @doc Starts a server-streaming call; read its responses with
-%% {@link recv/1}.
+-doc """
+Starts a server-streaming call; read its responses with
+`recv/1`.
+""".
 -spec server_stream(pid(), binary(), term(), options()) ->
     {ok, call()} | {error, trevrpc_status:status()}.
 server_stream(Channel, Method, Request, Opts) ->
     start(Channel, Method, server_streaming, Opts, {message, Request}).
 
-%% @doc Starts a client-streaming call: send its requests with
-%% {@link send/2}, then get the response with {@link close_and_recv/1}.
+-doc """
+Starts a client-streaming call: send its requests with
+`send/2`, then get the response with `close_and_recv/1`.
+""".
 -spec client_stream(pid(), binary(), options()) -> {ok, call()} | {error, trevrpc_status:status()}.
 client_stream(Channel, Method, Opts) ->
     start(Channel, Method, client_streaming, Opts, none).
 
-%% @doc Starts a bidirectional call.
+-doc "Starts a bidirectional call.".
 -spec bidi(pid(), binary(), options()) -> {ok, call()} | {error, trevrpc_status:status()}.
 bidi(Channel, Method, Opts) ->
     start(Channel, Method, bidirectional_streaming, Opts, none).
@@ -374,8 +380,8 @@ start(Channel, Method, Kind, Opts, Request) ->
         end
     end.
 
-%% The REQUEST's connection metadata for a call that carries set `Set', on
-%% the stream `Info' describes: a reference to it if the stream's connection
+%% The REQUEST's connection metadata for a call that carries set `Set`, on
+%% the stream `Info` describes: a reference to it if the stream's connection
 %% confirmed it and it is still the channel's current set, since the server
 %% keeps only the newest few, otherwise an offer of it, which the call's
 %% ANSWER may confirm.
@@ -413,7 +419,7 @@ new_stream(#{transport := Transport, id := Id, ref := Ref, max_frame_size := Max
     trevrpc_stream:new(Transport, Id, Ref, Channel, trevrpc_frame:reader(Max)).
 
 %% Whether a call asks for a flow: when it marks a direction it streams
-%% `droppable' or `unreliable', saying whether it reads a stream of responses
+%% `droppable` or `unreliable`, saying whether it reads a stream of responses
 %% on it.
 datagrams({false, false}, _Kind) -> undefined;
 datagrams(_Unordered, Kind) -> trevrpc_wire:streams_responses(Kind).
@@ -594,13 +600,15 @@ timeout_nanos(infinity) ->
 timeout_nanos(Deadline) ->
     max(1, Deadline - erlang:monotonic_time(millisecond)) * 1000000.
 
-%% @doc Sends a request message of a client-streaming or bidirectional
-%% call, encoded with the call's codec if it has one. `{error, Status}'
-%% means the call ended, with `Status' (which is OK when the server
-%% finished it successfully); its responses can still be read. A request
-%% the codec cannot encode abandons the call with an `internal' status.
-%% `{invalid, Status}' means the channel's validator rejected the request
-%% (see {@link trevrpc_validator}): it was not sent, and the call goes on.
+-doc """
+Sends a request message of a client-streaming or bidirectional
+call, encoded with the call's codec if it has one. `{error, Status}`
+means the call ended, with `Status` (which is OK when the server
+finished it successfully); its responses can still be read. A request
+the codec cannot encode abandons the call with an `internal` status.
+`{invalid, Status}` means the channel's validator rejected the request
+(see `m:trevrpc_validator`): it was not sent, and the call goes on.
+""".
 -spec send(call(), term()) ->
     ok | {invalid, trevrpc_status:status()} | {error, trevrpc_status:status()}.
 send(#client_call{kind = Kind, codec = Codec, check = Check} = Call, Request) when
@@ -674,7 +682,7 @@ stream_request(Call, #cstate{message_sender = Sender} = State, Frame) ->
     end.
 
 %% Takes what the server decided, if it has arrived, and makes room to keep
-%% a copy of a request of `Size' bytes while an optimistic call waits; with
+%% a copy of a request of `Size` bytes while an optimistic call waits; with
 %% no room, waits for the decision.
 before_send(Call, State, Size) ->
     case check_answer(Call, State) of
@@ -759,7 +767,7 @@ per_message(_State, Message) ->
 %% enable its stream-compressed requests, or to accept its optimistic
 %% requests) takes what the server sent first as soon as it has arrived, so
 %% its requests start compressing mid-call. Returns the state the next
-%% request is encoded with (`replayed' after a refusal), or the status of a
+%% request is encoded with (`replayed` after a refusal), or the status of a
 %% call that ended, as reading it would.
 check_answer(Call, #cstate{stream = Stream} = State) ->
     case waits_for_answer(State) of
@@ -865,7 +873,7 @@ settle(#client_call{channel = Channel}, #cstate{copy_reserved = Reserved, stream
 %% connection's calls stop being optimistic until one is answered, and the
 %% call starts again on a new stream with the same REQUEST, offering stream
 %% compression without being optimistic, with the requests it kept and,
-%% with `Fin' or once the caller closed the upload, its end. A call is
+%% with `Fin` or once the caller closed the upload, its end. A call is
 %% replayed at most once, since the replay is not optimistic.
 replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call, State, Fin) ->
     #cstate{stream = Old, kept = Kept, generation = Generation} = State,
@@ -932,8 +940,10 @@ replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call,
 offer_again(Call, Info, State) ->
     offer(Call, Info#{optimistic := false}, State).
 
-%% @doc Ends the requests of a client-streaming or bidirectional call. A
-%% call that sent request datagrams announces how many first.
+-doc """
+Ends the requests of a client-streaming or bidirectional call. A
+call that sent request datagrams announces how many first.
+""".
 -spec close_send(call()) -> ok | {error, trevrpc_status:status()}.
 close_send(Call) ->
     case state(Call) of
@@ -952,8 +962,10 @@ close_send(Call) ->
             {error, terminal_status(Terminal)}
     end.
 
-%% @doc Ends the requests of a client-streaming call and returns its
-%% response.
+-doc """
+Ends the requests of a client-streaming call and returns its
+response.
+""".
 -spec close_and_recv(call()) -> {ok, term()} | {error, trevrpc_status:status()}.
 close_and_recv(Call) ->
     _ = close_send(Call),
@@ -989,9 +1001,11 @@ write(Call, Data, Fin) ->
 ended_upload(Call, State) ->
     {error, terminal_status(read_terminal(Call, State#cstate{send_closed = true}))}.
 
-%% @doc Reads the next response message, decoded with the call's codec if
-%% it has one. `{eof, Trailers}' ends a call with an OK status and its
-%% trailing metadata; `{error, Status}' ends it with any other.
+-doc """
+Reads the next response message, decoded with the call's codec if
+it has one. `{eof, Trailers}` ends a call with an OK status and its
+trailing metadata; `{error, Status}` ends it with any other.
+""".
 -spec recv(call()) -> {ok, term()} | terminal().
 recv(Call) ->
     case next_message(Call) of
@@ -999,7 +1013,7 @@ recv(Call) ->
         Result -> Result
     end.
 
-%% The next response message, or `timeout' once recv/2 stops waiting.
+%% The next response message, or `timeout` once recv/2 stops waiting.
 -spec next_message(call()) -> {ok, term()} | terminal() | timeout.
 next_message(Call) ->
     case state(Call) of
@@ -1034,9 +1048,11 @@ next_message(Call) ->
             Terminal
     end.
 
-%% @doc Reads the next response message as {@link recv/1} does, waiting
-%% for it at most `Timeout' milliseconds: `timeout' means none arrived in
-%% time, and the call goes on. The call's deadline still ends it.
+-doc """
+Reads the next response message as `recv/1` does, waiting
+for it at most `Timeout` milliseconds: `timeout` means none arrived in
+time, and the call goes on. The call's deadline still ends it.
+""".
 -spec recv(call(), timeout()) -> {ok, term()} | terminal() | timeout.
 recv(Call, infinity) ->
     recv(Call);
@@ -1064,8 +1080,10 @@ received(#client_call{codec = Codec} = Call, Message) ->
             {error, Status}
     end.
 
-%% @doc The response headers, reading as far as needed: up to the HEADERS
-%% frame, or the first message or the status, after which they are empty.
+-doc """
+The response headers, reading as far as needed: up to the HEADERS
+frame, or the first message or the status, after which they are empty.
+""".
 -spec headers(call()) -> {ok, trevrpc_metadata:metadata()} | {error, trevrpc_status:status()}.
 headers(Call) ->
     case state(Call) of
@@ -1092,21 +1110,23 @@ headers(Call) ->
             {ok, Headers}
     end.
 
-%% @doc Abandons the request messages that are still being written on
-%% message streams, which a newer request makes worthless, such as a fresh
-%% snapshot of state or the next video frame: each message stream of the
-%% request direction that has not been written to its end yet is reset (QUIC
-%% `RESET_STREAM', code 1), so the server drops its message, and does not
-%% count towards the STREAM_COUNT that ends the requests. That is the
-%% requests {@link send/2} handed over while the connection had no room for
-%% another stream, or no stream credit; a stream the connection took, its FIN
-%% included, is not reset, even before the server acknowledged it, so its
-%% message still arrives. It affects only the requests already put on message
-%% streams, never those sent afterwards, and does nothing where the call has
-%% no message streams: when its `delivery' does not make the requests
-%% `droppable' or `unreliable', before the server's ANSWER accepted them, on
-%% connections other than native QUIC, and on servers without them. Raises
-%% `badarg' on a call that does not stream requests.
+-doc """
+Abandons the request messages that are still being written on
+message streams, which a newer request makes worthless, such as a fresh
+snapshot of state or the next video frame: each message stream of the
+request direction that has not been written to its end yet is reset (QUIC
+`RESET_STREAM`, code 1), so the server drops its message, and does not
+count towards the STREAM_COUNT that ends the requests. That is the
+requests `send/2` handed over while the connection had no room for
+another stream, or no stream credit; a stream the connection took, its FIN
+included, is not reset, even before the server acknowledged it, so its
+message still arrives. It affects only the requests already put on message
+streams, never those sent afterwards, and does nothing where the call has
+no message streams: when its `delivery` does not make the requests
+`droppable` or `unreliable`, before the server's ANSWER accepted them, on
+connections other than native QUIC, and on servers without them. Raises
+`badarg` on a call that does not stream requests.
+""".
 -spec supersede(call()) -> ok.
 supersede(#client_call{kind = Kind} = Call) when
     Kind =:= client_streaming; Kind =:= bidirectional_streaming
@@ -1115,8 +1135,10 @@ supersede(#client_call{kind = Kind} = Call) when
 supersede(_Call) ->
     erlang:error(badarg).
 
-%% @doc Cancels the call: resets the request side and stops reading the
-%% response.
+-doc """
+Cancels the call: resets the request side and stops reading the
+response.
+""".
 -spec cancel(call()) -> ok.
 cancel(Call) ->
     case get({trevrpc_client, Call#client_call.ref}) of
@@ -1127,8 +1149,9 @@ cancel(Call) ->
             done(Call, state(Call))
     end.
 
-%% @private The stream the call reads now, which tests use to tell the
+%% The stream the call reads now, which tests use to tell the
 %% call's events apart.
+-doc false.
 -spec stream(call()) -> trevrpc_stream:stream().
 stream(Call) ->
     (state(Call))#cstate.stream.
@@ -1161,9 +1184,9 @@ single_response(Call) ->
 
 %% Reads response frames up to the next message, the headers, or the call's
 %% end, checking the grammar: [ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT]
-%% [STREAM_COUNT] STATUS. Datagram messages read on the way are queued (`queued'), once
+%% [STREAM_COUNT] STATUS. Datagram messages read on the way are queued (`queued`), once
 %% the headers are known. While recv/2 waits, running out of time before
-%% the call's deadline returns `waited' and leaves the call as it was.
+%% the call's deadline returns `waited` and leaves the call as it was.
 read_event(Call, #cstate{ending = {_, _} = Terminal} = State) ->
     read_ending(Call, Terminal, State);
 read_event(Call, #cstate{wait = Wait} = State0) ->
@@ -1484,7 +1507,7 @@ frame(Call, {Type, _Payload}, State) ->
         )
     ).
 
-%% The responses ended with `Terminal': a call that reads message streams
+%% The responses ended with `Terminal`: a call that reads message streams
 %% waits for the ones its STREAM_COUNT announced first.
 end_responses(Call, Terminal, #cstate{reads_streams = true} = State) ->
     read_event(Call, State#cstate{ending = Terminal});
@@ -1494,7 +1517,7 @@ end_responses(_Call, Terminal, State) ->
 
 %% Takes the call's ANSWER: the dictionaries its query confirmed are the
 %% connection's shared set, and the request stream compresses with its
-%% dictionary only if they include it. `stream_compression' enables the
+%% dictionary only if they include it. `stream_compression` enables the
 %% request stream's context, accepts an optimistic call's requests, and
 %% makes the connection's calls optimistic again; an optimistic call
 %% answered without it broke the protocol.
@@ -1635,7 +1658,7 @@ read_failed(_Call, closed, State) ->
 read_failed(Call, Other, State) ->
     protocol_error(Call, State, iolist_to_binary(io_lib:format("~p", [Other]))).
 
-%% A response that breaks the protocol is an `internal' error, and the call
+%% A response that breaks the protocol is an `internal` error, and the call
 %% is abandoned.
 protocol_error(Call, State, Message) ->
     ended(abort(Call, State, trevrpc_status:new(internal, Message)), State).
@@ -1662,7 +1685,7 @@ read_terminal(Call, State) ->
 terminal_status({eof, Trailers}) -> #{code => ok, metadata => Trailers};
 terminal_status({error, Status}) -> Status.
 
-%% Abandons the stream, storing `Status' as the call's end; returns it.
+%% Abandons the stream, storing `Status` as the call's end; returns it.
 abort(Call, #cstate{stream = Stream, message_sender = Sender} = State, Status) ->
     _ = trevrpc_stream:abort(Stream, ?CANCELLED),
     ok = trevrpc_message_stream_sender:stop(Sender),

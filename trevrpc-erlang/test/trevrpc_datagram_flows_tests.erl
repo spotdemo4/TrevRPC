@@ -9,7 +9,7 @@
 datagram(Flow, Messages) ->
     iolist_to_binary(trevrpc_datagram:encode_messages(Flow, Messages)).
 
-%% A datagram of `Flow' whose frame runs past its end.
+%% A datagram of `Flow` whose frame runs past its end.
 malformed(Flow) ->
     iolist_to_binary([qmux_varint:encode(Flow), 0, 5, "ab"]).
 
@@ -22,7 +22,7 @@ reg(Flow, Receives, Flows) ->
     {ok, Registered} = ?F:register(Flow, self(), Ref, Credit, Receives, Flows),
     {Ref, Credit, Registered}.
 
-%% The datagrams the test process got for `Ref', as lists of messages.
+%% The datagrams the test process got for `Ref`, as lists of messages.
 received(Ref) ->
     receive
         {trevrpc_stream, Ref, {datagram, Messages, _Bytes}} ->
@@ -30,7 +30,7 @@ received(Ref) ->
     after 0 -> []
     end.
 
-%% Whether the reader of `Ref' heard that the datagrams it waits for came.
+%% Whether the reader of `Ref` heard that the datagrams it waits for came.
 arrived(Ref) ->
     receive
         {trevrpc_stream, Ref, datagrams_arrived} -> true

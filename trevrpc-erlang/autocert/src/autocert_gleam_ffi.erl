@@ -1,7 +1,8 @@
-%% @private The Gleam binding's calls into autocert: Gleam's records, which
-%% are tuples tagged with their constructor, and Options (`none' or `{some,
-%% X}') to and from the manager's maps.
+%% The Gleam binding's calls into autocert: Gleam's records, which
+%% are tuples tagged with their constructor, and Options (`none` or `{some,
+%% X}`) to and from the manager's maps.
 -module(autocert_gleam_ffi).
+-moduledoc false.
 
 -export([start/1, certificate/3, stop/1]).
 
@@ -10,7 +11,7 @@
     {config, [binary()], [binary()], binary(), option(binary()), option(binary()), integer(),
         boolean()}.
 
-%% A Gleam `Manager': the process, and a resolver that reads its table
+%% A Gleam `Manager`: the process, and a resolver that reads its table
 %% without a call.
 -type manager() :: {pid(), autocert:resolver()}.
 

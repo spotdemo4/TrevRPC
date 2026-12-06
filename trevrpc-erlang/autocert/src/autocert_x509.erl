@@ -1,9 +1,10 @@
-%% @private The certificates and keys of an ACME order: ECDSA P-256 keys,
+%% The certificates and keys of an ACME order: ECDSA P-256 keys,
 %% the certificate signing request that finalizes an order, the TLS-ALPN-01
 %% challenge certificate (RFC 8737), and what the manager reads of an issued
 %% certificate: its names, its validity, and its ACME Renewal Information
 %% identifier (RFC 9773).
 -module(autocert_x509).
+-moduledoc false.
 
 -export([generate_key/0, csr/2, challenge_certificate/2]).
 -export([decode_chain/1, encode_chain/1, encode_key/1, decode_key/1]).
@@ -32,14 +33,16 @@
 %% Seconds between 0000-01-01 and the Unix epoch, which calendar counts in.
 -define(UNIX_EPOCH, 62167219200).
 
-%% @doc A new ECDSA P-256 private key.
+-doc "A new ECDSA P-256 private key.".
 -spec generate_key() -> key().
 generate_key() ->
     #'ECPrivateKey'{} = public_key:generate_key({namedCurve, ?secp256r1}).
 
-%% @doc The DER certificate signing request for `Names' with `Key', which
-%% names them in its subjectAltName extension request and nowhere else, as
-%% ACME certificate authorities read only that (RFC 8555 Section 7.4).
+-doc """
+The DER certificate signing request for `Names` with `Key`, which
+names them in its subjectAltName extension request and nowhere else, as
+ACME certificate authorities read only that (RFC 8555 Section 7.4).
+""".
 -spec csr(key(), [binary(), ...]) -> binary().
 csr(Key, Names) ->
     San = #'Extension'{
@@ -81,10 +84,12 @@ subject_public_key_info(#'ECPrivateKey'{publicKey = Point}) ->
         subjectPublicKey = Point
     }.
 
-%% @doc The self-signed certificate that answers the TLS-ALPN-01 challenge
-%% for `Name': it names `Name' alone, and carries the SHA-256 digest of the
-%% challenge's key authorization in a critical acmeIdentifier extension (RFC
-%% 8737 Section 3).
+-doc """
+The self-signed certificate that answers the TLS-ALPN-01 challenge
+for `Name`: it names `Name` alone, and carries the SHA-256 digest of the
+challenge's key authorization in a critical acmeIdentifier extension (RFC
+8737 Section 3).
+""".
 -spec challenge_certificate(binary(), binary()) -> certificate().
 challenge_certificate(Name, KeyAuthorization) ->
     Key = generate_key(),
@@ -131,7 +136,7 @@ time(Seconds) ->
         true -> {generalTime, lists:flatten(io_lib:format("~4..0b", [Year]) ++ Rest)}
     end.
 
-%% @doc The DER certificates of a PEM chain, leaf first.
+-doc "The DER certificates of a PEM chain, leaf first.".
 -spec decode_chain(binary()) -> {ok, [public_key:der_encoded(), ...]} | {error, no_certificate}.
 decode_chain(Pem) ->
     case [Der || {'Certificate', Der, not_encrypted} <- pem_decode(Pem)] of
@@ -168,13 +173,13 @@ pem_decode(Pem) ->
         error:_ -> []
     end.
 
-%% @doc When the certificate expires, in seconds of system time.
+-doc "When the certificate expires, in seconds of system time.".
 -spec not_after(public_key:der_encoded()) -> integer().
 not_after(Der) ->
     #'Validity'{notAfter = NotAfter} = validity(Der),
     seconds(NotAfter).
 
-%% @doc When the certificate became valid, in seconds of system time.
+-doc "When the certificate became valid, in seconds of system time.".
 -spec not_before(public_key:der_encoded()) -> integer().
 not_before(Der) ->
     #'Validity'{notBefore = NotBefore} = validity(Der),
@@ -187,7 +192,7 @@ validity(Der) ->
 seconds(Time) ->
     pubkey_cert:time_str_2_gregorian_sec(Time) - ?UNIX_EPOCH.
 
-%% @doc The DNS names the certificate covers, in lower case.
+-doc "The DNS names the certificate covers, in lower case.".
 -spec names(public_key:der_encoded()) -> [binary()].
 names(Der) ->
     #'OTPTBSCertificate'{extensions = Extensions} = tbs(Der),
@@ -201,12 +206,12 @@ names(Der) ->
 extensions(asn1_NOVALUE) -> [];
 extensions(Extensions) -> Extensions.
 
-%% @doc Whether the certificate covers every name of `Names'.
+-doc "Whether the certificate covers every name of `Names`.".
 -spec covers(public_key:der_encoded(), [binary()]) -> boolean().
 covers(Der, Names) ->
     Names -- names(Der) =:= [].
 
-%% @doc Whether `Key' is the private key of the certificate `Der'.
+-doc "Whether `Key` is the private key of the certificate `Der`.".
 -spec matches(public_key:der_encoded(), key()) -> boolean().
 matches(Der, #'ECPrivateKey'{publicKey = Point}) ->
     #'OTPTBSCertificate'{subjectPublicKeyInfo = Info} = tbs(Der),
@@ -215,10 +220,12 @@ matches(Der, #'ECPrivateKey'{publicKey = Point}) ->
         _ -> false
     end.
 
-%% @doc The certificate's ACME Renewal Information identifier: its
-%% authority key identifier and its serial number, each base64url-encoded,
-%% joined by a dot (RFC 9773 Section 4.1), or `undefined' without an
-%% authority key identifier.
+-doc """
+The certificate's ACME Renewal Information identifier: its
+authority key identifier and its serial number, each base64url-encoded,
+joined by a dot (RFC 9773 Section 4.1), or `undefined` without an
+authority key identifier.
+""".
 -spec renewal_id(public_key:der_encoded()) -> binary() | undefined.
 renewal_id(Der) ->
     #'OTPTBSCertificate'{serialNumber = Serial, extensions = Extensions} = tbs(Der),

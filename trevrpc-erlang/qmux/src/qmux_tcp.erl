@@ -1,7 +1,9 @@
-%% @doc The `qmux_transport' for a `gen_tcp' socket, for QMux over a byte
-%% stream that is secured some other way, or not at all, such as a
-%% loopback connection.
 -module(qmux_tcp).
+-moduledoc """
+The `qmux_transport` for a `gen_tcp` socket, for QMux over a byte
+stream that is secured some other way, or not at all, such as a
+loopback connection.
+""".
 
 -behaviour(qmux_transport).
 

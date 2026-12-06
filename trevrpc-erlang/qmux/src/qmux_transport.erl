@@ -1,18 +1,20 @@
-%% @doc The socket a QMux session reads and writes: a reliable, ordered byte
-%% stream, such as a TLS connection (`qmux_ssl') or a TCP connection
-%% (`qmux_tcp'). A session takes `{Module, Socket}', where `Module'
-%% implements this behaviour for `Socket'.
-%%
-%% The session takes the socket over with `controlling_process/2', sets it
-%% to binary mode and to a send timeout, then reads it in active mode: it
-%% expects the messages `messages/0' names, `{Data, Socket, Bin}',
-%% `{Closed, Socket}' and `{Error, Socket, Reason}', as `ssl' and
-%% `gen_tcp' send them. `send/2' and `shutdown/2' are called by a writer
-%% process of the session's own, the rest by the session.
-%%
-%% How records travel over the socket is up to the session's framing (see
-%% `qmux_framing').
 -module(qmux_transport).
+-moduledoc """
+The socket a QMux session reads and writes: a reliable, ordered byte
+stream, such as a TLS connection (`qmux_ssl`) or a TCP connection
+(`qmux_tcp`). A session takes `{Module, Socket}`, where `Module`
+implements this behaviour for `Socket`.
+
+The session takes the socket over with `controlling_process/2`, sets it
+to binary mode and to a send timeout, then reads it in active mode: it
+expects the messages `messages/0` names, `{Data, Socket, Bin}`,
+`{Closed, Socket}` and `{Error, Socket, Reason}`, as `ssl` and
+`gen_tcp` send them. `send/2` and `shutdown/2` are called by a writer
+process of the session's own, the rest by the session.
+
+How records travel over the socket is up to the session's framing (see
+`qmux_framing`).
+""".
 
 -export_type([t/0, socket/0, option/0]).
 

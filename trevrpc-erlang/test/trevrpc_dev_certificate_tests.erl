@@ -41,7 +41,7 @@ certificate_cases(Cases) ->
     [{timeout, 30, Case} || Case <- Cases].
 
 %% A development certificate whose clock the test sets: it reads the
-%% atomics ref `Clock'.
+%% atomics ref `Clock`.
 start_at(Opts) ->
     Clock = atomics:new(1, [{signed, true}]),
     ok = atomics:put(Clock, 1, ?START),

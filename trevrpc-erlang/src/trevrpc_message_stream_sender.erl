@@ -1,41 +1,41 @@
-%% @private The sender of one direction of a call's message streams: each
+%% The sender of one direction of a call's message streams: each
 %% message goes on a unidirectional stream of its own, which is written, with
 %% its FIN, in one write.
 %%
 %% Opening a stream waits for the peer's stream credit, and writing it for the
 %% connection's send queue, so both happen in a process of the sender's own,
 %% which also keeps the call from waiting for more than one stream at a time:
-%% a message handed to {@link send/3} takes one of 16 slots, and the call
+%% a message handed to `send/3` takes one of 16 slots, and the call
 %% waits for a free one, within its deadline, rather than fall back to the
 %% call's stream. A message lives in its slot until its stream is written,
 %% which is at once unless the peer's credit or the connection's send queue
-%% has no room. Those are the streams the application can abandon: {@link
-%% supersede/1} resets, with code 1, every stream that is still being written,
+%% has no room. Those are the streams the application can abandon: `supersede/1` resets, with code 1, every stream that is still being written,
 %% and drops the messages that have not got a stream yet. A stream the
 %% connection took, FIN included, is never reset, even before the peer
 %% acknowledged it, since the receiver may have read it already, and it
-%% counts towards the STREAM_COUNT that {@link finish/2} returns. So the count
+%% counts towards the STREAM_COUNT that `finish/2` returns. So the count
 %% is exactly the streams the receiver can read to their end.
 %%
 %% The process asks the process that routes the connection's events (the
-%% `Router' of the call's stream, see {@link trevrpc_stream}) to tell it when
+%% `Router` of the call's stream, see `m:trevrpc_stream`) to tell it when
 %% the connection's send queue drained, as the writes of the call do, and when
 %% the peer granted stream credit, with
-%% `{trevrpc_await_uni_credit, Pid, Ref}', which the router answers with
-%% `{trevrpc_stream, Ref, uni_credit}' once it hears `{streams_available,
-%% uni}' of the connection (it is asked again after each refusal). erlang_quic
+%% `{trevrpc_await_uni_credit, Pid, Ref}`, which the router answers with
+%% `{trevrpc_stream, Ref, uni_credit}` once it hears `{streams_available,
+%% uni}` of the connection (it is asked again after each refusal). erlang_quic
 %% sends that event once per refused open, and the router counts those that
-%% came while nobody waited (see {@link trevrpc_message_streams:credit_await/3}),
+%% came while nobody waited (see `trevrpc_message_streams:credit_await/3`),
 %% so one that came before the sender asked is not lost, and no timer is
 %% needed.
 %%
 %% The call's process owns the sender and is monitored: the sender resets
 %% what it is writing and stops once its owner is gone, at the call's
-%% deadline, when the connection closes, and with {@link stop/1}. Messages
+%% deadline, when the connection closes, and with `stop/1`. Messages
 %% from other processes, as the datagram sender hands over those that did
 %% not go in a datagram, are taken the same way; only the owner may
 %% supersede, set the priority, and finish.
 -module(trevrpc_message_stream_sender).
+-moduledoc false.
 
 -export([new/3, enable/1, enabled/1, send/3, offer/2, supersede/1, set_priority/2, finish/2, stop/1]).
 -export([sent/1]).
@@ -87,7 +87,7 @@
     %% The messages that have a slot, oldest first.
     slots = [] :: [#slot{}],
     %% Callers waiting for a slot, oldest first, each with the alias that
-    %% hears when it got one, or `none' for a message offered without
+    %% hears when it got one, or `none` for a message offered without
     %% waiting.
     waiting = queue:new() :: queue:queue({reference() | none, binary()}),
     %% How many of them were offered without waiting, and their bytes.
@@ -102,11 +102,13 @@
     closed = false :: boolean()
 }).
 
-%% @doc Starts the sender of the messages of the call whose stream is
-%% `Stream', on flow `Flow', for the calling process, the call's owner.
-%% `Options' has the call's `deadline', its `priority', the `credit' of its
-%% flow, and whether it `enabled' sending: a client's calls may not send before the server's
-%% ANSWER accepted message streams (see {@link enable/1}).
+-doc """
+Starts the sender of the messages of the call whose stream is
+`Stream`, on flow `Flow`, for the calling process, the call's owner.
+`Options` has the call's `deadline`, its `priority`, the `credit` of its
+flow, and whether it `enabled` sending: a client's calls may not send before the server's
+ANSWER accepted message streams (see `enable/1`).
+""".
 -spec new(
     trevrpc_stream:stream(),
     pos_integer(),
@@ -137,31 +139,37 @@ new(Stream, Flow, #{deadline := Deadline, credit := Credit, enabled := Enabled} 
 bool(true) -> 1;
 bool(false) -> 0.
 
-%% @doc Lets the sender send: the server's ANSWER accepted the call's
-%% message streams.
+-doc """
+Lets the sender send: the server's ANSWER accepted the call's
+message streams.
+""".
 -spec enable(sender()) -> ok.
 enable(#sender{atomics = Atomics}) ->
     atomics:put(Atomics, ?ENABLED, 1).
 
-%% @doc Whether the call may send message streams now.
+-doc "Whether the call may send message streams now.".
 -spec enabled(sender() | undefined) -> boolean().
 enabled(undefined) -> false;
 enabled(#sender{atomics = Atomics}) -> atomics:get(Atomics, ?ENABLED) =:= 1.
 
-%% @doc How many streams were written to their end and not abandoned: what
-%% STREAM_COUNT announces.
+-doc """
+How many streams were written to their end and not abandoned: what
+STREAM_COUNT announces.
+""".
 -spec sent(sender() | undefined) -> non_neg_integer().
 sent(undefined) -> 0;
 sent(#sender{atomics = Atomics}) -> atomics:get(Atomics, ?SENT).
 
-%% @doc Sends `Frame', an encoded MESSAGE or ZSTD_MESSAGE frame, on a message
-%% stream of its own. Waits, until `Deadline', the call's, for a free slot,
-%% and returns `{error, timeout}' if none frees; `{error, closed}' means the
-%% sender stopped, its call is over. The message may still wait for the
-%% peer's stream credit, or the connection's send queue, in its slot. A
-%% message can take a slot just as the deadline passes, and so still be
-%% written after `{error, timeout}': harmless, as the call fails at its
-%% deadline anyway.
+-doc """
+Sends `Frame`, an encoded MESSAGE or ZSTD_MESSAGE frame, on a message
+stream of its own. Waits, until `Deadline`, the call's, for a free slot,
+and returns `{error, timeout}` if none frees; `{error, closed}` means the
+sender stopped, its call is over. The message may still wait for the
+peer's stream credit, or the connection's send queue, in its slot. A
+message can take a slot just as the deadline passes, and so still be
+written after `{error, timeout}`: harmless, as the call fails at its
+deadline anyway.
+""".
 -spec send(iodata(), trevrpc_stream:deadline(), sender()) -> ok | {error, timeout | closed}.
 send(Frame, Deadline, #sender{pid = Pid}) ->
     Alias = monitor(process, Pid, [{alias, reply_demonitor}]),
@@ -177,21 +185,25 @@ send(Frame, Deadline, #sender{pid = Pid}) ->
         {error, timeout}
     end.
 
-%% @doc Hands `Frame' to the sender without waiting for a free slot: it takes
-%% one if there is one, and else waits for one behind the callers that wait,
-%% unless 64 frames offered so, or 64 KiB of them, wait already (a frame that
-%% finds the queue empty always waits, whatever its size). Past that bound it
-%% is dropped, as a datagram that is lost: the datagram sender offers the
-%% frames of its datagrams that failed, whose messages the application sent as
-%% unreliable ones, so that messages that fit a datagram are not held back
-%% behind messages for the streams. Go and Rust make the caller wait instead.
+-doc """
+Hands `Frame` to the sender without waiting for a free slot: it takes
+one if there is one, and else waits for one behind the callers that wait,
+unless 64 frames offered so, or 64 KiB of them, wait already (a frame that
+finds the queue empty always waits, whatever its size). Past that bound it
+is dropped, as a datagram that is lost: the datagram sender offers the
+frames of its datagrams that failed, whose messages the application sent as
+unreliable ones, so that messages that fit a datagram are not held back
+behind messages for the streams. Go and Rust make the caller wait instead.
+""".
 -spec offer(iodata(), sender()) -> ok.
 offer(Frame, #sender{pid = Pid}) ->
     Pid ! {?MODULE, offer, iolist_to_binary(Frame)},
     ok.
 
-%% @doc Abandons every stream the sender is still writing, and drops the
-%% messages that have no stream yet. A message sent after it is not affected.
+-doc """
+Abandons every stream the sender is still writing, and drops the
+messages that have no stream yet. A message sent after it is not affected.
+""".
 -spec supersede(sender() | undefined) -> ok.
 supersede(undefined) ->
     ok;
@@ -199,8 +211,10 @@ supersede(#sender{pid = Pid}) ->
     Pid ! {?MODULE, supersede},
     ok.
 
-%% @doc Gives the streams the call's priority, those opened from now on and
-%% those that wait for the send queue.
+-doc """
+Gives the streams the call's priority, those opened from now on and
+those that wait for the send queue.
+""".
 -spec set_priority(trevrpc_priority:priority(), sender() | undefined) -> ok.
 set_priority(_Priority, undefined) ->
     ok;
@@ -208,10 +222,12 @@ set_priority(Priority, #sender{pid = Pid}) ->
     Pid ! {?MODULE, priority, Priority},
     ok.
 
-%% @doc Ends the direction: waits, until `Deadline', for every message to be
-%% written (or dropped), and returns the STREAM_COUNT of a direction that
-%% ended streams, which goes right before its end. The sender takes no more
-%% messages, and stops.
+-doc """
+Ends the direction: waits, until `Deadline`, for every message to be
+written (or dropped), and returns the STREAM_COUNT of a direction that
+ended streams, which goes right before its end. The sender takes no more
+messages, and stops.
+""".
 -spec finish(trevrpc_stream:deadline(), sender() | undefined) -> iodata().
 finish(_Deadline, undefined) ->
     [];
@@ -248,7 +264,7 @@ stop_and_wait(#sender{pid = Pid}) ->
 count_frame(0) -> [];
 count_frame(Count) -> trevrpc_frame:encode_stream_count(Count).
 
-%% @doc Stops the sender: what it is writing is abandoned.
+-doc "Stops the sender: what it is writing is abandoned.".
 -spec stop(sender() | undefined) -> ok.
 stop(undefined) ->
     ok;

@@ -1,6 +1,8 @@
-%% @doc QMux over TLS: the `qmux_transport' for an `ssl' socket whose
-%% handshake completed, which closes with close_notify.
 -module(qmux_ssl).
+-moduledoc """
+QMux over TLS: the `qmux_transport` for an `ssl` socket whose
+handshake completed, which closes with close_notify.
+""".
 
 -behaviour(qmux_transport).
 

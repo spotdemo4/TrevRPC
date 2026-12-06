@@ -40,7 +40,7 @@ descriptor_set() ->
     Has = fun(Text) -> ?assertNotEqual(nomatch, binary:match(Service, Text), Text) end,
     Has(<<"  @descriptor_set IO.iodata_to_binary([\n">>),
     Has(<<"  @spec descriptor_set() :: binary()\n  def descriptor_set, do: @descriptor_set\n">>),
-    %% `#' could start an interpolation; other bytes are hex escapes.
+    %% `#` could start an interpolation; other bytes are hex escapes.
     Has(<<"\\x0A">>),
     ?assertEqual(nomatch, binary:match(Service, <<"#{">>)),
     {ok, Plain} = generate(["methods.proto"], <<>>),

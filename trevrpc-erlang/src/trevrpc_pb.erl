@@ -1,13 +1,14 @@
-%% @doc The protobuf wire format primitives of the messages the runtime
-%% encodes and decodes by hand.
-%%
-%% Only what {@link trevrpc_wire} (the control messages), {@link
-%% trevrpc_violations} (`buf.validate.Violations' status details) and
-%% {@link trevrpc_status} (`google.rpc.RetryInfo' details) use:
-%% base-128 varints, tags, and length-delimited fields, plus reading any
-%% field so unknown ones can be skipped. Application messages never pass
-%% through here; they are opaque bytes to the runtime.
 -module(trevrpc_pb).
+-moduledoc """
+The protobuf wire format primitives of the messages the runtime
+encodes and decodes by hand.
+
+Only what `m:trevrpc_wire` (the control messages), `m:trevrpc_violations` (`buf.validate.Violations` status details) and
+`m:trevrpc_status` (`google.rpc.RetryInfo` details) use:
+base-128 varints, tags, and length-delimited fields, plus reading any
+field so unknown ones can be skipped. Application messages never pass
+through here; they are opaque bytes to the runtime.
+""".
 
 -export([
     encode_varint/1,
@@ -35,15 +36,17 @@
     | {fixed64, binary()}
     | {fixed32, binary()}.
 
-%% @doc Encodes a base-128 varint. Values are unsigned 64-bit.
+-doc "Encodes a base-128 varint. Values are unsigned 64-bit.".
 -spec encode_varint(non_neg_integer()) -> binary().
 encode_varint(Value) when is_integer(Value), Value >= 0, Value < 16#80 ->
     <<Value>>;
 encode_varint(Value) when is_integer(Value), Value >= 0, Value =< ?UINT64_MASK ->
     <<1:1, (Value band 16#7F):7, (encode_varint(Value bsr 7))/binary>>.
 
-%% @doc Decodes a base-128 varint of at most 10 bytes. Like protobuf-go, it
-%% rejects one whose value does not fit 64 bits.
+-doc """
+Decodes a base-128 varint of at most 10 bytes. Like protobuf-go, it
+rejects one whose value does not fit 64 bits.
+""".
 -spec decode_varint(binary()) -> {non_neg_integer(), binary()} | error.
 decode_varint(<<0:1, B0:7, Rest/binary>>) ->
     {B0, Rest};
@@ -58,12 +61,12 @@ decode_varint(<<1:1, B:7, Rest/binary>>, Shift, Acc) when Shift < 63 ->
 decode_varint(_, _, _) ->
     error.
 
-%% @doc A varint field (wire type 0).
+-doc "A varint field (wire type 0).".
 -spec varint_field(pos_integer(), non_neg_integer()) -> binary().
 varint_field(Number, Value) ->
     <<(encode_varint(Number bsl 3))/binary, (encode_varint(Value))/binary>>.
 
-%% @doc A length-delimited field (wire type 2).
+-doc "A length-delimited field (wire type 2).".
 -spec bytes_field(pos_integer(), iodata()) -> iodata().
 bytes_field(Number, Payload) ->
     [
@@ -74,8 +77,10 @@ bytes_field(Number, Payload) ->
         | Payload
     ].
 
-%% @doc Decodes the field at the start of `Bin'. Groups (wire types 3 and
-%% 4), field number 0 and truncated fields are malformed.
+-doc """
+Decodes the field at the start of `Bin`. Groups (wire types 3 and
+4), field number 0 and truncated fields are malformed.
+""".
 -spec decode_field(binary()) ->
     {pos_integer(), field_value(), binary()} | error.
 decode_field(Bin) ->
@@ -106,9 +111,11 @@ decode_value(Number, 5, <<Value:4/binary, Rest/binary>>) ->
 decode_value(_, _, _) ->
     error.
 
-%% @doc Decodes a message field by field: `Field(Number, Value, Acc)' folds
-%% each field into the message, or returns `error' for one it rejects. A
-%% malformed field is an error too.
+-doc """
+Decodes a message field by field: `Field(Number, Value, Acc)` folds
+each field into the message, or returns `error` for one it rejects. A
+malformed field is an error too.
+""".
 -spec decode_message(binary(), fun((pos_integer(), field_value(), Acc) -> Acc | error), Acc) ->
     {ok, Acc} | error.
 decode_message(<<>>, _Field, Message) ->
@@ -124,25 +131,29 @@ decode_message(Bin, Field, Message) ->
             error
     end.
 
-%% @doc Whether `Bin' is valid UTF-8, as protobuf strings must be: no
-%% overlong encodings, surrogates or truncated sequences. The conversion
-%% runs in C, which is faster than matching code points one at a time.
+-doc """
+Whether `Bin` is valid UTF-8, as protobuf strings must be: no
+overlong encodings, surrogates or truncated sequences. The conversion
+runs in C, which is faster than matching code points one at a time.
+""".
 -spec valid_utf8(binary()) -> boolean().
 valid_utf8(Bin) ->
     is_binary(unicode:characters_to_binary(Bin, utf8, utf8)).
 
-%% @doc The low 32 bits of a decoded varint, as a `uint32' field holds.
+-doc "The low 32 bits of a decoded varint, as a `uint32` field holds.".
 -spec to_uint32(non_neg_integer()) -> non_neg_integer().
 to_uint32(Value) -> Value band 16#FFFFFFFF.
 
-%% @doc A decoded varint as an `int32' (or enum) field holds it: its low 32
-%% bits, signed.
+-doc """
+A decoded varint as an `int32` (or enum) field holds it: its low 32
+bits, signed.
+""".
 -spec to_int32(non_neg_integer()) -> integer().
 to_int32(Value) ->
     <<Signed:32/signed>> = <<(Value band 16#FFFFFFFF):32>>,
     Signed.
 
-%% @doc A decoded varint as an `int64' field holds it: its 64 bits, signed.
+-doc "A decoded varint as an `int64` field holds it: its 64 bits, signed.".
 -spec to_int64(non_neg_integer()) -> integer().
 to_int64(Value) ->
     <<Signed:64/signed>> = <<Value:64>>,

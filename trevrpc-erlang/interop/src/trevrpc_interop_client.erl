@@ -1,7 +1,9 @@
-%% @doc The `client' subcommand: runs the interop scenarios over native QUIC,
-%% QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>', `fail <name>: <reason>' or
-%% `skip <name>: <reason>' for each.
 -module(trevrpc_interop_client).
+-moduledoc """
+The `client` subcommand: runs the interop scenarios over native QUIC,
+QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>`, `fail <name>: <reason>` or
+`skip <name>: <reason>` for each.
+""".
 
 -export([run/1, connect/2, connect/3]).
 
@@ -60,7 +62,7 @@ scenarios() ->
         {<<"priority">>, fun reported_priority/1}
     ].
 
-%% @doc Runs the client and returns its exit status.
+-doc "Runs the client and returns its exit status.".
 -spec run(#{string() => string()}) -> non_neg_integer().
 run(Flags) ->
     Selected = selection(Flags),
@@ -127,18 +129,22 @@ selection(#{"scenarios" := List}) ->
 selection(#{}) ->
     all.
 
-%% @doc Connects a channel to --addr (and --tcp-addr) over `Transport',
-%% trusting --ca, with the compression settings of --dictionary, and over
-%% native QUIC a pool of --min-quic-connections connections (default 1)
-%% that grows under load to --max-quic-connections (by default the
-%% channel's).
+-doc """
+Connects a channel to --addr (and --tcp-addr) over `Transport`,
+trusting --ca, with the compression settings of --dictionary, and over
+native QUIC a pool of --min-quic-connections connections (default 1)
+that grows under load to --max-quic-connections (by default the
+channel's).
+""".
 -spec connect(#{string() => string()}, quic | tcp | auto) ->
     {ok, pid()} | {error, trevrpc_status:status()}.
 connect(Flags, Transport) ->
     connect(Flags, Transport, #{}).
 
-%% @doc Connects a channel as {@link connect/2} does, with the channel
-%% options `Opts' on top.
+-doc """
+Connects a channel as `connect/2` does, with the channel
+options `Opts` on top.
+""".
 -spec connect(#{string() => string()}, quic | tcp | auto, map()) ->
     {ok, pid()} | {error, trevrpc_status:status()}.
 connect(#{"addr" := Addr, "ca" := Ca} = Flags, Transport, Opts) ->
@@ -178,8 +184,8 @@ host_port(Addr) ->
         end,
     {Parsed, list_to_integer(Port)}.
 
-%% A scenario runs on the channel, or, for `{new_channel, Fun}', connects
-%% channels of its own with `Connect'.
+%% A scenario runs on the channel, or, for `{new_channel, Fun}`, connects
+%% channels of its own with `Connect`.
 run_scenarios(Channel, Connect, Selected) ->
     lists:foldl(
         fun({Name, Scenario}, Passed) ->
@@ -541,7 +547,7 @@ datagrams_delivered(Channel) ->
         none -> 0
     end.
 
-%% `N' base64 digits from a fixed xorshift generator, as every client sends
+%% `N` base64 digits from a fixed xorshift generator, as every client sends
 %% them: they do not compress below what a datagram holds.
 incompressible(N) ->
     Digits = <<"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/">>,
@@ -673,7 +679,7 @@ stream_bidi(Channel, AtLeast) ->
         Error -> describe(Error)
     end.
 
-%% A ClientStream call of `Service', which is CompressedEcho or
+%% A ClientStream call of `Service`, which is CompressedEcho or
 %% RefusingEcho; both allow stream compression in the schema.
 stream_upload(Channel, Service, AtLeast) ->
     Messages = stream_messages(),
@@ -742,7 +748,7 @@ connection_metadata_calls(Channel) ->
     end.
 
 %% Requests that break the rules of ValidatedEcho fail with
-%% `invalid_argument' and a `buf.validate.Violations' detail naming the rule.
+%% `invalid_argument` and a `buf.validate.Violations` detail naming the rule.
 validation(Channel) ->
     Unary = fun(Message) -> ?VALIDATED_ECHO:unary(Channel, #{message => Message}, opts()) end,
     maybe
@@ -785,7 +791,7 @@ reported_transport(Channel) ->
     end.
 
 %% The server reports the priority each call carries in the trailing
-%% metadata, and `none' for a call without one.
+%% metadata, and `none` for a call without one.
 reported_priority(Channel) ->
     Call = fun(Priority, Expected) ->
         Opts = opts(#{<<"interop-priority">> => <<"1">>}),
@@ -812,8 +818,8 @@ reported_priority(Channel) ->
         Call(none, <<"none">>)
     end.
 
-%% `Result' failed with `invalid_argument' and a `buf.validate.Violations'
-%% detail holding one violation of `Rule', on the field path `Field' (the
+%% `Result` failed with `invalid_argument` and a `buf.validate.Violations`
+%% detail holding one violation of `Rule`, on the field path `Field` (the
 %% names of its elements, joined with dots), empty for a rule on the
 %% message itself.
 expect_violation(What, {error, Status}, Rule, Field) ->

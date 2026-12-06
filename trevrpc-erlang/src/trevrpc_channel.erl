@@ -1,48 +1,49 @@
-%% @doc A long-lived client channel to one TrevRPC server, over native QUIC
-%% with QMux over TLS as the fallback for networks that block UDP.
-%%
-%% ```
-%% {ok, Channel} = trevrpc_channel:connect(#{
-%%     host => "localhost", port => 4433, cacertfile => "ca.pem"
-%% }, 5000),
-%% {ok, Reply, _Metadata} = trevrpc_client:unary(Channel, <<"/pkg.Svc/Method">>, Request, #{}).
-%% '''
-%%
-%% The channel reconnects on its own. Each ready connection is a generation:
-%% a call stays on the generation it started on, fails if that generation
-%% dies, and is never retried or moved. A call made while the channel is
-%% reconnecting fails at once with `unavailable'; {@link wait_until_ready/2}
-%% waits for the next generation. Reconnects back off from 100 ms, doubling
-%% each attempt up to 30 s, with 20 percent jitter, and start over once a
-%% generation is ready.
-%%
-%% With the `auto' transport (the default) each connection races the two
-%% transports, as the Go and Rust channels do: QUIC starts first, QMux over
-%% TLS after the fallback delay (300 ms) or as soon as QUIC fails, and the
-%% first to be ready wins while the other is closed. Once QMux won,
-%% reconnects use it directly until the reprobe interval (5 minutes) has
-%% passed, then race again. `quic' and `tcp' pin one transport. {@link
-%% transport/1} says which one the current generation is on.
-%%
-%% Over native QUIC, a generation keeps a pool of connections: at least
-%% `min_quic_connections' (1 by default), and under load up to
-%% `max_quic_connections' (the schedulers online, from one to four, by
-%% default), as trevrpc_quic_pool describes. The generation's own
-%% connection is the pool's first and decides its life; the others, its
-%% extras, are dialled when it is ready, or when the pool grows. An extra
-%% that is lost fails only its own calls, and one of the minimum is dialled
-%% again; one the pool added closes once it went unused for
-%% `quic_connection_idle_timeout' (30 s by default). When the generation
-%% ends its extras drain: they take no new calls and close after their
-%% last.
-%%
-%% The channel process owns the connection and routes each stream's events
-%% to the process that made the call, which reads and writes the stream
-%% itself; see {@link trevrpc_client}. A calling process opens its streams
-%% on the connection itself too, once it knows the connection, and only
-%% registers them with the channel, so the channel, which every call goes
-%% through, never waits on the connection for them.
 -module(trevrpc_channel).
+-moduledoc """
+A long-lived client channel to one TrevRPC server, over native QUIC
+with QMux over TLS as the fallback for networks that block UDP.
+
+```erlang
+{ok, Channel} = trevrpc_channel:connect(#{
+    host => "localhost", port => 4433, cacertfile => "ca.pem"
+}, 5000),
+{ok, Reply, _Metadata} = trevrpc_client:unary(Channel, <<"/pkg.Svc/Method">>, Request, #{}).
+```
+
+The channel reconnects on its own. Each ready connection is a generation:
+a call stays on the generation it started on, fails if that generation
+dies, and is never retried or moved. A call made while the channel is
+reconnecting fails at once with `unavailable`; `wait_until_ready/2`
+waits for the next generation. Reconnects back off from 100 ms, doubling
+each attempt up to 30 s, with 20 percent jitter, and start over once a
+generation is ready.
+
+With the `auto` transport (the default) each connection races the two
+transports, as the Go and Rust channels do: QUIC starts first, QMux over
+TLS after the fallback delay (300 ms) or as soon as QUIC fails, and the
+first to be ready wins while the other is closed. Once QMux won,
+reconnects use it directly until the reprobe interval (5 minutes) has
+passed, then race again. `quic` and `tcp` pin one transport. `transport/1` says which one the current generation is on.
+
+Over native QUIC, a generation keeps a pool of connections: at least
+`min_quic_connections` (1 by default), and under load up to
+`max_quic_connections` (the schedulers online, from one to four, by
+default), as trevrpc_quic_pool describes. The generation's own
+connection is the pool's first and decides its life; the others, its
+extras, are dialled when it is ready, or when the pool grows. An extra
+that is lost fails only its own calls, and one of the minimum is dialled
+again; one the pool added closes once it went unused for
+`quic_connection_idle_timeout` (30 s by default). When the generation
+ends its extras drain: they take no new calls and close after their
+last.
+
+The channel process owns the connection and routes each stream's events
+to the process that made the call, which reads and writes the stream
+itself; see `m:trevrpc_client`. A calling process opens its streams
+on the connection itself too, once it knows the connection, and only
+registers them with the channel, so the channel, which every call goes
+through, never waits on the connection for them.
+""".
 
 -behaviour(gen_server).
 
@@ -74,7 +75,7 @@
 %% good.
 -type state() :: {ready, pos_integer()} | connecting | closed.
 
-%% `tcp_host' and `tcp_port' address the server's TCP listener, by default
+%% `tcp_host` and `tcp_port` address the server's TCP listener, by default
 %% the same host and port as QUIC.
 -type options() :: #{
     host := inet:hostname() | inet:ip_address() | binary(),
@@ -234,7 +235,7 @@
     %% whether its QMux attempt started.
     round :: reference() | undefined,
     %% The only map in the state keyed by references whose values have a
-    %% `kind': trevrpc_e2e_tests finds it by that shape.
+    %% `kind`: trevrpc_e2e_tests finds it by that shape.
     attempts = #{} :: #{reference() => attempt()},
     raced = false :: boolean(),
     fallback_started = false :: boolean(),
@@ -317,19 +318,23 @@
     confirmed = #{} :: #{pid() => pos_integer()}
 }).
 
-%% @doc Starts a channel linked to the caller. It connects in the
-%% background.
+-doc """
+Starts a channel linked to the caller. It connects in the
+background.
+""".
 -spec start_link(options()) -> {ok, pid()} | ignore | {error, term()}.
 start_link(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
 
-%% @doc Starts a channel. It connects in the background.
+-doc "Starts a channel. It connects in the background.".
 -spec start(options()) -> {ok, pid()} | ignore | {error, term()}.
 start(Opts) ->
     gen_server:start(?MODULE, Opts, []).
 
-%% @doc Starts a channel linked to the caller and waits up to `Timeout'
-%% milliseconds for its first connection.
+-doc """
+Starts a channel linked to the caller and waits up to `Timeout`
+milliseconds for its first connection.
+""".
 -spec connect(options(), timeout()) -> {ok, pid()} | {error, trevrpc_status:status()}.
 connect(Opts, Timeout) ->
     case start_link(Opts) of
@@ -350,7 +355,7 @@ connect(Opts, Timeout) ->
                 trevrpc_status:new(invalid_argument, <<"invalid ", (atom_to_binary(Name))/binary>>)}
     end.
 
-%% @doc Waits up to `Timeout' milliseconds for the channel to be ready.
+-doc "Waits up to `Timeout` milliseconds for the channel to be ready.".
 -spec wait_until_ready(pid(), timeout()) -> ok | {error, trevrpc_status:status()}.
 wait_until_ready(Channel, Timeout) ->
     try
@@ -359,40 +364,48 @@ wait_until_ready(Channel, Timeout) ->
         exit:_ -> {error, closed_status()}
     end.
 
-%% @doc The number of the current generation, 0 before the first.
+-doc "The number of the current generation, 0 before the first.".
 -spec generation(pid()) -> non_neg_integer().
 generation(Channel) ->
     gen_server:call(Channel, generation).
 
-%% @doc The transport of the current generation, `quic' or `qmux' (see
-%% {@link trevrpc:transport()}), or `none' while connecting. Calls started
-%% now travel over it.
+-doc """
+The transport of the current generation, `quic` or `qmux` (see
+`t:trevrpc:transport/0`), or `none` while connecting. Calls started
+now travel over it.
+""".
 -spec transport(pid()) -> quic | qmux | none.
 transport(Channel) ->
     gen_server:call(Channel, transport).
 
-%% @doc The datagram counters of the current connection, when it is native
-%% QUIC: those it delivered, dropped on receipt, sent and dropped on
-%% sending. `none' on QMux and while connecting.
+-doc """
+The datagram counters of the current connection, when it is native
+QUIC: those it delivered, dropped on receipt, sent and dropped on
+sending. `none` on QMux and while connecting.
+""".
 -spec datagram_stats(pid()) -> #{atom() => non_neg_integer()} | none.
 datagram_stats(Channel) ->
     gen_server:call(Channel, datagram_stats).
 
-%% @doc Sends the calling process the channel's state now and after every
-%% change, as `{trevrpc_channel, Channel, State}' messages, until it
-%% unsubscribes or exits; `closed' is the last. Subscribing again only sends
-%% the current state again.
+-doc """
+Sends the calling process the channel's state now and after every
+change, as `{trevrpc_channel, Channel, State}` messages, until it
+unsubscribes or exits; `closed` is the last. Subscribing again only sends
+the current state again.
+""".
 -spec subscribe(pid()) -> ok.
 subscribe(Channel) ->
     gen_server:call(Channel, {subscribe, self()}).
 
-%% @doc Stops the state messages to the calling process.
+-doc "Stops the state messages to the calling process.".
 -spec unsubscribe(pid()) -> ok.
 unsubscribe(Channel) ->
     gen_server:call(Channel, {unsubscribe, self()}).
 
-%% @doc Closes the channel for good: its connection closes, its calls fail,
-%% and it does not reconnect.
+-doc """
+Closes the channel for good: its connection closes, its calls fail,
+and it does not reconnect.
+""".
 -spec close(pid()) -> ok.
 close(Channel) ->
     try
@@ -401,14 +414,16 @@ close(Channel) ->
         exit:_ -> ok
     end.
 
-%% @doc Replaces the channel's connection metadata: request metadata that
-%% every call carries, such as a bearer token, which crosses each connection
-%% in its first calls instead of in every call. Calls that start afterwards
-%% carry the new metadata, and calls in flight keep theirs; each connection
-%% offers it until its server confirms it stored it, and refers to it by ID
-%% after that. The server merges it into each call's metadata before
-%% validation, the call's own entry winning for a key both have. Empty
-%% metadata removes it.
+-doc """
+Replaces the channel's connection metadata: request metadata that
+every call carries, such as a bearer token, which crosses each connection
+in its first calls instead of in every call. Calls that start afterwards
+carry the new metadata, and calls in flight keep theirs; each connection
+offers it until its server confirms it stored it, and refers to it by ID
+after that. The server merges it into each call's metadata before
+validation, the call's own entry winning for a key both have. Empty
+metadata removes it.
+""".
 -spec set_connection_metadata(pid(), trevrpc_metadata:metadata()) ->
     ok | {error, trevrpc_status:status()}.
 set_connection_metadata(Channel, Metadata) ->
@@ -423,24 +438,25 @@ set_connection_metadata(Channel, Metadata) ->
             {error, trevrpc_status:new(invalid_argument, Message)}
     end.
 
-%% @private Opens a stream for the calling process, waiting until
-%% `Deadline' for stream credit if the server's limit is reached.
+%% Opens a stream for the calling process, waiting until
+%% `Deadline` for stream credit if the server's limit is reached.
+-doc false.
 -spec open_stream(pid(), trevrpc_stream:deadline()) ->
     {ok, stream_info()} | {error, trevrpc_status:status()}.
 open_stream(Channel, Deadline) ->
     open_stream(Channel, Deadline, undefined, false).
 
-%% @private Opens a stream for a call that is not streaming, as {@link
-%% open_stream/4} does.
+%% Opens a stream for a call that is not streaming, as `open_stream/4` does.
+-doc false.
 -spec open_stream(pid(), trevrpc_stream:deadline(), datagrams()) ->
     {ok, stream_info()} | {error, trevrpc_status:status()}.
 open_stream(Channel, Deadline, Datagrams) ->
     open_stream(Channel, Deadline, Datagrams, false).
 
-%% @private Opens a stream as {@link open_stream/2} does, giving it a
-%% datagram flow if `Datagrams' asks for one (`true' when the call reads a
-%% stream of responses, `false' when it reads one response) and the
-%% connection carries datagrams. `Streaming' says whether the call streams
+%% Opens a stream as `open_stream/2` does, giving it a
+%% datagram flow if `Datagrams` asks for one (`true` when the call reads a
+%% stream of responses, `false` when it reads one response) and the
+%% connection carries datagrams. `Streaming` says whether the call streams
 %% requests or responses, which crowd a connection (see trevrpc_quic_pool).
 %%
 %% The calling process remembers the channel's connections and their
@@ -452,6 +468,7 @@ open_stream(Channel, Deadline, Datagrams) ->
 %% channel waits for credit, and the process waits behind the opens already
 %% waiting), the connection is gone or was replaced, or the process waited
 %% for a connection the pool dialled.
+-doc false.
 -spec open_stream(pid(), trevrpc_stream:deadline(), datagrams(), boolean()) ->
     {ok, stream_info()} | {error, trevrpc_status:status()}.
 open_stream(Channel, Deadline, Datagrams, Streaming) ->
@@ -541,24 +558,27 @@ register_stream(Channel, Generation, Conn, Id, Opener) ->
         exit:_ -> stale
     end.
 
-%% @private A call on generation `Generation' learned the dictionaries the
+%% A call on generation `Generation` learned the dictionaries the
 %% connection shares with the server from its answer. The first answer
 %% wins; they all come from one configuration.
+-doc false.
 -spec learn(pid(), pos_integer(), [non_neg_integer()]) -> ok.
 learn(Channel, Generation, Shared) ->
     gen_server:cast(Channel, {learn, Generation, Shared}).
 
-%% @private A call that offered connection metadata set `Id' on connection
-%% `Conn' learned from its ANSWER that the server stored it: the
+%% A call that offered connection metadata set `Id` on connection
+%% `Conn` learned from its ANSWER that the server stored it: the
 %% connection's calls refer to it from now on, while it is the channel's
 %% current set.
+-doc false.
 -spec confirm_metadata(pid(), pid(), pos_integer()) -> ok.
 confirm_metadata(Channel, Conn, Id) ->
     gen_server:cast(Channel, {confirm_metadata, Conn, Id}).
 
-%% @private Reserves `Cost' bytes of the channel's stream compression
-%% memory for the calling process's stream `Id' (routed with `Ref'), held
+%% Reserves `Cost` bytes of the channel's stream compression
+%% memory for the calling process's stream `Id` (routed with `Ref`), held
 %% until the stream is done.
+-doc false.
 -spec reserve(pid(), non_neg_integer(), reference(), non_neg_integer()) -> boolean().
 reserve(Channel, Id, Ref, Cost) ->
     try
@@ -567,19 +587,22 @@ reserve(Channel, Id, Ref, Cost) ->
         exit:_ -> false
     end.
 
-%% @private Gives back `Cost' bytes stream `Id' reserved.
+%% Gives back `Cost` bytes stream `Id` reserved.
+-doc false.
 -spec release(pid(), non_neg_integer(), reference(), non_neg_integer()) -> ok.
 release(Channel, Id, Ref, Cost) ->
     gen_server:cast(Channel, {release, Id, Ref, Cost}).
 
-%% @private Whether the calls on generation `Generation' compress their
+%% Whether the calls on generation `Generation` compress their
 %% requests optimistically: not after its server refused a call, and again
 %% once a call got a stream compression answer.
+-doc false.
 -spec optimism(pid(), pos_integer(), boolean()) -> ok.
 optimism(Channel, Generation, Optimistic) ->
     gen_server:cast(Channel, {optimism, Generation, Optimistic}).
 
-%% @private The calling process is done with stream `Id'.
+%% The calling process is done with stream `Id`.
+-doc false.
 -spec stream_done(pid(), non_neg_integer(), reference()) -> ok.
 stream_done(Channel, Id, Ref) ->
     gen_server:cast(Channel, {stream_done, Id, Ref}).
@@ -736,7 +759,7 @@ tls_opts(Opts, Host) ->
             )
     ].
 
-%% Trust in the certificates `Trusted', which may include a self-signed
+%% Trust in the certificates `Trusted`, which may include a self-signed
 %% server certificate itself, as Go and Rust clients allow. ssl refuses every
 %% self-signed peer certificate unless the verify fun accepts it, and then
 %% skips its host name check, so the fun checks, for a DNS name, that the
@@ -1152,7 +1175,7 @@ quic_attempt(#state{connect_timeout = Timeout} = State) ->
     add_attempt(Ref, #{kind => quic, transport => undefined, parent => Parent}, State).
 
 %% Dials a QUIC connection the channel owns, from a parent process that
-%% sends the channel `{Tag, Ref, Result}'.
+%% sends the channel `{Tag, Ref, Result}`.
 quic_connect(
     Tag, Ref, #state{host = Host, port = Port, quic_opts = QuicOpts, connect_timeout = Timeout}
 ) ->
@@ -1545,11 +1568,11 @@ cancel_stream(Transport, Id) ->
 
 %% Opens a stream for a call, or holds the open: for stream credit, or for
 %% the connection the pool dials because the call is streaming and found
-%% its connection crowded. Wait says whether it may wait for that: `wait'
+%% its connection crowded. Wait says whether it may wait for that: `wait`
 %% for an open that did not yet, which the open counts toward the pool's
-%% call rate, `wait_counted' for one its caller counted, {waited, Timer}
+%% call rate, `wait_counted` for one its caller counted, {waited, Timer}
 %% for one held before, whose timer bounds its wait for all the connections
-%% it waits for, or `no_wait'. Only `wait' counts the call: the others were
+%% it waits for, or `no_wait`. Only `wait` counts the call: the others were
 %% counted when the caller or the channel first picked for them.
 open(From, Opener, Deadline, _Wait, #state{pending_opens = [_ | _]} = State) ->
     %% Opens wait for stream credit: this one waits behind them, even if
@@ -1618,7 +1641,7 @@ open_on([], From, Opener, Deadline, true, State) ->
 open_on([], _From, _Opener, _Deadline, false, State) ->
     {reply, {error, trevrpc_status:new(unavailable, <<"could not open a stream">>)}, State}.
 
-%% Routes the events of stream `Id', open on connection Conn of the current
+%% Routes the events of stream `Id`, open on connection Conn of the current
 %% generation, to the process that opened it, and what that process needs
 %% to use it.
 opened(Conn, Id, {Owner, Datagrams, Streaming}, State0) ->
@@ -1831,7 +1854,7 @@ bump(#state{version = Version, counters = Counters, confirmed = Confirmed} = Sta
         confirmed = maps:filter(fun(Conn, _) -> slot(Conn, State) =/= undefined end, Confirmed)
     }.
 
-%% Makes `Metadata' the channel's connection metadata, as a set with a new
+%% Makes `Metadata` the channel's connection metadata, as a set with a new
 %% ID, which no connection confirmed yet; empty metadata removes it. IDs
 %% wrap after 2^32 - 1 sets, past 0, which means none.
 replace_metadata(Metadata, State) when map_size(Metadata) =:= 0 ->

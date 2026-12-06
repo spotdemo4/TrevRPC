@@ -1,20 +1,20 @@
-%% @private The owner of one server-side connection: native QUIC, QMux,
+%% The owner of one server-side connection: native QUIC, QMux,
 %% HTTP/3, HTTP/2 or HTTP/1.1, or a WebTransport session.
 %%
 %% It receives every event of the connection. For each stream it starts a
-%% call process (`trevrpc_server_call') at once and routes the stream's
+%% call process (`trevrpc_server_call`) at once and routes the stream's
 %% events to it; the call reads and checks the REQUEST itself, and asks to
-%% be admitted ({@link admit/4}) before its handler runs, so the work of
+%% be admitted (`admit/4`) before its handler runs, so the work of
 %% each call, and its blocking calls into the transport, stay out of this
 %% process. An HTTP request first passes the HTTP mapping's checks
-%% ({@link trevrpc_http}): a request they refuse gets an HTTP error, and an
-%% accepted one a `200', after which its bodies are the stream as on the
+%% (`m:trevrpc_http`): a request they refuse gets an HTTP error, and an
+%% accepted one a `200`, after which its bodies are the stream as on the
 %% other transports.
 %%
 %% An HTTP request that TrevRPC does not claim goes to the HTTP fallback,
 %% when the server has one: it takes a stream slot like a call, and its
 %% handler runs in a request process of its own
-%% ({@link trevrpc_http_request}), to which this process routes the
+%% (`m:trevrpc_http_request`), to which this process routes the
 %% request body. HTTP/1.1 carries only the fallback's requests, one at a
 %% time, and WebSocket upgrades at the HTTP path, after which the
 %% connection is a QMux session.
@@ -22,7 +22,7 @@
 %% A WebTransport CONNECT on an HTTP/3 connection that passes its checks
 %% becomes a session of erlang-webtransport, with a connection process of
 %% its own, which this one starts, and waits for when it shuts down. The
-%% session's handler, {@link trevrpc_webtransport}, sends that process the
+%% session's handler, `m:trevrpc_webtransport`, sends that process the
 %% session's events.
 %%
 %% It also owns each call's lifecycle and the resources it holds: its slots
@@ -30,22 +30,22 @@
 %% stream compression memory. The call's deadline, its stream idle
 %% timeout, the peer's cancellation, and shutdown all end a call by
 %% stopping its process, whether or not the handler cooperates. A call
-%% process asks for permission ({@link finish/3}) before it writes its
+%% process asks for permission (`finish/3`) before it writes its
 %% terminal STATUS, which settles the race between a call that finishes
 %% and a deadline or cancellation that ends it: exactly one of them writes
 %% the call's end.
 %%
 %% This process alone reports an admitted call's start and end, so that
 %% each is reported once however the call ends: it emits the call's
-%% telemetry start when it admits it (see {@link trevrpc_telemetry}), and
+%% telemetry start when it admits it (see `m:trevrpc_telemetry`), and
 %% its stop when the call process ends: with the status the call process
-%% gave when it asked to write its end ({@link finish/4}), once it exits
-%% normally after writing it (or {@link unsent/3}'s, if the write failed),
+%% gave when it asked to write its end (`finish/4`), once it exits
+%% normally after writing it (or `unsent/3`'s, if the write failed),
 %% and otherwise with the status of whatever stopped it. Learning the end
 %% from the process's exit, which this process monitors anyway, costs a
 %% call no message of its own. Either way the finish
 %% functions the call's interceptors registered, which the call process
-%% sends here as it gets them ({@link intercepted/5}), then run once, in a
+%% sends here as it gets them (`intercepted/5`), then run once, in a
 %% process of their own, since a call process that was stopped cannot run
 %% them.
 %%
@@ -56,6 +56,7 @@
 %% REQUESTs refer to in it without waiting on this process. The HTTP mapping
 %% keeps none.
 -module(trevrpc_server_conn).
+-moduledoc false.
 
 -behaviour(gen_server).
 
@@ -74,7 +75,7 @@
     %% was admitted and runs its handler; finishing: it is writing its
     %% terminal STATUS; stopped: this process stopped it, at its deadline,
     %% for a quiet response stream, or for reading too slowly
-    %% (WebTransport), and writes the status `ended' holds once it is gone;
+    %% (WebTransport), and writes the status `ended` holds once it is gone;
     %% cancelling: the peer abandoned the call; shutdown: the server is
     %% shutting down.
     state = starting ::
@@ -135,13 +136,13 @@
     %% up at the first request or stream over native QUIC and HTTP/3.
     peer :: {inet:ip_address(), inet:port_number()} | undefined | unknown,
     %% The TLS server name the client sent, which its HTTP requests must
-    %% name (see trevrpc_http:misdirected/2), or `undefined' when they are
+    %% name (see trevrpc_http:misdirected/2), or `undefined` when they are
     %% not checked.
     server_name :: binary() | undefined,
     %% When an HTTP/2 connection last had a stream, to close it once idle.
     active_at = 0 :: integer(),
     %% Lone STATUS frames quic_h3 refused with a full send queue, written
-    %% again when it says the stream's writer may (`send_ready').
+    %% again when it says the stream's writer may (`send_ready`).
     pending = #{} :: #{non_neg_integer() => binary()},
     %% The datagram flows of the calls, on native QUIC and WebTransport.
     flows :: trevrpc_datagram_flows:flows(),
@@ -158,7 +159,7 @@
     metadata_sets :: ets:tid() | undefined,
     metadata_ids = [] :: [non_neg_integer()],
     %% Whether the QMux session runs over a WebSocket upgraded from
-    %% HTTP/1.1, which the calls report as `websocket' instead of `qmux'.
+    %% HTTP/1.1, which the calls report as `websocket` instead of `qmux`.
     websocket = false :: boolean()
 }).
 
@@ -170,18 +171,21 @@
 %% HTTP/2 windows are at most 2^31 - 1 bytes.
 -define(MAX_H2_WINDOW, 2147483647).
 
-%% @doc Starts the owner of the QUIC connection `Conn'. Called by the
-%% listener, which makes it the connection's owner before the connection
-%% sees its first packet.
+-doc """
+Starts the owner of the QUIC connection `Conn`. Called by the
+listener, which makes it the connection's owner before the connection
+sees its first packet.
+""".
 -spec start(pid(), trevrpc_server:config()) -> {ok, pid()} | ignore | {error, term()}.
 start(Conn, Config) ->
     gen_server:start(?MODULE, {{quic, Conn}, Config}, []).
 
-%% @doc Starts the owner of a QMux session over the TLS connection `Socket'
-%% from the client `Peer', whose handshake completed, with the server's
-%% session options and `Opts' (how its records travel: see {@link
-%% qmux:options()}). The caller must be the socket's controlling process;
-%% the session takes it over.
+-doc """
+Starts the owner of a QMux session over the TLS connection `Socket`
+from the client `Peer`, whose handshake completed, with the server's
+session options and `Opts` (how its records travel: see `t:qmux:options/0`). The caller must be the socket's controlling process;
+the session takes it over.
+""".
 -spec start_qmux(ssl:sslsocket(), trevrpc_tcp_listener:peer(), map(), trevrpc_server:config()) ->
     {ok, pid()} | {error, term()}.
 start_qmux(Socket, Peer, Opts, Config) ->
@@ -199,10 +203,12 @@ start_qmux(Socket, Peer, Opts, Config) ->
             Error
     end.
 
-%% @doc Starts the owner of an HTTP/2 or HTTP/1.1 connection over the TLS
-%% connection `Socket' from the client `Peer', whose handshake completed.
-%% The caller must be the socket's controlling process; the HTTP connection
-%% takes it over.
+-doc """
+Starts the owner of an HTTP/2 or HTTP/1.1 connection over the TLS
+connection `Socket` from the client `Peer`, whose handshake completed.
+The caller must be the socket's controlling process; the HTTP connection
+takes it over.
+""".
 -spec start_http(h2 | h1, ssl:sslsocket(), trevrpc_tcp_listener:peer(), trevrpc_server:config()) ->
     {ok, pid()} | {error, term()}.
 start_http(Kind, Socket, Peer, Config) ->
@@ -225,49 +231,59 @@ start_http(Kind, Socket, Peer, Config) ->
             Error
     end.
 
-%% @doc Makes the owner `Pid' of the QUIC connection `Quic', which
-%% negotiated `h3', serve HTTP/3 through `H3', the connection's `quic_h3'
-%% process, whose events it receives from now on. Called in the QUIC
-%% connection's ALPN hook, before any stream event. `ServerName' is the TLS
-%% server name the client sent, if any.
+-doc """
+Makes the owner `Pid` of the QUIC connection `Quic`, which
+negotiated `h3`, serve HTTP/3 through `H3`, the connection's `quic_h3`
+process, whose events it receives from now on. Called in the QUIC
+connection's ALPN hook, before any stream event. `ServerName` is the TLS
+server name the client sent, if any.
+""".
 -spec serve_h3(pid(), pid(), pid(), binary() | undefined) -> ok.
 serve_h3(Pid, H3, Quic, ServerName) ->
     gen_server:call(Pid, {h3, H3, Quic, ServerName}).
 
-%% @doc Keeps `Finish', a finish function that an interceptor of the call
-%% on stream `Id' registered, to run once the call ends, with `Method', what
-%% it gets of the call's method (see {@link trevrpc_server:finished()}).
-%% Called by the call process, which may be stopped at any moment.
+-doc """
+Keeps `Finish`, a finish function that an interceptor of the call
+on stream `Id` registered, to run once the call ends, with `Method`, what
+it gets of the call's method (see `t:trevrpc_server:finished/0`).
+Called by the call process, which may be stopped at any moment.
+""".
 -spec intercepted(pid(), non_neg_integer(), reference(), trevrpc_server:finish(), map()) -> ok.
 intercepted(Pid, Id, Ref, Finish, Method) ->
     gen_server:cast(Pid, {intercepted, Id, Ref, Finish, Method}).
 
-%% @doc Reports that the admitted call on stream `Id' could not write the
-%% end it gave {@link finish/4}: it ended cancelled, as its client did not
-%% get it.
+-doc """
+Reports that the admitted call on stream `Id` could not write the
+end it gave `finish/4`: it ended cancelled, as its client did not
+get it.
+""".
 -spec unsent(pid(), non_neg_integer(), reference()) -> ok.
 unsent(Pid, Id, Ref) ->
     gen_server:cast(Pid, {unsent, Id, Ref}).
 
-%% @doc Cancels every call, waits for their handlers up to the graceful
-%% shutdown timeout, then closes the connection.
+-doc """
+Cancels every call, waits for their handlers up to the graceful
+shutdown timeout, then closes the connection.
+""".
 -spec shutdown(pid()) -> ok.
 shutdown(Pid) ->
     gen_server:cast(Pid, shutdown).
 
-%% @doc Admits the call `Ref' on stream `Id', whose REQUEST passed its
-%% checks: takes its slot in the server's request limit and its datagram
-%% flow, reserves the memory to decode stream-compressed requests if the
-%% call may, and starts its deadline. `{refuse, Status}' ends the call with
-%% that STATUS, which the call writes; `cancelled' means it was ended
-%% already.
-%%
-%% `Admission' holds the datagram flow the call asks for (0 for none) and
-%% whether it asks for message streams, its kind and stream compression
-%% offer, how its route compresses requests, and its timeout; and, for a
-%% call whose response stream has an idle timeout, `idle': the timeout. Such
-%% a call gets the atomics it keeps its activity in (see idle/3), which
-%% starts busy, as `activity'.
+-doc """
+Admits the call `Ref` on stream `Id`, whose REQUEST passed its
+checks: takes its slot in the server's request limit and its datagram
+flow, reserves the memory to decode stream-compressed requests if the
+call may, and starts its deadline. `{refuse, Status}` ends the call with
+that STATUS, which the call writes; `cancelled` means it was ended
+already.
+
+`Admission` holds the datagram flow the call asks for (0 for none) and
+whether it asks for message streams, its kind and stream compression
+offer, how its route compresses requests, and its timeout; and, for a
+call whose response stream has an idle timeout, `idle`: the timeout. Such
+a call gets the atomics it keeps its activity in (see idle/3), which
+starts busy, as `activity`.
+""".
 -spec admit(pid(), non_neg_integer(), reference(), map()) ->
     {ok, #{
         flow := {pos_integer(), trevrpc_datagram_flows:credit()} | undefined,
@@ -284,8 +300,10 @@ admit(Pid, Id, Ref, Admission) ->
         exit:_ -> cancelled
     end.
 
-%% @doc Reserves `Cost' bytes of stream compression memory for call `Ref'
-%% on stream `Id', until the call ends.
+-doc """
+Reserves `Cost` bytes of stream compression memory for call `Ref`
+on stream `Id`, until the call ends.
+""".
 -spec reserve(pid(), non_neg_integer(), reference(), non_neg_integer()) -> boolean().
 reserve(Pid, Id, Ref, Cost) ->
     try
@@ -294,16 +312,20 @@ reserve(Pid, Id, Ref, Cost) ->
         exit:_ -> false
     end.
 
-%% @doc Asks to end the call on stream `Id' with its own terminal STATUS.
-%% `ok' releases its concurrency slots, after which only the call writes to
-%% the stream; `cancelled' means the call was already ended for it.
+-doc """
+Asks to end the call on stream `Id` with its own terminal STATUS.
+`ok` releases its concurrency slots, after which only the call writes to
+the stream; `cancelled` means the call was already ended for it.
+""".
 -spec finish(pid(), non_neg_integer(), reference()) -> ok | cancelled.
 finish(Pid, Id, Ref) ->
     finish(Pid, Id, Ref, undefined).
 
-%% @doc {@link finish/3} for an admitted call that ends with `Ended': its
-%% status and the bytes of its single request and response messages, which
-%% its telemetry stop reports once it exits normally, having written them.
+-doc """
+`finish/3` for an admitted call that ends with `Ended`: its
+status and the bytes of its single request and response messages, which
+its telemetry stop reports once it exits normally, having written them.
+""".
 -spec finish(pid(), non_neg_integer(), reference(), ended() | undefined) -> ok | cancelled.
 finish(Pid, Id, Ref, Ended) ->
     try
@@ -312,17 +334,21 @@ finish(Pid, Id, Ref, Ended) ->
         exit:_ -> cancelled
     end.
 
-%% @doc Stores the connection metadata set `Set', offered as set `Id', for
-%% the connection of `Pid', replacing one with the same ID and dropping the
-%% oldest beyond four. The calling call asks before it asks to be admitted,
-%% so the set is stored by the time its ANSWER confirms it.
+-doc """
+Stores the connection metadata set `Set`, offered as set `Id`, for
+the connection of `Pid`, replacing one with the same ID and dropping the
+oldest beyond four. The calling call asks before it asks to be admitted,
+so the set is stored by the time its ANSWER confirms it.
+""".
 -spec store_connection_metadata(pid(), non_neg_integer(), trevrpc_metadata:metadata()) -> ok.
 store_connection_metadata(Pid, Id, Set) ->
     gen_server:cast(Pid, {connection_metadata, Id, Set}).
 
-%% @doc The connection metadata set `Id' the connection stored: looked up in
-%% its table, or, for a call started before the connection had one, asked
-%% of its process. `none' is a connection that keeps no sets.
+-doc """
+The connection metadata set `Id` the connection stored: looked up in
+its table, or, for a call started before the connection had one, asked
+of its process. `none` is a connection that keeps no sets.
+""".
 -spec connection_metadata({pid(), ets:tid() | undefined} | none, non_neg_integer()) ->
     {ok, trevrpc_metadata:metadata()} | error.
 connection_metadata(none, _Id) ->
@@ -704,7 +730,7 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
 transport_name(#state{websocket = true}) -> websocket;
 transport_name(#state{transport = Transport}) -> trevrpc_transport:name(Transport).
 
-%% Keeps the connection metadata set `Id' in the table calls read, which
+%% Keeps the connection metadata set `Id` in the table calls read, which
 %% only this process writes, so that sets are dropped oldest first however
 %% many calls offer them at once.
 store_metadata(Id, Set, #state{metadata_sets = Table0, metadata_ids = Ids0} = State) ->
@@ -728,7 +754,7 @@ store_metadata(Id, Set, #state{metadata_sets = Table0, metadata_ids = Ids0} = St
 
 %%% HTTP requests
 
-%% A request for another name than the connection's is answered `421'
+%% A request for another name than the connection's is answered `421`
 %% before anything else. TrevRPC claims the HTTP path while it serves the
 %% HTTP mapping or browsers, and the development certificate's hashes
 %% whenever it serves HTTP; every other request goes to the fallback,
@@ -746,7 +772,7 @@ http_request(Id, Method, Target, Headers, #state{config = Config} = State) ->
             end
     end.
 
-%% Answers a request for the development certificate's hashes, or `404'
+%% Answers a request for the development certificate's hashes, or `404`
 %% without one, at once: it takes no stream slot, as the answer is written
 %% whole.
 certificate_hashes(Id, Method, Certificate, #state{transport = Transport} = State) ->
@@ -755,7 +781,7 @@ certificate_hashes(Id, Method, Certificate, #state{transport = Transport} = Stat
     stop_request(Transport, Id),
     State.
 
-%% Answers `421' to a request whose host is another name than the TLS server
+%% Answers `421` to a request whose host is another name than the TLS server
 %% name of its connection, and says whether it did.
 misdirected(_Id, _Headers, #state{server_name = undefined}) ->
     false;
@@ -984,9 +1010,9 @@ connect(Id, Target, Headers, #state{config = #{webtransport := WebTransport}} = 
 
 %% Starts the session's connection process, then the session, which tells
 %% that process it started. erlang-webtransport 0.5.13 answers the CONNECT,
-%% refusals included: `webtransport:accept/4' returns an error only after it
-%% refused or reset the request, and `{ok, Session}' once the session's
-%% `init/3' ran and the `200' went out. A session that ends later takes
+%% refusals included: `webtransport:accept/4` returns an error only after it
+%% refused or reset the request, and `{ok, Session}` once the session's
+%% `init/3` ran and the `200` went out. A session that ends later takes
 %% its connection process with it, which ends its entry here.
 accept_session(Id, Headers, #{session := SessionOpts}, State0) ->
     #state{transport = {h3, H3, Quic}, config = Config, sessions = Sessions} = State0,
@@ -1223,7 +1249,7 @@ abandoned(Id, #state{streams = Streams, transport = Transport} = State) ->
 
 %% A WebTransport stream ran too far ahead of its call, which its session
 %% could not hold back (see trevrpc_webtransport): the call ends with
-%% `resource_exhausted' once its process is gone.
+%% `resource_exhausted` once its process is gone.
 overflowed(Id, #state{streams = Streams} = State) ->
     case Streams of
         #{Id := #entry{state = Running} = Entry} when
@@ -1235,7 +1261,7 @@ overflowed(Id, #state{streams = Streams} = State) ->
             State
     end.
 
-%% Stops the call's process, after which the call ends with `Status', which
+%% Stops the call's process, after which the call ends with `Status`, which
 %% this process writes once the process is gone.
 stop_call(Id, #entry{pid = Pid} = Entry, Status, State) ->
     exit(Pid, kill),
@@ -1458,7 +1484,7 @@ call_down(Id, Reason, #state{streams = Streams} = State) ->
             maybe_close(State)
     end.
 
-%% Reports the end of an admitted call, with `Status': its telemetry stop,
+%% Reports the end of an admitted call, with `Status`: its telemetry stop,
 %% if the server has telemetry, and its finish functions, if it has any.
 %% Its entry is forgotten right after, so this happens once. A call that
 %% was not admitted has neither, and reports itself.
@@ -1469,7 +1495,7 @@ report_end(#entry{call = Meta, started = Started} = Entry, Status, Bytes) ->
     trevrpc_telemetry:stop(Started, Meta, Status, Bytes),
     run_finishes(Entry, Status).
 
-%% Runs the finish functions of a call that ended with `Status', once, in a
+%% Runs the finish functions of a call that ended with `Status`, once, in a
 %% process of their own, so that a slow or failing one cannot hold this
 %% process back, and returns the entry without them.
 run_finishes(#entry{finishes = []} = Entry, _Status) ->

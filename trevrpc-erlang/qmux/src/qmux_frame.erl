@@ -1,14 +1,16 @@
-%% @doc The QMux wire format (draft-ietf-quic-qmux-02): the QUIC v1 frames
-%% QMux carries, its QX_TRANSPORT_PARAMETERS and QX_PING frames, RFC 9221
-%% DATAGRAM frames, and the Size-prefixed records of QMux over TLS.
-%%
-%% Frames QMux forbids (ACK, PING, CRYPTO, NEW_TOKEN, ...) and extensions
-%% that are never negotiated (RESET_STREAM_AT, ...) are
-%% FRAME_ENCODING_ERRORs, a DATAGRAM frame to an endpoint that did not
-%% advertise max_datagram_frame_size, or larger than it, is a
-%% PROTOCOL_VIOLATION, and transport parameters that only make sense over
-%% QUIC packets are TRANSPORT_PARAMETER_ERRORs.
 -module(qmux_frame).
+-moduledoc """
+The QMux wire format (draft-ietf-quic-qmux-02): the QUIC v1 frames
+QMux carries, its QX_TRANSPORT_PARAMETERS and QX_PING frames, RFC 9221
+DATAGRAM frames, and the Size-prefixed records of QMux over TLS.
+
+Frames QMux forbids (ACK, PING, CRYPTO, NEW_TOKEN, ...) and extensions
+that are never negotiated (RESET_STREAM_AT, ...) are
+FRAME_ENCODING_ERRORs, a DATAGRAM frame to an endpoint that did not
+advertise max_datagram_frame_size, or larger than it, is a
+PROTOCOL_VIOLATION, and transport parameters that only make sense over
+QUIC packets are TRANSPORT_PARAMETER_ERRORs.
+""".
 
 -export([
     stream/4,
@@ -109,8 +111,10 @@
 
 %%% Encoding
 
-%% @doc A STREAM frame. It always carries its length, so more frames may
-%% follow it in the record.
+-doc """
+A STREAM frame. It always carries its length, so more frames may
+follow it in the record.
+""".
 -spec stream(non_neg_integer(), non_neg_integer(), iodata(), boolean()) -> iodata().
 stream(Id, Offset, Data, Fin) ->
     Type = ?STREAM bor ?LEN bor off_flag(Offset) bor fin_flag(Fin),
@@ -131,7 +135,7 @@ off_flag(_) -> ?OFF.
 fin_flag(true) -> ?FIN;
 fin_flag(false) -> 0.
 
-%% @doc The bytes a STREAM frame header takes for Length bytes at Offset.
+-doc "The bytes a STREAM frame header takes for Length bytes at Offset.".
 -spec stream_overhead(non_neg_integer(), non_neg_integer(), non_neg_integer()) -> pos_integer().
 stream_overhead(Id, Offset, Length) ->
     1 + qmux_varint:size(Id) + qmux_varint:size(Length) +
@@ -167,14 +171,18 @@ max_streams(bidi, Max) ->
 max_streams(uni, Max) ->
     <<(varint(?MAX_STREAMS_UNI))/binary, (varint(Max))/binary>>.
 
-%% @doc A DATAGRAM frame. It always carries its length, so more frames may
-%% follow it in the record.
+-doc """
+A DATAGRAM frame. It always carries its length, so more frames may
+follow it in the record.
+""".
 -spec datagram(iodata()) -> iodata().
 datagram(Data) ->
     [varint(?DATAGRAM_LEN), varint(iolist_size(Data)) | Data].
 
-%% @doc The largest payload of a DATAGRAM frame of at most `FrameSize'
-%% bytes, or 0 when not even an empty one fits.
+-doc """
+The largest payload of a DATAGRAM frame of at most `FrameSize`
+bytes, or 0 when not even an empty one fits.
+""".
 -spec max_datagram_payload(non_neg_integer()) -> non_neg_integer().
 max_datagram_payload(FrameSize) when is_integer(FrameSize), FrameSize >= 0 ->
     %% The type takes a byte; the length takes 1, 2, 4 or 8, each holding up
@@ -186,7 +194,7 @@ max_datagram_payload(FrameSize) when is_integer(FrameSize), FrameSize >= 0 ->
         ]
     ]).
 
-%% @doc An application CONNECTION_CLOSE (type 0x1d).
+-doc "An application CONNECTION_CLOSE (type 0x1d).".
 -spec application_close(non_neg_integer(), binary()) -> binary().
 application_close(Code, Reason) ->
     <<
@@ -196,7 +204,7 @@ application_close(Code, Reason) ->
         Reason/binary
     >>.
 
-%% @doc A transport CONNECTION_CLOSE (type 0x1c).
+-doc "A transport CONNECTION_CLOSE (type 0x1c).".
 -spec transport_close(non_neg_integer(), non_neg_integer(), binary()) -> binary().
 transport_close(Code, FrameType, Reason) ->
     <<
@@ -215,8 +223,10 @@ ping(Sequence) ->
 ping_response(Sequence) ->
     <<(varint(?PING_RESPONSE))/binary, (varint(Sequence))/binary>>.
 
-%% @doc The QX_TRANSPORT_PARAMETERS frame advertising `Params'. Zero values
-%% are left out; max_record_size is always sent, defaulting to 16382.
+-doc """
+The QX_TRANSPORT_PARAMETERS frame advertising `Params`. Zero values
+are left out; max_record_size is always sent, defaulting to 16382.
+""".
 -spec transport_parameters(parameters()) -> binary().
 transport_parameters(Params) ->
     Body = <<
@@ -238,7 +248,7 @@ parameter(Id, Value) ->
     Encoded = varint(Value),
     <<(varint(Id))/binary, (varint(byte_size(Encoded)))/binary, Encoded/binary>>.
 
-%% @doc A record of QMux over TLS: its Size, then its frames.
+-doc "A record of QMux over TLS: its Size, then its frames.".
 -spec record(iodata()) -> iodata().
 record(Frames) ->
     [varint(iolist_size(Frames)) | Frames].
@@ -247,8 +257,10 @@ varint(Value) -> qmux_varint:encode(Value).
 
 %%% Decoding
 
-%% @doc Takes the next record from a byte stream. Returns `more' when `Bin'
-%% ends inside it, and an error for a record larger than `MaxRecordSize'.
+-doc """
+Takes the next record from a byte stream. Returns `more` when `Bin`
+ends inside it, and an error for a record larger than `MaxRecordSize`.
+""".
 -spec decode_record(binary(), non_neg_integer()) ->
     {ok, binary(), binary()} | more | {error, error()}.
 decode_record(Bin, MaxRecordSize) ->
@@ -270,14 +282,18 @@ decode_record(Bin, MaxRecordSize) ->
             end
     end.
 
-%% @doc Decodes the frames of one record, in order, for an endpoint that
-%% accepts no DATAGRAM frames. PADDING is dropped.
+-doc """
+Decodes the frames of one record, in order, for an endpoint that
+accepts no DATAGRAM frames. PADDING is dropped.
+""".
 -spec decode_frames(binary()) -> {ok, [frame()]} | {error, error()}.
 decode_frames(Record) ->
     decode_frames(Record, 0).
 
-%% @doc Decodes the frames of one record for an endpoint that advertised
-%% `MaxDatagramFrameSize' (0 to accept no DATAGRAM frames).
+-doc """
+Decodes the frames of one record for an endpoint that advertised
+`MaxDatagramFrameSize` (0 to accept no DATAGRAM frames).
+""".
 -spec decode_frames(binary(), non_neg_integer()) -> {ok, [frame()]} | {error, error()}.
 decode_frames(Record, MaxDatagramFrameSize) ->
     decode_frames(Record, MaxDatagramFrameSize, []).
@@ -302,7 +318,7 @@ decode_frames(Bin, MaxDatagram, Acc) ->
             end
     end.
 
-%% A DATAGRAM frame, which starts `Available' bytes from the end of the
+%% A DATAGRAM frame, which starts `Available` bytes from the end of the
 %% record.
 datagram_frame(Type, _Bin, _Available, 0) ->
     %% RFC 9221 Section 3.
@@ -442,8 +458,10 @@ with_bytes(Type, Length, Bin, Build) ->
 truncated(Type) ->
     {error, {frame_encoding, Type, <<"truncated frame">>}}.
 
-%% @doc Decodes the body of a QX_TRANSPORT_PARAMETERS frame. Parameters that
-%% only make sense over QUIC packets are refused, unknown ones ignored.
+-doc """
+Decodes the body of a QX_TRANSPORT_PARAMETERS frame. Parameters that
+only make sense over QUIC packets are refused, unknown ones ignored.
+""".
 -spec decode_parameters(binary()) -> {ok, parameters()} | {error, error()}.
 decode_parameters(Body) ->
     case decode_parameters(Body, #{}, #{max_record_size => ?DEFAULT_MAX_RECORD_SIZE}) of
@@ -520,7 +538,7 @@ parameter_value(Id, Value, Params) ->
 parameter_error(Message) ->
     {error, {transport_parameter, ?TRANSPORT_PARAMETERS, iolist_to_binary(Message)}}.
 
-%% @doc The QUIC transport error code of a protocol error.
+-doc "The QUIC transport error code of a protocol error.".
 -spec error_code(atom()) -> non_neg_integer().
 error_code(no_error) -> 16#00;
 error_code(internal) -> 16#01;

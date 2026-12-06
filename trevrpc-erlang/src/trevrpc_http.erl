@@ -1,15 +1,16 @@
-%% @private The HTTP mapping of TrevRPC, shared by HTTP/3 and HTTP/2: one
-%% RPC per request stream, a `POST' to the HTTP path with media type
-%% `application/trevrpc', whose bodies carry the usual frames.
+%% The HTTP mapping of TrevRPC, shared by HTTP/3 and HTTP/2: one
+%% RPC per request stream, a `POST` to the HTTP path with media type
+%% `application/trevrpc`, whose bodies carry the usual frames.
 %%
 %% HTTP statuses are used only before a call is accepted, checked in the
-%% order the Go and Rust servers check them: `404' off the HTTP path, `405'
-%% for another method, `415' for another media type, `403' for a request
-%% the admission refused and `500' when the admission failed. The
-%% connection answers `503' itself when it is at its stream limit or
-%% shutting down. After `200', the call ends with a TrevRPC STATUS like any
+%% order the Go and Rust servers check them: `404` off the HTTP path, `405`
+%% for another method, `415` for another media type, `403` for a request
+%% the admission refused and `500` when the admission failed. The
+%% connection answers `503` itself when it is at its stream limit or
+%% shutting down. After `200`, the call ends with a TrevRPC STATUS like any
 %% other.
 -module(trevrpc_http).
+-moduledoc false.
 
 -export([check/6, check_connect/4, accepted_headers/1, refusal_headers/2, path/1, header/2]).
 -export([authority/1, server_name/1, misdirected/2]).
@@ -18,8 +19,8 @@
 
 -define(MEDIA_TYPE, <<"application/trevrpc">>).
 
-%% `path': the HTTP path; `admission': which requests to accept, or
-%% `undefined' for all of them; `alt_svc': the `Alt-Svc' value HTTP/2
+%% `path`: the HTTP path; `admission`: which requests to accept, or
+%% `undefined` for all of them; `alt_svc`: the `Alt-Svc` value HTTP/2
 %% responses advertise HTTP/3 with.
 -type options() :: #{
     path := binary(),
@@ -30,10 +31,12 @@
 %% A request turned away: its HTTP status, extra headers and message.
 -type refusal() :: {refuse, 400..599, [{binary(), binary()}], binary()}.
 
-%% @doc Checks a request for a call: `Version' is `<<"HTTP/3.0">>' or
-%% `<<"HTTP/2.0">>', `Target' the request's path and query, `Headers' its
-%% header list, pseudo-headers included, and `Peer' the client's address
-%% when known.
+-doc """
+Checks a request for a call: `Version` is `<<"HTTP/3.0">>` or
+`<<"HTTP/2.0">>`, `Target` the request's path and query, `Headers` its
+header list, pseudo-headers included, and `Peer` the client's address
+when known.
+""".
 -spec check(
     binary(),
     binary(),
@@ -56,10 +59,12 @@ check(Version, Method, Target, Headers, Peer, #{path := HttpPath} = Opts) ->
             end
     end.
 
-%% @doc Checks an HTTP/3 CONNECT request for a WebTransport session, with
-%% the WebTransport options (`path' and `admission'): `404' off the path,
-%% `403' for a request the admission refused and `500' when it failed.
-%% erlang-webtransport checks the rest of the request.
+-doc """
+Checks an HTTP/3 CONNECT request for a WebTransport session, with
+the WebTransport options (`path` and `admission`): `404` off the path,
+`403` for a request the admission refused and `500` when it failed.
+erlang-webtransport checks the rest of the request.
+""".
 -spec check_connect(
     binary(),
     [{binary(), binary()}],
@@ -114,12 +119,12 @@ admit(Version, Method, Path, Headers, Peer, #{admission := Admission}, What) ->
             {refuse, 500, [], <<"internal server error">>}
     end.
 
-%% @doc The headers of the `200' that accepts a call.
+-doc "The headers of the `200` that accepts a call.".
 -spec accepted_headers(options()) -> [{binary(), binary()}].
 accepted_headers(Opts) ->
     [{<<"content-type">>, ?MEDIA_TYPE} | alt_svc(Opts)].
 
-%% @doc The headers of a refusal with `Extra' headers of its own.
+-doc "The headers of a refusal with `Extra` headers of its own.".
 -spec refusal_headers([{binary(), binary()}], #{alt_svc => binary(), _ => _}) ->
     [{binary(), binary()}].
 refusal_headers(Extra, Opts) ->
@@ -128,13 +133,15 @@ refusal_headers(Extra, Opts) ->
 alt_svc(#{alt_svc := AltSvc}) -> [{<<"alt-svc">>, AltSvc}];
 alt_svc(#{}) -> [].
 
-%% @doc The path of a request target, without its query.
+-doc "The path of a request target, without its query.".
 -spec path(binary()) -> binary().
 path(Target) ->
     hd(binary:split(Target, <<"?">>)).
 
-%% @doc The authority a request is for: its `:authority', or its `host'
-%% header without one, as over HTTP/1.1; empty without either.
+-doc """
+The authority a request is for: its `:authority`, or its `host`
+header without one, as over HTTP/1.1; empty without either.
+""".
 -spec authority([{binary(), iodata()}]) -> binary().
 authority(Headers) ->
     case header(<<":authority">>, Headers) of
@@ -142,10 +149,11 @@ authority(Headers) ->
         Value -> Value
     end.
 
-%% @doc The TLS server name (SNI) a client sent, in the form {@link
-%% misdirected/2} compares: in lower case, without a trailing dot. No name,
-%% an empty one and an IP address, which RFC 6066 forbids but some clients
-%% send, are all `undefined'.
+-doc """
+The TLS server name (SNI) a client sent, in the form `misdirected/2` compares: in lower case, without a trailing dot. No name,
+an empty one and an IP address, which RFC 6066 forbids but some clients
+send, are all `undefined`.
+""".
 -spec server_name(binary() | string() | undefined) -> binary() | undefined.
 server_name(undefined) ->
     undefined;
@@ -162,17 +170,19 @@ server_name(Name) when is_binary(Name) ->
             end
     end.
 
-%% @doc Whether a request for `Authority' (see {@link authority/1}) came over
-%% a connection for `ServerName' (see {@link server_name/1}), which makes it
-%% misdirected (RFC 9110 Section 15.5.20): browsers send such requests over
-%% a connection whose certificate also covers the name they want
-%% (connection coalescing, RFC 9113 Section 9.1.1 and RFC 9114 Section 3.3),
-%% and retry them on a connection of their own after a `421'. The port, a
-%% trailing dot and case do not count. Browsers coalesce connections between
-%% names only, so neither a connection without a server name, as clients
-%% open to an IP address, nor a request without a host or for an IP
-%% address, which a client sends when it reaches the server by address and
-%% names it only in TLS, is ever misdirected.
+-doc """
+Whether a request for `Authority` (see `authority/1`) came over
+a connection for `ServerName` (see `server_name/1`), which makes it
+misdirected (RFC 9110 Section 15.5.20): browsers send such requests over
+a connection whose certificate also covers the name they want
+(connection coalescing, RFC 9113 Section 9.1.1 and RFC 9114 Section 3.3),
+and retry them on a connection of their own after a `421`. The port, a
+trailing dot and case do not count. Browsers coalesce connections between
+names only, so neither a connection without a server name, as clients
+open to an IP address, nor a request without a host or for an IP
+address, which a client sends when it reaches the server by address and
+names it only in TLS, is ever misdirected.
+""".
 -spec misdirected(binary(), binary() | undefined) -> boolean().
 misdirected(_Authority, undefined) ->
     false;
@@ -207,7 +217,7 @@ is_ip_address(Host) ->
         {error, _} -> false
     end.
 
-%% @doc The first value of a header, or empty. Names are in lower case.
+-doc "The first value of a header, or empty. Names are in lower case.".
 -spec header(binary(), [{binary(), iodata()}]) -> binary().
 header(Name, Headers) ->
     case lists:keyfind(Name, 1, Headers) of

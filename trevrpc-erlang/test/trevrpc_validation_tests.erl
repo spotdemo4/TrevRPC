@@ -1,4 +1,4 @@
-%% Request validation: `buf.validate.Violations' details, and a server's
+%% Request validation: `buf.validate.Violations` details, and a server's
 %% validator checking requests before its handlers see them.
 -module(trevrpc_validation_tests).
 
@@ -64,7 +64,7 @@ roundtrip_test() ->
 %% field_type: TYPE_STRING}]}, rule: {elements: [{field_number: 14,
 %% field_name: "string", field_type: TYPE_MESSAGE}, {field_number: 2,
 %% field_name: "min_len", field_type: TYPE_UINT64}]}, rule_id:
-%% "string.min_len", message: "value length must be at least 1 characters"}]}',
+%% "string.min_len", message: "value length must be at least 1 characters"}]}`,
 %% fields in number order.
 known_bytes() ->
     Field = <<10, 13, 8, 1, 18, 7, "message", 24, 9>>,
@@ -250,7 +250,7 @@ find_details_test() ->
 
 %% Requests are messages decoded by a codec that tags them, so that the
 %% check sees what the codec decoded alongside the bytes; an empty one breaks
-%% `string.min_len' on its field `message', and "forbidden" a rule on the
+%% `string.min_len` on its field `message`, and "forbidden" a rule on the
 %% message itself.
 codec() ->
     #{decode => fun(Bin) -> {request, Bin} end, encode => fun(Bin) -> Bin end}.
@@ -405,7 +405,7 @@ crash_test(#{channel := Channel}) ->
         unary(Channel, ?CRASH, <<"hello">>)
     ).
 
-%% A check that answers neither `ok' nor an error status fails the call as
+%% A check that answers neither `ok` nor an error status fails the call as
 %% one that crashes does.
 ok_status_test(#{channel := Channel}) ->
     ?assertEqual(

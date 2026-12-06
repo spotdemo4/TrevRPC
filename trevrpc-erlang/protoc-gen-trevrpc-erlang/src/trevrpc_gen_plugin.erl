@@ -1,9 +1,11 @@
-%% @doc The protoc plugin protocol, which protoc-gen-trevrpc-erlang,
-%% protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir share: a
-%% `CodeGeneratorRequest' on standard input, and the
-%% `CodeGeneratorResponse' with the files a generator makes of it, or its
-%% error, on standard output.
 -module(trevrpc_gen_plugin).
+-moduledoc """
+The protoc plugin protocol, which protoc-gen-trevrpc-erlang,
+protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir share: a
+`CodeGeneratorRequest` on standard input, and the
+`CodeGeneratorResponse` with the files a generator makes of it, or its
+error, on standard output.
+""".
 
 -export([main/1, generate/2, options/3]).
 
@@ -18,8 +20,10 @@
 %% not supported, so protoc refuses editions files.
 -define(FEATURES, 1).
 
-%% @doc Runs a plugin with `Generator': reads the request from standard
-%% input, writes the response, and halts.
+-doc """
+Runs a plugin with `Generator`: reads the request from standard
+input, writes the response, and halts.
+""".
 -spec main(generator()) -> no_return().
 main(Generator) ->
     ok = io:setopts(standard_io, [binary, {encoding, latin1}]),
@@ -32,8 +36,10 @@ read(Acc) ->
         eof -> Acc
     end.
 
-%% @doc The `CodeGeneratorResponse' to a `CodeGeneratorRequest'. Failures go
-%% in its `error' field, as protoc expects.
+-doc """
+The `CodeGeneratorResponse` to a `CodeGeneratorRequest`. Failures go
+in its `error` field, as protoc expects.
+""".
 -spec generate(generator(), binary()) -> iodata().
 generate(Generator, Bin) ->
     Response =
@@ -46,11 +52,13 @@ generate(Generator, Bin) ->
         end,
     trevrpc_gen_descriptor:encode_response(Response).
 
-%% @doc The options of plugin parameter `Parameter', `name=value' pairs
-%% separated by commas (`--NAME_opt=...'): `Defaults' with each pair given
-%% to `Option', in order, which returns the options with the pair's value
-%% or why the pair is invalid. `Option' gets `[Name, Value]', or `[Name]'
-%% for a pair without `='.
+-doc """
+The options of plugin parameter `Parameter`, `name=value` pairs
+separated by commas (`--NAME_opt=...`): `Defaults` with each pair given
+to `Option`, in order, which returns the options with the pair's value
+or why the pair is invalid. `Option` gets `[Name, Value]`, or `[Name]`
+for a pair without `=`.
+""".
 -spec options(binary(), Options, fun(([binary()], Options) -> {ok, Options} | {error, binary()})) ->
     {ok, Options} | {error, binary()}
 when

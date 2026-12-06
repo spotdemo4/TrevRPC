@@ -1,39 +1,41 @@
-%% @doc The Erlang interop executable; see interop/README.md for the contract.
-%%
-%% ```
-%% trevrpc-interop-erlang server --cert <pem> --key <pem> [--host 127.0.0.1] [--port 0]
-%%                               [--web-root <dir>] [--dictionary <file>]
-%% trevrpc-interop-erlang client --addr <host:port> --ca <pem> [--server-name localhost]
-%%                               [--transport quic|tcp|auto] [--tcp-addr <host:port>]
-%%                               [--expect-transport quic|qmux] [--dictionary <file>]
-%%                               [--scenarios <name,...>]
-%% trevrpc-interop-erlang bench  --addr <host:port> --ca <pem> [--server-name localhost]
-%%                               --transport quic|tcp [--tcp-addr <host:port>] --scenario <name>
-%%                               [--size N] [--concurrency N] [--connections N]
-%%                               [--min-quic-connections N] [--max-quic-connections N]
-%%                               [--duration S]
-%%                               [--warmup S] [--messages N] [--rate N] [--metadata-size N]
-%%                               [--metadata-scope call] [--payload repeat|records]
-%%                               [--compression MODE] [--dictionary <file>] [--validation none]
-%%                               [--slow-us N] [--timeline-ms N]
-%% '''
-%%
-%% The `bench' subcommand is the load client of bench/README.md (see
-%% {@link trevrpc_interop_bench}).
-%%
-%% The runtime serves native QUIC, QMux over TLS, WebTransport, QMux over
-%% WebSocket and the HTTP mapping over HTTP/3 and HTTP/2, with the files of
-%% `--web-root' through its HTTP fallback (see {@link trevrpc_interop_web}),
-%% and calls native QUIC and QMux over TLS. The server reports the
-%% scenarios it supports; the client reports the scenarios it does not
-%% implement as skipped.
 -module(trevrpc_interop).
+-moduledoc """
+The Erlang interop executable; see interop/README.md for the contract.
+
+```text
+trevrpc-interop-erlang server --cert <pem> --key <pem> [--host 127.0.0.1] [--port 0]
+                              [--web-root <dir>] [--dictionary <file>]
+trevrpc-interop-erlang client --addr <host:port> --ca <pem> [--server-name localhost]
+                              [--transport quic|tcp|auto] [--tcp-addr <host:port>]
+                              [--expect-transport quic|qmux] [--dictionary <file>]
+                              [--scenarios <name,...>]
+trevrpc-interop-erlang bench  --addr <host:port> --ca <pem> [--server-name localhost]
+                              --transport quic|tcp [--tcp-addr <host:port>] --scenario <name>
+                              [--size N] [--concurrency N] [--connections N]
+                              [--min-quic-connections N] [--max-quic-connections N]
+                              [--duration S]
+                              [--warmup S] [--messages N] [--rate N] [--metadata-size N]
+                              [--metadata-scope call] [--payload repeat|records]
+                              [--compression MODE] [--dictionary <file>] [--validation none]
+                              [--slow-us N] [--timeline-ms N]
+```
+
+The `bench` subcommand is the load client of bench/README.md (see
+`m:trevrpc_interop_bench`).
+
+The runtime serves native QUIC, QMux over TLS, WebTransport, QMux over
+WebSocket and the HTTP mapping over HTTP/3 and HTTP/2, with the files of
+`--web-root` through its HTTP fallback (see `m:trevrpc_interop_web`),
+and calls native QUIC and QMux over TLS. The server reports the
+scenarios it supports; the client reports the scenarios it does not
+implement as skipped.
+""".
 
 -export([main/0, server_scenarios/0, compression/1, start_server/1]).
 
 -define(STREAM_RECEIVED, <<"interop-stream-compressed-received">>).
 
-%% @doc The scenarios this server passes; clients skip the others.
+-doc "The scenarios this server passes; clients skip the others.".
 -spec server_scenarios() -> [binary()].
 server_scenarios() ->
     [
@@ -61,7 +63,7 @@ server_scenarios() ->
         <<"priority">>
     ].
 
-%% @doc Runs the command line after `-extra'.
+-doc "Runs the command line after `-extra`.".
 -spec main() -> no_return().
 main() ->
     %% Diagnostics go to stderr; stdout carries only the contract's lines.
@@ -164,8 +166,10 @@ server(#{"cert" := _, "key" := _} = Flags) ->
 server(_Flags) ->
     throw({usage, "server: --cert and --key are required"}).
 
-%% @doc Starts the server of the `server' subcommand's flags, serving the
-%% services of interop/proto.
+-doc """
+Starts the server of the `server` subcommand's flags, serving the
+services of interop/proto.
+""".
 -spec start_server(#{string() => string()}) -> {ok, pid()} | ignore | {error, term()}.
 start_server(#{"cert" := Cert, "key" := Key} = Flags) ->
     {ok, Host} = inet:parse_address(maps:get("host", Flags, "127.0.0.1")),
@@ -207,8 +211,10 @@ wait_stdin() ->
         _ -> wait_stdin()
     end.
 
-%% @doc The compression settings of --dictionary: that dictionary, for the
-%% Echo message types.
+-doc """
+The compression settings of --dictionary: that dictionary, for the
+Echo message types.
+""".
 -spec compression(#{string() => string()}) -> trevrpc_zstd:settings().
 compression(#{"dictionary" := Path}) ->
     {ok, Data} = file:read_file(Path),
@@ -295,8 +301,8 @@ transport_trailer(Call) ->
 
 %% Echo.Unary's OK end carries trailing metadata {interop-priority: value},
 %% the priority the request carries, when the request metadata has
-%% interop-priority: `u=<urgency>', followed by `, i' for an incremental
-%% call, or `none' for a request without one.
+%% interop-priority: `u=<urgency>`, followed by `, i` for an incremental
+%% call, or `none` for a request without one.
 priority_trailer(Call) ->
     case trevrpc_call:metadata(Call) of
         #{<<"interop-priority">> := _} ->
@@ -434,7 +440,7 @@ failure(#{fail_code := Code, fail_message := Message}) ->
 failure(#{}) ->
     none.
 
-%% UnreliableEcho.Bidi: `count' responses per request as it arrives, then
+%% UnreliableEcho.Bidi: `count` responses per request as it arrives, then
 %% how many requests arrived, and how many of them as datagrams.
 unreliable(Call) ->
     unreliable(Call, 0).
@@ -457,7 +463,7 @@ unreliable(Call, Received) ->
             {error, Status}
     end.
 
-%% DroppableEcho.Bidi: `count' responses per request as it arrives, after
+%% DroppableEcho.Bidi: `count` responses per request as it arrives, after
 %% superseding the responses still being written if the request says so, then
 %% how many requests arrived, and how many of them on message streams. Over
 %% WebTransport the responses stay on the call's stream, which has nothing to

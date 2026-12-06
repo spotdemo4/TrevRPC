@@ -35,9 +35,9 @@ stop_credit_requests(Ask) ->
     _ = erlang:trace_pattern(Ask, false, [local]),
     ok.
 
-%% Reads the message streams that come on connection `Conn', returning each
-%% one's credit as it comes, until `Count' ended: what each carried, decoded
-%% with frames of up to `MaxFrameSize' bytes.
+%% Reads the message streams that come on connection `Conn`, returning each
+%% one's credit as it comes, until `Count` ended: what each carried, decoded
+%% with frames of up to `MaxFrameSize` bytes.
 -spec read_streams(pid(), non_neg_integer(), pos_integer()) -> [term()].
 read_streams(Conn, Count, MaxFrameSize) ->
     read_streams(Conn, Count, MaxFrameSize, #{}, []).
@@ -63,8 +63,8 @@ read_streams(Conn, Count, MaxFrameSize, Open, Done) ->
     end.
 
 %% A stand-in for a connection that answers the calls the receiving side
-%% makes, telling the calling process of each: `{consume, Id, Bytes}',
-%% `{stop_sending, Id, Code}' and `{flow_control, Id}' (a stream in manual
+%% makes, telling the calling process of each: `{consume, Id, Bytes}`,
+%% `{stop_sending, Id, Code}` and `{flow_control, Id}` (a stream in manual
 %% flow control).
 -spec conn() -> pid().
 conn() ->
@@ -92,7 +92,7 @@ conn_loop(Test) ->
     end,
     conn_loop(Test).
 
-%% The bytes of stream `Id' that were returned as credit so far.
+%% The bytes of stream `Id` that were returned as credit so far.
 -spec consumed(non_neg_integer()) -> non_neg_integer().
 consumed(Id) ->
     receive
@@ -100,7 +100,7 @@ consumed(Id) ->
     after 0 -> 0
     end.
 
-%% The code stream `Id' was stopped with, if it was.
+%% The code stream `Id` was stopped with, if it was.
 -spec stopped(non_neg_integer()) -> non_neg_integer() | not_stopped.
 stopped(Id) ->
     receive

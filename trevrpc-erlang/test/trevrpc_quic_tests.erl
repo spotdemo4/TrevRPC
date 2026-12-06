@@ -66,7 +66,7 @@ transport_opts() ->
 
 %% The minimum recovery period of a connection's congestion controller.
 %% erlang_quic has no getter for it on the connection, so this finds the
-%% controller (a `cc_wrapper' record, which `quic_cc:min_recovery_duration/1'
+%% controller (a `cc_wrapper` record, which `quic_cc:min_recovery_duration/1`
 %% reads) among the fields of the connection's state. Should a release of
 %% erlang_quic lay its state out differently, the test fails saying so
 %% rather than about the option.

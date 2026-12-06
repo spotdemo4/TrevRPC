@@ -1,26 +1,26 @@
-%% @doc `buf.validate.Violations', the status detail of a request that broke
-%% its validation rules (see the `validator' option of {@link
-%% trevrpc_server}).
-%%
-%% It is encoded and decoded by hand, as the control messages are, so that
-%% the runtime depends on no protobuf library and its users need no
-%% bindings of `buf/validate/validate.proto'. A violation is the map that
-%% gpb decodes a `buf.validate.Violation' into, with strings as binaries and
-%% unset fields left out: a gpb module generated from `validate.proto' reads
-%% and writes the same terms.
-%%
-%% A client reads the violations of a failed call with {@link
-%% from_status/1}:
-%%
-%% ```
-%% {error, Status} = example_v1_greeter:say_hello(Channel, #{name => <<>>}),
-%% invalid_argument = trevrpc_status:code(Status),
-%% {ok, [#{rule_id := <<"string.min_len">>}]} = trevrpc_violations:from_status(Status).
-%% '''
-%%
-%% A validator reports them with {@link status/1}, which builds the status
-%% the Go and Rust servers fail such a call with.
 -module(trevrpc_violations).
+-moduledoc """
+`buf.validate.Violations`, the status detail of a request that broke
+its validation rules (see the `validator` option of `m:trevrpc_server`).
+
+It is encoded and decoded by hand, as the control messages are, so that
+the runtime depends on no protobuf library and its users need no
+bindings of `buf/validate/validate.proto`. A violation is the map that
+gpb decodes a `buf.validate.Violation` into, with strings as binaries and
+unset fields left out: a gpb module generated from `validate.proto` reads
+and writes the same terms.
+
+A client reads the violations of a failed call with `from_status/1`:
+
+```erlang
+{error, Status} = example_v1_greeter:say_hello(Channel, #{name => <<>>}),
+invalid_argument = trevrpc_status:code(Status),
+{ok, [#{rule_id := <<"string.min_len">>}]} = trevrpc_violations:from_status(Status).
+```
+
+A validator reports them with `status/1`, which builds the status
+the Go and Rust servers fail such a call with.
+""".
 
 -export([type/0, status/1, from_status/1, encode/1, decode/1, format/1]).
 
@@ -34,7 +34,7 @@
 -define(UINT64_MASK, 16#FFFFFFFFFFFFFFFF).
 
 %% A broken rule: the field it applies to (none for a rule on the message
-%% itself), the path of the rule within `buf.validate''s rules, its ID, a
+%% itself), the path of the rule within `buf.validate`'s rules, its ID, a
 %% message saying what broke it, and, for a rule on a map field, whether it
 %% applies to the key rather than the value.
 -type violation() :: #{
@@ -48,8 +48,8 @@
 -type field_path() :: #{elements => [element()]}.
 
 %% One step of a field path: a field, with the index or key of a repeated
-%% or map field's item. `field_number' and the field types are int32s, an
-%% `int_key' an int64, and an `index' and a `uint_key' from 0 to 2^64 - 1.
+%% or map field's item. `field_number` and the field types are int32s, an
+%% `int_key` an int64, and an `index` and a `uint_key` from 0 to 2^64 - 1.
 -type element() :: #{
     field_number => integer(),
     field_name => binary(),
@@ -59,7 +59,7 @@
     subscript => subscript()
 }.
 
-%% A `google.protobuf.FieldDescriptorProto.Type'. Values it does not define
+%% A `google.protobuf.FieldDescriptorProto.Type`. Values it does not define
 %% decode as their number, as gpb decodes them.
 -type field_type() ::
     'TYPE_DOUBLE'
@@ -89,14 +89,16 @@
     | {uint_key, non_neg_integer()}
     | {string_key, binary()}.
 
-%% @doc The detail's type, `buf.validate.Violations'.
+-doc "The detail's type, `buf.validate.Violations`.".
 -spec type() -> binary().
 type() -> ?TYPE.
 
-%% @doc The status a call whose request broke its rules fails with:
-%% `invalid_argument', with a message naming the first violation and
-%% counting the others, and a `buf.validate.Violations' detail listing the
-%% first 100. Without violations, it has no detail.
+-doc """
+The status a call whose request broke its rules fails with:
+`invalid_argument`, with a message naming the first violation and
+counting the others, and a `buf.validate.Violations` detail listing the
+first 100. Without violations, it has no detail.
+""".
 -spec status([violation()]) -> trevrpc_status:status().
 status([]) ->
     trevrpc_status:new(invalid_argument, <<"validation error">>);
@@ -122,8 +124,10 @@ utf8_message(Message) ->
         false -> <<"validation error">>
     end.
 
-%% @doc The violations of the first `buf.validate.Violations' detail of
-%% `Status', or `error' when it has none or it does not decode.
+-doc """
+The violations of the first `buf.validate.Violations` detail of
+`Status`, or `error` when it has none or it does not decode.
+""".
 -spec from_status(trevrpc_status:status()) -> {ok, [violation()]} | error.
 from_status(Status) ->
     case trevrpc_status:find_details(Status, ?TYPE) of
@@ -131,9 +135,11 @@ from_status(Status) ->
         [] -> error
     end.
 
-%% @doc A violation as protovalidate prints it: its field path, then its
-%% message, or its rule ID in brackets when it has no message, such as
-%% `items[0].name: value length must be at least 1 characters'.
+-doc """
+A violation as protovalidate prints it: its field path, then its
+message, or its rule ID in brackets when it has no message, such as
+`items[0].name: value length must be at least 1 characters`.
+""".
 -spec format(violation()) -> iodata().
 format(Violation) ->
     Path =
@@ -184,9 +190,11 @@ hex(Byte) -> io_lib:format("\\x~2.16.0b", [Byte]).
 
 %%% Encoding
 
-%% @doc Encodes a `buf.validate.Violations' holding `Violations'. A number
-%% its field's type cannot hold raises `{out_of_range, Key, Value}': see
-%% element/0 for the ranges.
+-doc """
+Encodes a `buf.validate.Violations` holding `Violations`. A number
+its field's type cannot hold raises `{out_of_range, Key, Value}`: see
+element/0 for the ranges.
+""".
 -spec encode([violation()]) -> iodata().
 encode(Violations) ->
     [trevrpc_pb:bytes_field(1, encode_violation(Violation)) || Violation <- Violations].
@@ -264,9 +272,11 @@ uint64(_Number, Key, Value) ->
 
 %%% Decoding
 
-%% @doc Decodes a `buf.validate.Violations' into its violations. As every
-%% protobuf decoder, it skips unknown fields, keeps the last value of a
-%% scalar field, and merges the occurrences of an embedded message field.
+-doc """
+Decodes a `buf.validate.Violations` into its violations. As every
+protobuf decoder, it skips unknown fields, keeps the last value of a
+scalar field, and merges the occurrences of an embedded message field.
+""".
 -spec decode(binary()) -> {ok, [violation()]} | error.
 decode(Bin) ->
     case trevrpc_pb:decode_message(Bin, fun violations_field/3, []) of

@@ -119,7 +119,7 @@ sender(Conn, Options) ->
     ),
     {Sender, trevrpc_stream:ref(Stream)}.
 
-%% Waits for `Pid' to exit, within a few seconds.
+%% Waits for `Pid` to exit, within a few seconds.
 await_exit(Pid) ->
     Ref = monitor(process, Pid),
     receive

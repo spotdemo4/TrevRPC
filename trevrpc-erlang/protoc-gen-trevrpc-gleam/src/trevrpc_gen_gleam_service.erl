@@ -1,32 +1,36 @@
-%% @doc protoc-gen-trevrpc-gleam's service modules, over the Gleam binding.
-%%
-%% Each service of `example/v1/greeter.proto' gets a module of its own
-%% beside the file's, `example/v1/greeter_trevrpc.gleam' for a service
-%% `Greeter', with:
-%%
-%% - per method, `say_hello_method()': its `schema.Method', with its path,
-%%   the codecs of its messages from their modules, and what its
-%%   `trevrpc.method' option allows (compression, as the Erlang plugin
-%%   decides it, datagrams, and its default priority);
-%% - `Handlers', a record of a handler function per method, and
-%%   `routes(handlers)', the service's routes for `server.Config';
-%% - per method, a function that calls it on a channel;
-%% - `descriptor_set()', when the proto file imports
-%%   `buf/validate/validate.proto', however indirectly: the descriptors of
-%%   the file and its imports, from the file's shim module, which a
-%%   protovalidate validator reads the `buf.validate' rules of its messages
-%%   from.
 -module(trevrpc_gen_gleam_service).
+-moduledoc """
+protoc-gen-trevrpc-gleam's service modules, over the Gleam binding.
+
+Each service of `example/v1/greeter.proto` gets a module of its own
+beside the file's, `example/v1/greeter_trevrpc.gleam` for a service
+`Greeter`, with:
+
+- per method, `say_hello_method()`: its `schema.Method`, with its path,
+  the codecs of its messages from their modules, and what its
+  `trevrpc.method` option allows (compression, as the Erlang plugin
+  decides it, datagrams, and its default priority);
+- `Handlers`, a record of a handler function per method, and
+  `routes(handlers)`, the service's routes for `server.Config`;
+- per method, a function that calls it on a channel;
+- `descriptor_set()`, when the proto file imports
+  `buf/validate/validate.proto`, however indirectly: the descriptors of
+  the file and its imports, from the file's shim module, which a
+  protovalidate validator reads the `buf.validate` rules of its messages
+  from.
+""".
 
 -export([module_path/2, generate/3]).
 
-%% @doc The path of a service's Gleam module, without `.gleam': beside its
-%% proto file's, named after the service.
+-doc """
+The path of a service's Gleam module, without `.gleam`: beside its
+proto file's, named after the service.
+""".
 -spec module_path(binary(), binary()) -> binary().
 module_path(Dir, Service) ->
     <<Dir/binary, (trevrpc_gen_names:snake(Service))/binary, "_trevrpc">>.
 
-%% @doc The source of a service's module, or why it cannot be generated.
+-doc "The source of a service's module, or why it cannot be generated.".
 -spec generate(binary(), trevrpc_gen_descriptor:service(), map()) ->
     {ok, iodata()} | {error, binary()}.
 generate(Source, #{name := Name, methods := Methods}, #{package := Package} = Context) ->
@@ -246,7 +250,7 @@ routes(Methods) ->
         "  ]\n}\n\n"
     ].
 
-%% The `trevrpc/server' function that makes a method's route, after its
+%% The `trevrpc/server` function that makes a method's route, after its
 %% kind as the Erlang plugin decides it.
 route(Method) ->
     case trevrpc_gen_service:kind(Method) of

@@ -37,7 +37,7 @@ routes() ->
             handler => fun(Call) -> sink(Call, 0) end,
             delivery => #{requests => droppable}
         },
-        %% "<count>:<size>": sends `count' responses of `size' bytes.
+        %% "<count>:<size>": sends `count` responses of `size` bytes.
         ?FLOOD => #{
             kind => server_streaming, handler => fun flood/2, delivery => #{responses => droppable}
         },

@@ -119,7 +119,7 @@ nothing_else() ->
         ok
     end.
 
-%% Waits for `Pid' to exit, within `Timeout'.
+%% Waits for `Pid` to exit, within `Timeout`.
 await_exit(Pid, Timeout) ->
     Ref = monitor(process, Pid),
     receive
@@ -167,7 +167,7 @@ finish(Sender) ->
 count(N) ->
     iolist_to_binary(trevrpc_frame:encode_datagram_count(N)).
 
-%% Runs `Test' with `Key' of the `trevrpc' environment set to `Value'.
+%% Runs `Test` with `Key` of the `trevrpc` environment set to `Value`.
 with_env(Key, Value, Test) ->
     ok = application:set_env(trevrpc, Key, Value),
     try

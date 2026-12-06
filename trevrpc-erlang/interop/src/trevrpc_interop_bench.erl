@@ -1,11 +1,13 @@
-%% @doc The `bench' subcommand: the load client of bench/README.md. It
-%% connects, runs one scenario from the start of the warmup to the end of the
-%% measured window, and prints the result as one JSON line.
-%%
-%% It runs every scenario and compression mode of the contract. It reports
-%% no `wire_bytes_per_msg': erlang_quic counts application bytes, not the
-%% UDP payload the other clients count.
 -module(trevrpc_interop_bench).
+-moduledoc """
+The `bench` subcommand: the load client of bench/README.md. It
+connects, runs one scenario from the start of the warmup to the end of the
+measured window, and prints the result as one JSON line.
+
+It runs every scenario and compression mode of the contract. It reports
+no `wire_bytes_per_msg`: erlang_quic counts application bytes, not the
+UDP payload the other clients count.
+""".
 
 -export([run/1, bench/1]).
 
@@ -77,7 +79,7 @@
     timeline_ms :: non_neg_integer()
 }).
 
-%% @doc Runs the bench client and returns its exit status.
+-doc "Runs the bench client and returns its exit status.".
 -spec run(#{string() => string()}) -> non_neg_integer().
 run(Flags) ->
     case bench(Flags) of
@@ -91,13 +93,15 @@ run(Flags) ->
             1
     end.
 
-%% @doc Runs the scenario the flags describe and returns the result line's
-%% fields, or why it measured nothing: `unconnected' if it could not connect,
-%% `wrong_transport' if a channel connected over another transport than
-%% --transport pins, `unmeasured' if no operation completed and no message
-%% moved inside the window, each with the message the client prints. Bad
-%% flags throw `{usage, Message}'. While it runs it logs to stderr every
-%% change of a channel's state, and at the end why operations failed.
+-doc """
+Runs the scenario the flags describe and returns the result line's
+fields, or why it measured nothing: `unconnected` if it could not connect,
+`wrong_transport` if a channel connected over another transport than
+--transport pins, `unmeasured` if no operation completed and no message
+moved inside the window, each with the message the client prints. Bad
+flags throw `{usage, Message}`. While it runs it logs to stderr every
+change of a channel's state, and at the end why operations failed.
+""".
 -spec bench(#{string() => string()}) ->
     {ok, map()}
     | {error, {unconnected | wrong_transport | unmeasured, unicode:chardata()}}.
@@ -220,7 +224,7 @@ paced(#config{scenario = Scenario}) ->
     lists:member(Scenario, ["paced", "unreliable-paced", "paced-bulk", "paced-background"]).
 
 %% The options of the bulk call that runs on every channel next to the
-%% paced workers, or `none' for a scenario without one: paced-bulk leaves
+%% paced workers, or `none` for a scenario without one: paced-bulk leaves
 %% it at the default priority, which the paced calls have too, and
 %% paced-background makes it urgency 7, incremental.
 bulk_options(#config{scenario = "paced-bulk"} = Config, Window) ->
@@ -308,7 +312,7 @@ connect(Count, Transport, Flags, Opts, Channels) ->
 connected(#config{transport = Pinned}, Channels) ->
     connected_transport(Pinned, [trevrpc_channel:transport(Channel) || Channel <- Channels]).
 
-%% The transport of channels on `Kinds', given --transport `Pinned': a
+%% The transport of channels on `Kinds`, given --transport `Pinned`: a
 %% channel on none lost its connection before the run, which run.py retries
 %% as a failed connect, and one on another transport fails the run.
 connected_transport(Pinned, Kinds) ->
@@ -399,15 +403,15 @@ measure(Config, Channels, Transport) ->
     with_bulk(summarize(Config, Window, Transport, Tallies), BulkReceived).
 
 %% Adds to a result the responses the bulk calls received over the whole
-%% run, warmup included, as `bulk_msgs', so that a run whose bulk call never
+%% run, warmup included, as `bulk_msgs`, so that a run whose bulk call never
 %% moved fails in run.py instead of passing for paced.
 with_bulk({ok, Result}, Received) when Received =/= none ->
     {ok, Result#{bulk_msgs => counters:get(Received, 1)}};
 with_bulk(Summary, _Received) ->
     Summary.
 
-%% Keeps one bulk call running on `Channel' until killed, reading its
-%% responses as fast as they arrive and counting them in `Received', and
+%% Keeps one bulk call running on `Channel` until killed, reading its
+%% responses as fast as they arrive and counting them in `Received`, and
 %% opens another whenever one ends.
 bulk(Channel, Options, Received) ->
     Request = #{
@@ -439,7 +443,7 @@ drain(Call, Received) ->
 %% time from the window's start (negative in the warmup), so that a run
 %% whose connection was lost says when, and whether and over what the
 %% channel came back. It only logs: a channel it cannot subscribe to is
-%% left unwatched, and nothing it does fails the run. `Log' writes a line.
+%% left unwatched, and nothing it does fails the run. `Log` writes a line.
 watch(Channels, Start, Log) ->
     Parent = self(),
     {Watcher, Monitor} = spawn_monitor(fun() ->
@@ -487,7 +491,7 @@ watching(Channels, Owner, Start, Log) ->
     end.
 
 %% A ready channel's transport is read when its state is logged, so after a
-%% quick reconnect it may be the next generation's, or `unknown' if the
+%% quick reconnect it may be the next generation's, or `unknown` if the
 %% channel does not answer.
 state_line(Channel, Number, State, Start) ->
     At = (erlang:monotonic_time(nanosecond) - Start) / ?SECOND,
@@ -576,8 +580,8 @@ init(_Config, Payload) ->
 %% Runs the operation back to back until the window ends. An operation counts
 %% when it finishes inside the window, whenever it started; the messages of
 %% one that succeeds count when they moved inside it, whenever it finished.
-%% `Clock' reads the monotonic time in nanoseconds (`now') and sleeps for
-%% milliseconds (`sleep').
+%% `Clock` reads the monotonic time in nanoseconds (`now`) and sleeps for
+%% milliseconds (`sleep`).
 loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally, Clock) ->
     #{now := Now, sleep := Sleep} = Clock,
     Began = Now(),
@@ -625,7 +629,7 @@ loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally, Cloc
             end
     end.
 
-%% Counts the messages that moved at `Moments' inside the window.
+%% Counts the messages that moved at `Moments` inside the window.
 moved(#window{start = Start, 'end' = End} = Window, Moments, Tally) ->
     lists:foldl(
         fun
@@ -646,8 +650,8 @@ slow(#window{slow_ns = Limit}, Latency, #tally{slow = Slow} = Tally) when
 slow(#window{}, _Latency, #tally{} = Tally) ->
     Tally.
 
-%% Counts `Messages' delivered at `At' in its bucket of the timeline, if the
-%% timeline is on and `At' is inside the window.
+%% Counts `Messages` delivered at `At` in its bucket of the timeline, if the
+%% timeline is on and `At` is inside the window.
 timeline(
     #window{start = Start, 'end' = End, bucket_ns = Bucket},
     At,
@@ -796,7 +800,7 @@ operation(
         end
     end.
 
-%% A unary operation: `Unary' called with the request `Request' makes of
+%% A unary operation: `Unary` called with the request `Request` makes of
 %% each payload, whose message comes back.
 unary(Unary, Request, Config, Channel, Window) ->
     Options = options(Config, Window),
@@ -810,8 +814,8 @@ unary(Unary, Request, Config, Channel, Window) ->
         end
     end.
 
-%% A client-streaming operation: a call that `Open' opens sends `messages'
-%% requests that `Request' makes of the payloads, whose messages come back
+%% A client-streaming operation: a call that `Open` opens sends `messages`
+%% requests that `Request` makes of the payloads, whose messages come back
 %% concatenated, with their count.
 client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window) ->
     Options = options(Config, Window),
@@ -841,7 +845,7 @@ echo_request(Message) -> #{message => Message}.
 
 %% The request the validation scenarios send, as bench/README.md has it:
 %% values that keep every rule of StandardBenchRequest and CelBenchRequest,
-%% and the payload in `message', as the Go and Rust clients send it. The
+%% and the payload in `message`, as the Go and Rust clients send it. The
 %% three request types have the same encoding.
 bench_request(Message) ->
     #{
@@ -871,7 +875,7 @@ service(Config) ->
         false -> ?ECHO
     end.
 
-%% Counts an operation that failed with `Reason'.
+%% Counts an operation that failed with `Reason`.
 failed(Reason, #tally{errors = Errors, failures = Failures} = Tally) ->
     Tally#tally{
         errors = Errors + 1,
@@ -896,7 +900,7 @@ failure({ok, _Response}) ->
 failure(Other) ->
     iolist_to_binary(io_lib:format("~0tP", [Other, 6])).
 
-%% A stream of `Received' responses where `Expected' were due.
+%% A stream of `Received` responses where `Expected` were due.
 responses(Received, Expected) ->
     iolist_to_binary(io_lib:format("~b responses, expected ~b", [Received, Expected])).
 
@@ -904,12 +908,12 @@ responses(Received, Expected) ->
 received_count(Received, Sent) ->
     iolist_to_binary(io_lib:format("the server received ~b of ~b requests", [Received, Sent])).
 
-%% Cancels the call unless it already ended, and returns `Result'.
+%% Cancels the call unless it already ended, and returns `Result`.
 finish(Call, Result) ->
     trevrpc_client:cancel(Call),
     Result.
 
-%% Reads responses of `Size' bytes until the call ends, noting when each
+%% Reads responses of `Size` bytes until the call ends, noting when each
 %% arrived.
 receive_all(Call, Size, Received, Moments) ->
     case trevrpc_client:recv(Call) of
@@ -922,7 +926,7 @@ receive_all(Call, Size, Received, Moments) ->
             Other
     end.
 
-%% Sends `Count' requests, each with the payload's next message, noting when
+%% Sends `Count` requests, each with the payload's next message, noting when
 %% each send returned, and returns how many bytes they carried, or the
 %% failed send's error.
 send_payloads(_Call, _Request, Payload, 0, Sent, Moments) ->
@@ -984,7 +988,7 @@ paced(Config, Channel, Payload, #window{'end' = End} = Window) ->
     paced_tally(Window, Schedule, Sent, Echoed, Failed).
 
 %% A paced worker's tally, from when each message was sent and when its
-%% first echo arrived, on top of `Failed', which counts its failed streams.
+%% first echo arrived, on top of `Failed`, which counts its failed streams.
 paced_tally(
     #window{start = Start, 'end' = End} = Window,
     #{base := Base, interval := Interval, total := Total},
@@ -1030,8 +1034,8 @@ paced_tally(
 
 %% Opens streams until every scheduled message was sent: after a failure,
 %% the messages whose time passed while the stream was down are lost, not
-%% sent late. `Sent' and `Echoed' map each message's number to when it was
-%% sent and when its first echo arrived; `Failed' counts the streams that
+%% sent late. `Sent` and `Echoed` map each message's number to when it was
+%% sent and when its first echo arrived; `Failed` counts the streams that
 %% failed inside the window.
 paced_streams(
     _Open, _Options, #{total := Total}, _Window, _Payload, Next, Sent, Echoed, Failed
@@ -1084,7 +1088,7 @@ paced_failed(Open, Options, Schedule, Window, {Reason, Payload, Next}, Sent, Ech
     Resume = max(Next, (erlang:monotonic_time(nanosecond) - Base) div Interval + 1),
     paced_streams(Open, Options, Schedule, Window, Payload, Resume, Sent, Echoed, Counted).
 
-%% Sends the messages from `Next' on, each at its time, reading echoes while
+%% Sends the messages from `Next` on, each at its time, reading echoes while
 %% it waits, then closes the request side and reads the rest.
 paced_stream(Call, #{total := Total}, _Payload, Next, Sent, Echoed) when Next >= Total ->
     case trevrpc_client:close_send(Call) of
@@ -1174,7 +1178,7 @@ echoed(Echo, Sent, Echoed) ->
         _ -> {error, <<"an echo of no message sent">>}
     end.
 
-%% The request message of paced message number `Sequence': the number in
+%% The request message of paced message number `Sequence`: the number in
 %% decimal and a space in place of the start of the payload.
 paced_message(Sequence, Payload) ->
     Prefix = <<(integer_to_binary(Sequence))/binary, " ">>,
@@ -1272,7 +1276,7 @@ summarize(Config, Window, Transport, Tallies) ->
                 end}
     end.
 
-%% The `timeline' field: the workers' buckets added up, one count for each
+%% The `timeline` field: the workers' buckets added up, one count for each
 %% bucket of the window, the last one possibly partial.
 timeline_result(#window{start = Start, 'end' = End, bucket_ns = Bucket} = Window, Tallies) ->
     Buckets = (End - Start + Bucket - 1) div Bucket,
@@ -1293,7 +1297,7 @@ timeline_result(#window{start = Start, 'end' = End, bucket_ns = Bucket} = Window
         msgs => [maps:get(Index, Counts, 0) || Index <- lists:seq(0, Buckets - 1)]
     }.
 
-%% The nearest-rank percentile `P' of the sorted latencies, in microseconds.
+%% The nearest-rank percentile `P` of the sorted latencies, in microseconds.
 percentile_us(Sorted, P) ->
     Rank = max(1, ceil(P * tuple_size(Sorted))),
     element(Rank, Sorted) / 1000.

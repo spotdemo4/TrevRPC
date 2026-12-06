@@ -1,44 +1,44 @@
-%% @doc OpenTelemetry for TrevRPC servers and clients, following the
-%% semantic conventions for RPC with `rpc.system.name' `trevrpc':
-%%
-%% <ul>
-%% <li>{@link attach_metrics/1} records the duration of every call a server
-%%   handles, and the sizes of its request and response bodies.</li>
-%% <li>{@link interceptor/1} traces each call a server's handlers serve in a
-%%   server span.</li>
-%% <li>{@link propagate/2} sends the trace context of a client call to the
-%%   server.</li>
-%% </ul>
-%%
-%% ```
-%% ok = trevrpc_opentelemetry:attach_metrics(),
-%% {ok, Server} = trevrpc_server:start(#{
-%%     %% ...
-%%     telemetry => true,
-%%     %% First, so that its span covers the interceptors after it.
-%%     interceptors => [trevrpc_opentelemetry:interceptor()]
-%% }),
-%%
-%% %% On clients, and in handlers that call other servers:
-%% {ok, Reply, _} = trevrpc_client:unary(Channel, Method, Request,
-%%     trevrpc_opentelemetry:propagate(#{timeout => 5000})).
-%% '''
-%%
-%% Each uses this package's tracer and meter from the global providers, and
-%% the global propagator, unless its options give others. Start the SDKs,
-%% `opentelemetry' and `opentelemetry_experimental', before a server takes
-%% calls and before {@link attach_metrics/1} runs, as an application that
-%% depends on them does: the API caches the tracer and the meter it finds,
-%% and without an SDK they do nothing. The interceptor looks its tracer and
-%% propagator up for each call, so it can be made before then.
-%%
-%% It is a separate package so that TrevRPC itself does not depend on
-%% OpenTelemetry. The metrics use `opentelemetry_api_experimental', as
-%% OpenTelemetry for Erlang has no stable metrics API yet. For server
-%% diagnostics, see the `logger' reports of {@link trevrpc_log}: a handler's
-%% crash is logged from its call's process, whose `logger' metadata carries
-%% the trace and span IDs of its span.
 -module(trevrpc_opentelemetry).
+-moduledoc """
+OpenTelemetry for TrevRPC servers and clients, following the
+semantic conventions for RPC with `rpc.system.name` `trevrpc`:
+
+- `attach_metrics/1` records the duration of every call a server
+  handles, and the sizes of its request and response bodies.
+- `interceptor/1` traces each call a server's handlers serve in a
+  server span.
+- `propagate/2` sends the trace context of a client call to the
+  server.
+
+```erlang
+ok = trevrpc_opentelemetry:attach_metrics(),
+{ok, Server} = trevrpc_server:start(#{
+    %% ...
+    telemetry => true,
+    %% First, so that its span covers the interceptors after it.
+    interceptors => [trevrpc_opentelemetry:interceptor()]
+}),
+
+%% On clients, and in handlers that call other servers:
+{ok, Reply, _} = trevrpc_client:unary(Channel, Method, Request,
+    trevrpc_opentelemetry:propagate(#{timeout => 5000})).
+```
+
+Each uses this package's tracer and meter from the global providers, and
+the global propagator, unless its options give others. Start the SDKs,
+`opentelemetry` and `opentelemetry_experimental`, before a server takes
+calls and before `attach_metrics/1` runs, as an application that
+depends on them does: the API caches the tracer and the meter it finds,
+and without an SDK they do nothing. The interceptor looks its tracer and
+propagator up for each call, so it can be made before then.
+
+It is a separate package so that TrevRPC itself does not depend on
+OpenTelemetry. The metrics use `opentelemetry_api_experimental`, as
+OpenTelemetry for Erlang has no stable metrics API yet. For server
+diagnostics, see the `logger` reports of `m:trevrpc_log`: a handler's
+crash is logged from its call's process, whose `logger` metadata carries
+the trace and span IDs of its span.
+""".
 
 -export([interceptor/0, interceptor/1]).
 -export([attach_metrics/0, attach_metrics/1, detach_metrics/0]).
@@ -50,29 +50,27 @@
 
 -export_type([options/0]).
 
-%% Options of `interceptor/1', `attach_metrics/1' and `propagate/2'. Each
+%% Options of `interceptor/1`, `attach_metrics/1` and `propagate/2`. Each
 %% uses only the options that apply to it:
 %%
-%% <ul>
-%% <li>`tracer', the tracer the interceptor starts spans with, such as one
+%% - `tracer`, the tracer the interceptor starts spans with, such as one
 %%   from a tracer provider other than the global one, instead of this
-%%   package's tracer from the global provider.</li>
-%% <li>`meter', the meter the metrics record with, instead of this
-%%   package's meter from the global provider.</li>
-%% <li>`propagator', the text map propagator that `propagate/2' injects
+%%   package's tracer from the global provider.
+%% - `meter`, the meter the metrics record with, instead of this
+%%   package's meter from the global provider.
+%% - `propagator`, the text map propagator that `propagate/2` injects
 %%   trace context into request metadata with and the interceptor extracts
 %%   it with, instead of the global injector and extractor, which the SDK
-%%   sets from its `text_map_propagators' (trace context and baggage by
-%%   default).</li>
-%% <li>`trust_remote': whether the interceptor continues the trace a client
-%%   propagated, `false' by default. With `true', each server span is a
+%%   sets from its `text_map_propagators` (trace context and baggage by
+%%   default).
+%% - `trust_remote`: whether the interceptor continues the trace a client
+%%   propagated, `false` by default. With `true`, each server span is a
 %%   child of the client's span, and the handler's context carries the
-%%   client's baggage. With `false', as suits a public API, a server span
+%%   client's baggage. With `false`, as suits a public API, a server span
 %%   links to the client's span instead, keeping the parent it was started
 %%   in, the span of an earlier interceptor if there is one and a new trace
 %%   otherwise, and the client's baggage is dropped, so clients cannot
-%%   choose the trace a server records its work in, or its sampling.</li>
-%% </ul>
+%%   choose the trace a server records its work in, or its sampling.
 -type options() :: #{
     tracer => opentelemetry:tracer(),
     meter => opentelemetry_experimental:meter(),
@@ -118,35 +116,36 @@
 
 %%% Traces
 
-%% @equiv interceptor(#{})
+-doc #{equiv => interceptor(#{})}.
 -spec interceptor() -> trevrpc_server:interceptor().
 interceptor() ->
     interceptor(#{}).
 
-%% @doc An interceptor (see {@link trevrpc_server:interceptor()}) that
-%% traces each call a handler serves in a server span, which is the current
-%% span of the call's process, so that the spans the handler starts, and the
-%% calls it makes with {@link propagate/2}, belong to it.
-%%
-%% The span is named after the method, `package.Service/Method', and has
-%% the attributes `rpc.system.name' (`trevrpc'), `rpc.method',
-%% `network.transport' and `trevrpc.transport' (see {@link
-%% network_transport/1}) and, when the transport knows the client's address,
-%% `client.address' and `client.port'. When the call ends it gets `rpc.response.status_code',
-%% and an error status and `error.type' when the code means the server
-%% failed (see {@link server_error/1}); the status's message is recorded on
-%% the span as an `exception' event then, so the trace says why the call
-%% failed even when the caller was only told "internal server error". The
-%% span's status description is the status code, which is all the caller
-%% learns. A streaming call ends when its response stream does.
-%%
-%% A client's trace context is extracted from the request metadata, and
-%% only continued with `trust_remote' (see {@link options()}).
-%%
-%% Install it first in the server's `interceptors', so that its span covers
-%% the interceptors after it. Calls the server rejects before handlers run,
-%% such as those the authorizer denies, have no span; the metrics record
-%% them.
+-doc """
+An interceptor (see `t:trevrpc_server:interceptor/0`) that
+traces each call a handler serves in a server span, which is the current
+span of the call's process, so that the spans the handler starts, and the
+calls it makes with `propagate/2`, belong to it.
+
+The span is named after the method, `package.Service/Method`, and has
+the attributes `rpc.system.name` (`trevrpc`), `rpc.method`,
+`network.transport` and `trevrpc.transport` (see `network_transport/1`) and, when the transport knows the client's address,
+`client.address` and `client.port`. When the call ends it gets `rpc.response.status_code`,
+and an error status and `error.type` when the code means the server
+failed (see `server_error/1`); the status's message is recorded on
+the span as an `exception` event then, so the trace says why the call
+failed even when the caller was only told "internal server error". The
+span's status description is the status code, which is all the caller
+learns. A streaming call ends when its response stream does.
+
+A client's trace context is extracted from the request metadata, and
+only continued with `trust_remote` (see `t:options/0`).
+
+Install it first in the server's `interceptors`, so that its span covers
+the interceptors after it. Calls the server rejects before handlers run,
+such as those the authorizer denies, have no span; the metrics record
+them.
+""".
 -spec interceptor(options()) -> trevrpc_server:interceptor().
 interceptor(Options) when is_map(Options) ->
     Tracer = option(tracer, Options, undefined, fun is_module_term/1),
@@ -257,36 +256,35 @@ finish(Span, #{status := Status}) ->
 
 %%% Metrics
 
-%% @equiv attach_metrics(#{})
+-doc #{equiv => attach_metrics(#{})}.
 -spec attach_metrics() -> ok | {error, already_exists}.
 attach_metrics() ->
     attach_metrics(#{}).
 
-%% @doc Records, for every call a server started with `telemetry => true'
-%% handles, including the calls it rejects before a handler runs:
-%%
-%% <ul>
-%% <li>`rpc.server.call.duration', the duration of the call in
-%%   seconds;</li>
-%% <li>`rpc.server.request.size' and `rpc.server.response.size', the sizes
-%%   in bytes of the request and response bodies the `[trevrpc, server,
-%%   call, stop]' event reports (see {@link trevrpc_telemetry}), under the
-%%   names earlier versions of the semantic conventions gave them.</li>
-%% </ul>
-%%
-%% Each measurement has the attributes `rpc.system.name' (`trevrpc'),
-%% `rpc.method' (`package.Service/Method', or `_OTHER' for a method the
-%% server does not register, so clients cannot add attribute values) and
-%% `rpc.response.status_code' (such as `NOT_FOUND'), `network.transport' and
-%% `trevrpc.transport' (see {@link network_transport/1}), and `error.type',
-%% the status code, when the code means the server failed (see {@link
-%% server_error/1}).
-%%
-%% It attaches a `telemetry' handler, which records the calls of every
-%% server in the node, and creates the instruments with the `meter' option,
-%% or this package's meter from the global provider, so run it once the
-%% metrics SDK has started. It fails with `already_exists' when the metrics are
-%% attached already; see {@link detach_metrics/0}.
+-doc """
+Records, for every call a server started with `telemetry => true`
+handles, including the calls it rejects before a handler runs:
+
+- `rpc.server.call.duration`, the duration of the call in
+  seconds;
+- `rpc.server.request.size` and `rpc.server.response.size`, the sizes
+  in bytes of the request and response bodies the `[trevrpc, server,
+  call, stop]` event reports (see `m:trevrpc_telemetry`), under the
+  names earlier versions of the semantic conventions gave them.
+
+Each measurement has the attributes `rpc.system.name` (`trevrpc`),
+`rpc.method` (`package.Service/Method`, or `_OTHER` for a method the
+server does not register, so clients cannot add attribute values) and
+`rpc.response.status_code` (such as `NOT_FOUND`), `network.transport` and
+`trevrpc.transport` (see `network_transport/1`), and `error.type`,
+the status code, when the code means the server failed (see `server_error/1`).
+
+It attaches a `telemetry` handler, which records the calls of every
+server in the node, and creates the instruments with the `meter` option,
+or this package's meter from the global provider, so run it once the
+metrics SDK has started. It fails with `already_exists` when the metrics are
+attached already; see `detach_metrics/0`.
+""".
 -spec attach_metrics(options()) -> ok | {error, already_exists}.
 attach_metrics(Options) when is_map(Options) ->
     Meter =
@@ -323,12 +321,13 @@ histogram(Meter, Name, Description, Unit, Buckets) ->
     }),
     ok.
 
-%% @doc Stops recording the metrics that {@link attach_metrics/1} records.
+-doc "Stops recording the metrics that `attach_metrics/1` records.".
 -spec detach_metrics() -> ok | {error, not_found}.
 detach_metrics() ->
     telemetry:detach(?HANDLER).
 
-%% @private Records a call's measurements.
+%% Records a call's measurements.
+-doc false.
 -spec handle_stop(telemetry:event_name(), map(), map(), opentelemetry_experimental:meter()) -> ok.
 handle_stop(_Event, Measurements, Meta, Meter) ->
     #{
@@ -368,21 +367,22 @@ metric_attributes(#{status := Status, transport := Transport} = Meta) ->
 
 %%% Propagation
 
-%% @equiv propagate(CallOptions, #{})
+-doc #{equiv => propagate(CallOptions, #{})}.
 -spec propagate(trevrpc_client:options()) -> trevrpc_client:options().
 propagate(CallOptions) ->
     propagate(CallOptions, #{}).
 
-%% @doc Adds the trace context of the current context, and its baggage, to
-%% the `metadata' of a client call's options, with the `propagator' of
-%% `Options', or the global injector:
-%%
-%% ```
-%% trevrpc_client:unary(Channel, Method, Request, trevrpc_opentelemetry:propagate(#{}))
-%% '''
-%%
-%% A server whose interceptor trusts it (see `trust_remote' in {@link
-%% options()}) continues the trace.
+-doc """
+Adds the trace context of the current context, and its baggage, to
+the `metadata` of a client call's options, with the `propagator` of
+`Options`, or the global injector:
+
+```erlang
+trevrpc_client:unary(Channel, Method, Request, trevrpc_opentelemetry:propagate(#{}))
+```
+
+A server whose interceptor trusts it (see `trust_remote` in `t:options/0`) continues the trace.
+""".
 -spec propagate(trevrpc_client:options(), options()) -> trevrpc_client:options().
 propagate(CallOptions, Options) when is_map(CallOptions), is_map(Options) ->
     Injector =
@@ -397,16 +397,20 @@ propagate(CallOptions, Options) when is_map(CallOptions), is_map(Options) ->
 
 %%% Status codes
 
-%% @doc The `rpc.response.status_code' value of a code, named as gRPC
-%% names its codes, such as `NOT_FOUND'.
+-doc """
+The `rpc.response.status_code` value of a code, named as gRPC
+names its codes, such as `NOT_FOUND`.
+""".
 -spec status_code(trevrpc_status:code()) -> binary().
 status_code(Code) ->
     list_to_binary(string:uppercase(atom_to_list(Code))).
 
-%% @doc Whether a code means the server failed, rather than the client or
-%% the call: a server span with one has an error status, and its
-%% measurements an `error.type', as the semantic conventions for gRPC
-%% servers specify for the same codes.
+-doc """
+Whether a code means the server failed, rather than the client or
+the call: a server span with one has an error status, and its
+measurements an `error.type`, as the semantic conventions for gRPC
+servers specify for the same codes.
+""".
 -spec server_error(trevrpc_status:code()) -> boolean().
 server_error(unknown) -> true;
 server_error(deadline_exceeded) -> true;
@@ -418,11 +422,12 @@ server_error(_) -> false.
 
 %%% Transports
 
-%% @doc The `network.transport' value of a transport (see {@link
-%% trevrpc:transport()}): `<<"quic">>' for those that travel over QUIC,
-%% `quic', `http3' and `webtransport', and `<<"tcp">>' for the TCP
-%% fallbacks, `qmux', `http2' and `websocket'. Spans and measurements have
-%% the TrevRPC transport's own name too, as `trevrpc.transport'.
+-doc """
+The `network.transport` value of a transport (see `t:trevrpc:transport/0`): `<<"quic">>` for those that travel over QUIC,
+`quic`, `http3` and `webtransport`, and `<<"tcp">>` for the TCP
+fallbacks, `qmux`, `http2` and `websocket`. Spans and measurements have
+the TrevRPC transport's own name too, as `trevrpc.transport`.
+""".
 -spec network_transport(trevrpc:transport()) -> binary().
 network_transport(quic) -> <<"quic">>;
 network_transport(http3) -> <<"quic">>;

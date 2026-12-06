@@ -1,24 +1,26 @@
-%% @doc Admission of browser sessions and HTTP requests: which QMux over
-%% WebSocket upgrades (and WebTransport sessions) a server accepts, with
-%% `webtransport_admission', and which HTTP/3 and HTTP/2 calls, with
-%% `http_admission'.
-%%
-%% An admission is a fun that gets the request and returns whether to
-%% accept it. The `Origin' check is the defence against cross-site
-%% WebSocket hijacking, so configure one before serving browsers:
-%%
-%% ```
-%% trevrpc_server:start_link(#{
-%%     ...,
-%%     webtransport => true,
-%%     webtransport_admission => trevrpc_admission:same_origin([<<"https://app.example.com">>])
-%% }).
-%% '''
-%%
-%% Without one, {@link no_origin/1} admits only sessions without an
-%% `Origin', which browsers always send. HTTP calls are all admitted
-%% without one.
 -module(trevrpc_admission).
+-moduledoc """
+Admission of browser sessions and HTTP requests: which QMux over
+WebSocket upgrades (and WebTransport sessions) a server accepts, with
+`webtransport_admission`, and which HTTP/3 and HTTP/2 calls, with
+`http_admission`.
+
+An admission is a fun that gets the request and returns whether to
+accept it. The `Origin` check is the defence against cross-site
+WebSocket hijacking, so configure one before serving browsers:
+
+```erlang
+trevrpc_server:start_link(#{
+    ...,
+    webtransport => true,
+    webtransport_admission => trevrpc_admission:same_origin([<<"https://app.example.com">>])
+}).
+```
+
+Without one, `no_origin/1` admits only sessions without an
+`Origin`, which browsers always send. HTTP calls are all admitted
+without one.
+""".
 
 -export([no_origin/1, same_origin/1, admit/2, normalize_origin/1]).
 
@@ -27,18 +29,17 @@
 -define(DEFAULT_PORTS, #{<<"https">> => 443, <<"wss">> => 443, <<"http">> => 80, <<"ws">> => 80}).
 
 %% A request for a session or a call:
-%% <ul>
-%%   <li>`method': `<<"GET">>' for a WebSocket upgrade, `<<"POST">>' for an
-%%       HTTP call.</li>
-%%   <li>`protocol': the HTTP version, such as `<<"HTTP/1.1">>',
-%%       `<<"HTTP/2.0">>' or `<<"HTTP/3.0">>'.</li>
-%%   <li>`path', `authority' (the `Host', or `:authority'), and `origin'
-%%       when the request has one.</li>
-%%   <li>`secure': whether the request came over TLS.</li>
-%%   <li>`headers': every request header, names in lower case, without
-%%       pseudo-headers.</li>
-%%   <li>`peer': the client's address and port, when known.</li>
-%% </ul>
+%%
+%% - `method`: `<<"GET">>` for a WebSocket upgrade, `<<"POST">>` for an
+%%   HTTP call.
+%% - `protocol`: the HTTP version, such as `<<"HTTP/1.1">>`,
+%%   `<<"HTTP/2.0">>` or `<<"HTTP/3.0">>`.
+%% - `path`, `authority` (the `Host`, or `:authority`), and `origin`
+%%   when the request has one.
+%% - `secure`: whether the request came over TLS.
+%% - `headers`: every request header, names in lower case, without
+%%   pseudo-headers.
+%% - `peer`: the client's address and port, when known.
 -type request() :: #{
     method := binary(),
     protocol := binary(),
@@ -52,16 +53,18 @@
 
 -type admission() :: fun((request()) -> boolean()).
 
-%% @doc Admits requests without an `Origin': clients other than browsers.
+-doc "Admits requests without an `Origin`: clients other than browsers.".
 -spec no_origin(request()) -> boolean().
 no_origin(Request) ->
     not is_map_key(origin, Request).
 
-%% @doc Admits requests without an `Origin', pages from the server's own
-%% origin (the request's scheme and authority), and pages from `Allowed'.
-%% Origins compare as browsers serialize them: scheme and host in any case,
-%% and a default port the same as none. `null' is never admitted. Raises
-%% `badarg' for an entry of `Allowed' that is not an origin.
+-doc """
+Admits requests without an `Origin`, pages from the server's own
+origin (the request's scheme and authority), and pages from `Allowed`.
+Origins compare as browsers serialize them: scheme and host in any case,
+and a default port the same as none. `null` is never admitted. Raises
+`badarg` for an entry of `Allowed` that is not an origin.
+""".
 -spec same_origin([binary() | string()]) -> admission().
 same_origin(Allowed) ->
     Origins = maps:from_keys(
@@ -92,8 +95,10 @@ same_origin(#{origin := Origin} = Request, Allowed) ->
 same_origin(_Request, _Allowed) ->
     true.
 
-%% @doc Runs `Admission' on `Request'. An admission that raises refuses
-%% the request, and the error is returned to be reported.
+-doc """
+Runs `Admission` on `Request`. An admission that raises refuses
+the request, and the error is returned to be reported.
+""".
 -spec admit(admission(), request()) -> boolean() | {error, map()}.
 admit(Admission, Request) ->
     try Admission(Request) of
@@ -106,9 +111,11 @@ admit(Admission, Request) ->
         Class:Reason:Stack -> {error, trevrpc_log:exception(Class, Reason, Stack)}
     end.
 
-%% @doc An origin (`scheme://host[:port]') with its scheme and host in lower
-%% case and its port omitted when it is the scheme's default, or `error' for
-%% anything else, such as the opaque origin `null'.
+-doc """
+An origin (`scheme://host[:port]`) with its scheme and host in lower
+case and its port omitted when it is the scheme's default, or `error` for
+anything else, such as the opaque origin `null`.
+""".
 -spec normalize_origin(binary()) -> {ok, binary()} | error.
 normalize_origin(Origin) ->
     case binary:split(Origin, <<"://">>) of

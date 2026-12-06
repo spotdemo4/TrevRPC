@@ -1,12 +1,14 @@
-%% @doc The HTTP fallback of the interop server: the files of `--web-root',
-%% such as the browser interop page, as Go's `http.FileServer' and Rust's
-%% `ServeDir' serve them for the other servers (see interop/README.md).
-%%
-%% `GET' and `HEAD' requests get the file at their path, `index.html' for a
-%% directory, with a content type from its extension: a module script must
-%% arrive as JavaScript. A path that leaves the root, or names no file,
-%% gets `404', and other methods `405'.
 -module(trevrpc_interop_web).
+-moduledoc """
+The HTTP fallback of the interop server: the files of `--web-root`,
+such as the browser interop page, as Go's `http.FileServer` and Rust's
+`ServeDir` serve them for the other servers (see interop/README.md).
+
+`GET` and `HEAD` requests get the file at their path, `index.html` for a
+directory, with a content type from its extension: a module script must
+arrive as JavaScript. A path that leaves the root, or names no file,
+gets `404`, and other methods `405`.
+""".
 
 -export([handler/1]).
 
@@ -14,7 +16,7 @@
 -export([file_path/2]).
 -endif.
 
-%% @doc The fallback handler serving the files under `Root'.
+-doc "The fallback handler serving the files under `Root`.".
 -spec handler(file:filename_all()) -> trevrpc_http_request:handler().
 handler(Root) ->
     fun(Req) -> serve(Root, Req) end.

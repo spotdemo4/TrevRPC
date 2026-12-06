@@ -1,58 +1,58 @@
-%% @doc A QMux session (draft-ietf-quic-qmux-02): QUIC's streams, flow
-%% control, stream limits and datagrams, carried in records over a reliable
-%% byte stream, such as TLS over TCP. Applications built on QUIC streams can
-%% use it as a fallback for networks that block UDP.
-%%
-%% A session runs over a `qmux_transport' (`qmux_ssl', `qmux_tcp', or one
-%% of the application's own) and frames its records with a `qmux_framing':
-%% Size-prefixed by default, or one record per message, as QMux over
-%% WebSocket does (draft-lcurley-qmux-websocket-00).
-%%
-%% Its API and the events it sends its owner mirror erlang_quic's, so an
-%% application drives native QUIC and QMux the same way. Events go to the
-%% owner as `{qmux, Session, Event}':
-%%
-%% <ul>
-%%   <li>`{connected, #{send_queue => Queue}}': the peer's transport
-%%       parameters arrived; `Queue' is the session's send queue, as
-%%       {@link start/4} returns it.</li>
-%%   <li>`{stream_opened, Id}': the peer opened a stream, bidirectional or
-%%       unidirectional (`Id band 2 =/= 0').</li>
-%%   <li>`{stream_data, Id, Bin, Fin}', `{stream_reset, Id, Code}',
-%%       `{stop_sending, Id, Code}'.</li>
-%%   <li>`{streams_available, bidi | uni}': an {@link open_stream/1} or
-%%       {@link open_unidirectional_stream/1} refused for lack of stream
-%%       credit would now succeed.</li>
-%%   <li>`{datagram, Bin}': a DATAGRAM frame arrived (RFC 9221).</li>
-%%   <li>`send_ready': the send queue drained, after
-%%       {@link notify_send_ready/1}.</li>
-%%   <li>`{closed, Reason}': the session ended.</li>
-%% </ul>
-%%
-%% The session never blocks on a write: a writer process of its own writes
-%% the records to the socket, so the session reads on while a write waits
-%% for the peer to read. Two sessions that both send more than the
-%% sockets' buffers hold, each blocked in a write the other no longer read,
-%% would otherwise deadlock. At most ?WRITE_WINDOW bytes wait in the
-%% writer; the rest stays in the streams until it wrote them.
-%%
-%% A stream earns the peer receive credit as erlang_quic's do: in `auto'
-%% flow control (the default) as its data is delivered to the owner, while
-%% the owner's mailbox holds no more than `max_owner_queue' messages; in
-%% `manual' flow control only for the bytes returned with {@link consume/3},
-%% so an owner that stops reading stops the peer after one window. Data,
-%% and a FIN, go out in order: a FIN travels with a stream's last data, so
-%% a reset's final size, the bytes actually sent, always agrees with what
-%% the peer saw. Streams send by the priority {@link set_stream_priority/4}
-%% gives them (see `qmux_sched'), taking turns by default.
-%%
-%% Datagrams go each way only to an end that advertised
-%% max_datagram_frame_size (RFC 9221 Section 3): a session sends them once
-%% the peer did, and accepts them if it did itself. As over QUIC, one may be
-%% dropped: when too many wait to be sent, or when the
-%% owner's mailbox holds more than `max_owner_queue' messages as it
-%% arrives. Unlike over QUIC, one that is sent arrives, in order.
 -module(qmux).
+-moduledoc """
+A QMux session (draft-ietf-quic-qmux-02): QUIC's streams, flow
+control, stream limits and datagrams, carried in records over a reliable
+byte stream, such as TLS over TCP. Applications built on QUIC streams can
+use it as a fallback for networks that block UDP.
+
+A session runs over a `qmux_transport` (`qmux_ssl`, `qmux_tcp`, or one
+of the application's own) and frames its records with a `qmux_framing`:
+Size-prefixed by default, or one record per message, as QMux over
+WebSocket does (draft-lcurley-qmux-websocket-00).
+
+Its API and the events it sends its owner mirror erlang_quic's, so an
+application drives native QUIC and QMux the same way. Events go to the
+owner as `{qmux, Session, Event}`:
+
+- `{connected, #{send_queue => Queue}}`: the peer's transport
+  parameters arrived; `Queue` is the session's send queue, as
+  `start/4` returns it.
+- `{stream_opened, Id}`: the peer opened a stream, bidirectional or
+  unidirectional (`Id band 2 =/= 0`).
+- `{stream_data, Id, Bin, Fin}`, `{stream_reset, Id, Code}`,
+  `{stop_sending, Id, Code}`.
+- `{streams_available, bidi | uni}`: an `open_stream/1` or
+  `open_unidirectional_stream/1` refused for lack of stream
+  credit would now succeed.
+- `{datagram, Bin}`: a DATAGRAM frame arrived (RFC 9221).
+- `send_ready`: the send queue drained, after
+  `notify_send_ready/1`.
+- `{closed, Reason}`: the session ended.
+
+The session never blocks on a write: a writer process of its own writes
+the records to the socket, so the session reads on while a write waits
+for the peer to read. Two sessions that both send more than the
+sockets' buffers hold, each blocked in a write the other no longer read,
+would otherwise deadlock. At most ?WRITE_WINDOW bytes wait in the
+writer; the rest stays in the streams until it wrote them.
+
+A stream earns the peer receive credit as erlang_quic's do: in `auto`
+flow control (the default) as its data is delivered to the owner, while
+the owner's mailbox holds no more than `max_owner_queue` messages; in
+`manual` flow control only for the bytes returned with `consume/3`,
+so an owner that stops reading stops the peer after one window. Data,
+and a FIN, go out in order: a FIN travels with a stream's last data, so
+a reset's final size, the bytes actually sent, always agrees with what
+the peer saw. Streams send by the priority `set_stream_priority/4`
+gives them (see `qmux_sched`), taking turns by default.
+
+Datagrams go each way only to an end that advertised
+max_datagram_frame_size (RFC 9221 Section 3): a session sends them once
+the peer did, and accepts them if it did itself. As over QUIC, one may be
+dropped: when too many wait to be sent, or when the
+owner's mailbox holds more than `max_owner_queue` messages as it
+arrives. Unlike over QUIC, one that is sent arrives, in order.
+""".
 
 -behaviour(gen_server).
 
@@ -81,28 +81,27 @@
 -export_type([options/0, send_queue/0, flow_control/0]).
 
 %% Session options:
-%% <ul>
-%%   <li>`parameters': the transport parameters to advertise.</li>
-%%   <li>`keep_alive': milliseconds without sending after which a QX_PING
-%%       goes out, at most half the idle timeout, or `infinity' (the
-%%       default).</li>
-%%   <li>`send_queue_limit': the buffered bytes past which send_data/5 is
-%%       refused with `send_queue_full' (default 1 MiB).</li>
-%%   <li>`handshake_timeout': milliseconds for the peer's
-%%       QX_TRANSPORT_PARAMETERS to arrive (default 10 s).</li>
-%%   <li>`send_timeout': milliseconds a write to a peer that stopped reading
-%%       may block before the connection is lost (default 30 s).</li>
-%%   <li>`framing': the `qmux_framing' module that carries records
-%%       (default `qmux_stream_framing', Size-prefixed records).</li>
-%%   <li>`received': bytes already read from the socket, which come before
-%%       what it delivers (default none).</li>
-%%   <li>`stream_flow_control': how new streams earn the peer credit,
-%%       `auto' (the default) or `manual'; see
-%%       {@link set_stream_flow_control/3}.</li>
-%%   <li>`max_owner_queue': the owner's mailbox length past which `auto'
-%%       streams hold their credit back and datagrams are dropped, or
-%%       `infinity' (default 1000).</li>
-%% </ul>
+%%
+%% - `parameters`: the transport parameters to advertise.
+%% - `keep_alive`: milliseconds without sending after which a QX_PING
+%%   goes out, at most half the idle timeout, or `infinity` (the
+%%   default).
+%% - `send_queue_limit`: the buffered bytes past which send_data/5 is
+%%   refused with `send_queue_full` (default 1 MiB).
+%% - `handshake_timeout`: milliseconds for the peer's
+%%   QX_TRANSPORT_PARAMETERS to arrive (default 10 s).
+%% - `send_timeout`: milliseconds a write to a peer that stopped reading
+%%   may block before the connection is lost (default 30 s).
+%% - `framing`: the `qmux_framing` module that carries records
+%%   (default `qmux_stream_framing`, Size-prefixed records).
+%% - `received`: bytes already read from the socket, which come before
+%%   what it delivers (default none).
+%% - `stream_flow_control`: how new streams earn the peer credit,
+%%   `auto` (the default) or `manual`; see
+%%   `set_stream_flow_control/3`.
+%% - `max_owner_queue`: the owner's mailbox length past which `auto`
+%%   streams hold their credit back and datagrams are dropped, or
+%%   `infinity` (default 1000).
 -type options() :: #{
     parameters := qmux_frame:parameters(),
     keep_alive => pos_integer() | infinity,
@@ -224,7 +223,7 @@
     send_timeout :: pos_integer(),
     last_received :: integer(),
     last_sent :: integer(),
-    %% A `flush' message is on its way to this process.
+    %% A `flush` message is on its way to this process.
     flush_pending = false :: boolean(),
     closing = false :: boolean()
 }).
@@ -243,11 +242,13 @@
 
 %%% API
 
-%% @doc Starts a session over `Socket', a connection of `Transport' (see
-%% `qmux_transport') that is not in active mode, owned by `Owner', and
-%% returns it with the send queue its writers pass to {@link send_data/5}.
-%% The caller must be the socket's controlling process; the session takes
-%% it over.
+-doc """
+Starts a session over `Socket`, a connection of `Transport` (see
+`qmux_transport`) that is not in active mode, owned by `Owner`, and
+returns it with the send queue its writers pass to `send_data/5`.
+The caller must be the socket's controlling process; the session takes
+it over.
+""".
 -spec start(qmux_transport:t(), client | server, pid(), options()) ->
     {ok, pid(), send_queue()} | {error, term()}.
 start({Transport, Socket}, Role, Owner, Opts) ->
@@ -268,11 +269,13 @@ start({Transport, Socket}, Role, Owner, Opts) ->
             Error
     end.
 
-%% @doc Writes data to a stream, finishing it with `Fin', without waiting
-%% for the session. Refused with `send_queue_full' while the session's send
-%% queue is over its limit, and with `closed' once the session ended. Data
-%% written to a stream that is already reset or finished, or that only the
-%% peer sends on, is dropped, as the peer would never read it.
+-doc """
+Writes data to a stream, finishing it with `Fin`, without waiting
+for the session. Refused with `send_queue_full` while the session's send
+queue is over its limit, and with `closed` once the session ended. Data
+written to a stream that is already reset or finished, or that only the
+peer sends on, is dropped, as the peer would never read it.
+""".
 -spec send_data(pid(), send_queue(), non_neg_integer(), iodata(), boolean()) ->
     ok | {error, send_queue_full | closed}.
 send_data(Session, {Ref, Limit}, Id, Data, Fin) ->
@@ -304,106 +307,128 @@ reserve(Ref, Limit, Size) ->
             full
     end.
 
-%% @doc The bytes written to the session and not sent yet.
+-doc "The bytes written to the session and not sent yet.".
 -spec queued(send_queue()) -> non_neg_integer().
 queued({Ref, _}) ->
     atomics:get(Ref, ?QUEUED).
 
-%% @doc Writes data to a stream without waiting, whatever the send queue
-%% holds.
+-doc """
+Writes data to a stream without waiting, whatever the send queue
+holds.
+""".
 -spec send_data_async(pid(), send_queue(), non_neg_integer(), iodata(), boolean()) -> ok.
 send_data_async(Session, {Ref, _}, Id, Data, Fin) ->
     Bin = iolist_to_binary(Data),
     atomics:add(Ref, ?QUEUED, byte_size(Bin)),
     gen_server:cast(Session, {send, Id, Bin, Fin}).
 
-%% @doc Chooses how a stream earns the peer receive credit. `auto' grants
-%% it as data is delivered to the owner, while the owner's mailbox holds no
-%% more than `max_owner_queue' messages; `manual' only for the bytes the
-%% owner returns with {@link consume/3}. Bytes delivered before a switch to
-%% `auto' are consumed at once.
+-doc """
+Chooses how a stream earns the peer receive credit. `auto` grants
+it as data is delivered to the owner, while the owner's mailbox holds no
+more than `max_owner_queue` messages; `manual` only for the bytes the
+owner returns with `consume/3`. Bytes delivered before a switch to
+`auto` are consumed at once.
+""".
 -spec set_stream_flow_control(pid(), non_neg_integer(), flow_control()) ->
     ok | {error, unknown_stream | closed}.
 set_stream_flow_control(Session, Id, Mode) when Mode =:= auto; Mode =:= manual ->
     call(Session, {flow_control, Id, Mode =:= auto}).
 
-%% @doc Returns receive credit for `Bytes' of a `manual' stream the owner
-%% processed; a no-op on an `auto' stream.
+-doc """
+Returns receive credit for `Bytes` of a `manual` stream the owner
+processed; a no-op on an `auto` stream.
+""".
 -spec consume(pid(), non_neg_integer(), non_neg_integer()) -> ok | {error, term()}.
 consume(Session, Id, Bytes) ->
     call(Session, {consume, Id, Bytes}).
 
-%% @doc Resets the sending side of a stream.
+-doc "Resets the sending side of a stream.".
 -spec reset_stream(pid(), non_neg_integer(), non_neg_integer()) -> ok | {error, term()}.
 reset_stream(Session, Id, Code) ->
     call(Session, {reset_stream, Id, Code}).
 
-%% @doc Stops reading a stream: its data is consumed as it arrives, and the
-%% peer is asked to stop sending.
+-doc """
+Stops reading a stream: its data is consumed as it arrives, and the
+peer is asked to stop sending.
+""".
 -spec stop_sending(pid(), non_neg_integer(), non_neg_integer()) -> ok | {error, term()}.
 stop_sending(Session, Id, Code) ->
     call(Session, {stop_sending, Id, Code}).
 
-%% @doc Opens a bidirectional stream. Refused with `stream_limit' without
-%% stream credit; `{streams_available, bidi}' follows once there is some.
+-doc """
+Opens a bidirectional stream. Refused with `stream_limit` without
+stream credit; `{streams_available, bidi}` follows once there is some.
+""".
 -spec open_stream(pid()) -> {ok, non_neg_integer()} | {error, term()}.
 open_stream(Session) ->
     call(Session, {open_stream, bidi}).
 
-%% @doc Opens a unidirectional stream, which only this end sends on.
-%% Refused with `stream_limit' without stream credit;
-%% `{streams_available, uni}' follows once there is some.
+-doc """
+Opens a unidirectional stream, which only this end sends on.
+Refused with `stream_limit` without stream credit;
+`{streams_available, uni}` follows once there is some.
+""".
 -spec open_unidirectional_stream(pid()) -> {ok, non_neg_integer()} | {error, term()}.
 open_unidirectional_stream(Session) ->
     call(Session, {open_stream, uni}).
 
-%% @doc Sets the priority of a stream's sending side, with the meaning of
-%% RFC 9218's urgency and incremental parameters, for the data not sent
-%% yet. Urgency runs from 0, most urgent, to 7, least urgent (larger values
-%% count as 7), and a more urgent stream always sends first. At one urgency,
-%% streams that are not incremental send one at a time, in the order they
-%% were given their priority, ahead of the incremental streams, which take
-%% turns. A stream starts at urgency 3, incremental, as in quic-go.
-%%
-%% Unlike erlang_quic's, it does not wait for the session: the session
-%% takes it in order with the writes that follow it. A stream that is gone
-%% keeps none.
+-doc """
+Sets the priority of a stream's sending side, with the meaning of
+RFC 9218's urgency and incremental parameters, for the data not sent
+yet. Urgency runs from 0, most urgent, to 7, least urgent (larger values
+count as 7), and a more urgent stream always sends first. At one urgency,
+streams that are not incremental send one at a time, in the order they
+were given their priority, ahead of the incremental streams, which take
+turns. A stream starts at urgency 3, incremental, as in quic-go.
+
+Unlike erlang_quic's, it does not wait for the session: the session
+takes it in order with the writes that follow it. A stream that is gone
+keeps none.
+""".
 -spec set_stream_priority(pid(), non_neg_integer(), non_neg_integer(), boolean()) -> ok.
 set_stream_priority(Session, Id, Urgency, Incremental) when
     is_integer(Urgency), Urgency >= 0, is_boolean(Incremental)
 ->
     gen_server:cast(Session, {priority, Id, min(Urgency, 7), Incremental}).
 
-%% @doc The priority of a stream, as {@link set_stream_priority/4} last set
-%% it.
+-doc """
+The priority of a stream, as `set_stream_priority/4` last set
+it.
+""".
 -spec get_stream_priority(pid(), non_neg_integer()) ->
     {ok, {0..7, boolean()}} | {error, unknown_stream | closed}.
 get_stream_priority(Session, Id) ->
     call(Session, {priority, Id}).
 
-%% @doc Sends `Data' in a DATAGRAM frame (RFC 9221). Refused with
-%% `datagrams_not_supported' unless the peer advertised
-%% max_datagram_frame_size, and with `datagram_too_large' when it does not
-%% fit in one (see {@link datagram_max_size/1}). Like a datagram over
-%% QUIC, it may be dropped when too many wait to be sent.
+-doc """
+Sends `Data` in a DATAGRAM frame (RFC 9221). Refused with
+`datagrams_not_supported` unless the peer advertised
+max_datagram_frame_size, and with `datagram_too_large` when it does not
+fit in one (see `datagram_max_size/1`). Like a datagram over
+QUIC, it may be dropped when too many wait to be sent.
+""".
 -spec send_datagram(pid(), iodata()) ->
     ok | {error, datagrams_not_supported | datagram_too_large | not_connected | closed}.
 send_datagram(Session, Data) ->
     call(Session, {send_datagram, iolist_to_binary(Data)}).
 
-%% @doc The largest payload {@link send_datagram/2} accepts, or 0 when the
-%% peer accepts no datagrams.
+-doc """
+The largest payload `send_datagram/2` accepts, or 0 when the
+peer accepts no datagrams.
+""".
 -spec datagram_max_size(pid()) -> non_neg_integer() | {error, closed}.
 datagram_max_size(Session) ->
     call(Session, datagram_max_size).
 
-%% @doc Asks for `send_ready' once the send queue is under half its limit
-%% (at once if it already is).
+-doc """
+Asks for `send_ready` once the send queue is under half its limit
+(at once if it already is).
+""".
 -spec notify_send_ready(pid()) -> ok.
 notify_send_ready(Session) ->
     gen_server:cast(Session, notify_send_ready).
 
-%% @doc Closes the session with an application CONNECTION_CLOSE.
+-doc "Closes the session with an application CONNECTION_CLOSE.".
 -spec close(pid(), non_neg_integer()) -> ok.
 close(Session, Code) ->
     gen_server:cast(Session, {close, Code}).
@@ -412,8 +437,10 @@ close(Session, Code) ->
 peername(Session) ->
     call(Session, peername).
 
-%% @doc The connection's receive flow control: the limit granted to the
-%% peer, and the bytes received and returned as credit, for diagnostics.
+-doc """
+The connection's receive flow control: the limit granted to the
+peer, and the bytes received and returned as credit, for diagnostics.
+""".
 -spec flow(pid()) ->
     #{recv_max := non_neg_integer(), received := non_neg_integer(), consumed := non_neg_integer()}
     | {error, closed}.
@@ -656,8 +683,8 @@ stop_writer(#state{writer = Writer, writer_monitor = Monitor}) ->
 %% The writer: writes what the session hands it, in order, what piled up
 %% meanwhile in one write, and tells the session how much it wrote. A write
 %% that fails, or blocks past the send timeout, which closes the socket,
-%% ends it, and the session learns of it from its exit. `shutdown' ends the
-%% sending direction and `stop' the writer, after what was handed before.
+%% ends it, and the session learns of it from its exit. `shutdown` ends the
+%% sending direction and `stop` the writer, after what was handed before.
 writer(Session, Transport, Socket) ->
     writer_loop(Session, {Transport, Socket}, monitor(process, Session)).
 
@@ -695,7 +722,7 @@ noreply(State) ->
     {noreply, schedule_flush(State)}.
 
 %% Writes are coalesced: whatever a request or a record queues to send goes
-%% out with a `flush' message the session sends itself, which arrives after
+%% out with a `flush` message the session sends itself, which arrives after
 %% every request and record already in its mailbox. Under load, one record,
 %% one TLS record and one write carry the frames of every call queued by
 %% then, instead of one each.
@@ -910,7 +937,7 @@ frame_type(_) -> 0.
 max_streams_type(bidi) -> 16#12;
 max_streams_type(uni) -> 16#13.
 
-%% Looks a stream up for a frame about its `recv' or `send' side, opening
+%% Looks a stream up for a frame about its `recv` or `send` side, opening
 %% peer streams up to it. Calls Fun with the stream, or undefined for one
 %% that already completed, and the state that opened it. A frame about a
 %% side a unidirectional stream does not have is a STREAM_STATE_ERROR

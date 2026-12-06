@@ -12,7 +12,7 @@ call_priority(Call) ->
     #call_state{stream = Stream} = trevrpc_call:state(Call),
     stream_priority(Stream).
 
-%% `{Urgency, Incremental}', or `none' on a transport without stream
+%% `{Urgency, Incremental}`, or `none` on a transport without stream
 %% priorities.
 stream_priority(Stream) ->
     Id = trevrpc_stream:id(Stream),

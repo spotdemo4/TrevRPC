@@ -41,7 +41,7 @@
     max_messages :: pos_integer() | infinity,
     %% The stream idle timeout: how long recv/1 waits for the next request
     %% message, and, through the connection, how long the handler may go
-    %% without sending a response message, whose activity `activity' holds
+    %% without sending a response message, whose activity `activity` holds
     %% (see trevrpc_server_conn:idle/3), on a call that streams them.
     idle_timeout = infinity :: pos_integer() | infinity,
     activity :: atomics:atomics_ref() | undefined,
@@ -63,7 +63,7 @@
     %% Stream compression: the request stream's decompressing context when
     %% the call decodes stream-compressed requests, and the response
     %% stream's sender when the client decodes stream-compressed responses,
-    %% which reserves its context's memory with `reserve'.
+    %% which reserves its context's memory with `reserve`.
     stream_decoder :: trevrpc_zstd_stream:decoder() | undefined,
     response_sender :: trevrpc_zstd_stream:sender() | undefined,
     reserve :: fun(() -> boolean()) | undefined,
@@ -77,7 +77,7 @@
     stream_count :: non_neg_integer() | undefined,
     %% Datagram messages: the call's flow while it reads request datagrams,
     %% whether the request side's datagrams ended, the messages of the
-    %% datagram being read (each with the dictionary it used, or `raw'), how
+    %% datagram being read (each with the dictionary it used, or `raw`), how
     %% many request messages arrived as datagrams, and the sender of
     %% response datagrams when the route lets responses travel in them.
     datagram_flow :: pos_integer() | undefined,

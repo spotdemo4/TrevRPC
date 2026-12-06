@@ -1,6 +1,7 @@
-%% @private Socket options shared by the TCP listener and the channel's
+%% Socket options shared by the TCP listener and the channel's
 %% QMux over TLS connections.
 -module(trevrpc_socket).
+-moduledoc false.
 
 -export([user_timeout/1, check_user_timeout/1]).
 
@@ -13,7 +14,7 @@
 %% (draft-ietf-quic-qmux-02 section 7.1), so without it a peer that vanishes
 %% while its connection still takes writes holds the connection until TCP
 %% gives up retransmitting, many minutes later. Sockets a listener accepts
-%% inherit it. Only Linux has the option; elsewhere, and for `infinity',
+%% inherit it. Only Linux has the option; elsewhere, and for `infinity`,
 %% there are none.
 -spec user_timeout(pos_integer() | infinity) -> [gen_tcp:option()].
 user_timeout(infinity) ->
@@ -25,8 +26,8 @@ user_timeout(Ms) when is_integer(Ms), Ms > 0, Ms =< ?MAX_USER_TIMEOUT ->
         _ -> []
     end.
 
-%% Checks the `tcp_user_timeout' option of a server's or a channel's
-%% options: `infinity', or a positive number of milliseconds that fits the
+%% Checks the `tcp_user_timeout` option of a server's or a channel's
+%% options: `infinity`, or a positive number of milliseconds that fits the
 %% socket option.
 -spec check_user_timeout(map()) -> ok | {error, {invalid_option, tcp_user_timeout}}.
 check_user_timeout(#{tcp_user_timeout := infinity}) ->

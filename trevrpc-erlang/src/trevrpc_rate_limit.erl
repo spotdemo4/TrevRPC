@@ -1,47 +1,48 @@
-%% @doc A rate-limit interceptor: a token bucket per method and client, as
-%% the Go and Rust runtimes have.
-%%
-%% A limiter is a process that owns its buckets' table, so it belongs in the
-%% application's supervision tree, before the server whose interceptor it
-%% is:
-%%
-%% ```
-%% {ok, _} = trevrpc_rate_limit:start_link(my_limiter, #{
-%%     policies => #{<<"/example.auth.Auth/Login">> => #{requests => 5, window => 60000}},
-%%     default => #{requests => 100, window => 1000}
-%% }),
-%% trevrpc_server:start_link(#{interceptors => [trevrpc_rate_limit:interceptor(my_limiter)], ...})
-%% '''
-%%
-%% It is an interceptor, not an authorizer: the server authorizes a call
-%% again when the client replays it after the server refused its optimistic
-%% stream compression, so an authorizer would charge such a call two tokens,
-%% while an interceptor runs once per handler invocation.
-%%
-%% A call that finds its bucket empty fails with `resource_exhausted' and a
-%% `google.rpc.RetryInfo' detail that says when a token is next available,
-%% rounded up to a millisecond; every TrevRPC client reads it (see {@link
-%% trevrpc_status:retry_delay/1}).
-%%
-%% By default a client is the call's `peer' address, IPv4 addresses (and
-%% IPv4-mapped IPv6 ones) each on their own and IPv6 addresses by their
-%% first `ipv6_prefix' bits, as a client with a /64 could otherwise change
-%% its address with every call. Calls whose address is not known share one
-%% bucket per method. A `key' function names the client instead, such as
-%% the user an authorizer put in the context.
-%%
-%% Buckets live in a public ETS table, which the call processes update with
-%% one `ets:update_counter/4' each, without a message to the limiter. A new
-%% client starts with a full bucket. Once the table holds more than
-%% `max_buckets', the limiter's process drops the buckets that are full,
-%% which forgets nothing, then, if that is not enough to get back under nine
-%% tenths of the bound, the buckets closest to full. A client whose bucket
-%% was dropped starts again with a full one, so a flood of calls from many
-%% networks can reset an abusive client's limit: set the bound large enough
-%% for the clients you expect, and limit abusive networks at the edge too.
-%% Until the limiter's process gets to it, the table may hold a few buckets
-%% beyond the bound.
 -module(trevrpc_rate_limit).
+-moduledoc """
+A rate-limit interceptor: a token bucket per method and client, as
+the Go and Rust runtimes have.
+
+A limiter is a process that owns its buckets' table, so it belongs in the
+application's supervision tree, before the server whose interceptor it
+is:
+
+```erlang
+{ok, _} = trevrpc_rate_limit:start_link(my_limiter, #{
+    policies => #{<<"/example.auth.Auth/Login">> => #{requests => 5, window => 60000}},
+    default => #{requests => 100, window => 1000}
+}),
+trevrpc_server:start_link(#{interceptors => [trevrpc_rate_limit:interceptor(my_limiter)], ...})
+```
+
+It is an interceptor, not an authorizer: the server authorizes a call
+again when the client replays it after the server refused its optimistic
+stream compression, so an authorizer would charge such a call two tokens,
+while an interceptor runs once per handler invocation.
+
+A call that finds its bucket empty fails with `resource_exhausted` and a
+`google.rpc.RetryInfo` detail that says when a token is next available,
+rounded up to a millisecond; every TrevRPC client reads it (see `trevrpc_status:retry_delay/1`).
+
+By default a client is the call's `peer` address, IPv4 addresses (and
+IPv4-mapped IPv6 ones) each on their own and IPv6 addresses by their
+first `ipv6_prefix` bits, as a client with a /64 could otherwise change
+its address with every call. Calls whose address is not known share one
+bucket per method. A `key` function names the client instead, such as
+the user an authorizer put in the context.
+
+Buckets live in a public ETS table, which the call processes update with
+one `ets:update_counter/4` each, without a message to the limiter. A new
+client starts with a full bucket. Once the table holds more than
+`max_buckets`, the limiter's process drops the buckets that are full,
+which forgets nothing, then, if that is not enough to get back under nine
+tenths of the bound, the buckets closest to full. A client whose bucket
+was dropped starts again with a full one, so a flood of calls from many
+networks can reset an abusive client's limit: set the bound large enough
+for the clients you expect, and limit abusive networks at the edge too.
+Until the limiter's process gets to it, the table may hold a few buckets
+beyond the bound.
+""".
 
 -behaviour(gen_server).
 
@@ -50,26 +51,26 @@
 
 -export_type([options/0, policy/0, limiter/0]).
 
-%% A token bucket: a client may make `requests' calls at once, and the bucket
-%% refills at `requests' per `window' milliseconds, one token every `window
-%% / requests'. The window must be at least a nanosecond for each request.
+%% A token bucket: a client may make `requests` calls at once, and the bucket
+%% refills at `requests` per `window` milliseconds, one token every `window
+%% / requests`. The window must be at least a nanosecond for each request.
 -type policy() :: #{requests := pos_integer(), window := pos_integer()}.
 
-%% `policies' limit the methods they name, by path, such as
-%% `/example.auth.Auth/Login'; `default' every other method, which are
+%% `policies` limit the methods they name, by path, such as
+%% `/example.auth.Auth/Login`; `default` every other method, which are
 %% unlimited without it. Every method has a bucket of its own for each
 %% client, even when several methods have the same policy.
 %%
-%% `key' names the client a call is counted against, in place of its
-%% address: it gets the call's {@link trevrpc_server:call_info()}, context
+%% `key` names the client a call is counted against, in place of its
+%% address: it gets the call's `t:trevrpc_server:call_info/0`, context
 %% included. The key is kept as long as its bucket is, so it must not be
 %% unbounded text the client chooses without a check; the binaries in its
 %% tuples, lists and maps are copied, so that it keeps nothing else of the
-%% call. `ipv6_prefix' is the
+%% call. `ipv6_prefix` is the
 %% length, from 1 to 128 bits, of the IPv6 prefix whose addresses share a
-%% bucket, 64 by default; it is not used with a `key'. `max_buckets' is the
-%% number of buckets kept, 10,000 by default. `clock' returns the time in
-%% nanoseconds, `erlang:monotonic_time(nanosecond)' by default, for tests.
+%% bucket, 64 by default; it is not used with a `key`. `max_buckets` is the
+%% number of buckets kept, 10,000 by default. `clock` returns the time in
+%% nanoseconds, `erlang:monotonic_time(nanosecond)` by default, for tests.
 -type options() :: #{
     policies => #{binary() => policy()},
     default => policy(),
@@ -111,12 +112,14 @@
     clock :: fun(() -> integer()) | undefined
 }).
 
-%% @doc Starts a limiter, linked to the calling process. Its table goes with
-%% it, so an interceptor made from a limiter started this way fails every
-%% call it limits once the limiter is gone; {@link start_link/2} names one
-%% that a supervisor can restart under the interceptor. Returns `{error,
-%% {invalid_option, Name}}' for an option that cannot work, such as a policy
-%% for something that is not a method path.
+-doc """
+Starts a limiter, linked to the calling process. Its table goes with
+it, so an interceptor made from a limiter started this way fails every
+call it limits once the limiter is gone; `start_link/2` names one
+that a supervisor can restart under the interceptor. Returns `{error,
+{invalid_option, Name}}` for an option that cannot work, such as a policy
+for something that is not a method path.
+""".
 -spec start_link(options()) -> {ok, pid()} | {error, term()}.
 start_link(Options) ->
     maybe
@@ -124,10 +127,12 @@ start_link(Options) ->
         gen_server:start_link(?MODULE, {undefined, Config}, [])
     end.
 
-%% @doc Starts a limiter registered locally as `Name', whose table is the
-%% named table `Name'. An interceptor made from it reaches it by name, so it
-%% goes on working when a supervisor restarts the limiter, with empty
-%% buckets.
+-doc """
+Starts a limiter registered locally as `Name`, whose table is the
+named table `Name`. An interceptor made from it reaches it by name, so it
+goes on working when a supervisor restarts the limiter, with empty
+buckets.
+""".
 -spec start_link(atom(), options()) -> {ok, pid()} | {error, term()}.
 start_link(Name, Options) when is_atom(Name) ->
     maybe
@@ -135,17 +140,19 @@ start_link(Name, Options) when is_atom(Name) ->
         gen_server:start_link({local, Name}, ?MODULE, {Name, Config}, [])
     end.
 
-%% @doc The interceptor of a running limiter, for a server's `interceptors'
-%% (see {@link trevrpc_server:interceptor()}). Put it before the
-%% interceptors whose work a rejected call should not cost, and after one,
-%% such as a tracing interceptor, that should see the rejection. A call to a
-%% method without a policy, when there is no default, costs one map lookup.
+-doc """
+The interceptor of a running limiter, for a server's `interceptors`
+(see `t:trevrpc_server:interceptor/0`). Put it before the
+interceptors whose work a rejected call should not cost, and after one,
+such as a tracing interceptor, that should see the rejection. A call to a
+method without a policy, when there is no default, costs one map lookup.
+""".
 -spec interceptor(limiter()) -> trevrpc_server:interceptor().
 interceptor(Limiter) ->
     Config = gen_server:call(Limiter, config),
     fun(Info) -> intercept(Config, Info) end.
 
-%% @doc Stops a limiter.
+-doc "Stops a limiter.".
 -spec stop(limiter()) -> ok.
 stop(Limiter) ->
     gen_server:stop(Limiter).
@@ -206,7 +213,7 @@ is_prefix(Bits) -> is_integer(Bits) andalso Bits >= 1 andalso Bits =< 128.
 is_count(Count) -> is_integer(Count) andalso Count >= 1.
 is_clock(Clock) -> Clock =:= undefined orelse is_function(Clock, 0).
 
-%% Whether `Method' is a method path, `/<service>/<method>'.
+%% Whether `Method` is a method path, `/<service>/<method>`.
 is_method(<<"/", Path/binary>>) ->
     case binary:split(Path, <<"/">>, [global]) of
         [Service, Name] -> Service =/= <<>> andalso Name =/= <<>>;
@@ -263,7 +270,7 @@ client(#config{key = Key}, Info) ->
     %% Like the method, a key may hold parts of the call's metadata.
     copy(Key(Info)).
 
-%% `Term' with each binary in its tuples, lists and maps copied, so that it
+%% `Term` with each binary in its tuples, lists and maps copied, so that it
 %% holds no part of a larger binary, such as the frame its metadata came
 %% in, which a client fills.
 copy(Binary) when is_binary(Binary) -> binary:copy(Binary);
@@ -274,7 +281,7 @@ copy(Term) -> Term.
 
 %% The network a client's address belongs to: an IPv4 address (an
 %% IPv4-mapped IPv6 address as IPv4) as it is, an IPv6 address as its first
-%% `Bits' bits, and `undefined' for an unknown address.
+%% `Bits` bits, and `undefined` for an unknown address.
 network({{_, _, _, _} = Address, _Port}, _Bits) ->
     Address;
 network({{0, 0, 0, 0, 0, 16#ffff, High, Low}, _Port}, _Bits) ->
@@ -286,18 +293,18 @@ network({{A, B, C, D, E, F, G, H}, _Port}, Bits) ->
 network(_Peer, _Bits) ->
     undefined.
 
-%% Takes a token from the bucket of `Key', or leaves the bucket as it is and
+%% Takes a token from the bucket of `Key`, or leaves the bucket as it is and
 %% rejects the call with how long until a token is available.
 %%
-%% A bucket is `{Key, Full, Seen}', where `Full' is one nanosecond past the
+%% A bucket is `{Key, Full, Seen}`, where `Full` is one nanosecond past the
 %% time at which the bucket is full again, the theoretical arrival time of
 %% the generic cell rate algorithm: a bucket that holds n tokens is full
-%% `(requests - n) * interval' from now. A call advances that time by one
+%% `(requests - n) * interval` from now. A call advances that time by one
 %% interval, from now if it has passed, and is allowed unless that leaves it
 %% more than a full bucket's refill ahead of now. The counter ops do this in
 %% one atomic step: the first takes the time back by the nanosecond and up
 %% to now, as a counter can only be raised to a value when it falls below
-%% one, and the second adds the interval and the nanosecond back. `Seen' is
+%% one, and the second adds the interval and the nanosecond back. `Seen` is
 %% 1 in a bucket the call created.
 take(#config{table = Table, clock = Clock} = Config, Key, Limit) ->
     #limit{interval = Interval, burst = Burst} = Limit,
@@ -328,7 +335,7 @@ created(#config{table = Table, owner = Owner, max_buckets = Max}) ->
         _ -> ok
     end.
 
-%% The status of a call that has to wait `Wait' nanoseconds. The delay is
+%% The status of a call that has to wait `Wait` nanoseconds. The delay is
 %% rounded up to a whole millisecond, which is what JavaScript clients count
 %% in, so a client that waits it never retries too soon.
 rejection(#limit{status = Status}, Wait) ->
@@ -369,7 +376,7 @@ handle_info(_Info, Config) ->
     {noreply, Config}.
 
 %% Drops the buckets that are full, then, while more than nine tenths of
-%% `Max' remain, those closest to full.
+%% `Max` remain, those closest to full.
 sweep(Table, Max, Now) ->
     _ = ets:select_delete(Table, [{{'_', '$1', '_'}, [{'=<', '$1', Now + 1}], [true]}]),
     case ets:info(Table, size) - 1 - (Max - Max div 10) of

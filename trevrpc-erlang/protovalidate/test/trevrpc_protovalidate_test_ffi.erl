@@ -3,7 +3,7 @@
 
 -export([descriptor_set/1, run_tests/0]).
 
-%% The descriptor set that protoc writes for `Proto', a file of test/proto,
+%% The descriptor set that protoc writes for `Proto`, a file of test/proto,
 %% with every file it imports, buf/validate/validate.proto from the
 %% repository's interop/proto among them. The tests run in the package's
 %% directory, and protoc must be on the PATH.

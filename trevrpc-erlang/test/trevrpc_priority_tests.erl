@@ -95,7 +95,7 @@ cleanup(#{server := Server, channel := Channel}) ->
     trevrpc_server:stop(Server),
     logger:set_primary_config(level, notice).
 
-%% Answers each request: `report' with the call's request priority and its
+%% Answers each request: `report` with the call's request priority and its
 %% response stream's priority, and a priority spec by setting it and
 %% answering with what that returned and the stream's priority after.
 report(Call) ->
@@ -133,7 +133,7 @@ finish(Call) ->
 client_priority(Call) ->
     trevrpc_test_priority:stream_priority(trevrpc_client:stream(Call)).
 
-%% A priority without `incremental' is not incremental, as in RFC 9218.
+%% A priority without `incremental` is not incremental, as in RFC 9218.
 call_priority_test(#{channel := Channel}) ->
     {ok, Call} = trevrpc_client:bidi(Channel, ?REPORT, #{priority => #{urgency => 6}}),
     ?assertEqual({6, false}, client_priority(Call)),

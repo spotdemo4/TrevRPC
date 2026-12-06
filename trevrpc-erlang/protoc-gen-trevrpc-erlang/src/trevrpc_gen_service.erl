@@ -1,24 +1,26 @@
-%% @doc The module of a service.
-%%
-%% Each service gets a module of its own (see
-%% {@link trevrpc_gen_names:service_module/3}) with:
-%%
-%% - a behaviour, one callback per method, for the module that handles the
-%%   service;
-%% - `routes/1', the service's routes for `trevrpc_server', with handlers
-%%   from a module that implements the behaviour or from a map of funs, and
-%%   each method's message types, compression and codec;
-%% - per method, a function that calls it on a `trevrpc_channel', with and
-%%   without call options;
-%% - `descriptor_set/0', when its proto file imports
-%%   `buf/validate/validate.proto', however indirectly: the descriptors of
-%%   the file and its imports, which a protovalidate validator reads the
-%%   `buf.validate' rules of its messages from (see
-%%   {@link trevrpc_gen_descriptor:descriptor_set/2}).
-%%
-%% Messages are those of the gpb module of the service's proto file, which
-%% the codecs encode and decode with.
 -module(trevrpc_gen_service).
+-moduledoc """
+The module of a service.
+
+Each service gets a module of its own (see
+`trevrpc_gen_names:service_module/3`) with:
+
+- a behaviour, one callback per method, for the module that handles the
+  service;
+- `routes/1`, the service's routes for `trevrpc_server`, with handlers
+  from a module that implements the behaviour or from a map of funs, and
+  each method's message types, compression and codec;
+- per method, a function that calls it on a `trevrpc_channel`, with and
+  without call options;
+- `descriptor_set/0`, when its proto file imports
+  `buf/validate/validate.proto`, however indirectly: the descriptors of
+  the file and its imports, which a protovalidate validator reads the
+  `buf.validate` rules of its messages from (see
+  `trevrpc_gen_descriptor:descriptor_set/2`).
+
+Messages are those of the gpb module of the service's proto file, which
+the codecs encode and decode with.
+""".
 
 -export([check/2, check_files/1, generate/2, modes/2, compression/2, delivery/1, kind/1]).
 -export([descriptor_set_function/2]).
@@ -27,8 +29,8 @@
 
 %% What a service module is generated from: its proto file and service,
 %% its module and that of its file's messages, the message format, and
-%% every message of the request, for the fields marked `debug_redact', and
-%% the descriptor set of the file, if it has `buf.validate' rules to read.
+%% every message of the request, for the fields marked `debug_redact`, and
+%% the descriptor set of the file, if it has `buf.validate` rules to read.
 -type context() :: #{
     file := trevrpc_gen_descriptor:file(),
     service := trevrpc_gen_descriptor:service(),
@@ -42,12 +44,12 @@
 %% How a direction's messages may be compressed without a dictionary.
 -type mode() :: none | message | stream.
 
-%% The `compression' of a method's routes and calls, as
-%% `trevrpc_zstd:directions()': one mode for both directions, or a mode
+%% The `compression` of a method's routes and calls, as
+%% `trevrpc_zstd:directions()`: one mode for both directions, or a mode
 %% per direction.
 -type compression() :: mode() | #{requests := mode(), responses := mode()}.
 
-%% The `kind' of a method's route.
+%% The `kind` of a method's route.
 -type kind() :: unary | client_streaming | server_streaming | bidirectional_streaming.
 
 -define(UNSPECIFIED, 0).
@@ -60,7 +62,7 @@
     <<"routes">>, <<"descriptor_set">>, <<"module_info">>, <<"behaviour_info">>
 ]).
 
-%% @doc Checks the services of `Files' (see check/2): the first error.
+-doc "Checks the services of `Files` (see check/2): the first error.".
 -spec check_files([trevrpc_gen_descriptor:file()]) -> ok | {error, binary()}.
 check_files(Files) ->
     trevrpc_gen_errors:first([
@@ -68,8 +70,10 @@ check_files(Files) ->
      || #{package := Package, services := Services} <- Files, Service <- Services
     ]).
 
-%% @doc Checks that a service's methods have distinct function names, none
-%% of them taken, and options that apply to them.
+-doc """
+Checks that a service's methods have distinct function names, none
+of them taken, and options that apply to them.
+""".
 -spec check(binary(), trevrpc_gen_descriptor:service()) -> ok | {error, binary()}.
 check(Package, #{name := Service, methods := Methods}) ->
     Full = trevrpc_gen_names:qualified(Package, Service),
@@ -140,7 +144,7 @@ method_errors(Service, #{name := Name} = Method) ->
 delivery_name(droppable) -> "DELIVERY_DROPPABLE";
 delivery_name(unreliable) -> "DELIVERY_UNRELIABLE".
 
-%% @doc The source of a service module.
+-doc "The source of a service module.".
 -spec generate(binary(), context()) -> iodata().
 generate(Source, #{file := #{package := Package}, service := Service, module := Module} = Context) ->
     #{name := Name, methods := Methods} = Service,
@@ -150,14 +154,16 @@ generate(Source, #{file := #{package := Package}, service := Service, module := 
         "%% Source: ",
         Source,
         "\n\n"
-        "%% @doc The `",
-        Full,
-        "' service: the behaviour of a module that\n"
-        "%% handles it, its routes for `trevrpc_server', and a function per method\n"
-        "%% that calls it on a `trevrpc_channel'.\n"
         "-module(",
         trevrpc_gen_names:atom(Module),
-        ").\n",
+        ").\n"
+        "-moduledoc \"\"\"\n"
+        "The `",
+        Full,
+        "` service: the behaviour of a module that\n"
+        "handles it, its routes for `m:trevrpc_server`, and a function per method\n"
+        "that calls it on a `m:trevrpc_channel`.\n"
+        "\"\"\".\n",
         include(Context),
         "\n-export([routes/1]).\n",
         case Context of
@@ -178,16 +184,20 @@ descriptor_set(#{descriptor_set := none}) ->
 descriptor_set(#{descriptor_set := {ok, Set}}) ->
     ["\n", descriptor_set_function(Set, "the service's proto file")].
 
-%% @doc The source of `descriptor_set/0', with its doc and spec, which
-%% returns `Set', the descriptor set of `Of' (see
-%% {@link trevrpc_gen_descriptor:descriptor_set/2}).
+-doc """
+The source of `descriptor_set/0`, with its doc and spec, which
+returns `Set`, the descriptor set of `Of` (see
+`trevrpc_gen_descriptor:descriptor_set/2`).
+""".
 -spec descriptor_set_function(binary(), iodata()) -> iodata().
 descriptor_set_function(Set, Of) ->
     [
-        "%% @doc The encoded `google.protobuf.FileDescriptorSet' of\n%% ",
+        "-doc \"\"\"\n"
+        "The encoded `google.protobuf.FileDescriptorSet` of\n",
         Of,
         " and every file it imports, with their\n"
-        "%% `buf.validate' rules, for `trevrpc_protovalidate:new/1'.\n"
+        "`buf.validate` rules, for `trevrpc_protovalidate:new/1`.\n"
+        "\"\"\".\n"
         "-spec descriptor_set() -> binary().\n"
         "descriptor_set() ->\n"
         "    <<",
@@ -195,7 +205,7 @@ descriptor_set_function(Set, Of) ->
         ">>.\n"
     ].
 
-%% A binary as adjacent string literals, which make one binary in `<<>>',
+%% A binary as adjacent string literals, which make one binary in `<<>>`,
 %% of at most 80 characters each: printable ASCII as itself, other bytes
 %% as three-digit octal escapes.
 binary_lines(Bin) ->
@@ -289,8 +299,10 @@ handlers_type(Context, Methods) ->
 
 routes(_Context, _Service, []) ->
     [
-        "\n%% @doc The service's routes, for `trevrpc_server': none, as it has no\n"
-        "%% methods. A handler in the map fails with `{unknown_method, Name, []}'.\n"
+        "\n-doc \"\"\"\n"
+        "The service's routes, for `m:trevrpc_server`: none, as it has no\n"
+        "methods. A handler in the map fails with `{unknown_method, Name, []}`.\n"
+        "\"\"\".\n"
         "-spec routes(handlers()) -> trevrpc_server:routes().\n"
         "routes(Module) when is_atom(Module) ->\n"
         "    #{};\n"
@@ -300,11 +312,13 @@ routes(_Context, _Service, []) ->
     ];
 routes(Context, Service, Methods) ->
     [
-        "\n%% @doc The service's routes, for the `routes' of `trevrpc_server'.\n"
-        "%% `Handlers' is a module that implements the behaviour, or a map of\n"
-        "%% handler funs by method name; a method missing from the map is not\n"
-        "%% routed, and calls to it fail as `unimplemented'. A name that is no\n"
-        "%% method fails with `{unknown_method, Name, Methods}'.\n"
+        "\n-doc \"\"\"\n"
+        "The service's routes, for the `routes` of `m:trevrpc_server`.\n"
+        "`Handlers` is a module that implements the behaviour, or a map of\n"
+        "handler funs by method name; a method missing from the map is not\n"
+        "routed, and calls to it fail as `unimplemented`. A name that is no\n"
+        "method fails with `{unknown_method, Name, Methods}`.\n"
+        "\"\"\".\n"
         "-spec routes(handlers()) -> trevrpc_server:routes().\n"
         "routes(Module) when is_atom(Module) ->\n"
         "    routes(#{\n",
@@ -376,9 +390,9 @@ client(Context, Service, #{input := Input, output := Output} = Method) ->
                 end,
             Result = client_result(Context, Method),
             [
-                "\n%% @doc Calls ",
+                "\n-doc \"Calls ",
                 Name,
-                " with no call options.\n"
+                " with no call options.\".\n"
                 "-spec ",
                 F,
                 "(pid(), ",
@@ -390,11 +404,11 @@ client(Context, Service, #{input := Input, output := Output} = Method) ->
                 "(Channel, Request) ->\n    ",
                 F,
                 "(Channel, Request, #{}).\n"
-                "\n%% @doc Calls ",
+                "\n-doc \"Calls ",
                 Name,
                 "; see `trevrpc_client:",
                 Call,
-                "/4' for `Options'.\n"
+                "/4` for `Options`.\".\n"
                 "-spec ",
                 F,
                 "(pid(), ",
@@ -419,9 +433,9 @@ client(Context, Service, #{input := Input, output := Output} = Method) ->
                 end,
             Result = "{ok, trevrpc_client:call()} | {error, trevrpc_status:status()}",
             [
-                "\n%% @doc Starts a call to ",
+                "\n-doc \"Starts a call to ",
                 Name,
-                " with no call options.\n"
+                " with no call options.\".\n"
                 "-spec ",
                 F,
                 "(pid()) -> ",
@@ -431,11 +445,11 @@ client(Context, Service, #{input := Input, output := Output} = Method) ->
                 "(Channel) ->\n    ",
                 F,
                 "(Channel, #{}).\n"
-                "\n%% @doc Starts a call to ",
+                "\n-doc \"Starts a call to ",
                 Name,
                 "; see `trevrpc_client:",
                 Call,
-                "/3' for `Options'.\n"
+                "/3` for `Options`.\".\n"
                 "-spec ",
                 F,
                 "(pid(), trevrpc_client:options()) ->\n    ",
@@ -514,7 +528,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
             ]
         ].
 
-%% The `compression', `delivery' and `priority' fields of a method's route
+%% The `compression`, `delivery` and `priority` fields of a method's route
 %% and calls, where they say anything.
 compression_field(#{messages := Messages}, Method) ->
     case compression(Messages, Method) of
@@ -567,9 +581,11 @@ priority_field(#{priority := #{urgency := Urgency, incremental := Incremental}})
         ]
     ].
 
-%% @doc The `compression' of a method's routes and calls (see modes/2):
-%% `none' when neither direction may be compressed, the mode of both
-%% directions when they agree, and a mode per direction when they do not.
+-doc """
+The `compression` of a method's routes and calls (see modes/2):
+`none` when neither direction may be compressed, the mode of both
+directions when they agree, and a mode per direction when they do not.
+""".
 -spec compression(#{binary() => trevrpc_gen_descriptor:message()}, trevrpc_gen_descriptor:method()) ->
     compression().
 compression(Messages, Method) ->
@@ -578,10 +594,12 @@ compression(Messages, Method) ->
         {Requests, Responses} -> #{requests => Requests, responses => Responses}
     end.
 
-%% @doc The directions whose messages do not travel in order on the call's
-%% stream, as the entries of `trevrpc_datagram:directions()': the method's
-%% `request_delivery' and `response_delivery' where they are not reliable,
-%% which only streaming directions may have (see check/2).
+-doc """
+The directions whose messages do not travel in order on the call's
+stream, as the entries of `trevrpc_datagram:directions()`: the method's
+`request_delivery` and `response_delivery` where they are not reliable,
+which only streaming directions may have (see check/2).
+""".
 -spec delivery(trevrpc_gen_descriptor:method()) ->
     [{requests | responses, droppable | unreliable}].
 delivery(#{request_delivery := Requests, response_delivery := Responses}) ->
@@ -590,11 +608,13 @@ delivery(#{request_delivery := Requests, response_delivery := Responses}) ->
      || {Key, Mode} <- [{requests, Requests}, {responses, Responses}], Mode =/= reliable
     ].
 
-%% @doc How a method's messages may be compressed without a dictionary, as
-%% `{Requests, Responses}': not at all without COMPRESSION_MESSAGE or
-%% COMPRESSION_STREAM, never for a side whose message type has a field
-%% marked `debug_redact', and with a context per call only for a side that
-%% streams. `Messages' are the request's, by full name.
+-doc """
+How a method's messages may be compressed without a dictionary, as
+`{Requests, Responses}`: not at all without COMPRESSION_MESSAGE or
+COMPRESSION_STREAM, never for a side whose message type has a field
+marked `debug_redact`, and with a context per call only for a side that
+streams. `Messages` are the request's, by full name.
+""".
 -spec modes(#{binary() => trevrpc_gen_descriptor:message()}, trevrpc_gen_descriptor:method()) ->
     {mode(), mode()}.
 modes(Messages, Method) ->
@@ -615,8 +635,8 @@ modes(Messages, Method) ->
     end,
     {Mode(Input, StreamsRequests), Mode(Output, StreamsResponses)}.
 
-%% Whether message type `Name' has a field marked `debug_redact', itself or
-%% in a message type it contains; `Seen' ends recursive types.
+%% Whether message type `Name` has a field marked `debug_redact`, itself or
+%% in a message type it contains; `Seen` ends recursive types.
 redacted(Name, _Messages, Seen) when is_map_key(Name, Seen) ->
     false;
 redacted(Name, Messages, Seen) ->
@@ -634,13 +654,13 @@ redacted(Name, Messages, Seen) ->
             false
     end.
 
-%% @doc The `kind' of a method's route.
+-doc "The `kind` of a method's route.".
 -spec kind(trevrpc_gen_descriptor:method()) -> kind().
 kind(#{client_streaming := false, server_streaming := false}) -> unary;
 kind(#{client_streaming := true, server_streaming := false}) -> client_streaming;
 kind(#{client_streaming := false, server_streaming := true}) -> server_streaming;
 kind(#{client_streaming := true, server_streaming := true}) -> bidirectional_streaming.
 
-%% The method path, `/package.Service/Method', as a binary literal.
+%% The method path, `/package.Service/Method`, as a binary literal.
 path(Service, #{name := Name}) ->
     ["<<\"/", Service, "/", Name, "\">>"].

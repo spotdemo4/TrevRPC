@@ -1,12 +1,14 @@
-%% @doc The Erlang names of protobuf things.
 -module(trevrpc_gen_names).
+-moduledoc "The Erlang names of protobuf things.".
 
 -export([snake/1, atom/1, qualified/2, check_part/2, message_module/2, service_module/3]).
 
-%% @doc A protobuf identifier in snake case: `SayHello' is `say_hello',
-%% `HTTPRequest' `http_request' and `GetV2' `get_v2'. A capital starts a
-%% word after a lower-case letter or a digit, and so does the last capital
-%% of a run before a lower-case letter.
+-doc """
+A protobuf identifier in snake case: `SayHello` is `say_hello`,
+`HTTPRequest` `http_request` and `GetV2` `get_v2`. A capital starts a
+word after a lower-case letter or a digit, and so does the last capital
+of a run before a lower-case letter.
+""".
 -spec snake(binary()) -> binary().
 snake(Name) ->
     list_to_binary(snake(binary_to_list(Name), undefined)).
@@ -34,21 +36,27 @@ lower(C) -> is_integer(C) andalso C >= $a andalso C =< $z.
 upper(C) -> is_integer(C) andalso C >= $A andalso C =< $Z.
 lower_or_digit(C) -> lower(C) orelse (C >= $0 andalso C =< $9).
 
-%% @doc The full name of `Name' in package `Package': `example.v1.Greeter',
-%% or `Greeter' without a package.
+-doc """
+The full name of `Name` in package `Package`: `example.v1.Greeter`,
+or `Greeter` without a package.
+""".
 -spec qualified(binary(), binary()) -> binary().
 qualified(<<>>, Name) -> Name;
 qualified(Package, Name) -> <<Package/binary, ".", Name/binary>>.
 
-%% @doc `Name' as an atom in Erlang source, quoted where it must be (a
-%% reserved word such as `receive', or one that starts with an
-%% underscore).
+-doc """
+`Name` as an atom in Erlang source, quoted where it must be (a
+reserved word such as `receive`, or one that starts with an
+underscore).
+""".
 -spec atom(binary()) -> iodata().
 atom(Name) ->
     io_lib:write_atom(binary_to_atom(Name, utf8)).
 
-%% @doc Checks `Value', the value of parameter `Name', which goes in the
-%% names of Erlang modules: it must keep them atoms that need no quotes.
+-doc """
+Checks `Value`, the value of parameter `Name`, which goes in the
+names of Erlang modules: it must keep them atoms that need no quotes.
+""".
 -spec check_part(binary(), binary()) -> ok | {error, binary()}.
 check_part(Name, Value) ->
     case re:run(Value, <<"^[a-z0-9_]*$">>, [{capture, none}]) of
@@ -64,17 +72,21 @@ check_part(Name, Value) ->
             >>}
     end.
 
-%% @doc The module of a proto file's messages: the file's base name in
-%% snake case, with `Prefix' before and `Suffix' after; `foo/bar.proto' is
-%% `bar_pb' by default, as gpb names it.
+-doc """
+The module of a proto file's messages: the file's base name in
+snake case, with `Prefix` before and `Suffix` after; `foo/bar.proto` is
+`bar_pb` by default, as gpb names it.
+""".
 -spec message_module(binary(), #{prefix := binary(), pb_suffix := binary(), term() => term()}) ->
     binary().
 message_module(File, #{prefix := Prefix, pb_suffix := Suffix}) ->
     Base = filename:basename(File, <<".proto">>),
     <<Prefix/binary, (identifier(Base))/binary, Suffix/binary>>.
 
-%% @doc The module of a service: its package and name in snake case, joined
-%% by underscores; `trevrpc.interop.v1.Echo' is `trevrpc_interop_v1_echo'.
+-doc """
+The module of a service: its package and name in snake case, joined
+by underscores; `trevrpc.interop.v1.Echo` is `trevrpc_interop_v1_echo`.
+""".
 -spec service_module(
     binary(), binary(), #{prefix := binary(), service_suffix := binary(), term() => term()}
 ) -> binary().

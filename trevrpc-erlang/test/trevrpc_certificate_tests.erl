@@ -49,7 +49,7 @@ cleanup(_) ->
     logger:set_primary_config(level, notice).
 
 %% A server whose resolver reports each hello to the test, and answers with
-%% what `Answer' returns for it.
+%% what `Answer` returns for it.
 start_server(Answer, Opts) ->
     Test = self(),
     {ok, Server} = trevrpc_server:start(
@@ -91,7 +91,7 @@ no_hello() ->
     after 0 -> ok
     end.
 
-%% The certificate a QUIC or TCP handshake presents for `ServerName'.
+%% The certificate a QUIC or TCP handshake presents for `ServerName`.
 quic_cert(Port, ServerName) ->
     {ok, Conn} = quic:connect(
         "127.0.0.1",
@@ -555,7 +555,7 @@ helper_case() ->
         [Stall, Trap]
     ).
 
-%% Waits for `Pid' to be gone, which it may not be yet when its caller
+%% Waits for `Pid` to be gone, which it may not be yet when its caller
 %% returns.
 gone(Pid) ->
     Monitor = monitor(process, Pid),

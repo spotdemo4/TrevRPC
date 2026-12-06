@@ -760,7 +760,7 @@ recorded(Method) ->
     end.
 
 %% Runs Test with a channel to a server that traces its calls, over
-%% `Transport': `quic', or `tcp', QMux over TLS.
+%% `Transport`: `quic`, or `tcp`, QMux over TLS.
 with_server(Transport, Options, Test) ->
     Credentials = credentials(),
     {ok, Server} = trevrpc_server:start(#{
@@ -808,8 +808,8 @@ server_and_client_test_() ->
         {"over QMux", {timeout, 60, fun() -> server_and_client(tcp, <<"qmux">>, <<"tcp">>) end}}
     ].
 
-%% Over `Transport', whose calls the server names `Name', with the
-%% network.transport `Network'.
+%% Over `Transport`, whose calls the server names `Name`, with the
+%% network.transport `Network`.
 server_and_client(Transport, Name, Network) ->
     exporting(fun() ->
         ok = trevrpc_opentelemetry:attach_metrics(),

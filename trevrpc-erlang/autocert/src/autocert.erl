@@ -1,48 +1,50 @@
-%% @doc Certificates from an ACME certificate authority, such as Let's
-%% Encrypt, validated through the TLS-ALPN-01 challenge (RFC 8737) of the
-%% TLS server that presents them, and renewed before they expire, as Go's
-%% `autocert' and Rust's `rustls-acme' do.
-%%
-%% A manager is a process that orders one certificate for all its
-%% `domains', keeps it, with the account key, in its `cache_dir', and
-%% renews it in the window the certificate authority suggests through ACME
-%% Renewal Information (RFC 9773), or `renew_before' its expiry where it
-%% suggests none. A TLS server asks it for the certificate of each
-%% handshake, and for the challenge certificate of the certificate
-%% authority's TLS-ALPN-01 handshakes, which offer only the ALPN protocol
-%% `acme-tls/1':
-%%
-%% ```
-%% {ok, Manager} = autocert:start_link(#{
-%%     domains => [<<"api.example.com">>],
-%%     contact => [<<"mailto:ops@example.com">>],
-%%     cache_dir => "/var/lib/myapp/acme",
-%%     accept_tos => true
-%% }),
-%% %% A TrevRPC server, whose TCP listener answers the challenge:
-%% {ok, Server} = trevrpc_server:start_link(#{
-%%     port => 443,
-%%     certificate => autocert:resolver(Manager),
-%%     acme_tls_alpn => true,
-%%     routes => Routes
-%% }).
-%% '''
-%%
-%% {@link resolver/1} returns a fun of the hellos that TrevRPC's
-%% `certificate' option gets, which reads the manager's ETS table without a
-%% call, and keeps answering, with errors, once the manager has stopped.
-%% {@link ssl_handshake/3} serves a TLS listener of OTP's `ssl' itself with
-%% one, and {@link certificate/2} and {@link challenge_certificate/2} serve
-%% any other, each with a call to the manager.
-%%
-%% The certificate authority validates over TCP on port 443 of each name,
-%% so the server must listen there, with nothing that terminates TLS in
-%% front of it. Until the first certificate is issued, or loaded from the
-%% cache, handshakes other than the challenge's fail. With several replicas
-%% behind a name, the certificate authority may reach any of them, so one
-%% must get the certificate and share it: managers do not share their
-%% pending challenges.
 -module(autocert).
+-moduledoc """
+Certificates from an ACME certificate authority, such as Let's
+Encrypt, validated through the TLS-ALPN-01 challenge (RFC 8737) of the
+TLS server that presents them, and renewed before they expire, as Go's
+`autocert` and Rust's `rustls-acme` do.
+
+A manager is a process that orders one certificate for all its
+`domains`, keeps it, with the account key, in its `cache_dir`, and
+renews it in the window the certificate authority suggests through ACME
+Renewal Information (RFC 9773), or `renew_before` its expiry where it
+suggests none. A TLS server asks it for the certificate of each
+handshake, and for the challenge certificate of the certificate
+authority's TLS-ALPN-01 handshakes, which offer only the ALPN protocol
+`acme-tls/1`:
+
+```erlang
+{ok, Manager} = autocert:start_link(#{
+    domains => [<<"api.example.com">>],
+    contact => [<<"mailto:ops@example.com">>],
+    cache_dir => "/var/lib/myapp/acme",
+    accept_tos => true
+}),
+%% A TrevRPC server, whose TCP listener answers the challenge:
+{ok, Server} = trevrpc_server:start_link(#{
+    port => 443,
+    certificate => autocert:resolver(Manager),
+    acme_tls_alpn => true,
+    routes => Routes
+}).
+```
+
+`resolver/1` returns a fun of the hellos that TrevRPC's
+`certificate` option gets, which reads the manager's ETS table without a
+call, and keeps answering, with errors, once the manager has stopped.
+`ssl_handshake/3` serves a TLS listener of OTP's `ssl` itself with
+one, and `certificate/2` and `challenge_certificate/2` serve
+any other, each with a call to the manager.
+
+The certificate authority validates over TCP on port 443 of each name,
+so the server must listen there, with nothing that terminates TLS in
+front of it. Until the first certificate is issued, or loaded from the
+cache, handshakes other than the challenge's fail. With several replicas
+behind a name, the certificate authority may reach any of them, so one
+must get the certificate and share it: managers do not share their
+pending challenges.
+""".
 
 -behaviour(gen_server).
 
@@ -60,19 +62,19 @@
 %% The process, or the name it was registered under.
 -type manager() :: pid() | atom().
 
-%% `domains': the DNS names the certificate covers, which the certificate
-%% authority validates. `accept_tos': must be `true', which agrees to the
-%% certificate authority's terms of service. `contact': the account's
-%% contact URIs, such as `<<"mailto:ops@example.com">>'. `directory': the
+%% `domains`: the DNS names the certificate covers, which the certificate
+%% authority validates. `accept_tos`: must be `true`, which agrees to the
+%% certificate authority's terms of service. `contact`: the account's
+%% contact URIs, such as `<<"mailto:ops@example.com">>`. `directory`: the
 %% certificate authority's ACME directory URL, Let's Encrypt's by default.
-%% `cache_dir': where the account key and the certificate are kept across
+%% `cache_dir`: where the account key and the certificate are kept across
 %% restarts; without one, a restart registers a new account and orders a new
 %% certificate, which counts against the certificate authority's rate
-%% limits. `ssl': the `ssl' options of the connections to the directory,
+%% limits. `ssl`: the `ssl` options of the connections to the directory,
 %% which verify it against the OS's trusted certificates by default.
-%% `renew_before': the seconds before expiry a certificate is renewed when
+%% `renew_before`: the seconds before expiry a certificate is renewed when
 %% the certificate authority suggests no renewal window, 30 days by default,
-%% or a third of its lifetime if that is less. `name': the name to register
+%% or a third of its lifetime if that is less. `name`: the name to register
 %% the process under.
 -type options() :: #{
     domains := [unicode:chardata(), ...],
@@ -86,7 +88,7 @@
 }.
 
 %% A certificate, its chain, leaf first, and its key, as TrevRPC's
-%% `certificate' resolver and erlang_quic take them.
+%% `certificate` resolver and erlang_quic take them.
 -type certificate() :: autocert_x509:certificate().
 
 %% What a handshake tells of the certificate it wants: the server name (SNI)
@@ -116,7 +118,7 @@
     contact :: [binary()],
     directory :: binary(),
     cache_dir :: file:filename_all() | undefined,
-    %% `default' until an order needs the OS's trusted certificates.
+    %% `default` until an order needs the OS's trusted certificates.
     ssl :: [ssl:tls_client_option()] | default,
     renew_before :: pos_integer(),
     account_key :: autocert_x509:key(),
@@ -131,15 +133,17 @@
 
 %%% API
 
-%% @doc Starts a manager, linked to the calling process. It loads the
-%% account key and the certificate from the cache, and orders a certificate
-%% at once if it has none that covers its domains. An error says which
-%% option is invalid.
+-doc """
+Starts a manager, linked to the calling process. It loads the
+account key and the certificate from the cache, and orders a certificate
+at once if it has none that covers its domains. An error says which
+option is invalid.
+""".
 -spec start_link(options()) -> {ok, pid()} | ignore | {error, term()}.
 start_link(Opts) ->
     start(start_link, Opts).
 
-%% @doc Starts a manager, not linked to the calling process.
+-doc "Starts a manager, not linked to the calling process.".
 -spec start(options()) -> {ok, pid()} | ignore | {error, term()}.
 start(Opts) ->
     start(start, Opts).
@@ -155,11 +159,13 @@ start(Start, Opts) ->
 stop(Manager) ->
     gen_server:stop(Manager).
 
-%% @doc A certificate resolver: a fun that returns the certificate of a
-%% handshake, or the challenge certificate of a TLS-ALPN-01 one, from what
-%% the handshake tells of it, which is what TrevRPC's `certificate' option
-%% takes. It reads the manager's table, without a call, and answers with
-%% errors once the manager has stopped.
+-doc """
+A certificate resolver: a fun that returns the certificate of a
+handshake, or the challenge certificate of a TLS-ALPN-01 one, from what
+the handshake tells of it, which is what TrevRPC's `certificate` option
+takes. It reads the manager's table, without a call, and answers with
+errors once the manager has stopped.
+""".
 -spec resolver(manager()) -> resolver().
 resolver(Manager) ->
     Table = gen_server:call(Manager, table),
@@ -170,11 +176,13 @@ resolver(Manager) ->
             lookup(Table, maps:get(server_name, Hello, undefined))
     end.
 
-%% @doc The certificate for `ServerName', one of the manager's domains, or
-%% for a client that sent none (`undefined'). `{error, no_certificate}'
-%% until the first is issued; `{error, unknown_server_name}' for another
-%% name, or one the manager, which this calls, does not serve as it has
-%% stopped.
+-doc """
+The certificate for `ServerName`, one of the manager's domains, or
+for a client that sent none (`undefined`). `{error, no_certificate}`
+until the first is issued; `{error, unknown_server_name}` for another
+name, or one the manager, which this calls, does not serve as it has
+stopped.
+""".
 -spec certificate(manager(), binary() | string() | undefined) ->
     {ok, certificate()} | {error, no_certificate | unknown_server_name}.
 certificate(Manager, ServerName) ->
@@ -183,9 +191,11 @@ certificate(Manager, ServerName) ->
         error -> {error, no_certificate}
     end.
 
-%% @doc The certificate that answers the TLS-ALPN-01 challenge for
-%% `ServerName' while the certificate authority validates it, or `{error,
-%% no_challenge}'.
+-doc """
+The certificate that answers the TLS-ALPN-01 challenge for
+`ServerName` while the certificate authority validates it, or `{error,
+no_challenge}`.
+""".
 -spec challenge_certificate(manager(), binary() | string() | undefined) ->
     {ok, certificate()} | {error, no_challenge}.
 challenge_certificate(Manager, ServerName) ->
@@ -201,15 +211,17 @@ table(Manager) ->
         exit:_ -> error
     end.
 
-%% @doc Completes the TLS handshake of `Socket', from `ssl:transport_accept/1'
-%% on a socket that listens with `{handshake, hello}', with the certificate
-%% of a resolver, within `Timeout' milliseconds. Given a manager, it calls it
-%% for a resolver; pass one from {@link resolver/1}, made once, to make no
-%% call per handshake. To answer the TLS-ALPN-01
-%% challenge, the listener offers `<<"acme-tls/1">>' last in its
-%% `alpn_preferred_protocols': a handshake whose client offers it alone gets
-%% the challenge certificate, and is closed once it completes, which
-%% returns `{error, acme_challenge}'.
+-doc """
+Completes the TLS handshake of `Socket`, from `ssl:transport_accept/1`
+on a socket that listens with `{handshake, hello}`, with the certificate
+of a resolver, within `Timeout` milliseconds. Given a manager, it calls it
+for a resolver; pass one from `resolver/1`, made once, to make no
+call per handshake. To answer the TLS-ALPN-01
+challenge, the listener offers `<<"acme-tls/1">>` last in its
+`alpn_preferred_protocols`: a handshake whose client offers it alone gets
+the challenge certificate, and is closed once it completes, which
+returns `{error, acme_challenge}`.
+""".
 -spec ssl_handshake(manager() | resolver(), ssl:sslsocket(), timeout()) ->
     {ok, ssl:sslsocket()} | {error, acme_challenge | term()}.
 ssl_handshake(Resolve, Socket, Timeout) when is_function(Resolve, 1) ->
@@ -261,7 +273,7 @@ finish(Result, _Hello) ->
     Result.
 
 %% What a ClientHello tells: its server name, and whether it offers
-%% `acme-tls/1' alone, as a certificate authority's does (RFC 8737 Section
+%% `acme-tls/1` alone, as a certificate authority's does (RFC 8737 Section
 %% 3).
 hello(Extensions) ->
     ServerName =
@@ -549,9 +561,10 @@ due(Client, #{current := Cert, renew_before := RenewBefore}) ->
         At -> {wait, At}
     end.
 
-%% @private When to renew `Cert': at a random time in the certificate
-%% authority's window, or at once within it; without one, `RenewBefore'
+%% When to renew `Cert`: at a random time in the certificate
+%% authority's window, or at once within it; without one, `RenewBefore`
 %% seconds before it expires, or a third of its lifetime if that is less.
+-doc false.
 -spec renew_at(
     public_key:der_encoded(), {integer(), integer()} | undefined, pos_integer(), integer()
 ) ->

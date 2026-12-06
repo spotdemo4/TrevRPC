@@ -117,7 +117,7 @@ routes_from_module() ->
 
 %% As the Go generator has it: no direction with a redacted field, and a
 %% context per call only where a direction streams. The delivery options
-%% are a route's and a call's `delivery', left out where both directions are
+%% are a route's and a call's `delivery`, left out where both directions are
 %% reliable.
 compression() ->
     Routes = ?METHODS:routes(handler_module),
@@ -151,7 +151,7 @@ compression() ->
     {bidi, channel, _, Future} = ?METHODS:future_delivery(channel),
     ?assertNot(is_map_key(delivery, Future)).
 
-%% A method's priority is its routes' and calls' `priority', its urgency 3
+%% A method's priority is its routes' and calls' `priority`, its urgency 3
 %% when it sets none.
 priority() ->
     Routes = ?METHODS:routes(handler_module),
@@ -466,7 +466,7 @@ module_name_test() ->
 proto_dir() ->
     filename:join(filename:dirname(?FILE), "proto").
 
-%% The files generated for `Protos', compiled and loaded; returns their
+%% The files generated for `Protos`, compiled and loaded; returns their
 %% names.
 load({ok, Files}) ->
     Dir = trevrpc_gen_test:scratch(),

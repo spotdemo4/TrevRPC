@@ -18,7 +18,7 @@ run_tests() ->
         error -> erlang:halt(1)
     end.
 
-%% `Contents' in a file of a new directory: the file's path and the
+%% `Contents` in a file of a new directory: the file's path and the
 %% directory's.
 write_temporary(Contents) ->
     Dir = temporary_directory(),
@@ -72,11 +72,11 @@ register_self(Name) ->
 is_alive(Name) ->
     whereis(binary_to_atom(Name)) =/= undefined.
 
-%% Monitors the process registered as `Name'.
+%% Monitors the process registered as `Name`.
 monitor(Name) ->
     erlang:monitor(process, binary_to_atom(Name)).
 
-%% Whether the monitored process exits within `Timeout' milliseconds.
+%% Whether the monitored process exits within `Timeout` milliseconds.
 wait_down(Ref, Timeout) ->
     receive
         {'DOWN', Ref, process, _, _} -> true
@@ -85,7 +85,7 @@ wait_down(Ref, Timeout) ->
         false
     end.
 
-%% The calling process, to which `send/2' sends what `receive_within/1'
+%% The calling process, to which `send/2` sends what `receive_within/1`
 %% takes there, as the hooks of the server's calls report to the test.
 inbox() -> self().
 
@@ -99,8 +99,8 @@ receive_within(Timeout) ->
     after Timeout -> {error, nil}
     end.
 
-%% Sends a request over `Version' (`h3', `h2' or `h1') to the server on
-%% `Port' of 127.0.0.1, on a connection of its own, and returns the response.
+%% Sends a request over `Version` (`h3`, `h2` or `h1`) to the server on
+%% `Port` of 127.0.0.1, on a connection of its own, and returns the response.
 http_exchange(Version, Port, Method, Path, Headers, Body) ->
     Client = trevrpc_test_http:connect(Version, Port),
     {Status, ResponseHeaders, ResponseBody} = trevrpc_test_http:exchange(
@@ -110,8 +110,8 @@ http_exchange(Version, Port, Method, Path, Headers, Body) ->
     {Status, [{iolist_to_binary(N), iolist_to_binary(V)} || {N, V} <- ResponseHeaders],
         ResponseBody}.
 
-%% Sends a GET for `Authority' over `Version' on a connection of its own
-%% that sends the TLS server name `ServerName', and returns the response's
+%% Sends a GET for `Authority` over `Version` on a connection of its own
+%% that sends the TLS server name `ServerName`, and returns the response's
 %% status.
 http_status_for(Version, Port, ServerName, Authority) ->
     Client = trevrpc_test_http:connect(Version, Port, binary_to_list(ServerName)),
@@ -151,7 +151,7 @@ http_upload_in_two(Version, Port, Path, First, Rest) ->
     trevrpc_test_http:close(Client),
     {Status, Body}.
 
-%% Runs `Fun' with the logger off, for handlers that fail on purpose.
+%% Runs `Fun` with the logger off, for handlers that fail on purpose.
 quietly(Fun) ->
     #{level := Level} = logger:get_primary_config(),
     ok = logger:set_primary_config(level, none),

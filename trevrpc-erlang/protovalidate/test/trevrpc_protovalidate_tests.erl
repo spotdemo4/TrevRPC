@@ -21,7 +21,7 @@ check(Type) ->
     {ok, Check} = (validator())(Type),
     Check.
 
-%% `message' (field 1) as a string field.
+%% `message` (field 1) as a string field.
 message(Text) -> <<10, (byte_size(Text)), Text/binary>>.
 
 violations({error, Status}) ->

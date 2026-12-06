@@ -1,17 +1,19 @@
-%% @doc QUIC variable-length integers (RFC 9000, section 16), which every
-%% QMux frame field and record Size is. Encoding is always minimal; decoding
-%% accepts any valid encoding.
 -module(qmux_varint).
+-moduledoc """
+QUIC variable-length integers (RFC 9000, section 16), which every
+QMux frame field and record Size is. Encoding is always minimal; decoding
+accepts any valid encoding.
+""".
 
 -export([encode/1, decode/1, size/1, max/0]).
 
 -define(MAX, 16#3FFFFFFFFFFFFFFF).
 
-%% @doc The largest value a varint holds, 2^62 - 1.
+-doc "The largest value a varint holds, 2^62 - 1.".
 -spec max() -> non_neg_integer().
 max() -> ?MAX.
 
-%% @doc Encodes `Value' in the fewest bytes.
+-doc "Encodes `Value` in the fewest bytes.".
 -spec encode(non_neg_integer()) -> binary().
 encode(Value) when is_integer(Value), Value >= 0, Value < 16#40 ->
     <<0:2, Value:6>>;
@@ -22,8 +24,10 @@ encode(Value) when is_integer(Value), Value >= 0, Value < 16#40000000 ->
 encode(Value) when is_integer(Value), Value >= 0, Value =< ?MAX ->
     <<3:2, Value:62>>.
 
-%% @doc Decodes the varint at the start of `Bin'. Returns `more' when `Bin'
-%% ends inside it.
+-doc """
+Decodes the varint at the start of `Bin`. Returns `more` when `Bin`
+ends inside it.
+""".
 -spec decode(binary()) -> {non_neg_integer(), binary()} | more.
 decode(<<0:2, Value:6, Rest/binary>>) -> {Value, Rest};
 decode(<<1:2, Value:14, Rest/binary>>) -> {Value, Rest};
@@ -31,7 +35,7 @@ decode(<<2:2, Value:30, Rest/binary>>) -> {Value, Rest};
 decode(<<3:2, Value:62, Rest/binary>>) -> {Value, Rest};
 decode(<<_/binary>>) -> more.
 
-%% @doc The number of bytes the minimal encoding of `Value' takes.
+-doc "The number of bytes the minimal encoding of `Value` takes.".
 -spec size(non_neg_integer()) -> 1 | 2 | 4 | 8.
 size(Value) when is_integer(Value), Value >= 0, Value < 16#40 -> 1;
 size(Value) when is_integer(Value), Value >= 0, Value < 16#4000 -> 2;

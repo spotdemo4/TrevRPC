@@ -1,41 +1,43 @@
-%% @doc protoc-gen-trevrpc-gleam's files: Gleam types for the messages of
-%% each proto file, encoded and decoded by gpb.
-%%
-%% Gleam's custom types compile to tagged tuples: `Point(x: 1, y: 2)' is
-%% `{point, 1, 2}', the constructor's name in Gleam's snake case and then
-%% its fields. That is what gpb's records are, so gpb encodes and decodes
-%% Gleam values, and Gleam needs no protobuf runtime of its own. For
-%% `example/v1/shapes.proto', the plugin writes:
-%%
-%% - `example/v1/shapes.gleam': a type per message, enum and oneof, a
-%%   `new_*' function per message with its default value, and `encode_*'
-%%   and `decode_*' functions per message;
-%% - `example/v1/example@v1@shapes_pb.erl' and `.hrl': gpb's module, whose
-%%   records take the names of the Gleam constructors;
-%% - `example/v1/example@v1@shapes_shim.erl': the conversions between the
-%%   two where they differ. A message whose fields all match needs none.
-%%
-%% Where they differ:
-%%
-%% - presence: gpb leaves an unset field `undefined', Gleam has `Option'.
-%%   proto3 `optional' fields, message fields and oneofs are `Option's;
-%% - enums: gpb's atoms are the values' names (`'COLOR_RED''), Gleam's the
-%%   constructors' (`color_red'), and a value the schema does not know is
-%%   an `Unrecognized(Int)' constructor of its enum;
-%% - oneofs: gpb tags the value with its field's name, Gleam with the
-%%   constructor's, named after the field (`Radius(Float)'), or after the
-%%   oneof and the field (`ShapeKindRadius(Float)') where the short name is
-%%   taken;
-%% - floats: a Gleam `Float' cannot be infinite or NaN, which gpb decodes
-%%   as atoms, so a message holding one fails to decode;
-%% - strings: a Gleam `String' is UTF-8, which gpb does not check, so a
-%%   message holding one that is not, a map key too, fails to decode;
-%% - messages without fields: Gleam makes their constructor an atom, gpb a
-%%   one-element tuple.
-%%
-%% Unknown fields are dropped, as gpb drops them. Each service gets a module
-%% of its own, over the Gleam binding (see {@link trevrpc_gen_gleam_service}).
 -module(trevrpc_gen_gleam).
+-moduledoc """
+protoc-gen-trevrpc-gleam's files: Gleam types for the messages of
+each proto file, encoded and decoded by gpb.
+
+Gleam's custom types compile to tagged tuples: `Point(x: 1, y: 2)` is
+`{point, 1, 2}`, the constructor's name in Gleam's snake case and then
+its fields. That is what gpb's records are, so gpb encodes and decodes
+Gleam values, and Gleam needs no protobuf runtime of its own. For
+`example/v1/shapes.proto`, the plugin writes:
+
+- `example/v1/shapes.gleam`: a type per message, enum and oneof, a
+  `new_*` function per message with its default value, and `encode_*`
+  and `decode_*` functions per message;
+- `example/v1/example@v1@shapes_pb.erl` and `.hrl`: gpb's module, whose
+  records take the names of the Gleam constructors;
+- `example/v1/example@v1@shapes_shim.erl`: the conversions between the
+  two where they differ. A message whose fields all match needs none.
+
+Where they differ:
+
+- presence: gpb leaves an unset field `undefined`, Gleam has `Option`.
+  proto3 `optional` fields, message fields and oneofs are `Option`s;
+- enums: gpb's atoms are the values' names (`'COLOR_RED'`), Gleam's the
+  constructors' (`color_red`), and a value the schema does not know is
+  an `Unrecognized(Int)` constructor of its enum;
+- oneofs: gpb tags the value with its field's name, Gleam with the
+  constructor's, named after the field (`Radius(Float)`), or after the
+  oneof and the field (`ShapeKindRadius(Float)`) where the short name is
+  taken;
+- floats: a Gleam `Float` cannot be infinite or NaN, which gpb decodes
+  as atoms, so a message holding one fails to decode;
+- strings: a Gleam `String` is UTF-8, which gpb does not check, so a
+  message holding one that is not, a map key too, fails to decode;
+- messages without fields: Gleam makes their constructor an atom, gpb a
+  one-element tuple.
+
+Unknown fields are dropped, as gpb drops them. Each service gets a module
+of its own, over the Gleam binding (see `m:trevrpc_gen_gleam_service`).
+""".
 
 -export([files/1, gleam_snake/1, upper_camel/1]).
 %% Used by trevrpc_gen_gleam_service.
@@ -101,9 +103,11 @@
 
 %%% Names
 
-%% @doc Gleam's snake case, with which it names the atoms of constructors:
-%% a capital starts a word, so `ShapeStyle' is `shape_style' and
-%% `HTTPStatus' `h_t_t_p_status'. As the Gleam compiler's `to_snake_case'.
+-doc """
+Gleam's snake case, with which it names the atoms of constructors:
+a capital starts a word, so `ShapeStyle` is `shape_style` and
+`HTTPStatus` `h_t_t_p_status`. As the Gleam compiler's `to_snake_case`.
+""".
 -spec gleam_snake(binary()) -> binary().
 gleam_snake(Name) ->
     list_to_binary(gleam_snake(binary_to_list(Name), true, [])).
@@ -120,8 +124,10 @@ gleam_snake([C | Rest], Boundary, Acc) ->
         false -> gleam_snake(Rest, false, [Lower | Acc])
     end.
 
-%% @doc Gleam's upper camel case: underscores go, and the letter after each
-%% is a capital. As the Gleam compiler's `to_upper_camel_case'.
+-doc """
+Gleam's upper camel case: underscores go, and the letter after each
+is a capital. As the Gleam compiler's `to_upper_camel_case`.
+""".
 -spec upper_camel(binary()) -> binary().
 upper_camel(Name) ->
     list_to_binary(upper_camel(binary_to_list(Name), true)).
@@ -139,7 +145,7 @@ upper(C) -> C.
 
 %%% Files
 
-%% @doc The files for the proto files a `CodeGeneratorRequest' asks for.
+-doc "The files for the proto files a `CodeGeneratorRequest` asks for.".
 -spec files(map()) -> {ok, [{binary(), iodata()}]} | {error, binary()}.
 files(#{files_to_generate := Names, files := Files, file_set := FileSet} = Request) ->
     {Generate, Messages} = trevrpc_gen_descriptor:to_generate(Request),
@@ -172,7 +178,7 @@ generate([Name | Rest], Defs, World, Acc) ->
 
 %% Everything about every message and enum of the request, by full name,
 %% and the names each file gives them in Gleam. gpb names a file by its base
-%% name, which `ProtoPaths', the files' paths, give back.
+%% name, which `ProtoPaths`, the files' paths, give back.
 world(Defs, ProtoPaths) ->
     Paths = maps:from_list([{trevrpc_gen_messages:gpb_name(P), P} || P <- ProtoPaths]),
     Files = maps:from_list([
@@ -213,7 +219,7 @@ no_groups(Defs) ->
         [Name | _] -> trevrpc_gen_errors:new("~ts: groups are not supported", [Name])
     end.
 
-%% The Gleam module of each proto file: its path without `.proto', whose
+%% The Gleam module of each proto file: its path without `.proto`, whose
 %% parts Gleam module names must be, and the Erlang name it shares with the
 %% gpb and shim modules beside it.
 modules(Files) ->
@@ -301,8 +307,8 @@ file_names(Key, #{owners := Owners, messages := Messages, enums := Enums} = Worl
     end.
 
 %% A message's or enum's name in Gleam: its name within its package, nested
-%% names joined, in upper camel case: `example.v1.Shape.Style' is
-%% `ShapeStyle'.
+%% names joined, in upper camel case: `example.v1.Shape.Style` is
+%% `ShapeStyle`.
 type_name(Name, #{owners := Owners, packages := Packages}) ->
     Full = atom_to_binary(Name),
     Local =
@@ -314,7 +320,7 @@ type_name(Name, #{owners := Owners, packages := Packages}) ->
         end,
     upper_camel(binary:replace(Local, <<".">>, <<"_">>, [global])).
 
-%% gpb lists an enum's values as `{Name, Number}' or `{Name, Number, Opts}'.
+%% gpb lists an enum's values as `{Name, Number}` or `{Name, Number, Opts}`.
 values(Values) ->
     [
         case Value of
@@ -325,7 +331,7 @@ values(Values) ->
     ].
 
 %% An enum value's constructor: the value's name in upper camel case,
-%% `COLOR_RED' `ColorRed', with the enum's name before it unless it starts
+%% `COLOR_RED` `ColorRed`, with the enum's name before it unless it starts
 %% with it already, as proto style has it.
 enum_constructor(Type, Value) ->
     Lower = string:lowercase(atom_to_binary(Value)),
@@ -376,7 +382,7 @@ unique(What, Names, Taken) ->
     end.
 
 %% Which messages need converting between Gleam and gpb, each way: to gpb
-%% (`to') and from it (`from'). Found as a fixed point, as messages can
+%% (`to`) and from it (`from`). Found as a fixed point, as messages can
 %% refer to themselves.
 needs(#{messages := Messages} = World) ->
     Start = maps:map(fun(_, _) -> {false, false} end, Messages),
@@ -572,8 +578,8 @@ gleam_module(Name, #{own := Own, messages := Messages, enums := Enums} = Context
     ].
 
 %% The imports the module's messages use: the modules of other proto files
-%% whose types their fields have, by the alias `alias' gives them, and
-%% `gleam/dict' and `gleam/option' for maps and presence.
+%% whose types their fields have, by the alias `alias` gives them, and
+%% `gleam/dict` and `gleam/option` for maps and presence.
 imports(Messages, #{modules := Modules, key := Key, owners := Owners} = Context) ->
     Types = [T || M <- Messages, {_, _, Slot} <- slots(M, Context), T <- types(Slot)],
     Others = lists:usort([
@@ -672,8 +678,10 @@ message_types(Message, Context) ->
     ],
     [{Message, MessageType} | Oneofs].
 
-%% @doc A field's label, or a function's name: its name in snake case, with
-%% an underscore after a Gleam keyword.
+-doc """
+A field's label, or a function's name: its name in snake case, with
+an underscore after a Gleam keyword.
+""".
 -spec label(binary()) -> binary().
 label(Name) ->
     Snake = trevrpc_gen_names:snake(Name),
@@ -718,7 +726,7 @@ gleam_type({option, T}, Context) ->
 gleam_type({oneof, Oneof, _}, Context) ->
     ["Option(", oneof_type(Oneof, Context), ")"].
 
-%% A message's `new_*', `encode_*' and `decode_*'.
+%% A message's `new_*`, `encode_*` and `decode_*`.
 message_functions(Message, #{shim := Shim} = Context) ->
     Type = type_name_of(Message, Context),
     Snake = gleam_snake(Type),
@@ -810,7 +818,7 @@ default({msg, Message}, Context) ->
 names_of(Name, #{owners := Owners, names := Names}) ->
     maps:get(maps:get(Name, Owners), Names).
 
-%% @doc A message's or enum's type name in Gleam.
+-doc "A message's or enum's type name in Gleam.".
 -spec type_name_of(atom(), map()) -> binary().
 type_name_of(Name, Context) ->
     #{messages := Messages, enums := Enums} = names_of(Name, Context),
@@ -981,7 +989,7 @@ message_shim(Message, #{needs := Needs, pb := Pb} = Context) ->
         [conversion(from, Message, Record, Slots, Context) || From]
     ].
 
-%% `to_*' or `from_*': a record of one side to the other's, field by field.
+%% `to_*` or `from_*`: a record of one side to the other's, field by field.
 conversion(Way, Message, Record, [], Context) ->
     {Pattern, Result} =
         case Way of
@@ -1013,7 +1021,7 @@ name(from, Message, Context) -> from_name(Message, Context).
 
 call(Name) -> trevrpc_gen_names:atom(iolist_to_binary(Name)).
 
-%% The expression converting `Var', of type `T', one way; `P' and `Depth'
+%% The expression converting `Var`, of type `T`, one way; `P` and `Depth`
 %% name the variables it binds, unique in the function.
 convert(Way, T, Var, P, Depth, #{needs := Needs} = Context) ->
     Needed =

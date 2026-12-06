@@ -18,7 +18,7 @@
 
 -define(LOOPBACK, {127, 0, 0, 1}).
 
-%% Starts a relay to the server's UDP port `ServerPort'.
+%% Starts a relay to the server's UDP port `ServerPort`.
 -spec start(inet:port_number()) -> relay().
 start(ServerPort) ->
     Parent = self(),
@@ -51,7 +51,7 @@ watch(Relay) ->
     request(Relay, watch).
 
 %% The type of the Initial or Retry packet the server sent first since the
-%% last watch/1, or `no_packet'.
+%% last watch/1, or `no_packet`.
 -spec seen(relay()) -> packet().
 seen(Relay) ->
     request(Relay, seen).

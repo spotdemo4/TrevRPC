@@ -1,156 +1,156 @@
-%% @doc A TrevRPC server over native QUIC (ALPN `trevrpc/1'), with QMux over
-%% TLS on a TCP listener for clients that cannot reach UDP.
-%%
-%% ```
-%% Routes = #{
-%%     <<"/example.greeter.Greeter/SayHello">> => #{
-%%         kind => unary,
-%%         handler => fun(Request, _Call) -> {ok, reply(Request)} end
-%%     }
-%% },
-%% {ok, Server} = trevrpc_server:start_link(#{
-%%     port => 4433, certfile => "cert.pem", keyfile => "key.pem", routes => Routes
-%% }),
-%% {ok, Port} = trevrpc_server:port(Server).
-%% '''
-%%
-%% With `http => true', the server also serves the HTTP mapping, for
-%% clients such as Cronet: a `POST' to the HTTP path (`http_path',
-%% `/trevrpc' by default) over HTTP/3 on the UDP socket and over HTTP/2 on
-%% the TCP listener, for the requests that `http_admission' accepts (all of
-%% them by default).
-%%
-%% With `webtransport => true', the server also serves browsers, at the
-%% HTTP path, for the sessions that `webtransport_admission' accepts (see
-%% {@link trevrpc_admission}): WebTransport over HTTP/3 on the UDP socket,
-%% and QMux over WebSocket on the TCP listener. Each HTTP/3 connection
-%% carries at most one WebTransport session, whose calls count against
-%% `max_streams_per_connection' as a connection's would. A session handles
-%% its streams' data one chunk at a time, and holds back the chunks of its
-%% other calls while one call is a window behind on reading its own (see
-%% {@link trevrpc_webtransport}).
-%%
-%% With `http_fallback => Handler', every other HTTP request on the same
-%% sockets goes to `Handler', over HTTP/3, HTTP/2 and HTTP/1.1, such as the
-%% static content of a web application: see {@link trevrpc_http_request}.
-%% TrevRPC claims the HTTP path while `http' or `webtransport' is on, and
-%% setting a fallback serves those HTTP versions even with both off. HTTP/2
-%% and HTTP/1.1 responses advertise HTTP/3 through `Alt-Svc'.
-%%
-%% With `development_certificate => Certificate' (see {@link
-%% trevrpc_dev_certificate}), the server presents that rotating self-signed
-%% certificate over QUIC and TCP, in place of `cert' or `certfile', which it
-%% excludes, as the hashes it publishes would not match another
-%% certificate. It answers `GET' and `HEAD' requests for its HTTP path
-%% followed by `/certificate-hashes' with the certificate's hashes as JSON,
-%% over every HTTP version it speaks, for the JavaScript client's
-%% `fetchServerCertificateHashes' option. That path is claimed whenever the
-%% server speaks HTTP: without a development certificate it answers `404',
-%% which tells the client that the browser trusts the certificate already,
-%% instead of passing the request to the fallback. Both responses allow any
-%% origin to read them.
-%%
-%% With `certificate => Resolver', every QUIC and TCP handshake asks
-%% `Resolver' for its certificate, as Go's `GetCertificate' does, so a
-%% certificate that renews, or one per server name, is served from the next
-%% handshake on: an ACME client's, for one. It gets a {@link tls_hello()}:
-%% the server name (SNI) the client sent, if any, the transport, and
-%% whether the handshake is the TLS-ALPN-01 challenge of an ACME
-%% certificate authority. It returns `{ok, #{cert, key}}', with a
-%% `cert_chain' if the certificate has one, as the `cert', `key' and
-%% `cert_chain' options take them, or `{error, Reason}', which fails the
-%% handshake, as when it has no certificate yet; one that crashes or
-%% returns anything else fails it too, and is logged as an error. It runs
-%% in a process of its own, once per handshake, so it must return quickly:
-%% from what it holds, not from a certificate authority. One that takes
-%% longer than `tls_handshake_timeout' (over TCP, what is left of it after
-%% the ClientHello) is killed, which fails the handshake and is logged as
-%% an error, so that a resolver that stalls cannot hold the TCP listener's
-%% handshake slots. It excludes the other TLS credentials.
-%%
-%% With `acme_tls_alpn => true', which takes a `certificate' resolver and
-%% the TCP listener, the TCP listener also offers `acme-tls/1', for the
-%% TLS-ALPN-01 challenge (RFC 8737): a handshake that offers it and none of
-%% the protocols served is one, which asks the resolver with
-%% `acme_challenge => true' for the challenge certificate, and the
-%% connection is closed once the handshake completed. QUIC never offers it,
-%% as certificate authorities validate that challenge over TCP only.
-%%
-%% With `validate_all_addresses => true', every connection attempt over
-%% QUIC from an address QUIC has not validated must first prove it: the
-%% UDP socket answers its Initial packet with a Retry, and keeps no state
-%% for the connection until the client sends it back with the Retry's
-%% token, which costs the client a round trip. This protects against a
-%% flood of handshakes from spoofed addresses. A client that kept the
-%% address validation token (NEW_TOKEN) of an earlier connection to the
-%% address skips the round trip. It is off by default. Once a connection
-%% has completed its handshake, its address is proven either way, so the
-%% client's address in {@link call_info()} is a sound key for per-client
-%% limits. Unlike the Go and Rust servers, the server cannot ask only once
-%% attempts arrive faster than a rate, which erlang_quic does not support.
-%%
-%% With `trusted_tcp_proxies', the networks of TCP load balancers that pass
-%% TLS through (`{Address, PrefixLength}', or CIDR notation as
-%% `<<"10.0.0.0/8">>'), a TCP connection from one of them must begin with a
-%% PROXY protocol header, version 1 or 2, before its TLS handshake and
-%% within its timeout. The client the header names is the connection's
-%% peer: in {@link call_info()}, admission requests and the HTTP fallback's
-%% requests. A version 2 `LOCAL' header, as health checks send, a version 1
-%% `UNKNOWN' one, or one for another address family than TCP over IPv4 or
-%% IPv6 leaves the load balancer's own address. A connection without a
-%% valid header is closed and logged as `proxy_header_failed', at warning
-%% level. Connections from anywhere else are never read for a header, so
-%% clients cannot claim another address. IPv4 networks also match the
-%% IPv4-mapped peers of a dual-stack socket. There are none by default.
-%% Unlike the Go and Rust servers, the server reads no header from UDP load
-%% balancers, as erlang_quic reads the UDP socket itself, so QUIC
-%% connections through one report its address.
-%%
-%% An HTTP request whose host is another name than the TLS server name (SNI)
-%% its client sent for the connection is answered `421 Misdirected Request',
-%% over every HTTP version and whatever its path, before admission, RPCs,
-%% browser sessions or the fallback see it. Browsers send such requests
-%% when the certificate covers both names (connection coalescing), and
-%% retry them on a new connection after a `421', which a proxy that routes
-%% by SNI then sends to the right server. The port, a trailing dot and case
-%% do not count, and a connection without SNI, as a client opens to an IP
-%% address, or a request for an IP address is always served; an SNI that
-%% is an IP address counts as none. Each `421' is logged at debug level,
-%% and comes before the certificate hashes too.
-%% `misdirected_request_check => false' serves every host, as a server
-%% whose clients reach it through a proxy that terminates TLS and sends a
-%% server name of its own needs.
-%%
-%% Messages are opaque binaries here: a handler decodes its request and
-%% encodes its response, usually through generated code. See
-%% {@link trevrpc_call} for the handler API.
-%%
-%% With a `validator', request messages are checked after they are decoded
-%% and before a handler sees them, so that a request that breaks its rules,
-%% such as its `buf.validate' ones, fails with `invalid_argument' and a
-%% `buf.validate.Violations' detail: see {@link trevrpc_validator}. Without
-%% one, requests are not checked.
-%%
-%% With an `authorizer', every call that passed the protocol's checks is
-%% authorized before the server looks up its method, so that a caller the
-%% authorizer rejects learns nothing about which methods exist. With
-%% `interceptors', each runs around the handler of every call that reached
-%% it, once per handler invocation, and can register a function the server
-%% calls once with how the call ended. See {@link authorizer()} and {@link
-%% interceptor()}, and {@link trevrpc_authorizer} for ready-made
-%% authorizers.
-%%
-%% With `telemetry' set to `true', every call emits the `telemetry' events
-%% of {@link trevrpc_telemetry}. They are off by default, as a server that
-%% nothing listens to should not pay for them: each call then builds and
-%% emits nothing.
-%%
-%% Every connection is owned by a `trevrpc_server_conn' process, which
-%% reads each stream's REQUEST, checks it and runs its handler in a call
-%% process of its own. That process can be stopped at any moment, which is
-%% how deadlines, cancellation and shutdown end a handler, whether or not it
-%% cooperates.
 -module(trevrpc_server).
+-moduledoc """
+A TrevRPC server over native QUIC (ALPN `trevrpc/1`), with QMux over
+TLS on a TCP listener for clients that cannot reach UDP.
+
+```erlang
+Routes = #{
+    <<"/example.greeter.Greeter/SayHello">> => #{
+        kind => unary,
+        handler => fun(Request, _Call) -> {ok, reply(Request)} end
+    }
+},
+{ok, Server} = trevrpc_server:start_link(#{
+    port => 4433, certfile => "cert.pem", keyfile => "key.pem", routes => Routes
+}),
+{ok, Port} = trevrpc_server:port(Server).
+```
+
+With `http => true`, the server also serves the HTTP mapping, for
+clients such as Cronet: a `POST` to the HTTP path (`http_path`,
+`/trevrpc` by default) over HTTP/3 on the UDP socket and over HTTP/2 on
+the TCP listener, for the requests that `http_admission` accepts (all of
+them by default).
+
+With `webtransport => true`, the server also serves browsers, at the
+HTTP path, for the sessions that `webtransport_admission` accepts (see
+`m:trevrpc_admission`): WebTransport over HTTP/3 on the UDP socket,
+and QMux over WebSocket on the TCP listener. Each HTTP/3 connection
+carries at most one WebTransport session, whose calls count against
+`max_streams_per_connection` as a connection's would. A session handles
+its streams' data one chunk at a time, and holds back the chunks of its
+other calls while one call is a window behind on reading its own (see
+`m:trevrpc_webtransport`).
+
+With `http_fallback => Handler`, every other HTTP request on the same
+sockets goes to `Handler`, over HTTP/3, HTTP/2 and HTTP/1.1, such as the
+static content of a web application: see `m:trevrpc_http_request`.
+TrevRPC claims the HTTP path while `http` or `webtransport` is on, and
+setting a fallback serves those HTTP versions even with both off. HTTP/2
+and HTTP/1.1 responses advertise HTTP/3 through `Alt-Svc`.
+
+With `development_certificate => Certificate` (see `m:trevrpc_dev_certificate`), the server presents that rotating self-signed
+certificate over QUIC and TCP, in place of `cert` or `certfile`, which it
+excludes, as the hashes it publishes would not match another
+certificate. It answers `GET` and `HEAD` requests for its HTTP path
+followed by `/certificate-hashes` with the certificate's hashes as JSON,
+over every HTTP version it speaks, for the JavaScript client's
+`fetchServerCertificateHashes` option. That path is claimed whenever the
+server speaks HTTP: without a development certificate it answers `404`,
+which tells the client that the browser trusts the certificate already,
+instead of passing the request to the fallback. Both responses allow any
+origin to read them.
+
+With `certificate => Resolver`, every QUIC and TCP handshake asks
+`Resolver` for its certificate, as Go's `GetCertificate` does, so a
+certificate that renews, or one per server name, is served from the next
+handshake on: an ACME client's, for one. It gets a `t:tls_hello/0`:
+the server name (SNI) the client sent, if any, the transport, and
+whether the handshake is the TLS-ALPN-01 challenge of an ACME
+certificate authority. It returns `{ok, #{cert, key}}`, with a
+`cert_chain` if the certificate has one, as the `cert`, `key` and
+`cert_chain` options take them, or `{error, Reason}`, which fails the
+handshake, as when it has no certificate yet; one that crashes or
+returns anything else fails it too, and is logged as an error. It runs
+in a process of its own, once per handshake, so it must return quickly:
+from what it holds, not from a certificate authority. One that takes
+longer than `tls_handshake_timeout` (over TCP, what is left of it after
+the ClientHello) is killed, which fails the handshake and is logged as
+an error, so that a resolver that stalls cannot hold the TCP listener's
+handshake slots. It excludes the other TLS credentials.
+
+With `acme_tls_alpn => true`, which takes a `certificate` resolver and
+the TCP listener, the TCP listener also offers `acme-tls/1`, for the
+TLS-ALPN-01 challenge (RFC 8737): a handshake that offers it and none of
+the protocols served is one, which asks the resolver with
+`acme_challenge => true` for the challenge certificate, and the
+connection is closed once the handshake completed. QUIC never offers it,
+as certificate authorities validate that challenge over TCP only.
+
+With `validate_all_addresses => true`, every connection attempt over
+QUIC from an address QUIC has not validated must first prove it: the
+UDP socket answers its Initial packet with a Retry, and keeps no state
+for the connection until the client sends it back with the Retry's
+token, which costs the client a round trip. This protects against a
+flood of handshakes from spoofed addresses. A client that kept the
+address validation token (NEW_TOKEN) of an earlier connection to the
+address skips the round trip. It is off by default. Once a connection
+has completed its handshake, its address is proven either way, so the
+client's address in `t:call_info/0` is a sound key for per-client
+limits. Unlike the Go and Rust servers, the server cannot ask only once
+attempts arrive faster than a rate, which erlang_quic does not support.
+
+With `trusted_tcp_proxies`, the networks of TCP load balancers that pass
+TLS through (`{Address, PrefixLength}`, or CIDR notation as
+`<<"10.0.0.0/8">>`), a TCP connection from one of them must begin with a
+PROXY protocol header, version 1 or 2, before its TLS handshake and
+within its timeout. The client the header names is the connection's
+peer: in `t:call_info/0`, admission requests and the HTTP fallback's
+requests. A version 2 `LOCAL` header, as health checks send, a version 1
+`UNKNOWN` one, or one for another address family than TCP over IPv4 or
+IPv6 leaves the load balancer's own address. A connection without a
+valid header is closed and logged as `proxy_header_failed`, at warning
+level. Connections from anywhere else are never read for a header, so
+clients cannot claim another address. IPv4 networks also match the
+IPv4-mapped peers of a dual-stack socket. There are none by default.
+Unlike the Go and Rust servers, the server reads no header from UDP load
+balancers, as erlang_quic reads the UDP socket itself, so QUIC
+connections through one report its address.
+
+An HTTP request whose host is another name than the TLS server name (SNI)
+its client sent for the connection is answered `421 Misdirected Request`,
+over every HTTP version and whatever its path, before admission, RPCs,
+browser sessions or the fallback see it. Browsers send such requests
+when the certificate covers both names (connection coalescing), and
+retry them on a new connection after a `421`, which a proxy that routes
+by SNI then sends to the right server. The port, a trailing dot and case
+do not count, and a connection without SNI, as a client opens to an IP
+address, or a request for an IP address is always served; an SNI that
+is an IP address counts as none. Each `421` is logged at debug level,
+and comes before the certificate hashes too.
+`misdirected_request_check => false` serves every host, as a server
+whose clients reach it through a proxy that terminates TLS and sends a
+server name of its own needs.
+
+Messages are opaque binaries here: a handler decodes its request and
+encodes its response, usually through generated code. See
+`m:trevrpc_call` for the handler API.
+
+With a `validator`, request messages are checked after they are decoded
+and before a handler sees them, so that a request that breaks its rules,
+such as its `buf.validate` ones, fails with `invalid_argument` and a
+`buf.validate.Violations` detail: see `m:trevrpc_validator`. Without
+one, requests are not checked.
+
+With an `authorizer`, every call that passed the protocol's checks is
+authorized before the server looks up its method, so that a caller the
+authorizer rejects learns nothing about which methods exist. With
+`interceptors`, each runs around the handler of every call that reached
+it, once per handler invocation, and can register a function the server
+calls once with how the call ended. See `t:authorizer/0` and `t:interceptor/0`, and `m:trevrpc_authorizer` for ready-made
+authorizers.
+
+With `telemetry` set to `true`, every call emits the `telemetry` events
+of `m:trevrpc_telemetry`. They are off by default, as a server that
+nothing listens to should not pay for them: each call then builds and
+emits nothing.
+
+Every connection is owned by a `trevrpc_server_conn` process, which
+reads each stream's REQUEST, checks it and runs its handler in a call
+process of its own. That process can be stopped at any moment, which is
+how deadlines, cancellation and shutdown end a handler, whether or not it
+cooperates.
+""".
 
 -behaviour(gen_server).
 
@@ -165,19 +165,19 @@
 -export_type([authorizer/0, interceptor/0, finish/0, call_info/0, finished/0]).
 -export_type([certificate_resolver/0, tls_hello/0]).
 
-%% A handler's outcome. `ok' (streaming responses) and `{ok, Response}'
-%% (single responses) end the call with OK; `{error, Status}' with that
+%% A handler's outcome. `ok` (streaming responses) and `{ok, Response}`
+%% (single responses) end the call with OK; `{error, Status}` with that
 %% status. A response is the message's bytes, or a term the route's codec
 %% encodes.
 -type result() :: ok | {ok, term()} | {error, trevrpc_status:status()}.
 
 %% What an authorizer and the interceptors know of a call: its method path
-%% (`/package.Service/Method'), split into its service and method names,
+%% (`/package.Service/Method`), split into its service and method names,
 %% its kind, its request metadata (the connection metadata merged in), the
 %% client's address if the transport knows it, the transport it travelled
-%% over (see {@link trevrpc:transport()}), and its deadline in
-%% `erlang:monotonic_time(millisecond)' units. Interceptors also get the
-%% `context' that the authorizer and the interceptors before them passed
+%% over (see `t:trevrpc:transport/0`), and its deadline in
+%% `erlang:monotonic_time(millisecond)` units. Interceptors also get the
+%% `context` that the authorizer and the interceptors before them passed
 %% on.
 -type call_info() :: #{
     method := binary(),
@@ -194,17 +194,17 @@
 %% Authorizes a call, after the protocol's checks and before the server
 %% looks up the call's method, so that it treats a method the server does
 %% not have like every other: a caller it rejects learns nothing about
-%% which methods exist. It does not see request messages. `ok' and `{ok,
-%% Context}' authorize the call; a context is what the authorizer passes on
-%% to the interceptors and the handler ({@link trevrpc_call:context/1}),
+%% which methods exist. It does not see request messages. `ok` and `{ok,
+%% Context}` authorize the call; a context is what the authorizer passes on
+%% to the interceptors and the handler (`trevrpc_call:context/1`),
 %% such as the user it found for the request's credentials, so that the
-%% handler need not look it up again. `{error, Status}' rejects the call
-%% with that status, usually `unauthenticated' or `permission_denied'.
+%% handler need not look it up again. `{error, Status}` rejects the call
+%% with that status, usually `unauthenticated` or `permission_denied`.
 %%
 %% It runs in the call's process, once the server admitted the call, so the
 %% call's deadline, its cancellation and the server's shutdown stop it as
 %% they stop a handler. One that crashes, or returns anything else, fails
-%% the call with `internal', and the cause goes to the logger. A call that
+%% the call with `internal`, and the cause goes to the logger. A call that
 %% the server refuses for optimistic stream compression is replayed by the
 %% client and authorized again, so an authorizer must not have side effects
 %% that a second authorization of the same call would repeat: put those,
@@ -220,13 +220,13 @@
 %% invocation: a call replayed after a refusal of optimistic stream
 %% compression reaches them once. They do not see messages.
 %%
-%% `ok' lets the call go on; `{ok, Finish}' also registers a function the
-%% server calls once when the call ends, with how it ended (`undefined' for
-%% none), and `{ok, Finish, Context}' adds to the context the handler gets,
-%% as an authorizer's does. `{error, Status}' ends the call with that status
+%% `ok` lets the call go on; `{ok, Finish}` also registers a function the
+%% server calls once when the call ends, with how it ended (`undefined` for
+%% none), and `{ok, Finish, Context}` adds to the context the handler gets,
+%% as an authorizer's does. `{error, Status}` ends the call with that status
 %% instead, without running the handler or later interceptors; the finish
 %% functions of the earlier ones still run. One that crashes, or returns
-%% anything else, ends the call with `internal', and the cause goes to the
+%% anything else, ends the call with `internal`, and the cause goes to the
 %% logger.
 -type interceptor() ::
     fun(
@@ -252,10 +252,10 @@
 %% batch it.
 -type finish() :: fun((finished()) -> term()).
 
-%% How a call ended: its method, as in {@link call_info()}, the status it
+%% How a call ended: its method, as in `t:call_info/0`, the status it
 %% ended with, and the microseconds since its stream opened. The status is
 %% the one the server decided on, which is what the client got, except that
-%% an `internal' status keeps the message the client does not see.
+%% an `internal` status keeps the message the client does not see.
 -type finished() :: #{
     method := binary(),
     service := binary(),
@@ -271,30 +271,30 @@
     fun((term(), trevrpc_call:call()) -> result())
     | fun((trevrpc_call:call()) -> result()).
 
-%% `request_type' and `response_type' are the protobuf full names of the
+%% `request_type` and `response_type` are the protobuf full names of the
 %% method's messages, which pick their compression dictionaries, and
-%% `compression' how its messages may be compressed without one (see
-%% {@link trevrpc_zstd:directions()}). With a `codec', handlers get and give
+%% `compression` how its messages may be compressed without one (see
+%% `t:trevrpc_zstd:directions/0`). With a `codec`, handlers get and give
 %% decoded messages; without one, their bytes.
 %%
-%% `delivery' (see {@link trevrpc_datagram:directions()}) lets the
+%% `delivery` (see `t:trevrpc_datagram:directions/0`) lets the
 %% responses of a server-streaming or bidirectional method travel as
-%% datagrams when it makes them `unreliable', on calls whose client gave
+%% datagrams when it makes them `unreliable`, on calls whose client gave
 %% them a flow over native QUIC: they can be lost or reordered, but are never
 %% duplicated. Each goes on a message stream of its own instead when it does
 %% not fit a datagram, if the client's REQUEST asked for message streams, and
-%% else on the call's stream. `droppable' responses all go on message streams
+%% else on the call's stream. `droppable` responses all go on message streams
 %% so, where the client asks for them, which a handler may abandon once they
-%% are stale with {@link trevrpc_call:supersede/1}. Message streams are
+%% are stale with `trevrpc_call:supersede/1`. Message streams are
 %% opened on native QUIC only: on WebTransport the responses stay on the
 %% call's stream. Request datagrams and request message streams are
-%% accepted on every call with a flow, so `requests' only turns the route's
+%% accepted on every call with a flow, so `requests` only turns the route's
 %% stream compression of requests into per-message compression, as the
 %% client compresses them.
 %%
-%% `priority' (see {@link trevrpc_priority:spec()}) is the default priority
+%% `priority` (see `t:trevrpc_priority:spec/0`) is the default priority
 %% of the route's responses, for calls whose request carries none; a handler
-%% can change its call's with {@link trevrpc_call:set_priority/2}. Generated
+%% can change its call's with `trevrpc_call:set_priority/2`. Generated
 %% routes carry the method's schema options.
 -type route() :: #{
     kind := trevrpc_wire:kind(),
@@ -310,7 +310,7 @@
 %% What a TLS handshake tells of the certificate it wants: the server name
 %% (SNI) the client sent, if any, the transport, and whether it is the
 %% TLS-ALPN-01 challenge of an ACME certificate authority, which offers
-%% only `acme-tls/1' (RFC 8737), over TCP.
+%% only `acme-tls/1` (RFC 8737), over TCP.
 -type tls_hello() :: #{
     server_name := binary() | undefined,
     transport := quic | tcp,
@@ -329,7 +329,7 @@
         | {error, term()}
 ).
 
-%% Method paths (`/package.Service/Method') to their routes.
+%% Method paths (`/package.Service/Method`) to their routes.
 -type routes() :: #{binary() => route()}.
 
 -type options() :: #{
@@ -361,7 +361,7 @@
     %% How long a streaming call's request side may go without a message
     %% while its handler waits for one, and its handler without sending a
     %% response message, not counting those waits; the call then fails with
-    %% `unavailable'. None by default.
+    %% `unavailable`. None by default.
     stream_idle_timeout => pos_integer() | infinity,
     connection_idle_timeout => pos_integer() | infinity,
     %% How long data sent on a TCP connection may stay unacknowledged before
@@ -429,7 +429,7 @@
     %% The path of the development certificate's hashes, which TrevRPC
     %% claims whenever it serves HTTP, and the certificate, if any.
     certificate_hashes := {binary(), trevrpc_dev_certificate:certificate() | undefined},
-    %% The `Alt-Svc' value HTTP/2 and HTTP/1.1 responses advertise HTTP/3
+    %% The `Alt-Svc` value HTTP/2 and HTTP/1.1 responses advertise HTTP/3
     %% with, while HTTP/2 is served.
     alt_svc := binary() | undefined,
     %% erlang_h1's options for HTTP/1.1 connections, and how long one may
@@ -437,7 +437,7 @@
     h1 := map(),
     h1_idle_timeout := timeout(),
     %% Whether HTTP requests for another name than their connection's TLS
-    %% server name are answered `421'.
+    %% server name are answered `421`.
     misdirected_request_check := boolean(),
     authorizer := authorizer() | undefined,
     interceptors := [interceptor()],
@@ -468,35 +468,41 @@
 %% drain before it closes the listener's socket; see close_quic/2.
 -define(QUIC_DRAIN_WAIT, 2000).
 
-%% @doc Starts a server linked to the caller, listening once it returns.
+-doc "Starts a server linked to the caller, listening once it returns.".
 -spec start_link(options()) -> {ok, pid()} | ignore | {error, term()}.
 start_link(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
 
-%% @doc Starts a server, listening once it returns.
+-doc "Starts a server, listening once it returns.".
 -spec start(options()) -> {ok, pid()} | ignore | {error, term()}.
 start(Opts) ->
     gen_server:start(?MODULE, Opts, []).
 
-%% @doc The UDP port the server listens on. Like every call to the server,
-%% it exits (`noproc') once the server is down, and with the server's exit
-%% reason when the server goes down while it waits, as during a stop.
+-doc """
+The UDP port the server listens on. Like every call to the server,
+it exits (`noproc`) once the server is down, and with the server's exit
+reason when the server goes down while it waits, as during a stop.
+""".
 -spec port(pid()) -> {ok, inet:port_number()} | {error, term()}.
 port(Server) ->
     gen_server:call(Server, port).
 
-%% @doc The TCP port the server listens on for QMux over TLS, or `{error,
-%% disabled}' with TCP off. It exits once the server is down, as port/1
-%% does.
+-doc """
+The TCP port the server listens on for QMux over TLS, or `{error,
+disabled}` with TCP off. It exits once the server is down, as port/1
+does.
+""".
 -spec tcp_port(pid()) -> {ok, inet:port_number()} | {error, term()}.
 tcp_port(Server) ->
     gen_server:call(Server, tcp_port).
 
-%% @doc Shuts the server down gracefully: it stops taking connections and
-%% calls, cancels the calls in flight, gives their handlers up to the
-%% graceful shutdown timeout to exit, then closes every connection, and
-%% exits `normal'. Returns once the server is down; exits (`noproc') if it
-%% already is, as gen_server:stop/1 does, so a server is stopped once.
+-doc """
+Shuts the server down gracefully: it stops taking connections and
+calls, cancels the calls in flight, gives their handlers up to the
+graceful shutdown timeout to exit, then closes every connection, and
+exits `normal`. Returns once the server is down; exits (`noproc`) if it
+already is, as gen_server:stop/1 does, so a server is stopped once.
+""".
 -spec stop(pid()) -> ok.
 stop(Server) ->
     gen_server:call(Server, stop, infinity).
@@ -761,14 +767,14 @@ listen(Opts, Credentials, Compression, Validators) ->
     end.
 
 %% erlang_quic's policy for Initial packets without a valid address
-%% validation token: `always' answers each with a Retry. The tokens that
+%% validation token: `always` answers each with a Retry. The tokens that
 %% Retry and NEW_TOKEN frames carry are keyed with the listener's stateless
 %% reset secret, which the listeners of a pool share, so a token one of
 %% them issued is accepted by the others.
 address_validation(#{validate_all_addresses := true}) -> always;
 address_validation(#{}) -> never.
 
-%% Starts `Listeners' QUIC listeners on `Port' (see
+%% Starts `Listeners` QUIC listeners on `Port` (see
 %% trevrpc_quic:listeners/1). erlang_quic's pool binds every listener to the
 %% port it is given, and with port 0 each would bind a free port of its own,
 %% where nothing would reach it (benoitc/erlang_quic#625). So a socket that
@@ -799,7 +805,7 @@ family(IP) when tuple_size(IP) =:= 8 -> inet6;
 family(_IP) -> inet.
 
 %% Starts the QUIC listener under the first name no running listener holds.
-%% `quic:start_server/3' registers each listener under an atom, and atoms are
+%% `quic:start_server/3` registers each listener under an atom, and atoms are
 %% never freed, so names are reused: a node makes no more of them than it ever
 %% ran servers at once.
 start_quic(Port, Opts) ->
@@ -835,9 +841,9 @@ webtransport_quic(#{webtransport := undefined}) ->
 webtransport_quic(#{webtransport := _}) ->
     #{reset_stream_at => true, stream_reset_final_size => true}.
 
-%% Who owns each QUIC connection: the process `Start' starts for it. With
-%% HTTP, WebTransport or the fallback, a connection that negotiated `h3' is
-%% HTTP/3, whose `quic_h3' process the owner hands the connection to in the
+%% Who owns each QUIC connection: the process `Start` starts for it. With
+%% HTTP, WebTransport or the fallback, a connection that negotiated `h3` is
+%% HTTP/3, whose `quic_h3` process the owner hands the connection to in the
 %% ALPN hook, which runs in the connection's process.
 quic_handlers(Start, Credentials, Timeout, #{
     http := undefined, webtransport := undefined, fallback := undefined
@@ -887,7 +893,7 @@ handshake_timeout(Opts) ->
 quic_hello(ServerName) ->
     #{server_name => ServerName, transport => quic, acme_challenge => false}.
 
-%% Starts HTTP/3 on the QUIC connection `Conn', whose events go to `Owner'
+%% Starts HTTP/3 on the QUIC connection `Conn`, whose events go to `Owner`
 %% from now on. With WebTransport, they go through the connection's stream
 %% router, which keeps those of the sessions' streams and datagrams, and the
 %% connection advertises WebTransport in its SETTINGS.
@@ -1070,7 +1076,7 @@ webtransport_options(#{}) ->
     undefined.
 
 %% The options of the TCP listener: its address, the TCP_USER_TIMEOUT of its
-%% connections (the connection idle timeout unless `tcp_user_timeout' says
+%% connections (the connection idle timeout unless `tcp_user_timeout` says
 %% otherwise), and the bounds on TLS handshakes.
 tcp_listener_options(Opts, UdpPort) ->
     #{
@@ -1221,7 +1227,7 @@ shutdown(#state{counters = Counters, connections = Connections, name = Name} = S
     end.
 
 %% Closes every QUIC connection of the listener and waits for them to end,
-%% for up to ?QUIC_DRAIN_WAIT and not past `Deadline'. Stopping the listener
+%% for up to ?QUIC_DRAIN_WAIT and not past `Deadline`. Stopping the listener
 %% stops its connections too, but each then sends one CONNECTION_CLOSE and
 %% exits, so a peer whose copy is lost only notices at its idle timeout. A
 %% connection closed here stays in the closing state for three probe
@@ -1233,7 +1239,7 @@ shutdown(#state{counters = Counters, connections = Connections, name = Name} = S
 %% duplicate.
 %%
 %% Before quic 3.3.2 this also kept the closes from being lost outright: on
-%% OTP's `socket' module, stopping the listener could close its socket while
+%% OTP's `socket` module, stopping the listener could close its socket while
 %% they were still queued in its sender process (benoitc/erlang_quic#606).
 close_quic(Name, Deadline) ->
     case quic:get_server_connections(Name) of

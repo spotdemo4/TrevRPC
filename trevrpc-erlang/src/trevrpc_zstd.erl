@@ -1,28 +1,30 @@
-%% @doc Compressed messages: ZSTD_MESSAGE frames, which carry one message
-%% compressed with zstd and a dictionary both peers hold, or without a
-%% dictionary on methods that allow it. See the wiki's Compressed Messages
-%% section of Protocol and Wire Format.
-%%
-%% A configuration ({@link config/1}) holds the dictionaries, the message
-%% types each compresses, and the compression level. Every configuration also
-%% holds compression without a dictionary, which the negotiation treats as
-%% the dictionary with ID 0.
-%%
-%% Payloads are magicless zstd frames. OTP's `zstd' writes and reads frames
-%% with their Magic_Number, so it is stripped from what it writes and put
-%% back before what it reads.
-%%
-%% OTP's zstd contexts work only in the process that created them, so they
-%% cannot be pooled across processes. Each process keeps one per dictionary
-%% (and level) in its process dictionary and reuses it for its later
-%% messages, except after a message larger than 128 KiB, whose buffers it
-%% does not keep. A client process reuses its contexts across calls; on a
-%% server, where every call runs in a process of its own, a call creates
-%% the contexts it needs and reuses them for its own messages. A new context
-%% costs about a microsecond per message on top of the 0.5 to 1 us a 71-byte
-%% message takes to compress or decompress with a kept one (measured with
-%% the golden dictionary); the context is freed with the call's process.
 -module(trevrpc_zstd).
+-moduledoc """
+Compressed messages: ZSTD_MESSAGE frames, which carry one message
+compressed with zstd and a dictionary both peers hold, or without a
+dictionary on methods that allow it. See the wiki's Compressed Messages
+section of Protocol and Wire Format.
+
+A configuration (`config/1`) holds the dictionaries, the message
+types each compresses, and the compression level. Every configuration also
+holds compression without a dictionary, which the negotiation treats as
+the dictionary with ID 0.
+
+Payloads are magicless zstd frames. OTP's `zstd` writes and reads frames
+with their Magic_Number, so it is stripped from what it writes and put
+back before what it reads.
+
+OTP's zstd contexts work only in the process that created them, so they
+cannot be pooled across processes. Each process keeps one per dictionary
+(and level) in its process dictionary and reuses it for its later
+messages, except after a message larger than 128 KiB, whose buffers it
+does not keep. A client process reuses its contexts across calls; on a
+server, where every call runs in a process of its own, a call creates
+the contexts it needs and reuses them for its own messages. A new context
+costs about a microsecond per message on top of the 0.5 to 1 us a 71-byte
+message takes to compress or decompress with a kept one (measured with
+the golden dictionary); the context is freed with the call's process.
+""".
 
 -export([
     config/1,
@@ -58,12 +60,12 @@
 -type dictionary() :: #{data := binary(), messages => [binary()]}.
 
 %% How a method's messages may be compressed without a dictionary, from the
-%% `compression' of its `trevrpc.method' schema option: not at all (`none',
-%% for COMPRESSION_UNSPECIFIED), one message at a time (`message', for
-%% COMPRESSION_MESSAGE), or also with one zstd context per call (`stream',
+%% `compression` of its `trevrpc.method` schema option: not at all (`none`,
+%% for COMPRESSION_UNSPECIFIED), one message at a time (`message`, for
+%% COMPRESSION_MESSAGE), or also with one zstd context per call (`stream`,
 %% for COMPRESSION_STREAM). A map sets the two directions apart, so that a
-%% direction whose message type has a field marked `debug_redact' can be
-%% `none'.
+%% direction whose message type has a field marked `debug_redact` can be
+%% `none`.
 -type mode() :: none | message | stream.
 -type directions() :: mode() | #{requests => mode(), responses => mode()}.
 
@@ -104,10 +106,12 @@
 %% Contexts that handled a larger message are not kept.
 -define(MAX_KEPT_MESSAGE, 131072).
 
-%% @doc Validates and digests `Settings'. Fails on a dictionary that is not
-%% a zstd-format dictionary with an ID, on two dictionaries with one ID, on
-%% a message type that is not a protobuf full name, and on a message type in
-%% two dictionaries.
+-doc """
+Validates and digests `Settings`. Fails on a dictionary that is not
+a zstd-format dictionary with an ID, on two dictionaries with one ID, on
+a message type that is not a protobuf full name, and on a message type in
+two dictionaries.
+""".
 -spec config(settings()) -> {ok, config()} | {error, binary()}.
 config(Settings) when is_map(Settings) ->
     case maps:get(level, Settings, 1) of
@@ -120,13 +124,15 @@ config(Settings) when is_map(Settings) ->
 config(_Settings) ->
     {error, <<"compression settings are not a map">>}.
 
-%% @doc The configuration of a peer that configured no compression: only
-%% compression without a dictionary, at level 1.
+-doc """
+The configuration of a peer that configured no compression: only
+compression without a dictionary, at level 1.
+""".
 -spec plain() -> config().
 plain() ->
     base(1).
 
-%% @doc The zstd level of outgoing messages; 0 asks for the default, 1.
+-doc "The zstd level of outgoing messages; 0 asks for the default, 1.".
 -spec level(config() | integer()) -> integer().
 level(#config{level = Level}) -> Level;
 level(0) -> 1;
@@ -233,33 +239,39 @@ valid_identifier(<<First, Rest/binary>>) when
 valid_identifier(_) ->
     false.
 
-%% @doc The Dictionary_ID of a zstd-format dictionary. Raw-content
-%% dictionaries have none.
+-doc """
+The Dictionary_ID of a zstd-format dictionary. Raw-content
+dictionaries have none.
+""".
 -spec dictionary_id(binary()) -> {ok, pos_integer()} | error.
 dictionary_id(<<?DICTIONARY_MAGIC:32/little, Id:32/little, _/binary>>) when Id =/= 0 ->
     {ok, Id};
 dictionary_id(_) ->
     error.
 
-%% @doc A dictionary's fingerprint: the first 8 bytes of its SHA-256 digest.
+-doc "A dictionary's fingerprint: the first 8 bytes of its SHA-256 digest.".
 -spec fingerprint(binary()) -> binary().
 fingerprint(Data) ->
     <<Fingerprint:8/binary, _/binary>> = crypto:hash(sha256, Data),
     Fingerprint.
 
-%% @doc The smallest message compressed without a dictionary.
+-doc "The smallest message compressed without a dictionary.".
 -spec plain_min_size() -> pos_integer().
 plain_min_size() -> ?PLAIN_MIN_SIZE.
 
 %%% Negotiation
 
-%% @doc The `dictionary_query' of a client with `Config': every dictionary,
-%% and compression without one.
+-doc """
+The `dictionary_query` of a client with `Config`: every dictionary,
+and compression without one.
+""".
 -spec query(config()) -> [info()].
 query(#config{query = Query}) -> Query.
 
-%% @doc A server's answer to a `dictionary_query': each queried dictionary it
-%% holds with the same ID and fingerprint, once.
+-doc """
+A server's answer to a `dictionary_query`: each queried dictionary it
+holds with the same ID and fingerprint, once.
+""".
 -spec answer(config(), [map()]) -> [info()].
 answer(Config, Query) ->
     lists:reverse(
@@ -280,8 +292,10 @@ answer(Config, Query) ->
         )
     ).
 
-%% @doc A client's shared set from the server's answer: the IDs of the
-%% answered dictionaries it holds with the same fingerprint.
+-doc """
+A client's shared set from the server's answer: the IDs of the
+answered dictionaries it holds with the same fingerprint.
+""".
 -spec shared(config(), [map()]) -> [non_neg_integer()].
 shared(Config, Answer) ->
     lists:usort([Id || Info <- Answer, {ok, #dict{info = #{id := Id}}} <- [matches(Config, Info)]]).
@@ -294,11 +308,13 @@ matches(#config{dicts = Dicts}, Info) ->
         #{} -> error
     end.
 
-%% @doc The dictionary of a direction whose messages are of type `Type': the
-%% type's dictionary if `Usable' allows it, or else, where `Plain' allows it
-%% and `Usable' too, compression without a dictionary (ID 0). A peer that
-%% lacks the type's dictionary can thus still receive the direction's
-%% messages compressed.
+-doc """
+The dictionary of a direction whose messages are of type `Type`: the
+type's dictionary if `Usable` allows it, or else, where `Plain` allows it
+and `Usable` too, compression without a dictionary (ID 0). A peer that
+lacks the type's dictionary can thus still receive the direction's
+messages compressed.
+""".
 -spec dict_for(config(), binary() | undefined, boolean(), fun((non_neg_integer()) -> boolean())) ->
     non_neg_integer() | none.
 dict_for(#config{types = Types}, Type, Plain, Usable) ->
@@ -317,13 +333,15 @@ dict_for(#config{types = Types}, Type, Plain, Usable) ->
             end
     end.
 
-%% @doc A server's negotiation for one call: the answer to the request's
-%% `dictionary_query' (`undefined' when it has none, which makes no ANSWER
-%% go out), and the dictionary of the response messages, of type
-%% `ResponseType': the type's dictionary, or compression without one where
-%% `Plain' allows it, if the client accepts it and, on a call that queries,
-%% the answer confirms it. A server without dictionaries still answers, so
-%% clients stop asking, and confirms compression without a dictionary.
+-doc """
+A server's negotiation for one call: the answer to the request's
+`dictionary_query` (`undefined` when it has none, which makes no ANSWER
+go out), and the dictionary of the response messages, of type
+`ResponseType`: the type's dictionary, or compression without one where
+`Plain` allows it, if the client accepts it and, on a call that queries,
+the answer confirms it. A server without dictionaries still answers, so
+clients stop asking, and confirms compression without a dictionary.
+""".
 -spec negotiate(config(), map(), binary() | undefined, boolean()) ->
     {[info()] | undefined, non_neg_integer() | none}.
 negotiate(Config, Request, ResponseType, Plain) ->
@@ -339,16 +357,18 @@ negotiate(Config, Request, ResponseType, Plain) ->
     end,
     {Answer, dict_for(Config, ResponseType, Plain, Usable)}.
 
-%% @doc A client's negotiation for one call on a connection whose shared
-%% set is `Shared' (`undefined' until a call learned it): the
-%% `dictionary_query' to send, which is empty once the set is known, the
-%% dictionaries the call accepts on its responses, and the dictionary of its
-%% request messages. That is `{pending, Id}' when the set is not known yet:
-%% the request stream may start compressing with `Id' as soon as the call's
-%% ANSWER confirms it.
-%%
-%% A call that queries may already accept the dictionary it asks about: the
-%% server compresses with it only if its answer confirms it.
+-doc """
+A client's negotiation for one call on a connection whose shared
+set is `Shared` (`undefined` until a call learned it): the
+`dictionary_query` to send, which is empty once the set is known, the
+dictionaries the call accepts on its responses, and the dictionary of its
+request messages. That is `{pending, Id}` when the set is not known yet:
+the request stream may start compressing with `Id` as soon as the call's
+ANSWER confirms it.
+
+A call that queries may already accept the dictionary it asks about: the
+server compresses with it only if its answer confirms it.
+""".
 -spec prepare(
     config(),
     [non_neg_integer()] | undefined,
@@ -381,8 +401,10 @@ prepare(Config, Shared, RequestType, ResponseType, {PlainRequests, PlainResponse
         end,
     #{query => Query, accept => Accept, requests => Requests}.
 
-%% @doc Whether a receiver that accepts `Accept' with `Config' decodes
-%% dictionary `Id'.
+-doc """
+Whether a receiver that accepts `Accept` with `Config` decodes
+dictionary `Id`.
+""".
 -spec accepted(config(), accept(), non_neg_integer()) -> boolean().
 accepted(#config{dicts = Dicts}, all, Id) ->
     is_map_key(Id, Dicts);
@@ -391,8 +413,10 @@ accepted(#config{dicts = Dicts}, Ids, Id) when is_list(Ids) ->
 accepted(_Config, none, _Id) ->
     false.
 
-%% @doc Which directions of a method may be compressed without a dictionary,
-%% as `{Requests, Responses}'.
+-doc """
+Which directions of a method may be compressed without a dictionary,
+as `{Requests, Responses}`.
+""".
 -spec directions(directions()) -> {mode(), mode()}.
 directions(Mode) when is_atom(Mode) ->
     {mode(Mode), mode(Mode)};
@@ -406,10 +430,12 @@ mode(Other) -> erlang:error({badarg, {compression, Other}}).
 
 %%% Messages
 
-%% @doc Compresses `Message' with dictionary `Id' into a ZSTD_MESSAGE
-%% payload, or returns `none' when that would not be shorter than the
-%% message, which then travels uncompressed. Without a dictionary, messages
-%% under 256 bytes are not tried.
+-doc """
+Compresses `Message` with dictionary `Id` into a ZSTD_MESSAGE
+payload, or returns `none` when that would not be shorter than the
+message, which then travels uncompressed. Without a dictionary, messages
+under 256 bytes are not tried.
+""".
 -spec compress(config(), non_neg_integer(), iodata()) -> {ok, binary()} | none.
 compress(#config{dicts = Dicts, level = Level}, Id, Message) ->
     Size = iolist_size(Message),
@@ -465,9 +491,11 @@ keep(Key, Context, _Size) ->
     erase(Key),
     zstd:close(Context).
 
-%% @doc Decompresses a ZSTD_MESSAGE payload with the dictionaries `Accept'
-%% allows. A message larger than `Max' is rejected before it is
-%% decompressed. Returns the message and the ID of its dictionary.
+-doc """
+Decompresses a ZSTD_MESSAGE payload with the dictionaries `Accept`
+allows. A message larger than `Max` is rejected before it is
+decompressed. Returns the message and the ID of its dictionary.
+""".
 -spec inflate(config(), accept(), binary(), non_neg_integer()) ->
     {ok, binary(), non_neg_integer()}
     | {error, {too_large, non_neg_integer()} | {invalid, binary()}}.
@@ -517,9 +545,11 @@ decompress(#dict{info = #{id := Id}, ddict = DDict} = Dict, Payload, Size) ->
             {error, {invalid, <<"compressed message is corrupt">>}}
     end.
 
-%% @doc The digested dictionary `Id' of `Config', for compressing and for
-%% decompressing; `undefined' for compression without a dictionary (ID 0),
-%% `error' for one it does not hold.
+-doc """
+The digested dictionary `Id` of `Config`, for compressing and for
+decompressing; `undefined` for compression without a dictionary (ID 0),
+`error` for one it does not hold.
+""".
 -spec dictionaries(config(), non_neg_integer()) ->
     {zstd:dict() | undefined, zstd:dict() | undefined} | error.
 dictionaries(#config{dicts = Dicts}, Id) ->
@@ -528,11 +558,13 @@ dictionaries(#config{dicts = Dicts}, Id) ->
         #{} -> error
     end.
 
-%% @doc Validates that `Payload' is exactly one magicless zstd frame with a
-%% Frame_Content_Size, and returns its Dictionary_ID (0 when it has none)
-%% and content size. It walks the block headers to find the frame's end, so
-%% trailing bytes, a second frame included, are rejected. Block contents are
-%% not checked; decompression does that.
+-doc """
+Validates that `Payload` is exactly one magicless zstd frame with a
+Frame_Content_Size, and returns its Dictionary_ID (0 when it has none)
+and content size. It walks the block headers to find the frame's end, so
+trailing bytes, a second frame included, are rejected. Block contents are
+not checked; decompression does that.
+""".
 -spec parse_header(binary()) -> {ok, non_neg_integer(), non_neg_integer()} | error.
 parse_header(<<FcsFlag:2, Single:1, _Unused:1, 0:1, Checksum:1, DictFlag:2, Rest0/binary>>) ->
     DictLength = element(DictFlag + 1, {0, 1, 2, 4}),

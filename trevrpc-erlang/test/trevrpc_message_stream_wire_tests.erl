@@ -115,7 +115,7 @@ cleanup(#{server := Server}) ->
 connect(Server) ->
     connect(Server, #{}).
 
-%% ... with `Extra' QUIC options, which a peer sets to take few streams, or
+%% ... with `Extra` QUIC options, which a peer sets to take few streams, or
 %% small ones, whose credit the test returns as it reads them.
 connect(Server, Extra) ->
     {ok, Port} = trevrpc_server:port(Server),
@@ -127,7 +127,7 @@ connect(Server, Extra) ->
     end.
 
 %% Opens a call's stream with its REQUEST, asking for message streams on
-%% `Flow' as a client does, and waits for the ANSWER.
+%% `Flow` as a client does, and waits for the ANSWER.
 open_call(Conn, Method, Flow) ->
     open_call(Conn, Method, Flow, true).
 
@@ -144,7 +144,7 @@ open_call(Conn, Method, Kind, Flow, MessageStreams) ->
     ),
     Id.
 
-%% The next frame of stream `Id' the server sent and the test did not take
+%% The next frame of stream `Id` the server sent and the test did not take
 %% yet, which the test reads from the stream's events as they come.
 next_frame(Conn, Id) ->
     case get({frames, Id}) of
@@ -168,7 +168,7 @@ next_frame(Conn, Id) ->
             end
     end.
 
-%% The frames of stream `Id' up to its STATUS.
+%% The frames of stream `Id` up to its STATUS.
 frames(Conn, Id) ->
     case next_frame(Conn, Id) of
         {status, _} = Status -> [Status];
@@ -187,25 +187,25 @@ response(Conn, Id) ->
     {ok, Status} = trevrpc_wire:decode_status(hd([Payload || {status, Payload} <- Frames])),
     {[Message || {message, Message} <- Frames], maps:get(code, Status)}.
 
-%% Ends the requests of stream `Id', announcing `Count' message streams if
+%% Ends the requests of stream `Id`, announcing `Count` message streams if
 %% it ended any.
 finish(Conn, Id, 0) ->
     ok = quic:send_data(Conn, Id, [], true);
 finish(Conn, Id, Count) ->
     ok = quic:send_data(Conn, Id, trevrpc_frame:encode_stream_count(Count), true).
 
-%% Sends `Bytes' on a new unidirectional stream, finishing it if `Fin', and
+%% Sends `Bytes` on a new unidirectional stream, finishing it if `Fin`, and
 %% returns its ID.
 uni(Conn, Bytes, Fin) ->
     {ok, Id} = quic:open_unidirectional_stream(Conn),
     ok = quic:send_data(Conn, Id, Bytes, Fin),
     Id.
 
-%% A whole message stream of `Flow' carrying `Message'.
+%% A whole message stream of `Flow` carrying `Message`.
 message_stream(Conn, Flow, Message) ->
     uni(Conn, trevrpc_message_stream:encode(Flow, trevrpc_frame:encode(message, Message)), true).
 
-%% Waits for the server to stop stream `Id', and returns its code.
+%% Waits for the server to stop stream `Id`, and returns its code.
 stopped(Conn, Id) ->
     receive
         {quic, Conn, {stop_sending, Id, Code}} -> Code
@@ -457,7 +457,7 @@ await_wait(Count) ->
         erlang:error({no_wait, Count})
     end.
 
-%% The start of a MESSAGE frame of `Length' bytes, `Sent' of which arrive.
+%% The start of a MESSAGE frame of `Length` bytes, `Sent` of which arrive.
 partial(Length, Sent) ->
     [qmux_varint:encode(0), qmux_varint:encode(Length), binary:copy(<<"p">>, Sent)].
 

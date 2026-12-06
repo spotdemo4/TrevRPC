@@ -81,7 +81,7 @@ credentials() ->
 
 %% A server session advertising Parameters, owned by the test process, over
 %% TLS or TCP, and the peer's end of its connection, in passive mode, as
-%% `{Module, Socket}' with Module `ssl' or `gen_tcp'.
+%% `{Module, Socket}` with Module `ssl` or `gen_tcp`.
 pair(Setup, Parameters) ->
     pair(Setup, Parameters, #{}).
 
@@ -620,7 +620,7 @@ silent_peer(Credentials) ->
 %% restart it.
 %%
 %% A loaded machine can stall the sender for a whole idle timeout, and the
-%% session, idle in fact, then closes for `idle_timeout' as it should. Such
+%% session, idle in fact, then closes for `idle_timeout` as it should. Such
 %% a run proves nothing, so it runs again; any other close, or an idle one
 %% while no gap between sends reached the idle timeout, fails at once.
 one_way_sender(Credentials) ->
@@ -653,11 +653,11 @@ one_way_sender(Credentials) ->
 
 %% Runs a test of the idle timeout up to three times. Run starts a session,
 %% runs the test's workload and returns the session, the peer's socket, and
-%% `{ok, Times}' or, once the session closed, `{closed, Times}', with Times
+%% `{ok, Times}` or, once the session closed, `{closed, Times}`, with Times
 %% the times the test saw the session alive, the latest first.
 %%
 %% A loaded machine can stall the session, or whatever keeps it busy, past
-%% its idle timeout, and the session then closes for `idle_timeout' as it
+%% its idle timeout, and the session then closes for `idle_timeout` as it
 %% should. A run in which that close came after a gap of at least Stall
 %% proves nothing, so it runs again. Any other close, or an idle one while
 %% every gap stayed under Stall, fails at once with the longest gap and
@@ -794,7 +794,7 @@ scripted_reruns(Script, Stall, Info) ->
 %% sent they restart the idle timeout (draft-02 section 7.1), so the session
 %% outlives several timeouts though the peer sends nothing.
 %%
-%% The session closes for `idle_timeout' only when none of its ticks runs
+%% The session closes for `idle_timeout` only when none of its ticks runs
 %% between a keep-alive being due and the idle timeout passing, here for
 %% about 750 ms. A loaded machine can still stall it that long, and the
 %% peer then reads nothing for at least half an idle timeout before the
@@ -965,7 +965,7 @@ local_uni_streams(Setup) ->
     ?assertMatch({closed, _}, await_closed(Session)).
 
 %% Without stream credit, opening a unidirectional stream is refused, and
-%% `{streams_available, uni}' follows the peer's MAX_STREAMS.
+%% `{streams_available, uni}` follows the peer's MAX_STREAMS.
 uni_stream_limit(Setup) ->
     {Session, Socket} = connected(Setup, #{initial_max_streams_uni => 1}),
     {ok, 3} = qmux:open_unidirectional_stream(Session),

@@ -1,4 +1,4 @@
-%% @private The sender of one direction of a call's datagram messages.
+%% The sender of one direction of a call's datagram messages.
 %%
 %% The calling process hands each MESSAGE or ZSTD_MESSAGE frame to a
 %% process of its own and goes on: that process packs the frames that are
@@ -9,7 +9,7 @@
 %% while one datagram is being sent the next messages queue, and a sender
 %% that keeps up still sends each message at once.
 %%
-%% The two processes share an `atomics' array: the frames handed over and
+%% The two processes share an `atomics` array: the frames handed over and
 %% not sent yet, and their bytes, which bound the queue (a caller past 128
 %% frames or 64 KiB waits for it to drain, within its deadline, and drops
 %% the frame if the wait runs out); the datagrams the transport accepted,
@@ -20,14 +20,14 @@
 %% its own, which the caller sees from the shared size and writes itself
 %% (asking the connection again, at most every 100 ms, before it gives up
 %% on a frame for its size), and when its datagram's send fails. On a call
-%% that has message streams (see {@link trevrpc_message_stream_sender}) that
+%% that has message streams (see `m:trevrpc_message_stream_sender`) that
 %% is a message stream of its own, for the caller's frames and for the
 %% frames of a datagram that failed, which the process offers to the message
 %% stream sender without waiting for a free slot. erlang_quic
 %% refuses at once a datagram that finds the congestion window full or
 %% pacing ahead, and tells nobody when there is room again, so without
 %% message streams the process writes the frames of a datagram that failed
-%% on the call's stream itself, at once, with {@link trevrpc_stream:send/4},
+%% on the call's stream itself, at once, with `trevrpc_stream:send/4`,
 %% which waits for a full send queue as the call's writes do: they arrive
 %% late under congestion, but they arrive. The process and the call each write whole frames, so their
 %% writes interleave frame by frame, in whichever order the connection
@@ -35,7 +35,7 @@
 %% unreliable direction may be reordered anyway, and the end of the
 %% direction goes after both, as below.
 %%
-%% The process sends nothing after {@link finish/2}, which waits for the
+%% The process sends nothing after `finish/2`, which waits for the
 %% queue to drain, and stops after one second without a frame, swapping its
 %% queue count from 0 to a closed mark, so that a frame is never handed to a
 %% process that already stopped: the caller sees the mark and starts
@@ -46,14 +46,15 @@
 %% at the call's deadline, past which it writes nothing more. The router's
 %% wake-ups that come after a wait ended are dropped.
 %%
-%% For tests, the `trevrpc' application's environment values
-%% `datagram_sender_idle' and `datagram_size_age' replace the second and
-%% the 100 ms, and `datagram_sender_clock', a fun that returns the
+%% For tests, the `trevrpc` application's environment values
+%% `datagram_sender_idle` and `datagram_size_age` replace the second and
+%% the 100 ms, and `datagram_sender_clock`, a fun that returns the
 %% monotonic time in milliseconds, replaces the clock the process reads
 %% to tell whether the deadline passed before it writes on the stream, so
 %% that a test decides that whatever the scheduler does. The wait for the
 %% send queue keeps the real clock.
 -module(trevrpc_datagram_sender).
+-moduledoc false.
 
 -export([new/2, new/3, send/3, finish/2, sent/1]).
 
@@ -111,16 +112,20 @@
     fallback :: trevrpc_message_stream_sender:sender() | undefined
 }).
 
-%% @doc The sender of a call's messages on flow `Flow', whose stream is
-%% `Stream'. Nothing is asked of the connection, and no process starts,
-%% before the first frame.
+-doc """
+The sender of a call's messages on flow `Flow`, whose stream is
+`Stream`. Nothing is asked of the connection, and no process starts,
+before the first frame.
+""".
 -spec new(trevrpc_stream:stream(), pos_integer()) -> sender().
 new(Stream, Flow) ->
     new(Stream, Flow, undefined).
 
-%% @doc The sender of a call's messages on flow `Flow' as {@link new/2}
-%% makes it, whose frames that do not go in a datagram go on message
-%% streams, through `Fallback', for as long as it is enabled.
+-doc """
+The sender of a call's messages on flow `Flow` as `new/2`
+makes it, whose frames that do not go in a datagram go on message
+streams, through `Fallback`, for as long as it is enabled.
+""".
 -spec new(
     trevrpc_stream:stream(),
     pos_integer(),
@@ -138,10 +143,12 @@ new(Stream, Flow, Fallback) ->
         fallback = Fallback
     }.
 
-%% @doc Sends `Frame', a MESSAGE or ZSTD_MESSAGE frame, in a datagram.
-%% `stream' means it does not fit one on its own, and belongs on the
-%% stream. With the queue full, waits for it to drain until `Deadline', the
-%% call's, and drops `Frame' if it does not.
+-doc """
+Sends `Frame`, a MESSAGE or ZSTD_MESSAGE frame, in a datagram.
+`stream` means it does not fit one on its own, and belongs on the
+stream. With the queue full, waits for it to drain until `Deadline`, the
+call's, and drops `Frame` if it does not.
+""".
 -spec send(iodata(), trevrpc_stream:deadline(), sender()) -> {sent | stream, sender()}.
 send(Frame, Deadline, Sender) ->
     Size = iolist_size(Frame),
@@ -155,9 +162,11 @@ send(Frame, Deadline, Sender) ->
             end
     end.
 
-%% @doc Ends the direction: waits for the queued frames to be sent, until
-%% `Deadline', and returns the DATAGRAM_COUNT of a direction that sent
-%% datagrams, which goes right before its end. Nothing is sent after it.
+-doc """
+Ends the direction: waits for the queued frames to be sent, until
+`Deadline`, and returns the DATAGRAM_COUNT of a direction that sent
+datagrams, which goes right before its end. Nothing is sent after it.
+""".
 -spec finish(trevrpc_stream:deadline(), sender() | undefined) -> iodata().
 finish(_Deadline, undefined) ->
     [];
@@ -179,14 +188,14 @@ finish(Deadline, #sender{atomics = Atomics, pid = Pid} = Sender) ->
         Sent -> trevrpc_frame:encode_datagram_count(Sent)
     end.
 
-%% @doc How many datagrams the transport accepted so far.
+-doc "How many datagrams the transport accepted so far.".
 -spec sent(sender() | undefined) -> non_neg_integer().
 sent(undefined) -> 0;
 sent(#sender{atomics = Atomics}) -> atomics:get(Atomics, ?SENT).
 
 %%% The caller's side
 
-%% Whether a frame of `Size' bytes fits a datagram. The caller asks the
+%% Whether a frame of `Size` bytes fits a datagram. The caller asks the
 %% connection for the largest datagram before its first frame, and again
 %% before it gives up on a frame for its size once the size it knows is
 %% 100 ms old, as path MTU discovery may have raised it; the process, while
@@ -225,7 +234,7 @@ room(Size, Deadline, #sender{atomics = Atomics} = Sender) ->
             ok
     end.
 
-%% Waits until every frame handed over was sent, or `Deadline'.
+%% Waits until every frame handed over was sent, or `Deadline`.
 drain(Deadline, #sender{atomics = Atomics, pid = Pid}) ->
     case atomics:get(Atomics, ?QUEUED) of
         Queued when Queued =< 0 ->
@@ -244,7 +253,7 @@ drain(Deadline, #sender{atomics = Atomics, pid = Pid}) ->
             end
     end.
 
-%% Hands `Frame' to the process, starting one if none runs.
+%% Hands `Frame` to the process, starting one if none runs.
 hand_over(Frame, Size, Deadline, #sender{atomics = Atomics, pid = Pid} = Sender) ->
     case atomics:add_get(Atomics, ?QUEUED, 1) of
         Queued when Queued > 0 ->
@@ -326,7 +335,7 @@ resize(#proc{transport = Transport, atomics = Atomics} = Proc) ->
     atomics:put(Atomics, ?MAX_SIZE, trevrpc_transport:datagram_max_size(Transport)),
     Proc#proc{checked = erlang:monotonic_time(millisecond)}.
 
-%% Sends `Frames' in as few datagrams as fit, writing on the stream those
+%% Sends `Frames` in as few datagrams as fit, writing on the stream those
 %% of a datagram whose send failed. A send refused for its size, as when
 %% path MTU discovery fell back, asks the connection for the largest
 %% datagram, and packs that datagram's frames again, once.
@@ -354,7 +363,7 @@ pack(Frames, Retried, #proc{prefix = Prefix, atomics = Atomics} = Proc) ->
             end
     end.
 
-%% The frames from the front of `Frames' that fit `Room' bytes together.
+%% The frames from the front of `Frames` that fit `Room` bytes together.
 fill([Frame | Rest] = Frames, Room, Acc) ->
     case iolist_size(Frame) of
         Size when Size =< Room -> fill(Rest, Room - Size, [Frame | Acc]);
@@ -363,10 +372,10 @@ fill([Frame | Rest] = Frames, Room, Acc) ->
 fill([], _Room, Acc) ->
     {lists:reverse(Acc), []}.
 
-%% Writes `Frames' on the stream, waiting for a full send queue within the
+%% Writes `Frames` on the stream, waiting for a full send queue within the
 %% call's deadline as the call's own writes do, unless the deadline has
 %% passed. The write returns once the connection took it, so it is on the
-%% stream before the end the caller writes after `finish/2'. A stream that
+%% stream before the end the caller writes after `finish/2`. A stream that
 %% failed is the call's to notice; a caller that went away while the write
 %% waited ends the process.
 stream(Frames, #proc{

@@ -250,7 +250,7 @@ max_datagram_payload_test() ->
     ],
     ok.
 
-%% The size of a DATAGRAM frame carrying `Size' bytes, sliced from `Buffer'
+%% The size of a DATAGRAM frame carrying `Size` bytes, sliced from `Buffer`
 %% so that no payload is built.
 datagram_size(Buffer, Size) ->
     iolist_size(qmux_frame:datagram(binary:part(Buffer, 0, Size))).

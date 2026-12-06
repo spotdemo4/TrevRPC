@@ -1,7 +1,8 @@
-%% @private The Gleam binding's calls into the Erlang runtime: Gleam's
+%% The Gleam binding's calls into the Erlang runtime: Gleam's
 %% records, which are tuples tagged with their constructor, and Options
-%% (`none' or `{some, X}') to and from the runtime's maps.
+%% (`none` or `{some, X}`) to and from the runtime's maps.
 -module(trevrpc_gleam_ffi).
+-moduledoc false.
 
 -export([connect/2, close/1, set_connection_metadata/2]).
 -export([unary/4, server_stream/4, client_stream/3, bidi/3]).
@@ -23,7 +24,7 @@
 -export([status/1]).
 
 %% Gleam's values as this module sees them: a custom type's value is a tuple
-%% tagged with its constructor's name in snake case, `Nil' is `nil'.
+%% tagged with its constructor's name in snake case, `Nil` is `nil`.
 -type option(T) :: none | {some, T}.
 -type status() ::
     {status, trevrpc_status:code(), binary(), trevrpc_metadata:metadata(), [
@@ -52,7 +53,7 @@
         option(pos_integer()), option(pos_integer()), option(pos_integer()),
         trevrpc_metadata:metadata(), option(validator())}.
 %% A Gleam validator: the check of a request type's messages, if any, which
-%% answers `Nil' or a Gleam status.
+%% answers `Nil` or a Gleam status.
 -type validator() :: fun((binary()) -> option(fun((term(), binary()) -> result(nil)))).
 -type kind() :: unary | server_streaming | client_streaming | bidirectional_streaming.
 -type server_config() ::
@@ -267,7 +268,7 @@ kind(server_streaming) -> server_streaming;
 kind(client_streaming) -> client_streaming;
 kind(bidirectional_streaming) -> bidirectional_streaming.
 
-%% Handlers return Results; the runtime takes `{ok, Response}' or `ok'.
+%% Handlers return Results; the runtime takes `{ok, Response}` or `ok`.
 handler(unary, Handler) ->
     fun(Request, Call) -> single(Handler(Request, Call)) end;
 handler(server_streaming, Handler) ->
@@ -353,7 +354,7 @@ start(
     end.
 
 %% A Gleam authorizer and interceptor as the server takes them. A Gleam
-%% `Interceptor' is the server's own, so that ready-made ones, such as the
+%% `Interceptor` is the server's own, so that ready-made ones, such as the
 %% rate limit's, see the whole call.
 -spec authorizer(gleam_authorizer()) -> trevrpc_server:authorizer().
 authorizer(Authorizer) ->
@@ -428,8 +429,8 @@ rate_policy({policy, Requests, Window}) ->
 
 %%% Certificates
 
-%% A Gleam resolver as the server takes it: it gets a `Hello' and returns a
-%% certificate the FFI made, or `Error(Nil)'.
+%% A Gleam resolver as the server takes it: it gets a `Hello` and returns a
+%% certificate the FFI made, or `Error(Nil)`.
 resolver(Resolve) ->
     fun(#{server_name := ServerName, transport := Transport, acme_challenge := Challenge}) ->
         Name =
@@ -526,7 +527,7 @@ stop(Server) ->
     nil.
 
 %% A call to a server that is down, or goes down while the call waits (as
-%% during a stop), exits with the server's exit reason; that is `Down'. A
+%% during a stop), exits with the server's exit reason; that is `Down`. A
 %% timeout leaves the server up, so it still exits.
 unless_down(Call, Down) ->
     try
@@ -647,7 +648,7 @@ schema(
         delivery => #{requests => RequestDelivery, responses => ResponseDelivery}
     }.
 
-%% A Gleam `Priority' as the runtime takes one: urgencies below 0 count as
+%% A Gleam `Priority` as the runtime takes one: urgencies below 0 count as
 %% 0, as the runtime counts those above 7 as 7.
 priority({priority, Urgency, Incremental}) ->
     #{urgency => max(0, Urgency), incremental => Incremental}.
@@ -656,7 +657,7 @@ mode(no_compression) -> none;
 mode(message_compression) -> message;
 mode(stream_compression) -> stream.
 
-%% A codec that encodes with `Out''s encoder and decodes with `In''s
+%% A codec that encodes with `Out`'s encoder and decodes with `In`'s
 %% decoder, raising for a message it cannot decode, as the runtime expects.
 codec({codec, Encode, _}, {codec, _, Decode}) ->
     #{
@@ -669,8 +670,8 @@ codec({codec, Encode, _}, {codec, _, Decode}) ->
         end
     }.
 
-%% A Gleam validator as the runtime takes one: `none' for `None', and a
-%% check whose `Nil' is `ok' and whose Gleam status is the runtime's.
+%% A Gleam validator as the runtime takes one: `none` for `None`, and a
+%% check whose `Nil` is `ok` and whose Gleam status is the runtime's.
 validator(Validator) ->
     fun(Type) ->
         case Validator(Type) of
@@ -722,7 +723,7 @@ bearer_metadata(Token) ->
 -type path_element() ::
     {field_path_element, integer(), binary(), option(field_type()), option(field_type()),
         option(field_type()), option(trevrpc_violations:subscript())}.
-%% A FieldType: a constructor of field_types/0, or `{unknown_type, N}'.
+%% A FieldType: a constructor of field_types/0, or `{unknown_type, N}`.
 -type field_type() :: atom() | {unknown_type, integer()}.
 
 -spec violations_status([violation()]) -> status().
@@ -834,7 +835,7 @@ field_types() ->
 format(Reason) ->
     unicode:characters_to_binary(io_lib:format("~0p", [Reason])).
 
-%% Options set to `{some, Value}' added to `Map'.
+%% Options set to `{some, Value}` added to `Map`.
 options(Map, Options) ->
     maps:merge(Map, maps:from_list([{Key, Value} || {Key, {some, Value}} <- Options])).
 
@@ -847,7 +848,7 @@ result({error, Status}) -> {error, status(Status)}.
 done(ok) -> {ok, nil};
 done({error, Status}) -> {error, status(Status)}.
 
-%% A runtime status as a Gleam `Status'.
+%% A runtime status as a Gleam `Status`.
 -spec status(trevrpc_status:status()) -> status().
 status(Status) ->
     {status, maps:get(code, Status, ok), maps:get(message, Status, <<>>),

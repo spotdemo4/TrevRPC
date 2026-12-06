@@ -1,66 +1,70 @@
-%% @doc protovalidate (https://protovalidate.com) request validation for
-%% TrevRPC: a validator for the `validator' option of `trevrpc_server' and
-%% `trevrpc_channel' (see {@link trevrpc_validator}) that checks request
-%% messages against their `buf.validate' rules with the protovalidate
-%% package, CEL rules included.
-%%
-%% The rules come from descriptor sets: the `descriptor_set/0' of the
-%% service modules that protoc-gen-trevrpc-erlang generates for proto files
-%% that import `buf/validate/validate.proto', or any encoded
-%% `FileDescriptorSet' that holds the request types and every file they
-%% import (`protoc --include_imports --descriptor_set_out').
-%%
-%% ```
-%% {ok, Validator} = trevrpc_protovalidate:new([example_v1_greeter:descriptor_set()]),
-%% {ok, Server} = trevrpc_server:start(#{
-%%     %% ...
-%%     routes => example_v1_greeter:routes(greeter_handler),
-%%     validator => Validator
-%% }),
-%% %% Clients can check the requests they send with the same validator.
-%% {ok, Channel} = trevrpc_channel:start(#{
-%%     %% ...
-%%     validator => Validator
-%% }).
-%% '''
-%%
-%% A request that breaks its rules fails with `invalid_argument' and a
-%% `buf.validate.Violations' detail (see {@link trevrpc_violations}), as Go
-%% and Rust servers fail it. A request whose rules cannot be evaluated for
-%% its values, such as a division by a field that is 0, fails with
-%% `internal'.
-%%
-%% A type's rules are compiled when the server starts, or when a channel's
-%% first call of the type starts. Rules that cannot be compiled, such as a
-%% CEL expression that does not parse, fail the server's start, or each
-%% call of the type on the channel. A type the descriptor sets do not have
-%% is not checked: give the validator the descriptor set of every file
-%% whose types carry rules. Nor is a type without rules, directly or in a
-%% message it holds: the validator answers `none' for it, so its routes and
-%% calls cost nothing.
-%%
-%% A type's compiled rules are kept in `persistent_term', once per
-%% descriptor set, `regex' backend and type, for as long as the node runs,
-%% as protovalidate keeps the descriptors of each descriptor set: the
-%% checks a validator gives out only name them, so that a server, which
-%% gives each call's process the checks of its routes, and a channel, which
-%% keeps them in ETS, copy a few words per call rather than the rules.
 -module(trevrpc_protovalidate).
+-moduledoc """
+protovalidate (https://protovalidate.com) request validation for
+TrevRPC: a validator for the `validator` option of `trevrpc_server` and
+`trevrpc_channel` (see `m:trevrpc_validator`) that checks request
+messages against their `buf.validate` rules with the protovalidate
+package, CEL rules included.
+
+The rules come from descriptor sets: the `descriptor_set/0` of the
+service modules that protoc-gen-trevrpc-erlang generates for proto files
+that import `buf/validate/validate.proto`, or any encoded
+`FileDescriptorSet` that holds the request types and every file they
+import (`protoc --include_imports --descriptor_set_out`).
+
+```erlang
+{ok, Validator} = trevrpc_protovalidate:new([example_v1_greeter:descriptor_set()]),
+{ok, Server} = trevrpc_server:start(#{
+    %% ...
+    routes => example_v1_greeter:routes(greeter_handler),
+    validator => Validator
+}),
+%% Clients can check the requests they send with the same validator.
+{ok, Channel} = trevrpc_channel:start(#{
+    %% ...
+    validator => Validator
+}).
+```
+
+A request that breaks its rules fails with `invalid_argument` and a
+`buf.validate.Violations` detail (see `m:trevrpc_violations`), as Go
+and Rust servers fail it. A request whose rules cannot be evaluated for
+its values, such as a division by a field that is 0, fails with
+`internal`.
+
+A type's rules are compiled when the server starts, or when a channel's
+first call of the type starts. Rules that cannot be compiled, such as a
+CEL expression that does not parse, fail the server's start, or each
+call of the type on the channel. A type the descriptor sets do not have
+is not checked: give the validator the descriptor set of every file
+whose types carry rules. Nor is a type without rules, directly or in a
+message it holds: the validator answers `none` for it, so its routes and
+calls cost nothing.
+
+A type's compiled rules are kept in `persistent_term`, once per
+descriptor set, `regex` backend and type, for as long as the node runs,
+as protovalidate keeps the descriptors of each descriptor set: the
+checks a validator gives out only name them, so that a server, which
+gives each call's process the checks of its routes, and a channel, which
+keeps them in ETS, copy a few words per call rather than the rules.
+""".
 
 -export([new/1, new/2]).
 
-%% @equiv new(DescriptorSets, #{})
+-doc #{equiv => new(DescriptorSets, #{})}.
 -spec new([binary()]) -> {ok, trevrpc_validator:validator()} | {error, binary()}.
 new(DescriptorSets) ->
     new(DescriptorSets, #{}).
 
-%% @doc A validator of the request types in the encoded
-%% `FileDescriptorSet's `DescriptorSets', with protovalidate's `Options':
-%% `#{regex => re2}' runs `string.pattern' rules and `matches' calls on
-%% RE2, through the re2 package, which the application then depends on
-%% (see the protovalidate package). A file that more than one set has is
-%% taken from the first. An error when a set does not decode, or the
-%% options cannot be used, such as `re2' without the re2 package.
+-doc """
+A validator of the request types in the encoded
+`FileDescriptorSet`s `DescriptorSets`, with protovalidate's `Options`:
+`#{regex => re2}` runs `string.pattern` rules and `matches` calls on
+RE2, through the re2 package, which the application then depends on
+(see the protovalidate package). A file that more than one set has is
+taken from the first. An error when a set does not decode, or the
+options cannot be used, such as `re2` without the re2 package.
+""".
 -spec new([binary()], protovalidate:options()) ->
     {ok, trevrpc_validator:validator()} | {error, binary()}.
 new(DescriptorSets, Options) when is_list(DescriptorSets), is_map(Options) ->
@@ -75,7 +79,7 @@ new(DescriptorSets, Options) when is_list(DescriptorSets), is_map(Options) ->
 %% A type's check: none for a type the descriptor sets do not have, or one
 %% without rules, directly or in a message it holds, so that its routes and
 %% calls cost nothing, and for the others, the check of their compiled
-%% rules, which it finds in `persistent_term' by `Key' and the type. Rules
+%% rules, which it finds in `persistent_term` by `Key` and the type. Rules
 %% that cannot be compiled raise, which fails the server's start or the
 %% channel's calls of the type.
 bind(Validator, Provider, Key, Type) ->
@@ -92,7 +96,7 @@ bind(Validator, Provider, Key, Type) ->
             end
     end.
 
-%% A type's stored rules, `none' for a type without any, which it compiles
+%% A type's stored rules, `none` for a type without any, which it compiles
 %% and stores unless a validator of the same descriptor set and options
 %% stored them first.
 rules(TypeKey, Validator, Type) ->
@@ -122,7 +126,7 @@ keep(TypeKey, Validator, Type) ->
         [node()]
     ).
 
-%% A type's compiled rules, or `none' when neither it nor a message it holds
+%% A type's compiled rules, or `none` when neither it nor a message it holds
 %% has any, however deep, whose messages need no check. A rule that cannot
 %% be compiled is a rule, which raises here or when a message reaches it.
 compile(Validator, Type) ->
@@ -176,7 +180,7 @@ failed(Reason) ->
         false -> <<"request validation failed">>
     end.
 
-%% One descriptor set of the files of `DescriptorSets', each file once.
+%% One descriptor set of the files of `DescriptorSets`, each file once.
 merge([DescriptorSet]) when is_binary(DescriptorSet) ->
     {ok, DescriptorSet};
 merge(DescriptorSets) ->

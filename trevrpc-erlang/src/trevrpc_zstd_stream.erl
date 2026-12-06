@@ -1,20 +1,22 @@
-%% @doc Stream compression: ZSTD_STREAM_MESSAGE frames, which carry a message
-%% compressed with the zstd context of its direction of a call, so each
-%% message compresses against the direction's earlier ones. See the wiki's
-%% Stream Compression section of Protocol and Wire Format.
-%%
-%% A direction's messages, in order, are chunks of a sequence of magicless
-%% zstd frames with a 64 KiB window. A sender flushes after each message
-%% (`zstd:flush/1', OTP 29), so every chunk is whole blocks, and ends a frame
-%% with the message that brings it to 60 KiB of messages. A receiver checks a
-%% chunk's declared size and its frame header and block headers before
-%% decompressing it, and decompresses no more than the declared size.
-%%
-%% Contexts cost memory for as long as the call lasts, so each server and
-%% channel has a budget ({@link budget/1}); the process that owns the
-%% connection reserves from it for its streams and gives the reservations
-%% back when they end.
 -module(trevrpc_zstd_stream).
+-moduledoc """
+Stream compression: ZSTD_STREAM_MESSAGE frames, which carry a message
+compressed with the zstd context of its direction of a call, so each
+message compresses against the direction's earlier ones. See the wiki's
+Stream Compression section of Protocol and Wire Format.
+
+A direction's messages, in order, are chunks of a sequence of magicless
+zstd frames with a 64 KiB window. A sender flushes after each message
+(`zstd:flush/1`, OTP 29), so every chunk is whole blocks, and ends a frame
+with the message that brings it to 60 KiB of messages. A receiver checks a
+chunk's declared size and its frame header and block headers before
+decompressing it, and decompresses no more than the declared size.
+
+Contexts cost memory for as long as the call lasts, so each server and
+channel has a budget (`budget/1`); the process that owns the
+connection reserves from it for its streams and gives the reservations
+back when they end.
+""".
 
 -ifdef(TEST).
 -export([parse_chunk/2]).
@@ -88,8 +90,10 @@
 
 %%% Memory
 
-%% @doc A budget of `Bytes', or `undefined' for zero, which turns stream
-%% compression off.
+-doc """
+A budget of `Bytes`, or `undefined` for zero, which turns stream
+compression off.
+""".
 -spec budget(non_neg_integer()) -> budget() | undefined.
 budget(0) ->
     undefined;
@@ -98,7 +102,7 @@ budget(Bytes) when is_integer(Bytes), Bytes > 0 ->
     atomics:put(Budget, 1, Bytes),
     Budget.
 
-%% @doc Takes `Cost' bytes from `Budget', if it has that many left.
+-doc "Takes `Cost` bytes from `Budget`, if it has that many left.".
 -spec reserve(budget() | undefined, non_neg_integer()) -> boolean().
 reserve(undefined, _Cost) ->
     false;
@@ -108,12 +112,12 @@ reserve(Budget, Cost) ->
         (atomics:compare_exchange(Budget, 1, Available, Available - Cost) =:= ok orelse
             reserve(Budget, Cost)).
 
-%% @doc Whether `Budget' has `Cost' bytes left now, without taking them.
+-doc "Whether `Budget` has `Cost` bytes left now, without taking them.".
 -spec has_room(budget() | undefined, non_neg_integer()) -> boolean().
 has_room(undefined, _Cost) -> false;
 has_room(Budget, Cost) -> atomics:get(Budget, 1) >= Cost.
 
-%% @doc Gives `Cost' bytes back to `Budget'.
+-doc "Gives `Cost` bytes back to `Budget`.".
 -spec release(budget() | undefined, non_neg_integer()) -> ok.
 release(undefined, _Cost) ->
     ok;
@@ -122,19 +126,21 @@ release(_Budget, 0) ->
 release(Budget, Cost) ->
     atomics:add(Budget, 1, Cost).
 
-%% @doc What one direction's compressing context costs.
+-doc "What one direction's compressing context costs.".
 -spec encoder_cost() -> pos_integer().
 encoder_cost() -> ?ENCODER_COST.
 
-%% @doc What one direction's decompressing context costs.
+-doc "What one direction's decompressing context costs.".
 -spec decoder_cost() -> pos_integer().
 decoder_cost() -> ?DECODER_COST.
 
 %%% Compressing
 
-%% @doc A context that writes the chunks of magicless frames with the
-%% stream compression window, without checksum or content size, starting
-%% every frame from dictionary `Seed' (none for 0) of `Config'.
+-doc """
+A context that writes the chunks of magicless frames with the
+stream compression window, without checksum or content size, starting
+every frame from dictionary `Seed` (none for 0) of `Config`.
+""".
 -spec encoder(trevrpc_zstd:config(), non_neg_integer(), integer()) -> {ok, encoder()} | error.
 encoder(Config, Seed, Level) ->
     case trevrpc_zstd:dictionaries(Config, Seed) of
@@ -161,9 +167,11 @@ encoder(Config, Seed, Level) ->
             error
     end.
 
-%% @doc The ZSTD_STREAM_MESSAGE payload of the next message. A failed
-%% message may have changed the context without reaching the receiver, so
-%% the encoder must not be used after `error'.
+-doc """
+The ZSTD_STREAM_MESSAGE payload of the next message. A failed
+message may have changed the context without reaching the receiver, so
+the encoder must not be used after `error`.
+""".
 -spec encode(encoder(), iodata()) -> {iodata(), encoder()} | error.
 encode(Encoder, Message) ->
     case iolist_size(Message) of
@@ -198,7 +206,7 @@ encode(Encoder, Message) ->
             end
     end.
 
-%% Compresses `Message' and flushes it, or with `End' ends the frame.
+%% Compresses `Message` and flushes it, or with `End` ends the frame.
 compress_chunk(Context, Message, true) ->
     {done, Out} = zstd:finish(Context, Message),
     iolist_to_binary(Out);
@@ -215,21 +223,23 @@ feed(Context, Data, Acc) ->
 
 %%% One direction's sender
 
-%% @doc A direction's sender, whose receiver enabled it already or not yet.
+-doc "A direction's sender, whose receiver enabled it already or not yet.".
 -spec sender(boolean()) -> sender().
 sender(Enabled) ->
     #sender{enabled = Enabled}.
 
-%% @doc The receiver enabled the direction.
+-doc "The receiver enabled the direction.".
 -spec enable(sender()) -> sender().
 enable(Sender) ->
     Sender#sender{enabled = true}.
 
-%% @doc Encodes the direction's next message: `{stream, Payload, Sender}'
-%% once its context runs, `{message, Sender}' when it goes per message. The
-%% context starts at the third message once the receiver enabled the
-%% direction, from dictionary `Seed', if `Reserve' (called once) finds
-%% room for it in the budget.
+-doc """
+Encodes the direction's next message: `{stream, Payload, Sender}`
+once its context runs, `{message, Sender}` when it goes per message. The
+context starts at the third message once the receiver enabled the
+direction, from dictionary `Seed`, if `Reserve` (called once) finds
+room for it in the budget.
+""".
 -spec next(sender(), iodata(), trevrpc_zstd:config(), non_neg_integer(), fun(() -> boolean())) ->
     {stream, iodata(), sender()} | {message, sender()}.
 next(#sender{sent = Sent} = Sender0, Message, Config, Seed, Reserve) ->
@@ -261,15 +271,19 @@ start(Sender, _Config, _Seed, _Reserve) ->
 
 %%% Decompressing
 
-%% @doc A direction's receiver, whose frames may start from the
-%% dictionaries `Accept' allows.
+-doc """
+A direction's receiver, whose frames may start from the
+dictionaries `Accept` allows.
+""".
 -spec decoder(trevrpc_zstd:config(), trevrpc_zstd:accept()) -> decoder().
 decoder(Config, Accept) ->
     #decoder{config = Config, accept = Accept}.
 
-%% @doc Decompresses the payload of a ZSTD_STREAM_MESSAGE. A message larger
-%% than `Max' is rejected before it is decompressed. The direction cannot
-%% continue after a rejection.
+-doc """
+Decompresses the payload of a ZSTD_STREAM_MESSAGE. A message larger
+than `Max` is rejected before it is decompressed. The direction cannot
+continue after a rejection.
+""".
 -spec decode(decoder(), binary(), non_neg_integer()) ->
     {ok, binary(), decoder()}
     | {error, {too_large, non_neg_integer()} | {invalid, binary()}}.
@@ -333,7 +347,7 @@ decompress(Context, In, Size, Total, Acc) ->
             decompress(Context, <<>>, Size, Total + byte_size(Out), [Out | Acc])
     end.
 
-%% A context for a frame that starts from dictionary `DictId', or from
+%% A context for a frame that starts from dictionary `DictId`, or from
 %% nothing for 0.
 frame_context(#decoder{config = Config, accept = Accept}, DictId) ->
     Dictionary =

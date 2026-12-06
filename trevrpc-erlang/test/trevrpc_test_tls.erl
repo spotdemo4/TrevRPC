@@ -5,7 +5,7 @@
 -export([credentials/0, self_signed/0, self_signed/1]).
 
 %% Server credentials in the form trevrpc_server takes them, with the
-%% client's `cacerts'. Each call makes a new CA.
+%% client's `cacerts`. Each call makes a new CA.
 credentials() ->
     %% #'Extension'{extnID = ?'id-ce-subjectAltName', critical = false, extnValue = ...}
     San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
@@ -28,7 +28,7 @@ credentials() ->
 self_signed() ->
     self_signed([]).
 
-%% The same with more pkix_test_root_cert options, such as `validity'.
+%% The same with more pkix_test_root_cert options, such as `validity`.
 self_signed(Opts) ->
     San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
     #{cert := Cert, key := Key} = public_key:pkix_test_root_cert("localhost", [

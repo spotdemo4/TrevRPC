@@ -1,32 +1,34 @@
-%% @doc protoc-gen-trevrpc-elixir's files: gpb's message modules, and an
-%% Elixir module per service over the Erlang runtime.
-%%
-%% Each proto file gets gpb's module, as protoc-gen-trevrpc-erlang makes it
-%% with `msg_format=maps' (`greeter_pb.erl' for `greeter.proto'), at the
-%% root of the output directory, as Erlang modules share one namespace.
-%% Messages are gpb's maps, with strings as binaries and message names that
-%% carry their package.
-%%
-%% Each service gets an Elixir module named after its package and name
-%% (`Example.Greeter.V1.Greeter' for `example.greeter.v1.Greeter'), at the
-%% path Mix's conventions give it (`example/greeter/v1/greeter.ex'), with:
-%%
-%% - a behaviour, one callback per method, for the module that handles the
-%%   service;
-%% - `routes/1', the service's routes for `:trevrpc_server', with handlers
-%%   from a module that implements the behaviour or from a map of funs, and
-%%   each method's message types, compression, datagrams, priority and
-%%   codec;
-%% - per method, a function that calls it on a `:trevrpc_channel', with
-%%   optional call options;
-%% - `descriptor_set/0', when its proto file imports
-%%   `buf/validate/validate.proto', however indirectly: the descriptors of
-%%   the file and its imports, which a protovalidate validator reads the
-%%   `buf.validate' rules of its messages from.
-%%
-%% It is the Erlang plugin's service module (see {@link trevrpc_gen_service})
-%% in Elixir: the same routes and call options, from the same checks.
 -module(trevrpc_gen_elixir).
+-moduledoc """
+protoc-gen-trevrpc-elixir's files: gpb's message modules, and an
+Elixir module per service over the Erlang runtime.
+
+Each proto file gets gpb's module, as protoc-gen-trevrpc-erlang makes it
+with `msg_format=maps` (`greeter_pb.erl` for `greeter.proto`), at the
+root of the output directory, as Erlang modules share one namespace.
+Messages are gpb's maps, with strings as binaries and message names that
+carry their package.
+
+Each service gets an Elixir module named after its package and name
+(`Example.Greeter.V1.Greeter` for `example.greeter.v1.Greeter`), at the
+path Mix's conventions give it (`example/greeter/v1/greeter.ex`), with:
+
+- a behaviour, one callback per method, for the module that handles the
+  service;
+- `routes/1`, the service's routes for `:trevrpc_server`, with handlers
+  from a module that implements the behaviour or from a map of funs, and
+  each method's message types, compression, datagrams, priority and
+  codec;
+- per method, a function that calls it on a `:trevrpc_channel`, with
+  optional call options;
+- `descriptor_set/0`, when its proto file imports
+  `buf/validate/validate.proto`, however indirectly: the descriptors of
+  the file and its imports, which a protovalidate validator reads the
+  `buf.validate` rules of its messages from.
+
+It is the Erlang plugin's service module (see `m:trevrpc_gen_service`)
+in Elixir: the same routes and call options, from the same checks.
+""".
 
 -export([files/2, check_prefix/1, service_module/3, camelize/1]).
 
@@ -39,7 +41,7 @@
 }.
 
 %% Elixir's reserved words, which a function's definition takes only
-%% through `unquote', and the special forms that work the same.
+%% through `unquote`, and the special forms that work the same.
 -define(UNQUOTED, [
     <<"true">>,
     <<"false">>,
@@ -59,7 +61,7 @@
     <<"unquote_splicing">>
 ]).
 
-%% @doc The files for the proto files a `CodeGeneratorRequest' asks for.
+-doc "The files for the proto files a `CodeGeneratorRequest` asks for.".
 -spec files(trevrpc_gen_descriptor:request(), options()) ->
     {ok, [{binary(), iodata()}]} | {error, binary()}.
 files(#{file_set := FileSet} = Request, Options) ->
@@ -82,7 +84,7 @@ files(#{file_set := FileSet} = Request, Options) ->
 message_module(File, Options) ->
     trevrpc_gen_names:message_module(File, Options).
 
-%% @doc Checks parameter `module_prefix': an Elixir alias, or nothing.
+-doc "Checks parameter `module_prefix`: an Elixir alias, or nothing.".
 -spec check_prefix(binary()) -> ok | {error, binary()}.
 check_prefix(<<>>) ->
     ok;
@@ -98,10 +100,12 @@ check_prefix(Prefix) ->
             >>}
     end.
 
-%% @doc The Elixir module of a service, as its alias's parts: `Prefix''s,
-%% then its package's and its name, each camelized (see camelize/1);
-%% `example.greeter.v1.Greeter' is `Example.Greeter.V1.Greeter'. An error
-%% when a part cannot be one of an alias.
+-doc """
+The Elixir module of a service, as its alias's parts: `Prefix`'s,
+then its package's and its name, each camelized (see camelize/1);
+`example.greeter.v1.Greeter` is `Example.Greeter.V1.Greeter`. An error
+when a part cannot be one of an alias.
+""".
 -spec service_module(binary(), binary(), binary()) -> {ok, [binary()]} | {error, binary()}.
 service_module(Prefix, Package, Service) ->
     Parts = [P || P <- binary:split(Package, <<".">>, [global]), P =/= <<>>] ++ [Service],
@@ -117,9 +121,11 @@ service_module(Prefix, Package, Service) ->
             )
     end.
 
-%% @doc A protobuf identifier as Mix's `Macro.camelize/1' has it: its first
-%% letter, and every letter after an underscore, upper-case, and the
-%% underscores dropped; `greeter_v1' is `GreeterV1', `Greeter' stays.
+-doc """
+A protobuf identifier as Mix's `Macro.camelize/1` has it: its first
+letter, and every letter after an underscore, upper-case, and the
+underscores dropped; `greeter_v1` is `GreeterV1`, `Greeter` stays.
+""".
 -spec camelize(binary()) -> binary().
 camelize(Name) ->
     iolist_to_binary([upper_first(Word) || Word <- binary:split(Name, <<"_">>, [global])]).
@@ -145,14 +151,14 @@ check_services(Files) ->
         not definable(Snake)
     ]).
 
-%% `when' cannot be a function's name, nor the special forms such as
-%% `__block__', nor `__info__', which Elixir defines.
+%% `when` cannot be a function's name, nor the special forms such as
+%% `__block__`, nor `__info__`, which Elixir defines.
 definable(<<"when">>) ->
     false;
 definable(Name) ->
     re:run(Name, <<"^__.*__$">>, [{capture, none}]) =:= nomatch.
 
-%% The services of `Files', each with its file, package and Elixir module.
+%% The services of `Files`, each with its file, package and Elixir module.
 services(Files, #{module_prefix := Prefix}) ->
     lists:foldl(
         fun
@@ -259,7 +265,7 @@ descriptor_set(#{descriptor_set := {ok, Set}}) ->
     ].
 
 %% A binary as Elixir string literals of at most 76 characters each:
-%% printable ASCII as itself, other bytes as hexadecimal escapes, and `#',
+%% printable ASCII as itself, other bytes as hexadecimal escapes, and `#`,
 %% which could start an interpolation, escaped.
 string_lines(Bin) ->
     string_lines([string_escape(Byte) || <<Byte>> <= Bin], 0, [], []).
@@ -566,7 +572,7 @@ priority(#{priority := #{urgency := Urgency, incremental := Incremental}}) ->
         ]
     ].
 
-%% The method path, `/package.Service/Method', as a string literal.
+%% The method path, `/package.Service/Method`, as a string literal.
 path(Service, #{name := Name}) ->
     string(<<"/", Service/binary, "/", Name/binary>>).
 
@@ -576,7 +582,7 @@ path(Service, #{name := Name}) ->
 function(#{name := Name}) ->
     trevrpc_gen_names:snake(Name).
 
-%% A function's name where it is defined, through `unquote' where Elixir
+%% A function's name where it is defined, through `unquote` where Elixir
 %% reserves it.
 definition(Name) ->
     case lists:member(Name, ?UNQUOTED) of
@@ -584,7 +590,7 @@ definition(Name) ->
         false -> Name
     end.
 
-%% `Name' as an atom literal, quoted where it must be, and only there:
+%% `Name` as an atom literal, quoted where it must be, and only there:
 %% Elixir warns of quotes it does not need.
 atom(Name) ->
     case plain_atom(Name) of
@@ -592,18 +598,18 @@ atom(Name) ->
         false -> [":", string(Name)]
     end.
 
-%% `Name' as a map key in keyword syntax, followed by its space.
+%% `Name` as a map key in keyword syntax, followed by its space.
 key(Name) ->
     [string_key(Name), ": "].
 
-%% `Name' as a map key in keyword syntax, without its colon.
+%% `Name` as a map key in keyword syntax, without its colon.
 string_key(Name) ->
     case plain_atom(Name) of
         true -> Name;
         false -> string(Name)
     end.
 
-%% `Name' as the name of a remote call or type, quoted where it must be.
+%% `Name` as the name of a remote call or type, quoted where it must be.
 call(Name) ->
     case re:run(Name, <<"^[a-z_][A-Za-z0-9_]*$">>, [{capture, none}]) of
         match -> Name;
