@@ -20,16 +20,17 @@ export interface CompressionOptions {
   /** The dictionaries the channel holds. */
   dictionaries?: readonly DictionaryOptions[];
   /**
-   * The zstd level of outgoing messages; defaults to 1. The module keeps only the strategies of
-   * levels 1 to 4, and higher levels fall back to them.
+   * The zstd level of outgoing messages, from -131072 to 22; defaults to 1. The module keeps only
+   * the strategies of levels 1 to 4, and higher levels fall back to them.
    */
   level?: number;
 }
 
 /**
- * Creates compression settings for `connect()`. It loads libzstd as WebAssembly (about 85 KB
- * gzipped), digests the dictionaries, and rejects with a TypeError for an invalid dictionary, a
- * dictionary ID used twice, or a message type in two dictionaries. Settings without dictionaries
- * enable stream compression and compression without a dictionary alone.
+ * Creates compression settings for `connect()`. It loads libzstd as WebAssembly (about 130 KB
+ * gzipped) from @trevrpc/zstd, digests the dictionaries, and rejects with a TypeError for an
+ * invalid dictionary, a dictionary ID used twice, or a message type in two dictionaries, and with a
+ * RangeError for a level outside libzstd's range. Settings without dictionaries enable stream
+ * compression and compression without a dictionary alone.
  */
 export function createCompression(options?: CompressionOptions): Promise<Compression>;

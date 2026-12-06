@@ -1,15 +1,15 @@
-// The zstd codec of compressed messages, the `@trevrpc/trevrpc-js/zstd` entry point. It runs the
-// reference libzstd as WebAssembly (about 85 KB gzipped, built from trevrpc-js/zstd-wasm), so it
-// is a separate entry point that applications without compression never load.
+// The zstd codec of compressed messages, the `@trevrpc/trevrpc-js/zstd` entry point: TrevRPC's
+// dictionaries and frame parameters over @trevrpc/zstd, which runs the reference libzstd as
+// WebAssembly (about 130 KB gzipped), so it is a separate entry point that applications without
+// compression never load.
+import { createZstd } from "@trevrpc/zstd";
+
 import { byteView } from "./bytes.js";
-import wasmBase64 from "./zstd-wasm.js";
 
 /** The magic number of zstd-format dictionaries (RFC 8878, section 5). */
 const DictionaryMagic = 0xec30a437;
 const DefaultLevel = 1;
 const FullName = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
-/** The smallest scratch buffer the codec allocates. */
-const MinScratchSize = 4096;
 // How many bytes of messages a stream frame takes before the encoder ends it and starts the next.
 // libzstd's streaming buffer wraps once a 64 KiB window has filled, and from then on matches its
 // history in two pieces, which costs a quarter more CPU per message. Ending the frame first keeps
@@ -43,7 +43,7 @@ export async function createCompression({ dictionaries = [], level = DefaultLeve
     }
   }
   const fingerprints = await Promise.all(parsed.map(({ data }) => fingerprintOf(data)));
-  const codec = await Codec.create(level === 0 ? DefaultLevel : level);
+  const codec = new Codec(await createZstd(), level === 0 ? DefaultLevel : level);
   return new Compression(
     parsed.map((dictionary, index) => codec.dictionary(dictionary, fingerprints[index])),
     codec,
@@ -149,73 +149,44 @@ class Compression {
   }
 }
 
-let compiled;
-
-/** Compiles the module once per page; every Compression instantiates its own copy. */
-function compileModule() {
-  compiled ??= WebAssembly.compile(decodeBase64(wasmBase64));
-  return compiled;
-}
-
-function decodeBase64(text) {
-  if (typeof Uint8Array.fromBase64 === "function") {
-    return Uint8Array.fromBase64(text);
-  }
-  const binary = atob(text);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
-}
-
 /**
- * One instance of the libzstd module: a compression and a decompression context for per-message
- * frames, the digested dictionaries, the stream contexts of open calls, and two scratch buffers in
- * its memory. JavaScript runs one call at a time, so the per-message contexts and the buffers are
- * shared by every message; they and the dictionaries live as long as the instance.
+ * TrevRPC's frames over one @trevrpc/zstd instance: a compressor and a decompressor for
+ * ZSTD_MESSAGE payloads, which are magicless frames with a Dictionary_ID and a Frame_Content_Size
+ * and without a checksum, the digested dictionaries, and the stream contexts of open calls, which
+ * write the same frames without the content size.
  */
 class Codec {
-  #exports;
+  #zstd;
   #level;
-  #cctx;
-  #dctx;
-  /** The libzstd handles of each digested dictionary, `{ cdict, ddict }`. */
-  #handles = new WeakMap();
-  #input = { pointer: 0, size: 0 };
-  #output = { pointer: 0, size: 0 };
+  #compressor;
+  #decompressor;
+  /** The @trevrpc/zstd dictionary of each dictionary. */
+  #digested = new WeakMap();
 
-  static async create(level) {
-    const instance = await WebAssembly.instantiate(await compileModule(), {});
-    return new Codec(instance.exports, level);
-  }
-
-  constructor(exports, level) {
-    this.#exports = exports;
+  constructor(zstd, level) {
+    this.#zstd = zstd;
     this.#level = level;
-    this.#cctx = exports.zs_cctx_new(level);
-    this.#dctx = exports.zs_dctx_new();
-    if (this.#cctx === 0 || this.#dctx === 0) {
-      throw new Error("zstd: cannot create contexts");
-    }
+    // The content size, the dictionary ID and no checksum are @trevrpc/zstd's defaults.
+    this.#compressor = zstd.compressor({ level, magicless: true });
+    this.#decompressor = zstd.decompressor({ magicless: true });
   }
 
   /** Digests a parsed dictionary for compression at the codec's level and for decompression. */
   dictionary({ id, data, messages }, fingerprint) {
-    const pointer = this.#copyIn(this.#input, data);
-    const cdict = this.#exports.zs_cdict_new(pointer, data.byteLength, this.#level);
-    const ddict = this.#exports.zs_ddict_new(pointer, data.byteLength);
-    if (cdict === 0 || ddict === 0) {
+    let digested;
+    try {
+      digested = this.#zstd.dictionary(data, { level: this.#level });
+    } catch {
       throw new TypeError(`compression dictionary ${id} cannot be loaded`);
     }
     const dictionary = Object.freeze({
       id,
       fingerprint,
       messages: Object.freeze(messages),
-      compress: (body) => this.#compress(cdict, body),
-      decompress: (payload, size) => this.#decompress(ddict, payload, size),
+      compress: (body) => this.#compress(body, digested),
+      decompress: (payload, size) => this.#decompressor.decompress(payload, size, digested),
     });
-    this.#handles.set(dictionary, { cdict, ddict });
+    this.#digested.set(dictionary, digested);
     return dictionary;
   }
 
@@ -225,183 +196,73 @@ class Codec {
       id: 0,
       fingerprint: new Uint8Array(0),
       messages: Object.freeze([]),
-      compress: (body) => this.#compress(0, body),
-      decompress: (payload, size) => this.#decompress(0, payload, size),
+      compress: (body) => this.#compress(body, undefined),
+      decompress: (payload, size) => this.#decompressor.decompress(payload, size),
     });
   }
 
   /** See Compression.streamEncoder. */
   streamEncoder(dictionary, windowLog) {
-    const cdict = dictionary === undefined ? 0 : this.#handles.get(dictionary).cdict;
-    const cctx = this.#exports.zs_stream_encoder_new(this.#level, windowLog, cdict);
-    if (cctx === 0) {
-      throw new Error("zstd: cannot create a stream context");
-    }
-    let open = true;
+    const encoder = this.#zstd.streamCompressor({
+      level: this.#level,
+      windowLog,
+      magicless: true,
+      dictionary: dictionary === undefined ? undefined : this.#digestedOf(dictionary),
+    });
     let inFrame = 0;
     return {
       encode: (body) => {
         // An empty message never ends a frame, so it stays an empty chunk.
         const end = inFrame + body.byteLength >= FrameLimit;
         inFrame = end ? 0 : inFrame + body.byteLength;
-        return this.#streamCompress(cctx, body, end);
+        return encoder.compress(body, end);
       },
-      close: () => {
-        if (open) {
-          open = false;
-          this.#exports.zs_stream_encoder_free(cctx);
-        }
-      },
+      close: () => encoder.close(),
     };
   }
 
   /** See Compression.streamDecoder. */
   streamDecoder(windowLogMax) {
-    const dctx = this.#exports.zs_stream_decoder_new(windowLogMax);
-    if (dctx === 0) {
-      throw new Error("zstd: cannot create a stream context");
-    }
-    let open = true;
+    const decoder = this.#zstd.streamDecompressor({ magicless: true, windowLogMax });
     return {
-      decode: (chunk, size, frameDictionary) =>
-        this.#streamDecompress(dctx, chunk, size, frameDictionary),
-      close: () => {
-        if (open) {
-          open = false;
-          this.#exports.zs_stream_decoder_free(dctx);
+      decode: (chunk, size, frameDictionary) => {
+        if (frameDictionary !== undefined) {
+          decoder.setDictionary(
+            frameDictionary === null ? undefined : this.#digestedOf(frameDictionary),
+          );
         }
+        return decoder.decompress(chunk, size);
       },
+      close: () => decoder.close(),
     };
   }
 
   streamEncoderCost(windowLog) {
-    return this.#exports.zs_stream_encoder_cost(this.#level, windowLog) >>> 0;
+    return this.#zstd.streamCompressorCost({ level: this.#level, windowLog });
   }
 
   streamDecoderCost(windowLogMax) {
-    return this.#exports.zs_stream_decoder_cost(windowLogMax) >>> 0;
+    return this.#zstd.streamDecompressorCost({ windowLogMax });
   }
 
-  /** Compresses one message through a stream context into its chunk, or throws. */
-  #streamCompress(cctx, body, end) {
-    // Room for the frame header and block headers on top of the bound.
-    const capacity = this.#exports.zs_compress_bound(body.byteLength) + 64;
-    const output = this.#reserve(this.#output, capacity);
-    const input = this.#copyIn(this.#input, body);
-    const size = this.#exports.zs_stream_compress(
-      cctx,
-      output,
-      capacity,
-      input,
-      body.byteLength,
-      end ? 1 : 0,
-    );
-    if (size < 0) {
-      throw new Error("zstd: stream compression failed");
+  /** The @trevrpc/zstd dictionary of one of this codec's dictionaries, or throws. */
+  #digestedOf(dictionary) {
+    const digested = this.#digested.get(dictionary);
+    if (digested === undefined) {
+      throw new TypeError("not a dictionary of these compression settings");
     }
-    return this.#view(output, size).slice();
-  }
-
-  /** Decompresses one validated chunk through a stream context into size bytes, or throws. */
-  #streamDecompress(dctx, chunk, size, frameDictionary) {
-    if (frameDictionary !== undefined) {
-      const ddict = frameDictionary === null ? 0 : this.#handles.get(frameDictionary).ddict;
-      if (this.#exports.zs_stream_decoder_ref(dctx, ddict) < 0) {
-        throw new Error("zstd: cannot reference the dictionary");
-      }
-    }
-    if (chunk.byteLength === 0) {
-      if (size !== 0) {
-        throw new Error("zstd: empty chunk for a non-empty message");
-      }
-      return new Uint8Array(0);
-    }
-    // One spare byte: libzstd holds back output that does not fit, so a message longer than its
-    // declared size only shows as that byte.
-    const capacity = size + 1;
-    const output = this.#reserve(this.#output, capacity);
-    const input = this.#copyIn(this.#input, chunk);
-    const written = this.#exports.zs_stream_decompress(
-      dctx,
-      output,
-      capacity,
-      input,
-      chunk.byteLength,
-    );
-    if (written !== size) {
-      throw new Error("zstd: stream decompression failed");
-    }
-    return this.#view(output, size).slice();
+    return digested;
   }
 
   /**
    * Compresses body into a new payload, or returns undefined if that fails, and the message then
    * travels uncompressed.
    */
-  #compress(cdict, body) {
-    const bound = this.#exports.zs_compress_bound(body.byteLength);
-    let output;
-    let input;
+  #compress(body, digested) {
     try {
-      output = this.#reserve(this.#output, bound);
-      input = this.#copyIn(this.#input, body);
+      return this.#compressor.compress(body, digested);
     } catch {
       return undefined;
     }
-    const size = this.#exports.zs_compress(
-      this.#cctx,
-      cdict,
-      output,
-      bound,
-      input,
-      body.byteLength,
-    );
-    return size < 0 ? undefined : this.#view(output, size).slice();
-  }
-
-  /** Decompresses a validated payload into a new message of exactly size bytes, or throws. */
-  #decompress(ddict, payload, size) {
-    const output = this.#reserve(this.#output, size);
-    const input = this.#copyIn(this.#input, payload);
-    const written = this.#exports.zs_decompress(
-      this.#dctx,
-      ddict,
-      output,
-      size,
-      input,
-      payload.byteLength,
-    );
-    if (written !== size) {
-      throw new Error("zstd: decompression failed");
-    }
-    return this.#view(output, size).slice();
-  }
-
-  /** Copies bytes into buffer, growing it as needed, and returns its pointer. */
-  #copyIn(buffer, bytes) {
-    const pointer = this.#reserve(buffer, bytes.byteLength);
-    this.#view(pointer, bytes.byteLength).set(bytes);
-    return pointer;
-  }
-
-  /** Returns the pointer of buffer after growing it to at least size bytes. */
-  #reserve(buffer, size) {
-    if (buffer.size < size) {
-      if (buffer.size > 0) {
-        this.#exports.zs_free(buffer.pointer, buffer.size);
-      }
-      const grown = Math.max(size, buffer.size * 2, MinScratchSize);
-      buffer.pointer = this.#exports.zs_alloc(grown) >>> 0;
-      buffer.size = buffer.pointer === 0 ? 0 : grown;
-      if (buffer.pointer === 0) {
-        throw new RangeError(`zstd: cannot allocate ${grown} bytes`);
-      }
-    }
-    return buffer.pointer;
-  }
-
-  /** A view of linear memory; growing the memory detaches earlier views. */
-  #view(pointer, size) {
-    return new Uint8Array(this.#exports.memory.buffer, pointer, size);
   }
 }

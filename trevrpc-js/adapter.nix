@@ -67,8 +67,9 @@ buildNpmPackage (final: {
   inherit (adapterPackage) version;
 
   # The adapter and the trevrpc-js sources it links to, whose test server the tests reuse, plus the
-  # root oxlint config that ours extends. The other adapters, @trevrpc/qmux, the wasm module and the
-  # Nix files are left out; trevrpc-js finds @trevrpc/qmux in the node_modules of its built package.
+  # root oxlint config that ours extends. The other adapters, @trevrpc/qmux, @trevrpc/zstd and the
+  # Nix files are left out; trevrpc-js finds @trevrpc/qmux and @trevrpc/zstd in the node_modules of
+  # its built package.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions (
@@ -76,10 +77,10 @@ buildNpmPackage (final: {
         ../.oxlintrc.json
         (lib.fileset.difference ./. (
           lib.fileset.unions [
-            ./zstd-wasm
             ./effect
             ./protovalidate
             ./qmux
+            ./zstd
             (lib.fileset.fileFilter (file: file.hasExt "nix") ./.)
           ]
         ))

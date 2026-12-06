@@ -16,7 +16,7 @@ The browser client for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework
 | [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](https://effect.website) clients whose calls are effects and streams |
 | [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against protovalidate rules before sending                   |
 
-The `@trevrpc/trevrpc-js/zstd` entry point provides `createCompression()` for [compressed messages](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#compressed-messages); it loads libzstd as WebAssembly (about 85 KB gzipped), so applications without compression never load it.
+The `@trevrpc/trevrpc-js/zstd` entry point provides `createCompression()` for [compressed messages](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#compressed-messages); it loads libzstd as WebAssembly (about 130 KB gzipped) from [`@trevrpc/zstd`](zstd/README.md), so applications without compression never load it.
 
 The `trevrpc-js` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-js`.
 
@@ -58,7 +58,7 @@ The [JavaScript guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide) cover
 ```sh
 npm ci
 npm run check      # format check, lint, typecheck, tests
-npm run build      # generate the interop and test descriptors and bundle the interop and benchmark pages into build/interop/
+npm run build      # embed the libzstd module in zstd/ (from TREVRPC_ZSTD_WASM, which the development shell sets), generate the interop and test descriptors, and bundle the interop and benchmark pages into build/interop/
 npm test           # the tests alone, which read what npm run build generates
 npm run interop -- --browser chromium --url ... --cert-hash ...
 ```
@@ -67,7 +67,7 @@ npm run interop -- --browser chromium --url ... --cert-hash ...
 
 Tests (`node --test`) cover the wire format against `testdata/wire-golden-vectors.txt` (frame bytes, and the frame reader against the shared byte streams), framing, the WebSocket fallback against a QMux server session, the `trevrpc.method` option, and the client — deadlines, cancellation, stream termination and reconnection — against in-memory fake servers, including a fake Echo server that runs all interop scenarios.
 
-`zstd-wasm/` is a Rust crate that is not published: it builds libzstd as the WebAssembly module that `npm run build` embeds for the `@trevrpc/trevrpc-js/zstd` entry point. The Effect and protovalidate adapters and the plugin are packages of their own in `effect/`, `protovalidate/` and `protoc-gen-trevrpc-js/`, and so is the QMux implementation, [`@trevrpc/qmux`](qmux/README.md) in `qmux/`, which the client depends on through an npm workspace.
+The Effect and protovalidate adapters and the plugin are packages of their own in `effect/`, `protovalidate/` and `protoc-gen-trevrpc-js/`, and so are the QMux implementation, [`@trevrpc/qmux`](qmux/README.md) in `qmux/`, and libzstd as WebAssembly, [`@trevrpc/zstd`](zstd/README.md) in `zstd/`, which the client depends on through npm workspaces.
 
 ### Interop client
 

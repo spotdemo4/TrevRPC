@@ -12,7 +12,8 @@
     "url": "https://trev.zip/llc/TrevRPC.git"
   },
   "workspaces": [
-    "qmux"
+    "qmux",
+    "zstd"
   ],
   "files": [
     "src/**",
@@ -40,7 +41,8 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node zstd-wasm/embed.js && node interop-browser/build.js && node test/generate.js",
+    "build": "npm run build --workspace @trevrpc/zstd && npm run build:client",
+    "build:client": "node interop-browser/build.js && node test/generate.js",
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
     "lint": "oxlint --deny-warnings",
@@ -50,7 +52,8 @@
     "interop": "node interop-browser/cli.js"
   },
   "dependencies": {
-    "@trevrpc/qmux": "^1.13.0"
+    "@trevrpc/qmux": "^1.13.0",
+    "@trevrpc/zstd": "^1.14.1"
   },
   "devDependencies": {
     "@bufbuild/protobuf": "^2.17.0",

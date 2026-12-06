@@ -4,11 +4,10 @@
   "ignorePatterns": [
     "build/**",
     "node_modules/**",
-    "src/zstd-wasm.js",
-    "zstd-wasm/target/**",
     "effect/**",
     "protovalidate/**",
     "protoc-gen-trevrpc-js/**",
-    "qmux/**"
+    "qmux/**",
+    "zstd/**"
   ]
 }

@@ -53,8 +53,8 @@
               GOTOOLCHAIN = "local";
               RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
               PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
-              # The libzstd module that `npm run build` embeds for @trevrpc/trevrpc-js/zstd.
-              TREVRPC_ZSTD_WASM = "${self.packages.${system}.trevrpc-js.zstdWasm}/libzstd.wasm";
+              # The libzstd module that `npm run build` embeds in @trevrpc/zstd.
+              TREVRPC_ZSTD_WASM = "${self.packages.${system}.trevrpc-js-zstd.wasm}/libzstd.wasm";
             };
             packages = with pkgs; [
               # rust
@@ -343,6 +343,7 @@
                 ;
             };
             trevrpc-js-qmux = pkgs.callPackage ./trevrpc-js/qmux { inherit qmuxGolden; };
+            trevrpc-js-zstd = pkgs.callPackage ./trevrpc-js/zstd { inherit zstdGolden; };
             trevrpc-js = pkgs.callPackage ./trevrpc-js {
               inherit
                 wireGolden
@@ -350,7 +351,7 @@
                 interopProto
                 trevrpcProto
                 ;
-              inherit (self.packages.${system}) trevrpc-js-qmux;
+              inherit (self.packages.${system}) trevrpc-js-qmux trevrpc-js-zstd;
             };
             trevrpc-js-effect = pkgs.callPackage ./trevrpc-js/effect {
               inherit (self.packages.${system}) trevrpc-js;

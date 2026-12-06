@@ -1,0 +1,55 @@
+{
+  "name": "@trevrpc/zstd",
+  "version": "1.14.1",
+  "description": "The reference libzstd as a small WebAssembly module for many small messages: dictionaries, one-shot frames and streams flushed per message",
+  "keywords": [
+    "compression",
+    "dictionary",
+    "streaming",
+    "wasm",
+    "webassembly",
+    "zstandard",
+    "zstd"
+  ],
+  "homepage": "https://trev.zip/llc/TrevRPC",
+  "bugs": {
+    "url": "https://trev.zip/llc/TrevRPC/issues"
+  },
+  "license": "MIT AND BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "https://trev.zip/llc/TrevRPC.git",
+    "directory": "trevrpc-js/zstd"
+  },
+  "files": [
+    "src/**",
+    "README.md",
+    "LICENSE",
+    "THIRD-PARTY-LICENSES"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node wasm/embed.js",
+    "format": "oxfmt --write",
+    "format:check": "oxfmt --check",
+    "lint": "oxlint --deny-warnings src test",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.js",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm test"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "npm@12.2.3"
+}

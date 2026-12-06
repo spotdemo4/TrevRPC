@@ -253,6 +253,7 @@ test("createCompression rejects invalid settings", async () => {
   );
   await rejects({ dictionaries: [{ data: dictionaryData, messages: [".a.B"] }] }, /invalid/);
   await rejects({ dictionaries: [], level: 1.5 }, /level must be an integer/);
+  await assert.rejects(createCompression({ level: 23 }), RangeError);
   // Without dictionaries, the query asks about compression without a dictionary only.
   assert.deepEqual((await createCompression()).query, [{}]);
 });

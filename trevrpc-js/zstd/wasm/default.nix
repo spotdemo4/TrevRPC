@@ -11,7 +11,7 @@
 let
   cargoToml = lib.importTOML ./Cargo.toml;
 in
-# The libzstd WebAssembly module behind @trevrpc/trevrpc-js/zstd: $out/libzstd.wasm.
+# The libzstd WebAssembly module behind @trevrpc/zstd: $out/libzstd.wasm.
 stdenv.mkDerivation {
   pname = cargoToml.package.name;
   inherit (cargoToml.package) version;

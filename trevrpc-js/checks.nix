@@ -11,7 +11,8 @@ let
   packages = self.packages.${stdenv.hostPlatform.system};
 in
 {
-  # oxlint's type-aware rules and tsc read the interop clients the build generates.
+  # oxlint's type-aware rules and tsc read the interop clients the build generates. The source has
+  # no zstd workspace to build, and @trevrpc/zstd comes built.
   lint = {
     src = packages.trevrpc-js;
     packages = [
@@ -20,7 +21,7 @@ in
     ];
     script = ''
       oxfmt --check
-      npm run build
+      npm run build:client
       oxlint --deny-warnings
       npm exec -- tsc -p tsconfig.json
     '';
@@ -73,6 +74,21 @@ in
     '';
   };
 
+  # As qmux-lint; its tsconfig maps @trevrpc/zstd to its declarations.
+  zstd-lint = {
+    src = packages.trevrpc-js-zstd;
+    packages = [
+      oxfmt
+      oxlint
+      typescript
+    ];
+    script = ''
+      oxfmt --check
+      oxlint --deny-warnings src test
+      tsc -p tsconfig.json
+    '';
+  };
+
   protoc-gen-lint = {
     src = packages.trevrpc-js.protocGen;
     packages = [
@@ -92,6 +108,7 @@ in
       trevrpc-js-effect
       trevrpc-js-protovalidate
       trevrpc-js-qmux
+      trevrpc-js-zstd
       ;
   };
 }
