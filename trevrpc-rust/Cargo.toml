@@ -270,9 +270,10 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
   "crypto",
   "pem",
 ] }
-# The "rind" crypto provider. Held at 0.23.3: rind ships API changes in patch releases, and 0.23.4
-# made default_provider() return the provider instead of a Result.
-rind-rustls = { version = "=0.23.3", optional = true }
+# The "rind" crypto provider. Held at one release, since rind ships API changes in patch releases
+# (0.23.4 made default_provider() return the provider instead of a Result); crates/ring-rind holds
+# rind-ring at the release on the same rind.
+rind-rustls = { version = "=0.23.5", optional = true }
 # UDP sockets bound dual-stack, as quinn::Endpoint::client binds them, and TCP_NOTSENT_LOWAT on
 # TCP connections, which takes "all".
 socket2 = { version = "0.6", features = ["all"] }

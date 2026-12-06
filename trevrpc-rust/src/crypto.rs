@@ -63,11 +63,7 @@ static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| Arc::new(selec
 /// rind's provider, as it comes.
 #[cfg(feature = "rind")]
 fn selected() -> CryptoProvider {
-    #[allow(clippy::panic)] // Every operation of rind's panics on such a CPU anyway.
-    match rind_rustls::default_provider() {
-        Ok(provider) => provider,
-        Err(missing) => panic!("{missing}"),
-    }
+    rind_rustls::default_provider()
 }
 
 /// aws-lc-rs's provider, with the hybrid group first and `X25519` second whatever rustls's
@@ -126,11 +122,6 @@ static SHA256: LazyLock<&'static dyn Hash> = LazyLock::new(|| {
 /// alongside `X25519` also sends an `X25519` key share, so a server without the hybrid group picks
 /// `X25519` without another round trip. With `ring`, it offers rustls's classical groups in
 /// rustls's order, `P-384` first since 0.23.48, and sends a key share for the first.
-///
-/// # Panics
-///
-/// With `rind`, on a CPU without a feature rind requires, which only an aarch64 CPU without NEON
-/// lacks: any `x86_64` CPU runs it.
 #[must_use]
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::clone(&PROVIDER)
