@@ -99,33 +99,7 @@ run(["client" | Args]) ->
         ])
     );
 run(["bench" | Args]) ->
-    trevrpc_interop_bench:run(
-        flags(Args, [
-            "addr",
-            "ca",
-            "server-name",
-            "transport",
-            "tcp-addr",
-            "scenario",
-            "size",
-            "concurrency",
-            "connections",
-            "min-quic-connections",
-            "max-quic-connections",
-            "duration",
-            "warmup",
-            "messages",
-            "rate",
-            "metadata-size",
-            "metadata-scope",
-            "payload",
-            "compression",
-            "dictionary",
-            "validation",
-            "slow-us",
-            "timeline-ms"
-        ])
-    );
+    trevrpc_interop_bench:run(flags(Args, trevrpc_interop_bench:flags()));
 run(_) ->
     throw({usage, "usage: trevrpc-interop-erlang (server|client|bench) [--flag value]..."}).
 

@@ -1474,7 +1474,7 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 	}
 	// A burst's latencies are its echoes', and only the time in bursts counts
 	// towards its messages per second: the messages over each worker's mean
-	// busy time, the rate of all the workers while they all burst.
+	// busy time, a worker's rate within its bursts times the workers.
 	msgsPerSec := float64(messages) / seconds
 	var pause, busySeconds *float64
 	if config.burst() {

@@ -302,8 +302,8 @@ fun summarize(
     }
     val seconds = config.durationSeconds
     // A burst's latencies are its echoes', and only the time in bursts counts towards its messages
-    // per second: the messages over each worker's mean busy time, the rate of all the workers
-    // while they all burst.
+    // per second: the messages over each worker's mean busy time, a worker's rate within its
+    // bursts times the workers.
     val busySeconds = tallies.sumOf { it.busy } / 1e9
     val ops = if (config.burst) tallies.sumOf { it.bursts } else latencies.size.toLong()
     val messagesPerSecond =

@@ -201,6 +201,11 @@ LOOPBACK = {"duration": 3.0, "warmup": 0.5}
 # runs, and TCP cells at about 3% burst loss by up to 15 times (#740).
 IMPAIRED_WINDOW = {"duration": 20.0, "warmup": 3.0}
 
+# How long the burst table measures each cell, after how much warmup: with a pause of a second, a
+# worker bursts about once a second, so a 20 s window holds about 20 bursts of each worker, and the
+# warmup the first burst on each stream, which opens it.
+BURST_WINDOW = {"duration": 20.0, "warmup": 2.0}
+
 # What the tables of impaired links run: few messages per call, small paced ones, and long
 # windows, which loss and outages need to average out.
 IMPAIRED = {
@@ -383,6 +388,18 @@ TABLES: dict[str, Table] = {
             "metadata_sizes": [0, 1024],
             "metadata_scopes": ["call", "connection"],
             "concurrency": [1, 64],
+        },
+        own_server,
+    ),
+    "burst": Table(
+        "Bursts after idle pauses",
+        {
+            **BURST_WINDOW,
+            "scenarios": ["burst-stream"],
+            "sizes": [64, 4096],
+            "concurrency": [1, 64],
+            "messages": 100,
+            "pause": 1.0,
         },
         own_server,
     ),

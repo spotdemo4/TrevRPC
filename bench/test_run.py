@@ -704,6 +704,12 @@ class TableTest(unittest.TestCase):
             {("go", "quic"): 6, ("go", "tcp"): 6, ("rust", "quic"): 6, ("rust", "tcp"): 6},
             self.cells("priority"),
         )  # fmt: skip
+        # Bursts run at two sizes and two worker counts, against the client's own server only; the
+        # baselines have no burst client.
+        self.assertEqual(
+            {("go", "quic"): 4, ("go", "tcp"): 4, ("rust", "quic"): 4, ("rust", "tcp"): 4},
+            self.cells("burst"),
+        )  # fmt: skip
         # Validation runs each native client against its own server over QUIC.
         self.assertEqual({("go", "quic"): 24, ("rust", "quic"): 24}, self.cells("validation"))
         # Live frames run both scenarios at two loads over the three links, for each native client
@@ -738,6 +744,7 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison"))
         self.assertEqual({"quic": 24, "tcp": 0}, cells("validation"))
         self.assertEqual({"quic": 12, "tcp": 12}, cells("metadata"))
+        self.assertEqual({"quic": 4, "tcp": 4}, cells("burst"))
         # Priority leaves out paced-bulk over QUIC, which completes nothing on Erlang (#893).
         self.assertEqual({"quic": 4, "tcp": 6}, cells("priority"))
         self.assertEqual({"quic": 12, "tcp": 0}, cells("live"))
@@ -800,6 +807,15 @@ class TableTest(unittest.TestCase):
         # Burst loss, deep queues and outages every 5 s all need long windows.
         for table in (lossy, access, browser, live):
             self.assertEqual((20.0, 3.0), (table.duration, table.warmup))
+
+    def test_the_burst_table_holds_about_twenty_bursts_of_a_worker_per_window(self) -> None:
+        burst = run.parse_args(["--table", "burst", "--baseline", "b"])
+
+        # A burst a second, and the warmup takes the first, which opens the stream.
+        self.assertEqual(
+            (20.0, 2.0, 1.0, 100), (burst.duration, burst.warmup, burst.pause, burst.messages)
+        )
+        self.assertEqual(1.0, run.build_matrix(burst).pause)
 
 
 def timeline(start: float, msgs: list[int], bucket_ms: int = 100) -> dict[str, object]:
@@ -1087,6 +1103,8 @@ class AndroidClientTest(unittest.TestCase):
         self.assertEqual({"quic": 0, "tcp": 0}, cells("compression"))
         self.assertEqual({"quic": 0, "tcp": 0}, cells("browser-compression"))
         self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison"))
+        # It runs the burst table, whose HTTP/2 reads #867 sizes, over both protocols.
+        self.assertEqual({"quic": 4, "tcp": 4}, cells("burst"))
 
 
 class TailTest(unittest.TestCase):

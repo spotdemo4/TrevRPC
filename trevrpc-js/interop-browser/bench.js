@@ -361,7 +361,7 @@ export async function measureLive({
 /**
  * The result line of what measure found, with input's description of the run. A burst scenario's
  * messages per second are those of the time in bursts: the messages over each worker's mean busy
- * time, the rate of all the workers while they all burst.
+ * time, a worker's rate within its bursts times the workers.
  */
 export function summarize(
   input,

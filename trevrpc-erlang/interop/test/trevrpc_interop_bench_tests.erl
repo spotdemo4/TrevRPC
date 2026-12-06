@@ -122,11 +122,13 @@ cleanup(#{server := Server, dir := Dir}) ->
 %% short. So does a run that measured something but counted no operation,
 %% such as a live run whose frames all arrived before the window, which
 %% still has staleness samples. Every other error fails at once, naming the
-%% run.
+%% run. Every flag of the run must be one the command line takes, which
+%% trevrpc_interop checks before the bench sees it.
 measured(Flags) ->
     measured(fun trevrpc_interop_bench:bench/1, Flags, 1).
 
 measured(Bench, Flags, Attempt) ->
+    ?assertEqual([], maps:keys(Flags) -- trevrpc_interop_bench:flags()),
     Run = maps:with(["transport", "scenario"], Flags),
     case Bench(Flags) of
         {ok, #{ops := 0}} when Attempt < ?ATTEMPTS ->

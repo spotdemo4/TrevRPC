@@ -2029,8 +2029,8 @@ impl Report {
     }
 
     /// The messages per second: over the window, except for `burst-stream`, which counts only the
-    /// time in bursts, the messages over each worker's mean busy time, the rate of all the workers
-    /// while they all burst.
+    /// time in bursts, the messages over each worker's mean busy time, a worker's rate within its
+    /// bursts times the workers.
     fn msgs_per_sec(&self) -> f64 {
         let msgs = count(self.msgs);
         let Some(burst) = &self.burst else {

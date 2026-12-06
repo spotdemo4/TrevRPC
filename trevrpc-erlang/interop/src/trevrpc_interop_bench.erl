@@ -9,7 +9,7 @@ no `wire_bytes_per_msg`: erlang_quic counts application bytes, not the
 UDP payload the other clients count.
 """.
 
--export([run/1, bench/1]).
+-export([run/1, bench/1, flags/0]).
 
 -ifdef(TEST).
 -export([config/1, loop/5, burst_loop/7, paced_tally/5, summarize/4, live_tally/4]).
@@ -91,6 +91,39 @@ UDP payload the other clients count.
     slow_us :: non_neg_integer(),
     timeline_ms :: non_neg_integer()
 }).
+
+-doc """
+The flags the bench client takes, without their `--`: every one that `config/1`
+reads. The command line refuses any other.
+""".
+-spec flags() -> [string()].
+flags() ->
+    [
+        "addr",
+        "ca",
+        "server-name",
+        "transport",
+        "tcp-addr",
+        "scenario",
+        "size",
+        "concurrency",
+        "connections",
+        "min-quic-connections",
+        "max-quic-connections",
+        "duration",
+        "warmup",
+        "messages",
+        "rate",
+        "pause",
+        "metadata-size",
+        "metadata-scope",
+        "payload",
+        "compression",
+        "dictionary",
+        "validation",
+        "slow-us",
+        "timeline-ms"
+    ].
 
 -doc "Runs the bench client and returns its exit status.".
 -spec run(#{string() => string()}) -> non_neg_integer().
@@ -1547,7 +1580,7 @@ summarize(Config, Window, Transport, Tallies) ->
             %% A burst worker's samples are one per echo, and its operations
             %% the bursts. Only the time in bursts counts towards its
             %% messages per second: the messages over each worker's mean
-            %% busy time, the rate of all the workers while they all burst.
+            %% busy time, a worker's rate within its bursts times the workers.
             Ops =
                 case {live(Config), burst(Config)} of
                     {true, false} -> Messages;

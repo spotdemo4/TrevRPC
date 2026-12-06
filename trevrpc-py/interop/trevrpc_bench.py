@@ -1158,8 +1158,8 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
     busy = sum(worker.busy for worker in workers)
     if config.burst:
         ops = sum(worker.operations for worker in workers)
-        # Only the time in bursts counts: the messages over each worker's mean busy time, the rate
-        # of all the workers while they all burst.
+        # Only the time in bursts counts: the messages over each worker's mean busy time, a
+        # worker's rate within its bursts times the workers.
         msgs_per_sec = messages / (busy / config.concurrency) if busy > 0 else 0.0
     result: dict[str, object] = {
         "scenario": config.scenario,
