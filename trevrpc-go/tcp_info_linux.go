@@ -52,8 +52,9 @@ func (t tcpConnStats) readConnectionStats(stats *ConnectionStats) {
 	if !ok {
 		return
 	}
-	// A connection that carries a call has sent its TLS handshake and taken
-	// RTT samples, so a zero below is a field the kernel does not have:
+	// A connection that carries a call, or that a channel connected, has
+	// finished its TLS handshake and taken RTT samples, so a zero below is a
+	// field the kernel does not have:
 	// tcpi_segs_out is from Linux 4.2, tcpi_min_rtt from 4.6, and
 	// tcpi_bytes_sent and tcpi_bytes_retrans from 4.19.
 	if info.Rtt > 0 {

@@ -208,8 +208,9 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 			}
 			return err
 		},
-		done: conn.Context().Done(),
-		err:  func() error { return context.Cause(conn.Context()) },
+		done:  conn.Context().Done(),
+		err:   func() error { return context.Cause(conn.Context()) },
+		stats: quicConnStats{conn},
 	}, nil
 }
 
@@ -222,6 +223,8 @@ type streamGeneration struct {
 	close  func() error
 	done   <-chan struct{}
 	err    func() error
+	// stats reads the stats of the connection, nil without them.
+	stats connectionStatsSource
 }
 
 func (g *streamGeneration) call(ctx context.Context, request *wireRequest, message ProtoMessage) (frameStream, error) {
@@ -239,6 +242,10 @@ func (g *streamGeneration) Done() <-chan struct{} { return g.done }
 func (g *streamGeneration) Err() error { return g.err() }
 
 func (g *streamGeneration) transportKind() TransportKind { return g.kind }
+
+func (g *streamGeneration) connectionStats() ConnectionStats {
+	return readConnectionStats(g.kind, g.stats)
+}
 
 type connOpener struct{ conn *quic.Conn }
 

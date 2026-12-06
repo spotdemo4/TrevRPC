@@ -192,6 +192,20 @@ func (c *Channel) Transport() TransportKind {
 	return generation.transportKind()
 }
 
+// ConnectionStats returns a snapshot of the stats of the current connection,
+// read when it is called: its round-trip time, congestion window and loss, as
+// the client sees them. Like HandlerContext.ConnectionStats, it reads a few
+// counters, or makes one getsockopt call over QMux, so it is cheap enough to
+// call for every message. While the channel is not ready, the snapshot knows
+// no field and its Transport is "".
+func (c *Channel) ConnectionStats() ConnectionStats {
+	generation, err := c.currentGeneration()
+	if err != nil {
+		return ConnectionStats{}
+	}
+	return generation.connectionStats()
+}
+
 // State returns the current connectivity state.
 func (c *Channel) State() ChannelState {
 	return c.Snapshot().State
@@ -396,6 +410,8 @@ type channelGeneration interface {
 	Done() <-chan struct{}
 	Err() error
 	transportKind() TransportKind
+	// connectionStats reads a snapshot of the connection's stats.
+	connectionStats() ConnectionStats
 }
 
 type channelConnector interface {

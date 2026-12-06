@@ -8,18 +8,20 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// ConnectionStats is a snapshot of what the transport knows about the
-// connection a call runs on: its round-trip time, congestion window and
-// loss. HandlerContext.ConnectionStats reads one. Every runtime reports the
-// same fields (see the wiki's Connection Stats section).
+// ConnectionStats is a snapshot of what the transport knows about a
+// connection: its round-trip time, congestion window and loss, as this end
+// sees them. HandlerContext.ConnectionStats reads one for the connection a
+// call runs on, and Channel.ConnectionStats for the channel's current
+// connection. Every runtime reports the same fields (see the wiki's
+// Connection Stats section).
 //
 // Each field reports whether the transport knows it. Native QUIC, HTTP/3 and
-// WebTransport calls report every field, read from their QUIC connection.
-// Calls over the TCP fallbacks (QMux over TLS, HTTP/2 and QMux over
+// WebTransport connections report every field, read from their QUIC
+// connection. The TCP fallbacks (QMux over TLS, HTTP/2 and QMux over
 // WebSocket) report the kernel's TCP_INFO on Linux, which has no latest RTT
-// sample, and nothing but the transport elsewhere. Behind a trusted proxy
-// (see ListenOptions.TrustedTCPProxies and TrustedUDPProxies) they describe
-// the connection from the proxy, not from the client.
+// sample, and nothing but the transport elsewhere. On a server behind a
+// trusted proxy (see ListenOptions.TrustedTCPProxies and TrustedUDPProxies)
+// they describe the connection from the proxy, not from the client.
 type ConnectionStats struct {
 	transport TransportKind
 	known     connectionStatsFields
@@ -44,8 +46,8 @@ const (
 	statsPacketsLost
 )
 
-// Transport is the transport the call runs on, the same as
-// HandlerContext.Transport.
+// Transport is the transport of the connection, the same as
+// HandlerContext.Transport or Channel.Transport.
 func (s ConnectionStats) Transport() TransportKind { return s.transport }
 
 // SmoothedRTT is the smoothed round-trip time (RFC 9002, Section 5.3; on TCP,
@@ -71,20 +73,20 @@ func (s ConnectionStats) RTTVariation() (time.Duration, bool) {
 	return s.rttVariation, s.known&statsRTTVariation != 0
 }
 
-// CongestionWindow is the server's congestion window toward the client, in
+// CongestionWindow is this end's congestion window toward the peer, in
 // bytes: how much it may have in flight.
 func (s ConnectionStats) CongestionWindow() (uint64, bool) {
 	return s.congestionWindow, s.known&statsCongestionWindow != 0
 }
 
-// BytesSent is how many bytes the server has sent on the connection,
+// BytesSent is how many bytes this end has sent on the connection,
 // retransmissions included: QUIC packet bytes without UDP and IP headers, or
 // TCP payload bytes.
 func (s ConnectionStats) BytesSent() (uint64, bool) {
 	return s.bytesSent, s.known&statsBytesSent != 0
 }
 
-// PacketsSent is how many packets the server has sent on the connection,
+// PacketsSent is how many packets this end has sent on the connection,
 // lost ones included: QUIC packets, or TCP segments.
 func (s ConnectionStats) PacketsSent() (uint64, bool) {
 	return s.packetsSent, s.known&statsPacketsSent != 0
@@ -114,9 +116,15 @@ type connectionStatsSource interface {
 // getsockopt call over TCP, so it is cheap enough to call for every message.
 // A context that NewHandlerContext built reports only its Transport.
 func (c HandlerContext) ConnectionStats() ConnectionStats {
-	stats := ConnectionStats{transport: c.Transport}
-	if c.stats != nil {
-		c.stats.readConnectionStats(&stats)
+	return readConnectionStats(c.Transport, c.stats)
+}
+
+// readConnectionStats reads a snapshot of the stats of a connection over
+// transport from source, which may be nil to report only the transport.
+func readConnectionStats(transport TransportKind, source connectionStatsSource) ConnectionStats {
+	stats := ConnectionStats{transport: transport}
+	if source != nil {
+		source.readConnectionStats(&stats)
 	}
 	return stats
 }

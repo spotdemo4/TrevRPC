@@ -92,6 +92,40 @@ func TestChannelCallsFailFastWhileReconnecting(t *testing.T) {
 	}
 }
 
+func TestChannelConnectionStatsFollowTheCurrentConnection(t *testing.T) {
+	initial := newFakeChannelGeneration(false, "initial")
+	recovered := newFakeChannelGeneration(false, "recovered")
+	connector := newFakeChannelConnector()
+	client := newTestChannel(initial, connector, realReconnectClock{}, nil)
+	closeOnCleanup(t, client)
+
+	if stats := client.ConnectionStats(); stats.Transport() != TransportQUIC || stats.known != statsPacketsSent || stats.packetsSent != 1 {
+		t.Fatalf("ready ConnectionStats() = %+v, want the initial connection's", stats)
+	}
+	initial.fail(errors.New("connection lost"))
+	attempt := waitChannelAttempt(t, connector)
+	if stats := client.ConnectionStats(); stats != (ConnectionStats{}) {
+		t.Fatalf("reconnecting ConnectionStats() = %+v, want an empty snapshot", stats)
+	}
+
+	attempt.result <- channelConnectResult{generation: recovered}
+	if err := client.WaitUntilReady(context.Background()); err != nil {
+		t.Fatalf("wait after reconnect: %v", err)
+	}
+	if stats := client.ConnectionStats(); stats.packetsSent != 2 {
+		t.Fatalf("recovered ConnectionStats() = %+v, want the recovered connection's", stats)
+	}
+
+	_ = client.Close()
+	if stats := client.ConnectionStats(); stats != (ConnectionStats{}) {
+		t.Fatalf("closed ConnectionStats() = %+v, want an empty snapshot", stats)
+	}
+	var nilChannel *Channel
+	if stats := nilChannel.ConnectionStats(); stats != (ConnectionStats{}) {
+		t.Fatalf("nil channel ConnectionStats() = %+v, want an empty snapshot", stats)
+	}
+}
+
 func TestChannelCloseStopsReconnect(t *testing.T) {
 	initial := newFakeChannelGeneration(false, "initial")
 	connector := newFakeChannelConnector()
@@ -292,6 +326,16 @@ func (g *fakeChannelGeneration) streamingCall(context.Context, *wireRequest, enc
 }
 
 func (g *fakeChannelGeneration) transportKind() TransportKind { return TransportQUIC }
+
+// connectionStats reports 1 packet sent by a generation whose message is
+// "initial" and 2 otherwise, so tests tell the generations apart.
+func (g *fakeChannelGeneration) connectionStats() ConnectionStats {
+	stats := ConnectionStats{transport: TransportQUIC, known: statsPacketsSent, packetsSent: 2}
+	if g.message == "initial" {
+		stats.packetsSent = 1
+	}
+	return stats
+}
 
 func (g *fakeChannelGeneration) Close() error {
 	g.closes.Add(1)

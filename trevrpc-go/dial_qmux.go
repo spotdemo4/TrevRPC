@@ -49,6 +49,7 @@ func (c *qmuxConnector) Connect(parent context.Context) (channelGeneration, erro
 		return nil, dialError(parent, err)
 	}
 	generation := newQMuxGeneration(session, c.maxFrameSize, c.compression, c.streams)
+	generation.stats = tcpStatsSource(raw)
 	generation.client.connectionMetadata = newClientConnectionMetadata(c.metadata)
 	return generation, nil
 }

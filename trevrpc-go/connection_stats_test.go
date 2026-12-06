@@ -15,7 +15,8 @@ import (
 const connectionStatsMethod = "/example.Stats/Read"
 
 // connectionStatsResponseSize is how big a response the handler sends when
-// asked to, so the next call on the connection sees the bytes sent grow.
+// asked to, so the next call on the connection sees the bytes sent grow, and
+// how big a request the channel test sends.
 const connectionStatsResponseSize = 64 << 10
 
 // connectionStatsRecorder records the stats the handler reads.
@@ -87,6 +88,63 @@ func TestHandlersReadTheConnectionStats(t *testing.T) {
 				if after, _ := second.PacketsSent(); after <= before {
 					t.Errorf("PacketsSent() went from %d to %d across a response, want it to grow", before, after)
 				}
+			}
+		})
+	}
+}
+
+func TestChannelsReadTheConnectionStats(t *testing.T) {
+	pki := newTestPKI(t)
+	server := NewServer()
+	RegisterUnary(server, connectionStatsMethod, newTestMessage, func(context.Context, *testMessage) (*testMessage, error) {
+		return &testMessage{}, nil
+	})
+	listener := serveTestListener(t, server, ListenOptions{TLSConfig: pki.server})
+
+	for _, transport := range testTransports {
+		if !transport.native {
+			continue
+		}
+		t.Run(transport.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+			defer cancel()
+			client := transport.dial(t, pki, listener)
+			channel, ok := client.(*Channel)
+			if !ok {
+				t.Fatalf("a native transport dialed %T, want a *Channel", client)
+			}
+			first := channel.ConnectionStats()
+			// The server answers once it has the whole request, so the
+			// channel has sent it by the time the call returns.
+			request := &testMessage{Value: strings.Repeat("x", connectionStatsResponseSize)}
+			if _, err := Unary(ctx, channel, connectionStatsMethod, request, newTestMessage); err != nil {
+				t.Fatalf("call: %v", err)
+			}
+			second := channel.ConnectionStats()
+
+			for _, stats := range []ConnectionStats{first, second} {
+				if stats.Transport() != transport.kind {
+					t.Fatalf("Transport() = %q, want %q", stats.Transport(), transport.kind)
+				}
+				checkConnectionStatsFields(t, stats, transport.kind)
+			}
+			if before, ok := first.BytesSent(); ok {
+				after, _ := second.BytesSent()
+				if after < before+connectionStatsResponseSize {
+					t.Errorf("BytesSent() went from %d to %d across a %d-byte request, want it to grow by at least that", before, after, connectionStatsResponseSize)
+				}
+			}
+			if before, ok := first.PacketsSent(); ok {
+				if after, _ := second.PacketsSent(); after <= before {
+					t.Errorf("PacketsSent() went from %d to %d across a request, want it to grow", before, after)
+				}
+			}
+
+			if err := channel.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if stats := channel.ConnectionStats(); stats != (ConnectionStats{}) {
+				t.Fatalf("ConnectionStats() of a closed channel = %+v, want an empty snapshot", stats)
 			}
 		})
 	}
