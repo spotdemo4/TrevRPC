@@ -1135,3 +1135,122 @@ senders(Socket, Fins, Acc) ->
         [Frame || {stream, _, _, _, _} = Frame <- next(Socket)]
     ),
     senders(Socket, Left, Seen).
+
+%%% The write window, over TCP whose writes the test holds (see
+%%% qmux_held_transport)
+
+window_test_() ->
+    {setup, fun() -> logger:set_primary_config(level, none) end,
+        fun(_) -> logger:set_primary_config(level, notice) end, [
+            {"the writer holds a window, in records of stream data no larger",
+                {timeout, 30, fun window_caps_writer/0}},
+            {"a datagram larger than the window goes whole",
+                {timeout, 30, fun datagram_past_window/0}}
+        ]}.
+
+-define(LEAST_WINDOW, 16384).
+
+%% The bytes of stream 0 that least_window/2 writes: more than the most the
+%% session hands its writer at once.
+-define(BACKLOG, 300000).
+
+%% The peer's parameters of the window tests: credit and records large
+%% enough that only the window holds the session back.
+-define(WIDE, #{
+    initial_max_data => 1 bsl 20,
+    initial_max_stream_data_bidi_local => 1 bsl 20,
+    max_record_size => 65536
+}).
+
+%% With a window of the least, a write of 300,000 bytes hands the writer one
+%% record of at most the window at a time, and no more while the writer holds
+%% it, where a fixed window of 256 KiB would have handed it 256 KiB, in records
+%% of 64 KiB.
+window_caps_writer() ->
+    {Session, Socket, Gate} = held_connected(?PARAMETERS, ?WIDE),
+    Held = least_window(Session, Gate),
+    %% A record of the window's stream data, its frame header and the
+    %% record's length.
+    ?assert(Held > ?LEAST_WINDOW - 16 andalso Held =< ?LEAST_WINDOW + 8),
+    ok = qmux_held_transport:release(Gate),
+    ?assertEqual(?BACKLOG, lists:sum(record_sizes(Socket, 0))),
+    qmux:close(Session, 0).
+
+%% Datagrams cannot be split, so one goes in a record of its own however
+%% small the window, and the largest the session takes does not follow the
+%% window.
+datagram_past_window() ->
+    {Session, Socket, Gate} = held_connected(
+        ?PARAMETERS, maps:merge(?WIDE, #{max_datagram_frame_size => 65536})
+    ),
+    Max = qmux:datagram_max_size(Session),
+    ?assert(Max > 2 * ?LEAST_WINDOW),
+    _ = least_window(Session, Gate),
+    ?assertEqual(Max, qmux:datagram_max_size(Session)),
+    %% Drops the stream data waiting for the writer, so only the reset and the
+    %% datagram follow the write it holds.
+    ok = qmux:reset_stream(Session, 0, 0),
+    Datagram = binary:copy(<<"d">>, Max),
+    ok = qmux:send_datagram(Session, Datagram),
+    ok = qmux_held_transport:let_go(Gate),
+    Write = qmux_held_transport:held(Gate),
+    ?assertMatch(#{window := ?LEAST_WINDOW}, qmux:flow(Session)),
+    ?assert(Write > Max),
+    ok = qmux_held_transport:release(Gate),
+    ?assertEqual({datagram, Datagram}, await(Socket, is_frame(datagram))),
+    qmux:close(Session, 0).
+
+%% The bytes of stream 0 in each record from the session, from Offset until
+%% the FIN. A record may carry several frames of the stream: one for each of
+%% its turns.
+record_sizes(Socket, Offset) ->
+    Frames = [Frame || {stream, 0, _, _, _} = Frame <- next(Socket)],
+    {Next, Fin} = lists:foldl(
+        fun({stream, 0, At, Data, F}, {Expected, _}) ->
+            ?assertEqual(Expected, At),
+            {At + byte_size(Data), F}
+        end,
+        {Offset, false},
+        Frames
+    ),
+    case Fin of
+        true -> [Next - Offset];
+        false -> [Next - Offset | record_sizes(Socket, Next)]
+    end.
+
+%% A connected session over held TCP, whose peer opened stream 0, and the
+%% gate of its writes, which lets them go.
+held_connected(Local, Peer) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Listen),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 5000),
+    {ok, Server} = gen_tcp:accept(Listen, 5000),
+    ok = gen_tcp:close(Listen),
+    Gate = qmux_held_transport:gate(Server),
+    {Session, Socket} = start(qmux_held_transport, Server, {gen_tcp, Client}, Local, #{}),
+    send(Socket, [qmux_frame:transport_parameters(maps:merge(?PARAMETERS, Peer))]),
+    ?assertMatch([{transport_parameters, _}], next(Socket)),
+    ?assertMatch({connected, _}, event(Session)),
+    send(Socket, [qmux_frame:stream(0, 0, [<<"go">>], false)]),
+    ?assertEqual({stream_opened, 0}, event(Session)),
+    ?assertMatch({stream_data, 0, <<"go">>, false}, event(Session)),
+    {Session, Socket, Gate}.
+
+%% Brings the window to the least, and returns with the writer holding a write
+%% of stream 0, of the bytes the session handed it, with the rest of ?BACKLOG
+%% bytes and the FIN waiting for it. The first write is held for 20 ms, so it
+%% drains at well under a byte a microsecond, which outweighs the small writes
+%% before it; holding it longer only makes it slower. The session hands the
+%% next write once it learned of that one, so the window it reports while the
+%% gate holds the next is the window the slow write left.
+least_window(Session, Gate) ->
+    ok = qmux_held_transport:hold(Gate),
+    ok = send_data(Session, 0, binary:copy(<<"s">>, ?BACKLOG), true),
+    _ = qmux_held_transport:held(Gate),
+    receive
+    after 20 -> ok
+    end,
+    ok = qmux_held_transport:let_go(Gate),
+    Held = qmux_held_transport:held(Gate),
+    ?assertMatch(#{unwritten := Held, window := ?LEAST_WINDOW}, qmux:flow(Session)),
+    Held.

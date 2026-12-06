@@ -33,8 +33,9 @@ The session never blocks on a write: a writer process of its own writes
 the records to the socket, so the session reads on while a write waits
 for the peer to read. Two sessions that both send more than the
 sockets' buffers hold, each blocked in a write the other no longer read,
-would otherwise deadlock. At most ?WRITE_WINDOW bytes wait in the
-writer; the rest stays in the streams until it wrote them.
+would otherwise deadlock. Only a window of bytes waits in the writer,
+about what the socket drains in 2 ms, and the rest stays in the streams,
+where priority still orders it, until it wrote them.
 
 A stream earns the peer receive credit as erlang_quic's do: in `auto`
 flow control (the default) as its data is delivered to the owner, while
@@ -174,6 +175,8 @@ arrives. Unlike over QUIC, one that is sent arrives, in order.
     writer :: pid() | undefined,
     writer_monitor :: reference() | undefined,
     unwritten = 0 :: non_neg_integer(),
+    %% How many bytes may wait for the writer (see qmux_window).
+    window = qmux_window:new() :: qmux_window:t(),
     %% What the framing owes the peer for its latest message, such as a
     %% WebSocket Pong, waiting for room in the writer.
     pong = [] :: iodata(),
@@ -229,7 +232,6 @@ arrives. Unlike over QUIC, one that is sent arrives, in order.
 }).
 
 -define(MAX_SEND_RECORD, 65536).
--define(WRITE_WINDOW, (4 * ?MAX_SEND_RECORD)).
 -define(QUANTUM, 16384).
 -define(CLOSE_TIMEOUT, 1000).
 -define(DEFAULT_QUEUE_LIMIT, 1048576).
@@ -438,11 +440,19 @@ peername(Session) ->
     call(Session, peername).
 
 -doc """
-The connection's receive flow control: the limit granted to the
-peer, and the bytes received and returned as credit, for diagnostics.
+The connection's flow, for diagnostics: its receive flow control, the
+limit granted to the peer and the bytes received and returned as
+credit, and on the sending side the bytes handed to the writer and not
+written yet, with the window that caps them.
 """.
 -spec flow(pid()) ->
-    #{recv_max := non_neg_integer(), received := non_neg_integer(), consumed := non_neg_integer()}
+    #{
+        recv_max := non_neg_integer(),
+        received := non_neg_integer(),
+        consumed := non_neg_integer(),
+        unwritten := non_neg_integer(),
+        window := pos_integer()
+    }
     | {error, closed}.
 flow(Session) ->
     call(Session, flow).
@@ -559,7 +569,9 @@ handle_call(flow, _From, State) ->
         #{
             recv_max => State#state.conn_recv_max,
             received => State#state.conn_received,
-            consumed => State#state.conn_consumed
+            consumed => State#state.conn_consumed,
+            unwritten => State#state.unwritten,
+            window => qmux_window:size(State#state.window)
         },
         State};
 handle_call(peername, _From, #state{transport = Transport, socket = Socket} = State) ->
@@ -627,9 +639,12 @@ handle_info({Tag, Socket, Reason}, #state{socket = Socket, messages = {_, _, Tag
     {stop, normal, lost({connection_lost, Reason}, State)};
 handle_info(flush, State) ->
     {noreply, flush(State#state{flush_pending = false})};
-handle_info({written, Writer, Bytes}, #state{writer = Writer, unwritten = Unwritten} = State) ->
+handle_info(
+    {written, Writer, Bytes, Micros}, #state{writer = Writer, unwritten = Unwritten} = State
+) ->
     %% Room in the writer: what waited for it goes now.
-    noreply(State#state{unwritten = Unwritten - Bytes});
+    Window = qmux_window:written(Bytes, Micros, State#state.window),
+    noreply(State#state{unwritten = Unwritten - Bytes, window = Window});
 handle_info(
     {'DOWN', Monitor, process, _Writer, _Reason},
     #state{writer_monitor = Monitor, closing = true} = State
@@ -681,7 +696,8 @@ stop_writer(#state{writer = Writer, writer_monitor = Monitor}) ->
     end.
 
 %% The writer: writes what the session hands it, in order, what piled up
-%% meanwhile in one write, and tells the session how much it wrote. A write
+%% meanwhile in one write, and tells the session how much it wrote and how
+%% long the write took, which sizes its window (see qmux_window). A write
 %% that fails, or blocks past the send timeout, which closes the socket,
 %% ends it, and the session learns of it from its exit. `shutdown` ends the
 %% sending direction and `stop` the writer, after what was handed before.
@@ -701,18 +717,23 @@ writer_loop(Session, {Transport, Socket} = Out, Monitor) ->
             ok
     end.
 
-write_batch(Session, Out, Monitor, Batch, Size) when Size < ?WRITE_WINDOW ->
-    receive
-        {write, Data, More} -> write_batch(Session, Out, Monitor, [Data | Batch], Size + More)
-    after 0 -> write_out(Session, Out, Monitor, Batch, Size)
-    end;
 write_batch(Session, Out, Monitor, Batch, Size) ->
-    write_out(Session, Out, Monitor, Batch, Size).
+    case Size < qmux_window:max_size() of
+        true ->
+            receive
+                {write, Data, More} ->
+                    write_batch(Session, Out, Monitor, [Data | Batch], Size + More)
+            after 0 -> write_out(Session, Out, Monitor, Batch, Size)
+            end;
+        false ->
+            write_out(Session, Out, Monitor, Batch, Size)
+    end.
 
 write_out(Session, {Transport, Socket} = Out, Monitor, Batch, Size) ->
+    Start = erlang:monotonic_time(microsecond),
     case Transport:send(Socket, lists:reverse(Batch)) of
         ok ->
-            Session ! {written, self(), Size},
+            Session ! {written, self(), Size, erlang:monotonic_time(microsecond) - Start},
             writer_loop(Session, Out, Monitor);
         {error, Reason} ->
             exit({write_failed, Reason})
@@ -780,7 +801,7 @@ send_now(Bytes, State) ->
 %% answer WebSocket Pings, goes with the next flush that finds room in the
 %% writer. Only the latest is owed, as the qmux_framing contract says (RFC
 %% 6455 Section 5.5.3 for Pongs), so a peer that sends Pings and reads
-%% nothing, once the writer holds its ?WRITE_WINDOW, adds one owed Pong, not
+%% nothing, once the writer holds its window, adds one owed Pong, not
 %% a queue of them, while the session reads on.
 owe_pong([], State) ->
     State;
@@ -1331,30 +1352,35 @@ queue_control(Frames, #state{control = Control} = State) ->
 
 %% Hands the writer everything that can go: control frames, flow control
 %% updates, datagrams and stream data as credit allows, in records the peer
-%% accepts, until the writer holds ?WRITE_WINDOW bytes. The rest goes once
+%% accepts, until the writer holds its window of bytes. The rest goes once
 %% it wrote some.
 flush(#state{writer = undefined} = State) ->
     State;
 flush(#state{closing = true} = State) ->
     State;
-flush(#state{unwritten = Unwritten} = State) when Unwritten >= ?WRITE_WINDOW ->
-    State;
-flush(#state{pong = []} = State) ->
+flush(#state{unwritten = Unwritten, window = Window} = State) ->
+    case Unwritten >= qmux_window:size(Window) of
+        true -> State;
+        false -> flush_pong(State)
+    end.
+
+flush_pong(#state{pong = []} = State) ->
     flush(State, [], 0);
-flush(#state{pong = Pong} = State) ->
+flush_pong(#state{pong = Pong} = State) ->
     flush(State#state{pong = []}, [Pong], iolist_size(Pong)).
 
-flush(#state{unwritten = Unwritten} = State, Records, Size) when
-    Unwritten + Size >= ?WRITE_WINDOW
-->
-    hand(lists:reverse(Records), Size, State);
-flush(State, Records, Size) ->
-    case build(State) of
-        {[], Next} ->
-            hand(lists:reverse(Records), Size, Next);
-        {Frames, Next} ->
-            Record = qmux_framing:encode(Frames, Next#state.framing),
-            flush(Next, [Record | Records], Size + iolist_size(Record))
+flush(#state{unwritten = Unwritten, window = Window} = State, Records, Size) ->
+    case Unwritten + Size >= qmux_window:size(Window) of
+        true ->
+            hand(lists:reverse(Records), Size, State);
+        false ->
+            case build(State) of
+                {[], Next} ->
+                    hand(lists:reverse(Records), Size, Next);
+                {Frames, Next} ->
+                    Record = qmux_framing:encode(Frames, Next#state.framing),
+                    flush(Next, [Record | Records], Size + iolist_size(Record))
+            end
     end.
 
 hand(_Records, 0, State) ->
@@ -1366,19 +1392,26 @@ hand(Records, Size, #state{writer = Writer, unwritten = Unwritten} = State) ->
     Writer ! {write, Records, Size},
     maybe_send_ready(State#state{unwritten = Unwritten + Size, last_sent = now_ms()}).
 
-%% The size of the records to send, once the peer's parameters arrived.
-limit(#state{peer = Peer}) ->
+%% The largest record the peer accepts and this session sends.
+record_limit(#state{peer = Peer}) ->
     min(
         maps:get(max_record_size, Peer, qmux_frame:default_max_record_size()),
         ?MAX_SEND_RECORD
     ).
+
+%% How far stream data fills a record: no further than the window, so a
+%% small window, on a slow link, hands the writer small records, each of
+%% which the scheduler fills by priority, rather than a large one of a bulk
+%% stream.
+stream_limit(#state{window = Window} = State) ->
+    min(record_limit(State), qmux_window:size(Window)).
 
 %% The largest datagram payload that fits in a DATAGRAM frame the peer
 %% accepts and in one record, or 0 when the peer accepts none.
 datagram_limit(#state{peer = Peer} = State) ->
     case maps:get(max_datagram_frame_size, Peer, 0) of
         0 -> 0;
-        FrameSize -> qmux_frame:max_datagram_payload(min(FrameSize, limit(State)))
+        FrameSize -> qmux_frame:max_datagram_payload(min(FrameSize, record_limit(State)))
     end.
 
 %% One record's frames, and the state after sending them.
@@ -1386,7 +1419,10 @@ build(#state{peer = undefined, control = Control} = State) ->
     %% Before the peer's parameters, only ours may go.
     {Control, State#state{control = []}};
 build(State) ->
-    Limit = limit(State),
+    %% Stream data fills a record up to the window; control frames and
+    %% datagrams, which cannot be split, up to the largest record.
+    Limit = record_limit(State),
+    DataLimit = stream_limit(State),
     {Control, Size1, State1} = take_control(State#state.control, Limit, [], 0, State),
     {Flow, Size2, State2} = flow_control(Size1, Limit, State1),
     %% While both wait, datagrams and stream data take turns at the front of
@@ -1396,12 +1432,12 @@ build(State) ->
     {Data, State3} =
         case State2#state.streams_first of
             true ->
-                {Streams, Size3, S} = stream_data(Size2, Limit, State2),
+                {Streams, Size3, S} = stream_data(Size2, DataLimit, State2),
                 {Datagrams, _, S1} = datagram_frames(Size3, Limit, S),
                 {Streams ++ Datagrams, S1};
             false ->
                 {Datagrams, Size3, S} = datagram_frames(Size2, Limit, State2),
-                {Streams, _, S1} = stream_data(Size3, Limit, S),
+                {Streams, _, S1} = stream_data(Size3, DataLimit, S),
                 {Datagrams ++ Streams, S1}
         end,
     {Control ++ Flow ++ Data, State3#state{
