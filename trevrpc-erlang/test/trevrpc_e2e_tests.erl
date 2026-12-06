@@ -2358,11 +2358,22 @@ client_idle_test(#{credentials := Credentials}) ->
             {error, ?IDLE("response")},
             trevrpc_client:unary(Channel, ?SLEEP, <<>>, #{stream_idle_timeout => 100})
         ),
-        %% Frames reset it.
-        {ok, Ticks} = trevrpc_client:server_stream(Channel, ?TICK, <<"10:100">>, #{
-            stream_idle_timeout => 600
-        }),
-        ?assertEqual(lists:duplicate(10, {ok, <<"tick">>}) ++ [{eof, #{}}], recv_all(Ticks))
+        %% Frames reset it: a 2.5 s wait after a frame stays within it,
+        %% which it would not if the timeout went on from the 750 ms wait
+        %% before the frame. Whether a wait times out or idles compares
+        %% the two deadlines, not when the wait ends, so only the echo of
+        %% "b" depends on timing: it fails only if it comes 2.25 s late.
+        %% The echo of "a" reads the headers first, so that the timeout
+        %% starts with the 750 ms wait.
+        {ok, Echo} = trevrpc_client:bidi(Channel, ?BIDI, #{stream_idle_timeout => 3000}),
+        ok = trevrpc_client:send(Echo, <<"a">>),
+        ?assertEqual({ok, <<"a">>}, trevrpc_client:recv(Echo)),
+        ?assertEqual(timeout, trevrpc_client:recv(Echo, 750)),
+        ok = trevrpc_client:send(Echo, <<"b">>),
+        ?assertEqual({ok, <<"b">>}, trevrpc_client:recv(Echo)),
+        ?assertEqual(timeout, trevrpc_client:recv(Echo, 2500)),
+        ok = trevrpc_client:close_send(Echo),
+        ?assertEqual([{eof, #{}}], recv_all(Echo))
     after
         unregister(trevrpc_e2e_parked),
         trevrpc_channel:close(Channel),
