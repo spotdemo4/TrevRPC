@@ -585,7 +585,7 @@ func TestDatagramSinkDecompresses(t *testing.T) {
 
 	sink := newDatagramSink(DefaultMaxFrameSize)
 	sink.inflate = testCompressionConfig(t)
-	sink.pushFrames(append(bytes.Clone(plain), vectors["zstd_message.small.frame"]...))
+	sink.pushFrames(append(bytes.Clone(plain), vectors["zstd_message.small.frame"]...), 0)
 	for _, want := range [][]byte{[]byte("hi"), vectors["ok.small.message"]} {
 		if got, ok := sink.pop(); !ok || !bytes.Equal(got, want) {
 			t.Fatalf("popped %x, %v; want %x", got, ok, want)
@@ -599,13 +599,13 @@ func TestDatagramSinkDecompresses(t *testing.T) {
 		"too large":  append(bytes.Clone(plain), compressedFrame(vectors["too_large.zeros.payload"])...),
 		"unaccepted": append(bytes.Clone(plain), compressedFrame(vectors["bad.unknown_dictionary.payload"])...),
 	} {
-		sink.pushFrames(frames)
+		sink.pushFrames(frames, 0)
 		if got, ok := sink.pop(); ok {
 			t.Fatalf("%s: popped %x", name, got)
 		}
 	}
 	none := newDatagramSink(DefaultMaxFrameSize)
-	none.pushFrames(vectors["zstd_message.small.frame"])
+	none.pushFrames(vectors["zstd_message.small.frame"], 0)
 	if got, ok := none.pop(); ok {
 		t.Fatalf("sink without dictionaries popped %x", got)
 	}

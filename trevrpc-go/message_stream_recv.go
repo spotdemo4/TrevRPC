@@ -166,7 +166,7 @@ func (in *messageStreamIntake) serve(ctx context.Context, stream uniReceiveStrea
 		// connection, and drops it silently.
 		return
 	}
-	if queued = in.sink.pushStream(message.payload); !queued {
+	if queued = in.sink.pushStream(message.payload, reader.lastArrival()); !queued {
 		stream.stop()
 	}
 }
@@ -264,6 +264,10 @@ func (m *datagramMux) serveUniStream(stream uniReceiveStream) {
 	// come from one read; the frame limits are the call's, set once it is known.
 	reader := newFrameReader(stream, DefaultMaxFrameSize, -1)
 	reader.readAhead = true
+	if !m.server {
+		// The client hands the arrival of each response message to RecvTimed.
+		reader.recordArrivals()
+	}
 	id, err := readMessageStreamPrefix(reader)
 	if err != nil {
 		if errors.Is(err, errMessageStreamIgnored) {

@@ -120,7 +120,7 @@ func datagramMessages(frames []byte) ([][]byte, bool) {
 		return nil, false
 	}
 	var messages [][]byte
-	walkDatagramFrames(frames, func(typ frameType, message []byte) {
+	walkDatagramFrames(frames, func(typ frameType, message []byte, _ int) {
 		if typ == frameTypeMessage {
 			messages = append(messages, message)
 		}
@@ -132,7 +132,7 @@ func datagramMessages(frames []byte) ([][]byte, bool) {
 // tests can fill a sink and see each message the bounds drop.
 func (s *datagramSink) push(message []byte) bool {
 	s.mu.Lock()
-	queued := s.pushLocked(message)
+	queued := s.pushLocked(message, arrival{})
 	s.mu.Unlock()
 	if queued {
 		notify(s.wake)

@@ -428,6 +428,11 @@ type frameReader struct {
 	// streamsCounted says that it carried one; see streamCount.
 	streams        uint64
 	streamsCounted bool
+	// arrivals records when the reads of the stream return, for the readers
+	// whose messages are timed (see recordArrivals), and is nil for the
+	// others. arrived is the arrival of the last message frame read.
+	arrivals *arrivalReader
+	arrived  arrival
 
 	// ahead[start:end] holds bytes read from r but not consumed yet. err is
 	// the error r returned with them, reported once they are consumed.
@@ -440,6 +445,25 @@ type frameReader struct {
 
 func newFrameReader(r io.Reader, maxFrameSize, maxBytes int) *frameReader {
 	return &frameReader{r: r, maxFrameSize: maxFrameSize, maxBytes: maxBytes}
+}
+
+// recordArrivals makes the reader time the message frames it reads; see
+// lastArrival. It is called before the first read.
+func (fr *frameReader) recordArrivals() {
+	fr.arrivals = &arrivalReader{r: fr.r}
+	fr.r = fr.arrivals
+}
+
+// lastArrival returns the arrival of the last MESSAGE, ZSTD_MESSAGE or
+// ZSTD_STREAM_MESSAGE frame the reader read, the zero arrival if it records
+// none.
+func (fr *frameReader) lastArrival() arrival { return fr.arrived }
+
+// markArrival records the arrival of the message frame the reader just read.
+func (fr *frameReader) markArrival() {
+	if fr.arrivals != nil {
+		fr.arrived = fr.arrivals.frame(fr.end - fr.start)
+	}
 }
 
 // next returns the next frame of known type. It returns io.EOF only when the
@@ -475,11 +499,18 @@ func (fr *frameReader) next() (frame, error) {
 			continue
 		}
 
-		if typ == frameTypeZstdMessage {
-			return fr.readCompressed(size)
-		}
-		if typ == frameTypeZstdStreamMessage {
-			return fr.readStreamCompressed(size)
+		if typ == frameTypeZstdMessage || typ == frameTypeZstdStreamMessage {
+			var message frame
+			if typ == frameTypeZstdMessage {
+				message, err = fr.readCompressed(size)
+			} else {
+				message, err = fr.readStreamCompressed(size)
+			}
+			if err != nil {
+				return frame{}, err
+			}
+			fr.markArrival()
+			return message, nil
 		}
 		if typ.known() {
 			if typ == frameTypeMessage && fr.chargeMessages {
@@ -490,6 +521,9 @@ func (fr *frameReader) next() (frame, error) {
 			payload, err := fr.readPayload(size)
 			if err != nil {
 				return frame{}, err
+			}
+			if typ == frameTypeMessage {
+				fr.markArrival()
 			}
 			return frame{typ: typ, payload: payload}, nil
 		}
@@ -681,6 +715,9 @@ func (fr *frameReader) ReadByte() (byte, error) {
 func (fr *frameReader) readHeader() (typ frameType, length uint64, headerLen int, err error) {
 	// A header is at least two bytes, so the first read takes exactly two; a
 	// longer type or length costs one more.
+	if fr.arrivals != nil {
+		fr.arrivals.begin(fr.end - fr.start)
+	}
 	buf := &fr.header
 	if err := fr.readFull(buf[:2]); err != nil {
 		return 0, 0, 0, err

@@ -46,8 +46,9 @@ type encodedStream = MessageStream[encodedMessage]
 // responseFrame is one known frame received on a response stream.
 type responseFrame struct {
 	kind frameType
-	// body is the payload of a MESSAGE frame.
-	body []byte
+	// body is the payload of a MESSAGE frame, and arrival how it arrived.
+	body    []byte
+	arrival arrival
 	// headers is the metadata of a HEADERS frame.
 	headers Metadata
 	// status is the content of a STATUS frame.

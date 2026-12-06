@@ -139,7 +139,8 @@ func (c *streamClient) call(
 	response := &transportResponseStream{
 		ctx:          ctx,
 		stream:       stream,
-		reader:       newResponseFrameReader(stream, c.maxFrameSize, accept, streams.responseInflater()),
+		reader:       newResponseFrameReader(stream, c.maxFrameSize, accept, streams.responseInflater(), request.timeMessages),
+		timed:        request.timeMessages,
 		stopCancel:   cancelStreamOnContext(ctx, stream),
 		maxFrameSize: c.maxFrameSize,
 		flow:         flow,
@@ -265,7 +266,8 @@ func (c *streamClient) streamingCall(
 	response := &transportResponseStream{
 		ctx:          streamCtx,
 		stream:       stream,
-		reader:       newResponseFrameReader(stream, c.maxFrameSize, accept, streams.responseInflater()),
+		reader:       newResponseFrameReader(stream, c.maxFrameSize, accept, streams.responseInflater(), request.timeMessages),
+		timed:        request.timeMessages,
 		writerDone:   writerDone,
 		cancelUpload: cancelUpload,
 		cancel:       cancel,
@@ -311,12 +313,16 @@ func (c *streamClient) streamingCall(
 
 // newResponseFrameReader returns the reader of the response frames of a call,
 // which accepts the dictionaries of accept on compressed messages and
-// decompresses stream-compressed ones with inflater, if the call enabled them.
-func newResponseFrameReader(stream io.Reader, maxFrameSize int, accept *dictSet, inflater *streamInflater) *frameReader {
+// decompresses stream-compressed ones with inflater, if the call enabled them,
+// and records how its messages arrive if timed is set.
+func newResponseFrameReader(stream io.Reader, maxFrameSize int, accept *dictSet, inflater *streamInflater, timed bool) *frameReader {
 	reader := newFrameReader(stream, maxFrameSize, -1)
 	reader.readAhead = true
 	reader.inflate = accept.lookupOrNil()
 	reader.stream = inflater
+	if timed {
+		reader.recordArrivals()
+	}
 	return reader
 }
 
@@ -406,9 +412,11 @@ type uploadAborter interface {
 }
 
 // pumpedFrame is what the pump read from the response: a frame, a decoded
-// STATUS or ANSWER, or the error that ended the stream.
+// STATUS or ANSWER, or the error that ended the stream. arrival is how a
+// MESSAGE frame arrived.
 type pumpedFrame struct {
 	frame     frame
+	arrival   arrival
 	status    *Status
 	statusErr error
 	answer    wireAnswer
@@ -423,6 +431,8 @@ func readFrame(reader *frameReader) pumpedFrame {
 	item := pumpedFrame{frame: next, err: err}
 	if err == nil {
 		switch next.typ {
+		case frameTypeMessage:
+			item.arrival = reader.lastArrival()
 		case frameTypeStatus:
 			item.status, item.statusErr = decodeStatus(next.payload)
 		case frameTypeAnswer:
@@ -479,6 +489,9 @@ type transportResponseStream struct {
 	// reads the replay's.
 	connection *clientConnectionMetadata
 	offered    uint32
+	// timed says the call records how its response messages arrive (see
+	// WithMessageTiming): its MESSAGE frames carry their arrival.
+	timed bool
 	// answerClosed is set once a frame other than ANSWER was delivered: the
 	// response may not carry an ANSWER from then on.
 	answerClosed bool
@@ -647,7 +660,7 @@ func (s *transportResponseStream) replayRefused(upload *optimisticUpload) error 
 	}
 	// The refusal carried no ANSWER: the replay's answers its own REQUEST.
 	s.offered = offered
-	s.reader = newResponseFrameReader(stream, s.maxFrameSize, upload.accept, s.streams.responseInflater())
+	s.reader = newResponseFrameReader(stream, s.maxFrameSize, upload.accept, s.streams.responseInflater(), s.timed)
 	return nil
 }
 
@@ -726,8 +739,8 @@ func (s *transportResponseStream) nextMergedFrame() (pumpedFrame, error) {
 			return pumpedFrame{err: err}, nil //nolint:nilerr // the failure is the item's error
 		}
 		if s.held != nil {
-			if message, ok := s.sink.pop(); ok {
-				return datagramMessageFrame(message), nil
+			if entry, ok := s.sink.popEntry(); ok {
+				return sinkMessageFrame(entry), nil
 			}
 			item := *s.held
 			s.held = nil
@@ -759,8 +772,8 @@ func (s *transportResponseStream) nextMergedFrame() (pumpedFrame, error) {
 			}
 			s.held = &item
 		case <-wake:
-			if message, ok := s.sink.pop(); ok {
-				return datagramMessageFrame(message), nil
+			if entry, ok := s.sink.popEntry(); ok {
+				return sinkMessageFrame(entry), nil
 			}
 		case <-s.sink.failedSignal:
 		case <-s.ctx.Done():
@@ -769,8 +782,9 @@ func (s *transportResponseStream) nextMergedFrame() (pumpedFrame, error) {
 	}
 }
 
-func datagramMessageFrame(message []byte) pumpedFrame {
-	return pumpedFrame{frame: frame{typ: frameTypeMessage, payload: message}}
+// sinkMessageFrame is the MESSAGE frame of a message the sink queued.
+func sinkMessageFrame(entry sinkEntry) pumpedFrame {
+	return pumpedFrame{frame: frame{typ: frameTypeMessage, payload: entry.message}, arrival: entry.arrival}
 }
 
 // nextResponseFrame returns the next frame after any ANSWER, which it takes:
@@ -831,7 +845,12 @@ func (s *transportResponseStream) Recv() (responseFrame, error) {
 
 	switch next.typ {
 	case frameTypeMessage:
-		return responseFrame{kind: frameTypeMessage, body: next.payload}, nil
+		message := responseFrame{kind: frameTypeMessage, body: next.payload}
+		if s.timed {
+			// Messages of the call's flow arrive timed either way.
+			message.arrival = item.arrival
+		}
+		return message, nil
 	case frameTypeHeaders:
 		headers, err := decodeHeaders(next.payload)
 		if err != nil {

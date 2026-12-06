@@ -65,12 +65,26 @@ func BenchmarkFrameAppendMessage(b *testing.B) {
 // BenchmarkFrameReadMessage measures the frame reader on a stream of MESSAGE
 // frames, without decoding their payloads.
 func BenchmarkFrameReadMessage(b *testing.B) {
+	benchmarkFrameRead(b, func(r io.Reader) *frameReader {
+		return newFrameReader(r, DefaultMaxFrameSize, -1)
+	})
+}
+
+// BenchmarkFrameReadTimedMessage is BenchmarkFrameReadMessage for a client's
+// reader of response frames, which records when each message arrived.
+func BenchmarkFrameReadTimedMessage(b *testing.B) {
+	benchmarkFrameRead(b, func(r io.Reader) *frameReader {
+		return newResponseFrameReader(r, DefaultMaxFrameSize, nil, nil, true)
+	})
+}
+
+func benchmarkFrameRead(b *testing.B, newReader func(io.Reader) *frameReader) {
 	runSizes(b, func(b *testing.B, size int) {
 		encoded, err := encodeMessage(&testMessage{Value: strings.Repeat("x", size)})
 		if err != nil {
 			b.Fatal(err)
 		}
-		reader := newFrameReader(&repeatReader{data: encoded.frame}, DefaultMaxFrameSize, -1)
+		reader := newReader(&repeatReader{data: encoded.frame})
 		for b.Loop() {
 			next, err := reader.next()
 			if err != nil {

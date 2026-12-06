@@ -55,6 +55,10 @@ type ServerStreamingCall[Res ProtoMessage] interface {
 	// A failed call returns its error from every Recv call, not just the
 	// first.
 	Headers() (Metadata, error)
+	// RecvTimed is Recv that also returns when the message arrived, and how
+	// many bytes it took on the wire; see MessageTiming. The timing is zero
+	// unless the call was started with WithMessageTiming.
+	RecvTimed() (Res, MessageTiming, error)
 }
 
 // ClientStreamingCall sends request messages and receives the final response.
@@ -113,6 +117,10 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// OK status, or after Close; any other end is an error, which every later
 	// Recv call returns again.
 	Recv() (Res, error)
+	// RecvTimed is Recv that also returns when the message arrived, and how
+	// many bytes it took on the wire; see MessageTiming. The timing is zero
+	// unless the call was started with WithMessageTiming.
+	RecvTimed() (Res, MessageTiming, error)
 	// CloseSend closes the request stream while keeping the response stream readable.
 	CloseSend() error
 	// Close releases call resources without waiting for more responses.
@@ -162,6 +170,9 @@ type callConfig struct {
 	plainCompression PlainCompression
 	// priority is the call's priority, or nil for the default.
 	priority *callPriority
+	// timeMessages records how the call's response messages arrive; see
+	// WithMessageTiming.
+	timeMessages bool
 }
 
 // CallOption customizes a single RPC call.
@@ -428,6 +439,10 @@ func (c *bidirectionalStreamingCall[Req, Res]) Recv() (Res, error) {
 	return c.responses.Recv()
 }
 
+func (c *bidirectionalStreamingCall[Req, Res]) RecvTimed() (Res, MessageTiming, error) {
+	return c.responses.RecvTimed()
+}
+
 func (c *bidirectionalStreamingCall[Req, Res]) SupersedeRequests() {
 	c.responses.supersedeRequests()
 }
@@ -503,6 +518,8 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 		streamCompression: config.streamCompression.effective(kind),
 		plainCompression:  config.plainCompression,
 		Priority:          priority,
+		// Only the calls whose responses stream have RecvTimed.
+		timeMessages: config.timeMessages && (kind == RPCKindServerStreaming || kind == RPCKindBidirectionalStreaming),
 	}, nil
 }
 
@@ -686,17 +703,29 @@ func (s *responseMessageStream[T]) loadPhase() responsePhase {
 // result every time: io.EOF after a clean end or a local Close, the failure
 // after a failed call.
 func (s *responseMessageStream[T]) Recv() (T, error) {
+	message, _, err := s.recv()
+	return message, err
+}
+
+// RecvTimed is Recv that also returns how the message arrived.
+func (s *responseMessageStream[T]) RecvTimed() (T, MessageTiming, error) {
+	message, arrived, err := s.recv()
+	return message, arrived.timing(), err
+}
+
+// recv returns the next message and its arrival, as Recv describes.
+func (s *responseMessageStream[T]) recv() (T, arrival, error) {
 	var zero T
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 	if s.loadPhase() == phaseEnded {
-		return zero, s.endedError()
+		return zero, arrival{}, s.endedError()
 	}
 
 	for {
 		frame, err := s.nextFrame()
 		if err != nil {
-			return zero, err
+			return zero, arrival{}, err
 		}
 
 		switch frame.kind {
@@ -704,26 +733,26 @@ func (s *responseMessageStream[T]) Recv() (T, error) {
 			continue
 		case frameTypeMessage:
 			if len(frame.body) > s.config.maxResponseSize {
-				return zero, s.abort(&FrameTooLargeError{Len: len(frame.body), Max: s.config.maxResponseSize})
+				return zero, arrival{}, s.abort(&FrameTooLargeError{Len: len(frame.body), Max: s.config.maxResponseSize})
 			}
 
 			message, err := invokeResponseFactory(s.newMessage)
 			if err != nil {
-				return zero, s.abort(err)
+				return zero, arrival{}, s.abort(err)
 			}
 			if err := unmarshalMessage(frame.body, message); err != nil {
-				return zero, s.abort(newResponseStreamFailure(
+				return zero, arrival{}, s.abort(newResponseStreamFailure(
 					"malformed_protobuf",
 					Internal("failed to decode response: "+err.Error()),
 					err,
 				))
 			}
 
-			return message, nil
+			return message, frame.arrival, nil
 		case frameTypeStatus:
-			return zero, s.finishWithStatus(frame.status)
+			return zero, arrival{}, s.finishWithStatus(frame.status)
 		default:
-			return zero, s.abort(newResponseStreamFailure(
+			return zero, arrival{}, s.abort(newResponseStreamFailure(
 				"unsupported_frame_kind",
 				Internal(fmt.Sprintf("response stream contained %s", frame.kind)),
 				nil,

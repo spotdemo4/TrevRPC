@@ -190,11 +190,11 @@ func (c HandlerContext) RequestDatagrams() int64 {
 // takeMessage takes the oldest message of the call's sink, counting the
 // datagram messages that RequestDatagrams reports.
 func (f *datagramFlow) takeMessage() ([]byte, bool) {
-	message, stream, ok := f.sink.popEntry()
-	if ok && !stream {
+	entry, ok := f.sink.popEntry()
+	if ok && !entry.stream {
 		f.received.Add(1)
 	}
-	return message, ok
+	return entry.message, ok
 }
 
 // RequestMessageStreams returns how many of the request messages of this call
@@ -225,32 +225,32 @@ func parseDatagram(datagram []byte) (flow uint64, frames []byte, ok bool) {
 	return flow, datagram[n:], true
 }
 
-// walkDatagramFrames calls fn, if there is one, with the type and payload of
-// every MESSAGE and ZSTD_MESSAGE frame of frames in order, and skips the
-// frames of every other type, known or not. Type and length varints need not
-// be minimal. It reports false when the frames do not exactly fill their
-// space, a truncated frame or a length past the end, or when they hold a
-// ZSTD_STREAM_MESSAGE, which needs the order of a stream; the datagram is
-// then dropped whole. fn may have been called for the frames before the
-// fault, so callers that must not deliver any message first walk with a nil
-// fn.
-func walkDatagramFrames(frames []byte, fn func(typ frameType, payload []byte)) bool {
+// walkDatagramFrames calls fn, if there is one, with the type, payload and
+// size (header included) of every MESSAGE and ZSTD_MESSAGE frame of frames in
+// order, and skips the frames of every other type, known or not. Type and
+// length varints need not be minimal. It reports false when the frames do not
+// exactly fill their space, a truncated frame or a length past the end, or
+// when they hold a ZSTD_STREAM_MESSAGE, which needs the order of a stream; the
+// datagram is then dropped whole. fn may have been called for the frames
+// before the fault, so callers that must not deliver any message first walk
+// with a nil fn.
+func walkDatagramFrames(frames []byte, fn func(typ frameType, payload []byte, size int)) bool {
 	for len(frames) > 0 {
-		typ, n, err := quicvarint.Parse(frames)
+		typ, typeLen, err := quicvarint.Parse(frames)
 		if err != nil {
 			return false
 		}
-		frames = frames[n:]
-		length, n, err := quicvarint.Parse(frames)
+		frames = frames[typeLen:]
+		length, lengthLen, err := quicvarint.Parse(frames)
 		if err != nil {
 			return false
 		}
-		frames = frames[n:]
+		frames = frames[lengthLen:]
 		if length > uint64(len(frames)) || frameType(typ) == frameTypeZstdStreamMessage {
 			return false
 		}
 		if t := frameType(typ); (t == frameTypeMessage || t == frameTypeZstdMessage) && fn != nil {
-			fn(t, frames[:length])
+			fn(t, frames[:length], typeLen+lengthLen+int(length))
 		}
 		frames = frames[length:]
 	}
@@ -470,7 +470,8 @@ func (m *datagramMux) claimHeldLocked(flow *datagramFlow) {
 			continue
 		}
 		if held.wellFormed {
-			flow.sink.pushFrames(held.frames)
+			// Only servers hold datagrams, and they hand out no arrivals.
+			flow.sink.pushFrames(held.frames, 0)
 		} else {
 			flow.sink.discard(1)
 		}
@@ -554,6 +555,15 @@ func (f *datagramFlow) endReceiveCounts(ctx context.Context, datagrams, streams 
 	f.sink.close()
 }
 
+// arrivalNow returns when a datagram arrived, for a client, which hands it to
+// RecvTimed, and 0 for a server, which hands out no arrivals.
+func (m *datagramMux) arrivalNow() int64 {
+	if m.server {
+		return 0
+	}
+	return arrivalNow()
+}
+
 // readLoop dispatches the datagrams of the connection until it ends.
 func (m *datagramMux) readLoop() {
 	defer m.close()
@@ -582,7 +592,7 @@ func (m *datagramMux) dispatch(datagram []byte) {
 		switch {
 		case flow.sink == nil:
 		case wellFormed:
-			flow.sink.pushFrames(frames)
+			flow.sink.pushFrames(frames, m.arrivalNow())
 		default:
 			flow.sink.discard(1)
 		}
@@ -710,10 +720,12 @@ type datagramSink struct {
 	reached chan struct{}
 }
 
-// sinkEntry is a queued message, and whether it arrived on a message stream.
+// sinkEntry is a queued message, whether it arrived on a message stream, and
+// its arrival.
 type sinkEntry struct {
 	message []byte
 	stream  bool
+	arrival arrival
 }
 
 func newDatagramSink(maxMessage int) *datagramSink {
@@ -723,12 +735,12 @@ func newDatagramSink(maxMessage int) *datagramSink {
 // pushLocked queues a datagram message, and reports whether it did. A message
 // is dropped when the direction has ended, the queue is full, or the message is
 // larger than a frame may be.
-func (s *datagramSink) pushLocked(message []byte) bool {
+func (s *datagramSink) pushLocked(message []byte, arrived arrival) bool {
 	if s.closed || s.datagrams == datagramSinkMessages || len(message) > s.maxMessage ||
 		(s.datagrams > 0 && s.bytes+len(message) > datagramSinkBytes) {
 		return false
 	}
-	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message}
+	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message, arrival: arrived}
 	s.count++
 	s.datagrams++
 	s.bytes += len(message)
@@ -736,15 +748,16 @@ func (s *datagramSink) pushLocked(message []byte) bool {
 }
 
 // pushStream queues the message of a message stream that was read to its end,
-// counts the stream, and reports whether the message was queued. It is not
+// which arrived as arrived says, counts the stream, and reports whether the
+// message was queued. It is not
 // when the direction has ended. The caller holds one of the call's permits.
-func (s *datagramSink) pushStream(message []byte) bool {
+func (s *datagramSink) pushStream(message []byte, arrived arrival) bool {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return false
 	}
-	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message, stream: true}
+	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message, stream: true, arrival: arrived}
 	s.count++
 	s.mu.Unlock()
 	reached := s.intake.Load().count()
@@ -779,21 +792,22 @@ func (s *datagramSink) failed() error {
 }
 
 // pushFrames queues the messages of the frames of a datagram that was checked
-// with walkDatagramFrames. The datagram is queued as a whole with respect to
+// with walkDatagramFrames, and that arrived at at (see arrivalNow), or 0 where
+// nothing reads the arrival. The datagram is queued as a whole with respect to
 // the end of the direction: when the stream ends meanwhile, either all of its
 // messages are queued before the end or none.
 //
 // Compressed messages are decompressed first, outside the lock, and one that
 // is rejected drops the whole datagram. Every datagram counts as arrived.
-func (s *datagramSink) pushFrames(frames []byte) {
+func (s *datagramSink) pushFrames(frames []byte, at int64) {
 	compressed := false
-	walkDatagramFrames(frames, func(typ frameType, _ []byte) {
+	walkDatagramFrames(frames, func(typ frameType, _ []byte, _ int) {
 		compressed = compressed || typ == frameTypeZstdMessage
 	})
-	var messages [][]byte
+	var messages []sinkEntry
 	ok := true
 	if compressed {
-		walkDatagramFrames(frames, func(typ frameType, payload []byte) {
+		walkDatagramFrames(frames, func(typ frameType, payload []byte, size int) {
 			if !ok {
 				return
 			}
@@ -804,7 +818,7 @@ func (s *datagramSink) pushFrames(frames []byte) {
 					return
 				}
 			}
-			messages = append(messages, payload)
+			messages = append(messages, sinkEntry{message: payload, arrival: datagramArrival(at, size)})
 		})
 	}
 	queued := false
@@ -813,11 +827,11 @@ func (s *datagramSink) pushFrames(frames []byte) {
 	case !ok:
 	case compressed:
 		for _, message := range messages {
-			queued = s.pushLocked(message) || queued
+			queued = s.pushLocked(message.message, message.arrival) || queued
 		}
 	default:
-		walkDatagramFrames(frames, func(_ frameType, message []byte) {
-			queued = s.pushLocked(message) || queued
+		walkDatagramFrames(frames, func(_ frameType, message []byte, size int) {
+			queued = s.pushLocked(message, datagramArrival(at, size)) || queued
 		})
 	}
 	reached := s.arriveLocked(1)
@@ -869,17 +883,17 @@ func (s *datagramSink) awaitArrivals(count uint64) <-chan struct{} {
 
 // pop takes the oldest queued message.
 func (s *datagramSink) pop() ([]byte, bool) {
-	message, _, ok := s.popEntry()
-	return message, ok
+	entry, ok := s.popEntry()
+	return entry.message, ok
 }
 
 // popEntry is pop that also says whether the message arrived on a message
-// stream, as opposed to in a datagram.
-func (s *datagramSink) popEntry() (message []byte, stream, ok bool) {
+// stream, as opposed to in a datagram, and how it arrived.
+func (s *datagramSink) popEntry() (sinkEntry, bool) {
 	s.mu.Lock()
 	if s.count == 0 {
 		s.mu.Unlock()
-		return nil, false, false
+		return sinkEntry{}, false
 	}
 	entry := s.queue[s.head]
 	s.queue[s.head] = sinkEntry{}
@@ -898,7 +912,7 @@ func (s *datagramSink) popEntry() (message []byte, stream, ok bool) {
 	if more {
 		notify(s.wake)
 	}
-	return entry.message, entry.stream, true
+	return entry, true
 }
 
 // close ends the direction: nothing more is queued, and what is queued can

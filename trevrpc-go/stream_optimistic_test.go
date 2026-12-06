@@ -345,7 +345,10 @@ func TestOptimisticCallsReplayRefusals(t *testing.T) {
 		})
 		t.Run(name+"/bidirectional", func(t *testing.T) {
 			client.reset()
-			chat, err := BidirectionalStreaming[*wrapperspb.StringValue](t.Context(), channel, testPath("PlainChat"), newStringValue, WithStreamCompression(StreamCompression{Requests: true}))
+			// The replay reads its response with a reader of its own, which
+			// times the messages as the first one would have.
+			chat, err := BidirectionalStreaming[*wrapperspb.StringValue](t.Context(), channel, testPath("PlainChat"), newStringValue,
+				WithStreamCompression(StreamCompression{Requests: true}), WithMessageTiming())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -354,9 +357,12 @@ func TestOptimisticCallsReplayRefusals(t *testing.T) {
 				if err := chat.Send(compressionSample(i)); err != nil {
 					t.Fatal(err)
 				}
-				got, err := chat.Recv()
+				got, timing, err := chat.RecvTimed()
 				if err != nil || got.GetValue() != compressionSample(i).GetValue() {
 					t.Fatalf("message %d = %q, %v", i, got.GetValue(), err)
+				}
+				if timing.WireSize == 0 || timing.FirstByteAt.IsZero() {
+					t.Fatalf("message %d of the replay has timing %+v; want it timed", i, timing)
 				}
 			}
 			if err := chat.CloseSend(); err != nil {

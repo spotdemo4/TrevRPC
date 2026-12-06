@@ -123,7 +123,9 @@ func (fr *frameReader) readMessageStreamMessage() (frame, error) {
 			return frame{}, &frameDecodeError{Err: errors.New("message stream carries more than one message")}
 		case typ == frameTypeZstdMessage:
 			message, err = fr.readCompressed(size)
-			received = err == nil
+			if received = err == nil; received {
+				fr.markArrival()
+			}
 		default:
 			if fr.chargeMessages {
 				if err := fr.charge(size); err != nil {
@@ -132,7 +134,9 @@ func (fr *frameReader) readMessageStreamMessage() (frame, error) {
 			}
 			message.typ = frameTypeMessage
 			message.payload, err = fr.readPayload(size)
-			received = err == nil
+			if received = err == nil; received {
+				fr.markArrival()
+			}
 		}
 		if errors.Is(err, io.ErrUnexpectedEOF) {
 			return frame{}, &frameDecodeError{Err: errors.New("message stream ends inside a frame")}

@@ -125,6 +125,9 @@ type wireRequest struct {
 	// plainCompression is the directions the client may compress without a
 	// dictionary.
 	plainCompression PlainCompression
+	// timeMessages says the client records how the call's response messages
+	// arrive; see WithMessageTiming.
+	timeMessages bool
 	// plainRequests counts the request messages that arrived compressed
 	// without a dictionary, on the server.
 	plainRequests *atomic.Int64
