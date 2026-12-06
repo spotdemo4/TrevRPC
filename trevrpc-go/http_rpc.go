@@ -27,9 +27,19 @@ type httpConnState struct {
 	conn net.Conn
 	// quic is the client of an HTTP/3 connection; it is nil over TCP.
 	quic *quicPeer
+	// stats reads the connection's stats, nil when it has none.
+	stats connectionStatsSource
 }
 
 type httpConnStateKey struct{}
+
+// httpConnStats returns the stats source of the connection r arrived on.
+func httpConnStats(r *http.Request) connectionStatsSource {
+	if state, ok := r.Context().Value(httpConnStateKey{}).(*httpConnState); ok {
+		return state.stats
+	}
+	return nil
+}
 
 func (l *Listener) handleHTTPRPC(w http.ResponseWriter, r *http.Request) {
 	runtime := l.runtime
@@ -63,7 +73,7 @@ func (l *Listener) handleHTTPRPC(w http.ResponseWriter, r *http.Request) {
 	if err := controller.Flush(); err != nil {
 		return
 	}
-	body := &httpBody{body: r.Body, writer: w, controller: controller, peer: callPeer{remoteAddrOf(r.RemoteAddr), httpTransport(r)}}
+	body := &httpBody{body: r.Body, writer: w, controller: controller, peer: callPeer{remoteAddrOf(r.RemoteAddr), httpTransport(r), httpConnStats(r)}}
 	handleRPCStream(r.Context(), l.serveCtx, l.server, body, slot, l.workers)
 }
 

@@ -225,6 +225,9 @@ func (c *proxiedConn) Read(p []byte) (int, error) {
 
 func (c *proxiedConn) RemoteAddr() net.Addr { return c.remote }
 
+// NetConn returns the TCP connection from the proxy.
+func (c *proxiedConn) NetConn() net.Conn { return c.Conn }
+
 // CloseWrite half-closes the TCP connection, as QMux does when its session
 // ends.
 func (c *proxiedConn) CloseWrite() error {

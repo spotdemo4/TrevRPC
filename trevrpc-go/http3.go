@@ -17,7 +17,8 @@ func (l *Listener) setupHTTP3() {
 	l.h3 = &http3.Server{
 		Handler: http.HandlerFunc(l.handleHTTP3),
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
-			state := &httpConnState{streamLimit: newSemaphore(options.MaxConcurrentStreamsPerConnection), quic: l.newQUICPeer(conn)}
+			peer := l.newQUICPeer(conn)
+			state := &httpConnState{streamLimit: newSemaphore(options.MaxConcurrentStreamsPerConnection), quic: peer, stats: peer.stats}
 			return context.WithValue(ctx, httpConnStateKey{}, state)
 		},
 	}

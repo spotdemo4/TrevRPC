@@ -71,6 +71,8 @@ type HandlerContext struct {
 	// that NewHandlerContext built without one.
 	Transport TransportKind
 
+	// stats reads the stats of the call's connection, nil without them.
+	stats connectionStatsSource
 	// flow is the call's datagram flow, nil without one.
 	flow *datagramFlow
 	// streams is the call's stream compression, nil without it.
@@ -163,6 +165,7 @@ func newHandlerContext(request *wireRequest) HandlerContext {
 		Metadata:      ownedMetadata(request.Metadata),
 		RemoteAddr:    request.peer.remoteAddr,
 		Transport:     request.peer.transport,
+		stats:         request.peer.stats,
 		flow:          request.flow,
 		streams:       request.streams,
 		plainRequests: request.plainRequests,

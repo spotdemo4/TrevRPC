@@ -95,8 +95,7 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 			draining := newDrainingStream(ctx, stream, stream.SetReadDeadline, func() { stream.CancelRead(streamErrorCancelled) })
 			draining.datagrams = datagrams
 			draining.connectionMetadata = connectionMetadata
-			// Read per stream: the client may have migrated to a new address.
-			draining.peer = callPeer{peer.remoteAddr(), TransportQUIC}
+			draining.peer = peer.callPeer(TransportQUIC)
 			draining.priorityStream = stream
 			return draining, stream.Context(), nil
 		},
@@ -137,6 +136,8 @@ func peerSupportsDatagrams(conn datagramConn) bool {
 // quicPeer resolves the client address of one QUIC connection.
 type quicPeer struct {
 	conn interface{ RemoteAddr() net.Addr }
+	// stats reads the stats of the QUIC connection, nil when conn is not one.
+	stats connectionStatsSource
 	// clients names the clients of trusted UDP proxies, or is nil when there
 	// are none.
 	clients *proxiedClients
@@ -152,9 +153,16 @@ type quicPeerAddrs struct {
 // newQUICPeer resolves the client address of conn, which has completed its
 // handshake.
 func (l *Listener) newQUICPeer(conn interface{ RemoteAddr() net.Addr }) *quicPeer {
-	peer := &quicPeer{conn: conn, clients: l.udpClients}
+	peer := &quicPeer{conn: conn, stats: quicStatsSource(conn), clients: l.udpClients}
 	peer.remoteAddr()
 	return peer
+}
+
+// callPeer returns the peer of a call that arrived over transport on the
+// connection, its client address read now: the client may have migrated to a
+// new address.
+func (p *quicPeer) callPeer(transport TransportKind) callPeer {
+	return callPeer{p.remoteAddr(), transport, p.stats}
 }
 
 // proxied reports whether p is behind trusted UDP proxies.

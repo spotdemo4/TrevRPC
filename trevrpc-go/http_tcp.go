@@ -54,7 +54,7 @@ func newHTTPTCPServer(l *Listener, altSvcPort int) *httpTCPServer {
 		IdleTimeout:       options.ConnectionIdleTimeout,
 		BaseContext:       func(net.Listener) context.Context { return l.ctx },
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
-			state := &httpConnState{streamLimit: newSemaphore(options.MaxConcurrentStreamsPerConnection), conn: conn}
+			state := &httpConnState{streamLimit: newSemaphore(options.MaxConcurrentStreamsPerConnection), conn: conn, stats: tcpStatsSource(conn)}
 			return context.WithValue(ctx, httpConnStateKey{}, state)
 		},
 		ConnState: func(conn net.Conn, state http.ConnState) {

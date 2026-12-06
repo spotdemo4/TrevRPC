@@ -81,8 +81,7 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 			draining := newDrainingStream(ctx, stream, stream.SetReadDeadline, func() { stream.CancelRead(streamErrorCancelled) })
 			draining.datagrams = datagrams
 			draining.connectionMetadata = connectionMetadata
-			// Read per stream: the client may have migrated to a new address.
-			draining.peer = callPeer{peer.remoteAddr(), TransportWebTransport}
+			draining.peer = peer.callPeer(TransportWebTransport)
 			return draining, stream.Context(), nil
 		},
 		close:               func(message string) { _ = session.CloseWithError(0, message) },

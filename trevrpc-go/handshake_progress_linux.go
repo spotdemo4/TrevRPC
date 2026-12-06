@@ -3,9 +3,6 @@ package trevrpc
 import (
 	"net"
 	"strconv"
-	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
 // tcpProgress reports, from the kernel's TCP_INFO for conn, the bytes it
@@ -17,19 +14,8 @@ import (
 // socket or is already closed, as it is after the handshake's context ended
 // it.
 func tcpProgress(conn net.Conn) string {
-	socket, ok := conn.(syscall.Conn)
+	info, ok := readConnTCPInfo(conn)
 	if !ok {
-		return ""
-	}
-	raw, err := socket.SyscallConn()
-	if err != nil {
-		return ""
-	}
-	var info *unix.TCPInfo
-	var infoErr error
-	if err := raw.Control(func(fd uintptr) {
-		info, infoErr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
-	}); err != nil || infoErr != nil {
 		return ""
 	}
 	return "received " + strconv.FormatUint(info.Bytes_received, 10) +

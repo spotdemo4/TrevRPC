@@ -152,7 +152,7 @@ func (l *Listener) serveTCPConn(raw net.Conn, accepted time.Time) {
 			return
 		}
 		cancel()
-		l.serveQMuxSession(session, callPeer{addrPortOf(conn.RemoteAddr()), TransportQMux}, nil)
+		l.serveQMuxSession(session, callPeer{addrPortOf(conn.RemoteAddr()), TransportQMux, tcpStatsSource(socket)}, nil)
 	case l.httpTCP != nil && (proto == http2ALPN || proto == http1ALPN || proto == ""):
 		cancel()
 		l.httpTCP.serveConn(conn)
