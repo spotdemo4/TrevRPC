@@ -31,10 +31,33 @@ violations({error, Status}) ->
 
 %%% Checks
 
-valid_test() ->
+%% Each case builds a validator, and with it runs protoc. The first in a run
+%% also loads the code of protovalidate and CEL: on a machine as loaded as a
+%% full flake check makes it, that case took 2.7 to 4 s, and twice as loaded,
+%% up to 5.2 s, more than eunit's default 5 s. So each case gets 30 s, as the
+%% cases with a server and a channel do.
+checks_test_() ->
+    cases([
+        fun valid/0,
+        fun field_rule/0,
+        fun cel_rule/0,
+        fun nested/0,
+        fun small_check/0,
+        fun plain/0,
+        fun plain_rebind/0,
+        fun unknown_type/0,
+        fun malformed_message/0,
+        fun broken/0,
+        fun not_evaluated/0,
+        fun concurrent_bind/0
+    ]).
+
+cases(Cases) -> [{timeout, 30, Case} || Case <- Cases].
+
+valid() ->
     ?assertEqual(ok, (check(?VALIDATED))(ignored, message(<<"hello">>))).
 
-field_rule_test() ->
+field_rule() ->
     Result = (check(?VALIDATED))(ignored, message(<<>>)),
     ?assertMatch(
         [
@@ -51,7 +74,7 @@ field_rule_test() ->
     {error, Status} = Result,
     ?assertMatch(<<"validation error: message: ", _/binary>>, trevrpc_status:message(Status)).
 
-cel_rule_test() ->
+cel_rule() ->
     ?assertMatch(
         [
             #{
@@ -63,7 +86,7 @@ cel_rule_test() ->
     ).
 
 %% A message held in another is checked with its own rules, at its path.
-nested_test() ->
+nested() ->
     Inner = message(<<>>),
     ?assertMatch(
         [
@@ -80,14 +103,14 @@ nested_test() ->
 %% A check names its compiled rules, which persistent_term keeps: a server
 %% gives each call's process its route's check, and a channel copies it out
 %% of ETS for each call, which copy a few words, not the rules.
-small_check_test() ->
+small_check() ->
     ?assert(erts_debug:flat_size(check(?VALIDATED)) < 100),
     ?assert(erts_debug:flat_size(check(<<"test.v1.Holder">>)) < 100).
 
 %% A type without rules, directly or in a message it holds, is not checked,
 %% so its routes and calls cost nothing; one whose rules are only in a
 %% message it holds is.
-plain_test() ->
+plain() ->
     Validator = validator(),
     ?assertEqual(none, Validator(<<"test.v1.Plain">>)),
     ?assertEqual(none, Validator(<<"test.v1.PlainHolder">>)),
@@ -95,23 +118,23 @@ plain_test() ->
 
 %% A rule-less type stays unchecked when another validator of the same
 %% descriptor set binds it, from the rules persistent_term keeps.
-plain_rebind_test() ->
+plain_rebind() ->
     ?assertEqual(none, (validator())(<<"test.v1.Plain">>)),
     ?assertEqual(none, (validator())(<<"test.v1.Plain">>)).
 
 %% A type the descriptor sets do not have is not checked.
-unknown_type_test() ->
+unknown_type() ->
     ?assertEqual(none, (validator())(<<"test.v1.Missing">>)).
 
 %% A message that does not decode cannot be checked.
-malformed_message_test() ->
+malformed_message() ->
     {error, Status} = (check(?VALIDATED))(ignored, <<10, 5, "a">>),
     ?assertEqual(internal, trevrpc_status:code(Status)),
     ?assertMatch(<<"request validation failed: ", _/binary>>, trevrpc_status:message(Status)).
 
 %% Rules that cannot be compiled fail the bind, and with it the start of a
 %% server that routes the type.
-broken_test() ->
+broken() ->
     Validator = validator(),
     ?assertError({protovalidate, <<"test.v1.Broken">>, _}, Validator(<<"test.v1.Broken">>)),
     Route = #{kind => unary, handler => fun(_, _) -> {ok, <<>>} end},
@@ -125,7 +148,7 @@ broken_test() ->
 
 %% A rule that cannot be evaluated for the empty message binds, with a
 %% warning, and fails only the messages it cannot evaluate.
-not_evaluated_test() ->
+not_evaluated() ->
     ok = logger:add_handler(?MODULE, ?MODULE, #{
         config => #{pid => self()},
         filters => [{trevrpc, {fun logger_filters:domain/2, {log, sub, [trevrpc]}}}]
@@ -149,7 +172,7 @@ not_evaluated_test() ->
 %% Calls that bind a type at once, as a channel's first calls of it do,
 %% compile its rules once: the rules of Divides, here in a descriptor set
 %% no other test makes, are logged as not evaluated once.
-concurrent_bind_test() ->
+concurrent_bind() ->
     Other = trevrpc_protovalidate_test_ffi:descriptor_set(<<"other.proto">>),
     {ok, Validator} = trevrpc_protovalidate:new([Other, set()]),
     ok = logger:add_handler(?MODULE, ?MODULE, #{
@@ -193,9 +216,17 @@ log(_Event, _Config) -> ok.
 
 %%% Descriptor sets
 
+descriptor_sets_test_() ->
+    cases([
+        fun merge/0,
+        fun no_sets/0,
+        fun bad_sets/0,
+        fun re2/0
+    ]).
+
 %% The files of several sets, each once: the types of both, and the rules of
 %% the files they share.
-merge_test() ->
+merge() ->
     Other = trevrpc_protovalidate_test_ffi:descriptor_set(<<"other.proto">>),
     {ok, Validator} = trevrpc_protovalidate:new([set(), Other, set()]),
     {ok, CheckOther} = Validator(<<"test.v1.Other">>),
@@ -205,11 +236,11 @@ merge_test() ->
     ?assertMatch([#{rule_id := <<"string.min_len">>}], violations(Check(ignored, <<>>))).
 
 %% No sets: no types, none checked.
-no_sets_test() ->
+no_sets() ->
     {ok, Validator} = trevrpc_protovalidate:new([]),
     ?assertEqual(none, Validator(?VALIDATED)).
 
-bad_sets_test() ->
+bad_sets() ->
     ?assertEqual(
         {error, <<"a descriptor set does not decode">>},
         trevrpc_protovalidate:new([set(), <<"garbage">>])
@@ -218,7 +249,7 @@ bad_sets_test() ->
     ?assertError(function_clause, trevrpc_protovalidate:new(set())).
 
 %% RE2 needs the re2 package, which the tests do not have.
-re2_test() ->
+re2() ->
     ?assertMatch({error, <<_/binary>>}, trevrpc_protovalidate:new([set()], #{regex => re2})).
 
 %%% A server and a channel
@@ -308,7 +339,12 @@ unary(Channel, Request) ->
         {error, Status} -> {error, Status}
     end.
 
-opts() -> #{timeout => 5000, request_type => ?VALIDATED}.
+%% The calls' deadline. The first call loads the call code of the client and
+%% the server, 13 modules: on a machine as loaded as a full flake check makes
+%% it, that took 3.4 to 5.2 s, and twice as loaded, up to 6.9 s, while each
+%% later call took under 10 ms. 20 s covers the loading, within each case's
+%% 30 s.
+opts() -> #{timeout => 20000, request_type => ?VALIDATED}.
 
 valid_call(Channel) ->
     ?assertEqual({ok, message(<<"hi">>)}, unary(Channel, message(<<"hi">>))).
