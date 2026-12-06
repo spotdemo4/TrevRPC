@@ -2,8 +2,10 @@
 //! native QUIC and `QMux` over TLS.
 //!
 //! A raw QUIC server writes the parts of a response with pauses between them, and a real client
-//! reads it. The pauses are real time, so the tests check only that a message took at least as
-//! long to arrive as the pause between its parts, which holds however slowly the machine runs.
+//! reads it. The pauses are real time, and the client stamps each part when it reads it, after the
+//! network and its own scheduling: a part that is read late brings its stamp closer to the next
+//! one's. So the tests check only that a message took a quarter of the pause to arrive, which
+//! leaves the rest of the pause for the first part's read to be held up more than the second's.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -24,7 +26,10 @@ use trevrpc::{Metadata, RpcHeaders, RpcKind, Status};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The pause between the parts of a message.
-const PAUSE: Duration = Duration::from_millis(50);
+const PAUSE: Duration = Duration::from_millis(100);
+/// The least time a client has to measure between the parts of a message the server wrote
+/// [`PAUSE`] apart: a quarter of it.
+const LEAST: Duration = Duration::from_millis(25);
 const METHOD: &str = "Timed";
 
 /// A native QUIC server that runs a script for the first call it accepts.
@@ -164,7 +169,7 @@ async fn a_message_written_in_two_parts_reports_the_pause_between_them() -> Test
         &timing.ok_or("no timing")?,
         frame.len(),
         frame.len() - 10,
-        Some(PAUSE),
+        Some(LEAST),
     );
     ensure!(within!(TEST_TIMEOUT, response.recv_timed())??.is_none());
     Ok(())
@@ -297,14 +302,16 @@ async fn a_bidirectional_call_times_a_message_when_it_arrives_not_when_it_is_rec
     )
     .await?;
     // The call reads its response ahead of the caller: the message is read as it arrives, however
-    // late the caller asks for it.
-    tokio::time::sleep(PAUSE * 6).await;
+    // late the caller asks for it. It is all there a pause after the call started, and the caller
+    // asks three pauses after that: the check below wants half that gap, and the other half is
+    // room for a late read.
+    tokio::time::sleep(PAUSE * 4).await;
     let received = Instant::now();
     let (_, timing) = within!(TEST_TIMEOUT, call.recv_timed())??.ok_or("no message")?;
     let timing = timing.ok_or("no timing")?;
-    check(&timing, frame.len(), frame.len() - 10, Some(PAUSE));
+    check(&timing, frame.len(), frame.len() - 10, Some(LEAST));
     ensure!(
-        timing.last_byte_at + PAUSE * 3 <= received,
+        timing.last_byte_at + PAUSE * 3 / 2 <= received,
         "the message was timed when it was received, not when it arrived"
     );
     call.close_send()?;

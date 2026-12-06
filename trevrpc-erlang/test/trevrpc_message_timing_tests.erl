@@ -12,11 +12,14 @@
 -define(UNARY, <<"/test.Timing/Unary">>).
 -define(ECHO, <<"/test.Timing/Echo">>).
 -define(MAX_FRAME, 65536).
-%% How long the raw server waits between the pieces of a message, and the
-%% least the client has to measure: a lower bound only, and not the whole
-%% pause, as a packet can overtake the one before it by a little.
--define(PAUSE, 50).
--define(LEAST, 40000).
+%% How long the raw server waits between the pieces of a message (in
+%% milliseconds), and the least the client has to measure (in microseconds):
+%% a quarter of the pause. The client stamps a piece when it reads it, after
+%% the network and its own scheduling, so a piece that is read late brings its
+%% stamp closer to the next one's; the rest of the pause leaves room for that
+%% on a loaded machine.
+-define(PAUSE, 100).
+-define(LEAST, 25000).
 
 %%% The frame reader
 

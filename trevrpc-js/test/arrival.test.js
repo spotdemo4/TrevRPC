@@ -204,6 +204,9 @@ test("a message in a real delay takes at least that long from first to last byte
 
   const receiving = call.recvTimed();
   await server.write(frame.subarray(0, cut));
+  // The client reads the first part before the pause starts, so the pause lies between the reads
+  // however late the client gets to them.
+  await turn();
   await sleep(pauseMs);
   await server.write(frame.subarray(cut));
   const { timing } = await receiving;
