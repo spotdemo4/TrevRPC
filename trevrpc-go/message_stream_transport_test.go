@@ -655,6 +655,83 @@ func TestSupersedeResetsTheResponseStreamsQUICHasNotSent(t *testing.T) {
 				return &supersedingStream{ctx: ctx, size: 64 << 10, superseded: superseded}, nil
 			}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
 	})
+	conn, deaf := dialDeaf(t, pki, listener)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+
+	deaf.deaf.Store(true)
+	reader := callSuperseding(t, conn, droppableSupersedeSentPath)
+	select {
+	case <-superseded:
+	case <-ctx.Done():
+		t.Fatal("the handler never superseded its old messages")
+	}
+	deaf.deaf.Store(false)
+	checkSuperseded(t, conn, reader)
+}
+
+// TestNativeQUICMessageStreamsQueueOnlyWhatFitsInAPacket pins what the native
+// QUIC message streams rely on: tryWrite queues a write of up to
+// quicQueuedWrite bytes and refuses a larger one, which quic-go's Write holds
+// until it has sent it, so that a large message waiting behind the congestion
+// window is still being written and supersede can reset it.
+func TestNativeQUICMessageStreamsQueueOnlyWhatFitsInAPacket(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	conn, deaf := dialDeaf(t, pki, listener)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	open := func() quicUniSend {
+		t.Helper()
+		stream, err := conn.OpenUniStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { stream.CancelWrite(streamErrorCancelled) })
+		return quicUniSend{stream}
+	}
+
+	if open().tryWrite(make([]byte, quicQueuedWrite+1)) {
+		t.Fatalf("tryWrite queued %d bytes, more than fit in a packet", quicQueuedWrite+1)
+	}
+	if !open().tryWrite(make([]byte, quicQueuedWrite)) {
+		t.Fatalf("tryWrite refused %d bytes", quicQueuedWrite)
+	}
+
+	// The peer hears nothing, so QUIC can send no more than its initial
+	// congestion window, a few dozen packets, and Write holds the rest. The
+	// write is smaller than the server's stream receive window, a frame of
+	// DefaultMaxFrameSize, so flow control is not what holds it.
+	deaf.deaf.Store(true)
+	stream := open()
+	written := make(chan error, 1)
+	go func() {
+		_, err := stream.Write(make([]byte, 256<<10))
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		t.Fatalf("Write of 256 KiB returned (%v) while the peer heard nothing, so QUIC took it without sending it", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	deaf.deaf.Store(false)
+	select {
+	case err := <-written:
+		// The server stops a stream that belongs to no call, which may beat
+		// the end of the write.
+		if _, stopped := errors.AsType[*quic.StreamError](err); err != nil && !stopped {
+			t.Fatalf("Write failed with %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Write never returned once the peer heard again")
+	}
+}
+
+// dialDeaf dials listener over native QUIC through a deafPacketConn, with
+// receive windows large enough that flow control holds no message stream of
+// these tests back.
+func dialDeaf(t *testing.T, pki testPKI, listener *Listener) (*quic.Conn, *deafPacketConn) {
+	t.Helper()
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -667,25 +744,16 @@ func TestSupersedeResetsTheResponseStreamsQUICHasNotSent(t *testing.T) {
 	tlsConfig.NextProtos = []string{ALPN}
 	conn, err := quic.Dial(ctx, deaf, listener.Addr(), tlsConfig, withTestHandshakeTimeout(&quic.Config{
 		EnableDatagrams:                true,
-		InitialStreamReceiveWindow:     1 << 20,
-		MaxStreamReceiveWindow:         1 << 20,
-		InitialConnectionReceiveWindow: 4 << 20,
-		MaxConnectionReceiveWindow:     4 << 20,
+		InitialStreamReceiveWindow:     4 << 20,
+		MaxStreamReceiveWindow:         4 << 20,
+		InitialConnectionReceiveWindow: 16 << 20,
+		MaxConnectionReceiveWindow:     16 << 20,
 	}))
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
-
-	deaf.deaf.Store(true)
-	reader := callSuperseding(t, conn, droppableSupersedeSentPath)
-	select {
-	case <-superseded:
-	case <-ctx.Done():
-		t.Fatal("the handler never superseded its old messages")
-	}
-	deaf.deaf.Store(false)
-	checkSuperseded(t, conn, reader)
+	return conn, deaf
 }
 
 // deafPacketConn drops every packet it receives while deaf is set, as a link
