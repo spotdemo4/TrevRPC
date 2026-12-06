@@ -13,8 +13,25 @@ import (
 // in one go. The application can then abandon the streams that went stale, with
 // SupersedeResponses and the SupersedeRequests method of the client calls.
 
-// messageStreamScratch is the largest buffer a sender keeps between messages.
+// messageStreamScratch is the largest buffer a sender keeps between messages,
+// and the largest that goes back to messageStreamBuffers.
 const messageStreamScratch = 64 * 1024
+
+// messageStreamBuffers holds the buffers of message streams that were written
+// on a goroutine of their own (see writeSlow), for the senders to take the
+// place of the scratch buffer they gave away. The pointers travel with their
+// buffers, so that putting one back allocates nothing.
+var messageStreamBuffers = sync.Pool{New: func() any { return new([]byte) }}
+
+// releaseMessageStreamBuffer empties buf and puts it in messageStreamBuffers,
+// unless its buffer is larger than messageStreamScratch. Nothing may refer to
+// the buffer any more.
+func releaseMessageStreamBuffer(buf *[]byte) {
+	if cap(*buf) <= messageStreamScratch {
+		*buf = (*buf)[:0]
+		messageStreamBuffers.Put(buf)
+	}
+}
 
 // messageStreamSender sends the messages of one direction of one call on
 // message streams. The messages are sent by one goroutine at a time, the one
@@ -31,8 +48,9 @@ type messageStreamSender struct {
 	// once, and a sender that finds none waits.
 	free chan int
 	// scratch holds the stream being sent, between messages, when the transport
-	// accepts the write at once.
-	scratch []byte
+	// accepts the write at once. A stream written on a goroutine of its own
+	// takes it along, and one from messageStreamBuffers takes its place.
+	scratch *[]byte
 
 	mu sync.Mutex
 	// active are the streams still being written, by slot: the ones supersede
@@ -41,6 +59,9 @@ type messageStreamSender struct {
 	// streams the receiver can read to FIN. quic-go does not report when the
 	// peer acknowledged a stream, so a stream whose whole message was handed to
 	// QUIC is left alone rather than reset after the receiver may have read it.
+	// The transport takes a message larger than a packet only as it sends it
+	// (see uniSendStream.tryWrite), so the streams that wait behind the
+	// congestion window are still here.
 	active [messageStreamLimit]uniSendStream
 	// finished counts the streams that were finished with FIN and not
 	// abandoned: what STREAM_COUNT announces.
@@ -50,7 +71,11 @@ type messageStreamSender struct {
 }
 
 func newMessageStreamSender(flow *datagramFlow) *messageStreamSender {
-	s := &messageStreamSender{flow: flow, free: make(chan int, messageStreamLimit)}
+	s := &messageStreamSender{
+		flow:    flow,
+		free:    make(chan int, messageStreamLimit),
+		scratch: messageStreamBuffers.Get().(*[]byte),
+	}
 	for i := range messageStreamLimit {
 		s.free <- i
 	}
@@ -148,29 +173,35 @@ func (s *messageStreamSender) sendOne(ctx context.Context, message encodedMessag
 	s.active[slot] = stream
 	s.mu.Unlock()
 
-	buf := appendMessageStream(s.scratch[:0], s.flow.id, message)
+	buf := appendMessageStream((*s.scratch)[:0], s.flow.id, message)
 	if stream.tryWrite(buf) {
 		// The transport took the message and the stream is as good as
 		// finished: no goroutine is needed for it.
 		counted := s.commit(slot) && stream.Close() == nil
 		if cap(buf) <= messageStreamScratch {
-			s.scratch = buf[:0]
+			*s.scratch = buf[:0]
 		}
 		s.finish(slot, counted)
 		return nil
 	}
-	// The write may have to wait for flow control: a stream of its own, so the
-	// messages behind it do not wait.
-	s.scratch = nil
-	go s.writeSlow(ctx, slot, stream, buf)
+	// The write may have to wait for flow control, or for QUIC to send it: a
+	// goroutine of its own, so the messages behind it do not wait. buf goes
+	// with it, and a pooled buffer takes its place.
+	given := s.scratch
+	*given = buf
+	s.scratch = messageStreamBuffers.Get().(*[]byte)
+	go s.writeSlow(ctx, slot, stream, given)
 	return nil
 }
 
-// writeSlow writes buf, a whole message stream, and finishes the stream.
-func (s *messageStreamSender) writeSlow(ctx context.Context, slot int, stream uniSendStream, buf []byte) {
+// writeSlow writes buf, a whole message stream, and finishes the stream. It
+// releases buf to messageStreamBuffers once the write returned, after which
+// the transport no longer refers to it, even if the write failed.
+func (s *messageStreamSender) writeSlow(ctx context.Context, slot int, stream uniSendStream, buf *[]byte) {
 	// The call ending abandons the stream, which unblocks the write.
 	stop := context.AfterFunc(ctx, stream.abandon)
-	_, err := stream.Write(buf)
+	_, err := stream.Write(*buf)
+	releaseMessageStreamBuffer(buf)
 	counted := err == nil && s.commit(slot)
 	if counted {
 		err = stream.Close()
@@ -300,11 +331,11 @@ func (f *datagramFlow) supersedeMessageStreams() {
 
 // SupersedeResponses abandons the response messages of the call that ctx, a
 // handler's context, belongs to that the runtime is still writing: every
-// message stream of the response direction whose message has not all been
-// handed to QUIC yet is reset (QUIC RESET_STREAM with code 1), so the client
-// drops those messages and the server stops sending them. Use it when a newer
-// message makes the older ones worthless, such as a fresh snapshot of state or a
-// newer video frame, before sending it.
+// message stream of the response direction whose message QUIC has not sent
+// yet is reset (QUIC RESET_STREAM with code 1), so the client drops those
+// messages and the server stops sending them. Use it when a newer message makes
+// the older ones worthless, such as a fresh snapshot of state or a newer video
+// frame, before sending it.
 //
 // It affects only the messages the runtime has already taken from the
 // handler's response stream and put on message streams, which is to say the
@@ -313,9 +344,10 @@ func (f *datagramFlow) supersedeMessageStreams() {
 // that are still queued in the handler's own stream, or that the handler returns
 // afterwards, are sent as usual, and so are messages that travel as datagrams
 // or on the call's stream. quic-go does not report when the peer acknowledged a
-// stream, so a message whose bytes were all handed to QUIC is not reset, and
-// QUIC keeps retransmitting what of it is lost: the client gets it. Streams
-// reset this way are left out of the STREAM_COUNT that ends the response.
+// stream, so a message is not reset once QUIC has sent all of it but at most its
+// last packet, or queued the whole of a message that fits in one: QUIC keeps
+// retransmitting what of it is lost, and the client gets it. Streams reset this
+// way are left out of the STREAM_COUNT that ends the response.
 //
 // It does nothing where the call does not use message streams, and ErrNoHandlerContext
 // is returned for a context that is not a handler's.

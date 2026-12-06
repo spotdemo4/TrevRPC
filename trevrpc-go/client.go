@@ -78,10 +78,10 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	Close() error
 	// SupersedeRequests abandons the request messages that the runtime is
 	// still writing: every message stream of the request direction whose
-	// message has not all been handed to QUIC yet is reset (QUIC RESET_STREAM
-	// with code 1), so the server drops those messages and the client stops
-	// sending them. Use it when a newer message makes the older ones worthless,
-	// before sending it.
+	// message QUIC has not sent yet is reset (QUIC RESET_STREAM with code 1),
+	// so the server drops those messages and the client stops sending them.
+	// Use it when a newer message makes the older ones worthless, before
+	// sending it.
 	//
 	// It affects only the messages Send already handed to the runtime and that
 	// went on message streams, which is to say the requests of a method whose
@@ -89,9 +89,10 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// server accepted message streams. Messages Send is given afterwards are
 	// sent as usual, and so are those that travel as datagrams or on the call's
 	// stream. quic-go does not report when the peer acknowledged a stream, so a
-	// message whose bytes were all handed to QUIC is not reset, and QUIC keeps
-	// retransmitting what of it is lost: the server gets it. Streams reset this
-	// way are left out of the STREAM_COUNT that ends the requests. It does
+	// message is not reset once QUIC has sent all of it but at most its last
+	// packet, or queued the whole of a message that fits in one: QUIC keeps
+	// retransmitting what of it is lost, and the server gets it. Streams reset
+	// this way are left out of the STREAM_COUNT that ends the requests. It does
 	// nothing where the call does not use message streams.
 	SupersedeRequests()
 	// Headers returns the response headers. It blocks until the first response
@@ -127,10 +128,10 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	Close() error
 	// SupersedeRequests abandons the request messages that the runtime is
 	// still writing: every message stream of the request direction whose
-	// message has not all been handed to QUIC yet is reset (QUIC RESET_STREAM
-	// with code 1), so the server drops those messages and the client stops
-	// sending them. Use it when a newer message makes the older ones worthless,
-	// before sending it.
+	// message QUIC has not sent yet is reset (QUIC RESET_STREAM with code 1),
+	// so the server drops those messages and the client stops sending them.
+	// Use it when a newer message makes the older ones worthless, before
+	// sending it.
 	//
 	// It affects only the messages Send already handed to the runtime and that
 	// went on message streams, which is to say the requests of a method whose
@@ -138,9 +139,10 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// server accepted message streams. Messages Send is given afterwards are
 	// sent as usual, and so are those that travel as datagrams or on the call's
 	// stream. quic-go does not report when the peer acknowledged a stream, so a
-	// message whose bytes were all handed to QUIC is not reset, and QUIC keeps
-	// retransmitting what of it is lost: the server gets it. Streams reset this
-	// way are left out of the STREAM_COUNT that ends the requests. It does
+	// message is not reset once QUIC has sent all of it but at most its last
+	// packet, or queued the whole of a message that fits in one: QUIC keeps
+	// retransmitting what of it is lost, and the server gets it. Streams reset
+	// this way are left out of the STREAM_COUNT that ends the requests. It does
 	// nothing where the call does not use message streams.
 	SupersedeRequests()
 	// TerminalStatus returns the server's final status, including its

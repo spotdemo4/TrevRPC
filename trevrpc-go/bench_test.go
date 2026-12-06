@@ -189,6 +189,7 @@ const (
 // registerBenchService registers handlers that carry any payload:
 //   - Unary returns the request.
 //   - Repeat streams the request as many times as the count metadata says.
+//   - DroppableRepeat is Repeat with droppable responses.
 //   - Sink counts the messages it receives.
 //   - Chat returns every message it receives.
 func registerBenchService(server *Server) {
@@ -202,6 +203,13 @@ func registerBenchService(server *Server) {
 		}
 		return &repeatStream{message: request, left: count}, nil
 	})
+	RegisterServerStreaming(server, "/bench.Echo/DroppableRepeat", newTestMessage, func(ctx context.Context, request *testMessage) (MessageStream[*testMessage], error) {
+		count, err := strconv.Atoi(string(RequestMetadataFromContext(ctx)[benchCountKey]))
+		if err != nil {
+			return nil, InvalidArgument("count: " + err.Error())
+		}
+		return &repeatStream{message: request, left: count}, nil
+	}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
 	RegisterClientStreaming(server, "/bench.Echo/Sink", newTestMessage, func(_ context.Context, requests MessageStream[*testMessage]) (*testMessage, error) {
 		var count int
 		for _, err := range Messages(requests) {
@@ -359,32 +367,67 @@ func BenchmarkUnaryParallel(b *testing.B) {
 // BenchmarkServerStream reports the time per streamed message.
 func BenchmarkServerStream(b *testing.B) {
 	benchEndToEnd(b, func(ctx context.Context, b *testing.B, transport Transport, payload string) {
-		request := &testMessage{Value: payload}
 		b.ResetTimer()
-		eachChunk(b, func(count int) error {
-			stream, err := ServerStreaming(ctx, transport, "/bench.Echo/Repeat", request, newTestMessage,
-				WithMetadata(benchCountKey, []byte(strconv.Itoa(count))))
+		benchServerStream(ctx, b, transport, "/bench.Echo/Repeat", payload)
+		reportMessages(b)
+	})
+}
+
+// benchDroppableSizes are the payload sizes of BenchmarkDroppableServerStream:
+// on either side of the largest message a native QUIC message stream queues
+// without blocking (quicQueuedWrite), and up to the largest buffer a sender
+// keeps between messages (messageStreamScratch).
+var benchDroppableSizes = []benchSize{{"1KiB", 1 << 10}, {"4KiB", 4 << 10}, {"16KiB", 16 << 10}, {"60KiB", 60 << 10}}
+
+// BenchmarkDroppableServerStream measures a server stream whose responses are
+// droppable, each on a message stream of its own, over native QUIC on a link
+// where nothing is lost.
+func BenchmarkDroppableServerStream(b *testing.B) {
+	pki := newTestPKI(b)
+	listener := startTestListenerWith(b, pki, nil, registerBenchService)
+	for _, size := range benchDroppableSizes {
+		b.Run(size.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size.bytes))
+			channel := dialNative(b, pki, listener)
+			ctx, cancel := context.WithTimeout(context.Background(), benchTimeout)
+			b.Cleanup(cancel)
+			payload := strings.Repeat("x", size.bytes)
+			b.ResetTimer()
+			benchServerStream(ctx, b, channel, "/bench.Echo/DroppableRepeat", payload,
+				WithDelivery(MethodDelivery{Responses: DeliveryDroppable}))
+			reportMessages(b)
+		})
+	}
+}
+
+// benchServerStream calls path, a Repeat, until b.N messages of payload have
+// streamed back.
+func benchServerStream(ctx context.Context, b *testing.B, transport Transport, path, payload string, options ...CallOption) {
+	b.Helper()
+	request := &testMessage{Value: payload}
+	eachChunk(b, func(count int) error {
+		stream, err := ServerStreaming(ctx, transport, path, request, newTestMessage,
+			append([]CallOption{WithMetadata(benchCountKey, []byte(strconv.Itoa(count)))}, options...)...)
+		if err != nil {
+			return err
+		}
+		received := 0
+		for reply, err := range Messages(stream) {
 			if err != nil {
+				_ = stream.Close()
 				return err
 			}
-			received := 0
-			for reply, err := range Messages(stream) {
-				if err != nil {
-					_ = stream.Close()
-					return err
-				}
-				if len(reply.Value) != len(payload) {
-					_ = stream.Close()
-					return errors.New("reply has the wrong length")
-				}
-				received++
+			if len(reply.Value) != len(payload) {
+				_ = stream.Close()
+				return errors.New("reply has the wrong length")
 			}
-			if received != count {
-				return errors.New("stream ended early")
-			}
-			return stream.Close()
-		})
-		reportMessages(b)
+			received++
+		}
+		if received != count {
+			return errors.New("stream ended early")
+		}
+		return stream.Close()
 	})
 }
 

@@ -25,7 +25,9 @@ type uniReceiveStream interface {
 type uniSendStream interface {
 	io.Writer
 	// tryWrite queues all of p without blocking and reports whether it did.
-	// A false result queued nothing, so the caller writes p with Write.
+	// A false result queued nothing, so the caller writes p with Write. It
+	// queues only what the transport would send at once anyway: a write it
+	// accepts is as good as sent, and the stream is finished right after it.
 	tryWrite(p []byte) bool
 	// Close finishes the stream: FIN, after what was written.
 	Close() error
@@ -77,8 +79,21 @@ func (s quicUniReceive) stop() { s.CancelRead(streamErrorCancelled) }
 
 type quicUniSend struct{ *quic.SendStream }
 
-func (s quicUniSend) tryWrite(p []byte) bool { return s.TryWriteAll(p) == nil }
-func (s quicUniSend) abandon()               { s.CancelWrite(streamErrorCancelled) }
+// quicQueuedWrite is the largest write tryWrite queues on a native QUIC
+// stream: the smallest packet QUIC allows, so that the write fits in one.
+// quic-go's Write copies a write that fits in a packet and returns at once,
+// but holds a larger one until it has sent all of it but the last packet.
+// TryWriteAll queues a write of any size the peer's flow control allows, so
+// a large message would be finished long before QUIC sent it, and supersede
+// could no longer reset it however long it then waited behind the congestion
+// window. Written with Write instead, it stays abandonable until QUIC has
+// sent it.
+const quicQueuedWrite = 1200
+
+func (s quicUniSend) tryWrite(p []byte) bool {
+	return len(p) <= quicQueuedWrite && s.TryWriteAll(p) == nil
+}
+func (s quicUniSend) abandon() { s.CancelWrite(streamErrorCancelled) }
 func (s quicUniSend) setPriority(priority callPriority) {
 	setStreamPriority(s.SendStream, priority)
 }
