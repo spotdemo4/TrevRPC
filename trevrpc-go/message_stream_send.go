@@ -19,24 +19,17 @@ const messageStreamScratch = 64 * 1024
 
 // messageStreamBuffers holds the buffers of message streams that were written
 // on a goroutine of their own (see writeSlow), for the senders to take the
-// place of the scratch buffer they gave away: a *[]byte each.
-var messageStreamBuffers sync.Pool
+// place of the scratch buffer they gave away. The pointers travel with their
+// buffers, so that putting one back allocates nothing.
+var messageStreamBuffers = sync.Pool{New: func() any { return new([]byte) }}
 
-// takeMessageStreamBuffer returns an empty buffer from messageStreamBuffers,
-// or nil if it has none.
-func takeMessageStreamBuffer() []byte {
-	if buf, ok := messageStreamBuffers.Get().(*[]byte); ok {
-		return (*buf)[:0]
-	}
-	return nil
-}
-
-// releaseMessageStreamBuffer puts buf in messageStreamBuffers once nothing
-// refers to it, unless it is larger than messageStreamScratch.
-func releaseMessageStreamBuffer(buf []byte) {
-	if cap(buf) <= messageStreamScratch {
-		buf = buf[:0]
-		messageStreamBuffers.Put(&buf)
+// releaseMessageStreamBuffer empties buf and puts it in messageStreamBuffers,
+// unless its buffer is larger than messageStreamScratch. Nothing may refer to
+// the buffer any more.
+func releaseMessageStreamBuffer(buf *[]byte) {
+	if cap(*buf) <= messageStreamScratch {
+		*buf = (*buf)[:0]
+		messageStreamBuffers.Put(buf)
 	}
 }
 
@@ -55,8 +48,9 @@ type messageStreamSender struct {
 	// once, and a sender that finds none waits.
 	free chan int
 	// scratch holds the stream being sent, between messages, when the transport
-	// accepts the write at once.
-	scratch []byte
+	// accepts the write at once. A stream written on a goroutine of its own
+	// takes it along, and one from messageStreamBuffers takes its place.
+	scratch *[]byte
 
 	mu sync.Mutex
 	// active are the streams still being written, by slot: the ones supersede
@@ -77,7 +71,11 @@ type messageStreamSender struct {
 }
 
 func newMessageStreamSender(flow *datagramFlow) *messageStreamSender {
-	s := &messageStreamSender{flow: flow, free: make(chan int, messageStreamLimit)}
+	s := &messageStreamSender{
+		flow:    flow,
+		free:    make(chan int, messageStreamLimit),
+		scratch: messageStreamBuffers.Get().(*[]byte),
+	}
 	for i := range messageStreamLimit {
 		s.free <- i
 	}
@@ -175,13 +173,13 @@ func (s *messageStreamSender) sendOne(ctx context.Context, message encodedMessag
 	s.active[slot] = stream
 	s.mu.Unlock()
 
-	buf := appendMessageStream(s.scratch[:0], s.flow.id, message)
+	buf := appendMessageStream((*s.scratch)[:0], s.flow.id, message)
 	if stream.tryWrite(buf) {
 		// The transport took the message and the stream is as good as
 		// finished: no goroutine is needed for it.
 		counted := s.commit(slot) && stream.Close() == nil
 		if cap(buf) <= messageStreamScratch {
-			s.scratch = buf[:0]
+			*s.scratch = buf[:0]
 		}
 		s.finish(slot, counted)
 		return nil
@@ -189,18 +187,20 @@ func (s *messageStreamSender) sendOne(ctx context.Context, message encodedMessag
 	// The write may have to wait for flow control, or for QUIC to send it: a
 	// goroutine of its own, so the messages behind it do not wait. buf goes
 	// with it, and a pooled buffer takes its place.
-	s.scratch = takeMessageStreamBuffer()
-	go s.writeSlow(ctx, slot, stream, buf)
+	given := s.scratch
+	*given = buf
+	s.scratch = messageStreamBuffers.Get().(*[]byte)
+	go s.writeSlow(ctx, slot, stream, given)
 	return nil
 }
 
 // writeSlow writes buf, a whole message stream, and finishes the stream. It
 // releases buf to messageStreamBuffers once the write returned, after which
-// the transport no longer refers to it.
-func (s *messageStreamSender) writeSlow(ctx context.Context, slot int, stream uniSendStream, buf []byte) {
+// the transport no longer refers to it, even if the write failed.
+func (s *messageStreamSender) writeSlow(ctx context.Context, slot int, stream uniSendStream, buf *[]byte) {
 	// The call ending abandons the stream, which unblocks the write.
 	stop := context.AfterFunc(ctx, stream.abandon)
-	_, err := stream.Write(buf)
+	_, err := stream.Write(*buf)
 	releaseMessageStreamBuffer(buf)
 	counted := err == nil && s.commit(slot)
 	if counted {

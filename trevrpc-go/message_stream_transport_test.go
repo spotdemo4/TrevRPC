@@ -655,18 +655,18 @@ func TestSupersedeResetsTheResponseStreamsQUICHasNotSent(t *testing.T) {
 				return &supersedingStream{ctx: ctx, size: 64 << 10, superseded: superseded}, nil
 			}, RouteDelivery(MethodDelivery{Responses: DeliveryDroppable}))
 	})
-	conn, deaf := dialDeaf(t, pki, listener)
+	conn, link := dialLossy(t, pki, listener.Addr())
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
 	defer cancel()
 
-	deaf.deaf.Store(true)
+	link.deaf.Store(true)
 	reader := callSuperseding(t, conn, droppableSupersedeSentPath)
 	select {
 	case <-superseded:
 	case <-ctx.Done():
 		t.Fatal("the handler never superseded its old messages")
 	}
-	deaf.deaf.Store(false)
+	link.deaf.Store(false)
 	checkSuperseded(t, conn, reader)
 }
 
@@ -678,7 +678,7 @@ func TestSupersedeResetsTheResponseStreamsQUICHasNotSent(t *testing.T) {
 func TestNativeQUICMessageStreamsQueueOnlyWhatFitsInAPacket(t *testing.T) {
 	pki := newTestPKI(t)
 	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
-	conn, deaf := dialDeaf(t, pki, listener)
+	conn, link := dialLossy(t, pki, listener.Addr())
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
 	defer cancel()
 	open := func() quicUniSend {
@@ -702,19 +702,22 @@ func TestNativeQUICMessageStreamsQueueOnlyWhatFitsInAPacket(t *testing.T) {
 	// congestion window, a few dozen packets, and Write holds the rest. The
 	// write is smaller than the server's stream receive window, a frame of
 	// DefaultMaxFrameSize, so flow control is not what holds it.
-	deaf.deaf.Store(true)
+	link.deaf.Store(true)
 	stream := open()
 	written := make(chan error, 1)
 	go func() {
 		_, err := stream.Write(make([]byte, 256<<10))
 		written <- err
 	}()
+	// A Write that returns at all while the peer hears nothing took data that
+	// QUIC had not sent. 200 ms is only how long the test watches for that: a
+	// Write that returned later would pass.
 	select {
 	case err := <-written:
 		t.Fatalf("Write of 256 KiB returned (%v) while the peer heard nothing, so QUIC took it without sending it", err)
 	case <-time.After(200 * time.Millisecond):
 	}
-	deaf.deaf.Store(false)
+	link.deaf.Store(false)
 	select {
 	case err := <-written:
 		// The server stops a stream that belongs to no call, which may beat
@@ -727,22 +730,115 @@ func TestNativeQUICMessageStreamsQueueOnlyWhatFitsInAPacket(t *testing.T) {
 	}
 }
 
-// dialDeaf dials listener over native QUIC through a deafPacketConn, with
+// TestQUICWriteLeavesItsBufferToTheCaller pins what writeSlow relies on when it
+// puts a message stream's buffer back in messageStreamBuffers as soon as
+// quic-go's Write returned: QUIC no longer reads the buffer, even to
+// retransmit what was lost or after the stream was abandoned in the middle of
+// the write. The client loses every packet it sends during the write, then
+// overwrites the buffer, so the peer receives what QUIC copied and nothing
+// written afterwards.
+func TestQUICWriteLeavesItsBufferToTheCaller(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// size is what the client writes: less than QUIC's initial congestion
+		// window, so that Write returns while every packet is lost, or more, so
+		// that it waits until the stream is abandoned.
+		size    int
+		abandon bool
+	}{
+		{name: "after a write that QUIC sent", size: 16 << 10},
+		{name: "after a write abandoned in the middle", size: 256 << 10, abandon: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pki := newTestPKI(t)
+			tlsConfig := pki.server.Clone()
+			tlsConfig.NextProtos = []string{ALPN}
+			listener, err := quic.ListenAddr("127.0.0.1:0", tlsConfig, withTestHandshakeTimeout(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			conn, link := dialLossy(t, pki, listener.Addr())
+			ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+			defer cancel()
+			peer, err := listener.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = peer.CloseWithError(0, "") })
+
+			link.mute.Store(true)
+			stream, err := conn.OpenUniStreamSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, tc.size)
+			written := make(chan error, 1)
+			go func() {
+				_, err := stream.Write(buf)
+				written <- err
+			}()
+			if tc.abandon {
+				select {
+				case err := <-written:
+					t.Fatalf("Write of %d bytes returned (%v) while every packet was lost", tc.size, err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				stream.CancelWrite(streamErrorCancelled)
+			}
+			select {
+			case err := <-written:
+				if (err != nil) != tc.abandon {
+					t.Fatalf("Write returned %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("Write never returned")
+			}
+			for i := range buf {
+				buf[i] = 0xff
+			}
+			if !tc.abandon {
+				if err := stream.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link.mute.Store(false)
+
+			received, err := peer.AcceptUniStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(received)
+			if tc.abandon {
+				if _, reset := errors.AsType[*quic.StreamError](err); !reset {
+					t.Fatalf("read of the abandoned stream ended with %v, want its reset", err)
+				}
+			} else if err != nil || len(data) != tc.size {
+				t.Fatalf("read %d of %d bytes: %v", len(data), tc.size, err)
+			}
+			if i := bytes.IndexByte(data, 0xff); i >= 0 {
+				t.Fatalf("byte %d arrived as it was overwritten after Write returned", i)
+			}
+		})
+	}
+}
+
+// dialLossy dials addr over native QUIC through a lossyPacketConn, with
 // receive windows large enough that flow control holds no message stream of
 // these tests back.
-func dialDeaf(t *testing.T, pki testPKI, listener *Listener) (*quic.Conn, *deafPacketConn) {
+func dialLossy(t *testing.T, pki testPKI, addr net.Addr) (*quic.Conn, *lossyPacketConn) {
 	t.Helper()
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = udp.Close() })
-	deaf := &deafPacketConn{PacketConn: udp, udp: udp}
+	link := &lossyPacketConn{PacketConn: udp, udp: udp}
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
 	defer cancel()
 	tlsConfig := pki.client.Clone()
 	tlsConfig.NextProtos = []string{ALPN}
-	conn, err := quic.Dial(ctx, deaf, listener.Addr(), tlsConfig, withTestHandshakeTimeout(&quic.Config{
+	conn, err := quic.Dial(ctx, link, addr, tlsConfig, withTestHandshakeTimeout(&quic.Config{
 		EnableDatagrams:                true,
 		InitialStreamReceiveWindow:     4 << 20,
 		MaxStreamReceiveWindow:         4 << 20,
@@ -753,29 +849,37 @@ func dialDeaf(t *testing.T, pki testPKI, listener *Listener) (*quic.Conn, *deafP
 		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
-	return conn, deaf
+	return conn, link
 }
 
-// deafPacketConn drops every packet it receives while deaf is set, as a link
-// that lost them would. It hides the methods of *net.UDPConn that quic-go
-// would read with instead of ReadFrom, but sizes the socket's buffers as
-// quic-go asks.
-type deafPacketConn struct {
+// lossyPacketConn drops every packet it receives while deaf is set, and every
+// packet it sends while mute is set, as a link that lost them would. It hides
+// the methods of *net.UDPConn that quic-go would read and write with instead
+// of ReadFrom and WriteTo, but sizes the socket's buffers as quic-go asks.
+type lossyPacketConn struct {
 	net.PacketConn
 	udp  *net.UDPConn
 	deaf atomic.Bool
+	mute atomic.Bool
 }
 
-func (c *deafPacketConn) SetReadBuffer(bytes int) error  { return c.udp.SetReadBuffer(bytes) }
-func (c *deafPacketConn) SetWriteBuffer(bytes int) error { return c.udp.SetWriteBuffer(bytes) }
+func (c *lossyPacketConn) SetReadBuffer(bytes int) error  { return c.udp.SetReadBuffer(bytes) }
+func (c *lossyPacketConn) SetWriteBuffer(bytes int) error { return c.udp.SetWriteBuffer(bytes) }
 
-func (c *deafPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+func (c *lossyPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(p)
 		if err != nil || !c.deaf.Load() {
 			return n, addr, err
 		}
 	}
+}
+
+func (c *lossyPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.mute.Load() {
+		return len(p), nil
+	}
+	return c.PacketConn.WriteTo(p, addr)
 }
 
 // callSuperseding calls path, a server-streaming method that supersedes the
