@@ -3,9 +3,17 @@
 //! A codec is a small value, usually zero-sized, that encodes and decodes the messages of a call.
 //! Clients, streams and generated services take one, so the same runtime carries messages of
 //! different protobuf libraries: [`Prost`] for `prost` messages, which is the default, and
-//! [`Buffa`] for `buffa` messages, behind the `buffa` feature, whose [`BuffaView`] decodes them as
-//! zero-copy views. One server can host services of both side by side, since each route picks its
-//! own codec.
+// Buffa and BuffaView exist only with the buffa feature, so without it they can't be links.
+#![cfg_attr(
+    feature = "buffa",
+    doc = "[`Buffa`] for `buffa` messages, behind the `buffa` feature, whose [`BuffaView`] decodes"
+)]
+#![cfg_attr(
+    not(feature = "buffa"),
+    doc = "`Buffa` for `buffa` messages, behind the `buffa` feature, whose `BuffaView` decodes"
+)]
+//! them as zero-copy views. One server can host services of both side by side, since each route
+//! picks its own codec.
 //!
 //! The codec traits are generic over the message, so a codec implements them for every message
 //! type of its library without the impls of different codecs overlapping. A codec of another

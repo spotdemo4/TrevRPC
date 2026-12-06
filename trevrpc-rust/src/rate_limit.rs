@@ -1,25 +1,4 @@
-//! A rate-limit [`Interceptor`]: a token bucket per method and client.
-//!
-//! [`RateLimit`] is an interceptor, not an [`Authorizer`](crate::server::Authorizer): the server
-//! authorizes a call again when the client replays it after the server refused its optimistic
-//! stream compression, so an authorizer would charge such a call two tokens, while an interceptor
-//! runs once per handler invocation.
-//!
-//! ```
-//! use std::time::Duration;
-//! use trevrpc::server::{RateLimit, RateLimitOptions, RatePolicy, Server};
-//!
-//! let mut server = Server::new();
-//! server.add_interceptor(RateLimit::new(
-//!     RateLimitOptions::new()
-//!         .with_policy("/example.auth.Auth/Login", RatePolicy::new(5, Duration::from_secs(60)))
-//!         .with_default(RatePolicy::new(100, Duration::from_secs(1))),
-//! ));
-//! ```
-//!
-//! A call that finds its bucket empty fails with `ResourceExhausted` and a `google.rpc.RetryInfo`
-//! status detail that says when a token is next available; every `TrevRPC` client reads it (see
-//! [`Status::retry_delay`]).
+//! The rate-limit [`Interceptor`], [`RateLimit`], which `server` re-exports.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher as _, RandomState};
@@ -182,8 +161,28 @@ impl RateLimitOptions {
     }
 }
 
-/// An [`Interceptor`] that limits calls with a token bucket for each method and client; see the
-/// [module documentation](self).
+/// An [`Interceptor`] that limits calls with a token bucket for each method and client.
+///
+/// It is an interceptor, not an [`Authorizer`](crate::server::Authorizer): the server authorizes a
+/// call again when the client replays it after the server refused its optimistic stream
+/// compression, so an authorizer would charge such a call two tokens, while an interceptor runs
+/// once per handler invocation.
+///
+/// ```
+/// use std::time::Duration;
+/// use trevrpc::server::{RateLimit, RateLimitOptions, RatePolicy, Server};
+///
+/// let mut server = Server::new();
+/// server.add_interceptor(RateLimit::new(
+///     RateLimitOptions::new()
+///         .with_policy("/example.auth.Auth/Login", RatePolicy::new(5, Duration::from_secs(60)))
+///         .with_default(RatePolicy::new(100, Duration::from_secs(1))),
+/// ));
+/// ```
+///
+/// A call that finds its bucket empty fails with `ResourceExhausted` and a `google.rpc.RetryInfo`
+/// status detail that says when a token is next available; every `TrevRPC` client reads it (see
+/// [`Status::retry_delay`]).
 ///
 /// By default a client is its address, [`RequestContext::remote_addr`], which names the real
 /// client behind a proxy only when the server trusts the proxy to say so

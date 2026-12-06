@@ -22,6 +22,13 @@ let
         --features "$provider,webpki-roots,dev-certificate,buffa" ${args}
     done
   '';
+
+  # The documentation builds of the lint check, which denies rustdoc's warnings.
+  docCommands = ''
+    cargo doc --workspace --no-deps --offline
+    cargo doc --workspace --no-deps --all-features --offline
+    cargo doc -p trevrpc --no-deps --offline
+  '';
 in
 mkRustPackage (final: {
   pname = "trevrpc-rust";
@@ -70,7 +77,7 @@ mkRustPackage (final: {
     runHook postCheck
   '';
 
-  # The dependencies are also checked for Clippy, whose lints run in the trevrpc-rust-lint check.
+  # The dependencies are also built for Clippy and rustdoc, which run in the trevrpc-rust-lint check.
   cargoArtifactsArgs = {
     nativeCheckInputs = [
       rustfmt
@@ -85,6 +92,7 @@ mkRustPackage (final: {
       cargo clippy --workspace --all-targets --all-features --offline
       ${eachOtherProvider "test" ""}
       ${eachOtherProvider "clippy --all-targets" ""}
+      ${docCommands}
       runHook postCheck
     '';
   };
@@ -98,7 +106,7 @@ mkRustPackage (final: {
     runHook postInstall
   '';
 
-  passthru = { inherit eachOtherProvider; };
+  passthru = { inherit eachOtherProvider docCommands; };
 
   doInstallCheck = true;
   nativeInstallCheckInputs = [ gnugrep ];
