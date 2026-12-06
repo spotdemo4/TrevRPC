@@ -12,7 +12,7 @@
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
 -export([certificate_from_pem/2, certificate_from_dynamic/1]).
--export([handler_transport/1, channel_transport/1]).
+-export([handler_transport/1, connection_stats/1, channel_transport/1]).
 -export([handler_recv/1, handler_send/2, send_headers/2, set_trailers/2]).
 -export([set_priority/2, request_priority/1]).
 -export([http_header/2, http_peer/1, http_read_body/2]).
@@ -540,6 +540,24 @@ unless_down(Call, Down) ->
 
 -spec handler_transport(trevrpc_call:call()) -> transport().
 handler_transport(Call) -> transport(trevrpc_call:transport(Call)).
+
+%% trevrpc/handler.ConnectionStats.
+-spec connection_stats(trevrpc_call:call()) ->
+    {connection_stats, transport(), option(non_neg_integer()), option(non_neg_integer()),
+        option(non_neg_integer()), option(non_neg_integer()), option(non_neg_integer()),
+        option(non_neg_integer()), option(non_neg_integer()), option(non_neg_integer()),
+        option(non_neg_integer())}.
+connection_stats(Call) ->
+    #{transport := Transport} = Stats = trevrpc_call:connection_stats(Call),
+    Get = fun(Key) ->
+        case Stats of
+            #{Key := Value} -> {some, Value};
+            #{} -> none
+        end
+    end,
+    {connection_stats, transport(Transport), Get(smoothed_rtt), Get(min_rtt), Get(latest_rtt),
+        Get(rtt_variation), Get(congestion_window), Get(bytes_sent), Get(packets_sent),
+        Get(bytes_lost), Get(packets_lost)}.
 
 -spec handler_recv(trevrpc_call:call()) -> result(option(term())).
 handler_recv(Call) ->

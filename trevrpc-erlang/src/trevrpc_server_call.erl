@@ -56,7 +56,12 @@ run(#{transport := Transport, id := Id, ref := Ref, router := Router, config := 
     case request(Stream, deadline(Initial), Config, Sets) of
         {ok, Checked, Next} ->
             admit(
-                Checked#{peer => Peer, transport => TransportName, started => Started},
+                Checked#{
+                    peer => Peer,
+                    transport => TransportName,
+                    stats => maps:get(stats, Spec, undefined),
+                    started => Started
+                },
                 Next,
                 Router,
                 Config
@@ -565,6 +570,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         context = Context,
         peer = maps:get(peer, Spec),
         transport = maps:get(transport, Spec),
+        stats = maps:get(stats, Spec),
         priority = maps:get(priority, Request)
     },
     trevrpc_call:put_state(Call, #call_state{

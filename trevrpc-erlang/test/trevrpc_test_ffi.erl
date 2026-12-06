@@ -6,7 +6,7 @@
 -export([run_tests/0]).
 -export([credentials/0, remove/1, sleep/1, register_self/1, is_alive/1, monitor/1, wait_down/2]).
 -export([write_temporary/1, read_text/1, certificate_map/0]).
--export([quietly/1]).
+-export([quietly/1, has_tcp_info/0]).
 -export([inbox/0, send/2, receive_within/1]).
 -export([http_exchange/6, http_status_for/4, http_unfinished/3, http_upload_in_two/5]).
 
@@ -150,6 +150,11 @@ http_upload_in_two(Version, Port, Path, First, Rest) ->
     {Body, true} = trevrpc_test_http:body(Client, Id, <<>>),
     trevrpc_test_http:close(Client),
     {Status, Body}.
+
+%% Whether the platform reports the stats of TCP connections (TCP_INFO),
+%% which only Linux does.
+-spec has_tcp_info() -> boolean().
+has_tcp_info() -> os:type() =:= {unix, linux}.
 
 %% Runs `Fun` with the logger off, for handlers that fail on purpose.
 quietly(Fun) ->

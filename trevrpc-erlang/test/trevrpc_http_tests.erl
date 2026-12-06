@@ -13,6 +13,7 @@
 -define(FLOOD, <<"/test.Echo/Flood">>).
 -define(PEER, <<"/test.Echo/Peer">>).
 -define(TRANSPORT, <<"/test.Echo/Transport">>).
+-define(STATS, <<"/test.Echo/Stats">>).
 -define(PRIORITY, <<"/test.Echo/Priority">>).
 -define(MAX_FRAME, 1 bsl 22).
 -define(MEDIA_TYPE, <<"application/trevrpc">>).
@@ -72,6 +73,7 @@ http_test_() ->
                 {"a unary call", fun unary_test/1},
                 {"the call knows the client's address", fun peer_test/1},
                 {"the call knows its transport", fun transport_test/1},
+                {"the call reads its connection's stats", fun stats_test/1},
                 {"the response stream takes the call's priority", fun priority_test/1},
                 {"connection metadata is not kept", fun connection_metadata_test/1},
                 {"a bidirectional call", fun bidi_test/1},
@@ -182,6 +184,8 @@ routes() ->
             kind => unary,
             handler => fun(_Request, Call) -> {ok, atom_to_binary(trevrpc_call:transport(Call))} end
         },
+        %% Answers with the stats of its connection.
+        ?STATS => trevrpc_test_stats:route(),
         %% Answers with the priority of its stream, which has a default.
         ?PRIORITY => #{
             kind => unary,
@@ -303,6 +307,19 @@ priority_test(#{version := Version} = Env) ->
             ?assertEqual(none, Asked),
             ?assertEqual(none, Defaulted)
     end,
+    close(Client).
+
+stats_test(#{version := Version} = Env) ->
+    Client = connect(Env),
+    {200, _, Body} = call(Client, ?STATS, [<<>>]),
+    Frames = frames(Body),
+    [Response] = [M || {message, M} <- Frames],
+    Transport =
+        case Version of
+            h3 -> http3;
+            h2 -> http2
+        end,
+    trevrpc_test_stats:check(trevrpc_test_stats:decode(Response), Transport),
     close(Client).
 
 transport_test(#{version := Version} = Env) ->

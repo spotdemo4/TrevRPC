@@ -62,7 +62,7 @@
 
 -include("trevrpc_call.hrl").
 
--export([start/2, start_qmux/4, start_http/4, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
+-export([start/2, start_qmux/5, start_http/5, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
 -export([reserve/4, intercepted/5, unsent/3]).
 -export([store_connection_metadata/3, connection_metadata/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -160,7 +160,10 @@
     metadata_ids = [] :: [non_neg_integer()],
     %% Whether the QMux session runs over a WebSocket upgraded from
     %% HTTP/1.1, which the calls report as `websocket` instead of `qmux`.
-    websocket = false :: boolean()
+    websocket = false :: boolean(),
+    %% The TCP socket under the TLS of a connection from the TCP listener,
+    %% whose stats its calls read.
+    tcp :: inet:socket() | undefined
 }).
 
 -define(CANCELLED, 1).
@@ -183,13 +186,17 @@ start(Conn, Config) ->
 -doc """
 Starts the owner of a QMux session over the TLS connection `Socket`
 from the client `Peer`, whose handshake completed, with the server's
-session options and `Opts` (how its records travel: see `t:qmux:options/0`). The caller must be the socket's controlling process;
-the session takes it over.
+session options and `Opts` (how its records travel: see `t:qmux:options/0`).
+`Tcp` is the TCP socket under the TLS, whose stats the calls read. The
+caller must be the socket's controlling process; the session takes it
+over.
 """.
--spec start_qmux(ssl:sslsocket(), trevrpc_tcp_listener:peer(), map(), trevrpc_server:config()) ->
+-spec start_qmux(
+    ssl:sslsocket(), trevrpc_tcp_listener:peer(), inet:socket(), map(), trevrpc_server:config()
+) ->
     {ok, pid()} | {error, term()}.
-start_qmux(Socket, Peer, Opts, Config) ->
-    case gen_server:start(?MODULE, {undefined, Config, Peer}, []) of
+start_qmux(Socket, Peer, Tcp, Opts, Config) ->
+    case gen_server:start(?MODULE, {undefined, Config, Peer, Tcp}, []) of
         {ok, Pid} ->
             case ssl:controlling_process(Socket, Pid) of
                 ok ->
@@ -206,13 +213,16 @@ start_qmux(Socket, Peer, Opts, Config) ->
 -doc """
 Starts the owner of an HTTP/2 or HTTP/1.1 connection over the TLS
 connection `Socket` from the client `Peer`, whose handshake completed.
-The caller must be the socket's controlling process; the HTTP connection
+`Tcp` is the TCP socket under the TLS, whose stats the calls read. The
+caller must be the socket's controlling process; the HTTP connection
 takes it over.
 """.
--spec start_http(h2 | h1, ssl:sslsocket(), trevrpc_tcp_listener:peer(), trevrpc_server:config()) ->
+-spec start_http(
+    h2 | h1, ssl:sslsocket(), trevrpc_tcp_listener:peer(), inet:socket(), trevrpc_server:config()
+) ->
     {ok, pid()} | {error, term()}.
-start_http(Kind, Socket, Peer, Config) ->
-    case gen_server:start(?MODULE, {undefined, Config, Peer}, []) of
+start_http(Kind, Socket, Peer, Tcp, Config) ->
+    case gen_server:start(?MODULE, {undefined, Config, Peer, Tcp}, []) of
         {ok, Pid} ->
             ServerName =
                 case ssl:connection_information(Socket, [sni_hostname]) of
@@ -375,12 +385,13 @@ connection_metadata({_Pid, Table}, Id) ->
     | {
         trevrpc_transport:t() | undefined,
         trevrpc_server:config(),
-        {inet:ip_address(), inet:port_number()} | undefined | unknown
+        {inet:ip_address(), inet:port_number()} | undefined | unknown,
+        inet:socket() | undefined
     }
 ) -> {ok, #state{}}.
 init({Transport, Config}) ->
-    init({Transport, Config, undefined});
-init({Transport, Config, Peer}) ->
+    init({Transport, Config, undefined, undefined});
+init({Transport, Config, Peer, Tcp}) ->
     %% Call processes are linked, so they die with this process however it
     %% exits; their own exits arrive as messages, and as the monitors' DOWN.
     process_flag(trap_exit, true),
@@ -390,7 +401,7 @@ init({Transport, Config, Peer}) ->
     %% Exits with the server.
     monitor(process, maps:get(server, Config)),
     Flows = trevrpc_datagram_flows:new(server, 2 * maps:get(max_streams_per_connection, Config)),
-    {ok, #state{transport = Transport, config = Config, flows = Flows, peer = Peer}}.
+    {ok, #state{transport = Transport, config = Config, flows = Flows, peer = Peer, tcp = Tcp}}.
 
 -spec handle_call(term(), gen_server:from(), #state{}) -> {reply, term(), #state{}}.
 handle_call({h3, H3, Quic, ServerName}, _From, #state{transport = {quic, Quic}} = State) ->
@@ -717,6 +728,7 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
         connection_metadata => State#state.metadata_sets,
         peer => Peer,
         transport_name => transport_name(State),
+        stats => stats_source(State),
         started => Started
     }),
     Entry = #entry{ref = Ref, pid = Pid, monitor = Monitor, started = Started},
@@ -725,6 +737,15 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
         monitors = (State#state.monitors)#{Monitor => Id},
         active = Active + 1
     }.
+
+%% Where the calls of the connection read its stats: the TCP socket of a
+%% connection from the TCP listener, or the QUIC connection under native
+%% QUIC, HTTP/3 and a WebTransport session.
+stats_source(#state{tcp = Socket}) when Socket =/= undefined -> {tcp, Socket};
+stats_source(#state{transport = {quic, Conn}}) -> {quic, Conn};
+stats_source(#state{transport = {h3, _H3, Conn}}) -> {quic, Conn};
+stats_source(#state{transport = {wt, _Session, Conn, _}}) -> {quic, Conn};
+stats_source(#state{}) -> undefined.
 
 %% What the calls of the connection report as their transport.
 transport_name(#state{websocket = true}) -> websocket;
@@ -1018,7 +1039,7 @@ accept_session(Id, Headers, #{session := SessionOpts}, State0) ->
     #state{transport = {h3, H3, Quic}, config = Config, sessions = Sessions} = State0,
     #{max_frame_size := MaxFrame, max_streams_per_connection := MaxStreams} = Config,
     {Peer, State} = peer(State0),
-    {ok, Conn} = gen_server:start(?MODULE, {undefined, Config, Peer}, []),
+    {ok, Conn} = gen_server:start(?MODULE, {undefined, Config, Peer, undefined}, []),
     Monitor = monitor(process, Conn),
     Opts = SessionOpts#{
         transport => h3,

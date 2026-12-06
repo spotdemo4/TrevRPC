@@ -107,7 +107,7 @@ listener_and_channel_sockets_test() ->
                     %% and ssl:getopts fails with einval on a socket whose
                     %% peer closed it, so the connection stays open until
                     %% the test has read the client's option.
-                    qmux => fun(Socket, _Peer) ->
+                    qmux => fun(Socket, _Peer, _Tcp) ->
                         Self ! {accepted, self(), ssl_user_timeout_of(Socket)},
                         receive
                             done -> ok

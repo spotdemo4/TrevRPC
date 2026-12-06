@@ -81,11 +81,48 @@ fn say_hello(
   sleep(request.delay)
   case request.fail {
     Some(message) -> Error(status.new(status.InvalidArgument, message))
+    None if request.name == "stats" ->
+      Ok(HelloReply(message: known_stats(call), index: 0))
     None -> {
       echo_metadata(call)
       Ok(HelloReply(message: "hello " <> request.name, index: 0))
     }
   }
+}
+
+/// The transport and the names of the connection stats the call knows.
+fn known_stats(call: Call) -> String {
+  let handler.ConnectionStats(
+    transport:,
+    smoothed_rtt:,
+    min_rtt:,
+    latest_rtt:,
+    rtt_variation:,
+    congestion_window:,
+    bytes_sent:,
+    packets_sent:,
+    bytes_lost:,
+    packets_lost:,
+  ) = handler.connection_stats(call)
+  [
+    #("smoothed_rtt", smoothed_rtt),
+    #("min_rtt", min_rtt),
+    #("latest_rtt", latest_rtt),
+    #("rtt_variation", rtt_variation),
+    #("congestion_window", congestion_window),
+    #("bytes_sent", bytes_sent),
+    #("packets_sent", packets_sent),
+    #("bytes_lost", bytes_lost),
+    #("packets_lost", packets_lost),
+  ]
+  |> list.filter_map(fn(field) {
+    case field {
+      #(name, Some(_)) -> Ok(name)
+      #(_, None) -> Error(Nil)
+    }
+  })
+  |> list.prepend(transport.name(transport))
+  |> string.join(" ")
 }
 
 /// Replies with the priority the request carries, after changing its
@@ -510,6 +547,28 @@ pub fn priority_test() {
   message(schema.Method(..method, priority: None), client.options())
   |> should.equal("none")
 }
+
+/// Handlers read the stats of their connection: erlang_quic's RTTs,
+/// congestion window and packets over QUIC, and TCP_INFO over QMux, where
+/// the platform has it.
+pub fn connection_stats_test() {
+  use transport, ch <- both()
+  let assert Ok(client.Reply(message: HelloReply(message:, ..), ..)) =
+    greeter_trevrpc.say_hello(ch, hello("stats"), client.options())
+  message
+  |> should.equal(case transport, has_tcp_info() {
+    channel.Quic, _ ->
+      "quic smoothed_rtt min_rtt latest_rtt rtt_variation congestion_window packets_sent"
+    _, True ->
+      "qmux smoothed_rtt min_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
+    _, False -> "qmux"
+  })
+}
+
+/// Whether the platform reports the stats of TCP connections, which only
+/// Linux does.
+@external(erlang, "trevrpc_test_ffi", "has_tcp_info")
+fn has_tcp_info() -> Bool
 
 pub fn headers_test() {
   use _, ch <- both()

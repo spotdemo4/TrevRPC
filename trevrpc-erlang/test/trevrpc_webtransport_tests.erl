@@ -16,6 +16,7 @@
 -define(SLEEP, <<"/test.Echo/Sleep">>).
 -define(PEER, <<"/test.Echo/Peer">>).
 -define(TRANSPORT, <<"/test.Echo/Transport">>).
+-define(STATS, <<"/test.Echo/Stats">>).
 -define(PRIORITY, <<"/test.Echo/Priority">>).
 -define(STREAMS, <<"/test.Echo/Streams">>).
 %% The name a test registers under to hear from the server's interceptor.
@@ -47,6 +48,7 @@ webtransport_test_() ->
                 {"a call far behind on reading while it writes fails", fun overflow_test/1},
                 {"a call knows the client's address", fun peer_test/1},
                 {"a call knows its transport", fun transport_test/1},
+                {"a call reads its connection's stats", fun stats_test/1},
                 {"a call's priority applies to its stream", fun priority_test/1},
                 {"a stop waits for the client to read the status", fun stop_test/1},
                 {"a stop comes after a mebibyte the status left unread", fun stop_limit_test/1},
@@ -95,6 +97,7 @@ setup() ->
                     {ok, atom_to_binary(trevrpc_call:transport(Call))}
                 end
             },
+            ?STATS => (trevrpc_test_stats:route())#{kind => kind(?STATS)},
             ?PRIORITY => #{
                 kind => kind(?PRIORITY),
                 priority => #{urgency => 5},
@@ -131,6 +134,7 @@ kind(?STREAMS) -> client_streaming;
 kind(?SLEEP) -> unary;
 kind(?PEER) -> unary;
 kind(?TRANSPORT) -> unary;
+kind(?STATS) -> unary;
 kind(?PRIORITY) -> unary.
 
 %% Tells the test registered as ?HOOKS, if any, how each call ended.
@@ -422,6 +426,12 @@ peer_test(#{port := Port}) ->
     Session = connect(Port, #{compat_mode => legacy_browser_compat}),
     {ok, [Peer]} = call(Session, ?PEER, [<<>>]),
     ?assertMatch({{127, 0, 0, 1}, _}, binary_to_term(Peer)),
+    close(Session).
+
+stats_test(#{port := Port}) ->
+    Session = connect(Port, #{compat_mode => legacy_browser_compat}),
+    {ok, [Response]} = call(Session, ?STATS, [<<>>]),
+    trevrpc_test_stats:check(trevrpc_test_stats:decode(Response), webtransport),
     close(Session).
 
 transport_test(#{port := Port}) ->

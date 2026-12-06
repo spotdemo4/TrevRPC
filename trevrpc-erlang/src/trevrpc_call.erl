@@ -35,6 +35,7 @@ echo(Call) ->
     context/1,
     peer/1,
     transport/1,
+    connection_stats/1,
     request_priority/1,
     set_priority/2,
     supersede/1,
@@ -106,6 +107,24 @@ fallbacks, so a handler can tell a client that fell back from UDP.
 """.
 -spec transport(call()) -> trevrpc:transport().
 transport(#call{transport = Transport}) -> Transport.
+
+-doc """
+A snapshot of the stats of the connection the call runs on, read now:
+its round-trip time, congestion window, and what the server sent and
+lost, as a map whose RTTs are in microseconds and which lacks the fields
+the transport does not know (see `t:trevrpc_connection_stats:stats/0`
+for what each transport reports). Any process may call it.
+
+Over TCP a read is one getsockopt. Over QUIC it is two synchronous calls
+to the connection's process, which also handles every packet of the
+connection and every call on it, without a timeout, so a read waits
+while that process is busy, and its RTTs and its packet count come from
+two moments. Read the stats of a QUIC call on a timer, such as every
+100 ms or every second, rather than for every message.
+""".
+-spec connection_stats(call()) -> trevrpc_connection_stats:stats().
+connection_stats(#call{stats = Source, transport = Transport}) ->
+    trevrpc_connection_stats:read(Source, Transport).
 
 -doc "The priority the client gave the call (see `m:trevrpc_priority`), or `undefined` when its request carries none.".
 -spec request_priority(call()) -> trevrpc_priority:priority() | undefined.

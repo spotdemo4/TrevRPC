@@ -29,6 +29,8 @@
     peer :: {inet:ip_address(), inet:port_number()} | undefined,
     %% What the call travelled over.
     transport :: trevrpc:transport(),
+    %% Where the stats of the call's connection come from.
+    stats :: trevrpc_connection_stats:source(),
     %% The priority the request carries, if any.
     priority :: trevrpc_priority:priority() | undefined
 }).

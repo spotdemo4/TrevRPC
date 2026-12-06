@@ -18,7 +18,7 @@ stop_waits_for_the_socket_test() ->
     {ok, Listener} = trevrpc_tcp_listener:start_link(
         #{ip => ?IP, port => 0, handshake_timeout => 1000, max_handshakes => 1},
         trevrpc_test_tls:credentials(),
-        #{qmux => fun(_Socket, _Peer) -> ok end}
+        #{qmux => fun(_Socket, _Peer, _Tcp) -> ok end}
     ),
     {ok, Port} = trevrpc_tcp_listener:port(Listener),
     true = erlang:suspend_process(Listener),
@@ -58,7 +58,7 @@ missing_proxy_header_test() ->
             trusted_proxies => Trusted
         },
         trevrpc_test_tls:credentials(),
-        #{qmux => fun(_Socket, Peer) -> Self ! {served, Peer} end}
+        #{qmux => fun(_Socket, Peer, _Tcp) -> Self ! {served, Peer} end}
     ),
     {ok, Port} = trevrpc_tcp_listener:port(Listener),
     Primary = logger:get_primary_config(),

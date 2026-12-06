@@ -40,14 +40,16 @@
 %% connection, as its controlling process, once its handshake completed,
 %% `h2`, when present, that of each HTTP/2 connection, and `http1`, when
 %% present, that of each HTTP/1.1 connection, each with the connection's
-%% peer. They run in the handshake's process.
+%% peer and the TCP socket under its TLS, for reading the connection's
+%% stats (see trevrpc_connection_stats). They run in the handshake's
+%% process.
 -type accept() :: #{
     qmux := serve(),
     h2 => serve(),
     http1 => serve()
 }.
 
--type serve() :: fun((ssl:sslsocket(), peer()) -> ok | {error, term()}).
+-type serve() :: fun((ssl:sslsocket(), peer(), inet:socket()) -> ok | {error, term()}).
 
 %% The client: the TCP peer, or the client its PROXY header named.
 -type peer() :: {inet:ip_address(), inet:port_number()} | unknown.
@@ -260,7 +262,7 @@ serve(Socket, Peer, #{accept := Accept} = Handshake, Timeout) ->
                     %% the handshake.
                     ssl:close(Tls);
                 #{Protocol := Serve} ->
-                    case Serve(Tls, Peer) of
+                    case Serve(Tls, Peer, Socket) of
                         ok ->
                             ok;
                         {error, Reason} ->

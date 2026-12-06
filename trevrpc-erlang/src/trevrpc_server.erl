@@ -940,8 +940,8 @@ listen_tcp(
     %% Each serves a connection whose TLS handshake completed, which counts
     %% against the server's connections from then on.
     Serve = fun(Start) ->
-        fun(Socket, Peer) ->
-            case admit(fun() -> Start(Socket, Peer) end, Config, Counters, MaxConnections) of
+        fun(Socket, Peer, Tcp) ->
+            case admit(fun() -> Start(Socket, Peer, Tcp) end, Config, Counters, MaxConnections) of
                 {ok, _Pid} -> ok;
                 {error, _} = Error -> Error
             end
@@ -953,21 +953,21 @@ listen_tcp(
     Accept = maps:from_list(
         [
             {qmux,
-                Serve(fun(Socket, Peer) ->
-                    trevrpc_server_conn:start_qmux(Socket, Peer, #{}, Config)
+                Serve(fun(Socket, Peer, Tcp) ->
+                    trevrpc_server_conn:start_qmux(Socket, Peer, Tcp, #{}, Config)
                 end)}
         ] ++
             [
                 {h2,
-                    Serve(fun(Socket, Peer) ->
-                        trevrpc_server_conn:start_http(h2, Socket, Peer, Config)
+                    Serve(fun(Socket, Peer, Tcp) ->
+                        trevrpc_server_conn:start_http(h2, Socket, Peer, Tcp, Config)
                     end)}
              || Mapping =/= undefined orelse Fallback =/= undefined
             ] ++
             [
                 {http1,
-                    Serve(fun(Socket, Peer) ->
-                        trevrpc_server_conn:start_http(h1, Socket, Peer, Config)
+                    Serve(fun(Socket, Peer, Tcp) ->
+                        trevrpc_server_conn:start_http(h1, Socket, Peer, Tcp, Config)
                     end)}
              || Browsers =/= undefined orelse Fallback =/= undefined
             ]

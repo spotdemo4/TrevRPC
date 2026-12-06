@@ -8,6 +8,7 @@
 -define(UNARY, <<"/test.Echo/Unary">>).
 -define(PEER, <<"/test.Echo/Peer">>).
 -define(TRANSPORT, <<"/test.Echo/Transport">>).
+-define(STATS, <<"/test.Echo/Stats">>).
 -define(MAX_RECORD, 65536).
 
 %%% Fixture
@@ -79,7 +80,9 @@ start_server(#{cert := Cert, key := Key}, Opts) ->
                         handler => fun(_Request, Call) ->
                             {ok, term_to_binary(trevrpc_call:peer(Call))}
                         end
-                    }
+                    },
+                    %% Answers with the stats of its connection.
+                    ?STATS => trevrpc_test_stats:route()
                 }
             },
             Opts
@@ -170,6 +173,23 @@ session_test(#{port := Port}) ->
          || {message, M} <- response(Session, Naming, trevrpc_frame:reader(1 bsl 22), [])
         ]
     ),
+    %% They read the stats of the TCP connection under the WebSocket.
+    {ok, Measuring} = qmux:open_stream(Session),
+    ok = qmux:send_data(
+        Session,
+        Queue,
+        Measuring,
+        [
+            trevrpc_frame:encode(request, trevrpc_wire:encode_request(#{method => ?STATS})),
+            trevrpc_frame:encode(message, <<>>)
+        ],
+        true
+    ),
+    [Stats] = [
+        M
+     || {message, M} <- response(Session, Measuring, trevrpc_frame:reader(1 bsl 22), [])
+    ],
+    trevrpc_test_stats:check(trevrpc_test_stats:decode(Stats), websocket),
     qmux:close(Session, 0).
 
 %% The frames of a stream's response, up to its FIN.

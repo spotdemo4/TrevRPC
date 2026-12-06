@@ -16,6 +16,7 @@
 -define(BIDI, <<"/test.Hooks/Bidi">>).
 -define(CONTEXT, <<"/test.Hooks/Context">>).
 -define(TRANSPORT, <<"/test.Hooks/Transport">>).
+-define(STATS, <<"/test.Hooks/Stats">>).
 -define(UNKNOWN, <<"/test.Hooks/Unknown">>).
 -define(CRASH, <<"/test.Hooks/Crash">>).
 -define(BIG, <<"/test.Hooks/Big">>).
@@ -115,7 +116,9 @@ routes() ->
             handler => fun(_Request, Call) ->
                 {ok, term_to_binary({trevrpc_call:context(Call), trevrpc_call:peer(Call)})}
             end
-        }
+        },
+        %% Answers with the stats of its connection.
+        ?STATS => trevrpc_test_stats:route()
     }.
 
 hold(Call) ->
@@ -242,6 +245,8 @@ hooks_test_() ->
             {"authorizer sees the call over QMux", fun() -> authorizer_info(tcp) end},
             {"handler knows its transport over QUIC", fun() -> handler_transport(quic) end},
             {"handler knows its transport over QMux", fun() -> handler_transport(tcp) end},
+            {"handler reads its connection's stats over QUIC", fun() -> connection_stats(quic) end},
+            {"handler reads its connection's stats over QMux", fun() -> connection_stats(tcp) end},
             {"authorizer runs on an admitted call", fun admitted_first/0},
             {"hook failures do not log the call's metadata", fun hook_logs/0},
             {"authorizer and interceptors pass a context on", fun context/0},
@@ -336,6 +341,24 @@ handler_transport(Transport) ->
         ?assertEqual(
             {ok, atom_to_binary(expected_transport(Transport))}, unary(Channel, ?TRANSPORT)
         )
+    end).
+
+%% Two calls read the stats of their connection, which grow with what the
+%% server sent in between: the first call's response.
+connection_stats(Transport) ->
+    with_server(Transport, #{}, fun(#{channel := Channel}) ->
+        Read = fun() ->
+            {ok, Response} = unary(Channel, ?STATS),
+            trevrpc_test_stats:check(
+                trevrpc_test_stats:decode(Response), expected_transport(Transport)
+            )
+        end,
+        First = Read(),
+        Second = Read(),
+        _ = [
+            ?assert(maps:get(Key, Second) > maps:get(Key, First))
+         || Key <- [packets_sent, bytes_sent], is_map_key(Key, First)
+        ]
     end).
 
 context() ->
