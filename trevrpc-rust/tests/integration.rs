@@ -11,6 +11,7 @@ mod acme;
 mod call_termination;
 mod channel;
 mod compression;
+mod connection_stats;
 mod datagrams;
 mod message_streams;
 mod priority;

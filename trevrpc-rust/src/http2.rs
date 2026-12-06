@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::connection_stats::StatsSource;
 use crate::fallback::{
     FallbackBody, ResponseBody, ResponseSink, advertise_http3, multiplexed_head, write_body,
 };
@@ -26,13 +27,14 @@ use crate::server::Server;
 use crate::server_transport::{Permit, try_acquire_permit};
 use crate::{Error, Result, Status, TransportKind};
 
-/// Serves one HTTP/2 connection from the client at `remote_addr` until it closes or the server
-/// shuts down.
+/// Serves one HTTP/2 connection from the client at `remote_addr`, whose stats come from `stats`,
+/// until it closes or the server shuts down.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_connection<T>(
     server: Server,
     io: T,
     remote_addr: SocketAddr,
+    stats: StatsSource,
     host_check: HostCheck,
     alt_svc: Option<HeaderValue>,
     handshake_timeout: Duration,
@@ -96,6 +98,7 @@ pub async fn handle_connection<T>(
                     request_limit,
                     stream_permit,
                     remote_addr,
+                    stats.clone(),
                     request,
                     respond,
                     alt_svc,
@@ -133,6 +136,7 @@ async fn handle_request(
     request_limit: Option<Arc<Semaphore>>,
     mut stream_permit: Permit,
     remote_addr: SocketAddr,
+    stats: StatsSource,
     request: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
     alt_svc: Option<HeaderValue>,
@@ -179,6 +183,7 @@ async fn handle_request(
             body,
             closed,
             remote_addr,
+            stats,
         },
         shutdown,
     )
@@ -260,6 +265,7 @@ struct H2Source {
     body: h2::RecvStream,
     closed: watch::Receiver<bool>,
     remote_addr: SocketAddr,
+    stats: StatsSource,
 }
 
 impl BodySource for H2Source {
@@ -301,5 +307,9 @@ impl BodySource for H2Source {
 
     fn transport(&self) -> TransportKind {
         TransportKind::Http2
+    }
+
+    fn connection_stats(&self) -> Option<StatsSource> {
+        Some(self.stats.clone())
     }
 }

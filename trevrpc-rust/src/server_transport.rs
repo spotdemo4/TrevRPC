@@ -11,6 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use crate::call_completion::CallCompletion;
 use crate::compression::{self, Accept, MessageEncoder, ServerCall, ServerStream};
 use crate::connection_metadata::ConnectionMetadataStore;
+use crate::connection_stats::StatsSource;
 use crate::datagram::{Demux, FlowSender, MergedRequests, MessageCount, ServerFlow};
 use crate::framed::{self, FrameRead, MESSAGE_FRAME_BATCH, RequestFrame, ResponseCodec};
 use crate::message_flow::{Sent, StreamSender};
@@ -105,6 +106,9 @@ pub struct IncomingRequest {
     pub(crate) remote_addr: Option<SocketAddr>,
     /// The transport the request arrived over, which the transport sets with the address.
     pub(crate) transport: Option<TransportKind>,
+    /// Where the stats of the request's connection come from, which the transport sets with the
+    /// address.
+    pub(crate) stats: Option<StatsSource>,
 }
 
 /// Merges the connection metadata the REQUEST offers or refers to into its metadata, and stores
@@ -248,6 +252,7 @@ where
         connection_metadata: 0,
         remote_addr: None,
         transport: None,
+        stats: None,
     })
 }
 
@@ -289,6 +294,7 @@ where
         connection_metadata,
         remote_addr,
         transport,
+        stats,
     } = incoming;
     async move {
         let cancellation = CancellationToken::new();
@@ -366,6 +372,7 @@ where
                 connection_metadata,
                 remote_addr,
                 transport,
+                stats,
             };
             // Boxed, so that the futures of unary calls do not hold room for a streaming call's.
             Box::pin(handle_streaming_rpc(
@@ -388,6 +395,7 @@ where
             plain_compressed: budget.accept.plain_count(),
             remote_addr,
             transport,
+            stats,
             priority: priority.clone(),
             ..CallInfo::default()
         };
@@ -465,6 +473,7 @@ pub async fn reject_stream<W, R>(
         connection_metadata: _,
         remote_addr: _,
         transport,
+        stats: _,
     } = incoming;
     let status = Status::unavailable("too many concurrent streams on connection");
     server.record_rejected_request(&request, body.len(), transport, &status);
@@ -860,6 +869,7 @@ async fn handle_streaming_rpc<W, R>(
         connection_metadata: _,
         remote_addr,
         transport,
+        stats,
     } = incoming;
     let completion = server.start_call(&request, body.len(), &cancellation, true, transport);
     let priority = response_priority(&server, &request, &send);
@@ -949,6 +959,7 @@ async fn handle_streaming_rpc<W, R>(
                 plain_compressed,
                 remote_addr,
                 transport,
+                stats,
                 priority,
                 supersede,
             },

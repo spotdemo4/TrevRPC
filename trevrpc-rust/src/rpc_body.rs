@@ -9,6 +9,7 @@ use bytes::{Buf, BufMut as _, Bytes};
 use tokio::sync::{Semaphore, watch};
 
 use crate::connection_metadata::ConnectionMetadataStore;
+use crate::connection_stats::StatsSource;
 use crate::datagram::Demux;
 use crate::framed::{self, FrameRead, FrameWrite, ResponseCodec};
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
@@ -75,6 +76,10 @@ pub trait BodySource: Send + 'static {
     /// The transport the request arrived over; see
     /// [`crate::server::RequestContext::transport`].
     fn transport(&self) -> TransportKind;
+
+    /// Where the stats of the request's connection come from (see
+    /// [`crate::server::RequestContext::connection_stats`]), or `None` when it has none.
+    fn connection_stats(&self) -> Option<StatsSource>;
 }
 
 /// Adapts a body's send half to the server's response writer.
@@ -185,6 +190,7 @@ where
 {
     let remote_addr = source.remote_addr();
     let transport = source.transport();
+    let stats = source.connection_stats();
     let writer = BodyWriter {
         sink,
         max_frame_size: server.max_frame_size(),
@@ -199,6 +205,7 @@ where
         .and_then(|mut incoming| {
             incoming.remote_addr = Some(remote_addr);
             incoming.transport = Some(transport);
+            incoming.stats = stats;
             resolve_connection_metadata(connection_metadata, &mut incoming)?;
             open_flow(server, demux, &mut incoming)?;
             Ok(incoming)

@@ -16,18 +16,22 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
+use crate::connection_stats::StatsSource;
 use crate::fallback::{FallbackBody, ResponseBody, advertise_http3, empty_response};
 use crate::misdirected::HostCheck;
 use crate::server::Server;
 use crate::websocket;
 
-/// Serves one HTTP/1.1 connection from the client at `remote_addr` until it closes or the server
-/// shuts down. A WebSocket upgrade ends the HTTP/1.1 exchange, and its `QMux` session then runs
-/// here, so that it keeps holding the connection's permit.
+/// Serves one HTTP/1.1 connection from the client at `remote_addr`, whose stats come from
+/// `stats`, until it closes or the server shuts down. A WebSocket upgrade ends the HTTP/1.1
+/// exchange, and its `QMux` session then runs here, so that it keeps holding the connection's
+/// permit.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_connection<T>(
     server: Server,
     io: T,
     remote_addr: SocketAddr,
+    stats: StatsSource,
     host_check: HostCheck,
     alt_svc: Option<HeaderValue>,
     request_limit: Option<Arc<Semaphore>>,
@@ -87,7 +91,8 @@ pub async fn handle_connection<T>(
         }
     }
     if let Ok(upgrade) = pending_upgrade.try_recv() {
-        websocket::serve_session(server, upgrade, remote_addr, request_limit, shutdown).await;
+        websocket::serve_session(server, upgrade, remote_addr, stats, request_limit, shutdown)
+            .await;
     }
 }
 

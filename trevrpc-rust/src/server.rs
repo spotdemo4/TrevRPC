@@ -18,6 +18,7 @@ use crate::compression::{
     self, Accept, CompressMessages, CompressStream, Compression, CompressionConfig,
     DEFAULT_SERVER_MEMORY, Inflater, ServerStream, StreamBudget,
 };
+use crate::connection_stats::StatsSource;
 use crate::datagram::{Announced, MessageCount};
 use crate::fallback::HttpFallback;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
@@ -36,6 +37,7 @@ use crate::{
 
 pub use crate::TransportKind;
 pub use crate::bearer::bearer_token;
+pub use crate::connection_stats::ConnectionStats;
 #[cfg(feature = "dev-certificate")]
 pub use crate::dev_certificate::DevelopmentCertificate;
 pub use crate::rate_limit::{
@@ -248,6 +250,8 @@ pub(crate) struct CallInfo {
     pub(crate) remote_addr: Option<SocketAddr>,
     /// The transport the call arrived over, `None` for a call that did not arrive over one.
     pub(crate) transport: Option<TransportKind>,
+    /// Where the stats of the call's connection come from, `None` without a connection or stats.
+    pub(crate) stats: Option<StatsSource>,
     /// The priority of the call's response stream, `None` where the transport has no stream
     /// priorities.
     pub(crate) priority: Option<ResponsePriority>,
@@ -374,6 +378,8 @@ pub struct RequestContext {
     plain_compressed: MessageCount,
     remote_addr: Option<SocketAddr>,
     transport: Option<TransportKind>,
+    /// Where the stats of the call's connection come from.
+    stats: Option<StatsSource>,
     /// The priority the request carries.
     request_priority: Option<Priority>,
     /// The priority of the response stream, `None` where the transport has no stream priorities.
@@ -434,6 +440,7 @@ impl RequestContext {
             plain_compressed: info.plain_compressed,
             remote_addr: info.remote_addr,
             transport: info.transport,
+            stats: info.stats,
             request_priority,
             response_priority: info.priority,
             supersede: info.supersede,
@@ -631,6 +638,25 @@ impl RequestContext {
     #[must_use]
     pub const fn transport(&self) -> Option<TransportKind> {
         self.transport
+    }
+
+    /// Returns a snapshot of the stats of the connection the call runs on, read when it is
+    /// called: its round-trip time, congestion window, and bytes and packets sent and lost (see
+    /// [`ConnectionStats`] for what each transport reports). It reads a few counters, or makes
+    /// one `getsockopt` call over TCP, so it is cheap enough to call for every message.
+    ///
+    /// A call that did not arrive over a connection, or a context from [`RequestContext::new`],
+    /// reports only its [`RequestContext::transport`].
+    #[must_use]
+    pub fn connection_stats(&self) -> ConnectionStats {
+        let mut stats = ConnectionStats {
+            transport: self.transport,
+            ..ConnectionStats::default()
+        };
+        if let Some(source) = &self.stats {
+            source.read(&mut stats);
+        }
+        stats
     }
 
     /// Returns the priority the client gave the call, or `None` when its request carries none.

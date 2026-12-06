@@ -6,6 +6,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 
+use crate::connection_stats::StatsSource;
 use crate::datagram::DatagramTransport;
 use crate::framed::{FrameRead, FrameWrite};
 use crate::message_flow::StreamLink;
@@ -45,6 +46,10 @@ pub trait MuxConnection: Clone + Send + Sync + 'static {
     /// The transport the connection's calls travel over, which
     /// [`crate::server::RequestContext::transport`] reports.
     fn transport(&self) -> TransportKind;
+
+    /// Where the connection's stats come from (see
+    /// [`crate::server::RequestContext::connection_stats`]), or `None` when it has none.
+    fn connection_stats(&self) -> Option<StatsSource>;
 
     /// The connection's datagrams, or `None` when the transport has none (`QMux` does not).
     ///

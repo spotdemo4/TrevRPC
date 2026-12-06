@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
 
+use crate::connection_stats::StatsSource;
 use crate::datagram::NoDatagrams;
 use crate::framed::{ChunkSource, Chunked, FrameWrite};
 use crate::mux::{MuxConnection, MuxRecvStream, MuxSendStream};
@@ -73,20 +74,25 @@ pub struct QmuxConnection {
     remote_addr: Option<SocketAddr>,
     /// What carries the session: [`TransportKind::Qmux`] or [`TransportKind::WebSocket`].
     transport: TransportKind,
+    /// Where the stats of the TCP connection under the session come from, on the server side.
+    stats: Option<StatsSource>,
 }
 
 impl QmuxConnection {
-    /// Wraps `session`, whose client is at `remote_addr` when it is known and which runs over
-    /// `transport`: [`TransportKind::Qmux`] (TLS) or [`TransportKind::WebSocket`].
+    /// Wraps `session`, whose client is at `remote_addr` when it is known, which runs over
+    /// `transport`: [`TransportKind::Qmux`] (TLS) or [`TransportKind::WebSocket`], and whose TCP
+    /// connection's stats come from `stats` when they are known.
     pub fn new(
         session: qmux::Session,
         remote_addr: Option<SocketAddr>,
         transport: TransportKind,
+        stats: Option<StatsSource>,
     ) -> Self {
         Self {
             session: Arc::new(session),
             remote_addr,
             transport,
+            stats,
         }
     }
 }
@@ -130,6 +136,10 @@ impl MuxConnection for QmuxConnection {
 
     fn transport(&self) -> TransportKind {
         self.transport
+    }
+
+    fn connection_stats(&self) -> Option<StatsSource> {
+        self.stats.clone()
     }
 
     fn close_connection(&self, reason: &'static [u8]) {

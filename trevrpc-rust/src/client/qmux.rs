@@ -92,7 +92,7 @@ impl QmuxTransport {
             .await
             .map_err(Error::transport)?;
         Ok(Self(Arc::new(NativeTransport::new(
-            QmuxConnection::new(session, None, TransportKind::Qmux),
+            QmuxConnection::new(session, None, TransportKind::Qmux, None),
             max_frame_size,
         ))))
     }

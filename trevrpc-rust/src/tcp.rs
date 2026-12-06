@@ -16,6 +16,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 
+use crate::connection_stats::StatsStream;
 use crate::misdirected::HostCheck;
 use crate::proxy_protocol::{self, Rewound};
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
@@ -277,8 +278,10 @@ pub(crate) async fn handle_connection(
         } else {
             (peer, BytesMut::new())
         };
+        // Calls read the stats of the socket for as long as it stays open.
+        let (stream, stats) = StatsStream::new(stream);
         match acceptor.accept(Rewound::new(read_ahead, stream)).await {
-            Ok(stream) => Some((stream, remote_addr)),
+            Ok(stream) => Some((stream, remote_addr, stats)),
             Err(error) => {
                 tracing::debug!(%error, %remote_addr, "TLS handshake failed");
                 None
@@ -286,7 +289,7 @@ pub(crate) async fn handle_connection(
         }
     };
     let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake);
-    let (stream, remote_addr) = match unless_shutting_down(&mut shutdown, handshake).await {
+    let (stream, remote_addr, stats) = match unless_shutting_down(&mut shutdown, handshake).await {
         Some(Ok(Some(accepted))) => accepted,
         Some(Ok(None)) => return,
         Some(Err(_)) => {
@@ -314,7 +317,7 @@ pub(crate) async fn handle_connection(
             };
             native::handle_connection(
                 server,
-                QmuxConnection::new(session, Some(remote_addr), TransportKind::Qmux),
+                QmuxConnection::new(session, Some(remote_addr), TransportKind::Qmux, Some(stats)),
                 request_limit,
                 shutdown,
             )
@@ -327,6 +330,7 @@ pub(crate) async fn handle_connection(
                 server,
                 stream,
                 remote_addr,
+                stats,
                 host_check,
                 alt_svc,
                 HANDSHAKE_TIMEOUT,
@@ -341,6 +345,7 @@ pub(crate) async fn handle_connection(
                 server,
                 stream,
                 remote_addr,
+                stats,
                 host_check,
                 alt_svc,
                 request_limit,

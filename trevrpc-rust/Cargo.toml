@@ -287,6 +287,10 @@ webpki-roots = { version = "1", optional = true }
 # frame format.
 zstd-safe = { version = "8.2", default-features = false, features = ["std", "experimental"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# getsockopt(TCP_INFO), for the stats of calls over the TCP fallbacks.
+libc = "0.2.191"
+
 [dev-dependencies]
 divan = "0.1.21"
 # The tests' certificates, on rcgen's ring backend, which the workspace patches with rind.

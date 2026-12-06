@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::connection_stats::StatsSource;
 use crate::datagram::{DatagramTransport, Unsent};
 use crate::framed::Chunked;
 use crate::message_flow::StreamLink;
@@ -74,6 +75,10 @@ impl MuxConnection for quinn::Connection {
         TransportKind::Quic
     }
 
+    fn connection_stats(&self) -> Option<StatsSource> {
+        Some(StatsSource::Quic(self.clone()))
+    }
+
     fn close_connection(&self, reason: &'static [u8]) {
         self.close(0_u32.into(), reason);
     }
@@ -119,6 +124,12 @@ impl ServerConnection {
             None => canonical_addr(self.connection.remote_address()),
         }
     }
+
+    /// Where the stats of the connection come from; see
+    /// [`crate::server::RequestContext::connection_stats`].
+    pub fn stats(&self) -> StatsSource {
+        StatsSource::Quic(self.connection.clone())
+    }
 }
 
 impl Deref for ServerConnection {
@@ -152,6 +163,10 @@ impl MuxConnection for ServerConnection {
 
     fn transport(&self) -> TransportKind {
         TransportKind::Quic
+    }
+
+    fn connection_stats(&self) -> Option<StatsSource> {
+        Some(self.stats())
     }
 
     fn close_connection(&self, reason: &'static [u8]) {

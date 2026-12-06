@@ -13,6 +13,7 @@ use qmux::ws::tungstenite::handshake::derive_accept_key;
 use qmux::ws::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio::sync::{Semaphore, mpsc, watch};
 
+use crate::connection_stats::StatsSource;
 use crate::fallback::{ResponseBody, empty_response};
 use crate::http_admission::{admission_headers, validate_webtransport_admission};
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
@@ -128,11 +129,12 @@ fn admit(
 }
 
 /// Serves the `QMux` session of an upgraded WebSocket connection from the client at
-/// `remote_addr` until it ends.
+/// `remote_addr`, whose stats come from `stats`, until it ends.
 pub async fn serve_session(
     server: Server,
     upgrade: OnUpgrade,
     remote_addr: SocketAddr,
+    stats: StatsSource,
     request_limit: Option<Arc<Semaphore>>,
     shutdown: watch::Receiver<bool>,
 ) {
@@ -155,7 +157,12 @@ pub async fn serve_session(
         .accept();
     native::handle_connection(
         server,
-        QmuxConnection::new(session, Some(remote_addr), TransportKind::WebSocket),
+        QmuxConnection::new(
+            session,
+            Some(remote_addr),
+            TransportKind::WebSocket,
+            Some(stats),
+        ),
         request_limit,
         shutdown,
     )

@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::connection_metadata::ConnectionMetadataStore;
+use crate::connection_stats::StatsSource;
 use crate::datagram::Demux;
 use crate::fallback::{
     FallbackBody, HttpFallback, ResponseBody, ResponseSink, multiplexed_head, write_body,
@@ -674,6 +675,10 @@ impl BodySource for H3Source {
         TransportKind::Http3
     }
 
+    fn connection_stats(&self) -> Option<StatsSource> {
+        Some(self.1.stats())
+    }
+
     async fn transport_event(&mut self) -> Option<RequestTransportEvent> {
         let Self(recv, connection) = self;
         let reset = poll_peer_reset(|context| {
@@ -761,6 +766,10 @@ impl BodySource for WebTransportSource {
 
     fn transport(&self) -> TransportKind {
         TransportKind::WebTransport
+    }
+
+    fn connection_stats(&self) -> Option<StatsSource> {
+        Some(self.1.stats())
     }
 
     async fn transport_event(&mut self) -> Option<RequestTransportEvent> {

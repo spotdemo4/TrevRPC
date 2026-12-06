@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+// The one exception is the getsockopt that reads TCP_INFO in connection_stats.
+#![deny(unsafe_code)]
 #![allow(clippy::missing_errors_doc, clippy::module_name_repetitions)]
 
 //! `TrevRPC`: protobuf RPC over QUIC.
@@ -20,6 +21,7 @@ pub mod codec;
 pub mod compression;
 mod congestion;
 mod connection_metadata;
+mod connection_stats;
 pub mod crypto;
 mod datagram;
 mod delivery;
