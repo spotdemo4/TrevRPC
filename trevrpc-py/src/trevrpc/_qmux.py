@@ -569,6 +569,8 @@ class QMuxSession:
         self._now = loop.time
         """The clock of the idle timeout, which tests replace."""
         self._last_activity = self._now()
+        self._arrival_at: float | None = None
+        """When the latest record was read, once a timed call asked."""
         self._timer: asyncio.TimerHandle | None = None
         self._closed_locally = False
         self._close_frame: bytes | None = None
@@ -647,6 +649,14 @@ class QMuxSession:
         """A snapshot of the stats of the TCP connection under the session's TLS, as this end
         sees them."""
         return tcp_stats(self._writer.get_extra_info("socket"))
+
+    def arrival_time(self) -> float:
+        """When the record being handled was read, which is read from the clock once per record,
+        and only for the calls that time their messages."""
+        at = self._arrival_at
+        if at is None:
+            at = self._arrival_at = self._loop.time()
+        return at
 
     # Datagrams and message streams: QMux has neither, so every message stays on the stream.
 
@@ -900,6 +910,7 @@ class QMuxSession:
                     )
                 data = await reader.readexactly(size)
                 self._last_activity = self._now()
+                self._arrival_at = None
                 self._handle_record(data)
         except QMuxError as error:
             self._fail(error)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ._arrival import Arrival, ArrivalLog
 from ._frames import DEFAULT_MAX_FRAME_SIZE, KNOWN_TYPES, FrameType
 from ._varint import decode_varint, encode_varint
 
@@ -33,6 +34,9 @@ class ReceivedMessageStream:
     """What the stream cost against the call's cumulative limit: each unknown frame's header and
     payload, and a MESSAGE's payload. A ZSTD_MESSAGE is charged nothing, since it is returned
     compressed: whoever decompresses it charges its decompressed size."""
+    arrival: Arrival | None = None
+    """When the message's frame arrived, if the reader recorded arrivals; the stream's type and
+    flow ID are not part of it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,9 +101,16 @@ class MessageStreamReader:
     returned still compressed and is not charged; its decompressor charges the decompressed size.
     A stream that charges
     more than the budget is `OverLimitMessageStream`.
+
+    `arrivals` is the log of the reads that brought the stream's bytes, from its first byte, when
+    the call times its messages: the caller adds each read to it before it feeds the bytes (a
+    log may hold reads that were fed before the reader existed), and the result reports the
+    message frame's arrival.
     """
 
     __slots__ = (
+        "_arrival",
+        "_base",
         "_budget",
         "_buffer",
         "_charged",
@@ -110,14 +121,25 @@ class MessageStreamReader:
         "_pos",
         "_result",
         "_skip",
+        "_start",
         "_want",
+        "arrivals",
     )
 
     def __init__(
-        self, max_frame_size: int = DEFAULT_MAX_FRAME_SIZE, budget: int | None = None
+        self,
+        max_frame_size: int = DEFAULT_MAX_FRAME_SIZE,
+        budget: int | None = None,
+        arrivals: ArrivalLog | None = None,
     ) -> None:
         self._max_frame_size = max_frame_size
         self._budget = budget
+        self.arrivals = arrivals
+        self._base = 0
+        """The stream offset of the first byte of `_buffer`."""
+        self._start = 0
+        """The stream offset of the message frame being read."""
+        self._arrival: Arrival | None = None
         self._head = bytearray()
         """The bytes of the stream type and the flow ID received so far."""
         self._flow: int | None = None
@@ -166,12 +188,14 @@ class MessageStreamReader:
             self._flow = flow
             data = memoryview(self._head)[pos:]
             self._buffer += data
+            self._base = pos
             self._head = bytearray()
         else:
             self._buffer += data
         result = self._scan()
         if result is None and self._pos:
             del self._buffer[: self._pos]
+            self._base += self._pos
             self._pos = 0
         return result
 
@@ -185,7 +209,9 @@ class MessageStreamReader:
             return self._decide(InvalidMessageStream("truncated frame"))
         if self._message is None:
             return self._decide(InvalidMessageStream("no message"))
-        return self._decide(ReceivedMessageStream(self._flow, *self._message, self._charged))
+        return self._decide(
+            ReceivedMessageStream(self._flow, *self._message, self._charged, self._arrival)
+        )
 
     def _scan(self) -> MessageStreamResult | None:
         """Reads the frames in the buffer, charging each as soon as its header is read."""
@@ -203,6 +229,8 @@ class MessageStreamReader:
                     return None
                 end = self._pos + length
                 self._message = (frame_type, bytes(buffer[self._pos : end]))
+                if self.arrivals is not None:
+                    self._arrival = self.arrivals.frame(self._start, self._base + end)
                 self._pos = end
                 self._want = None
             header = decode_varint(buffer, self._pos)
@@ -226,6 +254,7 @@ class MessageStreamReader:
                 # decompresses it charges its decompressed size.
                 cost = length if frame_type == FrameType.MESSAGE else 0
                 self._want = (frame_type, length)
+                self._start = self._base + self._pos
             elif frame_type in KNOWN_TYPES:
                 return self._decide(InvalidMessageStream(f"frame of type {frame_type}"))
             else:

@@ -41,7 +41,7 @@ class FrameReader:
     `ResourceExhausted` before the payload is buffered, whatever the frame's type.
     """
 
-    __slots__ = ("_buffer", "_max_frame_size", "_need", "_pos", "consumed")
+    __slots__ = ("_buffer", "_max_frame_size", "_need", "_pos", "consumed", "frame_size")
 
     def __init__(self, max_frame_size: int = DEFAULT_MAX_FRAME_SIZE) -> None:
         self._buffer = bytearray()
@@ -51,6 +51,9 @@ class FrameReader:
         self._max_frame_size = max_frame_size
         self.consumed = 0
         """Every byte read as part of a frame so far, skipped frames included."""
+        self.frame_size = 0
+        """The size of the frame `next` returned last, header included: it spans the stream
+        offsets `consumed - frame_size` up to `consumed`."""
 
     @property
     def buffered(self) -> int:
@@ -100,6 +103,7 @@ class FrameReader:
             self._pos = end
             self.consumed += end - start
             if frame_type in KNOWN_TYPES:
+                self.frame_size = end - start
                 # One copy: slicing the bytearray itself would copy twice.
                 with memoryview(buffer) as view:
                     return frame_type, view[pos:end].tobytes()

@@ -6,6 +6,7 @@
 
 import gleam/option.{type Option, None}
 import trevrpc/channel.{type Channel}
+import trevrpc/message_timing.{type MessageTiming}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/schema.{type Method, type Priority}
 import trevrpc/status.{type Status}
@@ -32,11 +33,17 @@ pub type Options {
     /// The call's priority against the other calls on its connection, over
     /// the method's default; see `schema.Priority`.
     priority: Option(Priority),
+    /// Whether the call records when each response message arrived, which
+    /// `recv_timed` returns; see `message_timing.MessageTiming`. It applies
+    /// only to server-streaming and bidirectional calls: a unary or
+    /// client-streaming call has no timed receive, and the option has no effect
+    /// on it.
+    message_timing: Bool,
   )
 }
 
-/// No timeout, no metadata, no limits on the responses, and the method's
-/// priority.
+/// No timeout, no metadata, no limits on the responses, the method's
+/// priority, and no message timing.
 pub fn options() -> Options {
   Options(
     timeout: None,
@@ -45,6 +52,7 @@ pub fn options() -> Options {
     max_response_stream_body_size: None,
     stream_idle_timeout: None,
     priority: None,
+    message_timing: False,
   )
 }
 
@@ -118,6 +126,24 @@ pub fn close_send(call: Call(request, response)) -> Result(Nil, Status)
 /// Reads the next response, or the end of the call.
 @external(erlang, "trevrpc_gleam_ffi", "recv")
 pub fn recv(call: Call(request, response)) -> Result(Received(response), Status)
+
+/// Reads the next response, or the end of the call, as `recv` does, with when
+/// the response arrived: `Some` for a message of a call started with
+/// `message_timing: True`, `None` for every other message, and for the end of
+/// the call.
+@external(erlang, "trevrpc_gleam_ffi", "recv_timed")
+pub fn recv_timed(
+  call: Call(request, response),
+) -> Result(#(Received(response), Option(MessageTiming)), Status)
+
+/// Reads the next response, or the end of the call, as `recv_timed` does, but
+/// waits for it at most `within` milliseconds: `Ok(None)` means none arrived
+/// in time, and the call goes on. The call's timeout still ends it.
+@external(erlang, "trevrpc_gleam_ffi", "recv_timed_within")
+pub fn recv_timed_within(
+  call: Call(request, response),
+  within milliseconds: Int,
+) -> Result(Option(#(Received(response), Option(MessageTiming))), Status)
 
 /// Reads the next response, or the end of the call, as `recv` does, but
 /// waits for it at most `within` milliseconds: `Ok(None)` means none arrived

@@ -216,7 +216,7 @@ impl CallCompletion {
     /// without redaction. A status after the first end only has that redaction applied.
     pub(crate) fn frame(&mut self, frame: Result<ResponseFrame>) -> ResponseFrame {
         match frame {
-            Ok(ResponseFrame::Message(body)) => {
+            Ok(ResponseFrame::Message(body) | ResponseFrame::TimedMessage(body, _)) => {
                 self.response_body_len = self.response_body_len.saturating_add(body.len());
                 ResponseFrame::Message(body)
             }

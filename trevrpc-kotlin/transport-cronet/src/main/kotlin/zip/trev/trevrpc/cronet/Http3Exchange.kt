@@ -220,6 +220,10 @@ internal class Http3RpcTransport(
         firstMessage: ByteArray?,
         endOfStream: Boolean,
     ): Http3Exchange {
+        // Cronet hands a read over from its network thread, and the executor stamps it then, which is
+        // when the read completed; without stamps the read is timed when its callback runs, after any
+        // wait for the executor. A call that times its messages turns the stamps on for the channel.
+        if (request.timeMessages) callbackDrain.timeCallbacks()
         val lease = exchanges.admit()
         val exchange =
             Http3Exchange(
@@ -336,6 +340,13 @@ internal class Http3Exchange(
     private val readChunks = Channel<ReadChunk>(Channel.UNLIMITED)
 
     /**
+     * Whether the call times its response messages ([RpcRequest.timeMessages]). Set by [start], before
+     * the response is read.
+     */
+    @Volatile
+    private var timeMessages = false
+
+    /**
      * The direct buffer every response read fills, allocated on the first read. [onRead] copies the
      * bytes out before the next read is issued, and [readAhead] lets one party issue each read, with
      * its lock ordering one issuer's use of the buffer before the next one's. Volatile for [onRead],
@@ -366,6 +377,7 @@ internal class Http3Exchange(
         firstMessage: ByteArray?,
         endOfStream: Boolean,
     ) {
+        timeMessages = request.timeMessages
         val opened =
             try {
                 providerInvocations.invoke { factory.open(this, request.priority) }
@@ -489,7 +501,7 @@ internal class Http3Exchange(
         }
         if (endOfStream) responseEndReceived.set(true)
         // Fails only once the call settled, which closed the channel.
-        readChunks.trySend(ReadChunk(bytes, endOfStream))
+        readChunks.trySend(ReadChunk(bytes, endOfStream, completedAt))
         if (next == ResponseReadAhead.AfterRead.READ) requestRead()
     }
 
@@ -518,7 +530,7 @@ internal class Http3Exchange(
                     failIfOpen(protocolException("Cronet stream succeeded before response headers"))
                 } else if (!responseEndReceived.get()) {
                     // Cronet ended the response without an end-of-stream read.
-                    readChunks.trySend(ReadChunk(byteArrayOf(), true))
+                    readChunks.trySend(ReadChunk(byteArrayOf(), true, 0L))
                 }
             }
         } finally {
@@ -620,11 +632,11 @@ internal class Http3Exchange(
     }
 
     private suspend fun readResponses() {
-        val decoder = FrameDecoder(options.maxFrameSize)
+        val decoder = FrameDecoder(options.maxFrameSize, timeMessages)
         try {
             for (chunk in readChunks) {
                 var statusSeen = false
-                for (raw in decoder.feed(chunk.bytes)) {
+                for (raw in decoder.feed(chunk.bytes, chunk.completedAt)) {
                     // Each frame is decoded exactly once, here; the stream receives the result.
                     val frame = WireCodec.decodeResponseFrame(raw, options.maxFrameSize)
                     // Frames after STATUS in the same read are still forwarded so the reader can
@@ -760,9 +772,11 @@ internal class Http3Exchange(
         if (current is CallState.Ended) throw current.sendError()
     }
 
+    /** One completed read of the response, which [completedAt] times in [System.nanoTime] terms. */
     private data class ReadChunk(
         val bytes: ByteArray,
         val endOfStream: Boolean,
+        val completedAt: Long,
     )
 }
 

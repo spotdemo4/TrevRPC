@@ -26,7 +26,10 @@ What a receiver makes of a stream:
 
 - `ok`: the flow, the message frame, `{message, Payload}` or
   `{zstd_message, Payload}` as `t:trevrpc_datagram:message/0`, and
-  the bytes charged.
+  the bytes charged. A timed receiver (`new/3`) returns the frame with the
+  `t:trevrpc_arrival:arrival/0` of its bytes, as a
+  `t:trevrpc_datagram:timed_message/0`: the frame only, not the stream's type
+  and flow ID.
 - `ignored`: a stream of an unknown type, one that ends before its
   flow ID, or one on flow 0. It belongs to no call: the receiver stops
   it (QUIC `STOP_SENDING` code 1) and goes on.
@@ -39,7 +42,20 @@ What a receiver makes of a stream:
   budget (`resource_exhausted`).
 """.
 
--export([encode/2, new/1, new/2, feed/2, finish/1, flow/1, charged/1, charge/2, decode/2, decode/3]).
+-export([
+    encode/2,
+    new/1,
+    new/2,
+    new/3,
+    feed/2,
+    feed/3,
+    finish/1,
+    flow/1,
+    charged/1,
+    charge/2,
+    decode/2,
+    decode/3
+]).
 
 -export_type([receiver/0, stop/0]).
 
@@ -61,7 +77,9 @@ What a receiver makes of a stream:
     state = {header, <<>>} ::
         {header, binary()} | {frames, non_neg_integer(), trevrpc_frame:reader()},
     flow :: non_neg_integer() | undefined,
-    message :: trevrpc_datagram:message() | undefined
+    message :: trevrpc_datagram:message() | trevrpc_datagram:timed_message() | undefined,
+    %% Whether the frame reader records when the bytes arrived.
+    timed = false :: boolean()
 }).
 
 -opaque receiver() :: #receiver{}.
@@ -88,11 +106,19 @@ than `MaxFrameSize` bytes, and a stream that costs more than `Budget`
 bytes.
 """.
 -spec new(non_neg_integer(), non_neg_integer() | infinity) -> receiver().
-new(MaxFrameSize, Budget) when
+new(MaxFrameSize, Budget) ->
+    new(MaxFrameSize, Budget, false).
+
+-doc """
+A receiver as `new/2` makes one, which, if `Timed` is set, takes the time
+each chunk arrived with `feed/3` and returns it with the message.
+""".
+-spec new(non_neg_integer(), non_neg_integer() | infinity, boolean()) -> receiver().
+new(MaxFrameSize, Budget, Timed) when
     is_integer(MaxFrameSize), MaxFrameSize >= 0, Budget =:= infinity;
     is_integer(MaxFrameSize), MaxFrameSize >= 0, is_integer(Budget), Budget >= 0
 ->
-    #receiver{max = MaxFrameSize, budget = Budget}.
+    #receiver{max = MaxFrameSize, budget = Budget, timed = Timed}.
 
 -doc "The flow ID of the stream, once it has been read.".
 -spec flow(receiver()) -> {ok, non_neg_integer()} | undefined.
@@ -105,14 +131,22 @@ feed the bytes after these to, or why the stream is not read further: the
 receiver must not be used after that.
 """.
 -spec feed(binary(), receiver()) -> {more, receiver()} | stop().
-feed(Data, #receiver{state = {header, Buf}} = Receiver) ->
-    header(<<Buf/binary, Data/binary>>, Receiver);
-feed(Data, #receiver{state = {frames, _, _}} = Receiver) ->
-    frames(Data, Receiver).
+feed(Data, Receiver) ->
+    feed(Data, undefined, Receiver).
+
+-doc """
+Reads the next bytes of the stream, which arrived at `At`, as `feed/2`
+does. A receiver that is not timed ignores `At`.
+""".
+-spec feed(binary(), integer() | undefined, receiver()) -> {more, receiver()} | stop().
+feed(Data, At, #receiver{state = {header, Buf}} = Receiver) ->
+    header(<<Buf/binary, Data/binary>>, At, Receiver);
+feed(Data, At, #receiver{state = {frames, _, _}} = Receiver) ->
+    frames(Data, At, Receiver).
 
 %% The type, then the flow ID: each is a varint of at most 8 bytes, which
 %% stays buffered until it is whole.
-header(Bin, #receiver{max = Max, budget = Budget} = Receiver) ->
+header(Bin, At, #receiver{max = Max, budget = Budget, timed = Timed} = Receiver) ->
     case qmux_varint:decode(Bin) of
         more ->
             {more, Receiver#receiver{state = {header, Bin}}};
@@ -127,11 +161,13 @@ header(Bin, #receiver{max = Max, budget = Budget} = Receiver) ->
                         state =
                             {frames, Flow,
                                 trevrpc_frame:reader(Max, #{
-                                    max_bytes => counted(Budget), charge_messages => true
+                                    max_bytes => counted(Budget),
+                                    charge_messages => true,
+                                    timed => Timed
                                 })},
                         flow = Flow
                     },
-                    frames(Frames, Reading)
+                    frames(Frames, At, Reading)
             end;
         {_Unknown, _} ->
             ignored
@@ -142,8 +178,13 @@ header(Bin, #receiver{max = Max, budget = Budget} = Receiver) ->
 counted(infinity) -> qmux_varint:max();
 counted(Budget) -> Budget.
 
-frames(Data, #receiver{state = {frames, Flow, Reader}} = Receiver) ->
-    case trevrpc_frame:feed(Data, Reader) of
+frames(Data, At, #receiver{state = {frames, Flow, Reader}, timed = Timed} = Receiver) ->
+    Fed =
+        case Timed of
+            true -> trevrpc_frame:feed(Data, At, Reader);
+            false -> trevrpc_frame:feed(Data, Reader)
+        end,
+    case Fed of
         {ok, Frames, Next} -> known(Frames, Receiver#receiver{state = {frames, Flow, Next}});
         {error, Reason} -> Reason
     end.
@@ -151,6 +192,10 @@ frames(Data, #receiver{state = {frames, Flow, Reader}} = Receiver) ->
 known([], Receiver) ->
     {more, Receiver};
 known([{Type, _} = Frame | Rest], #receiver{message = undefined} = Receiver) when
+    Type =:= message; Type =:= zstd_message
+->
+    known(Rest, Receiver#receiver{message = Frame});
+known([{Type, _, _} = Frame | Rest], #receiver{message = undefined} = Receiver) when
     Type =:= message; Type =:= zstd_message
 ->
     known(Rest, Receiver#receiver{message = Frame});
@@ -180,7 +225,14 @@ The message of a stream that ended with FIN after the bytes fed so
 far, with the flow and the bytes it was charged.
 """.
 -spec finish(receiver()) ->
-    {ok, non_neg_integer(), trevrpc_datagram:message(), non_neg_integer()} | ignored | invalid.
+    {
+        ok,
+        non_neg_integer(),
+        trevrpc_datagram:message() | trevrpc_datagram:timed_message(),
+        non_neg_integer()
+    }
+    | ignored
+    | invalid.
 finish(#receiver{state = {header, _}}) ->
     ignored;
 finish(#receiver{state = {frames, Flow, Reader}, message = Message}) ->

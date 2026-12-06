@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+from ._arrival import Arrival, ArrivalLog
 from ._frames import FrameType, encode_frame
 from ._message_stream import (
     IgnoredStream,
@@ -203,6 +204,10 @@ class UniStreamControl(Protocol):
         may, keeps its window, which bounds what the intake holds of it."""
         ...
 
+    def arrival_time(self) -> float:
+        """When the read whose data is being handled returned, on the event loop's clock."""
+        ...
+
 
 @dataclass(slots=True)
 class _Parked:
@@ -210,6 +215,9 @@ class _Parked:
 
     data: bytearray
     end: bool
+    arrivals: ArrivalLog | None
+    """The reads that brought `data`, when the call times its messages: its reader takes them over,
+    so that waiting for a place does not change when the message arrived."""
 
 
 class MessageStreamIntake:
@@ -226,6 +234,9 @@ class MessageStreamIntake:
     otherwise the stream waits, and `drain` delivers it when the call takes a message. A delivered
     stream counts toward the response's STREAM_COUNT (see `await_streams`). A stream that breaks
     the protocol fails the call; one that is reset is dropped silently.
+
+    A `timed` intake stamps the reads that bring each stream's bytes, and hands the arrival of each
+    message's frame to `deliver`.
     """
 
     __slots__ = (
@@ -241,6 +252,7 @@ class MessageStreamIntake:
         "_parked",
         "_ready",
         "_streams",
+        "_timed",
         "_waiter",
     )
 
@@ -249,21 +261,23 @@ class MessageStreamIntake:
         connection: UniStreamControl,
         *,
         max_frame_size: int,
-        deliver: Callable[[int, bytes], None],
+        deliver: Callable[[int, bytes, Arrival | None], None],
         has_room: Callable[[], bool],
         fail: Callable[[TrevRpcError], None],
+        timed: bool = False,
     ) -> None:
         self._connection = connection
         self._max_frame_size = max_frame_size
         self._deliver = deliver
-        """Takes a message's frame type and payload; raises a `TrevRpcError` for one the call
-        cannot accept, which fails the call."""
+        """Takes a message's frame type, payload and arrival (`None` unless the intake is timed);
+        raises a `TrevRpcError` for one the call cannot accept, which fails the call."""
+        self._timed = timed
         self._has_room = has_room
         self._fail = fail
         self._streams: dict[int, MessageStreamReader] = {}
         self._parked: dict[int, _Parked] = {}
-        self._ready: deque[tuple[int, int, bytes]] = deque()
-        """Completed streams, by ID, frame type and payload, waiting to be delivered."""
+        self._ready: deque[tuple[int, int, bytes, Arrival | None]] = deque()
+        """Completed streams, by ID, frame type, payload and arrival, waiting to be delivered."""
         self._counted = 0
         self._open = False
         self._ended = False
@@ -297,13 +311,24 @@ class MessageStreamIntake:
             if parked is not None:
                 parked.data += data
                 parked.end = parked.end or end
+                self._record(parked.arrivals, len(data))
                 return
+            arrivals = ArrivalLog() if self._timed else None
+            self._record(arrivals, len(data))
             if len(self._streams) + len(self._ready) >= MESSAGE_STREAM_LIMIT:
-                self._parked[stream_id] = _Parked(bytearray(data), end)
+                self._parked[stream_id] = _Parked(bytearray(data), end, arrivals)
                 return
-            reader = self._streams[stream_id] = MessageStreamReader(self._max_frame_size)
+            reader = self._streams[stream_id] = MessageStreamReader(
+                self._max_frame_size, arrivals=arrivals
+            )
+        else:
+            self._record(reader.arrivals, len(data))
         self._read(stream_id, reader, data, end)
         self.drain()
+
+    def _record(self, arrivals: ArrivalLog | None, size: int) -> None:
+        if arrivals is not None:
+            arrivals.add(size, self._connection.arrival_time())
 
     def on_reset(self, stream_id: int) -> None:
         """A stream was reset by the peer: it is dropped, and the call goes on."""
@@ -321,8 +346,8 @@ class MessageStreamIntake:
             return
         del self._streams[stream_id]
         match result:
-            case ReceivedMessageStream(frame_type=frame_type, payload=payload):
-                self._ready.append((stream_id, frame_type, payload))
+            case ReceivedMessageStream(frame_type=frame_type, payload=payload, arrival=arrival):
+                self._ready.append((stream_id, frame_type, payload, arrival))
             case InvalidMessageStream(reason=reason):
                 self._connection.stop_uni_stream(stream_id)
                 self._fail(TrevRpcError(Code.INTERNAL, f"invalid message stream: {reason}"))
@@ -338,10 +363,10 @@ class MessageStreamIntake:
         ready = self._ready
         while not self._ended:
             if ready and self._open and self._has_room():
-                stream_id, frame_type, payload = ready.popleft()
+                stream_id, frame_type, payload, arrival = ready.popleft()
                 self._connection.release_uni_stream(stream_id)
                 try:
-                    self._deliver(frame_type, payload)
+                    self._deliver(frame_type, payload, arrival)
                 except TrevRpcError as error:
                     self._fail(error)
                     return
@@ -349,7 +374,9 @@ class MessageStreamIntake:
             elif self._parked and len(self._streams) + len(ready) < MESSAGE_STREAM_LIMIT:
                 stream_id = next(iter(self._parked))
                 parked = self._parked.pop(stream_id)
-                reader = self._streams[stream_id] = MessageStreamReader(self._max_frame_size)
+                reader = self._streams[stream_id] = MessageStreamReader(
+                    self._max_frame_size, arrivals=parked.arrivals
+                )
                 self._read(stream_id, reader, bytes(parked.data), parked.end)
             else:
                 break
@@ -383,7 +410,7 @@ class MessageStreamIntake:
         self._error = error
         for stream_id in (*self._streams, *self._parked):
             self._connection.stop_uni_stream(stream_id)
-        for stream_id, _, _ in self._ready:
+        for stream_id, _, _, _ in self._ready:
             self._connection.release_uni_stream(stream_id)
         self._streams.clear()
         self._parked.clear()

@@ -259,6 +259,35 @@ class OptimisticStreamCompressionTest {
         }
 
     @Test
+    fun `a replayed call keeps timing its responses`() =
+        runBlocking {
+            val transport = MultiStreamTransport(Compression(emptyList()), StreamCompressionBudget())
+            val call =
+                Client(transport).openBidirectionalStreaming(
+                    "/svc/m",
+                    requests,
+                    responses,
+                    CallOptions(messageTiming = true),
+                    CompressStream.BOTH,
+                )
+            val refused = transport.opened.receive()
+            assertTrue(refused.request.timeMessages)
+            refused.respond(ResponseFrame.Status(Status.resourceExhausted("no memory"), refusedStreamCompression = true))
+            val replayed = withTimeout(5.seconds) { transport.opened.receive() }
+            assertTrue(replayed.request.timeMessages, "the replayed request asks for timing too")
+            val timing = MessageTiming(10, 20, 30, 4)
+            replayed.respond(
+                ResponseFrame.Headers(),
+                ResponseFrame.Message(messages[1], null, null, timing),
+                ResponseFrame.Status(Status.ok()),
+            )
+            val timed = call.receiveTimed()
+            assertArrayEquals(messages[1], timed?.message)
+            assertEquals(timing, timed?.timing)
+            assertNull(call.receiveTimed())
+        }
+
+    @Test
     fun `a refusal is only a refusal as the first frame of an optimistic call`() =
         runBlocking {
             val transport = MultiStreamTransport(Compression(emptyList()), StreamCompressionBudget())

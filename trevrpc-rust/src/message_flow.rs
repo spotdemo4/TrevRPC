@@ -29,8 +29,9 @@ use crate::datagram::{Arrivals, MessageCount};
 use crate::framing::{self, MAX_FRAME_HEADER_LEN, frame_type};
 use crate::limits::SharedTally;
 use crate::message_stream::{self, Invalid, Outcome, Prefix, Reader};
+use crate::message_timing::{Arrived, StreamReads};
 use crate::sync::MutexExt as _;
-use crate::{Error, Result, Status, queue, varint};
+use crate::{Error, MessageTiming, Result, Status, queue, varint};
 
 /// How many message streams of a call's direction a sender has open at once: being written, or
 /// finished and not yet fully delivered. Past it, a send waits for one to be delivered.
@@ -242,7 +243,7 @@ impl Failure {
 pub(crate) struct Inbox {
     /// Where the messages go: the queue the call's datagram messages go to as well, so every
     /// message of the direction is delivered in the order it arrived.
-    sink: queue::Sender<Bytes>,
+    sink: queue::Sender<Arrived>,
     /// Limits how many streams of the call are read at once.
     gate: Semaphore,
     /// The limits the call's messages and skipped frames are charged to, shared with the reader
@@ -259,11 +260,13 @@ pub(crate) struct Inbox {
     invalid: fn(String) -> Status,
     /// Counts the messages delivered to the call from its streams.
     delivered: MessageCount,
+    /// The call records when its messages arrive, which only a client's call does.
+    timed: bool,
 }
 
 impl Inbox {
     pub(crate) fn new(
-        sink: queue::Sender<Bytes>,
+        sink: queue::Sender<Arrived>,
         tally: SharedTally,
         failure: Failure,
         counted: Arc<Arrivals>,
@@ -280,7 +283,14 @@ impl Inbox {
             accept,
             invalid,
             delivered,
+            timed: false,
         }
+    }
+
+    /// Makes the inbox hand the arrival of each message to the call, if `timed`.
+    pub(crate) const fn timed(mut self, timed: bool) -> Self {
+        self.timed = timed;
+        self
     }
 
     /// Waits for the right to read one more of the call's streams, or `None` when the call ended
@@ -316,6 +326,42 @@ impl Inbox {
         };
         self.fail(error);
     }
+
+    /// Queues the `message` of a stream for the call, decompressed, with the `timing` of its
+    /// arrival, and counts the stream. Returns `false` when the message fails the call instead,
+    /// which leaves the stream to be stopped.
+    async fn deliver(
+        &self,
+        message: message_stream::Message,
+        timing: Option<MessageTiming>,
+        max_frame_size: usize,
+    ) -> bool {
+        let body = if message.frame_type == frame_type::ZSTD_MESSAGE {
+            match inflate(&self.accept, &message.payload, max_frame_size) {
+                Ok(body) => {
+                    // A compressed message counts at its decompressed size.
+                    if let Err(max) = self.tally.charge_bytes(body.len()) {
+                        self.fail(self.tally.bytes_error(max));
+                        return false;
+                    }
+                    body
+                }
+                Err(rejected) => {
+                    self.fail(rejected.into_error(self.invalid));
+                    return false;
+                }
+            }
+        } else {
+            message.payload
+        };
+        let size = body.len();
+        // A closed queue drops the message: its direction ended meanwhile.
+        if self.sink.send(Arrived { body, timing }, size).await.is_ok() {
+            self.delivered.add();
+        }
+        self.counted.record(1);
+        true
+    }
 }
 
 /// What a call's flow stands for, as far as message streams are concerned.
@@ -340,18 +386,27 @@ pub(crate) trait Router: Send + Sync + 'static {
 /// zero belong to no call and are ignored. The stream is stopped (`STOP_SENDING`) when it belongs to
 /// no call that takes it. A stream that is reset is dropped silently. A stream that breaks the
 /// format, or the limits of its call, fails the call.
+///
+/// A `timed` reader (a client's) records when the reads of the stream returned, and hands the
+/// call the arrival of the message frame, not counting the stream's prefix, if the call asks for
+/// it.
 pub(crate) async fn read_stream(
     router: &impl Router,
     mut incoming: Incoming,
     max_frame_size: usize,
+    timed: bool,
 ) {
+    let mut reads = StreamReads::new(timed);
     let mut head = BytesMut::new();
     let flow = loop {
         match incoming
             .read(PREFIX_READ.saturating_sub(head.len()).max(1))
             .await
         {
-            Read::Data(chunk) => head.extend_from_slice(&chunk),
+            Read::Data(chunk) => {
+                reads.read(chunk.len());
+                head.extend_from_slice(&chunk);
+            }
             Read::End | Read::Failed => return,
         }
         match message_stream::parse_prefix(&head) {
@@ -395,7 +450,10 @@ pub(crate) async fn read_stream(
             }
         };
         match read {
-            Read::Data(chunk) => outcome = reader.push(&chunk),
+            Read::Data(chunk) => {
+                reads.read(chunk.len());
+                outcome = reader.push(&chunk);
+            }
             Read::End => outcome = Some(reader.finish()),
             Read::Failed => return,
         }
@@ -405,32 +463,16 @@ pub(crate) async fn read_stream(
     };
     match outcome {
         Outcome::Message(message) => {
-            let body = if message.frame_type == frame_type::ZSTD_MESSAGE {
-                match inflate(&inbox.accept, &message.payload, max_frame_size) {
-                    Ok(body) => {
-                        // A compressed message counts at its decompressed size.
-                        if let Err(max) = inbox.tally.charge_bytes(body.len()) {
-                            inbox.fail(inbox.tally.bytes_error(max));
-                            incoming.stop();
-                            return;
-                        }
-                        body
-                    }
-                    Err(rejected) => {
-                        inbox.fail(rejected.into_error(inbox.invalid));
-                        incoming.stop();
-                        return;
-                    }
-                }
+            let timing = if inbox.timed {
+                reader
+                    .message_wire()
+                    .and_then(|(start, end)| reads.frame(start, end))
             } else {
-                message.payload
+                None
             };
-            let size = body.len();
-            // A closed queue drops the message: its direction ended meanwhile.
-            if inbox.sink.send(body, size).await.is_ok() {
-                inbox.delivered.add();
+            if !inbox.deliver(message, timing, max_frame_size).await {
+                incoming.stop();
             }
-            inbox.counted.record(1);
         }
         Outcome::Invalid { reason, .. } => {
             inbox.fail_invalid(reason);
@@ -853,6 +895,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::MessageTiming;
     use crate::framing::{DEFAULT_MAX_FRAME_SIZE, encode_message_frame};
 
     /// A router with the inboxes of a few flows.
@@ -871,7 +914,7 @@ mod tests {
 
     struct Call {
         inbox: Arc<Inbox>,
-        messages: queue::Receiver<Bytes>,
+        messages: queue::Receiver<Arrived>,
         counted: Arc<Arrivals>,
         failure: Failure,
     }
@@ -911,12 +954,17 @@ mod tests {
     }
 
     async fn read_one(router: &Flows, connection: &quinn::Connection) {
+        read_one_timed(router, connection, false).await;
+    }
+
+    /// Reads the next stream like a client does when it is `timed`.
+    async fn read_one_timed(router: &Flows, connection: &quinn::Connection, timed: bool) {
         let recv = connection.accept_uni().await.expect("a stream");
         let incoming = Incoming {
             kind: Kind::Quic(recv),
             cancel_code: 1,
         };
-        read_stream(router, incoming, DEFAULT_MAX_FRAME_SIZE).await;
+        read_stream(router, incoming, DEFAULT_MAX_FRAME_SIZE, timed).await;
     }
 
     fn stream_bytes(flow: u64, body: &[u8]) -> Vec<u8> {
@@ -941,9 +989,66 @@ mod tests {
         write_stream(&client, &stream_bytes(5, b"hello"), false).await;
         read_one(&router, &server).await;
 
-        assert_eq!(call.messages.try_recv(), Some(Bytes::from_static(b"hello")));
+        assert_eq!(
+            call.messages.try_recv().map(|arrived| arrived.body),
+            Some(Bytes::from_static(b"hello"))
+        );
         assert_eq!(call.counted.received(), 1);
         assert!(!call.failure.is_set());
+    }
+
+    /// Delivers a stream of flow 5 with `body` behind an unknown frame to an inbox that is
+    /// `inbox_timed`, read by a reader that is `reader_timed`, and returns its arrival.
+    async fn arrival_of_a_stream(
+        reader_timed: bool,
+        inbox_timed: bool,
+        body: &[u8],
+    ) -> (Option<MessageTiming>, usize) {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut call = call(None, None);
+        let inbox = Arc::new(
+            Inbox::new(
+                call.inbox.sink.clone(),
+                SharedTally::new("request", None, None),
+                Failure::default(),
+                Arc::clone(&call.counted),
+                Accept::None,
+                Status::invalid_argument,
+                MessageCount::default(),
+            )
+            .timed(inbox_timed),
+        );
+        let router = Flows::default();
+        router.0.lock().unwrap().insert(5, Some(inbox));
+
+        // An unknown frame, then the message: the frame of the message alone is timed.
+        let grease = framing::encode_frame(0x21, &[7; 9], DEFAULT_MAX_FRAME_SIZE).unwrap();
+        let frame = encode_message_frame(body, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        let stream = message_stream::encode(5, &[grease, frame.clone()].concat()).unwrap();
+        write_stream(&client, &stream, false).await;
+        read_one_timed(&router, &server, reader_timed).await;
+
+        let arrived = call.messages.try_recv().expect("the message");
+        assert_eq!(&arrived.body[..], body);
+        (arrived.timing, frame.len())
+    }
+
+    #[tokio::test]
+    async fn a_timed_stream_hands_the_call_the_arrival_of_its_frame_alone() {
+        let (timing, frame_len) = arrival_of_a_stream(true, true, &[b'm'; 300]).await;
+        let timing = timing.expect("a timing");
+        // Neither the stream's prefix nor the unknown frame before the message is part of it.
+        assert_eq!(timing.wire_size, frame_len);
+        assert!(timing.later_bytes <= timing.wire_size);
+        assert!(timing.last_byte_at >= timing.first_byte_at);
+    }
+
+    #[tokio::test]
+    async fn a_stream_read_by_a_server_or_for_a_call_that_is_not_timed_has_no_arrival() {
+        for (reader_timed, inbox_timed) in [(false, true), (true, false), (false, false)] {
+            let (timing, _) = arrival_of_a_stream(reader_timed, inbox_timed, b"hello").await;
+            assert_eq!(timing, None, "reader {reader_timed}, inbox {inbox_timed}");
+        }
     }
 
     #[tokio::test]
@@ -972,7 +1077,7 @@ mod tests {
                 .await
                 .expect("the stream is read to its end or stopped");
         }
-        assert_eq!(call.messages.try_recv(), None);
+        assert_eq!(call.messages.try_recv().map(|arrived| arrived.body), None);
         assert_eq!(call.counted.received(), 0);
         assert!(!call.failure.is_set());
     }
@@ -994,7 +1099,7 @@ mod tests {
         write_stream(&client, &bytes, true).await;
         read_one(&router, &server).await;
 
-        assert_eq!(call.messages.try_recv(), None);
+        assert_eq!(call.messages.try_recv().map(|arrived| arrived.body), None);
         assert_eq!(call.counted.received(), 0);
         assert!(!call.failure.is_set());
     }
@@ -1035,9 +1140,15 @@ mod tests {
             write_stream(&client, &stream_bytes(5, body), false).await;
             read_one(&router, &server).await;
         }
-        assert_eq!(call.messages.try_recv(), Some(Bytes::from_static(b"one")));
-        assert_eq!(call.messages.try_recv(), Some(Bytes::from_static(b"two")));
-        assert_eq!(call.messages.try_recv(), None);
+        assert_eq!(
+            call.messages.try_recv().map(|arrived| arrived.body),
+            Some(Bytes::from_static(b"one"))
+        );
+        assert_eq!(
+            call.messages.try_recv().map(|arrived| arrived.body),
+            Some(Bytes::from_static(b"two"))
+        );
+        assert_eq!(call.messages.try_recv().map(|arrived| arrived.body), None);
         let error = call.failure.get().expect("the third message went over");
         assert_eq!(error.status().code(), crate::Code::ResourceExhausted);
         assert!(
@@ -1057,10 +1168,10 @@ mod tests {
             read_one(&router, &server).await;
         }
         assert_eq!(
-            call.messages.try_recv(),
+            call.messages.try_recv().map(|arrived| arrived.body),
             Some(Bytes::from_static(b"123456"))
         );
-        assert_eq!(call.messages.try_recv(), None);
+        assert_eq!(call.messages.try_recv().map(|arrived| arrived.body), None);
         let error = call.failure.get().expect("the second message went over");
         assert!(
             error.to_string().contains("maximum body size of 10 bytes"),
@@ -1103,6 +1214,7 @@ mod tests {
                         cancel_code: 1,
                     },
                     DEFAULT_MAX_FRAME_SIZE,
+                    false,
                 )
                 .await;
             }));
@@ -1114,7 +1226,7 @@ mod tests {
                 .await
                 .expect("a message arrives")
                 .expect("the queue is open");
-            seen.push(message);
+            seen.push(message.body);
         }
         seen.sort();
         assert_eq!(
@@ -1221,7 +1333,10 @@ mod tests {
         let router = Flows::default();
         router.0.lock().unwrap().insert(3, Some(inbox));
         read_one(&router, &server).await;
-        assert_eq!(call.messages.try_recv(), Some(message));
+        assert_eq!(
+            call.messages.try_recv().map(|arrived| arrived.body),
+            Some(message)
+        );
     }
 
     #[tokio::test]

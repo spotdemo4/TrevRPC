@@ -60,11 +60,9 @@ export function encodeOutgoingMessageStream(flow, message, maxFrameSize = Defaul
  */
 export class MessageStreamReader {
   #source;
-  #frames;
 
   constructor(reader) {
     this.#source = new Source(reader);
-    this.#frames = new FrameReader(this.#source);
   }
 
   /**
@@ -105,8 +103,14 @@ export class MessageStreamReader {
    * rejects before its payload is read as well. `charged` is what the stream cost so far, for the
    * caller to deduct from the limit its streams share. A stream that is reset rejects with the
    * reader's error.
+   *
+   * With `timed`, the message result also has `arrival`: when the stream's chunks that hold the
+   * message's frame arrived, as FrameReader.arrival says it, where the frame alone counts, not the
+   * stream type and flow ID before it. A chunk that holds both is stamped when it arrived, not when
+   * the frame is read.
    */
-  async readMessage(maxFrameSize = DefaultMaxFrameSize, budget = Infinity) {
+  async readMessage(maxFrameSize = DefaultMaxFrameSize, budget = Infinity, timed = false) {
+    const frames = new FrameReader(this.#source, timed);
     let charged = 0;
     const charge = (type, known, headerLength, payloadLength) => {
       // Other known frames make the stream invalid and cost nothing.
@@ -118,10 +122,11 @@ export class MessageStreamReader {
       charged += size;
     };
     let message;
+    let arrival;
     for (;;) {
       let frame;
       try {
-        frame = await this.#frames.readFrame(maxFrameSize, charge);
+        frame = await frames.readFrame(maxFrameSize, charge);
       } catch (error) {
         // FrameReader reports a frame cut short by FIN as Unavailable; a read that failed does
         // not leave the stream ended.
@@ -133,7 +138,9 @@ export class MessageStreamReader {
       if (frame === null) {
         return message === undefined
           ? { kind: "invalid", reason: "message stream without a message frame", charged }
-          : { kind: "message", frame: message, charged };
+          : timed
+            ? { kind: "message", frame: message, charged, arrival }
+            : { kind: "message", frame: message, charged };
       }
       if (frame.type !== FrameType.Message && frame.type !== FrameType.ZstdMessage) {
         return {
@@ -150,6 +157,7 @@ export class MessageStreamReader {
         };
       }
       message = frame;
+      arrival = frames.arrival;
     }
   }
 }
@@ -176,11 +184,17 @@ export async function readMessageStream(
 
 /**
  * The bytes of a stream as the header reader and the frame reader take them in turn: the header
- * reader hands back what it did not use, and the stream's end is remembered.
+ * reader hands back what it did not use, and the stream's end is remembered. It also stamps each
+ * read of the stream with the `performance.now()` time it returned, as `at`, which is also the
+ * time of the bytes handed back: the frame reader needs it for a timed call, and the stream does
+ * not know yet whether its call is timed when it reads its prefix. A clock read per chunk is cheap
+ * next to a stream.
  */
 class Source {
   #reader;
   #unused = EmptyBytes;
+  /** When the latest read of the stream returned. */
+  #at = 0;
   /** Whether the stream ended. */
   ended = false;
 
@@ -188,18 +202,19 @@ class Source {
     this.#reader = reader;
   }
 
-  /** Reads like a ReadableStream reader, the bytes handed back first. */
+  /** Reads like a ReadableStream reader, the bytes handed back first, with `at` added. */
   async read() {
     if (this.#unused.byteLength > 0) {
       const value = this.#unused;
       this.#unused = EmptyBytes;
-      return { done: false, value };
+      return { done: false, value, at: this.#at };
     }
-    const result = await this.#reader.read();
-    if (result.done) {
+    const { done, value } = await this.#reader.read();
+    this.#at = performance.now();
+    if (done) {
       this.ended = true;
     }
-    return result;
+    return { done, value, at: this.#at };
   }
 
   /** Reads a varint, waiting for the chunks that complete it; null if the stream ended first. */

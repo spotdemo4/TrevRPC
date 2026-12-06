@@ -219,7 +219,7 @@ internal class CallCompression(
             }
         checkContentSize(header, maxSize)
         val body = codec.decompress(message.body, header) ?: throw invalidCompressed("invalid ZSTD_MESSAGE payload")
-        return ResponseFrame.Message(body)
+        return ResponseFrame.Message(body, null, null, message.timing)
     }
 }
 

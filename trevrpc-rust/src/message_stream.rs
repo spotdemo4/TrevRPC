@@ -169,6 +169,13 @@ pub(crate) struct Reader {
     charged: u64,
     /// The bytes received that no stage has consumed yet.
     buf: BytesMut,
+    /// The bytes pushed so far.
+    pushed: u64,
+    /// The stream offsets at which the message frame started and ended, once it has all arrived;
+    /// see [`Reader::message_wire`].
+    message_wire: Option<(u64, u64)>,
+    /// The offset at which the message frame being read started.
+    message_start: u64,
     stage: Stage,
 }
 
@@ -212,6 +219,9 @@ impl Reader {
             budget: Budget::Fixed(budget),
             charged: 0,
             buf: BytesMut::new(),
+            pushed: 0,
+            message_wire: None,
+            message_start: 0,
             stage: Stage::Prefix,
         }
     }
@@ -241,6 +251,7 @@ impl Reader {
             return Some(outcome.clone());
         }
         self.buf.extend_from_slice(chunk);
+        self.pushed = self.pushed.saturating_add(to_u64(chunk.len()));
         loop {
             match self.stage {
                 Stage::Done(_) => return None,
@@ -275,6 +286,12 @@ impl Reader {
     #[cfg(test)]
     pub(crate) const fn charged(&self) -> u64 {
         self.charged
+    }
+
+    /// The stream offsets at which the message frame started (its header) and ended, counting
+    /// from the first byte of the stream, once the whole frame has been pushed.
+    pub(crate) const fn message_wire(&self) -> Option<(u64, u64)> {
+        self.message_wire
     }
 
     /// Ends the stream, at its FIN, and returns what it turned out to be.
@@ -362,6 +379,8 @@ impl Reader {
                 }
                 *message = Some((frame_type, self.buf.split_to(len).freeze()));
                 *pending = None;
+                let end = self.pushed.saturating_sub(to_u64(self.buf.len()));
+                self.message_wire = Some((self.message_start, end));
                 continue;
             }
 
@@ -418,6 +437,9 @@ impl Reader {
             }
             self.charged = charged;
 
+            if is_message {
+                self.message_start = self.pushed.saturating_sub(to_u64(self.buf.len()));
+            }
             self.buf.advance(header_len);
             if is_message {
                 *pending = Some((frame_type, len));
@@ -426,6 +448,11 @@ impl Reader {
             }
         }
     }
+}
+
+/// A byte count as a stream offset.
+fn to_u64(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 /// What the first bytes of a unidirectional stream say about it.
@@ -559,6 +586,33 @@ mod tests {
                 reason.into_error(Status::internal).into_status().code(),
                 crate::Code::ResourceExhausted,
                 "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reader_says_where_the_message_frame_lay_in_the_stream() {
+        let grease = encode_frame(0x21, &[7; 5], DEFAULT_MAX_FRAME_SIZE).unwrap();
+        let frame = encode_message_frame(b"hello", DEFAULT_MAX_FRAME_SIZE).unwrap();
+        let stream = encode(5, &[grease.clone(), frame.clone()].concat()).unwrap();
+        // The prefix is two bytes; the frame starts after the unknown frame.
+        let start = 2 + grease.len();
+        let end = start + frame.len();
+        assert_eq!(end, stream.len());
+        for chunk in [1, 2, 3, 100] {
+            let mut reader = Reader::new(DEFAULT_MAX_FRAME_SIZE, None);
+            let mut seen = None;
+            for part in stream.chunks(chunk) {
+                reader.push(part);
+                seen = seen.or_else(|| reader.message_wire());
+                // It is known as soon as the frame has all arrived, and never changes.
+                assert_eq!(seen, reader.message_wire(), "chunks of {chunk}");
+            }
+            let end = u64::try_from(end).unwrap();
+            assert_eq!(
+                reader.message_wire(),
+                Some((u64::try_from(start).unwrap(), end)),
+                "chunks of {chunk}"
             );
         }
     }

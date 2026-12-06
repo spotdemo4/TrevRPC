@@ -12,6 +12,7 @@ Generate a client for your service with `protoc-gen-py` (protobuf-py's messages)
         reply = await greeter.say_hello(HelloRequest(name="Ada"), timeout=5)
 """
 
+from ._arrival import MessageTiming
 from ._call import (
     BidiStreamingCall,
     CallOptions,
@@ -44,6 +45,7 @@ __all__ = [
     "ConnectionStats",
     "Delivery",
     "Dictionary",
+    "MessageTiming",
     "MessageValidator",
     "Metadata",
     "MetadataInput",

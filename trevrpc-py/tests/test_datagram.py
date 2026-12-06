@@ -174,7 +174,7 @@ class ReceiveTest(DatagramTest):
             send=False,
             receive=True,
             decode=lambda frame_type, payload: payload,
-            deliver=delivered.append,
+            deliver=lambda messages, arrivals: delivered.append(messages),
         )
         flow.open()
         datagram = bytes((0x00, 0x01)) + b"x"
@@ -199,7 +199,9 @@ class ReceiveTest(DatagramTest):
     def test_datagram_frames(self) -> None:
         message = bytes((0x00, 0x02)) + b"ab"
         unknown = bytes((0x21, 0x01)) + b"x"
-        self.assertEqual(datagram_frames(message + unknown + message), [(0, b"ab"), (0, b"ab")])
+        self.assertEqual(
+            datagram_frames(message + unknown + message), [(0, b"ab", 4), (0, b"ab", 4)]
+        )
         self.assertIsNone(datagram_frames(message[:-1]))
         self.assertIsNone(datagram_frames(bytes((0x05, 0x00))))
         self.assertEqual(datagram_frames(b""), [])

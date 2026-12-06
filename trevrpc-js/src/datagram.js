@@ -67,7 +67,8 @@ export function encodeDatagram(flow, messages) {
 
 /**
  * Decodes a datagram payload as `{ flow, messages }`, or null if it has no complete flow ID. The
- * messages are its MESSAGE and ZSTD_MESSAGE frames as `{ type, payload }`; every other frame is
+ * messages are its MESSAGE and ZSTD_MESSAGE frames as `{ type, payload, wireSize }`, where
+ * `wireSize` is the size of the frame as it was encoded, header included; every other frame is
  * skipped. A datagram whose frames do not exactly fill it, or that holds a ZSTD_STREAM_MESSAGE,
  * which needs a stream's ordered delivery, decodes to no messages at all.
  */
@@ -80,6 +81,7 @@ export function decodeDatagram(datagram) {
   const messages = [];
   let offset = flow.next;
   while (offset < bytes.byteLength) {
+    const start = offset;
     const type = readVarint(bytes, offset);
     const length = type === null ? null : readVarint(bytes, type.next);
     if (length === null || typeof length.value !== "number") {
@@ -93,7 +95,11 @@ export function decodeDatagram(datagram) {
       return { flow: flow.value, messages: [] };
     }
     if (type.value === FrameType.Message || type.value === FrameType.ZstdMessage) {
-      messages.push({ type: type.value, payload: bytes.subarray(length.next, end) });
+      messages.push({
+        type: type.value,
+        payload: bytes.subarray(length.next, end),
+        wireSize: end - start,
+      });
     }
     offset = end;
   }
@@ -171,20 +177,27 @@ class FlowEndpoint {
    *   `sendOptions`, such as the call's `sendOrder`.
    * - `inflate` maps each received `{ type, payload }` message to its payload, decompressed, and
    *   throws if it is invalid. `maxFrameSize` is the call's limit, and `fail(error)` fails the call.
+   * - `timed` says the call hands out when its messages arrived: the flow then stamps the datagrams
+   *   and message streams it receives, and the sink gets each message with its arrival, `{
+   *   firstByteAt, lastByteAt, wireSize, laterBytes }` with `performance.now()` times. A flow that
+   *   is not timed reads no clock.
    */
-  openFlow({ unreliable, receive, send, inflate, maxFrameSize, sendOptions, fail }) {
+  openFlow({ unreliable, receive, send, inflate, maxFrameSize, sendOptions, fail, timed = false }) {
     const useStreams = this.#startStreams();
     const useDatagrams = (unreliable || receive) && this.#startDatagrams();
     if (!useStreams && !(unreliable && useDatagrams)) {
       return undefined;
     }
     const intake =
-      useStreams && receive ? new MessageStreamIntake({ inflate, maxFrameSize, fail }) : undefined;
+      useStreams && receive
+        ? new MessageStreamIntake({ inflate, maxFrameSize, fail, timed })
+        : undefined;
     const flow = new CallFlow(this, this.#nextFlow, {
       inflate,
       maxFrameSize,
       intake,
       streams: useStreams,
+      timed,
       sender:
         useStreams && send
           ? new MessageStreamSender({
@@ -413,6 +426,8 @@ class CallFlow {
   #sender;
   #sink;
   #buffered = [];
+  /** The arrivals of #buffered, in step with it; undefined unless the flow is timed. */
+  #bufferedArrivals;
   #bufferedBytes = 0;
   #released = false;
   #sent = 0;
@@ -421,8 +436,9 @@ class CallFlow {
   #waiters = new Set();
   #maxFrameSize;
 
-  constructor(endpoint, id, { inflate, maxFrameSize, intake, sender, streams }) {
+  constructor(endpoint, id, { inflate, maxFrameSize, intake, sender, streams, timed }) {
     this.#endpoint = endpoint;
+    this.#bufferedArrivals = timed ? [] : undefined;
     this.#inflate = inflate;
     this.#maxFrameSize = maxFrameSize;
     this.#intake = intake;
@@ -471,7 +487,8 @@ class CallFlow {
    */
   deliverAll(messages) {
     this.#received += 1;
-    this.#deliverMessages(messages);
+    // A timed flow stamps the datagram before it decompresses anything.
+    this.#deliverMessages(messages, this.#bufferedArrivals === undefined ? 0 : performance.now());
     for (const waiter of this.#waiters) {
       if (this.#received >= waiter.count) {
         waiter.done();
@@ -515,37 +532,50 @@ class CallFlow {
    * Delivers the messages of one received datagram, decompressed. A datagram with an invalid
    * message is dropped whole.
    */
-  #deliverMessages(messages) {
+  #deliverMessages(messages, at) {
     let payloads;
     try {
       payloads = messages.map(this.#inflate);
     } catch {
       return;
     }
-    for (const payload of payloads) {
-      this.#deliver(payload);
+    if (this.#bufferedArrivals === undefined) {
+      for (const payload of payloads) {
+        this.#deliver(payload, undefined);
+      }
+      return;
+    }
+    // A datagram arrives at once: all its messages at the time it was received.
+    for (let i = 0; i < payloads.length; i++) {
+      this.#deliver(payloads[i], {
+        firstByteAt: at,
+        lastByteAt: at,
+        wireSize: messages[i].wireSize,
+        laterBytes: 0,
+      });
     }
   }
 
   /**
-   * Delivers one received datagram message. It must not block or throw. Without a sink it is
-   * buffered, and dropped when the buffer is full.
+   * Delivers one received datagram message, with its arrival if the flow is timed. It must not
+   * block or throw. Without a sink it is buffered, and dropped when the buffer is full.
    */
-  #deliver(message) {
+  #deliver(message, arrival) {
     if (this.#sink !== undefined) {
-      this.#sink.datagram(message);
+      this.#sink.datagram(message, arrival);
     } else if (
       this.#buffered.length < FlowQueueMessages &&
       this.#bufferedBytes + message.byteLength <= FlowQueueBytes
     ) {
       this.#buffered.push(message);
+      this.#bufferedArrivals?.push(arrival);
       this.#bufferedBytes += message.byteLength;
     }
   }
 
   /**
-   * Hands the buffered messages, then all later ones, to `sink`, which `datagram(payload)`s and
-   * `stream(payload)`s. `sink.datagram` never blocks: it drops a message it has no room for.
+   * Hands the buffered messages, then all later ones, to `sink`, which `datagram(payload,
+   * arrival)`s and `stream(payload, arrival)`s, the arrival being undefined unless the flow is timed. `sink.datagram` never blocks: it drops a message it has no room for.
    * `sink.stream` returns whether it took the message; one it did not take stays with its stream,
    * which stays unread beyond the limit, until the call says it has room again (roomAvailable).
    * Only the first call counts.
@@ -556,10 +586,14 @@ class CallFlow {
     }
     this.#sink = sink;
     const buffered = this.#buffered;
+    const arrivals = this.#bufferedArrivals;
     this.#buffered = [];
+    if (arrivals !== undefined) {
+      this.#bufferedArrivals = [];
+    }
     this.#bufferedBytes = 0;
-    for (const message of buffered) {
-      sink.datagram(message);
+    for (let i = 0; i < buffered.length; i++) {
+      sink.datagram(buffered[i], arrivals?.[i]);
     }
     this.#intake?.connect(sink);
   }
@@ -629,6 +663,9 @@ class CallFlow {
       this.#released = true;
       this.#sink = undefined;
       this.#buffered = [];
+      if (this.#bufferedArrivals !== undefined) {
+        this.#bufferedArrivals = [];
+      }
       this.#endpoint.closeFlow(this.id);
       this.#intake?.end();
       this.#sender?.close();

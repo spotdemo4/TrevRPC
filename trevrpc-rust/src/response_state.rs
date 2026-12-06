@@ -1,7 +1,7 @@
 use std::io;
 
 use bytes::Bytes;
-use trevrpc::{Code, Metadata, ResponseEnvelope, ResponseFrame, Status};
+use trevrpc::{Code, MessageTiming, Metadata, ResponseEnvelope, ResponseFrame, Status};
 
 use crate::Error;
 
@@ -39,7 +39,8 @@ impl ResponseStateFailure {
 /// What one response frame means for the call.
 pub enum ResponseEvent {
     Headers(Metadata),
-    Message(Bytes),
+    /// A message, with when it arrived if the call records that.
+    Message(Bytes, Option<MessageTiming>),
     Terminal,
 }
 
@@ -103,7 +104,11 @@ impl ResponseState {
             }
             ResponseFrame::Message(body) => {
                 *self = Self::Streaming;
-                Ok(ResponseEvent::Message(body))
+                Ok(ResponseEvent::Message(body, None))
+            }
+            ResponseFrame::TimedMessage(body, timing) => {
+                *self = Self::Streaming;
+                Ok(ResponseEvent::Message(body, Some(timing)))
             }
             ResponseFrame::Status(status) => {
                 validate_metadata(status.metadata())?;
@@ -230,7 +235,7 @@ impl UnaryResponse {
             .map_err(ResponseStateFailure::into_status)?
         {
             ResponseEvent::Headers(headers) => self.headers = headers,
-            ResponseEvent::Message(body) => {
+            ResponseEvent::Message(body, _) => {
                 if self.message.replace(body).is_some() {
                     return Err(Status::internal(
                         "unary response contained more than one message",
@@ -326,7 +331,7 @@ mod tests {
         ));
         assert!(matches!(
             state.accept(message()),
-            Ok(ResponseEvent::Message(_))
+            Ok(ResponseEvent::Message(..))
         ));
 
         let mut state = ResponseState::default();

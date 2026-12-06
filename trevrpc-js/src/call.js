@@ -232,6 +232,8 @@ export class Call {
   #replaying;
   /** Cancels the response stream while finish() waits for its end, undefined otherwise. */
   #releaseResponse;
+  /** Whether the call records when its response messages arrive; see the `arrival` getter. */
+  #timed;
 
   /**
    * Opens a stream on the transport and sends the REQUEST frame. The request carries the
@@ -253,8 +255,11 @@ export class Call {
    * compression without a dictionary. `rpc.priority` is the method's default priority, which
    * `options.priority` overrides: the REQUEST carries it, and the call's stream takes it as its
    * `sendOrder`, which a replay keeps, so the call keeps its place among the calls of its urgency.
+   *
+   * With `timed`, the call records when its response messages arrive, on its stream, in datagrams
+   * and on message streams, and a replay keeps doing it; nothing is recorded otherwise.
    */
-  static async open(transport, request, message, options, rpc = {}) {
+  static async open(transport, request, message, options, rpc = {}, timed = false) {
     const priority = checkPriority(options.priority) ?? rpc.priority;
     const prioritized = priority === undefined ? request : { ...request, priority };
     const streamOptions =
@@ -279,7 +284,7 @@ export class Call {
     try {
       const session = perSession ? {} : undefined;
       const stream = await openStream(transport, scope.signal, session, streamOptions);
-      call = new Call(stream, scope, options.maxFrameSize);
+      call = new Call(stream, scope, options.maxFrameSize, timed);
       call.#setup = {
         transport,
         request: { ...prioritized, metadata: options.metadata },
@@ -322,6 +327,7 @@ export class Call {
         maxFrameSize: this.#maxFrameSize,
         sendOptions: this.#setup.streamOptions,
         fail: (error) => this.fail(error),
+        timed: this.#timed,
       });
       const flow = this.#flow;
       this.#sendDatagrams = flow !== undefined && Boolean(datagrams?.send);
@@ -486,9 +492,10 @@ export class Call {
     copies?.settle(outcome);
   }
 
-  constructor(stream, scope, maxFrameSize) {
+  constructor(stream, scope, maxFrameSize, timed = false) {
     this.#scope = scope;
     this.#maxFrameSize = maxFrameSize;
+    this.#timed = timed;
     this.#attach(stream);
     scope.signal.addEventListener("abort", () => this.#teardown(), { once: true });
     if (scope.signal.aborted) {
@@ -515,7 +522,7 @@ export class Call {
     const writer = stream.writable.getWriter();
     this.#writer = writer;
     this.#cancelReader = (reason) => reader.cancel(reason);
-    this.#frames = new FrameReader(reader);
+    this.#frames = new FrameReader(reader, this.#timed);
     // The transport errors the request side as soon as the server stops reading it.
     writer.closed.catch((error) => {
       if (this.#writer === writer && this.#uploadEnded === undefined) {
@@ -821,6 +828,20 @@ export class Call {
     } catch (error) {
       throw statusFromTransportError(error);
     }
+  }
+
+  /** Whether the call records when its response messages arrive. */
+  get timed() {
+    return this.#timed;
+  }
+
+  /**
+   * When the message frame that readFrame() or tryReadFrame() returned last arrived on the call's
+   * stream, `{ firstByteAt, lastByteAt, wireSize, laterBytes }` as FrameReader.arrival says;
+   * undefined unless the call is timed. Read it right after the frame, before the next read.
+   */
+  get arrival() {
+    return this.#frames.arrival;
   }
 
   /**

@@ -10,6 +10,9 @@ a stream's events to the process using the stream as
 `{trevrpc_stream, Ref, Event}` messages:
 
 - `{data, Bin, Fin}`: stream data, and whether the peer finished.
+  A call that opted in to message timing (a stream whose frame reader is
+  timed) gets `{data, Bin, Fin, At}`, with the time the channel routed it, in
+  `erlang:monotonic_time(microsecond)` units.
 - `{reset, Code}`: the peer reset its sending side.
 - `{stop_sending, Code}`: the peer stopped reading.
 - `closed`: the connection closed.
@@ -17,7 +20,8 @@ a stream's events to the process using the stream as
   `send/4` found it full.
 - `{datagram, Messages, Bytes}`: the messages of a datagram of the
   call's flow (see `m:trevrpc_datagram_flows`), read only once
-  `datagrams/2` enabled them.
+  `datagrams/2` enabled them. A timed call's flow sends
+  `{datagram, Messages, Bytes, At}` instead.
 - `datagrams_arrived`: the datagrams `end_datagrams/4` waits
   for arrived.
 
@@ -36,6 +40,11 @@ kept apart from the stream's own, so that reading the stream never takes
 a message stream's bytes off the mailbox. The reader reads them as the
 call takes its messages, so a call that does not read leaves them in
 flow control (see `m:trevrpc_message_stream_reader`).
+
+On a timed stream, the frames, datagram messages and stream messages
+`next_frame/2` returns are the three-element `{Type, Payload, Arrival}` for
+messages, with the `t:trevrpc_arrival:arrival/0` of the read that brought them.
+`peek/1,2` returns the frame without it.
 
 The stream is in manual flow control: the peer may send one window past
 the bytes returned with `trevrpc_transport:consume/3`. Bytes are returned as they are
@@ -65,6 +74,7 @@ before the reader waits.
     stop_message_streams/1,
     message_streams_counted/1,
     deliver_datagram/4,
+    deliver_datagram/5,
     peek/1,
     peek/2,
     datagrams/2,
@@ -194,9 +204,11 @@ charge_message(Bytes, #stream{reader = Reader} = Stream) ->
 The next frame the peer sent, if it has arrived, without taking it
 and without waiting.
 """.
--spec peek(stream()) -> {trevrpc_frame:frame() | none, stream()}.
-peek(#stream{frames = [Frame | _]} = Stream) ->
+-spec peek(stream()) -> {{trevrpc_frame:type(), binary()} | none, stream()}.
+peek(#stream{frames = [{_, _} = Frame | _]} = Stream) ->
     {Frame, Stream};
+peek(#stream{frames = [{Type, Payload, _Arrival} | _]} = Stream) ->
+    {{Type, Payload}, Stream};
 peek(#stream{error = undefined, fin = false, ref = Ref} = Stream) ->
     receive
         {trevrpc_stream, Ref, Event} -> peek(event(Event, Stream))
@@ -210,9 +222,12 @@ The next frame the peer sent, without taking it, waiting for it
 until `Deadline`. `none` means none will come: the peer finished or the
 stream failed, which `next_frame/2` reports.
 """.
--spec peek(stream(), deadline()) -> {trevrpc_frame:frame() | none | timeout, stream()}.
-peek(#stream{frames = [Frame | _]} = Stream, _Deadline) ->
+-spec peek(stream(), deadline()) ->
+    {{trevrpc_frame:type(), binary()} | none | timeout, stream()}.
+peek(#stream{frames = [{_, _} = Frame | _]} = Stream, _Deadline) ->
     {Frame, Stream};
+peek(#stream{frames = [{Type, Payload, _Arrival} | _]} = Stream, _Deadline) ->
+    {{Type, Payload}, Stream};
 peek(#stream{error = undefined, fin = false, ref = Ref} = Stream, Deadline) ->
     receive
         {trevrpc_stream, Ref, Event} -> peek(event(Event, Stream), Deadline)
@@ -234,8 +249,8 @@ finished at a frame boundary.
 """.
 -spec next_frame(stream(), deadline()) ->
     {ok, trevrpc_frame:frame(), stream()}
-    | {datagram, [trevrpc_datagram:message()], stream()}
-    | {stream_message, trevrpc_datagram:message(), stream()}
+    | {datagram, [trevrpc_datagram:message() | trevrpc_datagram:timed_message()], stream()}
+    | {stream_message, trevrpc_datagram:message() | trevrpc_datagram:timed_message(), stream()}
     | {eof, stream()}
     | {error, read_error(), stream()}.
 next_frame(#stream{frames = [Frame | Rest]} = Stream, _Deadline) ->
@@ -307,9 +322,12 @@ Reads the message streams of the call's flow, whose credit is
 `Credit`, from now on: frames of up to `MaxFrameSize` bytes.
 """.
 -spec message_streams(trevrpc_datagram_flows:credit(), non_neg_integer(), stream()) -> stream().
-message_streams(Credit, MaxFrameSize, #stream{transport = Transport} = Stream) ->
+message_streams(Credit, MaxFrameSize, #stream{transport = Transport, reader = Reader} = Stream) ->
     Stream#stream{
-        uni = trevrpc_message_stream_reader:new(Transport, MaxFrameSize), uni_credit = Credit
+        uni = trevrpc_message_stream_reader:new(
+            Transport, MaxFrameSize, trevrpc_frame:timed(Reader)
+        ),
+        uni_credit = Credit
     }.
 
 -doc """
@@ -336,7 +354,7 @@ announced stream was read and its message taken, and the direction can
 end; the stream stops the streams that arrive after it.
 """.
 -spec next_stream_message(non_neg_integer(), stream(), deadline()) ->
-    {ok, trevrpc_datagram:message(), stream()}
+    {ok, trevrpc_datagram:message() | trevrpc_datagram:timed_message(), stream()}
     | {done, stream()}
     | {error, read_error(), stream()}.
 next_stream_message(_Count, #stream{error = Error} = Stream, _Deadline) when Error =/= undefined ->
@@ -434,6 +452,18 @@ deliver_datagram(Pid, Ref, Messages, Bytes) ->
     ok.
 
 -doc """
+Sends a datagram as `deliver_datagram/4` does, for a call that reads when
+its messages arrived: `At` is when the datagram did, in
+`erlang:monotonic_time(microsecond)` units.
+""".
+-spec deliver_datagram(
+    pid(), reference(), [trevrpc_datagram:message()], non_neg_integer(), integer()
+) -> ok.
+deliver_datagram(Pid, Ref, Messages, Bytes, At) ->
+    Pid ! {trevrpc_stream, Ref, {datagram, Messages, Bytes, At}},
+    ok.
+
+-doc """
 Reads the datagrams of the call's flow, whose credit is `Credit`,
 from now on.
 """.
@@ -489,18 +519,15 @@ await_datagrams(#stream{ref = Ref} = Stream, Until) ->
 
 drain_datagrams(#stream{ref = Ref} = Stream) ->
     receive
-        {trevrpc_stream, Ref, {datagram, _, _} = Event} -> drain_datagrams(event(Event, Stream))
+        {trevrpc_stream, Ref, {datagram, _, _} = Event} -> drain_datagrams(event(Event, Stream));
+        {trevrpc_stream, Ref, {datagram, _, _, _} = Event} -> drain_datagrams(event(Event, Stream))
     after 0 -> Stream
     end.
 
-event({data, Bin, Fin}, #stream{reader = Reader, unconsumed = Unconsumed} = Stream) ->
-    Read = Stream#stream{unconsumed = Unconsumed + byte_size(Bin), fin = Fin},
-    case trevrpc_frame:feed(Bin, Reader) of
-        {ok, Frames, Next} ->
-            batch_credit(Read#stream{reader = Next, frames = Frames});
-        {error, Reason} ->
-            Read#stream{error = Reason, frames = []}
-    end;
+event({data, Bin, Fin}, #stream{reader = Reader} = Stream) ->
+    read(trevrpc_frame:feed(Bin, Reader), Bin, Fin, Stream);
+event({data, Bin, Fin, At}, #stream{reader = Reader} = Stream) ->
+    read(trevrpc_frame:feed(Bin, At, Reader), Bin, Fin, Stream);
 event({reset, Code}, Stream) ->
     Stream#stream{error = {reset, Code}};
 event({stop_sending, _Code}, Stream) ->
@@ -515,9 +542,28 @@ event({datagram, _Messages, _Bytes}, #stream{credit = undefined} = Stream) ->
     Stream;
 event({datagram, Messages, Bytes}, #stream{datagrams = Datagrams} = Stream) ->
     Stream#stream{datagrams = queue:in({Messages, Bytes}, Datagrams)};
+event({datagram, _Messages, _Bytes, _At}, #stream{credit = undefined} = Stream) ->
+    Stream;
+event({datagram, Messages, Bytes, At}, #stream{datagrams = Datagrams} = Stream) ->
+    %% The messages of a datagram arrived at once.
+    Timed = [
+        {Type, Payload, trevrpc_arrival:datagram(At, Type, Payload)}
+     || {Type, Payload} <- Messages
+    ],
+    Stream#stream{datagrams = queue:in({Timed, Bytes}, Datagrams)};
 event(datagrams_arrived, Stream) ->
     %% A late answer to a wait that timed out.
     Stream.
+
+%% The frames the bytes of a data event completed.
+read({ok, Frames, Next}, Bin, Fin, #stream{unconsumed = Unconsumed} = Stream) ->
+    batch_credit(Stream#stream{
+        unconsumed = Unconsumed + byte_size(Bin), fin = Fin, reader = Next, frames = Frames
+    });
+read({error, Reason}, Bin, Fin, #stream{unconsumed = Unconsumed} = Stream) ->
+    Stream#stream{
+        unconsumed = Unconsumed + byte_size(Bin), fin = Fin, error = Reason, frames = []
+    }.
 
 fail(Reason, Stream) ->
     {error, Reason, Stream#stream{error = Reason, frames = []}}.
@@ -622,6 +668,7 @@ release(#stream{ref = Ref, unconsumed = Unconsumed} = Stream) ->
 pending_data(Ref, Bytes) ->
     receive
         {trevrpc_stream, Ref, {data, Bin, _Fin}} -> pending_data(Ref, Bytes + byte_size(Bin));
+        {trevrpc_stream, Ref, {data, Bin, _Fin, _At}} -> pending_data(Ref, Bytes + byte_size(Bin));
         {trevrpc_stream, Ref, _Other} -> pending_data(Ref, Bytes)
     after 0 -> Bytes
     end.

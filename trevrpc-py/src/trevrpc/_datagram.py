@@ -19,6 +19,7 @@ import contextlib
 from collections.abc import Callable
 from typing import Protocol
 
+from ._arrival import Arrival, datagram_arrival
 from ._frames import FrameType, encode_frame
 from ._message_flow import MessageStreamIntake, MessageStreamSender
 from ._varint import decode_varint, encode_varint
@@ -49,6 +50,10 @@ class DatagramConnection(Protocol):
 
     def close_flow(self, flow_id: int) -> None: ...
 
+    def arrival_time(self) -> float:
+        """When the read whose datagrams are being handled returned, on the event loop's clock."""
+        ...
+
 
 class DatagramReceiver(Protocol):
     """What a connection needs of a registered flow."""
@@ -63,17 +68,18 @@ class DatagramReceiver(Protocol):
         ...
 
 
-def datagram_frames(payload: bytes | memoryview) -> list[tuple[int, bytes]] | None:
-    """The MESSAGE and ZSTD_MESSAGE frames of a datagram's payload, after its flow ID, or `None`
-    for one to drop whole: frames that do not exactly fill it, or a ZSTD_STREAM_MESSAGE. Other
-    frame types are skipped."""
-    frames: list[tuple[int, bytes]] = []
+def datagram_frames(payload: bytes | memoryview) -> list[tuple[int, bytes, int]] | None:
+    """The MESSAGE and ZSTD_MESSAGE frames of a datagram's payload, after its flow ID, as their
+    type, payload and size on the wire (header included), or `None` for one to drop whole: frames
+    that do not exactly fill it, or a ZSTD_STREAM_MESSAGE. Other frame types are skipped."""
+    frames: list[tuple[int, bytes, int]] = []
     pos = 0
     end = len(payload)
     while pos < end:
         decoded = decode_varint(payload, pos)
         if decoded is None:
             return None
+        start = pos
         frame_type, pos = decoded
         decoded = decode_varint(payload, pos)
         if decoded is None or decoded[0] > end - decoded[1]:
@@ -82,7 +88,7 @@ def datagram_frames(payload: bytes | memoryview) -> list[tuple[int, bytes]] | No
         if frame_type == FrameType.ZSTD_STREAM_MESSAGE:
             return None
         if frame_type in (FrameType.MESSAGE, FrameType.ZSTD_MESSAGE):
-            frames.append((frame_type, bytes(payload[pos : pos + length])))
+            frames.append((frame_type, bytes(payload[pos : pos + length]), pos + length - start))
         pos += length
     return frames
 
@@ -102,8 +108,10 @@ class DatagramFlow:
         "_decode",
         "_deliver",
         "_held",
+        "_held_arrivals",
         "_held_bytes",
         "_open",
+        "_timed",
         "_waiter",
         "id",
         "messages",
@@ -121,7 +129,8 @@ class DatagramFlow:
         send: bool,
         receive: bool,
         decode: Callable[[int, bytes], bytes],
-        deliver: Callable[[list[bytes]], None],
+        deliver: Callable[[list[bytes], list[Arrival] | None], None],
+        timed: bool = False,
     ) -> None:
         self._connection = connection
         self.id = 0
@@ -134,6 +143,10 @@ class DatagramFlow:
         self._decode = decode
         """A message frame's payload, decompressed; raises for one to drop."""
         self._deliver = deliver
+        """Takes the decompressed messages of a datagram, or those held, and their arrivals when the
+        flow is `timed`."""
+        self._timed = timed
+        """Whether the call times its messages, which the flow then stamps as they arrive."""
         self.sent = 0
         """Datagrams the connection accepted, which DATAGRAM_COUNT reports."""
         self.received = 0
@@ -141,6 +154,8 @@ class DatagramFlow:
         self._closed = False
         self._held: list[bytes] = []
         self._held_bytes = 0
+        self._held_arrivals: list[Arrival] = []
+        """The arrivals of the held messages, when the flow is timed."""
         self._waiter: asyncio.Future[None] | None = None
         self.messages: MessageStreamSender | None = None
         """Sends the requests on message streams, once the server's ANSWER accepted them."""
@@ -180,20 +195,27 @@ class DatagramFlow:
         if frames is None:
             return
         try:
-            messages = [self._decode(frame_type, data) for frame_type, data in frames]
+            messages = [self._decode(frame_type, data) for frame_type, data, _ in frames]
         except Exception:
             # A message that cannot be decompressed drops its datagram whole.
             return
+        arrivals = None
+        if self._timed:
+            # Messages of a datagram arrive at once.
+            at = self._connection.arrival_time()
+            arrivals = [datagram_arrival(at, size) for _, _, size in frames]
         if self._open:
-            self._deliver(messages)
+            self._deliver(messages, arrivals)
             return
-        for message in messages:
+        for index, message in enumerate(messages):
             if self._held and (
                 len(self._held) >= HELD_MESSAGES or self._held_bytes + len(message) > HELD_BYTES
             ):
                 return
             self._held.append(message)
             self._held_bytes += len(message)
+            if arrivals is not None:
+                self._held_arrivals.append(arrivals[index])
 
     def open(self) -> None:
         """The call read the response's HEADERS, or its first other frame: held messages and
@@ -202,8 +224,9 @@ class DatagramFlow:
             return
         self._open = True
         held, self._held, self._held_bytes = self._held, [], 0
+        arrivals, self._held_arrivals = self._held_arrivals, []
         if held:
-            self._deliver(held)
+            self._deliver(held, arrivals if self._timed else None)
         if self.streams is not None:
             self.streams.open()
 
@@ -233,7 +256,7 @@ class DatagramFlow:
             return
         self._closed = True
         self.sending = False
-        self._held, self._held_bytes = [], 0
+        self._held, self._held_bytes, self._held_arrivals = [], 0, []
         if self.messages is not None:
             self.messages.abandon()
         if self.streams is not None:

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::support::{self, Serving, TestResult, WireRecv, WireSend};
 use futures_util::StreamExt;
+use prost::Message as _;
 use trevrpc::client::{CallOptions, ChannelConfig, QmuxTransport, QuicTransport};
 use trevrpc::codec::Prost;
 use trevrpc::framing::frame_type;
@@ -1046,6 +1047,54 @@ async fn a_rust_client_sends_and_receives_droppable_messages_on_streams() -> Tes
     ensure_eq!(trailer(status.metadata(), "received")?, 10);
     ensure_eq!(trailer(status.metadata(), "streams")?, 9);
     ensure_eq!(trailer(status.metadata(), "datagrams")?, 0);
+
+    connection.close(0_u32.into(), b"done");
+    endpoint.wait_idle().await;
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A call that asked for message timing gets the arrival of each droppable response, the ones on
+/// message streams and the one on the call's stream alike, and a call that did not gets none.
+#[tokio::test]
+async fn a_timed_call_gets_the_arrival_of_each_message_stream_message() -> TestResult {
+    let server = spawn_server(server_options()).await?;
+    let (endpoint, connection) = connect_quic(&server).await?;
+    let transport = QuicTransport::new(connection.clone());
+    // A message is a four-byte protobuf and a two-byte frame header; a stream's prefix is not
+    // part of it.
+    let wire_size = 2 + blob(b"00").encoded_len();
+    for timed in [true, false] {
+        let mut options = CallOptions::new().with_delivery(MethodDelivery::DROPPABLE);
+        if timed {
+            options = options.with_message_timing();
+        }
+        let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
+            &transport, LIVE, options, Prost,
+        )
+        .await?;
+        call.send(blob(b"00")).await?;
+        within!(TEST_TIMEOUT, call.headers())??;
+        for index in 1..10_u8 {
+            call.send(blob(&[b'0', b'0' + index])).await?;
+        }
+        call.close_send()?;
+
+        let mut received = 0;
+        while let Some((_, timing)) = within!(TEST_TIMEOUT, call.recv_timed())?? {
+            received += 1;
+            if timed {
+                let timing = timing.ok_or("no timing")?;
+                ensure_eq!(timing.wire_size, wire_size);
+                ensure!(timing.later_bytes < wire_size, "{timing:?}");
+                ensure!(timing.last_byte_at >= timing.first_byte_at, "{timing:?}");
+            } else {
+                ensure!(timing.is_none(), "{timing:?}");
+            }
+        }
+        ensure_eq!(received, 10);
+        let status = call.terminal_status().ok_or("no terminal status")?;
+        ensure_eq!(trailer(status.metadata(), "streams")?, 9);
+    }
 
     connection.close(0_u32.into(), b"done");
     endpoint.wait_idle().await;

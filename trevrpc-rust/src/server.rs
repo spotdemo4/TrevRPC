@@ -4221,7 +4221,9 @@ mod tests {
     fn status_code(frame: &ResponseFrame) -> Option<Code> {
         match frame {
             ResponseFrame::Status(status) => Some(status.code()),
-            ResponseFrame::Headers(_) | ResponseFrame::Message(_) => None,
+            ResponseFrame::Headers(_)
+            | ResponseFrame::Message(_)
+            | ResponseFrame::TimedMessage(..) => None,
         }
     }
 

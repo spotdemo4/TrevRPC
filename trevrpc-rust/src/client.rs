@@ -7,6 +7,7 @@ use std::time::Duration;
 use futures_core::Stream;
 use futures_util::StreamExt;
 
+use crate::MessageTiming;
 use crate::codec::{Decode, Encode, EncodeError, Prost};
 use crate::datagram::ResponseLimits;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
@@ -75,6 +76,9 @@ pub struct CallOptions {
     request_check: Option<RequestCheck>,
     /// The call's priority, or `None` to leave it to the call; see [`Call::default_priority`].
     priority: Option<Priority>,
+    /// Whether the call records when its response messages arrive; see
+    /// [`CallOptions::with_message_timing`].
+    message_timing: bool,
 }
 
 /// The full protobuf names of a method's request and response message types.
@@ -114,6 +118,10 @@ pub struct CallInfo {
     pub(crate) limits: ResponseLimits,
     /// Abandons the call's request message streams, for the call's sender.
     pub(crate) supersede: Option<Supersede>,
+    /// Whether the call records when its response messages arrive, which the transport hands on
+    /// as [`ResponseFrame::TimedMessage`]; see [`CallOptions::with_message_timing`]. Only a
+    /// transport of native QUIC or `QMux` does; others send plain messages.
+    pub message_timing: bool,
 }
 
 impl CallInfo {
@@ -130,7 +138,15 @@ impl CallInfo {
                 max_body_size: None,
             },
             supersede: None,
+            message_timing: false,
         }
+    }
+
+    /// Makes the transport record when the call's response messages arrive.
+    #[must_use]
+    pub const fn with_message_timing(mut self) -> Self {
+        self.message_timing = true;
+        self
     }
 
     /// Counts the call's response message streams toward these limits of the response.
@@ -177,6 +193,7 @@ impl Default for CallOptions {
             compress: CompressMessages::NONE,
             request_check: None,
             priority: None,
+            message_timing: false,
         }
     }
 }
@@ -238,6 +255,25 @@ impl CallOptions {
     #[must_use]
     pub const fn priority(&self) -> Option<Priority> {
         self.priority
+    }
+
+    /// Returns whether the call records when its response messages arrive; see
+    /// [`Self::with_message_timing`].
+    #[must_use]
+    pub const fn message_timing(&self) -> bool {
+        self.message_timing
+    }
+
+    /// Makes the call record how its response messages arrive, which
+    /// [`ResponseStream::recv_timed`] and [`ResponseStream::timed`] return with each one; see
+    /// [`MessageTiming`]. Recording reads the clock once per read of the call's stream that
+    /// returns bytes, which a call that does not use the times need not pay for. It has no effect
+    /// on unary and client-streaming calls, whose responses have one message, or on calls over
+    /// HTTP transports, which record nothing: their timed receive returns no timing.
+    #[must_use]
+    pub const fn with_message_timing(mut self) -> Self {
+        self.message_timing = true;
+        self
     }
 
     /// Sets how the call ranks against the other calls on its connection, replacing the call's
@@ -496,6 +532,7 @@ where
         compress,
         request_check,
         priority,
+        message_timing: _,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
@@ -985,6 +1022,13 @@ where
         self.response.next().await.transpose()
     }
 
+    /// Receives the next response message with when it arrived, or `None` at the end of the
+    /// response; see [`ResponseStream::recv_timed`]. The timing is `None` unless the call was
+    /// made with [`CallOptions::with_message_timing`].
+    pub async fn recv_timed(&mut self) -> Result<Option<(Res, Option<MessageTiming>)>> {
+        self.response.recv_timed().await
+    }
+
     pub fn close_send(&mut self) -> Result<()> {
         self.sender.finish_in_place();
         Ok(())
@@ -1062,13 +1106,16 @@ fn prepare_streaming_request(
         compress,
         request_check,
         priority,
+        message_timing,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
-    let info = CallInfo::new(delivery.unwrap_or_default(), message_types)
+    let mut info = CallInfo::new(delivery.unwrap_or_default(), message_types)
         .with_compress_stream(compress_stream)
         .with_compress(compress)
         .with_limits(max_response_messages, max_response_stream_body_size);
+    // Only a call that streams its responses has a timed receive.
+    info.message_timing = message_timing && kind.streams_responses();
 
     Ok(PreparedStreamingCall {
         request: RpcRequest::new(method)
@@ -1264,8 +1311,9 @@ pub struct ResponseStream<T, C = Prost> {
     /// The response headers, once known: a HEADERS frame arrived, or the first message or the
     /// clean end of the call proved there are none.
     headers: Option<Metadata>,
-    /// A message read ahead while waiting for the headers, returned by the next poll.
-    ahead: Option<T>,
+    /// A message read ahead while waiting for the headers, returned by the next poll, with its
+    /// timing.
+    ahead: Option<Timed<T>>,
     /// The failure that ended the call before its headers were known, which [`Self::headers`]
     /// keeps reporting.
     failure: Option<EarlyFailure>,
@@ -1281,10 +1329,14 @@ struct EarlyFailure {
 // Neither the read-ahead message nor the codec is pinned.
 impl<T, C> Unpin for ResponseStream<T, C> {}
 
+/// A message with when it arrived, if the call records that.
+type Timed<T> = (T, Option<MessageTiming>);
+
 /// What one step through the response stream produced.
 enum Step<T> {
     Headers,
-    Message(T),
+    /// A message, with when it arrived if the call records that.
+    Message(T, Option<MessageTiming>),
 }
 
 impl<T, C> ResponseStream<T, C>
@@ -1359,7 +1411,9 @@ where
                 Poll::Pending => return Poll::Pending,
                 // The step settled the headers or kept its failure; the next turn reports it.
                 Poll::Ready(Some(Ok(Step::Headers) | Err(_))) => {}
-                Poll::Ready(Some(Ok(Step::Message(message)))) => self.ahead = Some(message),
+                Poll::Ready(Some(Ok(Step::Message(message, timing)))) => {
+                    self.ahead = Some((message, timing));
+                }
                 Poll::Ready(None) => {
                     self.headers.get_or_insert_with(Metadata::new);
                 }
@@ -1449,7 +1503,7 @@ where
                 return self.fail_state(failure);
             }
 
-            if let ResponseFrame::Message(body) = &frame {
+            if let ResponseFrame::Message(body) | ResponseFrame::TimedMessage(body, _) = &frame {
                 if let Some(max) = self.max_messages
                     && self.messages >= max
                 {
@@ -1482,14 +1536,14 @@ where
                     self.headers = Some(headers);
                     return Poll::Ready(Some(Ok(Step::Headers)));
                 }
-                Ok(ResponseEvent::Message(body)) => {
+                Ok(ResponseEvent::Message(body, timing)) => {
                     let Ok(message) = self.codec.decode(body) else {
                         return self.fail_state(ResponseStateFailure::malformed_protobuf());
                     };
                     if self.headers.is_none() {
                         self.headers = Some(Metadata::new());
                     }
-                    return Poll::Ready(Some(Ok(Step::Message(message))));
+                    return Poll::Ready(Some(Ok(Step::Message(message, timing))));
                 }
                 Ok(ResponseEvent::Terminal) => {}
                 Err(failure) => return self.fail_state(failure),
@@ -1498,13 +1552,30 @@ where
     }
 }
 
-impl<T, C> Stream for ResponseStream<T, C>
+impl<T, C> ResponseStream<T, C>
 where
     C: Decode<T>,
 {
-    type Item = Result<T>;
+    /// Receives the next message with when it arrived, or `None` at the end of the response.
+    ///
+    /// The timing is `None` unless the call was made with [`CallOptions::with_message_timing`]
+    /// and the transport records it (native QUIC and `QMux` do); see [`MessageTiming`] for what
+    /// it says and how reading the stream late distorts it. Receiving with this and with the
+    /// plain [`Stream`] of the response may be mixed: the plain stream drops the timing.
+    pub async fn recv_timed(&mut self) -> Result<Option<(T, Option<MessageTiming>)>> {
+        std::future::poll_fn(|cx| self.poll_next_timed(cx))
+            .await
+            .transpose()
+    }
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    /// Turns the response into a stream of its messages with when each arrived; see
+    /// [`Self::recv_timed`].
+    #[must_use]
+    pub const fn timed(self) -> TimedResponseStream<T, C> {
+        TimedResponseStream(self)
+    }
+
+    fn poll_next_timed(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Timed<T>>>> {
         if let Some(message) = self.ahead.take() {
             return Poll::Ready(Some(Ok(message)));
         }
@@ -1521,8 +1592,8 @@ where
             match self.poll_step(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(Step::Headers))) => {}
-                Poll::Ready(Some(Ok(Step::Message(message)))) => {
-                    return Poll::Ready(Some(Ok(message)));
+                Poll::Ready(Some(Ok(Step::Message(message, timing)))) => {
+                    return Poll::Ready(Some(Ok((message, timing))));
                 }
                 Poll::Ready(Some(Err(error))) => {
                     if let Some(failure) = &mut self.failure {
@@ -1533,6 +1604,48 @@ where
                 Poll::Ready(None) => return Poll::Ready(None),
             }
         }
+    }
+}
+
+impl<T, C> Stream for ResponseStream<T, C>
+where
+    C: Decode<T>,
+{
+    type Item = Result<T>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.poll_next_timed(cx)
+            .map(|item| item.map(|item| item.map(|(message, _)| message)))
+    }
+}
+
+/// A response stream of messages with when each arrived; see [`ResponseStream::timed`].
+pub struct TimedResponseStream<T, C = Prost>(ResponseStream<T, C>);
+
+impl<T, C> TimedResponseStream<T, C> {
+    /// The response stream, to read its headers and trailing metadata or to receive plainly.
+    #[must_use]
+    pub fn into_inner(self) -> ResponseStream<T, C> {
+        self.0
+    }
+
+    /// The response stream.
+    pub const fn get_mut(&mut self) -> &mut ResponseStream<T, C> {
+        &mut self.0
+    }
+}
+
+// The response stream is `Unpin` whatever the codec.
+impl<T, C> Unpin for TimedResponseStream<T, C> {}
+
+impl<T, C> Stream for TimedResponseStream<T, C>
+where
+    C: Decode<T>,
+{
+    type Item = Result<(T, Option<MessageTiming>)>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_next_timed(cx)
     }
 }
 

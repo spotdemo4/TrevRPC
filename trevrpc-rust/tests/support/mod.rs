@@ -251,7 +251,9 @@ pub async fn read_unary_reply<R: RawRecv>(recv: &mut R) -> Result<UnaryReply> {
     loop {
         match read_response_frame(recv).await? {
             Some(ResponseFrame::Headers(metadata)) => headers = metadata,
-            Some(ResponseFrame::Message(body)) => messages.push(body.to_vec()),
+            Some(ResponseFrame::Message(body) | ResponseFrame::TimedMessage(body, _)) => {
+                messages.push(body.to_vec());
+            }
             Some(ResponseFrame::Status(status)) => {
                 return Ok(UnaryReply {
                     headers,

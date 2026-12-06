@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
+from ._arrival import Arrival, ArrivalLog
 from ._frames import FrameReader
 from ._status import Code, TrevRpcError
 
@@ -30,6 +31,11 @@ class StreamTransport(Protocol):
 
     message_streams: bool
     """Whether the connection has unidirectional streams, which message streams travel on."""
+
+    def arrival_time(self) -> float:
+        """When the read that brought the bytes now being handed to streams returned, on the event
+        loop's clock. The clock is read once per read, and only when asked."""
+        ...
 
     def open_flow(self, receiver: DatagramReceiver) -> int | None:
         """Registers a flow and returns its ID, or `None` when the connection has neither
@@ -104,6 +110,7 @@ class Stream:
     """One bidirectional transport stream, read as TrevRPC frames."""
 
     __slots__ = (
+        "_arrivals",
         "_connection",
         "_detached",
         "_drained",
@@ -131,8 +138,24 @@ class Stream:
         self._readable: asyncio.Future[None] | None = None
         self._drained: asyncio.Future[None] | None = None
         self._detached = False
+        self._arrivals: ArrivalLog | None = None
 
     # Reading
+
+    def record_arrivals(self) -> None:
+        """Stamps the reads that bring this stream's bytes, for `frame_arrival`. Call it before the
+        first byte can arrive; a stream that is not timed stamps nothing."""
+        self._arrivals = ArrivalLog()
+
+    def frame_arrival(self) -> Arrival | None:
+        """The arrival of the frame `read_frame` returned last, `None` unless the stream records
+        arrivals. Call it before reading another frame."""
+        arrivals = self._arrivals
+        if arrivals is None:
+            return None
+        reader = self._reader
+        end = reader.consumed
+        return arrivals.frame(end - reader.frame_size, end)
 
     async def read_frame(self) -> tuple[int, bytes] | None:
         """Returns the next known frame, or `None` at the end of the stream."""
@@ -172,6 +195,8 @@ class Stream:
     def on_data(self, data: bytes, end: bool) -> None:
         if data:
             self._reader.feed(data)
+            if self._arrivals is not None:
+                self._arrivals.add(len(data), self._connection.arrival_time())
         if end:
             self._fin = True
         if self._detached:

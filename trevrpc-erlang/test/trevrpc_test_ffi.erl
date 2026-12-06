@@ -6,7 +6,7 @@
 -export([run_tests/0]).
 -export([credentials/0, remove/1, sleep/1, register_self/1, is_alive/1, monitor/1, wait_down/2]).
 -export([write_temporary/1, read_text/1, certificate_map/0]).
--export([quietly/1, has_tcp_info/0]).
+-export([quietly/1, has_tcp_info/0, monotonic_microseconds/0]).
 -export([inbox/0, send/2, receive_within/1]).
 -export([http_exchange/6, http_status_for/4, http_unfinished/3, http_upload_in_two/5]).
 
@@ -165,3 +165,7 @@ quietly(Fun) ->
     after
         logger:set_primary_config(level, Level)
     end.
+
+%% The reading message timing's times are of.
+monotonic_microseconds() ->
+    erlang:monotonic_time(microsecond).

@@ -29,6 +29,7 @@ export class MessageStreamIntake {
   #inflate;
   #maxFrameSize;
   #fail;
+  #timed;
   /** Where messages go: `{ stream(payload) }`, which returns whether the call took the message. */
   #sink;
   /** Permits held: streams being read, and streams whose message waits for the call. */
@@ -39,6 +40,8 @@ export class MessageStreamIntake {
   #reading = new Set();
   /** Messages read, and not taken by the call yet, in the order they were read. */
   #pending = [];
+  /** The arrivals of #pending, in step with it; undefined unless the call is timed. */
+  #arrivals;
   #counted = 0;
   /** Waits of waitForCount(), each `{ count, done }`. */
   #waiters = new Set();
@@ -49,9 +52,12 @@ export class MessageStreamIntake {
   /**
    * `inflate` maps a received message frame, `{ type, payload }`, to its payload, decompressed,
    * and throws the status that fails the call if it is invalid. `maxFrameSize` is the call's
-   * limit. `fail(error)` fails the call.
+   * limit. `fail(error)` fails the call. A `timed` intake gives each message to the sink with its
+   * arrival (see FlowEndpoint.openFlow()), and an intake that is not timed reads no clock for it.
    */
-  constructor({ inflate, maxFrameSize, fail }) {
+  constructor({ inflate, maxFrameSize, fail, timed = false }) {
+    this.#timed = timed;
+    this.#arrivals = timed ? [] : undefined;
     this.#inflate = inflate;
     this.#maxFrameSize = maxFrameSize;
     this.#fail = fail;
@@ -64,7 +70,7 @@ export class MessageStreamIntake {
 
   /**
    * Starts handing messages to `sink`, those already read first. A message stays with the intake,
-   * and its stream keeps its permit, until `sink.stream(payload)` takes it.
+   * and its stream keeps its permit, until `sink.stream(payload, arrival)` takes it.
    */
   connect(sink) {
     if (this.#sink === undefined && !this.#ended) {
@@ -79,8 +85,9 @@ export class MessageStreamIntake {
       return;
     }
     let taken = false;
-    while (this.#pending.length > 0 && this.#sink.stream(this.#pending[0])) {
+    while (this.#pending.length > 0 && this.#sink.stream(this.#pending[0], this.#arrivals?.[0])) {
       this.#pending.shift();
+      this.#arrivals?.shift();
       this.#counted += 1;
       this.#release();
       taken = true;
@@ -119,7 +126,7 @@ export class MessageStreamIntake {
     this.#reading.add(reader);
     let result;
     try {
-      result = await stream.readMessage(this.#maxFrameSize);
+      result = await stream.readMessage(this.#maxFrameSize, Infinity, this.#timed);
     } catch (error) {
       // A reset or a failed session drops the stream; a limit that the stream broke fails the call.
       this.#stopReading(reader);
@@ -149,6 +156,7 @@ export class MessageStreamIntake {
       return;
     }
     this.#pending.push(payload);
+    this.#arrivals?.push(result.arrival);
     this.drain();
   }
 
@@ -206,6 +214,9 @@ export class MessageStreamIntake {
     }
     this.#ended = true;
     this.#pending = [];
+    if (this.#timed) {
+      this.#arrivals = [];
+    }
     for (const reader of this.#reading) {
       stopStream(reader);
     }

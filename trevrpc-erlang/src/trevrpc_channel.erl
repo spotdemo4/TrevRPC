@@ -65,7 +65,7 @@ through, never waits on the connection for them.
     close/1,
     set_connection_metadata/2
 ]).
--export([open_stream/2, open_stream/3, open_stream/4]).
+-export([open_stream/2, open_stream/3, open_stream/4, open_stream/5]).
 -export([stream_done/3, learn/3, reserve/4, release/4, optimism/3, confirm_metadata/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -160,8 +160,9 @@ through, never waits on the connection for them.
 -type datagrams() :: boolean() | undefined.
 
 %% The process that opens a stream, whether its call asks for a datagram
-%% flow, and whether it is streaming.
--type opener() :: {pid(), datagrams(), boolean()}.
+%% flow, whether it is streaming, and whether it reads when its response
+%% bytes arrived (see opened/4).
+-type opener() :: {pid(), datagrams(), boolean(), boolean()}.
 
 -define(INITIAL_DELAY, 100).
 -define(MAX_DELAY, 30000).
@@ -255,7 +256,10 @@ through, never waits on the connection for them.
     ready_waiters = [] :: [{gen_server:from(), reference()}],
     %% Stream => {calling process, routing tag, monitor}, and the streams by
     %% routing tag and by monitor.
-    streams = #{} :: #{key() => {pid(), reference(), reference()}},
+    %% The process that reads each stream, the tag its events carry, the
+    %% monitor of the process, and whether it reads when the stream's bytes
+    %% arrived: they are stamped as they are routed.
+    streams = #{} :: #{key() => {pid(), reference(), reference(), boolean()}},
     refs = #{} :: #{reference() => key()},
     monitors = #{} :: #{reference() => key()},
     %% Opens refused for lack of stream credit, waiting for more.
@@ -512,7 +516,17 @@ open_stream(Channel, Deadline, Datagrams) ->
 -spec open_stream(pid(), trevrpc_stream:deadline(), datagrams(), boolean()) ->
     {ok, stream_info()} | {error, trevrpc_status:status()}.
 open_stream(Channel, Deadline, Datagrams, Streaming) ->
-    Opener = {self(), Datagrams, Streaming},
+    open_stream(Channel, Deadline, Datagrams, Streaming, false).
+
+%% Opens a stream as `open_stream/4` does, for a call that reads when its
+%% response bytes arrived if `Timed` is set: the channel stamps the bytes of
+%% the stream, and the datagrams and message streams of its flow, as it
+%% routes them to the process (see trevrpc_arrival).
+-doc false.
+-spec open_stream(pid(), trevrpc_stream:deadline(), datagrams(), boolean(), boolean()) ->
+    {ok, stream_info()} | {error, trevrpc_status:status()}.
+open_stream(Channel, Deadline, Datagrams, Streaming, Timed) ->
+    Opener = {self(), Datagrams, Streaming, Timed},
     case get({?MODULE, Channel}) of
         {Generation, Version, Pool, Counters, {Limits, Wait}} ->
             case
@@ -962,7 +976,7 @@ handle_call({reserve, Id, Ref, Cost}, _From, State) ->
 handle_cast({stream_done, Id, Ref}, State) ->
     case stream_key(Id, Ref, State) of
         {ok, Key} ->
-            {_Pid, Ref, Monitor} = maps:get(Key, State#state.streams),
+            {_Pid, Ref, Monitor, _Timed} = maps:get(Key, State#state.streams),
             demonitor(Monitor, [flush]),
             {noreply, forget(Key, State)};
         error ->
@@ -1646,7 +1660,7 @@ channel_state(#state{status = connecting}) -> connecting.
 fail_streams(Which, #state{streams = Streams} = State) ->
     _ = [
         Pid ! {trevrpc_stream, Ref, closed}
-     || {Conn, _Id} := {Pid, Ref, _Monitor} <- Streams, Which(Conn)
+     || {Conn, _Id} := {Pid, Ref, _Monitor, _Timed} <- Streams, Which(Conn)
     ],
     %% Writers waiting for stream credit wait on the own connection.
     Own =
@@ -1672,7 +1686,7 @@ fail_send_waiters(Which, #state{send_waiters = Waiters}) ->
 %% Forgets the streams of connection Conn, which is gone.
 forget_streams(Conn, #state{streams = Streams} = State) ->
     lists:foldl(
-        fun({Key, {_Pid, _Ref, Monitor}}, Acc) ->
+        fun({Key, {_Pid, _Ref, Monitor, _Timed}}, Acc) ->
             demonitor(Monitor, [flush]),
             forget(Key, Acc)
         end,
@@ -1683,7 +1697,11 @@ forget_streams(Conn, #state{streams = Streams} = State) ->
 route(Conn, Id, Event, #state{streams = Streams} = State) ->
     _ =
         case {Streams, Event} of
-            {#{{Conn, Id} := {Pid, Ref, _Monitor}}, _} ->
+            {#{{Conn, Id} := {Pid, Ref, _Monitor, true}}, {data, Bin, Fin}} ->
+                %% The call reads when the bytes arrived: stamped here, one hop
+                %% after the connection's process read them.
+                Pid ! {trevrpc_stream, Ref, {data, Bin, Fin, erlang:monotonic_time(microsecond)}};
+            {#{{Conn, Id} := {Pid, Ref, _Monitor, _Timed}}, _} ->
                 Pid ! {trevrpc_stream, Ref, Event};
             {#{}, {data, _, _}} ->
                 %% A stream no call reads: one whose caller is done, or
@@ -1714,7 +1732,7 @@ open(From, Opener, Deadline, _Wait, #state{pending_opens = [_ | _]} = State) ->
     %% Opens wait for stream credit: this one waits behind them, even if
     %% credit came back and the channel has not heard of it yet.
     queue_open(From, Opener, Deadline, State);
-open(From, {_Owner, Datagrams, Streaming} = Opener, Deadline, Wait, State0) ->
+open(From, {_Owner, Datagrams, Streaming, _Timed} = Opener, Deadline, Wait, State0) ->
     %% The connection trevrpc_quic_pool:choose/5 picks, then the others, by
     %% their calls in flight, should the server's stream limit refuse it.
     Pool = pool(State0),
@@ -1780,13 +1798,13 @@ open_on([], _From, _Opener, _Deadline, false, State) ->
 %% Routes the events of stream `Id`, open on connection Conn of the current
 %% generation, to the process that opened it, and what that process needs
 %% to use it.
-opened(Conn, Id, {Owner, Datagrams, Streaming}, State0) ->
+opened(Conn, Id, {Owner, Datagrams, Streaming, Timed}, State0) ->
     Key = {Conn, Id},
     Ref = make_ref(),
     Monitor = monitor(process, Owner),
     {Flow, State} =
         case own(Conn, State0) of
-            true -> flow(Key, Owner, Ref, Datagrams, State0);
+            true -> flow(Key, Owner, Ref, Datagrams, Timed, State0);
             false -> {undefined, State0}
         end,
     Info = #{
@@ -1812,7 +1830,7 @@ opened(Conn, Id, {Owner, Datagrams, Streaming}, State0) ->
             end
     },
     Loaded = add_load(Conn, 1, State#state{
-        streams = (State#state.streams)#{Key => {Owner, Ref, Monitor}},
+        streams = (State#state.streams)#{Key => {Owner, Ref, Monitor, Timed}},
         refs = (State#state.refs)#{Ref => Key},
         monitors = (State#state.monitors)#{Monitor => Key},
         used = used(Conn, State)
@@ -1868,20 +1886,24 @@ queue_open(From, Opener, Deadline, State) ->
 %% A flow for stream Key, if its call asked for one and the connection
 %% carries datagrams or message streams: native QUIC whose server takes
 %% datagrams or unidirectional streams, which is asked once per connection.
-flow(_Key, _Owner, _Ref, undefined, State) ->
+flow(_Key, _Owner, _Ref, undefined, _Timed, State) ->
     {undefined, State};
-flow(Key, Owner, Ref, Receives, #state{datagrams = undefined, transport = Transport} = State) ->
-    flow(Key, Owner, Ref, Receives, State#state{
+flow(
+    Key, Owner, Ref, Receives, Timed, #state{datagrams = undefined, transport = Transport} = State
+) ->
+    flow(Key, Owner, Ref, Receives, Timed, State#state{
         datagrams =
             trevrpc_transport:datagram_max_size(Transport) > 0 orelse
                 trevrpc_transport:peer_uni_streams(Transport)
     });
-flow(_Key, _Owner, _Ref, _Receives, #state{datagrams = false} = State) ->
+flow(_Key, _Owner, _Ref, _Receives, _Timed, #state{datagrams = false} = State) ->
     {undefined, State};
-flow(Key, Owner, Ref, Receives, #state{flows = Flows, stream_flows = StreamFlows} = State) ->
+flow(
+    Key, Owner, Ref, Receives, Timed, #state{flows = Flows, stream_flows = StreamFlows} = State
+) ->
     %% A call that reads responses reads their message streams too.
     {Flow, Credit, Allocated} = trevrpc_datagram_flows:allocate(
-        Owner, Ref, Receives, Receives, Flows
+        Owner, Ref, Receives, Receives, Timed, Flows
     ),
     {{Flow, Credit}, State#state{flows = Allocated, stream_flows = StreamFlows#{Key => Flow}}}.
 
@@ -1908,7 +1930,7 @@ pending(Pending, #state{counters = Counters} = State) ->
 %% Forgets stream Key, giving back what it held of the stream compression
 %% budget, its datagram flow, and its place on its connection.
 forget({Conn, _Id} = Key, #state{streams = Streams, reserved = Reserved} = State) ->
-    {_Pid, Ref, Monitor} = maps:get(Key, Streams),
+    {_Pid, Ref, Monitor, _Timed} = maps:get(Key, Streams),
     trevrpc_zstd_stream:release(State#state.stream_budget, maps:get(Key, Reserved, 0)),
     {Flows, StreamFlows} =
         case maps:take(Key, State#state.stream_flows) of

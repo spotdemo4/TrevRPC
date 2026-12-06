@@ -16,9 +16,11 @@ import {
   type ClientStreamingCall,
   type Compression,
   type ConnectionStats,
+  type MessageTiming,
   type RequestValidator,
   type ResponseStream,
   type StreamStatus,
+  type TimedMessage,
   type Transport,
 } from "@trevrpc/trevrpc-js";
 import { createCompression } from "@trevrpc/trevrpc-js/zstd";
@@ -142,6 +144,19 @@ for await (const response of stream) {
 (await stream.headers)["x"] satisfies Uint8Array;
 await stream.close(new Error("done"));
 
+// Per-message arrival timing: an option of the call, and a timed receive.
+const timedStream = await echo.serverStream({ count: 2 }, { messageTiming: true });
+const timedResponse = await timedStream.recvTimed();
+timedResponse satisfies TimedMessage<EchoResponse> | undefined;
+timedResponse?.message.index satisfies number | undefined;
+timedResponse?.timing satisfies MessageTiming | undefined;
+timedResponse?.timing?.firstByteAt satisfies number | undefined;
+timedResponse?.timing?.lastByteAt satisfies number | undefined;
+timedResponse?.timing?.wireSize satisfies number | undefined;
+timedResponse?.timing?.laterBytes satisfies number | undefined;
+// @ts-expect-error The option is a boolean.
+await echo.serverStream({ count: 2 }, { messageTiming: "yes" });
+
 const upload = await echo.clientStream();
 upload satisfies ClientStreamingCall<{ message?: string }, EchoResponse>;
 await upload.send({ message: "a" });
@@ -159,6 +174,7 @@ await bidi.sendAll(
   })(),
 );
 (await bidi.recv()) satisfies EchoResponse | undefined;
+(await bidi.recvTimed()) satisfies TimedMessage<EchoResponse> | undefined;
 (await bidi.headers)["x"] satisfies Uint8Array;
 bidi.supersedeRequests() satisfies void;
 await bidi.closeSend();

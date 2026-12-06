@@ -376,13 +376,18 @@ class ServerCall:
         """Writes HEADERS without metadata."""
         self.send(_headers_frame({}))
 
-    def send_status(self, *, stream_count: int = 0, code: int = 0, message: str = "") -> None:
-        """Writes a STREAM_COUNT if `stream_count` is not 0, and a STATUS, which ends the stream."""
+    def send_status(
+        self, *, datagram_count: int = 0, stream_count: int = 0, code: int = 0, message: str = ""
+    ) -> None:
+        """Writes a DATAGRAM_COUNT if `datagram_count` is not 0, a STREAM_COUNT if `stream_count`
+        is not 0, and a STATUS, which ends the stream."""
         count = (
-            encode_frame(FrameType.STREAM_COUNT, encode_varint(stream_count))
-            if stream_count
+            encode_frame(FrameType.DATAGRAM_COUNT, encode_varint(datagram_count))
+            if datagram_count
             else b""
         )
+        if stream_count:
+            count += encode_frame(FrameType.STREAM_COUNT, encode_varint(stream_count))
         self.send(count + _status_frame(code, message), end=True)
 
     def reset_stream(self, stream_id: int, code: int) -> None:
@@ -1002,7 +1007,7 @@ class _QuicProtocol(QuicConnectionProtocol):
         call = self._calls[stream_id]
         call.datagrams_received += 1
         frames = datagram_frames(data[pos:])
-        for frame_type, payload in frames or ():
+        for frame_type, payload, _ in frames or ():
             call.datagram_requests += 1
             _receive(
                 self.server,

@@ -25,7 +25,7 @@
 -module(trevrpc_message_stream_reader).
 -moduledoc false.
 
--export([new/2, event/3, take/2, stop/1, counted/1]).
+-export([new/2, new/3, event/3, take/2, stop/1, counted/1]).
 
 -export_type([reader/0, event/0, failure/0]).
 
@@ -33,7 +33,13 @@
 -define(ACTIVE, 16).
 -define(CANCELLED, 1).
 
--type event() :: {data, non_neg_integer(), binary(), boolean()} | {reset, non_neg_integer()}.
+%% The bytes of a stream, with the time the router sent them, in
+%% `erlang:monotonic_time(microsecond)` units, if the call reads when they
+%% arrived (see `new/3`).
+-type event() ::
+    {data, non_neg_integer(), binary(), boolean()}
+    | {data, non_neg_integer(), binary(), boolean(), integer()}
+    | {reset, non_neg_integer()}.
 
 %% What fails the call.
 -type failure() ::
@@ -44,15 +50,20 @@
 -record(reader, {
     transport :: trevrpc_transport:t(),
     max_frame :: non_neg_integer(),
+    %% Whether the call reads when the streams' bytes arrived, which makes
+    %% their messages timed.
+    timed = false :: boolean(),
     %% The streams being read.
     active = #{} :: #{non_neg_integer() => trevrpc_message_stream:receiver()},
     %% The streams that arrived while that many were being read, oldest
     %% first, and what they sent, newest first.
     waiting = queue:new() :: queue:queue(non_neg_integer()),
-    held = #{} :: #{non_neg_integer() => [{binary(), boolean()}]},
+    held = #{} :: #{non_neg_integer() => [{binary(), boolean(), integer() | undefined}]},
     %% The messages of streams read to FIN that nothing took yet, and the
     %% bytes each was charged.
-    ready = queue:new() :: queue:queue({trevrpc_datagram:message(), non_neg_integer()}),
+    ready = queue:new() :: queue:queue(
+        {trevrpc_datagram:message() | trevrpc_datagram:timed_message(), non_neg_integer()}
+    ),
     %% The streams read to FIN.
     counted = 0 :: non_neg_integer(),
     %% The streams that were stopped before they ended: what the router
@@ -70,7 +81,16 @@ frames may be up to `MaxFrameSize` bytes.
 """.
 -spec new(trevrpc_transport:t(), non_neg_integer()) -> reader().
 new(Transport, MaxFrameSize) ->
-    #reader{transport = Transport, max_frame = MaxFrameSize}.
+    new(Transport, MaxFrameSize, false).
+
+-doc """
+A reader as `new/2` makes one, whose messages carry the arrival of their
+bytes if `Timed` is set. The router then sends the time with each of the
+stream's bytes.
+""".
+-spec new(trevrpc_transport:t(), non_neg_integer(), boolean()) -> reader().
+new(Transport, MaxFrameSize, Timed) ->
+    #reader{transport = Transport, max_frame = MaxFrameSize, timed = Timed}.
 
 -doc "How many streams were read to FIN.".
 -spec counted(reader()) -> non_neg_integer().
@@ -84,48 +104,55 @@ stopped, and the reader must read no more.
 """.
 -spec event(event(), non_neg_integer() | infinity, reader()) ->
     {ok, reader()} | {error, failure(), reader()}.
-event({data, Id, Bin, Fin}, _Budget, #reader{done = true} = Reader) ->
+event({data, Id, Bin, Fin}, Budget, Reader) ->
+    data(Id, Bin, Fin, undefined, Budget, Reader);
+event({data, Id, Bin, Fin, At}, Budget, Reader) ->
+    data(Id, Bin, Fin, At, Budget, Reader);
+event({reset, Id}, _Budget, #reader{} = Reader) ->
+    {ok, forget(Id, Reader)}.
+
+%% The bytes of stream `Id`, which arrived at `At` if the call reads when they
+%% did.
+data(Id, Bin, Fin, _At, _Budget, #reader{done = true} = Reader) ->
     {ok, drop(Id, Bin, Fin, Reader)};
-event(
-    {data, Id, Bin, Fin}, Budget, #reader{active = Active, held = Held, stopped = Stopped} = Reader
-) ->
+data(Id, Bin, Fin, At, Budget, #reader{active = Active, held = Held, stopped = Stopped} = Reader) ->
     case Active of
         #{Id := Receiver} ->
-            read(Id, Bin, Fin, Receiver, Reader);
+            read(Id, Bin, Fin, At, Receiver, Reader);
         #{} when is_map_key(Id, Stopped) ->
             {ok, drop(Id, Bin, Fin, Reader)};
         #{} ->
             case Held of
                 #{Id := Events} ->
-                    {ok, Reader#reader{held = Held#{Id := [{Bin, Fin} | Events]}}};
+                    {ok, Reader#reader{held = Held#{Id := [{Bin, Fin, At} | Events]}}};
                 #{} ->
-                    start(Id, Bin, Fin, Budget, Reader)
+                    start(Id, Bin, Fin, At, Budget, Reader)
             end
-    end;
-event({reset, Id}, _Budget, #reader{} = Reader) ->
-    {ok, forget(Id, Reader)}.
+    end.
 
 %% A stream that starts is read at once if there is room and nothing waits,
 %% and else waits for its turn.
-start(Id, Bin, Fin, Budget, #reader{active = Active, waiting = Waiting, ready = Ready} = Reader) ->
+start(
+    Id, Bin, Fin, At, Budget, #reader{active = Active, waiting = Waiting, ready = Ready} = Reader
+) ->
     case map_size(Active) < ?ACTIVE andalso queue:is_empty(Waiting) andalso queue:is_empty(Ready) of
         true ->
-            begin_read(Id, [{Bin, Fin}], Budget, Reader);
+            begin_read(Id, [{Bin, Fin, At}], Budget, Reader);
         false ->
             {ok, Reader#reader{
                 waiting = queue:in(Id, Waiting),
-                held = (Reader#reader.held)#{Id => [{Bin, Fin}]}
+                held = (Reader#reader.held)#{Id => [{Bin, Fin, At}]}
             }}
     end.
 
 %% Reads the events a stream has sent so far, in order.
-begin_read(Id, Events, Budget, #reader{max_frame = Max} = Reader) ->
-    read_all(Id, Events, trevrpc_message_stream:new(Max, Budget), Reader).
+begin_read(Id, Events, Budget, #reader{max_frame = Max, timed = Timed} = Reader) ->
+    read_all(Id, Events, trevrpc_message_stream:new(Max, Budget, Timed), Reader).
 
 read_all(_Id, [], _Receiver, Reader) ->
     {ok, Reader};
-read_all(Id, [{Bin, Fin} | Rest], Receiver, Reader) ->
-    case read(Id, Bin, Fin, Receiver, Reader) of
+read_all(Id, [{Bin, Fin, At} | Rest], Receiver, Reader) ->
+    case read(Id, Bin, Fin, At, Receiver, Reader) of
         {ok, Next} when Rest =:= [] ->
             {ok, Next};
         {ok, #reader{active = #{Id := More}} = Next} ->
@@ -137,9 +164,10 @@ read_all(Id, [{Bin, Fin} | Rest], Receiver, Reader) ->
             Error
     end.
 
-%% Reads `Bin` of stream `Id`, whose receiver is `Receiver`.
-read(Id, Bin, Fin, Receiver, #reader{active = Active, transport = Transport} = Reader) ->
-    case trevrpc_message_stream:feed(Bin, Receiver) of
+%% Reads `Bin` of stream `Id`, which arrived at `At`, whose receiver is
+%% `Receiver`.
+read(Id, Bin, Fin, At, Receiver, #reader{active = Active, transport = Transport} = Reader) ->
+    case trevrpc_message_stream:feed(Bin, At, Receiver) of
         {more, Next} ->
             _ = trevrpc_transport:consume(Transport, Id, byte_size(Bin)),
             case Fin of
@@ -174,7 +202,7 @@ failure({body_too_large, _} = Failure) -> Failure.
 %% the streams that waited if there is room now. A failure of one of them
 %% ends the call.
 -spec take(non_neg_integer() | infinity, reader()) ->
-    {ok, trevrpc_datagram:message(), non_neg_integer(), reader()}
+    {ok, trevrpc_datagram:message() | trevrpc_datagram:timed_message(), non_neg_integer(), reader()}
     | none
     | {error, failure(), reader()}.
 take(Budget, #reader{ready = Ready} = Reader) ->
@@ -230,7 +258,7 @@ stop(#reader{active = Active, held = Held, stopped = Stopped, transport = Transp
         begin
             _ = stop_sending(Transport, Id),
             _ = trevrpc_transport:consume(
-                Transport, Id, lists:sum([byte_size(Bin) || {Bin, _} <- Events])
+                Transport, Id, lists:sum([byte_size(Bin) || {Bin, _, _} <- Events])
             )
         end
      || Id := Events <- Held
@@ -259,7 +287,7 @@ forget(
             Reader#reader{stopped = maps:remove(Id, Stopped)};
         {_, #{Id := Events}} ->
             _ = trevrpc_transport:consume(
-                Transport, Id, lists:sum([byte_size(Bin) || {Bin, _} <- Events])
+                Transport, Id, lists:sum([byte_size(Bin) || {Bin, _, _} <- Events])
             ),
             Reader#reader{
                 held = maps:remove(Id, Held),

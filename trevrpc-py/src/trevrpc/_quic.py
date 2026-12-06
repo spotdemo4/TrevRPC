@@ -554,6 +554,8 @@ class QuicTransport:
         """UDP payload bytes the connection sent, for diagnostics and benchmarks."""
         self.bytes_received = 0
         """UDP payload bytes the connection received, for diagnostics and benchmarks."""
+        self._arrival_at: float | None = None
+        """When the latest read of the socket returned, once a timed call asked."""
         self.error: TrevRpcError | None = None
         """Why the connection ended, once it has."""
         self.closed: asyncio.Future[None] = loop.create_future()
@@ -641,6 +643,7 @@ class QuicTransport:
         loop = self._loop
         address = self._address
         received = 0
+        self._arrival_at = None
         for _ in range(_RECEIVE_BATCH):
             try:
                 data = sock.recv(_MAX_UDP_PAYLOAD)
@@ -656,6 +659,14 @@ class QuicTransport:
             self.bytes_received += received
             self._process_events()
             self._transmit()
+
+    def arrival_time(self) -> float:
+        """When the read of the socket whose datagrams are being handled returned, which is read
+        from the clock once per read, and only for the calls that time their messages."""
+        at = self._arrival_at
+        if at is None:
+            at = self._arrival_at = self._loop.time()
+        return at
 
     def _send(self, data: bytes) -> None:
         if self._send_queue:

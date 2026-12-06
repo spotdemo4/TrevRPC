@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -35,6 +36,7 @@ import zip.trev.trevrpc.FrameDecoder
 import zip.trev.trevrpc.FrameType
 import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.MessageCodec
+import zip.trev.trevrpc.MessageTiming
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.QuicVarint
@@ -45,6 +47,7 @@ import zip.trev.trevrpc.RpcKind
 import zip.trev.trevrpc.RpcRequest
 import zip.trev.trevrpc.RpcStatus
 import zip.trev.trevrpc.Status
+import zip.trev.trevrpc.TimedMessage
 import zip.trev.trevrpc.TrevRpcException
 import zip.trev.trevrpc.WireCodec
 import zip.trev.trevrpc.encodeFrame
@@ -1501,6 +1504,126 @@ class Http3RpcTransportTest {
         }
 
     @Test
+    fun `a timed call times each message by the reads that brought its first and last bytes`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val call =
+                openCall(fake) {
+                    Client(transport, coroutineContext)
+                        .openServerStreaming("/svc/m", "x", strings, strings, CallOptions(messageTiming = true))
+                }
+            deliverTimedScript(fake)
+
+            // HEADERS and the unknown frame before the first message are no part of its timing, and the
+            // second message starts in the read that finished the first.
+            assertEquals(TimedMessage("hello", MessageTiming(READ_ONE_AT, READ_TWO_AT, 7, 4)), call.receiveTimed())
+            assertEquals(TimedMessage("bb", MessageTiming(READ_TWO_AT, READ_THREE_AT, 4, 2)), call.receiveTimed())
+            assertNull(call.receiveTimed())
+            assertTrue(READ_TWO_AT - READ_ONE_AT >= 30_000_000L)
+        }
+
+    @Test
+    fun `a message that arrived in one read has equal times and no later bytes`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val call =
+                openCall(fake) {
+                    Client(transport, coroutineContext)
+                        .openServerStreaming("/svc/m", "x", strings, strings, CallOptions(messageTiming = true))
+                }
+            fake.headers(validHeaders())
+            fake.deliverRead(headersFrame() + messageFrame("one".encodeToByteArray()), completedAt = 5_000)
+            runCurrent()
+            fake.deliverRead(messageFrame("two".encodeToByteArray()) + statusFrame(Status.ok()), completedAt = 9_000)
+            runCurrent()
+
+            assertEquals(TimedMessage("one", MessageTiming(5_000, 5_000, 5, 0)), call.receiveTimed())
+            assertEquals(TimedMessage("two", MessageTiming(9_000, 9_000, 5, 0)), call.receiveTimed())
+            assertNull(call.receiveTimed())
+        }
+
+    @Test
+    fun `times are those of the reads, not of when the caller receives`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val call =
+                openCall(fake) {
+                    Client(transport, coroutineContext)
+                        .openServerStreaming("/svc/m", "x", strings, strings, CallOptions(messageTiming = true))
+                }
+            fake.headers(validHeaders())
+            fake.deliverRead(messageFrame("one".encodeToByteArray()), completedAt = 1_000)
+            runCurrent()
+            fake.deliverRead(messageFrame("two".encodeToByteArray()) + statusFrame(Status.ok()), completedAt = 2_000)
+            runCurrent()
+            // A caller that is far behind still finds each message at the time its bytes arrived.
+            delay(10.seconds)
+
+            assertEquals(1_000L, call.receiveTimed()?.timing?.firstByteAt)
+            assertEquals(2_000L, call.receiveTimed()?.timing?.firstByteAt)
+        }
+
+    @Test
+    fun `a call without the option gets no timing for any message`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val call = openCall(fake) { Client(transport, coroutineContext).openServerStreaming("/svc/m", "x", strings, strings) }
+            deliverTimedScript(fake)
+
+            assertEquals(TimedMessage("hello", null), call.receiveTimed())
+            assertEquals(TimedMessage("bb", null), call.receiveTimed())
+            assertNull(call.receiveTimed())
+        }
+
+    @Test
+    fun `a timed bidirectional call times its responses while it uploads`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            val call =
+                openCall(fake) {
+                    Client(transport, coroutineContext)
+                        .openBidirectionalStreaming("/svc/m", strings, strings, CallOptions(messageTiming = true))
+                }
+            // The response pump reads the response meanwhile and keeps the timing with each message.
+            deliverTimedScript(fake)
+
+            assertEquals(TimedMessage("hello", MessageTiming(READ_ONE_AT, READ_TWO_AT, 7, 4)), call.receiveTimed())
+            assertEquals(TimedMessage("bb", MessageTiming(READ_TWO_AT, READ_THREE_AT, 4, 2)), call.receiveTimed())
+            assertNull(call.receiveTimed())
+        }
+
+    @Test
+    fun `a timed call turns on callback stamps for the channel, and an untimed one does not`() =
+        runTest {
+            suspend fun stampsAfter(options: CallOptions): Int {
+                var stamps = 0
+                val drain =
+                    object : CallbackDrain {
+                        override suspend fun barrier() = Unit
+
+                        override fun timeCallbacks() {
+                            stamps++
+                        }
+                    }
+                val fake = FakeFactory()
+                val transport =
+                    Http3RpcTransport(fake, coroutineContext = coroutineContext, callbackDrain = drain, shutdownContext = coroutineContext)
+                val call =
+                    openCall(fake) { Client(transport, coroutineContext).openServerStreaming("/svc/m", "x", strings, strings, options) }
+                call.close()
+                return stamps
+            }
+
+            assertEquals(0, stampsAfter(CallOptions()))
+            assertEquals(1, stampsAfter(CallOptions(messageTiming = true)))
+        }
+
+    @Test
     fun `serial callback executor reports when a task was handed over, not when it ran, once timed`() {
         val submitted = ArrayDeque<Runnable>()
         val serial = DrainableSerialExecutor { submitted.addLast(it) }
@@ -1814,6 +1937,29 @@ private fun TestScope.respond(
 ) {
     fake.headers(validHeaders(protocol = protocol))
     fake.deliverRead(messageFrame("r".encodeToByteArray()) + statusFrame(Status.ok()))
+    runCurrent()
+}
+
+/** When the three reads of [deliverTimedScript] completed, 30 ms and 60 ms apart. */
+private const val READ_ONE_AT = 1_000_000L
+private const val READ_TWO_AT = 31_000_000L
+private const val READ_THREE_AT = 91_000_000L
+
+/**
+ * Delivers a response of two messages over three reads: the first read has HEADERS, a frame of an
+ * unknown type, and the first three bytes of "hello"'s frame; the second the rest of it and the
+ * first two bytes of "bb"'s frame; the third the rest of that and the STATUS.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+private fun TestScope.deliverTimedScript(fake: FakeFactory) {
+    val hello = messageFrame("hello".encodeToByteArray())
+    val bb = messageFrame("bb".encodeToByteArray())
+    fake.headers(validHeaders())
+    fake.deliverRead(headersFrame() + encodeFrame(20, ByteArray(3)) + hello.copyOfRange(0, 3), completedAt = READ_ONE_AT)
+    runCurrent()
+    fake.deliverRead(hello.copyOfRange(3, hello.size) + bb.copyOfRange(0, 2), completedAt = READ_TWO_AT)
+    runCurrent()
+    fake.deliverRead(bb.copyOfRange(2, bb.size) + statusFrame(Status.ok()), completedAt = READ_THREE_AT)
     runCurrent()
 }
 

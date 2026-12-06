@@ -130,6 +130,7 @@ const MethodShapes = Object.freeze({
   serverStreaming: {
     open: (call) => new ResponseStream(call),
     ended: (stream) => stream.status,
+    timed: true,
   },
   clientStreaming: {
     open: (call) => new ClientStreamingCall(call),
@@ -138,6 +139,7 @@ const MethodShapes = Object.freeze({
   bidirectionalStreaming: {
     open: (call) => call,
     ended: (call) => call.status,
+    timed: true,
   },
 });
 
@@ -150,7 +152,9 @@ async function openCall(transport, rpc, shape, request, options) {
   const body = rpc.streamsRequest
     ? undefined
     : marshalMessage(rpc.requestType, request, rpc.validate, rpc.requestCodec);
-  const opened = await Call.open(transport, rpc.requestFields, body, options, rpc);
+  // Only streaming responses have a timed receive; the option does nothing for the other calls.
+  const timed = shape.timed === true && Boolean(options.messageTiming);
+  const opened = await Call.open(transport, rpc.requestFields, body, options, rpc, timed);
   const call = new BidirectionalStreamingCall(opened, rpc, options);
   if (!rpc.streamsRequest) {
     call.closeSend().catch(() => {});
@@ -217,6 +221,10 @@ const Replay = Symbol("replay");
  * without waiting, in one array. They are for callers that process messages in bulk, such as a
  * view that renders a stream, and avoid the promise turns that receiving each message costs.
  *
+ * A call started with the `messageTiming` option records when each response message arrived, which
+ * recvTimed() returns with the message; see MessageTiming in index.d.ts. Other receives return the
+ * messages alone, and a call without the option records nothing.
+ *
  * The call options' `onResponseHeaders` is called with the headers when the first frame after
  * ANSWER is read, and `onResponseMetadata` with the trailing metadata when the final status is
  * OK. A callback that throws fails the call.
@@ -234,6 +242,12 @@ class BidirectionalStreamingCall {
   #reads = Promise.resolve();
   /** Response messages read ahead of recv(), in order. */
   #queue = [];
+  /**
+   * The arrivals of #queue, in step with it: `{ firstByteAt, lastByteAt, wireSize, laterBytes }`
+   * of each message. It exists only for a call that records them, and costs no other call
+   * anything.
+   */
+  #arrivals;
   #queuedBytes = 0;
   /**
    * What ends the response, delivered by recv() after the queued messages: `{ status, error }`
@@ -253,8 +267,8 @@ class BidirectionalStreamingCall {
   #flow;
   /** What the flow delivers into: the datagrams and the message streams of the responses. */
   #sink = {
-    datagram: (payload) => this.#onDatagram(payload),
-    stream: (payload) => this.#onStreamMessage(payload),
+    datagram: (payload, arrival) => this.#onDatagram(payload, arrival),
+    stream: (payload, arrival) => this.#onStreamMessage(payload, arrival),
   };
   /** The count a DATAGRAM_COUNT frame announced: the datagrams the server sent; else undefined. */
   #datagramCount;
@@ -290,6 +304,7 @@ class BidirectionalStreamingCall {
     this.#call = call;
     this.#rpc = rpc;
     this.#streamsRequest = rpc.streamsRequest;
+    this.#arrivals = call.timed ? [] : undefined;
     this.#onResponseHeaders = options.onResponseHeaders;
     this.#onResponseMetadata = options.onResponseMetadata;
     this.#flow = rpc.messageStreams?.receive ? call.flow : undefined;
@@ -418,6 +433,15 @@ class BidirectionalStreamingCall {
   }
 
   /**
+   * Receives the next response message like recv() does, with when it arrived: `{ message,
+   * timing }`, where `timing` is its MessageTiming if the call has the `messageTiming` option, and
+   * undefined if it does not; undefined after the final OK status. The two receives may be mixed.
+   */
+  recvTimed() {
+    return this.#receive(() => this.#recv(true));
+  }
+
+  /**
    * Receives every response message available without waiting as an array, in order, or
    * undefined after the final OK status. It waits for the first message if there is none, so an
    * array is never empty. The array holds the messages queued by read-ahead or as datagrams, and
@@ -485,10 +509,11 @@ class BidirectionalStreamingCall {
     };
   }
 
-  async #recv() {
+  async #recv(timed = false) {
     const item = await this.#take();
     if (item.payload !== undefined) {
-      return this.#decode(item.payload);
+      const message = this.#decode(item.payload);
+      return timed ? { message, timing: item.arrival } : message;
     }
     if (item.error !== undefined) {
       throw item.error;
@@ -556,6 +581,9 @@ class BidirectionalStreamingCall {
       if (batch && this.#queue.length > 0) {
         const payloads = this.#queue;
         this.#queue = [];
+        if (this.#arrivals !== undefined) {
+          this.#arrivals = [];
+        }
         this.#queuedBytes = 0;
         // Room for more read-ahead, and for the messages of message streams that wait.
         this.#flow?.roomAvailable();
@@ -565,10 +593,11 @@ class BidirectionalStreamingCall {
       const payload = this.#queue.shift();
       if (payload !== undefined) {
         this.#queuedBytes -= payload.byteLength;
+        const arrival = this.#arrivals?.shift();
         // Room for more read-ahead, and for the messages of message streams that wait.
         this.#flow?.roomAvailable();
         this.#kick();
-        return { payload };
+        return { payload, arrival };
       }
       if (this.#terminal !== undefined) {
         // A failure of the stream itself surfaces here, in order, after the responses before it.
@@ -656,6 +685,7 @@ class BidirectionalStreamingCall {
   #enqueue(event) {
     if (event.type === FrameType.Message) {
       this.#queue.push(event.payload);
+      this.#arrivals?.push(event.arrival);
       this.#queuedBytes += event.payload.byteLength;
     } else if (this.#datagramsMissing() || this.#streamsMissing()) {
       this.#ending = event.status;
@@ -868,10 +898,12 @@ class BidirectionalStreamingCall {
       case FrameType.ZstdMessage:
       case FrameType.ZstdStreamMessage: {
         const payload = this.#call.receivedMessage(frame);
+        // The frame was read just now, and no other read has run since.
+        const arrival = this.#arrivals === undefined ? undefined : this.#call.arrival;
         this.#sawMessage = true;
         this.#settleHeaders({});
         this.#flow?.connect(this.#sink);
-        return { type: FrameType.Message, payload };
+        return { type: FrameType.Message, payload, arrival };
       }
       case FrameType.DatagramCount: {
         if (this.#datagramCount !== undefined) {
@@ -913,7 +945,7 @@ class BidirectionalStreamingCall {
    * Queues a response message that arrived as a datagram, in arrival order with the stream's
    * messages. It never blocks: a message is dropped when the call ended or its queue is full.
    */
-  #onDatagram(payload) {
+  #onDatagram(payload, arrival) {
     if (
       this.#terminal !== undefined ||
       this.#failure !== undefined ||
@@ -924,6 +956,7 @@ class BidirectionalStreamingCall {
       return;
     }
     this.#queue.push(payload);
+    this.#arrivals?.push(arrival);
     this.#queuedBytes += payload.byteLength;
     this.#notify();
   }
@@ -935,7 +968,7 @@ class BidirectionalStreamingCall {
    * message is dropped. A message is taken, and dropped, once the call ended. An empty queue takes
    * any message, as one frame may exceed the byte bound by itself.
    */
-  #onStreamMessage(payload) {
+  #onStreamMessage(payload, arrival) {
     if (this.#terminal !== undefined || this.#failure !== undefined) {
       return true;
     }
@@ -946,6 +979,7 @@ class BidirectionalStreamingCall {
       return false;
     }
     this.#queue.push(payload);
+    this.#arrivals?.push(arrival);
     this.#queuedBytes += payload.byteLength;
     this.#notify();
     return true;
@@ -1072,6 +1106,14 @@ class ResponseStream {
 
   [Symbol.asyncIterator]() {
     return this.#call[Symbol.asyncIterator]();
+  }
+
+  /**
+   * Receives the next response message with when it arrived, or undefined after the final OK
+   * status; see BidirectionalStreamingCall.recvTimed().
+   */
+  recvTimed() {
+    return this.#call.recvTimed();
   }
 
   /**

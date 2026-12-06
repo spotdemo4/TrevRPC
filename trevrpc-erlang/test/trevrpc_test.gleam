@@ -23,6 +23,7 @@ import trevrpc/connection_stats
 import trevrpc/dev_certificate
 import trevrpc/handler
 import trevrpc/http_request
+import trevrpc/message_timing
 import trevrpc/metadata
 import trevrpc/rate_limit
 import trevrpc/schema
@@ -666,6 +667,48 @@ pub fn recv_within_test() {
   let assert Ok(Nil) = client.close_send(call)
   let assert Ok(Some(client.End(_))) = client.recv_within(call, within: 5000)
 }
+
+/// `recv_timed` returns when a message of a call that opted in arrived, and
+/// no timing for any other.
+pub fn recv_timed_test() {
+  use _, ch <- both()
+  let timed = client.Options(..client.options(), message_timing: True)
+  let assert Ok(call) = greeter_trevrpc.chat(ch, timed)
+  let before = monotonic_microseconds()
+  let assert Ok(Nil) = client.send(call, hello("1"))
+  let assert Ok(#(client.Message(reply), Some(timing))) =
+    client.recv_timed(call)
+  let after = monotonic_microseconds()
+  reply.message |> should.equal("1")
+  { timing.first_byte_at >= before } |> should.be_true
+  { timing.first_byte_at <= timing.last_byte_at } |> should.be_true
+  { timing.last_byte_at <= after } |> should.be_true
+  { timing.wire_size > 0 } |> should.be_true
+  { timing.later_bytes >= 0 } |> should.be_true
+  { timing.later_bytes < timing.wire_size } |> should.be_true
+  let _: message_timing.MessageTiming = timing
+  let assert Ok(None) = client.recv_timed_within(call, within: 20)
+  let assert Ok(Nil) = client.send(call, hello("2"))
+  let assert Ok(Some(#(client.Message(second), Some(_)))) =
+    client.recv_timed_within(call, within: 5000)
+  second.message |> should.equal("2")
+  let assert Ok(Nil) = client.close_send(call)
+  let assert Ok(#(client.End(_), None)) = client.recv_timed(call)
+
+  // A call without the option has no timing, and `recv` still works.
+  let assert Ok(plain) = greeter_trevrpc.chat(ch, client.options())
+  let assert Ok(Nil) = client.send(plain, hello("3"))
+  let assert Ok(#(client.Message(third), None)) = client.recv_timed(plain)
+  third.message |> should.equal("3")
+  let assert Ok(Nil) = client.send(plain, hello("4"))
+  let assert Ok(client.Message(fourth)) = client.recv(plain)
+  fourth.message |> should.equal("4")
+  let assert Ok(Nil) = client.close_send(plain)
+  let assert Ok(#(client.End(_), None)) = client.recv_timed(plain)
+}
+
+@external(erlang, "trevrpc_test_ffi", "monotonic_microseconds")
+fn monotonic_microseconds() -> Int
 
 /// The call's timeout ends a call that takes longer.
 pub fn timeout_test() {

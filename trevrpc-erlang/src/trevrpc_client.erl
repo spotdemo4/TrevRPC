@@ -79,6 +79,38 @@ many messages or (decompressed) bytes with `resource_exhausted`, and
 `stream_idle_timeout` (milliseconds) one that waits that long for its
 next response frame with `unavailable`, as the Rust client's call
 options do. A call that ends for them cancels its stream.
+
+`message_timing => true` makes a server-streaming or bidirectional call
+record when each response message arrived, which `recv_timed/1,2` returns
+with the message as a map (`t:trevrpc_arrival:timing/0`):
+
+- `first_byte_at`: when the read that brought the first byte of the
+  message's frame arrived.
+- `last_byte_at`: when the read that brought its last byte arrived.
+- `wire_size`: the size of the message's frame as it arrived, header
+  included, and compressed if the message was. The prefix of a message stream
+  and the flow ID of a datagram are not part of it.
+- `later_bytes`: how many of the `wire_size` bytes arrived after the read that
+  brought the first byte.
+
+The times are integers in `erlang:monotonic_time(microsecond)` units, taken by
+the channel process as it routes the bytes the connection read, one hop after
+the QUIC or QMux process that read them off the socket; only their differences,
+and differences to other `erlang:monotonic_time(microsecond)` readings in the
+same VM, mean anything. A message that arrived as a datagram arrived at once, so
+its two times are equal. A message on the call's stream is parsed when the
+caller receives it, but stamped as its bytes arrive. The channel stamps them
+whether or not the caller has asked for the message yet, so a caller that falls
+behind gets true arrival times; those of a message that came in one read are
+equal. To estimate how fast the network delivers, divide `later_bytes` by
+`last_byte_at - first_byte_at`: the bytes of the first read may have waited in a
+buffer, so they say nothing about how long they took to arrive. A message that
+arrived in one read has no later bytes, and gives no estimate. Messages on
+message streams (`droppable` responses, and `unreliable` ones that do not fit a
+datagram) are timed the same way, by the bytes of their own stream.
+
+A call without the option, and a unary or client-streaming call, records
+nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
 """.
 
 -export([
@@ -91,6 +123,8 @@ options do. A call that ends for them cancels its stream.
     close_and_recv/1,
     recv/1,
     recv/2,
+    recv_timed/1,
+    recv_timed/2,
     headers/1,
     supersede/1,
     cancel/1
@@ -113,7 +147,8 @@ options do. A call that ends for them cancels its stream.
     priority => trevrpc_priority:spec(),
     max_response_messages => non_neg_integer() | infinity,
     max_response_stream_body_size => non_neg_integer() | infinity,
-    stream_idle_timeout => non_neg_integer() | infinity
+    stream_idle_timeout => non_neg_integer() | infinity,
+    message_timing => boolean()
 }.
 
 -record(client_call, {
@@ -147,8 +182,9 @@ options do. A call that ends for them cancels its stream.
     %% The response headers, once known: a HEADERS frame, or empty once a
     %% message or the status came first.
     headers :: trevrpc_metadata:metadata() | undefined,
-    %% Messages read ahead, while looking for headers or a status.
-    pending = [] :: [binary()],
+    %% Messages read ahead, while looking for headers or a status. A call that
+    %% reads when its messages arrived keeps each with its arrival.
+    pending = [] :: [entry()],
     terminal :: terminal() | undefined,
     %% Compression: the channel's configuration, the dictionaries response
     %% messages may use, the dictionary of request messages (see
@@ -193,7 +229,7 @@ options do. A call that ends for them cancels its stream.
     message_sender :: trevrpc_message_stream_sender:sender() | undefined,
     reads_streams = false :: boolean(),
     ending :: terminal() | undefined,
-    early = [] :: [binary()],
+    early = [] :: [entry()],
     early_bytes = 0 :: non_neg_integer(),
     %% While recv/2 waits: when it stops waiting, in
     %% erlang:monotonic_time(millisecond) units, if that is before the
@@ -209,10 +245,18 @@ options do. A call that ends for them cancels its stream.
     %% frame, when it runs out: from the first read that waited since the
     %% last frame, so that the waits of recv/2 add up.
     idle_timeout = infinity :: non_neg_integer() | infinity,
-    idle = infinity :: trevrpc_stream:deadline()
+    idle = infinity :: trevrpc_stream:deadline(),
+    %% Whether the call reads when its response messages arrived, and the
+    %% arrival of the message frame being handled.
+    timed = false :: boolean(),
+    arrival :: trevrpc_arrival:arrival() | undefined
 }).
 
 -type terminal() :: {eof, trevrpc_metadata:metadata()} | {error, trevrpc_status:status()}.
+
+%% A response message that waits for recv, with its arrival if the call reads
+%% when its messages arrived.
+-type entry() :: binary() | {binary(), trevrpc_arrival:arrival()}.
 
 -define(CANCELLED, 1).
 %% The most request bytes an optimistic call keeps until the server
@@ -275,8 +319,14 @@ start(Channel, Method, Kind, Opts, Request) ->
         {ok, Priority} ?= check_priority(maps:get(priority, Opts, undefined)),
         Unreliable = trevrpc_datagram:effective(maps:get(delivery, Opts, #{}), Kind),
         Unordered = trevrpc_datagram:unordered(maps:get(delivery, Opts, #{}), Kind),
+        %% Only calls that stream responses have a timed receive.
+        Timed =
+            maps:get(message_timing, Opts, false) =:= true andalso
+                trevrpc_wire:streams_responses(Kind),
         {ok, Info} ?=
-            open_stream(Channel, Deadline, datagrams(Unordered, Kind), Kind =/= unary, Priority),
+            open_stream(
+                Channel, Deadline, datagrams(Unordered, Kind), Kind =/= unary, Priority, Timed
+            ),
         #{ref := Ref, max_frame_size := Max} = Info,
         #{compression := Compression, shared := Shared, generation := Generation} = Info,
         ConnectionSet = maps:get(connection_metadata, Info),
@@ -300,7 +350,7 @@ start(Channel, Method, Kind, Opts, Request) ->
             Kind,
             {Unreliable, Unordered},
             #{deadline => Deadline, priority => Priority},
-            new_stream(Info, Channel)
+            new_stream(Info, Channel, Timed)
         ),
         #{query := Query, accept := Accept, requests := RequestDict} = trevrpc_zstd:prepare(
             Compression,
@@ -350,6 +400,7 @@ start(Channel, Method, Kind, Opts, Request) ->
             max_messages = maps:get(max_response_messages, Opts, infinity),
             max_body = maps:get(max_response_stream_body_size, Opts, infinity),
             idle_timeout = maps:get(stream_idle_timeout, Opts, infinity),
+            timed = Timed,
             request = Fields,
             modes = Modes,
             compression = Compression,
@@ -396,10 +447,10 @@ connection_metadata({Id, Metadata}, _Info) ->
 %% gives it the call's priority before anything is written to it. A call
 %% without one leaves the stream at the transport's default, which ranks
 %% as urgency 3, incremental, and costs no message to the connection.
-open_stream(Channel, Deadline, Datagrams, Streaming, undefined) ->
-    trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming);
-open_stream(Channel, Deadline, Datagrams, Streaming, Priority) ->
-    case trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming) of
+open_stream(Channel, Deadline, Datagrams, Streaming, undefined, Timed) ->
+    trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming, Timed);
+open_stream(Channel, Deadline, Datagrams, Streaming, Priority, Timed) ->
+    case trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming, Timed) of
         {ok, #{transport := Transport, id := Id}} = Opened ->
             ok = trevrpc_transport:set_priority(Transport, Id, Priority),
             Opened;
@@ -415,8 +466,8 @@ check_priority(Spec) ->
         error -> {error, trevrpc_status:new(invalid_argument, <<"invalid priority option">>)}
     end.
 
-new_stream(#{transport := Transport, id := Id, ref := Ref, max_frame_size := Max}, Channel) ->
-    trevrpc_stream:new(Transport, Id, Ref, Channel, trevrpc_frame:reader(Max)).
+new_stream(#{transport := Transport, id := Id, ref := Ref, max_frame_size := Max}, Channel, Timed) ->
+    trevrpc_stream:new(Transport, Id, Ref, Channel, trevrpc_frame:reader(Max, #{timed => Timed})).
 
 %% Whether a call asks for a flow: when it marks a direction it streams
 %% `droppable` or `unreliable`, saying whether it reads a stream of responses
@@ -876,7 +927,7 @@ settle(#client_call{channel = Channel}, #cstate{copy_reserved = Reserved, stream
 %% with `Fin` or once the caller closed the upload, its end. A call is
 %% replayed at most once, since the replay is not optimistic.
 replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call, State, Fin) ->
-    #cstate{stream = Old, kept = Kept, generation = Generation} = State,
+    #cstate{stream = Old, kept = Kept, generation = Generation, timed = Timed} = State,
     trevrpc_channel:optimism(Channel, Generation, false),
     _ = trevrpc_stream:abort(Old, ?CANCELLED),
     %% The channel gives back what the old stream held.
@@ -884,7 +935,7 @@ replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call,
     trevrpc_stream:flush_events(trevrpc_stream:ref(Old)),
     Closing = Fin orelse State#cstate.send_closed,
     Priority = maps:get(priority, State#cstate.request),
-    case open_stream(Channel, Deadline, undefined, Kind =/= unary, Priority) of
+    case open_stream(Channel, Deadline, undefined, Kind =/= unary, Priority, Timed) of
         {ok, Info} ->
             %% The replay carries the call's own set, which it offers again
             %% unless the new stream's connection confirmed it.
@@ -892,7 +943,7 @@ replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call,
                 State#cstate.connection_set, Info
             ),
             Base = State#cstate{
-                stream = new_stream(Info, Channel),
+                stream = new_stream(Info, Channel, Timed),
                 generation = maps:get(generation, Info),
                 request = (State#cstate.request)#{connection_metadata => ConnectionMetadata},
                 metadata_offered = MetadataOffered,
@@ -1010,11 +1061,46 @@ trailing metadata; `{error, Status}` ends it with any other.
 recv(Call) ->
     case next_message(Call) of
         timeout -> erlang:error(unreachable);
-        Result -> Result
+        {ok, Message, _Arrival} -> {ok, Message};
+        {ok, _Message} = Result -> Result;
+        {eof, _Trailers} = Result -> Result;
+        {error, _Status} = Result -> Result
     end.
 
-%% The next response message, or `timeout` once recv/2 stops waiting.
--spec next_message(call()) -> {ok, term()} | terminal() | timeout.
+-doc """
+Reads the next response message as `recv/1` does, with when it arrived:
+`{ok, Message, Timing}`, where `Timing` is a `t:trevrpc_arrival:timing/0` for a
+call started with the `message_timing` option, and `none` for any other. The
+other results are those of `recv/1`.
+""".
+-spec recv_timed(call()) -> {ok, term(), trevrpc_arrival:timing() | none} | terminal().
+recv_timed(Call) ->
+    case next_message(Call) of
+        timeout -> erlang:error(unreachable);
+        {ok, Message, Arrival} -> {ok, Message, trevrpc_arrival:timing(Arrival)};
+        {ok, Message} -> {ok, Message, none};
+        {eof, _Trailers} = Result -> Result;
+        {error, _Status} = Result -> Result
+    end.
+
+%% The message a timed call took without its arrival.
+plain({ok, Message, _Arrival}) -> {ok, Message};
+plain({ok, _Message} = Result) -> Result;
+plain({eof, _Trailers} = Result) -> Result;
+plain({error, _Status} = Result) -> Result;
+plain(timeout) -> timeout.
+
+%% A message with the public form of its arrival, or none.
+timed({ok, Message, Arrival}) -> {ok, Message, trevrpc_arrival:timing(Arrival)};
+timed({ok, Message}) -> {ok, Message, none};
+timed({eof, _Trailers} = Result) -> Result;
+timed({error, _Status} = Result) -> Result;
+timed(timeout) -> timeout.
+
+%% The next response message, with its arrival if the call reads when its
+%% messages arrived, or `timeout` once recv/2 stops waiting.
+-spec next_message(call()) ->
+    {ok, term()} | {ok, term(), trevrpc_arrival:arrival()} | terminal() | timeout.
 next_message(Call) ->
     case state(Call) of
         #cstate{pending = [Message | Rest]} = State ->
@@ -1056,7 +1142,21 @@ time, and the call goes on. The call's deadline still ends it.
 -spec recv(call(), timeout()) -> {ok, term()} | terminal() | timeout.
 recv(Call, infinity) ->
     recv(Call);
-recv(#client_call{ref = Ref} = Call, Timeout) when is_integer(Timeout), Timeout >= 0 ->
+recv(Call, Timeout) when is_integer(Timeout), Timeout >= 0 ->
+    plain(next_message_within(Call, Timeout)).
+
+-doc """
+Reads the next response message as `recv_timed/1` does, waiting for it at
+most `Timeout` milliseconds, as `recv/2` does.
+""".
+-spec recv_timed(call(), timeout()) ->
+    {ok, term(), trevrpc_arrival:timing() | none} | terminal() | timeout.
+recv_timed(Call, infinity) ->
+    recv_timed(Call);
+recv_timed(Call, Timeout) when is_integer(Timeout), Timeout >= 0 ->
+    timed(next_message_within(Call, Timeout)).
+
+next_message_within(#client_call{ref = Ref} = Call, Timeout) ->
     State = state(Call),
     put_state(Call, State#cstate{wait = erlang:monotonic_time(millisecond) + Timeout}),
     Result = next_message(Call),
@@ -1066,9 +1166,18 @@ recv(#client_call{ref = Ref} = Call, Timeout) when is_integer(Timeout), Timeout 
     end,
     Result.
 
-%% A response message, decoded with the call's codec. One it cannot decode
-%% abandons the call, as a response that breaks the protocol does.
-received(#client_call{codec = Codec} = Call, Message) ->
+%% A response message, decoded with the call's codec, keeping its arrival. One
+%% the codec cannot decode abandons the call, as a response that breaks the
+%% protocol does.
+received(Call, {Message, Arrival}) ->
+    case decoded(Call, Message) of
+        {ok, Decoded} -> {ok, Decoded, Arrival};
+        Failed -> Failed
+    end;
+received(Call, Message) ->
+    decoded(Call, Message).
+
+decoded(#client_call{codec = Codec} = Call, Message) ->
     case trevrpc_codec:decode(Codec, Message) of
         {ok, Decoded} ->
             {ok, Decoded};
@@ -1079,6 +1188,13 @@ received(#client_call{codec = Codec} = Call, Message) ->
             done(Call, state(Call)),
             {error, Status}
     end.
+
+%% A message with its arrival, if the call reads them.
+entry(Message, #cstate{arrival = undefined}) -> Message;
+entry(Message, #cstate{arrival = Arrival}) -> {Message, Arrival}.
+
+entry_size({Message, _Arrival}) -> byte_size(Message);
+entry_size(Message) -> byte_size(Message).
 
 -doc """
 The response headers, reading as far as needed: up to the HEADERS
@@ -1201,6 +1317,15 @@ read_event(Call, #cstate{wait = Wait} = State0) ->
             ended(abort(Call, Idled, Status), Idled);
         {error, timeout, Next} when Wait < Deadline ->
             {waited, State#cstate{stream = Next}};
+        {ok, {Type, Payload, Arrival}, Next} ->
+            %% A message frame of a call that reads when messages arrived.
+            with_early(
+                frame(
+                    Call,
+                    {Type, Payload},
+                    State#cstate{stream = Next, idle = infinity, arrival = Arrival}
+                )
+            );
         {ok, Frame, Next} ->
             with_early(frame(Call, Frame, State#cstate{stream = Next, idle = infinity}));
         {datagram, Messages, Next} ->
@@ -1227,12 +1352,15 @@ release_streams(State) ->
 %% A response message that arrived on a message stream, whose frame was
 %% checked against the frame size limit already: queued for recv, counting
 %% towards the response stream's limits.
+stream_message(Call, {Type, Payload, Arrival}, State) ->
+    stream_message(Call, {Type, Payload}, State#cstate{arrival = Arrival});
 stream_message(Call, Message, State) ->
     case stream_payload(Message, State) of
         {ok, Payload} ->
             case charge([Payload], State) of
                 {ok, Charged} ->
-                    {queued, Charged#cstate{pending = Charged#cstate.pending ++ [Payload]}};
+                    Entry = entry(Payload, Charged),
+                    {queued, Charged#cstate{pending = Charged#cstate.pending ++ [Entry]}};
                 {error, Status, Accepted} ->
                     exceeded(Call, Status, Accepted, State)
             end;
@@ -1321,7 +1449,7 @@ charge([_ | _], #cstate{messages = Count, max_messages = Max}, Accepted) when Co
     Message = io_lib:format("response stream exceeded maximum of ~b messages", [Max]),
     {error, exhausted(Message), lists:reverse(Accepted)};
 charge([Message | Rest], #cstate{messages = Count, body = Body, max_body = Max} = State, Accepted) ->
-    case Body + byte_size(Message) of
+    case Body + entry_size(Message) of
         Total when Total > Max ->
             Exceeded = io_lib:format("response stream exceeded maximum body size of ~b bytes", [
                 Max
@@ -1345,7 +1473,8 @@ exhausted(Message) ->
 message(Call, Message, State) ->
     case charge([Message], State) of
         {ok, Charged} ->
-            {message, Message, answered(Charged#cstate{headers = headers_or_empty(Charged)})};
+            {message, entry(Message, Charged),
+                answered(Charged#cstate{headers = headers_or_empty(Charged)})};
         {error, Status, []} ->
             ended(abort(Call, State, Status), State)
     end.
@@ -1353,12 +1482,15 @@ message(Call, Message, State) ->
 datagram_messages(Messages, State) ->
     #cstate{compression = Compression, accept = Accept, max_frame_size = Max} = State,
     case trevrpc_datagram:messages(Messages, Compression, Accept, Max) of
-        {ok, Decoded} -> [Message || {Message, _} <- Decoded];
+        {ok, Decoded} -> [datagram_entry(Message) || Message <- Decoded];
         drop -> []
     end.
 
+datagram_entry({Message, _Id}) -> Message;
+datagram_entry({Message, _Id, Arrival}) -> {Message, Arrival}.
+
 keep_early(Messages, #cstate{early = Early, early_bytes = Bytes} = State) ->
-    Size = lists:sum([byte_size(Message) || Message <- Messages]),
+    Size = lists:sum([entry_size(Message) || Message <- Messages]),
     case length(Early) + length(Messages) =< ?EARLY_MESSAGES andalso Bytes + Size =< ?EARLY_BYTES of
         true -> State#cstate{early = Early ++ Messages, early_bytes = Bytes + Size};
         false -> State

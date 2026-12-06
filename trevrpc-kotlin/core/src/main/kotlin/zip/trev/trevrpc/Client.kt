@@ -66,6 +66,13 @@ class MessageCodec<T>(
  * 9218's `priority` request header, which the server's HTTP/3 stack may apply before it reads the
  * REQUEST. An urgency above 7 is sent as 7. Generated clients pass the method's schema default
  * with [withDefaultPriority]. A call without one ranks as urgency 3, incremental.
+ *
+ * [messageTiming] makes a server-streaming or bidirectional call record when each response message
+ * arrived, which [ServerStreamingCall.receiveTimed] and [BidirectionalStreamingCall.receiveTimed]
+ * return as a [MessageTiming]. Recording reads the clock once per read of the call's stream, which
+ * a call that does not use the times need not pay for. It has no effect on unary and
+ * client-streaming calls, which have no timed receive, and on the flow forms, which return plain
+ * messages.
  */
 data class CallOptions(
     val timeout: Duration? = null,
@@ -78,6 +85,7 @@ data class CallOptions(
     val onResponseMetadata: ((Metadata) -> Unit)? = null,
     val onProtocol: ((HttpProtocol) -> Unit)? = null,
     val priority: Priority? = null,
+    val messageTiming: Boolean = false,
 ) {
     /**
      * These options with [default], a method's schema priority, unless they set a priority of their
@@ -636,6 +644,14 @@ class ServerStreamingCall<T> internal constructor(
     suspend fun receive(): T? = reader.receive()
 
     /**
+     * [receive] that also returns when the message arrived, and how many bytes it took on the wire;
+     * see [MessageTiming]. The timing is null unless the call was opened with
+     * [CallOptions.messageTiming]. Returns null at the end of the stream, like [receive], which it
+     * may be mixed with.
+     */
+    suspend fun receiveTimed(): TimedMessage<T>? = reader.receiveTimed()
+
+    /**
      * Closes the call and releases its stream. A call that has not received the final status ends
      * as [Code.CANCELLED]; one that has keeps its outcome. Repeated closes have no effect.
      */
@@ -734,6 +750,9 @@ class BidirectionalStreamingCall<Req, Res> internal constructor(
 
     /** Receives the next response message, or null at the end of the stream; see [ServerStreamingCall.receive]. */
     suspend fun receive(): Res? = reader.receive()
+
+    /** [receive] that also returns when the message arrived; see [ServerStreamingCall.receiveTimed]. */
+    suspend fun receiveTimed(): TimedMessage<Res>? = reader.receiveTimed()
 
     /** Closes the call; see [ServerStreamingCall.close]. */
     suspend fun close() {
@@ -868,9 +887,24 @@ internal class ResponseReader<T>(
     private fun endedWithoutHeaders(ended: ResponseState.Ended): Throwable =
         ended.error ?: IllegalStateException("the call completed without response headers")
 
-    suspend fun receive(): T? = readLock.withLock { receiveLocked() }
+    suspend fun receive(): T? = readLock.withLock { receiveLocked(null) }
 
-    private suspend fun receiveLocked(): T? {
+    /**
+     * [receive] that returns the message's timing too. A call that did not opt in with
+     * [CallOptions.messageTiming] gets none, whatever the transport recorded.
+     */
+    suspend fun receiveTimed(): TimedMessage<T>? =
+        readLock.withLock {
+            val slot = if (options.messageTiming) TimingSlot() else null
+            receiveLocked(slot)?.let { TimedMessage(it, slot?.timing) }
+        }
+
+    /** Where [receiveMessage] leaves the timing of the message a timed receive returns. */
+    private class TimingSlot {
+        var timing: MessageTiming? = null
+    }
+
+    private suspend fun receiveLocked(slot: TimingSlot?): T? {
         (state.get() as? ResponseState.Ended)?.let { return replay(it) }
         try {
             while (true) {
@@ -880,6 +914,7 @@ internal class ResponseReader<T>(
                     is ResponseFrame.Headers, is ResponseFrame.Answer, is ResponseFrame.DatagramCount, is ResponseFrame.StreamCount -> {}
 
                     is ResponseFrame.Message -> {
+                        slot?.timing = frame.timing
                         return receiveMessage(frame)
                     }
 
@@ -1121,6 +1156,7 @@ private fun request(
         streamCompression = streams?.offer ?: StreamCompression.NONE,
         connectionMetadata = connectionMetadata,
         priority = options.priority?.clamped(),
+        timeMessages = options.messageTiming && (kind == RpcKind.SERVER_STREAMING || kind == RpcKind.BIDIRECTIONAL_STREAMING),
     )
 
 private fun timeoutNanos(timeout: Duration?): ULong {

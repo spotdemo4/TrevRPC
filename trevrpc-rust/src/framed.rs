@@ -17,9 +17,11 @@ use crate::framing::{
     self, MAX_FRAME_HEADER_LEN, ResponseFrame, decode_payload, frame_type, is_known_frame_type,
 };
 use crate::message_flow::{Accepted, StreamSender};
+use crate::message_timing::ReadTimes;
 use crate::response_state::require_end;
 use crate::{
-    BoxStream, Error, Result, RpcAnswer, RpcHeaders, RpcRequest, RpcStatus, Status, varint,
+    BoxStream, Error, MessageTiming, Result, RpcAnswer, RpcHeaders, RpcRequest, RpcStatus, Status,
+    varint,
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, StreamExt};
@@ -52,6 +54,20 @@ pub trait FrameRead: Send + Sized {
         len: usize,
     ) -> impl std::future::Future<Output = Result<Bytes>> + Send {
         read_payload_copy(self, len)
+    }
+
+    /// Starts recording when the reads of the stream return, which [`FrameRead::frame_timing`]
+    /// turns into the timing of the message frames read from here on. A reader that cannot
+    /// record does nothing, and every frame is then untimed.
+    fn record_arrivals(&mut self) {}
+
+    /// Notes that the next frame header is about to be read, which the reads of a stream that
+    /// records arrivals need to know to tell where a frame starts.
+    fn begin_frame(&mut self) {}
+
+    /// The timing of the frame that was read last, if the stream records arrivals.
+    fn frame_timing(&self) -> Option<MessageTiming> {
+        None
     }
 }
 
@@ -89,6 +105,9 @@ pub struct Chunked<S> {
     pub(crate) source: S,
     /// The part of the latest chunk that has not been read.
     pending: Bytes,
+    /// When the reads of the stream returned, for a call that asked for message timing. Other
+    /// streams stamp nothing, which costs them this check per read.
+    times: Option<Box<ReadTimes>>,
 }
 
 impl<S> Chunked<S> {
@@ -96,6 +115,7 @@ impl<S> Chunked<S> {
         Self {
             source,
             pending: Bytes::new(),
+            times: None,
         }
     }
 }
@@ -104,10 +124,19 @@ impl<S: ChunkSource> FrameRead for Chunked<S> {
     async fn read_frame_bytes(&mut self, bytes: &mut [u8]) -> Result<Option<usize>> {
         if self.pending.is_empty() {
             if bytes.len() > BUFFERED_READ_MAX {
-                return self.source.read_into(bytes).await;
+                let read = self.source.read_into(bytes).await?;
+                if let (Some(times), Some(len)) = (&mut self.times, read) {
+                    times.read(len);
+                }
+                return Ok(read);
             }
             match self.source.next_chunk().await? {
-                Some(chunk) => self.pending = chunk,
+                Some(chunk) => {
+                    if let Some(times) = &mut self.times {
+                        times.read(chunk.len());
+                    }
+                    self.pending = chunk;
+                }
                 None => return Ok(None),
             }
         }
@@ -122,6 +151,22 @@ impl<S: ChunkSource> FrameRead for Chunked<S> {
             return Ok(self.pending.split_to(len));
         }
         read_payload_copy(self, len).await
+    }
+
+    fn record_arrivals(&mut self) {
+        self.times.get_or_insert_with(|| Box::new(ReadTimes::new()));
+    }
+
+    fn begin_frame(&mut self) {
+        if let Some(times) = &mut self.times {
+            times.begin(self.pending.len());
+        }
+    }
+
+    fn frame_timing(&self) -> Option<MessageTiming> {
+        self.times
+            .as_ref()
+            .map(|times| times.frame(self.pending.len()))
     }
 }
 
@@ -210,7 +255,9 @@ impl FrameChunks {
         encoder: &mut MessageEncoder,
     ) -> Result<()> {
         match frame {
-            ResponseFrame::Message(body) => self.message(body, encoder),
+            ResponseFrame::Message(body) | ResponseFrame::TimedMessage(body, _) => {
+                self.message(body, encoder)
+            }
             ResponseFrame::Headers(metadata) => {
                 self.protobuf(frame_type::HEADERS, &RpcHeaders { metadata })
             }
@@ -269,7 +316,9 @@ pub async fn write_response_frames<W: FrameWrite>(
         if answer.is_some() { FRAME_ESTIMATE } else { 0 },
         |total, frame| {
             total.saturating_add(match frame {
-                ResponseFrame::Message(body) => FrameChunks::scratch_len(body.len()),
+                ResponseFrame::Message(body) | ResponseFrame::TimedMessage(body, _) => {
+                    FrameChunks::scratch_len(body.len())
+                }
                 ResponseFrame::Headers(_) | ResponseFrame::Status(_) => FRAME_ESTIMATE,
             })
         },
@@ -499,6 +548,7 @@ pub async fn read_frame_header<R: FrameRead>(
     recv: &mut R,
     max_frame_size: usize,
 ) -> Result<Option<FrameHeader>> {
+    recv.begin_frame();
     // Every frame has at least two header bytes, and most have exactly two.
     let mut head = [0_u8; 2];
     if !read_exact_or_eof(recv, &mut head).await? {
@@ -782,12 +832,31 @@ pub async fn read_response_frame<R: FrameRead>(
         } else {
             read_payload(recv, header.payload_len).await?
         };
+        // The frame ended with its payload, whatever decoding it takes.
+        let timing = if is_message_frame(header.frame_type) {
+            recv.frame_timing()
+        } else {
+            None
+        };
         if let Some(frame) =
             decode_response_frame(header.frame_type, payload, reading, max_frame_size)?
         {
-            return Ok(Some(frame));
+            return Ok(Some(match (frame, timing) {
+                (ResponseFrame::Message(body), Some(timing)) => {
+                    ResponseFrame::TimedMessage(body, timing)
+                }
+                (frame, _) => frame,
+            }));
         }
     }
+}
+
+/// Whether a frame of this type is a message, which the reader of a response hands on as one.
+const fn is_message_frame(frame_type: u64) -> bool {
+    matches!(
+        frame_type,
+        frame_type::MESSAGE | frame_type::ZSTD_MESSAGE | frame_type::ZSTD_STREAM_MESSAGE
+    )
 }
 
 /// The error for a `DATAGRAM_COUNT` payload that is not exactly one variable-length integer.
@@ -2428,5 +2497,194 @@ mod tests {
                 frame_type::MESSAGE
             ]
         );
+    }
+}
+
+/// When the reads of a response stream returned, which a call that asked for message timing
+/// reports with each message. The tests pause tokio's clock, so a pause between the parts of a
+/// stream is exact and costs nothing.
+#[cfg(test)]
+mod timing_tests {
+    use std::time::Duration;
+
+    use super::{Chunked, FrameRead as _, ResponseReading, read_response_frame};
+    use crate::framing::{
+        DEFAULT_MAX_FRAME_SIZE, ResponseFrame, encode_frame, encode_message_frame,
+        encode_protobuf_frame, frame_type,
+    };
+    use crate::test_io::Paced;
+    use crate::{MessageTiming, Metadata, RpcHeaders, RpcStatus, Status};
+
+    const PAUSE: Duration = Duration::from_millis(30);
+
+    fn message_frame(size: usize) -> Vec<u8> {
+        encode_message_frame(&vec![b'm'; size], DEFAULT_MAX_FRAME_SIZE).expect("a message frame")
+    }
+
+    fn headers_frame() -> Vec<u8> {
+        encode_protobuf_frame(
+            frame_type::HEADERS,
+            &RpcHeaders {
+                metadata: Metadata::from([("x-h".to_owned(), b"1".to_vec())]),
+            },
+            DEFAULT_MAX_FRAME_SIZE,
+        )
+        .expect("a headers frame")
+    }
+
+    fn status_frame() -> Vec<u8> {
+        encode_protobuf_frame(
+            frame_type::STATUS,
+            &RpcStatus::from(Status::ok()),
+            DEFAULT_MAX_FRAME_SIZE,
+        )
+        .expect("a status frame")
+    }
+
+    /// A reader of `source` that records arrivals, like a call that asked for them.
+    fn timed_reader(source: Paced) -> Chunked<Paced> {
+        let mut recv = Chunked::new(source);
+        recv.record_arrivals();
+        recv
+    }
+
+    async fn next(recv: &mut Chunked<Paced>) -> ResponseFrame {
+        read_response_frame(
+            recv,
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut ResponseReading::default(),
+        )
+        .await
+        .expect("a frame")
+        .expect("not the end")
+    }
+
+    /// Reads the next frame, which must be a timed message.
+    async fn next_timed(recv: &mut Chunked<Paced>) -> MessageTiming {
+        match next(recv).await {
+            ResponseFrame::TimedMessage(_, timing) => timing,
+            other => panic!("expected a timed message, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn check(timing: MessageTiming, wire_size: usize, later_bytes: usize, apart: Duration) {
+        assert_eq!(
+            (timing.wire_size, timing.later_bytes),
+            (wire_size, later_bytes)
+        );
+        let took = timing.last_byte_at.duration_since(timing.first_byte_at);
+        if apart.is_zero() {
+            assert_eq!(took, Duration::ZERO, "the message came in one read");
+        } else {
+            assert!(took >= apart, "took {took:?}, less than {apart:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_written_in_two_parts_reports_the_pause_between_them() {
+        // A payload past the header buffer, so the rest of it is read straight into the message.
+        let frame = message_frame(100);
+        let mut recv = timed_reader(Paced::split(&frame, PAUSE, &[10]));
+        check(
+            next_timed(&mut recv).await,
+            frame.len(),
+            frame.len() - 10,
+            PAUSE,
+        );
+
+        // A payload the chunk holds is read from the chunk.
+        let frame = message_frame(10);
+        let mut recv = timed_reader(Paced::split(&frame, PAUSE, &[5]));
+        check(
+            next_timed(&mut recv).await,
+            frame.len(),
+            frame.len() - 5,
+            PAUSE,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_came_in_one_read_has_no_later_bytes() {
+        let frame = message_frame(40);
+        let mut recv = timed_reader(Paced::split(&frame, PAUSE, &[]));
+        check(next_timed(&mut recv).await, frame.len(), 0, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_started_in_an_earlier_read_counts_from_that_read() {
+        let (first, second) = (message_frame(20), message_frame(30));
+        // Both frames come in one read, the second one's first byte included, and the rest of
+        // the second after a pause.
+        let data = [first.clone(), second.clone()].concat();
+        let mut recv = timed_reader(Paced::split(&data, PAUSE, &[first.len() + 1]));
+        check(next_timed(&mut recv).await, first.len(), 0, Duration::ZERO);
+        // The second frame started in the read that brought the first.
+        check(
+            next_timed(&mut recv).await,
+            second.len(),
+            second.len() - 1,
+            PAUSE,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_message_counts_every_read_after_its_first() {
+        // The payload is read in several reads straight into the message.
+        let frame = message_frame(12 * 1024);
+        let mut recv = timed_reader(Paced::split(&frame, PAUSE, &[5, 4096, 8192]));
+        check(
+            next_timed(&mut recv).await,
+            frame.len(),
+            frame.len() - 5,
+            PAUSE * 3,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_timing_of_a_message_leaves_out_the_frames_before_it() {
+        let grease = encode_frame(0x21, &[7; 8], DEFAULT_MAX_FRAME_SIZE).expect("a frame");
+        let headers = headers_frame();
+        let frame = message_frame(40);
+        // The unknown frame and the headers come first, then the message after a pause: its
+        // times start at the read that brought it, not before.
+        let before = [grease, headers].concat();
+        let data = [before.clone(), frame.clone()].concat();
+        let mut recv = timed_reader(Paced::split(&data, PAUSE, &[before.len()]));
+        assert!(matches!(next(&mut recv).await, ResponseFrame::Headers(_)));
+        check(next_timed(&mut recv).await, frame.len(), 0, Duration::ZERO);
+
+        // The message starts in the read that brought the headers, so it counts from there.
+        let mut recv = timed_reader(Paced::split(&data, PAUSE, &[before.len() + 3]));
+        assert!(matches!(next(&mut recv).await, ResponseFrame::Headers(_)));
+        check(
+            next_timed(&mut recv).await,
+            frame.len(),
+            frame.len() - 3,
+            PAUSE,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frames_that_are_not_messages_carry_no_timing() {
+        let data = [headers_frame(), message_frame(4), status_frame()].concat();
+        let mut recv = timed_reader(Paced::split(&data, PAUSE, &[]));
+        assert!(matches!(next(&mut recv).await, ResponseFrame::Headers(_)));
+        assert!(matches!(
+            next(&mut recv).await,
+            ResponseFrame::TimedMessage(..)
+        ));
+        assert!(matches!(next(&mut recv).await, ResponseFrame::Status(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_does_not_record_arrivals_yields_plain_messages() {
+        let frame = message_frame(100);
+        let mut recv = Chunked::new(Paced::split(&frame, PAUSE, &[10]));
+        let ResponseFrame::Message(body) = next(&mut recv).await else {
+            panic!("expected a plain message");
+        };
+        assert_eq!(body.len(), 100);
+        assert!(recv.times.is_none());
     }
 }

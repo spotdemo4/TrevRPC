@@ -6,7 +6,9 @@
 %% A message stream starts with its type and its call's flow ID (see `m:trevrpc_message_stream`), and which call it belongs to is known from the
 %% flow alone. So this module reads only those first bytes of each stream,
 %% and routes the stream, header included, to the process reading the call
-%% as `{trevrpc_uni, Ref, {data, Id, Bytes, Fin}}` messages and, if the peer
+%% as `{trevrpc_uni, Ref, {data, Id, Bytes, Fin}}` messages (with the time they
+%% were routed, in `erlang:monotonic_time(microsecond)` units, as a fifth element
+%% when the call reads when they arrived) and, if the peer
 %% resets it, `{trevrpc_uni, Ref, {reset, Id}}`. The reader (`m:trevrpc_message_stream_reader`) parses the frames, checks them against the
 %% call's limits and returns the credit of the bytes it read with
 %% `trevrpc_transport:consume/3`, which is what holds a peer back while the
@@ -108,7 +110,7 @@ reset(Id, Flows, #router{streams = Streams} = Router) ->
         case Streams of
             #{Id := {flow, Flow}} ->
                 case trevrpc_datagram_flows:message_streams(Flow, Flows) of
-                    {ok, Pid, Ref} -> Pid ! {trevrpc_uni, Ref, {reset, Id}};
+                    {ok, Pid, Ref, _Timed} -> Pid ! {trevrpc_uni, Ref, {reset, Id}};
                     error -> ok
                 end;
             #{} ->
@@ -143,7 +145,7 @@ wait(_Transport, Id, Bin, false, Streams) ->
 
 routed(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
     case trevrpc_datagram_flows:message_streams(Flow, Flows) of
-        {ok, _Pid, _Ref} ->
+        {ok, _Pid, _Ref, _Timed} ->
             %% From now on its unread bytes count against the connection's
             %% window too, as the call that reads it returns them.
             ok = trevrpc_transport:manual_flow_control(Transport, Id),
@@ -156,8 +158,8 @@ routed(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
 %% since the stream started.
 forward(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
     case trevrpc_datagram_flows:message_streams(Flow, Flows) of
-        {ok, Pid, Ref} ->
-            Pid ! {trevrpc_uni, Ref, {data, Id, Bin, Fin}},
+        {ok, Pid, Ref, Timed} ->
+            Pid ! {trevrpc_uni, Ref, uni_data(Id, Bin, Fin, Timed)},
             case Fin of
                 true -> maps:remove(Id, Streams);
                 false -> Streams#{Id => {flow, Flow}}
@@ -165,6 +167,11 @@ forward(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
         error ->
             ignore(Transport, Id, Bin, Fin, Streams)
     end.
+
+%% The event of a stream's bytes, with the time they were routed if the call
+%% reads when they arrived.
+uni_data(Id, Bin, Fin, false) -> {data, Id, Bin, Fin};
+uni_data(Id, Bin, Fin, true) -> {data, Id, Bin, Fin, erlang:monotonic_time(microsecond)}.
 
 %% A stream of no call: dropped and stopped.
 ignore(Transport, Id, Bin, Fin, Streams) ->

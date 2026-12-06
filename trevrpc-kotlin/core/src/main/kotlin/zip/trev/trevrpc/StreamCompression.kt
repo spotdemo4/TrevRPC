@@ -228,7 +228,7 @@ internal class CallStreams private constructor(
                 throw invalidStream("stream-compressed message where stream compression is not enabled")
             }
             try {
-                return ResponseFrame.Message(decode(message.body, size))
+                return ResponseFrame.Message(decode(message.body, size), null, null, message.timing)
             } catch (error: TrevRpcException) {
                 failed = true
                 throw error

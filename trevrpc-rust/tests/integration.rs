@@ -14,6 +14,7 @@ mod compression;
 mod connection_stats;
 mod datagrams;
 mod message_streams;
+mod message_timing;
 mod priority;
 mod quinn_integration;
 mod rate_limit;

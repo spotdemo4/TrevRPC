@@ -15,7 +15,7 @@ use crate::connection_metadata::{
     ClientConnectionMetadata, ConnectionMetadataSet, ConnectionMetadataSource, OfferedSet,
 };
 use crate::datagram::{ClientFlow, Demux, MergedResponses};
-use crate::framed::{self, RequestFlow, ResponseReading};
+use crate::framed::{self, FrameRead as _, RequestFlow, ResponseReading};
 use crate::message_flow::Accepted;
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::priority::PriorityOrder;
@@ -268,6 +268,7 @@ impl<C: MuxConnection> NativeTransport<C> {
                     call.accept.clone(),
                     info.limits,
                     info.supersede.as_ref(),
+                    info.message_timing,
                 )
             })
         } else {
@@ -278,7 +279,10 @@ impl<C: MuxConnection> NativeTransport<C> {
             request.message_streams = flow.message_streams;
         }
 
-        let (send, recv, priority) = self.open_prioritized(&request).await?;
+        let (send, mut recv, priority) = self.open_prioritized(&request).await?;
+        if info.message_timing {
+            recv.record_arrivals();
+        }
         let max_frame_size = self.max_frame_size;
         let (requests, responses, accepted) = split_flow(flow, &call.requests, priority);
         let encoder = MessageEncoder::new(call.requests.clone()).with_stream(stream.requests);
@@ -416,7 +420,7 @@ fn split_flow(
 ) -> (
     Option<RequestFlow>,
     Option<(
-        Option<crate::queue::Receiver<Bytes>>,
+        Option<crate::queue::Receiver<crate::message_timing::Arrived>>,
         crate::datagram::Expected,
         crate::datagram::FlowGuard,
     )>,

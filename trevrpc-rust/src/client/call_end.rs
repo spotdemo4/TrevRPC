@@ -213,7 +213,7 @@ pub(super) fn read_response(
 
 const fn frame_bytes(item: &Result<ResponseFrame>) -> usize {
     match item {
-        Ok(ResponseFrame::Message(body)) => body.len(),
+        Ok(ResponseFrame::Message(body) | ResponseFrame::TimedMessage(body, _)) => body.len(),
         _ => 0,
     }
 }

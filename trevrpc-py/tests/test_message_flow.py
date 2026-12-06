@@ -17,6 +17,7 @@ from aioquic._buffer import Buffer
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.packet import QuicStreamFrame
 from trevrpc import Code, TrevRpcError
+from trevrpc._arrival import Arrival
 from trevrpc._datagram import DatagramFlow
 from trevrpc._frames import FrameType, encode_frame
 from trevrpc._message_flow import (
@@ -250,6 +251,11 @@ class FakeControl:
         self.stopped: list[int] = []
         self.released: list[int] = []
         self.consumed: list[int] = []
+        self.now = 0.0
+        """What `arrival_time` returns: when the read being handled returned."""
+
+    def arrival_time(self) -> float:
+        return self.now
 
     def stop_uni_stream(self, stream_id: int) -> None:
         self.stopped.append(stream_id)
@@ -270,7 +276,9 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
         self.intake = MessageStreamIntake(
             self.control,
             max_frame_size=1024,
-            deliver=lambda frame_type, payload: self.delivered.append((frame_type, payload)),
+            deliver=lambda frame_type, payload, arrival: self.delivered.append(
+                (frame_type, payload)
+            ),
             has_room=lambda: self.room,
             fail=self.failures.append,
         )
@@ -309,6 +317,67 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
         # Read now, it gets its window back, as far as it arrived.
         self.assertEqual(self.control.consumed, [99])
 
+    def test_a_timed_intake_hands_over_the_arrival_of_each_message_frame(self) -> None:
+        arrivals: list[Arrival | None] = []
+        intake = MessageStreamIntake(
+            self.control,
+            max_frame_size=1024,
+            deliver=lambda frame_type, payload, arrival: arrivals.append(arrival),
+            has_room=lambda: self.room,
+            fail=self.failures.append,
+            timed=True,
+        )
+        intake.open()
+        frame = encode_frame(FrameType.MESSAGE, b"hello")
+        data = message_stream(b"hello")
+        prefix = len(data) - len(frame)
+        # The prefix and a part of the frame come first, the rest of it later.
+        self.control.now = 1.0
+        intake.on_data(3, data[: prefix + 3], False)
+        self.control.now = 2.0
+        intake.on_data(3, data[prefix + 3 :], True)
+        self.assertEqual(arrivals, [(1.0, 2.0, len(frame), len(frame) - 3)])
+
+    def test_a_parked_stream_keeps_when_its_bytes_arrived(self) -> None:
+        arrivals: list[Arrival | None] = []
+        intake = MessageStreamIntake(
+            self.control,
+            max_frame_size=1024,
+            deliver=lambda frame_type, payload, arrival: arrivals.append(arrival),
+            has_room=lambda: self.room,
+            fail=self.failures.append,
+            timed=True,
+        )
+        intake.open()
+        self.room = False
+        for i in range(MESSAGE_STREAM_LIMIT):
+            intake.on_data(3 + 4 * i, message_stream(b"x"), True)
+        frame = encode_frame(FrameType.MESSAGE, b"late")
+        data = message_stream(b"late")
+        self.control.now = 5.0
+        intake.on_data(99, data[:-2], False)
+        self.control.now = 6.0
+        intake.on_data(99, data[-2:], True)
+        # The place comes much later, which changes nothing about when the bytes arrived.
+        self.control.now = 100.0
+        self.room = True
+        intake.drain()
+        self.assertEqual(arrivals[-1], (5.0, 6.0, len(frame), 2))
+
+    def test_an_intake_that_is_not_timed_records_nothing(self) -> None:
+        arrivals: list[Arrival | None] = []
+        intake = MessageStreamIntake(
+            self.control,
+            max_frame_size=1024,
+            deliver=lambda frame_type, payload, arrival: arrivals.append(arrival),
+            has_room=lambda: True,
+            fail=self.failures.append,
+        )
+        intake.open()
+        with mock.patch.object(self.control, "arrival_time", side_effect=AssertionError):
+            intake.on_data(3, message_stream(b"hello"), True)
+        self.assertEqual(arrivals, [None])
+
     def test_a_slow_stream_does_not_hold_up_another(self) -> None:
         slow, quick = message_stream(b"slow"), message_stream(b"quick")
         self.intake.on_data(3, slow[:3], False)
@@ -321,7 +390,9 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
         intake = MessageStreamIntake(
             self.control,
             max_frame_size=1024,
-            deliver=lambda frame_type, payload: self.delivered.append((frame_type, payload)),
+            deliver=lambda frame_type, payload, arrival: self.delivered.append(
+                (frame_type, payload)
+            ),
             has_room=lambda: True,
             fail=self.failures.append,
         )
@@ -387,7 +458,7 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.control.stopped, [3])
 
     def test_a_message_the_call_rejects_fails_it(self) -> None:
-        def reject(frame_type: int, payload: bytes) -> None:
+        def reject(frame_type: int, payload: bytes, arrival: Arrival | None) -> None:
             raise TrevRpcError(Code.INTERNAL, "bad message")
 
         intake = MessageStreamIntake(
@@ -594,12 +665,12 @@ class UniStreamRoutingTest(unittest.IsolatedAsyncioTestCase):
             send=False,
             receive=True,
             decode=lambda frame_type, payload: payload,
-            deliver=lambda payloads: None,
+            deliver=lambda payloads, arrivals: None,
         )
         flow.streams = MessageStreamIntake(
             self.transport,
             max_frame_size=1000 - 16,
-            deliver=lambda frame_type, payload: self.delivered.append(payload),
+            deliver=lambda frame_type, payload, arrival: self.delivered.append(payload),
             has_room=lambda: self.room,
             fail=self.failures.append,
         )

@@ -6,7 +6,7 @@
 use bytes::{BufMut, Bytes};
 use prost::Message;
 
-use crate::{Error, Metadata, Result, Status, varint};
+use crate::{Error, MessageTiming, Metadata, Result, Status, varint};
 
 /// The default maximum frame payload size, 4 MiB.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
@@ -58,6 +58,11 @@ pub enum ResponseFrame {
     Headers(Metadata),
     /// One raw protobuf-encoded response message.
     Message(Bytes),
+    /// One raw protobuf-encoded response message, with when it arrived. A transport yields it
+    /// instead of [`ResponseFrame::Message`] for the messages of a call whose
+    /// [`CallInfo::message_timing`](crate::client::CallInfo::message_timing) is set, and only
+    /// then; the call layer hands the timing to the caller.
+    TimedMessage(Bytes, MessageTiming),
     /// The terminal status and trailing metadata.
     Status(Status),
 }

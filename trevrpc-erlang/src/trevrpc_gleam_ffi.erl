@@ -7,6 +7,7 @@
 -export([connect/2, close/1, set_connection_metadata/2]).
 -export([unary/4, server_stream/4, client_stream/3, bidi/3]).
 -export([send/2, close_send/1, recv/1, recv_within/2, close_and_recv/1, headers/1, cancel/1]).
+-export([recv_timed/1, recv_timed_within/2]).
 -export([supersede/1, handler_supersede/1]).
 -export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
@@ -46,7 +47,8 @@
     option(non_neg_integer()),
     option(non_neg_integer()),
     option(non_neg_integer()),
-    option(priority())
+    option(priority()),
+    boolean()
 }.
 -type channel_config() ::
     {config, binary(), inet:port_number(), option(inet:port_number()), auto | quic | tcp,
@@ -179,6 +181,44 @@ recv(Call) ->
         end
     end).
 
+%% trevrpc/message_timing.MessageTiming.
+-type message_timing() ::
+    {message_timing, integer(), integer(), pos_integer(), non_neg_integer()}.
+-type received() :: {message, term()} | {'end', trevrpc_metadata:metadata()}.
+
+-spec recv_timed(trevrpc_client:call()) ->
+    result({received(), option(message_timing())}).
+recv_timed(Call) ->
+    usable(fun() -> timed(trevrpc_client:recv_timed(Call)) end).
+
+-spec recv_timed_within(trevrpc_client:call(), integer()) ->
+    result(option({received(), option(message_timing())})).
+recv_timed_within(Call, Milliseconds) ->
+    usable(fun() ->
+        case trevrpc_client:recv_timed(Call, max(0, Milliseconds)) of
+            timeout ->
+                {ok, none};
+            Result ->
+                case timed(Result) of
+                    {ok, Received} -> {ok, {some, Received}};
+                    {error, _} = Error -> Error
+                end
+        end
+    end).
+
+timed({ok, Response, none}) ->
+    {ok, {{message, Response}, none}};
+timed(
+    {ok, Response, #{
+        first_byte_at := First, last_byte_at := Last, wire_size := Size, later_bytes := Later
+    }}
+) ->
+    {ok, {{message, Response}, {some, {message_timing, First, Last, Size, Later}}}};
+timed({eof, Trailers}) ->
+    {ok, {{'end', Trailers}, none}};
+timed({error, Status}) ->
+    {error, status(Status)}.
+
 -spec recv_within(trevrpc_client:call(), integer()) ->
     result(option({message, term()} | {'end', trevrpc_metadata:metadata()})).
 recv_within(Call, Milliseconds) ->
@@ -240,10 +280,16 @@ cancel(Call) ->
 
 %% A client call's options: the method's schema, with a codec that encodes
 %% requests and decodes responses, and the caller's.
-call_options(Method, {options, Timeout, Metadata, MaxMessages, MaxBody, Idle, Priority}) ->
+call_options(
+    Method, {options, Timeout, Metadata, MaxMessages, MaxBody, Idle, Priority, MessageTiming}
+) ->
     {method, _Path, Request, Response, _, _, _, _, _, _, _} = Method,
     options(
-        (schema(Method))#{metadata => Metadata, codec => codec(Request, Response)},
+        (schema(Method))#{
+            metadata => Metadata,
+            codec => codec(Request, Response),
+            message_timing => MessageTiming
+        },
         [
             {timeout, Timeout},
             {max_response_messages, MaxMessages},

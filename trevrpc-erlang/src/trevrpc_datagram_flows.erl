@@ -32,7 +32,18 @@
 -module(trevrpc_datagram_flows).
 -moduledoc false.
 
--export([new/2, credit/0, allocate/4, allocate/5, in_use/2, register/6, register/7, release/2]).
+-export([
+    new/2,
+    credit/0,
+    allocate/4,
+    allocate/5,
+    allocate/6,
+    in_use/2,
+    register/6,
+    register/7,
+    register/8,
+    release/2
+]).
 -export([dispatch/3, await/5, expire/2, message_streams/2]).
 -export([take/3, close/1, close_streams/1, uni_epoch/1, raise_uni_epoch/1]).
 
@@ -68,6 +79,9 @@
     %% receives (see trevrpc_message_streams); those of any other call of
     %% the flow are stopped.
     streams = false :: boolean(),
+    %% Whether the call reads when its datagrams and message streams arrived
+    %% (a client's call that opted in): they are stamped as they are routed.
+    timed = false :: boolean(),
     %% The datagrams of the flow that arrived, delivered or not.
     arrived = 0 :: non_neg_integer(),
     %% How many datagrams its reader waits for, if it waits.
@@ -130,11 +144,21 @@ call that also reads the response message streams of its flow if
 """.
 -spec allocate(pid(), reference(), boolean(), boolean(), flows()) ->
     {pos_integer(), credit(), flows()}.
-allocate(Pid, Ref, Receives, Streams, #flows{role = client, next = Next} = Flows) ->
+allocate(Pid, Ref, Receives, Streams, Flows) ->
+    allocate(Pid, Ref, Receives, Streams, false, Flows).
+
+-doc """
+Allocates a client's next flow as `allocate/5` does, for a call that
+also reads when its datagrams and message streams arrived if `Timed` is set:
+the flow's owner stamps them as it routes them.
+""".
+-spec allocate(pid(), reference(), boolean(), boolean(), boolean(), flows()) ->
+    {pos_integer(), credit(), flows()}.
+allocate(Pid, Ref, Receives, Streams, Timed, #flows{role = client, next = Next} = Flows) ->
     Flow = Next + 1,
     Credit = credit(),
     {ok, Registered} = register(
-        Flow, Pid, Ref, Credit, Receives, Streams, Flows#flows{next = Flow}
+        Flow, Pid, Ref, Credit, Receives, Streams, Timed, Flows#flows{next = Flow}
     ),
     {Flow, Credit, Registered}.
 
@@ -158,27 +182,44 @@ also reads the message streams of its flow, if `Streams` is set.
 """.
 -spec register(pos_integer(), pid(), reference(), credit(), boolean(), boolean(), flows()) ->
     {ok, flows()} | in_use.
-register(Flow, Pid, Ref, Credit, Receives, Streams, #flows{flows = Live} = Flows) ->
+register(Flow, Pid, Ref, Credit, Receives, Streams, Flows) ->
+    register(Flow, Pid, Ref, Credit, Receives, Streams, false, Flows).
+
+-doc """
+Makes `Flow` the flow of a call as `register/7` does, which also reads
+when its datagrams and message streams arrived, if `Timed` is set.
+""".
+-spec register(
+    pos_integer(), pid(), reference(), credit(), boolean(), boolean(), boolean(), flows()
+) ->
+    {ok, flows()} | in_use.
+register(Flow, Pid, Ref, Credit, Receives, Streams, Timed, #flows{flows = Live} = Flows) ->
     case is_map_key(Flow, Live) of
         true ->
             in_use;
         false ->
             Record = #flow{
-                pid = Pid, ref = Ref, credit = Credit, receives = Receives, streams = Streams
+                pid = Pid,
+                ref = Ref,
+                credit = Credit,
+                receives = Receives,
+                streams = Streams,
+                timed = Timed
             },
             {ok, claim(Record, Flow, Flows)}
     end.
 
 -doc """
-The process reading the call of `Flow`, and the reference its
-events carry, if the call reads the message streams of its flow.
+The process reading the call of `Flow`, the reference its events carry,
+and whether it reads when its streams' bytes arrived, if the call reads the
+message streams of its flow.
 """.
--spec message_streams(pos_integer(), flows()) -> {ok, pid(), reference()} | error.
+-spec message_streams(pos_integer(), flows()) -> {ok, pid(), reference(), boolean()} | error.
 message_streams(Flow, #flows{flows = Live}) ->
     case Live of
-        #{Flow := #flow{pid = Pid, ref = Ref, streams = true, credit = Credit}} ->
+        #{Flow := #flow{pid = Pid, ref = Ref, streams = true, timed = Timed, credit = Credit}} ->
             case counters:get(Credit, ?STREAMS_CLOSED) of
-                0 -> {ok, Pid, Ref};
+                0 -> {ok, Pid, Ref, Timed};
                 _ -> error
             end;
         #{} ->
@@ -273,7 +314,7 @@ deliver(_Messages, #flow{receives = false} = Record) ->
     Record;
 deliver([], Record) ->
     Record;
-deliver(Messages, #flow{pid = Pid, ref = Ref, credit = Credit} = Record) ->
+deliver(Messages, #flow{pid = Pid, ref = Ref, credit = Credit, timed = Timed} = Record) ->
     Count = length(Messages),
     Bytes = lists:sum([byte_size(Payload) || {_, Payload} <- Messages]),
     Queued = counters:get(Credit, ?QUEUED),
@@ -284,7 +325,15 @@ deliver(Messages, #flow{pid = Pid, ref = Ref, credit = Credit} = Record) ->
         true ->
             counters:add(Credit, ?QUEUED, Count),
             counters:add(Credit, ?QUEUED_BYTES, Bytes),
-            ok = trevrpc_stream:deliver_datagram(Pid, Ref, Messages, Bytes),
+            ok =
+                case Timed of
+                    true ->
+                        trevrpc_stream:deliver_datagram(
+                            Pid, Ref, Messages, Bytes, erlang:monotonic_time(microsecond)
+                        );
+                    false ->
+                        trevrpc_stream:deliver_datagram(Pid, Ref, Messages, Bytes)
+                end,
             Record;
         false ->
             Record

@@ -146,6 +146,73 @@ impl ChunkSource for Chunks {
     }
 }
 
+/// A [`ChunkSource`] that serves fixed chunks, each after a pause on tokio's clock, which a test
+/// with paused time advances instead of waiting. `read_into` serves a chunk in as many reads as
+/// the reader asks for, pausing only before the first.
+pub struct Paced {
+    parts: VecDeque<(std::time::Duration, Bytes)>,
+    /// The pause before the front chunk is over.
+    started: bool,
+}
+
+impl Paced {
+    /// A source of `parts`, each a pause and then the bytes that follow it.
+    pub fn new(parts: impl IntoIterator<Item = (std::time::Duration, Bytes)>) -> Self {
+        Self {
+            parts: parts.into_iter().collect(),
+            started: false,
+        }
+    }
+
+    /// Cuts `data` at `cuts` into parts that come `pause` after each other, the first at once.
+    pub fn split(data: &[u8], pause: std::time::Duration, cuts: &[usize]) -> Self {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for cut in cuts.iter().copied().chain([data.len()]) {
+            let wait = if parts.is_empty() {
+                std::time::Duration::ZERO
+            } else {
+                pause
+            };
+            parts.push((wait, Bytes::copy_from_slice(&data[start..cut])));
+            start = cut;
+        }
+        Self::new(parts)
+    }
+
+    async fn wait(&mut self) {
+        if !self.started {
+            if let Some((pause, _)) = self.parts.front() {
+                tokio::time::sleep(*pause).await;
+            }
+            self.started = true;
+        }
+    }
+}
+
+impl ChunkSource for Paced {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+        self.wait().await;
+        self.started = false;
+        Ok(self.parts.pop_front().map(|(_, chunk)| chunk))
+    }
+
+    async fn read_into(&mut self, bytes: &mut [u8]) -> Result<Option<usize>> {
+        self.wait().await;
+        let Some((_, chunk)) = self.parts.front_mut() else {
+            return Ok(None);
+        };
+        let take = bytes.len().min(chunk.len());
+        let (head, _) = bytes.split_at_mut(take);
+        head.copy_from_slice(&chunk.split_to(take));
+        if chunk.is_empty() {
+            self.parts.pop_front();
+            self.started = false;
+        }
+        Ok(Some(take))
+    }
+}
+
 /// A QUIC server endpoint on loopback that offers the ALPN protocols `alpn`, with a self-signed
 /// certificate for `localhost` and `127.0.0.1`.
 pub fn quic_server(

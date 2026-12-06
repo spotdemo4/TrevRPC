@@ -4393,10 +4393,13 @@ fn frame_bytes(frames: &[trevrpc::ResponseFrame]) -> TestResult<Vec<u8>> {
                 },
                 trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
             )?,
-            trevrpc::ResponseFrame::Message(body) => trevrpc::framing::encode_message_frame(
-                body,
-                trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-            )?,
+            trevrpc::ResponseFrame::Message(body)
+            | trevrpc::ResponseFrame::TimedMessage(body, _) => {
+                trevrpc::framing::encode_message_frame(
+                    body,
+                    trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
+                )?
+            }
             trevrpc::ResponseFrame::Status(status) => trevrpc::framing::encode_protobuf_frame(
                 trevrpc::framing::frame_type::STATUS,
                 &trevrpc::RpcStatus::from(status.clone()),

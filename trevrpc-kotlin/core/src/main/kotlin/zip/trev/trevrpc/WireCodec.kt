@@ -172,15 +172,15 @@ object WireCodec {
     ): ResponseFrame =
         when (frame.type) {
             FrameType.MESSAGE -> {
-                ResponseFrame.Message(frame.payload)
+                ResponseFrame.Message(frame.payload, null, null, frame.timing)
             }
 
             FrameType.ZSTD_MESSAGE -> {
-                ResponseFrame.Message(frame.payload, compressedResponseHeader(frame.payload, maxFrameSize))
+                ResponseFrame.Message(frame.payload, compressedResponseHeader(frame.payload, maxFrameSize), null, frame.timing)
             }
 
             FrameType.ZSTD_STREAM_MESSAGE -> {
-                streamMessage(frame.payload, maxFrameSize)
+                streamMessage(frame.payload, maxFrameSize, frame.timing)
             }
 
             FrameType.ANSWER -> {
@@ -216,6 +216,7 @@ object WireCodec {
 private fun streamMessage(
     payload: ByteArray,
     maxFrameSize: Int,
+    timing: MessageTiming?,
 ): ResponseFrame.Message {
     val size =
         try {
@@ -227,7 +228,7 @@ private fun streamMessage(
         throw TrevRpcException(Status.resourceExhausted("compressed message is $size bytes, maximum is $maxFrameSize"))
     }
     val chunk = payload.copyOfRange(QuicVarint.encodedLength(payload[0]), payload.size)
-    return ResponseFrame.Message(chunk, null, size.toInt())
+    return ResponseFrame.Message(chunk, null, size.toInt(), timing)
 }
 
 private data class Tag(

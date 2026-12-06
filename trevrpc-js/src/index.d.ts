@@ -122,6 +122,14 @@ export interface CallOptions {
    */
   priority?: Priority;
   /**
+   * Makes the call record when each of its response messages arrives, which `recvTimed()` returns
+   * with the message; see `MessageTiming`. Recording reads the clock once per read of the call's
+   * stream that returns bytes, which a call that does not use the times need not pay for. It
+   * applies only to server-streaming and bidirectional-streaming calls: the other kinds have no
+   * `recvTimed()`, and the option does nothing for them. Defaults to false.
+   */
+  messageTiming?: boolean;
+  /**
    * Called with the response headers, empty when the server sent none, as soon as they, the first
    * message or the final status arrive. A callback that throws fails the call.
    */
@@ -132,6 +140,52 @@ export interface CallOptions {
    * TrevRpcError instead. A callback that throws fails the call.
    */
   onResponseMetadata?(metadata: Metadata): void;
+}
+
+/**
+ * When a response message arrived, and how many bytes it took on the wire. `recvTimed()` returns
+ * it with each message of a call started with the `messageTiming` option, and `undefined` on other
+ * calls.
+ *
+ * The times are in milliseconds from `performance.now()`, the clock the call's deadline uses:
+ * they are taken when the runtime's read of the transport returned the bytes, and only their
+ * differences, and differences to other `performance.now()` times, mean anything. A message that
+ * arrived as a datagram arrived at once, so its two times are equal.
+ *
+ * A message on the call's stream is read when `recvTimed()` asks for it, unless the call reads its
+ * response ahead (as it does while it streams its request, or when it has a datagram flow), and a
+ * WebTransport stream is read only on demand: a caller that falls behind finds the bytes already
+ * buffered and reads them in quick succession, which delays both times and squeezes them
+ * together, so a rate estimated from them comes out too high. Messages on message streams
+ * (`DELIVERY_DROPPABLE` responses, and `DELIVERY_UNRELIABLE` ones that do not fit a datagram) and
+ * datagrams are stamped as they arrive. Over QMux on WebSocket, whose session queues the chunks
+ * of a stream as they arrive, the times of messages on the call's stream are when the call took
+ * the chunks from the session, so they are as late as a caller that falls behind.
+ *
+ * To estimate how fast the network delivers, divide `laterBytes` by the time from `firstByteAt`
+ * to `lastByteAt`: the bytes of the first read may have waited in a buffer, so they say nothing
+ * about how long they took to arrive. A message that arrived in one read has no later bytes, and
+ * gives no estimate.
+ */
+export interface MessageTiming {
+  /** When the read that brought the first byte of the message's frame returned. */
+  readonly firstByteAt: number;
+  /** When the read that brought the last byte of the message's frame returned. */
+  readonly lastByteAt: number;
+  /**
+   * The size of the message's frame as it arrived, header included, and compressed if the message
+   * was. The prefix of a message stream and the flow ID of a datagram are not part of it.
+   */
+  readonly wireSize: number;
+  /** How many of the `wireSize` bytes arrived after the read that brought the first byte. */
+  readonly laterBytes: number;
+}
+
+/** A response message with when it arrived, as `recvTimed()` returns it. */
+export interface TimedMessage<TResponse> {
+  readonly message: TResponse;
+  /** When the message arrived; `undefined` unless the call has the `messageTiming` option. */
+  readonly timing: MessageTiming | undefined;
 }
 
 /** The kind of an RPC. */
@@ -364,6 +418,11 @@ export interface ResponseStream<TResponse> extends AsyncIterable<TResponse> {
    */
   readonly headers: Promise<Metadata>;
   /**
+   * Receives the next response message with when it arrived, or `undefined` after the final OK
+   * status; see `BidirectionalStreamingCall.recvTimed()`.
+   */
+  recvTimed(): Promise<TimedMessage<TResponse> | undefined>;
+  /**
    * Receives every response message that is available without waiting, in one array, or
    * `undefined` after the final OK status; see `BidirectionalStreamingCall.recvAvailable()`.
    */
@@ -502,6 +561,14 @@ export interface BidirectionalStreamingCall<TRequest, TResponse> extends AsyncIt
   sendAll(requests: Iterable<TRequest> | AsyncIterable<TRequest>): Promise<void>;
   /** Receives the next response message, or undefined after the final OK status. */
   recv(): Promise<TResponse | undefined>;
+  /**
+   * Receives the next response message like `recv()` does, with when it arrived, or `undefined`
+   * after the final OK status. `timing` is the message's `MessageTiming` if the call was started
+   * with the `messageTiming` option, and `undefined` if it was not, whatever path the message
+   * took. The plain receives (`recv()`, `recvAvailable()`, iteration) return the messages alone
+   * and pay nothing for timing, and may be mixed with this one.
+   */
+  recvTimed(): Promise<TimedMessage<TResponse> | undefined>;
   /**
    * Receives every response message that is available without waiting, in one array, or
    * `undefined` after the final OK status. It waits for the first message if there is none, so an

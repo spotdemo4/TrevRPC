@@ -16,6 +16,13 @@ them on. Like the frame size limit, this is checked from a frame's header,
 before its payload is read. Compressed messages count at their
 decompressed size, which the reader does not know, so whoever decompresses
 them charges it with `charge/2`.
+
+A reader made with `timed` records when the chunks it is fed arrived
+(`feed/3`), and returns each message frame (MESSAGE, ZSTD_MESSAGE and
+ZSTD_STREAM_MESSAGE) with its `t:trevrpc_arrival:arrival/0`: the time of the
+chunk that brought the frame's first byte, that of the chunk that brought its
+last, the frame's size, and how many of its bytes came after the first chunk.
+Other frames carry none. An untimed reader does none of this.
 """.
 
 -export([
@@ -38,6 +45,9 @@ them charges it with `charge/2`.
     remaining/1,
     charge_message/2,
     feed/2,
+    feed/3,
+    timed/1,
+    encoded_size/2,
     at_boundary/1
 ]).
 
@@ -54,7 +64,8 @@ them charges it with `charge/2`.
     | datagram_count
     | stream_count.
 
--type frame() :: {type(), binary()}.
+%% A message frame of a timed reader has the time it arrived.
+-type frame() :: {type(), binary()} | {type(), binary(), trevrpc_arrival:arrival()}.
 
 %% A frame longer than the frame size limit, or a stream past its cumulative
 %% byte limit. Either ends the stream, and the reader must not be used after
@@ -62,6 +73,20 @@ them charges it with `charge/2`.
 -type error() ::
     {frame_too_large, non_neg_integer()}
     | {body_too_large, non_neg_integer()}.
+
+%% What a timed reader knows of when its bytes arrived. Offsets count the bytes
+%% fed, from 0.
+-record(timing, {
+    %% When the latest chunk arrived, and the offsets it spans.
+    at = 0 :: integer(),
+    from = 0 :: non_neg_integer(),
+    to = 0 :: non_neg_integer(),
+    %% The frame being read: its offset, when the chunk that brought its first
+    %% byte arrived, and the offset that chunk ends at.
+    start = 0 :: non_neg_integer(),
+    first_at = 0 :: integer(),
+    first_end = 0 :: non_neg_integer()
+}).
 
 -record(reader, {
     max :: non_neg_integer(),
@@ -77,7 +102,9 @@ them charges it with `charge/2`.
     state = header ::
         header
         | {payload, type(), pos_integer(), [binary()]}
-        | {skip, pos_integer()}
+        | {skip, pos_integer()},
+    %% When bytes arrived, for a timed reader.
+    timing :: #timing{} | undefined
 }).
 
 -opaque reader() :: #reader{}.
@@ -201,16 +228,38 @@ than `MaxFrameSize` bytes. Options:
   `max_bytes` from the start (default `false`). Servers turn it on for
   request streams of many messages, since the frame size limit alone
   bounds a single message.
+- `timed`: whether the reader records when its chunks arrived and
+  returns it with message frames, which `feed/3` takes (default `false`).
+  Clients turn it on for calls that opted in.
 """.
 -spec reader(non_neg_integer(), #{
-    max_bytes => non_neg_integer() | infinity, charge_messages => boolean()
+    max_bytes => non_neg_integer() | infinity,
+    charge_messages => boolean(),
+    timed => boolean()
 }) -> reader().
 reader(MaxFrameSize, Options) when is_integer(MaxFrameSize), MaxFrameSize >= 0 ->
     #reader{
         max = MaxFrameSize,
         max_bytes = maps:get(max_bytes, Options, infinity),
-        charge_messages = maps:get(charge_messages, Options, false)
+        charge_messages = maps:get(charge_messages, Options, false),
+        timing =
+            case maps:get(timed, Options, false) of
+                true -> #timing{};
+                false -> undefined
+            end
     }.
+
+-doc "Whether the reader records when its chunks arrived.".
+-spec timed(reader()) -> boolean().
+timed(#reader{timing = Timing}) -> Timing =/= undefined.
+
+-doc """
+The size of a frame of type `Type` with a payload of `Length` bytes,
+with minimal encodings of its type and length, as every sender writes them.
+""".
+-spec encoded_size(type(), non_neg_integer()) -> pos_integer().
+encoded_size(Type, Length) ->
+    qmux_varint:size(type_code(Type)) + qmux_varint:size(Length) + Length.
 
 -doc """
 Sets whether MESSAGE payloads read from now on count towards the
@@ -272,7 +321,7 @@ feed(Data, #reader{state = {payload, Type, Need, Acc}} = Reader) ->
     case Data of
         <<Last:Need/binary, Rest/binary>> ->
             Payload = iolist_to_binary(lists:reverse(Acc, [Last])),
-            parse(Rest, Reader#reader{state = header}, [{Type, Payload}]);
+            parse(Rest, Reader#reader{state = header}, [frame(Type, Payload, Rest, Reader)]);
         _ ->
             State = {payload, Type, Need - byte_size(Data), [Data | Acc]},
             {ok, [], Reader#reader{state = State}}
@@ -286,6 +335,20 @@ feed(Data, #reader{state = {skip, Need}} = Reader) ->
     end.
 
 -doc """
+Reads the frames `Data` completes as `feed/2` does, for a chunk that
+arrived at `At`, in the units of the arrival times the reader's message
+frames carry (`erlang:monotonic_time(microsecond)`, for clients). A reader
+that is not timed ignores `At`.
+""".
+-spec feed(binary(), integer(), reader()) -> {ok, [frame()], reader()} | {error, error()}.
+feed(Data, _At, #reader{timing = undefined} = Reader) ->
+    feed(Data, Reader);
+feed(Data, At, #reader{timing = #timing{to = To} = Timing} = Reader) ->
+    feed(Data, Reader#reader{
+        timing = Timing#timing{at = At, from = To, to = To + byte_size(Data)}
+    }).
+
+-doc """
 Whether the reader is between frames, so the stream may end here.
 A stream that ends anywhere else ends inside a frame.
 """.
@@ -293,7 +356,8 @@ A stream that ends anywhere else ends inside a frame.
 at_boundary(#reader{state = header, buf = <<>>}) -> true;
 at_boundary(#reader{}) -> false.
 
-parse(Bin, #reader{max = Max} = Reader, Acc) ->
+parse(Bin, #reader{max = Max} = Reader0, Acc) ->
+    Reader = begin_frame(Bin, Reader0),
     case header(Bin) of
         more ->
             {ok, lists:reverse(Acc), Reader#reader{buf = Bin}};
@@ -326,7 +390,7 @@ take(unknown, Length, Rest, Reader, Acc) ->
 take(Type, Length, Rest, Reader, Acc) ->
     case Rest of
         <<Payload:Length/binary, Next/binary>> ->
-            parse(Next, Reader, [{Type, Payload} | Acc]);
+            parse(Next, Reader, [frame(Type, Payload, Next, Reader) | Acc]);
         _ ->
             State = {payload, Type, Length - byte_size(Rest), [Rest]},
             {ok, lists:reverse(Acc), Reader#reader{state = State}}
@@ -342,3 +406,32 @@ header(Bin) ->
                 {Length, Payload} -> {Code, Length, Payload}
             end
     end.
+
+%% A timed reader starts timing the frame whose first byte is the first of
+%% `Bin`, the bytes of the current chunk and those a frame header buffered
+%% from earlier ones: the first byte came with the chunk that held it, which is
+%% the current one unless `Bin` begins with buffered bytes, and the next chunk
+%% when nothing is left.
+begin_frame(_Bin, #reader{timing = undefined} = Reader) ->
+    Reader;
+begin_frame(<<>>, Reader) ->
+    Reader;
+begin_frame(Bin, #reader{timing = #timing{at = At, from = From, to = To} = Timing} = Reader) ->
+    Start = To - byte_size(Bin),
+    case Start >= From of
+        true -> Reader#reader{timing = Timing#timing{start = Start, first_at = At, first_end = To}};
+        false -> Reader
+    end.
+
+%% A frame the chunk completed, with `Rest` the bytes of the chunk after it:
+%% its last byte came with the current chunk.
+frame(Type, Payload, _Rest, #reader{timing = undefined}) ->
+    {Type, Payload};
+frame(Type, Payload, Rest, #reader{timing = Timing}) when
+    Type =:= message; Type =:= zstd_message; Type =:= zstd_stream_message
+->
+    #timing{at = At, to = To, start = Start, first_at = FirstAt, first_end = FirstEnd} = Timing,
+    End = To - byte_size(Rest),
+    {Type, Payload, trevrpc_arrival:new(FirstAt, At, End - Start, max(0, End - FirstEnd))};
+frame(Type, Payload, _Rest, _Reader) ->
+    {Type, Payload}.

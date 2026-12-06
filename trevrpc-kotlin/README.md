@@ -73,6 +73,20 @@ channel.protocol
 
 `CronetRpcChannel.create` returns a `CronetChannel`, an `RpcChannel` with the `protocol` property and `connectionStats()`, which carries only that protocol, since Cronet has no per-connection stats. All three are null when Cronet reports a protocol other than `quic/1+spdy/3` (what its bidirectional streams report for HTTP/3), `h3`, an `h3-*` draft, or `h2`.
 
+### Message arrival timing
+
+A client that adapts to how fast the network delivers can ask a server-streaming or bidirectional call when each response message arrived. Open the call with `CallOptions(messageTiming = true)` and read it with `receiveTimed()`, which returns the message with a `MessageTiming`, or null at the end of the stream like `receive()`:
+
+```kotlin
+val call = rpcClient.openServerStreaming(path, request, requestCodec, responseCodec, CallOptions(messageTiming = true))
+val timed = call.receiveTimed() ?: return
+val timing = timed.timing!! // null on a call opened without messageTiming
+// Estimated bytes per second, when the message took more than one read: later bytes over the time from the first read to the last.
+val rate = timing.laterBytes * 1e9 / (timing.lastByteAt - timing.firstByteAt)
+```
+
+The times are `System.nanoTime()` values: when Cronet completed the read that brought the first and the last byte of the message's frame (`wireSize` bytes, header included and compressed if the message was, of which `laterBytes` arrived after the first read). Unlike the other runtimes, this client reads ahead of the caller on every call, so the times are those of the arrival, until a caller that falls far behind fills the read-ahead (four undecoded reads and eight decoded frames) and squeezes them together. Over HTTP/2, Cronet holds a read for about a millisecond while data keeps arriving, so the times are that much coarser. Cronet has no datagrams or message streams, so every message is on the call's stream. Generated clients return flows of plain messages, which carry no timing; use the call objects.
+
 ## Documentation
 
 The [Kotlin guide](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide) covers generating a client, the Cronet channel, calls and streams, headers and metadata, ending a call early, call options, compression, and Cronet notes. The rest of the [wiki](https://trev.zip/llc/TrevRPC/wiki) covers the transports, the protocol, compression, and operations.

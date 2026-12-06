@@ -15,10 +15,14 @@ object FrameType {
     fun isKnown(type: Long): Boolean = type in MESSAGE..STREAM_COUNT
 }
 
-/** A known frame read from the wire. [type] is one of [FrameType]. */
+/**
+ * A known frame read from the wire. [type] is one of [FrameType]. [timing] is how a message frame
+ * arrived, when the [FrameDecoder] that read it was timed.
+ */
 class Frame(
     val type: Long,
     val payload: ByteArray,
+    val timing: MessageTiming? = null,
 )
 
 /**
@@ -98,9 +102,13 @@ private fun writeFrame(
  * Incremental frame reader. Chunk boundaries are arbitrary: the frame header is parsed across
  * chunks, the declared length is checked against [maxFrameSize] before any payload is allocated,
  * and frames of unknown type are discarded without being buffered.
+ *
+ * A [timed] decoder also records how each message frame arrived, from the time of every chunk it
+ * is fed (see [feed]); an untimed one reads no times and allocates nothing for them.
  */
 class FrameDecoder(
     val maxFrameSize: Int = DEFAULT_MAX_FRAME_SIZE,
+    private val timed: Boolean = false,
 ) {
     private enum class Phase { TYPE, LENGTH, PAYLOAD, SKIP }
 
@@ -114,18 +122,51 @@ class FrameDecoder(
     private var skipRemaining = 0L
     private var failure: TrevRpcException? = null
 
+    /**
+     * Where the chunk being fed lies in the stream, used only when timed: the offsets count the bytes
+     * fed so far, [chunkAt] is when the chunk's read completed, and a chunk is one read, so it has
+     * one time.
+     */
+    private var chunkStart = 0L
+    private var chunkAt = 0L
+    private var chunkEnd = 0L
+
+    /** The frame being read: its first byte's stream offset, when the read that brought it completed, and where that read ended. */
+    private var frameStart = 0L
+    private var firstAt = 0L
+    private var firstEnd = 0L
+
     init {
         require(maxFrameSize >= 0) { "maxFrameSize must be non-negative" }
     }
 
-    fun feed(chunk: ByteArray): List<Frame> {
+    /**
+     * Feeds one read of the transport, which completed at [at] (any monotonic clock, in
+     * nanoseconds; only a timed decoder reads it), and returns the frames it completed.
+     */
+    fun feed(
+        chunk: ByteArray,
+        at: Long = 0L,
+    ): List<Frame> {
         failure?.let { throw it }
         val frames = mutableListOf<Frame>()
         var offset = 0
+        if (timed) {
+            chunkStart = chunkEnd
+            chunkEnd += chunk.size
+            chunkAt = at
+        }
         try {
             while (offset < chunk.size) {
                 when (phase) {
                     Phase.TYPE -> {
+                        // The first byte of a frame comes from the chunk that holds it, whether the
+                        // frame starts in the middle of it or at its first byte.
+                        if (timed && varintBytes == 0) {
+                            frameStart = chunkStart + offset
+                            firstAt = chunkAt
+                            firstEnd = chunkEnd
+                        }
                         offset = readVarint(chunk, offset)
                         if (varintLength != 0 && varintBytes == varintLength) {
                             type = takeVarint()
@@ -136,7 +177,7 @@ class FrameDecoder(
                     Phase.LENGTH -> {
                         offset = readVarint(chunk, offset)
                         if (varintLength != 0 && varintBytes == varintLength) {
-                            startPayload(takeVarint(), frames)
+                            startPayload(takeVarint(), frames, offset)
                         }
                     }
 
@@ -146,7 +187,7 @@ class FrameDecoder(
                         payloadBytes += copied
                         offset += copied
                         if (payloadBytes == payload.size) {
-                            frames += Frame(type, payload)
+                            frames += Frame(type, payload, arrival(offset))
                             resetFrame()
                         }
                     }
@@ -174,9 +215,25 @@ class FrameDecoder(
         }
     }
 
+    /**
+     * How the frame that ended at [offset] of the chunk being fed arrived, or null when this decoder
+     * is not timed or the frame carries no message.
+     */
+    private fun arrival(offset: Int): MessageTiming? {
+        if (!timed || (type != FrameType.MESSAGE && type != FrameType.ZSTD_MESSAGE && type != FrameType.ZSTD_STREAM_MESSAGE)) return null
+        val end = chunkStart + offset
+        return MessageTiming(
+            firstByteAt = firstAt,
+            lastByteAt = chunkAt,
+            wireSize = (end - frameStart).toInt(),
+            laterBytes = maxOf(0L, end - firstEnd).toInt(),
+        )
+    }
+
     private fun startPayload(
         declared: Long,
         frames: MutableList<Frame>,
+        offset: Int,
     ) {
         if (declared > maxFrameSize.toLong()) {
             throw TrevRpcException(
@@ -185,7 +242,7 @@ class FrameDecoder(
         }
         val known = FrameType.isKnown(type)
         if (declared == 0L) {
-            if (known) frames += Frame(type, EMPTY)
+            if (known) frames += Frame(type, EMPTY, arrival(offset))
             resetFrame()
         } else if (known) {
             payload = ByteArray(declared.toInt())

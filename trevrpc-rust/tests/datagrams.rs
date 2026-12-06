@@ -152,7 +152,9 @@ async fn run_call<T: StreamingRpcTransport>(
             within!(TEST_TIMEOUT, frames.next())?.ok_or("response ended without a STATUS")??;
         match frame {
             ResponseFrame::Headers(_) => {}
-            ResponseFrame::Message(body) => messages.push(body.to_vec()),
+            ResponseFrame::Message(body) | ResponseFrame::TimedMessage(body, _) => {
+                messages.push(body.to_vec());
+            }
             ResponseFrame::Status(status) => {
                 ensure_eq!(status.code(), trevrpc::Code::Ok, "{}", status.message());
                 return Ok(Reply {
@@ -225,6 +227,56 @@ async fn native_quic_carries_unreliable_messages_in_datagrams_both_ways() -> Tes
         reply.messages.len(),
         stats.frame_rx.datagram
     );
+
+    connection.close(0_u32.into(), b"done");
+    endpoint.wait_idle().await;
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A call that asked for message timing gets the arrival of each datagram message, and a call that
+/// did not gets none. Datagram messages arrive at once.
+#[tokio::test]
+async fn a_timed_call_gets_the_arrival_of_each_datagram_message() -> TestResult {
+    let server = spawn_server(server_options()).await?;
+    let (endpoint, connection) = connect_quic(&server).await?;
+    let transport = QuicTransport::new(connection.clone());
+
+    let sent = numbered(40);
+    for timed in [true, false] {
+        let mut info = CallInfo::new(MethodDelivery::UNRELIABLE, None);
+        if timed {
+            info = info.with_message_timing();
+        }
+        let request = RpcRequest::new(ECHO_LIVE).with_kind(RpcKind::BidirectionalStreaming);
+        let mut frames = transport
+            .streaming_call_with_info(request, trevrpc::stream::from_iter(sent.clone()), info)
+            .await?;
+        let mut delivered = 0;
+        loop {
+            let frame = within!(TEST_TIMEOUT, frames.next())?
+                .ok_or("response ended without a STATUS")??;
+            match frame {
+                ResponseFrame::Headers(_) => {}
+                ResponseFrame::Message(_) => {
+                    ensure!(!timed, "a timed call got a message without its timing");
+                    delivered += 1;
+                }
+                ResponseFrame::TimedMessage(body, timing) => {
+                    ensure!(timed, "a call that is not timed got a timing");
+                    // The type and the length of the frame, and the message.
+                    ensure_eq!(timing.wire_size, body.len() + 2);
+                    ensure!(timing.later_bytes < timing.wire_size, "{timing:?}");
+                    ensure!(timing.last_byte_at >= timing.first_byte_at, "{timing:?}");
+                    delivered += 1;
+                }
+                ResponseFrame::Status(status) => {
+                    ensure_eq!(status.code(), trevrpc::Code::Ok, "{}", status.message());
+                    break;
+                }
+            }
+        }
+        ensure!(delivered > 0, "nothing was delivered");
+    }
 
     connection.close(0_u32.into(), b"done");
     endpoint.wait_idle().await;
@@ -735,7 +787,9 @@ async fn datagram_only_traffic_keeps_the_idle_timer_alive() -> TestResult {
     let reply = loop {
         match read_frame(&mut call.recv).await? {
             ResponseFrame::Status(status) => break status,
-            ResponseFrame::Headers(_) | ResponseFrame::Message(_) => {}
+            ResponseFrame::Headers(_)
+            | ResponseFrame::Message(_)
+            | ResponseFrame::TimedMessage(..) => {}
         }
     };
     ensure_eq!(reply.code(), trevrpc::Code::Ok, "{}", reply.message());

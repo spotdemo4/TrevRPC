@@ -2,11 +2,12 @@
 %% peer's stream credit, a reader of the streams a raw peer sends, which
 %% returns their credit, and a stand-in for the erlang_quic connection of the
 %% receiving side, which tells the test what the router and the reader do to
-%% the streams.
+%% the streams, and a raw QUIC server for a channel to call, which sends what
+%% the Erlang server never does.
 -module(trevrpc_test_message_streams).
 
 -export([trace_credit_requests/0, await_credit_request/0, stop_credit_requests/1]).
--export([read_streams/3]).
+-export([read_streams/3, with_peer/3, request_and_rest/2]).
 -export([conn/0, consumed/1, stopped/1, nothing_else/0]).
 
 %% Tells the calling process, as the senders of message streams the processes
@@ -60,6 +61,75 @@ read_streams(Conn, Count, MaxFrameSize, Open, Done) ->
             end
     after 10000 ->
         erlang:error({streams_stuck, Done})
+    end.
+
+%% Runs `Fun(Channel, ServerConnection)` against a raw QUIC server, whose
+%% connection's events come to the calling process, with frames of up to
+%% `MaxFrame` bytes. `ServerOptions` are for the server's QUIC listener; its
+%% streams earn credit as the test consumes them.
+-spec with_peer(pos_integer(), map(), fun((pid(), pid()) -> Result)) -> Result when
+    Result :: term().
+with_peer(MaxFrame, ServerOptions, Fun) ->
+    {ok, _} = application:ensure_all_started(quic),
+    logger:set_primary_config(level, none),
+    #{cert := Cert, key := Key, cacerts := CaCerts} = trevrpc_test_tls:credentials(),
+    Self = self(),
+    Name = list_to_atom(
+        "trevrpc_message_stream_peer_" ++ integer_to_list(erlang:unique_integer([positive]))
+    ),
+    Opts = trevrpc_quic:transport_opts(MaxFrame, 64, 30000),
+    {ok, _} = quic:start_server(
+        Name,
+        0,
+        maps:merge(Opts, ServerOptions#{
+            cert => Cert,
+            key => Key,
+            connection_handler => fun(Conn) ->
+                %% The peer's streams earn credit as the test consumes them.
+                ok = trevrpc_transport:hold_streams({quic, Conn}),
+                Self ! {server_conn, Conn},
+                {ok, Self}
+            end
+        })
+    ),
+    {ok, Port} = quic:get_server_port(Name),
+    {ok, Channel} = trevrpc_channel:start(#{
+        host => {127, 0, 0, 1},
+        port => Port,
+        transport => quic,
+        server_name => "localhost",
+        cacerts => CaCerts,
+        max_frame_size => MaxFrame
+    }),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        Conn =
+            receive
+                {server_conn, ServerConn} -> ServerConn
+            after 10000 -> erlang:error(no_server_connection)
+            end,
+        Fun(Channel, Conn)
+    after
+        trevrpc_channel:close(Channel),
+        _ = quic:stop_server(Name),
+        logger:set_primary_config(level, notice)
+    end.
+
+%% The call's REQUEST on the server's side, the stream it came on, and the
+%% frames that came with the REQUEST.
+-spec request_and_rest(pid(), pos_integer()) -> {non_neg_integer(), map(), [term()]}.
+request_and_rest(Conn, MaxFrame) ->
+    receive
+        {quic, Conn, {stream_opened, _}} ->
+            request_and_rest(Conn, MaxFrame);
+        {quic, Conn, {stream_data, Id, Bin, _Fin}} ->
+            {ok, [{request, Payload} | Rest], _} = trevrpc_frame:feed(
+                Bin, trevrpc_frame:reader(MaxFrame)
+            ),
+            {ok, Request} = trevrpc_wire:decode_request(Payload),
+            {Id, Request, Rest}
+    after 10000 ->
+        erlang:error(no_request)
     end.
 
 %% A stand-in for a connection that answers the calls the receiving side

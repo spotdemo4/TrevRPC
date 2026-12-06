@@ -13,11 +13,14 @@ it as a session datagram after the session's quarter stream ID.
 -export([check_delivery/1, effective/2, unordered/2, compression/2]).
 -export([messages/4, count_wait/1]).
 
--export_type([message/0, delivery/0, directions/0]).
+-export_type([message/0, timed_message/0, delivery/0, directions/0]).
 
 %% A message of the call: a MESSAGE payload, or a ZSTD_MESSAGE payload the
 %% receiver still has to decompress.
 -type message() :: {message | zstd_message, binary()}.
+
+%% A message of a call that reads when its messages arrived, with its arrival.
+-type timed_message() :: {message | zstd_message, binary(), trevrpc_arrival:arrival()}.
 
 %% How a direction's messages travel, as the method's `trevrpc.method`
 %% schema option says (the Delivery section of the wire format): `reliable`
@@ -197,10 +200,17 @@ The messages of a datagram, ZSTD_MESSAGE payloads decompressed with
 the dictionaries `Accept` allows, each with the dictionary it used (0 for
 none) or `raw`. A message that would be larger than `Max`, the frame size
 limit, is dropped; a ZSTD_MESSAGE that cannot be decompressed drops the
-whole datagram (`drop`).
+whole datagram (`drop`). A message with an arrival (`t:timed_message/0`) keeps
+it as the third element of its result.
 """.
--spec messages([message()], trevrpc_zstd:config(), trevrpc_zstd:accept(), pos_integer()) ->
-    {ok, [{binary(), non_neg_integer() | raw}]} | drop.
+-spec messages(
+    [message() | timed_message()], trevrpc_zstd:config(), trevrpc_zstd:accept(), pos_integer()
+) ->
+    {ok, [
+        {binary(), non_neg_integer() | raw}
+        | {binary(), non_neg_integer() | raw, trevrpc_arrival:arrival()}
+    ]}
+    | drop.
 messages(Messages, Compression, Accept, Max) ->
     messages(Messages, Compression, Accept, Max, []).
 
@@ -216,4 +226,17 @@ messages([{zstd_message, Payload} | Rest], Compression, Accept, Max, Acc) ->
     case trevrpc_zstd:inflate(Compression, Accept, Payload, Max) of
         {ok, Message, Id} -> messages(Rest, Compression, Accept, Max, [{Message, Id} | Acc]);
         {error, _} -> drop
+    end;
+messages([{message, Message, _Arrival} | Rest], Compression, Accept, Max, Acc) when
+    byte_size(Message) > Max
+->
+    messages(Rest, Compression, Accept, Max, Acc);
+messages([{message, Message, Arrival} | Rest], Compression, Accept, Max, Acc) ->
+    messages(Rest, Compression, Accept, Max, [{Message, raw, Arrival} | Acc]);
+messages([{zstd_message, Payload, Arrival} | Rest], Compression, Accept, Max, Acc) ->
+    case trevrpc_zstd:inflate(Compression, Accept, Payload, Max) of
+        {ok, Message, Id} ->
+            messages(Rest, Compression, Accept, Max, [{Message, Id, Arrival} | Acc]);
+        {error, _} ->
+            drop
     end.

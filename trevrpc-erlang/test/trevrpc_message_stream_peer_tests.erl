@@ -23,50 +23,7 @@ with_peer(Fun) ->
 %% streams the test reads as it returns their credit if the options hold
 %% them.
 with_peer(ServerOptions, Fun) ->
-    {ok, _} = application:ensure_all_started(quic),
-    logger:set_primary_config(level, none),
-    #{cert := Cert, key := Key, cacerts := CaCerts} = trevrpc_test_tls:credentials(),
-    Self = self(),
-    Name = list_to_atom(
-        "trevrpc_message_stream_peer_" ++ integer_to_list(erlang:unique_integer([positive]))
-    ),
-    Opts = trevrpc_quic:transport_opts(?MAX_FRAME, 64, 30000),
-    {ok, _} = quic:start_server(
-        Name,
-        0,
-        maps:merge(Opts, ServerOptions#{
-            cert => Cert,
-            key => Key,
-            connection_handler => fun(Conn) ->
-                %% The peer's streams earn credit as the test consumes them.
-                ok = trevrpc_transport:hold_streams({quic, Conn}),
-                Self ! {server_conn, Conn},
-                {ok, Self}
-            end
-        })
-    ),
-    {ok, Port} = quic:get_server_port(Name),
-    {ok, Channel} = trevrpc_channel:start(#{
-        host => {127, 0, 0, 1},
-        port => Port,
-        transport => quic,
-        server_name => "localhost",
-        cacerts => CaCerts,
-        max_frame_size => ?MAX_FRAME
-    }),
-    try
-        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
-        Conn =
-            receive
-                {server_conn, ServerConn} -> ServerConn
-            after 10000 -> erlang:error(no_server_connection)
-            end,
-        Fun(Channel, Conn)
-    after
-        trevrpc_channel:close(Channel),
-        _ = quic:stop_server(Name),
-        logger:set_primary_config(level, notice)
-    end.
+    trevrpc_test_message_streams:with_peer(?MAX_FRAME, ServerOptions, Fun).
 
 %% The call's REQUEST on the server's side, and the stream it came on.
 request(Conn) ->
@@ -75,18 +32,7 @@ request(Conn) ->
 
 %% The same, and the frames that came with the REQUEST.
 request_and_rest(Conn) ->
-    receive
-        {quic, Conn, {stream_opened, _}} ->
-            request_and_rest(Conn);
-        {quic, Conn, {stream_data, Id, Bin, _Fin}} ->
-            {ok, [{request, Payload} | Rest], _} = trevrpc_frame:feed(
-                Bin, trevrpc_frame:reader(?MAX_FRAME)
-            ),
-            {ok, Request} = trevrpc_wire:decode_request(Payload),
-            {Id, Request, Rest}
-    after 10000 ->
-        erlang:error(no_request)
-    end.
+    trevrpc_test_message_streams:request_and_rest(Conn, ?MAX_FRAME).
 
 %% The frames the client wrote on stream `Id` from now on, up to its end.
 frames(Conn, Id) ->

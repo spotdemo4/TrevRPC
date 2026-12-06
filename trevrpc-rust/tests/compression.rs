@@ -1241,6 +1241,45 @@ async fn refused_calls_are_replayed_over_quic_and_qmux() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
+/// A refused optimistic call is replayed on a stream of its own, and the replay keeps recording
+/// when the messages of its response arrive.
+#[tokio::test]
+async fn a_replayed_call_keeps_recording_message_timing() -> TestResult {
+    let (server, counts) = spawn_server(Compression::new()).await?;
+    for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
+        let (_endpoint, channel) = compressed_channel(&server, policy).await?;
+        // An answered call makes the connection's calls optimistic.
+        ensure_eq!(ping_pong(&channel, STREAM).await?.as_slice(), b"4");
+
+        let authorized = counts.authorized.load(Ordering::SeqCst);
+        let mut chat = trevrpc::client::bidirectional_streaming::<_, Echo, Echo, _>(
+            &channel,
+            REFUSING_STREAM,
+            trevrpc::client::CallOptions::new(),
+            trevrpc::codec::Prost,
+        )
+        .message_types(MESSAGE_TYPE, MESSAGE_TYPE)
+        .compress_stream(CompressStream::BOTH)
+        .message_timing()
+        .await?;
+        for i in 0..6 {
+            chat.send(sample(i)).await?;
+            let (reply, timing) =
+                within!(TEST_TIMEOUT, chat.recv_timed())??.ok_or("stream ended")?;
+            ensure_eq!(reply, sample(i));
+            let timing = timing.ok_or_else(|| format!("{policy:?}: message {i} has no timing"))?;
+            ensure!(timing.wire_size >= 3, "{timing:?}");
+            ensure!(timing.later_bytes < timing.wire_size, "{timing:?}");
+            ensure!(timing.last_byte_at >= timing.first_byte_at, "{timing:?}");
+        }
+        chat.close_send()?;
+        ensure!(within!(TEST_TIMEOUT, chat.recv_timed())??.is_none());
+        // The server refused the call and then answered its replay: two attempts.
+        ensure_eq!(counts.authorized.load(Ordering::SeqCst) - authorized, 2);
+    }
+    server.stop(TEST_TIMEOUT).await
+}
+
 /// What a scripted server does with one call.
 #[derive(Clone, Copy)]
 enum Script {

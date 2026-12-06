@@ -134,6 +134,12 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
         self.options(|options| options.with_priority(priority))
     }
 
+    /// Makes this call record when its response messages arrive; see
+    /// [`CallOptions::with_message_timing`].
+    pub fn message_timing(self) -> Self {
+        self.options(CallOptions::with_message_timing)
+    }
+
     /// Gives the call `priority` unless its options set one with [`CallOptions::with_priority`].
     /// Generated clients pass the schema's default, so the client's default options and the
     /// call's own options override the schema.
@@ -596,7 +602,7 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::{CallOptions, bidirectional_streaming, unary};
+    use super::{CallOptions, bidirectional_streaming, client_streaming, server_streaming, unary};
     use crate::client::{CallInfo, MessageTypes, RpcTransport, StreamingRpcTransport};
     use crate::codec::Prost;
     use crate::{
@@ -718,6 +724,66 @@ mod tests {
             .expect("the call should open");
             assert_eq!(transport.last().1.delivery, expected);
         }
+    }
+
+    /// The option reaches the transport of the calls that have a timed receive, which are the
+    /// ones that stream their responses, and no other.
+    #[tokio::test]
+    async fn message_timing_reaches_the_transport_of_calls_that_stream_their_responses() {
+        let transport = Recorder::default();
+        let request = Echo {
+            value: "hi".to_owned(),
+        };
+        let timed = CallOptions::new().with_message_timing();
+        assert!(timed.message_timing());
+        assert!(!CallOptions::new().message_timing());
+
+        let _: Echo = unary(&transport, "/test.Echo/Say", &request, timed.clone(), Prost)
+            .await
+            .unwrap();
+        assert!(!transport.last().1.message_timing, "unary");
+
+        let _ = client_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Upload",
+            timed.clone(),
+            Prost,
+        )
+        .await
+        .unwrap();
+        assert!(!transport.last().1.message_timing, "client streaming");
+
+        let _ = server_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Watch",
+            &request,
+            timed.clone(),
+            Prost,
+        )
+        .await
+        .unwrap();
+        assert!(transport.last().1.message_timing, "server streaming");
+
+        let _ = bidirectional_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Chat",
+            CallOptions::new(),
+            Prost,
+        )
+        .message_timing()
+        .await
+        .unwrap();
+        assert!(transport.last().1.message_timing, "bidirectional streaming");
+
+        let _ = bidirectional_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Chat",
+            CallOptions::new(),
+            Prost,
+        )
+        .await
+        .unwrap();
+        assert!(!transport.last().1.message_timing, "without the option");
     }
 
     #[tokio::test]

@@ -192,6 +192,9 @@ export function encodeRequestFrame(request, message, maxFrameSize = DefaultMaxFr
 /**
  * Reads frames from a byte stream reader. Frame headers may be split across chunks; payloads
  * inside one chunk are returned as views without copying. Unknown frame types are skipped.
+ *
+ * A reader made with `timed` also records when the chunks of its frames arrived, for `arrival`;
+ * one that is not timed never reads the clock.
  */
 export class FrameReader {
   #reader;
@@ -199,10 +202,47 @@ export class FrameReader {
   #pending = EmptyBytes;
   /** The length in bytes of the varint #readVarint() read last, however it was encoded. */
   #varintSize = 0;
+  #timed;
+  #arrival;
+  /**
+   * What a timed reader knows of the chunks. Bytes reach it in stream order, and it reads another
+   * chunk only once it used up the one before, so the bytes in #pending, and the last byte it
+   * took, always came from the latest chunk. `#at` is when that chunk arrived and `#received` how
+   * many bytes the reader got so far, which locates the frame being read: it starts at
+   * `#frameStart`. `#firstAt` is when the chunk that brought its first byte arrived and
+   * `#firstEnd` the offset after that chunk; `#firstPending` says its first byte is yet to arrive.
+   */
+  #at = 0;
+  #received = 0;
+  #frameStart = 0;
+  #firstAt = 0;
+  #firstEnd = 0;
+  #firstPending = false;
 
-  /** Creates a frame reader over a ReadableStream reader. */
-  constructor(reader) {
+  /**
+   * Creates a frame reader over a ReadableStream reader. With `timed`, it stamps each chunk with
+   * the `performance.now()` time its read resolved, or with the `at` of the read's result if it has
+   * one: a reader that hands out bytes it received earlier says when they arrived.
+   */
+  constructor(reader, timed = false) {
     this.#reader = reader;
+    this.#timed = timed;
+  }
+
+  /**
+   * When the last MESSAGE, ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame that readFrame() or
+   * tryReadFrame() returned arrived, undefined if the reader is not timed or none was read yet:
+   * `{ firstByteAt, lastByteAt, wireSize, laterBytes }`.
+   *
+   * - `firstByteAt` and `lastByteAt` are the times, from `performance.now()`, when the reads that
+   *   brought the first and the last byte of the frame returned.
+   * - `wireSize` is the size of the frame as it arrived, header included.
+   * - `laterBytes` is how many of those bytes arrived after the read that brought the first byte.
+   *
+   * Frames that are not messages, and unknown ones, have no arrival. The object is the caller's.
+   */
+  get arrival() {
+    return this.#arrival;
   }
 
   /**
@@ -234,6 +274,9 @@ export class FrameReader {
    */
   tryReadFrame(maxFrameSize = DefaultMaxFrameSize, onHeader) {
     for (;;) {
+      if (this.#timed) {
+        this.#begin();
+      }
       const pending = this.#pending;
       const type = readVarint(pending, 0);
       const length = type === null ? null : readVarint(pending, type.next);
@@ -250,6 +293,9 @@ export class FrameReader {
       onHeader?.(type.value, known, length.next, length.value);
       this.#pending = pending.subarray(end);
       if (known) {
+        if (this.#timed) {
+          this.#end(type.value);
+        }
         return { type: type.value, payload: pending.subarray(length.next, end) };
       }
     }
@@ -261,6 +307,9 @@ export class FrameReader {
    */
   async #readSplitFrame(maxFrameSize, onHeader) {
     for (;;) {
+      if (this.#timed) {
+        this.#begin();
+      }
       const type = await this.#readVarint(true);
       if (type === null) {
         return null;
@@ -275,7 +324,11 @@ export class FrameReader {
         await this.#skip(length);
         continue;
       }
-      return { type, payload: await this.#readExact(length) };
+      const payload = await this.#readExact(length);
+      if (this.#timed) {
+        this.#end(type);
+      }
+      return { type, payload };
     }
   }
 
@@ -349,13 +402,53 @@ export class FrameReader {
 
   async #nextChunk() {
     for (;;) {
-      const { value, done } = await this.#reader.read();
+      const { value, done, at } = await this.#reader.read();
       if (done) {
         return { done: true };
       }
       if (value != null && value.byteLength > 0) {
+        if (this.#timed) {
+          this.#at = at ?? performance.now();
+          this.#received += value.byteLength;
+          if (this.#firstPending) {
+            this.#firstPending = false;
+            this.#firstAt = this.#at;
+            this.#firstEnd = this.#received;
+          }
+        }
         return { done: false, value: byteView(value) };
       }
+    }
+  }
+
+  /**
+   * Starts timing a frame, whose first byte is the next one the reader takes: it came from the
+   * latest chunk if the reader buffered any, and from the next one otherwise.
+   */
+  #begin() {
+    const buffered = this.#pending.byteLength;
+    this.#frameStart = this.#received - buffered;
+    this.#firstPending = buffered === 0;
+    if (buffered > 0) {
+      this.#firstAt = this.#at;
+      this.#firstEnd = this.#received;
+    }
+  }
+
+  /** Ends the timing of the frame of `type`, whose last byte the reader just took. */
+  #end(type) {
+    if (
+      type === FrameType.Message ||
+      type === FrameType.ZstdMessage ||
+      type === FrameType.ZstdStreamMessage
+    ) {
+      const end = this.#received - this.#pending.byteLength;
+      this.#arrival = {
+        firstByteAt: this.#firstAt,
+        lastByteAt: this.#at,
+        wireSize: end - this.#frameStart,
+        laterBytes: Math.max(0, end - this.#firstEnd),
+      };
     }
   }
 

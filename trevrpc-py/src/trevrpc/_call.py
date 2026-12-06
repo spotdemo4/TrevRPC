@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict
 
 from protobuf import Message
 
+from ._arrival import Arrival, MessageTiming, timing
 from ._compression import CallCompression, Compression, StreamBudget
 from ._connection_metadata import CallConnectionMetadata, ConnectionMetadataSource
 from ._datagram import HELD_BYTES, HELD_MESSAGES, DatagramFlow
@@ -63,6 +64,11 @@ class CallOptions(TypedDict, total=False):
     priority: Priority
     """The call's priority (see `Priority`), over its method's default. A priority whose urgency is
     not a non-negative integer, or whose incremental is not a bool, raises `INVALID_ARGUMENT`."""
+    message_timing: bool
+    """Records when each response message arrived, which `recv_timed()` and `timed()` return with
+    it (see `MessageTiming`). It reads the event loop's clock once per read of the transport that
+    brings bytes of the call, which a call that does not use the times need not pay for. It has no
+    effect on unary and client-streaming calls, which have no timed receive."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,8 +491,14 @@ class _StreamingCall[Req: Message, Resp: Message]:
         self._response: _Response | None = None
         self._stream: Stream | None = None
         self._error: TrevRpcError | None = None
-        self._queue: deque[tuple[Resp, int, bool]] = deque()
-        """Responses read ahead: each message, its size, and whether it came in a datagram."""
+        self._timed = bool(options.get("message_timing")) and method.kind in (
+            MethodKind.SERVER_STREAMING,
+            MethodKind.BIDI_STREAMING,
+        )
+        """Whether the call records when its response messages arrive."""
+        self._queue: deque[tuple[Resp, int, bool, Arrival | None]] = deque()
+        """Responses read ahead: each message, its size, whether it came in a datagram, and when it
+        arrived if the call is timed."""
         self._queued_bytes = 0
         self._flow: DatagramFlow | None = None
         self._held_datagrams = 0
@@ -528,6 +540,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
             stream.fail(self._error)
             raise self._error
         self._stream = stream
+        if self._timed:
+            stream.record_arrivals()
         flow = self._open_flow(stream)
         compression, self._request = _negotiate(
             self._channel,
@@ -578,6 +592,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
             receive=responses,
             decode=self._decode_message,
             deliver=self._deliver_datagrams,
+            timed=self._timed,
         )
         flow_id = connection.open_flow(flow)
         if flow_id is None:
@@ -593,6 +608,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
                     deliver=self._deliver_stream_message,
                     has_room=self._has_room,
                     fail=self._fail,
+                    timed=self._timed,
                 )
         self._flow = flow
         return flow
@@ -606,23 +622,25 @@ class _StreamingCall[Req: Message, Resp: Message]:
         """Whether the read-ahead queue takes another message."""
         return len(self._queue) < _READ_AHEAD_MESSAGES and self._queued_bytes < _READ_AHEAD_BYTES
 
-    def _deliver_stream_message(self, frame_type: int, payload: bytes) -> None:
+    def _deliver_stream_message(
+        self, frame_type: int, payload: bytes, arrival: Arrival | None
+    ) -> None:
         """Queues the message of a message stream, behind the messages that arrived before it.
         Raises a `TrevRpcError` for one the call cannot accept."""
         if self._end is not None or self._error is not None:
             return
         data = self._decode_message(frame_type, payload)
         message = _decode(self._method.response, data)
-        self._queue.append((message, len(data), False))
+        self._queue.append((message, len(data), False, arrival))
         self._queued_bytes += len(data)
         self._wake_reader()
 
-    def _deliver_datagrams(self, payloads: list[bytes]) -> None:
+    def _deliver_datagrams(self, payloads: list[bytes], arrivals: list[Arrival] | None) -> None:
         """Queues datagram messages with the stream's, in arrival order, while the call holds
         fewer than `HELD_MESSAGES` and `HELD_BYTES` of them; the rest are dropped."""
         if self._end is not None or self._error is not None:
             return
-        for payload in payloads:
+        for index, payload in enumerate(payloads):
             size = len(payload)
             if size > self._max_frame_size or (
                 self._held_datagrams
@@ -637,7 +655,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
             except TrevRpcError as error:
                 self._fail(error)
                 return
-            self._queue.append((message, size, True))
+            self._queue.append((message, size, True, arrivals[index] if arrivals else None))
             self._queued_bytes += size
             self._held_datagrams += 1
             self._held_datagram_bytes += size
@@ -672,6 +690,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 response = self._response
                 assert response is not None
                 payload = response.handle(*received)
+                # Before anything reads the stream again.
+                arrival = stream.frame_arrival() if self._timed and payload is not None else None
                 if self._headers.done() is False and response.headers is not None:
                     self._headers.set_result(response.headers)
                 flow = self._flow
@@ -708,7 +728,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
                             self._room = None
                     if self._error is not None:
                         return
-                    self._queue.append((message, len(payload), False))
+                    self._queue.append((message, len(payload), False, arrival))
                     self._queued_bytes += len(payload)
                     self._wake_reader()
                 if response.status is not None:
@@ -786,6 +806,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
             if self._deadline is not None:
                 remaining = self._deadline - self._loop.time()
                 request = replace(request, timeout_nanos=max(1, math.ceil(remaining * 1e9)))
+            if self._timed:
+                stream.record_arrivals()
             self._request = request
             self._response = _Response(
                 self._method.kind,
@@ -929,15 +951,27 @@ class _StreamingCall[Req: Message, Resp: Message]:
 
     async def recv(self) -> Resp | None:
         """The next response message, or `None` after the final OK status."""
+        received = await self._take()
+        return None if received is None else received[0]
+
+    async def recv_timed(self) -> tuple[Resp, MessageTiming | None] | None:
+        """The next response message and when it arrived, or `None` after the final OK status. The
+        timing is `None` unless the call has the `message_timing` option."""
+        received = await self._take()
+        return None if received is None else (received[0], timing(received[3]))
+
+    async def _take(self) -> tuple[Resp, int, bool, Arrival | None] | None:
+        """The next queued response, or `None` after the final OK status."""
         while True:
             if self._queue:
-                message, size, datagram = self._queue.popleft()
+                received = self._queue.popleft()
+                size = received[1]
                 self._queued_bytes -= size
-                if datagram:
+                if received[2]:
                     self._held_datagrams -= 1
                     self._held_datagram_bytes -= size
                 self._take_room()
-                return message
+                return received
             end = self._end
             if end is not None:
                 if isinstance(end, TrevRpcError):
@@ -1141,6 +1175,18 @@ class ResponseStream[Resp: Message]:
     async def recv(self) -> Resp | None:
         """The next response message, or `None` after the final OK status."""
         return await self._call.recv()
+
+    async def recv_timed(self) -> tuple[Resp, MessageTiming | None] | None:
+        """The next response message with when it arrived (see `MessageTiming`), or `None` after
+        the final OK status. The timing is `None` unless the call was started with
+        `message_timing=True`."""
+        return await self._call.recv_timed()
+
+    async def timed(self) -> AsyncIterator[tuple[Resp, MessageTiming | None]]:
+        """Iterates over the responses with when each arrived, like `recv_timed()`, and ends after
+        the final OK status or raises a `TrevRpcError` for any other outcome."""
+        while (received := await self._call.recv_timed()) is not None:
+            yield received
 
     async def headers(self) -> Metadata:
         """The response headers, empty when the server sent none."""

@@ -54,6 +54,12 @@ data class RpcRequest(
      * stream. The field exists so the codec round-trips what other runtimes send.
      */
     val messageStreams: Boolean = false,
+    /**
+     * Not on the wire: asks the transport to record how each response message arrives, as
+     * [ResponseFrame.Message.timing], which [CallOptions.messageTiming] sets on server-streaming
+     * and bidirectional calls. A transport that cannot time its reads leaves the timing null.
+     */
+    val timeMessages: Boolean = false,
 ) {
     val kind: RpcKind?
         get() = RpcKind.fromValue(kindValue)
@@ -191,12 +197,14 @@ sealed interface ResponseFrame {
     /**
      * One application message. A message read from a ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame is
      * still compressed: [body] is the zstd data and [compressed] is set until [Client] decompresses
-     * it. [streamSize] is the declared size of a ZSTD_STREAM_MESSAGE.
+     * it. [streamSize] is the declared size of a ZSTD_STREAM_MESSAGE. [timing] is how the message's
+     * frame arrived, which a transport sets when [RpcRequest.timeMessages] asked for it.
      */
     class Message internal constructor(
         val body: ByteArray,
         internal val zstd: ZstdHeader?,
         internal val streamSize: Int? = null,
+        val timing: MessageTiming? = null,
     ) : ResponseFrame {
         /** One raw protobuf-encoded message. */
         constructor(body: ByteArray) : this(body, null)
