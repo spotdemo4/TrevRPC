@@ -372,13 +372,21 @@ qmux_handover_after_stop() ->
     ok = sys:suspend(Channel),
     {ok, _Server} = ssl:handshake(Accepted, 5000),
     {Helper, Tcp} = await_handover(Channel, erlang:monotonic_time(millisecond) + 5000),
-    Monitor = monitor(process, Helper),
+    HelperMonitor = monitor(process, Helper),
+    %% The TLS connection process owns the TCP socket, which closes when
+    %% that process exits, after its `ssl:close/1` reply has reached the
+    %% helper. The socket can outlive the helper briefly, so the test waits
+    %% for the socket itself.
+    TcpMonitor = monitor(port, Tcp),
     ok = sys:terminate(Channel, normal),
     receive
-        {'DOWN', Monitor, process, Helper, _} -> ok
+        {'DOWN', HelperMonitor, process, Helper, _} -> ok
     after 5000 -> error(helper_left)
     end,
-    ?assertEqual(undefined, erlang:port_info(Tcp)),
+    receive
+        {'DOWN', TcpMonitor, port, Tcp, _} -> ok
+    after 5000 -> error({tcp_left, erlang:port_info(Tcp)})
+    end,
     ok = ssl:close(Listen).
 
 await_handover(Channel, Deadline) ->
