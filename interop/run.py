@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import shlex
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -298,7 +300,13 @@ def run_cell(cell: Cell, server: Server, out: Path) -> Failure | Skipped | Passe
 class Keychain:
     """Trusts a certificate in the macOS System keychain until removed. Changes run without
     prompting and with a deadline, so a missing sudo password or an authorization dialog fails
-    the run instead of hanging it."""
+    the run instead of hanging it.
+
+    Removal deletes the certificate but leaves its admin trust settings: macOS asks for an admin
+    password in a dialog before it changes or removes trust settings that exist, even for root,
+    and nobody answers that dialog on a CI runner. Trust settings left for a certificate whose
+    private key went with the run's scratch directory let nobody impersonate anything. Adding
+    trust to a certificate that has none, as every run's new one, needs no dialog."""
 
     certificate: Certificate
     fingerprint: str | None = None
@@ -308,8 +316,16 @@ class Keychain:
 
     @staticmethod
     def _security(*arguments: str) -> bool:
+        # The output is captured rather than going to the runner's stderr: a root `security` that
+        # survives the deadline, which the runner may not kill, would otherwise keep the stderr of
+        # a CI step open, and so the step running, after the runner has exited.
         command = ["sudo", "-n", "security", *arguments]
-        result = run_with_deadline(command, KEYCHAIN_TIMEOUT, stdout=sys.stderr, stderr=sys.stderr)
+        result = run_with_deadline(
+            command, KEYCHAIN_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        _ = sys.stderr.write(result.stdout)
+        if result.returncode is None:
+            print(f"{shlex.join(command)} timed out after {KEYCHAIN_TIMEOUT}s", file=sys.stderr)
         return result.returncode == 0
 
     def trust(self) -> None:
@@ -323,8 +339,6 @@ class Keychain:
     def untrust(self) -> None:
         if self.fingerprint is None:
             return
-        if not self._security("remove-trusted-cert", "-d", str(self.certificate.cert)):
-            print("could not remove the certificate's trust settings", file=sys.stderr)
         if not self._security("delete-certificate", "-Z", self.fingerprint, SYSTEM_KEYCHAIN):
             print(
                 f"could not delete certificate {self.fingerprint} from {SYSTEM_KEYCHAIN}",

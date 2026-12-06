@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 import select
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -68,6 +69,17 @@ class ParseWithDefaultsTest(unittest.TestCase):
         self.assertEqual([], self.parse([], None).server)
 
 
+_real_killpg = os.killpg
+
+
+def killpg_denied(pgid: int, signal_number: int) -> None:
+    """Signals a group, then fails as when what is left of it belongs to another user, such as
+    the root command of a sudo that has exited, which keeps the group alive."""
+    with contextlib.suppress(ProcessLookupError):
+        _real_killpg(pgid, signal_number)
+    raise PermissionError(1, "Operation not permitted")
+
+
 class RunWithDeadlineTest(unittest.TestCase):
     def test_captures_stdout_and_status(self) -> None:
         result = harness.run_with_deadline(
@@ -124,6 +136,72 @@ class RunWithDeadlineTest(unittest.TestCase):
             self.assertTrue(ended, "a process of the group outlived its leader")
             self.assertEqual("", pipe.read())
         self.assertIsNone(result.returncode)
+
+    def test_terminates_the_group_before_killing_it(self) -> None:
+        # Like sudo, the leader outlives SIGQUIT and passes SIGTERM on to what it runs, which a
+        # SIGKILL would leave running.
+        with (
+            tempfile.TemporaryFile("w+") as stderr,
+            mock.patch.object(harness, "DUMP_GRACE", 0.2),
+        ):
+            result = harness.run_with_deadline(
+                ["sh", "-c", "trap '' QUIT; trap 'echo terminated >&2; exit 0' TERM; "
+                 "echo ready >&2; while :; do sleep 0.01; done"],
+                0.5,
+                stderr=stderr,
+            )  # fmt: skip
+            _ = stderr.seek(0)
+            self.assertEqual("ready\nterminated\n", stderr.read())
+        self.assertIsNone(result.returncode)
+
+    def test_returns_what_a_captured_command_wrote_before_its_deadline(self) -> None:
+        with mock.patch.object(harness, "DUMP_GRACE", 0.2):
+            result = harness.run_with_deadline(
+                ["sh", "-c", "trap '' QUIT; echo waiting; while :; do sleep 0.01; done"],
+                0.5,
+                stdout=subprocess.PIPE,
+            )
+
+        self.assertEqual(harness.Completed(None, "waiting\n"), result)
+
+    def test_the_kill_grace_covers_every_process_of_the_group(self) -> None:
+        # The leader exits on SIGTERM at once; what it started takes a while to clean up, and
+        # would be killed half way if SIGKILL came when the leader exited.
+        child = "trap 'sleep 0.3; echo cleaned >&2; exit 0' TERM; while :; do sleep 0.01; done"
+        leader = (
+            f"trap '' QUIT; trap 'exit 0' TERM; sh -c {shlex.quote(child)} & "
+            "while :; do sleep 0.01; done"
+        )
+        with (
+            tempfile.TemporaryFile("w+") as stderr,
+            mock.patch.object(harness, "DUMP_GRACE", 0.2),
+        ):
+            result = harness.run_with_deadline(["sh", "-c", leader], 0.5, stderr=stderr)
+            _ = stderr.seek(0)
+            self.assertEqual("cleaned\n", stderr.read())
+        self.assertIsNone(result.returncode)
+
+    def test_a_group_left_with_processes_it_may_not_signal_is_given_up(self) -> None:
+        # As when sudo exits and leaves its root command: signalling the group fails with EPERM,
+        # and it never looks empty, so the runner waits out the grace and moves on.
+        with (
+            mock.patch.object(harness.os, "killpg", side_effect=killpg_denied),
+            mock.patch.object(harness, "KILL_GRACE", 0.2),
+        ):
+            result = harness.run_with_deadline(
+                ["sh", "-c", "trap 'exit 2' QUIT; while :; do sleep 0.01; done"], 0.5
+            )
+
+        self.assertIsNone(result.returncode)
+
+
+class StopGroupTest(unittest.TestCase):
+    def test_a_group_it_may_not_signal_is_killed_as_far_as_it_can_be(self) -> None:
+        process = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        with process, mock.patch.object(harness.os, "killpg", side_effect=killpg_denied):
+            harness.stop_group(process, grace=1)
+
+        self.assertIsNotNone(process.returncode)
 
 
 class ParseReadinessTest(unittest.TestCase):

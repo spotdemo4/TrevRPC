@@ -18,6 +18,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, cast
@@ -30,6 +31,8 @@ KILL_GRACE = 5
 # How long a server that did not exit, or a command past its deadline, gets after SIGQUIT to print
 # its state. A Go program prints the stack of every goroutine and exits.
 DUMP_GRACE = 5
+# How often a group past its deadline is checked for processes that are left.
+GROUP_POLL = 0.05
 # How many lines from the end of a server's log a server that did not stop cleanly prints.
 SERVER_LOG_LINES = 2000
 
@@ -96,6 +99,17 @@ def parse_with_defaults(
 # --- processes -------------------------------------------------------------------------------
 
 
+def signal_group(pgid: int, signal_number: int) -> None:
+    """Sends a signal to a process group, if any process of it is left that the runner may signal.
+
+    The ones it may not are processes of another user, such as what `sudo` runs as root. Only
+    `sudo` itself can pass a signal on to them, so a group is terminated before it is killed:
+    SIGKILL ends `sudo` without passing anything on, and leaves its command running.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal_number)
+
+
 def stop_group(
     process: subprocess.Popen[str] | subprocess.Popen[bytes], grace: float = KILL_GRACE
 ) -> None:
@@ -103,8 +117,7 @@ def stop_group(
     for signal_number, timeout in ((signal.SIGTERM, grace), (signal.SIGKILL, None)):
         if process.poll() is not None:
             return
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal_number)
+        signal_group(process.pid, signal_number)
         with contextlib.suppress(subprocess.TimeoutExpired):
             _ = process.wait(timeout=timeout)
 
@@ -125,11 +138,13 @@ def run_with_deadline(
     stderr: IO[str] | int | None = None,
     env: dict[str, str] | None = None,
 ) -> Completed:
-    """Runs a command in a new process group and kills the group when the deadline passes,
+    """Runs a command in a new process group and stops the group when the deadline passes,
     after sending the command SIGQUIT and giving it DUMP_GRACE to exit: a Go program prints every
-    goroutine's stack to its stderr, which so says where it hung.
+    goroutine's stack to its stderr, which so says where it hung. The group then gets SIGTERM,
+    and SIGKILL if any process of it is still left KILL_GRACE later.
 
-    stdout is captured only when it is subprocess.PIPE. `env` replaces the environment.
+    stdout is captured only when it is subprocess.PIPE, and is what the command wrote before it
+    was stopped if it was. `env` replaces the environment.
     """
     try:
         process = subprocess.Popen(
@@ -145,21 +160,57 @@ def run_with_deadline(
         raise RunnerError(f"could not run {shlex.join(command)}: {error}") from error
     with process:
         try:
-            output, _ = process.communicate(timeout=timeout)
-            return Completed(process.returncode, output or "")
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
+            ended, output = _read_for(process, timeout)
+            if ended:
+                return Completed(process.returncode, output)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(process.pid, signal.SIGQUIT)
             # Reading on, so that a command writing to a captured stdout cannot block on it.
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                _ = process.communicate(timeout=DUMP_GRACE)
+            ended, output = _read_for(process, DUMP_GRACE)
             # Whether or not the command exited on SIGQUIT, what it started may still run, which
             # stop_group would leave behind once the command has exited.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            return Completed(None, "")
+            signal_group(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + KILL_GRACE
+            while (remaining := deadline - time.monotonic()) > 0:
+                if not ended:
+                    ended, output = _read_for(process, min(GROUP_POLL, remaining))
+                elif _group_alive(process.pid):
+                    time.sleep(min(GROUP_POLL, remaining))
+                else:
+                    break
+            signal_group(process.pid, signal.SIGKILL)
+            if not ended:
+                _, output = _read_for(process, GROUP_POLL)
+            return Completed(None, output)
         finally:
             stop_group(process)
+
+
+def _read_for(process: subprocess.Popen[str], timeout: float) -> tuple[bool, str]:
+    """Waits up to `timeout` seconds for a process to exit and its captured stdout to end.
+
+    Returns whether both happened and what the process has written so far: communicate keeps what
+    it read across calls that time out, and hands it to TimeoutExpired as bytes.
+    """
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        partial = cast(bytes | str | None, error.output)
+        if isinstance(partial, bytes):
+            return False, partial.decode(errors="replace")
+        return False, partial or ""
+    return True, output or ""
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether any process of a group is left, counting the ones the runner may not signal."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def run_checked(

@@ -408,5 +408,9 @@ client trust root. Browsers trust it through WebTransport
 The WSS lanes cannot pin a hash, so Chromium and Firefox ignore certificate
 errors instead. Safari cannot, so with `--browser safari` `run.py` adds the
 certificate to the macOS System keychain as a trusted root through `sudo` and
-removes it when the run ends. It never prompts: `sudo` must not need a password,
-as on CI runners, or must already be authenticated (`sudo -v`).
+deletes it when the run ends. It never prompts: `sudo` must not need a password,
+as on CI runners, or must already be authenticated (`sudo -v`). The certificate's
+admin trust settings stay behind, because macOS asks for an admin password in a
+dialog before it removes them, even under `sudo`, and nobody answers it on a CI
+runner. They are harmless: the certificate's private key is deleted with the
+run's scratch directory.

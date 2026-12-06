@@ -2,9 +2,12 @@
 
 import contextlib
 import io
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import harness
 import run
@@ -238,6 +241,42 @@ class RunCellTest(unittest.TestCase):
 
 def quiet() -> contextlib.redirect_stderr[io.StringIO]:
     return contextlib.redirect_stderr(io.StringIO())
+
+
+class KeychainTest(unittest.TestCase):
+    """Runs Keychain's commands through a fake sudo, which prints a line and then runs `script`."""
+
+    def security(self, script: str) -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            sudo = Path(directory) / "sudo"
+            _ = sudo.write_text(
+                f"#!{shutil.which('sh')}\necho asking for authorization\n{script}\n"
+            )
+            sudo.chmod(0o755)
+            stderr = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ, {"PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"}
+                ),
+                mock.patch.object(run, "KEYCHAIN_TIMEOUT", 0.5),
+                mock.patch.object(harness, "DUMP_GRACE", 0.2),
+                contextlib.redirect_stderr(stderr),
+            ):
+                succeeded = run.Keychain._security("delete-certificate", "-Z", "AB")  # pyright: ignore[reportPrivateUsage]
+        return succeeded, stderr.getvalue()
+
+    def test_prints_what_a_command_wrote(self) -> None:
+        self.assertEqual((True, "asking for authorization\n"), self.security("exit 0"))
+
+    def test_prints_what_a_command_wrote_before_it_timed_out(self) -> None:
+        succeeded, stderr = self.security("trap '' QUIT; while :; do sleep 0.01; done")
+
+        self.assertFalse(succeeded)
+        self.assertEqual(
+            "asking for authorization\n"
+            "sudo -n security delete-certificate -Z AB timed out after 0.5s\n",
+            stderr,
+        )
 
 
 class ArgumentsTest(unittest.TestCase):
