@@ -64,8 +64,8 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
         core.cancel()
     }
 
-    /// Sends one request message, waiting while the transport is not ready for more (see
-    /// ``ClientStream/write(_:end:)``: over TrevRPCNIOQUIC it does not wait yet). Throws the
+    /// Sends one request message, waiting while the transport is not ready for more: until the
+    /// server's flow control lets the message through, over native QUIC. Throws the
     /// call's status once the server ended it. Sends must not overlap.
     public func send(_ request: Request) async throws(RPCError) {
         try await core.send(try serialize(request))
@@ -115,8 +115,8 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
         core.cancel()
     }
 
-    /// Sends one request message, waiting while the transport is not ready for more (see
-    /// ``ClientStream/write(_:end:)``: over TrevRPCNIOQUIC it does not wait yet). Throws the
+    /// Sends one request message, waiting while the transport is not ready for more: until the
+    /// server's flow control lets the message through, over native QUIC. Throws the
     /// call's status once the server ended it. Sends must not overlap.
     public func send(_ request: Request) async throws(RPCError) {
         try await core.send(try serialize(request))

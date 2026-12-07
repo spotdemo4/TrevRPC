@@ -54,9 +54,8 @@ public enum StreamError: Error, Sendable, Hashable {
 /// One bidirectional stream. One task reads and one task writes at a time.
 public protocol ClientStream: AnyObject, Sendable {
     /// Writes `data`, and the end of the send side with `end`, and returns once the transport has
-    /// taken it. A transport should pace this by the peer's flow control, so that a call's sends
-    /// wait while the peer has no room; TrevRPCNIOQUIC does not yet, as swift-nio-quic's stream
-    /// channels take every write into the QUIC stack's send buffer at once. Throws ``StreamError``.
+    /// taken it, which the peer's flow control paces: a call's sends wait while the peer has no
+    /// room, and a stream holds no more than the write in progress. Throws ``StreamError``.
     func write(_ data: [UInt8], end: Bool) async throws
     /// The next bytes received, or `nil` at the end of the receive side. Throws ``StreamError``.
     func read() async throws -> [UInt8]?

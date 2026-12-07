@@ -25,6 +25,9 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf", from: "1.42.1"),
         .package(url: "https://github.com/apple/swift-nio", from: "2.105.3"),
         .package(url: "https://github.com/apple/swift-log", from: "1.17.2"),
+        .package(url: "https://github.com/apple/swift-certificates", from: "1.21.2"),
+        .package(url: "https://github.com/apple/swift-crypto", from: "5.2.0"),
+        .package(url: "https://github.com/apple/swift-asn1", from: "1.7.6"),
         .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.0"),
         .package(url: "https://github.com/apple/swift-nio-quic-helpers", .upToNextMinor(from: "0.1.2")),
     ],
@@ -66,6 +69,23 @@ let package = Package(
             ],
             path: "interop",
             exclude: ["generate.sh"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TrevRPCNIOQUICTests",
+            dependencies: [
+                "TrevRPC",
+                "TrevRPCNIOQUIC",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOQUIC", package: "swift-nio-quic"),
+                .product(name: "NIOQUICHelpers", package: "swift-nio-quic-helpers"),
+                .product(name: "Logging", package: "swift-log"),
+                .product(name: "X509", package: "swift-certificates"),
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "SwiftASN1", package: "swift-asn1"),
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+            ],
             swiftSettings: swiftSettings
         ),
         .testTarget(

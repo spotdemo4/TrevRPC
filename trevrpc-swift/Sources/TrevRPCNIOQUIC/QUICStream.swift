@@ -1,67 +1,329 @@
-// A QUIC stream channel as a TrevRPC ClientStream: reads paced by the caller, writes, FIN, and the
-// RESET_STREAM and STOP_SENDING of the protocol's cancel semantics.
+// QUIC streams as TrevRPC ClientStreams, on swift-nio-quic's stream table: the consumer visits each
+// stream on the connection's event loop when the stack has news for it, and calls reach their
+// stream there through the connection.
+//
+// Writes hand the stack only as much as it has room for (`writableBytes`, which the peer's flow
+// control bounds) and finish on its `writable` events, so a call's write returns once the peer can
+// take it, and a stream holds at most the one frame being written. Reads take from the stack only
+// when a call asks, so a stream nobody reads holds the server back through flow control.
 
 import NIOCore
+import NIOQUIC
 import NIOQUICHelpers
 import Synchronization
 import TrevRPC
 
-/// One bidirectional QUIC stream. Reading is pull-based: the channel reads from the QUIC stack only
-/// when the call asks for more, so an unread stream holds the server back through flow control.
-final class QUICClientStream: ClientStream {
-    private struct State {
-        var received: [UInt8] = []
-        var fin = false
-        var failure: StreamError?
-        /// The peer stopped the send side.
-        var stopped: UInt64?
-        var sendEnded = false
-        var reader: CheckedContinuation<Void, Never>?
+/// Visits a connection's streams for their ``QUICClientStream``s.
+struct StreamConsumer: QUICStreamConsumer {
+    /// The client's stream, or `nil` for a stream the server opened.
+    typealias StreamState = QUICClientStream?
+
+    mutating func makeStreamState(_ stream: inout QUICStream<Self>) -> QUICClientStream? {
+        nil
     }
 
-    let channel: any NIOCore.Channel
-    private let state = Mutex(State())
-    /// Tells the connection that it closed, as this stream saw.
-    let connectionClosed: @Sendable () -> Void
+    mutating func processStreams(_ streams: inout QUICStreamIterator<Self>) {
+        while var visit = streams.next() {
+            let news = StreamNews(
+                events: visit.events,
+                resetCode: visit.resetCode?.rawValue,
+                stopSendingCode: visit.stopSendingCode?.rawValue,
+                closeError: visit.closeError
+            )
+            visit.withStream { stream, state in
+                if let client = state {
+                    client.visit(&stream, news)
+                } else if !news.events.contains(.closed) {
+                    // Server-initiated streams carry only message streams, which this client never
+                    // accepted.
+                    refuse(&stream)
+                }
+            }
+        }
+    }
 
-    init(channel: any NIOCore.Channel, connectionClosed: @escaping @Sendable () -> Void) {
-        self.channel = channel
+    private func refuse(_ stream: inout QUICStream<Self>) {
+        guard let code = QUICApplicationErrorCode(1) else { return }
+        if stream.isReceiveOpen { stream.sendStopSending(code: code) }
+        if stream.isSendOpen { stream.sendResetStream(code: code) }
+    }
+}
+
+/// What a visit reports of a stream.
+struct StreamNews {
+    var events: QUICStreamEvents
+    var resetCode: UInt64?
+    var stopSendingCode: UInt64?
+    var closeError: (any Error)?
+}
+
+/// One bidirectional QUIC stream of a call.
+final class QUICClientStream: ClientStream, @unchecked Sendable {
+    // @unchecked: the state is behind the mutex, and the connection's methods hop to its event loop.
+
+    /// A write the stack has not taken all of yet.
+    private struct PendingWrite {
+        var data: ByteBuffer
+        var fin: Bool
+        var continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private struct State {
+        var handle: QUICStreamHandle?
+        /// Whether the stack gave the stream an ID, after which it can carry data.
+        var opened = false
+        var openWaiter: CheckedContinuation<Void, any Error>?
+        var received: [UInt8] = []
+        var fin = false
+        /// A reader waits for the stack's next `readable` event.
+        var wantsRead = false
+        var reader: CheckedContinuation<Void, Never>?
+        var pending: PendingWrite?
+        /// How much of the write in progress the stack has not taken, or `nil` with none.
+        var held: Int?
+        var sendEnded = false
+        /// The call reset the send side: a write being handed over fails.
+        var sendReset = false
+        /// The peer stopped the send side.
+        var stopped: UInt64?
+        /// Why the stream cannot be read: the peer reset it, or the connection closed.
+        var failure: StreamError?
+        /// The stack recycled the stream: its handle no longer reaches it.
+        var closed = false
+        /// The call gave up on the stream before the stack opened it.
+        var abandoned = false
+    }
+
+    private let connection: QUICStreamConnection<StreamConsumer>
+    private let connectionClosed: @Sendable () -> Void
+    private let state = Mutex(State())
+
+    init(connection: QUICStreamConnection<StreamConsumer>, connectionClosed: @escaping @Sendable () -> Void) {
+        self.connection = connection
         self.connectionClosed = connectionClosed
     }
 
-    // MARK: Events from the channel, on its event loop
+    /// How much of the write in progress the stack has not taken yet, or `nil` with no write in
+    /// progress.
+    var pendingBytes: Int? { state.withLock { $0.held } }
 
-    func received(_ buffer: ByteBuffer) {
-        let reader = state.withLock { state in
-            buffer.withUnsafeReadableBytes { state.received.append(contentsOf: $0) }
-            return state.reader.take()
+    var handle: QUICStreamHandle? {
+        get { state.withLock { $0.handle } }
+        set { state.withLock { $0.handle = newValue } }
+    }
+
+    /// Gives up on a stream the stack has not opened yet, as a cancelled or failed call does: the
+    /// open fails with `error`, and the stream is reset and stopped, now if the stack takes that
+    /// before the stream has an ID, and otherwise as soon as it opens.
+    func abandon(_ error: any Error) {
+        let opener = state.withLock { state in
+            state.abandoned = true
+            state.sendEnded = true
+            return state.openWaiter.take()
         }
-        reader?.resume()
+        opener?.resume(throwing: error)
+        onStream { stream in Self.close(&stream) }
     }
 
-    func receivedFIN() {
-        let reader = state.withLock { state in
-            state.fin = true
-            return state.reader.take()
+    /// Resets the send side and stops the receive side with the cancel code, where still open.
+    private static func close(_ stream: inout QUICStream<StreamConsumer>) {
+        guard let code = QUICApplicationErrorCode(1) else { return }
+        if stream.isSendOpen { stream.sendResetStream(code: code) }
+        if stream.isReceiveOpen { stream.sendStopSending(code: code) }
+    }
+
+    /// Waits until the stack gives the stream an ID.
+    func waitOpened() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            let result = state.withLock { state -> Result<Void, any Error>? in
+                if state.opened { return .success(()) }
+                if state.abandoned { return .failure(CancellationError()) }
+                if let failure = state.failure { return .failure(failure) }
+                if state.closed { return .failure(StreamError.connectionClosed("stream closed before it opened")) }
+                state.openWaiter = continuation
+                return nil
+            }
+            if let result { continuation.resume(with: result) }
         }
-        reader?.resume()
     }
 
-    func receivedStopSending(_ code: UInt64) {
-        state.withLock { $0.stopped = code }
+    /// Runs `body` on the stream, on the connection's event loop; `nil` once the stream is gone.
+    private func onStream(_ body: @escaping @Sendable (inout QUICStream<StreamConsumer>) -> Void) {
+        guard let handle else { return }
+        let reached = connection.withStreams { streams in
+            streams.withStream(handle: handle) { stream, _ in body(&stream) } != nil
+        }
+        reached.whenComplete { [weak self] result in
+            if case .success(true) = result { return }
+            self?.gone()
+        }
     }
 
-    func failed(_ error: StreamError) {
-        let reader = state.withLock { state in
+    /// The stream no longer reaches the stack: fails whatever waits on it.
+    private func gone() {
+        fail(.connectionClosed("stream closed"))
+    }
+
+    // MARK: Visits, on the event loop
+
+    func visit(_ stream: inout QUICStream<StreamConsumer>, _ news: StreamNews) {
+        // Before anything writes: a write the peer stopped fails as stopped.
+        if let code = news.stopSendingCode {
+            let pending = state.withLock { state in
+                state.stopped = code
+                state.sendEnded = true
+                state.held = nil
+                return state.pending.take()
+            }
+            pending?.continuation.resume(throwing: StreamError.stopped(code: code))
+            // A peer that stops the send side expects RESET_STREAM in answer, which also lets the
+            // stack recycle the stream and free its slot against the peer's stream limit.
+            // swift-nio-quic 0.9 sends it itself; this covers a stack that leaves it to the app.
+            if stream.isSendOpen, let reset = QUICApplicationErrorCode(code) {
+                stream.sendResetStream(code: reset)
+            }
+        }
+        if news.events.contains(.opened) {
+            let (waiter, abandoned) = state.withLock { state in
+                state.opened = true
+                return (state.openWaiter.take(), state.abandoned)
+            }
+            if abandoned {
+                Self.close(&stream)
+            } else {
+                waiter?.resume()
+                pump(&stream)
+            }
+        }
+        if news.events.contains(.readable) && state.withLock({ $0.wantsRead }) {
+            readNow(&stream)
+        }
+        if news.events.contains(.writable) {
+            pump(&stream)
+        }
+        if let code = news.resetCode {
+            fail(.reset(code: code))
+        }
+        if news.events.contains(.closed) {
+            if let error = news.closeError as? QUICConnectionError {
+                connectionClosed()
+                fail(.connectionClosed("connection closed: \(error.reason) (code \(error.code))"))
+            } else if let error = news.closeError {
+                fail(.connectionClosed("stream closed: \(error)"))
+            }
+            state.withLock { $0.closed = true }
+            gone()
+        }
+    }
+
+    /// Fails what waits on the stream with `error`, keeping data and a FIN already received.
+    /// A peer's reset ends only the receive side; a closed stream or connection ends both.
+    private func fail(_ error: StreamError) {
+        let (reader, pending, opener, stopped) = state.withLock { state in
             if state.failure == nil && !(state.fin && state.received.isEmpty) {
                 state.failure = error
             }
+            var pending: PendingWrite?
+            if case .connectionClosed = error {
+                state.sendEnded = true
+                state.held = nil
+                pending = state.pending.take()
+            }
+            return (state.reader.take(), pending, state.openWaiter.take(), state.stopped)
+        }
+        reader?.resume()
+        pending?.continuation.resume(throwing: stopped.map { StreamError.stopped(code: $0) } ?? error)
+        opener?.resume(throwing: error)
+    }
+
+    /// Takes what the stack holds for the stream, or waits for its next `readable` event.
+    private func readNow(_ stream: inout QUICStream<StreamConsumer>) {
+        var buffer = ByteBuffer()
+        let outcome = stream.read(into: &buffer)
+        let reader = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            if buffer.readableBytes > 0 {
+                state.received.append(contentsOf: buffer.readableBytesView)
+            }
+            switch outcome {
+            case .endOfStream: state.fin = true
+            case .nothingAvailable: state.wantsRead = true
+            case .read: break
+            }
+            guard !state.received.isEmpty || state.fin else { return nil }
+            state.wantsRead = false
             return state.reader.take()
         }
         reader?.resume()
     }
 
+    /// Hands the stack as much of the pending write as it has room for, finishing the write once
+    /// it took all of it. Runs on the event loop, and calls the stack without holding the lock.
+    private func pump(_ stream: inout QUICStream<StreamConsumer>) {
+        guard var pending = state.withLock({ $0.opened ? $0.pending.take() : nil }) else { return }
+        do {
+            if pending.data.readableBytes == 0 {
+                // A bare FIN.
+                try stream.flush(fin: pending.fin)
+            }
+            // The stack counts bytes against the stream's room once they are flushed to it, so each
+            // slice is flushed before the room is read again.
+            while pending.data.readableBytes > 0 {
+                let room = stream.writableBytes
+                guard room > 0 else { break }
+                stream.write(pending.data.readSlice(length: min(room, pending.data.readableBytes))!)
+                try stream.flush(fin: pending.data.readableBytes == 0 && pending.fin)
+            }
+        } catch {
+            // The stack refuses writes once the peer stopped the send side, which is what the
+            // write reports then.
+            let failure = state.withLock { state -> StreamError in
+                state.held = nil
+                if let code = state.stopped { return .stopped(code: code) }
+                return .connectionClosed("cannot write to the stream: \(error)")
+            }
+            pending.continuation.resume(throwing: failure)
+            return
+        }
+        if pending.data.readableBytes == 0 {
+            state.withLock { $0.held = nil }
+            pending.continuation.resume()
+            return
+        }
+        // The rest goes on the next `writable` event, unless the write ended meanwhile.
+        let ended = state.withLock { state -> StreamError? in
+            if let code = state.stopped { return .stopped(code: code) }
+            if state.sendReset { return .connectionClosed("the send side was reset") }
+            if let failure = state.failure, case .connectionClosed = failure { return failure }
+            state.pending = pending
+            state.held = pending.data.readableBytes
+            return nil
+        }
+        if let ended {
+            state.withLock { $0.held = nil }
+            pending.continuation.resume(throwing: ended)
+        }
+    }
+
     // MARK: ClientStream
+
+    func write(_ data: [UInt8], end: Bool) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            let refused = state.withLock { state -> StreamError? in
+                if let code = state.stopped { return .stopped(code: code) }
+                if let failure = state.failure, case .connectionClosed = failure { return failure }
+                if state.sendEnded { return .stopped(code: 0) }
+                if end { state.sendEnded = true }
+                state.pending = PendingWrite(data: ByteBuffer(bytes: data), fin: end, continuation: continuation)
+                state.held = data.count
+                return nil
+            }
+            if let refused {
+                continuation.resume(throwing: refused)
+                return
+            }
+            onStream { [self] stream in pump(&stream) }
+        }
+    }
 
     func read() async throws -> [UInt8]? {
         while true {
@@ -94,107 +356,35 @@ final class QUICClientStream: ClientStream {
                     if ready {
                         continuation.resume()
                     } else {
-                        channel.read()
+                        onStream { [self] stream in readNow(&stream) }
                     }
                 }
             }
         }
     }
 
-    func write(_ data: [UInt8], end: Bool) async throws {
-        try state.withLock { state throws(StreamError) in
-            if let code = state.stopped { throw .stopped(code: code) }
-            if let failure = state.failure, case .connectionClosed = failure { throw failure }
-            if state.sendEnded { throw StreamError.stopped(code: 0) }
-            if end { state.sendEnded = true }
-        }
-        if !end {
-            do {
-                try await channel.writeAndFlush(ByteBuffer(bytes: data))
-            } catch {
-                throw state.withLock { state -> StreamError in
-                    if let code = state.stopped { return .stopped(code: code) }
-                    return state.failure ?? .connectionClosed("cannot write to the stream: \(error)")
-                }
-            }
-            return
-        }
-        // The data and the FIN go out together, in one packet where they fit: closing the send side
-        // flushes what was written with the FIN.
-        let written = data.isEmpty ? nil : channel.write(ByteBuffer(bytes: data))
-        do {
-            try await channel.close(mode: .output)
-            try await written?.get()
-        } catch {
-            // The send side closed under the write: the peer stopped it, or the stream ended.
-            throw state.withLock { state -> StreamError in
-                if let code = state.stopped { return .stopped(code: code) }
-                return state.failure ?? .connectionClosed("cannot end the stream: \(error)")
-            }
-        }
-    }
-
     func resetSend(code: UInt64) {
-        let reset = state.withLock { state -> Bool in
-            defer { state.sendEnded = true }
-            return !state.sendEnded && state.stopped == nil
+        let pending = state.withLock { state -> PendingWrite? in
+            state.sendEnded = true
+            state.sendReset = true
+            state.held = nil
+            return state.pending.take()
         }
-        guard reset, let code = QUICApplicationErrorCode(code) else { return }
-        channel.triggerUserOutboundEvent(QUICResetStreamEvent(code: code), promise: nil)
+        pending?.continuation.resume(throwing: StreamError.connectionClosed("the send side was reset"))
+        guard let code = QUICApplicationErrorCode(code) else { return }
+        onStream { stream in
+            if stream.isSendOpen { stream.sendResetStream(code: code) }
+        }
     }
 
     func stopReceiving(code: UInt64) {
-        let stop = state.withLock { !$0.fin && $0.failure == nil }
-        guard stop, let code = QUICApplicationErrorCode(code) else { return }
-        channel.triggerUserOutboundEvent(QUICStopSendingEvent(code: code), promise: nil)
+        guard let code = QUICApplicationErrorCode(code) else { return }
+        onStream { stream in
+            if stream.isReceiveOpen { stream.sendStopSending(code: code) }
+        }
     }
 
     func close() {
-        channel.close(promise: nil)
-    }
-}
-
-/// Feeds a stream channel's events to its ``QUICClientStream``.
-final class QUICStreamHandler: ChannelInboundHandler, Sendable {
-    typealias InboundIn = ByteBuffer
-
-    private let stream: QUICClientStream
-
-    init(_ stream: QUICClientStream) {
-        self.stream = stream
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        stream.received(unwrapInboundIn(data))
-    }
-
-    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
-        switch event {
-        case let event as ChannelEvent where event == .inputClosed:
-            stream.receivedFIN()
-        case let event as QUICStopSendingEvent:
-            stream.receivedStopSending(event.code.rawValue)
-        default:
-            context.fireUserInboundEventTriggered(event)
-        }
-    }
-
-    func errorCaught(context: ChannelHandlerContext, error: any Error) {
-        switch error {
-        case let error as QUICStreamResetError:
-            stream.failed(.reset(code: error.code.rawValue))
-        case let error as QUICStopSendingError:
-            stream.receivedStopSending(error.code.rawValue)
-        case let error as QUICConnectionError:
-            stream.connectionClosed()
-            stream.failed(.connectionClosed("connection closed: \(error.reason) (code \(error.code))"))
-        default:
-            stream.failed(.connectionClosed("stream failed: \(error)"))
-        }
-    }
-
-    func channelInactive(context: ChannelHandlerContext) {
-        stream.failed(.connectionClosed("stream closed"))
-        context.fireChannelInactive()
+        // The stack recycles the stream once both its sides have ended, which the call waits for.
     }
 }

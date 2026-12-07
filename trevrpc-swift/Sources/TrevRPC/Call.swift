@@ -90,6 +90,9 @@ final class CallCore: Sendable {
         /// Whether reading ahead is paused for room in the queue.
         var waitingForRoom = false
         var timer: Task<Void, Never>?
+        /// The task that dials and opens the call's stream, which a call that fails while it waits,
+        /// for a connection or for the server's stream limit, cancels.
+        var starting: Task<Void, Never>?
         var waiters: [CheckedContinuation<Void, Never>] = []
 
         var queuedCount: Int { queue.count - queueHead }
@@ -166,7 +169,13 @@ final class CallCore: Sendable {
         if first != nil {
             state.withLock { $0.uploadEnded = true }
         }
-        Task { await self.start(first: first) }
+        let starting = Task { await self.start(first: first) }
+        let ended = state.withLock { state -> Bool in
+            state.starting = starting
+            return state.end != nil
+        }
+        // A call that failed before the task was kept cancels it here.
+        if ended { starting.cancel() }
     }
 
     /// The call's REQUEST, before its connection metadata, its frame size limit and its deadline.
@@ -451,8 +460,7 @@ final class CallCore: Sendable {
 
     // MARK: Requests
 
-    /// Sends one encoded request message, waiting while the transport is not ready for more, as far
-    /// as the transport paces its writes.
+    /// Sends one encoded request message, waiting while the transport is not ready for more.
     func send(_ payload: [UInt8]) async throws(RPCError) {
         let begun = state.withLock { state -> RPCError? in
             if state.uploadEnded {
@@ -591,6 +599,9 @@ final class CallCore: Sendable {
             state.end = .failed(error)
             let timer = state.timer
             state.timer = nil
+            // Cancelling the start gives up a stream still waiting to open; one already attached is
+            // reset below.
+            state.starting?.cancel()
             let resetSend = !state.sendDone
             let stopReceiving = !state.readFinished
             state.sendDone = true
@@ -688,6 +699,11 @@ final class CallCore: Sendable {
 
     /// Whether reading ahead is paused for room in the queue.
     var isWaitingForRoom: Bool { state.withLock { $0.waitingForRoom } }
+
+    /// Waits until the task that dials and opens the call's stream has ended.
+    var started: Void {
+        get async { await state.withLock { $0.starting }?.value }
+    }
 
     deinit {
         state.withLock { $0.timer }?.cancel()

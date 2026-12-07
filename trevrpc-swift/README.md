@@ -81,6 +81,10 @@ Implemented, and checked against every server by the interop matrix:
 
 - All four RPC kinds, deadlines, cancellation with the protocol's reset semantics, response headers and trailing
   metadata, status details and retry delays, connection metadata, and call priority in the REQUEST.
+- Flow control both ways. A call's sends wait until the server's flow control lets each message through, and a
+  stream holds at most the message being written. A call reads ahead at most 32 messages or 1 MiB, and reads
+  nothing from the QUIC stack beyond that, so the server waits. SwiftNetwork grows a stream's receive window with
+  the rate data arrives, up to 4 MiB, the frame size limit.
 
 Not implemented yet; the interop client skips the scenarios that need them:
 
@@ -90,9 +94,6 @@ Not implemented yet; the interop client skips the scenarios that need them:
 - Datagram messages and message streams. The client keeps every message of unreliable and droppable methods on the
   call's stream, as the protocol does wherever they are unavailable.
 - Priority updates, and applying a call's priority to its own stream: swift-nio-quic has no stream priorities.
-- Send backpressure: swift-nio-quic's stream channels take every write into the QUIC stack's send buffer at once,
-  whatever the peer's flow control allows. Its lower-level stream API reports writable bytes, which a later version
-  should use.
 - A transport over Network.framework, which iOS apps should prefer for its handling of network changes.
 - Client stats, message timing, request validation and the load benchmark client.
 

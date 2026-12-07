@@ -62,38 +62,35 @@ public struct QUICDialer: Dialer {
         let logger = logger
         let quicConfiguration = configuration
         let local = remote.protocol == .inet6 ? "::" : "0.0.0.0"
-        let (channel, multiplexer): (any NIOCore.Channel, QUICHandler<QUICStreamChannels>.ConnectionMultiplexer<Void>)
+        let trustRootsPath = trustRootsPath
+        let channel: any NIOCore.Channel
         do {
-            (channel, multiplexer) = try await DatagramBootstrap(group: eventLoopGroup)
-                .bind(host: local, port: 0) { channel in
-                    channel.eventLoop.makeCompletedFuture {
-                        let (handler, multiplexer) = try QUICHandler.makeHandlerAndConnectionMultiplexer(
-                            channel: channel,
-                            quicConfiguration: quicConfiguration,
-                            logger: logger,
-                            inboundStreamChannelInitializer: { stream in
-                                stream.close(promise: nil)
-                                return stream.eventLoop.makeSucceededVoidFuture()
-                            }
-                        )
-                        try channel.pipeline.syncOperations.addHandler(handler)
-                        return (channel, multiplexer)
-                    }
+            channel = try await DatagramBootstrap(group: eventLoopGroup)
+                .bind(host: local, port: 0)
+                .flatMapThrowing { channel -> any NIOCore.Channel in
+                    let verifier =
+                        try trustRootsPath.map { try AsyncVerifier(trustRootsPath: $0, eventLoop: channel.eventLoop) }
+                        ?? AsyncVerifier(eventLoop: channel.eventLoop)
+                    let handler = QUICHandler<StreamConsumer>(
+                        channel: channel,
+                        quicConfiguration: quicConfiguration,
+                        asyncVerifier: verifier,
+                        authenticator: nil,
+                        logger: logger,
+                        makeConsumer: { _ in StreamConsumer() }
+                    )
+                    try channel.pipeline.syncOperations.addHandler(handler)
+                    return channel
                 }
+                .get()
         } catch {
             throw RPCError(.unavailable, "transport unavailable: \(error)")
         }
         do {
-            let connection = try await multiplexer.createNewConnection(
-                serverName: serverName ?? target.host,
-                remoteAddress: remote,
-                inboundStreamInitializer: { stream in
-                    // Server-initiated streams carry only message streams, which this client never
-                    // accepted.
-                    stream.close(promise: nil)
-                    return stream.eventLoop.makeSucceededVoidFuture()
-                }
-            )
+            let serverName = serverName ?? target.host
+            let connection = try await channel.pipeline.handler(type: QUICHandler<StreamConsumer>.self)
+                .flatMap { $0.createOutboundConnection(serverName: serverName, remoteAddress: remote) }
+                .get()
             return QUICClientConnection(channel: channel, connection: connection)
         } catch {
             channel.close(promise: nil)
@@ -105,15 +102,14 @@ public struct QUICDialer: Dialer {
 /// One QUIC connection and the UDP socket it owns.
 final class QUICClientConnection: ClientConnection {
     private let channel: any NIOCore.Channel
-    private let connection: QUICConnection<Void>
+    private let connection: QUICStreamConnection<StreamConsumer>
     private let open = Atomic(true)
 
-    init(channel: any NIOCore.Channel, connection: QUICConnection<Void>) {
+    init(channel: any NIOCore.Channel, connection: QUICStreamConnection<StreamConsumer>) {
         self.channel = channel
         self.connection = connection
-        // The connection's inbound streams end when it closes.
-        Task { [connection, weak self] in
-            for await _ in connection.inboundStreams {}
+        // The connection's channel closes with the connection, by either side or on idle timeout.
+        connection.channel.closeFuture.whenComplete { [weak self] _ in
             self?.markClosed()
         }
         channel.closeFuture.whenComplete { [weak self] _ in
@@ -125,29 +121,47 @@ final class QUICClientConnection: ClientConnection {
 
     var isOpen: Bool { open.load(ordering: .acquiring) }
 
+    /// Completes once the connection has closed. The stack reports a closed connection to its
+    /// streams a little before the connection itself.
+    var closed: EventLoopFuture<Void> { connection.channel.closeFuture }
+
     private func markClosed() {
         open.store(false, ordering: .releasing)
     }
 
+    /// Opens a stream and waits for the stack to give it an ID, which waits for the server's
+    /// stream limit to allow another stream.
     func openStream() async throws -> any ClientStream {
         guard isOpen else {
             throw RPCError(.unavailable, "connection closed")
         }
-        let closed: @Sendable () -> Void = { [weak self] in self?.markClosed() }
+        let stream = QUICClientStream(connection: connection) { [weak self] in self?.markClosed() }
         do {
-            return try await connection.createBidirectionalStream { parameters in
-                parameters.channel.eventLoop.makeCompletedFuture {
-                    let stream = QUICClientStream(channel: parameters.channel, connectionClosed: closed)
-                    try parameters.channel.pipeline.syncOperations.addHandler(QUICStreamHandler(stream))
-                    try parameters.channel.syncOptions?.setOption(.autoRead, value: false)
-                    try parameters.channel.syncOptions?.setOption(.halfCloseOnStopSending, value: true)
-                    return stream
-                }
-            }
+            let opened = try await connection.withStreams { streams -> Bool in
+                stream.handle = try streams.open(.clientInitiatedBidirectional, state: stream)
+                return true
+            }.get()
+            guard opened != nil else { throw QUICError.quicHandlerShutdown }
         } catch {
-            if !channel.isActive { markClosed() }
+            if !channel.isActive || !connection.channel.isActive { markClosed() }
             throw RPCError(.unavailable, "cannot open a stream: \(error)")
         }
+        // A call cancelled meanwhile, by its deadline among others, gives the stream up rather than
+        // leaving it queued in the stack for a slot it no longer needs.
+        do {
+            try await withTaskCancellationHandler {
+                try await stream.waitOpened()
+            } onCancel: {
+                stream.abandon(CancellationError())
+            }
+            // An open that succeeded as the call was cancelled leaves a stream already given up.
+            try Task.checkCancellation()
+        } catch {
+            stream.abandon(error)
+            if error is CancellationError { throw error }
+            throw RPCError(.unavailable, "cannot open a stream: \(error)")
+        }
+        return stream
     }
 
     func close() {
