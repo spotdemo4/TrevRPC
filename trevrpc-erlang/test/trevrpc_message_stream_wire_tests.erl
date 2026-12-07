@@ -86,7 +86,13 @@ setup() ->
     {ok, _} = application:ensure_all_started(quic),
     logger:set_primary_config(level, none),
     Credentials = trevrpc_test_tls:credentials(),
-    #{credentials => Credentials, server => start_server(Credentials, #{})}.
+    #{
+        credentials => Credentials,
+        server => start_server(Credentials, #{}),
+        %% Its listener has erlang_quic report peer resets as WebTransport
+        %% needs them, on native connections too.
+        webtransport_server => start_server(Credentials, #{webtransport => true})
+    }.
 
 start_server(Credentials, Opts) ->
     {ok, Server} = trevrpc_server:start(
@@ -104,8 +110,9 @@ start_server(Credentials, Opts) ->
     ),
     Server.
 
-cleanup(#{server := Server}) ->
+cleanup(#{server := Server, webtransport_server := WebTransportServer}) ->
     trevrpc_server:stop(Server),
+    trevrpc_server:stop(WebTransportServer),
     logger:set_primary_config(level, notice).
 
 %%% A raw QUIC peer
@@ -230,6 +237,8 @@ server_test_() ->
                 {"streams that arrive after the direction ended are stopped", fun ended_test/1},
                 {"a stream that never ends is stopped with its direction", fun stalled_test/1},
                 {"a reset stream is dropped", fun reset_test/1},
+                {"reset streams leave room for the streams behind them",
+                    fun resets_leave_room_test/1},
                 {"responses the handler supersedes are abandoned", fun supersede_responses_test/1},
                 {"unknown frames in a stream are skipped", fun unknown_frames_test/1}
             ]
@@ -417,6 +426,27 @@ reset_test(#{server := Server}) ->
     ?assert(answer(Conn, Id)),
     Reset = uni(Conn, trevrpc_message_stream:encode(1, partial(100, 10)), false),
     ok = quic:reset_stream(Conn, Reset, ?CANCELLED),
+    _ = message_stream(Conn, 1, <<"whole">>),
+    ok = finish(Conn, Id, 1),
+    ?assertMatch({[<<"1:1">>], ok}, response(Conn, Id)).
+
+%% A call reads 16 streams at a time (see trevrpc_message_stream_reader), and
+%% a stream the peer reset in the middle of its message gives its place up:
+%% the whole stream behind 16 of them is read, and counted. A server that
+%% serves WebTransport too hears of resets with their final size (#956).
+resets_leave_room_test(#{server := Server, webtransport_server := WebTransportServer}) ->
+    _ = [resets_leave_room(S) || S <- [Server, WebTransportServer]],
+    ok.
+
+resets_leave_room(Server) ->
+    Conn = connect(Server),
+    Id = open_call(Conn, ?SINK, 1),
+    ?assert(answer(Conn, Id)),
+    Resets = [
+        uni(Conn, trevrpc_message_stream:encode(1, partial(100, 10)), false)
+     || _ <- lists:seq(1, 16)
+    ],
+    _ = [ok = quic:reset_stream(Conn, Reset, ?CANCELLED) || Reset <- Resets],
     _ = message_stream(Conn, 1, <<"whole">>),
     ok = finish(Conn, Id, 1),
     ?assertMatch({[<<"1:1">>], ok}, response(Conn, Id)).

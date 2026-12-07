@@ -644,6 +644,11 @@ quic_event({trailers, Id, _Trailers}, #state{streams = Streams} = State) ->
             %% The HTTP mapping has no request trailers: the client broke it.
             maybe_close(abandoned(Id, State))
     end;
+quic_event({stream_reset, Id, Code, _FinalSize}, State) ->
+    %% A listener that also serves WebTransport has erlang_quic report the
+    %% final size of every peer reset (see trevrpc_server:webtransport_quic/1),
+    %% native connections' included, which have no use for it.
+    quic_event({stream_reset, Id, Code}, State);
 quic_event({stream_reset, Id, _Code}, #state{transport = Transport} = State) ->
     case trevrpc_message_streams:handles(Id, Transport) of
         true ->
