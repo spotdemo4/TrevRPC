@@ -1,8 +1,8 @@
 -module(trevrpc_wire).
 -moduledoc """
 The control messages: the payloads of REQUEST (`RpcRequest`),
-HEADERS (`RpcHeaders`), ANSWER (`RpcAnswer`) and STATUS (`RpcStatus`)
-frames.
+HEADERS (`RpcHeaders`), ANSWER (`RpcAnswer`), STATUS (`RpcStatus`) and
+PRIORITY_UPDATE (`RpcPriority`) frames.
 
 They are encoded and decoded by hand, so the runtime depends on no
 protobuf library. Encoders accept maps that leave out any field but the
@@ -24,6 +24,8 @@ not valid UTF-8.
     decode_answer/1,
     encode_status/1,
     decode_status/1,
+    encode_priority/1,
+    decode_priority/1,
     kind_to_int/1,
     method_names/1,
     kind_from_int/1
@@ -101,6 +103,8 @@ not valid UTF-8.
 }.
 
 -define(UINT64_MASK, 16#FFFFFFFFFFFFFFFF).
+%% What a received `RpcPriority` leaves out.
+-define(DEFAULT_PRIORITY, #{urgency => 3, incremental => false}).
 
 -doc "Whether a call of `Kind` streams its requests.".
 -spec streams_requests(kind()) -> boolean().
@@ -222,10 +226,10 @@ request_field(9, {bytes, Bin}, #{connection_metadata := Previous} = Request) ->
 request_field(10, {bytes, Bin}, #{priority := Previous} = Request) ->
     Base =
         case Previous of
-            undefined -> #{urgency => 3, incremental => false};
+            undefined -> ?DEFAULT_PRIORITY;
             _ -> Previous
         end,
-    case trevrpc_pb:decode_message(Bin, fun priority_field/3, Base) of
+    case decode_priority(Bin, Base) of
         {ok, Priority} -> Request#{priority := Priority};
         error -> error
     end;
@@ -233,21 +237,6 @@ request_field(11, {varint, Value}, Request) ->
     Request#{message_streams := Value =/= 0};
 request_field(_, _, Request) ->
     Request.
-
-priority_field(1, {varint, Value}, Priority) ->
-    Priority#{urgency := min(trevrpc_pb:to_uint32(Value), 7)};
-priority_field(2, {varint, Value}, Priority) ->
-    Priority#{incremental := Value =/= 0};
-priority_field(_, _, Priority) ->
-    Priority.
-
-%% A sender writes the urgency even when it is zero, which proto3 would leave
-%% out.
-encode_priority(#{urgency := Urgency} = Priority) ->
-    [
-        trevrpc_pb:varint_field(1, Urgency),
-        bool_field(2, maps:get(incremental, Priority, false))
-    ].
 
 connection_metadata_field(1, {varint, Value}, Set) ->
     Set#{id := trevrpc_pb:to_uint32(Value)};
@@ -303,6 +292,39 @@ stream_compression_from_int(0) -> none;
 stream_compression_from_int(1) -> enabled;
 stream_compression_from_int(2) -> optimistic;
 stream_compression_from_int(Value) -> {unknown, Value}.
+
+%%% Priority
+
+-doc """
+Encodes an `RpcPriority`, the payload of a PRIORITY_UPDATE frame and the
+`priority` field of an `RpcRequest`, with its urgency even when it is 0,
+which proto3 would leave out.
+""".
+-spec encode_priority(#{urgency := non_neg_integer(), incremental => boolean()}) -> iodata().
+encode_priority(#{urgency := Urgency} = Priority) ->
+    [
+        trevrpc_pb:varint_field(1, Urgency),
+        bool_field(2, maps:get(incremental, Priority, false))
+    ].
+
+-doc """
+Decodes an `RpcPriority`, as `RpcRequest.priority` is read: an absent
+urgency is 3, urgencies above 7 count as 7, and an absent `incremental` is
+`false`.
+""".
+-spec decode_priority(binary()) -> {ok, priority()} | error.
+decode_priority(Bin) ->
+    decode_priority(Bin, ?DEFAULT_PRIORITY).
+
+decode_priority(Bin, Base) ->
+    trevrpc_pb:decode_message(Bin, fun priority_field/3, Base).
+
+priority_field(1, {varint, Value}, Priority) ->
+    Priority#{urgency := min(trevrpc_pb:to_uint32(Value), 7)};
+priority_field(2, {varint, Value}, Priority) ->
+    Priority#{incremental := Value =/= 0};
+priority_field(_, _, Priority) ->
+    Priority.
 
 %%% Headers
 

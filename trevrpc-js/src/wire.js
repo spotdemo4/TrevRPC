@@ -1,4 +1,4 @@
-// The protobuf codec of the REQUEST, HEADERS, ANSWER and STATUS payloads, written against the wire
+// The protobuf codec of the REQUEST, HEADERS, ANSWER, STATUS and PRIORITY_UPDATE payloads, written against the wire
 // format directly, as the Go and Kotlin runtimes do (see "Protocol and Wire Format" in the wiki).
 // Encoding is canonical proto3: fields in number order, zero values left out, and both fields of a
 // map entry always written. Decoding accepts only what a conforming sender produces: a known field
@@ -31,8 +31,8 @@ const MaxGroupDepth = 64;
 /** The shared writer is dropped after an encode larger than this, which grew its buffer. */
 const SharedWriterMax = 64 * 1024;
 
-// Each payload has the codec of the direction the client needs: it encodes REQUEST and decodes
-// HEADERS, ANSWER and STATUS. The server direction lives with the tests (test/wire-server.js), which
+// Each payload has the codec of the direction the client needs: it encodes REQUEST and
+// PRIORITY_UPDATE and decodes HEADERS, ANSWER and STATUS. The server direction lives with the tests (test/wire-server.js), which
 // play the server, so that pages do not ship it.
 
 /**
@@ -45,6 +45,15 @@ const SharedWriterMax = 64 * 1024;
 export const RpcRequest = Object.freeze({
   name: "RpcRequest",
   encode: (request) => encodeWith(writeRequest, request),
+});
+
+/**
+ * Encodes an `RpcPriority`, the payload of PRIORITY_UPDATE and `RpcRequest.priority`:
+ * `{ urgency, incremental }`, with urgency from 0 to 7.
+ */
+export const RpcPriority = Object.freeze({
+  name: "RpcPriority",
+  encode: (priority) => encodeWith(writePriority, priority),
 });
 
 /** Decodes the HEADERS payload: `{ metadata }`. */
@@ -96,15 +105,17 @@ function writeRequest(writer, request) {
   }
   const priority = request.priority;
   if (priority != null) {
-    // A sender writes the urgency even when it is zero, which proto3 would leave out.
     writer.tag(10, WireType.LengthDelimited).fork();
-    writer.tag(1, WireType.Varint).uint32(priority.urgency);
-    if (priority.incremental) {
-      writer.tag(2, WireType.Varint).bool(true);
-    }
+    writePriority(writer, priority);
     writer.join();
   }
   writeBool(writer, 11, request.messageStreams);
+}
+
+function writePriority(writer, priority) {
+  // A sender writes the urgency even when it is zero, which proto3 would leave out.
+  writer.tag(1, WireType.Varint).uint32(priority.urgency);
+  writeBool(writer, 2, priority.incremental);
 }
 
 function decodeHeaders(reader) {

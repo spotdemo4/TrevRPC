@@ -155,14 +155,26 @@ enum RequestFailure {
     Truncated,
 }
 
-/// A request side that stays open after the script, until `fail` is notified.
+/// A request side that stays open after the script, until `fail` is notified. Once `release` is
+/// notified, it first hands over `rest`, the bytes the client sends while the call runs.
 struct FakeReader {
     fail: Arc<Notify>,
     failure: RequestFailure,
+    release: Arc<Notify>,
+    rest: Vec<u8>,
 }
 
 impl FrameRead for FakeReader {
-    async fn read_frame_bytes(&mut self, _bytes: &mut [u8]) -> Result<Option<usize>> {
+    async fn read_frame_bytes(&mut self, bytes: &mut [u8]) -> Result<Option<usize>> {
+        if !self.rest.is_empty() {
+            self.release.notified().await;
+            // The rest goes over in one go, so later reads find it without waiting.
+            self.release.notify_one();
+            let len = bytes.len().min(self.rest.len());
+            bytes[..len].copy_from_slice(&self.rest[..len]);
+            self.rest.drain(..len);
+            return Ok(Some(len));
+        }
         self.fail.notified().await;
         match &self.failure {
             RequestFailure::Reset => Err(Error::transport(quinn::ReadError::Reset(
@@ -244,6 +256,8 @@ struct Harness {
     request_slots: Arc<Semaphore>,
     /// The priorities the response stream was given.
     priorities: Arc<Mutex<Vec<Priority>>>,
+    /// Lets the request side hand over `Setup::rest`.
+    release: Arc<Notify>,
 }
 
 struct Setup {
@@ -261,6 +275,8 @@ struct Setup {
     prioritizes: bool,
     /// Notified after each write of response frames.
     wrote: Arc<Notify>,
+    /// What the client sends after the start of its request, once the test releases it.
+    rest: Vec<u8>,
 }
 
 impl Setup {
@@ -275,6 +291,7 @@ impl Setup {
             priority: None,
             prioritizes: true,
             wrote: Arc::new(Notify::new()),
+            rest: Vec::new(),
         }
     }
 }
@@ -313,9 +330,12 @@ async fn serve(mut server: Server, observed: Observed, setup: Setup) -> Harness 
         priorities: setup.prioritizes.then(|| Arc::clone(&priorities)),
         wrote: setup.wrote,
     };
+    let release = Arc::new(Notify::new());
     let reader = FakeReader {
         fail: Arc::clone(&fail),
         failure: setup.failure,
+        release: Arc::clone(&release),
+        rest: setup.rest,
     };
     let request_slots = Arc::new(Semaphore::new(1));
     let task = tokio::spawn(handle_stream(
@@ -336,6 +356,7 @@ async fn serve(mut server: Server, observed: Observed, setup: Setup) -> Harness 
         task,
         request_slots,
         priorities,
+        release,
     }
 }
 
@@ -917,5 +938,171 @@ async fn the_handler_changes_the_priority_of_a_streaming_response_between_writes
     assert_eq!(
         *harness.priorities.lock().expect("priorities lock"),
         [Priority::new(5, false), Priority::new(0, true)]
+    );
+}
+
+/// A `PRIORITY_UPDATE` frame of `priority`.
+fn priority_update(priority: Priority) -> Vec<u8> {
+    let mut frame = Vec::new();
+    crate::framing::put_priority_update_frame(&mut frame, priority).expect("update encodes");
+    frame
+}
+
+/// Waits until the handler's context reports `priority` as the client's, failing the test if it
+/// does not within 5 s. The update reaches the context through an atomic that nothing signals, so
+/// the wait polls it.
+async fn client_priority(context: &RequestContext, priority: Priority) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while context.request_priority() != Some(priority) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the client's priority update to {priority:?} never arrived"));
+}
+
+/// A client that holds back the FIN of a server-streaming call updates its priority while the
+/// response is arriving: the response stream takes the update from its next write, the handler
+/// sees it as the client's priority, and a later change of the handler's wins.
+#[tokio::test]
+async fn a_priority_update_reaches_a_running_server_stream() {
+    let update = Priority::new(1, false);
+    let handler = Priority::new(5, true);
+    // The handler changes the priority once the test has seen the second write.
+    let go = Arc::new(Notify::new());
+    let handler_go = Arc::clone(&go);
+    let mut server = Server::new();
+    server.route_streaming_with_context(
+        PATH,
+        RpcKind::ServerStreaming,
+        move |context, _body, _requests| {
+            let go = Arc::clone(&handler_go);
+            async move {
+                let replies: crate::BoxStream<Vec<u8>> =
+                    Box::pin(futures_util::stream::unfold(0, move |sent| {
+                        let context = context.clone();
+                        let go = Arc::clone(&go);
+                        async move {
+                            match sent {
+                                0 => Some((Ok(b"one".to_vec()), 1)),
+                                1 => {
+                                    client_priority(&context, update).await;
+                                    Some((Ok(b"two".to_vec()), 2))
+                                }
+                                2 => {
+                                    go.notified().await;
+                                    context.set_priority(handler);
+                                    Some((Ok(b"three".to_vec()), 3))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }));
+                Ok(replies)
+            }
+        },
+    );
+    let wrote = Arc::new(Notify::new());
+    let mut harness = serve(
+        server,
+        Observed::default(),
+        Setup {
+            priority: Some(Priority::new(6, true)),
+            wrote: Arc::clone(&wrote),
+            rest: priority_update(update),
+            ..Setup::new(RpcKind::ServerStreaming)
+        },
+    )
+    .await;
+    // The update goes out once the first message has been written.
+    wrote.notified().await;
+    harness.release.notify_one();
+    wrote.notified().await;
+    go.notify_one();
+    ends(&mut harness).await;
+    assert_eq!(harness.wire().status_codes(), [Code::Ok]);
+    assert_eq!(
+        *harness.priorities.lock().expect("priorities lock"),
+        [Priority::new(6, true), update, handler]
+    );
+}
+
+/// What follows the message of a running server-streaming call must be updates: a second message,
+/// or an update that does not decode, fails the call.
+#[tokio::test]
+async fn a_server_stream_fails_on_a_bad_frame_after_its_message() {
+    let second = encode_message_frame(b"again", DEFAULT_MAX_FRAME_SIZE).expect("message");
+    let malformed = vec![
+        u8::try_from(frame_type::PRIORITY_UPDATE).expect("one byte"),
+        1,
+        0xff,
+    ];
+    for rest in [second, malformed] {
+        let entered = Arc::new(Notify::new());
+        let mut harness = serve(
+            hanging_server(RpcKind::ServerStreaming, &entered),
+            Observed::default(),
+            Setup {
+                rest,
+                ..Setup::new(RpcKind::ServerStreaming)
+            },
+        )
+        .await;
+        entered.notified().await;
+        harness.release.notify_one();
+        ends(&mut harness).await;
+        assert_eq!(harness.wire().status_codes(), [Code::InvalidArgument]);
+    }
+}
+
+/// The updates among the messages of a streaming request reach the handler's context, and the
+/// handler receives only the messages. The request is read ahead of the handler, so the context
+/// may report an update before the handler reads the messages before it.
+#[tokio::test]
+async fn priority_updates_among_request_messages_are_taken_in() {
+    let first = Priority::new(0, false);
+    let second = Priority::new(6, true);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let mut server = Server::new();
+    server.route_streaming_with_context(
+        PATH,
+        RpcKind::BidirectionalStreaming,
+        move |context, _body, mut requests| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                use futures_util::StreamExt as _;
+                for _ in 0..2 {
+                    let message = requests.next().await.expect("a request")?;
+                    recorded.lock().expect("seen lock").push(message);
+                }
+                client_priority(&context, second).await;
+                let replies: crate::BoxStream<Vec<u8>> = Box::pin(futures_util::stream::empty());
+                Ok(replies)
+            }
+        },
+    );
+    let rest = [
+        priority_update(first),
+        encode_message_frame(b"a", DEFAULT_MAX_FRAME_SIZE).expect("message"),
+        priority_update(second),
+        encode_message_frame(b"b", DEFAULT_MAX_FRAME_SIZE).expect("message"),
+    ]
+    .concat();
+    let mut harness = serve(
+        server,
+        Observed::default(),
+        Setup {
+            rest,
+            ..Setup::new(RpcKind::BidirectionalStreaming)
+        },
+    )
+    .await;
+    harness.release.notify_one();
+    ends(&mut harness).await;
+    assert_eq!(harness.wire().status_codes(), [Code::Ok]);
+    assert_eq!(
+        *seen.lock().expect("seen lock"),
+        [Bytes::from_static(b"a"), Bytes::from_static(b"b")]
     );
 }

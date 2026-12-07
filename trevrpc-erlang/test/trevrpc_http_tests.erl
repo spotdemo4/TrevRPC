@@ -15,6 +15,7 @@
 -define(TRANSPORT, <<"/test.Echo/Transport">>).
 -define(STATS, <<"/test.Echo/Stats">>).
 -define(PRIORITY, <<"/test.Echo/Priority">>).
+-define(WATCH, <<"/test.Echo/Watch">>).
 -define(MAX_FRAME, 1 bsl 22).
 -define(MEDIA_TYPE, <<"application/trevrpc">>).
 
@@ -75,6 +76,8 @@ http_test_() ->
                 {"the call knows its transport", fun transport_test/1},
                 {"the call reads its connection's stats", fun stats_test/1},
                 {"the response stream takes the call's priority", fun priority_test/1},
+                {"a server stream runs before FIN and takes priority updates",
+                    fun priority_update_test/1},
                 {"connection metadata is not kept", fun connection_metadata_test/1},
                 {"a bidirectional call", fun bidi_test/1},
                 {"other paths get 404", fun not_found_test/1},
@@ -194,6 +197,31 @@ routes() ->
                 {ok, term_to_binary(trevrpc_test_priority:call_priority(Call))}
             end
         },
+        %% Answers with the client's priority and its stream's, then again
+        %% once the client's priority changed.
+        ?WATCH => #{
+            kind => server_streaming,
+            handler => fun(_Request, Call) ->
+                Report = fun() ->
+                    Priority = trevrpc_call:request_priority(Call),
+                    Stream = trevrpc_test_priority:call_priority(Call),
+                    ok = trevrpc_call:send(Call, term_to_binary({Priority, Stream})),
+                    Priority
+                end,
+                Wait = fun Wait(Seen) ->
+                    case trevrpc_call:request_priority(Call) of
+                        Seen ->
+                            timer:sleep(1),
+                            Wait(Seen);
+                        _ ->
+                            ok
+                    end
+                end,
+                Wait(Report()),
+                _ = Report(),
+                ok
+            end
+        },
         %% Reports its start, then reads nothing.
         ?SINK => #{
             kind => client_streaming,
@@ -307,6 +335,40 @@ priority_test(#{version := Version} = Env) ->
             ?assertEqual(none, Asked),
             ?assertEqual(none, Defaulted)
     end,
+    close(Client).
+
+%% A server-streaming call runs with its client's FIN held back, and takes
+%% the PRIORITY_UPDATE that follows: over HTTP/3 its stream does too, while
+%% HTTP/2 has no stream priorities.
+priority_update_test(#{version := Version} = Env) ->
+    Client = connect(Env),
+    {ok, Id} = open(Client, post(?MEDIA_TYPE), false),
+    Request = trevrpc_wire:encode_request(#{
+        method => ?WATCH, kind => server_streaming, priority => #{urgency => 6}
+    }),
+    ok = send_data(
+        Client,
+        Id,
+        [trevrpc_frame:encode(request, Request), trevrpc_frame:encode(message, <<>>)],
+        false
+    ),
+    {200, _, <<>>, false} = response_head(Client, Id),
+    Stream = fun(Priority) ->
+        case Version of
+            h3 -> Priority;
+            h2 -> none
+        end
+    end,
+    [{message, First}] = read_frames(Client, Id, 1),
+    ?assertEqual(
+        {#{urgency => 6, incremental => false}, Stream({6, false})}, binary_to_term(First)
+    ),
+    Update = trevrpc_frame:encode_priority_update(#{urgency => 1, incremental => true}),
+    ok = send_data(Client, Id, Update, false),
+    {Body, true} = body(Client, Id, <<>>),
+    [{message, Second} | _] = Rest = frames(Body),
+    ?assertEqual({#{urgency => 1, incremental => true}, Stream({1, true})}, binary_to_term(Second)),
+    ?assertMatch(#{code := ok}, status(Rest)),
     close(Client).
 
 stats_test(#{version := Version} = Env) ->

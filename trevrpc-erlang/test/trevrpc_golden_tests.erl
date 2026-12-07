@@ -47,6 +47,9 @@ logical() ->
             }},
         <<"request.priority_urgent">> =>
             {request, #{method => ?METHOD, priority => #{urgency => 0, incremental => false}}},
+        <<"priority_update.background">> =>
+            {priority_update, #{urgency => 6, incremental => true}},
+        <<"priority_update.urgent">> => {priority_update, #{urgency => 0, incremental => false}},
         <<"headers.metadata">> => {headers, #{metadata => #{<<"x-a">> => <<"1">>}}},
         <<"headers.empty">> => {headers, #{}},
         <<"answer.connection_metadata">> => {answer, #{connection_metadata => 1}},
@@ -154,7 +157,7 @@ logical_complete_test() ->
         Name
      || Name <- maps:keys(Payloads),
         lists:member(hd(string:split(Name, <<".">>)), [
-            <<"request">>, <<"headers">>, <<"answer">>, <<"status">>
+            <<"request">>, <<"headers">>, <<"answer">>, <<"status">>, <<"priority_update">>
         ])
     ],
     ?assertEqual(lists:sort(Control), lists:sort(maps:keys(logical()))).
@@ -162,12 +165,26 @@ logical_complete_test() ->
 encode(request, Value) -> trevrpc_wire:encode_request(Value);
 encode(headers, Value) -> trevrpc_wire:encode_headers(Value);
 encode(answer, Value) -> trevrpc_wire:encode_answer(Value);
-encode(status, Value) -> trevrpc_wire:encode_status(Value).
+encode(status, Value) -> trevrpc_wire:encode_status(Value);
+encode(priority_update, Value) -> trevrpc_wire:encode_priority(Value).
 
 decode(request, Bin) -> trevrpc_wire:decode_request(Bin);
 decode(headers, Bin) -> trevrpc_wire:decode_headers(Bin);
 decode(answer, Bin) -> trevrpc_wire:decode_answer(Bin);
-decode(status, Bin) -> trevrpc_wire:decode_status(Bin).
+decode(status, Bin) -> trevrpc_wire:decode_status(Bin);
+decode(priority_update, Bin) -> trevrpc_frame:decode_priority_update(Bin).
+
+%% PRIORITY_UPDATE frames, as the frame encoder writes them from a priority.
+priority_update_frames_test_() ->
+    Frames = with_suffix(all_vectors(), <<"frame">>),
+    [
+        {Name,
+            ?_assertEqual(
+                hex(maps:get(Name, Frames)),
+                iolist_to_binary(trevrpc_frame:encode_priority_update(Value))
+            )}
+     || Name := {priority_update, Value} <- logical()
+    ].
 
 %% A logical value with every field a decoder fills in.
 full(request, Value) ->
@@ -192,6 +209,8 @@ full(request, Value) ->
                 Set -> maps:merge(#{id => 0, metadata => #{}}, Set)
             end
     };
+full(priority_update, Value) ->
+    Value;
 full(headers, Value) ->
     maps:merge(#{metadata => #{}}, Value);
 full(answer, Value) ->
@@ -230,6 +249,7 @@ frame_type(<<"zstd_message">>) -> {known, zstd_message};
 frame_type(<<"zstd_stream_message">>) -> {known, zstd_stream_message};
 frame_type(<<"datagram_count">>) -> {known, datagram_count};
 frame_type(<<"stream_count">>) -> {known, stream_count};
+frame_type(<<"priority_update">>) -> {known, priority_update};
 frame_type(<<"grease">>) -> grease.
 
 %% Entries with both .payload and .frame: the frame a sender writes, and the

@@ -314,6 +314,7 @@ e2e(Transport) ->
                 {"datagram counts on response streams", fun datagram_count_response_test/1},
                 {"stream counts on request streams", fun stream_count_request_test/1},
                 {"stream counts on response streams", fun stream_count_response_test/1},
+                {"priority updates on response streams", fun priority_update_response_test/1},
                 {"optimistic stream compression is refused", fun optimistic_test/1},
                 {"compression without a dictionary", fun plain_test/1},
                 {"many concurrent calls", fun concurrent_test/1},
@@ -1084,6 +1085,36 @@ stream_count_response_test(#{channel := Channel}) ->
     ?assertEqual(
         [Internal(<<"response stream ended before final status">>)],
         PlayFin([Headers, Count], true)
+    ).
+
+%% PRIORITY_UPDATE belongs on request streams only: on a response stream it
+%% is a misplaced known frame, which fails the call, wherever it comes.
+priority_update_response_test(#{channel := Channel}) ->
+    Message = trevrpc_frame:encode(message, <<"a">>),
+    Headers = trevrpc_frame:encode(headers, trevrpc_wire:encode_headers(#{metadata => #{}})),
+    Status = trevrpc_frame:encode(status, trevrpc_wire:encode_status(#{code => ok})),
+    Update = trevrpc_frame:encode_priority_update(#{urgency => 1, incremental => false}),
+    Play = fun(Frames) ->
+        {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 5000}),
+        self() ! {trevrpc_stream, call_ref(Call), {data, iolist_to_binary(Frames), false}},
+        read_to_end(Call)
+    end,
+    Internal =
+        {error, #{
+            code => internal, message => <<"unexpected PRIORITY_UPDATE on the response stream">>
+        }},
+    ?assertEqual([Internal], Play([Update, Headers, Message, Status])),
+    ?assertEqual([Internal], Play([Headers, Update, Message, Status])),
+    ?assertEqual([{ok, <<"a">>}, Internal], Play([Headers, Message, Update, Status])),
+    ?assertEqual(
+        [
+            {error, #{
+                code => internal,
+                message =>
+                    <<"unexpected PRIORITY_UPDATE after STREAM_COUNT on the response stream">>
+            }}
+        ],
+        Play([Headers, trevrpc_frame:encode_stream_count(0), Update, Status])
     ).
 
 %% Everything a call's recv returns, up to its end.

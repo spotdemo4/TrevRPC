@@ -10,9 +10,9 @@ and skips frames of unknown type (grease included) without buffering
 them.
 
 A reader can also bound the cumulative bytes a stream may carry, as
-servers bound request streams: skipped frames always count (headers
-included), and MESSAGE payloads count once `charge_messages/2` turns
-them on. Like the frame size limit, this is checked from a frame's header,
+servers bound request streams: skipped frames and PRIORITY_UPDATE frames
+always count (headers included), and MESSAGE payloads count once
+`charge_messages/2` turns them on. Like the frame size limit, this is checked from a frame's header,
 before its payload is read. Compressed messages count at their
 decompressed size, which the reader does not know, so whoever decompresses
 them charges it with `charge/2`.
@@ -32,6 +32,8 @@ Other frames carry none. An untimed reader does none of this.
     decode_datagram_count/1,
     encode_stream_count/1,
     decode_stream_count/1,
+    encode_priority_update/1,
+    decode_priority_update/1,
     type_code/1,
     type_name/1,
     name/1,
@@ -62,7 +64,8 @@ Other frames carry none. An untimed reader does none of this.
     | zstd_stream_message
     | answer
     | datagram_count
-    | stream_count.
+    | stream_count
+    | priority_update.
 
 %% A message frame of a timed reader has the time it arrived.
 -type frame() :: {type(), binary()} | {type(), binary(), trevrpc_arrival:arrival()}.
@@ -156,6 +159,23 @@ valid encoding.
 decode_stream_count(Payload) ->
     decode_count(Payload).
 
+-doc """
+Encodes a PRIORITY_UPDATE frame: a call's new priority, as an
+`RpcPriority`.
+""".
+-spec encode_priority_update(trevrpc_priority:priority()) -> iodata().
+encode_priority_update(Priority) ->
+    encode(priority_update, trevrpc_wire:encode_priority(Priority)).
+
+-doc """
+The priority a PRIORITY_UPDATE payload holds, read as
+`RpcRequest.priority` is (see `trevrpc_wire:decode_priority/1`), or
+`error` when it does not decode.
+""".
+-spec decode_priority_update(binary()) -> {ok, trevrpc_priority:priority()} | error.
+decode_priority_update(Payload) ->
+    trevrpc_wire:decode_priority(Payload).
+
 decode_count(Payload) ->
     case qmux_varint:decode(Payload) of
         {Count, <<>>} -> {ok, Count};
@@ -163,7 +183,7 @@ decode_count(Payload) ->
     end.
 
 -doc "The type code of a known frame type.".
--spec type_code(type()) -> 0..8.
+-spec type_code(type()) -> 0..9.
 type_code(message) -> 0;
 type_code(request) -> 1;
 type_code(headers) -> 2;
@@ -172,7 +192,8 @@ type_code(zstd_message) -> 4;
 type_code(zstd_stream_message) -> 5;
 type_code(answer) -> 6;
 type_code(datagram_count) -> 7;
-type_code(stream_count) -> 8.
+type_code(stream_count) -> 8;
+type_code(priority_update) -> 9.
 
 -doc """
 The frame type of a type code, or `unknown` for a code the protocol
@@ -188,6 +209,7 @@ type_name(5) -> zstd_stream_message;
 type_name(6) -> answer;
 type_name(7) -> datagram_count;
 type_name(8) -> stream_count;
+type_name(9) -> priority_update;
 type_name(Code) when is_integer(Code), Code >= 0 -> unknown.
 
 -doc """
@@ -374,8 +396,11 @@ parse(Bin, #reader{max = Max} = Reader0, Acc) ->
     end.
 
 %% What a frame counts towards the cumulative limit: all of a skipped frame,
-%% header included, and the payload of a MESSAGE while messages count.
+%% header included, and so all of a PRIORITY_UPDATE, which cannot keep a
+%% request stream busy for free either, and the payload of a MESSAGE while
+%% messages count.
 frame_cost(unknown, Length, HeaderLength, _Reader) -> HeaderLength + Length;
+frame_cost(priority_update, Length, HeaderLength, _Reader) -> HeaderLength + Length;
 frame_cost(message, Length, _HeaderLength, #reader{charge_messages = true}) -> Length;
 frame_cost(_Type, _Length, _HeaderLength, _Reader) -> 0.
 

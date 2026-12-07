@@ -100,6 +100,8 @@ class WireCodecTest {
                 "datagram_count.large" to datagramCountEntry(300),
                 "stream_count.one" to streamCountEntry(1),
                 "stream_count.large" to streamCountEntry(300),
+                "priority_update.background" to priorityUpdateEntry(Priority(6, incremental = true)),
+                "priority_update.urgent" to priorityUpdateEntry(Priority(0)),
                 "message.hi" to messageEntry("hi".encodeToByteArray()),
                 "message.empty" to messageEntry(byteArrayOf()),
             )
@@ -227,6 +229,11 @@ class WireCodecTest {
         val unexpected =
             assertThrows(TrevRpcException::class.java) { WireCodec.decodeResponseFrame(Frame(FrameType.REQUEST, byteArrayOf())) }
         assertEquals(Code.INTERNAL, unexpected.status.code)
+        val priorityUpdate =
+            assertThrows(TrevRpcException::class.java) {
+                WireCodec.decodeResponseFrame(Frame(FrameType.PRIORITY_UPDATE, WireCodec.encode(Priority(0))))
+            }
+        assertEquals(Code.INTERNAL, priorityUpdate.status.code)
     }
 
     @Test
@@ -373,6 +380,8 @@ class WireCodecTest {
     private fun datagramCountEntry(value: Long) = Entry(FrameType.DATAGRAM_COUNT, value, QuicVarint::encode, WireCodec::decodeDatagramCount)
 
     private fun streamCountEntry(value: Long) = Entry(FrameType.STREAM_COUNT, value, QuicVarint::encode, WireCodec::decodeStreamCount)
+
+    private fun priorityUpdateEntry(value: Priority) = Entry(FrameType.PRIORITY_UPDATE, value, WireCodec::encode, WireCodec::decodePriority)
 
     // Message payloads are the application bytes themselves, so the codec is the identity.
     private fun messageEntry(value: ByteArray) = Entry(FrameType.MESSAGE, value.toList(), { it.toByteArray() }, { it.toList() })

@@ -136,9 +136,11 @@ func TestServerRejectsKnownFramesOutOfPlace(t *testing.T) {
 		called.Add(1)
 		return rawMessage(nil), nil
 	})
-	server.routeStreaming("/example.Greeter/Download", RPCKindServerStreaming, func(context.Context, []byte, byteStream) (encodedStream, error) {
+	// A server-streaming call runs at its message, so its handler waits for
+	// what follows the message to end the call.
+	server.routeStreaming("/example.Greeter/Download", RPCKindServerStreaming, func(ctx context.Context, _ []byte, _ byteStream) (encodedStream, error) {
 		called.Add(1)
-		return rawResponse()
+		return contextBoundStream{ctx}, nil
 	})
 	unary := testRequestBytes(t, requestFor("Probe", RPCKindUnary))
 	download := testRequestBytes(t, requestFor("Download", RPCKindServerStreaming))
@@ -168,8 +170,8 @@ func TestServerRejectsKnownFramesOutOfPlace(t *testing.T) {
 		{name: "unary with status in place of the message", input: concat(unary, status)},
 		{name: "unary with status after the message", input: concat(unary, one, status)},
 		{name: "server streaming without message", input: download},
-		{name: "server streaming with two messages", input: concat(download, one, two)},
-		{name: "server streaming with status after the message", input: concat(download, one, status)},
+		{name: "server streaming with two messages", input: concat(download, one, two), handler: true},
+		{name: "server streaming with status after the message", input: concat(download, one, status), handler: true},
 		{name: "client streaming with headers", input: concat(concatRequest, headers), handler: true},
 		{name: "client streaming with a second REQUEST", input: concat(concatRequest, concatRequest), handler: true},
 		{name: "bidirectional with headers", input: concat(chatRequest, headers), handler: true},

@@ -6,7 +6,7 @@
 use bytes::{BufMut, Bytes};
 use prost::Message;
 
-use crate::{Error, MessageTiming, Metadata, Result, Status, varint};
+use crate::{Error, MessageTiming, Metadata, Priority, Result, RpcPriority, Status, varint};
 
 /// The default maximum frame payload size, 4 MiB.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
@@ -40,12 +40,15 @@ pub mod frame_type {
     /// one QUIC variable-length integer: right before the end of the direction, after any
     /// `DATAGRAM_COUNT`, on calls whose sender ended any. See [`crate::Delivery::Droppable`].
     pub const STREAM_COUNT: u64 = 8;
+    /// A new priority for the call, as an `RpcPriority`, which a client sends on its request
+    /// stream while the call runs. See [`crate::Priority`].
+    pub const PRIORITY_UPDATE: u64 = 9;
 }
 
 /// Returns whether `frame_type` is defined by wire version 1.
 #[must_use]
 pub const fn is_known_frame_type(frame_type: u64) -> bool {
-    frame_type <= frame_type::STREAM_COUNT
+    frame_type <= frame_type::PRIORITY_UPDATE
 }
 
 /// A frame of a response stream, the currency between the transports and the call layer.
@@ -120,6 +123,22 @@ pub fn put_datagram_count_frame(out: &mut impl BufMut, count: u64) -> Result<()>
 /// direction, with a minimal variable-length integer.
 pub fn put_stream_count_frame(out: &mut impl BufMut, count: u64) -> Result<()> {
     put_count_frame(out, frame_type::STREAM_COUNT, count)
+}
+
+/// Appends a `PRIORITY_UPDATE` frame that changes the call's priority to `priority`.
+pub fn put_priority_update_frame(out: &mut impl BufMut, priority: Priority) -> Result<()> {
+    put_protobuf_frame(
+        out,
+        frame_type::PRIORITY_UPDATE,
+        &RpcPriority::from(priority),
+        usize::MAX,
+    )
+}
+
+/// Decodes the payload of a `PRIORITY_UPDATE` frame, with the rules of a received
+/// [`RpcPriority`]. Fails as `INVALID_ARGUMENT` when the payload is not one.
+pub fn decode_priority_update(payload: &[u8]) -> Result<Priority> {
+    decode_payload::<RpcPriority>(payload).map(Priority::from)
 }
 
 /// Appends a frame whose payload is `count` as one minimal variable-length integer.
@@ -259,10 +278,10 @@ mod tests {
 
     #[test]
     fn known_frame_types_are_exactly_the_defined_ones() {
-        for known in 0..=8 {
+        for known in 0..=9 {
             assert!(is_known_frame_type(known));
         }
-        for unknown in [9, 0x21, 0x40, 0x5f, u64::MAX] {
+        for unknown in [10, 0x21, 0x40, 0x5f, u64::MAX] {
             assert!(!is_known_frame_type(unknown));
         }
         // The grease types 0x1f * N + 0x21 are all unknown.

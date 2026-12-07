@@ -282,15 +282,30 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 			}
 		}
 	}
-	requestCtx, cancelRequest := requestLifetimeContext(ctx, request)
+	// A server-streaming call runs while its request stream is still open, so
+	// a protocol error or reset on what is left of it fails the call through
+	// the cause of its context.
+	callCtx := ctx
+	var failCall context.CancelCauseFunc
+	if request.rpcKind() == RPCKindServerStreaming {
+		callCtx, failCall = context.WithCancelCause(ctx)
+		defer failCall(nil)
+	}
+	requestCtx, cancelRequest := requestLifetimeContext(callCtx, request)
 	defer cancelRequest()
+	// The client's PRIORITY_UPDATE frames change the response's priority as
+	// they are read, wherever that is.
+	reader.priorityUpdate = requestCtx.Value(handlerContextKey{}).(*callState).updatePriority
 	boundResponseWrites(ctx, requestCtx, stream)
 	// The rest of a call that ends after its message is read in any case.
 	reader.readAhead = requestEndsAfterMessage(request.rpcKind())
 
 	var body []byte
 	if requestEndsAfterMessage(request.rpcKind()) {
-		body, err = readRequestMessage(requestCtx, options, startedAt, stream, reader)
+		// A unary call is dispatched once its request stream ended, a
+		// server-streaming one at its message.
+		untilEnd := request.rpcKind() == RPCKindUnary
+		body, err = readRequestMessage(requestCtx, options, startedAt, stream, reader, untilEnd)
 		if err != nil {
 			status := runtime.failRequest(requestCtx, startedAt, request, 0, err)
 			writeStatusAndAbort(stream, status, options.MaxFrameSize, slot)
@@ -311,6 +326,8 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	// upload is the request stream of a call that the client keeps uploading
 	// to after the request; nil for calls whose request is a single message.
 	var upload *rpcRequestStream
+	// tail reads the rest of a server-streaming request while the call runs.
+	var tail *requestTail
 	if request.rpcKind() == RPCKindUnary {
 		response = runtime.handleRequest(requestCtx, request, body, lease)
 		// The handler is done. Free the lease before the response goes out,
@@ -320,6 +337,11 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	} else {
 		reader.chargeMessages = true
 		reader.readAhead = true
+		if failCall != nil {
+			// The reader is the tail's alone from here.
+			tail = readRequestTail(requestCtx, reader, failCall)
+			defer tail.stop(stream)
+		}
 		requests := &rpcRequestStream{ctx: requestCtx, reader: reader}
 		if request.flow != nil && request.flow.sink != nil {
 			requests.merge = newRequestMerge(requestCtx, request.flow)
@@ -347,7 +369,7 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 		if err != nil {
 			discardMessageStream(response)
 			slot.release()
-			abortRPCStream(stream)
+			tail.abort(stream)
 			return
 		}
 		if done {
@@ -362,7 +384,78 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	if upload != nil && !upload.finished() {
 		cancelStreamRead(stream)
 	}
+	tail.stop(stream)
 	_ = stream.Close()
+}
+
+// requestTail reads what is left of a server-streaming request once the call
+// is dispatched at its message: the client's PRIORITY_UPDATE frames, which the
+// reader applies, until the client ends the request side when the response
+// ended. A second message, a malformed frame or a reset fails the call.
+type requestTail struct {
+	done chan struct{}
+	// ended says the client ended the request side, so nothing is left to stop.
+	ended atomic.Bool
+	// stopping says the call is over, so a failed read is the call's own stop.
+	stopping atomic.Bool
+	once     sync.Once
+}
+
+// readRequestTail starts reading the rest of a server-streaming request. A
+// request whose end the reader already holds, as when the client sent FIN with
+// the message, needs no reading.
+func readRequestTail(ctx context.Context, reader *frameReader, fail context.CancelCauseFunc) *requestTail {
+	tail := &requestTail{done: make(chan struct{})}
+	if reader.atEnd() {
+		tail.ended.Store(true)
+		close(tail.done)
+		return tail
+	}
+	go func() {
+		defer close(tail.done)
+		next, err := reader.next()
+		switch {
+		case errors.Is(err, io.EOF):
+			tail.ended.Store(true)
+		case tail.stopping.Load() || ctx.Err() != nil:
+		case err != nil:
+			fail(requestReadStatus(ctx, err))
+		default:
+			fail(InvalidArgument(fmt.Sprintf("request stream carried %s after the request message", next.typ)))
+		}
+	}()
+	return tail
+}
+
+// abort aborts stream after a failed write of the response, which also stops
+// the read of a tail, and waits for that read to return. It works on a nil
+// tail too.
+func (t *requestTail) abort(stream rpcStream) {
+	if t == nil {
+		abortRPCStream(stream)
+		return
+	}
+	t.once.Do(func() {
+		t.stopping.Store(true)
+		abortRPCStream(stream)
+		<-t.done
+	})
+}
+
+// stop ends the read once the call is over, stopping the request side if the
+// client has not ended it, and waits for the read to return, so nothing
+// applies an update to the call after it. It does nothing on a nil tail.
+func (t *requestTail) stop(stream rpcStream) {
+	if t == nil {
+		return
+	}
+	t.once.Do(func() {
+		t.stopping.Store(true)
+		if !t.ended.Load() {
+			cancelStreamRead(stream)
+		}
+		<-t.done
+	})
 }
 
 func requestFrameStatus(err error) *Status {
@@ -472,12 +565,13 @@ func readDeadline(ctx context.Context, startedAt time.Time, timeout time.Duratio
 }
 
 // readRequestMessage reads the single MESSAGE of a unary or server-streaming
-// request and then waits for the end of the request stream. Frames of unknown
-// type are skipped; a missing message, a second one, or any other known frame
-// is InvalidArgument. The caller cancels the read when its own context, which
+// request and, with untilEnd, then waits for the end of the request stream.
+// Frames of unknown type are skipped, and the reader applies PRIORITY_UPDATE
+// frames; a missing message, a second one, or any other known frame is
+// InvalidArgument. The caller cancels the read when its own context, which
 // ctx derives from, is; ctx adds the call's deadline, which a read deadline
 // enforces where the stream has one and a watcher on ctx otherwise.
-func readRequestMessage(ctx context.Context, options ServerOptions, startedAt time.Time, stream rpcStream, reader *frameReader) ([]byte, error) {
+func readRequestMessage(ctx context.Context, options ServerOptions, startedAt time.Time, stream rpcStream, reader *frameReader, untilEnd bool) ([]byte, error) {
 	_, watch := ctx.Deadline()
 	if deadline, ok := readDeadline(ctx, startedAt, options.InitialRequestTimeout); ok {
 		if deadlineStream, ok := stream.(readDeadlineStream); ok && deadlineStream.SetReadDeadline(deadline) == nil {
@@ -490,7 +584,7 @@ func readRequestMessage(ctx context.Context, options ServerOptions, startedAt ti
 		defer stopCancelRead()
 	}
 
-	body, err := readSingleMessage(reader)
+	body, err := readSingleMessage(reader, untilEnd)
 	if err != nil {
 		if _, ok := errors.AsType[*Status](err); !ok && ctx.Err() == nil && errors.Is(err, os.ErrDeadlineExceeded) {
 			return nil, DeadlineExceeded("initial request completion timeout")
@@ -500,7 +594,7 @@ func readRequestMessage(ctx context.Context, options ServerOptions, startedAt ti
 	return body, nil
 }
 
-func readSingleMessage(reader *frameReader) ([]byte, error) {
+func readSingleMessage(reader *frameReader, untilEnd bool) ([]byte, error) {
 	message, err := reader.next()
 	if errors.Is(err, io.EOF) {
 		return nil, InvalidArgument("request stream ended before the request message")
@@ -510,6 +604,9 @@ func readSingleMessage(reader *frameReader) ([]byte, error) {
 	}
 	if message.typ != frameTypeMessage {
 		return nil, InvalidArgument(fmt.Sprintf("request stream carried %s where the request message belongs", message.typ))
+	}
+	if !untilEnd {
+		return message.payload, nil
 	}
 
 	extra, err := reader.next()

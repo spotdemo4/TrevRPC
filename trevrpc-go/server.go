@@ -1520,7 +1520,10 @@ func (r *serverRuntime) handleStreamingRequest(ctx context.Context, request *wir
 	}
 	request.streams = streams
 	setCallStreams(ctx, streams)
-	if stream, ok := requests.(*rpcRequestStream); ok {
+	// A server-streaming call's reader belongs to the goroutine that reads
+	// the rest of its request (see requestTail), and its single message is
+	// never stream-compressed.
+	if stream, ok := requests.(*rpcRequestStream); ok && request.rpcKind().streamsRequests() {
 		stream.reader.stream = streams.requestInflater()
 	}
 

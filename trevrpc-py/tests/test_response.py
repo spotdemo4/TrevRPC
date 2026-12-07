@@ -1,5 +1,6 @@
 """The response stream's grammar, which a client enforces on the frames of a call's response:
-`[ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT] [STREAM_COUNT] STATUS`."""
+`[ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT] [STREAM_COUNT] STATUS`, in which PRIORITY_UPDATE
+has no place."""
 
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ MESSAGE = (FrameType.MESSAGE, b"")
 STATUS = (FrameType.STATUS, b"")
 DATAGRAM_COUNT = (FrameType.DATAGRAM_COUNT, encode_varint(2))
 STREAM_COUNT = (FrameType.STREAM_COUNT, encode_varint(1))
+PRIORITY_UPDATE = (FrameType.PRIORITY_UPDATE, bytes.fromhex("0800"))
 
 
 def response() -> _Response:
@@ -97,6 +99,18 @@ class ResponseGrammarTest(unittest.TestCase):
             with self.subTest(frame_type=frame[0]):
                 self.assert_protocol_error(HEADERS, DATAGRAM_COUNT, frame)
                 self.assert_protocol_error(DATAGRAM_COUNT, frame)
+
+    def test_refuses_a_priority_update_anywhere(self) -> None:
+        for before in (
+            (),
+            (ANSWER,),
+            (HEADERS,),
+            (HEADERS, MESSAGE),
+            (DATAGRAM_COUNT,),
+            (STREAM_COUNT,),
+        ):
+            with self.subTest(before=[frame_type for frame_type, _ in before]):
+                self.assert_protocol_error(*before, PRIORITY_UPDATE, STATUS)
 
 
 if __name__ == "__main__":

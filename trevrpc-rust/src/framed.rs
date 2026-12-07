@@ -20,8 +20,8 @@ use crate::message_flow::{Accepted, StreamSender};
 use crate::message_timing::ReadTimes;
 use crate::response_state::require_end;
 use crate::{
-    BoxStream, Error, MessageTiming, Result, RpcAnswer, RpcHeaders, RpcRequest, RpcStatus, Status,
-    varint,
+    BoxStream, Error, MessageTiming, Priority, Result, RpcAnswer, RpcHeaders, RpcRequest,
+    RpcStatus, Status, varint,
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, StreamExt};
@@ -796,6 +796,9 @@ pub fn decode_response_frame(
             .map_err(|rejected| rejected.into_error(Status::internal)),
         frame_type::HEADERS => decode_payload::<RpcHeaders>(&payload)
             .map(|headers| ResponseFrame::Headers(headers.metadata)),
+        frame_type::PRIORITY_UPDATE => Err(Error::from(Status::internal(
+            "response stream contained a PRIORITY_UPDATE frame",
+        ))),
         frame_type::STATUS => {
             let status = decode_payload::<RpcStatus>(&payload)?;
             // Only a STATUS before any ANSWER of an optimistic call can refuse it.
@@ -829,9 +832,13 @@ pub async fn read_response_frame<R: FrameRead>(
         let Some(header) = next_known_header(recv, max_frame_size, &mut |_| Ok(())).await? else {
             return Ok(None);
         };
-        // A frame that is rejected whatever its payload is not read: a REQUEST, and a
-        // DATAGRAM_COUNT or STREAM_COUNT too long to be an integer.
-        let payload = if header.frame_type == frame_type::REQUEST || bad_count_len(&header) {
+        // A frame that is rejected whatever its payload is not read: a REQUEST, a
+        // PRIORITY_UPDATE, and a DATAGRAM_COUNT or STREAM_COUNT too long to be an integer.
+        let payload = if matches!(
+            header.frame_type,
+            frame_type::REQUEST | frame_type::PRIORITY_UPDATE
+        ) || bad_count_len(&header)
+        {
             Bytes::new()
         } else {
             read_payload(recv, header.payload_len).await?
@@ -928,24 +935,33 @@ pub enum RequestFrame {
 /// Reads the next request message after REQUEST on a request stream, skipping unknown frames, or
 /// the clean end of the stream.
 ///
-/// A `DATAGRAM_COUNT` and a `STREAM_COUNT`, in that order, must be followed by the end of the
-/// stream, and their counts are reported with it.
+/// Each `PRIORITY_UPDATE` on the way is handed to `on_priority`, and charged to `on_skipped` like
+/// an unknown frame. A `DATAGRAM_COUNT` and a `STREAM_COUNT`, in that order, must be followed by
+/// the end of the stream, and their counts are reported with it.
 /// Any other known frame is a protocol error, rejected before its payload is read. A
 /// `ZSTD_MESSAGE` is decompressed with the dictionaries `accept` holds, and a
 /// `ZSTD_STREAM_MESSAGE` with `stream`, the direction's state when the server enabled it.
-pub async fn read_request_frame<R, F>(
+pub async fn read_request_frame<R, F, P>(
     recv: &mut R,
     max_frame_size: usize,
     accept: &Accept,
     stream: Option<&mut Inflater>,
     mut on_skipped: F,
+    mut on_priority: P,
 ) -> Result<RequestFrame>
 where
     R: FrameRead,
     F: FnMut(usize) -> Result<()> + Send,
+    P: FnMut(Priority) + Send,
 {
-    let Some(header) = next_known_header(recv, max_frame_size, &mut on_skipped).await? else {
-        return Ok(RequestFrame::End(Counts::default()));
+    let header = loop {
+        let Some(header) = next_known_header(recv, max_frame_size, &mut on_skipped).await? else {
+            return Ok(RequestFrame::End(Counts::default()));
+        };
+        if header.frame_type != frame_type::PRIORITY_UPDATE {
+            break header;
+        }
+        read_priority_update(recv, &header, &mut on_skipped, &mut on_priority).await?;
     };
     match header.frame_type {
         frame_type::MESSAGE => read_payload(recv, header.payload_len)
@@ -981,36 +997,65 @@ where
     }
 }
 
-/// Reads to the end of a request stream, skipping unknown frames.
+/// Reads to the end of a request stream, skipping unknown frames and handing each
+/// `PRIORITY_UPDATE` to `on_priority`, which is charged to `on_skipped` like an unknown frame.
 ///
-/// A known frame is a protocol error described by `unexpected`; it is rejected before its payload
-/// is read. A `DATAGRAM_COUNT` and a `STREAM_COUNT` are no error, as long as the stream ends after
-/// them, in that order. They are ignored: a request stream that has one message has no datagrams
-/// or message streams to wait for.
-pub async fn read_request_end<R, F>(
+/// Any other known frame is a protocol error described by `unexpected`; it is rejected before its
+/// payload is read. A `DATAGRAM_COUNT` and a `STREAM_COUNT` are no error, as long as the stream
+/// ends after them, in that order. They are ignored: a request stream that has one message has no
+/// datagrams or message streams to wait for.
+pub async fn read_request_end<R, F, P>(
     recv: &mut R,
     max_frame_size: usize,
     mut on_skipped: F,
+    mut on_priority: P,
     unexpected: &'static str,
 ) -> Result<()>
 where
     R: FrameRead,
     F: FnMut(usize) -> Result<()> + Send,
+    P: FnMut(Priority) + Send,
 {
-    match next_known_header(recv, max_frame_size, &mut on_skipped).await? {
-        Some(header)
-            if matches!(
-                header.frame_type,
-                frame_type::DATAGRAM_COUNT | frame_type::STREAM_COUNT
-            ) =>
-        {
-            read_request_counts_and_end(recv, header, max_frame_size, &mut on_skipped)
-                .await
-                .map(|_| ())
+    loop {
+        match next_known_header(recv, max_frame_size, &mut on_skipped).await? {
+            Some(header) if header.frame_type == frame_type::PRIORITY_UPDATE => {
+                read_priority_update(recv, &header, &mut on_skipped, &mut on_priority).await?;
+            }
+            Some(header)
+                if matches!(
+                    header.frame_type,
+                    frame_type::DATAGRAM_COUNT | frame_type::STREAM_COUNT
+                ) =>
+            {
+                return read_request_counts_and_end(recv, header, max_frame_size, &mut on_skipped)
+                    .await
+                    .map(|_| ());
+            }
+            Some(_) => return Err(invalid_argument(unexpected)),
+            None => return Ok(()),
         }
-        Some(_) => Err(invalid_argument(unexpected)),
-        None => Ok(()),
     }
+}
+
+/// Reads the `PRIORITY_UPDATE` frame `header` and hands its priority to `on_priority`. The frame
+/// is charged to `on_skipped`, so updates cannot keep a request stream busy for free.
+async fn read_priority_update<R, F, P>(
+    recv: &mut R,
+    header: &FrameHeader,
+    on_skipped: &mut F,
+    on_priority: &mut P,
+) -> Result<()>
+where
+    R: FrameRead,
+    F: FnMut(usize) -> Result<()> + Send,
+    P: FnMut(Priority) + Send,
+{
+    on_skipped(header.wire_len())?;
+    let payload = read_payload(recv, header.payload_len).await?;
+    let priority = framing::decode_priority_update(&payload)
+        .map_err(|_| invalid_argument("PRIORITY_UPDATE payload is not an RpcPriority"))?;
+    on_priority(priority);
+    Ok(())
 }
 
 /// Reads the counts that end a request stream, from `header`, the `DATAGRAM_COUNT` or
@@ -1642,10 +1687,17 @@ mod tests {
         wire.extend(encode_message_frame(b"m", 1024).unwrap());
         let mut recv = Script::new(wire);
         let mut skipped = Vec::new();
-        let frame = read_request_frame(&mut recv, 1024, &Accept::None, None, |len| {
-            skipped.push(len);
-            Ok(())
-        })
+        let frame = read_request_frame(
+            &mut recv,
+            1024,
+            &Accept::None,
+            None,
+            |len| {
+                skipped.push(len);
+                Ok(())
+            },
+            |_| {},
+        )
         .await
         .unwrap();
 
@@ -1657,9 +1709,14 @@ mod tests {
     #[tokio::test]
     async fn skipped_frames_can_fail_the_read() {
         let mut recv = Script::new([grease(10), grease(10)].concat());
-        let error = read_request_frame(&mut recv, 1024, &Accept::None, None, |_| {
-            Err(Status::resource_exhausted("too much").into())
-        })
+        let error = read_request_frame(
+            &mut recv,
+            1024,
+            &Accept::None,
+            None,
+            |_| Err(Status::resource_exhausted("too much").into()),
+            |_| {},
+        )
         .await
         .expect_err("budget failure should surface");
         assert_eq!(error.into_status().code(), Code::ResourceExhausted);
@@ -1696,6 +1753,7 @@ mod tests {
                 &Accept::None,
                 None,
                 |_| Ok(()),
+                |_| {},
             )
             .await
             .expect_err("REQUEST, HEADERS, ANSWER and STATUS must be rejected");
@@ -1709,14 +1767,14 @@ mod tests {
             [grease(1), vec![frame_type::MESSAGE.try_into().unwrap(), 9]].concat(),
             1,
         );
-        let error = read_request_end(&mut recv, 1024, |_| Ok(()), "extra data")
+        let error = read_request_end(&mut recv, 1024, |_| Ok(()), |_| {}, "extra data")
             .await
             .expect_err("a known frame must be rejected");
         assert_eq!(error.into_status().message(), "extra data");
         assert_eq!(recv.served, 5, "the 9 payload bytes were never read");
 
         let mut recv = Script::new(grease(4));
-        read_request_end(&mut recv, 1024, |_| Ok(()), "extra data")
+        read_request_end(&mut recv, 1024, |_| Ok(()), |_| {}, "extra data")
             .await
             .expect("unknown frames are tolerated");
     }
@@ -1807,7 +1865,8 @@ mod tests {
         let mut frames = Vec::new();
         loop {
             let frame =
-                read_request_frame(&mut recv, 1024, &Accept::None, None, |_| Ok(())).await?;
+                read_request_frame(&mut recv, 1024, &Accept::None, None, |_| Ok(()), |_| {})
+                    .await?;
             let end = matches!(frame, RequestFrame::End(_));
             frames.push(frame);
             if end {
@@ -1994,7 +2053,7 @@ mod tests {
         let mut wire = vec![frame_type::STREAM_COUNT.try_into().unwrap(), 9];
         wire.extend([0_u8; 9]);
         let mut recv = Script::with_read_size(wire, 1);
-        let error = read_request_frame(&mut recv, 1024, &Accept::None, None, |_| Ok(()))
+        let error = read_request_frame(&mut recv, 1024, &Accept::None, None, |_| Ok(()), |_| {})
             .await
             .expect_err("nine bytes are no integer");
         assert_eq!(error.into_status().code(), Code::InvalidArgument);
@@ -2006,7 +2065,7 @@ mod tests {
         let mut wire = vec![frame_type::DATAGRAM_COUNT.try_into().unwrap(), 9];
         wire.extend([0_u8; 9]);
         let mut recv = Script::with_read_size(wire, 1);
-        let error = read_request_frame(&mut recv, 1024, &Accept::None, None, |_| Ok(()))
+        let error = read_request_frame(&mut recv, 1024, &Accept::None, None, |_| Ok(()), |_| {})
             .await
             .expect_err("nine bytes are no integer");
         assert_eq!(error.into_status().code(), Code::InvalidArgument);
@@ -2016,7 +2075,7 @@ mod tests {
     #[tokio::test]
     async fn the_request_end_accepts_a_datagram_count_before_the_end_only() {
         let mut recv = Script::new([grease(1), count_frame(2), grease(1)].concat());
-        read_request_end(&mut recv, 1024, |_| Ok(()), "extra data")
+        read_request_end(&mut recv, 1024, |_| Ok(()), |_| {}, "extra data")
             .await
             .expect("a count then the end is no error");
 
@@ -2024,9 +2083,15 @@ mod tests {
             [count_frame(2), message_frame(b"m")].concat(),
             [count_frame(2), count_frame(2)].concat(),
         ] {
-            let error = read_request_end(&mut Script::new(wire), 1024, |_| Ok(()), "extra data")
-                .await
-                .expect_err("a known frame after the count is an error");
+            let error = read_request_end(
+                &mut Script::new(wire),
+                1024,
+                |_| Ok(()),
+                |_| {},
+                "extra data",
+            )
+            .await
+            .expect_err("a known frame after the count is an error");
             let status = error.into_status();
             assert_eq!(status.code(), Code::InvalidArgument);
             assert_eq!(
@@ -2038,6 +2103,7 @@ mod tests {
             &mut Script::new(encode_frame(frame_type::DATAGRAM_COUNT, &[], 1024).unwrap()),
             1024,
             |_| Ok(()),
+            |_| {},
             "extra data",
         )
         .await
@@ -2051,9 +2117,15 @@ mod tests {
             [grease(1), stream_count_frame(2), grease(1)].concat(),
             [count_frame(2), stream_count_frame(2)].concat(),
         ] {
-            read_request_end(&mut Script::new(wire), 1024, |_| Ok(()), "extra data")
-                .await
-                .expect("the counts then the end are no error");
+            read_request_end(
+                &mut Script::new(wire),
+                1024,
+                |_| Ok(()),
+                |_| {},
+                "extra data",
+            )
+            .await
+            .expect("the counts then the end are no error");
         }
 
         for (wire, expected) in [
@@ -2074,9 +2146,15 @@ mod tests {
                 "request stream contained a frame after DATAGRAM_COUNT",
             ),
         ] {
-            let error = read_request_end(&mut Script::new(wire), 1024, |_| Ok(()), "extra data")
-                .await
-                .expect_err("a known frame after the counts is an error");
+            let error = read_request_end(
+                &mut Script::new(wire),
+                1024,
+                |_| Ok(()),
+                |_| {},
+                "extra data",
+            )
+            .await
+            .expect_err("a known frame after the counts is an error");
             let status = error.into_status();
             assert_eq!(status.code(), Code::InvalidArgument);
             assert_eq!(status.message(), expected);
@@ -2085,6 +2163,7 @@ mod tests {
             &mut Script::new(encode_frame(frame_type::STREAM_COUNT, &[], 1024).unwrap()),
             1024,
             |_| Ok(()),
+            |_| {},
             "extra data",
         )
         .await
@@ -2103,6 +2182,26 @@ mod tests {
             frames.push(frame);
         }
         Ok(frames)
+    }
+
+    /// A `PRIORITY_UPDATE` belongs on a request stream: on a response stream it is a protocol
+    /// error wherever it comes, whatever its payload.
+    #[tokio::test]
+    async fn a_response_rejects_a_priority_update() {
+        let mut update = Vec::new();
+        crate::framing::put_priority_update_frame(&mut update, crate::Priority::new(1, false))
+            .unwrap();
+        let headers = encode_frame(frame_type::HEADERS, &[], 1024).unwrap();
+        for wire in [
+            [update.clone(), status_frame(Status::ok())].concat(),
+            [headers, message_frame(b"m"), update.clone()].concat(),
+            [count_frame(3), update, status_frame(Status::ok())].concat(),
+        ] {
+            let error = read_response_frames(wire, &mut ResponseReading::default())
+                .await
+                .expect_err("a PRIORITY_UPDATE must fail the response");
+            assert_eq!(error.into_status().code(), Code::Internal);
+        }
     }
 
     #[tokio::test]

@@ -122,7 +122,14 @@ from trevrpc._qmux import (
 )
 from trevrpc._stream import Stream
 from trevrpc._varint import decode_varint, encode_varint
-from trevrpc._wire import RpcHeaders, _len_field, _map_field, _varint_field, read_fields
+from trevrpc._wire import (
+    RpcHeaders,
+    RpcPriority,
+    _len_field,
+    _map_field,
+    _varint_field,
+    read_fields,
+)
 from trevrpc._zstd import (
     CompressionError,
     LoadedDictionary,
@@ -332,13 +339,8 @@ class ServerCall:
                         entries += _len_field(1, item)
                 call.connection_metadata = (set_id, RpcHeaders.decode(entries).metadata)
             elif number == 10 and isinstance(value, bytes):
-                urgency, incremental = 3, False
-                for priority_number, _, item in read_fields(value):
-                    if priority_number == 1 and isinstance(item, int):
-                        urgency = item
-                    elif priority_number == 2 and isinstance(item, int):
-                        incremental = bool(item)
-                call.priority = (urgency, incremental)
+                priority = RpcPriority.decode(value)
+                call.priority = (priority.urgency, priority.incremental)
             elif number == 11 and isinstance(value, int):
                 call.message_streams = bool(value)
         call.streams_accepted = (

@@ -734,6 +734,19 @@ class Http3RpcTransportTest {
             requestFake.deliverRead(encodeFrame(FrameType.REQUEST, byteArrayOf()))
             runCurrent()
             assertEquals(Code.INTERNAL, (requestFrame.receiveFailure() as TrevRpcException).status.code)
+
+            // PRIORITY_UPDATE belongs to the request stream only.
+            val updateFake = FakeFactory()
+            val priorityUpdate =
+                openStreaming(
+                    Http3RpcTransport(updateFake, coroutineContext = coroutineContext, shutdownContext = coroutineContext),
+                    updateFake,
+                )
+            updateFake.headers(validHeaders())
+            updateFake.deliverRead(headersFrame() + encodeFrame(FrameType.PRIORITY_UPDATE, WireCodec.encode(Priority(0))))
+            runCurrent()
+            assertInstanceOf(ResponseFrame.Headers::class.java, priorityUpdate.receive())
+            assertEquals(Code.INTERNAL, (priorityUpdate.receiveFailure() as TrevRpcException).status.code)
         }
 
     @Test

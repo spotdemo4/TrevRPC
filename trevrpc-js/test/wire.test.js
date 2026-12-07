@@ -11,6 +11,7 @@ import {
   encodeFrame,
   encodeMessageFrame,
   encodeOutgoingFrame,
+  encodePriorityUpdateFrame,
   encodeRequestFrame,
   encodeWireMessage,
   decodeDatagramCount,
@@ -42,6 +43,7 @@ import { chunked, concatBytes, hex, readGoldenVectors, readerOf } from "./suppor
 import {
   RpcAnswer,
   RpcHeaders,
+  RpcPriority,
   RpcRequest,
   RpcStatus,
   encodeAnswerFrame,
@@ -108,6 +110,16 @@ const goldenCases = {
   "datagram_count.large": [FrameType.DatagramCount, undefined, Uint8Array.of(0x41, 0x2c)],
   "stream_count.one": [FrameType.StreamCount, undefined, Uint8Array.of(1)],
   "stream_count.large": [FrameType.StreamCount, undefined, Uint8Array.of(0x41, 0x2c)],
+  "priority_update.background": [
+    FrameType.PriorityUpdate,
+    RpcPriority,
+    { urgency: 6, incremental: true },
+  ],
+  "priority_update.urgent": [
+    FrameType.PriorityUpdate,
+    RpcPriority,
+    { urgency: 0, incremental: false },
+  ],
   "status.ok": [FrameType.Status, RpcStatus, { code: Code.Ok }],
   "status.unavailable": [FrameType.Status, RpcStatus, { code: Code.Unavailable, message: "down" }],
   "status.metadata": [
@@ -215,6 +227,14 @@ test("wire encodings match the shared golden vectors and decode back", async () 
     hex(encodeAnswerFrame({ connectionMetadata: 1 })),
     vectors.get("answer.connection_metadata.frame"),
   );
+  assert.equal(
+    hex(encodePriorityUpdateFrame({ urgency: 6, incremental: true })),
+    vectors.get("priority_update.background.frame"),
+  );
+  assert.equal(
+    hex(encodePriorityUpdateFrame({ urgency: 0, incremental: false })),
+    vectors.get("priority_update.urgent.frame"),
+  );
 });
 
 test("golden payloads decode to their logical fields", async () => {
@@ -257,6 +277,14 @@ test("golden payloads decode to their logical fields", async () => {
     incremental: false,
   });
   assert.equal(decode("request.unary", RpcRequest).priority, undefined);
+  assert.deepEqual(decode("priority_update.background", RpcPriority), {
+    urgency: 6,
+    incremental: true,
+  });
+  assert.deepEqual(decode("priority_update.urgent", RpcPriority), {
+    urgency: 0,
+    incremental: false,
+  });
   assert.equal(decode("answer.connection_metadata", RpcAnswer).connectionMetadata, 1);
   assert.equal(decode("answer.empty", RpcAnswer).connectionMetadata, 0);
   assert.equal(decode("answer.empty", RpcAnswer).streamCompression, false);
@@ -766,7 +794,7 @@ test("unknown frames are skipped wherever they appear", async () => {
     unknown(0x21), // grease before everything
     encodeMessageFrame(bytes("a")),
     unknown(0x40, 0),
-    unknown(9),
+    unknown(10),
     unknown(2 ** 40), // 8-byte type that still fits a number
     encodeFrame(2n ** 62n - 1n, new Uint8Array(2)), // largest type, a bigint
     encodeMessageFrame(bytes("b")),

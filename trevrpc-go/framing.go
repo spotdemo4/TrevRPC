@@ -77,10 +77,14 @@ const (
 	// FIN in the direction, right before its end and after any DATAGRAM_COUNT.
 	// Readers take it in themselves too (see frameReader.streamCount).
 	frameTypeStreamCount frameType = 8
+	// frameTypePriorityUpdate carries a new priority for the call, on its
+	// request stream. A server's reader takes it in itself (see
+	// frameReader.priorityUpdate).
+	frameTypePriorityUpdate frameType = 9
 )
 
 // known reports whether t is a frame type this runtime interprets.
-func (t frameType) known() bool { return t <= frameTypeStreamCount }
+func (t frameType) known() bool { return t <= frameTypePriorityUpdate }
 
 func (t frameType) String() string {
 	switch t {
@@ -102,6 +106,8 @@ func (t frameType) String() string {
 		return "DATAGRAM_COUNT"
 	case frameTypeStreamCount:
 		return "STREAM_COUNT"
+	case frameTypePriorityUpdate:
+		return "PRIORITY_UPDATE"
 	default:
 		return fmt.Sprintf("unknown frame type %#x", uint64(t))
 	}
@@ -376,6 +382,13 @@ func appendStreamCountFrame(dst []byte, count uint64) []byte {
 	return quicvarint.Append(dst, count)
 }
 
+// appendPriorityUpdateFrame appends a PRIORITY_UPDATE frame of priority.
+func appendPriorityUpdateFrame(dst []byte, priority callPriority) []byte {
+	info := priority.wire()
+	dst = appendFrameHeader(dst, frameTypePriorityUpdate, priorityInfoSize(info))
+	return appendPriorityInfo(dst, info)
+}
+
 // appendEncodedMessage appends a message frame produced by encodeProtoMessage.
 func appendEncodedMessage(dst []byte, message encodedMessage, maxFrameSize int) ([]byte, error) {
 	if message.size > maxFrameSize {
@@ -428,6 +441,10 @@ type frameReader struct {
 	// streamsCounted says that it carried one; see streamCount.
 	streams        uint64
 	streamsCounted bool
+	// priorityUpdate, when set, takes the priority of each PRIORITY_UPDATE
+	// frame of a request stream, which the reader then does not return. A
+	// reader without it returns the frame, which its caller rejects.
+	priorityUpdate func(callPriority)
 	// arrivals records when the reads of the stream return, for the readers
 	// whose messages are timed (see recordArrivals), and is nil for the
 	// others. arrived is the arrival of the last message frame read.
@@ -474,7 +491,8 @@ func (fr *frameReader) markArrival() {
 // A DATAGRAM_COUNT and a STREAM_COUNT are taken in, not returned. Only a
 // STREAM_COUNT, if it is the first, and the end of the direction, a STATUS or
 // the end of the stream, may follow a DATAGRAM_COUNT; only the end of the
-// direction may follow a STREAM_COUNT.
+// direction may follow a STREAM_COUNT. A PRIORITY_UPDATE is taken in too when
+// the reader has priorityUpdate.
 func (fr *frameReader) next() (frame, error) {
 	for {
 		typ, length, headerLen, err := fr.readHeader()
@@ -494,6 +512,12 @@ func (fr *frameReader) next() (frame, error) {
 		}
 		if typ == frameTypeDatagramCount || typ == frameTypeStreamCount {
 			if err := fr.readCount(typ, size); err != nil {
+				return frame{}, err
+			}
+			continue
+		}
+		if typ == frameTypePriorityUpdate && fr.priorityUpdate != nil {
+			if err := fr.readPriorityUpdate(headerLen, size); err != nil {
 				return frame{}, err
 			}
 			continue
@@ -560,6 +584,25 @@ func (fr *frameReader) readCount(typ frameType, size int) error {
 	} else {
 		fr.datagrams, fr.counted = count, true
 	}
+	return nil
+}
+
+// readPriorityUpdate reads the payload of a PRIORITY_UPDATE frame and hands its
+// priority to priorityUpdate. Like a skipped frame, the frame counts toward the
+// cumulative limit, so updates cannot keep a request stream busy for free.
+func (fr *frameReader) readPriorityUpdate(headerLen, size int) error {
+	if err := fr.charge(headerLen + size); err != nil {
+		return err
+	}
+	payload, err := fr.readPayload(size)
+	if err != nil {
+		return err
+	}
+	info, ok := consumePriority(payload)
+	if !ok {
+		return &frameDecodeError{Err: fmt.Errorf("PRIORITY_UPDATE payload %x is not an RpcPriority", payload)}
+	}
+	fr.priorityUpdate(info.normalized())
 	return nil
 }
 
@@ -632,6 +675,12 @@ func (fr *frameReader) charge(n int) error {
 		return errRequestBodyLimit(int64(fr.maxBytes))
 	}
 	return nil
+}
+
+// atEnd reports whether the reader holds the clean end of its stream, with
+// nothing before it: the next read would return io.EOF without reading.
+func (fr *frameReader) atEnd() bool {
+	return fr.start == fr.end && errors.Is(fr.err, io.EOF)
 }
 
 // chargedBytes returns the bytes the reader has charged so far: the headers and

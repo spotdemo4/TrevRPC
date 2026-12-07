@@ -126,15 +126,17 @@ impl PriorityOrder {
     }
 }
 
-/// The priority of a call's response, shared by the handler's context, which may change it, and
-/// the call, which gives it to the response stream before each write.
+/// A priority shared by the tasks of a call. The priority of a call's response is one, shared by
+/// the handler's context and the client's `PRIORITY_UPDATE` frames, which may change it, and the
+/// call, which gives it to the response stream before each write. The priority the client gave
+/// the call is another.
 #[derive(Clone, Debug)]
-pub(crate) struct ResponsePriority(Arc<AtomicU8>);
+pub(crate) struct SharedPriority(Arc<AtomicU8>);
 
-/// A [`ResponsePriority`] with no priority, which leaves the stream at the transport's default.
+/// A [`SharedPriority`] with no priority, which leaves the stream at the transport's default.
 const UNSET: u8 = 0;
 
-impl ResponsePriority {
+impl SharedPriority {
     /// A response priority starting at `initial`, or at the transport's default.
     pub(crate) fn new(initial: Option<Priority>) -> Self {
         Self(Arc::new(AtomicU8::new(initial.map_or(UNSET, encode))))
@@ -145,8 +147,13 @@ impl ResponsePriority {
         self.0.store(encode(priority), Ordering::Relaxed);
     }
 
+    /// The priority, or `None` for none.
+    pub(crate) fn get(&self) -> Option<Priority> {
+        decode(self.0.load(Ordering::Relaxed))
+    }
+
     /// The priority if it differs from `applied`, the encoded priority the stream was last given,
-    /// which it updates. A starting priority is a change from [`ResponsePriority::unapplied`].
+    /// which it updates. A starting priority is a change from [`SharedPriority::unapplied`].
     pub(crate) fn changed(&self, applied: &mut u8) -> Option<Priority> {
         let current = self.0.load(Ordering::Relaxed);
         if current == *applied {
@@ -159,6 +166,26 @@ impl ResponsePriority {
     /// What a stream that was given no priority has applied.
     pub(crate) const fn unapplied() -> u8 {
         UNSET
+    }
+}
+
+/// Where the `PRIORITY_UPDATE` frames of a call's request stream go: the priority the client gave
+/// the call, which the handler reads, and the priority of the response, where the transport has
+/// stream priorities. The latest change of the response's priority, the client's or the
+/// handler's, wins.
+#[derive(Clone, Debug)]
+pub(crate) struct PriorityUpdates {
+    pub(crate) client: SharedPriority,
+    pub(crate) response: Option<SharedPriority>,
+}
+
+impl PriorityUpdates {
+    /// Applies a priority the client sent.
+    pub(crate) fn apply(&self, priority: Priority) {
+        self.client.set(priority);
+        if let Some(response) = &self.response {
+            response.set(priority);
+        }
     }
 }
 
@@ -177,11 +204,11 @@ mod tests {
 
     #[test]
     fn a_response_priority_reports_each_change_once() {
-        let mut applied = ResponsePriority::unapplied();
-        let unset = ResponsePriority::new(None);
+        let mut applied = SharedPriority::unapplied();
+        let unset = SharedPriority::new(None);
         assert_eq!(unset.changed(&mut applied), None);
 
-        let priority = ResponsePriority::new(Some(Priority::new(6, false)));
+        let priority = SharedPriority::new(Some(Priority::new(6, false)));
         assert_eq!(
             priority.changed(&mut applied),
             Some(Priority::new(6, false))

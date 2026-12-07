@@ -8,9 +8,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::framed::{self, FrameRead, RequestFrame};
+use crate::priority::PriorityUpdates;
 use crate::server::{CancellationSource, RequestBudget};
 use crate::transport_error::{self, TransportFailureKind};
-use crate::{BoxStream, Code, Error, Result, Status};
+use crate::{BoxStream, Code, Error, Priority, Result, Status};
 use crate::{latest, queue};
 
 /// How long, and how many bytes, the server keeps discarding the request side of a call it has
@@ -161,12 +162,18 @@ pub trait RequestPumpReader: FrameRead + Send + Sized + 'static {
         async move {
             let accept = budget.accept.clone();
             let mut stream = budget.stream.take();
-            let frame =
-                framed::read_request_frame(self, max_frame_size, &accept, stream.as_mut(), |len| {
-                    budget.charge_skipped(len)
-                })
-                .await;
+            let updates = budget.priority_updates.take();
+            let frame = framed::read_request_frame(
+                self,
+                max_frame_size,
+                &accept,
+                stream.as_mut(),
+                |len| budget.charge_skipped(len),
+                |priority| apply_priority_update(updates.as_ref(), priority),
+            )
+            .await;
             budget.stream = stream;
+            budget.priority_updates = updates;
             match frame? {
                 RequestFrame::Message(body) => Ok(Some(body)),
                 RequestFrame::End(counts) => {
@@ -184,22 +191,37 @@ pub trait RequestPumpReader: FrameRead + Send + Sized + 'static {
         }
     }
 
-    /// Reads to the end of the request stream, failing on any known frame with `unexpected`.
+    /// Reads to the end of the request stream, applying its `PRIORITY_UPDATE` frames and failing on
+    /// any other known frame with `unexpected`.
     fn read_request_end(
         &mut self,
         max_frame_size: usize,
         budget: &mut RequestBudget,
         unexpected: &'static str,
     ) -> impl Future<Output = Result<()>> + Send {
-        framed::read_request_end(
-            self,
-            max_frame_size,
-            |len| budget.charge_skipped(len),
-            unexpected,
-        )
+        async move {
+            let updates = budget.priority_updates.take();
+            let end = framed::read_request_end(
+                self,
+                max_frame_size,
+                |len| budget.charge_skipped(len),
+                |priority| apply_priority_update(updates.as_ref(), priority),
+                unexpected,
+            )
+            .await;
+            budget.priority_updates = updates;
+            end
+        }
     }
 
     fn validate_transport_end(&mut self) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Applies a client's `PRIORITY_UPDATE` to `updates`, the call's priorities, if it takes them.
+fn apply_priority_update(updates: Option<&PriorityUpdates>, priority: Priority) {
+    if let Some(updates) = updates {
+        updates.apply(priority);
+    }
 }
 
 /// Owns the request reader while the pump runs and decides its fate when the pump ends.

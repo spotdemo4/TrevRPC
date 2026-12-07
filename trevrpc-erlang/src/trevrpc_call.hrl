@@ -31,8 +31,11 @@
     transport :: trevrpc:transport(),
     %% Where the stats of the call's connection come from.
     stats :: trevrpc_connection_stats:source(),
-    %% The priority the request carries, if any.
-    priority :: trevrpc_priority:priority() | undefined
+    %% The latest priority the client gave the call, if any: the REQUEST's
+    %% until a PRIORITY_UPDATE arrives, in atomics, since the process that
+    %% reads a server-streaming call's request stream while its handler runs
+    %% updates it too (see trevrpc_call:priority_cell/1).
+    priority :: atomics:atomics_ref()
 }).
 
 %% What changes as the call runs, kept in the call process's dictionary
@@ -93,5 +96,12 @@
     %% route and the client let responses travel on them.
     reads_streams = false :: boolean(),
     message_streams_received = 0 :: non_neg_integer(),
-    message_sender :: trevrpc_message_stream_sender:sender() | undefined
+    message_sender :: trevrpc_message_stream_sender:sender() | undefined,
+    %% The call's client priority, as in #call.priority, which a
+    %% PRIORITY_UPDATE read from the request stream replaces.
+    priority :: atomics:atomics_ref(),
+    %% The process that reads the rest of a server-streaming call's request
+    %% stream while its handler runs (see trevrpc_request_reader), once the
+    %% call dispatched without the stream's end.
+    request_reader :: pid() | undefined
 }).

@@ -85,7 +85,10 @@ before the reader waits.
     abort/2,
     release/1,
     flush_events/1,
-    timeout/1
+    timeout/1,
+    event/2,
+    hand_over/1,
+    writer/1
 ]).
 
 -export_type([stream/0, deadline/0, read_error/0]).
@@ -524,6 +527,13 @@ drain_datagrams(#stream{ref = Ref} = Stream) ->
     after 0 -> Stream
     end.
 
+-doc """
+Takes an event the router sent for the stream, `Event` of a
+`{trevrpc_stream, Ref, Event}` message, as `next_frame/2` would, for a
+reader that waits for other messages too: `next_frame/2` returns the
+frames it completed, after any not taken yet.
+""".
+-spec event(term(), stream()) -> stream().
 event({data, Bin, Fin}, #stream{reader = Reader} = Stream) ->
     read(trevrpc_frame:feed(Bin, Reader), Bin, Fin, Stream);
 event({data, Bin, Fin, At}, #stream{reader = Reader} = Stream) ->
@@ -555,10 +565,14 @@ event(datagrams_arrived, Stream) ->
     %% A late answer to a wait that timed out.
     Stream.
 
-%% The frames the bytes of a data event completed.
-read({ok, Frames, Next}, Bin, Fin, #stream{unconsumed = Unconsumed} = Stream) ->
+%% The frames the bytes of a data event completed, after any not taken yet,
+%% which only hand_over/1 leaves.
+read({ok, Frames, Next}, Bin, Fin, #stream{unconsumed = Unconsumed, frames = Before} = Stream) ->
     batch_credit(Stream#stream{
-        unconsumed = Unconsumed + byte_size(Bin), fin = Fin, reader = Next, frames = Frames
+        unconsumed = Unconsumed + byte_size(Bin),
+        fin = Fin,
+        reader = Next,
+        frames = Before ++ Frames
     });
 read({error, Reason}, Bin, Fin, #stream{unconsumed = Unconsumed} = Stream) ->
     Stream#stream{
@@ -651,6 +665,35 @@ abort(#stream{transport = Transport, id = Id} = Stream, Code) ->
     _ = trevrpc_transport:stop_sending(Transport, Id, Code),
     _ = stop_message_streams(Stream),
     flush_events(Stream).
+
+-doc """
+Hands reading the stream over to another process, once the router sends
+the stream's data events to it: the stream for that process, with the
+frames read and not taken yet, the credit not returned yet, and the data
+events still in the calling process's mailbox, which it takes; and the
+stream the calling process keeps for writing (see `writer/1`). The stream's
+other events, such as `send_ready`, still come to the calling process.
+""".
+-spec hand_over(stream()) -> {stream(), stream()}.
+hand_over(#stream{ref = Ref} = Stream) ->
+    {take_data(Ref, Stream), writer(Stream)}.
+
+take_data(Ref, Stream) ->
+    receive
+        {trevrpc_stream, Ref, {data, _, _} = Event} -> take_data(Ref, event(Event, Stream));
+        {trevrpc_stream, Ref, {data, _, _, _} = Event} -> take_data(Ref, event(Event, Stream))
+    after 0 -> Stream
+    end.
+
+-doc """
+The stream for a process that only writes it, as another process reads
+it: without the frames read and the credit not returned yet, which are the
+reader's, so that `release/1` gives back only the credit of the data
+events in the writer's own mailbox.
+""".
+-spec writer(stream()) -> stream().
+writer(Stream) ->
+    Stream#stream{frames = [], unconsumed = 0}.
 
 -doc """
 Gives up reading: returns the credit of every byte read or routed

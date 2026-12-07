@@ -77,8 +77,10 @@ func (st *Stream) StreamID() uint64 { return st.id }
 // CancelWrite, when the peer sends STOP_SENDING, or when the session ends.
 func (st *Stream) Context() context.Context { return st.ctx }
 
-// Read reads stream data. It returns io.EOF after the peer's FIN, and a
-// *StreamError after a reset or CancelRead.
+// Read reads stream data. It returns io.EOF after the peer's FIN, with the
+// last of the data when the FIN has arrived by then, as quic-go's streams do,
+// so that a reader learns of the end without another read; and a *StreamError
+// after a reset or CancelRead.
 func (st *Stream) Read(p []byte) (int, error) {
 	s := st.session
 	s.mu.Lock()
@@ -99,8 +101,12 @@ func (st *Stream) Read(p []byte) (int, error) {
 				st.recvBuf, st.recvHead = st.recvBuf[:0], 0
 			}
 			st.consumedLocked(uint64(n))
+			var err error
+			if st.recvDone() {
+				err = io.EOF
+			}
 			s.mu.Unlock()
-			return n, nil
+			return n, err
 		}
 		if st.finalKnown && st.read == st.finalSize {
 			s.mu.Unlock()
@@ -376,8 +382,7 @@ type ReceiveStream struct{ st *Stream }
 // StreamID returns the QUIC stream ID.
 func (s *ReceiveStream) StreamID() uint64 { return s.st.id }
 
-// Read reads stream data. It returns io.EOF after the peer's FIN, and a
-// *StreamError after a reset or CancelRead.
+// Read reads stream data, as Stream.Read does.
 func (s *ReceiveStream) Read(p []byte) (int, error) { return s.st.Read(p) }
 
 // CancelRead abandons the stream with STOP_SENDING. Data that still arrives is

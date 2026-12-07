@@ -59,7 +59,8 @@ echo(Call) ->
     encode_message/2,
     send_answer/1,
     busy/1,
-    waiting/1
+    waiting/1,
+    priority_cell/1
 ]).
 
 -export_type([call/0]).
@@ -126,28 +127,69 @@ two moments. Read the stats of a QUIC call on a timer, such as every
 connection_stats(#call{stats = Source, transport = Transport}) ->
     trevrpc_connection_stats:read(Source, Transport).
 
--doc "The priority the client gave the call (see `m:trevrpc_priority`), or `undefined` when its request carries none.".
+-doc """
+The priority the client gave the call (see `m:trevrpc_priority`): the
+latest the server read, which is the one its request carries until the
+client changes it with a priority update, or `undefined` when neither
+carries one. Any process may call it.
+""".
 -spec request_priority(call()) -> trevrpc_priority:priority() | undefined.
-request_priority(#call{priority = Priority}) -> Priority.
+request_priority(#call{priority = Cell}) ->
+    case atomics:get(Cell, 1) of
+        0 -> undefined;
+        Encoded -> #{urgency => (Encoded - 1) bsr 1, incremental => (Encoded - 1) band 1 =:= 1}
+    end.
 
 -doc """
 Changes the priority of the call's response stream (see `m:trevrpc_priority`), for the response data not sent yet, so it matters to
 streaming responses; it may be called any number of times. The response
-starts with the request's priority, or else the route's default. HTTP/2
-ignores it. Raises `badarg` for a priority that is not a `t:trevrpc_priority:spec/0`.
+starts with the request's priority, or else the route's default. The latest
+change wins: a priority update the client sends afterwards replaces it, as it
+replaces the client's earlier ones. HTTP/2 ignores it. Raises `badarg` for a
+priority that is not a `t:trevrpc_priority:spec/0`.
 """.
 -spec set_priority(call(), trevrpc_priority:spec()) -> ok.
 set_priority(Call, Spec) ->
     case trevrpc_priority:new(Spec) of
-        {ok, Priority} ->
-            #call_state{stream = Stream, message_sender = Sender} = state(Call),
-            ok = trevrpc_message_stream_sender:set_priority(Priority, Sender),
-            trevrpc_transport:set_priority(
-                trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
-            );
-        error ->
-            erlang:error(badarg)
+        {ok, Priority} -> prioritize(Priority, state(Call));
+        error -> erlang:error(badarg)
     end.
+
+%% Gives the call's response stream and its response message streams
+%% `Priority`, from whichever process applies it: the call's, or the reader
+%% of its request stream. The latest change wins: each reaches the transport,
+%% and the message stream sender, as it is made.
+prioritize(Priority, #call_state{stream = Stream, message_sender = Sender}) ->
+    ok = trevrpc_message_stream_sender:set_priority(Priority, Sender),
+    trevrpc_transport:set_priority(
+        trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
+    ).
+
+%% Applies a PRIORITY_UPDATE the client sent: the response streams take it,
+%% and then request_priority/1 returns it, so a handler that sees the new
+%% priority there finds its stream at it already.
+update_priority(Priority, #call_state{priority = Cell} = State) ->
+    ok = prioritize(Priority, State),
+    atomics:put(Cell, 1, encode_priority(Priority)).
+
+%% The atomics that keep a call's client priority, starting with `Priority`,
+%% the one its REQUEST carries, if any.
+-doc false.
+-spec priority_cell(trevrpc_priority:priority() | undefined) -> atomics:atomics_ref().
+priority_cell(Priority) ->
+    Cell = atomics:new(1, [{signed, false}]),
+    atomics:put(Cell, 1, encode_priority(Priority)),
+    Cell.
+
+%% 0 for none, else 1 + urgency * 2 + incremental.
+encode_priority(undefined) ->
+    0;
+encode_priority(#{urgency := Urgency, incremental := Incremental}) ->
+    1 + Urgency * 2 +
+        case Incremental of
+            true -> 1;
+            false -> 0
+        end.
 
 -doc """
 Abandons the response messages that are still being written on
@@ -476,9 +518,10 @@ put_state(#call{ref = Ref}, State) ->
 %% limit and decompressing ZSTD_MESSAGE frames. A DATAGRAM_COUNT and a
 %% STREAM_COUNT are taken and checked here: each appears once, the
 %% STREAM_COUNT after any DATAGRAM_COUNT, and only the end of the stream
-%% follows them. The runtime keeps their values but acts on neither. Other
-%% frames than MESSAGE and ZSTD_MESSAGE are errors on a request stream past
-%% its REQUEST.
+%% follows them. The runtime keeps their values but acts on neither. A
+%% PRIORITY_UPDATE before them is applied as it is read, from the process
+%% reading (see update_priority/2), and never returned. Other frames than
+%% MESSAGE and ZSTD_MESSAGE are errors on a request stream past its REQUEST.
 %%
 %% Messages that arrived as datagrams are read in between, counting
 %% towards the same limits. At the end of the stream, the datagrams its
@@ -556,6 +599,15 @@ read(#call_state{stream = Stream, received = Received, max_messages = Max} = Sta
                     {{error, {invalid, <<"malformed DATAGRAM_COUNT">>}}, State#call_state{
                         stream = Next
                     }}
+            end;
+        {ok, {priority_update, Payload}, Next} ->
+            Read = State#call_state{stream = Next},
+            case trevrpc_frame:decode_priority_update(Payload) of
+                {ok, Priority} ->
+                    update_priority(Priority, Read),
+                    read(Read, Deadline);
+                error ->
+                    {{error, {invalid, <<"malformed PRIORITY_UPDATE">>}}, Read}
             end;
         {ok, {Type, _}, Next} when
             Type =:= message orelse Type =:= zstd_message orelse

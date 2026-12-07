@@ -1,6 +1,9 @@
 package trevrpc
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // A call's priority is how it ranks against the other calls on its
 // connection, with the meaning of RFC 9218's urgency and incremental
@@ -64,10 +67,56 @@ type prioritizedServerStream interface {
 	trevrpcPriorityStream() rfc9218Stream
 }
 
+// responsePriority orders the changes of the priority of a call's response on
+// the server while the call runs, so that the latest change wins. The handler
+// makes them with SetResponsePriority, and the client with the PRIORITY_UPDATE
+// frames of its request stream, which whatever reads that stream applies.
+type responsePriority struct {
+	mu sync.Mutex
+	// client is the latest priority a PRIORITY_UPDATE gave, if updated.
+	client  callPriority
+	updated bool
+}
+
+// set gives the response stream of request and the call's message streams
+// priority.
+func (p *responsePriority) set(request *wireRequest, priority callPriority) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	applyResponsePriority(request, priority)
+}
+
+// update applies a priority the client sent in a PRIORITY_UPDATE, and keeps it
+// as the client's.
+func (p *responsePriority) update(request *wireRequest, priority callPriority) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.client, p.updated = priority, true
+	applyResponsePriority(request, priority)
+}
+
+// applyResponsePriority gives the response stream of request, where the server
+// reaches it, and the call's message streams priority.
+func applyResponsePriority(request *wireRequest, priority callPriority) {
+	if request.priorityStream != nil {
+		setStreamPriority(request.priorityStream, priority)
+	}
+	request.flow.setPriority(priority)
+}
+
+// clientUpdate returns the latest priority the client sent in a
+// PRIORITY_UPDATE, and false before the first.
+func (p *responsePriority) clientUpdate() (callPriority, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.client, p.updated
+}
+
 // prioritizeResponse gives the response stream of request the priority the
 // request carries, or else fallback, the route's default, and keeps the
-// stream on the request for SetResponsePriority. Without either, the stream
-// stays at the transport's default, which ranks as urgency 3, incremental.
+// stream on the request for SetResponsePriority and the client's updates.
+// Without either, the stream stays at the transport's default, which ranks as
+// urgency 3, incremental.
 func prioritizeResponse(stream rpcStream, request *wireRequest, fallback *callPriority) {
 	prioritized, ok := stream.(prioritizedServerStream)
 	if !ok {
@@ -82,6 +131,11 @@ func prioritizeResponse(stream rpcStream, request *wireRequest, fallback *callPr
 	} else if fallback != nil {
 		setStreamPriority(request.priorityStream, *fallback)
 	}
+}
+
+// updatePriority applies a PRIORITY_UPDATE of the call's request stream.
+func (s *callState) updatePriority(priority callPriority) {
+	s.priority.update(s.request, priority)
 }
 
 // RoutePriority sets the default priority of the route's responses, which
@@ -99,6 +153,8 @@ func RoutePriority(urgency uint8, incremental bool) RouteOption {
 // that ctx, a handler's context, belongs to; see WithPriority for what
 // priorities mean. It applies to the response data not yet sent, so it
 // matters to streaming responses, and it may be called any number of times.
+// The client can change the priority too while the call runs, and the latest
+// change wins.
 //
 // It has no effect where the server cannot reach the call's stream: in a
 // context that NewHandlerContext built, on WebTransport, whose Go
@@ -114,41 +170,47 @@ func SetResponsePriority(ctx context.Context, urgency uint8, incremental bool) e
 	if state.request == nil {
 		return nil
 	}
-	if stream := state.request.priorityStream; stream != nil {
-		setStreamPriority(stream, priority)
-	}
 	// The call's message streams take the new priority too.
-	state.request.flow.setPriority(priority)
+	state.priority.set(state.request, priority)
 	return nil
 }
 
 // RequestPriority returns the priority the client gave the call that ctx, a
-// handler's context, belongs to; see WithPriority for what priorities mean. An
-// urgency above 7 reads as 7. ok is false for a call whose request carries no
-// priority, whatever the route's default, for a context that
+// handler's context, belongs to; see WithPriority for what priorities mean:
+// the latest one the client sent while the call runs, or else the one its
+// request carries. An urgency above 7 reads as 7. ok is false for a call whose
+// client gave no priority, whatever the route's default, for a context that
 // NewHandlerContext built, and outside a handler.
 func RequestPriority(ctx context.Context) (urgency uint8, incremental bool, ok bool) {
 	state, found := ctx.Value(handlerContextKey{}).(*callState)
 	if !found || state.request == nil {
 		return 0, false, false
 	}
-	priority, ok := state.request.priority()
+	priority, ok := state.priority.clientUpdate()
+	if !ok {
+		priority, ok = state.request.priority()
+	}
 	return priority.Urgency, priority.Incremental, ok
 }
 
 // priority returns the priority the request carries, and false for a request
 // without one. An absent urgency is 3, and urgencies above 7 count as 7.
 func (m *wireRequest) priority() (callPriority, bool) {
-	info := m.Priority
-	if info == nil {
+	if m.Priority == nil {
 		return callPriority{}, false
 	}
+	return m.Priority.normalized(), true
+}
+
+// normalized returns the priority m carries: an absent urgency is 3, and
+// urgencies above 7 count as 7. An absent incremental is false.
+func (m *wirePriority) normalized() callPriority {
 	p := callPriority{Urgency: defaultUrgency}
-	if info.Urgency != nil {
-		p.Urgency = uint8(min(*info.Urgency, uint32(maxUrgency)))
+	if m.Urgency != nil {
+		p.Urgency = uint8(min(*m.Urgency, uint32(maxUrgency)))
 	}
-	if info.Incremental != nil {
-		p.Incremental = *info.Incremental
+	if m.Incremental != nil {
+		p.Incremental = *m.Incremental
 	}
-	return p, true
+	return p
 }

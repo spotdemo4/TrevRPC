@@ -1073,7 +1073,10 @@ func TestServerDrainsFiniteRequestBeforeResponseClose(t *testing.T) {
 			request := newWireRequest("/example.Greeter/Call")
 			request.Kind = test.kind
 			input := bytes.NewBuffer(finiteRequestBytes(t, request))
-			stream := &countingRPCStream{reader: bytes.NewReader(input.Bytes())}
+			// The FIN comes with the message, so a server-streaming call, which
+			// runs while its request stream is open, has nothing left to read
+			// either.
+			stream := &countingRPCStream{reader: bytes.NewReader(input.Bytes()), eofWithData: true}
 
 			handleRPCStream(context.Background(), nil, server, stream, nil, nil)
 
@@ -1094,57 +1097,69 @@ func TestServerDrainsFiniteRequestBeforeResponseClose(t *testing.T) {
 }
 
 func TestServerFiniteRequestDrainUsesRPCDeadline(t *testing.T) {
-	for _, kind := range []RPCKind{RPCKindUnary, RPCKindServerStreaming} {
-		t.Run(fmt.Sprintf("kind-%d", kind), func(t *testing.T) {
-			server := NewServer()
-			options := DefaultServerOptions()
-			options.InitialRequestTimeout = time.Second
-			server.SetOptions(options)
-			if kind == RPCKindUnary {
-				routeBytes(server, "/example.Greeter/Call", func(context.Context, []byte) ([]byte, error) {
-					time.Sleep(20 * time.Millisecond)
-					return []byte("response"), nil
-				})
-			} else {
-				server.routeStreaming("/example.Greeter/Call", RPCKindServerStreaming, func(context.Context, []byte, byteStream) (encodedStream, error) {
-					time.Sleep(20 * time.Millisecond)
-					return rawResponse("response")
-				})
-			}
+	server := NewServer()
+	options := DefaultServerOptions()
+	options.InitialRequestTimeout = time.Second
+	server.SetOptions(options)
+	routeBytes(server, "/example.Greeter/Call", func(context.Context, []byte) ([]byte, error) {
+		time.Sleep(20 * time.Millisecond)
+		return []byte("response"), nil
+	})
 
-			request := newWireRequest("/example.Greeter/Call")
-			request.Kind = kind
-			request.TimeoutNanos = uint64(100 * time.Millisecond)
-			input := bytes.NewBuffer(finiteRequestBytes(t, request))
-			stream := newRequestThenBlockingRPCStream(input.Bytes())
+	request := newWireRequest("/example.Greeter/Call")
+	request.TimeoutNanos = uint64(100 * time.Millisecond)
+	input := bytes.NewBuffer(finiteRequestBytes(t, request))
+	stream := newRequestThenBlockingRPCStream(input.Bytes())
 
-			startedAt := time.Now()
-			handleRPCStream(context.Background(), nil, server, stream, nil, nil)
-			elapsed := time.Since(startedAt)
+	startedAt := time.Now()
+	handleRPCStream(context.Background(), nil, server, stream, nil, nil)
+	elapsed := time.Since(startedAt)
 
-			if elapsed < 50*time.Millisecond {
-				t.Fatalf("request completed before RPC deadline: %s", elapsed)
-			}
-			if elapsed > 500*time.Millisecond {
-				t.Fatalf("request drain exceeded RPC deadline bound: %s", elapsed)
-			}
-			if stream.cancelReadCount != 1 {
-				t.Fatalf("request read cancellations = %d, want 1", stream.cancelReadCount)
-			}
-			if stream.closeCount != 1 {
-				t.Fatalf("response closes = %d, want 1", stream.closeCount)
-			}
-			if want := []string{"cancel read", "close"}; !slices.Equal(stream.cleanupOrder, want) {
-				t.Fatalf("cleanup order = %v, want %v", stream.cleanupOrder, want)
-			}
-		})
+	if elapsed < 50*time.Millisecond {
+		t.Fatalf("request completed before RPC deadline: %s", elapsed)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("request drain exceeded RPC deadline bound: %s", elapsed)
+	}
+	if stream.cancelReadCount != 1 {
+		t.Fatalf("request read cancellations = %d, want 1", stream.cancelReadCount)
+	}
+	if stream.closeCount != 1 {
+		t.Fatalf("response closes = %d, want 1", stream.closeCount)
+	}
+	if want := []string{"cancel read", "close"}; !slices.Equal(stream.cleanupOrder, want) {
+		t.Fatalf("cleanup order = %v, want %v", stream.cleanupOrder, want)
+	}
+}
+
+// TestServerStreamingCallRunsWhileItsRequestStreamIsOpen sends a
+// server-streaming call whose client holds back its FIN: the handler runs at
+// the message, the call ends OK, and the server then stops the request side
+// before it closes the stream.
+func TestServerStreamingCallRunsWhileItsRequestStreamIsOpen(t *testing.T) {
+	server := NewServer()
+	server.routeStreaming("/example.Greeter/Call", RPCKindServerStreaming, func(context.Context, []byte, byteStream) (encodedStream, error) {
+		return rawResponse("response")
+	})
+	request := newWireRequest("/example.Greeter/Call")
+	request.Kind = RPCKindServerStreaming
+	stream := newRequestThenBlockingRPCStream(finiteRequestBytes(t, request))
+
+	handleRPCStream(context.Background(), nil, server, stream, nil, nil)
+
+	frames := readTestFrames(t, stream.written.Bytes(), DefaultMaxFrameSize)
+	if len(frames) != 2 || frames[0].Kind != frameTypeMessage || string(frames[0].Body) != "response" || frames[1].Kind != frameTypeStatus || CodeFromUint32(frames[1].Status) != CodeOK {
+		t.Fatalf("response frames = %#v, want the message and an OK STATUS", frames)
+	}
+	if want := []string{"cancel read", "close"}; !slices.Equal(stream.cleanupOrder, want) {
+		t.Fatalf("cleanup order = %v, want %v", stream.cleanupOrder, want)
 	}
 }
 
 func TestFiniteRequestReadMapsInitialTimeoutToDeadlineExceeded(t *testing.T) {
 	options := DefaultServerOptions()
 	stream := timeoutRPCStream{err: os.ErrDeadlineExceeded}
-	_, err := readRequestMessage(context.Background(), options, time.Now(), stream, newFrameReader(stream, options.MaxFrameSize, -1))
+	_, err := readRequestMessage(context.Background(), options, time.Now(), stream, newFrameReader(stream, options.MaxFrameSize, -1), true)
 	if code := StatusFromError(err).Code; code != CodeDeadlineExceeded {
 		t.Fatalf("finite request timeout status = %v, want deadline exceeded", code)
 	}
@@ -1153,7 +1168,7 @@ func TestFiniteRequestReadMapsInitialTimeoutToDeadlineExceeded(t *testing.T) {
 func TestFiniteRequestReadPreservesTransportTimeout(t *testing.T) {
 	options := DefaultServerOptions()
 	stream := timeoutRPCStream{err: errors.New("transport timeout")}
-	_, err := readRequestMessage(context.Background(), options, time.Now(), stream, newFrameReader(stream, options.MaxFrameSize, -1))
+	_, err := readRequestMessage(context.Background(), options, time.Now(), stream, newFrameReader(stream, options.MaxFrameSize, -1), true)
 	if code := StatusFromError(err).Code; code != CodeUnavailable {
 		t.Fatalf("finite request transport timeout status = %v, want unavailable", code)
 	}
@@ -1201,59 +1216,30 @@ func TestServerFiniteRequestDrainReusesInitialRequestDeadline(t *testing.T) {
 	}
 }
 
-func TestServerRejectsFiniteRequestTrailingDataBeforeHandler(t *testing.T) {
-	tests := []struct {
-		name      string
-		kind      RPCKind
-		configure func(*Server, *bool)
-	}{
-		{
-			name: "unary",
-			kind: RPCKindUnary,
-			configure: func(server *Server, called *bool) {
-				routeBytes(server, "/example.Greeter/Call", func(context.Context, []byte) ([]byte, error) {
-					*called = true
-					return []byte("response"), nil
-				})
-			},
-		},
-		{
-			name: "server streaming",
-			kind: RPCKindServerStreaming,
-			configure: func(server *Server, called *bool) {
-				server.routeStreaming("/example.Greeter/Call", RPCKindServerStreaming, func(context.Context, []byte, byteStream) (encodedStream, error) {
-					*called = true
-					return rawResponse("response")
-				})
-			},
-		},
+func TestServerRejectsUnaryRequestTrailingDataBeforeHandler(t *testing.T) {
+	server := NewServer()
+	called := false
+	routeBytes(server, "/example.Greeter/Call", func(context.Context, []byte) ([]byte, error) {
+		called = true
+		return []byte("response"), nil
+	})
+	request := newWireRequest("/example.Greeter/Call")
+	input := bytes.NewBuffer(finiteRequestBytes(t, request))
+	input.Write(rawMessage([]byte("trailing")).frame)
+	stream := &countingRPCStream{reader: bytes.NewReader(input.Bytes())}
+
+	handleRPCStream(context.Background(), nil, server, stream, nil, nil)
+
+	if called {
+		t.Fatal("handler ran before the unary request was validated")
 	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			server := NewServer()
-			called := false
-			test.configure(server, &called)
-			request := newWireRequest("/example.Greeter/Call")
-			request.Kind = test.kind
-			input := bytes.NewBuffer(finiteRequestBytes(t, request))
-			input.Write(rawMessage([]byte("trailing")).frame)
-			stream := &countingRPCStream{reader: bytes.NewReader(input.Bytes())}
-
-			handleRPCStream(context.Background(), nil, server, stream, nil, nil)
-
-			if called {
-				t.Fatal("handler ran before the finite request was validated")
-			}
-			if stream.cancelReadCount != 1 || stream.closeCount != 1 {
-				t.Fatalf("cleanup counts = close %d, cancel read %d; want 1 each", stream.closeCount, stream.cancelReadCount)
-			}
-			if want := []string{"close", "cancel read"}; !slices.Equal(stream.cleanupOrder, want) {
-				t.Fatalf("cleanup order = %v, want %v", stream.cleanupOrder, want)
-			}
-			requireStatusFrame(t, readTestFrames(t, stream.written.Bytes(), DefaultMaxFrameSize), CodeInvalidArgument)
-		})
+	if stream.cancelReadCount != 1 || stream.closeCount != 1 {
+		t.Fatalf("cleanup counts = close %d, cancel read %d; want 1 each", stream.closeCount, stream.cancelReadCount)
 	}
+	if want := []string{"close", "cancel read"}; !slices.Equal(stream.cleanupOrder, want) {
+		t.Fatalf("cleanup order = %v, want %v", stream.cleanupOrder, want)
+	}
+	requireStatusFrame(t, readTestFrames(t, stream.written.Bytes(), DefaultMaxFrameSize), CodeInvalidArgument)
 }
 
 func TestAdmissionRejectedUploadCancelsRead(t *testing.T) {
@@ -1372,7 +1358,7 @@ func TestServerAbortsRPCStreamOnResponseWriteError(t *testing.T) {
 			request := newWireRequest("/example.Greeter/Call")
 			request.Kind = test.kind
 			input := bytes.NewBuffer(finiteRequestBytes(t, request))
-			stream := &countingRPCStream{reader: bytes.NewReader(input.Bytes()), writeErr: writeErr}
+			stream := &countingRPCStream{reader: bytes.NewReader(input.Bytes()), writeErr: writeErr, eofWithData: true}
 
 			handleRPCStream(context.Background(), nil, server, stream, nil, nil)
 

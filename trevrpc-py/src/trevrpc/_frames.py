@@ -6,6 +6,7 @@ from enum import IntEnum
 
 from ._status import Code, TrevRpcError
 from ._varint import decode_varint, encode_varint
+from ._wire import RpcPriority
 
 
 class FrameType(IntEnum):
@@ -18,6 +19,7 @@ class FrameType(IntEnum):
     ANSWER = 0x06
     DATAGRAM_COUNT = 0x07
     STREAM_COUNT = 0x08
+    PRIORITY_UPDATE = 0x09
 
 
 KNOWN_TYPES = frozenset(FrameType)
@@ -32,6 +34,11 @@ MAX_FRAME_HEADER_SIZE = 16
 def encode_frame(frame_type: int, payload: bytes | bytearray | memoryview) -> bytes:
     """Encodes a frame with minimal varints."""
     return b"".join((encode_varint(frame_type), encode_varint(len(payload)), payload))
+
+
+def encode_priority_update_frame(priority: RpcPriority) -> bytes:
+    """Encodes a PRIORITY_UPDATE frame, which changes a running call's priority."""
+    return encode_frame(FrameType.PRIORITY_UPDATE, priority.encode())
 
 
 class FrameReader:

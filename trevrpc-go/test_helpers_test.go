@@ -215,7 +215,11 @@ func (timeoutRPCStream) Write(data []byte) (int, error)  { return len(data), nil
 func (timeoutRPCStream) Close() error                    { return nil }
 func (timeoutRPCStream) SetReadDeadline(time.Time) error { return nil }
 
+// countingRPCStream records what the server does to a stream. Its methods may
+// run on different goroutines, such as the one that reads what is left of a
+// server-streaming request.
 type countingRPCStream struct {
+	mu                  sync.Mutex
 	reader              *bytes.Reader
 	written             bytes.Buffer
 	writeErr            error
@@ -228,11 +232,19 @@ type countingRPCStream struct {
 	readEOF             bool
 	closedBeforeReadEOF bool
 	closed              bool
+	// eofWithData returns io.EOF with the last bytes, as quic-go does when
+	// the FIN came with them.
+	eofWithData bool
 }
 
 func (s *countingRPCStream) Read(data []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.readCount++
 	read, err := s.reader.Read(data)
+	if err == nil && s.eofWithData && s.reader.Len() == 0 {
+		err = io.EOF
+	}
 	if errors.Is(err, io.EOF) {
 		s.readEOF = true
 	}
@@ -240,6 +252,8 @@ func (s *countingRPCStream) Read(data []byte) (int, error) {
 }
 
 func (s *countingRPCStream) Write(data []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.writeCount++
 	if s.writeErr != nil {
 		return 0, s.writeErr
@@ -248,11 +262,15 @@ func (s *countingRPCStream) Write(data []byte) (int, error) {
 }
 
 func (s *countingRPCStream) SetReadDeadline(deadline time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.readDeadlines = append(s.readDeadlines, deadline)
 	return nil
 }
 
 func (s *countingRPCStream) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.closeCount++
 	s.cleanupOrder = append(s.cleanupOrder, "close")
 	s.closedBeforeReadEOF = !s.readEOF
@@ -261,6 +279,8 @@ func (s *countingRPCStream) Close() error {
 }
 
 func (s *countingRPCStream) trevrpcCancelRead() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.cancelReadCount++
 	s.cleanupOrder = append(s.cleanupOrder, "cancel read")
 }

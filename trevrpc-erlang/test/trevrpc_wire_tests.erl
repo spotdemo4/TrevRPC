@@ -86,8 +86,42 @@ stream_count_frame_test() ->
     Reader = trevrpc_frame:reader(trevrpc:default_max_frame_size()),
     ?assertMatch(
         {ok, [{stream_count, <<16#40, 64>>}, {message, <<"m">>}], _},
-        trevrpc_frame:feed(<<8, 2, 16#40, 64, 9, 1, 0, 0, 1, "m">>, Reader)
+        trevrpc_frame:feed(<<8, 2, 16#40, 64, 10, 1, 0, 0, 1, "m">>, Reader)
     ).
+
+priority_update_frame_test() ->
+    ?assertEqual(9, trevrpc_frame:type_code(priority_update)),
+    ?assertEqual(priority_update, trevrpc_frame:type_name(9)),
+    ?assertEqual("PRIORITY_UPDATE", trevrpc_frame:name(priority_update)),
+    %% The urgency is written even when it is 0, and `incremental` only when set.
+    ?assertEqual(
+        <<9, 2, 8, 0>>,
+        iolist_to_binary(
+            trevrpc_frame:encode_priority_update(#{urgency => 0, incremental => false})
+        )
+    ),
+    ?assertEqual(
+        <<9, 4, 8, 7, 16, 1>>,
+        iolist_to_binary(trevrpc_frame:encode_priority_update(#{urgency => 7, incremental => true}))
+    ),
+    %% The reader yields it, and still skips the codes after it.
+    Reader = trevrpc_frame:reader(trevrpc:default_max_frame_size()),
+    ?assertMatch(
+        {ok, [{priority_update, <<8, 1>>}, {message, <<"m">>}], _},
+        trevrpc_frame:feed(<<9, 2, 8, 1, 10, 1, 0, 0, 1, "m">>, Reader)
+    ).
+
+%% Read as RpcRequest.priority is: an absent urgency is 3, urgencies above 7
+%% count as 7, an absent `incremental` is false, and unknown fields are
+%% skipped.
+priority_update_payload_test() ->
+    Decode = fun trevrpc_frame:decode_priority_update/1,
+    ?assertEqual({ok, #{urgency => 3, incremental => false}}, Decode(<<>>)),
+    ?assertEqual({ok, #{urgency => 3, incremental => true}}, Decode(<<16, 1>>)),
+    ?assertEqual({ok, #{urgency => 7, incremental => false}}, Decode(<<8, 100>>)),
+    ?assertEqual({ok, #{urgency => 1, incremental => false}}, Decode(<<8, 1, 24, 5>>)),
+    ?assertEqual(error, Decode(<<8>>)),
+    ?assertEqual(error, Decode(<<16#ff>>)).
 
 stream_count_payload_test() ->
     ?assertEqual({ok, 0}, trevrpc_frame:decode_stream_count(<<0>>)),
@@ -221,8 +255,21 @@ frame_body_limit_skipped_test() ->
         trevrpc_frame:feed(<<16#21, 9>>, trevrpc_frame:reader(100, #{max_bytes => 5}))
     ).
 
-%% Known frames other than MESSAGE never count, and MESSAGE payloads count
-%% only once messages are charged.
+%% A PRIORITY_UPDATE counts like a skipped frame, header included, so a
+%% client cannot send updates without bound.
+frame_body_limit_priority_update_test() ->
+    %% Urgency 1: 1 + 1 + 2 = 4 bytes.
+    Update = iolist_to_binary(
+        trevrpc_frame:encode_priority_update(#{urgency => 1, incremental => false})
+    ),
+    ?assertEqual(4, byte_size(Update)),
+    {ok, [{priority_update, _}], Reader} = trevrpc_frame:feed(
+        Update, trevrpc_frame:reader(100, #{max_bytes => 4})
+    ),
+    ?assertEqual({error, {body_too_large, 4}}, trevrpc_frame:feed(Update, Reader)).
+
+%% Known frames other than MESSAGE and PRIORITY_UPDATE never count, and
+%% MESSAGE payloads count only once messages are charged.
 frame_body_limit_messages_test() ->
     Frames = <<1, 4, "abcd", 0, 4, "abcd", 2, 0, 3, 0>>,
     Reader = trevrpc_frame:reader(100, #{max_bytes => 3}),
@@ -362,7 +409,8 @@ message_stream_invalid_test() ->
             zstd_stream_message,
             answer,
             datagram_count,
-            stream_count
+            stream_count,
+            priority_update
         ]
     ].
 

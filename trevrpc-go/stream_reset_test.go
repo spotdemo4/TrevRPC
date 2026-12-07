@@ -12,10 +12,50 @@ import (
 )
 
 // resettableTestStream is a raw client stream whose request side a test resets
-// with a chosen error code, as a browser does.
+// with a chosen error code, as a browser does, or ends with Close.
 type resettableTestStream interface {
-	io.ReadWriter
+	io.ReadWriteCloser
 	resetRequest(code uint64)
+}
+
+// openRawTestStreams connects to listener over native QUIC, WebTransport and
+// QMux over WebSocket, and returns a function per transport that opens a raw
+// client stream on that connection.
+func openRawTestStreams(t *testing.T, pki testPKI, listener *Listener) map[string]func(context.Context) (resettableTestStream, error) {
+	t.Helper()
+	conn, err := quic.DialAddr(t.Context(), listener.Addr().String(), clientTLSConfig(pki.client, "localhost"), withTestHandshakeTimeout(clientQUICConfig(nil, DefaultMaxFrameSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+	wtResponse, wtSession, err := dialWebTransportTest(pki, listener, webTransportTestDial{origin: testOrigin})
+	if err != nil {
+		t.Fatalf("WebTransport dial: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = wtSession.CloseWithError(0, "")
+		_ = wtResponse.Body.Close()
+	})
+	wsSession, err := dialWebSocketTestSession(t, pki, listener, testOrigin)
+	if err != nil {
+		t.Fatalf("WebSocket dial: %v", err)
+	}
+	t.Cleanup(func() { _ = wsSession.CloseWithError(0, "") })
+
+	return map[string]func(context.Context) (resettableTestStream, error){
+		"quic": func(ctx context.Context) (resettableTestStream, error) {
+			stream, err := conn.OpenStreamSync(ctx)
+			return quicResettableStream{stream}, err
+		},
+		"webtransport": func(ctx context.Context) (resettableTestStream, error) {
+			stream, err := wtSession.OpenStreamSync(ctx)
+			return webTransportResettableStream{stream}, err
+		},
+		"websocket": func(ctx context.Context) (resettableTestStream, error) {
+			stream, err := wsSession.OpenStreamSync(ctx)
+			return qmuxResettableStream{stream}, err
+		},
+	}
 }
 
 type quicResettableStream struct{ *quic.Stream }
@@ -57,40 +97,7 @@ func TestPeerResetOfTheRequestStreamCancelsTheCall(t *testing.T) {
 		})
 	})
 
-	conn, err := quic.DialAddr(t.Context(), listener.Addr().String(), clientTLSConfig(pki.client, "localhost"), withTestHandshakeTimeout(clientQUICConfig(nil, DefaultMaxFrameSize)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
-	wtResponse, wtSession, err := dialWebTransportTest(pki, listener, webTransportTestDial{origin: testOrigin})
-	if err != nil {
-		t.Fatalf("WebTransport dial: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = wtSession.CloseWithError(0, "")
-		_ = wtResponse.Body.Close()
-	})
-	wsSession, err := dialWebSocketTestSession(t, pki, listener, testOrigin)
-	if err != nil {
-		t.Fatalf("WebSocket dial: %v", err)
-	}
-	t.Cleanup(func() { _ = wsSession.CloseWithError(0, "") })
-
-	open := map[string]func(context.Context) (resettableTestStream, error){
-		"quic": func(ctx context.Context) (resettableTestStream, error) {
-			stream, err := conn.OpenStreamSync(ctx)
-			return quicResettableStream{stream}, err
-		},
-		"webtransport": func(ctx context.Context) (resettableTestStream, error) {
-			stream, err := wtSession.OpenStreamSync(ctx)
-			return webTransportResettableStream{stream}, err
-		},
-		"websocket": func(ctx context.Context) (resettableTestStream, error) {
-			stream, err := wsSession.OpenStreamSync(ctx)
-			return qmuxResettableStream{stream}, err
-		},
-	}
-	for name, openStream := range open {
+	for name, openStream := range openRawTestStreams(t, pki, listener) {
 		for _, code := range []uint64{0, streamErrorCancelled} {
 			t.Run(fmt.Sprintf("%s/code %d", name, code), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)

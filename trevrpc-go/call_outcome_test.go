@@ -292,7 +292,9 @@ func TestResponseOverTheFrameLimitEndsTheCallWithResourceExhausted(t *testing.T)
 			test.register(server)
 			request := newWireRequest("/example.Greeter/Call")
 			request.Kind = test.kind
-			stream := &countingRPCStream{reader: bytes.NewReader(finiteRequestBytes(t, request))}
+			// The FIN comes with the message, so nothing of the request is left
+			// to stop.
+			stream := &countingRPCStream{reader: bytes.NewReader(finiteRequestBytes(t, request)), eofWithData: true}
 
 			handleRPCStream(context.Background(), nil, server, stream, nil, nil)
 

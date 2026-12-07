@@ -6,7 +6,7 @@ import os
 import unittest
 from pathlib import Path
 
-from trevrpc._frames import FrameReader, FrameType, encode_frame
+from trevrpc._frames import FrameReader, FrameType, encode_frame, encode_priority_update_frame
 from trevrpc._message_stream import (
     IgnoredStream,
     InvalidMessageStream,
@@ -139,6 +139,16 @@ class GoldenEncodingTest(unittest.TestCase):
             self.check(f"{name}.one", frame_type, encode_varint(1))
             self.check(f"{name}.large", frame_type, encode_varint(300))
 
+    def test_priority_updates(self) -> None:
+        for name, priority in (
+            ("priority_update.background", RpcPriority(6, incremental=True)),
+            ("priority_update.urgent", RpcPriority(0)),
+        ):
+            self.check(name, FrameType.PRIORITY_UPDATE, priority.encode())
+            self.assertEqual(
+                encode_priority_update_frame(priority).hex(), GOLDEN[f"{name}.frame"].hex(), name
+            )
+
     def test_messages(self) -> None:
         self.check("message.hi", 0, b"hi")
         self.check("message.empty", 0, b"")
@@ -164,6 +174,28 @@ class GoldenDecodingTest(unittest.TestCase):
         streams = RpcAnswer.decode(GOLDEN["answer.message_streams.payload"])
         self.assertTrue(streams.message_streams)
         self.assertEqual((streams.dictionaries, streams.connection_metadata), ((), 0))
+
+    def test_priority_updates(self) -> None:
+        for name, priority in (
+            ("priority_update.background", RpcPriority(6, incremental=True)),
+            ("priority_update.urgent", RpcPriority(0)),
+        ):
+            reader = FrameReader()
+            reader.feed(GOLDEN[f"{name}.frame"])
+            frame = reader.next()
+            assert frame is not None, name
+            self.assertEqual(frame[0], FrameType.PRIORITY_UPDATE, name)
+            self.assertEqual(RpcPriority.decode(frame[1]), priority, name)
+
+    def test_priorities_read_as_rfc_9218_says(self) -> None:
+        # An absent urgency is 3, urgencies above 7 count as 7, and an absent incremental is
+        # false.
+        self.assertEqual(RpcPriority.decode(b""), RpcPriority(3))
+        self.assertEqual(RpcPriority.decode(bytes.fromhex("1001")), RpcPriority(3, True))
+        self.assertEqual(RpcPriority.decode(bytes.fromhex("0808")), RpcPriority(7))
+        self.assertEqual(RpcPriority.decode(bytes.fromhex("08ffffffff0f")), RpcPriority(7))
+        with self.assertRaises(WireError):
+            RpcPriority.decode(bytes.fromhex("0a00"))
 
     def test_statuses(self) -> None:
         ok = RpcStatus.decode(GOLDEN["status.ok.payload"])
@@ -361,6 +393,14 @@ class MessageStreamTest(unittest.TestCase):
             {k.rpartition(".")[2] for k in GOLDEN if k.startswith("message_stream.")},
             {"flow", "message", "charge", *kinds},
         )
+
+    def test_a_priority_update_makes_the_stream_invalid(self) -> None:
+        update = encode_priority_update_frame(RpcPriority(0))
+        message = encode_frame(FrameType.MESSAGE, b"hi")
+        for frames in (update + message, message + update):
+            self.assertIsInstance(
+                decode_message_stream(encode_message_stream(1, frames)), InvalidMessageStream
+            )
 
     def test_a_zstd_message_carries_the_message(self) -> None:
         stream = encode_message_stream(3, encode_frame(FrameType.ZSTD_MESSAGE, b"zz"))

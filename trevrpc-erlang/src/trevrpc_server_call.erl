@@ -545,6 +545,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     %% one whose client asked for message streams sends them on those too,
     %% and reads those of its requests if it accepted them.
     ResponsePriority = response_priority(maps:get(priority, Request), Route),
+    ClientPriority = trevrpc_call:priority_cell(maps:get(priority, Request)),
     {Stream, RequestFlow, Sender, MessageSender} = flow(
         maps:get(flow, Spec, undefined),
         #{
@@ -571,7 +572,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         peer = maps:get(peer, Spec),
         transport = maps:get(transport, Spec),
         stats = maps:get(stats, Spec),
-        priority = maps:get(priority, Request)
+        priority = ClientPriority
     },
     trevrpc_call:put_state(Call, #call_state{
         stream = Stream,
@@ -601,6 +602,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         datagram_sender = Sender,
         reads_streams = maps:get(message_streams, Spec),
         message_sender = MessageSender,
+        priority = ClientPriority,
         reserve = fun() ->
             trevrpc_server_conn:reserve(Router, Id, Ref, trevrpc_zstd_stream:encoder_cost())
         end
@@ -710,7 +712,7 @@ answer_frame(Dictionaries, StreamRequests, Confirmed, MessageStreams) ->
 
 handle(Kind, Handler, Call, Config) when Kind =:= unary; Kind =:= server_streaming ->
     maybe
-        {ok, Message} ?= read_request(Call, maps:get(initial_request_timeout, Config)),
+        {ok, Message} ?= read_request(Call, Kind, maps:get(initial_request_timeout, Config)),
         {ok, Request} ?= trevrpc_call:decode(Call, Message, <<"failed to decode request">>),
         invoke(Call, fun() -> encoded(Call, Handler(Request, Call)) end)
     end;
@@ -747,33 +749,32 @@ invoke(Call, Fun) ->
     end.
 
 %% Reads the single request message of a unary or server-streaming call,
-%% then the end of the request stream, which must follow it within the
-%% initial request timeout.
-read_request(Call, InitialTimeout) ->
+%% and what follows it. A unary call reads the end of the request stream,
+%% which must follow the message within the initial request timeout, before
+%% it runs. A server-streaming call reads its message within that timeout,
+%% and runs at once, whether or not the end came: its client may hold the
+%% end back to send priority updates, which a reader of its own takes while
+%% the handler runs (see trevrpc_request_reader). PRIORITY_UPDATE frames read
+%% here are applied as they are read (see trevrpc_call:read/2).
+read_request(Call, Kind, InitialTimeout) ->
     State = trevrpc_call:state(Call),
     Deadline = trevrpc_call:deadline(Call),
-    case trevrpc_call:read(State, Deadline) of
+    First =
+        case Kind of
+            unary -> Deadline;
+            server_streaming -> earliest(Deadline, InitialTimeout)
+        end,
+    case trevrpc_call:read(State, First) of
         {{ok, {message, Request}}, Next} ->
-            Completion = earliest(Deadline, InitialTimeout),
-            case trevrpc_call:read(Next, Completion) of
-                {eof, Ended} ->
-                    trevrpc_call:put_state(Call, Ended#call_state{
-                        request_end = eof, request_bytes = byte_size(Request)
-                    }),
-                    {ok, Request};
-                {{ok, {message, _}}, Ended} ->
-                    request_error(
-                        Call, Ended, <<"request stream carried MESSAGE after the request message">>
-                    );
-                {{error, timeout}, Ended} ->
-                    trevrpc_call:put_state(Call, Ended),
-                    {error,
-                        trevrpc_status:new(
-                            deadline_exceeded, <<"initial request completion timeout">>
-                        )};
-                {{error, Reason}, Ended} ->
-                    trevrpc_call:put_state(Call, Ended),
-                    {error, trevrpc_call:read_status(Reason, Ended)}
+            Read = Next#call_state{request_bytes = byte_size(Request)},
+            Until =
+                case Kind of
+                    unary -> earliest(Deadline, InitialTimeout);
+                    server_streaming -> erlang:monotonic_time(millisecond)
+                end,
+            case request_end(Call, Kind, Read, Until) of
+                ok -> {ok, Request};
+                Error -> Error
             end;
         {eof, Next} ->
             trevrpc_call:put_state(Call, Next#call_state{request_end = eof}),
@@ -798,6 +799,28 @@ read_request(Call, InitialTimeout) ->
         {{error, Reason}, Next} ->
             trevrpc_call:put_state(Call, Next),
             {error, trevrpc_call:read_status(Reason, Next)}
+    end.
+
+%% Reads what follows the request message until `Until`: the end of the
+%% stream, which a server-streaming call that has not read it yet leaves to
+%% its request reader.
+request_end(Call, Kind, State, Until) ->
+    case trevrpc_call:read(State, Until) of
+        {eof, Ended} ->
+            trevrpc_call:put_state(Call, Ended#call_state{request_end = eof});
+        {{ok, {message, _}}, Ended} ->
+            request_error(
+                Call, Ended, <<"request stream carried MESSAGE after the request message">>
+            );
+        {{error, timeout}, Ended} when Kind =:= server_streaming ->
+            trevrpc_call:put_state(Call, trevrpc_request_reader:start(Ended));
+        {{error, timeout}, Ended} ->
+            trevrpc_call:put_state(Call, Ended),
+            {error,
+                trevrpc_status:new(deadline_exceeded, <<"initial request completion timeout">>)};
+        {{error, Reason}, Ended} ->
+            trevrpc_call:put_state(Call, Ended),
+            {error, trevrpc_call:read_status(Reason, Ended)}
     end.
 
 request_error(Call, State, Message) ->
@@ -868,9 +891,15 @@ finish(Call, Kind, Result, Router, Id) ->
                     _Failed -> trevrpc_server_conn:unsent(Router, Id, Call#call.ref)
                 end,
             %% Release a client still uploading, even before it reads the
-            %% status.
+            %% status, or a server-streaming client that held back the end of
+            %% its requests, for which that ends its priority updates.
+            RequestEnd =
+                case State#call_state.request_reader of
+                    undefined -> State#call_state.request_end;
+                    Reader -> trevrpc_request_reader:stop(Reader)
+                end,
             _ =
-                case State#call_state.request_end of
+                case RequestEnd of
                     eof ->
                         ok;
                     _ ->

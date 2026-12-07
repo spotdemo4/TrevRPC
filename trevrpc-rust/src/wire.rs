@@ -411,15 +411,15 @@ mod tests {
     };
     use crate::framing::{
         DEFAULT_MAX_FRAME_SIZE, ResponseFrame, decode_datagram_count, decode_payload,
-        decode_stream_count, encode_frame, encode_protobuf_frame, frame_type,
-        put_datagram_count_frame, put_stream_count_frame,
+        decode_priority_update, decode_stream_count, encode_frame, encode_protobuf_frame,
+        frame_type, put_datagram_count_frame, put_priority_update_frame, put_stream_count_frame,
     };
     use crate::test_io::Script;
     use crate::{Code, Detail, Metadata, Status};
 
     use super::{
         ConnectionMetadata, MAX_METADATA_ENTRIES, MAX_METADATA_TOTAL_SIZE, MAX_METADATA_VALUE_LEN,
-        RpcAnswer, RpcHeaders, RpcKind, RpcRequest, RpcStatus, normalize_metadata_key,
+        RpcAnswer, RpcHeaders, RpcKind, RpcPriority, RpcRequest, RpcStatus, normalize_metadata_key,
         split_method_path, validate_metadata,
     };
 
@@ -1036,6 +1036,29 @@ mod tests {
             .await;
         }
 
+        for (name, priority) in [
+            ("priority_update.background", crate::Priority::new(6, true)),
+            ("priority_update.urgent", crate::Priority::new(0, false)),
+        ] {
+            check_protobuf_frame(
+                &vectors,
+                &mut checked,
+                name,
+                frame_type::PRIORITY_UPDATE,
+                &RpcPriority::from(priority),
+            )
+            .await;
+            let mut frame = Vec::new();
+            put_priority_update_frame(&mut frame, priority).expect("frame should encode");
+            assert_eq!(frame, vectors.get(&format!("{name}.frame")), "{name}");
+            assert_eq!(
+                decode_priority_update(vectors.get(&format!("{name}.payload")))
+                    .expect("payload should decode"),
+                priority,
+                "{name}"
+            );
+        }
+
         check_raw_frame(
             &vectors,
             &mut checked,
@@ -1070,6 +1093,7 @@ mod tests {
                     &Accept::None,
                     None,
                     |_| Ok(()),
+                    |_| {},
                 )
                 .await
                 .expect("frame should read")
@@ -1099,12 +1123,19 @@ mod tests {
             &Accept::None,
             None,
             |_| Ok(()),
+            |_| {},
         )
         .await
         .expect("message should read");
-        read_request_end(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()), "unexpected")
-            .await
-            .expect("the count and the end should read");
+        read_request_end(
+            &mut recv,
+            DEFAULT_MAX_FRAME_SIZE,
+            |_| Ok(()),
+            |_| {},
+            "unexpected",
+        )
+        .await
+        .expect("the count and the end should read");
     }
 
     #[tokio::test]
@@ -1158,6 +1189,7 @@ mod tests {
                     &Accept::None,
                     None,
                     |_| Ok(()),
+                    |_| {},
                 )
                 .await
                 .expect("frame should read")
@@ -1187,12 +1219,19 @@ mod tests {
             &Accept::None,
             None,
             |_| Ok(()),
+            |_| {},
         )
         .await
         .expect("message should read");
-        read_request_end(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()), "unexpected")
-            .await
-            .expect("the counts and the end should read");
+        read_request_end(
+            &mut recv,
+            DEFAULT_MAX_FRAME_SIZE,
+            |_| Ok(()),
+            |_| {},
+            "unexpected",
+        )
+        .await
+        .expect("the counts and the end should read");
     }
 
     #[tokio::test]
@@ -1229,6 +1268,89 @@ mod tests {
             );
             assert_eq!(announced.get(), None);
         }
+    }
+
+    /// The request reader of a server takes the `PRIORITY_UPDATE` frames of the golden request
+    /// streams in, handing their priorities on, and yields only the messages.
+    #[tokio::test]
+    async fn the_request_reader_takes_the_golden_priority_updates_in() {
+        let vectors = Vectors::load();
+        let background = crate::Priority::new(6, true);
+        let urgent = crate::Priority::new(0, false);
+        for (name, expected) in [
+            (
+                "stream.priority_update_server_stream.stream",
+                vec![Ok(Bytes::from_static(b"hi")), Err(background), Err(urgent)],
+            ),
+            (
+                "stream.priority_update_bidi.stream",
+                vec![
+                    Err(urgent),
+                    Ok(Bytes::from_static(b"hi")),
+                    Err(background),
+                    Ok(Bytes::new()),
+                ],
+            ),
+        ] {
+            for read_size in [1, 3, 4096] {
+                let mut recv = Script::with_read_size(vectors.get(name).to_vec(), read_size);
+                read_request(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()))
+                    .await
+                    .expect("REQUEST should read");
+                // Messages as Ok and priorities as Err, in the order they were read.
+                let mut seen = Vec::new();
+                loop {
+                    let mut updates = Vec::new();
+                    let frame = read_request_frame(
+                        &mut recv,
+                        DEFAULT_MAX_FRAME_SIZE,
+                        &Accept::None,
+                        None,
+                        |_| Ok(()),
+                        |priority| updates.push(priority),
+                    )
+                    .await
+                    .expect("frame should read");
+                    seen.extend(updates.into_iter().map(Err));
+                    match frame {
+                        RequestFrame::Message(body) => seen.push(Ok(body)),
+                        RequestFrame::End(_) => break,
+                    }
+                }
+                assert_eq!(seen, expected, "{name} with reads of {read_size}");
+            }
+        }
+
+        // A reader that expects no more messages takes the updates on its way to the end.
+        let mut recv = Script::new(
+            vectors
+                .get("stream.priority_update_server_stream.stream")
+                .to_vec(),
+        );
+        read_request(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()))
+            .await
+            .expect("REQUEST should read");
+        read_request_frame(
+            &mut recv,
+            DEFAULT_MAX_FRAME_SIZE,
+            &Accept::None,
+            None,
+            |_| Ok(()),
+            |_| panic!("no update comes before the message"),
+        )
+        .await
+        .expect("message should read");
+        let mut updates = Vec::new();
+        read_request_end(
+            &mut recv,
+            DEFAULT_MAX_FRAME_SIZE,
+            |_| Ok(()),
+            |priority| updates.push(priority),
+            "unexpected",
+        )
+        .await
+        .expect("the updates and the end should read");
+        assert_eq!(updates, [background, urgent]);
     }
 
     #[tokio::test]

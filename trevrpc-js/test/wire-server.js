@@ -1,7 +1,7 @@
-// The server direction of the wire payload codecs: decoding REQUEST and encoding HEADERS, ANSWER
-// and STATUS, and the frames of the last three. The browser client never needs it, so it lives
-// with the tests, which play the server, on the building blocks of src/wire.js. The codecs here
-// have both directions, so tests can round-trip every payload.
+// The server direction of the wire payload codecs: decoding REQUEST and PRIORITY_UPDATE and
+// encoding HEADERS, ANSWER and STATUS, and the frames of the last three. The browser client never
+// needs it, so it lives with the tests, which play the server, on the building blocks of
+// src/wire.js. The codecs here have both directions, so tests can round-trip every payload.
 import { WireType } from "@bufbuild/protobuf/wire";
 
 import { DefaultMaxFrameSize, FrameType, encodeFrame, encodeWireMessage } from "../src/framing.js";
@@ -20,6 +20,12 @@ import {
 export const RpcRequest = Object.freeze({
   ...client.RpcRequest,
   decode: (bytes) => decodeRequest(new WireReader(bytes)),
+});
+
+/** The PRIORITY_UPDATE payload; see src/wire.js. */
+export const RpcPriority = Object.freeze({
+  ...client.RpcPriority,
+  decode: (bytes) => decodePriority(new WireReader(bytes), "priority"),
 });
 
 /** The HEADERS payload: `{ metadata }`. */
@@ -178,7 +184,11 @@ function readConnectionMetadata(reader, wireType, name) {
  * count as 7.
  */
 function readPriority(reader, wireType, name) {
-  const nested = reader.nested(wireType, name);
+  return decodePriority(reader.nested(wireType, name), name);
+}
+
+/** The fields of an RpcPriority message read by `nested`, as readPriority() gives them. */
+function decodePriority(nested, name) {
   const priority = { urgency: 3, incremental: false };
   while (nested.more()) {
     const tag = nested.tag();

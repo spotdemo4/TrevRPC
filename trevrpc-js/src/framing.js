@@ -5,7 +5,7 @@ import { headroomOf } from "./headroom.js";
 import { DefaultMaxFrameSize } from "./limits.js";
 import { internal, invalidArgument, resourceExhausted, unavailable } from "./status.js";
 import { readVarint, varintLength, writeVarint } from "./varint.js";
-import { RpcRequest } from "./wire.js";
+import { RpcPriority, RpcRequest } from "./wire.js";
 
 export { DefaultMaxFrameSize };
 
@@ -20,6 +20,7 @@ export const FrameType = Object.freeze({
   Answer: 6,
   DatagramCount: 7,
   StreamCount: 8,
+  PriorityUpdate: 9,
 });
 
 const KnownFrameTypes = new Set(Object.values(FrameType));
@@ -145,6 +146,14 @@ export function encodeDatagramCountFrame(count) {
  */
 export function encodeStreamCountFrame(count) {
   return encodeCountFrame(FrameType.StreamCount, count);
+}
+
+/**
+ * Encodes a PRIORITY_UPDATE frame, which changes a running call's priority, from the
+ * `{ urgency, incremental }` that checkPriority() returns.
+ */
+export function encodePriorityUpdateFrame(priority) {
+  return encodeFrame(FrameType.PriorityUpdate, encodeWireMessage(RpcPriority, priority));
 }
 
 function encodeCountFrame(type, count) {

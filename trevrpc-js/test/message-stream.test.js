@@ -83,6 +83,11 @@ test("a message stream without exactly one message frame is invalid", async () =
     REQUEST: [bytes(0, 1), encodeFrame(FrameType.Request, bytes())],
     DATAGRAM_COUNT: [bytes(0, 1), message("a"), encodeFrame(FrameType.DatagramCount, bytes(1))],
     STREAM_COUNT: [bytes(0, 1), message("a"), encodeFrame(FrameType.StreamCount, bytes(1))],
+    PRIORITY_UPDATE: [
+      bytes(0, 1),
+      message("a"),
+      encodeFrame(FrameType.PriorityUpdate, bytes(8, 0)),
+    ],
     ZSTD_STREAM_MESSAGE: [bytes(0, 1), encodeFrame(FrameType.ZstdStreamMessage, bytes(0))],
     "a ZSTD_STREAM_MESSAGE after the message": [
       bytes(0, 1),

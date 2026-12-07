@@ -263,6 +263,29 @@ func TestWireGoldenVectors(t *testing.T) {
 		})
 	}
 
+	// A server's request reader takes a PRIORITY_UPDATE in itself, and hands
+	// its priority on; any other reader returns it.
+	for name, priority := range map[string]callPriority{"priority_update.background": newCallPriority(6, true), "priority_update.urgent": newCallPriority(0, false)} {
+		t.Run(name, func(t *testing.T) {
+			frame := appendPriorityUpdateFrame(nil, priority)
+			assertGoldenBytes(t, name+".frame", frame, vectors)
+			assertGoldenBytes(t, name+".payload", appendPriorityInfo(nil, priority.wire()), vectors)
+			next, err := newFrameReader(bytes.NewReader(frame), DefaultMaxFrameSize, -1).next()
+			if err != nil || next.typ != frameTypePriorityUpdate || !bytes.Equal(next.payload, vectors[name+".payload"]) {
+				t.Fatalf("read %s.frame = %v, %v; want the PRIORITY_UPDATE", name, next, err)
+			}
+			var got []callPriority
+			reader := newFrameReader(bytes.NewReader(frame), DefaultMaxFrameSize, -1)
+			reader.priorityUpdate = func(p callPriority) { got = append(got, p) }
+			if next, err := reader.next(); !errors.Is(err, io.EOF) {
+				t.Fatalf("read %s.frame = %v, %v; want it taken in", name, next, err)
+			}
+			if !slices.Equal(got, []callPriority{priority}) {
+				t.Fatalf("priority updates = %+v, want %+v", got, priority)
+			}
+		})
+	}
+
 	t.Run("grease.two_byte_type", func(t *testing.T) {
 		frame := appendFrameHeader(nil, 0x40, 3)
 		frame = append(frame, 0, 1, 2)
@@ -410,35 +433,55 @@ func TestWireGoldenStreams(t *testing.T) {
 			"one byte":  iotest.OneByteReader,
 			"half read": iotest.HalfReader,
 		} {
-			t.Run(stream+"/"+readerName, func(t *testing.T) {
-				reader := newFrameReader(wrap(bytes.NewReader(data)), DefaultMaxFrameSize, -1)
-				var got []string
-				for {
-					counted, streamsCounted := reader.counted, reader.streamsCounted
-					next, err := reader.next()
-					// Taken in on the way to the frame or the end returned.
-					if !counted && reader.counted {
-						got = append(got, fmt.Sprintf("7:#%d", reader.datagramCount()))
-					}
-					if !streamsCounted && reader.streamsCounted {
-						got = append(got, fmt.Sprintf("8:#%d", reader.streamCount()))
-					}
-					if errors.Is(err, io.EOF) {
-						break
-					}
-					if err != nil {
-						t.Fatalf("read %s: %v", name, err)
-					}
-					got = append(got, fmt.Sprintf("%d:%x", uint64(next.typ), next.payload))
+			for _, takesUpdates := range []bool{false, true} {
+				name := stream + "/" + readerName
+				if takesUpdates {
+					name += "/server"
 				}
-				if joined := strings.Join(got, ","); joined != wantFrames {
-					t.Fatalf("%s frames = %q, want %q", name, joined, wantFrames)
-				}
-			})
+				t.Run(name, func(t *testing.T) {
+					checkGoldenStream(t, stream, data, wrap, takesUpdates, wantFrames)
+				})
+			}
 		}
 	}
 	if streams == 0 {
 		t.Fatal("no wire golden streams were found")
+	}
+}
+
+// checkGoldenStream reads data with the real frame reader through wrap and
+// compares the known frames with wantFrames. With takesUpdates the reader is a
+// server's request reader, which takes PRIORITY_UPDATE frames in and hands on
+// their priority, listed here re-encoded.
+func checkGoldenStream(t *testing.T, name string, data []byte, wrap func(io.Reader) io.Reader, takesUpdates bool, wantFrames string) {
+	t.Helper()
+	reader := newFrameReader(wrap(bytes.NewReader(data)), DefaultMaxFrameSize, -1)
+	var got []string
+	if takesUpdates {
+		reader.priorityUpdate = func(p callPriority) {
+			got = append(got, fmt.Sprintf("%d:%x", uint64(frameTypePriorityUpdate), appendPriorityInfo(nil, p.wire())))
+		}
+	}
+	for {
+		counted, streamsCounted := reader.counted, reader.streamsCounted
+		next, err := reader.next()
+		// Taken in on the way to the frame or the end returned.
+		if !counted && reader.counted {
+			got = append(got, fmt.Sprintf("7:#%d", reader.datagramCount()))
+		}
+		if !streamsCounted && reader.streamsCounted {
+			got = append(got, fmt.Sprintf("8:#%d", reader.streamCount()))
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		got = append(got, fmt.Sprintf("%d:%x", uint64(next.typ), next.payload))
+	}
+	if joined := strings.Join(got, ","); joined != wantFrames {
+		t.Fatalf("%s frames = %q, want %q", name, joined, wantFrames)
 	}
 }
 

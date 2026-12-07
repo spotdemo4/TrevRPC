@@ -33,7 +33,9 @@
 %% deadline, when the connection closes, and with `stop/1`. Messages
 %% from other processes, as the datagram sender hands over those that did
 %% not go in a datagram, are taken the same way; only the owner may
-%% supersede, set the priority, and finish.
+%% supersede and finish, and only the owner and the reader of a server
+%% call's request stream, which applies the client's priority updates, set
+%% the priority.
 -module(trevrpc_message_stream_sender).
 -moduledoc false.
 

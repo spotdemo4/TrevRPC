@@ -9,7 +9,13 @@ import { UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
 import { createClient } from "../src/client.js";
 import { encodeMessage } from "../src/compression.js";
 import { encodeDatagram } from "../src/datagram.js";
-import { FrameType, encodeFrame, encodeMessageFrame, marshalMessage } from "../src/framing.js";
+import {
+  FrameType,
+  encodeFrame,
+  encodeMessageFrame,
+  encodePriorityUpdateFrame,
+  marshalMessage,
+} from "../src/framing.js";
 import { Code, TrevRpcError } from "../src/status.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
@@ -182,6 +188,7 @@ test("an invalid frame in a chunk fails after the messages before it", async () 
     [Code.InvalidArgument, encodeFrame(FrameType.Status, new Uint8Array([0x0a, 0xff]))],
     [Code.Internal, encodeFrame(FrameType.Request, new Uint8Array(0))],
     [Code.Internal, encodeFrame(FrameType.Headers, new Uint8Array(0))],
+    [Code.Internal, encodePriorityUpdateFrame({ urgency: 0, incremental: false })],
     // A frame of 2^62 - 1 bytes, which no limit allows.
     [Code.ResourceExhausted, new Uint8Array([FrameType.Message, ...Array(8).fill(0xff)])],
   ];

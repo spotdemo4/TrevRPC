@@ -2,11 +2,12 @@
 #
 # Every frame is: type (QUIC varint) | length (QUIC varint) | payload.
 # Frame types: 0 MESSAGE, 1 REQUEST, 2 HEADERS, 3 STATUS, 6 ANSWER, 7 DATAGRAM_COUNT,
-# 8 STREAM_COUNT;
+# 8 STREAM_COUNT, 9 PRIORITY_UPDATE;
 # 0x1f*N+0x21 grease.
 #
 # Entry kinds (values are lowercase hex; an empty value means zero bytes):
-#   <name>.payload  frame payload bytes (protobuf for REQUEST/HEADERS/STATUS,
+#   <name>.payload  frame payload bytes (protobuf for REQUEST/HEADERS/STATUS/
+#                   ANSWER/PRIORITY_UPDATE,
 #                   raw message bytes for MESSAGE, a QUIC varint for
 #                   DATAGRAM_COUNT and STREAM_COUNT)
 #   <name>.frame    the complete frame as written by a conforming sender
@@ -77,6 +78,10 @@
 #   datagram_count.large   DATAGRAM_COUNT 300, a two-byte varint
 #   stream_count.one       STREAM_COUNT 1
 #   stream_count.large     STREAM_COUNT 300, a two-byte varint
+#   priority_update.background
+#                          PRIORITY_UPDATE RpcPriority{urgency:6, incremental:true}
+#   priority_update.urgent PRIORITY_UPDATE RpcPriority{urgency:0}; a sender writes
+#                          urgency even when it is zero
 #   status.ok              RpcStatus{code:0}
 #   status.unavailable     RpcStatus{code:14, message:"down"}
 #   status.metadata        RpcStatus{code:9, message:"stop", metadata:{"x-t":"2"}}
@@ -101,6 +106,16 @@
 #   stream.stream_count_response
 #                          ANSWER{message_streams:true}, HEADERS{}, STREAM_COUNT 3
 #                          as a non-minimal two-byte varint, grease, STATUS OK
+#   stream.priority_update_server_stream
+#                          REQUEST{method:"/svc/m", kind:2}, MESSAGE "hi",
+#                          PRIORITY_UPDATE{urgency:6, incremental:true}, grease,
+#                          PRIORITY_UPDATE{urgency:0} with a non-minimal
+#                          two-byte length, end of stream
+#   stream.priority_update_bidi
+#                          REQUEST{method:"/svc/m", kind:3},
+#                          PRIORITY_UPDATE{urgency:0}, MESSAGE "hi",
+#                          PRIORITY_UPDATE{urgency:6, incremental:true},
+#                          MESSAGE "", end of stream
 #   message_stream.flow_1  "hi" on flow 1
 #   message_stream.flow_64 "hi" on flow 64, a two-byte varint
 #   message_stream.empty   an empty message on flow 7
@@ -177,6 +192,12 @@ stream_count.one.frame = 080101
 stream_count.large.payload = 412c
 stream_count.large.frame = 0802412c
 
+priority_update.background.payload = 08061001
+priority_update.background.frame = 090408061001
+
+priority_update.urgent.payload = 0800
+priority_update.urgent.frame = 09020800
+
 status.ok.payload =
 status.ok.frame = 0300
 
@@ -218,6 +239,12 @@ stream.stream_count_request.frames = 1:0a062f7376632f6d180328015801,0:6869,7:02,
 
 stream.stream_count_response.stream = 0602200102000802400321000300
 stream.stream_count_response.frames = 6:2001,2:,8:4003,3:
+
+stream.priority_update_server_stream.stream = 010a0a062f7376632f6d18020002686909040806100121000940020800
+stream.priority_update_server_stream.frames = 1:0a062f7376632f6d1802,0:6869,9:08061001,9:0800
+
+stream.priority_update_bidi.stream = 010a0a062f7376632f6d180309020800000268690904080610010000
+stream.priority_update_bidi.frames = 1:0a062f7376632f6d1803,9:0800,0:6869,9:08061001,0:
 
 datagram.flow_1.flow = 01
 datagram.flow_1.messages = 6869

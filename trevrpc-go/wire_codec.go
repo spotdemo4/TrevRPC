@@ -252,6 +252,11 @@ func appendPriority(b []byte, num protowire.Number, info *wirePriority) []byte {
 	}
 	b = protowire.AppendTag(b, num, protowire.BytesType)
 	b = protowire.AppendVarint(b, uint64(priorityInfoSize(info)))
+	return appendPriorityInfo(b, info)
+}
+
+// appendPriorityInfo appends the fields of an RpcPriority message.
+func appendPriorityInfo(b []byte, info *wirePriority) []byte {
 	if info.Urgency != nil {
 		b = protowire.AppendTag(b, priorityUrgencyField, protowire.VarintType)
 		b = protowire.AppendVarint(b, uint64(*info.Urgency))

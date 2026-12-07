@@ -12,7 +12,10 @@ object FrameType {
     const val DATAGRAM_COUNT: Long = 7
     const val STREAM_COUNT: Long = 8
 
-    fun isKnown(type: Long): Boolean = type in MESSAGE..STREAM_COUNT
+    /** A request-stream frame that changes a running call's priority; this client never sends it. */
+    const val PRIORITY_UPDATE: Long = 9
+
+    fun isKnown(type: Long): Boolean = type in MESSAGE..PRIORITY_UPDATE
 }
 
 /**

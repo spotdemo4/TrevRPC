@@ -25,7 +25,7 @@ use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::http_admission::{normalize_origin, parse_origin};
 use crate::limits::{SharedTally, Tally};
 use crate::message_flow::{Failure, Supersede};
-use crate::priority::ResponsePriority;
+use crate::priority::{PriorityUpdates, SharedPriority};
 use crate::response::ResponseMetadata;
 use crate::wire::{
     normalize_metadata_key, split_method_path, validate_metadata, validate_method_path,
@@ -254,7 +254,10 @@ pub(crate) struct CallInfo {
     pub(crate) stats: Option<StatsSource>,
     /// The priority of the call's response stream, `None` where the transport has no stream
     /// priorities.
-    pub(crate) priority: Option<ResponsePriority>,
+    pub(crate) priority: Option<SharedPriority>,
+    /// The priority the client gave the call, which its `PRIORITY_UPDATE` frames change; `None`
+    /// for a call that takes none, whose priority is the one its request carries.
+    pub(crate) client_priority: Option<SharedPriority>,
     /// Abandons the call's response message streams, `None` for a call that sends none.
     pub(crate) supersede: Option<Supersede>,
 }
@@ -382,8 +385,11 @@ pub struct RequestContext {
     stats: Option<StatsSource>,
     /// The priority the request carries.
     request_priority: Option<Priority>,
+    /// The priority the client gave the call, as its `PRIORITY_UPDATE` frames change it; `None`
+    /// for a call that takes none.
+    client_priority: Option<SharedPriority>,
     /// The priority of the response stream, `None` where the transport has no stream priorities.
-    response_priority: Option<ResponsePriority>,
+    response_priority: Option<SharedPriority>,
     /// Abandons the call's response message streams, `None` for a call that sends none.
     supersede: Option<Supersede>,
     /// The encoded options of the method, if its route was registered with them.
@@ -442,6 +448,7 @@ impl RequestContext {
             transport: info.transport,
             stats: info.stats,
             request_priority,
+            client_priority: info.client_priority,
             response_priority: info.priority,
             supersede: info.supersede,
             method_options,
@@ -652,17 +659,21 @@ impl RequestContext {
         ConnectionStats::read(self.transport, self.stats.as_ref())
     }
 
-    /// Returns the priority the client gave the call, or `None` when its request carries none.
+    /// Returns the priority the client gave the call: the latest one it sent while the call runs,
+    /// or else the one its request carries, or `None` when it gave none.
     #[must_use]
-    pub const fn request_priority(&self) -> Option<Priority> {
-        self.request_priority
+    pub fn request_priority(&self) -> Option<Priority> {
+        self.client_priority
+            .as_ref()
+            .map_or(self.request_priority, SharedPriority::get)
     }
 
     /// Changes the priority of the call's response stream; see [`Priority`]. It starts as the
     /// priority the request carries, or else the route's
     /// [default](RouteOptions::with_priority), or else the transport's default. The change
     /// applies to the response data written after it, so it matters to streaming responses, and
-    /// it may be made any number of times.
+    /// it may be made any number of times. The client may change it too while the call runs, and
+    /// the latest change wins.
     ///
     /// It has no effect on transports without stream priorities: HTTP/1.1, HTTP/2, and contexts
     /// made with [`RequestContext::new`].
@@ -2889,6 +2900,8 @@ pub struct RequestBudget {
     pub(crate) streams: Announced,
     /// Set when a request message stream fails the call, for a call that receives them.
     pub(crate) stream_failure: Option<Failure>,
+    /// Where the request stream's `PRIORITY_UPDATE` frames go, for a call that takes them.
+    pub(crate) priority_updates: Option<PriorityUpdates>,
 }
 
 impl RequestBudget {
@@ -2900,6 +2913,7 @@ impl RequestBudget {
             datagrams: Announced::none(),
             streams: Announced::none(),
             stream_failure: None,
+            priority_updates: None,
         }
     }
 

@@ -27,8 +27,14 @@ func serverShutdownStatus() *Status {
 // for a server that is shutting down, DeadlineExceeded for a call that ran out
 // of time, and Cancelled otherwise.
 func contextStatus(ctx context.Context) *Status {
-	if errors.Is(context.Cause(ctx), errServerShutdown) {
+	cause := context.Cause(ctx)
+	if errors.Is(cause, errServerShutdown) {
 		return serverShutdownStatus()
+	}
+	// A server-streaming call that its request stream failed (see
+	// requestTail) ends as that failure says.
+	if status, ok := errors.AsType[*Status](cause); ok {
+		return status.clone()
 	}
 	return statusFromContextError(ctx.Err())
 }

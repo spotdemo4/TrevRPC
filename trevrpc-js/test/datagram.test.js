@@ -12,6 +12,7 @@ import {
   FrameType,
   encodeDatagramCountFrame,
   encodeFrame,
+  encodePriorityUpdateFrame,
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
@@ -1233,6 +1234,34 @@ test("a response stream rejects a misplaced or malformed STREAM_COUNT as Interna
         (error) => error.code === Code.Internal,
         `${name} on ${service.typeName}`,
       );
+    }
+  }
+});
+
+test("a response stream rejects a PRIORITY_UPDATE anywhere as Internal", async () => {
+  const update = encodePriorityUpdateFrame({ urgency: 0, incremental: false });
+  const headers = encodeHeadersFrame({});
+  for (const { name, frames } of [
+    { name: "a first frame", frames: [update, ok] },
+    { name: "after ANSWER", frames: [encodeAnswerFrame({}), update, ok] },
+    { name: "after HEADERS", frames: [headers, update, ok] },
+    { name: "after a message", frames: [headers, message("a"), update, ok] },
+    { name: "after the DATAGRAM_COUNT", frames: [count(0), update, ok] },
+    { name: "after the STREAM_COUNT", frames: [streamCount(1), update, ok] },
+  ]) {
+    for (const service of [UnreliableEcho, Echo]) {
+      const call = await createClient(service, sendingFrames(...frames)).bidi();
+      const error = await (async () => {
+        try {
+          for await (const response of call) {
+            assert.equal(response.message, "a");
+          }
+        } catch (error) {
+          return error;
+        }
+        return undefined;
+      })();
+      assert.equal(error?.code, Code.Internal, `${name} on ${service.typeName}`);
     }
   }
 });

@@ -66,6 +66,12 @@ object WireCodec {
         )
     }
 
+    /** Encodes an RpcPriority, the payload of PRIORITY_UPDATE and of `RpcRequest.priority`. */
+    fun encode(priority: Priority): ByteArray = Writer().apply { priorityFields(priority) }.toByteArray()
+
+    /** Decodes an RpcPriority: an absent urgency is 3, and urgencies above 7 count as 7. */
+    fun decodePriority(bytes: ByteArray): Priority = Reader(bytes).priorityFields(null)
+
     fun encode(headers: RpcHeaders): ByteArray = Writer().apply { metadata(1, headers.metadata) }.toByteArray()
 
     fun decodeHeaders(bytes: ByteArray): RpcHeaders {
@@ -160,9 +166,9 @@ object WireCodec {
     }
 
     /**
-     * Decodes one known frame read from a response stream exactly once. A REQUEST frame is a known
-     * frame the response grammar does not allow, which is an `Internal` protocol error. A
-     * ZSTD_MESSAGE is validated but stays compressed; the message it carries is limited by
+     * Decodes one known frame read from a response stream exactly once. A REQUEST or PRIORITY_UPDATE
+     * frame is a known frame the response grammar does not allow, which is an `Internal` protocol
+     * error. A ZSTD_MESSAGE is validated but stays compressed; the message it carries is limited by
      * [maxFrameSize], like the frames of the stream. A ZSTD_STREAM_MESSAGE is checked only for its
      * declared size here: the rest depends on the call's earlier messages.
      */
@@ -341,22 +347,22 @@ private class Writer {
         output.write(entry)
     }
 
-    /** Writes the urgency even when it is zero, which proto3 would leave out. */
     fun priority(
         field: Int,
         value: Priority?,
     ) {
         if (value == null) return
-        val entry =
-            Writer()
-                .apply {
-                    tag(1, 0)
-                    varint(value.urgency.toULong())
-                    bool(2, value.incremental)
-                }.toByteArray()
+        val entry = Writer().apply { priorityFields(value) }.toByteArray()
         tag(field, 2)
         varint(entry.size.toULong())
         output.write(entry)
+    }
+
+    /** Writes the fields of an RpcPriority: the urgency even when it is zero, which proto3 would leave out. */
+    fun priorityFields(value: Priority) {
+        tag(1, 0)
+        varint(value.urgency.toULong())
+        bool(2, value.incremental)
     }
 
     fun string(
@@ -541,16 +547,18 @@ private class Reader(
     fun priority(
         tag: Tag,
         previous: Priority?,
-    ): Priority {
-        val entry = Reader(bytes(tag))
+    ): Priority = Reader(bytes(tag)).priorityFields(previous)
+
+    /** Reads the rest of this reader as the fields of an RpcPriority, merged into [previous] as in [priority]. */
+    fun priorityFields(previous: Priority?): Priority {
         var urgency = previous?.urgency?.toUInt() ?: 3u
         var incremental = previous?.incremental ?: false
-        while (entry.hasRemaining) {
-            val entryTag = entry.tag()
+        while (hasRemaining) {
+            val entryTag = tag()
             when (entryTag.field) {
-                1 -> urgency = entry.uint32(entryTag)
-                2 -> incremental = entry.bool(entryTag)
-                else -> entry.skip(entryTag)
+                1 -> urgency = uint32(entryTag)
+                2 -> incremental = bool(entryTag)
+                else -> skip(entryTag)
             }
         }
         return Priority(minOf(urgency, Priority.MAX_URGENCY.toUInt()).toInt(), incremental)

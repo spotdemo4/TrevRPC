@@ -99,6 +99,19 @@ class RpcPriority:
             _tag(1, 0) + _uvarint(self.urgency) + (_varint_field(2, 1) if self.incremental else b"")
         )
 
+    @classmethod
+    def decode(cls, data: bytes) -> RpcPriority:
+        """Reads a PRIORITY_UPDATE payload or `RpcRequest.priority`: an absent urgency is 3,
+        urgencies above 7 count as 7, and an absent incremental is false."""
+        urgency = 3
+        incremental = False
+        for number, _, value in read_fields(data):
+            if number == 1:
+                urgency = min(_uint32(value), 7)
+            elif number == 2:
+                incremental = _int(value) != 0
+        return cls(urgency, incremental)
+
 
 @dataclass(frozen=True, slots=True)
 class RpcRequest:

@@ -6,7 +6,10 @@
 %% events to it; the call reads and checks the REQUEST itself, and asks to
 %% be admitted (`admit/4`) before its handler runs, so the work of
 %% each call, and its blocking calls into the transport, stay out of this
-%% process. An HTTP request first passes the HTTP mapping's checks
+%% process. A server-streaming call that runs before its request stream
+%% ended has the stream's data sent to a reader of its own instead
+%% (`read_apart/4`), which reads the client's priority updates while the
+%% handler runs. An HTTP request first passes the HTTP mapping's checks
 %% (`m:trevrpc_http`): a request they refuse gets an HTTP error, and an
 %% accepted one a `200`, after which its bodies are the stream as on the
 %% other transports.
@@ -63,7 +66,7 @@
 -include("trevrpc_call.hrl").
 
 -export([start/2, start_qmux/5, start_http/5, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
--export([reserve/4, intercepted/5, unsent/3]).
+-export([reserve/4, intercepted/5, unsent/3, read_apart/4, fail/4]).
 -export([store_connection_metadata/3, connection_metadata/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -92,6 +95,10 @@
     idle_timer :: reference() | undefined,
     pid :: pid(),
     monitor :: reference(),
+    %% The process that reads the request stream of a server-streaming
+    %% call while its handler runs (see trevrpc_request_reader), which the
+    %% stream's data goes to instead of the call process once it has one.
+    reader :: pid() | undefined,
     %% Whether the stream still holds its concurrency slots, and whether
     %% one of them is in the server's request limit.
     counted = true :: boolean(),
@@ -272,6 +279,32 @@ unsent(Pid, Id, Ref) ->
     gen_server:cast(Pid, {unsent, Id, Ref}).
 
 -doc """
+Sends the data of the running call `Ref` on stream `Id` to `Reader`
+from now on, rather than to the call process, the caller: the data sent
+before this returns is in the caller's mailbox, and what comes after, in
+the reader's. The call's other events still go to the call process.
+`cancelled` means the call was ended already, and its data goes nowhere
+new.
+""".
+-spec read_apart(pid(), non_neg_integer(), reference(), pid()) -> ok | cancelled.
+read_apart(Pid, Id, Ref, Reader) ->
+    try
+        gen_server:call(Pid, {read_apart, Id, Ref, Reader}, infinity)
+    catch
+        exit:_ -> cancelled
+    end.
+
+-doc """
+Fails the running call `Ref` on stream `Id` with `Status`, as its
+deadline would: its process is stopped, and the call ends with `Status`,
+unless it is ending already. Its request reader calls it for a protocol
+error in the request stream.
+""".
+-spec fail(pid(), non_neg_integer(), reference(), trevrpc_status:status()) -> ok.
+fail(Pid, Id, Ref, Status) ->
+    gen_server:cast(Pid, {fail, Id, Ref, Status}).
+
+-doc """
 Cancels every call, waits for their handlers up to the graceful
 shutdown timeout, then closes the connection.
 """.
@@ -435,6 +468,13 @@ handle_call({reserve, Id, Ref, Cost}, _From, #state{streams = Streams, config = 
         _ ->
             {reply, false, State}
     end;
+handle_call({read_apart, Id, Ref, Reader}, {Pid, _}, #state{streams = Streams} = State) ->
+    case Streams of
+        #{Id := #entry{state = running, ref = Ref, pid = Pid} = Entry} ->
+            {reply, ok, State#state{streams = Streams#{Id := Entry#entry{reader = Reader}}}};
+        _ ->
+            {reply, cancelled, State}
+    end;
 handle_call({connection_metadata, Id}, _From, #state{metadata_sets = Table} = State) ->
     Reply =
         case Table =/= undefined andalso ets:lookup(Table, Id) of
@@ -462,6 +502,13 @@ handle_cast({intercepted, Id, Ref, Finish, Method}, #state{streams = Streams} = 
         #{Id := #entry{ref = Ref, finishes = Finishes} = Entry} ->
             Intercepted = Entry#entry{finishes = [Finish | Finishes], method = Method},
             {noreply, State#state{streams = Streams#{Id := Intercepted}}};
+        _ ->
+            {noreply, State}
+    end;
+handle_cast({fail, Id, Ref, Status}, #state{streams = Streams} = State) ->
+    case Streams of
+        #{Id := #entry{state = running, ref = Ref} = Entry} ->
+            {noreply, stop_call(Id, Entry, Status, State)};
         _ ->
             {noreply, State}
     end;
@@ -1238,10 +1285,15 @@ stream_data(Id, Bin, Fin, #state{transport = Transport} = State) ->
 
 call_data(Id, Bin, Fin, #state{streams = Streams} = State) ->
     case Streams of
-        #{Id := #entry{state = Running, ref = Ref, pid = Pid} = Entry} when
+        #{Id := #entry{state = Running, ref = Ref, pid = Pid, reader = Reader} = Entry} when
             Running =:= starting; Running =:= running
         ->
-            Pid ! {trevrpc_stream, Ref, {data, Bin, Fin}},
+            To =
+                case Reader of
+                    undefined -> Pid;
+                    _ -> Reader
+                end,
+            To ! {trevrpc_stream, Ref, {data, Bin, Fin}},
             case Fin of
                 true -> State#state{streams = Streams#{Id := Entry#entry{fin = true}}};
                 false -> State

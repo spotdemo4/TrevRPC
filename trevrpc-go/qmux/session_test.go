@@ -207,6 +207,50 @@ func TestPeerResetFailsRead(t *testing.T) {
 	}
 }
 
+// TestReadReturnsEOFWithTheLastData checks that a stream whose FIN has
+// arrived hands its last bytes over together with io.EOF, as quic-go's streams
+// do, so a reader learns of the end without another read.
+func TestReadReturnsEOFWithTheLastData(t *testing.T) {
+	client, server := defaultPair(t)
+	stream, err := client.OpenStreamSync(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	finKnown := func() bool {
+		accepted.session.mu.Lock()
+		defer accepted.session.mu.Unlock()
+		return accepted.finalKnown
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !finKnown() {
+		if time.Now().After(deadline) {
+			t.Fatal("the FIN never arrived")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	buf := make([]byte, 3)
+	if n, err := accepted.Read(buf); n != 3 || err != nil {
+		t.Fatalf("first read = %d, %v; want 3 bytes and no error", n, err)
+	}
+	if n, err := accepted.Read(buf); n != 2 || !errors.Is(err, io.EOF) || string(buf[:n]) != "lo" {
+		t.Fatalf("last read = %q, %v; want \"lo\" with io.EOF", buf[:n], err)
+	}
+	if n, err := accepted.Read(buf); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("read after the end = %d, %v; want io.EOF", n, err)
+	}
+}
+
 func TestStopSendingFailsWriteAndCancelsContext(t *testing.T) {
 	client, server := defaultPair(t)
 	stream, err := client.OpenStreamSync(t.Context())

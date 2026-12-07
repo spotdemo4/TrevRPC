@@ -15,7 +15,7 @@ use crate::connection_stats::StatsSource;
 use crate::datagram::{Demux, FlowSender, MergedRequests, MessageCount, ServerFlow};
 use crate::framed::{self, FrameRead, MESSAGE_FRAME_BATCH, RequestFrame, ResponseCodec};
 use crate::message_flow::{Sent, StreamSender};
-use crate::priority::ResponsePriority;
+use crate::priority::{PriorityUpdates, SharedPriority};
 use crate::request_pump::{
     RequestInputKind, RequestPumpFailure, RequestPumpReader, RequestPumpSettle, UnaryRequestEnd,
     start_request_pump,
@@ -72,14 +72,31 @@ fn response_priority<W: ResponseWriter>(
     server: &Server,
     request: &RpcRequest,
     send: &W,
-) -> Option<ResponsePriority> {
+) -> Option<SharedPriority> {
     send.prioritizes().then(|| {
-        ResponsePriority::new(
+        SharedPriority::new(
             request
                 .priority()
                 .or_else(|| server.route_priority(&request.method)),
         )
     })
+}
+
+/// Makes the client's `PRIORITY_UPDATE` frames of a streaming call reach its priorities: the
+/// request reader hands them, through `budget`, to `response`, the response's priority where the
+/// transport has stream priorities, and to the returned priority the client gave the call, which
+/// the handler reads. A unary call's response is one message, so its updates are ignored.
+fn take_priority_updates(
+    request: &RpcRequest,
+    response: Option<&SharedPriority>,
+    budget: &mut RequestBudget,
+) -> SharedPriority {
+    let client = SharedPriority::new(request.priority());
+    budget.priority_updates = Some(PriorityUpdates {
+        client: client.clone(),
+        response: response.cloned(),
+    });
+    client
 }
 
 /// A request whose REQUEST frame, and the single message of a unary or server-streaming call,
@@ -213,7 +230,7 @@ where
     let mut budget = RequestBudget::from_options(server.options());
     // Compressed request messages may use any dictionary the server holds.
     budget.accept = Accept::server(server.compression());
-    let request =
+    let mut request =
         framed::read_request(recv, max_frame_size, |len| budget.charge_skipped(len)).await?;
     let compression = compression::negotiate(
         server.compression(),
@@ -225,11 +242,21 @@ where
     );
     let body = if request.rpc_kind().has_single_request_message() {
         let accept = budget.accept.clone();
+        // A PRIORITY_UPDATE before the message replaces the priority the REQUEST carries.
+        let mut updated = None;
         // The single request message is never stream-compressed.
-        let frame = framed::read_request_frame(recv, max_frame_size, &accept, None, |len| {
-            budget.charge_skipped(len)
-        })
+        let frame = framed::read_request_frame(
+            recv,
+            max_frame_size,
+            &accept,
+            None,
+            |len| budget.charge_skipped(len),
+            |priority| updated = Some(priority),
+        )
         .await?;
+        if let Some(priority) = updated {
+            request.priority = Some(priority.into());
+        }
         match frame {
             RequestFrame::Message(body) => body,
             RequestFrame::End(_) => {
@@ -589,7 +616,7 @@ struct Call<W: ResponseWriter> {
     closed: bool,
     /// The priority of the response, which the handler may change, `None` where the transport
     /// has no stream priorities.
-    priority: Option<ResponsePriority>,
+    priority: Option<SharedPriority>,
     /// The priority the response stream was last given, encoded.
     applied_priority: u8,
 }
@@ -613,7 +640,7 @@ impl<W: ResponseWriter> Call<W> {
             deadline: None,
             closed: false,
             priority: None,
-            applied_priority: ResponsePriority::unapplied(),
+            applied_priority: SharedPriority::unapplied(),
         }
     }
 
@@ -873,6 +900,7 @@ async fn handle_streaming_rpc<W, R>(
     } = incoming;
     let completion = server.start_call(&request, body.len(), &cancellation, true, transport);
     let priority = response_priority(&server, &request, &send);
+    let client_priority = take_priority_updates(&request, priority.as_ref(), &mut budget);
     let mut call = Call::new(send, slots, completion, cancellation.clone(), shutdown);
     call.priority = priority.clone();
     // Calls whose requests may be stream-compressed, and calls that take request message
@@ -961,6 +989,7 @@ async fn handle_streaming_rpc<W, R>(
                 transport,
                 stats,
                 priority,
+                client_priority: Some(client_priority),
                 supersede,
             },
             &mut call.completion,
