@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::connection_stats::StatsStream;
 use crate::misdirected::HostCheck;
 use crate::proxy_protocol::{self, Rewound};
-use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
+use crate::qmux_conn::{QmuxConnection, server_config};
 use crate::serve::{ConnectionLog, unless_shutting_down};
 use crate::server::{Server, canonical_addr};
 use crate::{TransportKind, http1, http2, native};
@@ -37,28 +37,49 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// which do not count against it, keep the link busy.
 pub(crate) const NOT_SENT_LOWAT: u32 = 16 * 1024;
 
+/// The `TCP_USER_TIMEOUT` of a client's `QMux` connection unless its channel sets another: the
+/// server's default connection idle timeout, so that a server that vanishes is noticed as soon as
+/// one that stopped answering QUIC would be.
+pub(crate) const DEFAULT_CLIENT_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Accepts the next connection of a server's TCP listener, with [`configure_stream`]'s options.
-pub(crate) async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+pub(crate) async fn accept(
+    listener: &TcpListener,
+    user_timeout: Option<Duration>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
     let (stream, peer) = listener.accept().await?;
-    configure_stream(&stream);
+    configure_stream(&stream, user_timeout);
     Ok((stream, peer))
 }
 
 /// Opens a client's TCP connection, with [`configure_stream`]'s options.
-pub(crate) async fn connect(remote_addr: SocketAddr) -> std::io::Result<TcpStream> {
+pub(crate) async fn connect(
+    remote_addr: SocketAddr,
+    user_timeout: Option<Duration>,
+) -> std::io::Result<TcpStream> {
     let stream = TcpStream::connect(remote_addr).await?;
-    configure_stream(&stream);
+    configure_stream(&stream, user_timeout);
     Ok(stream)
 }
 
 /// Sets the socket options of a TCP connection, client or server: `TCP_NODELAY`, since `QMux`
-/// and HTTP/2 frame their own writes, and [`NOT_SENT_LOWAT`] where the platform has it (Linux and
-/// Android). Either failing leaves the connection as it was.
-fn configure_stream(stream: &TcpStream) {
+/// and HTTP/2 frame their own writes, and where the platform has them (Linux and Android)
+/// [`NOT_SENT_LOWAT`] and `user_timeout` as `TCP_USER_TIMEOUT`. `QMux` restarts its idle timeout
+/// on every record sent, keep-alives included, so the kernel's bound on unacknowledged data is
+/// what lets go of a peer that vanished. Any of them failing leaves the connection as it was.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "linux")),
+    allow(unused_variables)
+)]
+fn configure_stream(stream: &TcpStream, user_timeout: Option<Duration>) {
     let _ = stream.set_nodelay(true);
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
-        let _ = socket2::SockRef::from(stream).set_tcp_notsent_lowat(NOT_SENT_LOWAT);
+        let socket = socket2::SockRef::from(stream);
+        let _ = socket.set_tcp_notsent_lowat(NOT_SENT_LOWAT);
+        if user_timeout.is_some() {
+            let _ = socket.set_tcp_user_timeout(user_timeout);
+        }
     }
 }
 
@@ -339,13 +360,11 @@ pub(crate) async fn handle_connection(
     let options = server.options();
     match protocol.as_deref() {
         Some(crate::QMUX_ALPN) => {
-            let transport =
-                qmux::transport::Stream::new(stream, qmux::Version::QMux02, MAX_RECORD_SIZE);
             let mut config = server_config(options);
-            config.handshake_timeout = HANDSHAKE_TIMEOUT;
-            let Some(Ok(session)) =
-                unless_shutting_down(&mut shutdown, qmux::Session::accept(transport, config)).await
-            else {
+            config.handshake_timeout = Some(HANDSHAKE_TIMEOUT);
+            let session =
+                crate::qmux::Session::over_stream(stream, crate::qmux::Role::Server, config);
+            let Some(Ok(session)) = unless_shutting_down(&mut shutdown, session).await else {
                 return;
             };
             native::handle_connection(
@@ -400,6 +419,8 @@ pub(crate) async fn handle_connection(
 mod tests {
     use std::net::IpAddr;
 
+    use std::time::Duration;
+
     use super::IpPrefix;
 
     fn ip(text: &str) -> IpAddr {
@@ -407,23 +428,42 @@ mod tests {
     }
 
     /// The connections a server accepts and the ones a client opens, which the server's accept
-    /// loop and `QmuxTransport` get from `accept` and `connect`, have `TCP_NODELAY` and
-    /// `TCP_NOTSENT_LOWAT`.
+    /// loop and `QmuxTransport` get from `accept` and `connect`, have `TCP_NODELAY`,
+    /// `TCP_NOTSENT_LOWAT` and the `TCP_USER_TIMEOUT` they were given.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[tokio::test]
-    async fn accepted_and_connected_streams_get_nodelay_and_not_sent_lowat() {
+    async fn accepted_and_connected_streams_get_their_socket_options() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, accepted) = tokio::join!(
-            super::connect(listener.local_addr().unwrap()),
-            super::accept(&listener)
+            super::connect(listener.local_addr().unwrap(), Some(Duration::from_secs(9))),
+            super::accept(&listener, Some(Duration::from_secs(7)))
         );
         let client = client.unwrap();
         let (server, _) = accepted.unwrap();
-        for stream in [&client, &server] {
+        for (stream, user_timeout) in [(&client, 9), (&server, 7)] {
+            let socket = socket2::SockRef::from(stream);
             assert!(stream.nodelay().unwrap());
+            assert_eq!(socket.tcp_notsent_lowat().unwrap(), super::NOT_SENT_LOWAT);
             assert_eq!(
-                socket2::SockRef::from(stream).tcp_notsent_lowat().unwrap(),
-                super::NOT_SENT_LOWAT
+                socket.tcp_user_timeout().unwrap(),
+                Some(Duration::from_secs(user_timeout))
+            );
+        }
+    }
+
+    /// Without a `TCP_USER_TIMEOUT`, the kernel's default stays.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[tokio::test]
+    async fn no_user_timeout_leaves_the_kernels_default() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            super::connect(listener.local_addr().unwrap(), None),
+            super::accept(&listener, None)
+        );
+        for stream in [&client.unwrap(), &accepted.unwrap().0] {
+            assert_eq!(
+                socket2::SockRef::from(stream).tcp_user_timeout().unwrap(),
+                None
             );
         }
     }

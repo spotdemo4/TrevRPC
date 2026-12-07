@@ -139,6 +139,7 @@ pub struct ChannelConfig {
     quic_call_rate: u64,
     quic_byte_rate: u64,
     quic_crowded_dial_wait: Duration,
+    tcp_user_timeout: Option<Duration>,
 }
 
 impl ChannelConfig {
@@ -163,6 +164,7 @@ impl ChannelConfig {
             quic_call_rate: DEFAULT_CALL_RATE,
             quic_byte_rate: DEFAULT_BYTE_RATE,
             quic_crowded_dial_wait: DEFAULT_CROWDED_DIAL_WAIT,
+            tcp_user_timeout: Some(crate::tcp::DEFAULT_CLIENT_USER_TIMEOUT),
         }
     }
 
@@ -293,6 +295,17 @@ impl ChannelConfig {
     #[must_use]
     pub fn with_tcp_fallback(mut self, tls: quinn::rustls::ClientConfig) -> Self {
         self.tcp_tls = Some(tls);
+        self
+    }
+
+    /// Sets how long data sent on the `QMux` over TLS connection may stay unacknowledged before
+    /// the kernel drops it (`TCP_USER_TIMEOUT`, on Linux and Android; elsewhere it is not set), so
+    /// that a server that vanishes is noticed: `QMux` restarts its idle timeout on every record
+    /// sent, keep-alives included. The default is 30 seconds, the server's default connection idle
+    /// timeout; `None` leaves it to the kernel.
+    #[must_use]
+    pub const fn with_tcp_user_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.tcp_user_timeout = timeout;
         self
     }
 
@@ -548,6 +561,7 @@ impl Channel {
             tcp: config.tcp_tls.clone().map(|tls| TcpDialer {
                 addr: config.tcp_addr,
                 tls,
+                user_timeout: config.tcp_user_timeout,
             }),
             fallback_delay: config.fallback_delay,
             reprobe_interval: config.reprobe_interval,

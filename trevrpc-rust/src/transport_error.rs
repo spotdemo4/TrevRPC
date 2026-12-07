@@ -54,7 +54,7 @@ pub fn classify(error: &(dyn StdError + Send + Sync + 'static)) -> TransportFail
     if let Some(error) = error.downcast_ref::<h3::quic::StreamErrorIncoming>() {
         return h3_quic_stream(error);
     }
-    if let Some(error) = error.downcast_ref::<qmux::Error>() {
+    if let Some(error) = error.downcast_ref::<crate::qmux::Error>() {
         return qmux_error(error);
     }
     if let Some(error) = error.downcast_ref::<h2::Error>() {
@@ -150,13 +150,14 @@ fn h3_quic_stream(error: &h3::quic::StreamErrorIncoming) -> TransportFailure {
     }
 }
 
-fn qmux_error(error: &qmux::Error) -> TransportFailure {
+fn qmux_error(error: &crate::qmux::Error) -> TransportFailure {
+    use crate::qmux::Error;
     match error {
-        qmux::Error::StreamReset(_) | qmux::Error::StreamStop(_) => TransportFailure::new(
+        Error::StreamReset { .. } | Error::StreamStopped { .. } => TransportFailure::new(
             Status::cancelled(error.to_string()),
             Some(TransportFailureKind::PeerReset),
         ),
-        qmux::Error::StreamClosed => TransportFailure::new(
+        Error::WriteAfterFinish => TransportFailure::new(
             Status::internal(error.to_string()),
             Some(TransportFailureKind::Protocol),
         ),

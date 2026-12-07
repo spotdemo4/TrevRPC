@@ -939,6 +939,16 @@ impl WebTransportAdmission {
     }
 }
 
+/// The `TCP_USER_TIMEOUT` of the TCP listener's connections; see
+/// [`ServerOptions::with_tcp_user_timeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpUserTimeout {
+    /// The connection idle timeout, the default.
+    ConnectionIdleTimeout,
+    Set(Duration),
+    Disabled,
+}
+
 /// Server limits, timeouts, and the HTTP and browser session transports.
 ///
 /// A stream has no message-count, cumulative-body, or idle limit by default, so long-lived and
@@ -958,6 +968,7 @@ pub struct ServerOptions {
     stream_body_size: Option<usize>,
     stream_idle_timeout: Option<Duration>,
     connection_idle_timeout: Option<Duration>,
+    tcp_user_timeout: TcpUserTimeout,
     http_enabled: bool,
     http_path: String,
     http_admission: Option<HttpAdmission>,
@@ -1007,6 +1018,7 @@ impl Default for ServerOptions {
             stream_body_size: None,
             stream_idle_timeout: None,
             connection_idle_timeout: Some(Duration::from_secs(30)),
+            tcp_user_timeout: TcpUserTimeout::ConnectionIdleTimeout,
             http_enabled: false,
             http_path: "/trevrpc".to_owned(),
             http_admission: None,
@@ -1122,6 +1134,18 @@ impl ServerOptions {
     #[must_use]
     pub const fn connection_idle_timeout(&self) -> Option<Duration> {
         self.connection_idle_timeout
+    }
+
+    /// Returns how long data sent on a TCP connection may stay unacknowledged before the kernel
+    /// drops the connection (`TCP_USER_TIMEOUT`, on Linux and Android): the connection idle
+    /// timeout unless [`ServerOptions::with_tcp_user_timeout`] set another.
+    #[must_use]
+    pub const fn tcp_user_timeout(&self) -> Option<Duration> {
+        match self.tcp_user_timeout {
+            TcpUserTimeout::ConnectionIdleTimeout => self.connection_idle_timeout,
+            TcpUserTimeout::Set(timeout) => Some(timeout),
+            TcpUserTimeout::Disabled => None,
+        }
     }
 
     /// Returns whether ordinary HTTP/3 POST requests are accepted. Off by default.
@@ -1369,6 +1393,24 @@ impl ServerOptions {
         connection_idle_timeout: Option<Duration>,
     ) -> Self {
         self.connection_idle_timeout = connection_idle_timeout;
+        self
+    }
+
+    /// Sets how long data sent on a connection of the TCP listener may stay unacknowledged before
+    /// the kernel drops the connection (`TCP_USER_TIMEOUT`, on Linux and Android; elsewhere it is
+    /// not set), or `None` to leave it to the kernel.
+    ///
+    /// `QMux` restarts its idle timeout on every record sent, keep-alives included
+    /// (draft-ietf-quic-qmux-02 section 7.1), so without it a client that vanishes while its
+    /// connection still takes writes holds the connection until TCP gives up retransmitting, 15 to
+    /// 30 minutes later on Linux. It defaults to the connection idle timeout (see
+    /// [`ServerOptions::with_connection_idle_timeout`]), or none when that is disabled.
+    #[must_use]
+    pub const fn with_tcp_user_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.tcp_user_timeout = match timeout {
+            Some(timeout) => TcpUserTimeout::Set(timeout),
+            None => TcpUserTimeout::Disabled,
+        };
         self
     }
 
@@ -3155,6 +3197,22 @@ mod tests {
         Authorizer, CancellationSource, CancellationToken, MetadataValueAuthorizer, Metrics,
         RequestContext, RpcFinished, Server, ServerOptions, StreamLimits, check_stream_limits,
     };
+
+    #[test]
+    fn the_tcp_user_timeout_follows_the_idle_timeout_unless_set() {
+        let options = ServerOptions::new();
+        assert_eq!(options.tcp_user_timeout(), Some(Duration::from_secs(30)));
+        let idle = options
+            .clone()
+            .with_connection_idle_timeout(Some(Duration::from_secs(5)));
+        assert_eq!(idle.tcp_user_timeout(), Some(Duration::from_secs(5)));
+        let no_idle = options.clone().with_connection_idle_timeout(None);
+        assert_eq!(no_idle.tcp_user_timeout(), None);
+        let set = no_idle.with_tcp_user_timeout(Some(Duration::from_secs(7)));
+        assert_eq!(set.tcp_user_timeout(), Some(Duration::from_secs(7)));
+        let disabled = options.with_tcp_user_timeout(None);
+        assert_eq!(disabled.tcp_user_timeout(), None);
+    }
 
     #[derive(Clone, Default)]
     struct TestMetrics {

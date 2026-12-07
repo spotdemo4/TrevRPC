@@ -95,7 +95,7 @@ const BAND: i32 = 1 << 24;
 const SPAN: u32 = BAND.unsigned_abs() - 1;
 
 /// Maps call priorities onto a transport whose stream priority is one `i32`, sent highest first,
-/// such as quinn and the qmux crate, which round-robin streams of equal priority. One per
+/// such as quinn and the runtime's `QMux`, which round-robin streams of equal priority. One per
 /// connection and side.
 ///
 /// An urgency is a band of `2^24` priorities, with urgency 3 at 0, the transports' default, so

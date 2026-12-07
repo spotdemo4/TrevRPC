@@ -249,7 +249,7 @@ impl Server {
                         }
                     }
                 }
-                accepted = accept_tcp(tcp.as_ref()) => {
+                accepted = accept_tcp(tcp.as_ref(), self.options().tcp_user_timeout()) => {
                     let (stream, peer, fallback) = match accepted {
                         Ok(accepted) => accepted,
                         Err(error) => {
@@ -306,12 +306,14 @@ impl Server {
     }
 }
 
-/// Accepts the next TCP connection, or never when TCP is disabled.
+/// Accepts the next TCP connection, with `user_timeout` as its `TCP_USER_TIMEOUT`, or never when
+/// TCP is disabled.
 async fn accept_tcp(
     tcp: Option<&TcpFallback>,
+    user_timeout: Option<Duration>,
 ) -> std::io::Result<(TcpStream, SocketAddr, &TcpFallback)> {
     match tcp {
-        Some(fallback) => tcp::accept(&fallback.listener)
+        Some(fallback) => tcp::accept(&fallback.listener, user_timeout)
             .await
             .map(|(stream, peer)| (stream, peer, fallback)),
         None => pending().await,

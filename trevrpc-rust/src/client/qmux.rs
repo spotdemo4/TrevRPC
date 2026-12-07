@@ -49,9 +49,30 @@ impl QmuxTransport {
         tls: quinn::rustls::ClientConfig,
         max_frame_size: usize,
     ) -> Result<Self> {
+        Self::connect_with_options(
+            remote_addr,
+            server_name,
+            tls,
+            max_frame_size,
+            Some(crate::tcp::DEFAULT_CLIENT_USER_TIMEOUT),
+        )
+        .await
+    }
+
+    /// Connects like [`QmuxTransport::connect_with_max_frame_size`] with `user_timeout` as the TCP
+    /// connection's `TCP_USER_TIMEOUT`; see [`ChannelConfig::with_tcp_user_timeout`].
+    ///
+    /// [`ChannelConfig::with_tcp_user_timeout`]: super::ChannelConfig::with_tcp_user_timeout
+    pub(crate) async fn connect_with_options(
+        remote_addr: SocketAddr,
+        server_name: &str,
+        tls: quinn::rustls::ClientConfig,
+        max_frame_size: usize,
+        user_timeout: Option<Duration>,
+    ) -> Result<Self> {
         tokio::time::timeout(
             CONNECT_TIMEOUT,
-            Self::connect_unbounded(remote_addr, server_name, tls, max_frame_size),
+            Self::connect_unbounded(remote_addr, server_name, tls, max_frame_size, user_timeout),
         )
         .await
         .map_err(|_| {
@@ -66,11 +87,12 @@ impl QmuxTransport {
         server_name: &str,
         mut tls: quinn::rustls::ClientConfig,
         max_frame_size: usize,
+        user_timeout: Option<Duration>,
     ) -> Result<Self> {
         tls.alpn_protocols = vec![crate::QMUX_ALPN.to_vec()];
         let server_name = quinn::rustls::pki_types::ServerName::try_from(server_name.to_owned())
             .map_err(|_| Error::from(Status::invalid_argument("invalid TLS server name")))?;
-        let stream = crate::tcp::connect(remote_addr)
+        let stream = crate::tcp::connect(remote_addr, user_timeout)
             .await
             .map_err(Error::transport)?;
         let (stream, stats) = StatsStream::new(stream);
@@ -83,14 +105,13 @@ impl QmuxTransport {
                 "transport unavailable: server did not negotiate TrevRPC over QMux",
             )));
         }
-        let transport = qmux::transport::Stream::new(
+        let session = crate::qmux::Session::over_stream(
             stream,
-            qmux::Version::QMux02,
-            crate::qmux_conn::MAX_RECORD_SIZE,
-        );
-        let session = qmux::Session::connect(transport, client_config(max_frame_size))
-            .await
-            .map_err(Error::transport)?;
+            crate::qmux::Role::Client,
+            client_config(max_frame_size),
+        )
+        .await
+        .map_err(Error::transport)?;
         Ok(Self(Arc::new(NativeTransport::new(
             QmuxConnection::new(session, None, TransportKind::Qmux, Some(stats)),
             max_frame_size,

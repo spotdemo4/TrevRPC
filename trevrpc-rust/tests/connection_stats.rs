@@ -17,7 +17,6 @@ use trevrpc::server::{
     ConnectionStats, RequestContext, Server, ServerOptions, WebTransportAdmission,
 };
 use trevrpc::{Status, TransportKind};
-use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -259,10 +258,10 @@ async fn qmux_over_websocket_calls_read_the_stats_of_their_connection() -> TestR
         .await?
         .map_err(|status| format!("WebSocket upgrade refused with {status}"))?;
     for name in [BIG, "small"] {
-        let (mut send, mut recv) = session.open_bi().await?;
+        let (mut send, mut recv) = session.open_stream().await?;
         send.write_all(&unary_frame(name)?).await?;
         send.finish()?;
-        within!(TEST_TIMEOUT, recv.read_all())??;
+        within!(TEST_TIMEOUT, recv.read_to_end(usize::MAX))??;
     }
     ensure_stats(&recorder.take(), TransportKind::WebSocket)?;
     session.close(0, "done");

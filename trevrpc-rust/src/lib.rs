@@ -47,6 +47,8 @@ mod mux;
 mod native;
 mod priority;
 mod proxy_protocol;
+#[doc(hidden)]
+pub mod qmux;
 mod qmux_conn;
 mod queue;
 mod quic;

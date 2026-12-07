@@ -145,6 +145,8 @@ impl StreamingRpcTransport for GenerationTransport {
 pub struct TcpDialer {
     pub(crate) addr: Option<SocketAddr>,
     pub(crate) tls: quinn::rustls::ClientConfig,
+    /// The connection's `TCP_USER_TIMEOUT`.
+    pub(crate) user_timeout: Option<Duration>,
 }
 
 /// Dials every connection generation of a channel.
@@ -345,11 +347,12 @@ impl Dialer {
             None => addrs,
         };
         let (addr, transport) = happy_eyeballs(addrs, |addr| {
-            QmuxTransport::connect_with_max_frame_size(
+            QmuxTransport::connect_with_options(
                 addr,
                 &self.server_name,
                 tcp.tls.clone(),
                 self.max_frame_size,
+                tcp.user_timeout,
             )
         })
         .await?;

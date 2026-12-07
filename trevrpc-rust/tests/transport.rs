@@ -21,7 +21,6 @@ use trevrpc::server::{
     RpcStarted, Server, ServerOptions, WebTransportAdmission,
 };
 use trevrpc::{Code, Status, TransportKind};
-use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -341,10 +340,10 @@ async fn qmux_over_websocket_calls_see_websocket() -> TestResult {
     let session = websocket_session(&server, "https://app.example.test", "qmux-02.trevrpc-1")
         .await?
         .map_err(|status| format!("WebSocket upgrade refused with {status}"))?;
-    let (mut send, mut recv) = session.open_bi().await?;
+    let (mut send, mut recv) = session.open_stream().await?;
     send.write_all(&unary_frame("websocket")?).await?;
     send.finish()?;
-    let response = within!(TEST_TIMEOUT, recv.read_all())??;
+    let response = within!(TEST_TIMEOUT, recv.read_to_end(usize::MAX))??;
     ensure_eq!(reply_message(&response)?, "websocket");
     recorder
         .ensure_seen_by_every_part(TransportKind::WebSocket)
@@ -485,10 +484,10 @@ async fn an_unreadable_request_over_qmux_is_reported_with_its_transport() -> Tes
     let session = websocket_session(&server, "https://app.example.test", "qmux-02.trevrpc-1")
         .await?
         .map_err(|status| format!("WebSocket upgrade refused with {status}"))?;
-    let (mut send, mut recv) = session.open_bi().await?;
+    let (mut send, mut recv) = session.open_stream().await?;
     send.write_all(&MALFORMED_REQUEST).await?;
     send.finish()?;
-    let response = within!(TEST_TIMEOUT, recv.read_all())??;
+    let response = within!(TEST_TIMEOUT, recv.read_to_end(usize::MAX))??;
     ensure!(!response.is_empty(), "the server sent no STATUS");
     recorder
         .ensure_unreadable_request_reported_over(TransportKind::WebSocket)

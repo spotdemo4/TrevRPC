@@ -26,7 +26,6 @@ use trevrpc::server::{
 };
 use trevrpc::tcp::TcpFallback;
 use trevrpc::{Code, RpcKind, Status};
-use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN: &str = "https://app.example.test";
@@ -427,11 +426,24 @@ async fn http2_rejects_requests_that_are_not_trevrpc() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
+/// The `QMux` configuration of the tests' raw clients, with windows that fit any test response.
+fn qmux_client_config() -> trevrpc::qmux::Config {
+    trevrpc::qmux::Config {
+        parameters: trevrpc::qmux::Parameters {
+            initial_max_data: 16 << 20,
+            initial_max_stream_data_bidi_local: 8 << 20,
+            max_record_size: 64 * 1024,
+            ..trevrpc::qmux::Parameters::default()
+        },
+        ..trevrpc::qmux::Config::default()
+    }
+}
+
 pub(crate) async fn websocket_session(
     server: &Serving,
     origin: &str,
     subprotocol: &str,
-) -> TestResult<std::result::Result<qmux::Session, http::StatusCode>> {
+) -> TestResult<std::result::Result<trevrpc::qmux::Session, http::StatusCode>> {
     websocket_session_at(server.tcp, &server.cert, origin, subprotocol).await
 }
 
@@ -440,7 +452,7 @@ async fn websocket_session_at(
     cert: &CertificateDer<'static>,
     origin: &str,
     subprotocol: &str,
-) -> TestResult<std::result::Result<qmux::Session, http::StatusCode>> {
+) -> TestResult<std::result::Result<trevrpc::qmux::Session, http::StatusCode>> {
     let tls = connect_tls_at(addr, cert, b"http/1.1").await?;
     let request = http::Request::get(format!("wss://localhost:{}/trevrpc", addr.port()))
         .header("Host", format!("localhost:{}", addr.port()))
@@ -448,17 +460,20 @@ async fn websocket_session_at(
         .header("Sec-WebSocket-Protocol", subprotocol)
         .header(
             "Sec-WebSocket-Key",
-            qmux::ws::tungstenite::handshake::client::generate_key(),
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
         )
         .header("Sec-WebSocket-Version", "13")
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .body(())?;
-    match qmux::ws::tokio_tungstenite::client_async(request, tls).await {
-        Ok((websocket, _)) => Ok(Ok(qmux::ws::Upgraded::new(websocket)
-            .with_alpn("qmux-02.trevrpc-1")
-            .connect())),
-        Err(qmux::ws::tungstenite::Error::Http(response)) => Ok(Err(response.status())),
+    match tokio_tungstenite::client_async(request, tls).await {
+        Ok((websocket, _)) => Ok(Ok(trevrpc::qmux::Session::over_websocket(
+            websocket,
+            trevrpc::qmux::Role::Client,
+            qmux_client_config(),
+        )
+        .await?)),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Ok(Err(response.status())),
         Err(error) => Err(error.into()),
     }
 }
@@ -469,10 +484,10 @@ async fn qmux_over_websocket_serves_rpcs() -> TestResult {
     let session = websocket_session(&server, ORIGIN, "qmux-02.trevrpc-1")
         .await?
         .map_err(|status| format!("WebSocket upgrade refused with {status}"))?;
-    let (mut send, mut recv) = session.open_bi().await?;
+    let (mut send, mut recv) = session.open_stream().await?;
     send.write_all(&unary_frame("websocket")?).await?;
     send.finish()?;
-    let response = within!(TEST_TIMEOUT, recv.read_all())??;
+    let response = within!(TEST_TIMEOUT, recv.read_to_end(usize::MAX))??;
     ensure_eq!(decode_hello(&response)?, "hello, websocket");
     session.close(0, "done");
     server.stop(TEST_TIMEOUT).await
@@ -1160,7 +1175,7 @@ async fn qmux_over_websocket_handlers_are_cancelled_when_the_client_connection_d
         (HANG_BIDI, RpcKind::BidirectionalStreaming),
         (IDLE_BIDI, RpcKind::BidirectionalStreaming),
     ] {
-        let (mut send, recv) = session.open_bi().await?;
+        let (mut send, recv) = session.open_stream().await?;
         send.write_all(&request_frames(path, kind, "hang")?).await?;
         if kind != RpcKind::BidirectionalStreaming {
             send.finish()?;

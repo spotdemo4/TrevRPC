@@ -2,7 +2,7 @@
 
 A JavaScript implementation of [QMux](https://datatracker.ietf.org/doc/draft-ietf-quic-qmux/) (draft-ietf-quic-qmux-02) over WebSocket messages ([draft-lcurley-qmux-websocket-00](https://datatracker.ietf.org/doc/draft-lcurley-qmux-websocket/)), with the API of a [WebTransport](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport) session: QUIC's streams, flow control, stream limits and datagrams for browsers without WebTransport and networks that block UDP.
 
-It has no dependencies and runs in browsers and in server runtimes with a WebSocket, such as Node.js with [`ws`](https://www.npmjs.com/package/ws) or Deno. [TrevRPC](https://trev.zip/llc/TrevRPC)'s browser client uses it for its WebSocket fallback. TrevRPC's interop suite runs its bidirectional streams against the [`qmux`](https://crates.io/crates/qmux) crate and TrevRPC's Go and Erlang implementations, and all of them are checked against the same golden vectors. Unidirectional streams and datagrams are covered by this package's own tests only.
+It has no dependencies and runs in browsers and in server runtimes with a WebSocket, such as Node.js with [`ws`](https://www.npmjs.com/package/ws) or Deno. [TrevRPC](https://trev.zip/llc/TrevRPC)'s browser client uses it for its WebSocket fallback. TrevRPC's interop suite runs its bidirectional streams against TrevRPC's Go, Rust and Erlang implementations, and all of them are checked against the same golden vectors. Unidirectional streams and datagrams are covered by this package's own tests only.
 
 ```sh
 npm install @trevrpc/qmux

@@ -400,6 +400,7 @@
             trevrpc-rust = pkgs.callPackage ./trevrpc-rust {
               inherit
                 wireGolden
+                qmuxGolden
                 zstdGolden
                 interopProto
                 trevrpcProto

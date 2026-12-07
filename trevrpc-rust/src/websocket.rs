@@ -8,15 +8,16 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use qmux::ws::tokio_tungstenite::WebSocketStream;
-use qmux::ws::tungstenite::handshake::derive_accept_key;
-use qmux::ws::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::connection_stats::StatsSource;
 use crate::fallback::{ResponseBody, empty_response};
 use crate::http_admission::{admission_headers, validate_webtransport_admission};
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
+use crate::serve::unless_shutting_down;
 use crate::server::Server;
 use crate::{TransportKind, native};
 
@@ -146,15 +147,28 @@ pub async fn serve_session(
         }
     };
     let record_size = usize::try_from(MAX_RECORD_SIZE).unwrap_or(usize::MAX);
-    let config = WebSocketConfig::default()
+    let websocket_config = WebSocketConfig::default()
         .max_message_size(Some(record_size))
         .max_frame_size(Some(record_size));
-    let websocket =
-        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-    let session = qmux::ws::Upgraded::new(websocket)
-        .with_alpn(SUBPROTOCOL)
-        .with_session_config(server_config(server.options()))
-        .accept();
+    let websocket = WebSocketStream::from_raw_socket(
+        TokioIo::new(upgraded),
+        Role::Server,
+        Some(websocket_config),
+    )
+    .await;
+    let mut config = server_config(server.options());
+    config.handshake_timeout = Some(crate::tcp::HANDSHAKE_TIMEOUT);
+    let mut shutdown = shutdown;
+    let session =
+        crate::qmux::Session::over_websocket(websocket, crate::qmux::Role::Server, config);
+    let session = match unless_shutting_down(&mut shutdown, session).await {
+        Some(Ok(session)) => session,
+        Some(Err(error)) => {
+            tracing::debug!(%error, %remote_addr, "QMux over WebSocket handshake failed");
+            return;
+        }
+        None => return,
+    };
     native::handle_connection(
         server,
         QmuxConnection::new(
