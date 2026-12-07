@@ -6,11 +6,35 @@
     "buf.gen.yaml": "yaml"
   },
 
-  // Generated files kept as their generators write them, which checks compare against, so neither
-  // edits nor format on save may touch them. These are the Swift paths treefmt.toml excludes.
+  // Generated and vendored files, which their generators and tools write and several checks compare
+  // against, so neither edits nor format on save may touch them: the patterns .gitattributes marks
+  // linguist-generated or linguist-vendored, which scripts/check_read_only_files.py keeps in step.
   "files.readonlyInclude": {
-    "trevrpc-swift/interop/gen/**": true,
-    "trevrpc-swift/Sources/protoc-gen-trevrpc-swift/trevrpc/**": true
+    "**/flake.lock": true,
+    "**/Cargo.lock": true,
+    "**/go.sum": true,
+    "**/gomod2nix.toml": true,
+    "**/package-lock.json": true,
+    "**/gradle.lockfile": true,
+    "**/settings-gradle.lockfile": true,
+    "**/deps.json": true,
+    "**/verification-metadata.xml": true,
+    "**/rebar.lock": true,
+    "**/manifest.toml": true,
+    "**/uv.lock": true,
+    "**/Package.resolved": true,
+    "**/*.pb.go": true,
+    "**/*.trevrpc.go": true,
+    "**/*.connect.go": true,
+    "**/*_pb.py": true,
+    "**/*_trevrpc.py": true,
+    "trevrpc-py/interop/gen/**": true,
+    "trevrpc-py/tests/gen/**": true,
+    "**/*.pb.swift": true,
+    "**/*.trevrpc.swift": true,
+    "trevrpc-erlang/interop/src/generated/**": true,
+    "interop/proto/buf/validate/validate.proto": true,
+    "**/gradle-wrapper.jar": true
   },
 
   "editor.semanticHighlighting.enabled": true,

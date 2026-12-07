@@ -12,6 +12,7 @@ include = [
   "trevrpc-erlang",
   "trevrpc-kotlin/interop-android",
   "trevrpc-kotlin/scripts",
+  "scripts",
 ]
 executionEnvironments = [
   { root = "interop" },

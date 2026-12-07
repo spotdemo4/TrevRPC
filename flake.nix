@@ -528,14 +528,15 @@
               '';
             };
 
-            # The unit tests of the interop and bench runners, which interop/runner.nix packages, and
-            # of sync-erlang-deps.
+            # The unit tests of the interop and bench runners, which interop/runner.nix packages, of
+            # sync-erlang-deps, and of scripts/.
             python-test = {
               root = ./.;
               files = [
                 ./interop
                 ./bench
                 ./trevrpc-erlang
+                ./scripts
                 # The bench tests check that the tables skip what the Android client refuses.
                 ./trevrpc-kotlin/interop-android/bench.py
               ];
@@ -566,6 +567,24 @@
                 python3 -I -m unittest discover -s interop
                 python3 -I -m unittest discover -s bench
                 python3 -I -m unittest discover -s trevrpc-erlang
+                python3 -I -m unittest discover -s scripts
+              '';
+            };
+
+            # That Zed and VS Code open the files .gitattributes marks generated or vendored read-only.
+            read-only-files = {
+              root = ./.;
+              files = [
+                ./.gitattributes
+                ./.zed/settings.json
+                ./.vscode/settings.json
+                ./scripts/check_read_only_files.py
+              ];
+              packages = with pkgs; [
+                python3
+              ];
+              script = ''
+                python3 -I scripts/check_read_only_files.py
               '';
             };
 

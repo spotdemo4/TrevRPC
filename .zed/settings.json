@@ -6,12 +6,36 @@
   "file_types": {
     "Shell Script": [".envrc*"]
   },
-  // Generated files kept as their generators write them, which checks compare against, so neither
-  // edits nor format on save may touch them. These are the Swift paths treefmt.toml excludes.
+  // Generated and vendored files, which their generators and tools write and several checks compare
+  // against, so neither edits nor format on save may touch them: the patterns .gitattributes marks
+  // linguist-generated or linguist-vendored, which scripts/check_read_only_files.py keeps in step.
   "read_only_files": [
     "...",
-    "trevrpc-swift/interop/gen/**",
-    "trevrpc-swift/Sources/protoc-gen-trevrpc-swift/trevrpc/**"
+    "**/flake.lock",
+    "**/Cargo.lock",
+    "**/go.sum",
+    "**/gomod2nix.toml",
+    "**/package-lock.json",
+    "**/gradle.lockfile",
+    "**/settings-gradle.lockfile",
+    "**/deps.json",
+    "**/verification-metadata.xml",
+    "**/rebar.lock",
+    "**/manifest.toml",
+    "**/uv.lock",
+    "**/Package.resolved",
+    "**/*.pb.go",
+    "**/*.trevrpc.go",
+    "**/*.connect.go",
+    "**/*_pb.py",
+    "**/*_trevrpc.py",
+    "trevrpc-py/interop/gen/**",
+    "trevrpc-py/tests/gen/**",
+    "**/*.pb.swift",
+    "**/*.trevrpc.swift",
+    "trevrpc-erlang/interop/src/generated/**",
+    "interop/proto/buf/validate/validate.proto",
+    "**/gradle-wrapper.jar"
   ],
   "lsp": {
     "oxlint": {
