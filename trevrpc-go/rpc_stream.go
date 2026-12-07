@@ -96,6 +96,7 @@ func writeRequestFrames(ctx context.Context, writer io.Writer, header []byte, re
 			clear(batch[:count])
 		}
 		if done {
+			endPriorityUpdates(writer)
 			return writeFlowCounts(ctx, writer, datagrams)
 		}
 	}

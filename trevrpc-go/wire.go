@@ -128,6 +128,9 @@ type wireRequest struct {
 	// timeMessages says the client records how the call's response messages
 	// arrive; see WithMessageTiming.
 	timeMessages bool
+	// priorityUpdates says a server-streaming call holds its request side
+	// open for priority updates; see WithPriorityUpdates.
+	priorityUpdates bool
 	// plainRequests counts the request messages that arrived compressed
 	// without a dictionary, on the server.
 	plainRequests *atomic.Int64

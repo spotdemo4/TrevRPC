@@ -617,6 +617,46 @@ pub fn server_stream_test() {
   trailers |> should.equal(metadata.new())
 }
 
+/// `set_priority` changes a running call's priority until its requests end,
+/// and does nothing after.
+pub fn client_set_priority_test() {
+  use _, ch <- both()
+  let urgent = schema.Priority(urgency: 0, incremental: True)
+  let assert Ok(call) =
+    greeter_trevrpc.countdown(
+      ch,
+      HelloRequest(..hello("n"), count: 2),
+      client.options(),
+    )
+  client.set_priority(call, urgent) |> should.equal(Ok(Nil))
+  let #(replies, _) = drain(call, [])
+  list.length(replies) |> should.equal(2)
+  client.set_priority(call, urgent) |> should.equal(Ok(Nil))
+  let assert Ok(chat) = greeter_trevrpc.chat(ch, client.options())
+  client.set_priority(chat, urgent) |> should.equal(Ok(Nil))
+  let assert Ok(Nil) = client.send(chat, hello("a"))
+  let assert Ok(client.Message(_)) = client.recv(chat)
+  let assert Ok(Nil) = client.close_send(chat)
+  client.set_priority(chat, urgent) |> should.equal(Ok(Nil))
+  let assert Ok(client.End(_)) = client.recv(chat)
+}
+
+/// A server-streaming call with `priority_updates` holds its request stream
+/// open for changes, and still ends as usual.
+pub fn client_priority_updates_test() {
+  use _, ch <- both()
+  let assert Ok(call) =
+    greeter_trevrpc.countdown(
+      ch,
+      HelloRequest(..hello("n"), count: 2),
+      client.Options(..client.options(), priority_updates: True),
+    )
+  client.set_priority(call, schema.Priority(urgency: 6, incremental: False))
+  |> should.equal(Ok(Nil))
+  let #(replies, _) = drain(call, [])
+  list.length(replies) |> should.equal(2)
+}
+
 /// A handler that fails once it has sent a response.
 pub fn stream_error_test() {
   use _, ch <- both()

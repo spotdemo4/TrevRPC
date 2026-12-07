@@ -380,6 +380,36 @@ func TestOptimisticCallsReplayRefusals(t *testing.T) {
 				t.Fatalf("replay sent %s", frameTypes(sent))
 			}
 		})
+		t.Run(name+"/priority update", func(t *testing.T) {
+			client.reset()
+			chat, err := BidirectionalStreaming[*wrapperspb.StringValue](t.Context(), channel, testPath("PlainChat"), newStringValue,
+				WithStreamCompression(StreamCompression{Requests: true}), WithPriority(5, true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = chat.Close() }()
+			chat.SetPriority(1, false)
+			if err := chat.Send(compressionSample(0)); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := chat.Recv(); err != nil || got.GetValue() != compressionSample(0).GetValue() {
+				t.Fatalf("echo = %q, %v", got.GetValue(), err)
+			}
+			if err := chat.CloseSend(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := chat.Recv(); !errors.Is(err, io.EOF) {
+				t.Fatalf("end of chat: %v", err)
+			}
+			// The replay's REQUEST carries the priority the call changed to.
+			streams := client.streams()
+			if len(streams) != 2 {
+				t.Fatalf("%d streams, want 2", len(streams))
+			}
+			if got, want := recordedRequest(t, streams[1]).Priority.normalized(), newCallPriority(1, false); got != want {
+				t.Fatalf("replayed REQUEST has priority %+v, want %+v", got, want)
+			}
+		})
 		t.Run(name+"/deadline", func(t *testing.T) {
 			client.reset()
 			if _, err := uploadSamples(t.Context(), t, channel, "PlainUpload", nil, WithTimeout(time.Minute)); err != nil {

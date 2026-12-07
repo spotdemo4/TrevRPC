@@ -9,6 +9,8 @@
 -define(DEFAULTED, <<"/test.Priority/Defaulted">>).
 -define(WATCH, <<"/test.Priority/Watch">>).
 -define(REPORT_UNARY, <<"/test.Priority/ReportUnary">>).
+-define(COLLECT, <<"/test.Priority/Collect">>).
+-define(PARK, <<"/test.Priority/Park">>).
 
 %%% Specs
 
@@ -132,7 +134,26 @@ calls(Transport) ->
                 {"a unary call takes an update before FIN", fun update_unary_test/1},
                 {"a second request message fails a running server stream",
                     fun second_message_test/1},
-                {"malformed and misplaced updates fail the call", fun invalid_update_test/1}
+                {"malformed and misplaced updates fail the call", fun invalid_update_test/1},
+                {"a client changes a running server stream's priority",
+                    fun client_update_server_stream_test/1},
+                {"a client changes a bidi call's priority between its requests",
+                    fun client_update_bidi_test/1},
+                {"a client changes a client stream's priority between its requests",
+                    fun client_update_client_stream_test/1},
+                {"a client's update before its first request reaches the handler",
+                    fun client_update_first_test/1},
+                {"a client's updates after its requests ended do nothing",
+                    fun client_update_closed_test/1},
+                {"invalid client updates are refused", fun client_update_invalid_test/1},
+                {"a server stream sends its FIN once it read the STATUS",
+                    fun client_fin_after_status_test/1},
+                {"a server stream without priority updates sends FIN with its message",
+                    fun client_no_updates_test/1},
+                {"server streams that held their FIN back close their streams",
+                    fun client_held_fin_test/1},
+                {"a cancelled server stream resets its request side",
+                    fun client_cancel_server_stream_test/1}
             ]
         ]
     end}.
@@ -141,18 +162,23 @@ setup(Transport) ->
     {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
     #{cert := Cert, key := Key, cacerts := CaCerts} = trevrpc_test_tls:credentials(),
-    Report = #{kind => bidirectional_streaming, handler => fun report/1},
     {ok, Server} = trevrpc_server:start(#{
-        ip => {127, 0, 0, 1},
-        cert => Cert,
-        key => Key,
-        routes => #{
-            ?REPORT => Report,
-            ?DEFAULTED => Report#{priority => #{urgency => 5, incremental => true}},
-            ?WATCH => #{kind => server_streaming, handler => fun watch/2},
-            ?REPORT_UNARY => #{kind => unary, handler => fun report_unary/2}
-        }
+        ip => {127, 0, 0, 1}, cert => Cert, key => Key, routes => routes()
     }),
+    #{server => Server, channel => channel(Server, Transport, CaCerts), transport => Transport}.
+
+routes() ->
+    Report = #{kind => bidirectional_streaming, handler => fun report/1},
+    #{
+        ?REPORT => Report,
+        ?DEFAULTED => Report#{priority => #{urgency => 5, incremental => true}},
+        ?WATCH => #{kind => server_streaming, handler => fun watch/2},
+        ?REPORT_UNARY => #{kind => unary, handler => fun report_unary/2},
+        ?COLLECT => #{kind => client_streaming, handler => fun collect/1},
+        ?PARK => #{kind => server_streaming, handler => fun park/2}
+    }.
+
+channel(Server, Transport, CaCerts) ->
     {ok, Port} = trevrpc_server:port(Server),
     {ok, TcpPort} = trevrpc_server:tcp_port(Server),
     {ok, Channel} = trevrpc_channel:start(#{
@@ -164,7 +190,7 @@ setup(Transport) ->
         cacerts => CaCerts
     }),
     ok = trevrpc_channel:wait_until_ready(Channel, 30000),
-    #{server => Server, channel => Channel, transport => Transport}.
+    Channel.
 
 cleanup(#{server := Server, channel := Channel}) ->
     trevrpc_channel:close(Channel),
@@ -236,6 +262,25 @@ report_unary(<<"report">>, Call) ->
         term_to_binary({
             trevrpc_call:request_priority(Call), trevrpc_test_priority:call_priority(Call)
         })}.
+
+%% Answers with the request priority the handler read at each `report`
+%% request, once the requests ended.
+collect(Call) ->
+    collect(Call, []).
+
+collect(Call, Seen) ->
+    case trevrpc_call:recv(Call) of
+        {ok, <<"report">>} -> collect(Call, [trevrpc_call:request_priority(Call) | Seen]);
+        eof -> {ok, term_to_binary(lists:reverse(Seen))};
+        {error, Status} -> {error, Status}
+    end.
+
+%% Sends a message, tells the process the request names that it runs, and
+%% waits to be cancelled.
+park(Request, Call) ->
+    ok = trevrpc_call:send(Call, <<"parked">>),
+    binary_to_term(Request) ! {parked, self()},
+    timer:sleep(infinity).
 
 %% Sends a request and returns the handler's answer.
 ask(Call, Request) ->
@@ -315,8 +360,7 @@ invalid_test(#{channel := Channel}) ->
     ?assertEqual({7, false}, client_priority(Call)),
     finish(Call).
 
-%%% Priority updates, which the client does not send yet: requests written by
-%%% hand.
+%%% Priority updates in requests written by hand, which place them exactly.
 
 %% A stream of the channel's connection, read and written by the test
 %% process.
@@ -541,3 +585,262 @@ invalid_update_test(#{channel := Channel}) ->
             }
         ]
     ].
+
+%%% Priority updates the client sends
+
+%% Calls end within a bound, should an update not arrive.
+-define(CALL_OPTS, #{timeout => 10000}).
+%% A server stream sends updates only when it asks for them.
+-define(UPDATES_OPTS, #{timeout => 10000, priority_updates => true}).
+
+opts(Priority) ->
+    #{timeout => 10000, priority => Priority}.
+
+updates_opts(Priority) ->
+    (opts(Priority))#{priority_updates => true}.
+
+%% A server stream's next report, as the term it encodes.
+next_report(Call) ->
+    {ok, Report} = trevrpc_client:recv(Call),
+    binary_to_term(Report).
+
+%% Each change reaches the client's stream at once, and the handler, which
+%% reports when the request priority it reads changes, and its response
+%% stream; urgencies above 7 count as 7. The call ends as usual, and changes
+%% after that do nothing.
+client_update_server_stream_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:server_stream(
+        Channel, ?WATCH, <<"3">>, updates_opts(#{urgency => 2})
+    ),
+    ?assertEqual({#{urgency => 2, incremental => false}, {2, false}}, next_report(Call)),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 6, incremental => true}),
+    ?assertEqual({6, true}, client_priority(Call)),
+    ?assertEqual({#{urgency => 6, incremental => true}, {6, true}}, next_report(Call)),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 9}),
+    ?assertEqual({7, false}, client_priority(Call)),
+    ?assertEqual({#{urgency => 7, incremental => false}, {7, false}}, next_report(Call)),
+    ?assertMatch({eof, _}, trevrpc_client:recv(Call)),
+    ?assertEqual(ok, trevrpc_client:set_priority(Call, #{urgency => 1})).
+
+client_update_bidi_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:bidi(Channel, ?REPORT, opts(#{urgency => 2})),
+    ?assertEqual({#{urgency => 2, incremental => false}, {2, false}}, ask(Call, <<"report">>)),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 5, incremental => true}),
+    ?assertEqual({5, true}, client_priority(Call)),
+    ?assertEqual({#{urgency => 5, incremental => true}, {5, true}}, ask(Call, <<"report">>)),
+    %% The latest of several changes wins.
+    ok = trevrpc_client:set_priority(Call, #{urgency => 1}),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 0, incremental => true}),
+    ?assertEqual({#{urgency => 0, incremental => true}, {0, true}}, ask(Call, <<"report">>)),
+    finish(Call).
+
+%% The server reads each update in order with the requests around it.
+client_update_client_stream_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:client_stream(
+        Channel, ?COLLECT, opts(#{urgency => 2})
+    ),
+    ok = trevrpc_client:send(Call, <<"report">>),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 4}),
+    ok = trevrpc_client:send(Call, <<"report">>),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 6, incremental => true}),
+    ok = trevrpc_client:send(Call, <<"report">>),
+    ?assertEqual({6, true}, client_priority(Call)),
+    {ok, Seen} = trevrpc_client:close_and_recv(Call),
+    ?assertEqual(
+        [
+            #{urgency => 2, incremental => false},
+            #{urgency => 4, incremental => false},
+            #{urgency => 6, incremental => true}
+        ],
+        binary_to_term(Seen)
+    ).
+
+%% The call writes its REQUEST as it starts, so an update right after goes
+%% before any request message, on a call without a priority of its own too.
+client_update_first_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:bidi(Channel, ?REPORT, ?CALL_OPTS),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 6}),
+    ?assertEqual({#{urgency => 6, incremental => false}, {6, false}}, ask(Call, <<"report">>)),
+    finish(Call),
+    {ok, Collect} = trevrpc_client:client_stream(Channel, ?COLLECT, ?CALL_OPTS),
+    ok = trevrpc_client:set_priority(Collect, #{urgency => 1, incremental => true}),
+    ok = trevrpc_client:send(Collect, <<"report">>),
+    {ok, Seen} = trevrpc_client:close_and_recv(Collect),
+    ?assertEqual([#{urgency => 1, incremental => true}], binary_to_term(Seen)).
+
+%% Once a call ended its requests, a change touches neither its stream nor
+%% the server; nor does one after the call ended, or was cancelled.
+client_update_closed_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:bidi(Channel, ?REPORT, opts(#{urgency => 2})),
+    ok = trevrpc_client:close_send(Call),
+    ?assertEqual(ok, trevrpc_client:set_priority(Call, #{urgency => 6})),
+    ?assertEqual({2, false}, client_priority(Call)),
+    ?assertMatch({eof, _}, trevrpc_client:recv(Call)),
+    ?assertEqual(ok, trevrpc_client:set_priority(Call, #{urgency => 6})),
+    {ok, Collect} = trevrpc_client:client_stream(Channel, ?COLLECT, ?CALL_OPTS),
+    ok = trevrpc_client:cancel(Collect),
+    ?assertEqual(ok, trevrpc_client:set_priority(Collect, #{urgency => 6})).
+
+client_update_invalid_test(#{channel := Channel}) ->
+    {ok, Call} = trevrpc_client:bidi(Channel, ?REPORT, opts(#{urgency => 2})),
+    ?assertError(badarg, trevrpc_client:set_priority(Call, #{urgency => -1})),
+    ?assertError(badarg, trevrpc_client:set_priority(Call, urgent)),
+    Self = self(),
+    spawn(fun() ->
+        Self !
+            {other,
+                try
+                    trevrpc_client:set_priority(Call, #{urgency => 1})
+                catch
+                    error:Reason -> Reason
+                end}
+    end),
+    receive
+        {other, Other} -> ?assertEqual(not_owner, Other)
+    after 5000 -> error(no_answer)
+    end,
+    ?assertEqual({#{urgency => 2, incremental => false}, {2, false}}, ask(Call, <<"report">>)),
+    finish(Call).
+
+%% A server stream writes its REQUEST and message without FIN, its update
+%% after them, and its FIN once it read the STATUS, without resetting
+%% anything.
+client_fin_after_status_test(#{channel := Channel}) ->
+    {Id, Writes} = traced(fun() ->
+        {ok, Call} = trevrpc_client:server_stream(Channel, ?WATCH, <<"2">>, ?UPDATES_OPTS),
+        ?assertMatch({undefined, _}, next_report(Call)),
+        ok = trevrpc_client:set_priority(Call, #{urgency => 5}),
+        ?assertMatch({#{urgency := 5}, _}, next_report(Call)),
+        Stream = trevrpc_client:stream(Call),
+        ?assertMatch({eof, _}, trevrpc_client:recv(Call)),
+        trevrpc_stream:id(Stream)
+    end),
+    Update = iolist_to_binary(
+        trevrpc_frame:encode_priority_update(#{urgency => 5, incremental => false})
+    ),
+    ?assertMatch([{send, _, false}, {send, Update, false}, {send, <<>>, true}], Writes(Id)).
+
+%% A server stream without the `priority_updates` option writes its REQUEST
+%% and message with FIN, as before priority updates, and a change while it
+%% runs writes nothing and leaves its stream's priority as it was.
+client_no_updates_test(#{channel := Channel}) ->
+    {{Id, Priority}, Writes} = traced(fun() ->
+        {ok, Call} = trevrpc_client:server_stream(
+            Channel, ?PARK, term_to_binary(self()), opts(#{urgency => 2})
+        ),
+        receive
+            {parked, _} -> ok
+        after 5000 -> error(not_parked)
+        end,
+        ?assertEqual({ok, <<"parked">>}, trevrpc_client:recv(Call)),
+        ?assertEqual(ok, trevrpc_client:set_priority(Call, #{urgency => 6})),
+        Stream = trevrpc_client:stream(Call),
+        Seen = client_priority(Call),
+        ok = trevrpc_client:cancel(Call),
+        {trevrpc_stream:id(Stream), Seen}
+    end),
+    ?assertEqual({2, false}, Priority),
+    ?assertMatch([{send, _, true}], [Send || {send, _, _} = Send <- Writes(Id)]).
+
+%% Runs `Fun` in the calling process, tracing the writes and resets of its
+%% streams, and returns its result, and a function that gives those of
+%% stream `Id`, in order: `{send, Data, Fin}` and `{reset, Code}`.
+traced(Fun) ->
+    Self = self(),
+    Collector = spawn_link(fun() -> collect_traces(Self, []) end),
+    Patterns = [{trevrpc_transport, send_data, 5}, {trevrpc_transport, reset_stream, 3}],
+    _ = [1 = erlang:trace_pattern(Pattern, true, [global]) || Pattern <- Patterns],
+    1 = erlang:trace(Self, true, [call, {tracer, Collector}]),
+    try Fun() of
+        Result ->
+            _ = erlang:trace(Self, false, [call]),
+            Delivered = erlang:trace_delivered(Self),
+            receive
+                {trace_delivered, Self, Delivered} -> ok
+            end,
+            Collector ! {done, Self},
+            Traces =
+                receive
+                    {traces, Collector, Collected} -> Collected
+                end,
+            {Result, fun(Id) ->
+                [
+                    case Call of
+                        {send_data, [_, _, Data, Fin, _]} -> {send, iolist_to_binary(Data), Fin};
+                        {reset_stream, [_, _, Code]} -> {reset, Code}
+                    end
+                 || {trace, _, call, {trevrpc_transport, Function, Args}} <- Traces,
+                    Call <- [{Function, Args}],
+                    lists:nth(2, Args) =:= Id
+                ]
+            end}
+    after
+        _ = erlang:trace(Self, false, [call]),
+        _ = [erlang:trace_pattern(Pattern, false, [global]) || Pattern <- Patterns],
+        unlink(Collector),
+        exit(Collector, kill)
+    end.
+
+collect_traces(Test, Acc) ->
+    receive
+        {done, Test} -> Test ! {traces, self(), lists:reverse(Acc)};
+        Trace -> collect_traces(Test, [Trace | Acc])
+    end.
+
+%% A server stream holds back its request FIN while it runs, and ends its
+%% request side once it read the STATUS, so that its stream closes: on a
+%% server that lets a connection have two streams, more calls than that,
+%% one after the other, all end OK, those its client reprioritized too.
+%% (The server stops the request side after its STATUS, which the
+%% transports answer with a reset themselves, so this holds whether the FIN
+%% arrives first or not.)
+client_held_fin_test(#{transport := Transport}) ->
+    #{cert := Cert, key := Key, cacerts := CaCerts} = trevrpc_test_tls:credentials(),
+    {ok, Server} = trevrpc_server:start(#{
+        ip => {127, 0, 0, 1},
+        cert => Cert,
+        key => Key,
+        routes => routes(),
+        max_streams_per_connection => 2
+    }),
+    Channel = channel(Server, Transport, CaCerts),
+    try
+        [
+            begin
+                {ok, Call} = trevrpc_client:server_stream(Channel, ?WATCH, <<"2">>, ?UPDATES_OPTS),
+                ?assertMatch({undefined, _}, next_report(Call)),
+                ok = trevrpc_client:set_priority(Call, #{urgency => N rem 8}),
+                ?assertMatch({#{urgency := U}, {U, false}} when U =:= N rem 8, next_report(Call)),
+                ?assertMatch({eof, _}, trevrpc_client:recv(Call))
+            end
+         || N <- lists:seq(1, 8)
+        ]
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
+
+%% Cancelling a running server stream resets its request side, held back
+%% for updates, without a FIN, and the server cancels the handler.
+client_cancel_server_stream_test(#{channel := Channel}) ->
+    {{Id, Handler, Monitor}, Writes} = traced(fun() ->
+        {ok, Call} = trevrpc_client:server_stream(
+            Channel, ?PARK, term_to_binary(self()), ?UPDATES_OPTS
+        ),
+        Parked =
+            receive
+                {parked, Pid} -> Pid
+            after 5000 -> error(not_parked)
+            end,
+        Watched = monitor(process, Parked),
+        ?assertEqual({ok, <<"parked">>}, trevrpc_client:recv(Call)),
+        Stream = trevrpc_stream:id(trevrpc_client:stream(Call)),
+        ok = trevrpc_client:cancel(Call),
+        {Stream, Parked, Watched}
+    end),
+    ?assertMatch([{send, _, false}, {reset, 1} | _], Writes(Id)),
+    ?assertEqual([], [Fin || {send, _, true} = Fin <- Writes(Id)]),
+    receive
+        {'DOWN', Monitor, process, Handler, Reason} -> ?assertEqual(killed, Reason)
+    after 5000 -> error(handler_alive)
+    end.

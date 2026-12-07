@@ -42,7 +42,7 @@ func newHTTP3TestClientAt(t testing.TB, pki testPKI, addr string) Transport {
 		roundTripper: roundTripper,
 		url:          "https://" + addr + DefaultHTTPPath,
 	}
-	return newStreamClient(opener, DefaultMaxFrameSize)
+	return newHTTPTestStreamClient(opener)
 }
 
 // newHTTP2TestClient returns a Transport that sends every RPC as one
@@ -76,7 +76,7 @@ func newHTTP2TestClientAt(t testing.TB, pki testPKI, addr string, configure func
 		roundTripper: roundTripper,
 		url:          "https://" + addr + DefaultHTTPPath,
 	}
-	return newStreamClient(opener, DefaultMaxFrameSize)
+	return newHTTPTestStreamClient(opener)
 }
 
 // dialedConns dials TCP connections and keeps them, so that a test client's
@@ -171,6 +171,14 @@ func dialWebSocketTestSession(t testing.TB, pki testPKI, listener *Listener, ori
 	}
 	conn.SetReadLimit(qmuxMaxRecordSize)
 	return qmux.Open(ctx, qmux.NewMessageConn(newWebSocketMessages(conn), qmuxMaxRecordSize), qmux.RoleClient, clientQMuxConfig(DefaultMaxFrameSize))
+}
+
+// newHTTPTestStreamClient returns a client of the ordinary HTTP mapping, which
+// sends no priority updates.
+func newHTTPTestStreamClient(opener httpTestOpener) *streamClient {
+	client := newStreamClient(opener, DefaultMaxFrameSize)
+	client.priorityUpdates = false
+	return client
 }
 
 type httpTestOpener struct {

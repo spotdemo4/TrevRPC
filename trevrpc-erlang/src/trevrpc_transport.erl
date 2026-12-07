@@ -40,6 +40,7 @@
     uni_streams/1,
     peer_uni_streams/1,
     set_priority/3,
+    priority_updates/1,
     send_datagram/2,
     datagram_max_size/1,
     goaway/1,
@@ -423,6 +424,19 @@ set_priority({wt, _Session, Quic, _Prefix}, Id, Priority) ->
     quic_priority(Quic, Id, Priority);
 set_priority(_Transport, _Id, _Priority) ->
     ok.
+
+-doc """
+Whether a client sends priority updates on the connection: where the
+server schedules the response stream itself, over native QUIC,
+WebTransport and QMux. Over HTTP/3, HTTP/2 and HTTP/1.1 the server's
+HTTP stack schedules it, so a client changes only its own stream's
+priority there.
+""".
+-spec priority_updates(t()) -> boolean().
+priority_updates({quic, _}) -> true;
+priority_updates({qmux, _, _}) -> true;
+priority_updates({wt, _, _, _}) -> true;
+priority_updates(_Transport) -> false.
 
 quic_priority(Conn, Id, #{urgency := Urgency, incremental := Incremental}) ->
     _ = ?SAFE(quic:set_stream_priority(Conn, Id, Urgency, Incremental)),

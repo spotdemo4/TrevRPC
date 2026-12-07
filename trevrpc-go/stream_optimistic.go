@@ -54,6 +54,9 @@ type optimisticUpload struct {
 
 	current    atomic.Pointer[streamRef]
 	generation atomic.Uint32
+	// priority is the latest priority the caller gave the call while it
+	// runs, which a replay's REQUEST carries, or nil.
+	priority atomic.Pointer[callPriority]
 	// ended is set when the call ends, so that a replay finishing later
 	// aborts the stream it opened.
 	ended atomic.Bool
@@ -254,6 +257,26 @@ func (u *optimisticUpload) writeMessageFrames(header []byte, messages []encodedM
 	return err
 }
 
+// writePriorityUpdate writes a PRIORITY_UPDATE frame on the current stream.
+// One that failed because the server refused the call succeeds once the call
+// was replayed, since the replay's REQUEST carries the latest priority.
+func (u *optimisticUpload) writePriorityUpdate(frame []byte) error {
+	u.writeMu.Lock()
+	generation := u.generation.Load()
+	_, err := u.stream().Write(frame)
+	u.writeMu.Unlock()
+	if err != nil && generation == optimisticGeneration && u.awaitReplay() {
+		return u.replayErr
+	}
+	return err
+}
+
+// setPriority gives the call's stream priority, and keeps it for a replay.
+func (u *optimisticUpload) setPriority(priority callPriority) {
+	u.priority.Store(&priority)
+	prioritizeClientStream(u.stream(), priority)
+}
+
 // Close finishes the request side.
 func (u *optimisticUpload) Close() error {
 	u.writeMu.Lock()
@@ -317,6 +340,9 @@ func (u *optimisticUpload) replay() (stream clientStream, offered uint32, err er
 
 	request := *u.request
 	request.StreamCompression = streamCompressionEnabled
+	if priority := u.priority.Load(); priority != nil {
+		request.Priority = priority.wire()
+	}
 	offered = u.client.connectionMetadata.prepare(&request, u.connectionSet)
 	if deadline, ok := u.ctx.Deadline(); ok {
 		request.TimeoutNanos = deadlineTimeoutNanos(clientDeadline{at: deadline, set: true}, time.Now)
@@ -333,6 +359,10 @@ func (u *optimisticUpload) replay() (stream clientStream, offered uint32, err er
 		return nil, 0, callStatus(u.ctx, err)
 	}
 	u.current.Store(&streamRef{stream})
+	if priority := u.priority.Load(); priority != nil {
+		// The caller may have changed it while the stream was opened.
+		prioritizeClientStream(stream, *priority)
+	}
 	if u.ended.Load() {
 		// The call ended while the stream was opened.
 		u.cancel()

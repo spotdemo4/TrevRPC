@@ -140,6 +140,12 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
         self.options(CallOptions::with_message_timing)
     }
 
+    /// Lets a server-streaming call change its priority while it runs, holding its request side
+    /// open until its response ends; see [`CallOptions::with_priority_updates`].
+    pub fn priority_updates(self) -> Self {
+        self.options(CallOptions::with_priority_updates)
+    }
+
     /// Gives the call `priority` unless its options set one with [`CallOptions::with_priority`].
     /// Generated clients pass the schema's default, so the client's default options and the
     /// call's own options override the schema.
@@ -784,6 +790,85 @@ mod tests {
         .await
         .unwrap();
         assert!(!transport.last().1.message_timing, "without the option");
+    }
+
+    /// Client-streaming and bidirectional calls always take priority changes, a server-streaming
+    /// call only with the option, which other calls ignore, and a unary call never.
+    #[tokio::test]
+    async fn priority_updates_reach_the_transport_of_server_streams_only_with_the_option() {
+        let transport = Recorder::default();
+        let request = Echo {
+            value: "hi".to_owned(),
+        };
+        let updates = CallOptions::new().with_priority_updates();
+        assert!(updates.priority_updates());
+        assert!(!CallOptions::new().priority_updates());
+
+        let _: Echo = unary(
+            &transport,
+            "/test.Echo/Say",
+            &request,
+            updates.clone(),
+            Prost,
+        )
+        .await
+        .unwrap();
+        assert!(transport.last().1.priority_changes.is_none(), "unary");
+
+        let _ = server_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Watch",
+            &request,
+            CallOptions::new(),
+            Prost,
+        )
+        .await
+        .unwrap();
+        assert!(
+            transport.last().1.priority_changes.is_none(),
+            "server streaming without the option"
+        );
+
+        let _ = server_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Watch",
+            &request,
+            CallOptions::new(),
+            Prost,
+        )
+        .priority_updates()
+        .await
+        .unwrap();
+        assert!(
+            transport.last().1.priority_changes.is_some(),
+            "server streaming with the option"
+        );
+
+        let _ = client_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Upload",
+            CallOptions::new(),
+            Prost,
+        )
+        .await
+        .unwrap();
+        assert!(
+            transport.last().1.priority_changes.is_some(),
+            "client streaming"
+        );
+
+        let _ = bidirectional_streaming::<_, Echo, Echo, _>(
+            &transport,
+            "/test.Echo/Chat",
+            CallOptions::new(),
+            Prost,
+        )
+        .await
+        .unwrap();
+        assert!(
+            transport.last().1.priority_changes.is_some(),
+            "bidirectional streaming"
+        );
     }
 
     #[tokio::test]

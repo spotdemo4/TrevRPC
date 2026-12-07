@@ -70,7 +70,17 @@ compressed one by one instead.
 from the method's schema option, ranks the call against the other calls
 on its connection: the call's stream takes it as it opens, and the
 REQUEST carries it to the server, which schedules the response stream by
-it. A call without one ranks as urgency 3, incremental.
+it. A call without one ranks as urgency 3, incremental. `set_priority/2`
+changes the priority of a streaming call while it runs. Client-streaming
+and bidirectional calls take such changes as they are, while a
+server-streaming call takes them only with `priority_updates => true`.
+The option makes the call hold back the end of its request stream until
+its response ends, so that it can send the changes to the server: that
+keeps the request stream open, and costs the server a process that reads
+it while the handler runs. Servers of TrevRPC 1.14 and earlier wait for
+the end of the request stream before they run the call, so a call to one
+must not set it. Without the option, a server-streaming call ends its
+request stream with its message.
 
 A call's response stream has no limits of its own by default, so that
 long and quiet streams work: `max_response_messages` and
@@ -127,6 +137,7 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     recv_timed/2,
     headers/1,
     supersede/1,
+    set_priority/2,
     cancel/1
 ]).
 
@@ -145,6 +156,7 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     codec => trevrpc_codec:codec(),
     delivery => trevrpc_datagram:directions(),
     priority => trevrpc_priority:spec(),
+    priority_updates => boolean(),
     max_response_messages => non_neg_integer() | infinity,
     max_response_stream_body_size => non_neg_integer() | infinity,
     stream_idle_timeout => non_neg_integer() | infinity,
@@ -177,6 +189,13 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     request :: map(),
     modes :: {trevrpc_zstd:mode(), trevrpc_zstd:mode()},
     send_closed = false :: boolean(),
+    %% A server-streaming call that sends priority updates (its
+    %% `priority_updates` option) holds back its request FIN after its
+    %% request message (`send_closed` is true then),
+    %% until its response ends. The PRIORITY_UPDATE that waits for room in
+    %% the send queue, if any: only the latest change.
+    fin_held = false :: boolean(),
+    update :: iodata() | undefined,
     %% A known frame was read, so an ANSWER may no longer come.
     answered = false :: boolean(),
     %% The response headers, once known: a HEADERS frame, or empty once a
@@ -421,8 +440,14 @@ start(Channel, Method, Kind, Opts, Request) ->
                     {Frame, Next} = encode_request(Call, State, Message),
                     {[request_frame(State, Deadline), Frame], true, Next}
             end,
-        put_state(Call, Encoded#cstate{send_closed = Fin}),
-        case write(Call, Frames, Fin) of
+        %% A server-streaming call that asked for it holds its FIN back, so
+        %% that it can send priority updates while it runs.
+        Hold =
+            Kind =:= server_streaming andalso
+                maps:get(priority_updates, Opts, false) =:= true andalso
+                trevrpc_transport:priority_updates(trevrpc_stream:transport(Stream)),
+        put_state(Call, Encoded#cstate{send_closed = Fin, fin_held = Hold}),
+        case write(Call, Frames, Fin andalso not Hold) of
             ok ->
                 {ok, Call};
             {error, Status} ->
@@ -933,7 +958,9 @@ replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call,
     %% The channel gives back what the old stream held.
     trevrpc_channel:stream_done(Channel, trevrpc_stream:id(Old), trevrpc_stream:ref(Old)),
     trevrpc_stream:flush_events(trevrpc_stream:ref(Old)),
-    Closing = Fin orelse State#cstate.send_closed,
+    Closing = (Fin orelse State#cstate.send_closed) andalso not State#cstate.fin_held,
+    %% The latest priority, which set_priority/2 keeps in the REQUEST's
+    %% fields, so that the replay carries it and no update waits.
     Priority = maps:get(priority, State#cstate.request),
     case open_stream(Channel, Deadline, undefined, Kind =/= unary, Priority, Timed) of
         {ok, Info} ->
@@ -948,6 +975,7 @@ replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call,
                 request = (State#cstate.request)#{connection_metadata => ConnectionMetadata},
                 metadata_offered = MetadataOffered,
                 answered = false,
+                update = undefined,
                 offer = none,
                 stream_decoder = undefined,
                 request_sender = undefined,
@@ -1025,9 +1053,17 @@ close_and_recv(Call) ->
         Error -> Error
     end.
 
+%% Writes `Data` on the call's stream, after the PRIORITY_UPDATE that waited
+%% for room in the send queue, if any.
 write(Call, Data, Fin) ->
-    #cstate{stream = Stream} = State = state(Call),
-    case trevrpc_stream:send(Stream, Data, Fin, Call#client_call.deadline) of
+    #cstate{stream = Stream, update = Update} = State0 = state(Call),
+    State = State0#cstate{update = undefined},
+    Written =
+        case Update of
+            undefined -> Data;
+            _ -> [Update | Data]
+        end,
+    case trevrpc_stream:send(Stream, Written, Fin, Call#client_call.deadline) of
         {ok, Next} ->
             put_state(Call, State#cstate{
                 stream = Next, send_closed = Fin orelse State#cstate.send_closed
@@ -1252,6 +1288,96 @@ supersede(_Call) ->
     erlang:error(badarg).
 
 -doc """
+Changes the priority of the running call (see `m:trevrpc_priority`),
+which its `priority` option set when it started: `Spec` is read as that
+option is, and raises `badarg` when it is not a
+`t:trevrpc_priority:spec/0`. The call's stream and the request message
+streams it opens from now on take the new priority, as those it is
+still writing do, and a PRIORITY_UPDATE frame on the stream carries it
+to the server, in order with the requests, which schedules the response
+stream by it from when it reads it. The latest change wins.
+
+A server-streaming call started with `priority_updates => true` can be
+changed until its response ends: it holds back the end of its request
+stream for that, and sends it once it read the STATUS. One started
+without it ended its request stream with its message, so this does
+nothing for it. A client-streaming or bidirectional call can be changed
+until `close_send/1`, with no option. Afterwards, and once the call
+ended, it does nothing. It never waits for the connection: an update the
+send queue has no room for waits, replaced by any later one, for the
+call's next write, or its next read. Updates are advisory: a server may
+ignore them. On connections where the server's HTTP stack schedules the
+response stream, which no channel uses, nothing is sent: a
+server-streaming call ends its requests with its message there, with the
+option too, and a client-streaming or bidirectional call changes only
+its own streams.
+""".
+-spec set_priority(call(), trevrpc_priority:spec()) -> ok.
+set_priority(Call, Spec) ->
+    case trevrpc_priority:new(Spec) of
+        {ok, Priority} ->
+            %% A finished call has no state left, and a call of another
+            %% process raises, as its other functions do.
+            case state_or_finished(Call) of
+                finished -> ok;
+                State -> reprioritize(Call, State, Priority)
+            end;
+        error ->
+            erlang:error(badarg)
+    end.
+
+state_or_finished(#client_call{ref = Ref, owner = Owner}) when Owner =:= self() ->
+    case get({trevrpc_client, Ref}) of
+        undefined -> finished;
+        State -> State
+    end;
+state_or_finished(#client_call{}) ->
+    erlang:error(not_owner).
+
+%% The call takes the new priority while it may still send updates: until
+%% its response ended, or it ended its requests, as a server-streaming call
+%% without its `priority_updates` option did with its message.
+reprioritize(_Call, #cstate{terminal = Terminal}, _Priority) when Terminal =/= undefined ->
+    ok;
+reprioritize(_Call, #cstate{ending = Ending}, _Priority) when Ending =/= undefined ->
+    ok;
+reprioritize(_Call, #cstate{send_closed = true, fin_held = false}, _Priority) ->
+    ok;
+reprioritize(Call, #cstate{stream = Stream, message_sender = Sender} = State, Priority) ->
+    Transport = trevrpc_stream:transport(Stream),
+    ok = trevrpc_transport:set_priority(Transport, trevrpc_stream:id(Stream), Priority),
+    ok = trevrpc_message_stream_sender:set_priority(Priority, Sender),
+    %% The REQUEST's fields keep it for a replay.
+    Changed = State#cstate{request = (State#cstate.request)#{priority => Priority}},
+    case trevrpc_transport:priority_updates(Transport) of
+        true ->
+            Update = trevrpc_frame:encode_priority_update(Priority),
+            put_state(Call, send_update(Changed#cstate{update = Update}));
+        false ->
+            put_state(Call, Changed)
+    end.
+
+%% Writes the PRIORITY_UPDATE that waits, if the send queue has room for
+%% it, without waiting: otherwise it waits on, for the call's next write or
+%% read. One the stream does not take any more is dropped; the call's end
+%% says why, once read.
+send_update(#cstate{update = undefined} = State) ->
+    State;
+send_update(#cstate{update = Update, stream = Stream} = State) ->
+    case trevrpc_stream:stopped(Stream) of
+        true ->
+            State#cstate{update = undefined};
+        false ->
+            Transport = trevrpc_stream:transport(Stream),
+            case
+                trevrpc_transport:send_data(Transport, trevrpc_stream:id(Stream), Update, false, 0)
+            of
+                {error, send_queue_full} -> State;
+                _ -> State#cstate{update = undefined}
+            end
+    end.
+
+-doc """
 Cancels the call: resets the request side and stops reading the
 response.
 """.
@@ -1306,7 +1432,7 @@ single_response(Call) ->
 read_event(Call, #cstate{ending = {_, _} = Terminal} = State) ->
     read_ending(Call, Terminal, State);
 read_event(Call, #cstate{wait = Wait} = State0) ->
-    #cstate{idle = Idle, stream = Stream} = State = idle(release_streams(State0)),
+    #cstate{idle = Idle, stream = Stream} = State = idle(release_streams(send_update(State0))),
     Deadline = Call#client_call.deadline,
     %% Numbers sort before atoms, so min/2 and < treat infinity as later
     %% than any deadline.
@@ -1642,10 +1768,35 @@ frame(Call, {Type, _Payload}, State) ->
 %% The responses ended with `Terminal`: a call that reads message streams
 %% waits for the ones its STREAM_COUNT announced first.
 end_responses(Call, Terminal, #cstate{reads_streams = true} = State) ->
-    read_event(Call, State#cstate{ending = Terminal});
+    read_event(Call, (end_held(State))#cstate{ending = Terminal});
 end_responses(_Call, Terminal, State) ->
-    cancel_upload(State),
-    {terminal, Terminal, State#cstate{terminal = Terminal}}.
+    Ended = end_held(State),
+    cancel_upload(Ended),
+    {terminal, Terminal, Ended#cstate{terminal = Terminal}}.
+
+%% A server-streaming call that held back its request FIN sends it once its
+%% STATUS arrived. A write that fails is no call error, as the server stops
+%% the request side after its STATUS: a stream the server stopped already
+%% is reset instead, and a FIN the send queue has no room for is queued
+%% past its limit, as the stream would not end otherwise.
+end_held(#cstate{fin_held = false} = State) ->
+    State;
+end_held(#cstate{stream = Stream} = State) ->
+    Transport = trevrpc_stream:transport(Stream),
+    Id = trevrpc_stream:id(Stream),
+    _ =
+        case trevrpc_stream:stopped(Stream) of
+            true ->
+                trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED);
+            false ->
+                case trevrpc_transport:send_data(Transport, Id, [], true, 0) of
+                    {error, send_queue_full} ->
+                        trevrpc_transport:send_data_async(Transport, Id, [], true);
+                    Sent ->
+                        Sent
+                end
+        end,
+    State#cstate{fin_held = false, update = undefined}.
 
 %% Takes the call's ANSWER: the dictionaries its query confirmed are the
 %% connection's shared set, and the request stream compresses with its
@@ -1821,12 +1972,28 @@ terminal_status({error, Status}) -> Status.
 abort(Call, #cstate{stream = Stream, message_sender = Sender} = State, Status) ->
     _ = trevrpc_stream:abort(Stream, ?CANCELLED),
     ok = trevrpc_message_stream_sender:stop(Sender),
-    put_state(Call, State#cstate{terminal = {error, Status}, send_closed = true}),
+    put_state(Call, State#cstate{
+        terminal = {error, Status}, send_closed = true, fin_held = false, update = undefined
+    }),
     Status.
 
 %% The call is finished: the channel forgets its stream, and what the
 %% stream held.
-done(#client_call{ref = Ref, channel = Channel}, #cstate{stream = Stream, message_sender = Sender}) ->
+done(
+    #client_call{ref = Ref, channel = Channel},
+    #cstate{stream = Stream, message_sender = Sender} = State
+) ->
+    %% A FIN still held back when the call ends without its STATUS, as when
+    %% the server reset its stream or the connection closed, is a reset.
+    _ =
+        case State of
+            #cstate{fin_held = true} ->
+                trevrpc_transport:reset_stream(
+                    trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), ?CANCELLED
+                );
+            #cstate{} ->
+                ok
+        end,
     trevrpc_channel:stream_done(Channel, trevrpc_stream:id(Stream), trevrpc_stream:ref(Stream)),
     %% The message streams still being read or written, and their events
     %% among the calling process's messages, are over with the call.

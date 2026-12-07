@@ -1,7 +1,9 @@
 //! Call priority: how a call ranks against the other calls on its connection.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+use tokio::sync::Notify;
 
 use crate::wire::RpcPriority;
 
@@ -155,12 +157,7 @@ impl SharedPriority {
     /// The priority if it differs from `applied`, the encoded priority the stream was last given,
     /// which it updates. A starting priority is a change from [`SharedPriority::unapplied`].
     pub(crate) fn changed(&self, applied: &mut u8) -> Option<Priority> {
-        let current = self.0.load(Ordering::Relaxed);
-        if current == *applied {
-            return None;
-        }
-        *applied = current;
-        decode(current)
+        changed(&self.0, applied)
     }
 
     /// What a stream that was given no priority has applied.
@@ -187,6 +184,95 @@ impl PriorityUpdates {
             response.set(priority);
         }
     }
+}
+
+/// The priority changes a client makes to a running call, shared by the call's handles, which
+/// make them, and the writer of its request stream, which sends the latest as a
+/// `PRIORITY_UPDATE` frame. A change waits for the writer however often it is replaced: the
+/// writer sends only the latest, and never blocks the handle that made it. Changes made after
+/// the caller closed the request side are ignored, even while the writer still sends the
+/// requests queued before.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PriorityChanges(Arc<Changes>);
+
+#[derive(Debug, Default)]
+struct Changes {
+    /// The latest priority set, or [`UNSET`] before the first.
+    latest: AtomicU8,
+    /// Wakes the writer after a change.
+    changed: Notify,
+    /// The caller closed the request side, after which changes are ignored.
+    closed: AtomicBool,
+}
+
+impl PriorityChanges {
+    /// Changes the call's priority, unless the request side was closed.
+    pub(crate) fn set(&self, priority: Priority) {
+        if self.0.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.0.latest.store(encode(priority), Ordering::Relaxed);
+        self.0.changed.notify_one();
+    }
+
+    /// Ignores the changes made from now on: the caller closed the request side.
+    pub(crate) fn close(&self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl PartialEq for PriorityChanges {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PriorityChanges {}
+
+/// How the writer of a client call's request stream sends the call's [`PriorityChanges`]: each
+/// goes out as a `PRIORITY_UPDATE` frame, and takes the transport priority it maps to on the
+/// call's stream and on the request message streams opened after it.
+#[derive(Debug)]
+pub(crate) struct RequestPriority {
+    changes: PriorityChanges,
+    /// The encoded priority last sent, or [`UNSET`].
+    sent: u8,
+    order: Arc<PriorityOrder>,
+}
+
+impl RequestPriority {
+    /// Sends the changes of `changes` made from now on, and the latest one made before, mapping
+    /// them with `order`, the connection's.
+    pub(crate) const fn new(changes: PriorityChanges, order: Arc<PriorityOrder>) -> Self {
+        Self {
+            changes,
+            sent: UNSET,
+            order,
+        }
+    }
+
+    /// The latest change not sent yet, which the caller is about to send, with the transport
+    /// priority it maps to.
+    pub(crate) fn take(&mut self) -> Option<(Priority, i32)> {
+        changed(&self.changes.0.latest, &mut self.sent)
+            .map(|priority| (priority, self.order.order(priority)))
+    }
+
+    /// Resolves when there may be a change to [`take`](Self::take): at once if one was made since
+    /// the last wait. It is cancel-safe.
+    pub(crate) async fn changed(&self) {
+        self.changes.0.changed.notified().await;
+    }
+}
+
+/// The priority in `cell` if it differs from `applied`, which it updates.
+fn changed(cell: &AtomicU8, applied: &mut u8) -> Option<Priority> {
+    let current = cell.load(Ordering::Relaxed);
+    if current == *applied {
+        return None;
+    }
+    *applied = current;
+    decode(current)
 }
 
 /// Encodes a priority in a byte that is never [`UNSET`].
@@ -228,6 +314,28 @@ mod tests {
                 assert_eq!(decode(encode(p)), Some(p));
             }
         }
+    }
+
+    /// The writer takes each change once, the latest of those made since it last took one, with
+    /// its transport priority, and changes after the request side closed are ignored.
+    #[tokio::test]
+    async fn a_request_priority_takes_the_latest_change_once() {
+        let changes = PriorityChanges::default();
+        let mut request = RequestPriority::new(changes.clone(), Arc::default());
+        assert_eq!(request.take(), None);
+        changes.set(Priority::new(6, true));
+        changes.set(Priority::new(1, true));
+        // A change made before the wait wakes it at once.
+        request.changed().await;
+        let order = PriorityOrder::default();
+        assert_eq!(
+            request.take(),
+            Some((Priority::new(1, true), order.order(Priority::new(1, true))))
+        );
+        assert_eq!(request.take(), None);
+        changes.close();
+        changes.set(Priority::new(0, true));
+        assert_eq!(request.take(), None, "changes after the close are ignored");
     }
 
     #[test]

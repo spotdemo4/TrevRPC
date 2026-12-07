@@ -39,11 +39,21 @@ pub type Options {
     /// client-streaming call has no timed receive, and the option has no effect
     /// on it.
     message_timing: Bool,
+    /// Whether a server-streaming call takes `set_priority` changes while
+    /// it runs. It holds back the end of its request stream until its
+    /// response ends, to send them to the server: that keeps the request
+    /// stream open, and costs the server a process that reads it. Servers
+    /// of TrevRPC 1.14 and earlier wait for the end of the request stream
+    /// before they run the call, so do not set it for calls to them.
+    /// Client-streaming and bidirectional calls take changes without it,
+    /// and unary calls have none.
+    priority_updates: Bool,
   )
 }
 
 /// No timeout, no metadata, no limits on the responses, the method's
-/// priority, and no message timing.
+/// priority, no message timing, and no priority updates for a
+/// server-streaming call.
 pub fn options() -> Options {
   Options(
     timeout: None,
@@ -53,6 +63,7 @@ pub fn options() -> Options {
     stream_idle_timeout: None,
     priority: None,
     message_timing: False,
+    priority_updates: False,
   )
 }
 
@@ -179,6 +190,21 @@ pub fn headers(call: Call(request, response)) -> Result(Metadata, Status)
 /// finished, returns an error.
 @external(erlang, "trevrpc_gleam_ffi", "supersede")
 pub fn supersede(call: Call(request, response)) -> Result(Nil, Status)
+
+/// Changes the priority of the running call, which `Options.priority` or
+/// the method's default set when it started; see `schema.Priority`. The
+/// call's own streams take it at once, and the server, which schedules the
+/// response by it, from when it reads it, in order with the requests. The
+/// latest change wins. A server-streaming call started with
+/// `Options.priority_updates` can be changed until its response ends, and a
+/// client-streaming or bidirectional one until `close_send`; afterwards, and
+/// for a server-streaming call without the option, it does nothing. It never waits for the
+/// connection. Calling it from a process other than the call's is an error.
+@external(erlang, "trevrpc_gleam_ffi", "client_set_priority")
+pub fn set_priority(
+  call: Call(request, response),
+  priority: Priority,
+) -> Result(Nil, Status)
 
 /// Cancels the call.
 @external(erlang, "trevrpc_gleam_ffi", "cancel")

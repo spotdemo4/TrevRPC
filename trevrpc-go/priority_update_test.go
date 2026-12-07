@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"trev.zip/llc/trevrpc/trevrpc-go/qmux"
 )
@@ -44,6 +45,30 @@ func (s *prioritizedBlockingStream) priorities() []callPriority {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.transport.priorities()
+}
+
+// waitForClientPriority waits until the client's latest PRIORITY_UPDATE on
+// the call of ctx is want, woken by each update, and reports whether it came
+// within rpcTestTimeout.
+func waitForClientPriority(ctx context.Context, want callPriority) bool {
+	state := ctx.Value(handlerContextKey{}).(*callState)
+	timeout := time.NewTimer(rpcTestTimeout)
+	defer timeout.Stop()
+	for {
+		// The channel is taken first, so an update between the check and the
+		// wait still wakes it.
+		changed := state.priority.changes()
+		if got, ok := state.priority.clientUpdate(); ok && got == want {
+			return true
+		}
+		select {
+		case <-changed:
+		case <-timeout.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 // requestPriority returns what RequestPriority says of ctx, as a callPriority.
@@ -219,10 +244,7 @@ func TestPriorityUpdatesReachTheServerOnEveryTransport(t *testing.T) {
 					return
 				}
 				// The test's goroutine reports a timeout, as seen.updated.
-				got := seen{updated: waitUntil(func() bool {
-					priority, ok := requestPriority(ctx)
-					return ok && priority == updated
-				})}
+				got := seen{updated: waitForClientPriority(ctx, updated)}
 				state := ctx.Value(handlerContextKey{}).(*callState)
 				if stream, ok := state.request.priorityStream.(*qmux.Stream); ok {
 					got.qmux = fmt.Sprint(stream.Priority())
@@ -311,5 +333,32 @@ func TestResetOfAHeldRequestSideCancelsAServerStream(t *testing.T) {
 				t.Fatalf("finished %v with %v, want Cancelled", event.Code, event.Err)
 			}
 		})
+	}
+}
+
+// TestClientPriorityChangesWakeWaiters checks the signal of the client's
+// updates: each one closes the channel taken before it, and a call nobody
+// waits on allocates none.
+func TestClientPriorityChangesWakeWaiters(t *testing.T) {
+	var priority responsePriority
+	request := &wireRequest{}
+	priority.update(request, newCallPriority(1, false))
+	if priority.changed != nil {
+		t.Fatal("an update without a waiter allocated a channel")
+	}
+	changed := priority.changes()
+	select {
+	case <-changed:
+		t.Fatal("the channel was closed before an update")
+	default:
+	}
+	priority.update(request, newCallPriority(2, true))
+	select {
+	case <-changed:
+	default:
+		t.Fatal("the update did not close the channel")
+	}
+	if got, _ := priority.clientUpdate(); got != newCallPriority(2, true) {
+		t.Fatalf("client priority = %+v, want the update", got)
 	}
 }

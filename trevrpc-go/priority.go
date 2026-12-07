@@ -76,6 +76,9 @@ type responsePriority struct {
 	// client is the latest priority a PRIORITY_UPDATE gave, if updated.
 	client  callPriority
 	updated bool
+	// changed is closed by the next PRIORITY_UPDATE, if someone waits for it;
+	// see changes.
+	changed chan struct{}
 }
 
 // set gives the response stream of request and the call's message streams
@@ -93,6 +96,21 @@ func (p *responsePriority) update(request *wireRequest, priority callPriority) {
 	defer p.mu.Unlock()
 	p.client, p.updated = priority, true
 	applyResponsePriority(request, priority)
+	if p.changed != nil {
+		close(p.changed)
+		p.changed = nil
+	}
+}
+
+// changes returns a channel that the next PRIORITY_UPDATE closes. Nothing is
+// allocated for the calls whose updates nobody waits for.
+func (p *responsePriority) changes() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.changed == nil {
+		p.changed = make(chan struct{})
+	}
+	return p.changed
 }
 
 // applyResponsePriority gives the response stream of request, where the server

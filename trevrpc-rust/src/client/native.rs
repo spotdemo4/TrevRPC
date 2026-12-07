@@ -18,12 +18,12 @@ use crate::datagram::{ClientFlow, Demux, MergedResponses};
 use crate::framed::{self, FrameRead as _, RequestFlow, ResponseReading};
 use crate::message_flow::Accepted;
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
-use crate::priority::PriorityOrder;
+use crate::priority::{PriorityOrder, RequestPriority};
 use crate::response_state::UnaryResponse;
-use crate::{BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest};
+use crate::{BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest};
 
 use super::replay::{Optimism, Replay};
-use super::upload::UploadWriter;
+use super::upload::{Finish, UploadWriter};
 use super::{CallInfo, RpcTransport, StreamingRpcTransport};
 use crate::Status;
 
@@ -286,17 +286,25 @@ impl<C: MuxConnection> NativeTransport<C> {
         let max_frame_size = self.max_frame_size;
         let (requests, responses, accepted) = split_flow(flow, &call.requests, priority);
         let encoder = MessageEncoder::new(call.requests.clone()).with_stream(stream.requests);
-        let upload = UploadWriter::spawn(async move {
-            write_streaming_request(
-                send,
-                request,
-                request_body,
-                max_frame_size,
-                requests,
-                encoder,
-            )
-            .await
-        });
+        let changes = info
+            .priority_changes
+            .map(|changes| RequestPriority::new(changes, Arc::clone(&self.order)));
+        let writer = RequestWriter {
+            request,
+            request_body,
+            max_frame_size,
+            flow: requests,
+            encoder,
+            priority: changes,
+        };
+        // A server-streaming call whose priority may change holds its request stream open after
+        // its message, for the updates, until its response ends.
+        let upload =
+            if writer.priority.is_some() && writer.request.rpc_kind() == RpcKind::ServerStreaming {
+                UploadWriter::spawn_held(move |finish| writer.write(send, Some(finish)))
+            } else {
+                UploadWriter::spawn(writer.write(send, None))
+            };
 
         let frames = response_stream(StreamingCall {
             recv,
@@ -483,44 +491,116 @@ impl<S: MuxSendStream> Drop for UploadStream<S> {
     }
 }
 
-async fn write_streaming_request<S: MuxSendStream>(
-    send: S,
+/// The request half of a streaming call, which its upload task writes.
+struct RequestWriter {
     request: RpcRequest,
-    mut request_body: BoxStream<Vec<u8>>,
+    request_body: BoxStream<Vec<u8>>,
     max_frame_size: usize,
-    mut flow: Option<RequestFlow>,
-    mut encoder: MessageEncoder,
-) -> Result<()> {
-    let mut upload = UploadStream {
-        send,
-        complete: false,
-    };
-    match &mut flow {
-        Some(flow) => {
-            framed::write_request_stream_flow(
-                &mut upload.send,
-                &request,
-                &mut request_body,
-                max_frame_size,
-                flow,
-                &mut encoder,
-            )
-            .await?;
+    flow: Option<RequestFlow>,
+    encoder: MessageEncoder,
+    /// Sends the call's priority changes, for a call whose priority may change.
+    priority: Option<RequestPriority>,
+}
+
+impl RequestWriter {
+    /// Writes the request half to `send` and finishes it, sending the call's priority changes
+    /// until the request side ends.
+    ///
+    /// With `hold`, the request stream stays open after the requests, sending the changes, until
+    /// the response ends: a graceful end finishes it, and a cancelled call resets it, as does a
+    /// graceful end while an update is blocked. Once the requests are out, nothing that happens to
+    /// the stream is the call's error: the server stops the request side after its STATUS, and
+    /// the updates are advisory.
+    async fn write<S: MuxSendStream>(mut self, send: S, hold: Option<Finish>) -> Result<()> {
+        let mut upload = UploadStream {
+            send,
+            complete: false,
+        };
+        let Some(mut finish) = hold else {
+            self.write_requests(&mut upload.send).await?;
+            upload.send.finish_stream()?;
+            upload.complete = true;
+            return Ok(());
+        };
+        // An end of the response before the requests are out stops writing them; a graceful one
+        // still resets the stream, which may hold a partial frame.
+        let counted = tokio::select! {
+            biased;
+            _ = finish.requested() => return Ok(()),
+            counted = self.write_requests(&mut upload.send) => counted?,
+        };
+        // No frame may follow the counts.
+        let updates = self.priority.as_mut().filter(|_| !counted);
+        if hold_request_stream(&mut upload.send, updates, &mut finish).await {
+            // An error finishing the stream is no error of the call.
+            let _ = upload.send.finish_stream();
+            upload.complete = true;
         }
-        None => {
-            framed::write_request_stream(
-                &mut upload.send,
-                &request,
-                &mut request_body,
-                max_frame_size,
-                &mut encoder,
+        Ok(())
+    }
+
+    /// Writes the REQUEST and the requests to `send`, with the priority changes on the way.
+    /// Returns whether it ended them with counts.
+    async fn write_requests<S: MuxSendStream>(&mut self, send: &mut S) -> Result<bool> {
+        match &mut self.flow {
+            Some(flow) => {
+                framed::write_request_stream_flow(
+                    send,
+                    &self.request,
+                    &mut self.request_body,
+                    self.max_frame_size,
+                    flow,
+                    &mut self.encoder,
+                    self.priority.as_mut(),
+                )
+                .await
+            }
+            None => framed::write_request_stream(
+                send,
+                &self.request,
+                &mut self.request_body,
+                self.max_frame_size,
+                &mut self.encoder,
+                self.priority.as_mut(),
             )
-            .await?;
+            .await
+            .map(|()| false),
         }
     }
-    upload.send.finish_stream()?;
-    upload.complete = true;
-    Ok(())
+}
+
+/// Holds a request stream whose requests are out open, sending the call's priority changes on it
+/// with `updates`, until `finish` resolves. Returns whether to finish the stream gracefully:
+/// `false` when the call was dropped, when an update failed, and when the response ended while
+/// an update was blocked.
+async fn hold_request_stream<S: MuxSendStream>(
+    send: &mut S,
+    mut updates: Option<&mut RequestPriority>,
+    finish: &mut Finish,
+) -> bool {
+    loop {
+        let changed = async {
+            match updates.as_deref() {
+                Some(updates) => updates.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            graceful = finish.requested() => return graceful,
+            () = changed => {}
+        }
+        let Some(update) = framed::take_priority_change(send, updates.as_deref_mut(), None) else {
+            continue;
+        };
+        tokio::select! {
+            biased;
+            _ = finish.requested() => return false,
+            written = framed::write_priority_update(send, update) => if written.is_err() {
+                return false;
+            },
+        }
+    }
 }
 
 /// The response half of a streaming call and the upload task feeding its request half.
@@ -599,7 +679,8 @@ async fn next_response<R: MuxRecvStream>(
                     Err(error) => Some((Err(error), Response::Done)),
                 };
             }
-            let upload_result = call.upload.abort_and_settle().await;
+            // A held request stream ends gracefully with the response; any other upload stops.
+            let upload_result = call.upload.finish_and_settle().await;
             let drain_result =
                 framed::drain_fin_after_terminal_status(&mut call.recv, max_frame_size).await;
             call.complete = true;
@@ -629,10 +710,227 @@ async fn next_response<R: MuxRecvStream>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use futures_util::StreamExt as _;
+
     use super::NativeTransport;
-    use crate::framing::DEFAULT_MAX_FRAME_SIZE;
-    use crate::priority::PriorityOrder;
-    use crate::{Priority, RpcRequest};
+    use crate::client::{CallInfo, CallOptions, StreamingRpcTransport as _, server_streaming};
+    use crate::codec::Prost;
+    use crate::compression::Accept;
+    use crate::framed::{self, Chunked, RequestFrame};
+    use crate::framing::{self, DEFAULT_MAX_FRAME_SIZE, frame_type};
+    use crate::priority::{PriorityChanges, PriorityOrder};
+    use crate::{
+        BoxStream, Priority, ResponseFrame, Result, RpcKind, RpcRequest, RpcStatus, Status,
+    };
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// The server's side of a server-streaming call: the stream to respond on, and the request
+    /// side, read to its end in a task that reports the client's updates on the way.
+    struct ServerSide {
+        send: quinn::SendStream,
+        /// The priority the REQUEST carried, as updates before the message replaced it.
+        priority: Option<Priority>,
+        updates: tokio::sync::mpsc::UnboundedReceiver<Priority>,
+        request_end: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    /// Starts a server-streaming call over a fresh QUIC connection, with `changes` if its
+    /// priority may change, and reads its REQUEST and message on the server's side.
+    async fn server_stream(
+        changes: Option<PriorityChanges>,
+    ) -> (
+        (quinn::Endpoint, quinn::Endpoint),
+        BoxStream<ResponseFrame>,
+        ServerSide,
+    ) {
+        let (client, server, connection, server_connection) = crate::test_io::quic_pair().await;
+        let transport = NativeTransport::new(connection, DEFAULT_MAX_FRAME_SIZE);
+        let info = CallInfo {
+            priority_changes: changes,
+            ..CallInfo::default()
+        };
+        let request = RpcRequest::new("/svc/m")
+            .with_kind(RpcKind::ServerStreaming)
+            .with_priority(Some(Priority::new(4, true)));
+        let frames = transport
+            .streaming_call_with_info(request, crate::stream::from_iter([b"hi".to_vec()]), info)
+            .await
+            .expect("the call starts");
+        let side = server_side(&server_connection, b"hi").await;
+        ((client, server), frames, side)
+    }
+
+    /// Accepts a server-streaming call on `connection` and reads its REQUEST and its message,
+    /// which must be `body`.
+    async fn server_side(connection: &quinn::Connection, body: &[u8]) -> ServerSide {
+        let (send, recv) = connection.accept_bi().await.expect("the call's stream");
+        let mut recv = Chunked::new(recv);
+        let mut request = framed::read_request(&mut recv, DEFAULT_MAX_FRAME_SIZE, |_| Ok(()))
+            .await
+            .expect("a REQUEST");
+        let message = framed::read_request_frame(
+            &mut recv,
+            DEFAULT_MAX_FRAME_SIZE,
+            &Accept::None,
+            None,
+            |_| Ok(()),
+            |priority| request.priority = Some(priority.into()),
+        )
+        .await
+        .expect("the message");
+        assert!(matches!(message, RequestFrame::Message(message) if message.as_ref() == body));
+        let (report, updates) = tokio::sync::mpsc::unbounded_channel();
+        let request_end = tokio::spawn(async move {
+            framed::read_request_end(
+                &mut recv,
+                DEFAULT_MAX_FRAME_SIZE,
+                |_| Ok(()),
+                |priority| {
+                    let _ = report.send(priority);
+                },
+                "only updates follow the message",
+            )
+            .await
+        });
+        ServerSide {
+            send,
+            priority: request.priority(),
+            updates,
+            request_end,
+        }
+    }
+
+    async fn respond_ok(send: &mut quinn::SendStream) {
+        let status = framing::encode_protobuf_frame(
+            frame_type::STATUS,
+            &RpcStatus::from(Status::ok()),
+            DEFAULT_MAX_FRAME_SIZE,
+        )
+        .expect("a STATUS");
+        send.write_all(&status).await.expect("the STATUS is sent");
+        send.finish().expect("the response finishes");
+    }
+
+    /// A server-streaming call whose priority may change holds its request stream open after its
+    /// message and sends its changes on it: one made before the call started right after the
+    /// REQUEST, later ones as they come. Once its response ends cleanly, it finishes the request
+    /// stream, and the server reads a clean end.
+    #[tokio::test]
+    async fn a_held_server_stream_finishes_its_request_after_the_status() {
+        let changes = PriorityChanges::default();
+        changes.set(Priority::new(5, true));
+        let (_endpoints, mut frames, mut server) = server_stream(Some(changes.clone())).await;
+        assert_eq!(server.priority, Some(Priority::new(5, true)));
+        assert!(!server.request_end.is_finished(), "the FIN is held back");
+
+        changes.set(Priority::new(0, false));
+        let update = tokio::time::timeout(WAIT, server.updates.recv())
+            .await
+            .expect("the update arrives in time");
+        assert_eq!(update, Some(Priority::new(0, false)));
+
+        respond_ok(&mut server.send).await;
+        let status = frames.next().await.expect("a frame").expect("no error");
+        assert!(matches!(status, ResponseFrame::Status(status) if status.is_ok()));
+        assert!(frames.next().await.is_none());
+        tokio::time::timeout(WAIT, server.request_end)
+            .await
+            .expect("the request side ends in time")
+            .expect("the reading task")
+            .expect("the request side ends with a clean FIN");
+        // After the end a change goes nowhere.
+        changes.set(Priority::new(7, true));
+    }
+
+    /// A server-streaming call that is dropped while its request stream is held resets it.
+    #[tokio::test]
+    async fn a_dropped_server_stream_resets_its_held_request() {
+        let (_endpoints, frames, server) = server_stream(Some(PriorityChanges::default())).await;
+        assert_eq!(server.priority, Some(Priority::new(4, true)));
+        drop(frames);
+        let end = tokio::time::timeout(WAIT, server.request_end)
+            .await
+            .expect("the request side ends in time")
+            .expect("the reading task");
+        assert!(end.is_err(), "the request side is reset, not finished");
+    }
+
+    /// A server-streaming call that cannot change its priority sends its FIN with its message.
+    #[tokio::test]
+    async fn a_server_stream_without_changes_finishes_with_its_message() {
+        let (_endpoints, _frames, server) = server_stream(None).await;
+        tokio::time::timeout(WAIT, server.request_end)
+            .await
+            .expect("the request side ends before any response")
+            .expect("the reading task")
+            .expect("a clean FIN");
+    }
+
+    /// Through the call API, a server-streaming call holds its request stream open for priority
+    /// updates only when its options ask for it: without
+    /// [`CallOptions::with_priority_updates`](crate::client::CallOptions::with_priority_updates)
+    /// it finishes the request stream with its message and `set_priority` sends nothing, and with
+    /// it a change reaches the server after the message, and the request stream finishes once the
+    /// response ends.
+    #[tokio::test]
+    async fn a_server_stream_holds_its_request_for_updates_only_when_asked() {
+        let options = CallOptions::new().with_priority(Priority::new(4, true));
+        let message = prost::Message::encode_to_vec(&"hi".to_owned());
+
+        let (_client, _server, connection, server_connection) = crate::test_io::quic_pair().await;
+        let transport = NativeTransport::new(connection, DEFAULT_MAX_FRAME_SIZE);
+        let replies = server_streaming::<_, String, String, _>(
+            &transport,
+            "/svc/m",
+            &"hi".to_owned(),
+            options.clone(),
+            Prost,
+        )
+        .await
+        .expect("the call starts");
+        replies.set_priority(Priority::new(0, false));
+        let mut server = server_side(&server_connection, &message).await;
+        assert_eq!(server.priority, Some(Priority::new(4, true)));
+        tokio::time::timeout(WAIT, server.request_end)
+            .await
+            .expect("the request side ends before any response")
+            .expect("the reading task")
+            .expect("a clean FIN");
+        assert!(server.updates.try_recv().is_err(), "no update is sent");
+
+        let (_client, _server, connection, server_connection) = crate::test_io::quic_pair().await;
+        let transport = NativeTransport::new(connection, DEFAULT_MAX_FRAME_SIZE);
+        let mut replies = server_streaming::<_, String, String, _>(
+            &transport,
+            "/svc/m",
+            &"hi".to_owned(),
+            options.with_priority_updates(),
+            Prost,
+        )
+        .await
+        .expect("the call starts");
+        let mut server = server_side(&server_connection, &message).await;
+        assert_eq!(server.priority, Some(Priority::new(4, true)));
+        // The message is out, so the change follows it, which it can only while the request
+        // stream is open.
+        replies.set_priority(Priority::new(0, false));
+        let update = tokio::time::timeout(WAIT, server.updates.recv())
+            .await
+            .expect("the update arrives in time");
+        assert_eq!(update, Some(Priority::new(0, false)));
+        assert!(!server.request_end.is_finished(), "the FIN is held back");
+        respond_ok(&mut server.send).await;
+        assert!(replies.next().await.is_none());
+        assert!(replies.terminal_status().is_some_and(Status::is_ok));
+        tokio::time::timeout(WAIT, server.request_end)
+            .await
+            .expect("the request side ends in time")
+            .expect("the reading task")
+            .expect("the request side ends with a clean FIN");
+    }
 
     /// A call's stream takes the transport priority of the request's priority, and a request
     /// without one leaves it at the default.

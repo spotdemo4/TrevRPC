@@ -7,11 +7,44 @@ use crate::{Error, Result};
 
 pub struct UploadWriter {
     cancel: Option<oneshot::Sender<()>>,
+    /// Asks an upload that holds its request stream open to finish it, for one spawned with
+    /// [`UploadWriter::spawn_held`].
+    finish: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Result<()>>>,
+}
+
+/// Resolves when the owner of a held upload asks it to finish its request stream gracefully, with
+/// `true`, or drops it, with `false`, after which the upload is cancelled.
+pub struct Finish(oneshot::Receiver<()>);
+
+impl Finish {
+    /// Whether the owner asked for a graceful finish: `false` means the call was dropped. It is
+    /// cancel-safe until it resolves.
+    pub(crate) async fn requested(&mut self) -> bool {
+        (&mut self.0).await.is_ok()
+    }
 }
 
 impl UploadWriter {
     pub(crate) fn spawn<F>(future: F) -> Self
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        Self::spawn_task(future, None)
+    }
+
+    /// Spawns an upload that holds its request stream open after its last request until
+    /// [`UploadWriter::finish_and_settle`] asks it, through the [`Finish`] it is given, to finish
+    /// it.
+    pub(crate) fn spawn_held<F>(future: impl FnOnce(Finish) -> F) -> Self
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let (finish, requested) = oneshot::channel();
+        Self::spawn_task(future(Finish(requested)), Some(finish))
+    }
+
+    fn spawn_task<F>(future: F, finish: Option<oneshot::Sender<()>>) -> Self
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
@@ -25,6 +58,7 @@ impl UploadWriter {
         });
         Self {
             cancel: Some(cancel),
+            finish,
             task: Some(task),
         }
     }
@@ -33,7 +67,24 @@ impl UploadWriter {
     const fn from_task(task: JoinHandle<Result<()>>) -> Self {
         Self {
             cancel: None,
+            finish: None,
             task: Some(task),
+        }
+    }
+
+    /// Ends the upload after the response ended cleanly: a held upload finishes its request
+    /// stream gracefully, and any other is aborted as [`UploadWriter::abort_and_settle`] does.
+    pub(crate) async fn finish_and_settle(&mut self) -> Result<()> {
+        let Some(finish) = self.finish.take() else {
+            return self.abort_and_settle().await;
+        };
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        let _ = finish.send(());
+        match task.await {
+            Ok(result) => result,
+            Err(error) => Err(Error::transport(error)),
         }
     }
 

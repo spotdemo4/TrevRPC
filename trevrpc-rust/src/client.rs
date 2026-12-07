@@ -12,6 +12,7 @@ use crate::codec::{Decode, Encode, EncodeError, Prost};
 use crate::datagram::ResponseLimits;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::message_flow::Supersede;
+use crate::priority::PriorityChanges;
 use crate::queue;
 use crate::response_state::{
     ResponseEvent, ResponseState, ResponseStateFailure, UnaryResponse, require_end,
@@ -79,6 +80,9 @@ pub struct CallOptions {
     /// Whether the call records when its response messages arrive; see
     /// [`CallOptions::with_message_timing`].
     message_timing: bool,
+    /// Whether a server-streaming call holds its request side open for priority updates; see
+    /// [`CallOptions::with_priority_updates`].
+    priority_updates: bool,
 }
 
 /// The full protobuf names of a method's request and response message types.
@@ -122,6 +126,9 @@ pub struct CallInfo {
     /// as [`ResponseFrame::TimedMessage`]; see [`CallOptions::with_message_timing`]. Only a
     /// transport of native QUIC or `QMux` does; others send plain messages.
     pub message_timing: bool,
+    /// The priority changes the call's handles make while it runs, which a transport of native
+    /// QUIC or `QMux` sends on the request stream, for a call that has such a handle.
+    pub(crate) priority_changes: Option<PriorityChanges>,
 }
 
 impl CallInfo {
@@ -139,6 +146,7 @@ impl CallInfo {
             },
             supersede: None,
             message_timing: false,
+            priority_changes: None,
         }
     }
 
@@ -194,6 +202,7 @@ impl Default for CallOptions {
             request_check: None,
             priority: None,
             message_timing: false,
+            priority_updates: false,
         }
     }
 }
@@ -283,6 +292,28 @@ impl CallOptions {
     #[must_use]
     pub const fn with_priority(mut self, priority: Priority) -> Self {
         self.priority = Some(priority);
+        self
+    }
+
+    /// Returns whether a server-streaming call holds its request side open for priority updates;
+    /// see [`Self::with_priority_updates`].
+    #[must_use]
+    pub const fn priority_updates(&self) -> bool {
+        self.priority_updates
+    }
+
+    /// Lets a server-streaming call change its priority while it runs, with
+    /// [`ResponseStream::set_priority`]. The call holds its request side open until its response
+    /// ends, so that the updates can reach the server, instead of finishing it with its message.
+    /// That costs an open request stream for the life of the call, and on the server a reader of
+    /// it. Servers of `TrevRPC` 1.14 and earlier wait for the end of the request side before they
+    /// run a server-streaming call, so do not use it against them.
+    ///
+    /// It has no effect on other calls: client-streaming and bidirectional calls always take
+    /// priority changes until they close their requests, and unary calls never do.
+    #[must_use]
+    pub const fn with_priority_updates(mut self) -> Self {
+        self.priority_updates = true;
         self
     }
 
@@ -533,6 +564,7 @@ where
         request_check,
         priority,
         message_timing: _,
+        priority_updates: _,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
@@ -611,12 +643,13 @@ where
     C: Encode<Req> + Decode<Res>,
 {
     let mut prepared = prepare_streaming_request(method, RpcKind::ClientStreaming, options)?;
-    let (sender, requests, call_end) = request_channel(
+    let (mut sender, requests, call_end) = request_channel(
         codec.clone(),
         prepared.deadline,
         prepared.request_check.clone(),
     );
     prepared.attach_supersede(&sender.state);
+    sender.priority = Some(prepared.reprioritizable());
     let response =
         open_response_stream(transport, prepared, requests, Some(call_end), codec).await?;
 
@@ -660,12 +693,13 @@ where
     C: Encode<Req> + Decode<Res>,
 {
     let mut prepared = prepare_streaming_request(method, RpcKind::BidirectionalStreaming, options)?;
-    let (sender, requests, call_end) = request_channel(
+    let (mut sender, requests, call_end) = request_channel(
         codec.clone(),
         prepared.deadline,
         prepared.request_check.clone(),
     );
     prepared.attach_supersede(&sender.state);
+    sender.priority = Some(prepared.reprioritizable());
     let response =
         open_response_stream(transport, prepared, requests, Some(call_end), codec).await?;
 
@@ -686,7 +720,8 @@ where
     Res: Send + 'static,
     C: Encode<Req> + Decode<Res>,
 {
-    let prepared = prepare_streaming_request(method, RpcKind::BidirectionalStreaming, options)?;
+    let mut prepared = prepare_streaming_request(method, RpcKind::BidirectionalStreaming, options)?;
+    prepared.reprioritizable();
     let requests =
         crate::stream::encode_checked(requests, codec.clone(), prepared.request_check.clone());
     open_response_stream(transport, prepared, requests, None, codec).await
@@ -747,6 +782,7 @@ fn request_channel<T, C>(
                 supersede: OnceLock::new(),
             }),
             control,
+            priority: None,
             finished: false,
             codec,
             _messages: PhantomData,
@@ -774,6 +810,8 @@ struct RequestSenderState {
 pub struct RequestSender<T, C = Prost> {
     state: Arc<RequestSenderState>,
     control: mpsc::UnboundedSender<RequestControl>,
+    /// Changes the call's priority; see [`RequestSender::set_priority`].
+    priority: Option<PriorityChanges>,
     finished: bool,
     /// Encodes the messages sent.
     codec: C,
@@ -832,6 +870,14 @@ impl<T, C> RequestSender<T, C> {
         }
     }
 
+    /// Changes the call's priority while it runs; see [`ResponseStream::set_priority`]. The
+    /// changes end with the request side: after [`Self::finish`] they do nothing.
+    pub fn set_priority(&self, priority: Priority) {
+        if let Some(changes) = &self.priority {
+            changes.set(priority);
+        }
+    }
+
     /// Gracefully finishes the request stream after all accepted messages.
     pub fn finish(mut self) -> Result<()> {
         self.finish_in_place();
@@ -840,6 +886,9 @@ impl<T, C> RequestSender<T, C> {
 
     fn finish_in_place(&mut self) {
         self.finished = true;
+        if let Some(changes) = &self.priority {
+            changes.close();
+        }
         self.state.sender.lock_unpoisoned().take();
     }
 }
@@ -971,6 +1020,12 @@ where
         self.sender.supersede_requests();
     }
 
+    /// Changes the call's priority while it runs; see [`ResponseStream::set_priority`]. The
+    /// changes end with the request side: after [`Self::close_send`] they do nothing.
+    pub fn set_priority(&self, priority: Priority) {
+        self.sender.set_priority(priority);
+    }
+
     /// Waits for the server's response headers; see [`ResponseStream::headers`].
     pub async fn headers(&mut self) -> Result<&Metadata> {
         self.response.headers().await
@@ -1044,6 +1099,12 @@ where
         self.sender.supersede_requests();
     }
 
+    /// Changes the call's priority while it runs; see [`ResponseStream::set_priority`]. The
+    /// changes end with the request side: after [`Self::close_send`] they do nothing.
+    pub fn set_priority(&self, priority: Priority) {
+        self.sender.set_priority(priority);
+    }
+
     /// Waits for the server's response headers; see [`ResponseStream::headers`].
     pub async fn headers(&mut self) -> Result<&Metadata> {
         self.response.headers().await
@@ -1070,6 +1131,14 @@ where
 }
 
 impl PreparedStreamingCall {
+    /// Lets the call's handles change its priority while it runs, with the returned changes.
+    fn reprioritizable(&mut self) -> PriorityChanges {
+        self.info
+            .priority_changes
+            .get_or_insert_with(PriorityChanges::default)
+            .clone()
+    }
+
     /// Lets the call's sender abandon its request message streams, if the call's requests are
     /// not reliable: a call that has none keeps the transport's plain entry point.
     fn attach_supersede(&mut self, state: &RequestSenderState) {
@@ -1111,6 +1180,7 @@ fn prepare_streaming_request(
         request_check,
         priority,
         message_timing,
+        priority_updates,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
@@ -1120,6 +1190,11 @@ fn prepare_streaming_request(
         .with_limits(max_response_messages, max_response_stream_body_size);
     // Only a call that streams its responses has a timed receive.
     info.message_timing = message_timing && kind.streams_responses();
+    // Only a server-streaming call holds its request side open for priority updates, and only on
+    // request: the others take them while their requests are open.
+    if priority_updates && kind == RpcKind::ServerStreaming {
+        info.priority_changes = Some(PriorityChanges::default());
+    }
 
     Ok(PreparedStreamingCall {
         request: RpcRequest::new(method)
@@ -1199,6 +1274,7 @@ where
         info,
         request_check: _,
     } = prepared;
+    let priority = info.priority_changes.clone();
     let response =
         streaming_call_with_deadline(transport, request, request_body, info, deadline).await?;
     let response = match call_end {
@@ -1210,7 +1286,7 @@ where
         None => response,
     };
 
-    Ok(ResponseStream::new(
+    let mut response = ResponseStream::new(
         codec,
         response,
         max_response_body_size,
@@ -1218,7 +1294,9 @@ where
         max_response_stream_body_size,
         stream_idle_timeout,
         deadline,
-    ))
+    );
+    response.priority = priority;
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1321,6 +1399,8 @@ pub struct ResponseStream<T, C = Prost> {
     /// The failure that ended the call before its headers were known, which [`Self::headers`]
     /// keeps reporting.
     failure: Option<EarlyFailure>,
+    /// Changes the call's priority; see [`Self::set_priority`].
+    priority: Option<PriorityChanges>,
 }
 
 /// A failure before the response headers were known.
@@ -1371,6 +1451,7 @@ where
             headers: None,
             ahead: None,
             failure: None,
+            priority: None,
         }
     }
 
@@ -1384,6 +1465,30 @@ where
     #[must_use]
     pub fn terminal_metadata(&self) -> Option<&Metadata> {
         self.terminal_status().map(Status::metadata)
+    }
+
+    /// Changes the call's priority while it runs, replacing the one it started with (see
+    /// [`CallOptions::with_priority`]), with the same meaning: the client schedules the call's
+    /// request stream by it, and the server its response stream. The latest change wins, the
+    /// client's or the handler's (see
+    /// [`RequestContext::set_priority`](crate::server::RequestContext::set_priority)).
+    ///
+    /// It never waits. The call's writer sends the change to the server on the call's stream, in
+    /// order with the request messages, and the call's stream and the request message streams
+    /// opened after it take it then. Changes that come faster than a blocked stream takes them
+    /// are sent as the latest one. A change is advisory: a server may ignore it, and it does
+    /// nothing once the call's request side or the call has ended, or over a transport that does
+    /// not send priority updates; only native QUIC and `QMux` do.
+    ///
+    /// A server-streaming call sends changes only if it was made with
+    /// [`CallOptions::with_priority_updates`], which holds its request stream open after its
+    /// message until its response ends; without it the call finishes its request stream with its
+    /// message, and this does nothing. A bidirectional call made with [`Call::send_all`] sends
+    /// them until its requests end.
+    pub fn set_priority(&self, priority: Priority) {
+        if let Some(changes) = &self.priority {
+            changes.set(priority);
+        }
     }
 
     /// Waits for the server's response headers.

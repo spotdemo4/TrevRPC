@@ -59,6 +59,19 @@ type ServerStreamingCall[Res ProtoMessage] interface {
 	// many bytes it took on the wire; see MessageTiming. The timing is zero
 	// unless the call was started with WithMessageTiming.
 	RecvTimed() (Res, MessageTiming, error)
+	// SetPriority changes the call's priority while it runs, with the
+	// meaning of WithPriority: the client schedules what it still sends of
+	// the call by it at once, and tells the server with a PRIORITY_UPDATE,
+	// which reprioritizes what the server has not sent yet of the responses.
+	// The latest change wins, the server's handler's included: a later
+	// SetResponsePriority replaces it. Changes that come in while the request
+	// stream is busy go out as one, the latest. It never blocks on the
+	// network. Priority is advisory, and a server may ignore the change.
+	//
+	// It needs WithPriorityUpdates, which holds the call's request side open
+	// for the changes until the response ends; without it, and once the
+	// call ended, SetPriority does nothing.
+	SetPriority(urgency uint8, incremental bool)
 }
 
 // ClientStreamingCall sends request messages and receives the final response.
@@ -103,6 +116,11 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// all. If the call failed or was closed before its first frame, Headers
 	// returns that failure, again on every call.
 	Headers() (Metadata, error)
+	// SetPriority changes the call's priority while it runs, as
+	// ServerStreamingCall.SetPriority does, until the request side is closed:
+	// the change goes to the server on the request stream, after the messages
+	// sent before it. It does nothing once the request side was closed.
+	SetPriority(urgency uint8, incremental bool)
 }
 
 // BidirectionalStreamingCall sends request messages and receives response messages.
@@ -155,6 +173,11 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// frame, Headers returns that failure, again on every call, and Recv
 	// returns it too.
 	Headers() (Metadata, error)
+	// SetPriority changes the call's priority while it runs, as
+	// ServerStreamingCall.SetPriority does, until the request side is closed:
+	// the change goes to the server on the request stream, after the messages
+	// sent before it. It does nothing once the request side was closed.
+	SetPriority(urgency uint8, incremental bool)
 }
 
 // callConfig holds the resolved options of one RPC call.
@@ -175,6 +198,9 @@ type callConfig struct {
 	// timeMessages records how the call's response messages arrive; see
 	// WithMessageTiming.
 	timeMessages bool
+	// priorityUpdates lets a server-streaming call change its priority while
+	// it runs; see WithPriorityUpdates.
+	priorityUpdates bool
 }
 
 // CallOption customizes a single RPC call.
@@ -209,6 +235,21 @@ func WithPriority(urgency uint8, incremental bool) CallOption {
 	priority := newCallPriority(urgency, incremental)
 	return func(config *callConfig) {
 		config.priority = &priority
+	}
+}
+
+// WithPriorityUpdates lets a server-streaming call change its priority while
+// it runs, with ServerStreamingCall.SetPriority. The call holds its request
+// side open for the changes until the response ends, instead of finishing it
+// with the request message, which costs an open stream and, on the server, a
+// reader for the rest of the request. Servers of TrevRPC 1.14 and earlier
+// wait for the end of the request before they run the call, so a call with
+// this option stalls there until their request timeout. Client-streaming and
+// bidirectional calls can change their priority without it, until they close
+// their requests, and unary calls cannot.
+func WithPriorityUpdates() CallOption {
+	return func(config *callConfig) {
+		config.priorityUpdates = true
 	}
 }
 
@@ -407,6 +448,7 @@ func (c *clientStreamingCall[Req, Res]) Send(request Req) error {
 }
 
 func (c *clientStreamingCall[Req, Res]) CloseAndRecv() (Res, error) {
+	c.responses.closePriorityUpdates()
 	var zero Res
 	if err := c.requests.Close(); err != nil {
 		return zero, err
@@ -420,8 +462,13 @@ func (c *clientStreamingCall[Req, Res]) SupersedeRequests() {
 }
 
 func (c *clientStreamingCall[Req, Res]) Close() error {
+	c.responses.closePriorityUpdates()
 	c.cancel()
 	return errors.Join(c.requests.Close(), closeMessageStream(c.responses))
+}
+
+func (c *clientStreamingCall[Req, Res]) SetPriority(urgency uint8, incremental bool) {
+	c.responses.SetPriority(urgency, incremental)
 }
 
 func (c *clientStreamingCall[Req, Res]) Headers() (Metadata, error) {
@@ -450,15 +497,21 @@ func (c *bidirectionalStreamingCall[Req, Res]) SupersedeRequests() {
 }
 
 func (c *bidirectionalStreamingCall[Req, Res]) CloseSend() error {
+	c.responses.closePriorityUpdates()
 	return c.requests.Close()
 }
 
 func (c *bidirectionalStreamingCall[Req, Res]) Close() error {
+	c.responses.closePriorityUpdates()
 	return errors.Join(c.requests.Close(), closeMessageStream(c.responses))
 }
 
 func (c *bidirectionalStreamingCall[Req, Res]) TerminalStatus() (*Status, bool) {
 	return c.responses.TerminalStatus()
+}
+
+func (c *bidirectionalStreamingCall[Req, Res]) SetPriority(urgency uint8, incremental bool) {
+	c.responses.SetPriority(urgency, incremental)
 }
 
 func (c *bidirectionalStreamingCall[Req, Res]) Headers() (Metadata, error) {
@@ -521,7 +574,8 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 		plainCompression:  config.plainCompression,
 		Priority:          priority,
 		// Only the calls whose responses stream have RecvTimed.
-		timeMessages: config.timeMessages && (kind == RPCKindServerStreaming || kind == RPCKindBidirectionalStreaming),
+		timeMessages:    config.timeMessages && (kind == RPCKindServerStreaming || kind == RPCKindBidirectionalStreaming),
+		priorityUpdates: config.priorityUpdates && kind == RPCKindServerStreaming,
 	}, nil
 }
 
@@ -691,6 +745,22 @@ func newResponseMessageStream[T ProtoMessage](ctx context.Context, inner frameSt
 
 // supersedeRequests abandons the call's unfinished request message streams, if
 // the transport has any.
+// SetPriority implements ServerStreamingCall.
+func (s *responseMessageStream[T]) SetPriority(urgency uint8, incremental bool) {
+	if updater, ok := s.inner.(priorityUpdater); ok {
+		updater.updatePriority(newCallPriority(urgency, incremental))
+	}
+}
+
+// closePriorityUpdates ends the priority changes of a call whose requests
+// end: later ones do nothing, and one made before still goes out, ahead of
+// the end of the requests.
+func (s *responseMessageStream[T]) closePriorityUpdates() {
+	if updater, ok := s.inner.(priorityUpdater); ok {
+		updater.closePriorityUpdates()
+	}
+}
+
 func (s *responseMessageStream[T]) supersedeRequests() {
 	if superseder, ok := s.inner.(requestSuperseder); ok {
 		superseder.supersedeRequests()

@@ -18,6 +18,7 @@ use crate::framing::{
 };
 use crate::message_flow::{Accepted, StreamSender};
 use crate::message_timing::ReadTimes;
+use crate::priority::RequestPriority;
 use crate::response_state::require_end;
 use crate::{
     BoxStream, Error, MessageTiming, Priority, Result, RpcAnswer, RpcHeaders, RpcRequest,
@@ -37,6 +38,13 @@ pub trait FrameWrite {
         &mut self,
         chunks: &mut [Bytes],
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Gives the stream the transport priority `priority`, as a
+    /// [`PriorityOrder`](crate::priority::PriorityOrder) maps call priorities, for the data not
+    /// written yet. A stream without priorities ignores it.
+    fn set_stream_priority(&mut self, priority: i32) {
+        let _ = priority;
+    }
 }
 
 pub trait FrameRead: Send + Sized {
@@ -228,6 +236,11 @@ impl FrameChunks {
         framing::put_stream_count_frame(&mut self.scratch, count)
     }
 
+    /// Adds a `PRIORITY_UPDATE` frame of `priority`.
+    pub fn priority_update(&mut self, priority: Priority) -> Result<()> {
+        framing::put_priority_update_frame(&mut self.scratch, priority)
+    }
+
     /// Adds a message frame, which `encoder` compresses as its direction may.
     pub fn message(&mut self, body: Bytes, encoder: &mut MessageEncoder) -> Result<()> {
         // A message is checked against the frame size limit uncompressed, which limits the
@@ -350,12 +363,34 @@ pub async fn write_request<W: FrameWrite>(
     max_frame_size: usize,
     encoder: &mut MessageEncoder,
 ) -> Result<()> {
+    write_request_updated(send, request, None, messages, max_frame_size, encoder).await
+}
+
+/// The bytes a `PRIORITY_UPDATE` frame takes at most: a two-byte header and an `RpcPriority` of
+/// an urgency and an incremental flag.
+const PRIORITY_UPDATE_ESTIMATE: usize = 8;
+
+/// Writes a REQUEST frame, then a `PRIORITY_UPDATE` of `update` if there is one, then `messages`,
+/// with one write, the messages encoded by `encoder`.
+async fn write_request_updated<W: FrameWrite>(
+    send: &mut W,
+    request: &RpcRequest,
+    update: Option<Priority>,
+    messages: Vec<Bytes>,
+    max_frame_size: usize,
+    encoder: &mut MessageEncoder,
+) -> Result<()> {
     let scratch = messages.iter().fold(
-        MAX_FRAME_HEADER_LEN.saturating_add(request.encoded_len()),
+        MAX_FRAME_HEADER_LEN
+            .saturating_add(request.encoded_len())
+            .saturating_add(PRIORITY_UPDATE_ESTIMATE),
         |total, message| total.saturating_add(FrameChunks::scratch_len(message.len())),
     );
     let mut chunks = FrameChunks::with_capacity(max_frame_size, scratch);
     chunks.protobuf(frame_type::REQUEST, request)?;
+    if let Some(priority) = update {
+        chunks.priority_update(priority)?;
+    }
     for message in messages {
         chunks.message(message, encoder)?;
     }
@@ -410,22 +445,87 @@ fn take_ready_messages(
     Ok(false)
 }
 
+/// Takes the latest priority change of a call that `priority` has not sent yet, and applies it to
+/// the call's stream `send` and to the request message streams of `flow` opened from now on. The
+/// caller sends the returned priority as a `PRIORITY_UPDATE` frame, right away.
+pub(crate) fn take_priority_change<W: FrameWrite>(
+    send: &mut W,
+    priority: Option<&mut RequestPriority>,
+    flow: Option<&mut RequestFlow>,
+) -> Option<Priority> {
+    let (priority, order) = priority?.take()?;
+    send.set_stream_priority(order);
+    if let Some(streams) = flow.and_then(|flow| flow.streams.as_mut()) {
+        streams.set_priority(Some(order));
+    }
+    Some(priority)
+}
+
+/// Writes a `PRIORITY_UPDATE` frame of `priority`.
+pub(crate) async fn write_priority_update<W: FrameWrite>(
+    send: &mut W,
+    priority: Priority,
+) -> Result<()> {
+    let mut chunks = FrameChunks::with_capacity(usize::MAX, PRIORITY_UPDATE_ESTIMATE);
+    chunks.priority_update(priority)?;
+    chunks.write(send).await
+}
+
+/// What a request writer waits for next.
+enum Next {
+    Message(Vec<u8>),
+    /// The call's priority may have changed.
+    PriorityChanged,
+    End,
+}
+
+/// Waits for the next request message, or the end of the request, or a change of the call's
+/// priority, if `priority` sends them.
+async fn next_request(
+    request_body: &mut BoxStream<Vec<u8>>,
+    priority: Option<&RequestPriority>,
+) -> Result<Next> {
+    let changed = async {
+        match priority {
+            Some(priority) => priority.changed().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = changed => Ok(Next::PriorityChanged),
+        next = request_body.next() => match next {
+            Some(Ok(body)) => Ok(Next::Message(body)),
+            Some(Err(error)) => Err(error),
+            None => Ok(Next::End),
+        },
+    }
+}
+
 /// Writes a call's request half: the REQUEST frame, then every request message.
 ///
 /// The REQUEST frame and the messages that are already available (the one message of a unary or
 /// server-streaming call) share the first write. Messages are encoded by `encoder`.
+///
+/// With `priority`, the call's priority changes go out as `PRIORITY_UPDATE` frames in order with
+/// the messages until the request ends: one made before the REQUEST right after it, in the first
+/// write, and later ones between message writes and after the last. Changes made while a write
+/// is blocked are sent after it, the latest only.
 pub async fn write_request_stream<W: FrameWrite>(
     send: &mut W,
     request: &RpcRequest,
     request_body: &mut BoxStream<Vec<u8>>,
     max_frame_size: usize,
     encoder: &mut MessageEncoder,
+    mut priority: Option<&mut RequestPriority>,
 ) -> Result<()> {
     let mut batch = Vec::with_capacity(MESSAGE_FRAME_BATCH);
     let mut done = take_ready_messages(request_body, &mut batch)?;
-    write_request(
+    let update = take_priority_change(send, priority.as_deref_mut(), None);
+    write_request_updated(
         send,
         request,
+        update,
         std::mem::take(&mut batch),
         max_frame_size,
         encoder,
@@ -433,12 +533,22 @@ pub async fn write_request_stream<W: FrameWrite>(
     .await?;
 
     while !done {
-        let Some(body) = request_body.next().await.transpose()? else {
-            return Ok(());
-        };
-        batch.push(Bytes::from(body));
+        match next_request(request_body, priority.as_deref()).await? {
+            Next::Message(body) => batch.push(Bytes::from(body)),
+            Next::PriorityChanged => {
+                if let Some(update) = take_priority_change(send, priority.as_deref_mut(), None) {
+                    write_priority_update(send, update).await?;
+                }
+                continue;
+            }
+            Next::End => break,
+        }
         done = take_ready_messages(request_body, &mut batch)?;
         write_message_frames(send, &mut batch, max_frame_size, encoder).await?;
+    }
+    // A change made while the writer took the last messages goes out after them.
+    if let Some(update) = take_priority_change(send, priority, None) {
+        write_priority_update(send, update).await?;
     }
     Ok(())
 }
@@ -463,7 +573,11 @@ pub struct RequestFlow {
 /// datagram was sent, a `DATAGRAM_COUNT` ends the request stream's frames, and if any message
 /// stream was finished and not abandoned, a `STREAM_COUNT` follows it; the caller finishes the
 /// stream after them, and a call that fails sends neither. No message stream is opened after the
-/// counts.
+/// counts. Returns whether it wrote counts, after which no frame may follow.
+///
+/// With `priority`, the call's priority changes go out as with [`write_request_stream`], the last
+/// in the write of the counts, ahead of them, and the request message streams opened after one
+/// take its priority.
 pub async fn write_request_stream_flow<W: FrameWrite>(
     send: &mut W,
     request: &RpcRequest,
@@ -471,8 +585,10 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
     max_frame_size: usize,
     flow: &mut RequestFlow,
     encoder: &mut MessageEncoder,
-) -> Result<()> {
-    write_request(send, request, Vec::new(), max_frame_size, encoder).await?;
+    mut priority: Option<&mut RequestPriority>,
+) -> Result<bool> {
+    let update = take_priority_change(send, priority.as_deref_mut(), Some(&mut *flow));
+    write_request_updated(send, request, update, Vec::new(), max_frame_size, encoder).await?;
 
     let mut batch = Vec::with_capacity(MESSAGE_FRAME_BATCH);
     let mut not_datagrams = Vec::new();
@@ -481,10 +597,18 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
     let mut never = std::pin::pin!(std::future::pending::<()>());
     let mut done = false;
     while !done {
-        let Some(body) = request_body.next().await.transpose()? else {
-            break;
-        };
-        batch.push(Bytes::from(body));
+        match next_request(request_body, priority.as_deref()).await? {
+            Next::Message(body) => batch.push(Bytes::from(body)),
+            Next::PriorityChanged => {
+                if let Some(update) =
+                    take_priority_change(send, priority.as_deref_mut(), Some(&mut *flow))
+                {
+                    write_priority_update(send, update).await?;
+                }
+                continue;
+            }
+            Next::End => break,
+        }
         done = take_ready_messages(request_body, &mut batch)?;
         match &flow.datagrams {
             Some(datagrams) => {
@@ -512,8 +636,18 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
         Some(streams) => streams.seal(never.as_mut()).await,
         None => 0,
     };
-    if datagrams_sent > 0 || streams_finished > 0 {
-        let mut chunks = FrameChunks::with_capacity(max_frame_size, MAX_FRAME_HEADER_LEN * 2);
+    // A change made while the writer took the last messages or sealed the streams goes out
+    // ahead of the counts, after which no frame may follow.
+    let update = take_priority_change(send, priority, Some(&mut *flow));
+    let counted = datagrams_sent > 0 || streams_finished > 0;
+    if counted || update.is_some() {
+        let mut chunks = FrameChunks::with_capacity(
+            max_frame_size,
+            MAX_FRAME_HEADER_LEN * 2 + PRIORITY_UPDATE_ESTIMATE,
+        );
+        if let Some(update) = update {
+            chunks.priority_update(update)?;
+        }
         if datagrams_sent > 0 {
             chunks.datagram_count(datagrams_sent)?;
         }
@@ -522,7 +656,7 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
         }
         chunks.write(send).await?;
     }
-    Ok(())
+    Ok(counted)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1205,6 +1339,10 @@ impl FrameWrite for crate::quic::QuicSendStream {
             .await
             .map_err(Error::transport)
     }
+
+    fn set_stream_priority(&mut self, priority: i32) {
+        crate::mux::MuxSendStream::set_priority(self, priority);
+    }
 }
 
 impl ChunkSource for quinn::RecvStream {
@@ -1455,6 +1593,7 @@ mod tests {
             &mut body,
             DEFAULT_MAX_FRAME_SIZE,
             &mut MessageEncoder::default(),
+            None,
         )
         .await
         .expect("request should write");
@@ -2439,6 +2578,7 @@ mod tests {
             DEFAULT_MAX_FRAME_SIZE,
             &mut request_flow,
             &mut MessageEncoder::default(),
+            None,
         )
         .await
         .expect("the request should write");
@@ -2547,6 +2687,7 @@ mod tests {
             DEFAULT_MAX_FRAME_SIZE,
             &mut flow,
             &mut MessageEncoder::default(),
+            None,
         )
         .await
         .expect("the request should write");
@@ -2600,6 +2741,277 @@ mod tests {
                 frame_type::MESSAGE
             ]
         );
+    }
+
+    /// What a [`Recorder`] saw, in order.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Written {
+        Bytes(Vec<u8>),
+        StreamPriority(i32),
+    }
+
+    /// A request stream that records its writes and the stream priorities it was given, and
+    /// reports each write on `wrote`.
+    struct Recorder {
+        seen: Vec<Written>,
+        wrote: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl super::FrameWrite for Recorder {
+        async fn write_frame_chunks(&mut self, chunks: &mut [Bytes]) -> crate::Result<()> {
+            self.seen.push(Written::Bytes(
+                chunks.iter().flat_map(|chunk| chunk.to_vec()).collect(),
+            ));
+            let _ = self.wrote.send(());
+            Ok(())
+        }
+
+        fn set_stream_priority(&mut self, priority: i32) {
+            self.seen.push(Written::StreamPriority(priority));
+        }
+    }
+
+    fn priority_update(priority: crate::Priority) -> Vec<u8> {
+        let mut frame = Vec::new();
+        framing::put_priority_update_frame(&mut frame, priority).expect("an update encodes");
+        frame
+    }
+
+    /// The priority changes of a streaming call go out in order with its messages: one made
+    /// before the REQUEST right after it, in the first write, and later ones between the writes
+    /// of messages, the latest only when several came while the writer was busy. The call's stream
+    /// takes each one's transport priority as it is sent.
+    #[tokio::test]
+    async fn priority_changes_go_out_in_order_with_the_requests() {
+        use crate::Priority;
+        use crate::priority::{PriorityChanges, PriorityOrder, RequestPriority};
+        use std::sync::Arc;
+
+        let changes = PriorityChanges::default();
+        let (messages, received) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let mut body: crate::BoxStream<Vec<u8>> = Box::pin(futures_util::stream::unfold(
+            received,
+            |mut received| async move { received.recv().await.map(|message| (Ok(message), received)) },
+        ));
+        let (wrote, mut written) = tokio::sync::mpsc::unbounded_channel();
+        let request = RpcRequest::new("/svc/m").with_kind(crate::RpcKind::BidirectionalStreaming);
+
+        changes.set(Priority::new(6, true));
+        messages.send(b"a".to_vec()).unwrap();
+        let mut priority = RequestPriority::new(changes.clone(), Arc::default());
+        let writer_request = request.clone();
+        let writer = tokio::spawn(async move {
+            let mut recorder = Recorder {
+                seen: Vec::new(),
+                wrote,
+            };
+            super::write_request_stream(
+                &mut recorder,
+                &writer_request,
+                &mut body,
+                DEFAULT_MAX_FRAME_SIZE,
+                &mut MessageEncoder::default(),
+                Some(&mut priority),
+            )
+            .await
+            .map(|()| recorder.seen)
+        });
+        written.recv().await.expect("the first write");
+        // The writer cannot run between these: it sends the latest only.
+        changes.set(Priority::new(2, true));
+        changes.set(Priority::new(1, true));
+        written.recv().await.expect("the update");
+        messages.send(b"b".to_vec()).unwrap();
+        written.recv().await.expect("the second message");
+        drop(messages);
+        let seen = writer.await.unwrap().expect("the request should write");
+
+        let order = PriorityOrder::default();
+        let first = [
+            encode_protobuf_frame(frame_type::REQUEST, &request, DEFAULT_MAX_FRAME_SIZE).unwrap(),
+            priority_update(Priority::new(6, true)),
+            encode_message_frame(b"a", DEFAULT_MAX_FRAME_SIZE).unwrap(),
+        ]
+        .concat();
+        assert_eq!(
+            seen,
+            [
+                Written::StreamPriority(order.order(Priority::new(6, true))),
+                Written::Bytes(first),
+                Written::StreamPriority(order.order(Priority::new(1, true))),
+                Written::Bytes(priority_update(Priority::new(1, true))),
+                Written::Bytes(encode_message_frame(b"b", DEFAULT_MAX_FRAME_SIZE).unwrap()),
+            ]
+        );
+    }
+
+    /// A call without priority changes writes just what it did before: the REQUEST and its
+    /// messages.
+    #[tokio::test]
+    async fn a_request_without_priority_changes_has_no_updates() {
+        let request = RpcRequest::new("/svc/m");
+        let mut sink = Sink::default();
+        let mut body = crate::stream::from_iter([b"hi".to_vec(), b"ho".to_vec()]);
+        super::write_request_stream(
+            &mut sink,
+            &request,
+            &mut body,
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut MessageEncoder::default(),
+            Some(&mut crate::priority::RequestPriority::new(
+                crate::priority::PriorityChanges::default(),
+                std::sync::Arc::default(),
+            )),
+        )
+        .await
+        .expect("request should write");
+        let mut expected =
+            encode_protobuf_frame(frame_type::REQUEST, &request, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        expected.extend(encode_message_frame(b"hi", DEFAULT_MAX_FRAME_SIZE).unwrap());
+        expected.extend(encode_message_frame(b"ho", DEFAULT_MAX_FRAME_SIZE).unwrap());
+        assert_eq!(sink.0.concat(), expected);
+    }
+
+    /// A request body of `messages` whose first message is not ready at once, so that the writer
+    /// waits for it, and whose last one sets `change` on `changes` as the writer takes it. The
+    /// writer takes that message and the end of the body in one go, after the wait.
+    fn body_changing_at_its_end(
+        messages: Vec<Vec<u8>>,
+        changes: crate::priority::PriorityChanges,
+        change: crate::Priority,
+    ) -> crate::BoxStream<Vec<u8>> {
+        let mut waited = false;
+        let mut messages = messages.into_iter().peekable();
+        Box::pin(futures_util::stream::poll_fn(move |context| {
+            if !waited {
+                waited = true;
+                context.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            let message = messages.next();
+            if message.is_some() && messages.peek().is_none() {
+                changes.set(change);
+            }
+            std::task::Poll::Ready(message.map(Ok))
+        }))
+    }
+
+    /// A change made as the writer takes the last request message, with the end of the requests,
+    /// still goes out, after the messages.
+    #[tokio::test]
+    async fn a_change_made_as_the_requests_end_goes_out() {
+        use crate::Priority;
+        use crate::priority::{PriorityChanges, PriorityOrder, RequestPriority};
+
+        let changes = PriorityChanges::default();
+        let change = Priority::new(2, false);
+        let mut body =
+            body_changing_at_its_end(vec![b"a".to_vec(), b"b".to_vec()], changes.clone(), change);
+        let request = RpcRequest::new("/svc/m").with_kind(crate::RpcKind::BidirectionalStreaming);
+        let (wrote, _written) = tokio::sync::mpsc::unbounded_channel();
+        let mut recorder = Recorder {
+            seen: Vec::new(),
+            wrote,
+        };
+        super::write_request_stream(
+            &mut recorder,
+            &request,
+            &mut body,
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut MessageEncoder::default(),
+            Some(&mut RequestPriority::new(
+                changes,
+                std::sync::Arc::default(),
+            )),
+        )
+        .await
+        .expect("the request should write");
+
+        let messages = [
+            encode_message_frame(b"a", DEFAULT_MAX_FRAME_SIZE).unwrap(),
+            encode_message_frame(b"b", DEFAULT_MAX_FRAME_SIZE).unwrap(),
+        ]
+        .concat();
+        assert_eq!(
+            recorder.seen,
+            [
+                Written::Bytes(
+                    encode_protobuf_frame(frame_type::REQUEST, &request, DEFAULT_MAX_FRAME_SIZE)
+                        .unwrap()
+                ),
+                Written::Bytes(messages),
+                Written::StreamPriority(PriorityOrder::default().order(change)),
+                Written::Bytes(priority_update(change)),
+            ]
+        );
+    }
+
+    /// A change made as the writer of a call with a flow takes the last request message still
+    /// goes out, ahead of the counts that end the frames of the call's stream.
+    #[tokio::test]
+    async fn a_change_made_as_flow_requests_end_goes_out_before_the_counts() {
+        use crate::datagram::Demux;
+        use crate::priority::{PriorityChanges, RequestPriority};
+        use crate::test_io::Datagrams;
+        use crate::{MethodDelivery, Priority};
+
+        let transport = Datagrams::new(7, 4);
+        let demux = Demux::client(transport.clone(), None, DEFAULT_MAX_FRAME_SIZE);
+        let flow = demux
+            .open_client_flow(
+                crate::RpcKind::ClientStreaming,
+                MethodDelivery::UNRELIABLE_REQUESTS,
+                Accept::None,
+            )
+            .expect("the call gets a flow");
+        let mut request_flow = RequestFlow {
+            datagrams: Some(flow.requests.expect("requests are unreliable")),
+            streams: None,
+            accepted: crate::message_flow::Accepted::default(),
+        };
+        let changes = PriorityChanges::default();
+        let change = Priority::new(2, false);
+        let mut body = body_changing_at_its_end(vec![vec![7_u8; 4]; 2], changes.clone(), change);
+        let mut sink = Sink::default();
+        let counted = write_request_stream_flow(
+            &mut sink,
+            &RpcRequest::new("/s/m"),
+            &mut body,
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut request_flow,
+            &mut MessageEncoder::default(),
+            Some(&mut RequestPriority::new(
+                changes,
+                std::sync::Arc::default(),
+            )),
+        )
+        .await
+        .expect("the request should write");
+        assert!(counted, "the datagrams are counted");
+        assert_eq!(transport.sent().len(), 2, "both messages are datagrams");
+
+        let mut recv = Script::new(sink.0.concat());
+        let mut frames = Vec::new();
+        while let Some(header) =
+            next_known_header(&mut recv, DEFAULT_MAX_FRAME_SIZE, &mut |_| Ok(()))
+                .await
+                .expect("the wire should parse")
+        {
+            super::read_payload(&mut recv, header.payload_len)
+                .await
+                .unwrap();
+            frames.push(header.frame_type);
+        }
+        assert_eq!(
+            frames,
+            [
+                frame_type::REQUEST,
+                frame_type::PRIORITY_UPDATE,
+                frame_type::DATAGRAM_COUNT
+            ]
+        );
+        drop(flow.guard);
     }
 }
 

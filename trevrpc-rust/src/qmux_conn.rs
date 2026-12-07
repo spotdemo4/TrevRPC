@@ -225,6 +225,10 @@ impl FrameWrite for QmuxSendStream {
         }
         Ok(())
     }
+
+    fn set_stream_priority(&mut self, priority: i32) {
+        MuxSendStream::set_priority(self, priority);
+    }
 }
 
 /// The receiving half of a stream of a [`QmuxConnection`], read as frames.

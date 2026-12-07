@@ -8,7 +8,7 @@
 -export([unary/4, server_stream/4, client_stream/3, bidi/3]).
 -export([send/2, close_send/1, recv/1, recv_within/2, close_and_recv/1, headers/1, cancel/1]).
 -export([recv_timed/1, recv_timed_within/2]).
--export([supersede/1, handler_supersede/1]).
+-export([supersede/1, handler_supersede/1, client_set_priority/2]).
 -export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
@@ -48,6 +48,7 @@
     option(non_neg_integer()),
     option(non_neg_integer()),
     option(priority()),
+    boolean(),
     boolean()
 }.
 -type channel_config() ::
@@ -278,17 +279,26 @@ cancel(Call) ->
     ok = trevrpc_client:cancel(Call),
     nil.
 
+-spec client_set_priority(trevrpc_client:call(), priority()) -> result(nil).
+client_set_priority(Call, Priority) ->
+    usable(fun() ->
+        ok = trevrpc_client:set_priority(Call, priority(Priority)),
+        {ok, nil}
+    end).
+
 %% A client call's options: the method's schema, with a codec that encodes
 %% requests and decodes responses, and the caller's.
 call_options(
-    Method, {options, Timeout, Metadata, MaxMessages, MaxBody, Idle, Priority, MessageTiming}
+    Method,
+    {options, Timeout, Metadata, MaxMessages, MaxBody, Idle, Priority, MessageTiming, Updates}
 ) ->
     {method, _Path, Request, Response, _, _, _, _, _, _, _} = Method,
     options(
         (schema(Method))#{
             metadata => Metadata,
             codec => codec(Request, Response),
-            message_timing => MessageTiming
+            message_timing => MessageTiming,
+            priority_updates => Updates
         },
         [
             {timeout, Timeout},

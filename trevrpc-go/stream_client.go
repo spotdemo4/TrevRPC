@@ -48,6 +48,11 @@ type streamClient struct {
 	// their requests optimistically: from a refusal until a call's HEADERS
 	// answer stream compression again.
 	pessimistic atomic.Bool
+	// priorityUpdates says calls send PRIORITY_UPDATE frames, as they do
+	// where the server schedules the response stream itself; server-streaming
+	// calls then hold their request FIN back until the response ends. Clients
+	// of the ordinary HTTP mapping clear it.
+	priorityUpdates bool
 }
 
 // prioritizedStream is a clientStream whose transport schedules streams by
@@ -66,22 +71,38 @@ func (c *streamClient) openStream(ctx context.Context, request *wireRequest) (cl
 		return nil, err
 	}
 	if priority, ok := request.priority(); ok {
-		if prioritized, ok := stream.(prioritizedStream); ok {
-			prioritized.setPriority(priority)
-		}
+		prioritizeClientStream(stream, priority)
 	}
 	return stream, nil
+}
+
+// prioritizeClientStream gives stream priority, where its transport has
+// stream priorities.
+func prioritizeClientStream(stream clientStream, priority callPriority) {
+	if prioritized, ok := stream.(prioritizedStream); ok {
+		prioritized.setPriority(priority)
+	}
+}
+
+// writeFrame returns a function that writes a frame on stream.
+func writeFrame(stream io.Writer) func([]byte) error {
+	return func(frame []byte) error {
+		_, err := stream.Write(frame)
+		return err
+	}
 }
 
 func newStreamClient(opener streamOpener, maxFrameSize int) *streamClient {
 	if maxFrameSize <= 0 {
 		maxFrameSize = DefaultMaxFrameSize
 	}
-	return &streamClient{opener: opener, maxFrameSize: maxFrameSize}
+	return &streamClient{opener: opener, maxFrameSize: maxFrameSize, priorityUpdates: true}
 }
 
 // call sends the request and its single message in one write, finishes the
-// request side, and returns the response frames.
+// request side, and returns the response frames. A server-streaming call that
+// asked for priority updates (WithPriorityUpdates) holds the request side
+// open instead, and finishes it when the response ends.
 func (c *streamClient) call(
 	ctx context.Context,
 	request *wireRequest,
@@ -156,7 +177,14 @@ func (c *streamClient) call(
 		response.finish(true)
 		return nil, callStatus(ctx, err)
 	}
-	if err := stream.Close(); err != nil {
+	if c.priorityUpdates && request.priorityUpdates {
+		response.updates = newPriorityUpdates(writeFrame(stream), func(priority callPriority) {
+			prioritizeClientStream(stream, priority)
+			flow.setPriority(priority)
+		})
+		response.updates.opened()
+		response.heldEnd = true
+	} else if err := stream.Close(); err != nil {
 		response.finish(true)
 		return nil, callStatus(ctx, err)
 	}
@@ -258,6 +286,21 @@ func (c *streamClient) streamingCall(
 		sink = upload
 		stopCancel = func(ctx context.Context, _ clientStream) func() { return watchContextCancellation(ctx, upload.cancel) }
 	}
+	var updates *priorityUpdates
+	if c.priorityUpdates {
+		write, apply := writeFrame(stream), func(priority callPriority) {
+			prioritizeClientStream(stream, priority)
+			flow.setPriority(priority)
+		}
+		if upload != nil {
+			write, apply = upload.writePriorityUpdate, func(priority callPriority) {
+				upload.setPriority(priority)
+				flow.setPriority(priority)
+			}
+		}
+		updates = newPriorityUpdates(write, apply)
+		sink = &updatingSink{sink: sink, updates: updates}
+	}
 
 	// The upload has a context of its own, so it can be stopped when the
 	// response ends while the response stream stays readable.
@@ -285,6 +328,7 @@ func (c *streamClient) streamingCall(
 		streams:      streams,
 		optimistic:   upload,
 		pessimistic:  &c.pessimistic,
+		updates:      updates,
 	}
 	if aborter, ok := requests.(uploadAborter); ok {
 		response.abortUpload = aborter.abortUpload
@@ -381,6 +425,9 @@ func (w *trackedWriter) writeMessageFrames(header []byte, messages []encodedMess
 	}
 	return err
 }
+
+// endPriorityUpdates implements priorityUpdateEnder.
+func (w *trackedWriter) endPriorityUpdates() { endPriorityUpdates(w.writer) }
 
 // callStatus maps a transport failure observed during a call to a status. A
 // finished call context always wins so cancellations and deadlines are never
@@ -503,6 +550,12 @@ type transportResponseStream struct {
 	// the connection's streamClient.pessimistic.
 	optimistic  *optimisticUpload
 	pessimistic *atomic.Bool
+	// updates sends the call's priority updates, nil where it sends none.
+	// heldEnd says the call is server-streaming and held its request FIN back
+	// for them; endOnce ends that request side once the response ended.
+	updates *priorityUpdates
+	heldEnd bool
+	endOnce sync.Once
 
 	// The fields below are set for calls that stream their request.
 	//
@@ -537,6 +590,35 @@ type transportResponseStream struct {
 }
 
 func (s *transportResponseStream) trevrpcContextCancelsRecv() bool { return true }
+
+// updatePriority implements priorityUpdater.
+func (s *transportResponseStream) updatePriority(priority callPriority) {
+	if s.updates != nil {
+		s.updates.set(priority)
+	}
+}
+
+// closePriorityUpdates implements priorityUpdater.
+func (s *transportResponseStream) closePriorityUpdates() {
+	s.updates.close()
+}
+
+// endHeldRequest ends the request side that a server-streaming call held open
+// for its priority updates, once the response ended: with a FIN after the
+// STATUS, unless an update is being written, and a reset otherwise.
+func (s *transportResponseStream) endHeldRequest(afterStatus bool) {
+	if !s.heldEnd {
+		return
+	}
+	s.endOnce.Do(func() {
+		if !afterStatus {
+			s.updates.stop()
+			s.stream.cancelWrite()
+			return
+		}
+		s.updates.finishHeld(s.stream.Close, s.stream.cancelWrite)
+	})
+}
 
 // supersedeRequests implements requestSuperseder.
 func (s *transportResponseStream) supersedeRequests() {
@@ -630,6 +712,7 @@ func (s *transportResponseStream) pump() {
 			if item.statusErr == nil {
 				s.endUpload(uploadEndError(item.status))
 			}
+			s.endHeldRequest(true)
 			// The response direction ends once the datagrams and message
 			// streams the STATUS counted arrived: later ones are dropped.
 			s.flow.endReceiveCounts(s.ctx, s.reader.datagramCount(), s.reader.streamCount(), s.pumpStop)
@@ -865,6 +948,7 @@ func (s *transportResponseStream) Recv() (responseFrame, error) {
 		// The call is over: stop uploading and settle the writer. The context
 		// watcher keeps guarding the wait for the end of the stream.
 		s.stopUpload()
+		s.endHeldRequest(true)
 		if status.IsOK() {
 			if err := s.writerError(true); err != nil {
 				return responseFrame{}, err
@@ -881,6 +965,7 @@ func (s *transportResponseStream) Recv() (responseFrame, error) {
 // stopUpload cancels the request side of a streamed request. The response
 // side stays readable.
 func (s *transportResponseStream) stopUpload() {
+	s.updates.stop()
 	if s.cancelUpload != nil {
 		s.cancelUpload()
 		s.currentStream().cancelWrite()
@@ -906,6 +991,7 @@ func (s *transportResponseStream) finish(cancelRead bool) {
 			s.stopCancel()
 		}
 		s.stopUpload()
+		s.endHeldRequest(false)
 		if s.cancel != nil {
 			s.cancel()
 		}
