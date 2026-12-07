@@ -562,6 +562,11 @@ class Connection(Protocol):
         """The bytes of a stream the server has sent, which the client's credit bounds."""
         ...
 
+    def moved(self) -> int:
+        """The stream bytes the server has received and sent on the connection, which grow as
+        long as data moves on any of its streams, for waits that last as long as it does."""
+        ...
+
 
 async def _handle(
     server: TestServer, call: ServerCall, wire: _Wire, queue: asyncio.Queue[str | None]
@@ -1054,6 +1059,10 @@ class _QuicProtocol(QuicConnectionProtocol):
         stream = self._quic._streams.get(stream_id)
         return 0 if stream is None else stream.sender.highest_offset
 
+    def moved(self) -> int:
+        quic = self._quic
+        return quic._local_max_data.used + quic._remote_max_data_used
+
 
 # QMux over TLS
 
@@ -1136,6 +1145,9 @@ class _QMuxServerSession(QMuxSession):
     def sent(self, stream_id: int) -> int:
         state = self._states.get(stream_id)
         return 0 if state is None else state.sent
+
+    def moved(self) -> int:
+        return self._conn_received + self._conn_sent
 
     async def serve(self, stream: Stream) -> None:
         queue: asyncio.Queue[str | None] = asyncio.Queue()

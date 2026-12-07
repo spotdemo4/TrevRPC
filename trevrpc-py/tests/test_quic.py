@@ -357,11 +357,17 @@ class FlowControlTest(QuicTest):
         # The connection window down to one frame, which is what QMux has anyway.
         with mock.patch("trevrpc._quic._CONNECTION_WINDOW", frame):
             channel = self.new_channel(max_frame_size=frame)
+            calls = asyncio.gather(*(channel.unary(UNARY, s(value)) for _ in range(16)))
+            calls.add_done_callback(lambda _: self.server.changed.notify())
             try:
-                replies = await asyncio.wait_for(
-                    asyncio.gather(*(channel.unary(UNARY, s(value)) for _ in range(16))), WAIT
+                # 1.5 MiB moves through both ends in this one process, which a loaded machine can
+                # take well over WAIT to do: wait as long as it moves.
+                await self.server.changed.wait_while_progressing(
+                    calls.done, lambda: sum(c.moved() for c in self.server.connections)
                 )
+                replies = calls.result()
             finally:
+                calls.cancel()
                 await channel.close()
         self.assertEqual([len(r.value) for r in replies], [len(value)] * 16)
 
