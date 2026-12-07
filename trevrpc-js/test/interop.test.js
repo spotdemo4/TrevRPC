@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { errors } from "playwright";
 
+import { EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
 import {
   Browsers,
   LaunchAttempts,
@@ -153,6 +154,26 @@ test("the priority scenario fails when the server reads back another priority", 
         results[0].reason,
         /expected trailing metadata \{"interop-priority":"u=6, i"\}, got \{"interop-priority":"none"\}/,
       );
+    },
+  ));
+
+test("the priority-update scenario fails when the server never sees the update", () =>
+  withWebTransport(
+    // A server-streaming handler that reads the call's priority once, before the update.
+    async (stream) => {
+      await stream.readRequest();
+      for (const index of [0, 1]) {
+        await stream.writeMessage(EchoResponseSchema, { message: "u=6, i", index });
+      }
+      await stream.writeStatus();
+      await stream.finish();
+      await stream.stopSending();
+    },
+    async () => {
+      const results = await runScenarios({ url, scenarios: ["priority-update"] });
+      assert.equal(results.length, 1);
+      assert.equal(results[0].ok, false);
+      assert.match(results[0].reason, /server stream: expected \(u=1, 1\), got \(u=6, i, 1\)/);
     },
   ));
 

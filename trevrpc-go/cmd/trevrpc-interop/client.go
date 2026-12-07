@@ -430,6 +430,72 @@ var scenarios = []scenario{
 	{"validation", runValidation},
 	{"transport", runTransport},
 	{"priority", runPriority},
+	{"priority-update", runPriorityUpdate},
+}
+
+// runPriorityUpdate is the priority-update scenario: a server-streaming call
+// and a bidirectional one change their priority while they run, and the
+// server reads back the priority before and after the change.
+func runPriorityUpdate(ctx context.Context, env *scenarioEnv) error {
+	options := []trevrpc.CallOption{
+		trevrpc.WithPriority(6, true),
+		trevrpc.WithMetadata("interop-priority-update", []byte("u=1")),
+	}
+	stream, err := env.echo.ServerStream(ctx, &interoppb.EchoRequest{},
+		append(options, trevrpc.WithPriorityUpdates())...)
+	if err != nil {
+		return fmt.Errorf("server stream: %w", err)
+	}
+	defer closeQuietly(stream)
+	if err := expectPriority(stream, "u=6, i", 0); err != nil {
+		return fmt.Errorf("server stream: %w", err)
+	}
+	stream.SetPriority(1, false)
+	if err := expectPriority(stream, "u=1", 1); err != nil {
+		return fmt.Errorf("server stream: %w", err)
+	}
+	if err := expectEnd(stream); err != nil {
+		return fmt.Errorf("server stream: %w", err)
+	}
+
+	bidi, err := env.echo.Bidi(ctx, options...)
+	if err != nil {
+		return fmt.Errorf("bidi: %w", err)
+	}
+	defer closeQuietly(bidi)
+	if err := bidi.Send(&interoppb.EchoRequest{Message: "a"}); err != nil {
+		return fmt.Errorf("bidi: send a: %w", err)
+	}
+	if err := expectPriority(bidi, "u=6, i", 0); err != nil {
+		return fmt.Errorf("bidi: %w", err)
+	}
+	bidi.SetPriority(1, false)
+	if err := bidi.Send(&interoppb.EchoRequest{Message: "b"}); err != nil {
+		return fmt.Errorf("bidi: send b: %w", err)
+	}
+	if err := expectPriority(bidi, "u=1", 1); err != nil {
+		return fmt.Errorf("bidi: %w", err)
+	}
+	if err := bidi.CloseSend(); err != nil {
+		return fmt.Errorf("bidi: close send: %w", err)
+	}
+	if err := expectEnd(bidi); err != nil {
+		return fmt.Errorf("bidi: %w", err)
+	}
+	return nil
+}
+
+// expectPriority receives the next response of a priority-update call, which
+// must carry the priority want at position index.
+func expectPriority(stream echoStream, want string, index uint32) error {
+	response, err := stream.Recv()
+	if err != nil {
+		return fmt.Errorf("response %d: %w", index, err)
+	}
+	if err := expectResponse(response, want, index); err != nil {
+		return fmt.Errorf("priority the server read: %w", err)
+	}
+	return nil
 }
 
 // runPriority is the priority scenario: the server reads back the priority

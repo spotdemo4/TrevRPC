@@ -337,6 +337,7 @@ let scenarios: [(String, Scenario)] = [
     ("validation", .run(validation)),
     ("transport", .run(transport)),
     ("priority", .run(priority)),
+    ("priority-update", .skip("this client does not send priority updates yet")),
 ]
 
 let deadline = Duration.seconds(10)

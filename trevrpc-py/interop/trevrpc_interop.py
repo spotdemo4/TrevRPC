@@ -30,7 +30,7 @@ from gen.interop_trevrpc import EchoClient
 from gen.unreliable_trevrpc import DroppableEchoClient, UnreliableEchoClient
 from gen.validated_pb import ValidatedRequest
 from gen.validated_trevrpc import ValidatedEchoClient
-from trevrpc import Code, TrevRpcError
+from trevrpc import Code, ResponseStream, TrevRpcError
 
 # The message types the interop dictionary compresses.
 INTEROP_MESSAGE_TYPES = ("trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.EchoResponse")
@@ -583,6 +583,42 @@ async def priority(clients: Clients) -> None:
         expect([{"interop-priority": want.encode()}], trailers, "trailers")
 
 
+async def expect_priority_response(
+    responses: ResponseStream[EchoResponse], what: str, message: str, index: int
+) -> None:
+    """The next response is `(message, index)`."""
+    response = await responses.recv()
+    if response is None:
+        raise ScenarioError(f"{what}: responses ended before ({message!r}, {index})")
+    expect((message, index), (response.message, response.index), f"{what}: response {index}")
+
+
+async def priority_update(clients: Clients) -> None:
+    """The server reads back each call's latest priority, which a priority update changes: a
+    server-streaming call's with the request FIN held back, and a bidirectional call's in order
+    with its requests."""
+    initial = trevrpc.Priority(urgency=6, incremental=True)
+    updated = trevrpc.Priority(urgency=1)
+    metadata = {"interop-priority-update": "u=1"}
+
+    async with clients.echo.server_stream(
+        EchoRequest(), metadata=metadata, priority=initial, priority_updates=True
+    ) as stream:
+        await expect_priority_response(stream, "server stream", "u=6, i", 0)
+        stream.set_priority(updated)
+        await expect_priority_response(stream, "server stream", "u=1", 1)
+        expect(None, await stream.recv(), "server stream: end of the responses")
+
+    async with clients.echo.bidi(metadata=metadata, priority=initial) as call:
+        await call.send(EchoRequest(message="a"))
+        await expect_priority_response(call, "bidi", "u=6, i", 0)
+        call.set_priority(updated)
+        await call.send(EchoRequest(message="b"))
+        await expect_priority_response(call, "bidi", "u=1", 1)
+        await call.close_send()
+        expect(None, await call.recv(), "bidi: end of the responses")
+
+
 def on_echo(
     scenario: Callable[[EchoClient], Awaitable[None]],
 ) -> Callable[[Clients], Awaitable[None]]:
@@ -615,6 +651,7 @@ SCENARIOS: dict[str, Scenario] = {
     "validation": validation,
     "transport": transport,
     "priority": priority,
+    "priority-update": priority_update,
 }
 
 DEADLINE = 10.0

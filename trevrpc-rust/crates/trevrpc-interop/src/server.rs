@@ -33,6 +33,7 @@ const HEADER_METADATA_KEY: &str = "interop-header";
 const TRAILER_METADATA_KEY: &str = "interop-trailer";
 const TRANSPORT_METADATA_KEY: &str = "interop-transport";
 const PRIORITY_METADATA_KEY: &str = "interop-priority";
+const PRIORITY_UPDATE_METADATA_KEY: &str = "interop-priority-update";
 
 pub(crate) struct EchoService;
 
@@ -73,14 +74,66 @@ fn answer_priority(context: &RequestContext) -> Result<(), Status> {
     if context.metadata().get(PRIORITY_METADATA_KEY).is_none() {
         return Ok(());
     }
-    let answer = context.request_priority().map_or_else(
+    context.set_response_metadata(PRIORITY_METADATA_KEY, client_priority(context))
+}
+
+/// The priority the client gave the call, as the handler reads it now, in the form the priority
+/// scenarios report: `u=<urgency>`, followed by `, i` for an incremental call, or `none` without
+/// one.
+fn client_priority(context: &RequestContext) -> String {
+    context.request_priority().map_or_else(
         || "none".to_owned(),
         |priority| {
             let incremental = if priority.incremental() { ", i" } else { "" };
             format!("u={}{incremental}", priority.urgency())
         },
-    );
-    context.set_response_metadata(PRIORITY_METADATA_KEY, answer)
+    )
+}
+
+/// How long `Echo.ServerStream` waits for the priority that `interop-priority-update` names.
+const PRIORITY_UPDATE_WAIT: Duration = Duration::from_secs(5);
+/// How often `Echo.ServerStream` reads the priority while it waits for that one.
+const PRIORITY_UPDATE_POLL: Duration = Duration::from_millis(2);
+
+/// `Echo.ServerStream` with `interop-priority-update: target`: the call's priority now, at index
+/// 0, then, once the priority reads `target` or after [`PRIORITY_UPDATE_WAIT`], the priority
+/// then, at index 1.
+fn report_priority_update(context: RequestContext, target: String) -> BoxStream<EchoResponse> {
+    let first = EchoResponse {
+        message: client_priority(&context),
+        index: 0,
+    };
+    let second = async move {
+        let reached = async {
+            while client_priority(&context) != target {
+                tokio::time::sleep(PRIORITY_UPDATE_POLL).await;
+            }
+        };
+        let _ = tokio::time::timeout(PRIORITY_UPDATE_WAIT, reached).await;
+        Ok(EchoResponse {
+            message: client_priority(&context),
+            index: 1,
+        })
+    };
+    Box::pin(futures_util::stream::once(ready(Ok(first))).chain(futures_util::stream::once(second)))
+}
+
+/// `Echo.Bidi` with `interop-priority-update`: answers each request with the call's priority as
+/// the handler reads it when the request arrives, with the request's position as the index.
+fn report_priorities(
+    context: RequestContext,
+    requests: BoxStream<EchoRequest>,
+) -> BoxStream<EchoResponse> {
+    Box::pin(
+        requests
+            .zip(futures_util::stream::iter(0_u32..))
+            .map(move |(request, index)| {
+                request.map(|_| EchoResponse {
+                    message: client_priority(&context),
+                    index,
+                })
+            }),
+    )
 }
 
 /// The delay of the `google.rpc.RetryInfo` that a `ResourceExhausted` failure carries.
@@ -140,6 +193,11 @@ impl Echo for EchoService {
         context: RequestContext,
         request: EchoRequest,
     ) -> Result<BoxStream<EchoResponse>, Status> {
+        if let Some(target) = context.metadata().get(PRIORITY_UPDATE_METADATA_KEY) {
+            let target = String::from_utf8_lossy(target).into_owned();
+            answer_header(&context)?;
+            return Ok(report_priority_update(context, target));
+        }
         let failure = requested_failure(&request);
         let EchoRequest { message, count, .. } = request;
         let responses = (0..count)
@@ -160,6 +218,13 @@ impl Echo for EchoService {
         requests: BoxStream<EchoRequest>,
     ) -> Result<BoxStream<EchoResponse>, Status> {
         answer_header(&context)?;
+        if context
+            .metadata()
+            .get(PRIORITY_UPDATE_METADATA_KEY)
+            .is_some()
+        {
+            return Ok(report_priorities(context, requests));
+        }
         Ok(Box::pin(echo_each(requests)))
     }
 }

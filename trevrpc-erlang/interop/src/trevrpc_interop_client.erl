@@ -59,7 +59,8 @@ scenarios() ->
         {<<"connection-metadata">>, {new_channel, fun connection_metadata/1}},
         {<<"validation">>, fun validation/1},
         {<<"transport">>, fun reported_transport/1},
-        {<<"priority">>, fun reported_priority/1}
+        {<<"priority">>, fun reported_priority/1},
+        {<<"priority-update">>, fun priority_update/1}
     ].
 
 -doc "Runs the client and returns its exit status.".
@@ -816,6 +817,53 @@ reported_priority(Channel) ->
         ok ?= Call(#{urgency => 1}, <<"u=1">>),
         Call(none, <<"none">>)
     end.
+
+%% The server reports a call's priority as its handler reads it, in each
+%% response: a ServerStream call, with priority updates, and a Bidi call
+%% start at urgency 6, incremental, and change to urgency 1, not
+%% incremental, after their first response.
+priority_update(Channel) ->
+    Opts = (opts(#{<<"interop-priority-update">> => <<"u=1">>}))#{
+        priority => #{urgency => 6, incremental => true}
+    },
+    maybe
+        ok ?= labelled("ServerStream", priority_update_stream(Channel, Opts)),
+        labelled("Bidi", priority_update_bidi(Channel, Opts))
+    end.
+
+priority_update_stream(Channel, Opts) ->
+    maybe
+        {ok, Call} ?=
+            ?ECHO:server_stream(Channel, #{message => <<"p">>}, Opts#{priority_updates => true}),
+        ok ?= expect_messages(Call, [{<<"u=6, i">>, 0}]),
+        ok ?= trevrpc_client:set_priority(Call, #{urgency => 1, incremental => false}),
+        ok ?= expect_messages(Call, [{<<"u=1">>, 1}]),
+        {eof, _} ?= trevrpc_client:recv(Call),
+        ok
+    else
+        Error -> describe(Error)
+    end.
+
+priority_update_bidi(Channel, Opts) ->
+    maybe
+        {ok, Call} ?= ?ECHO:bidi(Channel, Opts),
+        ok ?= trevrpc_client:send(Call, #{message => <<"a">>}),
+        ok ?= expect_messages(Call, [{<<"u=6, i">>, 0}]),
+        ok ?= trevrpc_client:set_priority(Call, #{urgency => 1, incremental => false}),
+        ok ?= trevrpc_client:send(Call, #{message => <<"b">>}),
+        ok ?= expect_messages(Call, [{<<"u=1">>, 1}]),
+        ok ?= trevrpc_client:close_send(Call),
+        {eof, _} ?= trevrpc_client:recv(Call),
+        ok
+    else
+        Error -> describe(Error)
+    end.
+
+%% Prefixes a failure's reason with the call it came from.
+labelled(_What, ok) ->
+    ok;
+labelled(What, {error, Reason}) ->
+    {error, iolist_to_binary([What, ": ", Reason])}.
 
 %% `Result` failed with `invalid_argument` and a `buf.validate.Violations`
 %% detail holding one violation of `Rule`, on the field path `Field` (the

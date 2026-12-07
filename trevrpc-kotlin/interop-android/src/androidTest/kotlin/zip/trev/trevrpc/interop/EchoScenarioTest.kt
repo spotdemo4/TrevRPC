@@ -230,6 +230,21 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
                 expectCounter(response.trailers, "interop-priority", expected)
             }
         },
+        // Cronet speaks the ordinary HTTP mapping, where clients send no priority updates: the
+        // client asks the server to wait for the priority it started with, and gets it back in
+        // every response, of the server-streaming call and of the bidirectional one.
+        "priority-update" to { clients ->
+            val expected = "u=6, i"
+            val metadata = Metadata.of("interop-priority-update" to expected.encodeToByteArray())
+            val priority = Priority(6, incremental = true)
+            val streamed = clients.echo.serverStream(request("u")) { copy(metadata = metadata, priority = priority) }.toList()
+            expect(streamed.size == 2) { "expected 2 server-streaming responses, got ${streamed.size}" }
+            streamed.forEachIndexed { index, response -> expectEcho(response, expected, index) }
+            val answered =
+                clients.echo.bidi(listOf(request("a"), request("b")).asFlow()) { copy(metadata = metadata, priority = priority) }.toList()
+            expect(answered.size == 2) { "expected 2 bidirectional responses, got ${answered.size}" }
+            answered.forEachIndexed { index, response -> expectEcho(response, expected, index) }
+        },
         "unary-error" to { (client) ->
             expectStatus(Code.NOT_FOUND, "missing") { client.unary(request("", failCode = 5, failMessage = "missing")) }
         },

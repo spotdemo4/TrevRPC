@@ -34,6 +34,11 @@ implement as skipped.
 -export([main/0, server_scenarios/0, compression/1, start_server/1]).
 
 -define(STREAM_RECEIVED, <<"interop-stream-compressed-received">>).
+-define(PRIORITY_UPDATE, <<"interop-priority-update">>).
+%% How long Echo.ServerStream waits for the priority interop-priority-update
+%% names, and how often it reads the priority meanwhile, in milliseconds.
+-define(PRIORITY_WAIT, 5000).
+-define(PRIORITY_POLL, 2).
 
 -doc "The scenarios this server passes; clients skip the others.".
 -spec server_scenarios() -> [binary()].
@@ -60,7 +65,8 @@ server_scenarios() ->
         <<"connection-metadata">>,
         <<"validation">>,
         <<"transport">>,
-        <<"priority">>
+        <<"priority">>,
+        <<"priority-update">>
     ].
 
 -doc "Runs the command line after `-extra`.".
@@ -281,13 +287,17 @@ transport_trailer(Call) ->
 priority_trailer(Call) ->
     case trevrpc_call:metadata(Call) of
         #{<<"interop-priority">> := _} ->
-            Value = priority_value(trevrpc_call:request_priority(Call)),
             trevrpc_call:set_trailers(
-                Call, (trevrpc_call:trailers(Call))#{<<"interop-priority">> => Value}
+                Call, (trevrpc_call:trailers(Call))#{<<"interop-priority">> => priority(Call)}
             );
         #{} ->
             ok
     end.
+
+%% The call's priority as the handler reads it now, the latest the client
+%% sent, in its REQUEST or in a PRIORITY_UPDATE, in interop-priority's form.
+priority(Call) ->
+    priority_value(trevrpc_call:request_priority(Call)).
 
 priority_value(undefined) ->
     <<"none">>;
@@ -336,8 +346,14 @@ client_stream(Call, Messages, Count) ->
             {error, Status}
     end.
 
-server_stream(#{message := Message, count := Count} = Request, Call) ->
+server_stream(Request, Call) ->
     start(Call),
+    case trevrpc_call:metadata(Call) of
+        #{?PRIORITY_UPDATE := Target} -> priority_stream(Call, Target);
+        #{} -> echo_stream(Request, Call)
+    end.
+
+echo_stream(#{message := Message, count := Count} = Request, Call) ->
     Sent = send_responses(Call, Message, Count),
     case {Sent, failure(Request)} of
         {ok, none} -> ok(Call);
@@ -345,30 +361,68 @@ server_stream(#{message := Message, count := Count} = Request, Call) ->
         {Error, _} -> Error
     end.
 
+%% Echo.ServerStream with interop-priority-update `Target`, ignoring the
+%% request's fields: the call's priority as response 0, then, once the
+%% priority reads `Target` or PRIORITY_WAIT has passed, the priority then as
+%% response 1. Polling stands in for a notification the runtime does not
+%% give a handler.
+priority_stream(Call, Target) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?PRIORITY_WAIT,
+    maybe
+        ok ?= trevrpc_call:send(Call, response(priority(Call), 0)),
+        ok ?= trevrpc_call:send(Call, response(await_priority(Call, Target, Deadline), 1)),
+        ok(Call)
+    end.
+
+await_priority(Call, Target, Deadline) ->
+    case priority(Call) of
+        Target ->
+            Target;
+        Priority ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    Priority;
+                false ->
+                    timer:sleep(?PRIORITY_POLL),
+                    await_priority(Call, Target, Deadline)
+            end
+    end.
+
 %% Echo.Bidi (and CompressedEcho.Bidi): max(count, 1) responses per request,
 %% each `{message, index}` with `index` the number of the request, counting
-%% from 0.
+%% from 0. With interop-priority-update, one response per request instead,
+%% whose message is the call's priority as the handler reads that request:
+%% a PRIORITY_UPDATE before a request is applied before it is read.
 bidi(Call) ->
     start(Call),
-    bidi(Call, 0).
+    Answer =
+        case trevrpc_call:metadata(Call) of
+            #{?PRIORITY_UPDATE := _} -> fun priority_answer/3;
+            #{} -> fun echo_answer/3
+        end,
+    bidi(Call, Answer, 0).
 
-bidi(Call, Index) ->
+bidi(Call, Answer, Index) ->
     case trevrpc_call:recv(Call) of
-        {ok, #{message := Message, count := Count} = Request} ->
-            case failure(Request) of
-                none ->
-                    case send_copies(Call, response(Message, Index), max(Count, 1)) of
-                        ok -> bidi(Call, Index + 1);
-                        Error -> Error
-                    end;
-                Status ->
-                    {error, Status}
+        {ok, Request} ->
+            case Answer(Call, Request, Index) of
+                ok -> bidi(Call, Answer, Index + 1);
+                Error -> Error
             end;
         eof ->
             ok(Call);
         {error, Status} ->
             {error, Status}
     end.
+
+echo_answer(Call, #{message := Message, count := Count} = Request, Index) ->
+    case failure(Request) of
+        none -> send_copies(Call, response(Message, Index), max(Count, 1));
+        Status -> {error, Status}
+    end.
+
+priority_answer(Call, _Request, Index) ->
+    trevrpc_call:send(Call, response(priority(Call), Index)).
 
 %% Sends `Response` `Count` times.
 send_copies(_Call, _Response, 0) ->

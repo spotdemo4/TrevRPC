@@ -22,4 +22,5 @@ export const ScenarioNames = Object.freeze([
   "validation",
   "transport",
   "priority",
+  "priority-update",
 ]);

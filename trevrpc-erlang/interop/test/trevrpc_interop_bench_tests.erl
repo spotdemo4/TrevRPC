@@ -67,25 +67,8 @@ bench_test_() ->
     end}.
 
 setup() ->
-    {ok, _} = application:ensure_all_started(trevrpc),
-    Dir = string:trim(os:cmd("mktemp -d")),
-    San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
-    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert("localhost", [
-        {key, {namedCurve, secp256r1}}, {digest, sha256}, {extensions, [San]}
-    ]),
-    CertFile = filename:join(Dir, "cert.pem"),
-    KeyFile = filename:join(Dir, "key.pem"),
-    ok = file:write_file(CertFile, public_key:pem_encode([{'Certificate', Cert, not_encrypted}])),
-    ok = file:write_file(
-        KeyFile, public_key:pem_encode([public_key:pem_entry_encode('ECPrivateKey', Key)])
-    ),
-    {ok, Server} = trevrpc_interop:start_server(#{"cert" => CertFile, "key" => KeyFile}),
-    {ok, Port} = trevrpc_server:port(Server),
-    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
-    Flags = #{
-        "addr" => "127.0.0.1:" ++ integer_to_list(Port),
-        "tcp-addr" => "127.0.0.1:" ++ integer_to_list(TcpPort),
-        "ca" => CertFile,
+    #{flags := Reach} = Env = trevrpc_interop_test_server:start(),
+    Flags = Reach#{
         "concurrency" => integer_to_list(?CONCURRENCY),
         "messages" => "5",
         "rate" => integer_to_list(?RATE),
@@ -109,11 +92,10 @@ setup() ->
         end,
         ["quic", "tcp"]
     ),
-    #{server => Server, dir => Dir, flags => Flags}.
+    Env#{flags := Flags}.
 
-cleanup(#{server := Server, dir := Dir}) ->
-    ok = trevrpc_server:stop(Server),
-    ok = file:del_dir_r(Dir).
+cleanup(Env) ->
+    trevrpc_interop_test_server:stop(Env).
 
 %% Runs the bench the flags describe and returns its result. As run.py does
 %% (see bench/README.md), a run in which no operation completed inside the

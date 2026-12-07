@@ -23,7 +23,7 @@ import { Code, TrevRpcError, invalidArgument } from "../src/status.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
 import { ServerStreams, parseMethodPath, readerOf } from "./support.js";
-import { encodeStatusFrame } from "./wire-server.js";
+import { RpcPriority, encodeStatusFrame } from "./wire-server.js";
 
 const EchoService = Echo.typeName;
 const UnreliableEchoService = UnreliableEcho.typeName;
@@ -188,11 +188,11 @@ async function serve(stream, request, unary, session, transport) {
     path.service === EchoService &&
     path.method === "Unary"
   ) {
-    const { priority } = request;
-    const answer =
-      priority === undefined ? "none" : `u=${priority.urgency}${priority.incremental ? ", i" : ""}`;
-    trailers["interop-priority"] = new TextEncoder().encode(answer);
+    trailers["interop-priority"] = new TextEncoder().encode(describePriority(request.priority));
   }
+  // The interop-priority-update rule: Echo.ServerStream and Echo.Bidi read back the call's latest
+  // priority.
+  const priorityTarget = request.metadata["interop-priority-update"];
   if (
     marker !== undefined ||
     ((path.service === UnreliableEchoService || path.service === DroppableEchoService) &&
@@ -225,6 +225,17 @@ async function serve(stream, request, unary, session, transport) {
     await validatedUnary(stream, done);
   } else if (path.service === ValidatedEchoService && path.method === "ClientStream") {
     await validatedClientStream(stream, done);
+  } else if (
+    priorityTarget !== undefined &&
+    path.service === EchoService &&
+    (path.method === "ServerStream" || path.method === "Bidi")
+  ) {
+    await (path.method === "ServerStream" ? priorityServerStream : priorityBidi)(
+      stream,
+      request.priority,
+      text.decode(priorityTarget),
+      done,
+    );
   } else {
     switch (path.service === EchoService ? path.method : undefined) {
       case "Unary":
@@ -340,6 +351,74 @@ async function serverStream(stream, request, done) {
     await stream.writeMessage(EchoResponseSchema, { message: request.message, index });
   }
   await done(request.failCode, request.failMessage);
+}
+
+/** A priority as the interop servers read it back: `u=<urgency>`, `, i` if incremental, or `none`. */
+function describePriority(priority) {
+  return priority === undefined
+    ? "none"
+    : `u=${priority.urgency}${priority.incremental ? ", i" : ""}`;
+}
+
+/** How long Echo.ServerStream waits for the priority it was told to wait for. */
+const PriorityUpdateWaitMs = 5000;
+
+/**
+ * Echo.ServerStream with `interop-priority-update`: it answers with the call's priority, waits for
+ * up to PriorityUpdateWaitMs until a PRIORITY_UPDATE makes it read `target`, and answers with the
+ * priority then. It reads the request side, which the client holds open for its updates, in the
+ * background, and ignores the request message.
+ */
+async function priorityServerStream(stream, priority, target, done) {
+  let current = describePriority(priority);
+  let reached;
+  const changed = new Promise((resolve) => {
+    reached = resolve;
+  });
+  const reading = (async () => {
+    for (let frame; (frame = await stream.readFrame()) !== null;) {
+      if (frame.type === FrameType.PriorityUpdate) {
+        current = describePriority(RpcPriority.decode(frame.payload));
+        if (current === target) {
+          reached();
+        }
+      }
+    }
+  })();
+  // The stream ends with the call, which may cancel this read.
+  reading.catch(() => {});
+  await stream.writeMessage(EchoResponseSchema, { message: current, index: 0 });
+  if (current !== target) {
+    let timer;
+    await Promise.race([
+      changed,
+      reading.catch(() => {}),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, PriorityUpdateWaitMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+  await stream.writeMessage(EchoResponseSchema, { message: current, index: 1 });
+  await done();
+}
+
+/**
+ * Echo.Bidi with `interop-priority-update`: it answers each request with the call's priority as it
+ * read the request, which a PRIORITY_UPDATE before it changed, and its position.
+ */
+async function priorityBidi(stream, priority, _target, done) {
+  let current = describePriority(priority);
+  let index = 0;
+  for (let frame; (frame = await stream.readFrame()) !== null;) {
+    if (frame.type === FrameType.PriorityUpdate) {
+      current = describePriority(RpcPriority.decode(frame.payload));
+    } else if (frame.type === FrameType.Message) {
+      await stream.writeMessage(EchoResponseSchema, { message: current, index });
+      index += 1;
+    }
+  }
+  await done();
 }
 
 /** How many echoes Echo.Bidi sends for a request: its count, but at least one. */

@@ -31,7 +31,7 @@ type RefusingEcho = RefusingEchoClient<Channel>;
 type ValidatedEcho = ValidatedEchoClient<Channel>;
 
 /// Every scenario, in the order they run.
-const SCENARIOS: [&str; 22] = [
+const SCENARIOS: [&str; 23] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -54,6 +54,7 @@ const SCENARIOS: [&str; 22] = [
     "validation",
     "transport",
     "priority",
+    "priority-update",
 ];
 
 /// The scenarios `--scenarios` selects.
@@ -117,6 +118,7 @@ pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, Bo
     passed &= report("validation", validation(&validated), selected).await;
     passed &= report("transport", transport(&client, &channel), selected).await;
     passed &= report("priority", priority(&client), selected).await;
+    passed &= report("priority-update", priority_update(&client), selected).await;
 
     channel.close();
     endpoint.wait_idle().await;
@@ -586,6 +588,81 @@ async fn priority(client: &Echo) -> Scenario {
         }
     }
     Ok(())
+}
+
+/// The `priority-update` scenario: the server reads back the priority changes a server-streaming
+/// call, made with priority updates, and a bidirectional call send while they run.
+async fn priority_update(client: &Echo) -> Scenario {
+    let initial = Priority::new(6, true);
+    let changed = Priority::new(1, false);
+    let call_options = || {
+        options()
+            .with_priority(initial)
+            .with_metadata("interop-priority-update", b"u=1".to_vec())
+    };
+
+    let mut responses = client
+        .server_stream(&message("p"))
+        .options(|_| call_options())
+        .priority_updates()
+        .await
+        .map_err(|error| format!("server stream: {}", rpc(error)))?;
+    for (index, expected) in [(0, "u=6, i"), (1, "u=1")] {
+        if index == 1 {
+            responses.set_priority(changed);
+        }
+        let response = responses
+            .next()
+            .await
+            .ok_or_else(|| format!("server stream: ended before response {index}"))?
+            .map_err(|error| format!("server stream: {}", rpc(error)))?;
+        expect_response(&response, expected, index)
+            .map_err(|error| format!("server stream: response {index}: {error}"))?;
+    }
+    match responses.next().await {
+        None => {}
+        Some(Ok(response)) => {
+            return Err(format!(
+                "server stream: unexpected third response ({:?}, {})",
+                short(&response.message),
+                response.index
+            ));
+        }
+        Some(Err(error)) => return Err(format!("server stream: {}", rpc(error))),
+    }
+
+    let mut call = client
+        .bidi()
+        .options(|_| call_options())
+        .await
+        .map_err(|error| format!("bidi: {}", rpc(error)))?;
+    for (index, (part, expected)) in [("a", "u=6, i"), ("b", "u=1")].into_iter().enumerate() {
+        if index == 1 {
+            call.set_priority(changed);
+        }
+        call.send(message(part))
+            .await
+            .map_err(|error| format!("bidi: send {part:?}: {}", rpc(error)))?;
+        let response = call
+            .recv()
+            .await
+            .map_err(|error| format!("bidi: {}", rpc(error)))?
+            .ok_or_else(|| format!("bidi: ended before the answer to {part:?}"))?;
+        let index = u32::try_from(index).map_err(|error| error.to_string())?;
+        expect_response(&response, expected, index)
+            .map_err(|error| format!("bidi: answer to {part:?}: {error}"))?;
+    }
+    call.close_send()
+        .map_err(|error| format!("bidi: {}", rpc(error)))?;
+    match call.recv().await {
+        Ok(None) => Ok(()),
+        Ok(Some(response)) => Err(format!(
+            "bidi: unexpected response after closing the send side ({:?}, {})",
+            short(&response.message),
+            response.index
+        )),
+        Err(error) => Err(format!("bidi: {}", rpc(error))),
+    }
 }
 
 /// Checks that `outcome` failed with `InvalidArgument` and a `buf.validate.Violations` detail

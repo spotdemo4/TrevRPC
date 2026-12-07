@@ -229,15 +229,79 @@ func answerPriority(ctx context.Context) error {
 	if _, ok := trevrpc.RequestMetadataFromContext(ctx)[priorityKey]; !ok {
 		return nil
 	}
-	answer := "none"
-	if urgency, incremental, ok := trevrpc.RequestPriority(ctx); ok {
-		answer = fmt.Sprintf("u=%d", urgency)
-		if incremental {
-			answer += ", i"
+	return trevrpc.SetResponseMetadata(ctx, priorityKey, []byte(callPriority(ctx)))
+}
+
+// callPriority is the latest priority the client of the call in ctx sent, in
+// its REQUEST or in a PRIORITY_UPDATE, as the handler reads it now:
+// "u=<urgency>", followed by ", i" for an incremental call, or "none" for a
+// call without a priority.
+func callPriority(ctx context.Context) string {
+	urgency, incremental, ok := trevrpc.RequestPriority(ctx)
+	if !ok {
+		return "none"
+	}
+	answer := fmt.Sprintf("u=%d", urgency)
+	if incremental {
+		answer += ", i"
+	}
+	return answer
+}
+
+// priorityUpdateKey is the request metadata key that asks Echo.ServerStream
+// and Echo.Bidi to answer with the call's priority as it changes. Its value is
+// the priority Echo.ServerStream waits for.
+const priorityUpdateKey = "interop-priority-update"
+
+// Echo.ServerStream with priorityUpdateKey waits at most priorityUpdateWait
+// for the priority it names, reading the call's priority every
+// priorityUpdatePoll.
+const (
+	priorityUpdateWait = 5 * time.Second
+	priorityUpdatePoll = 2 * time.Millisecond
+)
+
+// priorityUpdateEcho is Echo.ServerStream with priorityUpdateKey: it sends the
+// call's priority, waits until the priority reads want, and sends the priority
+// then.
+type priorityUpdateEcho struct {
+	ctx  context.Context
+	want string
+	sent uint32
+}
+
+func (s *priorityUpdateEcho) Recv() (*interoppb.EchoResponse, error) {
+	switch s.sent {
+	case 0:
+	case 1:
+		s.awaitPriority()
+	default:
+		return nil, io.EOF
+	}
+	response := &interoppb.EchoResponse{Message: callPriority(s.ctx), Index: s.sent}
+	s.sent++
+	return response, nil
+}
+
+// awaitPriority returns once the call's priority reads want, after
+// priorityUpdateWait, or once the call ends, whichever comes first.
+func (s *priorityUpdateEcho) awaitPriority() {
+	deadline := time.NewTimer(priorityUpdateWait)
+	defer deadline.Stop()
+	poll := time.NewTicker(priorityUpdatePoll)
+	defer poll.Stop()
+	for callPriority(s.ctx) != s.want {
+		select {
+		case <-poll.C:
+		case <-deadline.C:
+			return
+		case <-s.ctx.Done():
+			return
 		}
 	}
-	return trevrpc.SetResponseMetadata(ctx, priorityKey, []byte(answer))
 }
+
+func (*priorityUpdateEcho) Close() error { return nil }
 
 func (echoServer) Unary(ctx context.Context, request *interoppb.EchoRequest) (*interoppb.EchoResponse, error) {
 	if request.FailCode != 0 {
@@ -279,6 +343,9 @@ func (echoServer) ServerStream(ctx context.Context, request *interoppb.EchoReque
 	if err := answerHeader(ctx); err != nil {
 		return nil, err
 	}
+	if want, ok := trevrpc.RequestMetadataFromContext(ctx)[priorityUpdateKey]; ok {
+		return &priorityUpdateEcho{ctx: ctx, want: string(want)}, nil
+	}
 	return &countedEcho{request: request}, nil
 }
 
@@ -306,13 +373,20 @@ func (echoServer) Bidi(ctx context.Context, requests trevrpc.MessageStream[*inte
 	if err := answerHeader(ctx); err != nil {
 		return nil, err
 	}
-	return &bidiEcho{requests: requests}, nil
+	_, reportPriority := trevrpc.RequestMetadataFromContext(ctx)[priorityUpdateKey]
+	return &bidiEcho{ctx: ctx, requests: requests, reportPriority: reportPriority}, nil
 }
 
 // bidiEcho answers each request in order, with max(count, 1) echoes, and ends
-// when the requests end.
+// when the requests end. With reportPriority, it ignores the requests' fields
+// and answers each with one response that carries the call's priority as it
+// read the request.
 type bidiEcho struct {
-	requests trevrpc.MessageStream[*interoppb.EchoRequest]
+	ctx            context.Context
+	requests       trevrpc.MessageStream[*interoppb.EchoRequest]
+	reportPriority bool
+	// message is what the echoes of the current request carry.
+	message string
 	// index is the number of the request being answered, counting from 0.
 	index uint32
 	// current is the request being answered, and pending how many more echoes
@@ -327,16 +401,21 @@ func (s *bidiEcho) Recv() (*interoppb.EchoResponse, error) {
 		if err != nil {
 			return nil, err
 		}
-		if request.FailCode != 0 {
-			return nil, failure(request)
-		}
 		if s.current != nil {
 			s.index++
 		}
-		s.current, s.pending = request, max(request.Count, 1)
+		s.current = request
+		if s.reportPriority {
+			s.pending, s.message = 1, callPriority(s.ctx)
+		} else {
+			if request.FailCode != 0 {
+				return nil, failure(request)
+			}
+			s.pending, s.message = max(request.Count, 1), request.Message
+		}
 	}
 	s.pending--
-	return &interoppb.EchoResponse{Message: s.current.Message, Index: s.index}, nil
+	return &interoppb.EchoResponse{Message: s.message, Index: s.index}, nil
 }
 
 func (s *bidiEcho) Close() error { return s.requests.Close() }

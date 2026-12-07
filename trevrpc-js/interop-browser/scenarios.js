@@ -535,6 +535,42 @@ const Scenarios = {
       expectMetadata(metadata, { "interop-priority": want }, "trailing metadata");
     }
   },
+
+  // The server reads back each call's latest priority, which a priority update changes: a
+  // server-streaming call's with the request FIN held back, and a bidirectional call's in order
+  // with its requests.
+  async "priority-update"(echo) {
+    const initial = { urgency: 6, incremental: true };
+    const updated = { urgency: 1, incremental: false };
+    const options = { metadata: { "interop-priority-update": "u=1" }, priority: initial };
+
+    const stream = await echo.serverStream({}, { ...options, priorityUpdates: true });
+    const responses = stream[Symbol.asyncIterator]();
+    const next = async () => (await responses.next()).value;
+    expectEcho(await next(), "u=6, i", 0, "server stream: ");
+    stream.setPriority(updated);
+    expectEcho(await next(), "u=1", 1, "server stream: ");
+    const end = await next();
+    expect(
+      end === undefined,
+      `server stream: expected the end of the responses, got ${summary(end?.message, end?.index)}`,
+    );
+    expect((await stream.status).code === Code.Ok, "server stream: did not end with OK");
+
+    const call = await echo.bidi(options);
+    await call.send({ message: "a" });
+    expectEcho(await call.recv(), "u=6, i", 0, "bidi: ");
+    call.setPriority(updated);
+    await call.send({ message: "b" });
+    expectEcho(await call.recv(), "u=1", 1, "bidi: ");
+    await call.closeSend();
+    const last = await call.recv();
+    expect(
+      last === undefined,
+      `bidi: expected the end of the responses, got ${summary(last?.message, last?.index)}`,
+    );
+    expect((await call.status).code === Code.Ok, "bidi: did not end with OK");
+  },
 };
 
 /**
@@ -755,10 +791,10 @@ function expect(condition, message) {
   }
 }
 
-function expectEcho(response, message, index) {
+function expectEcho(response, message, index, what = "") {
   expect(
     response?.message === message && response.index === index,
-    `expected ${summary(message, index)}, got ${summary(response?.message, response?.index)}`,
+    `${what}expected ${summary(message, index)}, got ${summary(response?.message, response?.index)}`,
   );
 }
 
