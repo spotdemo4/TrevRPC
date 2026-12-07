@@ -70,6 +70,10 @@ carries trailing metadata `received`, `datagrams` and `streams`. `/test.Echo/Scr
 `TestServer.stopped_streams` and `reset_streams` record what the client stopped and reset, and
 `TestServer.stop_client_stream` stops a request message stream of the client's.
 
+Every known frame of each call's request stream is recorded in order (`ServerCall.request_log`),
+and the priorities of its PRIORITY_UPDATE frames too (`ServerCall.priority_updates`), which the
+server otherwise ignores.
+
 Connection metadata follows the server side of the protocol: each connection stores up to 4 offered
 sets, merges the set an offer or a reference names into the call's metadata (the call's own entries
 winning), confirms a stored offer in the call's ANSWER, and fails a reference to a set it does not
@@ -280,6 +284,10 @@ class ServerCall:
     """Response messages the server sent on message streams."""
     values: list[str] = field(default_factory=list[str])
     """Each request message's value, in arrival order."""
+    request_log: list[int] = field(default_factory=list[int])
+    """The type of each known frame of the request stream, from the REQUEST on, in order."""
+    priority_updates: list[tuple[int, bool]] = field(default_factory=list[tuple[int, bool]])
+    """The priority of each PRIORITY_UPDATE, as (urgency, incremental)."""
     requests_ended: bool = False
     queue_ended: bool = False
     wire: _Wire | None = None
@@ -351,6 +359,13 @@ class ServerCall:
         )
         call.answer_gate = server.answer_gate
         return call
+
+    def record(self, frame_type: int, payload: bytes) -> None:
+        """Records a known frame of the request stream."""
+        self.request_log.append(frame_type)
+        if frame_type == FrameType.PRIORITY_UPDATE:
+            priority = RpcPriority.decode(payload)
+            self.priority_updates.append((priority.urgency, priority.incremental))
 
     # What scripts do
 
@@ -1026,6 +1041,8 @@ class _QuicProtocol(QuicConnectionProtocol):
             )
 
     def _frame(self, stream_id: int, frame_type: int, payload: bytes) -> None:
+        if frame_type != FrameType.REQUEST and (call := self._calls.get(stream_id)) is not None:
+            call.record(frame_type, payload)
         if frame_type == FrameType.DATAGRAM_COUNT:
             count = decode_varint(payload, 0)
             if (call := self._calls.get(stream_id)) is not None and count is not None:
@@ -1039,6 +1056,7 @@ class _QuicProtocol(QuicConnectionProtocol):
             queue: asyncio.Queue[str | None] = asyncio.Queue()
             self._calls[stream_id] = call
             self._queues[stream_id] = queue
+            call.record(frame_type, payload)
             _dispatch(self.server, call, _QuicWire(self, stream_id), queue, self.metadata_sets)
             if call.flow:
                 self._flows[call.flow] = stream_id
@@ -1154,8 +1172,13 @@ class _QMuxServerSession(QMuxSession):
         try:
             while (frame := await stream.read_frame()) is not None:
                 frame_type, payload = frame
+                if (call := self.calls.get(stream.id)) is not None:
+                    # Read after the record that brought it notified: tell the waiters again.
+                    call.record(frame_type, payload)
+                    self.server.changed.notify()
                 if frame_type == FrameType.REQUEST:
                     call = ServerCall.from_request(stream.id, payload, self.server)
+                    call.record(frame_type, payload)
                     self.calls[stream.id] = call
                     wire = _QMuxWire(self, stream)
                     _dispatch(self.server, call, wire, queue, self.metadata_sets)
@@ -1181,6 +1204,9 @@ class _QMuxServerSession(QMuxSession):
                         await self.server.changed.wait_until(
                             lambda wire=wire: (wire.flow() or (0,))[0] <= ECHO_UNSENT_LIMIT, 60
                         )
+            if (call := self.calls.get(stream.id)) is not None:
+                call.requests_ended = True
+                self.server.changed.notify()
         except TrevRpcError:
             pass
         queue.put_nowait(None)

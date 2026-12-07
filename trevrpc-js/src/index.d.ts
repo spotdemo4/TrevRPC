@@ -122,6 +122,17 @@ export interface CallOptions {
    */
   priority?: Priority;
   /**
+   * Lets a server-streaming call change its priority while it runs, with `setPriority()`. The call
+   * then holds its request side open after the request message, instead of ending it there, and
+   * ends it once the response ended, or resets it if the call is cancelled or fails. That costs an
+   * open stream for the length of the call, and on the server a reader for the rest of the request
+   * stream. Servers of TrevRPC 1.14 and earlier wait for the end of the request before they run the
+   * call, so a call with this option stalls there until their request timeout fails it: leave it
+   * off against them. Client-streaming and bidirectional calls change their priority without it,
+   * and unary calls cannot. Defaults to false.
+   */
+  priorityUpdates?: boolean;
+  /**
    * Makes the call record when each of its response messages arrives, which `recvTimed()` returns
    * with the message; see `MessageTiming`. Recording reads the clock once per read of the call's
    * stream that returns bytes, which a call that does not use the times need not pay for. It
@@ -433,6 +444,14 @@ export interface ResponseStream<TResponse> extends AsyncIterable<TResponse> {
    * the loop early cancels the call.
    */
   batches(): AsyncIterableIterator<TResponse[]>;
+  /**
+   * Changes the call's priority while it runs, as `BidirectionalStreamingCall.setPriority()` does,
+   * if the call was started with the `priorityUpdates` option; without it, and once the call
+   * ended, it does nothing.
+   *
+   * @throws TrevRpcError with `Code.InvalidArgument` for a priority that is not one.
+   */
+  setPriority(priority: Priority): void;
   /** Cancels the call unless it already finished. */
   close(reason?: unknown): Promise<void>;
 }
@@ -484,6 +503,15 @@ export interface ClientStreamingCall<TRequest, TResponse> {
    * message streams.
    */
   supersedeRequests(): void;
+  /**
+   * Changes the call's priority while it runs, as `BidirectionalStreamingCall.setPriority()` does,
+   * until `closeAndRecv()` closes the request side: the change goes to the server on the request
+   * stream, ahead of the messages sent after it. It does nothing once the request side was closed
+   * or the call ended.
+   *
+   * @throws TrevRpcError with `Code.InvalidArgument` for a priority that is not one.
+   */
+  setPriority(priority: Priority): void;
   /** Closes the request stream and returns the final response. */
   closeAndRecv(): Promise<TResponse>;
   /** Cancels the call unless it already finished. */
@@ -609,6 +637,23 @@ export interface BidirectionalStreamingCall<TRequest, TResponse> extends AsyncIt
    * message streams.
    */
   supersedeRequests(): void;
+  /**
+   * Changes the call's priority while it runs, with the meaning of the `priority` call option: the
+   * client schedules what it still sends of the call by it at once (the call's stream takes the
+   * new WebTransport `sendOrder`, and so do the request message streams it opens from then on),
+   * and tells the server with a PRIORITY_UPDATE frame on the request stream, which reprioritizes
+   * what the server has not sent yet of the responses. The latest change wins, the server
+   * handler's included. Changes made while the request stream is busy go out as one, the latest,
+   * once it is free, and always ahead of the messages sent after the change. It never waits on
+   * the network. Priority is advisory, and a server may ignore the change; servers that predate
+   * priority updates skip the frame.
+   *
+   * The call takes changes until `closeSend()`: one made before still goes out ahead of the end
+   * of the requests, and later ones, and those after the call ended, do nothing.
+   *
+   * @throws TrevRpcError with `Code.InvalidArgument` for a priority that is not one.
+   */
+  setPriority(priority: Priority): void;
   /**
    * Closes the request stream while keeping the response stream readable. Resolves if the server
    * already ended the call; its final status is reported by `recv()` and `status`.

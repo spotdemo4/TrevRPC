@@ -21,6 +21,7 @@ from ._frames import FrameType, encode_frame
 from ._message_flow import MessageStreamIntake, MessageStreamSender
 from ._metadata import Metadata, MetadataInput, normalize_metadata, validate_metadata
 from ._method import Delivery, Method, MethodKind, Priority
+from ._priority_update import PriorityUpdates
 from ._status import Code, TrevRpcError
 from ._validator import MessageValidator
 from ._varint import decode_varint
@@ -64,6 +65,14 @@ class CallOptions(TypedDict, total=False):
     priority: Priority
     """The call's priority (see `Priority`), over its method's default. A priority whose urgency is
     not a non-negative integer, or whose incremental is not a bool, raises `INVALID_ARGUMENT`."""
+    priority_updates: bool
+    """Lets a server-streaming call change its priority while it runs, with `set_priority()`. The
+    call holds its request side open for the changes until the response ends, instead of ending it
+    with the request message, which costs an open stream and, on the server, a reader for the rest
+    of the request. Servers of TrevRPC 1.14 and earlier wait for the end of the request before they
+    run the call, so a call with this option stalls there until their request timeout: leave it off
+    against them. Client-streaming and bidirectional calls can change their priority without it,
+    until they close their requests, and unary calls cannot."""
     message_timing: bool
     """Records when each response message arrived, which `recv_timed()` and `timed()` return with
     it (see `MessageTiming`). It reads the event loop's clock once per read of the transport that
@@ -99,6 +108,12 @@ def _priority(method: Method[Message, Message], options: CallOptions) -> RpcPrio
     priority = options.get("priority", method.priority)
     if priority is None:
         return None
+    return _wire_priority(priority)
+
+
+def _wire_priority(priority: Priority) -> RpcPriority:
+    """A priority as the wire carries it, its urgency clamped to 7. Raises `INVALID_ARGUMENT` for
+    an urgency that is not a non-negative integer, or an incremental that is not a bool."""
     urgency = getattr(priority, "urgency", None)
     incremental = getattr(priority, "incremental", None)
     if type(urgency) is not int or urgency < 0:
@@ -525,21 +540,40 @@ class _StreamingCall[Req: Message, Resp: Message]:
         )
         self._upload_ended = first is not None
         self._send_lock = asyncio.Lock()
+        kind = method.kind
+        updating = kind in (MethodKind.CLIENT_STREAMING, MethodKind.BIDI_STREAMING) or (
+            kind is MethodKind.SERVER_STREAMING and bool(options.get("priority_updates"))
+        )
+        self._updates = PriorityUpdates(updating)
+        """The call's priority updates: always for streamed requests, until the caller closes
+        them, and for a server-streaming call with the `priority_updates` option."""
+        self._held = updating and kind is MethodKind.SERVER_STREAMING
+        """Whether the call holds its request FIN back for priority updates until the response
+        ends."""
+        self._priority = self._request.priority
+        """The call's latest priority, which the streams it opens from now on send by."""
+        self._write_lock = asyncio.Lock()
+        """Held by whoever writes the request stream: the REQUEST, a send, the end of the requests,
+        a replay or a priority update. Each takes the pending update first, so updates go out in
+        order with the requests."""
+        self._flush_task: asyncio.Task[None] | None = None
+        """Writes a pending priority update while nobody else writes the request stream."""
         self._pump_task: asyncio.Task[None] | None = None
         self._started = loop.create_task(self._start(first_payload))
         # Its failure is the call's, which every operation reports.
         self._started.add_done_callback(_retrieve)
 
     async def _start(self, first: bytes | None) -> Stream:
+        opened = self._priority
         try:
-            stream = await self._channel.open_stream(self._max_frame_size, self._request.priority)
+            stream = await self._channel.open_stream(self._max_frame_size, opened)
         except TrevRpcError as error:
             self._fail(error)
             raise
         if self._error is not None:
             stream.fail(self._error)
             raise self._error
-        self._stream = stream
+        self._take_stream(stream, opened)
         if self._timed:
             stream.record_arrivals()
         flow = self._open_flow(stream)
@@ -566,7 +600,11 @@ class _StreamingCall[Req: Message, Resp: Message]:
             # Only server-streaming calls have a first request, and they are never optimistic.
             frame += compression.encode(first)
         try:
-            await stream.write(frame, end=first is not None)
+            async with self._write_lock:
+                # A priority change made before goes right after the REQUEST and its message.
+                self._updates.opened()
+                frame += self._updates.take()
+                await stream.write(frame, end=first is not None and not self._held)
         except TrevRpcError as error:
             self._fail(self._upload_error(error))
             raise
@@ -732,6 +770,12 @@ class _StreamingCall[Req: Message, Resp: Message]:
                     self._queued_bytes += len(payload)
                     self._wake_reader()
                 if response.status is not None:
+                    if self._held:
+                        # The response ended, and with it the priority updates. The server stops
+                        # the request side after its STATUS, so the FIN may find it stopped, which
+                        # is no error.
+                        self._updates.end()
+                        stream.end_send()
                     break
             if self._flow is not None:
                 # The responses end once the datagrams DATAGRAM_COUNT announced arrived, or after
@@ -780,8 +824,9 @@ class _StreamingCall[Req: Message, Resp: Message]:
         kept = compression.refused()
         self._settled.set()
         refused.fail(_cancelled())
+        opened = self._priority
         try:
-            stream = await self._channel.open_stream(self._max_frame_size, self._request.priority)
+            stream = await self._channel.open_stream(self._max_frame_size, opened)
             if self._error is not None:
                 stream.fail(self._error)
                 raise self._error
@@ -793,16 +838,20 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 )
                 stream.fail(error)
                 raise error
-            self._stream = stream
+            self._take_stream(stream, opened)
             # The call's set again: a reference only while it is still the channel's current
             # one, since the server may have dropped a set replaced since the first REQUEST.
+            # The replay's REQUEST carries the latest priority, so a change still pending, or lost
+            # with the refused stream, needs no update of its own.
             request = replace(
                 self._request,
                 stream_compression=StreamCompression.ENABLED,
                 connection_metadata=self._connection_metadata.prepare(
                     stream.connection.connection_metadata
                 ),
+                priority=self._priority,
             )
+            self._updates.drop()
             if self._deadline is not None:
                 remaining = self._deadline - self._loop.time()
                 request = replace(request, timeout_nanos=max(1, math.ceil(remaining * 1e9)))
@@ -823,11 +872,24 @@ class _StreamingCall[Req: Message, Resp: Message]:
         self._replay_task = self._loop.create_task(self._write_replay(stream, frame, replaying))
         return stream
 
+    def _take_stream(self, stream: Stream, opened: RpcPriority | None) -> None:
+        """Makes `stream`, opened with priority `opened`, the call's. A priority change made
+        while it opened found no stream to reschedule, so the stream takes it now."""
+        self._stream = stream
+        if self._priority is not None and self._priority != opened:
+            stream.prioritize(self._priority)
+
     async def _write_replay(
         self, stream: Stream, frame: bytes, replaying: asyncio.Future[None]
     ) -> None:
         try:
-            await stream.write(frame, end=self._upload_ended)
+            async with self._write_lock:
+                # A priority change made since the REQUEST was built goes right after it and
+                # the kept requests; if the requests ended meanwhile, the updates end with them.
+                frame += self._updates.take()
+                if self._upload_ended:
+                    self._updates.end()
+                await stream.write(frame, end=self._upload_ended)
         except BaseException as error:
             if isinstance(error, asyncio.CancelledError):
                 failure = self._error or _cancelled()
@@ -864,6 +926,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
         if self._error is not None or self._end is not None:
             return
         self._end = end
+        self._updates.end()
         self._cancel_timer()
         self._release()
         if isinstance(end, Status):
@@ -886,6 +949,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
         if self._error is not None:
             return
         self._error = error
+        self._updates.end()
         self._cancel_timer()
         self._release()
         if self._replaying is not None:
@@ -1034,7 +1098,12 @@ class _StreamingCall[Req: Message, Resp: Message]:
                         await self._send_message_stream(messages, flow.id, frame, epoch)
                         return
                 try:
-                    await stream.write(frame)
+                    async with self._write_lock:
+                        # A priority change made before goes out ahead of this request, unless
+                        # the call was replayed since the stream was fetched: the write fails
+                        # then, and the change stays pending for the replay's stream.
+                        update = self._updates.take() if self._generation == generation else b""
+                        await stream.write(update + frame)
                 except TrevRpcError as error:
                     if kept and stream.stopped_by_peer:
                         # A server that refuses the call may also stop its request stream, and
@@ -1106,6 +1175,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
 
     async def close_send(self) -> None:
         """Closes the request stream while the responses stay readable."""
+        # Later priority changes do nothing; one made before still goes out ahead of the end.
+        self._updates.close()
         async with self._send_lock:
             if self._upload_ended:
                 return
@@ -1119,13 +1190,63 @@ class _StreamingCall[Req: Message, Resp: Message]:
             generation = self._generation
             count = self._flow.end_send() if self._flow is not None else b""
             try:
-                await stream.write(count, end=True)
+                async with self._write_lock:
+                    if self._generation == generation:
+                        # The updates end before the DATAGRAM_COUNT and STREAM_COUNT.
+                        frame = self._updates.take() + count
+                        self._updates.end()
+                        await stream.write(frame, end=True)
             except TrevRpcError:
-                if self._generation != generation:
-                    # The replay ends the new stream's requests.
-                    with contextlib.suppress(TrevRpcError):
-                        await self._stream_ready()
-                return
+                pass
+            if self._generation != generation:
+                # The call was replayed since the stream was fetched: the replay ends the new
+                # stream's requests, with the change still pending, if any.
+                with contextlib.suppress(TrevRpcError):
+                    await self._stream_ready()
+
+    # Priority updates
+
+    def set_priority(self, priority: Priority) -> None:
+        """Changes the call's priority while it runs; see `ResponseStream.set_priority`."""
+        wire = _wire_priority(priority)
+        if self._end is not None or self._error is not None or not self._updates.set(wire):
+            return
+        self._priority = wire
+        stream = self._stream
+        if stream is not None:
+            stream.prioritize(wire)
+        if self._flush_task is None and self._updates.writable:
+            self._flush_task = self._loop.create_task(self._flush())
+            self._flush_task.add_done_callback(_retrieve)
+
+    async def _flush(self) -> None:
+        """Writes the pending priority update once nobody else writes the request stream, unless
+        whoever does took it first, and again for changes made while it wrote."""
+        try:
+            while self._updates.writable:
+                stream = await self._stream_ready()
+                generation = self._generation
+                try:
+                    async with self._write_lock:
+                        # A change is taken only for the current stream: on a replayed call's,
+                        # it stays pending for the replay's stream.
+                        frame = self._updates.take() if self._generation == generation else b""
+                        if frame:
+                            await stream.write(frame)
+                except TrevRpcError:
+                    if self._generation != generation:
+                        # A refused call's stream: the replay's REQUEST carries the latest
+                        # priority, and later changes go after it.
+                        continue
+                    # The call failed, or the server stopped the request side as it ended the
+                    # call, which the call reports: nothing more can be written.
+                    self._updates.end()
+                    return
+        except TrevRpcError:
+            # The call failed before its stream was ready.
+            pass
+        finally:
+            self._flush_task = None
 
     # Cancellation
 
@@ -1195,6 +1316,20 @@ class ResponseStream[Resp: Message]:
     async def status(self) -> Status:
         """The final OK status; raises the call's error otherwise."""
         return await self._call.status()
+
+    def set_priority(self, priority: Priority) -> None:
+        """Changes the call's priority while it runs, with the meaning of the `priority` call
+        option: over QMux the client sends what it still sends of the call by it at once, and it
+        tells the server with a priority update, which reprioritizes the responses the server has
+        not sent yet. The latest change wins, the server handler's included. Changes made while the
+        request stream waits on flow control go out as one, the latest, once it is free. It never
+        waits on the network. Priority is advisory, and a server may ignore the change.
+
+        It needs the `priority_updates` call option, which holds the call's request side open for
+        the changes until the response ends; without it, and once the call ended, it does nothing.
+        A priority whose urgency is not a non-negative integer, or whose incremental is not a
+        bool, raises `INVALID_ARGUMENT`."""
+        self._call.set_priority(priority)
 
     async def aclose(self) -> None:
         """Cancels the call unless it already finished."""
@@ -1268,6 +1403,13 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         await self._call.status()
         return message
 
+    def set_priority(self, priority: Priority) -> None:
+        """Changes the call's priority while it runs, as `ResponseStream.set_priority` does, until
+        the request stream is closed: the change goes to the server on the request stream, after
+        the requests sent before it and ahead of those sent after it. It does nothing once
+        `close_and_recv()` or `send_all()` closed the requests, or the call ended."""
+        self._call.set_priority(priority)
+
     async def headers(self) -> Metadata:
         """The response headers, empty when the server sent none."""
         return await self._call.headers()
@@ -1327,6 +1469,14 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         neither `DROPPABLE` nor `UNRELIABLE`, over QMux, or before the server's ANSWER accepted
         them, and for a request that travels as a datagram or on the call's stream."""
         self._bidi.supersede_requests()
+
+    def set_priority(self, priority: Priority) -> None:
+        """Changes the call's priority while it runs, as `ResponseStream.set_priority` does, but
+        without the `priority_updates` option, until the request stream is closed: the change goes
+        to the server on the request stream, after the requests sent before it and ahead of those
+        sent after it. It does nothing once `close_send()` or `send_all()` closed the requests, or
+        the call ended."""
+        self._bidi.set_priority(priority)
 
     async def close_send(self) -> None:
         """Closes the request stream while the responses stay readable."""

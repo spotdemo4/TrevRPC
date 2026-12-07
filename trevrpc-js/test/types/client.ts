@@ -157,11 +157,21 @@ timedResponse?.timing?.laterBytes satisfies number | undefined;
 // @ts-expect-error The option is a boolean.
 await echo.serverStream({ count: 2 }, { messageTiming: "yes" });
 
+// Priority changes: a server-streaming call takes them with the priorityUpdates option.
+const updatable = await echo.serverStream({ count: 2 }, { priorityUpdates: true });
+updatable.setPriority({ urgency: 1 }) satisfies void;
+updatable.setPriority({ urgency: 3, incremental: true });
+// @ts-expect-error A priority's urgency is a number.
+updatable.setPriority({ urgency: "high" });
+// @ts-expect-error The option is a boolean.
+await echo.serverStream({ count: 2 }, { priorityUpdates: "yes" });
+
 const upload = await echo.clientStream();
 upload satisfies ClientStreamingCall<{ message?: string }, EchoResponse>;
 await upload.send({ message: "a" });
 await upload.sendAll([{ message: "b" }]);
 upload.supersedeRequests() satisfies void;
+upload.setPriority({ urgency: 6 }) satisfies void;
 (await upload.closeAndRecv()) satisfies EchoResponse;
 (await upload.status) satisfies StreamStatus;
 
@@ -177,6 +187,7 @@ await bidi.sendAll(
 (await bidi.recvTimed()) satisfies TimedMessage<EchoResponse> | undefined;
 (await bidi.headers)["x"] satisfies Uint8Array;
 bidi.supersedeRequests() satisfies void;
+bidi.setPriority({ urgency: 0, incremental: false }) satisfies void;
 await bidi.closeSend();
 
 try {

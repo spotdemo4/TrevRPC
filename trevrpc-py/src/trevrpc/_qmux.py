@@ -498,6 +498,25 @@ class _SendQueue:
             self._order += 1
             state.order = self._order
 
+    def reprioritize(self, state: _StreamState, priority: RpcPriority) -> None:
+        """Gives a stream a new priority while its call runs, moving it in the queue if it is
+        queued. A stream that is not incremental then goes after those of its urgency that were
+        given their priority before."""
+        if state.ready:
+            if state.incremental:
+                turns = self.shared[state.urgency]
+                if state in turns:
+                    turns.remove(state)
+            else:
+                level = self.sequential[state.urgency]
+                if state in level:
+                    level.remove(state)
+            state.ready = False
+            self.prioritize(state, priority)
+            self.push(state)
+        else:
+            self.prioritize(state, priority)
+
     def queued(self) -> Iterator[_StreamState]:
         """The streams queued, most urgent first."""
         for urgency in range(_URGENCIES):
@@ -811,6 +830,13 @@ class QMuxSession:
             return True
         self._blocked.add(state)
         return False
+
+    def prioritize(self, stream: Stream, priority: RpcPriority) -> None:
+        state = self._states.get(stream.id)
+        if state is None or state.send_done:
+            return
+        # The writer was woken when the data was queued; the new place counts from its next record.
+        self._queue.reprioritize(state, priority)
 
     def release(self, stream: Stream, size: int) -> None:
         state = self._states.get(stream.id)

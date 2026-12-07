@@ -15,6 +15,7 @@ import {
   checkFrameLength,
   encodeDatagramCountFrame,
   encodeOutgoingFrame,
+  encodePriorityUpdateFrame,
   encodeRequestFrame,
   encodeStreamCountFrame,
 } from "./framing.js";
@@ -234,6 +235,27 @@ export class Call {
   #releaseResponse;
   /** Whether the call records when its response messages arrive; see the `arrival` getter. */
   #timed;
+  /** The writable side of the call's stream, whose `sendOrder` a priority change sets. */
+  #writable;
+  /** The writes on the call's current stream that have not completed yet. */
+  #writesInFlight = 0;
+  /** The sends and closes of an optimistic call that have not written yet, or are writing. */
+  #orderedPending = 0;
+  /**
+   * The latest priority setPriority() gave the call that has yet to go to the server in a
+   * PRIORITY_UPDATE frame, or undefined.
+   */
+  #pendingPriority;
+  /**
+   * Whether PRIORITY_UPDATE frames may be written now: the stream's REQUEST went out and the
+   * request side has not ended or begun to end.
+   */
+  #updatesOpen = false;
+  /**
+   * Whether the call holds back the end of its request side until its response ends, as a
+   * server-streaming call does that takes priority changes; see holdRequestEnd().
+   */
+  #holdsEnd = false;
 
   /**
    * Opens a stream on the transport and sends the REQUEST frame. The request carries the
@@ -255,6 +277,7 @@ export class Call {
    * compression without a dictionary. `rpc.priority` is the method's default priority, which
    * `options.priority` overrides: the REQUEST carries it, and the call's stream takes it as its
    * `sendOrder`, which a replay keeps, so the call keeps its place among the calls of its urgency.
+   * setPriority() changes it while the call runs.
    *
    * With `timed`, the call records when its response messages arrive, on its stream, in datagrams
    * and on message streams, and a replay keeps doing it; nothing is recorded otherwise.
@@ -298,6 +321,7 @@ export class Call {
       await call.#write(
         header ?? call.#requestOnSession(fields, message, session, compression, transport, rpc),
       );
+      call.#updatesOpen = call.#uploadEnded === undefined;
       return call;
     } catch (error) {
       if (call !== undefined) {
@@ -325,7 +349,8 @@ export class Call {
         send: Boolean(messageStreams?.send),
         inflate: (frame) => this.receivedMessage(frame),
         maxFrameSize: this.#maxFrameSize,
-        sendOptions: this.#setup.streamOptions,
+        // Message streams open with the priority the call has when they open.
+        sendOptions: () => this.#setup.streamOptions,
         fail: (error) => this.fail(error),
         timed: this.#timed,
       });
@@ -458,8 +483,10 @@ export class Call {
   }
 
   async #reopen(bodies) {
-    const { transport, request, rpc, streamOptions } = this.#setup;
+    const { transport, rpc, streamOptions } = this.#setup;
     const { deadline } = this.#scope;
+    // Priority changes wait for the new stream's REQUEST, which carries the latest of them.
+    this.#updatesOpen = false;
     // The old stream's failures belong to the refused call, not to this one.
     const replayed = cancelStreamReason("RPC replayed");
     this.#cancelReader(replayed).catch(() => {});
@@ -468,14 +495,21 @@ export class Call {
     const session = {};
     const stream = await openStream(transport, this.signal, session, streamOptions);
     this.#attach(stream);
+    if (this.#setup.streamOptions !== streamOptions) {
+      // The caller changed the call's priority while the stream opened.
+      this.#writable.sendOrder = this.#setup.streamOptions.sendOrder;
+    }
     this.#uploadFailure = undefined;
     const timeoutMs =
       deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
-    const fields = { ...request, ...timeoutField({ timeoutMs }) };
+    const fields = { ...this.#setup.request, ...timeoutField({ timeoutMs }) };
     const compression = transportCompression(transport);
-    await this.#write(
+    this.#pendingPriority = undefined;
+    const requesting = this.#write(
       this.#requestOnSession(fields, undefined, session, compression, transport, rpc, true),
     );
+    this.#updatesOpen = this.#uploadEnded === undefined && !this.#sendClosed;
+    await requesting;
     for (const body of bodies) {
       await this.#write(encodeOutgoingFrame(this.#encode(body), this.#maxFrameSize));
     }
@@ -521,6 +555,8 @@ export class Call {
     const reader = stream.readable.getReader();
     const writer = stream.writable.getWriter();
     this.#writer = writer;
+    this.#writable = stream.writable;
+    this.#writesInFlight = 0;
     this.#cancelReader = (reason) => reader.cancel(reason);
     this.#frames = new FrameReader(reader, this.#timed);
     // The transport errors the request side as soon as the server stops reading it.
@@ -609,7 +645,7 @@ export class Call {
           inFlight = inFlight.length > 0 ? inFlight : [this.#unsent.shift()];
           for (const { message, superseded } of inFlight) {
             if (!this.#flow.sendsStreams) {
-              await this.#writer.write(encodeOutgoingFrame(message, this.#maxFrameSize));
+              await this.#writeStream(encodeOutgoingFrame(message, this.#maxFrameSize));
             } else if (superseded === this.#supersedes) {
               await this.#flow.sendMessageStream(message, this.signal);
             }
@@ -628,6 +664,7 @@ export class Call {
       }
     } finally {
       this.#flushing = false;
+      this.#flushPriority();
     }
   }
 
@@ -662,7 +699,14 @@ export class Call {
     const previous = this.#ordered;
     const { promise, resolve: issued } = deferred();
     this.#ordered = promise;
-    return previous.then(() => operation(issued)).finally(issued);
+    this.#orderedPending += 1;
+    return previous
+      .then(() => operation(issued))
+      .finally(() => {
+        issued();
+        this.#orderedPending -= 1;
+        this.#flushPriority();
+      });
   }
 
   /**
@@ -757,6 +801,9 @@ export class Call {
   }
 
   #closeStream() {
+    // A priority change made before the caller closed the request side goes out ahead of its end.
+    this.#writePendingPriority();
+    this.#updatesOpen = false;
     const datagrams = this.#flow?.sent ?? 0;
     const streams = this.#flow?.streamsSent ?? 0;
     if (datagrams === 0 && streams === 0) {
@@ -857,7 +904,9 @@ export class Call {
   finish(error) {
     this.#scope.settle();
     this.#releaseSessionState();
-    if (!this.#sendClosed || this.#uploadEnded !== undefined) {
+    if (this.#holdsEnd && !this.#sendClosed) {
+      this.#endHeldRequest();
+    } else if (!this.#sendClosed || this.#uploadEnded !== undefined) {
       this.#endUpload(error ?? cancelled(EarlyOk), cancelStreamReason("RPC completed"));
     }
     // The outcome is known, but the stream is only free once the server ends it: the call's
@@ -884,6 +933,102 @@ export class Call {
     this.#releaseResponse?.();
   }
 
+  /**
+   * Makes the call hold back the end of its request side, which a call whose requests do not
+   * stream would otherwise end with its request message, so that setPriority() can still send
+   * PRIORITY_UPDATE frames: finish() ends it once the response ended, and a cancelled or failed
+   * call resets it. For a server-streaming call with the `priorityUpdates` option, before its
+   * response is read.
+   */
+  holdRequestEnd() {
+    this.#holdsEnd = true;
+  }
+
+  /**
+   * Ends the request side that holdRequestEnd() held open, after the final status: with a FIN, or,
+   * while a write is still in flight, which may be blocked and leave part of a frame, with a reset.
+   * The server stops the request side after its STATUS, so neither can fail the call.
+   */
+  #endHeldRequest() {
+    this.#sendClosed = true;
+    this.#updatesOpen = false;
+    this.#pendingPriority = undefined;
+    if (this.#writesInFlight > 0) {
+      this.#writer.abort(cancelStreamReason("RPC completed")).catch(() => {});
+    } else {
+      this.#writer.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Changes the call's priority while it runs, to `priority`, validated as the `priority` call
+   * option is: InvalidArgument if it is not one. The call's own stream and the request message
+   * streams it opens from now on take the new `sendOrder` at once, a replay's REQUEST carries it,
+   * and a PRIORITY_UPDATE frame tells the server, on the request stream in order with the request
+   * messages: right away if nothing is being written, and otherwise once the writes in flight
+   * completed, or ahead of the next request written, whichever comes first. Changes made
+   * meanwhile go out as one, the latest. It never waits, and does nothing once the request side
+   * was closed or ended, so a change made before closeSend() still goes out ahead of the end.
+   */
+  setPriority(priority) {
+    if (priority == null) {
+      throw invalidArgument("setPriority needs a priority");
+    }
+    const checked = checkPriority(priority);
+    if (this.#sendClosed) {
+      return;
+    }
+    const streamOptions = { sendOrder: sendOrder(this.#setup.transport, checked) };
+    this.#setup.request = { ...this.#setup.request, priority: checked };
+    this.#setup.streamOptions = streamOptions;
+    this.#writable.sendOrder = streamOptions.sendOrder;
+    this.#pendingPriority = checked;
+    this.#flushPriority();
+  }
+
+  /** Writes the pending priority change unless the request stream is busy; see setPriority(). */
+  #flushPriority() {
+    if (this.#writesInFlight === 0 && !this.#flushing && this.#orderedPending === 0) {
+      this.#writePendingPriority();
+    }
+  }
+
+  /** Writes the pending priority change, if there is one and updates may be written now. */
+  #writePendingPriority() {
+    const priority = this.#pendingPriority;
+    if (priority === undefined || !this.#updatesOpen) {
+      return;
+    }
+    this.#pendingPriority = undefined;
+    // A write that fails fails the request side, which the call's sends and response report.
+    this.#writeTracked(encodePriorityUpdateFrame(priority)).catch(() => {});
+  }
+
+  /** Writes `bytes` on the request stream, after the pending priority change, if any. */
+  #writeStream(bytes) {
+    this.#writePendingPriority();
+    return this.#writeTracked(bytes);
+  }
+
+  /**
+   * Writes `bytes` on the request stream, and counts the write as in flight until it completes;
+   * the pending priority change goes out once the stream has nothing in flight.
+   */
+  #writeTracked(bytes) {
+    const writer = this.#writer;
+    const writing = writer.write(bytes);
+    this.#writesInFlight += 1;
+    const done = () => {
+      // The writes of a replayed call's old stream no longer count.
+      if (this.#writer === writer) {
+        this.#writesInFlight -= 1;
+        this.#flushPriority();
+      }
+    };
+    writing.then(done, done);
+    return writing;
+  }
+
   /** Cancels the call on behalf of the caller; any reason becomes a Cancelled status. */
   cancel(reason) {
     this.#scope.abort(reason);
@@ -895,7 +1040,7 @@ export class Call {
   }
 
   #write(bytes) {
-    return this.#upload(this.#writer.write(bytes));
+    return this.#upload(this.#writeStream(bytes));
   }
 
   /**
@@ -948,6 +1093,8 @@ export class Call {
     }
     this.#uploadEnded = error;
     this.#sendClosed = true;
+    this.#updatesOpen = false;
+    this.#pendingPriority = undefined;
     this.#writer.abort(abortReason).catch(() => {});
     const pending = [...this.#pendingUploads];
     this.#pendingUploads.clear();

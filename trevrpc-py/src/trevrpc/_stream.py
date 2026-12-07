@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from ._compression import ConnectionCompression
     from ._connection_metadata import ConnectionMetadataState
     from ._datagram import DatagramReceiver
+    from ._wire import RpcPriority
 
 CANCEL_CODE = 1
 """The stream error code of a cancelled call."""
@@ -86,6 +87,11 @@ class StreamTransport(Protocol):
     def write(self, stream: Stream, data: bytes, end: bool) -> bool:
         """Queues data, and the end of the stream with `end`; returns whether the stream has
         room for more, or else calls `on_drained` once it has."""
+        ...
+
+    def prioritize(self, stream: Stream, priority: RpcPriority) -> None:
+        """Sends what the stream still holds by `priority`, where the transport has stream
+        priorities."""
         ...
 
     def release(self, stream: Stream, size: int) -> None:
@@ -286,6 +292,23 @@ class Stream:
             raise self._write_error
         if end:
             self._maybe_finished()
+
+    def end_send(self) -> None:
+        """Ends the send side after what was written, without waiting: the request side of a
+        server-streaming call held open for priority updates, once its response ended. A write
+        still waiting on flow control was queued in full, so the end goes after it; a send side
+        that ended or failed is left alone."""
+        if self._send_done or self._error is not None:
+            return
+        self._send_done = True
+        self._connection.write(self, b"", True)
+        self._maybe_finished()
+
+    def prioritize(self, priority: RpcPriority) -> None:
+        """Sends what the stream still holds by `priority`, where its transport has stream
+        priorities."""
+        if self._error is None and not self._send_done:
+            self._connection.prioritize(self, priority)
 
     def on_drained(self) -> None:
         self._wake_writer()

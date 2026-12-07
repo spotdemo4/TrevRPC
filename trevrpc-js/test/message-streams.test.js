@@ -305,6 +305,22 @@ test("message streams take the call's priority as their send order", async () =>
   assert.equal(plainCall.uni.opened[0].options, undefined);
 });
 
+test("a priority change goes on the call's stream ahead of STREAM_COUNT, and message streams opened later take it", async () => {
+  const { call, uni, transport, frames } = await bidiCall();
+  await call.headers;
+  await call.send({ text: "a" });
+  call.setPriority({ urgency: 5, incremental: true });
+  await call.send({ text: "b" });
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(frameTypes(received), [FrameType.PriorityUpdate, FrameType.StreamCount]);
+  assert.equal(countOf(received[1]), 2);
+  // The stream opened before the change has the default, the one after it the new send order.
+  assert.equal(transport.streamOptions[0], undefined);
+  assert.equal(uni.opened[0].options, undefined);
+  assert.deepEqual(uni.opened[1].options, { sendOrder: -2 * 2 ** 24 });
+});
+
 test("a message larger than the call's limit fails its send and leaves the call going", async () => {
   const { call, uni, frames } = await bidiCall({ call: { maxFrameSize: 64 } });
   await call.headers;

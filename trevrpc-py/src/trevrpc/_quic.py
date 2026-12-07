@@ -1016,6 +1016,9 @@ class QuicTransport:
         self._blocked.add(stream)
         return False
 
+    def prioritize(self, stream: Stream, priority: RpcPriority) -> None:
+        """aioquic has no stream priorities: a priority update reaches only the server."""
+
     def release(self, stream: Stream, size: int) -> None:
         self._quic.release(stream.id, size)
         self.transmit_soon()

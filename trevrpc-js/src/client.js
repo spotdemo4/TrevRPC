@@ -119,8 +119,9 @@ function codecsBySchema(codecs) {
 
 /**
  * What each kind of RPC returns once its call is open, given the call: the response, the response
- * stream, or the call for sending requests; and, for streaming calls, what settles when the call
- * ends after it started.
+ * stream, or the call for sending requests; for streaming calls, what settles when the call ends
+ * after it started; and whether the `priorityUpdates` option applies, which only a server-streaming
+ * call needs to change its priority while it runs.
  */
 const MethodShapes = Object.freeze({
   __proto__: null,
@@ -131,6 +132,7 @@ const MethodShapes = Object.freeze({
     open: (call) => new ResponseStream(call),
     ended: (stream) => stream.status,
     timed: true,
+    priorityUpdates: true,
   },
   clientStreaming: {
     open: (call) => new ClientStreamingCall(call),
@@ -146,7 +148,8 @@ const MethodShapes = Object.freeze({
 /**
  * Starts a call of the method `rpc` describes, of the kind `shape` describes. A method whose
  * request does not stream takes `request`, which goes out with the REQUEST, and closes its request
- * side in the background, as the response decides the outcome.
+ * side in the background, as the response decides the outcome; a server-streaming call with the
+ * `priorityUpdates` option holds it open for priority changes until the response ends instead.
  */
 async function openCall(transport, rpc, shape, request, options) {
   const body = rpc.streamsRequest
@@ -154,9 +157,13 @@ async function openCall(transport, rpc, shape, request, options) {
     : marshalMessage(rpc.requestType, request, rpc.validate, rpc.requestCodec);
   // Only streaming responses have a timed receive; the option does nothing for the other calls.
   const timed = shape.timed === true && Boolean(options.messageTiming);
+  const holdsEnd = shape.priorityUpdates === true && Boolean(options.priorityUpdates);
   const opened = await Call.open(transport, rpc.requestFields, body, options, rpc, timed);
+  if (holdsEnd) {
+    opened.holdRequestEnd();
+  }
   const call = new BidirectionalStreamingCall(opened, rpc, options);
-  if (!rpc.streamsRequest) {
+  if (!rpc.streamsRequest && !holdsEnd) {
     call.closeSend().catch(() => {});
   }
   return await shape.open(call);
@@ -381,6 +388,24 @@ class BidirectionalStreamingCall {
    */
   supersedeRequests() {
     this.#call.supersedeRequests();
+  }
+
+  /**
+   * Changes the call's priority while it runs, to `priority`, `{ urgency, incremental }` as the
+   * `priority` call option takes it: the client schedules what it still sends of the call by it at
+   * once, and tells the server with a PRIORITY_UPDATE frame on the request stream, which
+   * reprioritizes what the server has not sent yet of the responses. The latest change wins, the
+   * server handler's included. Changes made while the request stream is busy go out as one, the
+   * latest, once it is free, and ahead of the requests sent after them. It never waits on the
+   * network, and throws InvalidArgument only for a priority that is not one. Priority is advisory,
+   * and a server may ignore the change.
+   *
+   * A client-streaming or bidirectional call takes changes until closeSend(); a server-streaming
+   * call only with the `priorityUpdates` option. It does nothing otherwise, and once the call
+   * ended.
+   */
+  setPriority(priority) {
+    this.#call.setPriority(priority);
   }
 
   /**
@@ -1066,6 +1091,14 @@ class ClientStreamingCall {
     this.#call.supersedeRequests();
   }
 
+  /**
+   * Changes the call's priority while it runs, until closeAndRecv() closes the request side; see
+   * the bidirectional call.
+   */
+  setPriority(priority) {
+    this.#call.setPriority(priority);
+  }
+
   /** Closes the request stream and returns the final response. */
   async closeAndRecv() {
     this.#call.closeSend().catch(() => {});
@@ -1102,6 +1135,14 @@ class ResponseStream {
   /** Cancels the call unless it already finished. */
   close(reason) {
     return this.#call.close(reason);
+  }
+
+  /**
+   * Changes the call's priority while it runs, if the call was started with the `priorityUpdates`
+   * option, and does nothing otherwise; see the bidirectional call.
+   */
+  setPriority(priority) {
+    this.#call.setPriority(priority);
   }
 
   [Symbol.asyncIterator]() {

@@ -317,6 +317,26 @@ function recording(calls) {
   };
 }
 
+test("calls over QMux over WebSocket send priority changes on their stream", async () => {
+  const calls = [];
+  const server = qmuxServer({ serve: recording(calls) });
+  const channel = await connect("https://example.test/trevrpc", {
+    transports: ["websocket"],
+    WebSocket: server.WebSocket,
+  });
+  const call = await createClient(Droppable, channel).bidi();
+  // The QMux stream's writable takes the new send order like a WebTransport stream's.
+  call.setPriority({ urgency: 0, incremental: true });
+  await call.send({ text: "a" });
+  await call.closeSend();
+  assert.equal(await call.recv(), undefined);
+  assert.deepEqual(
+    calls[0].frames.map(({ type }) => type),
+    [FrameType.PriorityUpdate, FrameType.Message],
+  );
+  channel.close();
+});
+
 test("calls over QMux over WebSocket get no flow and no message streams, though the session has unidirectional streams", async () => {
   const calls = [];
   const server = qmuxServer({ serve: recording(calls) });

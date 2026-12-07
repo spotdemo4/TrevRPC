@@ -39,7 +39,7 @@ import {
   readGoldenVectors,
   turn,
 } from "./support.js";
-import { RpcAnswer, RpcRequest, RpcStatus } from "./wire-server.js";
+import { RpcAnswer, RpcPriority, RpcRequest, RpcStatus } from "./wire-server.js";
 
 const vectors = await readGoldenVectors("zstd-golden-vectors.txt");
 const fromHex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
@@ -558,6 +558,76 @@ test("a replayed call keeps its priority, in its REQUEST and its first stream's 
   assert.deepEqual(transport.streamOptions, [
     { sendOrder: 2 * band + band - 1 },
     { sendOrder: 2 * band + band - 1 },
+  ]);
+});
+
+test("a replayed call carries its latest priority change in its REQUEST instead of an update", async () => {
+  const calls = [];
+  const transport = compressedTransport(
+    uploadEcho(calls, { behavior: (i) => (i === 0 ? "after" : "answer") }),
+  );
+  const client = createClient(CompressedEcho, transport);
+  const call = await client.clientStream({ priority: { urgency: 1 } });
+  await call.send({ message: compressible(0) });
+  call.setPriority({ urgency: 5, incremental: true });
+  const { message } = await call.closeAndRecv();
+  assert.equal(message, compressible(0));
+  await transport.settled();
+  const [first, replay] = calls;
+  assert.deepEqual(first.request.priority, { urgency: 1, incremental: false });
+  assert.deepEqual(first.frames, [FrameType.Message, FrameType.PriorityUpdate]);
+  assert.deepEqual(replay.request.priority, { urgency: 5, incremental: true });
+  assert.deepEqual(replay.frames, [FrameType.Message]);
+  // The replay's stream opens with the new priority's send order.
+  assert.deepEqual(transport.streamOptions[1], { sendOrder: -2 * 2 ** 24 });
+});
+
+test("a priority change made while a refused call's replay opens its stream reaches the replay", async () => {
+  // The priority the server holds from each stream: its REQUEST's, then each update's after it.
+  const held = [];
+  const transport = compressedTransport(async (stream) => {
+    const request = await stream.readRequest();
+    if (request.streamCompression === StreamCompression.Optimistic) {
+      held.push(request.priority);
+      await stream.refuse();
+      return;
+    }
+    const index = held.push(request.priority) - 1;
+    for (let frame; (frame = await stream.readFrame()) !== null;) {
+      if (frame.type === FrameType.PriorityUpdate) {
+        held[index] = RpcPriority.decode(frame.payload);
+      }
+    }
+    await stream.writeStatus();
+    await stream.finish();
+  });
+  // The replay's stream opens once the test says so.
+  const opening = deferred();
+  const open = deferred();
+  const create = transport.createBidirectionalStream.bind(transport);
+  transport.createBidirectionalStream = async (options) => {
+    if (transport.opened === 1) {
+      opening.resolve();
+      await open.promise;
+    }
+    return create(options);
+  };
+  const call = await createClient(CompressedEcho, transport).bidi({ priority: { urgency: 1 } });
+  // Reading the headers reads the refusal, which starts the replay.
+  const headers = call.headers;
+  await opening.promise;
+  call.setPriority({ urgency: 5, incremental: true });
+  open.resolve();
+  await call.send({ message: compressible(0) });
+  await call.closeSend();
+  assert.deepEqual(await headers, {});
+  for await (const response of call) {
+    assert.fail(`unexpected response ${response.message}`);
+  }
+  await transport.settled();
+  assert.deepEqual(held, [
+    { urgency: 1, incremental: false },
+    { urgency: 5, incremental: true },
   ]);
 });
 
