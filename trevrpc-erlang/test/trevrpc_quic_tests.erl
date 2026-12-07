@@ -16,6 +16,9 @@
 %%   not the VM's default of 46422 words, so a full send queue doesn't make
 %%   every other collection a major one. The streaming benchmarks measure
 %%   what that gains.
+%% - Their disconnect timeout is the idle timeout, not erlang_quic's default
+%%   of 16 s, so a connection whose probes burst loss keeps dropping gets as
+%%   long to recover as with quic-go and quinn (#837).
 transport_opts_test_() ->
     %% Longer than the handshake waits below, so a slow handshake fails with
     %% their errors rather than eunit's default 5 s timeout.
@@ -56,7 +59,9 @@ transport_opts() ->
             %% words to 2487399 for instance.
             #{min_bin_vheap_size := Words} = Opts,
             ?assert(min_bin_vheap_size(Client) >= Words),
-            ?assert(min_bin_vheap_size(Server) >= Words)
+            ?assert(min_bin_vheap_size(Server) >= Words),
+            ?assertEqual(30000, disconnect_timeout(Client)),
+            ?assertEqual(30000, disconnect_timeout(Server))
         after
             quic:close(Client, 0)
         end
@@ -83,6 +88,51 @@ recovery_period(Conn) ->
 
 is_record_tagged(Field, Tag) ->
     is_tuple(Field) andalso tuple_size(Field) > 0 andalso element(1, Field) =:= Tag.
+
+%% The disconnect timeout of a connection, a field of the `conn_cfg` record
+%% in its state, which erlang_quic has no getter for either. The record is
+%% private to erlang_quic, so this reads where the field is from the
+%% record's definition in quic_connection's debug information, and fails
+%% saying which part is missing should a release not have it.
+disconnect_timeout(Conn) ->
+    {_StateName, State} = sys:get_state(Conn),
+    case [Field || Field <- tuple_to_list(State), is_record_tagged(Field, conn_cfg)] of
+        [Cfg] -> element(record_index(quic_connection, conn_cfg, disconnect_timeout), Cfg);
+        Found -> error({no_single_conn_cfg_in_connection_state, length(Found)})
+    end.
+
+%% The position of Field in a tuple of record Record, as Module defines it.
+record_index(Module, Record, Field) ->
+    {ok, {Module, [{debug_info, {debug_info_v1, Backend, Data}}]}} =
+        beam_lib:chunks(code:which(Module), [debug_info]),
+    {ok, Forms} = Backend:debug_info(erlang_v1, Module, Data, []),
+    case [Fields || {attribute, _, record, {Name, Fields}} <- Forms, Name =:= Record] of
+        [Fields] ->
+            Names = [record_field_name(F) || F <- Fields],
+            case string:str(Names, [Field]) of
+                0 -> error({no_field_in_record, Record, Field});
+                %% The record's tag comes first.
+                Index -> Index + 1
+            end;
+        _ ->
+            error({no_record_in_debug_info, Module, Record})
+    end.
+
+record_field_name({typed_record_field, Field, _Type}) -> record_field_name(Field);
+record_field_name({record_field, _, {atom, _, Name}}) -> Name;
+record_field_name({record_field, _, {atom, _, Name}, _Default}) -> Name.
+
+%% The idle timeout bounds how long a connection waits for its peer: the
+%% disconnect timeout follows it, none with none, and no shorter than the
+%% second erlang_quic takes.
+disconnect_timeout_test_() ->
+    [
+        ?_assertEqual(
+            Expected,
+            maps:get(disconnect_timeout, trevrpc_quic:transport_opts(?MAX_FRAME, 4, Idle))
+        )
+     || {Idle, Expected} <- [{30000, 30000}, {60000, 60000}, {500, 1000}, {infinity, infinity}]
+    ].
 
 min_bin_vheap_size(Conn) ->
     {min_bin_vheap_size, Words} = process_info(Conn, min_bin_vheap_size),

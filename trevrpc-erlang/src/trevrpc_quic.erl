@@ -334,7 +334,8 @@ connection_window(MaxFrameSize, Streams) when is_integer(Streams), Streams > 0 -
 -doc """
 The transport options of a connection: its receive windows, idle
 timeout (with keep-alives at half of it, so a healthy connection stays
-open), how many concurrent streams of each kind the peer may open
+open, and the only bound on how long a connection waits for its peer),
+how many concurrent streams of each kind the peer may open
 (bidirectional streams carry calls, unidirectional ones the message
 streams of droppable directions), a congestion controller that leaves recovery after a round trip, its UDP
 socket backend, and a binary heap minimum that fits its send queue.
@@ -343,10 +344,27 @@ socket backend, and a binary heap minimum that fits its send queue.
 transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
     StreamWindow = stream_window(MaxFrameSize),
     ConnectionWindow = connection_window(MaxFrameSize, Streams),
+    %% erlang_quic also closes a connection whose data in flight has gone
+    %% unacknowledged for its disconnect timeout, 16 s by default, while
+    %% quic-go and quinn wait for the idle timeout. Under burst loss a
+    %% connection can go that long without a probe and its acknowledgement
+    %% both getting through, as erlang_quic sends one probe at each probe
+    %% timeout where they send two, and then recover: on a 20 ms path with
+    %% about 3% loss in bursts, 10 in 80 runs of the benchmarks stalled until
+    %% the deadline (#837). The disconnect timeout is the idle timeout, so
+    %% such a connection gets as long to recover as with the other runtimes.
+    %% erlang_quic takes only values of at least a second; a shorter idle
+    %% timeout ends the connection first anyway.
     Idle =
         case IdleTimeout of
-            infinity -> #{idle_timeout => 0};
-            _ -> #{idle_timeout => IdleTimeout, keep_alive_interval => max(1, IdleTimeout div 2)}
+            infinity ->
+                #{idle_timeout => 0, disconnect_timeout => infinity};
+            _ ->
+                #{
+                    idle_timeout => IdleTimeout,
+                    keep_alive_interval => max(1, IdleTimeout div 2),
+                    disconnect_timeout => max(1000, IdleTimeout)
+                }
         end,
     Idle#{
         alpn => [trevrpc:alpn()],
