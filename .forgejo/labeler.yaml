@@ -73,6 +73,12 @@ rust:
           - "**/Cargo.toml"
           - "**/Cargo.lock"
 
+swift:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.swift"
+          - "**/Package.resolved"
+
 typescript:
   - changed-files:
       - any-glob-to-any-file:
