@@ -6,14 +6,15 @@
 //                                  [--scenarios <name,...>]
 //
 // Prints `ok <name>`, `fail <name>: <reason>` or `skip <name>: <reason>` for each scenario, and
-// exits 0 only if every scenario it ran passed, and 77 for a transport it does not speak: this
-// client has native QUIC only.
+// exits 0 only if every scenario it ran passed. `--transport` picks native QUIC (`quic`), QMux over
+// TLS on the server's TCP listener (`tcp`), or QUIC with a QMux fallback (`auto`).
 
 import Foundation
 import Logging
 import SwiftProtobuf
 import TrevRPC
 import TrevRPCNIOQUIC
+import TrevRPCQMux
 
 typealias EchoRequest = Trevrpc_Interop_V1_EchoRequest
 typealias EchoResponse = Trevrpc_Interop_V1_EchoResponse
@@ -374,6 +375,7 @@ struct Arguments {
     var ca = ""
     var serverName = "localhost"
     var transport = "quic"
+    var tcpAddr: String?
     var expectTransport: String?
     var scenarios: Set<String>?
 }
@@ -404,9 +406,9 @@ func parseArguments() -> Arguments {
             guard ["quic", "qmux"].contains(value) else { fail("client: unknown transport \(value)", code: 2) }
             parsed.expectTransport = value
         case "--scenarios": parsed.scenarios = Set(value.split(separator: ",").map(String.init))
-        // The TCP address and the compression dictionary are for transports and scenarios this
-        // client does not have yet.
-        case "--tcp-addr", "--dictionary": break
+        case "--tcp-addr": parsed.tcpAddr = value
+        // The compression dictionary is for scenarios this client does not have yet.
+        case "--dictionary": break
         default: fail("client: unknown flag \(flag)\n\(usage)", code: 2)
         }
     }
@@ -430,10 +432,14 @@ struct Interop {
                 fail("client: unknown scenarios: \(unknown.sorted().joined(separator: ", "))", code: 2)
             }
         }
-        if args.transport != "quic" {
-            fail("client: transport \(args.transport) is not supported yet: only quic", code: 77)
-        }
-        let dialer = QUICDialer(serverName: args.serverName, trustRootsPath: args.ca)
+        let quic = QUICDialer(serverName: args.serverName, trustRootsPath: args.ca)
+        let qmux = QMuxDialer(address: args.tcpAddr ?? args.addr, serverName: args.serverName, trustRootsPath: args.ca)
+        let dialer: any Dialer =
+            switch args.transport {
+            case "tcp": qmux
+            case "auto": FallbackDialer(primary: quic, fallback: qmux)
+            default: quic
+            }
         let newChannel: @Sendable (ChannelOptions) throws -> Channel = { options in
             try Channel(address: args.addr, dialer: dialer, options: options)
         }

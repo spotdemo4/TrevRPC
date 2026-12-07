@@ -12,7 +12,7 @@ client also has a TCP fallback for networks that block UDP.
 | JavaScript (Chromium)    | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 | JavaScript (Firefox)     | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 | Python                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
-| Swift                    | native QUIC       | —                   | Go, Rust, Erlang |
+| Swift                    | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
 | Kotlin (Cronet, Android) | HTTP/3            | HTTP/2              | Go, Rust, Erlang |
 | JavaScript (Safari)      | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 
@@ -25,9 +25,10 @@ included, with `trevrpc_protovalidate`.
 The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario.
 
-The Swift client calls native QUIC only, on Linux, and skips the compression, datagram, message
-stream and priority update scenarios, which it does not implement yet; the packaged matrix passes `--may-skip swift` for
-it, so its QMux and fallback cells and those scenarios are reported as skipped.
+The Swift client calls native QUIC and QMux over TLS, on Linux, falling back from one to the other,
+and skips the compression, datagram, message stream and priority update scenarios, which it does not
+implement yet; the packaged matrix passes `--may-skip swift` for it, so those scenarios are reported
+as skipped.
 
 `run.py` drives the desktop matrix. `nix run .#trevrpc-interop` runs it with the
 packaged Go, Rust and Erlang servers and clients and, on Linux, Chromium and Firefox,
@@ -420,8 +421,9 @@ valid for 10 days. The server certificate has SANs `DNS:localhost` and
 `IP:127.0.0.1`, `CA:FALSE` (rustls rejects a CA certificate as a server identity)
 and the `serverAuth` extended key usage (macOS requires it of TLS server
 certificates). Native clients trust the CA (`--ca`): swift-certificates, which the
-Swift client verifies with, rejects a self-signed certificate that is not a CA as
-a trust root, so the server certificate cannot be its own. Browsers trust the
+Swift client verifies with over QUIC, rejects a self-signed certificate that is not
+a CA as a trust root, so the server certificate cannot be its own. Over QMux the
+Swift client verifies with swift-nio-ssl (BoringSSL), against the same CA. Browsers trust the
 server certificate through WebTransport `serverCertificateHashes`, which
 requires ECDSA and at most 14 days validity. The WSS lanes cannot pin a hash, so
 Chromium and Firefox ignore certificate errors instead. Safari cannot, so with

@@ -34,11 +34,19 @@ public protocol ClientConnection: AnyObject, Sendable {
     var kind: TransportKind { get }
     /// Whether the connection can still open streams.
     var isOpen: Bool { get }
-    /// Opens a bidirectional stream for one call. Throws an `UNAVAILABLE` ``RPCError`` once the
-    /// connection has closed.
-    func openStream() async throws -> any ClientStream
+    /// Opens a bidirectional stream for a call of `priority`, which a transport that schedules its
+    /// streams itself sends it by; `nil` ranks as urgency 3, incremental. Throws an `UNAVAILABLE`
+    /// ``RPCError`` once the connection has closed.
+    func openStream(priority: Priority?) async throws -> any ClientStream
     /// Closes the connection; its streams fail.
     func close()
+}
+
+extension ClientConnection {
+    /// Opens a bidirectional stream for a call without a priority.
+    public func openStream() async throws -> any ClientStream {
+        try await openStream(priority: nil)
+    }
 }
 
 /// Why a stream operation failed.

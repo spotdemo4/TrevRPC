@@ -8,6 +8,7 @@
   protobuf,
   swift,
   swiftpm,
+  qmuxGolden,
   wireGolden,
 }:
 stdenv.mkDerivation (finalAttrs: {
@@ -32,7 +33,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   swiftpmDeps = fetchSwiftPMDeps {
     inherit (finalAttrs) pname version src;
-    hash = "sha256-2C+QPMK8joNPIOsH7IeTUJESn/chTDLzx6nIS1lT2ts=";
+    hash = "sha256-FkXwreNjsUVIVQ+SqiWpHq4Ja1NTuJ1+OS8N2RpbS9M=";
   };
 
   # So that swiftpmFlags reaches the SwiftPM hook as an array.
@@ -54,6 +55,7 @@ stdenv.mkDerivation (finalAttrs: {
   doCheck = true;
   env = {
     TREVRPC_WIRE_GOLDEN = "${wireGolden}";
+    TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
     # swift-testing captures a backtrace for every thrown error, and with this toolchain on Linux
     # unwinding through Task.sleep crashes the test runner.
     SWT_SWIFT_ERROR_BACKTRACING_ENABLED = "0";

@@ -227,7 +227,8 @@ final class CallCore: Sendable {
             return
         }
         do {
-            stream = try await connection.transport.openStream()
+            stream = try await connection.transport.openStream(
+                priority: request.priority.map { Priority(urgency: $0.urgency, incremental: $0.incremental) })
         } catch {
             // A connection that has closed reports it through isOpen, and the next call dials
             // again; one that is still open keeps serving the channel's other calls.

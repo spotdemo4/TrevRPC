@@ -12,6 +12,7 @@ final class FakeConnection: ClientConnection {
         var streams: [FakeStream] = []
         var pending: [FakeStream] = []
         var acceptor: CheckedContinuation<FakeStream, Never>?
+        var closeWaiters: [CheckedContinuation<Void, Never>] = []
     }
 
     private let state = Mutex(State())
@@ -19,7 +20,7 @@ final class FakeConnection: ClientConnection {
     var kind: TransportKind { .quic }
     var isOpen: Bool { state.withLock { $0.open } }
 
-    func openStream() async throws -> any ClientStream {
+    func openStream(priority: Priority?) async throws -> any ClientStream {
         let stream = FakeStream()
         let acceptor = try state.withLock { state throws(RPCError) -> CheckedContinuation<FakeStream, Never>? in
             guard state.open else { throw RPCError(.unavailable, "connection closed") }
@@ -54,6 +55,23 @@ final class FakeConnection: ClientConnection {
     /// Closes the connection: its streams fail as a QUIC stack's do when the connection ends.
     func close() {
         drop("connection closed")
+        let waiters = state.withLock { state in
+            defer { state.closeWaiters = [] }
+            return state.closeWaiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Waits until the connection was closed.
+    func waitClosed() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let closed = state.withLock { state -> Bool in
+                if !state.open { return true }
+                state.closeWaiters.append(continuation)
+                return false
+            }
+            if closed { continuation.resume() }
+        }
     }
 
     /// Ends the connection under its streams, as a network failure or the server going away does.

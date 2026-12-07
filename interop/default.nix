@@ -16,8 +16,8 @@ callPackage ./runner.nix {
   runtimeInputs = [ trevrpc-js ];
   # Every server and native client, and the browsers playwright-driver ships, which is only on
   # Linux, as the Swift client is. Safari needs its CA trusted through sudo, so it runs only when
-  # asked for. The Swift client has native QUIC only, and none of the compression, datagram and
-  # message stream scenarios, so its cells may skip them.
+  # asked for. The Swift client has none of the compression, datagram, message stream and priority
+  # update scenarios yet, so its cells may skip them.
   defaults = {
     server = [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"

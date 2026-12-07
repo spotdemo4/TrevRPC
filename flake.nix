@@ -317,7 +317,7 @@
             licenseFile = ./LICENSE;
             # Linux only, so the interop matrix takes it from here rather than from the packages,
             # which leave it out elsewhere.
-            trevrpc-swift = pkgs.callPackage ./trevrpc-swift { inherit wireGolden; };
+            trevrpc-swift = pkgs.callPackage ./trevrpc-swift { inherit wireGolden qmuxGolden; };
           in
           {
             trevrpc-go = pkgs.callPackage ./trevrpc-go {

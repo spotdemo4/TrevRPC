@@ -88,12 +88,19 @@ public struct QUICDialer: Dialer {
         }
         do {
             let serverName = serverName ?? target.host
-            let connection = try await channel.pipeline.handler(type: QUICHandler<StreamConsumer>.self)
-                .flatMap { $0.createOutboundConnection(serverName: serverName, remoteAddress: remote) }
-                .get()
+            // A dial that is cancelled, as the loser of a race to a fallback is, closes its socket
+            // rather than waiting out a handshake nobody answers.
+            let connection = try await withTaskCancellationHandler {
+                try await channel.pipeline.handler(type: QUICHandler<StreamConsumer>.self)
+                    .flatMap { $0.createOutboundConnection(serverName: serverName, remoteAddress: remote) }
+                    .get()
+            } onCancel: {
+                channel.close(promise: nil)
+            }
             return QUICClientConnection(channel: channel, connection: connection)
         } catch {
             channel.close(promise: nil)
+            if Task.isCancelled { throw CancellationError() }
             throw RPCError(.unavailable, "transport unavailable: \(error)")
         }
     }
@@ -131,7 +138,8 @@ final class QUICClientConnection: ClientConnection {
 
     /// Opens a stream and waits for the stack to give it an ID, which waits for the server's
     /// stream limit to allow another stream.
-    func openStream() async throws -> any ClientStream {
+    /// swift-nio-quic has no stream priorities, so the stream's priority reaches only the server.
+    func openStream(priority: Priority?) async throws -> any ClientStream {
         guard isOpen else {
             throw RPCError(.unavailable, "connection closed")
         }
