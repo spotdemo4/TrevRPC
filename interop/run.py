@@ -14,8 +14,8 @@ WebSocket, the fallback from a blocked UDP port to WebSocket, and the app lanes,
 itself serves the page through its HTTP fallback, as a web app's server would, and the page calls
 it over WebTransport or WebSocket. The app-webtransport lane loads the page over HTTP/3 where the
 browser can be made to (Chromium), and app-websocket over HTTP/2, as on a network that blocks UDP.
-Safari cannot ignore certificate errors, so with `--browser safari` the generated certificate is
-trusted in the macOS System keychain for the duration of the run, through non-interactive sudo.
+Safari cannot ignore certificate errors, so with `--browser safari` the generated CA is trusted in
+the macOS System keychain for the duration of the run, through non-interactive sudo.
 """
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ def native_cells(
     every server holds; the fallback lane does not, so both kinds of client are covered."""
     native = server.ports.get("native")
     qmux = server.ports.get("qmux")
-    tls = ["--ca", str(certificate.cert), "--server-name", "localhost"]
+    tls = ["--ca", str(certificate.ca), "--server-name", "localhost"]
     # A server that supports only some scenarios has its clients skip the others.
     scenarios = [] if server.scenarios is None else ["--scenarios", ",".join(server.scenarios)]
     lanes = [
@@ -298,7 +298,7 @@ def run_cell(cell: Cell, server: Server, out: Path) -> Failure | Skipped | Passe
 
 
 class Keychain:
-    """Trusts a certificate in the macOS System keychain until removed. Changes run without
+    """Trusts the run's CA in the macOS System keychain until removed. Changes run without
     prompting and with a deadline, so a missing sudo password or an authorization dialog fails
     the run instead of hanging it.
 
@@ -329,12 +329,12 @@ class Keychain:
         return result.returncode == 0
 
     def trust(self) -> None:
-        cert = str(self.certificate.cert)
+        ca = str(self.certificate.ca)
         if not self._security(
-            "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", SYSTEM_KEYCHAIN, cert
+            "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", SYSTEM_KEYCHAIN, ca
         ):
-            raise RunnerError(f"could not trust {cert} in {SYSTEM_KEYCHAIN}")
-        self.fingerprint = hashlib.sha1(self.certificate.der()).hexdigest().upper()
+            raise RunnerError(f"could not trust {ca} in {SYSTEM_KEYCHAIN}")
+        self.fingerprint = hashlib.sha1(self.certificate.ca_der()).hexdigest().upper()
 
     def untrust(self) -> None:
         if self.fingerprint is None:

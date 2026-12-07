@@ -212,19 +212,17 @@ class StartServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             command = fake_server(root, '{"native":1,"http3":4434,"webtransport":1,"http2":4436}')
-            certificates = run.Certificates(
-                root / "ca.pem", root / "server.pem", root / "server.key"
-            )
+            certificate = run.Certificate(root / "server.pem", root / "server.key", root / "ca.pem")
 
             dictionary = root / "interop.dict"
-            server = run.start_server(command, certificates, "0.0.0.0", dictionary, root)
+            server = run.start_server(command, certificate, "0.0.0.0", dictionary, root)
             problem = server.stop()
 
             self.assertIsNone(problem)
             self.assertEqual(4434, server.port("http3"))
             self.assertEqual(4436, server.port("http2"))
             self.assertEqual(
-                f"server --cert {certificates.certificate} --key {certificates.key} --host 0.0.0.0"
+                f"server --cert {certificate.cert} --key {certificate.key} --host 0.0.0.0"
                 + f" --dictionary {dictionary}",
                 server.log.read_text(encoding="utf-8").strip(),
             )
@@ -233,11 +231,9 @@ class StartServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             command = fake_server(root, '{"http3":4434,"http2":4436,"scenarios":["unary"]}')
-            certificates = run.Certificates(
-                root / "ca.pem", root / "server.pem", root / "server.key"
-            )
+            certificate = run.Certificate(root / "server.pem", root / "server.key", root / "ca.pem")
 
-            server = run.start_server(command, certificates, "0.0.0.0", root / "interop.dict", root)
+            server = run.start_server(command, certificate, "0.0.0.0", root / "interop.dict", root)
             _ = server.stop()
 
             self.assertEqual(["unary"], server.scenarios)
@@ -246,12 +242,10 @@ class StartServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             command = fake_server(root, '{"native":1,"http3":4434}')
-            certificates = run.Certificates(
-                root / "ca.pem", root / "server.pem", root / "server.key"
-            )
+            certificate = run.Certificate(root / "server.pem", root / "server.key", root / "ca.pem")
 
             with self.assertRaisesRegex(run.RunnerError, "'http2'"):
-                _ = run.start_server(command, certificates, "0.0.0.0", root / "interop.dict", root)
+                _ = run.start_server(command, certificate, "0.0.0.0", root / "interop.dict", root)
 
 
 class HostLoadTest(unittest.TestCase):
@@ -596,9 +590,9 @@ class MobileDataTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _ = (root / "dumpsys-0").write_text(MOBILE_ONLY, encoding="utf-8")
-            certificates = run.generate_certificates(root / "certificates")
+            certificate = run.generate_certificate(root / "certificates", (run.EMULATOR_HOST,))
             with booted_emulator(root) as emulator:
-                emulator.prepare(certificates.ca, root)
+                emulator.prepare(certificate.ca, root)
 
             calls = adb_calls(root)
             last = {str(call): index for index, call in enumerate(calls)}
@@ -645,7 +639,7 @@ class CertificatesTest(unittest.TestCase):
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            certificates = run.generate_certificates(Path(temporary))
+            certificates = run.generate_certificate(Path(temporary), (run.EMULATOR_HOST,))
 
             for name, value in [
                 ("-verify_ip", run.EMULATOR_HOST),
@@ -661,7 +655,7 @@ class CertificatesTest(unittest.TestCase):
                         name,
                         value,
                         "-x509_strict",
-                        str(certificates.certificate),
+                        str(certificates.cert),
                     ],
                     capture_output=True,
                     text=True,
@@ -680,7 +674,7 @@ class CertificatesTest(unittest.TestCase):
                     "-noout",
                     "-text",
                     "-in",
-                    str(certificates.certificate),
+                    str(certificates.cert),
                 ],
                 capture_output=True,
                 text=True,

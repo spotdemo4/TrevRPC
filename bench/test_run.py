@@ -988,7 +988,7 @@ class AndroidEmulatorTest(unittest.TestCase):
 
         self.assertEqual([], runner.failures)
         boot = calls[0]
-        self.assertEqual(["emulator", "--ca", str(root / "cert.pem")], boot[:3])
+        self.assertEqual(["emulator", "--ca", str(root / "ca.pem")], boot[:3])
         self.assertEqual(["--output", str(root / "android-emulator")], boot[5:])
         # The client calls over HTTP/3 and HTTP/2, at the ports the server serves them on.
         quic, tcp = calls[1], calls[2]

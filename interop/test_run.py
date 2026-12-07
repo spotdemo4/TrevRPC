@@ -59,7 +59,7 @@ class CellsTest(unittest.TestCase):
         self.assertEqual(
             [
                 "trevrpc-interop-go", "client", "--addr", "127.0.0.1:24999",
-                "--tcp-addr", "127.0.0.1:1002", "--ca", str(self.certificate.cert),
+                "--tcp-addr", "127.0.0.1:1002", "--ca", str(self.certificate.ca),
                 "--server-name", "localhost",
                 "--transport", "auto", "--expect-transport", "qmux",
             ],

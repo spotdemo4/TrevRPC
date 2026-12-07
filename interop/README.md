@@ -12,6 +12,7 @@ client also has a TCP fallback for networks that block UDP.
 | JavaScript (Chromium)    | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 | JavaScript (Firefox)     | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 | Python                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
+| Swift                    | native QUIC       | —                   | Go, Rust, Erlang |
 | Kotlin (Cronet, Android) | HTTP/3            | HTTP/2              | Go, Rust, Erlang |
 | JavaScript (Safari)      | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 
@@ -23,6 +24,10 @@ included, with `trevrpc_protovalidate`.
 
 The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario.
+
+The Swift client calls native QUIC only, on Linux, and skips the compression, datagram and message
+stream scenarios, which it does not implement yet; the packaged matrix passes `--may-skip swift` for
+it, so its QMux and fallback cells and those scenarios are reported as skipped.
 
 `run.py` drives the desktop matrix. `nix run .#trevrpc-interop` runs it with the
 packaged Go, Rust and Erlang servers and clients and, on Linux, Chromium and Firefox,
@@ -54,8 +59,8 @@ what it does, and what it skips is reported, never counted as passed:
 
 Only the cells of runtimes named with `--may-skip` (a client, browser or server
 name) may skip; a skipped cell or scenario anywhere else fails the run, so a
-regression in a complete runtime cannot pass as a skip. Neither the packaged matrix nor the
-`safari` workflow passes it, as every runtime runs every cell. The Android runner takes a
+regression in a complete runtime cannot pass as a skip. The packaged matrix passes it only for
+the Swift client, and the `safari` workflow not at all, as every other runtime runs every cell. The Android runner takes a
 `--may-skip` of its own, which lets it skip only the scenarios the server leaves out of its
 readiness line; the `android` workflow passes it to none, as every server lists every scenario.
 Every run that skipped
@@ -66,7 +71,7 @@ of that every cell passed.
 ## Cells
 
 `run.py` runs one cell per client, server, and transport (`X` is a native client: Go, Rust,
-Erlang or Python; `B` a browser; `S` a server):
+Erlang, Python or Swift; `B` a browser; `S` a server):
 
 | Cell                      | Client  | Transport                                                                                       |
 | ------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
@@ -399,18 +404,20 @@ scenario was skipped, fails.
 
 ### Certificates
 
-`run.py` generates one self-signed ECDSA P-256 certificate valid for 10 days
-with SANs `DNS:localhost` and `IP:127.0.0.1`, `CA:FALSE` (rustls rejects a CA
-certificate as a server identity) and the `serverAuth` extended key usage (macOS
-requires it of TLS server certificates). It is both the server certificate and the
-client trust root. Browsers trust it through WebTransport
-`serverCertificateHashes`, which requires ECDSA and at most 14 days validity.
-The WSS lanes cannot pin a hash, so Chromium and Firefox ignore certificate
-errors instead. Safari cannot, so with `--browser safari` `run.py` adds the
-certificate to the macOS System keychain as a trusted root through `sudo` and
-deletes it when the run ends. It never prompts: `sudo` must not need a password,
-as on CI runners, or must already be authenticated (`sudo -v`). The certificate's
+`run.py` generates an ECDSA P-256 CA and a server certificate it issues, both
+valid for 10 days. The server certificate has SANs `DNS:localhost` and
+`IP:127.0.0.1`, `CA:FALSE` (rustls rejects a CA certificate as a server identity)
+and the `serverAuth` extended key usage (macOS requires it of TLS server
+certificates). Native clients trust the CA (`--ca`): swift-certificates, which the
+Swift client verifies with, rejects a self-signed certificate that is not a CA as
+a trust root, so the server certificate cannot be its own. Browsers trust the
+server certificate through WebTransport `serverCertificateHashes`, which
+requires ECDSA and at most 14 days validity. The WSS lanes cannot pin a hash, so
+Chromium and Firefox ignore certificate errors instead. Safari cannot, so with
+`--browser safari` `run.py` adds the CA to the macOS System keychain as a
+trusted root through `sudo` and deletes it when the run ends. It never prompts: `sudo` must not need a password,
+as on CI runners, or must already be authenticated (`sudo -v`). The CA's
 admin trust settings stay behind, because macOS asks for an admin password in a
 dialog before it removes them, even under `sudo`, and nobody answers it on a CI
-runner. They are harmless: the certificate's private key is deleted with the
-run's scratch directory.
+runner. They are harmless: the CA's private key is deleted with the run's scratch
+directory.

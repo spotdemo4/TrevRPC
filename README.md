@@ -78,6 +78,7 @@ and browsers without WebTransport.
 | [Kotlin](trevrpc-kotlin) (Android)              | —                                                         | HTTP/3       | HTTP/2 (Cronet's built-in fallback) |
 | [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
 | [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS                       |
+| [Swift](trevrpc-swift) (iOS, early)             | —                                                         | native QUIC  | — (not yet)                         |
 
 The browser client is supported on Chromium, Firefox, and Safari with every server. See
 [TCP fallback](https://trev.zip/llc/TrevRPC/wiki/TCP-Fallback) for how the fallbacks are served and chosen.
@@ -416,6 +417,7 @@ nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-js
 nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin
 nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang   # protoc-gen-trevrpc-erlang, -gleam and -elixir
 nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-py
+nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-swift   # Linux; protoc-gen-trevrpc-swift and protoc-gen-swift
 ```
 
 ### download

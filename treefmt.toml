@@ -44,6 +44,16 @@ excludes = [
   "trevrpc-erlang/protoc-gen-trevrpc-gleam/test/gleam/src/**",
 ]
 
+[formatter.swift-format]
+command = "swift-format"
+options = ["format", "--in-place", "--parallel"]
+includes = ["*.swift"]
+# Kept as protoc-gen-swift and protoc-gen-trevrpc-swift generate them, which a check compares against.
+excludes = [
+  "trevrpc-swift/interop/gen/**",
+  "trevrpc-swift/Sources/protoc-gen-trevrpc-swift/trevrpc/**",
+]
+
 [formatter.ruff]
 command = "ruff"
 options = ["format"]

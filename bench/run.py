@@ -1250,7 +1250,7 @@ class AndroidEmulator(Service):
         output = out / "android-emulator"
         output.mkdir(exist_ok=True)
         argv = [
-            *command, "emulator", "--ca", str(certificate.cert),
+            *command, "emulator", "--ca", str(certificate.ca),
             "--work-dir", str(work / "android-emulator"), "--output", str(output),
         ]  # fmt: skip
         super().__init__(
@@ -1332,7 +1332,7 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
     # The Android client's emulator reaches the servers at its alias for the host.
     certificate = generate_certificate(work, (EMULATOR_HOST,) if args.android_emulator else ())
     _ = (out / "results.jsonl").write_text("", encoding="utf-8")
-    tls = ["--ca", str(certificate.cert), "--server-name", "localhost"]
+    tls = ["--ca", str(certificate.ca), "--server-name", "localhost"]
     # WebTransport trusts the certificate by its hash; fetch over HTTP/3 by its public key.
     cert_hash = hashlib.sha256(certificate.der()).hexdigest()
 

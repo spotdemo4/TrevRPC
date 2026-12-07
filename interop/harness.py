@@ -296,27 +296,63 @@ def write_vectors_dictionary(vectors: str, origin: str, directory: Path) -> Path
 
 @dataclass(frozen=True)
 class Certificate:
+    """A server certificate and its key, and the CA that issued it, which clients trust."""
+
     cert: Path
     key: Path
+    ca: Path
 
     def der(self) -> bytes:
+        """The server certificate, DER-encoded."""
         return ssl.PEM_cert_to_DER_cert(self.cert.read_text(encoding="ascii"))
+
+    def ca_der(self) -> bytes:
+        """The CA certificate, DER-encoded."""
+        return ssl.PEM_cert_to_DER_cert(self.ca.read_text(encoding="ascii"))
 
 
 def generate_certificate(directory: Path, addresses: tuple[str, ...] = ()) -> Certificate:
-    """Writes a self-signed ECDSA P-256 certificate for localhost, 127.0.0.1 and `addresses`,
-    such as an Android emulator's alias for the host, valid 10 days."""
-    certificate = Certificate(directory / "cert.pem", directory / "key.pem")
+    """Writes an ECDSA P-256 CA and a server certificate it issues for localhost, 127.0.0.1 and
+    `addresses`, such as an Android emulator's alias for the host, both valid 10 days.
+
+    Clients trust the CA rather than the server certificate itself: rustls rejects a CA
+    certificate as a server's identity, and swift-certificates rejects a self-signed certificate
+    that is not a CA as a trust root."""
+    directory.mkdir(parents=True, exist_ok=True)
+    certificate = Certificate(directory / "cert.pem", directory / "key.pem", directory / "ca.pem")
+    ca_key, request, extensions = (
+        directory / "ca.key",
+        directory / "cert.csr",
+        directory / "cert.ext",
+    )
     names = ",".join(["DNS:localhost", "IP:127.0.0.1", *(f"IP:{address}" for address in addresses)])
+    lines = [
+        f"subjectAltName={names}",
+        "basicConstraints=critical,CA:FALSE",
+        "keyUsage=critical,digitalSignature",
+        "extendedKeyUsage=serverAuth",
+    ]
+    _ = extensions.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    curve = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
     _ = run_checked(
         [
-            "openssl", "req", "-x509",
-            "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-            "-days", "10", "-subj", "/CN=localhost",
-            "-addext", f"subjectAltName={names}",
-            "-addext", "basicConstraints=critical,CA:FALSE",
-            "-addext", "extendedKeyUsage=serverAuth",
-            "-keyout", str(certificate.key), "-out", str(certificate.cert),
+            "openssl", "req", "-x509", *curve, "-days", "10", "-subj", "/CN=TrevRPC interop CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout", str(ca_key), "-out", str(certificate.ca),
+        ]
+    )  # fmt: skip
+    _ = run_checked(
+        [
+            "openssl", "req", "-new", *curve, "-subj", "/CN=localhost",
+            "-keyout", str(certificate.key), "-out", str(request),
+        ]
+    )  # fmt: skip
+    _ = run_checked(
+        [
+            "openssl", "x509", "-req", "-in", str(request), "-days", "10",
+            "-CA", str(certificate.ca), "-CAkey", str(ca_key), "-CAcreateserial",
+            "-extfile", str(extensions), "-out", str(certificate.cert),
         ]
     )  # fmt: skip
     return certificate

@@ -98,6 +98,11 @@
               pyright
               uv
 
+              # swift
+              swift
+              swiftpm
+              swift-format
+
               # erlang / gleam
               beamMinimal29Packages.erlang
               beamMinimal29Packages.rebar3
@@ -308,6 +313,9 @@
             interopHarness = ./interop/harness.py;
             trevrpcProto = ./proto;
             licenseFile = ./LICENSE;
+            # Linux only, so the interop matrix takes it from here rather than from the packages,
+            # which leave it out elsewhere.
+            trevrpc-swift = pkgs.callPackage ./trevrpc-swift { inherit wireGolden; };
           in
           {
             trevrpc-go = pkgs.callPackage ./trevrpc-go {
@@ -380,6 +388,7 @@
             trevrpc-py-interop = pkgs.callPackage ./trevrpc-py/interop {
               inherit (self.packages.${system}) trevrpc-py;
             };
+            inherit trevrpc-swift;
             trevrpc-rust-otel = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-opentelemetry {
               inherit licenseFile;
             };
@@ -404,6 +413,7 @@
                 trevrpc-py-interop
                 trevrpc-rust
                 ;
+              inherit trevrpc-swift;
             };
             # nix run .#trevrpc-bench: the load benchmarks; see bench/README.md.
             trevrpc-bench = pkgs.callPackage ./bench {
@@ -434,6 +444,7 @@
             buf
             erlfmt
             gleam
+            swift-format
           ];
         };
 
@@ -456,6 +467,7 @@
             trevrpc-kotlin = callChecks ./trevrpc-kotlin;
             trevrpc-py = callChecks ./trevrpc-py;
             trevrpc-rust = callChecks ./trevrpc-rust;
+            trevrpc-swift = callChecks ./trevrpc-swift;
             trevrpc-bench-baseline = callChecks ./bench/baseline;
 
             bench = pkgs.callPackage ./bench/check.nix {

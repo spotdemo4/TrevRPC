@@ -242,7 +242,7 @@ class ServerTest(unittest.TestCase):
             command = fake_server(
                 root, 'echo "$@" >&2', "echo '{\"native\":4433}'", "cat >/dev/null"
             )
-            certificate = harness.Certificate(root / "cert.pem", root / "key.pem")
+            certificate = harness.Certificate(root / "cert.pem", root / "key.pem", root / "ca.pem")
 
             server = harness.Server("fake", command, certificate, root, ["--web-root", "web"])
             problem = server.stop()
@@ -261,7 +261,7 @@ class ServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             command = fake_server(root, "echo broken >&2", "exit 3")
-            certificate = harness.Certificate(root / "cert.pem", root / "key.pem")
+            certificate = harness.Certificate(root / "cert.pem", root / "key.pem", root / "ca.pem")
 
             with self.assertRaisesRegex(harness.RunnerError, "exited with 3(.|\n)*broken"):
                 _ = harness.Server("fake", command, certificate, root)
@@ -270,7 +270,7 @@ class ServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             command = fake_server(root, "echo '{\"native\":1}'", "cat >/dev/null", "exit 1")
-            certificate = harness.Certificate(root / "cert.pem", root / "key.pem")
+            certificate = harness.Certificate(root / "cert.pem", root / "key.pem", root / "ca.pem")
 
             server = harness.Server("fake", command, certificate, root)
 
@@ -285,7 +285,7 @@ class ServerTest(unittest.TestCase):
                 "echo '{\"native\":1}'",
                 "while :; do sleep 0.05; done",
             )
-            certificate = harness.Certificate(root / "cert.pem", root / "key.pem")
+            certificate = harness.Certificate(root / "cert.pem", root / "key.pem", root / "ca.pem")
             server = harness.Server("fake", command, certificate, root)
 
             stderr = io.StringIO()
@@ -306,7 +306,7 @@ class ServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             command = fake_server(root, "echo '{\"native\":1}'", "cat >/dev/null")
-            certificate = harness.Certificate(root / "cert.pem", root / "key.pem")
+            certificate = harness.Certificate(root / "cert.pem", root / "key.pem", root / "ca.pem")
             server = harness.Server("fake", command, certificate, root)
 
             stderr = io.StringIO()
@@ -318,7 +318,7 @@ class ServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             command = fake_server(root, "echo before >&2", "echo '{\"native\":1}'", "cat")
-            certificate = harness.Certificate(root / "cert.pem", root / "key.pem")
+            certificate = harness.Certificate(root / "cert.pem", root / "key.pem", root / "ca.pem")
             server = harness.Server("fake", command, certificate, root)
             self.assertIsNone(server.stop())
 
@@ -410,7 +410,7 @@ class CertificateTest(unittest.TestCase):
             for flag, value in [("-verify_hostname", "localhost"), ("-verify_ip", "127.0.0.1")]:
                 result = subprocess.run(
                     [
-                        "openssl", "verify", "-CAfile", str(certificate.cert),
+                        "openssl", "verify", "-CAfile", str(certificate.ca), "-x509_strict",
                         flag, value, str(certificate.cert),
                     ],
                     capture_output=True,

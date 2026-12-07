@@ -34,6 +34,11 @@
   "gradle": {
     "ignorePaths": []
   },
+  // trevrpc-swift/default.nix pins its SwiftPM dependencies with a fetchSwiftPMDeps hash, which
+  // nothing refreshes after an update yet, so trevrpc-swift's dependencies are updated by hand
+  "swift": {
+    "enabled": false
+  },
   // the only submodule is wiki/, which is bumped by hand alongside the
   // changes it documents
   "git-submodules": {

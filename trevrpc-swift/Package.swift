@@ -1,0 +1,80 @@
+// swift-tools-version: 6.4
+// The Swift TrevRPC client. TrevRPC holds the protocol and has no transport of its own;
+// TrevRPCNIOQUIC connects it over native QUIC with swift-nio-quic, on Linux and on Apple platforms.
+// protoc-gen-trevrpc-swift generates clients for the messages protoc-gen-swift generates.
+
+import PackageDescription
+
+let swiftSettings: [SwiftSetting] = [
+    .enableUpcomingFeature("ExistentialAny"),
+    .enableUpcomingFeature("InternalImportsByDefault"),
+    .enableUpcomingFeature("MemberImportVisibility"),
+]
+
+let package = Package(
+    name: "trevrpc-swift",
+    // swift-nio-quic's APIs are available from the 27 releases of Apple's platforms.
+    platforms: [.macOS("27.0"), .iOS("27.0"), .tvOS("27.0"), .visionOS("27.0"), .watchOS("27.0")],
+    products: [
+        .library(name: "TrevRPC", targets: ["TrevRPC"]),
+        .library(name: "TrevRPCNIOQUIC", targets: ["TrevRPCNIOQUIC"]),
+        .executable(name: "protoc-gen-trevrpc-swift", targets: ["protoc-gen-trevrpc-swift"]),
+        .executable(name: "trevrpc-interop-swift", targets: ["TrevRPCInterop"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-protobuf", from: "1.42.1"),
+        .package(url: "https://github.com/apple/swift-nio", from: "2.105.3"),
+        .package(url: "https://github.com/apple/swift-log", from: "1.17.2"),
+        .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.0"),
+        .package(url: "https://github.com/apple/swift-nio-quic-helpers", .upToNextMinor(from: "0.1.2")),
+    ],
+    targets: [
+        .target(
+            name: "TrevRPC",
+            dependencies: [
+                .product(name: "SwiftProtobuf", package: "swift-protobuf")
+            ],
+            swiftSettings: swiftSettings
+        ),
+        .target(
+            name: "TrevRPCNIOQUIC",
+            dependencies: [
+                "TrevRPC",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOQUIC", package: "swift-nio-quic"),
+                .product(name: "NIOQUICHelpers", package: "swift-nio-quic-helpers"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            swiftSettings: swiftSettings
+        ),
+        .executableTarget(
+            name: "protoc-gen-trevrpc-swift",
+            dependencies: [
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+                .product(name: "SwiftProtobufPluginLibrary", package: "swift-protobuf"),
+            ],
+            swiftSettings: swiftSettings
+        ),
+        .executableTarget(
+            name: "TrevRPCInterop",
+            dependencies: [
+                "TrevRPC",
+                "TrevRPCNIOQUIC",
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "interop",
+            exclude: ["generate.sh"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TrevRPCTests",
+            dependencies: [
+                "TrevRPC",
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+            ],
+            swiftSettings: swiftSettings
+        ),
+    ]
+)

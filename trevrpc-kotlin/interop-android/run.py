@@ -38,6 +38,7 @@ from harness import (
     RunnerError,
     Server,
     command_line,
+    generate_certificate,
     run_checked,
     stop_group,
     write_vectors_dictionary,
@@ -98,94 +99,6 @@ def probe(command: list[str], env: dict[str, str] | None = None, timeout: float 
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-# --- certificates ----------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Certificates:
-    ca: Path
-    certificate: Path
-    key: Path
-
-
-def generate_certificates(
-    directory: Path, hosts: tuple[str, ...] = ("127.0.0.1", EMULATOR_HOST)
-) -> Certificates:
-    """Creates an ECDSA P-256 CA and a server certificate for localhost and the given addresses."""
-    directory.mkdir(parents=True, exist_ok=True)
-    ca_key, ca = directory / "ca.key", directory / "ca.pem"
-    key, request, certificate = (
-        directory / "server.key",
-        directory / "server.csr",
-        directory / "server.pem",
-    )
-    extensions = directory / "server.ext"
-    alt_names = ",".join(["DNS:localhost", *(f"IP:{host}" for host in hosts)])
-    lines = [
-        f"subjectAltName={alt_names}",
-        "basicConstraints=critical,CA:FALSE",
-        "keyUsage=critical,digitalSignature",
-        "extendedKeyUsage=serverAuth",
-    ]
-    _ = extensions.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    curve = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
-    _ = run_checked(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            *curve,
-            "-keyout",
-            str(ca_key),
-            "-out",
-            str(ca),
-            "-days",
-            "10",
-            "-subj",
-            "/CN=TrevRPC interop CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
-        ]
-    )
-    _ = run_checked(
-        [
-            "openssl",
-            "req",
-            "-new",
-            *curve,
-            "-keyout",
-            str(key),
-            "-out",
-            str(request),
-            "-subj",
-            "/CN=localhost",
-        ]
-    )
-    _ = run_checked(
-        [
-            "openssl",
-            "x509",
-            "-req",
-            "-in",
-            str(request),
-            "-CA",
-            str(ca),
-            "-CAkey",
-            str(ca_key),
-            "-CAcreateserial",
-            "-out",
-            str(certificate),
-            "-days",
-            "10",
-            "-extfile",
-            str(extensions),
-        ]
-    )
-    return Certificates(ca, certificate, key)
-
-
 # --- interop server --------------------------------------------------------------------------
 
 
@@ -206,11 +119,10 @@ def extract_dictionary(test_apk: Path, directory: Path) -> Path:
 
 
 def start_server(
-    command: list[str], certificates: Certificates, host: str, dictionary: Path, output: Path
+    command: list[str], certificate: Certificate, host: str, dictionary: Path, output: Path
 ) -> Server:
     """Starts the interop server on `host`, holding the compression `dictionary`, and waits for it
     to report its ports."""
-    certificate = Certificate(certificates.certificate, certificates.key)
     arguments = ["--host", host, "--dictionary", str(dictionary)]
     server = Server("interop", command, certificate, output, arguments)
     try:
@@ -831,16 +743,16 @@ def execute(args: Options) -> Outcomes:
     require_free_space(args.work_dir)
     note(host_load())
 
-    certificates = generate_certificates(args.work_dir / "certificates")
+    certificate = generate_certificate(args.work_dir / "certificates", (EMULATOR_HOST,))
     dictionary = extract_dictionary(args.test_apk, args.work_dir)
     server: Server | None = None
     emulator: Emulator | None = None
     try:
         server = start_server(
-            args.server_command, certificates, args.server_host, dictionary, args.output
+            args.server_command, certificate, args.server_host, dictionary, args.output
         )
         emulator = Emulator(args.work_dir, args.output, args.system_image)
-        emulator.prepare(certificates.ca, args.work_dir)
+        emulator.prepare(certificate.ca, args.work_dir)
         _ = emulator.adb("install", "-r", str(args.app_apk), timeout=90)
         _ = emulator.adb("install", "-r", str(args.test_apk), timeout=90)
         _ = emulator.adb("logcat", "-c")
