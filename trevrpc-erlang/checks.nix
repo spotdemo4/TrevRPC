@@ -2,6 +2,7 @@
 {
   beamMinimal29Packages,
   callPackage,
+  erlangBuildEnv,
   erlfmt,
   gdb,
   lib,
@@ -78,6 +79,7 @@ in
       ./interop/src
     ];
     packages = [ erlfmt ];
+    env = erlangBuildEnv;
     script = ''
       erlfmt --check rebar.config src/*.erl src/*.app.src
     '';
@@ -139,6 +141,7 @@ in
       protobuf
       packages.trevrpc-erlang
     ];
+    env = erlangBuildEnv;
     script = ''
       PROTOC_GEN_TREVRPC_ERLANG=$(command -v protoc-gen-trevrpc-erlang) \
         bash trevrpc-erlang/interop/generate.sh "$TMPDIR/generated"
@@ -172,12 +175,15 @@ in
       beamMinimal29Packages.erlang
     ]
     ++ lib.optional (watchdogPreload != "") gdb;
+    # The first VM sets its schedulers on its command line, which ERL_AFLAGS comes before, with the
+    # number online too, which +S 4 alone would leave at ERL_AFLAGS's.
+    env = erlangBuildEnv;
     script = ''
       source hex-tarball-watchdog.sh
       watchdogPreload=${watchdogPreload}
       export ERL_CRASH_DUMP=$TMPDIR/erl_crash.dump FIFO=$TMPDIR/fifo READY=$TMPDIR/ready
       mkfifo "$FIFO"
-      LD_PRELOAD=$watchdogPreload erl -noshell +S 4 +SDcpu 4 +SDio 1 -eval '
+      LD_PRELOAD=$watchdogPreload erl -noshell +S 4:4 +SDcpu 4:4 +SDio 1 -eval '
         Until = fun Until(Done) ->
           case Done() of
             true -> ok;
@@ -280,6 +286,7 @@ in
       ./protoc-gen-trevrpc-elixir/test/elixir/test
     ];
     packages = [ beamMinimal29Packages.elixir ];
+    env = erlangBuildEnv;
     script = ''
       HOME=$(mktemp -d) mix format --check-formatted mix.exs 'test/**/*.exs'
     '';

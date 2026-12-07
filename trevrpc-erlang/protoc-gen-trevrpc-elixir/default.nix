@@ -3,6 +3,7 @@
   callPackage,
   stdenv,
   beamMinimal29Packages,
+  erlangBuildEnv,
   protobuf,
   trevrpcProto,
 }:
@@ -46,6 +47,7 @@ stdenv.mkDerivation (final: {
   nativeBuildInputs = [ rebar3 ];
   # The escript runs on this Erlang, which patchShebangs points it at.
   buildInputs = [ erlang ];
+  env = erlangBuildEnv;
   nativeCheckInputs = [ protobuf ];
   nativeInstallCheckInputs = [ protobuf ];
 

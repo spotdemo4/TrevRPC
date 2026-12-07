@@ -33,7 +33,13 @@
       ...
     }:
     trevpkgs.libs.mkFlake (
-      system: pkgs: {
+      system: pkgs:
+      let
+        # The Erlang packages' and checks' scope, whose builds and checks run the VM with one
+        # scheduler (see trevrpc-erlang/scope.nix).
+        erlang = pkgs.callPackage ./trevrpc-erlang/scope.nix { };
+      in
+      {
 
         # nix develop [#...]
         devShells = {
@@ -313,8 +319,8 @@
             };
             trevrpc-go-qmux = pkgs.callPackage ./trevrpc-go/qmux { inherit qmuxGolden; };
             trevrpc-go-otel = pkgs.callPackage ./trevrpc-go/oteltrevrpc { };
-            trevrpc-erlang-qmux = pkgs.callPackage ./trevrpc-erlang/qmux { inherit qmuxGolden; };
-            trevrpc-erlang = pkgs.callPackage ./trevrpc-erlang {
+            trevrpc-erlang-qmux = erlang.callPackage ./trevrpc-erlang/qmux { inherit qmuxGolden; };
+            trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {
               inherit
                 wireGolden
                 zstdGolden
@@ -322,13 +328,13 @@
                 ;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
-            trevrpc-erlang-otel = pkgs.callPackage ./trevrpc-erlang/opentelemetry { };
-            trevrpc-erlang-autocert = pkgs.callPackage ./trevrpc-erlang/autocert { };
-            trevrpc-erlang-protovalidate = pkgs.callPackage ./trevrpc-erlang/protovalidate {
+            trevrpc-erlang-otel = erlang.callPackage ./trevrpc-erlang/opentelemetry { };
+            trevrpc-erlang-autocert = erlang.callPackage ./trevrpc-erlang/autocert { };
+            trevrpc-erlang-protovalidate = erlang.callPackage ./trevrpc-erlang/protovalidate {
               inherit (self.packages.${system}) trevrpc-erlang;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
-            trevrpc-erlang-interop = pkgs.callPackage ./trevrpc-erlang/interop {
+            trevrpc-erlang-interop = erlang.callPackage ./trevrpc-erlang/interop {
               inherit (self.packages.${system}) trevrpc-erlang trevrpc-erlang-protovalidate;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
@@ -441,7 +447,10 @@
             callChecks = path: pkgs.callChecks path { inherit self; };
           in
           pkgs.mkChecks {
-            trevrpc-erlang = callChecks ./trevrpc-erlang;
+            trevrpc-erlang = pkgs.callChecks ./trevrpc-erlang {
+              inherit self;
+              inherit (erlang) beamMinimal29Packages callPackage erlangBuildEnv;
+            };
             trevrpc-go = callChecks ./trevrpc-go;
             trevrpc-js = callChecks ./trevrpc-js;
             trevrpc-kotlin = callChecks ./trevrpc-kotlin;

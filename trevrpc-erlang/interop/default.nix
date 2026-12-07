@@ -2,6 +2,7 @@
   lib,
   callPackage,
   beamMinimal29Packages,
+  erlangBuildEnv,
   makeWrapper,
   stdenvNoCC,
   trevrpc-erlang,
@@ -97,6 +98,8 @@ stdenvNoCC.mkDerivation {
 
   dontUnpack = true;
   nativeBuildInputs = [ makeWrapper ];
+  # The install check's VMs'; the executable runs with the VM's defaults.
+  env = erlangBuildEnv;
 
   installPhase = ''
     runHook preInstall

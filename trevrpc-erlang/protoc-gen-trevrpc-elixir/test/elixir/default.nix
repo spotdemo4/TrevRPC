@@ -4,6 +4,7 @@
   lib,
   stdenv,
   beamMinimal29Packages,
+  erlangBuildEnv,
   protobuf,
   trevrpcProto,
   trevrpc-erlang,
@@ -40,7 +41,7 @@ stdenv.mkDerivation (final: {
     protocGen
   ];
 
-  env = {
+  env = erlangBuildEnv // {
     ERL_LIBS = erlLibs;
     LANG = "C.UTF-8";
     MIX_ENV = "test";

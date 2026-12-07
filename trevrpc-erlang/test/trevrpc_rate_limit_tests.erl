@@ -350,7 +350,11 @@ concurrent_eviction_test() ->
         end
      || Caller <- Callers
     ],
-    %% Once the limiter got to them, the bound holds again.
+    %% Once the limiter got to them, the bound holds again. A sweep that the
+    %% callers outran asks for another as it ends, which the call below
+    %% doesn't ask for while that one is pending: waiting for the limiter
+    %% first lets buckets/1 wait for the sweep it asks for.
+    _ = sys:get_state(Pid),
     _ = call(Limit, ?SEARCH, {10, 9, 9, 9}),
     ?assert(buckets(Pid) =< 50).
 
