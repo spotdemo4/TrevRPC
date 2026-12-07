@@ -31,7 +31,7 @@ else:
 
 
 def _available() -> bool:
-    return zstd is not None  # pyright: ignore[reportUnnecessaryComparison]
+    return zstd is not None
 
 
 AVAILABLE = _available()

@@ -32,7 +32,7 @@ def normalize_metadata(metadata: MetadataInput | None) -> Metadata:
     for key, value in metadata.items():
         if isinstance(value, str):
             data = value.encode()
-        elif isinstance(value, bytes | bytearray | memoryview):  # pyright: ignore[reportUnnecessaryIsInstance]
+        elif isinstance(value, bytes | bytearray | memoryview):
             data = bytes(value)
         else:
             raise TrevRpcError(Code.INVALID_ARGUMENT, "metadata values must be bytes or strings")

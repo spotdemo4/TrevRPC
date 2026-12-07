@@ -247,7 +247,8 @@ def parse(value: str) -> Profile:
             index += 4
             if word == "episode":
                 before_episode = target
-                target = sections["episode"] = []
+                target = []
+                sections["episode"] = target
             elif target is sections.get("episode"):
                 target = before_episode
             continue
@@ -267,7 +268,8 @@ def parse(value: str) -> Profile:
                 index += 2
             continue
         if word in SECTIONS:
-            target = sections[word] = []
+            target = []
+            sections[word] = target
         else:
             target.append(word)
         index += 1

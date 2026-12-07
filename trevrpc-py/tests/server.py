@@ -1,4 +1,3 @@
-# pyright: reportPrivateUsage=false
 """A small TrevRPC server for testing the client's call paths over real connections: native QUIC on
 aioquic, and QMux over TLS on the runtime's own QMux session in its server role.
 
@@ -93,10 +92,10 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, cast, override
 
 from aioquic.asyncio.protocol import QuicConnectionProtocol
-from aioquic.asyncio.server import serve  # pyright: ignore[reportUnknownVariableType]
+from aioquic.asyncio.server import serve
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.exceptions import DatagramFrameCapacityError
@@ -171,7 +170,8 @@ class Signal:
         self._waiters: list[asyncio.Future[None]] = []
 
     def notify(self) -> None:
-        waiters, self._waiters = self._waiters, []
+        waiters = self._waiters
+        self._waiters = []
         for waiter in waiters:
             if not waiter.done():
                 waiter.set_result(None)
@@ -501,12 +501,12 @@ class ServerCall:
         """A request message's value; raises `CompressionError`."""
         self.request_frames.append(frame_type)
         if frame_type == FrameType.ZSTD_MESSAGE:
-            payload = decompress_message(payload, self._lookup, MAX_FRAME)  # pyright: ignore[reportArgumentType]
+            payload = decompress_message(payload, self._lookup, MAX_FRAME)  # pyrefly: ignore[bad-argument-type]
         elif frame_type == FrameType.ZSTD_STREAM_MESSAGE:
             if not self._stream_requests:
                 raise CompressionError("invalid", "stream compression not enabled")
             if self._inflater is None:
-                self._inflater = StreamDecompressor(self._lookup)  # pyright: ignore[reportArgumentType]
+                self._inflater = StreamDecompressor(self._lookup)  # pyrefly: ignore[bad-argument-type]
             payload = self._inflater.decompress(payload, MAX_FRAME)
         value = StringValue.from_binary(payload).value
         self.values.append(value)
@@ -919,7 +919,7 @@ class _QuicProtocol(QuicConnectionProtocol):
     server: TestServer
 
     def __init__(self, *args: object, **kwargs: object) -> None:
-        super().__init__(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        super().__init__(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
         self._readers: dict[int, FrameReader] = {}
         self._queues: dict[int, asyncio.Queue[str | None]] = {}
         self._calls: dict[int, ServerCall] = {}
@@ -932,10 +932,12 @@ class _QuicProtocol(QuicConnectionProtocol):
         """The client's message streams being read, by stream ID."""
         self._uni_done: set[int] = set()
 
+    @override
     def datagram_received(self, data: bytes | str, addr: object) -> None:
-        super().datagram_received(data, addr)  # pyright: ignore[reportArgumentType]
+        super().datagram_received(data, addr)
         self.server.changed.notify()
 
+    @override
     def quic_event_received(self, event: events.QuicEvent) -> None:
         match event:
             case events.StreamDataReceived(stream_id=stream_id, data=data, end_stream=end) if (
@@ -1060,7 +1062,8 @@ class _QuicProtocol(QuicConnectionProtocol):
             _dispatch(self.server, call, _QuicWire(self, stream_id), queue, self.metadata_sets)
             if call.flow:
                 self._flows[call.flow] = stream_id
-                early, self._early = self._early, []
+                early = self._early
+                self._early = []
                 for data in early:
                     self._datagram(data)
         elif frame_type in _MESSAGE_KINDS:
@@ -1144,6 +1147,7 @@ class _QMuxServerSession(QMuxSession):
     calls: dict[int, ServerCall]
     metadata_sets: dict[int, dict[str, bytes]]
 
+    @override
     def _handle_frame(self, frame: Frame) -> None:
         super()._handle_frame(frame)
         if frame.type in (RESET_STREAM, STOP_SENDING):
@@ -1155,6 +1159,7 @@ class _QMuxServerSession(QMuxSession):
                     call.stop_code = frame.code
         self.server.changed.notify()
 
+    @override
     def _build_record(self) -> bytes | None:
         frames = super()._build_record()
         self.server.changed.notify()
@@ -1318,7 +1323,7 @@ async def start_server(
     configuration = QuicConfiguration(
         is_client=False, alpn_protocols=["trevrpc/1"], max_datagram_frame_size=65535
     )
-    configuration.load_cert_chain(str(cert), str(key))  # pyright: ignore[reportUnknownMemberType]
+    configuration.load_cert_chain(str(cert), str(key))
 
     def create_protocol(*args: object, **kwargs: object) -> _QuicProtocol:
         protocol = _QuicProtocol(*args, **kwargs)
@@ -1334,7 +1339,7 @@ async def start_server(
         return protocol
 
     quic = await serve("127.0.0.1", 0, configuration=configuration, create_protocol=create_protocol)
-    sockname = quic._transport.get_extra_info("sockname")  # pyright: ignore[reportOptionalMemberAccess]
+    sockname = quic._transport.get_extra_info("sockname")  # pyrefly: ignore[missing-attribute]
     test_server.port = cast(tuple[str, int], sockname)[1]
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

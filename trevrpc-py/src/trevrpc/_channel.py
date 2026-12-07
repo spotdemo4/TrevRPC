@@ -14,7 +14,7 @@ from ._call import (
     CallOptions,
     ClientStreamingCall,
     ResponseStream,
-    _StreamingCall,  # pyright: ignore[reportPrivateUsage]
+    _StreamingCall,
     unary_call,
 )
 from ._compression import DEFAULT_STREAM_COMPRESSION_MEMORY, Compression, StreamBudget

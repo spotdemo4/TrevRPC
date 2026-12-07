@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from typing import override
 from unittest import mock
 
 from .server import Signal
@@ -15,6 +16,7 @@ class WaitWhileProgressingTest(unittest.IsolatedAsyncioTestCase):
     """Runs the loop on a clock that only moves when the test moves it, so deadlines pass
     exactly when the test says, however loaded the machine is."""
 
+    @override
     async def asyncSetUp(self) -> None:
         self.now = 0.0
         loop = asyncio.get_running_loop()

@@ -70,8 +70,7 @@ _logger = logging.getLogger(__name__)
 
 # The options that carry rules, from protovalidate's own descriptor of buf/validate/validate.proto.
 _EXTENSIONS: dict[str, Extension[Any, Any]] = {
-    extension.type_name: extension.type  # pyright: ignore[reportUnknownMemberType]
-    for extension in ViolationsPb.desc().file.extensions
+    extension.type_name: extension.type for extension in ViolationsPb.desc().file.extensions
 }
 _MESSAGE_RULES = _EXTENSIONS["buf.validate.message"]
 _ONEOF_RULES = _EXTENSIONS["buf.validate.oneof"]

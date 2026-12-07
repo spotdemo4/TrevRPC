@@ -126,13 +126,25 @@ which Renovate updates. Renovate then runs `nix run .#sync-erlang-deps`, which c
 `protoc-gen-trevrpc-elixir`'s `gpb`, which follows `protoc-gen-trevrpc-erlang`'s. Run it after changing those by hand; the `trevrpc-erlang-deps` check fails
 when they drift
 
-with [uv](https://docs.astral.sh/uv/) and [pyright](https://github.com/microsoft/pyright), in `trevrpc-py/`, where
-pyright is strict over the runtime, its tests, the interop client and `protoc-gen-trevrpc-py`:
+with [ruff](https://docs.astral.sh/ruff/) and [pyrefly](https://pyrefly.org/), from the repository root, over the interop and bench
+harnesses and the other Python scripts. `bench/` and `trevrpc-kotlin/interop-android/` import `interop/`'s harness, so they have
+their own `pyrefly.toml`, which pyrefly uses only for the files it is given: a bare `pyrefly check` skips them, and the
+`python-lint` check runs both:
+
+```sh
+ruff check
+ruff format --check
+pyrefly check --min-severity warn
+pyrefly check --min-severity warn bench trevrpc-kotlin/interop-android
+```
+
+with [uv](https://docs.astral.sh/uv/) and [pyrefly](https://pyrefly.org/), in `trevrpc-py/`, where
+pyrefly is strict over the runtime, its tests, the interop client and `protoc-gen-trevrpc-py`:
 
 ```sh
 uv sync
 uv run pytest
-pyright --pythonpath .venv/bin/python
+pyrefly check --min-severity warn --python-interpreter-path .venv/bin/python
 ```
 
 the Python interop client runs on bindings generated from `interop/proto` with `protoc-gen-py` and

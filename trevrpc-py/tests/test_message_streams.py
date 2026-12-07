@@ -7,14 +7,13 @@ Tests that need the client's request streams to stay unsent hold back what its c
 (`stalled`), instead of racing the event loop; the rest wait on what the test server saw, through
 its `Signal`s."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import unittest
 from collections.abc import Generator
+from typing import override
 from unittest import mock
 
 import trevrpc
@@ -90,6 +89,7 @@ class MessageStreamTest(unittest.IsolatedAsyncioTestCase):
     channel: trevrpc.Channel
     max_uni_streams: int | None = None
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await start_server(max_uni_streams=self.max_uni_streams)
         self.addCleanup(self.server.close)
@@ -101,7 +101,7 @@ class MessageStreamTest(unittest.IsolatedAsyncioTestCase):
             ca=self.server.ca,
             server_name="localhost",
             transport="quic",
-            **options,  # pyright: ignore[reportArgumentType]
+            **options,  # pyrefly: ignore[bad-argument-type]
         )
         self.addAsyncCleanup(channel.close)
         return channel
@@ -173,7 +173,7 @@ class ReceiveTest(MessageStreamTest):
             MethodKind.BIDI_STREAMING, "Droppable", compression=MethodCompression.MESSAGE
         )
         channel = self.new_channel(compression=trevrpc.Compression())
-        values = ["x" * 1000, "y" * 1000]
+        values: list[str] = ["x" * 1000, "y" * 1000]
         responses, _ = await self.echo(values, compressed, channel)
         self.assertCountEqual(responses, values)
         call = self.server.calls[0]

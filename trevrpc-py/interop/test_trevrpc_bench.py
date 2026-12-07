@@ -7,7 +7,7 @@ import asyncio
 import hashlib
 import unittest
 from types import SimpleNamespace
-from typing import cast
+from typing import cast, override
 
 import trevrpc_bench
 from gen.interop_pb import EchoRequest, EchoResponse
@@ -54,7 +54,7 @@ def config(**fields: object) -> Config:
         "validation": "none",
     }
     values.update(fields)
-    return Config(**values)  # pyright: ignore[reportArgumentType]
+    return Config(**values)  # pyrefly: ignore[bad-argument-type]
 
 
 class PayloadTest(unittest.TestCase):
@@ -414,7 +414,7 @@ class LiveWorkloadTest(unittest.IsolatedAsyncioTestCase):
 
         request = LiveRequest(size=4, rate=100.0)
         workload = trevrpc_bench.LiveWorkload(
-            start_call,  # pyright: ignore[reportArgumentType]
+            start_call,  # pyrefly: ignore[bad-argument-type]
             {},
             request,
             100.0,
@@ -458,7 +458,7 @@ class LiveWorkloadTest(unittest.IsolatedAsyncioTestCase):
         good = FakeFrames(wall, clock, [(1_000_300, frame(0, 1_000_200))])
         calls = iter([bad, good])
         workload = trevrpc_bench.LiveWorkload(
-            lambda *_, **__: next(calls),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda *_, **__: next(calls),  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             LiveRequest(size=4, rate=100.0),
             100.0,
@@ -481,13 +481,14 @@ class LiveWorkloadTest(unittest.IsolatedAsyncioTestCase):
         clock = LiveClock()
 
         class Ended(FakeFrames):
+            @override
             async def __anext__(self) -> Frame:
                 raise StopAsyncIteration
 
         second = FakeFrames(wall, clock, [])
         calls = iter([Ended(wall, clock, []), second])
         workload = trevrpc_bench.LiveWorkload(
-            lambda *_, **__: next(calls),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda *_, **__: next(calls),  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             LiveRequest(size=4, rate=100.0),
             100.0,
@@ -659,11 +660,13 @@ class StalledCall(FakeCall):
         self.echoed = echoed
         self.send_closed = asyncio.Event()
 
+    @override
     async def send(self, request: EchoRequest) -> None:
         self.sent.append(request.message)
         if len(self.sent) <= self.echoed:
             self.responses.put_nowait(EchoResponse(message=request.message))
 
+    @override
     async def close_send(self) -> None:
         self.send_closed.set()
 
@@ -677,7 +680,7 @@ class PacedWorkloadTest(unittest.IsolatedAsyncioTestCase):
         calls = [FakeCall(fail_after=7), FakeCall()]
         opened = iter(calls)
         paced = trevrpc_bench.PacedWorkload(
-            lambda **_: next(opened),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda **_: next(opened),  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             trevrpc_bench.new_payload("repeat", 64, 0),
             0.1,
@@ -705,7 +708,7 @@ class PacedWorkloadTest(unittest.IsolatedAsyncioTestCase):
         # never ends, so the run cancels the worker as it does once the grace period is over.
         call = StalledCall(echoed=10)
         paced = trevrpc_bench.PacedWorkload(
-            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda **_: call,  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             trevrpc_bench.new_payload("repeat", 64, 0),
             0.1,
@@ -779,7 +782,7 @@ class BurstWorkloadTest(unittest.IsolatedAsyncioTestCase):
             return call
 
         workload = trevrpc_bench.BurstWorkload(
-            start_call,  # pyright: ignore[reportArgumentType]
+            start_call,  # pyrefly: ignore[bad-argument-type]
             {},
             trevrpc_bench.new_payload("repeat", 64, 0),
             4,
@@ -826,7 +829,7 @@ class BurstWorkloadTest(unittest.IsolatedAsyncioTestCase):
         clock = FakeClock()
         call = FakeBurstCall(clock, 1.0)
         workload = trevrpc_bench.BurstWorkload(
-            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda **_: call,  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             trevrpc_bench.new_payload("repeat", 8, 0),
             2,
@@ -837,8 +840,8 @@ class BurstWorkloadTest(unittest.IsolatedAsyncioTestCase):
         # An echo of the wrong request: the stream is at its request 0, so index 5 is a bug.
         call.requests = 5
         with self.assertRaisesRegex(BenchError, "want request 0 and 8 bytes"):
-            await workload._burst(  # pyright: ignore[reportPrivateUsage]
-                call,  # pyright: ignore[reportArgumentType]
+            await workload._burst(
+                call,  # pyrefly: ignore[bad-argument-type]
                 0,
                 Moments(clock.now, Worker()),
             )
@@ -847,12 +850,13 @@ class BurstWorkloadTest(unittest.IsolatedAsyncioTestCase):
         clock = FakeClock()
 
         class Short(FakeBurstCall):
+            @override
             async def send(self, request: EchoRequest) -> None:
                 await super().send(EchoRequest(message=request.message, count=1))
 
         call = Short(clock, 1.0)
         workload = trevrpc_bench.BurstWorkload(
-            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda **_: call,  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             trevrpc_bench.new_payload("repeat", 8, 0),
             2,
@@ -861,8 +865,8 @@ class BurstWorkloadTest(unittest.IsolatedAsyncioTestCase):
             clock.clock,
         )
         with self.assertRaisesRegex(BenchError, "ended inside a burst"):
-            await workload._burst(  # pyright: ignore[reportPrivateUsage]
-                call,  # pyright: ignore[reportArgumentType]
+            await workload._burst(
+                call,  # pyrefly: ignore[bad-argument-type]
                 0,
                 Moments(clock.now, Worker()),
             )
@@ -871,7 +875,7 @@ class BurstWorkloadTest(unittest.IsolatedAsyncioTestCase):
         clock = FakeClock()
         call = FakeBurstCall(clock, 1.0)
         workload = trevrpc_bench.BurstWorkload(
-            lambda **_: call,  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda **_: call,  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             trevrpc_bench.new_payload("repeat", 8, 0),
             2,
@@ -896,7 +900,7 @@ class BidiOperationTest(unittest.IsolatedAsyncioTestCase):
         calls = [FakeCall(fail_after=1), FakeCall()]
         opened = iter(calls)
         operation = trevrpc_bench.BidiOperation(
-            lambda **_: next(opened),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda **_: next(opened),  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             {},
             trevrpc_bench.new_payload("repeat", 8, 0),
         )
@@ -968,7 +972,7 @@ class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
         worker = Worker()
         moments = Moments(clock.now, worker)
         operation = trevrpc_bench.ClientStreamOperation(
-            lambda **_: FakeClientStream(clock),  # pyright: ignore[reportArgumentType, reportUnknownLambdaType]
+            lambda **_: FakeClientStream(clock),  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
             lambda m: EchoRequest(message=m),
             {},
             trevrpc_bench.new_payload("repeat", 8, 0),
@@ -989,7 +993,7 @@ class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
 
         echo = SimpleNamespace(server_stream=server_stream)
         operation = trevrpc_bench.ServerStreamOperation(
-            echo,  # pyright: ignore[reportArgumentType]
+            echo,  # pyrefly: ignore[bad-argument-type]
             {},
             trevrpc_bench.new_payload("repeat", 8, 0),
             3,
@@ -1035,12 +1039,12 @@ class BulkTest(unittest.IsolatedAsyncioTestCase):
                 FakeBulkStream(1, RuntimeError("bug")),
             ]
         )
-        echo = SimpleNamespace(server_stream=lambda *_, **__: next(streams))  # pyright: ignore[reportUnknownLambdaType]
+        echo = SimpleNamespace(server_stream=lambda *_, **__: next(streams))  # pyrefly: ignore[implicit-any-lambda]
         count = trevrpc_bench.BulkCount()
 
         # Anything but a TrevRPC error ends the bulk call, which run then raises.
         with self.assertRaisesRegex(RuntimeError, "bug"):
-            await trevrpc_bench.run_bulk(echo, {}, count)  # pyright: ignore[reportArgumentType]
+            await trevrpc_bench.run_bulk(echo, {}, count)  # pyrefly: ignore[bad-argument-type]
         self.assertEqual(6, count.responses)
 
 

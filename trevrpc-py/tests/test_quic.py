@@ -1,4 +1,3 @@
-# pyright: reportPrivateUsage=false
 """Calls over native QUIC against the test server in server.py."""
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ import unittest
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Unpack
+from typing import Unpack, override
 from unittest import mock
 
 import trevrpc
@@ -61,6 +60,7 @@ class QuicTest(unittest.IsolatedAsyncioTestCase):
     channel: trevrpc.Channel
     transport: trevrpc.TransportPolicy = "quic"
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await self.start_server()
         self.channel = self.new_channel()
@@ -78,6 +78,7 @@ class QuicTest(unittest.IsolatedAsyncioTestCase):
     async def start_server(self) -> TestServer:
         return await start_server()
 
+    @override
     async def asyncTearDown(self) -> None:
         await self.channel.close()
         self.server.close()
@@ -373,6 +374,7 @@ class FlowControlTest(QuicTest):
 
 
 class StreamLimitTest(QuicTest):
+    @override
     async def start_server(self) -> TestServer:
         return await start_server(max_streams=4)
 
@@ -506,6 +508,7 @@ class CreditConnectionTest(unittest.TestCase):
     """`_CreditConnection` looks at a stream for credit only when its reader released bytes or a
     MAX_STREAM_DATA frame was lost."""
 
+    @override
     def setUp(self) -> None:
         self.quic = _CreditConnection(
             configuration=QuicConfiguration(is_client=True, max_stream_data=1000),
@@ -520,7 +523,7 @@ class CreditConnectionTest(unittest.TestCase):
         self.quic.hold(0, size)
 
     def write_limits(self) -> list[tuple[int, int, int]]:
-        self.quic._write_credit(self.builder, mock.Mock())  # pyright: ignore[reportArgumentType]
+        self.quic._write_credit(self.builder, mock.Mock())  # pyrefly: ignore[bad-argument-type]
         return self.builder.take()
 
     def test_held_bytes_raise_no_credit_until_released(self) -> None:
@@ -561,6 +564,7 @@ class PacketWalkTest(unittest.TestCase):
 
     server_max_stream_data = QuicConfiguration.max_stream_data
 
+    @override
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -568,7 +572,7 @@ class PacketWalkTest(unittest.TestCase):
         server_configuration = QuicConfiguration(
             is_client=False, alpn_protocols=[ALPN], max_stream_data=self.server_max_stream_data
         )
-        server_configuration.load_cert_chain(str(cert), str(key))  # pyright: ignore[reportUnknownMemberType]
+        server_configuration.load_cert_chain(str(cert), str(key))
         client_configuration = QuicConfiguration(
             is_client=True, alpn_protocols=[ALPN], server_name="localhost"
         )
@@ -729,6 +733,7 @@ class PacerTest(unittest.TestCase):
 class SocketTest(unittest.IsolatedAsyncioTestCase):
     """The connection's UDP socket: datagrams read in batches, sends queued while it is full."""
 
+    @override
     async def asyncSetUp(self) -> None:
         self.peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.peer.bind(("127.0.0.1", 0))

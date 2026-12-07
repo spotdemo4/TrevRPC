@@ -9,10 +9,11 @@ import base64
 import random
 import unittest
 from collections.abc import Awaitable, Callable
+from typing import override
 from unittest import mock
 
 import trevrpc
-from protobuf._file_registry import create_file_registry  # pyright: ignore[reportUnknownVariableType]
+from protobuf._file_registry import create_file_registry
 from protobuf.wkt.google.protobuf.descriptor_pb import (
     DescriptorProto,
     FieldDescriptorProto,
@@ -21,8 +22,8 @@ from protobuf.wkt.google.protobuf.descriptor_pb import (
 )
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodCompression, MethodKind, TrevRpcError
-from trevrpc import _compression as compression_module  # pyright: ignore[reportPrivateUsage]
-from trevrpc._compression import DECODER_COST, ENCODER_COST, _redacted  # pyright: ignore[reportPrivateUsage]
+from trevrpc import _compression as compression_module
+from trevrpc._compression import DECODER_COST, ENCODER_COST, _redacted
 from trevrpc._frames import FrameType
 from trevrpc._qmux import QMuxSession
 from trevrpc._stream import Stream
@@ -74,6 +75,7 @@ class CompressionTest(unittest.IsolatedAsyncioTestCase):
         trevrpc.Dictionary(b("dict.d1.dictionary"), (TYPE,)),
     )
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await start_server(dictionaries=self.server_dictionaries)
         self.addCleanup(self.server.close)
@@ -87,7 +89,7 @@ class CompressionTest(unittest.IsolatedAsyncioTestCase):
             "compression": trevrpc.Compression(self.client_dictionaries),
         }
         settings.update(options)
-        channel = trevrpc.Channel(f"127.0.0.1:{self.server.port}", **settings)  # pyright: ignore[reportArgumentType]
+        channel = trevrpc.Channel(f"127.0.0.1:{self.server.port}", **settings)  # pyrefly: ignore[bad-argument-type]
         self.addAsyncCleanup(channel.close)
         return channel
 
@@ -320,7 +322,7 @@ class ReplayTest(CompressionTest):
 
     def patch_open_stream(
         self, channel: trevrpc.Channel, on_replay: Callable[[], Awaitable[None]]
-    ) -> mock._patch[object]:  # pyright: ignore[reportPrivateUsage]
+    ) -> mock._patch[object]:
         """Runs `on_replay` when the call's second stream, its replay's, is opened."""
         open_stream = channel.open_stream
         opened = 0
@@ -366,7 +368,7 @@ class ReplayTest(CompressionTest):
         channel = self.channel
 
         async def reconnect() -> None:
-            connection = channel._connection  # pyright: ignore[reportPrivateUsage]
+            connection = channel._connection
             assert connection is not None
             connection.close()
 
@@ -411,7 +413,7 @@ class ReplayTest(CompressionTest):
 
         def watched(session: QMuxSession, stream: Stream, data: bytes, end: bool) -> bool:
             room = write(session, stream, data, end)
-            if not room and session._client:  # pyright: ignore[reportPrivateUsage]
+            if not room and session._client:
                 blocked.set()
             return room
 
@@ -510,7 +512,7 @@ class ReplayTest(CompressionTest):
                 await call.send(value)
             # The request stream is still open, so the replay's write fails when the call ends.
             await asyncio.wait_for(call.status(), WAIT)
-            task = call._bidi._replay_task  # pyright: ignore[reportPrivateUsage]
+            task = call._bidi._replay_task
             assert task is not None
             await asyncio.wait({task}, timeout=WAIT)
             response = await asyncio.wait_for(call.recv(), WAIT)
@@ -537,7 +539,7 @@ class ReplayTest(CompressionTest):
         # Closed first: the replay's write carries the end of the request stream.
         response = await asyncio.wait_for(call.close_and_recv(), WAIT)
         self.assertEqual(response.value, "early")
-        task = call._call._replay_task  # pyright: ignore[reportPrivateUsage]
+        task = call._call._replay_task
         assert task is not None
         await asyncio.wait({task}, timeout=WAIT)
         self.assertTrue(task.done())

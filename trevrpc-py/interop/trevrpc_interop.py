@@ -398,7 +398,7 @@ async def unreliable(clients: Clients) -> None:
             f"on QUIC: interop-received = {received}, interop-datagrams-received = {datagrams}; "
             f"want 1..{total} and at least 1"
         )
-    connection = clients.channel._connection  # pyright: ignore[reportPrivateUsage]
+    connection = clients.channel._connection
     if getattr(connection, "datagrams_received", 0) == 0:
         raise ScenarioError(
             "the connection received no DATAGRAM frames, so the server sent no response as a "
@@ -479,7 +479,7 @@ async def connection_metadata(clients: Clients) -> None:
         echo = EchoClient(channel)
 
         async def call(message: str, want: str, **options: object) -> None:
-            response = await echo.unary(EchoRequest(message=message), **options)  # pyright: ignore[reportArgumentType]
+            response = await echo.unary(EchoRequest(message=message), **options)  # pyrefly: ignore[bad-argument-type]
             expect_response(response, want, 0)
 
         for message in ("a", "b", "c"):
@@ -640,7 +640,7 @@ async def run(args: argparse.Namespace) -> int:
             transport=args.transport,
             tcp_address=args.tcp_addr or args.addr,
             compression=trevrpc.Compression(dictionaries),
-            **options,  # pyright: ignore[reportArgumentType]
+            **options,  # pyrefly: ignore[bad-argument-type]
         )
 
     channel = new_channel()

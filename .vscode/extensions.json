@@ -4,7 +4,7 @@
     "golang.go",
     "jetbrains.kotlin-server",
     "charliermarsh.ruff",
-    "ms-pyright.pyright",
+    "meta.pyrefly",
     "swiftlang.swift-vscode",
     "vknabel.vscode-apple-swift-format",
     "gleam.gleam",

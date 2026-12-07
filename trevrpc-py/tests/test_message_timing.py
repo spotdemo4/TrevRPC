@@ -5,14 +5,12 @@ A message that came in two reads is told apart from one that came in one by the 
 reads, which a stepped clock sets exactly: the script waits until the client stamped the first read,
 moves the clock, and sends the rest."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import asyncio
 import unittest
 from collections.abc import Awaitable, Callable
-from typing import ClassVar
+from typing import ClassVar, override
 from unittest import mock
 
 import trevrpc
@@ -35,8 +33,8 @@ from .server import (
     ServerCall,
     Signal,
     TestServer,
-    _headers_frame,  # pyright: ignore[reportPrivateUsage]
-    _status_frame,  # pyright: ignore[reportPrivateUsage]
+    _headers_frame,
+    _status_frame,
     start_server,
 )
 
@@ -117,6 +115,7 @@ class TimingTest(unittest.IsolatedAsyncioTestCase):
     server: TestServer
     channel: trevrpc.Channel
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await start_server()
         self.addCleanup(self.server.close)
@@ -125,7 +124,7 @@ class TimingTest(unittest.IsolatedAsyncioTestCase):
             f"127.0.0.1:{port}",
             ca=self.server.ca,
             server_name="localhost",
-            transport=self.transport,  # pyright: ignore[reportArgumentType]
+            transport=self.transport,  # pyrefly: ignore[bad-argument-type]
         )
         self.addAsyncCleanup(self.channel.close)
         self.reads = Reads(self)
@@ -140,7 +139,7 @@ class TimingTest(unittest.IsolatedAsyncioTestCase):
         async with self.channel.server_stream(
             m,
             StringValue(value="go"),
-            **options,  # pyright: ignore[reportArgumentType]
+            **options,  # pyrefly: ignore[bad-argument-type]
         ) as call:
             items = [item async for item in call.timed()]
             await asyncio.wait_for(call.status(), WAIT)
@@ -265,7 +264,7 @@ class StreamTimingTest(TimingTest):
             f"127.0.0.1:{self.server.port if self.transport == 'quic' else self.server.tcp_port}",
             ca=self.server.ca,
             server_name="localhost",
-            transport=self.transport,  # pyright: ignore[reportArgumentType]
+            transport=self.transport,  # pyrefly: ignore[bad-argument-type]
             compression=trevrpc.Compression(),
         )
         self.addAsyncCleanup(self.channel.close)
@@ -496,6 +495,7 @@ class ArrivalLogTest(unittest.TestCase):
 
 
 class StreamArrivalTest(unittest.IsolatedAsyncioTestCase):
+    @override
     def setUp(self) -> None:
         self.transport = mock.Mock()
         self.now = 0.0

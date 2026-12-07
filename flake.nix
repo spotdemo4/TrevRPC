@@ -95,7 +95,7 @@
               # python
               python3
               ruff
-              pyright
+              pyrefly
               uv
 
               # swift
@@ -516,15 +516,22 @@
             python-lint = {
               root = ./.;
               filter = file: file.hasExt "py";
-              include = [ ./pyproject.toml ];
+              include = [
+                ./pyproject.toml
+                ./bench/pyrefly.toml
+                ./trevrpc-kotlin/interop-android/pyrefly.toml
+              ];
               packages = with pkgs; [
                 ruff
-                pyright
+                pyrefly
               ];
+              # bench/ and trevrpc-kotlin/interop-android/ have their own configs, which pyrefly
+              # uses for the files it is given.
               script = ''
                 ruff check
                 ruff format --check
-                pyright
+                pyrefly check --min-severity warn
+                pyrefly check --min-severity warn bench trevrpc-kotlin/interop-android
               '';
             };
 

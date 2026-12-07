@@ -1,10 +1,10 @@
-# pyright: reportPrivateUsage=false
 """`Stream` on its own, fed by a fake transport."""
 
 from __future__ import annotations
 
 import asyncio
 import unittest
+from typing import override
 from unittest import mock
 
 from trevrpc import Code, TrevRpcError
@@ -13,6 +13,7 @@ from trevrpc._stream import Stream
 
 
 class ReaderWakeTest(unittest.IsolatedAsyncioTestCase):
+    @override
     async def asyncSetUp(self) -> None:
         self.transport = mock.Mock()
         self.stream = Stream(self.transport, 0, 1 << 20)
@@ -20,6 +21,7 @@ class ReaderWakeTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertIsNotNone(self.stream._readable)
 
+    @override
     async def asyncTearDown(self) -> None:
         self.read.cancel()
 

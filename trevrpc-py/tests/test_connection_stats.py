@@ -8,6 +8,7 @@ import asyncio
 import struct
 import sys
 import unittest
+from typing import override
 
 import trevrpc
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
@@ -27,6 +28,7 @@ class ConnectionStatsTest(unittest.IsolatedAsyncioTestCase):
     channel: trevrpc.Channel
     transport: trevrpc.TransportPolicy = "quic"
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await start_server()
         self.addCleanup(self.server.close)

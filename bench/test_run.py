@@ -66,7 +66,8 @@ class ParseResultTest(unittest.TestCase):
         # Without them the run measured paced alone.
         for scenario in run.BULK_SCENARIOS:
             paced = {**RESULT, "scenario": scenario, "rate": 100}
-            for bulk in ({}, {"bulk_msgs": 0}):
+            bulks: tuple[dict[str, int], ...] = ({}, {"bulk_msgs": 0})
+            for bulk in bulks:
                 with self.subTest(scenario=scenario, bulk=bulk), self.assertRaises(ValueError):
                     _ = run.parse_result("go", "go", json.dumps({**paced, **bulk}))
             result = run.parse_result("go", "go", json.dumps({**paced, "bulk_msgs": 1}))
@@ -283,7 +284,7 @@ class BrowserTest(unittest.TestCase):
         def run_one(*cell: object) -> None:
             commands.append(cast(list[str], cell[-1]))
 
-        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         flags = ["--browser", "chromium", "--url", "https://127.0.0.1:1"]
         runner.run_matrix("chromium", "connect", run.BROWSER_COMMAND, "grpc-web", flags, None)
 
@@ -306,7 +307,7 @@ class BrowserTest(unittest.TestCase):
         def run_one(*cell: object) -> None:
             commands.append(cast(list[str], cell[-1]))
 
-        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         runner.run_matrix("chromium", "go", run.BROWSER_COMMAND, "webtransport", [], None)
         runner.run_matrix("chromium", "connect", run.BROWSER_COMMAND, "connect-web", [], None)
 
@@ -467,7 +468,7 @@ class MatrixTest(unittest.TestCase):
         def run_one(*cell: object) -> None:
             cells.append(cell)
 
-        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         runner.run_matrix("go", "go", ["go"], "quic", [], "delay 10ms")
 
         self.assertEqual(1, len(cells))
@@ -486,7 +487,7 @@ class MatrixTest(unittest.TestCase):
         def run_one(*cell: object) -> None:
             commands.append(cast(list[str], cell[-1]))
 
-        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         flags = ["--browser", "chromium", "--url", "https://127.0.0.1:1"]
         runner.run_matrix("chromium", "go", run.BROWSER_COMMAND, "webtransport", flags, None)
 
@@ -548,7 +549,7 @@ class MatrixTest(unittest.TestCase):
         def run_one(*cell: object) -> None:
             cells.append(cell)
 
-        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         runner.run_matrix("go", "go", ["go"], "quic", [], None)
 
         self.assertEqual(1, len(cells))
@@ -564,7 +565,7 @@ class MatrixTest(unittest.TestCase):
         def run_one(*cell: object) -> None:
             cells.append(cell)
 
-        runner.run_one = run_one  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         runner.run_matrix("go", "go", ["go"], "tcp", [], "delay 10ms")
         runner.run_matrix("chromium", "go", run.BROWSER_COMMAND, "websocket", [], None)
 
@@ -956,7 +957,7 @@ sys.stdin.read()
 class PortsServer(run.Server):
     """A Server named fake that reports only these ports."""
 
-    def __init__(self, ports: dict[str, int]) -> None:  # pyright: ignore[reportMissingSuperCall]
+    def __init__(self, ports: dict[str, int]) -> None:
         self.name = "fake"
         self.ports = ports
 
@@ -1189,7 +1190,7 @@ class RepeatTest(unittest.TestCase):
             calls.append(name)
             return self.results(next(rates))[0]
 
-        runner.run_once = run_once  # pyright: ignore[reportAttributeAccessIssue]
+        runner.run_once = run_once  # pyrefly: ignore[bad-assignment, method-assign]
         with tempfile.TemporaryDirectory() as out:
             runner.out = Path(out)
             runner.run_one("cell", "go", "go", None, [])
@@ -1391,7 +1392,7 @@ class RetryTest(unittest.TestCase):
 class FakeServer(run.Server):
     """A Server with only a log, which a cell's command appends to."""
 
-    def __init__(self, log: Path) -> None:  # pyright: ignore[reportMissingSuperCall]
+    def __init__(self, log: Path) -> None:
         self.name = "go"
         self.log = log
 

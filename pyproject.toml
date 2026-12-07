@@ -5,25 +5,13 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
-[tool.pyright]
-include = [
-  "interop",
-  "bench",
-  "trevrpc-erlang",
-  "trevrpc-kotlin/interop-android",
-  "trevrpc-kotlin/scripts",
-  "scripts",
-]
-executionEnvironments = [
-  { root = "interop" },
-  { root = "trevrpc-erlang" },
-  { root = "bench", extraPaths = [
-    "interop",
-  ] },
-  { root = "trevrpc-kotlin/interop-android", extraPaths = [
-    "interop",
-  ] },
-]
-pythonVersion = "3.14"
-typeCheckingMode = "strict"
-
+[tool.pyrefly]
+# Each script directory imports its own modules, as its scripts run. bench/ and
+# trevrpc-kotlin/interop-android/ also import interop/'s harness, so they have their own
+# pyrefly.toml, with this python-version and preset: they and interop/ each have a run.py.
+project-includes = ["interop", "trevrpc-erlang/*.py", "trevrpc-kotlin/scripts", "scripts"]
+search-path = ["interop", "trevrpc-erlang", "trevrpc-kotlin/scripts", "scripts"]
+# rebar3's _checkouts link back to trevrpc-erlang/.
+project-excludes = ["**/_checkouts"]
+python-version = "3.14"
+preset = "strict"

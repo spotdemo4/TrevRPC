@@ -223,8 +223,10 @@ class DatagramFlow:
         if self._open:
             return
         self._open = True
-        held, self._held, self._held_bytes = self._held, [], 0
-        arrivals, self._held_arrivals = self._held_arrivals, []
+        held, arrivals = self._held, self._held_arrivals
+        self._held = []
+        self._held_arrivals = []
+        self._held_bytes = 0
         if held:
             self._deliver(held, arrivals if self._timed else None)
         if self.streams is not None:
@@ -256,7 +258,9 @@ class DatagramFlow:
             return
         self._closed = True
         self.sending = False
-        self._held, self._held_bytes, self._held_arrivals = [], 0, []
+        self._held = []
+        self._held_arrivals = []
+        self._held_bytes = 0
         if self.messages is not None:
             self.messages.abandon()
         if self.streams is not None:

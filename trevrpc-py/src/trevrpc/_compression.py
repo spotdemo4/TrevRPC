@@ -215,22 +215,22 @@ class CallCompression:
 
         # The dictionaries to ask about, until the connection has an answer.
         query: tuple[DictionaryInfo, ...] = ()
-        if available and shared is None and (config._by_id or self._plain_requests):  # pyright: ignore[reportPrivateUsage]
-            query = config._query  # pyright: ignore[reportPrivateUsage]
+        if available and shared is None and (config._by_id or self._plain_requests):
+            query = config._query
         self.dictionary_query = query
         self._queried = bool(query)
 
         # Responses may use the response type's dictionary, unless the answer left it out, and no
         # dictionary where the method allows it.
         accept: dict[int, LoadedDictionary | None] = {}
-        response_dictionary = config._by_type.get(response_type.type_name) if available else None  # pyright: ignore[reportPrivateUsage]
+        response_dictionary = config._by_type.get(response_type.type_name) if available else None
         if response_dictionary is not None and (shared is None or response_dictionary.id in shared):
             accept[response_dictionary.id] = response_dictionary
         if plain_responses:
             accept[0] = None
         self._accept = accept
 
-        request_dictionary = config._by_type.get(request_type.type_name) if available else None  # pyright: ignore[reportPrivateUsage]
+        request_dictionary = config._by_type.get(request_type.type_name) if available else None
         self._request_dictionary = request_dictionary
 
         # Stream compression, of the directions that stream and are delivered reliably: the
@@ -321,9 +321,9 @@ class CallCompression:
             dictionary = self._request_dictionary
             compressor: MessageCompressor | None = None
             if dictionary is not None and dictionary.id in shared:
-                compressor = self._config._compressors[dictionary.id]  # pyright: ignore[reportPrivateUsage]
+                compressor = self._config._compressors[dictionary.id]
             elif self._plain_requests and 0 in shared and len(payload) >= PLAIN_MIN_SIZE:
-                compressor = self._config._plain  # pyright: ignore[reportPrivateUsage]
+                compressor = self._config._plain
             if compressor is not None:
                 compressed = compressor.compress(payload)
                 if compressed is not None:
@@ -403,7 +403,7 @@ class CallCompression:
                     if not info.fingerprint:
                         shared[0] = None
                     continue
-                dictionary = config._by_id.get(info.id)  # pyright: ignore[reportPrivateUsage]
+                dictionary = config._by_id.get(info.id)
                 if dictionary is not None and dictionary.fingerprint == info.fingerprint:
                     shared[info.id] = dictionary
             connection.shared = shared

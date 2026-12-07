@@ -4,6 +4,7 @@ channel sends them, and reading the violations of any status."""
 from __future__ import annotations
 
 import unittest
+from typing import override
 
 import protovalidate
 import trevrpc
@@ -237,6 +238,7 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
     server: TestServer
     channel: trevrpc.Channel
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await start_server()
         self.channel = self.new_channel(validator=RequestValidator())
@@ -247,9 +249,10 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
             ca=self.server.ca,
             server_name="localhost",
             transport="quic",
-            **options,  # pyright: ignore[reportArgumentType]
+            **options,  # pyrefly: ignore[bad-argument-type]
         )
 
+    @override
     async def asyncTearDown(self) -> None:
         await self.channel.close()
         self.server.close()

@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, replace
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict
+from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict, override
 
 from protobuf import Message
 
@@ -414,7 +414,7 @@ async def unary_call[Req: Message, Resp: Message](
     channel: StreamOpener, method: Method[Req, Resp], request: Req, options: CallOptions
 ) -> Resp:
     """Sends one request and returns the response."""
-    base, deadline = _prepare(method, options)  # pyright: ignore[reportArgumentType]
+    base, deadline = _prepare(method, options)
     max_frame_size = _frame_limit(channel, options)
     payload = _serialize(request, max_frame_size, channel.validator)
     metadata = CallConnectionMetadata(channel.connection_metadata)
@@ -423,7 +423,7 @@ async def unary_call[Req: Message, Resp: Message](
     try:
         async with asyncio.timeout_at(deadline):
             stream = await channel.open_stream(max_frame_size, base.priority)
-            compression, full = _negotiate(channel, stream, method, base, metadata)  # pyright: ignore[reportArgumentType]
+            compression, full = _negotiate(channel, stream, method, base, metadata)
             frame = _request_frame(full) + compression.encode(payload)
             try:
                 await stream.write(frame, end=True)
@@ -494,7 +494,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
         self._method = method
         self._options = options
         self._max_frame_size = _frame_limit(channel, options)
-        self._request, self._deadline = _prepare(method, options)  # pyright: ignore[reportArgumentType]
+        self._request, self._deadline = _prepare(method, options)
         self._connection_metadata = CallConnectionMetadata(channel.connection_metadata)
         """The set current when the call started, which it keeps, through a replay too."""
         first_payload = (
@@ -580,7 +580,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
         compression, self._request = _negotiate(
             self._channel,
             stream,
-            self._method,  # pyright: ignore[reportArgumentType]
+            self._method,
             self._request,
             self._connection_metadata,
             flow,
@@ -1470,6 +1470,7 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         them, and for a request that travels as a datagram or on the call's stream."""
         self._bidi.supersede_requests()
 
+    @override
     def set_priority(self, priority: Priority) -> None:
         """Changes the call's priority while it runs, as `ResponseStream.set_priority` does, but
         without the `priority_updates` option, until the request stream is closed: the change goes

@@ -534,7 +534,8 @@ def parse_instrumentation(text: str) -> Outcomes:
             block[last_key] = status.group(2)
         elif code:
             _finish_block(outcomes, block, int(code.group(1)))
-            block, last_key = {}, ""
+            block = {}
+            last_key = ""
         elif line.startswith("INSTRUMENTATION_RESULT: shortMsg="):
             outcomes.problems.append(line.split("=", 1)[1])
         elif line.startswith("INSTRUMENTATION_CODE: "):

@@ -77,8 +77,8 @@
     "editor.defaultFormatter": "jetbrains.kotlin-server"
   },
 
-  // ms-pyright.pyright
-  "pyright.disableLanguageServices": false,
+  // meta.pyrefly
+  "python.pyrefly.disableLanguageServices": false,
 
   // charliermarsh.ruff
   "ruff.enable": true,

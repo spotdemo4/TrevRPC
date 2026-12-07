@@ -47,20 +47,12 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-[tool.pyright]
-include = ["src", "tests", "interop", "protoc-gen-trevrpc-py/src"]
+[tool.pyrefly]
+project-includes = ["src", "tests", "interop", "protoc-gen-trevrpc-py/src"]
 # protobuf-py's generated messages are not checked strictly; the clients next to them are.
-exclude = ["**/*_pb.py"]
-executionEnvironments = [
-  { root = "src" },
-  { root = "tests", extraPaths = [
-    "src",
-    ".",
-  ] },
-  { root = "interop", extraPaths = [
-    "src",
-  ] },
-  { root = "protoc-gen-trevrpc-py/src" },
-]
-pythonVersion = "3.14"
-typeCheckingMode = "strict"
+project-excludes = ["**/*_pb.py"]
+# The tests import trevrpc and themselves as the `tests` package; the interop client imports
+# trevrpc, and its bindings and modules from interop/.
+search-path = ["src", ".", "interop", "protoc-gen-trevrpc-py/src"]
+python-version = "3.14"
+preset = "strict"

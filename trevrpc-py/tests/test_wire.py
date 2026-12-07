@@ -493,7 +493,7 @@ class MessageStreamTest(unittest.TestCase):
         for _ in range(100):
             self.assertIsNone(reader.feed(b"\x00" * 600))
         # The frame's payload was skipped as it arrived.
-        self.assertLess(len(reader._buffer), 16)  # pyright: ignore[reportPrivateUsage]
+        self.assertLess(len(reader._buffer), 16)
 
 
 class FrameLimitTest(unittest.TestCase):

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from typing import override
 from unittest import mock
 
 import trevrpc
@@ -40,6 +41,7 @@ class ConnectionMetadataTest(unittest.IsolatedAsyncioTestCase):
     channel: trevrpc.Channel
     transport: trevrpc.TransportPolicy = "quic"
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await start_server()
         self.addCleanup(self.server.close)
@@ -52,14 +54,14 @@ class ConnectionMetadataTest(unittest.IsolatedAsyncioTestCase):
             ca=self.server.ca,
             server_name="localhost",
             transport=self.transport,
-            **options,  # pyright: ignore[reportArgumentType]
+            **options,  # pyrefly: ignore[bad-argument-type]
         )
         self.addAsyncCleanup(channel.close)
         return channel
 
     async def unary(self, value: str, **options: object) -> str:
         reply = await asyncio.wait_for(
-            self.channel.unary(UNARY, StringValue(value=value), **options),  # pyright: ignore[reportArgumentType]
+            self.channel.unary(UNARY, StringValue(value=value), **options),  # pyrefly: ignore[bad-argument-type]
             WAIT,
         )
         return reply.value
@@ -103,7 +105,7 @@ class ConnectionMetadataTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_new_connection_confirms_afresh(self) -> None:
         await self.unary("a")
         await self.unary("b")
-        connection = self.channel._connection  # pyright: ignore[reportPrivateUsage]
+        connection = self.channel._connection
         assert connection is not None
         self.server.connections[-1].close()
         await asyncio.wait_for(connection.closed, WAIT)

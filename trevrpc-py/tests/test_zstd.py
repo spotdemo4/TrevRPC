@@ -19,8 +19,8 @@ from trevrpc._zstd import (
     MessageCompressor,
     StreamCompressor,
     StreamDecompressor,
-    _frame_header,  # pyright: ignore[reportPrivateUsage]
-    _walk_blocks,  # pyright: ignore[reportPrivateUsage]
+    _frame_header,
+    _walk_blocks,
     decompress_message,
     load_dictionary,
 )

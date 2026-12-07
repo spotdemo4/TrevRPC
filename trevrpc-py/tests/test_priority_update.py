@@ -1,4 +1,3 @@
-# pyright: reportPrivateUsage=false
 """Priority updates as a call writes them: the exact writes of `set_priority()` on a fake transport
 that holds writes back as flow control does, and the QMux send queue that a change reorders."""
 
@@ -7,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 from collections.abc import Callable
-from typing import Literal
+from typing import Literal, override
 from unittest import mock
 
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
@@ -19,6 +18,7 @@ from trevrpc._datagram import DatagramReceiver
 from trevrpc._frames import FrameReader, FrameType, encode_frame
 from trevrpc._qmux import _SendQueue, _StreamState
 from trevrpc._stream import Stream
+from trevrpc._validator import MessageValidator
 from trevrpc._wire import RpcPriority, read_fields
 
 from .server import REFUSAL, Signal, _status_frame
@@ -140,7 +140,7 @@ class FakeTransport:
 class FakeChannel:
     max_frame_size = 1 << 20
     stream_budget: StreamBudget | None = None
-    validator = None
+    validator: MessageValidator | None = None
 
     def __init__(self) -> None:
         self.compression = Compression()
@@ -172,6 +172,7 @@ class WatchedLock(asyncio.Lock):
         self.waited = 0
         self._changed = changed
 
+    @override
     async def acquire(self) -> Literal[True]:
         if self.locked():
             self.waited += 1
@@ -180,6 +181,7 @@ class WatchedLock(asyncio.Lock):
 
 
 class WritesTest(unittest.IsolatedAsyncioTestCase):
+    @override
     async def asyncSetUp(self) -> None:
         self.channel = FakeChannel()
         self.transport = self.channel.transport
@@ -188,7 +190,7 @@ class WritesTest(unittest.IsolatedAsyncioTestCase):
         self, kind: str, first: StringValue | None = None, **options: bool
     ) -> _StreamingCall[StringValue, StringValue]:
         method = {"bidi": BIDI, "client": CLIENT_STREAM, "server": SERVER_STREAM}[kind]
-        call = _StreamingCall(self.channel, method, CallOptions(**options), first)  # pyright: ignore[reportArgumentType]
+        call = _StreamingCall(self.channel, method, CallOptions(**options), first)  # pyrefly: ignore[bad-argument-type]
         await call._stream_ready()
         return call
 
@@ -201,7 +203,7 @@ class WritesTest(unittest.IsolatedAsyncioTestCase):
         stream.on_data(data, True)
 
     async def test_a_change_before_the_request_goes_right_after_it(self) -> None:
-        call = _StreamingCall(self.channel, BIDI, {}, None)  # pyright: ignore[reportArgumentType]
+        call = _StreamingCall(self.channel, BIDI, {}, None)
         call.set_priority(Priority(2, incremental=True))
         await call._stream_ready()
         # The stream is opened with it, and the server told right after the REQUEST.
@@ -374,6 +376,7 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
     """A change made while a refused optimistic call is replayed, as a writer holding the refused
     stream waits for the request stream: the replay's stream must end up with it."""
 
+    @override
     async def asyncSetUp(self) -> None:
         self.channel = FakeChannel()
         self.channel.stream_budget = StreamBudget(1 << 20)
@@ -382,7 +385,7 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
     async def start(
         self, **options: Priority
     ) -> tuple[_StreamingCall[StringValue, StringValue], WatchedLock]:
-        call = _StreamingCall(self.channel, STREAM_BIDI, CallOptions(**options), None)  # pyright: ignore[reportArgumentType]
+        call = _StreamingCall(self.channel, STREAM_BIDI, CallOptions(**options), None)  # pyrefly: ignore[bad-argument-type]
         lock = WatchedLock(self.transport.changed)
         call._write_lock = lock
         await call._stream_ready()
@@ -473,7 +476,7 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_change_made_while_the_first_stream_opens_reschedules_it(self) -> None:
         self.channel.hold_opens = True
-        call = _StreamingCall(self.channel, STREAM_BIDI, CallOptions(priority=Priority(1)), None)  # pyright: ignore[reportArgumentType]
+        call = _StreamingCall(self.channel, STREAM_BIDI, CallOptions(priority=Priority(1)), None)
         await self.transport.changed.wait_until(lambda: self.channel.opening == 1)
         call.set_priority(Priority(2))
         self.channel.opens_released.set()

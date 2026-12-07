@@ -13,7 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest import mock
 
 import netem
@@ -405,6 +405,7 @@ class CommandTest(unittest.TestCase):
 
 
 class LinkTest(unittest.TestCase):
+    @override
     def setUp(self) -> None:
         self.commands: list[list[str]] = []
         self.reserved: list[list[int]] = []

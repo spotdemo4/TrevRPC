@@ -3,14 +3,13 @@ sender of request message streams (`MessageStreamSender`), the intake of respons
 (`MessageStreamIntake`), and what the connection (`_CreditConnection`, `QuicTransport`) does for
 them. The end-to-end tests are in `test_message_streams`."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import asyncio
 import socket
 import unittest
 from collections.abc import Callable
+from typing import override
 from unittest import mock
 
 from aioquic._buffer import Buffer
@@ -84,6 +83,7 @@ class FakeWriter:
 
 
 class SenderTest(unittest.IsolatedAsyncioTestCase):
+    @override
     def setUp(self) -> None:
         self.writer = FakeWriter()
         self.sender = MessageStreamSender(self.writer)
@@ -268,6 +268,7 @@ class FakeControl:
 
 
 class IntakeTest(unittest.IsolatedAsyncioTestCase):
+    @override
     def setUp(self) -> None:
         self.control = FakeControl()
         self.delivered: list[tuple[int, bytes]] = []
@@ -576,6 +577,7 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
 class CreditConnectionTest(unittest.TestCase):
     """What `_CreditConnection` does for message streams."""
 
+    @override
     def setUp(self) -> None:
         self.quic = _CreditConnection(
             configuration=QuicConfiguration(is_client=True, max_stream_data=1000),
@@ -642,6 +644,7 @@ class UniStreamRoutingTest(unittest.IsolatedAsyncioTestCase):
     """How `QuicTransport` hands the server's unidirectional streams to calls: by flow ID, with
     unknown ones stopped and the credit of the streams a call has not taken held back."""
 
+    @override
     async def asyncSetUp(self) -> None:
         peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         peer.bind(("127.0.0.1", 0))
@@ -808,6 +811,7 @@ class UniStreamRoutingTest(unittest.IsolatedAsyncioTestCase):
 class UniStreamWriteTest(unittest.IsolatedAsyncioTestCase):
     """How `QuicTransport` opens the client's message streams, against aioquic's own state."""
 
+    @override
     async def asyncSetUp(self) -> None:
         peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         peer.bind(("127.0.0.1", 0))

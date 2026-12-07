@@ -8,7 +8,7 @@ import unittest
 
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodKind, TrevRpcError
-from trevrpc._call import _Response  # pyright: ignore[reportPrivateUsage]
+from trevrpc._call import _Response
 from trevrpc._compression import CallCompression, Compression, ConnectionCompression
 from trevrpc._connection_metadata import CallConnectionMetadata, ConnectionMetadataSource
 from trevrpc._frames import FrameType
@@ -28,7 +28,7 @@ def response() -> _Response:
     return _Response(
         METHOD.kind,
         {},
-        CallCompression(Compression(), ConnectionCompression(), None, METHOD),  # pyright: ignore[reportArgumentType]
+        CallCompression(Compression(), ConnectionCompression(), None, METHOD),
         1024,
         CallConnectionMetadata(ConnectionMetadataSource()),
     )

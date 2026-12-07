@@ -8,7 +8,7 @@ import unittest
 import urllib.error
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 from unittest import mock
 
 import erlang_deps
@@ -72,7 +72,7 @@ def package(name: str, version: str, outer: str, **fields: Any) -> dict[str, Any
 def manifest_toml(packages: list[dict[str, Any]]) -> str:
     def value(item: Any) -> str:
         if isinstance(item, list):
-            return "[" + ", ".join(f'"{x}"' for x in item) + "]"  # pyright: ignore[reportUnknownVariableType]
+            return "[" + ", ".join(f'"{x}"' for x in item) + "]"
         return f'"{item}"'
 
     rows = [
@@ -145,6 +145,7 @@ class Runtime:
 
 
 class TestCase(unittest.TestCase):
+    @override
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -356,6 +357,7 @@ def tarball(checksum: str) -> bytes:
 
 
 class InnerChecksumTest(unittest.TestCase):
+    @override
     def setUp(self) -> None:
         patcher = mock.patch.object(erlang_deps.time, "sleep")
         self.sleep = patcher.start()

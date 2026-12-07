@@ -137,7 +137,7 @@ class _CreditConnection(QuicConnection):
 
     def __init__(self, *, configuration: QuicConfiguration, stream_window: int) -> None:
         super().__init__(configuration=configuration)
-        self._loss._pacer = _Pacer(max_datagram_size=self._max_datagram_size)  # pyright: ignore[reportPrivateUsage]
+        self._loss._pacer = _Pacer(max_datagram_size=self._max_datagram_size)
         self._held: dict[int, int] = {}
         self._credit_due: set[int] = set()
         """Streams whose credit may need a MAX_STREAM_DATA frame."""
@@ -224,7 +224,7 @@ class _CreditConnection(QuicConnection):
         if stream is None:
             return 0
         sender = stream.sender
-        return sender._buffer_stop - sender.highest_offset  # pyright: ignore[reportPrivateUsage]
+        return sender._buffer_stop - sender.highest_offset
 
     def _write_credit(self, builder: QuicPacketBuilder, space: QuicPacketSpace) -> None:
         """Writes the MAX_STREAM_DATA frames that the streams in `_credit_due` need."""
@@ -360,7 +360,7 @@ class _CreditConnection(QuicConnection):
         else:
             return
         space = self._spaces[tls.Epoch.ONE_RTT]
-        pacer = self._loss._pacer  # pyright: ignore[reportPrivateUsage]
+        pacer = self._loss._pacer
 
         # Building packets gives no stream more to send, so the streams that have something are
         # found once. Discarding finished ones here lets the first packet raise MAX_STREAMS.
@@ -761,7 +761,7 @@ class QuicTransport:
     def send_datagram(self, data: bytes) -> bool:
         if self.error is not None:
             return False
-        if len(self._quic._datagrams_pending) >= SEND_QUEUE:  # pyright: ignore[reportPrivateUsage]
+        if len(self._quic._datagrams_pending) >= SEND_QUEUE:
             return False
         try:
             self._quic.send_datagram_frame(data)

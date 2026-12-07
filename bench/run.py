@@ -933,7 +933,7 @@ def table(results: list[Result]) -> str:
     its longest value, such as `stream-dictionary`."""
     rows = [list(COLUMNS), *(r.row() for r in sorted(results, key=Result.sort_key))]
     widths = [
-        max(26 if index == 0 else 16, *(len(str(row[index])) + 1 for row in rows))
+        max(26 if index == 0 else 16, *(len(row[index]) + 1 for row in rows))
         for index in range(len(rows[0]))
     ]
     return "".join(

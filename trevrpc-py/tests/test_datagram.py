@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from typing import override
 from unittest import mock
 
 import trevrpc
@@ -46,6 +47,7 @@ class DatagramTest(unittest.IsolatedAsyncioTestCase):
     server: TestServer
     channel: trevrpc.Channel
 
+    @override
     async def asyncSetUp(self) -> None:
         self.server = await start_server()
         self.addCleanup(self.server.close)
@@ -109,9 +111,9 @@ class FlowTest(DatagramTest):
 
     async def test_the_send_queue_counts_the_datagrams_aioquic_holds(self) -> None:
         await self.echo(["a"])
-        connection = self.channel._connection  # pyright: ignore[reportPrivateUsage]
+        connection = self.channel._connection
         assert isinstance(connection, QuicTransport)
-        pending = connection._quic._datagrams_pending  # pyright: ignore[reportPrivateUsage]
+        pending = connection._quic._datagrams_pending
         self.assertFalse(pending)
         # Nothing flushes between these lines, so aioquic holds what they queue.
         pending.extend([b"\x00"] * (SEND_QUEUE - 1))

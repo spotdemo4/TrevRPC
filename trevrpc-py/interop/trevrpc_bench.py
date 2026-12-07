@@ -1315,7 +1315,7 @@ async def run(args: argparse.Namespace) -> int:
                 "msgs": timeline.msgs,
             }
         if sampler is not None:
-            per_message = sampler.per_message(int(result["msgs"]))  # pyright: ignore[reportArgumentType]
+            per_message = sampler.per_message(int(result["msgs"]))  # pyrefly: ignore[bad-argument-type]
             if per_message is not None:
                 result["wire_bytes_per_msg"] = per_message
         if bulk:
@@ -1327,7 +1327,7 @@ async def run(args: argparse.Namespace) -> int:
             await channel.close()
 
 
-def add_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:  # pyright: ignore[reportPrivateUsage]
+def add_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     bench = commands.add_parser("bench", help="run one load-benchmark cell against a server")
     bench.add_argument("--addr", required=True)
     bench.add_argument("--tcp-addr")

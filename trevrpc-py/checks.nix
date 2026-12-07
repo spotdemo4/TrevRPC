@@ -2,7 +2,7 @@
 {
   mkUvEnv,
   protobuf,
-  pyright,
+  pyrefly,
   python314,
   self,
   stdenv,
@@ -11,7 +11,7 @@
 let
   packages = self.packages.${stdenv.hostPlatform.system};
 
-  # The locked dependencies of the runtime and of the plugin, for pyright and the generators.
+  # The locked dependencies of the runtime and of the plugin, for pyrefly and the generators.
   runtimeEnv = mkUvEnv {
     src = ./.;
     python = python314;
@@ -24,7 +24,7 @@ let
   };
 in
 {
-  # Strict pyright over the runtime, its tests, the interop client and the plugin, with the locked
+  # Strict pyrefly over the runtime, its tests, the interop client and the plugin, with the locked
   # dependencies. The interop bindings are checked as the generated code users import.
   typecheck = {
     root = ./.;
@@ -35,9 +35,9 @@ in
       ./interop
       ./protoc-gen-trevrpc-py/src
     ];
-    packages = [ pyright ];
+    packages = [ pyrefly ];
     script = ''
-      pyright --pythonpath ${runtimeEnv}/bin/python
+      pyrefly check --min-severity warn --python-interpreter-path ${runtimeEnv}/bin/python
     '';
   };
 

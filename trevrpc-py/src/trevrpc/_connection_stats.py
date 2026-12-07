@@ -64,19 +64,19 @@ def quic_stats(connection: QuicConnection) -> ConnectionStats:
     aioquic has no public API for them, so this reads `_loss`, its `QuicPacketRecovery`, and that
     object's RTT estimates, which the version bounds in pyproject.toml pin and
     `test_connection_stats` checks. The RTTs are known once the first sample, which the handshake
-    takes, is in. aioquic assigns some of them from values pyright cannot type, hence the `float`
-    calls.
+    takes, is in. aioquic assigns some of them from values type checkers cannot type, hence the
+    `float` calls.
     """
-    recovery = connection._loss  # pyright: ignore[reportPrivateUsage]
+    recovery = connection._loss
     window = recovery.congestion_window
-    if not recovery._rtt_initialized:  # pyright: ignore[reportPrivateUsage]
+    if not recovery._rtt_initialized:
         return ConnectionStats("quic", congestion_window=window)
     return ConnectionStats(
         "quic",
-        smoothed_rtt=float(recovery._rtt_smoothed),  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]
-        min_rtt=float(recovery._rtt_min),  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]
-        latest_rtt=float(recovery._rtt_latest),  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]
-        rtt_variation=float(recovery._rtt_variance),  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]
+        smoothed_rtt=float(recovery._rtt_smoothed),
+        min_rtt=float(recovery._rtt_min),
+        latest_rtt=float(recovery._rtt_latest),
+        rtt_variation=float(recovery._rtt_variance),
         congestion_window=window,
     )
 

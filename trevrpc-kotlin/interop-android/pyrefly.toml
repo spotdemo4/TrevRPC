@@ -1,0 +1,5 @@
+# The root pyproject.toml's settings, also resolving imports from interop/, whose harness this
+# imports.
+search-path = [".", "../../interop"]
+python-version = "3.14"
+preset = "strict"

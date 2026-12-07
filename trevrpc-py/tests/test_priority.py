@@ -1,4 +1,3 @@
-# pyright: reportPrivateUsage=false
 """Call priority: the `priority` call option and method default, the REQUEST field that carries
 them over native QUIC and QMux, the priority a QMux stream sends by, the defaults
 protoc-gen-trevrpc-py generates, and the priority updates of `set_priority()` as the server sees
@@ -53,7 +52,7 @@ class PriorityTest(QuicTest):
         )
 
     async def test_an_invalid_priority_fails_the_call_before_it_opens(self) -> None:
-        for priority in (Priority(-1), Priority(1.5), Priority(1, incremental=1)):  # pyright: ignore[reportArgumentType]
+        for priority in (Priority(-1), Priority(1.5), Priority(1, incremental=1)):  # pyrefly: ignore[bad-argument-type]
             await self.expect_status(
                 self.channel.unary(UNARY, s("x"), priority=priority), Code.INVALID_ARGUMENT
             )
@@ -171,7 +170,7 @@ class PriorityUpdateTest(QuicTest):
 
     async def test_an_invalid_priority_raises(self) -> None:
         call = self.channel.bidi_stream(BIDI)
-        for priority in (Priority(-1), Priority(1, incremental=1)):  # pyright: ignore[reportArgumentType]
+        for priority in (Priority(-1), Priority(1, incremental=1)):  # pyrefly: ignore[bad-argument-type]
             with self.assertRaises(trevrpc.TrevRpcError) as caught:
                 call.set_priority(priority)
             self.assertEqual(caught.exception.code, Code.INVALID_ARGUMENT)

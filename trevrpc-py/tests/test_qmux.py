@@ -25,8 +25,8 @@ from trevrpc._qmux import (
     Parameters,
     QMuxError,
     QMuxSession,
-    _SendQueue,  # pyright: ignore[reportPrivateUsage]
-    _StreamState,  # pyright: ignore[reportPrivateUsage]
+    _SendQueue,
+    _StreamState,
     application_close_frame,
     client_parameters,
     max_data_frame,
@@ -216,7 +216,7 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         first = await peer.receive()
         self.assertEqual(first[0][0], 0x3F5153300D0A0D0A)
         peer.send(parameters.encode())
-        await asyncio.wait_for(asyncio.shield(session._handshake), WAIT)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(asyncio.shield(session._handshake), WAIT)
         return session, peer
 
     @staticmethod
@@ -233,7 +233,7 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(sys.platform == "linux", "reads TCP_NOTSENT_LOWAT back on Linux")
     async def test_limits_the_bytes_the_socket_holds_unsent(self) -> None:
         session, _ = await self.start()
-        sock = session._writer.get_extra_info("socket")  # pyright: ignore[reportPrivateUsage]
+        sock = session._writer.get_extra_info("socket")
         self.assertEqual(
             NOT_SENT_LOWAT, sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT)
         )
@@ -300,7 +300,7 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         # Runs until it waits for credit.
         second = asyncio.create_task(session.open_stream(1000), eager_start=True)
         self.assertFalse(second.done())
-        self.assertEqual(len(session._open_waiters), 1)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(session._open_waiters), 1)
         peer.send(max_streams_bidi_frame(2))
         self.assertEqual((await asyncio.wait_for(second, WAIT)).id, 4)
 
@@ -317,18 +317,18 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
 
     def fake_clock(self, session: QMuxSession) -> list[float]:
         """Replaces the session's idle clock; tests advance `clock[0]` and run its timer."""
-        clock = [session._now()]  # pyright: ignore[reportPrivateUsage]
-        session._now = lambda: clock[0]  # pyright: ignore[reportPrivateUsage]
+        clock = [session._now()]
+        session._now = lambda: clock[0]
         return clock
 
     async def test_idle_timeout(self) -> None:
         session, _ = await self.start(idle_timeout=10_000)
         clock = self.fake_clock(session)
         clock[0] += 9.9
-        session._on_timer()  # pyright: ignore[reportPrivateUsage]
+        session._on_timer()
         self.assertIsNone(session.error)
         clock[0] += 0.1
-        session._on_timer()  # pyright: ignore[reportPrivateUsage]
+        session._on_timer()
         assert session.error is not None
         self.assertIn("idle", session.error.message)
 
@@ -343,10 +343,10 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         await peer.receive_until(0x0A)  # STREAM with a length
         # 15 s after the peer was last heard from, 7.5 s after the last record sent.
         clock[0] += 7.5
-        session._on_timer()  # pyright: ignore[reportPrivateUsage]
+        session._on_timer()
         self.assertIsNone(session.error)
         clock[0] += 2.5
-        session._on_timer()  # pyright: ignore[reportPrivateUsage]
+        session._on_timer()
         self.assertIsNotNone(session.error)
 
     async def test_waits_for_connection_credit_without_spinning(self) -> None:
@@ -426,20 +426,20 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         """A peer that stops reading holds the writer in drain(): close() still ends the
         connection, after its grace period."""
         session, _ = await self.start()
-        writer = session._writer  # pyright: ignore[reportPrivateUsage]
+        writer = session._writer
         parked = asyncio.Event()
 
         async def stuck() -> None:
             parked.set()
             await asyncio.get_running_loop().create_future()
 
-        writer.drain = stuck
+        writer.drain = stuck  # pyrefly: ignore[method-assign]
         stream = await session.open_stream(1000)
         await stream.write(b"x")
         await asyncio.wait_for(parked.wait(), WAIT)
-        session._close_grace = 0.05  # pyright: ignore[reportPrivateUsage]
+        session._close_grace = 0.05
         session.close()
-        task = session._writer_task  # pyright: ignore[reportPrivateUsage]
+        task = session._writer_task
         await asyncio.wait({task}, timeout=WAIT)
         self.assertTrue(task.done())
         self.assertTrue(writer.transport.is_closing())
@@ -449,7 +449,7 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         send forever: the idle timeout aborts the connection after the grace period."""
         session, _ = await self.start(idle_timeout=10_000)
         clock = self.fake_clock(session)
-        transport = session._writer.transport  # pyright: ignore[reportPrivateUsage]
+        transport = session._writer.transport
         aborted = asyncio.Event()
         abort = transport.abort
 
@@ -462,24 +462,24 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(transport, "close"),
             mock.patch.object(transport, "abort", spy),
         ):
-            session._close_grace = 0.05  # pyright: ignore[reportPrivateUsage]
+            session._close_grace = 0.05
             clock[0] += 10
-            session._on_timer()  # pyright: ignore[reportPrivateUsage]
+            session._on_timer()
             self.assertIsNotNone(session.error)
             await asyncio.wait_for(aborted.wait(), WAIT)
 
     async def test_a_clean_close_disarms_the_abort(self) -> None:
         session, peer = await self.start()
-        session._close_grace = 0.05  # pyright: ignore[reportPrivateUsage]
+        session._close_grace = 0.05
         session.close()
         await peer.receive_until(APPLICATION_CLOSE)
         peer.writer.close()
         await session.closed
-        await asyncio.wait_for(session._writer_task, WAIT)  # pyright: ignore[reportPrivateUsage]
-        closed = session._closed_task  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(session._writer_task, WAIT)
+        closed = session._closed_task
         assert closed is not None
         await asyncio.wait_for(closed, WAIT)
-        timer = session._abort_timer  # pyright: ignore[reportPrivateUsage]
+        timer = session._abort_timer
         self.assertTrue(timer is None or timer.cancelled())
 
     async def test_close_sends_an_application_close(self) -> None:

@@ -100,7 +100,7 @@ class RunWithDeadlineTest(unittest.TestCase):
             os.close(write_end)
 
         with os.fdopen(read_end) as pipe:
-            ended, _, _ = select.select([pipe], [], [], 10)
+            ended, _, _ = select.select([pipe], (), (), 10)
             self.assertTrue(ended, "a process of the group outlived the deadline")
             self.assertEqual("", pipe.read())
         self.assertIsNone(result.returncode)
@@ -132,7 +132,7 @@ class RunWithDeadlineTest(unittest.TestCase):
             os.close(write_end)
 
         with os.fdopen(read_end) as pipe:
-            ended, _, _ = select.select([pipe], [], [], 10)
+            ended, _, _ = select.select([pipe], (), (), 10)
             self.assertTrue(ended, "a process of the group outlived its leader")
             self.assertEqual("", pipe.read())
         self.assertIsNone(result.returncode)

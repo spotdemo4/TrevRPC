@@ -645,7 +645,7 @@ class QMuxSession:
             reader, writer = await asyncio.open_connection(
                 host, port, ssl=context, server_hostname=server_name
             )
-        except (OSError, ssl.SSLError) as error:
+        except OSError as error:  # ssl.SSLError is one
             raise TrevRpcError(Code.UNAVAILABLE, f"transport unavailable: {error}") from error
         protocol = writer.get_extra_info("ssl_object").selected_alpn_protocol()
         if protocol != QMUX_ALPN:
@@ -951,7 +951,7 @@ class QMuxSession:
             self._fail(error)
         except asyncio.IncompleteReadError:
             self._terminated(_unavailable("connection closed in the middle of a record"))
-        except (OSError, ssl.SSLError) as error:
+        except OSError as error:  # ssl.SSLError is one
             self._terminated(_unavailable(str(error) or type(error).__name__))
         except asyncio.CancelledError:
             raise
@@ -1142,7 +1142,8 @@ class QMuxSession:
         self._maybe_forget(state)
 
     def _wake_openers(self) -> None:
-        waiters, self._open_waiters = self._open_waiters, []
+        waiters = self._open_waiters
+        self._open_waiters = []
         for waiter in waiters:
             if not waiter.done():
                 waiter.set_result(None)
@@ -1166,7 +1167,7 @@ class QMuxSession:
                     return
                 await writer.drain()
                 self._check_drained()
-        except (OSError, ssl.SSLError, ConnectionError) as error:
+        except OSError as error:  # ssl.SSLError and ConnectionError are ones
             self._terminated(_unavailable(str(error) or type(error).__name__))
 
     def _check_drained(self) -> None:

@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from typing import override
 from unittest import mock
 
 import harness
@@ -25,7 +26,7 @@ PORTS = {
 class FakeServer(harness.Server):
     """A Server with fixed ports and no process."""
 
-    def __init__(  # pyright: ignore[reportMissingSuperCall]
+    def __init__(
         self,
         name: str,
         ports: dict[str, int] | None = None,
@@ -39,6 +40,7 @@ class FakeServer(harness.Server):
 class CellsTest(unittest.TestCase):
     certificate: harness.Certificate
 
+    @override
     @classmethod
     def setUpClass(cls) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -262,7 +264,7 @@ class KeychainTest(unittest.TestCase):
                 mock.patch.object(harness, "DUMP_GRACE", 0.2),
                 contextlib.redirect_stderr(stderr),
             ):
-                succeeded = run.Keychain._security("delete-certificate", "-Z", "AB")  # pyright: ignore[reportPrivateUsage]
+                succeeded = run.Keychain._security("delete-certificate", "-Z", "AB")
         return succeeded, stderr.getvalue()
 
     def test_prints_what_a_command_wrote(self) -> None:
