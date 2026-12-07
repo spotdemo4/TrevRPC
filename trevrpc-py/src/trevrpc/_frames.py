@@ -30,6 +30,28 @@ DEFAULT_MAX_FRAME_SIZE = 4 * 1024 * 1024
 MAX_FRAME_HEADER_SIZE = 16
 """Two 8-byte varints: a stream receive window of the frame size plus this always fits a frame."""
 
+MAX_CONNECTION_WINDOW = 16 * 1024 * 1024
+"""The largest connection receive window derived from stream windows."""
+
+CLIENT_RECEIVE_STREAMS = 64
+"""How many streams' windows a client's connection receive window holds, as far as
+`MAX_CONNECTION_WINDOW` allows.
+
+One stream must not be able to take all of the connection's credit. A stream that may hold a whole
+frame unread otherwise fills the connection window by itself, and then every other response on the
+connection waits for credit: some QUIC stacks, Quinn among them, admit a write against the
+connection's credit before they apply stream priorities, so a server writing a bulk response keeps
+winning the credit each MAX_DATA frame brings, and the other calls' responses wait for as long as it
+runs."""
+
+
+def client_connection_window(max_frame_size: int) -> int:
+    """The connection receive window of a client whose largest frame is `max_frame_size`: room for
+    `CLIENT_RECEIVE_STREAMS` stream windows, at most `MAX_CONNECTION_WINDOW`, and never less than
+    one stream window."""
+    stream_window = max_frame_size + MAX_FRAME_HEADER_SIZE
+    return max(stream_window, min(MAX_CONNECTION_WINDOW, stream_window * CLIENT_RECEIVE_STREAMS))
+
 
 def encode_frame(frame_type: int, payload: bytes | bytearray | memoryview) -> bytes:
     """Encodes a frame with minimal varints."""

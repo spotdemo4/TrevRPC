@@ -15,6 +15,18 @@ const (
 	// defaultConnectionReceiveWindow bounds the data a peer may have in flight
 	// on one connection when MaxStreamBodySize sets no smaller bound.
 	defaultConnectionReceiveWindow = 16 << 20
+
+	// clientReceiveStreams is how many streams' windows a client's connection
+	// receive window holds, as far as defaultConnectionReceiveWindow allows.
+	//
+	// One stream must not be able to take all of the connection's credit. A
+	// stream that may hold a whole frame unread otherwise fills the connection
+	// window by itself, and then every other response on the connection waits
+	// for credit: some QUIC stacks, Quinn among them, admit a write against the
+	// connection's credit before they apply stream priorities, so a server
+	// writing a bulk response keeps winning the credit each MAX_DATA frame
+	// brings, and the other calls' responses wait for as long as it runs.
+	clientReceiveStreams = 64
 )
 
 // frameReceiveWindow is the smallest stream receive window that can hold one
@@ -31,15 +43,30 @@ func frameReceiveWindow(maxFrameSize int) uint64 {
 // defaultConnectionReceiveWindow or MaxStreamBodySize when that is smaller, and
 // never less than one frame.
 func connectionReceiveWindow(options ServerOptions, streamWindow uint64) uint64 {
-	connectionWindow := streamWindow
+	streams := uint64(1)
 	if options.MaxConcurrentStreamsPerConnection > 1 {
-		connectionWindow = saturatingMulUint64(streamWindow, uint64(options.MaxConcurrentStreamsPerConnection))
+		streams = uint64(options.MaxConcurrentStreamsPerConnection)
 	}
 	bound := uint64(defaultConnectionReceiveWindow)
 	if options.MaxStreamBodySize > 0 {
 		bound = min(bound, uint64(options.MaxStreamBodySize))
 	}
-	return max(min(connectionWindow, bound), streamWindow)
+	return boundedConnectionWindow(streamWindow, streams, bound)
+}
+
+// clientConnectionReceiveWindow is the connection receive window of a client
+// connection, QUIC or QMux, whose streams' windows are streamWindow: room for
+// clientReceiveStreams of them, at most defaultConnectionReceiveWindow, and
+// never less than one.
+func clientConnectionReceiveWindow(streamWindow uint64) uint64 {
+	return boundedConnectionWindow(streamWindow, clientReceiveStreams, defaultConnectionReceiveWindow)
+}
+
+// boundedConnectionWindow is the connection receive window for streams
+// concurrent streams with streamWindow each: their sum, at most bound, and
+// never less than one stream window.
+func boundedConnectionWindow(streamWindow, streams, bound uint64) uint64 {
+	return max(min(saturatingMulUint64(streamWindow, streams), bound), streamWindow)
 }
 
 // streamCreditFactor is how many times MaxConcurrentStreamsPerConnection a

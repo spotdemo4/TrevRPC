@@ -31,7 +31,7 @@ from typing import Literal
 from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
 from ._connection_stats import ConnectionStats, tcp_stats
-from ._frames import MAX_FRAME_HEADER_SIZE
+from ._frames import MAX_FRAME_HEADER_SIZE, client_connection_window
 from ._status import Code, TrevRpcError
 from ._stream import CANCEL_CODE, Stream
 from ._varint import MAX_VARINT, decode_varint, encode_varint, varint_len
@@ -371,6 +371,18 @@ class Parameters:
 # Session
 
 
+def client_parameters(max_frame_size: int, idle_timeout: float) -> Parameters:
+    """The transport parameters of a client: a stream's receive window holds one frame and its
+    header, the connection's has room for `CLIENT_RECEIVE_STREAMS` of those up to 16 MiB (see
+    `client_connection_window`), and the server may open no streams."""
+    return Parameters(
+        max_idle_timeout=round(idle_timeout * 1000),
+        initial_max_data=client_connection_window(max_frame_size),
+        initial_max_stream_data_bidi_local=max_frame_size + MAX_FRAME_HEADER_SIZE,
+        max_record_size=RECORD_SIZE,
+    )
+
+
 def _is_uni(stream_id: int) -> bool:
     return bool(stream_id & 2)
 
@@ -601,7 +613,7 @@ class QMuxSession:
         idle_timeout: float,
     ) -> QMuxSession:
         """Connects over TLS with ALPN `qmux-02.trevrpc-1` and waits for the server's transport
-        parameters. Receive windows hold one frame, and the server may open no streams."""
+        parameters, with `client_parameters`."""
         context = ssl.create_default_context()
         if verify:
             if cafile is not None or cadata is not None:
@@ -624,15 +636,12 @@ class QMuxSession:
                 f"transport unavailable: server negotiated ALPN {protocol!r} instead of "
                 f"{QMUX_ALPN!r}",
             )
-        window = max_frame_size + MAX_FRAME_HEADER_SIZE
-        parameters = Parameters(
-            max_idle_timeout=round(idle_timeout * 1000),
-            initial_max_data=window,
-            initial_max_stream_data_bidi_local=window,
-            max_record_size=RECORD_SIZE,
-        )
         session = cls(
-            reader, writer, client=True, parameters=parameters, max_frame_size=max_frame_size
+            reader,
+            writer,
+            client=True,
+            parameters=client_parameters(max_frame_size, idle_timeout),
+            max_frame_size=max_frame_size,
         )
         try:
             await asyncio.shield(session._handshake)

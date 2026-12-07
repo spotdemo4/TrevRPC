@@ -6,7 +6,7 @@ import { CompressionPending } from "./compression.js";
 import { ConnectionMetadataSource } from "./connection-metadata.js";
 import { readConnectionStats } from "./connection-stats.js";
 import { interceptorList } from "./interceptor.js";
-import { DefaultMaxFrameSize } from "./limits.js";
+import { clientConnectionWindow, DefaultMaxFrameSize, MaxFrameHeaderSize } from "./limits.js";
 import { closeQuietly, dialRace } from "./race.js";
 import {
   Code,
@@ -519,13 +519,13 @@ const QMuxProtocol = "qmux-02.trevrpc-1";
 
 /**
  * The transport parameters of TrevRPC's QMux sessions. The server opens no streams and sends no
- * datagrams, and the session and each stream receive one frame of the default `maxFrameSize` and
- * its header, which is at most 16 bytes, at a time.
+ * datagrams. Each stream receives one frame of the default `maxFrameSize` and its header at a
+ * time, and the session the windows of several streams (see `clientConnectionWindow`).
  */
 const QMuxParameters = Object.freeze({
   maxIdleTimeoutMs: 0,
-  initialMaxData: DefaultMaxFrameSize + 16,
-  initialMaxStreamDataBidiLocal: DefaultMaxFrameSize + 16,
+  initialMaxData: clientConnectionWindow(DefaultMaxFrameSize),
+  initialMaxStreamDataBidiLocal: DefaultMaxFrameSize + MaxFrameHeaderSize,
   initialMaxStreamDataBidiRemote: 0,
   initialMaxStreamDataUni: 0,
   initialMaxStreamsBidi: 0,

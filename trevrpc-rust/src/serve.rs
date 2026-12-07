@@ -13,7 +13,8 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::quic::{
-    ServerConnection, frame_receive_window, negotiated_protocol, saturating_usize_to_u64, varint,
+    MAX_CONNECTION_RECEIVE_WINDOW, ServerConnection, connection_receive_window,
+    frame_receive_window, negotiated_protocol, saturating_usize_to_u64, varint,
 };
 use crate::server::{Server, ServerOptions};
 use crate::server_transport::try_acquire_permit;
@@ -330,7 +331,7 @@ pub fn transport_limits(options: &ServerOptions) -> TransportLimits {
     let stream_receive_window = frame_receive_window(options.max_frame_size());
     TransportLimits {
         stream_receive_window,
-        connection_receive_window: connection_receive_window(options, stream_receive_window),
+        connection_receive_window: server_connection_receive_window(options, stream_receive_window),
         max_concurrent_bidi_streams: options.max_concurrent_streams_per_connection().map(
             |max_streams| {
                 stream_credit_limit(Some(max_streams))
@@ -363,27 +364,19 @@ fn apply_transport_limits(config: &mut quinn::TransportConfig, options: &ServerO
     config.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());
 }
 
-/// The connection receive window when the stream body limit sets no smaller one.
-const DEFAULT_CONNECTION_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
-
 /// Bounds the data a peer may have in flight across the streams of one connection: a frame on
-/// every stream, at most [`DEFAULT_CONNECTION_RECEIVE_WINDOW`] or the stream body limit when that
-/// is smaller, and never less than one frame.
-fn connection_receive_window(options: &ServerOptions, stream_receive_window: u64) -> u64 {
-    let every_stream = match options.max_concurrent_streams_per_connection() {
-        Some(max_streams) if max_streams > 1 => {
-            stream_receive_window.saturating_mul(saturating_usize_to_u64(max_streams))
-        }
-        _ => stream_receive_window,
-    };
-    let bound =
-        options
-            .max_stream_body_size()
-            .map_or(DEFAULT_CONNECTION_RECEIVE_WINDOW, |max_body_size| {
-                DEFAULT_CONNECTION_RECEIVE_WINDOW.min(saturating_usize_to_u64(max_body_size))
-            });
-
-    every_stream.min(bound).max(stream_receive_window)
+/// every stream, at most [`MAX_CONNECTION_RECEIVE_WINDOW`] or the stream body limit when that is
+/// smaller, and never less than one frame.
+fn server_connection_receive_window(options: &ServerOptions, stream_receive_window: u64) -> u64 {
+    let streams = options
+        .max_concurrent_streams_per_connection()
+        .map_or(1, saturating_usize_to_u64);
+    let bound = options
+        .max_stream_body_size()
+        .map_or(MAX_CONNECTION_RECEIVE_WINDOW, |max_body_size| {
+            MAX_CONNECTION_RECEIVE_WINDOW.min(saturating_usize_to_u64(max_body_size))
+        });
+    connection_receive_window(stream_receive_window, streams, bound)
 }
 
 /// Waits for `tasks` to finish, aborting them if `timeout` elapses first. Returns whether they all

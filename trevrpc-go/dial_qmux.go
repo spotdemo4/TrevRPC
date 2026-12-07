@@ -63,13 +63,13 @@ func dialError(parent context.Context, err error) error {
 	return Unavailable("transport unavailable: " + err.Error())
 }
 
-// clientQMuxConfig mirrors clientQUICConfig: receive windows hold one frame
+// clientQMuxConfig mirrors clientQUICConfig: it has the same receive windows
 // and the server may not open streams.
 func clientQMuxConfig(maxFrameSize int) qmux.Config {
-	window := frameReceiveWindow(maxFrameSize)
+	streamWindow := frameReceiveWindow(maxFrameSize)
 	return qmux.Config{Parameters: qmux.Parameters{
-		InitialMaxData:                window,
-		InitialMaxStreamDataBidiLocal: window,
+		InitialMaxData:                clientConnectionReceiveWindow(streamWindow),
+		InitialMaxStreamDataBidiLocal: streamWindow,
 		MaxRecordSize:                 qmuxMaxRecordSize,
 	}}
 }

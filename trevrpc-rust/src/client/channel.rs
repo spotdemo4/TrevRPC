@@ -355,8 +355,10 @@ impl ChannelConfig {
 impl ChannelConfig {
     /// Builds the Quinn client configuration for an endpoint used by a [`Channel`].
     ///
-    /// The configuration advertises [`crate::ALPN`] and sizes the QUIC stream windows for this
-    /// configuration's maximum frame size. Native clients never accept peer-initiated
+    /// The configuration advertises [`crate::ALPN`] and sizes the QUIC receive windows for this
+    /// configuration's maximum frame size: one frame per stream, and 64 frames per connection, up
+    /// to 16 MiB but never less than one frame, so that a stream that fills its window does not
+    /// hold back the other calls on the connection. Native clients never accept peer-initiated
     /// bidirectional streams, so that limit is zero; the server may open unidirectional streams,
     /// which carry the response message streams of the calls that use
     /// [`Delivery::Droppable`](crate::Delivery::Droppable) or
@@ -372,9 +374,10 @@ impl ChannelConfig {
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
         transport.congestion_controller_factory(crate::congestion::factory());
-        let window = crate::quic::frame_receive_window(self.max_frame_size);
-        transport.stream_receive_window(crate::quic::varint(window));
-        transport.receive_window(crate::quic::varint(window));
+        let (stream_window, connection_window) =
+            crate::quic::client_receive_windows(self.max_frame_size);
+        transport.stream_receive_window(crate::quic::varint(stream_window));
+        transport.receive_window(crate::quic::varint(connection_window));
         transport.datagram_receive_buffer_size(Some(crate::datagram::DATAGRAM_RECEIVE_BUFFER));
         transport.max_concurrent_bidi_streams(0_u8.into());
         transport.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());

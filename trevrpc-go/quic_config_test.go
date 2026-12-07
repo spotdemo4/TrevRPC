@@ -93,7 +93,10 @@ func TestQUICConfigOnlyTightensCallerLimitsAndDoesNotMutateBase(t *testing.T) {
 
 	client := clientQUICConfig(nil, 128)
 	if client.MaxIncomingStreams != -1 || client.MaxIncomingUniStreams != defaultClientUniStreams || client.MaxStreamReceiveWindow != 144 {
-		t.Fatalf("clients accept no bidirectional streams, take message streams, and bound windows to one frame: %+v", client)
+		t.Fatalf("clients accept no bidirectional streams, take message streams, and bound stream windows to one frame: %+v", client)
+	}
+	if client.InitialConnectionReceiveWindow != 64*144 || client.MaxConnectionReceiveWindow != 64*144 {
+		t.Fatalf("a client's connection window holds 64 frames: %+v", client)
 	}
 	if client := clientQUICConfig(&quic.Config{MaxIncomingUniStreams: -1}, 128); client.MaxIncomingUniStreams != -1 {
 		t.Fatalf("a caller can refuse message streams: %+v", client)

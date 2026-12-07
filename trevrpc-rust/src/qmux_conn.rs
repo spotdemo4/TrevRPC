@@ -50,13 +50,13 @@ pub fn server_config(options: &ServerOptions) -> qmux::Config {
     config
 }
 
-/// The `QMux` transport parameters of a client: like a QUIC client, it receives at most one frame
-/// per stream at a time and accepts no streams from the server.
+/// The `QMux` transport parameters of a client: it has the receive windows of a QUIC client and
+/// accepts no streams from the server.
 pub fn client_config(max_frame_size: usize) -> qmux::Config {
-    let window = crate::quic::frame_receive_window(max_frame_size);
+    let (stream_window, connection_window) = crate::quic::client_receive_windows(max_frame_size);
     let mut config = base_config();
-    config.max_data = window;
-    config.max_stream_data_bidi_local = window;
+    config.max_data = connection_window;
+    config.max_stream_data_bidi_local = stream_window;
     config.max_stream_data_bidi_remote = 0;
     config.max_streams_bidi = 0;
     // The server's idle timeout and keep-alives govern the connection.
@@ -270,7 +270,14 @@ impl ChunkSource for QmuxRecvSource {
 mod tests {
     use crate::server::ServerOptions;
 
-    use super::server_config;
+    use super::{client_config, server_config};
+
+    #[test]
+    fn client_windows_match_the_quic_client() {
+        let config = client_config(1024);
+        assert_eq!(config.max_stream_data_bidi_local, 1040);
+        assert_eq!(config.max_data, 64 * 1040);
+    }
 
     #[test]
     fn server_streams_match_the_quic_credit() {

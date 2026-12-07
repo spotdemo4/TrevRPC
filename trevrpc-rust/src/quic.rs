@@ -27,6 +27,42 @@ pub fn frame_receive_window(max_frame_size: usize) -> u64 {
     saturating_usize_to_u64(max_frame_size).saturating_add(FRAME_HEADER_LEN)
 }
 
+/// The largest connection receive window derived from stream windows, unless a smaller bound
+/// applies.
+pub const MAX_CONNECTION_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
+
+/// The connection receive window for `streams` concurrent streams with `stream_window` each: their
+/// sum, at most `bound`, and never less than one stream window.
+pub fn connection_receive_window(stream_window: u64, streams: u64, bound: u64) -> u64 {
+    stream_window
+        .saturating_mul(streams)
+        .min(bound)
+        .max(stream_window)
+}
+
+/// How many streams' windows a client's connection receive window holds, as far as
+/// [`MAX_CONNECTION_RECEIVE_WINDOW`] allows.
+///
+/// One stream must not be able to take all of the connection's credit. A stream that may hold a
+/// whole frame unread otherwise fills the connection window by itself, and then every other
+/// response on the connection waits for credit: Quinn admits a write against the connection's
+/// credit before it applies stream priorities, so a server writing a bulk response keeps winning
+/// the credit each `MAX_DATA` frame brings, and the other calls' responses wait for as long as it
+/// runs.
+const CLIENT_RECEIVE_STREAMS: u64 = 64;
+
+/// The stream and connection receive windows of a client connection, QUIC or `QMux`, whose largest
+/// frame is `max_frame_size`.
+pub fn client_receive_windows(max_frame_size: usize) -> (u64, u64) {
+    let stream_window = frame_receive_window(max_frame_size);
+    let connection_window = connection_receive_window(
+        stream_window,
+        CLIENT_RECEIVE_STREAMS,
+        MAX_CONNECTION_RECEIVE_WINDOW,
+    );
+    (stream_window, connection_window)
+}
+
 pub fn saturating_usize_to_u64(value: usize) -> u64 {
     value.try_into().unwrap_or(u64::MAX)
 }
@@ -358,7 +394,24 @@ impl MuxRecvStream for Chunked<quinn::RecvStream> {
 
 #[cfg(test)]
 mod tests {
-    use super::quarter_stream_id;
+    use super::{client_receive_windows, quarter_stream_id};
+
+    #[test]
+    fn a_client_connection_window_holds_many_frames_up_to_16_mib() {
+        // The default 4 MiB frames: four of them fill the 16 MiB bound.
+        assert_eq!(
+            client_receive_windows(4 * 1024 * 1024),
+            (4 * 1024 * 1024 + 16, 16 * 1024 * 1024)
+        );
+        // Small frames: 64 of them.
+        assert_eq!(client_receive_windows(1024), (1040, 64 * 1040));
+        // A frame larger than the bound still fits.
+        assert_eq!(
+            client_receive_windows(32 * 1024 * 1024),
+            (32 * 1024 * 1024 + 16, 32 * 1024 * 1024 + 16)
+        );
+        assert_eq!(client_receive_windows(usize::MAX), (u64::MAX, u64::MAX));
+    }
 
     #[test]
     fn a_session_prefix_is_its_stream_id_divided_by_four() {

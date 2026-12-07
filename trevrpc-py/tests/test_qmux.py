@@ -28,6 +28,7 @@ from trevrpc._qmux import (
     _SendQueue,  # pyright: ignore[reportPrivateUsage]
     _StreamState,  # pyright: ignore[reportPrivateUsage]
     application_close_frame,
+    client_parameters,
     max_data_frame,
     max_stream_data_frame,
     max_streams_bidi_frame,
@@ -143,6 +144,23 @@ class GoldenTest(unittest.TestCase):
             with self.assertRaises(QMuxError, msg=name) as caught:
                 decode(GOLDEN[name])
             self.assertEqual(caught.exception.code, expected, name)
+
+
+class ClientParametersTest(unittest.TestCase):
+    def test_the_connection_window_holds_many_frames_up_to_16_mib(self) -> None:
+        # The default 4 MiB frames: four of them fill the bound.
+        default = client_parameters(4 * 1024 * 1024, 30)
+        self.assertEqual(default.initial_max_stream_data_bidi_local, 4 * 1024 * 1024 + 16)
+        self.assertEqual(default.initial_max_data, 16 * 1024 * 1024)
+        self.assertEqual(default.max_idle_timeout, 30000)
+        self.assertEqual(default.initial_max_streams_bidi, 0)
+        # Small frames: 64 of them.
+        small = client_parameters(1024, 30)
+        self.assertEqual(small.initial_max_stream_data_bidi_local, 1040)
+        self.assertEqual(small.initial_max_data, 64 * 1040)
+        # A frame larger than the bound still fits.
+        large = client_parameters(32 * 1024 * 1024, 30)
+        self.assertEqual(large.initial_max_data, 32 * 1024 * 1024 + 16)
 
 
 class RawPeer:

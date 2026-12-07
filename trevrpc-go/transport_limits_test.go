@@ -32,3 +32,28 @@ func TestStreamLimitsSaturate(t *testing.T) {
 		t.Errorf("http2StreamLimit = %d, want the HTTP/2 maximum %d that fits in int", got, wantHTTP2)
 	}
 }
+
+func TestClientConnectionWindowHoldsManyFramesUpTo16MiB(t *testing.T) {
+	for _, tc := range []struct {
+		maxFrameSize int
+		want         uint64
+	}{
+		// The default 4 MiB frames: four of them fill the bound.
+		{DefaultMaxFrameSize, defaultConnectionReceiveWindow},
+		// Small frames: 64 of them.
+		{1024, 64 * 1040},
+		// A frame larger than the bound still fits.
+		{32 << 20, 32<<20 + frameHeaderSize},
+	} {
+		if got := clientConnectionReceiveWindow(frameReceiveWindow(tc.maxFrameSize)); got != tc.want {
+			t.Errorf("clientConnectionReceiveWindow for %d-byte frames = %d, want %d", tc.maxFrameSize, got, tc.want)
+		}
+	}
+	if got := clientConnectionReceiveWindow(math.MaxUint64); got != math.MaxUint64 {
+		t.Errorf("clientConnectionReceiveWindow saturates to %d, want %d", got, uint64(math.MaxUint64))
+	}
+	qmux := clientQMuxConfig(1024).Parameters
+	if qmux.InitialMaxStreamDataBidiLocal != 1040 || qmux.InitialMaxData != 64*1040 {
+		t.Errorf("QMux client windows = %d per stream, %d per connection, want the QUIC client's 1040 and %d", qmux.InitialMaxStreamDataBidiLocal, qmux.InitialMaxData, 64*1040)
+	}
+}

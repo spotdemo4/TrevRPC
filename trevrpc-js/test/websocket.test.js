@@ -9,6 +9,7 @@ import { Droppable, PlainSchema, Unreliable } from "../build/test/gen/methods_pb
 import { connect } from "../src/channel.js";
 import { createClient } from "../src/client.js";
 import { FrameType, unmarshalMessage } from "../src/framing.js";
+import { clientConnectionWindow } from "../src/limits.js";
 import { Code } from "../src/status.js";
 import { ServerStream } from "./support.js";
 
@@ -110,14 +111,24 @@ test("the channel's QMux session offers TrevRPC's subprotocol and transport para
   const [socket] = server.sockets;
   assert.deepEqual(socket.protocols, [QMuxProtocol]);
   assert.equal(socket.binaryType, "arraybuffer");
-  // The first record holds the transport parameters alone: initial_max_data and
-  // initial_max_stream_data_bidi_local of 4194320 (a 4 MiB frame and its header) and a
-  // max_record_size of 65536. The server may open no streams and send no datagrams.
+  // The first record holds the transport parameters alone: an initial_max_data of 16 MiB (64
+  // frames, at most 16 MiB), an initial_max_stream_data_bidi_local of 4194320 (a 4 MiB frame and
+  // its header) and a max_record_size of 65536. The server may open no streams and send no
+  // datagrams.
   assert.equal(
     Buffer.from(socket.sent[0]).toString("hex"),
-    "ff5153300d0a0d0a19040480400010050480400010c571c59429cd08450480010000",
+    "ff5153300d0a0d0a19040481000000050480400010c571c59429cd08450480010000",
   );
   channel.close();
+});
+
+test("a client's connection window holds 64 frames, at most 16 MiB and at least one frame", () => {
+  // The default 4 MiB frames: four of them fill the bound.
+  assert.equal(clientConnectionWindow(4 * 1024 * 1024), 16 * 1024 * 1024);
+  // Small frames: 64 of them.
+  assert.equal(clientConnectionWindow(1024), 64 * 1040);
+  // A frame larger than the bound still fits.
+  assert.equal(clientConnectionWindow(32 * 1024 * 1024), 32 * 1024 * 1024 + 16);
 });
 
 test("a server that selects another subprotocol is refused", async () => {

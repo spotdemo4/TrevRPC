@@ -24,18 +24,22 @@ const (
 )
 
 // clientQUICConfig returns the QUIC configuration for a client connection.
-// Servers never open bidirectional streams toward clients, so those are
+// A stream's receive window holds one frame, and the connection's holds
+// clientReceiveStreams frames up to 16 MiB, so that a stream that fills its
+// window does not hold back the other calls on the connection. Servers never
+// open bidirectional streams toward clients, so those are
 // disabled. Unidirectional streams are open: they carry the message streams of
 // the server's droppable responses (see DeliveryDroppable). Datagrams are
 // enabled so that calls can use them (see DeliveryUnreliable); a call sets a
 // flow for them only when the server advertised them as well.
 func clientQUICConfig(base *quic.Config, maxFrameSize int) *quic.Config {
 	config := cloneQUICConfig(base)
-	window := frameReceiveWindow(maxFrameSize)
-	capWindow(&config.InitialStreamReceiveWindow, window)
-	capWindow(&config.MaxStreamReceiveWindow, window)
-	capWindow(&config.InitialConnectionReceiveWindow, window)
-	capWindow(&config.MaxConnectionReceiveWindow, window)
+	streamWindow := frameReceiveWindow(maxFrameSize)
+	connectionWindow := clientConnectionReceiveWindow(streamWindow)
+	capWindow(&config.InitialStreamReceiveWindow, streamWindow)
+	capWindow(&config.MaxStreamReceiveWindow, streamWindow)
+	capWindow(&config.InitialConnectionReceiveWindow, connectionWindow)
+	capWindow(&config.MaxConnectionReceiveWindow, connectionWindow)
 	config.MaxIncomingStreams = -1
 	if config.MaxIncomingUniStreams == 0 {
 		config.MaxIncomingUniStreams = defaultClientUniStreams
