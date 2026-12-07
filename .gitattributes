@@ -17,6 +17,7 @@ verification-metadata.xml linguist-generated=true
 rebar.lock linguist-generated=true
 manifest.toml linguist-generated=true
 uv.lock linguist-generated=true
+Package.resolved linguist-generated=true
 
 # Linguist: generated protobuf code
 *.pb.go linguist-generated=true
@@ -24,6 +25,8 @@ uv.lock linguist-generated=true
 *.connect.go linguist-generated=true
 *_pb.py linguist-generated=true
 *_trevrpc.py linguist-generated=true
+*.pb.swift linguist-generated=true
+*.trevrpc.swift linguist-generated=true
 trevrpc-erlang/interop/src/generated/** linguist-generated=true
 
 # Linguist: vendored copy of Buf's protovalidate rules
@@ -48,6 +51,9 @@ go.mod text linguist-language=Go
 
 # Python source files use Python diff driver
 *.py text diff=python
+
+# Swift source files use Swift diff driver
+*.swift text diff=swift
 
 # Elixir source files use Elixir diff driver
 *.ex text diff=elixir

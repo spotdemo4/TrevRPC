@@ -6,6 +6,13 @@
     "buf.gen.yaml": "yaml"
   },
 
+  // Generated files kept as their generators write them, which checks compare against, so neither
+  // edits nor format on save may touch them. These are the Swift paths treefmt.toml excludes.
+  "files.readonlyInclude": {
+    "trevrpc-swift/interop/gen/**": true,
+    "trevrpc-swift/Sources/protoc-gen-trevrpc-swift/trevrpc/**": true
+  },
+
   "editor.semanticHighlighting.enabled": true,
 
   "explorer.fileNesting.patterns": {
@@ -14,6 +21,7 @@
     "settings.gradle.kts": "build.gradle.kts,gradle.properties,gradle.lockfile,settings-gradle.lockfile",
     "package.json": "package-lock.json,.npmrc",
     "pyproject.toml": "uv.lock",
+    "Package.swift": "Package.resolved",
     "gleam.toml": "manifest.toml",
     "rebar.config": "rebar.lock"
   },
@@ -54,6 +62,17 @@
   "ruff.path": ["ruff"],
   "[python]": {
     "editor.defaultFormatter": "charliermarsh.ruff"
+  },
+
+  // swiftlang.swift-vscode
+  "swift.sourcekit-lsp.serverPath": "sourcekit-lsp",
+
+  // vknabel.vscode-apple-swift-format
+  // Formats with the dev shell's swift-format, which `nix fmt` runs: sourcekit-lsp only formats with
+  // one inside its toolchain, which nixpkgs' swift lacks.
+  "apple-swift-format.configSearchPaths": ["trevrpc-swift/.swift-format"],
+  "[swift]": {
+    "editor.defaultFormatter": "vknabel.vscode-apple-swift-format"
   },
 
   // gleam.gleam

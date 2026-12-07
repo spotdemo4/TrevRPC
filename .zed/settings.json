@@ -6,6 +6,13 @@
   "file_types": {
     "Shell Script": [".envrc*"]
   },
+  // Generated files kept as their generators write them, which checks compare against, so neither
+  // edits nor format on save may touch them. These are the Swift paths treefmt.toml excludes.
+  "read_only_files": [
+    "...",
+    "trevrpc-swift/interop/gen/**",
+    "trevrpc-swift/Sources/protoc-gen-trevrpc-swift/trevrpc/**"
+  ],
   "lsp": {
     "oxlint": {
       "initialization_options": {
@@ -81,6 +88,20 @@
         { "code_action": "source.organizeImports.ruff" },
         { "code_action": "source.fixAll.ruff" },
         { "language_server": { "name": "ruff" } }
+      ]
+    },
+    "Swift": {
+      "format_on_save": "on",
+      "language_servers": ["sourcekit-lsp"],
+      // The dev shell's swift-format, which `nix fmt` runs: sourcekit-lsp only formats with one inside
+      // its toolchain, which nixpkgs' swift lacks. The buffer path picks trevrpc-swift/.swift-format.
+      "formatter": [
+        {
+          "external": {
+            "command": "swift-format",
+            "arguments": ["format", "--assume-filename", "{buffer_path}", "-"]
+          }
+        }
       ]
     },
     "Gleam": {
