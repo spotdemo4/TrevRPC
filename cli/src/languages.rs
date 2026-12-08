@@ -1,6 +1,7 @@
 //! The languages: the generators each runs, the files each of those generates, and which of
 //! them gets each of the language's options, since most generators refuse options they don't know.
 
+use crate::install::{Install, Package};
 use crate::plugin::{self, Runner};
 use crate::scope::Scope;
 
@@ -11,11 +12,11 @@ pub struct Plugin {
     pub name: &'static str,
     pub runner: Runner,
     pub scope: Scope,
-    /// How to install it, for the error when it can't be found.
-    pub install: Option<&'static str>,
+    /// How to install it, for the error when it can't be found and for `--install`.
+    pub install: Option<Install>,
 }
 
-const fn external(name: &'static str, scope: Scope, install: &'static str) -> Plugin {
+const fn external(name: &'static str, scope: Scope, install: Install) -> Plugin {
     Plugin {
         name,
         runner: Runner::External,
@@ -38,14 +39,14 @@ const fn builtin(builtin: plugin::Builtin, scope: Scope) -> Plugin {
 const GO: Plugin = external(
     "go",
     Scope::Own,
-    "install it with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`, or pin it \
-     in go.mod with `go get -tool google.golang.org/protobuf/cmd/protoc-gen-go`",
+    Install::Package(Package::Go("google.golang.org/protobuf/cmd/protoc-gen-go")),
 );
 const TREVRPC_GO: Plugin = external(
     "trevrpc-go",
     Scope::Own,
-    "install it with `go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`, \
-     or pin it in go.mod with `go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go`",
+    Install::Package(Package::Go(
+        "trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go",
+    )),
 );
 // Rust: the messages of every file whose messages the services use.
 const PROST: Plugin = builtin(plugin::PROST, Scope::Used);
@@ -55,12 +56,12 @@ const TREVRPC_RUST: Plugin = builtin(plugin::TREVRPC_RUST, Scope::Own);
 const ES: Plugin = external(
     "es",
     Scope::Imports,
-    "install it with `npm install --save-dev @bufbuild/protoc-gen-es`",
+    Install::Package(Package::Npm("@bufbuild/protoc-gen-es")),
 );
 const TREVRPC_JS: Plugin = external(
     "trevrpc-js",
     Scope::Imports,
-    "install it with `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`",
+    Install::Package(Package::Npm("@trevrpc/protoc-gen-trevrpc-js")),
 );
 // Kotlin: protobuf-java code refers to the descriptors of every import.
 const JAVA: Plugin = Plugin {
@@ -72,35 +73,43 @@ const JAVA: Plugin = Plugin {
 const TREVRPC_KOTLIN: Plugin = external(
     "trevrpc-kotlin",
     Scope::Own,
-    "run the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from Maven Central \
-     with `java -jar` from a script of that name, or `nix shell \
-     git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`",
+    Install::Hint(
+        "run the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from Maven \
+         Central with `java -jar` from a script of that name, or `nix shell \
+         git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`",
+    ),
 );
 // Python: protobuf-py modules import the modules of the messages they use.
 const PY: Plugin = external(
     "py",
     Scope::Used,
-    "install it with `pip install protoc-gen-py` or `uv tool install protoc-gen-py`",
+    Install::Package(Package::Python("protoc-gen-py")),
 );
 const TREVRPC_PY: Plugin = external(
     "trevrpc-py",
     Scope::Own,
-    "install it with `pip install protoc-gen-trevrpc-py` or `uv tool install protoc-gen-trevrpc-py`",
+    Install::Package(Package::Python("protoc-gen-trevrpc-py")),
 );
 // Swift: a module needs the messages its files use.
 const SWIFT: Plugin = external(
     "swift",
     Scope::Used,
-    "install swift-protobuf's protoc-gen-swift, for example with `brew install swift-protobuf`",
+    Install::Hint(
+        "install swift-protobuf's protoc-gen-swift, for example with `brew install swift-protobuf`",
+    ),
 );
 const TREVRPC_SWIFT: Plugin = external(
     "trevrpc-swift",
     Scope::Own,
-    "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a package that \
-     depends on trevrpc-swift",
+    Install::Hint(
+        "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a package \
+         that depends on trevrpc-swift",
+    ),
 );
-const ERLANG_INSTALL: &str = "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` \
-     builds it into result/bin, or `rebar3 escriptize` in its directory of trevrpc-erlang";
+const ERLANG_INSTALL: Install = Install::Hint(
+    "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds it into result/bin, \
+     or `rebar3 escriptize` in its directory of trevrpc-erlang",
+);
 // Erlang and Elixir: the message modules carry the messages they use from imported files.
 const TREVRPC_ERLANG: Plugin = external("trevrpc-erlang", Scope::Own, ERLANG_INSTALL);
 const TREVRPC_ELIXIR: Plugin = external("trevrpc-elixir", Scope::Own, ERLANG_INSTALL);

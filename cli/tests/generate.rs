@@ -496,7 +496,10 @@ fn a_missing_plugin_says_how_to_install_it_and_nothing_is_written() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("protoc-gen-go was not found; install it with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`"),
+        stderr.contains(
+            "protoc-gen-go was not found; run again with --install to install it, or install it \
+             with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`"
+        ),
         "{stderr}"
     );
     assert!(stderr.contains("nothing was written"), "{stderr}");
@@ -512,14 +515,15 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
         (
             "go",
             &[],
-            "install it with `go install \
+            "run again with --install to install it, or install it with `go install \
              trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`, or pin it in \
              go.mod with `go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go`",
         ),
         (
             "js",
             &["--js-opt", "codecs"],
-            "install it with `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`",
+            "run again with --install to install it, or install it with `npm install \
+             --save-dev @trevrpc/protoc-gen-trevrpc-js`",
         ),
         (
             "kotlin",
@@ -531,8 +535,8 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
         (
             "py",
             &[],
-            "install it with `pip install protoc-gen-trevrpc-py` or `uv tool install \
-             protoc-gen-trevrpc-py`",
+            "run again with --install to install it, or install it with `uv tool install \
+             protoc-gen-trevrpc-py` or `pip install protoc-gen-trevrpc-py`",
         ),
         (
             "swift",
@@ -569,6 +573,335 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
         );
         assert!(!temp.path().join("out").exists(), "{language}");
     }
+}
+
+/// A Git repository whose protos the Go, JavaScript and Python generators generate into its Go
+/// module, npm package and uv project, with `go`, `npm` and `uv` in `bin` that record how they
+/// were run in `installs` and install generators that answer with nothing, and `cat`, `mkdir` and
+/// `chmod`, which they run, as all of `PATH`, so that no other generator is found.
+#[cfg(unix)]
+struct Installs {
+    _temp: tempfile::TempDir,
+    repo: PathBuf,
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+#[cfg(unix)]
+impl Installs {
+    fn new() -> Self {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        copy_interop_protos(&repo.join("proto"));
+        // The Go runtime, required, pins protoc-gen-trevrpc-go to its version; protobuf, not
+        // required, leaves protoc-gen-go at the latest.
+        fs::write(
+            repo.join("go.mod"),
+            "module example.com/app\n\ngo 1.24\n\nrequire trev.zip/llc/trevrpc/trevrpc-go v1.14.1\n",
+        )
+        .unwrap();
+        fs::write(repo.join("package.json"), "{}").unwrap();
+        fs::write(repo.join("pyproject.toml"), "").unwrap();
+        fs::write(repo.join("uv.lock"), "").unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for tool in ["cat", "mkdir", "chmod"] {
+            let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join(tool))
+                .find(|path| path.is_file())
+                .unwrap();
+            symlink(found, bin.join(tool)).unwrap();
+        }
+        // A generator that answers with nothing but its support for proto3 optional fields,
+        // which the package managers install copies of.
+        let generator = temp.path().join("generator");
+        fs::write(
+            &generator,
+            "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = temp.path().join("installs");
+        let (generator, log) = (generator.display(), log.display());
+        // Each records how it was run, then installs: `go get -tool PACKAGE@VERSION` pins it, and
+        // `go tool PACKAGE` runs it.
+        let tools = [
+            (
+                "go",
+                format!(
+                    "#!/bin/sh\ncase $1 in\n\
+                     get) echo \"$PWD go $*\" >> \"{log}\"; echo \"tool ${{3%@*}}\" >> go.mod ;;\n\
+                     tool) exec \"{generator}\" ;;\nesac\n"
+                ),
+            ),
+            (
+                "npm",
+                format!(
+                    "#!/bin/sh\necho \"$PWD npm $*\" >> \"{log}\"\nmkdir -p node_modules/.bin\n\
+                     cat \"{generator}\" > \"node_modules/.bin/${{3##*/}}\"\n\
+                     chmod +x \"node_modules/.bin/${{3##*/}}\"\n"
+                ),
+            ),
+            (
+                "uv",
+                format!(
+                    "#!/bin/sh\necho \"$PWD uv $*\" >> \"{log}\"\nmkdir -p .venv/bin\n\
+                     cat \"{generator}\" > \".venv/bin/$3\"\nchmod +x \".venv/bin/$3\"\n"
+                ),
+            ),
+        ];
+        for (name, script) in tools {
+            let path = bin.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let log = temp.path().join("installs");
+        Self {
+            _temp: temp,
+            repo,
+            bin,
+            log,
+        }
+    }
+
+    /// `trevrpc generate` of Go, JavaScript with its codecs and Python, with `args`.
+    fn generate(&self, args: &[&str]) -> Output {
+        trevrpc()
+            .current_dir(&self.repo)
+            .env("PATH", &self.bin)
+            .args([
+                "generate", "--go", "gen/go", "--js", "gen/js", "--js-opt", "codecs",
+            ])
+            .args(["--python", "gen/py"])
+            .args(args)
+            .arg("proto")
+            .output()
+            .unwrap()
+    }
+
+    /// How the package managers were run: in which directory, with what.
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_installs_the_missing_generators_into_the_project() {
+    let installs = Installs::new();
+    let output = installs.generate(&["--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let repo = installs.repo.display();
+    assert_eq!(
+        installs.log(),
+        format!(
+            "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
+             {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1\n\
+             {repo} npm install --save-dev @bufbuild/protoc-gen-es\n\
+             {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js\n\
+             {repo} uv add --dev protoc-gen-py\n\
+             {repo} uv add --dev protoc-gen-trevrpc-py\n"
+        )
+    );
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-es with `npm install --save-dev \
+             @bufbuild/protoc-gen-es` in {repo}\n"
+        )),
+        "{stderr}"
+    );
+    // Installed, they are found the next time.
+    let output = installs.generate(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(installs.log().lines().count(), 6);
+}
+
+/// On a terminal, trevrpc asks before it installs each generator, and installs those the user
+/// agrees to.
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_each_install_is_asked_first() {
+    use std::io::{Read, Write};
+
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+    let installs = Installs::new();
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let terminal = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(ptsname(&master, Vec::new()).unwrap().to_str().unwrap())
+        .unwrap();
+    let mut child = trevrpc()
+        .current_dir(&installs.repo)
+        .env("PATH", &installs.bin)
+        .args([
+            "generate", "--go", "gen/go", "--js", "gen/js", "--js-opt", "codecs",
+        ])
+        .args(["--python", "gen/py", "proto"])
+        .stdin(terminal.try_clone().unwrap())
+        .stderr(terminal)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut master = fs::File::from(master);
+    // The answers for protoc-gen-go, -trevrpc-go, -es, -trevrpc-js, -py and -trevrpc-py, then the
+    // end of the input (^D), so that a question too many is a no rather than a hang.
+    master.write_all(b"\ny\nn\nY\nyes\nno\n\x04").unwrap();
+    // Everything the terminal shows, until trevrpc exits and it closes, when reading fails.
+    let mut shown = Vec::new();
+    let mut buffer = [0; 4096];
+    while let Ok(read @ 1..) = master.read(&mut buffer) {
+        shown.extend_from_slice(&buffer[..read]);
+    }
+    let status = child.wait().unwrap();
+    let shown = String::from_utf8_lossy(&shown);
+    assert!(!status.success(), "{shown}");
+    let repo = installs.repo.display();
+    assert!(
+        shown.contains(&format!(
+            "trevrpc: protoc-gen-es was not found. Install it with `npm install --save-dev \
+             @bufbuild/protoc-gen-es` in {repo}? [Y/n] "
+        )),
+        "{shown}"
+    );
+    assert_eq!(
+        installs.log(),
+        format!(
+            "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
+             {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1\n\
+             {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js\n\
+             {repo} uv add --dev protoc-gen-py\n"
+        )
+    );
+    // Those it didn't install fail as they would have.
+    assert!(
+        shown.contains("trevrpc: protoc-gen-es was not found; run again with --install"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("trevrpc: protoc-gen-trevrpc-py was not found; run again with --install"),
+        "{shown}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn without_install_or_a_terminal_nothing_is_installed() {
+    let installs = Installs::new();
+    // Not a terminal: the command's input and error output are pipes.
+    let output = installs.generate(&[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "trevrpc: protoc-gen-es was not found; run again with --install to install it, or \
+             install it with `npm install --save-dev @bufbuild/protoc-gen-es`"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(installs.log(), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_install_stops_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let installs = Installs::new();
+    let npm = installs.bin.join("npm");
+    fs::write(&npm, "#!/bin/sh\necho npm is broken >&2\nexit 3\n").unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = installs.generate(&["--install"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "npm is broken\ntrevrpc: installing protoc-gen-es: `npm install --save-dev \
+             @bufbuild/protoc-gen-es` in {} failed (exit status: 3)\n",
+            installs.repo.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!installs.repo.join("gen").exists());
+}
+
+/// A Go generator installed at the version go.mod requires of its module that fails names the
+/// version, which may not provide it.
+#[cfg(unix)]
+#[test]
+fn a_failed_install_at_the_required_version_names_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let installs = Installs::new();
+    let go = installs.bin.join("go");
+    fs::write(&go, "#!/bin/sh\ncase $3 in\n*@latest) ;;\n*) exit 1 ;;\nesac\necho \"tool ${3%@*}\" >> go.mod\n").unwrap();
+    fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = installs.generate(&["--install"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-go: `go get -tool \
+             trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1` in {} failed \
+             (exit status: 1); v1.14.1 is the version go.mod requires of its module: if that \
+             version doesn't provide it, upgrade the module, or run `go get -tool \
+             trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest` there\n",
+            installs.repo.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_install_that_trevrpc_cant_find_afterwards_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let installs = Installs::new();
+    // An npm that installs somewhere neither the project nor PATH has.
+    let npm = installs.bin.join("npm");
+    fs::write(&npm, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = installs.generate(&["--install"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "trevrpc: `npm install --save-dev @bufbuild/protoc-gen-es` in {} installed \
+             protoc-gen-es, but it is in neither the project nor PATH: add the directory it went \
+             into to PATH, or name it with --plugin-path es=PATH\n",
+            installs.repo.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_says_why_it_cant_install_a_generator() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = trevrpc()
+        .current_dir(temp.path())
+        .env("PATH", "")
+        .args(["generate", "--install", "--go", "go"])
+        .arg(interop_protos())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "trevrpc: can't install protoc-gen-go: go was not found, which would install it\n"
+    );
 }
 
 #[test]

@@ -132,7 +132,19 @@ The Rust generators are built in. Others are found in this order:
 3. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
 4. `PATH`.
 
-A missing generator's error says how to install it. Every generator runs, all at once, before anything is written: if one fails, nothing is. The files are then written to temporary files beside them, which replace them once all are written, so a failure to write one, such as a full disk, leaves them all as they were. A file whose content is unchanged is not rewritten, so build tools that compare modification times don't rebuild.
+Every generator runs, all at once, before anything is written: if one fails, nothing is. The files are then written to temporary files beside them, which replace them once all are written, so a failure to write one, such as a full disk, leaves them all as they were. A file whose content is unchanged is not rewritten, so build tools that compare modification times don't rebuild.
+
+### Installing generators
+
+A generator that isn't found and that its language's package manager installs, the Go, JavaScript and Python ones, can be installed for the run:
+
+- a Go generator with `go get -tool` into the module the files are generated into (or else that of the current directory), at the version that module already requires of the generator's module, such as the runtime it generates for, or else the latest, so that the next run finds it with `go tool`; outside a module, with `go install`;
+- a JavaScript generator as a dev dependency of the nearest `package.json` in the current directory or above it, up to the root of its Git repository, with the package manager its lockfile names (npm, pnpm, yarn or bun), into `node_modules/.bin`; outside a project, with `npm install --global`;
+- a Python generator with `uv add --dev` into the uv project of the current directory (the nearest `uv.lock`, found as `package.json` is), into `.venv/bin`; outside one, with `uv tool install`, or `pipx install` without uv.
+
+Only the Go generators are installed at the version the project already uses: the JavaScript and Python ones are installed at their latest release, which may be newer than the runtime the project depends on, such as an older `@trevrpc/trevrpc` or `trevrpc-py`. Match them by hand, or upgrade the runtime.
+
+On a terminal, `trevrpc generate` asks before it installs each one, naming the command and the directory it runs in; `--install` installs them without asking, for scripts and CI. Without a terminal or `--install`, nothing is installed, and the error says how to install the generator. Swift's, Kotlin's and the Erlang family's generators, which no package manager installs, are never installed: their errors say how to build or fetch them.
 
 ## As a protoc plugin
 

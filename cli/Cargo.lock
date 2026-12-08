@@ -896,6 +896,7 @@ dependencies = [
  "prost-types",
  "protoc-gen-trevrpc-rust",
  "rind-rustls",
+ "rustix",
  "serde",
  "serde_json",
  "shake",
