@@ -5,6 +5,12 @@
 # Cross-version compatibility is a milestone for 2.0; until then a minor release may break.
 breaking-changes = false
 
+# The ring shim must stay at 0.17.999, above every ring 0.17 release, for the workspace's
+# [patch.crates-io] to take it. As a package of its own, its commits would release it to 0.18.0, and
+# bumper would rewrite crates.io's ring in cli/Cargo.lock too (llc/bumper#139). Its changes only
+# reach this workspace's own builds, never the published crates, so they release nothing.
+ignore-directories = ["trevrpc-rust/crates/ring-rind"]
+
 # The runtimes, their code generators, and the packages only used to test them release together at
 # one version. The root is a member so that the unscoped tag, which triggers the release workflow
 # and labels the Buf module, always carries that version.
