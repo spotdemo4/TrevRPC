@@ -1,0 +1,10 @@
+// A proto3 file that imports an editions file.
+syntax = "proto3";
+
+package example.editions.importer;
+
+import "editions/edition.proto";
+
+message Holder {
+  example.editions.Note note = 1;
+}

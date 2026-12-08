@@ -157,11 +157,11 @@ code generator's port of the rest leaves to the plugin. Either way, every
 file is generated and checked, so that both fail alike.
 """.
 -spec files(map(), all | messages_only) -> {ok, [{binary(), iodata()}]} | {error, binary()}.
-files(#{files_to_generate := Names, files := Files, file_set := FileSet} = Request, Mode) ->
+files(#{files_to_generate := Names, files := Files} = Request, Mode) ->
     {Generate, Messages} = trevrpc_gen_descriptor:to_generate(Request),
     maybe
         ok ?= trevrpc_gen_service:check_files(Generate),
-        {ok, AllDefs} ?= trevrpc_gen_messages:defs(FileSet),
+        {ok, AllDefs} ?= trevrpc_gen_messages:defs(Request),
         Defs = trevrpc_gen_messages:map_definitions(fun without_foreign_extensions/1, AllDefs),
         {ok, World} ?= world(Defs),
         Descriptors = #{

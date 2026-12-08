@@ -275,6 +275,19 @@ camelize_test_() ->
 
 %%% Helpers
 
+%% gpb can't read editions files: the plugin generates nothing for one to
+%% generate, so that protoc refuses it after the response, which declares no
+%% editions support, and refuses a file that imports one, naming it.
+editions_test_() ->
+    trevrpc_gen_test:generating(fun editions/0).
+
+editions() ->
+    ?assertEqual({ok, []}, generate(["editions/edition.proto"], <<>>)),
+    ?assertEqual(
+        {error, <<"editions/edition.proto: gpb cannot read the syntax \"editions\"">>},
+        generate(["editions/importer.proto"], <<>>)
+    ).
+
 generate(Protos, Parameter) ->
     Test = filename:dirname(?FILE),
     Dirs = [

@@ -45,12 +45,22 @@ generate(Generator, Bin) ->
     Response =
         maybe
             {ok, Request} ?= trevrpc_gen_descriptor:decode_request(Bin),
-            {ok, Files} ?= Generator(Request),
+            {ok, Files} ?= generated(Generator, Request),
             #{supported_features => ?FEATURES, files => Files}
         else
             {error, Message} -> #{error => Message}
         end,
     trevrpc_gen_descriptor:encode_response(Response).
+
+%% The files `Generator` makes of `Request`, or none when a file to generate
+%% is an editions file: the response declares no editions support, so
+%% protoc refuses the file with its own error, which a generator that ran
+%% would not get to, as gpb can't read the file.
+generated(Generator, #{files_to_generate := Names, files := Files} = Request) ->
+    case [Name || #{name := Name, syntax := <<"editions">>} <- Files, lists:member(Name, Names)] of
+        [] -> Generator(Request);
+        [_ | _] -> {ok, []}
+    end.
 
 -doc """
 The options of plugin parameter `Parameter`, `name=value` pairs
