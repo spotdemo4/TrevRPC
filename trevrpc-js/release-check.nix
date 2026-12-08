@@ -19,6 +19,7 @@
   lib,
   runCommand,
   nodejs_26,
+  protobuf,
   trevrpc-js,
   trevrpc-js-effect,
   trevrpc-js-protovalidate,
@@ -48,7 +49,10 @@ let
 in
 runCommand "trevrpc-js-release-check"
   {
-    nativeBuildInputs = [ nodejs_26 ];
+    nativeBuildInputs = [
+      nodejs_26
+      protobuf
+    ];
     # The peer dependency, which the built trevrpc-js carries.
     peerModules = "${trevrpc-js}/lib/node_modules/@trevrpc/trevrpc-js/node_modules";
   }
@@ -114,10 +118,12 @@ runCommand "trevrpc-js-release-check"
     done
     ! grep -E 'interop|test/|build/|bin/|tools/|native|node_modules|qmux/|zstd/|libzstd|\.rs$|Cargo' "$out/trevrpc-js.list"
 
-    # The plugin and the adapters ship exactly these files: the adapters generate nothing and
-    # carry nothing of trevrpc-js.
+    # The plugin and the adapters ship exactly these files: the plugin its loader and the generator
+    # module it runs, nothing of its tests or tools, and the adapters generate nothing and carry
+    # nothing of trevrpc-js.
     printf '%s\n' package/LICENSE package/README.md package/bin/protoc-gen-trevrpc-js \
-      package/package.json package/src/plugin.js | diff -u - "$out/trevrpc-js-protoc-gen.list"
+      package/package.json package/src/generator.js package/src/plugin.js \
+      package/src/trevrpc-js.wasm | diff -u - "$out/trevrpc-js-protoc-gen.list"
     for adapter in trevrpc-js-effect trevrpc-js-protovalidate; do
       printf '%s\n' package/LICENSE package/README.md package/package.json \
         package/src/index.d.ts package/src/index.js | diff -u - "$out/$adapter.list"
@@ -143,6 +149,20 @@ runCommand "trevrpc-js-release-check"
     # The plugin's executable runs with the node on PATH.
     head -n 1 "$TMPDIR/unpacked-trevrpc-js-protoc-gen/package/bin/protoc-gen-trevrpc-js" \
       | grep -qx '#!/usr/bin/env node'
+
+    # The plugin, installed from its tarball alone, generates codecs: it carries its generator
+    # module and needs no dependency.
+    plugin="$TMPDIR/plugin-consumer/node_modules/@trevrpc/protoc-gen-trevrpc-js"
+    mkdir -p "$(dirname "$plugin")" "$TMPDIR/plugin-generated"
+    cp -R "$TMPDIR/unpacked-trevrpc-js-protoc-gen/package" "$plugin"
+    printf '#!%s\nawait import(%s);\n' "$(command -v node)" "\"$plugin/bin/protoc-gen-trevrpc-js\"" \
+      > "$TMPDIR/protoc-gen-trevrpc-js"
+    chmod +x "$TMPDIR/protoc-gen-trevrpc-js"
+    protoc --plugin=protoc-gen-trevrpc-js="$TMPDIR/protoc-gen-trevrpc-js" \
+      --trevrpc-js_out="$TMPDIR/plugin-generated" \
+      --proto_path=${trevrpc-js.protocGen.src}/interop/proto interop.proto
+    grep -q 'export const EchoCodecs = \[EchoRequestCodec, EchoResponseCodec\];' \
+      "$TMPDIR/plugin-generated/interop_trevrpc.js"
 
     # A consumer installing the tarball, with its dependencies @trevrpc/qmux and @trevrpc/zstd,
     # loads every entry point, the zstd one with the libzstd module.

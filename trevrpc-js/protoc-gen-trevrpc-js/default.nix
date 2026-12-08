@@ -1,49 +1,82 @@
+# @trevrpc/protoc-gen-trevrpc-js: a loader for the code generator's JavaScript generator, compiled
+# to WebAssembly (`.#trevrpc-cli.wasm.js`), which it carries as src/trevrpc-js.wasm. It has no
+# dependencies, so it has no lock. The release publishes `.#trevrpc-js.protocGen.src` from its
+# sourceRoot, as it does the other npm packages.
 {
   lib,
-  buildNpmPackage,
-  importNpmLock,
+  stdenvNoCC,
+  runCommand,
+  makeWrapper,
   nodejs_26,
   protobuf,
   interopProto,
   trevrpcProto,
+  # The generator module, from the code generator (cli/generators/wasm).
+  jsWasm,
 }:
 let
   pluginPackage = lib.importJSON ./package.json;
-in
-buildNpmPackage (final: {
-  pname = "trevrpc-js-protoc-gen";
-  inherit (pluginPackage) version;
 
-  # The plugin, the root oxlint config that ours extends, and the interop protos the checks
-  # generate from. trevrpc-js runs this plugin from source for its own tests, which check the
-  # generated codecs against protobuf-es.
-  src = lib.fileset.toSource {
+  # The plugin, the root oxlint config that ours extends, the trevrpc-js oxfmt config, and the
+  # interop protos the checks generate from.
+  sourceTree = lib.fileset.toSource {
     root = ../../.;
     fileset = lib.fileset.unions [
       ../../.oxlintrc.json
+      ../.oxfmtrc.json
       interopProto
       trevrpcProto
-      (lib.fileset.difference ./. ./default.nix)
+      (lib.fileset.difference ./. (
+        lib.fileset.unions [
+          ./default.nix
+          (lib.fileset.maybeMissing ./node_modules)
+          (lib.fileset.maybeMissing ./src/trevrpc-js.wasm)
+        ]
+      ))
     ];
   };
+in
+stdenvNoCC.mkDerivation (final: {
+  pname = "trevrpc-js-protoc-gen";
+  inherit (pluginPackage) version;
+
+  # The source tree with src/trevrpc-js.wasm already embedded, which .gitignore keeps out of the
+  # checkout. The release job publishes this source and not the build: flake-release evaluates
+  # `.#trevrpc-js.protocGen.src`, copies it and runs `npm publish` in its sourceRoot, where nothing
+  # embeds the module. The trevrpc-js-release check packs this source as the release does.
+  src =
+    runCommand "source"
+      {
+        nativeBuildInputs = [ nodejs_26 ];
+        TREVRPC_JS_WASM = "${jsWasm}/trevrpc-js.wasm";
+      }
+      ''
+        cp -R ${sourceTree} "$out"
+        chmod -R u+w "$out"
+        node "$out/trevrpc-js/protoc-gen-trevrpc-js/tools/embed.js"
+      '';
   sourceRoot = "${final.src.name}/trevrpc-js/protoc-gen-trevrpc-js";
-  nodejs = nodejs_26;
 
-  npmConfigHook = importNpmLock.npmConfigHook;
-  npmDeps = importNpmLock {
-    npmRoot = ./.;
-  };
+  nativeBuildInputs = [
+    makeWrapper
+    nodejs_26
+    protobuf
+  ];
 
-  dontNpmBuild = true;
-  nativeBuildInputs = [ protobuf ];
-  # The checks run the plugin from the source, which protoc executes directly.
+  # The checks run the executable, which protoc executes directly, and whose `/usr/bin/env node`
+  # the sandbox lacks.
   postPatch = ''
     patchShebangs bin
   '';
 
+  dontConfigure = true;
+  dontBuild = true;
+
   doCheck = true;
   checkPhase = ''
     runHook preCheck
+
+    node --test test/*.test.js
 
     # It generates a codec file per proto file, in each target.
     for target in js+dts ts; do
@@ -69,6 +102,20 @@ buildNpmPackage (final: {
     runHook postCheck
   '';
 
+  # Installs what `npm pack` puts in the tarball, as an installed npm package would be laid out,
+  # and the executable, which runs it with this Node.
+  installPhase = ''
+    runHook preInstall
+    export HOME="$TMPDIR/home"
+    package="$out/lib/node_modules/@trevrpc/protoc-gen-trevrpc-js"
+    mkdir -p "$HOME" "$package"
+    tarball="$(npm pack . --silent --pack-destination "$TMPDIR")"
+    tar -xzf "$TMPDIR/$tarball" -C "$package" --strip-components=1
+    makeWrapper ${nodejs_26}/bin/node "$out/bin/protoc-gen-trevrpc-js" \
+      --add-flags "$package/bin/protoc-gen-trevrpc-js"
+    runHook postInstall
+  '';
+
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
@@ -79,6 +126,8 @@ buildNpmPackage (final: {
     test -s "$TMPDIR/installed/interop_trevrpc.js"
     runHook postInstallCheck
   '';
+
+  passthru.wasm = jsWasm;
 
   meta = {
     mainProgram = "protoc-gen-trevrpc-js";

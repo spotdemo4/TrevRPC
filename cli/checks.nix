@@ -20,6 +20,12 @@ let
         go run main.go > $out
       '';
 
+  # The WebAssembly modules committed beside their plugins (see default.nix), and the x86_64-linux
+  # build of a language's module, which they must be.
+  inherit (package) committedWasm;
+  builtWasm =
+    language: "${self.packages.x86_64-linux.trevrpc-cli.wasm.${language}}/trevrpc-${language}.wasm";
+
   # The plugins the built-in generators were ported from: the test that compares each with its
   # generator, the variable that names the plugin to it, and the plugin.
   plugins = [
@@ -62,7 +68,7 @@ let
       variable = "TREVRPC_GLEAM_PLUGIN";
       executable = lib.getExe packages.trevrpc-erlang.protocGenGleam;
     }
-    # protoc-gen-trevrpc-js, the Node plugin the JavaScript codec generator was ported from.
+    # protoc-gen-trevrpc-js, which now runs the JavaScript codec generator as WebAssembly.
     {
       test = "js_generator";
       variable = "TREVRPC_JS_PLUGIN";
@@ -96,17 +102,18 @@ in
       '') plugins;
   };
 
-  # That the WebAssembly module protoc-gen-trevrpc-go embeds is the one the Go service generator
-  # builds into, on x86_64-linux on every system (see generators/wasm/default.nix).
-  go-wasm = {
-    root = ../trevrpc-go/cmd/protoc-gen-trevrpc-go;
-    files = ../trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm;
-    script = ''
-      if ! cmp ${self.packages.x86_64-linux.trevrpc-cli.goWasm}/trevrpc-go.wasm trevrpc-go.wasm; then
-        echo "trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm is out of date: run nix run .#sync-go-wasm" >&2
+  # That each WebAssembly module committed beside its plugin is the one its generator builds into,
+  # on x86_64-linux on every system (see generators/wasm/default.nix): `nix run .#sync-wasm` writes
+  # them.
+  wasm = {
+    root = ../.;
+    files = map (module: ../. + "/${module.file}") committedWasm;
+    script = lib.concatMapStrings (module: ''
+      if ! cmp ${builtWasm module.language} ${module.file}; then
+        echo "${module.file} is out of date: run nix run .#sync-wasm" >&2
         exit 1
       fi
-    '';
+    '') committedWasm;
   };
 
   lint = {

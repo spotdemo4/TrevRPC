@@ -61,6 +61,8 @@
               PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
               # The libzstd module that `npm run build` embeds in @trevrpc/zstd.
               TREVRPC_ZSTD_WASM = "${self.packages.${system}.trevrpc-js-zstd.wasm}/libzstd.wasm";
+              # The generator module that `npm run build` embeds in protoc-gen-trevrpc-js.
+              TREVRPC_JS_WASM = "${self.packages.${system}.trevrpc-cli.wasm.js}/trevrpc-js.wasm";
               # A Swift toolchain with clangd, without which sourcekit-lsp can't load the package.
               SOURCEKIT_TOOLCHAIN_PATH = "${pkgs.callPackage ./trevrpc-swift/sourcekit-toolchain.nix { }}";
             };
@@ -285,16 +287,20 @@
             '';
           };
 
-          # The Go service generator as the WebAssembly module protoc-gen-trevrpc-go embeds, built
-          # from cli/generators on x86_64-linux, wherever this runs (see
-          # cli/generators/wasm/default.nix). Run it after changing the generator; Renovate runs it
-          # after updating the CLI's crates or nixpkgs, whose Rust and Binaryen build the module.
-          sync-go-wasm = {
+          # The WebAssembly modules committed beside their plugins, built from cli/generators on
+          # x86_64-linux, wherever this runs (see cli/generators/wasm/default.nix): Go's, which
+          # protoc-gen-trevrpc-go embeds. Run it after changing a generator; Renovate runs it after
+          # updating the CLI's crates or nixpkgs, whose Rust and Binaryen build the modules.
+          sync-wasm = {
             packages = [ pkgs.coreutils ];
-            script = ''
-              cp --no-preserve=mode ${self.packages.x86_64-linux.trevrpc-cli.goWasm}/trevrpc-go.wasm \
-                trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm
-            '';
+            script =
+              let
+                cli = self.packages.x86_64-linux.trevrpc-cli;
+              in
+              pkgs.lib.concatMapStrings (module: ''
+                cp --no-preserve=mode ${cli.wasm.${module.language}}/trevrpc-${module.language}.wasm \
+                  ${module.file}
+              '') cli.committedWasm;
           };
 
           # trevrpc's rebar3 files, from gleam.toml and manifest.toml (see the script). Renovate runs
@@ -432,6 +438,7 @@
                 trevrpcProto
                 ;
               inherit (self.packages.${system}) trevrpc-js-qmux trevrpc-js-zstd;
+              jsWasm = self.packages.${system}.trevrpc-cli.wasm.js;
             };
             trevrpc-js-effect = pkgs.callPackage ./trevrpc-js/effect {
               inherit (self.packages.${system}) trevrpc-js;

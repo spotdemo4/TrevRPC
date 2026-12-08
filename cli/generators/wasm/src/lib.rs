@@ -1,12 +1,16 @@
-//! The Go service generator as a WebAssembly module for `wasm32-unknown-unknown`, which
-//! `protoc-gen-trevrpc-go` embeds and runs (see `trevrpc-go/cmd/protoc-gen-trevrpc-go`), so that a
-//! Go module that pins the plugin in its `go.mod` runs the code generator's own Go generator.
+//! One of `trevrpc`'s generators as a WebAssembly module for `wasm32-unknown-unknown`, which its
+//! language's plugin embeds and runs, so that the plugin runs the code generator's own generator:
+//! one module per language, built with that language's feature. `go` builds the module of
+//! `protoc-gen-trevrpc-go` (`trevrpc-go/cmd/protoc-gen-trevrpc-go`), which runs it with wazero,
+//! and `js` the module of `protoc-gen-trevrpc-js` (`trevrpc-js/protoc-gen-trevrpc-js`), which runs
+//! it with Node's WebAssembly.
 //!
 //! The module imports nothing and exports its memory and four functions, which the host calls in
 //! order: `input(length)` sizes the request buffer and returns its address, where the host writes
 //! the encoded `CodeGeneratorRequest`; `generate()` runs the generator and returns 0 when the
 //! output is an encoded `CodeGeneratorResponse`, or 1 when it is an error message, for a request
-//! that can't be decoded; `output()` and `output_length()` give the output's address and length.
+//! that can't be decoded or an error the generator reports by failing; `output()` and
+//! `output_length()` give the output's address and length.
 //! A panic aborts the module, which traps `generate()`, with its message in the output.
 //! The buffers stay the module's: the host writes and reads them between calls, while no Rust
 //! code borrows them.
@@ -16,6 +20,25 @@
 
 use std::panic::PanicHookInfo;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// A generator: an encoded `CodeGeneratorRequest` to an encoded `CodeGeneratorResponse`, or an
+/// error message.
+type Generator = fn(&[u8]) -> Result<Vec<u8>, String>;
+
+/// The generators of the languages whose features the crate is built with. A module has exactly
+/// one; the workspace's tests and lints build the crate with none, or all.
+const GENERATORS: &[Generator] = &[
+    #[cfg(feature = "go")]
+    trevrpc_generators::go::generate,
+    #[cfg(feature = "js")]
+    trevrpc_generators::js::generate,
+];
+
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(
+    GENERATORS.len() == 1,
+    "build the module with exactly one language's feature, such as --features go"
+);
 
 static INPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static OUTPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -40,12 +63,23 @@ pub extern "C" fn input(length: usize) -> *mut u8 {
 pub extern "C" fn generate() -> u32 {
     std::panic::set_hook(Box::new(write_panic));
     let request = std::mem::take(&mut *lock(&INPUT));
-    let (status, output) = match trevrpc_generators::go::generate(&request) {
+    let (status, output) = match run(GENERATORS, &request) {
         Ok(response) => (0, response),
         Err(error) => (1, error.into_bytes()),
     };
     *lock(&OUTPUT) = output;
     status
+}
+
+/// Runs the one generator of `generators` on `request`.
+fn run(generators: &[Generator], request: &[u8]) -> Result<Vec<u8>, String> {
+    match generators {
+        [generator] => generator(request),
+        _ => Err(format!(
+            "the module has {} generators, not one: build it with one language's feature",
+            generators.len()
+        )),
+    }
 }
 
 /// Puts the message of a panic in the output buffer, where the host reads it when the panic aborts
@@ -84,5 +118,26 @@ mod tests {
             output.starts_with("the generator panicked: ") && output.contains("no such message"),
             "{output}"
         );
+    }
+
+    /// A generator that answers with its request.
+    #[expect(clippy::unnecessary_wraps, reason = "a Generator")]
+    fn echo(request: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(request.to_vec())
+    }
+
+    #[test]
+    fn the_one_generator_runs() {
+        assert_eq!(run(&[echo], b"request"), Ok(b"request".to_vec()));
+    }
+
+    #[test]
+    fn a_module_without_exactly_one_generator_fails_every_request() {
+        let none: &[Generator] = &[];
+        let two: &[Generator] = &[echo, echo];
+        for generators in [none, two] {
+            let error = run(generators, b"request").unwrap_err();
+            assert!(error.contains("not one"), "{error}");
+        }
     }
 }

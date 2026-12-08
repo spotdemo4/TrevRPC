@@ -1,9 +1,9 @@
 [package]
-name = "trevrpc-go-wasm"
+name = "trevrpc-generators-wasm"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.95.0"
-description = "The Go service generator as the WebAssembly module that protoc-gen-trevrpc-go runs"
+description = "A TrevRPC generator as the WebAssembly module its language's plugin runs"
 repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
 publish = false
@@ -14,6 +14,14 @@ crate-type = ["cdylib"]
 [lints]
 workspace = true
 
+# A feature per language, which builds its generator alone into the module: a module has only one
+# generator, so that a change to another doesn't change it. Built without one, as the workspace's
+# tests and lints build it, the module has none and fails every request.
+[features]
+# protoc-gen-trevrpc-go's module, trevrpc-go.wasm (trevrpc-go/cmd/protoc-gen-trevrpc-go).
+go = ["trevrpc-generators/go"]
+# protoc-gen-trevrpc-js's module, trevrpc-js.wasm (trevrpc-js/protoc-gen-trevrpc-js).
+js = ["trevrpc-generators/js"]
+
 [dependencies]
-# The Go generator alone.
-trevrpc-generators = { path = "..", default-features = false, features = ["go"] }
+trevrpc-generators = { path = "..", default-features = false }

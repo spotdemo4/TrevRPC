@@ -8,16 +8,22 @@
   # The code generator's source, a workspace this crate belongs to.
   src,
   lockFile,
+  # The language whose generator the module runs: the crate's feature of that name, such as go.
+  language,
 }:
-# The Go service generator as WebAssembly: $out/trevrpc-go.wasm, which protoc-gen-trevrpc-go embeds
-# from trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm. `nix run .#sync-go-wasm` copies it
-# there, and the trevrpc-cli-go-wasm check fails until the copy matches, so the module must come
-# out byte for byte the same on every machine: the paths its panic messages carry are remapped to
-# fixed ones. Both use the x86_64-linux build on every system, as nixpkgs builds Rust's standard
-# library for WebAssembly on each platform with crate hashes of its own, which the module's symbols
-# and type IDs carry. Its size is optimized for, as Go modules download it with the runtime.
+# A generator as WebAssembly: $out/trevrpc-<language>.wasm, which the language's plugin embeds and
+# runs. The paths its panic messages carry are remapped to fixed ones, so that it comes out byte for
+# byte the same on every machine that builds it for the same system.
+#
+# Where a package manager fetches the plugin's source, the module is committed beside it, as
+# trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm is: `nix run .#sync-wasm` copies it there,
+# and the trevrpc-cli-wasm check fails until the copy matches. Both use the x86_64-linux build on
+# every system, as nixpkgs builds Rust's standard library for WebAssembly on each platform with
+# crate hashes of its own, which the module's symbols and type IDs carry. Elsewhere, as in the npm
+# package of protoc-gen-trevrpc-js, the build embeds the module. Its size is optimized for, as the
+# plugin's users download it.
 stdenv.mkDerivation {
-  pname = "trevrpc-go-wasm";
+  pname = "trevrpc-${language}-wasm";
   version = "0.0.0";
 
   inherit src;
@@ -47,25 +53,27 @@ stdenv.mkDerivation {
     # The sources and the vendored crates are under the build directory, whose path differs
     # between machines.
     export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/trevrpc"
-    cargo build --offline --release --package trevrpc-go-wasm --target wasm32-unknown-unknown
+    cargo build --offline --release --package trevrpc-generators-wasm \
+      --features ${language} --target wasm32-unknown-unknown
     runHook postBuild
   '';
 
   installPhase = ''
     runHook preInstall
     mkdir -p "$out"
+    module="$out/trevrpc-${language}.wasm"
     wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
       --enable-mutable-globals --enable-multivalue --enable-reference-types \
       --strip-debug --strip-producers \
-      target/wasm32-unknown-unknown/release/trevrpc_go_wasm.wasm -o "$out/trevrpc-go.wasm"
+      target/wasm32-unknown-unknown/release/trevrpc_generators_wasm.wasm -o "$module"
     for path in "$NIX_BUILD_TOP" "$NIX_STORE"; do
-      if grep -aqF "$path/" "$out/trevrpc-go.wasm"; then
-        echo "trevrpc-go.wasm holds a path under $path, which differs between machines" >&2
+      if grep -aqF "$path/" "$module"; then
+        echo "trevrpc-${language}.wasm holds a path under $path, which differs between machines" >&2
         exit 1
       fi
     done
     runHook postInstall
   '';
 
-  meta.description = "The Go service generator as the WebAssembly module protoc-gen-trevrpc-go runs";
+  meta.description = "The ${language} generator as the WebAssembly module protoc-gen-trevrpc-${language} runs";
 }
