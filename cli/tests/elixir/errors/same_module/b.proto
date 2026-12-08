@@ -1,0 +1,7 @@
+syntax = "proto3";
+package example.fooBar;
+message N {}
+
+service Svc {
+  rpc Get(N) returns (N);
+}

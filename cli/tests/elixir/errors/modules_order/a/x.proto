@@ -1,0 +1,9 @@
+// Two files whose messages need the same module, x_pb, and whose services need the same Elixir
+// module: the messages' modules are checked first.
+syntax = "proto3";
+package m.foo_bar;
+message M {}
+
+service Svc {
+  rpc Get(M) returns (M);
+}

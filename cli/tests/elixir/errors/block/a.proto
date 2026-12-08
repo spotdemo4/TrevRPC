@@ -1,0 +1,9 @@
+// A method whose function would be a special form, such as __block__, after one Elixir allows.
+syntax = "proto3";
+package example.errors;
+message M {}
+
+service Block {
+  rpc Fine(M) returns (M);
+  rpc __block__(M) returns (M);
+}

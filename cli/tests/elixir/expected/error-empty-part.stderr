@@ -1,0 +1,2 @@
+trevrpc: trevrpc-elixir: service example.__.v1.Svc needs Elixir module Example..V1.Svc, which is no alias: each part must start with a letter
+nothing was written

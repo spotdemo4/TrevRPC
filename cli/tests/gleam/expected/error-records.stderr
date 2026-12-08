@@ -1,0 +1,2 @@
+trevrpc: trevrpc-gleam: both.proto: two messages this file uses would both be Gleam's point, which a gpb module cannot tell apart
+nothing was written

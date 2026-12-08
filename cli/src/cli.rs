@@ -283,7 +283,23 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     if let Some(path) = &settings.descriptor_set_out {
         output.add(path, "--descriptor-set-out", schema.files.descriptor_set())?;
     }
+    // The halves of plugins whose built-in generators failed, which run the same checks: their
+    // errors would repeat the generators'.
+    let failed: Vec<(&str, &std::path::Path)> = invocations
+        .iter()
+        .zip(&results)
+        .filter(|(_, result)| result.is_err())
+        .map(|(invocation, _)| (invocation.name.as_str(), invocation.out.as_path()))
+        .collect();
     for (invocation, result) in invocations.iter().zip(results) {
+        if result.is_err()
+            && invocation
+                .completes
+                .as_deref()
+                .is_some_and(|completes| failed.contains(&(completes, invocation.out.as_path())))
+        {
+            continue;
+        }
         match result {
             Ok(files) => {
                 // In the order of the generators, as protoc runs them, so that a generator can

@@ -1,0 +1,8 @@
+// Two services in packages that camelize to the same Elixir module, and so the same file.
+syntax = "proto3";
+package example.foo_bar;
+message M {}
+
+service Svc {
+  rpc Get(M) returns (M);
+}

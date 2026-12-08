@@ -1,0 +1,2 @@
+trevrpc: trevrpc-elixir: service example.errors.Info RPC method __Info__ requires Elixir function __info__, which Elixir does not allow
+nothing was written

@@ -1,0 +1,8 @@
+// A field whose label Gleam can't take.
+syntax = "proto3";
+
+package example.errors;
+
+message Invalid {
+  int32 _hidden = 1;
+}

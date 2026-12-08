@@ -1,0 +1,12 @@
+// Two services whose Elixir modules differ only in case, which Mix's conventions put in one file.
+syntax = "proto3";
+package example;
+message M {}
+
+service HTTPServer {
+  rpc Get(M) returns (M);
+}
+
+service HttpServer {
+  rpc Get(M) returns (M);
+}

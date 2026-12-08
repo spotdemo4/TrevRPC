@@ -1,0 +1,8 @@
+// A package part that camelizes to nothing.
+syntax = "proto3";
+package example.__.v1;
+message M {}
+
+service Svc {
+  rpc Check(M) returns (M);
+}

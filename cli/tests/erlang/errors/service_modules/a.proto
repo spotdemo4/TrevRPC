@@ -1,0 +1,6 @@
+syntax = "proto3";
+package a.b;
+message M {}
+service C {
+  rpc Call(M) returns (M);
+}

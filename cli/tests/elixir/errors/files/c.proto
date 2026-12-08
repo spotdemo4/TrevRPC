@@ -1,0 +1,7 @@
+syntax = "proto3";
+package example.files.c;
+message M {}
+service C {
+  rpc Unary(M) returns (M);
+  rpc unary(M) returns (M);
+}

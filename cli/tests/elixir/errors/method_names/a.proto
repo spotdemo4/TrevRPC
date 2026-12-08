@@ -1,0 +1,8 @@
+syntax = "proto3";
+package example.errors;
+message M {}
+
+service Collision {
+  rpc GetFoo(M) returns (M);
+  rpc Get_Foo(M) returns (M);
+}

@@ -1,0 +1,8 @@
+// A service whose module is no alias, checked before any two modules, in the second file.
+syntax = "proto3";
+package example._1b;
+message M {}
+
+service S {
+  rpc Get(M) returns (M);
+}

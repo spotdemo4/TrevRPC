@@ -24,6 +24,7 @@ const SWIFT: Generator = Generator {
     corpus: "swift",
     failure: Failure::Response,
     cases: CASES,
+    language: None,
 };
 
 const CASES: &[Case] = &[

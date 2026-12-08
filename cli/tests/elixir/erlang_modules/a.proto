@@ -1,0 +1,8 @@
+// Two services whose Erlang modules would both be a_b_c, but whose Elixir modules, A.B.C and AB.C,
+// and files differ.
+syntax = "proto3";
+package a.b;
+message M {}
+service C {
+  rpc Call(M) returns (M);
+}

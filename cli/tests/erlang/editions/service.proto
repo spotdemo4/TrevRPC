@@ -1,0 +1,11 @@
+edition = "2023";
+
+package example.editions;
+
+message M {
+  string a = 1;
+}
+
+service S {
+  rpc Call(M) returns (M);
+}

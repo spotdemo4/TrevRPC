@@ -1,0 +1,12 @@
+// Two services that need the same module, in the first file.
+syntax = "proto3";
+package example.a_b;
+message M {}
+
+service S {
+  rpc Get(M) returns (M);
+}
+
+service s {
+  rpc Get(M) returns (M);
+}

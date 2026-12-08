@@ -1,0 +1,11 @@
+syntax = "proto3";
+package example.errors;
+
+import "trevrpc/options.proto";
+message M {}
+
+service StreamUnary {
+  rpc Unary(M) returns (M) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+}

@@ -4,7 +4,13 @@
 
 // Each generator that reads the marks uses its own part of them.
 #![cfg_attr(
-    not(all(feature = "go", feature = "kotlin", feature = "py", feature = "swift")),
+    not(all(
+        feature = "erlang",
+        feature = "go",
+        feature = "kotlin",
+        feature = "py",
+        feature = "swift"
+    )),
     allow(
         dead_code,
         reason = "a build without some of the generators leaves their part unused"

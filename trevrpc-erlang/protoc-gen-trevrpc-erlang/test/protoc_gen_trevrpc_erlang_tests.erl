@@ -348,6 +348,54 @@ no_descriptor_set() ->
     load(generated(["methods.proto"], <<>>)),
     ?assertNot(erlang:function_exported(?METHODS, descriptor_set, 0)).
 
+%%% Messages only
+
+%% messages_only writes gpb's files alone, as they are without it: the
+%% trevrpc code generator writes the service modules itself.
+messages_only_test_() ->
+    trevrpc_gen_test:generating(fun messages_only/0).
+
+messages_only() ->
+    {ok, Whole} = generate(["methods.proto"], <<"msg_format=records">>),
+    Messages = [File || {Name, _} = File <- Whole, Name =/= <<"example_methods_v1_methods.erl">>],
+    ?assertEqual([<<"methods_pb.erl">>, <<"methods_pb.hrl">>], [Name || {Name, _} <- Messages]),
+    ?assertEqual(
+        {ok, Messages}, generate(["methods.proto"], <<"msg_format=records,messages_only">>)
+    ),
+    ?assertEqual(
+        {ok, Messages}, generate(["methods.proto"], <<"messages_only=true,msg_format=records">>)
+    ),
+    ?assertEqual(
+        {ok, Whole},
+        generate(["methods.proto"], <<"messages_only,messages_only=false,msg_format=records">>)
+    ),
+    ?assertEqual(
+        [<<"methods_pb.erl">>],
+        load(generated(["methods.proto"], <<"messages_only">>))
+    ).
+
+%% messages_only runs every check the whole plugin does, so that an error
+%% reads the same from either half of the code generator's Erlang.
+messages_only_errors_test_() ->
+    trevrpc_gen_test:generating([
+        ?_assertEqual(
+            generate(["errors/collision.proto"], <<>>),
+            generate(["errors/collision.proto"], <<"messages_only">>)
+        ),
+        ?_assertEqual(
+            generate(["errors/stream_unary.proto"], <<>>),
+            generate(["errors/stream_unary.proto"], <<"messages_only">>)
+        ),
+        ?_assertEqual(
+            {error, <<"service Empty and the messages of empty.proto both require module empty">>},
+            generate(["empty.proto"], <<"messages_only,pb_suffix=">>)
+        ),
+        ?_assertEqual(
+            {error, <<"invalid messages_only \"yes\": expected true or false">>},
+            generate(["empty.proto"], <<"messages_only=yes">>)
+        )
+    ]).
+
 %%% Failures
 
 errors_test_() ->

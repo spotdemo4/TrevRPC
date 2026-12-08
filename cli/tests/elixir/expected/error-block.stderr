@@ -1,0 +1,2 @@
+trevrpc: trevrpc-elixir: service example.errors.Block RPC method __block__ requires Elixir function __block__, which Elixir does not allow
+nothing was written

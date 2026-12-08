@@ -1,0 +1,6 @@
+// A file whose path is a Gleam keyword.
+syntax = "proto3";
+
+package example.errors;
+
+message Keyword {}

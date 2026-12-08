@@ -1,0 +1,75 @@
+// Every method shape, nested and imported messages, and names Elixir must quote or unquote.
+syntax = "proto3";
+
+package example.shapes.v1;
+
+import "common/v1/types.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+message Request {
+  string text = 1;
+  google.protobuf.Timestamp at = 2;
+  optional int32 count = 3;
+}
+
+message Reply {
+  string text = 1;
+}
+
+message Outer {
+  message Inner {
+    Outer.Inner.Innermost deepest = 1;
+
+    message Innermost {
+      bytes data = 1;
+    }
+  }
+
+  Inner inner = 1;
+}
+
+service Shapes {
+  rpc Unary(Request) returns (Reply);
+  rpc ClientStream(stream Request) returns (Reply);
+  rpc ServerStream(Request) returns (stream Reply);
+  rpc Bidi(stream Request) returns (stream Reply);
+  // Nested messages, here and in another file of another package, and a well-known type.
+  rpc Nested(Outer.Inner) returns (Outer.Inner.Innermost);
+  rpc Imported(example.common.v1.Item) returns (google.protobuf.Empty);
+  // Elixir's reserved words, which functions take through unquote, in every shape.
+  rpc Do(Request) returns (Reply);
+  rpc End(stream Request) returns (Reply);
+  rpc Fn(Request) returns (stream Reply);
+  rpc Nil(stream Request) returns (stream Reply);
+  rpc True(Request) returns (Reply);
+  rpc False(Request) returns (Reply);
+  rpc In(Request) returns (Reply);
+  rpc Not(Request) returns (Reply);
+  rpc And(Request) returns (Reply);
+  rpc Or(Request) returns (Reply);
+  rpc Catch(Request) returns (Reply);
+  rpc Rescue(Request) returns (Reply);
+  rpc After(Request) returns (Reply);
+  rpc Else(Request) returns (Reply);
+  rpc Unquote(Request) returns (Reply);
+  rpc UnquoteSplicing(Request) returns (Reply);
+  // Erlang's reserved words and special forms, which Elixir functions may take, a run of
+  // capitals, and leading and doubled underscores.
+  rpc Receive(Request) returns (Reply);
+  rpc Maybe(stream Request) returns (Reply);
+  rpc Quote(Request) returns (Reply);
+  rpc GetHTTPStatus(Request) returns (Reply);
+  rpc get_v2(Request) returns (Reply);
+  rpc _Private(Request) returns (Reply);
+  rpc __Dunder(Request) returns (Reply);
+  rpc Info__(Request) returns (Reply);
+}
+
+// A service without methods.
+service Nothing {}
+
+// A second service of the file, whose name camelizes.
+service Second_Service {
+  rpc Echo(Reply) returns (Reply);
+}

@@ -9,6 +9,12 @@
 //! generator that needs one, as the Swift generator's `ProtoPathModuleMappings` does, takes a
 //! function that reads it.
 
+#[cfg(feature = "elixir")]
+pub mod elixir;
+#[cfg(feature = "erlang")]
+pub mod erlang;
+#[cfg(feature = "gleam")]
+pub mod gleam;
 #[cfg(feature = "go")]
 pub mod go;
 #[cfg(feature = "js")]
@@ -17,7 +23,13 @@ pub mod js;
 pub mod kotlin;
 #[cfg(feature = "py")]
 pub mod py;
-#[cfg(any(feature = "go", feature = "kotlin", feature = "py", feature = "swift"))]
+#[cfg(any(
+    feature = "erlang",
+    feature = "go",
+    feature = "kotlin",
+    feature = "py",
+    feature = "swift"
+))]
 mod schema;
 #[cfg(feature = "swift")]
 pub mod swift;

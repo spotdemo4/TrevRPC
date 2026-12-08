@@ -1,0 +1,21 @@
+// A file without a package, whose message names need no dots: a lower-case one that calls
+// and types take as it is, and capitalized ones that they quote.
+syntax = "proto3";
+
+message lonely {
+  int32 value = 1;
+}
+
+message receive {
+  lonely inner = 1;
+}
+
+message Upper {
+  receive inner = 1;
+}
+
+service Lonely {
+  rpc Get(lonely) returns (receive);
+  rpc Stream(stream receive) returns (stream lonely);
+  rpc Capital(Upper) returns (Upper);
+}

@@ -213,6 +213,25 @@ plugin=$(nix build --no-link --print-out-paths .#trevrpc-py.protocGen)/bin/proto
 The other plugins are `.#trevrpc-js.protocGen`, `.#trevrpc-kotlin` and `.#trevrpc-swift` (on Linux), with
 `TREVRPC_JS_PLUGIN`, `TREVRPC_KOTLIN_PLUGIN` and `TREVRPC_SWIFT_PLUGIN`.
 
+It carries a port of the services' half of the Erlang plugin (`trevrpc-erlang/protoc-gen-trevrpc-erlang/`) too, in
+`cli/generators/src/erlang/`, whose modules the Gleam and Elixir ports build on, as their plugins build on the
+Erlang plugin's. The plugin still writes gpb's message modules, which `--erlang` runs it for with `messages_only`, so
+`cli/tests/erlang/expected` holds its output but those modules, and the check runs it through `--erlang`: the port with
+the plugin's messages beside it, against the whole plugin. A change to the plugin's options, checks or service modules
+needs the same change to the port. The plugin is `.#trevrpc-erlang.protocGen`, with `TREVRPC_ERLANG_PLUGIN`.
+
+The Gleam plugin (`trevrpc-erlang/protoc-gen-trevrpc-gleam/`) is ported the same way, in `cli/generators/src/gleam/`, on
+the Erlang port's modules: the port writes the Gleam modules, shims and service modules, and `--gleam` runs the plugin
+with `messages_only` for gpb's modules. What the Gleam types need of gpb's representation, the port computes from the
+descriptors as gpb does (`cli/generators/src/erlang/gpb.rs`). A change to the plugin's checks, types, shims or service
+modules needs the same change to the port. The plugin is `.#trevrpc-erlang.protocGenGleam`, with `TREVRPC_GLEAM_PLUGIN`.
+
+The Elixir plugin's services (`trevrpc-erlang/protoc-gen-trevrpc-elixir/`) are ported the same way, in
+`cli/generators/src/elixir/` on the Erlang port's modules: `--elixir` runs the plugin with `messages_only` for gpb's
+message modules, `cli/tests/elixir/expected` holds its output but those, and the check runs it through `--elixir`. A
+change to the plugin's options, checks or service modules needs the same change to the port. The plugin is
+`.#trevrpc-erlang.protocGenElixir`, with `TREVRPC_ELIXIR_PLUGIN`.
+
 ### build
 
 ```sh

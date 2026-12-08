@@ -24,6 +24,7 @@ const GO: Generator = Generator {
     corpus: "go",
     failure: Failure::Response,
     cases: CASES,
+    language: None,
 };
 
 const CASES: &[Case] = &[

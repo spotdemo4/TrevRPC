@@ -1,0 +1,2 @@
+trevrpc: trevrpc-erlang: service example.errors.Collision RPC methods GetFoo and Get_Foo both require generated function get_foo
+nothing was written

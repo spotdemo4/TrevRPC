@@ -1,0 +1,2 @@
+trevrpc: trevrpc-erlang: example.errors.DeliveryRequests.ServerStream: request_delivery DELIVERY_DROPPABLE requires a client-streaming or bidirectional method
+nothing was written

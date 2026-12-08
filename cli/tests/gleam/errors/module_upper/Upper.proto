@@ -1,0 +1,6 @@
+// A file whose path is no Gleam module.
+syntax = "proto3";
+
+package example.errors;
+
+message Upper {}

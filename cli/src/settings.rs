@@ -115,21 +115,35 @@ impl Settings {
                     language.name, language.name, language.name
                 ));
             };
-            for (plugin, options) in language.plan(&settings.options)? {
-                // A path for a built-in generator, or a go.mod that pins it, swaps it for that
-                // executable.
-                let runner = if locator.replaces(plugin.name, out) {
+            let plan = language.plan(&settings.options)?;
+            // A path for a built-in generator, or a go.mod that pins it, swaps it for that
+            // executable.
+            let runner = |plugin: &crate::languages::Plugin| {
+                if locator.replaces(plugin.name, out) {
                     Runner::External
                 } else {
                     plugin.runner
-                };
+                }
+            };
+            for (plugin, options) in &plan {
+                // The half of a plugin runs only beside the built-in generator of its other half:
+                // the whole plugin in that one's place writes both.
+                if let Some(completes) = plugin.completes
+                    && !plan.iter().any(|(other, _)| {
+                        other.name == completes && matches!(runner(other), Runner::Builtin(_))
+                    })
+                {
+                    continue;
+                }
                 invocations.push(Invocation {
                     name: plugin.name.to_owned(),
-                    runner,
+                    executable: plugin.executable.to_owned(),
+                    runner: runner(plugin),
                     scope: plugin.scope,
                     install: plugin.install,
-                    options,
+                    options: options.clone(),
                     out: out.clone(),
+                    completes: plugin.completes.map(str::to_owned),
                 });
             }
         }
@@ -139,7 +153,7 @@ impl Settings {
                 _ if locator.replaces(name, &extra.out) => Runner::External,
                 Some(builtin) => Runner::Builtin(*builtin),
                 None if plugin::is_protoc_generator(name)
-                    && locator.plugin(name, &extra.out)?.is_none() =>
+                    && locator.plugin(name, name, &extra.out)?.is_none() =>
                 {
                     Runner::Protoc
                 }
@@ -147,19 +161,22 @@ impl Settings {
             };
             invocations.push(Invocation {
                 name: name.to_owned(),
+                executable: name.to_owned(),
                 runner,
                 scope: Scope::Own,
                 install: None,
                 options: extra.options.clone(),
                 out: extra.out.clone(),
+                completes: None,
             });
         }
         for (name, option) in &self.generator_options {
             let mut found = false;
-            for invocation in invocations
-                .iter_mut()
-                .filter(|invocation| invocation.name == *name)
-            {
+            // The half of a plugin that a built-in generator completes takes its options too, so
+            // that both halves agree.
+            for invocation in invocations.iter_mut().filter(|invocation| {
+                invocation.name == *name || invocation.completes.as_deref() == Some(name)
+            }) {
                 invocation.options.push(option.clone());
                 found = true;
             }
@@ -228,5 +245,167 @@ mod tests {
             panic!("the settings were accepted");
         };
         assert!(error.contains("trevrpc-go"), "{error}");
+    }
+
+    /// The invocations of the languages `languages`, with `--plugin-path` naming `paths` and the
+    /// generator options `generator_options`: each one's name, executable, whether it is built
+    /// in, and options.
+    fn erlang_family(
+        languages: &[&'static str],
+        paths: &[&str],
+        generator_options: &[(&str, &str)],
+    ) -> Vec<(String, String, bool, Vec<String>)> {
+        let settings = Settings {
+            languages: languages
+                .iter()
+                .map(|name| {
+                    (
+                        *name,
+                        Language {
+                            out: Some(PathBuf::from("gen")),
+                            options: vec!["msg_format=records".to_owned()],
+                        },
+                    )
+                })
+                .collect(),
+            generator_options: generator_options
+                .iter()
+                .map(|(name, option)| ((*name).to_owned(), (*option).to_owned()))
+                .collect(),
+            ..Settings::default()
+        };
+        let overrides = paths
+            .iter()
+            .map(|name| ((*name).to_owned(), PathBuf::from("/bin/plugin")))
+            .collect();
+        settings
+            .invocations(&Locator::new(overrides))
+            .unwrap()
+            .into_iter()
+            .map(|invocation| {
+                (
+                    invocation.name,
+                    invocation.executable,
+                    matches!(invocation.runner, Runner::Builtin(_)),
+                    invocation.options,
+                )
+            })
+            .collect()
+    }
+
+    fn strings(options: &[&str]) -> Vec<String> {
+        options.iter().map(|option| (*option).to_owned()).collect()
+    }
+
+    /// Erlang's services are built in, and protoc-gen-trevrpc-erlang writes gpb's messages beside
+    /// them, with the same options.
+    #[test]
+    fn erlang_runs_its_built_in_generator_and_the_plugins_messages() {
+        assert_eq!(
+            erlang_family(&["erlang"], &[], &[("trevrpc-erlang", "pb_suffix=_proto")]),
+            [
+                (
+                    "trevrpc-erlang".to_owned(),
+                    "trevrpc-erlang".to_owned(),
+                    true,
+                    strings(&["msg_format=records", "pb_suffix=_proto"])
+                ),
+                (
+                    "trevrpc-erlang-messages".to_owned(),
+                    "trevrpc-erlang".to_owned(),
+                    false,
+                    strings(&["msg_format=records", "messages_only", "pb_suffix=_proto"])
+                ),
+            ]
+        );
+        // The half's own path and options are its alone.
+        assert_eq!(
+            erlang_family(
+                &["erlang"],
+                &["trevrpc-erlang-messages"],
+                &[("trevrpc-erlang-messages", "x")]
+            )
+            .into_iter()
+            .map(|(name, _, built_in, options)| (name, built_in, options))
+            .collect::<Vec<_>>(),
+            [
+                (
+                    "trevrpc-erlang".to_owned(),
+                    true,
+                    strings(&["msg_format=records"])
+                ),
+                (
+                    "trevrpc-erlang-messages".to_owned(),
+                    false,
+                    strings(&["msg_format=records", "messages_only", "x"])
+                ),
+            ]
+        );
+    }
+
+    /// The whole plugin in place of the built-in generator writes the messages too.
+    #[test]
+    fn a_plugin_in_place_of_erlangs_built_in_generator_runs_whole() {
+        assert_eq!(
+            erlang_family(&["erlang"], &["trevrpc-erlang"], &[]),
+            [(
+                "trevrpc-erlang".to_owned(),
+                "trevrpc-erlang".to_owned(),
+                false,
+                strings(&["msg_format=records"])
+            )]
+        );
+    }
+
+    /// Gleam's types, shims and services and Elixir's services are built in, and their plugins
+    /// write gpb's modules beside them, with the same options.
+    #[test]
+    fn gleam_and_elixir_run_their_built_in_generators_and_the_plugins_messages() {
+        assert_eq!(
+            erlang_family(
+                &["gleam", "elixir"],
+                &[],
+                &[("trevrpc-elixir", "pb_suffix=_proto")]
+            ),
+            [
+                (
+                    "trevrpc-gleam".to_owned(),
+                    "trevrpc-gleam".to_owned(),
+                    true,
+                    strings(&["msg_format=records"])
+                ),
+                (
+                    "trevrpc-gleam-messages".to_owned(),
+                    "trevrpc-gleam".to_owned(),
+                    false,
+                    strings(&["msg_format=records", "messages_only"])
+                ),
+                (
+                    "trevrpc-elixir".to_owned(),
+                    "trevrpc-elixir".to_owned(),
+                    true,
+                    strings(&["msg_format=records", "pb_suffix=_proto"])
+                ),
+                (
+                    "trevrpc-elixir-messages".to_owned(),
+                    "trevrpc-elixir".to_owned(),
+                    false,
+                    strings(&["msg_format=records", "messages_only", "pb_suffix=_proto"])
+                ),
+            ]
+        );
+        // A whole plugin in place of a built-in generator writes the messages too.
+        for language in ["gleam", "elixir"] {
+            let name = format!("trevrpc-{language}");
+            assert_eq!(
+                erlang_family(&[language], &[name.as_str()], &[]),
+                [(
+                    name.clone(),
+                    name.clone(),
+                    false,
+                    strings(&["msg_format=records"])
+                )]
+            );
+        }
     }
 }

@@ -1,0 +1,8 @@
+// A package part that cannot start an Elixir alias.
+syntax = "proto3";
+package example.v1._2fa;
+message M {}
+
+service Codes {
+  rpc Check(M) returns (M);
+}

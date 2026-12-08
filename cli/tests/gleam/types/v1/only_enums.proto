@@ -1,0 +1,9 @@
+// A file with enums and no messages: its shim exports nothing.
+syntax = "proto3";
+
+package example.types.v1;
+
+enum Size {
+  SIZE_UNSPECIFIED = 0;
+  SIZE_LARGE = 1;
+}

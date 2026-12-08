@@ -41,6 +41,27 @@ let
       variable = "TREVRPC_PY_PLUGIN";
       executable = lib.getExe packages.trevrpc-py.protocGen;
     }
+    # protoc-gen-trevrpc-erlang, the escript the Erlang service generator was ported from, which
+    # writes gpb's message modules beside it; checked through --erlang (see tests/erlang_generator.rs).
+    {
+      test = "erlang_generator";
+      variable = "TREVRPC_ERLANG_PLUGIN";
+      executable = lib.getExe packages.trevrpc-erlang.protocGen;
+    }
+    # protoc-gen-trevrpc-elixir, the escript the Elixir service generator was ported from, which
+    # writes gpb's message modules beside it; checked through --elixir (see tests/elixir_generator.rs).
+    {
+      test = "elixir_generator";
+      variable = "TREVRPC_ELIXIR_PLUGIN";
+      executable = "${packages.trevrpc-erlang.protocGenElixir}/bin/protoc-gen-trevrpc-elixir";
+    }
+    # protoc-gen-trevrpc-gleam, the escript the Gleam generator was ported from, which writes gpb's
+    # modules beside it; checked through --gleam (see tests/gleam_generator.rs).
+    {
+      test = "gleam_generator";
+      variable = "TREVRPC_GLEAM_PLUGIN";
+      executable = lib.getExe packages.trevrpc-erlang.protocGenGleam;
+    }
     # protoc-gen-trevrpc-js, the Node plugin the JavaScript codec generator was ported from.
     {
       test = "js_generator";

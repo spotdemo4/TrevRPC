@@ -1,0 +1,27 @@
+// Messages and an enum that another file and package uses.
+syntax = "proto3";
+
+package example.common.v1;
+
+enum Level {
+  LEVEL_UNSPECIFIED = 0;
+  LEVEL_HIGH = 1;
+}
+
+message Item {
+  string id = 1;
+  Level level = 2;
+  // Holds a message of its own file only: needs converting from gpb, not to it.
+  Tag tag = 3;
+}
+
+message Tag {
+  float weight = 1;
+}
+
+// A message of plain scalars, which needs no converting either way.
+message Plain {
+  int32 a = 1;
+  bytes b = 2;
+  repeated sint64 c = 3;
+}

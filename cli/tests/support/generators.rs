@@ -9,6 +9,10 @@
 //! built-in generator: the same files and errors, which a plugin either puts in its response or
 //! prints as it exits (see [`Failure`]). The Nix checks build it; locally, set the variable and
 //! run the test with `-- --ignored`.
+//!
+//! A built-in generator that ports only half of its plugin, which writes the other half with an
+//! option (see [`Language`]), is checked through its language instead: the built-in generator
+//! with the plugin's half beside it, as the language runs them, against the whole plugin.
 
 // Helpers fail by panicking, like the tests themselves.
 #![expect(
@@ -52,6 +56,21 @@ pub enum Failure {
     Traceback,
 }
 
+/// The language of a built-in generator that ports half of its plugin, whose other half `trevrpc`
+/// runs beside it, as the plugin with an option that writes that half alone: Erlang's services
+/// are built in, and its plugin writes gpb's message modules with `messages_only`.
+#[allow(dead_code, reason = "only the test files of such generators use it")]
+pub struct Language {
+    /// The language's flag, `--<flag> DIR`, whose options `--<flag>-opt` takes.
+    pub flag: &'static str,
+    /// The name of the generator of the plugin's half, which `--plugin-path` names it by.
+    pub half: &'static str,
+    /// Cases that only the whole language tells apart, as their errors or files come from the
+    /// plugin's half alone, or that the expected files can't hold: [`Generator::check_plugin`] runs
+    /// them besides the generator's cases, and [`Generator::check_expected`] doesn't.
+    pub cases: &'static [Case],
+}
+
 /// A built-in generator and its corpus.
 pub struct Generator {
     /// The generator's name, the `<name>` of `--plugin <name>=DIR` and `protoc-gen-<name>`.
@@ -61,6 +80,10 @@ pub struct Generator {
     /// How the plugin it was ported from reports errors.
     pub failure: Failure,
     pub cases: &'static [Case],
+    /// Its language, when it ports half of its plugin: [`Generator::check_plugin`] then runs each
+    /// case through the language, with the plugin's half beside the built-in generator, against
+    /// the whole plugin in its place.
+    pub language: Option<Language>,
 }
 
 impl Generator {
@@ -88,6 +111,34 @@ impl Generator {
                 .arg(format!("{name}={}", plugin.display()));
         }
         command.arg(".").output().unwrap()
+    }
+
+    /// Generates `case` into `out` through the language `language`, its options as the language's,
+    /// with `plugin` as the generator `generator`.
+    fn generate_language(
+        &self,
+        language: &Language,
+        case: &Case,
+        out: &Path,
+        generator: &str,
+        plugin: &Path,
+    ) -> Output {
+        let flag = language.flag;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_trevrpc"));
+        command
+            .current_dir(self.corpus().join(case.dir))
+            .arg("generate")
+            .arg(format!("--{flag}"))
+            .arg(out);
+        for option in case.options {
+            command.arg(format!("--{flag}-opt")).arg(option);
+        }
+        command
+            .arg("--plugin-path")
+            .arg(format!("{generator}={}", plugin.display()))
+            .arg(".")
+            .output()
+            .unwrap()
     }
 
     /// Checks that `output` succeeded or failed as `case` says it does.
@@ -207,7 +258,33 @@ impl Generator {
 
     /// Checks the plugin that the environment variable `variable` names against the built-in
     /// generator, on every case: the same files, errors and exit status.
+    #[allow(
+        dead_code,
+        reason = "a test file that checks its language with exceptions uses check_plugin_through"
+    )]
     pub fn check_plugin(&self, variable: &str) {
+        self.check_plugin_through(variable, &Through::EXACTLY);
+    }
+
+    /// [`Generator::check_plugin`], with the exceptions of `through` to how the generator's
+    /// language is checked.
+    pub fn check_plugin_through(&self, variable: &str, through: &Through<'_>) {
+        let failures = through.failures;
+        for (name, _) in failures {
+            assert!(
+                self.language.is_some(),
+                "{}: has no language to fail through",
+                self.name
+            );
+            assert!(
+                self.cases.iter().any(|case| case.name == *name),
+                "{name}: no such case"
+            );
+        }
+        if let Some(language) = &self.language {
+            self.check_language(language, variable, through);
+            return;
+        }
         self.check_plugin_with(
             variable,
             if self.failure == Failure::Traceback {
@@ -252,6 +329,89 @@ impl Generator {
             );
         }
     }
+}
+
+impl Generator {
+    /// [`Generator::check_plugin`] through `language`: on every case, the language as it runs, the
+    /// built-in generator with the plugin as its half beside it, against the whole plugin in place
+    /// of the built-in generator. An error of the half alone names the half, which the whole
+    /// plugin's names the built-in generator: the stderr is compared with the half's name
+    /// replaced.
+    fn check_language(&self, language: &Language, variable: &str, through: &Through<'_>) {
+        let Some(plugin) = std::env::var_os(variable) else {
+            panic!("{variable} names the plugin to compare the built-in generator with");
+        };
+        let plugin = PathBuf::from(plugin);
+        let half_prefix = format!("trevrpc: {}: ", language.half);
+        let prefix = format!("trevrpc: {}: ", self.name);
+        for case in self.cases.iter().chain(language.cases) {
+            let temp = tempfile::tempdir().unwrap();
+            let (split_out, whole_out) = (temp.path().join("split"), temp.path().join("whole"));
+            let split = self.generate_language(language, case, &split_out, language.half, &plugin);
+            let whole = self.generate_language(language, case, &whole_out, self.name, &plugin);
+            let error = through
+                .failures
+                .iter()
+                .find(|(name, _)| *name == case.name)
+                .map(|(_, error)| *error);
+            let outcome = Case {
+                error: error.or(case.error),
+                ..*case
+            };
+            self.check_outcome(&outcome, &whole);
+            assert_eq!(
+                String::from_utf8_lossy(&split.stderr).replace(&half_prefix, &prefix),
+                String::from_utf8_lossy(&whole.stderr),
+                "{}: stderr",
+                case.name
+            );
+            assert_eq!(
+                split.status.success(),
+                whole.status.success(),
+                "{}: status",
+                case.name
+            );
+            let (split_files, whole_files) = (read_tree(&split_out), read_tree(&whole_out));
+            assert_eq!(
+                split_files.keys().collect::<Vec<_>>(),
+                whole_files.keys().collect::<Vec<_>>(),
+                "{}: files",
+                case.name
+            );
+            for (name, content) in &split_files {
+                assert_eq!(
+                    (through.normalize)(name, content),
+                    (through.normalize)(name, &whole_files[name]),
+                    "{}: {name}",
+                    case.name
+                );
+            }
+        }
+    }
+}
+
+/// Exceptions to how [`Generator::check_plugin_through`] checks a generator through its language.
+pub struct Through<'a> {
+    /// Cases that fail through the language with the error given, a part of it, though the
+    /// built-in generator alone succeeds: the language generates the files of every import too, as
+    /// Gleam's does, which can fail where the corpus's own files don't.
+    pub failures: &'a [(&'a str, &'static str)],
+    /// What of each file, by its path and content, is compared: a plugin whose output isn't the
+    /// same from one run to the next can't be compared byte for byte.
+    pub normalize: fn(&str, &[u8]) -> String,
+}
+
+impl Through<'_> {
+    /// No exceptions: every case as it says, every file byte for byte.
+    pub const EXACTLY: Through<'static> = Through {
+        failures: &[],
+        normalize: exactly,
+    };
+}
+
+/// A file's content as it is.
+fn exactly(_name: &str, content: &[u8]) -> String {
+    String::from_utf8_lossy(content).into_owned()
 }
 
 /// `stderr` without the tracebacks Python prints before an exception: each `Traceback (most recent

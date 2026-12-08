@@ -25,6 +25,7 @@ const PY: Generator = Generator {
     corpus: "py",
     failure: Failure::Traceback,
     cases: CASES,
+    language: None,
 };
 
 const CASES: &[Case] = &[

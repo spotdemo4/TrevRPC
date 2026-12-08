@@ -1,0 +1,26 @@
+// The well-known types, in a file of their own.
+syntax = "proto3";
+
+package example.types.v1;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+message Known {
+  google.protobuf.Timestamp at = 1;
+  google.protobuf.Duration took = 2;
+  google.protobuf.Any any = 3;
+  google.protobuf.Struct struct = 4;
+  google.protobuf.Value value = 5;
+  google.protobuf.Int64Value wrapped = 6;
+  google.protobuf.StringValue wrapped_text = 7;
+  google.protobuf.FieldMask mask = 8;
+  google.protobuf.Empty nothing = 9;
+  repeated google.protobuf.Timestamp times = 10;
+  map<string, google.protobuf.Value> values = 11;
+}

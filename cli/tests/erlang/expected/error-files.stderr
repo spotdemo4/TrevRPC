@@ -1,0 +1,2 @@
+trevrpc: trevrpc-erlang: example.files.b.B.Unary: request_delivery DELIVERY_UNRELIABLE requires a client-streaming or bidirectional method
+nothing was written

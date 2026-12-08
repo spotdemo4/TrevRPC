@@ -1,0 +1,10 @@
+// A method whose function is the module's descriptor_set.
+syntax = "proto3";
+
+package example.errors;
+
+message Empty {}
+
+service Reserved {
+  rpc DescriptorSet(Empty) returns (Empty);
+}

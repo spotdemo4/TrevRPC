@@ -1,0 +1,2 @@
+trevrpc: trevrpc-elixir: example.errors.DeliveryResponses.ClientStream: response_delivery DELIVERY_UNRELIABLE requires a server-streaming or bidirectional method
+nothing was written

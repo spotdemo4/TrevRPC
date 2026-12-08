@@ -1,0 +1,9 @@
+// An enum value whose constructor is the enum's constructor of unrecognized values.
+syntax = "proto3";
+
+package example.errors;
+
+enum Color {
+  COLOR_UNSPECIFIED = 0;
+  COLOR_UNRECOGNIZED = 1;
+}
