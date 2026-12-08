@@ -281,7 +281,7 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     let mut output = Output::default();
     let mut errors = Vec::new();
     if let Some(path) = &settings.descriptor_set_out {
-        output.add(path, "--descriptor-set-out", schema.encode())?;
+        output.add(path, "--descriptor-set-out", schema.files.descriptor_set())?;
     }
     for (invocation, result) in invocations.iter().zip(results) {
         match result {

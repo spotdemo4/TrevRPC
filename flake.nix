@@ -72,7 +72,7 @@
               rustfmt
               clippy
               cargo-audit
-              pkg-config # finds protobuf's libprotoc for the code generator (cli/build.rs)
+              pkg-config # finds protobuf's libprotoc for the code generator (cli/libprotoc/build.rs)
 
               # go
               go-latest

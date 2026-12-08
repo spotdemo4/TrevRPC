@@ -31,11 +31,16 @@ pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
     let request = CodeGeneratorRequest::decode(request)
         .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
-    let response = respond(&request, &marks).unwrap_or_else(|error| Response {
-        error: Some(error),
-        ..Response::default()
-    });
-    Ok(response.encode_to_vec())
+    // As protogen does, only a response with files declares what the generator supports: proto3
+    // optional fields and editions, whose features the code doesn't depend on.
+    Ok(match respond(&request, &marks) {
+        Ok(files) => plugin::encode_response(&plugin::TREVRPC_GO, files),
+        Err(error) => Response {
+            error: Some(error),
+            ..Response::default()
+        }
+        .encode_to_vec(),
+    })
 }
 
 /// The plugin's options, `runtime_import`, `file_suffix` and `service_prefix`.
@@ -106,7 +111,11 @@ fn with_default_source_relative(parameter: &str) -> String {
     }
 }
 
-fn respond(request: &CodeGeneratorRequest, marks: &Marks) -> Result<Response, String> {
+/// The files generated for the requested files.
+fn respond(
+    request: &CodeGeneratorRequest,
+    marks: &Marks,
+) -> Result<Vec<code_generator_response::File>, String> {
     let parameter = with_default_source_relative(request.parameter());
     let mut options = Options::default();
     let plugin = Plugin::new(request, &parameter, |name, value| options.set(name, value))?;
@@ -155,12 +164,7 @@ fn respond(request: &CodeGeneratorRequest, marks: &Marks) -> Result<Response, St
             });
         }
     }
-    // As protogen does, only a response with files declares what the generator supports: proto3
-    // optional fields and editions, whose features the code doesn't depend on.
-    Ok(Response {
-        file: files,
-        ..plugin::TREVRPC_GO.support()
-    })
+    Ok(files)
 }
 
 /// Whether protogen formats `name`, and annotates it when asked to: whether it ends in `.go`.

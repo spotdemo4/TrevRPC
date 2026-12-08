@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! (cd trevrpc-go && go build -o /tmp/ ./cmd/protoc-gen-trevrpc-go)
-//! TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test --test go_parity -- --ignored
+//! TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test -p trevrpc-cli --test go_parity -- --ignored
 //! ```
 
 // Helpers outside `#[test]` functions fail by panicking, like the tests themselves.

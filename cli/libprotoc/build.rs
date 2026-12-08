@@ -1,6 +1,6 @@
-//! Builds `libprotoc/compile.cc` against the protobuf that pkg-config finds, links it with
-//! libprotoc, libprotobuf and Abseil (statically for static targets), and lists the well-known
-//! types of that protobuf, which the binary carries (see `src/embedded.rs`).
+//! Builds `src/compile.cc` against the protobuf that pkg-config finds, links it with libprotoc,
+//! libprotobuf and Abseil (statically for static targets), and lists the well-known types of that
+//! protobuf, which the crate carries (see `src/well_known_types.rs`).
 
 use std::env;
 use std::fmt::Write as _;
@@ -19,7 +19,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    println!("cargo:rerun-if-changed=libprotoc/compile.cc");
+    println!("cargo:rerun-if-changed=src/compile.cc");
     let statik = env::var("CARGO_CFG_TARGET_FEATURE")
         .is_ok_and(|features| features.split(',').any(|feature| feature == "crt-static"));
     let protobuf = pkg_config::Config::new()
@@ -29,7 +29,7 @@ fn run() -> Result<(), String> {
         .probe("protobuf")
         .map_err(|error| {
             format!(
-                "trevrpc needs protobuf {MINIMUM_PROTOBUF} or later, with its pkg-config file \
+                "libprotoc needs protobuf {MINIMUM_PROTOBUF} or later, with its pkg-config file \
                  (protobuf.pc), headers and libprotoc: {error}"
             )
         })?;
@@ -38,7 +38,7 @@ fn run() -> Result<(), String> {
     build
         .cpp(true)
         .std("c++20")
-        .file("libprotoc/compile.cc")
+        .file("src/compile.cc")
         .includes(&protobuf.include_paths)
         // Linked after libprotoc and Abseil instead, below.
         .cpp_link_stdlib(None)
@@ -46,7 +46,7 @@ fn run() -> Result<(), String> {
     for (key, value) in &protobuf.defines {
         build.define(key, value.as_deref());
     }
-    build.compile("trevrpc_libprotoc");
+    build.compile("libprotoc_shim");
 
     // libprotoc is not in protobuf.pc. It comes before libprotobuf and Abseil, whose symbols it
     // uses, and without a kind, so that the linker takes whichever of the static and shared
@@ -92,7 +92,7 @@ fn write_well_known_types(include_paths: &[PathBuf]) -> Result<(), String> {
         .find(|path| path.join("google/protobuf/descriptor.proto").is_file())
         .ok_or_else(|| {
             format!(
-                "the protobuf headers ({}) have no google/protobuf/descriptor.proto: trevrpc \
+                "the protobuf headers ({}) have no google/protobuf/descriptor.proto: libprotoc \
                  carries the well-known types of the protobuf it is built with",
                 include_paths
                     .iter()
@@ -106,7 +106,7 @@ fn write_well_known_types(include_paths: &[PathBuf]) -> Result<(), String> {
     files.sort();
 
     let mut source = String::from(
-        "/// The well-known types of the protobuf trevrpc is built with, by import name.\n\
+        "/// The well-known types of the protobuf libprotoc is built with, by import name.\n\
          pub const WELL_KNOWN_TYPES: &[(&str, &str)] = &[\n",
     );
     for (name, path) in &files {

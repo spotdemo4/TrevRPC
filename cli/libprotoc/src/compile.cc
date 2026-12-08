@@ -1,7 +1,7 @@
-// The protobuf compiler of trevrpc: libprotoc, the library protoc is built on, compiles the protos
-// as protoc does, and this gives it a C interface for src/libprotoc.rs. It sets up the descriptor
-// pool and runs the checks after parsing as protoc's command line does, and encodes the files as
-// protoc encodes them for generators and --descriptor_set_out.
+// libprotoc, the library protoc is built on, compiles the protos as protoc does, and this gives
+// it a C interface for src/ffi.rs. It sets up the descriptor pool and runs the checks after
+// parsing as protoc's command line does, and encodes the files as protoc encodes them for
+// generators and --descriptor_set_out.
 //
 // The checks after parsing are protoc's own, from
 // src/google/protobuf/compiler/command_line_interface.cc of protobuf, which leaves them out of its
@@ -54,7 +54,7 @@ using gp::compiler::SourceTreeDescriptorDatabase;
 extern "C" {
 
 // Bytes that the other side owns.
-struct trevrpc_slice {
+struct libprotoc_shim_slice {
   const char* data;
   size_t len;
 };
@@ -62,22 +62,22 @@ struct trevrpc_slice {
 // Opens the file `name`: returns 0 with its content in `*content`, 1 when there is no such file,
 // or 2 with the reason it can't be read in `*content`. `*content` needs to stay valid only until
 // the function is called again.
-typedef int (*trevrpc_open_fn)(void* context, trevrpc_slice name,
-                               trevrpc_slice* content);
+typedef int (*libprotoc_shim_open_fn)(void* context, libprotoc_shim_slice name,
+                               libprotoc_shim_slice* content);
 
 // An error or warning. `line` and `column` count from 0, and are -1 when it has no location.
-struct trevrpc_diagnostic {
+struct libprotoc_shim_diagnostic {
   int warning;
-  trevrpc_slice file;
+  libprotoc_shim_slice file;
   int line;
   int column;
-  trevrpc_slice message;
+  libprotoc_shim_slice message;
 };
 
 }  // extern "C"
 
-// The outcome of trevrpc_compile.
-struct trevrpc_compilation {
+// The outcome of libprotoc_shim_compile.
+struct libprotoc_shim_compilation {
   struct Diagnostic {
     bool warning;
     std::string file;
@@ -115,16 +115,16 @@ class StringStream final : public gp::io::ZeroCopyInputStream {
   gp::io::ArrayInputStream stream_;
 };
 
-// The files of the import roots and the protos trevrpc carries, which Rust resolves.
+// The files the Rust side resolves, through its callback.
 class CallbackSourceTree final : public SourceTree {
  public:
-  CallbackSourceTree(trevrpc_open_fn open, void* context)
+  CallbackSourceTree(libprotoc_shim_open_fn open, void* context)
       : open_(open), context_(context) {}
 
   gp::io::ZeroCopyInputStream* Open(absl::string_view filename) override {
-    trevrpc_slice content{nullptr, 0};
+    libprotoc_shim_slice content{nullptr, 0};
     int result =
-        open_(context_, trevrpc_slice{filename.data(), filename.size()},
+        open_(context_, libprotoc_shim_slice{filename.data(), filename.size()},
               &content);
     std::string text = content.data == nullptr
                            ? std::string()
@@ -145,7 +145,7 @@ class CallbackSourceTree final : public SourceTree {
   std::string GetLastErrorMessage() override { return last_error_; }
 
  private:
-  trevrpc_open_fn open_;
+  libprotoc_shim_open_fn open_;
   void* context_;
   std::string last_error_;
 };
@@ -154,7 +154,7 @@ class CallbackSourceTree final : public SourceTree {
 class Diagnostics final : public MultiFileErrorCollector,
                           public gp::DescriptorPool::ErrorCollector {
  public:
-  explicit Diagnostics(trevrpc_compilation& compilation)
+  explicit Diagnostics(libprotoc_shim_compilation& compilation)
       : compilation_(compilation) {}
 
   void RecordError(absl::string_view filename, int line, int column,
@@ -183,11 +183,11 @@ class Diagnostics final : public MultiFileErrorCollector,
   void Add(bool warning, absl::string_view filename, int line, int column,
            absl::string_view message) {
     found_errors_ = found_errors_ || !warning;
-    compilation_.diagnostics.push_back(trevrpc_compilation::Diagnostic{
+    compilation_.diagnostics.push_back(libprotoc_shim_compilation::Diagnostic{
         warning, std::string(filename), line, column, std::string(message)});
   }
 
-  trevrpc_compilation& compilation_;
+  libprotoc_shim_compilation& compilation_;
   bool found_errors_ = false;
 };
 
@@ -581,7 +581,7 @@ std::string Encode(const gp::FileDescriptorSet& set) {
 }
 
 void Compile(const std::vector<std::string>& inputs, SourceTree& tree,
-             trevrpc_compilation& compilation) {
+             libprotoc_shim_compilation& compilation) {
   Diagnostics diagnostics(compilation);
   SourceTreeDescriptorDatabase database(&tree);
   database.RecordErrorsTo(&diagnostics);
@@ -657,8 +657,8 @@ void Compile(const std::vector<std::string>& inputs, SourceTree& tree,
   compilation.ok = !diagnostics.found_errors();
 }
 
-trevrpc_slice Slice(const std::string& value) {
-  return trevrpc_slice{value.data(), value.size()};
+libprotoc_shim_slice Slice(const std::string& value) {
+  return libprotoc_shim_slice{value.data(), value.size()};
 }
 
 }  // namespace
@@ -666,10 +666,10 @@ trevrpc_slice Slice(const std::string& value) {
 extern "C" {
 
 // Compiles the files `inputs`, by import name, and every file they import, opening each with
-// `open`. Null only when it can't be allocated; free it with trevrpc_compilation_free.
-trevrpc_compilation* trevrpc_compile(const trevrpc_slice* inputs, size_t count,
-                                     trevrpc_open_fn open, void* context) {
-  auto* compilation = new (std::nothrow) trevrpc_compilation();
+// `open`. Null only when it can't be allocated; free it with libprotoc_shim_compilation_free.
+libprotoc_shim_compilation* libprotoc_shim_compile(const libprotoc_shim_slice* inputs, size_t count,
+                                     libprotoc_shim_open_fn open, void* context) {
+  auto* compilation = new (std::nothrow) libprotoc_shim_compilation();
   if (compilation == nullptr) return nullptr;
   try {
     std::vector<std::string> names;
@@ -681,49 +681,49 @@ trevrpc_compilation* trevrpc_compile(const trevrpc_slice* inputs, size_t count,
     Compile(names, tree, *compilation);
   } catch (const std::exception& error) {
     compilation->ok = false;
-    compilation->diagnostics.push_back(trevrpc_compilation::Diagnostic{
+    compilation->diagnostics.push_back(libprotoc_shim_compilation::Diagnostic{
         false, "", -1, -1, absl::StrCat("libprotoc failed: ", error.what())});
   } catch (...) {
     compilation->ok = false;
-    compilation->diagnostics.push_back(trevrpc_compilation::Diagnostic{
+    compilation->diagnostics.push_back(libprotoc_shim_compilation::Diagnostic{
         false, "", -1, -1, "libprotoc failed"});
   }
   return compilation;
 }
 
-int trevrpc_compilation_ok(const trevrpc_compilation* compilation) {
+int libprotoc_shim_compilation_ok(const libprotoc_shim_compilation* compilation) {
   return compilation->ok ? 1 : 0;
 }
 
-trevrpc_slice trevrpc_compilation_retained(
-    const trevrpc_compilation* compilation) {
+libprotoc_shim_slice libprotoc_shim_compilation_retained(
+    const libprotoc_shim_compilation* compilation) {
   return Slice(compilation->retained);
 }
 
-trevrpc_slice trevrpc_compilation_stripped(
-    const trevrpc_compilation* compilation) {
+libprotoc_shim_slice libprotoc_shim_compilation_stripped(
+    const libprotoc_shim_compilation* compilation) {
   return Slice(compilation->stripped);
 }
 
-size_t trevrpc_compilation_diagnostic_count(
-    const trevrpc_compilation* compilation) {
+size_t libprotoc_shim_compilation_diagnostic_count(
+    const libprotoc_shim_compilation* compilation) {
   return compilation->diagnostics.size();
 }
 
-trevrpc_diagnostic trevrpc_compilation_diagnostic(
-    const trevrpc_compilation* compilation, size_t index) {
+libprotoc_shim_diagnostic libprotoc_shim_compilation_diagnostic(
+    const libprotoc_shim_compilation* compilation, size_t index) {
   const auto& diagnostic = compilation->diagnostics.at(index);
-  return trevrpc_diagnostic{diagnostic.warning ? 1 : 0, Slice(diagnostic.file),
+  return libprotoc_shim_diagnostic{diagnostic.warning ? 1 : 0, Slice(diagnostic.file),
                             diagnostic.line, diagnostic.column,
                             Slice(diagnostic.message)};
 }
 
-void trevrpc_compilation_free(trevrpc_compilation* compilation) {
+void libprotoc_shim_compilation_free(libprotoc_shim_compilation* compilation) {
   delete compilation;
 }
 
 // Whether protoc skips its editions checks for the file `name`, such as the well-known types.
-int trevrpc_can_skip_edition_check(trevrpc_slice name) {
+int libprotoc_shim_can_skip_edition_check(libprotoc_shim_slice name) {
   return gp::compiler::CanSkipEditionCheck(absl::string_view(name.data, name.len))
              ? 1
              : 0;
@@ -731,7 +731,7 @@ int trevrpc_can_skip_edition_check(trevrpc_slice name) {
 
 // Writes the name of `edition` as protoc's messages give it, such as "2024", into `out`, which
 // has room for `capacity` bytes, and returns its length.
-size_t trevrpc_edition_name(int edition, char* out, size_t capacity) {
+size_t libprotoc_shim_edition_name(int edition, char* out, size_t capacity) {
   std::string name = absl::StrCat(static_cast<gp::Edition>(edition));
   size_t length = name.size() < capacity ? name.size() : capacity;
   name.copy(out, length);
@@ -739,10 +739,10 @@ size_t trevrpc_edition_name(int edition, char* out, size_t capacity) {
 }
 
 // libprotoc's version, as protoc gives generators its own: major * 1000000 + minor * 1000 + patch.
-int trevrpc_libprotoc_version(void) { return GOOGLE_PROTOBUF_VERSION; }
+int libprotoc_shim_version(void) { return GOOGLE_PROTOBUF_VERSION; }
 
-trevrpc_slice trevrpc_libprotoc_version_suffix(void) {
-  return trevrpc_slice{GOOGLE_PROTOBUF_VERSION_SUFFIX,
+libprotoc_shim_slice libprotoc_shim_version_suffix(void) {
+  return libprotoc_shim_slice{GOOGLE_PROTOBUF_VERSION_SUFFIX,
                        sizeof(GOOGLE_PROTOBUF_VERSION_SUFFIX) - 1};
 }
 

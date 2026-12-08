@@ -11,24 +11,25 @@
   interopProto,
 }:
 let
-  # The tests, which the trevrpc-cli-test check runs. They compare the binary with protoc.
+  # The tests of the code generator and the libprotoc crate, which the trevrpc-cli-test check runs.
+  # They compare both with protoc.
   testCommands = ''
-    cargo test --offline
+    cargo test --workspace --offline
   '';
 
   # Clippy's run, which the trevrpc-cli-lint check runs after rustfmt's. The dependency derivation
   # runs it as it is, so that the check finds its artifacts fresh, and ignores its failures, which
   # are the lint check's to report.
   lintCommands = ''
-    cargo clippy --all-targets --offline -- -D warnings
+    cargo clippy --workspace --all-targets --offline -- -D warnings
   '';
 
   # Cross and static builds, such as trevrpc-cli.x86_64-unknown-linux-musl, are only built: the
   # tests and lints run on the native one.
   checked = lib.systems.equals stdenv.buildPlatform stdenv.hostPlatform;
 
-  # The protobuf whose libprotoc compiles the protos (build.rs), and whose well-known types the
-  # binary carries. Its static build fails upb's ArenaTest.FuzzRefArenaRace with a segfault; upb
+  # The protobuf whose libprotoc compiles the protos (libprotoc/build.rs), and whose well-known
+  # types the binary carries. Its static build fails upb's ArenaTest.FuzzRefArenaRace with a segfault; upb
   # is protobuf's C runtime, which libprotoc's compiler doesn't use.
   libprotoc =
     if stdenv.hostPlatform.isStatic then

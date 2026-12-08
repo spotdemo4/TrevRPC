@@ -18,7 +18,7 @@ in
     script = ''
       ${package.testCommands}
       TREVRPC_GO_PLUGIN=${lib.getExe packages.trevrpc-go} \
-        cargo test --offline --test go_parity -- --ignored
+        cargo test --offline -p trevrpc-cli --test go_parity -- --ignored
     '';
   };
 
@@ -29,7 +29,7 @@ in
       clippy
     ];
     script = ''
-      cargo fmt --check
+      cargo fmt --package trevrpc-cli --package libprotoc --check
       ${package.lintCommands}
     '';
   };
