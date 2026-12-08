@@ -72,11 +72,17 @@ jobs:
       - name: Boot a simulator
         run: |
           while xcrun simctl shutdown "$SIMULATOR" 2>/dev/null; xcrun simctl delete "$SIMULATOR" 2>/dev/null; do :; done
-          read -r runtime device < <(xcrun simctl list -j runtimes ios available | jq -r '
+          choice=$(xcrun simctl list -j runtimes ios available | jq -r '
             [.runtimes[] | select(.identifier | test("^com\\.apple\\.CoreSimulator\\.SimRuntime\\.iOS-[0-9]+-[0-9]+$"))]
-            | max_by(.version | split(".") | map(tonumber))
-            | [.identifier, first(.supportedDeviceTypes[] | select(.productFamily == "iPhone")).identifier]
+            | max_by(.version | split(".") | map(tonumber)) // empty
+            | [.identifier, (first(.supportedDeviceTypes[] | select(.productFamily == "iPhone")) // empty).identifier]
             | @tsv')
+          read -r runtime device <<< "$choice" || true
+          if [ -z "$runtime" ] || [ -z "$device" ]; then
+            echo "no iOS simulator runtime with an iPhone is available" >&2
+            xcrun simctl list runtimes >&2
+            exit 1
+          fi
           echo "$device on $runtime"
           udid=$(xcrun simctl create "$SIMULATOR" "$device" "$runtime")
           echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
@@ -84,7 +90,10 @@ jobs:
           xcrun simctl bootstatus "$udid" -b
 
       # simctl spawn runs the client inside the simulator, which shares the host's network and
-      # files, with its arguments, output and exit status.
+      # files, with its arguments, output and exit status. It forwards SIGQUIT and SIGTERM to the
+      # client, so a cell that times out stops its client with the first signal the runner sends.
+      # Only a SIGKILL to simctl, after both, would leave the client running in the simulator,
+      # until the next step deletes it.
       - name: Run iOS interop
         env:
           OUTPUT: ${{ runner.temp }}/${{ env.CELL }}
