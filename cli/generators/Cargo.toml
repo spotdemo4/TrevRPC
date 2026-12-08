@@ -1,0 +1,26 @@
+[package]
+name = "trevrpc-generators"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+description = "The TrevRPC service generators built into the trevrpc code generator, and into protoc-gen-trevrpc-go as WebAssembly"
+repository = "https://trev.zip/llc/TrevRPC"
+license = "MIT"
+# Only the code generator and the WebAssembly module use it.
+publish = false
+
+[lints]
+workspace = true
+
+# Nothing that can't build for wasm32-unknown-unknown: the Go module runs this crate as
+# WebAssembly (see wasm/).
+[dependencies]
+# The requests and responses of the plugin protocol.
+prost = "0.14.4"
+prost-types = "0.14.4"
+# The Unicode general categories behind the Go generator's names and quoting, as Go's unicode and
+# strconv packages have them. Held at the Unicode version of the flake's Go (unicode.Version,
+# 17.0.0 in Go 1.27), so that both name the same characters alike.
+unicode-properties = { version = "=0.1.4", default-features = false, features = [
+  "general-category",
+] }

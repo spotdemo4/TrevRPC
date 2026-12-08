@@ -1,0 +1,18 @@
+[package]
+name = "trevrpc-go-wasm"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95.0"
+description = "The Go service generator as the WebAssembly module that protoc-gen-trevrpc-go runs"
+repository = "https://trev.zip/llc/TrevRPC"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+trevrpc-generators = { path = ".." }

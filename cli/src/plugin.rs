@@ -13,6 +13,7 @@ use prost_types::compiler::code_generator_response;
 
 use libprotoc::descriptor::EDITION_PROTO2;
 use libprotoc::{EncodedFileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
+use trevrpc_generators::{EDITION_2024, Response, go};
 
 use crate::compile::Schema;
 use crate::gotool;
@@ -20,8 +21,6 @@ use crate::output::{GeneratedFile, relative_path};
 use crate::project;
 use crate::scope::{self, Scope};
 
-/// `Edition.EDITION_2024`.
-const EDITION_2024: i32 = 1001;
 /// What a built-in generator that supports no edition declares.
 const NO_EDITIONS: Support = Support {
     features: PROTO3_OPTIONAL,
@@ -53,12 +52,16 @@ pub const TREVRPC_RUST: Builtin = Builtin {
     generate: generate_trevrpc_rust,
     support: NO_EDITIONS,
 };
-/// The services of Go code, ported from `protoc-gen-trevrpc-go`, with the editions it and
-/// protoc-gen-go declare.
+/// The services of Go code, which `protoc-gen-trevrpc-go` runs as WebAssembly, with the editions
+/// it and protoc-gen-go declare.
 pub const TREVRPC_GO: Builtin = Builtin {
     name: "trevrpc-go",
-    generate: crate::generators::go::generate,
-    support: EDITIONS_TO_2024,
+    generate: go::generate,
+    support: Support {
+        features: go::FEATURES,
+        minimum_edition: go::MINIMUM_EDITION,
+        maximum_edition: go::MAXIMUM_EDITION,
+    },
 };
 /// The `prost` messages of Rust code, from `prost-build`, which reads every file as proto2 or
 /// proto3.
@@ -246,21 +249,6 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
-}
-
-/// A `CodeGeneratorResponse`, with the editions it supports, which `prost_types` lacks.
-#[derive(Clone, PartialEq, Message)]
-pub struct Response {
-    #[prost(string, optional, tag = "1")]
-    pub error: Option<String>,
-    #[prost(uint64, optional, tag = "2")]
-    pub supported_features: Option<u64>,
-    #[prost(int32, optional, tag = "3")]
-    pub minimum_edition: Option<i32>,
-    #[prost(int32, optional, tag = "4")]
-    pub maximum_edition: Option<i32>,
-    #[prost(message, repeated, tag = "15")]
-    pub file: Vec<code_generator_response::File>,
 }
 
 /// Runs `invocation` on `schema` and returns the files it generated.
@@ -488,7 +476,7 @@ fn is_extern(package: &str, extern_paths: &[(String, String)]) -> bool {
 }
 
 /// The response of the built-in generator `builtin`, with the features and editions it declares.
-pub fn encode_response(builtin: &Builtin, files: Vec<code_generator_response::File>) -> Vec<u8> {
+fn encode_response(builtin: &Builtin, files: Vec<code_generator_response::File>) -> Vec<u8> {
     let support = builtin.support;
     let editions = support.features & SUPPORTS_EDITIONS != 0;
     Response {
