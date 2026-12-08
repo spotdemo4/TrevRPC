@@ -1634,3 +1634,13 @@ class GeneratedCodeCompilationTest {
             """.trimIndent()
     }
 }
+
+/** The response of the plugin's generator to [request]. */
+internal fun generate(request: CodeGeneratorRequest): CodeGeneratorResponse =
+    CodeGeneratorResponse.parseFrom(generate(request.toByteArray()))
+
+/** The tag protobuf encodes a field with; field numbers from 2^28 up wrap to negative Ints. */
+private fun protobufTag(
+    fieldNumber: Int,
+    wireType: Int,
+): Int = (fieldNumber shl 3) or wireType

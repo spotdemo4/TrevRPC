@@ -1,7 +1,9 @@
-//! The clients of Kotlin code, ported from `protoc-gen-trevrpc-kotlin`
-//! (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin`, Kotlin on protobuf-java), whose options, errors,
-//! file names and content it keeps byte for byte: `tests/kotlin/expected` in the code generator
-//! holds that plugin's output, and a check compares the two on every case.
+//! The clients of Kotlin code. Ported from `protoc-gen-trevrpc-kotlin`'s Kotlin implementation on
+//! protobuf-java: its options, errors, file names and content are that implementation's, byte for
+//! byte, which `tests/kotlin/expected` in the code generator holds. The plugin
+//! (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin`) now runs this generator as WebAssembly (see
+//! `wasm/`), compiled to JVM classes with Chicory, and the `trevrpc-cli-test` check compares the
+//! two.
 
 mod declarations;
 mod names;
@@ -36,10 +38,9 @@ pub const FEATURES: u64 = FEATURE_PROTO3_OPTIONAL;
 ///
 /// A request that can't be decoded, and a file without `java_multiple_files` whose outer class
 /// can't be named, on which the plugin fails rather than responds. Other errors in the request,
-/// such as a bad option, go in the response, as they do from the plugin.
+/// such as a bad or malformed option, go in the response, as they do from the plugin.
 pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
-    let marks = Marks::from_request(request)
-        .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
+    let marks = Marks::from_request(request);
     let request = CodeGeneratorRequest::decode(request)
         .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
     // The plugin declares its features on errors too.
@@ -55,6 +56,16 @@ pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
             ..Response::default()
         }
         .encode_to_vec()
+    };
+    // The request decodes, so what its marks don't is a `trevrpc.method` option, which
+    // CodeGeneratorRequest leaves undecoded: the plugin reported a malformed one in the response.
+    let marks = match marks {
+        Ok(marks) => marks,
+        Err(error) => {
+            return Ok(response(Err(format!(
+                "malformed (trevrpc.method) option: {error}"
+            ))));
+        }
     };
     let options = match Options::parse(request.parameter()) {
         Ok(options) => options,

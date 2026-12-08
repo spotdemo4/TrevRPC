@@ -2,8 +2,9 @@
 //! language's plugin embeds and runs, so that the plugin runs the code generator's own generator:
 //! one module per language, built with that language's feature. `go` builds the module of
 //! `protoc-gen-trevrpc-go` (`trevrpc-go/cmd/protoc-gen-trevrpc-go`), which runs it with wazero,
-//! and `js` the module of `protoc-gen-trevrpc-js` (`trevrpc-js/protoc-gen-trevrpc-js`), which runs
-//! it with Node's WebAssembly.
+//! `js` the module of `protoc-gen-trevrpc-js` (`trevrpc-js/protoc-gen-trevrpc-js`), which runs it
+//! with Node's WebAssembly, and `kotlin` the module of `protoc-gen-trevrpc-kotlin`
+//! (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin`), which runs it with Chicory.
 //!
 //! The module imports nothing and exports its memory and four functions, which the host calls in
 //! order: `input(length)` sizes the request buffer and returns its address, where the host writes
@@ -32,6 +33,8 @@ const GENERATORS: &[Generator] = &[
     trevrpc_generators::go::generate,
     #[cfg(feature = "js")]
     trevrpc_generators::js::generate,
+    #[cfg(feature = "kotlin")]
+    trevrpc_generators::kotlin::generate,
 ];
 
 #[cfg(target_arch = "wasm32")]

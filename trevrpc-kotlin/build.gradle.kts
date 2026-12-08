@@ -304,6 +304,8 @@ tasks.register<Exec>("verifyStagedMavenRepository") {
         project.version.toString(),
         "--protobuf-version",
         protobufVersion,
+        "--chicory-version",
+        libs.versions.chicory.get(),
         "--kotlin-version",
         kotlinVersion,
         "--minimum-kotlin-version",
