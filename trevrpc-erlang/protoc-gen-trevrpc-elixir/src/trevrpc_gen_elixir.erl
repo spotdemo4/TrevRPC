@@ -65,14 +65,14 @@ in Elixir: the same routes and call options, from the same checks.
 -doc "The files for the proto files a `CodeGeneratorRequest` asks for.".
 -spec files(trevrpc_gen_descriptor:request(), options()) ->
     {ok, [{binary(), iodata()}]} | {error, binary()}.
-files(#{file_set := FileSet} = Request, Options) ->
+files(Request, Options) ->
     {Generate, Messages} = trevrpc_gen_descriptor:to_generate(Request),
     maybe
         ok ?= trevrpc_gen_service:check_files(Generate),
         ok ?= check_services(Generate),
         {ok, Services} ?= services(Generate, Options),
         ok ?= check_modules(Generate, Services, Options),
-        {ok, Defs} ?= trevrpc_gen_messages:defs(FileSet),
+        {ok, Defs} ?= trevrpc_gen_messages:defs(Request),
         {ok, MessageFiles} ?=
             trevrpc_gen_messages:generate_files(
                 Generate, fun(Name) -> message_module(Name, Options) end, Defs, maps

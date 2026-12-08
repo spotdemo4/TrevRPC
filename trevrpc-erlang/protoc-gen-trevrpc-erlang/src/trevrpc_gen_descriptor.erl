@@ -7,7 +7,7 @@ gpb decodes descriptors only without the extensions on their options,
 and the `trevrpc.method` method option is one. What it reads:
 
 - the files to generate and the plugin parameter;
-- per file, its name, package and services;
+- per file, its name, package, syntax and services;
 - per message, the types of its fields and whether they are marked
   `debug_redact`, for the compression of the methods that carry it;
 - per method, its types, whether each side streams, and its
@@ -37,6 +37,8 @@ descriptor_set/2).
 -type file() :: #{
     name := binary(),
     package := binary(),
+    %% `proto2` or `proto3`, `editions`, or empty for proto2.
+    syntax := binary(),
     dependencies := [binary()],
     raw := binary(),
     messages := [message()],
@@ -144,13 +146,14 @@ decode_request(Bin) ->
     end.
 
 %% FileDescriptorProto: name 1, package 2, dependency 3, message_type 4,
-%% service 6, source_code_info 9.
+%% service 6, source_code_info 9, syntax 12.
 file(Bin) ->
     Fields = fields(Bin),
     Package = last([Package || {2, {bytes, Package}} <- Fields], <<>>),
     #{
         name => last([Name || {1, {bytes, Name}} <- Fields], <<>>),
         package => Package,
+        syntax => last([Syntax || {12, {bytes, Syntax}} <- Fields], <<>>),
         dependencies => [Dependency || {3, {bytes, Dependency}} <- Fields],
         raw => without_field(9, Bin),
         messages => lists:append([message(Message, Package) || {4, {bytes, Message}} <- Fields]),

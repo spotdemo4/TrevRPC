@@ -1,0 +1,13 @@
+// An editions file, which gpb can't read: the plugins generate nothing for
+// it, so that protoc refuses it, and refuse a file that imports it.
+edition = "2023";
+
+package example.editions;
+
+service Echo {
+  rpc Say(Note) returns (Note);
+}
+
+message Note {
+  string text = 1;
+}

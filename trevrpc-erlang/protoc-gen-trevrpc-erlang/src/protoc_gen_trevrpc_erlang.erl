@@ -94,13 +94,13 @@ option([<<"messages_only">> | _] = Option, Options) ->
 option([Name | _], _Options) ->
     {error, <<"unknown trevrpc-erlang option \"", Name/binary, "\"">>}.
 
-files(#{file_set := FileSet} = Request, Options) ->
+files(Request, Options) ->
     #{msg_format := Format} = Options,
     {Generate, Messages} = trevrpc_gen_descriptor:to_generate(Request),
     maybe
         ok ?= trevrpc_gen_service:check_files(Generate),
         ok ?= check_modules(Generate, Options),
-        {ok, Defs} ?= trevrpc_gen_messages:defs(FileSet),
+        {ok, Defs} ?= trevrpc_gen_messages:defs(Request),
         {ok, MessageFiles} ?=
             trevrpc_gen_messages:generate_files(
                 Generate,

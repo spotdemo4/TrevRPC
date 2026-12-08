@@ -318,12 +318,9 @@ fn protoc_gen_trevrpc_gleam_refuses_editions_too() {
     let split = run("trevrpc-gleam-messages");
     assert!(!split.status.success());
     assert_eq!(String::from_utf8_lossy(&split.stderr), EDITIONS_ERROR);
-    // Whole, the plugin fails before trevrpc can refuse the file, as gpb can't read it.
+    // Whole, the plugin generates nothing for it, declaring no editions support, so trevrpc
+    // refuses it as it does the built-in generator.
     let whole = run("trevrpc-gleam");
     assert!(!whole.status.success());
-    assert!(
-        String::from_utf8_lossy(&whole.stderr).contains("{unexpected_syntax,\"editions\""),
-        "{}",
-        String::from_utf8_lossy(&whole.stderr)
-    );
+    assert_eq!(String::from_utf8_lossy(&whole.stderr), EDITIONS_ERROR);
 }

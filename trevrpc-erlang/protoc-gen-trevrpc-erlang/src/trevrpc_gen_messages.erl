@@ -26,6 +26,10 @@ of its types, so that a Gleam value is gpb's record.
 -export([keyed/2]).
 -endif.
 
+%% The syntaxes gpb reads: proto2's, which a file can leave out, and
+%% proto3's.
+-define(SYNTAXES, [<<>>, <<"proto2">>, <<"proto3">>]).
+
 -doc """
 gpb's definitions (`definitions`), and the key gpb gives each proto
 file, by its path (`keys`), which names the file in the definitions.
@@ -34,8 +38,10 @@ file, by its path (`keys`), which names the file in the definitions.
 -type format() :: maps | records | {records, #{atom() => atom()}}.
 
 -doc """
-The definitions of every message, enum and service in a
-`FileDescriptorSet`.
+The definitions of every message, enum and service of a request's
+files, which gpb reads as proto2 or proto3 only: a file of another
+syntax, an editions file, is an error that names it, as the
+`trevrpc` code generator's port of the Gleam generator words it.
 
 gpb keys each file by its base name without the extension, and by as
 many of its directories before it as tell it apart from the others:
@@ -46,8 +52,16 @@ not expect. So every path goes to gpb after a `./`, whose `.` only a
 path that has run out of directories reaches: `./options` beside
 `trevrpc/options`, and every other key as gpb gives it.
 """.
--spec defs(binary()) -> {ok, defs()} | {error, binary()}.
-defs(FileSet) ->
+-spec defs(trevrpc_gen_descriptor:request()) -> {ok, defs()} | {error, binary()}.
+defs(#{file_set := FileSet, files := Files}) ->
+    case [File || #{syntax := Syntax} = File <- Files, not lists:member(Syntax, ?SYNTAXES)] of
+        [#{name := Name, syntax := Syntax} | _] ->
+            {error, <<Name/binary, ": gpb cannot read the syntax \"", Syntax/binary, "\"">>};
+        [] ->
+            gpb_defs(FileSet)
+    end.
+
+gpb_defs(FileSet) ->
     %% gpb builds gpb_descriptor and gpb_parse_descr from descr_src, which
     %% ELP does not look in.
     % elp:ignore W0017 (undefined_function)
