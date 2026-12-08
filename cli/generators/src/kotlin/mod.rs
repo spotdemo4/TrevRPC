@@ -18,7 +18,7 @@ use prost_types::{FileDescriptorProto, MethodDescriptorProto, ServiceDescriptorP
 
 use crate::schema::{
     COMPRESSION_MESSAGE, COMPRESSION_STREAM, COMPRESSION_UNSPECIFIED, Delivery, MAX_URGENCY, Marks,
-    MethodMarks,
+    MarksError, MethodMarks,
 };
 use crate::{FEATURE_PROTO3_OPTIONAL, Response};
 use names::{
@@ -57,14 +57,12 @@ pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
         }
         .encode_to_vec()
     };
-    // The request decodes, so what its marks don't is a `trevrpc.method` option, which
-    // CodeGeneratorRequest leaves undecoded: the plugin reported a malformed one in the response.
+    // The plugin reported a malformed option in the response, naming its method.
     let marks = match marks {
         Ok(marks) => marks,
-        Err(error) => {
-            return Ok(response(Err(format!(
-                "malformed (trevrpc.method) option: {error}"
-            ))));
+        Err(error @ MarksError::Options { .. }) => return Ok(response(Err(error.to_string()))),
+        Err(MarksError::Request(error)) => {
+            return Err(format!("decode CodeGeneratorRequest: {error}"));
         }
     };
     let options = match Options::parse(request.parameter()) {
@@ -657,6 +655,21 @@ const fn delivery_name(delivery: Delivery) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::tests::{method_options, request};
+
+    #[test]
+    fn a_malformed_method_option_is_reported_in_the_response() {
+        let response = generate(&request(Some(method_options(&[0x08])), None))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let response =
+            Response::decode(response.as_slice()).unwrap_or_else(|error| panic!("{error}"));
+        let error = response.error.unwrap_or_default();
+        assert!(
+            error.starts_with("pkg.Svc.Call: malformed (trevrpc.method) option: "),
+            "{error}"
+        );
+        assert_eq!(response.file.len(), 0);
+    }
 
     #[test]
     fn options_are_parsed_as_the_plugin_parses_them() {
