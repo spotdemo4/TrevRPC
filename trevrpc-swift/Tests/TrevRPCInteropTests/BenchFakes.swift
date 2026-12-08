@@ -52,6 +52,60 @@ func waitUntilCancelled() async {
     }
 }
 
+/// Tasks waiting until something guarded by their owner's lock happens, each with what it waits
+/// for. Kept in that lock's state, so that a task checks and parks under the same lock that whoever
+/// wakes it takes.
+struct Waiters<Condition> {
+    private var nextTicket = 0
+    private var parked: [Int: (condition: Condition, continuation: CheckedContinuation<Void, Never>)] = [:]
+
+    /// A ticket for a wait that has yet to park.
+    mutating func ticket() -> Int {
+        defer { nextTicket += 1 }
+        return nextTicket
+    }
+
+    /// Keeps `continuation` under `ticket` until it is taken, unless the task is already cancelled.
+    /// Returns whether it kept it.
+    mutating func park(_ ticket: Int, until condition: Condition, _ continuation: CheckedContinuation<Void, Never>)
+        -> Bool
+    {
+        // Under the lock, so that a cancellation either comes before this check or finds the
+        // continuation parked.
+        if Task.isCancelled { return false }
+        parked[ticket] = (condition, continuation)
+        return true
+    }
+
+    /// Takes back the continuation parked under `ticket`, if no one woke it yet.
+    mutating func take(_ ticket: Int) -> CheckedContinuation<Void, Never>? {
+        parked.removeValue(forKey: ticket)?.continuation
+    }
+
+    /// Takes the continuations whose condition `met` says happened.
+    mutating func take(where met: (Condition) -> Bool) -> [CheckedContinuation<Void, Never>] {
+        let ready = parked.filter { met($0.value.condition) }
+        for ticket in ready.keys { parked[ticket] = nil }
+        return ready.values.map(\.continuation)
+    }
+}
+
+/// Waits until whoever `park` hands the continuation to resumes it, or the task is cancelled, so
+/// that a test's time limit ends a wait that never would. `park` returns false when the wait is
+/// already over; `unpark` takes the continuation back, if no one resumed it yet.
+func waitUnlessCancelled(
+    park: (CheckedContinuation<Void, Never>) -> Bool,
+    unpark: @Sendable () -> CheckedContinuation<Void, Never>?
+) async {
+    await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+            if !park(continuation) { continuation.resume() }
+        }
+    } onCancel: {
+        unpark()?.resume()
+    }
+}
+
 /// A waitable queue of what a fake call receives: messages, then its end or a failure.
 final class Inbox<Message: Sendable>: Sendable {
     enum Item: Sendable {
@@ -64,7 +118,16 @@ final class Inbox<Message: Sendable>: Sendable {
         var items: [Item] = []
         var waiter: CheckedContinuation<Item, Never>?
         var cancelled = false
-        var drainWaiters: [CheckedContinuation<Void, Never>] = []
+        var drainWaiters = Waiters<Void>()
+
+        /// Whether the call ended, and so takes nothing more.
+        var ended: Bool {
+            if cancelled { return true }
+            switch items.last {
+            case .end?, .failure?: return true
+            case .message?, nil: return false
+            }
+        }
 
         /// Whether every message was taken and the receiver came back for more, or the call ended,
         /// which delivers nothing after its end.
@@ -78,24 +141,26 @@ final class Inbox<Message: Sendable>: Sendable {
         }
 
         mutating func takeDrainWaiters() -> [CheckedContinuation<Void, Never>] {
-            guard drained else { return [] }
-            defer { drainWaiters = [] }
-            return drainWaiters
+            drained ? drainWaiters.take { true } : []
         }
     }
 
     private let state = Mutex(State())
 
+    /// Delivers `item`, unless the call already ended.
     func push(_ item: Item) {
-        let waiter = state.withLock { state -> CheckedContinuation<Item, Never>? in
-            if let waiter = state.waiter {
-                state.waiter = nil
-                return waiter
-            }
-            state.items.append(item)
-            return nil
+        let (waiter, drainWaiters) = state.withLock {
+            state -> (CheckedContinuation<Item, Never>?, [CheckedContinuation<Void, Never>]) in
+            if state.ended { return (nil, []) }
+            let waiter = state.waiter
+            state.waiter = nil
+            // The end or a failure stays, for every later receive, even when the waiting receiver
+            // takes it now.
+            if case .message = item, waiter != nil {} else { state.items.append(item) }
+            return (waiter, state.takeDrainWaiters())
         }
         waiter?.resume(returning: item)
+        for drainWaiter in drainWaiters { drainWaiter.resume() }
     }
 
     /// Fails the waiting receive and every later one, as a cancelled call does.
@@ -110,15 +175,15 @@ final class Inbox<Message: Sendable>: Sendable {
     }
 
     /// Waits until the receiver took every message pushed so far and asked for the next, or the
-    /// call ended.
+    /// call ended, or the task is cancelled.
     func drained() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let ready = state.withLock { state in
-                if state.drained { return true }
-                state.drainWaiters.append(continuation)
-                return false
+        let ticket = state.withLock { $0.drainWaiters.ticket() }
+        await waitUnlessCancelled { continuation in
+            state.withLock { state in
+                !state.drained && state.drainWaiters.park(ticket, until: (), continuation)
             }
-            if ready { continuation.resume() }
+        } unpark: {
+            self.state.withLock { $0.drainWaiters.take(ticket) }
         }
     }
 
@@ -228,7 +293,7 @@ final class FakeResponses<Response: Sendable>: BenchResponses {
 final class Calls<Call: Sendable>: Sendable {
     private struct State {
         var made: [Call] = []
-        var waiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        var waiters = Waiters<Int>()
     }
 
     private let state = Mutex(State())
@@ -243,9 +308,7 @@ final class Calls<Call: Sendable>: Sendable {
             let call = make(state.made.count)
             state.made.append(call)
             let count = state.made.count
-            let ready = state.waiters.filter { $0.count <= count }.map(\.continuation)
-            state.waiters.removeAll { $0.count <= count }
-            return (call, ready)
+            return (call, state.waiters.take { $0 <= count })
         }
         for waiter in ready { waiter.resume() }
         return call
@@ -253,16 +316,18 @@ final class Calls<Call: Sendable>: Sendable {
 
     var all: [Call] { state.withLock { $0.made } }
 
-    /// Waits until `count` calls were made, and returns the last of them.
-    func opened(_ count: Int) async -> Call {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let ready = state.withLock { state in
-                if state.made.count >= count { return true }
-                state.waiters.append((count, continuation))
-                return false
+    /// Waits until `count` calls were made, and returns the last of them, or nil if the task is
+    /// cancelled first.
+    func opened(_ count: Int) async -> Call? {
+        let ticket = state.withLock { $0.waiters.ticket() }
+        await waitUnlessCancelled { continuation in
+            state.withLock { state in
+                state.made.count < count && state.waiters.park(ticket, until: count, continuation)
             }
-            if ready { continuation.resume() }
+        } unpark: {
+            self.state.withLock { $0.waiters.take(ticket) }
         }
-        return all[count - 1]
+        let made = all
+        return made.count >= count ? made[count - 1] : nil
     }
 }

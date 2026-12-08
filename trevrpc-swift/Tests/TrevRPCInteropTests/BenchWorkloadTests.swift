@@ -1,5 +1,7 @@
 // What the load-benchmark workers count, on fake calls in virtual time, ported from the Python
-// client's tests where they check the same contract.
+// client's tests where they check the same contract. Every suite has a time limit, and the fakes'
+// waits end once their task is cancelled, so a test that hangs fails with its name instead of
+// stalling the run.
 
 import Synchronization
 import TestSupport
@@ -31,7 +33,7 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
     return frame
 }
 
-@Suite struct OperationLoopTests {
+@Suite(.timeLimit(.minutes(1))) struct OperationLoopTests {
     @Test func countsTheOperationsThatFinishInsideTheWindow() async {
         let fake = FakeClock(start: 100)
         let operation = ScriptedOperation { _, _ in
@@ -124,7 +126,7 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
     }
 }
 
-@Suite struct PacedTests {
+@Suite(.timeLimit(.minutes(1))) struct PacedTests {
     /// Virtual time that waits, before it moves, for the receiver to take every echo so far.
     func clock(_ calls: Calls<FakeBidi>) -> FakeClock {
         FakeClock(start: 100) {
@@ -180,6 +182,28 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
         #expect(result.lost == 1)
     }
 
+    @Test func aStreamThatFailsWhileTheReceiverWaitsIsAnError() async {
+        // The first stream fails instead of echoing message 7. The clock let the time move to its
+        // send only once the receiver was waiting, so the failure goes straight to the receiver.
+        let calls = Calls { number in
+            FakeBidi { request, _ in
+                let fail = number == 0 && pacedSequence(request.message) == 7
+                return (fail ? [] : [response(request.message)], fail)
+            }
+        }
+        let fake = clock(calls)
+        var result = WorkerResult()
+        let workload = PacedWorkload(
+            start: { calls.next() }, payload: RepeatPayload(size: 8), interval: 0.1, clock: fake.clock)
+        await workload.work(into: &result, start: 100.55, end: 101.55)
+        // 6 comes back on the first stream; 7 is lost with it, and so is 8, due as it failed; 9 to
+        // 15 come back on the second.
+        #expect(calls.all.count == 2)
+        #expect(result.errors == 1)
+        #expect(result.messages == 8)
+        #expect(result.lost == 2)
+    }
+
     @Test func anEchoWithoutANumberFailsTheStream() async {
         let calls = Calls { number in
             // A failure behind the garbage, so that the stream holds nothing more for the receiver.
@@ -195,7 +219,7 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
     }
 }
 
-@Suite struct BurstTests {
+@Suite(.timeLimit(.minutes(1))) struct BurstTests {
     @Test func countsOnlyTheTimeInBursts() async {
         let fake = FakeClock(start: 100)
         let calls = Calls { _ in FakeBidi.echo { fake.advance(0.01) } }
@@ -253,7 +277,7 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
     }
 }
 
-@Suite struct LiveTests {
+@Suite(.timeLimit(.minutes(1))) struct LiveTests {
     let size = 4
 
     /// Runs a live worker over `calls` until the second call took what it was given, then cancels
@@ -271,12 +295,12 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
             await workload.work(into: &result, start: start, end: end)
             return result
         }
-        await calls.opened(2).inbox.drained()
+        await calls.opened(2)?.inbox.drained()
         task.cancel()
         return await task.value
     }
 
-    @Test(.timeLimit(.minutes(1))) func aFailedCallCountsAnErrorAndTheNextCallGoesOn() async {
+    @Test func aFailedCallCountsAnErrorAndTheNextCallGoesOn() async {
         let calls = Calls { number in
             let call = FakeResponses<Frame>()
             call.inbox.push(.message(frame(0, due: 100_000_000, size: size)))
@@ -294,7 +318,7 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
         #expect(!result.latencies.isEmpty)
     }
 
-    @Test(.timeLimit(.minutes(1))) func aFrameOfTheWrongSizeFailsTheCall() async {
+    @Test func aFrameOfTheWrongSizeFailsTheCall() async {
         let calls = Calls { number in
             let call = FakeResponses<Frame>()
             if number == 0 {
@@ -308,7 +332,7 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
         #expect(calls.all[0].inbox.isCancelled)
     }
 
-    @Test(.timeLimit(.minutes(1))) func aCallThatEndsByItselfIsAnError() async {
+    @Test func aCallThatEndsByItselfIsAnError() async {
         let calls = Calls { number in
             let call = FakeResponses<Frame>()
             if number == 0 {
@@ -345,8 +369,8 @@ final class EndlessResponses: BenchResponses {
     }
 }
 
-@Suite struct BulkTests {
-    @Test(.timeLimit(.minutes(1))) func endsWhenCancelledThoughResponsesNeverStop() async {
+@Suite(.timeLimit(.minutes(1))) struct BulkTests {
+    @Test func endsWhenCancelledThoughResponsesNeverStop() async {
         let call = EndlessResponses()
         let count = BulkCount()
         let task = Task { await runBulk({ call }, count: count, clock: FakeClock().clock) }
@@ -357,7 +381,7 @@ final class EndlessResponses: BenchResponses {
         #expect(call.isCancelled)
     }
 
-    @Test(.timeLimit(.minutes(1))) func startsAnotherCallWheneverOneEndsOrFails() async {
+    @Test func startsAnotherCallWheneverOneEndsOrFails() async {
         let calls = Calls { number in
             let call = FakeResponses<EchoResponse>()
             call.inbox.push(.message(response("b")))
@@ -383,8 +407,8 @@ struct StuckWorkload: BenchWorkload {
     }
 }
 
-@Suite struct RunWorkersTests {
-    @Test(.timeLimit(.minutes(1))) func cancelsTheWorkersStillRunningAfterTheGracePeriodAndKeepsWhatTheyCounted()
+@Suite(.timeLimit(.minutes(1))) struct RunWorkersTests {
+    @Test func cancelsTheWorkersStillRunningAfterTheGracePeriodAndKeepsWhatTheyCounted()
         async
     {
         let fake = FakeClock(start: 101)
@@ -417,7 +441,7 @@ struct StuckWorkload: BenchWorkload {
     }
 }
 
-@Suite struct FakeTests {
+@Suite(.timeLimit(.minutes(1))) struct FakeTests {
     @Test func fakeClockMovesOnlyOnSleepsAndAdvances() async {
         let fake = FakeClock(start: 5)
         #expect(fake.now == 5)
@@ -428,7 +452,7 @@ struct StuckWorkload: BenchWorkload {
         #expect(fake.now == 6.25)
     }
 
-    @Test(.timeLimit(.minutes(1))) func fakeClockBlocksLongSleepsUntilCancelled() async {
+    @Test func fakeClockBlocksLongSleepsUntilCancelled() async {
         let fake = FakeClock(start: 0, blockAbove: 1)
         let task = Task { await fake.clock.sleep(2) }
         task.cancel()
@@ -436,7 +460,7 @@ struct StuckWorkload: BenchWorkload {
         #expect(fake.now == 0)
     }
 
-    @Test(.timeLimit(.minutes(1))) func fakeClockSettlesBeforeItMoves() async {
+    @Test func fakeClockSettlesBeforeItMoves() async {
         let (entered, settled) = (Latch(), Latch())
         let fake = FakeClock(start: 0) {
             entered.open()
@@ -467,7 +491,20 @@ struct StuckWorkload: BenchWorkload {
         }
     }
 
-    @Test(.timeLimit(.minutes(1))) func cancellingTheReceivingTaskCancelsTheInbox() async {
+    @Test func inboxKeepsAFailureHandedToAWaitingReceiver() async {
+        let inbox = Inbox<Int>()
+        let receiver = Task { try await inbox.pop() }
+        // Drained once the receiver waits.
+        await inbox.drained()
+        inbox.push(.failure(RPCError(.unavailable, "gone")))
+        let result = await receiver.result
+        #expect(throws: RPCError.self) { try result.get() }
+        // The call ended, so nothing more is coming, and later receives fail too.
+        await inbox.drained()
+        await #expect(throws: RPCError.self) { try await inbox.pop() }
+    }
+
+    @Test func cancellingTheReceivingTaskCancelsTheInbox() async {
         let inbox = Inbox<Int>()
         let task = Task { try await inbox.pop() }
         await inbox.drained()
@@ -477,7 +514,7 @@ struct StuckWorkload: BenchWorkload {
         #expect(inbox.isCancelled)
     }
 
-    @Test(.timeLimit(.minutes(1))) func inboxIsDrainedOnceTheReceiverAsksAgain() async throws {
+    @Test func inboxIsDrainedOnceTheReceiverAsksAgain() async throws {
         let inbox = Inbox<Int>()
         inbox.push(.message(1))
         let receiver = Task { () throws -> [Int?] in [try await inbox.pop(), try await inbox.pop()] }
@@ -510,7 +547,7 @@ struct StuckWorkload: BenchWorkload {
         await #expect(throws: RPCError.self) { try await call.receive() }
     }
 
-    @Test(.timeLimit(.minutes(1))) func callsAreMadeInOrderAndWaitedFor() async {
+    @Test func callsAreMadeInOrderAndWaitedFor() async {
         let calls = Calls { $0 * 10 }
         let waiter = Task { await calls.opened(2) }
         #expect(calls.next() == 0)
