@@ -68,6 +68,50 @@ gleam_file_names() ->
     ?assertNotEqual(nomatch, binary:match(App, <<"import files/lib/thing">>)),
     ?assert(lists:keymember(<<"files/lib/files@lib@thing_pb.erl">>, 1, Things)).
 
+%% gpb writes a few introspection functions from maps keyed by the records'
+%% atoms, whose order varies with when the VM made them: their clauses come
+%% out sorted, the clause for anything else last, so that the module is the
+%% same from one run to the next. Here on a module the plugin writes, whose
+%% clauses this VM may have put in order already; sorted_clauses_test in
+%% protoc-gen-trevrpc-erlang's tests checks the sorting itself.
+gleam_sorted_introspection_test_() ->
+    trevrpc_gen_test:generating(fun gleam_sorted_introspection/0).
+
+gleam_sorted_introspection() ->
+    {ok, Files} = generate(["methods.proto"], <<>>),
+    Modules = [Data || {Name, Data} <- Files, lists:suffix("_pb.erl", binary_to_list(Name))],
+    ?assertNotEqual([], Modules),
+    lists:foreach(
+        fun(Module) ->
+            Lines = binary:split(iolist_to_binary(Module), <<"\n">>, [global]),
+            lists:foreach(
+                fun(Function) ->
+                    Clauses = [
+                        L
+                     || L <- Lines,
+                        binary:match(L, <<Function/binary, "(">>) =:= {0, byte_size(Function) + 1}
+                    ],
+                    {Named, [Last]} = lists:split(length(Clauses) - 1, Clauses),
+                    ?assertEqual(lists:sort(Named), Named),
+                    ?assertMatch({match, _}, re:run(Last, <<"^[a-z_]+\\(E\\) ->">>))
+                end,
+                [
+                    <<"get_proto_by_msg_name_as_fqbin">>,
+                    <<"get_proto_by_service_name_as_fqbin">>,
+                    <<"get_proto_by_enum_name_as_fqbin">>,
+                    <<"get_protos_by_pkg_name_as_fqbin">>
+                ]
+            )
+        end,
+        Modules
+    ),
+    %% Its messages, more than a few.
+    [Methods] = Modules,
+    ?assert(
+        length(binary:matches(iolist_to_binary(Methods), <<"\nget_proto_by_msg_name_as_fqbin(<<">>)) >
+            2
+    ).
+
 %% A service gets a module beside its file's, over the Gleam binding: a method
 %% description, a handler and a client function per method, and routes.
 gleam_service_test_() ->
