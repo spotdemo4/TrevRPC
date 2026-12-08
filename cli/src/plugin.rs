@@ -9,16 +9,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use prost::Message;
-use prost_types::compiler::{CodeGeneratorResponse, code_generator_response};
+use prost_types::compiler::code_generator_response;
 
 use crate::compile::{EncodedFileSet, Schema};
+use crate::descriptor::{EDITION_2023, EDITION_PROTO2};
 use crate::gotool;
+use crate::libprotoc;
 use crate::output::{GeneratedFile, relative_path};
 use crate::project;
 use crate::scope::{self, Scope};
 
 /// `CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL`.
 const PROTO3_OPTIONAL: u64 = 1;
+/// `CodeGeneratorResponse.Feature.FEATURE_SUPPORTS_EDITIONS`.
+const SUPPORTS_EDITIONS: u64 = 2;
+/// `Edition.EDITION_2024`.
+const EDITION_2024: i32 = 1001;
 
 /// A generator built into this binary, which takes an encoded `CodeGeneratorRequest` and returns
 /// an encoded `CodeGeneratorResponse`, as a plugin would.
@@ -26,23 +32,48 @@ const PROTO3_OPTIONAL: u64 = 1;
 pub struct Builtin {
     pub name: &'static str,
     pub generate: fn(&[u8]) -> Result<Vec<u8>, String>,
+    /// The latest edition it supports, from `EDITION_PROTO2`, or `None` when it supports none,
+    /// as its responses declare. The files it would generate are checked against it before it
+    /// runs, as protoc checks them after a plugin's response.
+    pub maximum_edition: Option<i32>,
 }
 
 /// The services of Rust code, from `protoc-gen-trevrpc-rust`.
 pub const TREVRPC_RUST: Builtin = Builtin {
     name: "trevrpc-rust",
     generate: generate_trevrpc_rust,
+    maximum_edition: None,
 };
-/// The `prost` messages of Rust code, from `prost-build`.
+/// The `prost` messages of Rust code, from `prost-build`, which reads every file as proto2 or
+/// proto3.
 pub const PROST: Builtin = Builtin {
     name: "prost",
     generate: generate_prost,
+    maximum_edition: None,
 };
-/// The `buffa` messages of Rust code, from `buffa-codegen`.
+/// The `buffa` messages of Rust code, from `buffa-codegen`, with the editions
+/// `protoc-gen-buffa` declares.
 pub const BUFFA: Builtin = Builtin {
     name: "buffa",
     generate: generate_buffa,
+    maximum_edition: Some(EDITION_2024),
 };
+
+impl Builtin {
+    /// The features and editions its responses declare.
+    fn support(&self) -> Response {
+        Response {
+            supported_features: Some(if self.maximum_edition.is_some() {
+                PROTO3_OPTIONAL | SUPPORTS_EDITIONS
+            } else {
+                PROTO3_OPTIONAL
+            }),
+            minimum_edition: self.maximum_edition.map(|_| EDITION_PROTO2),
+            maximum_edition: self.maximum_edition,
+            ..Response::default()
+        }
+    }
+}
 
 const BUILTINS: [Builtin; 3] = [TREVRPC_RUST, PROST, BUFFA];
 
@@ -209,19 +240,71 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// An encoded `CodeGeneratorRequest`, whose files stay as protox encoded them.
+/// An encoded `CodeGeneratorRequest`, whose files stay as libprotoc encoded them.
 #[derive(Clone, PartialEq, Message)]
 struct EncodedRequest {
     #[prost(string, repeated, tag = "1")]
     file_to_generate: Vec<String>,
     #[prost(string, optional, tag = "2")]
     parameter: Option<String>,
+    #[prost(message, optional, tag = "3")]
+    compiler_version: Option<prost_types::compiler::Version>,
     #[prost(bytes = "vec", repeated, tag = "15")]
     proto_file: Vec<Vec<u8>>,
-    /// The files to generate with their source-retention options, which protoc strips from
-    /// `proto_file`. protox strips none, so these are the same as theirs in `proto_file`.
+    /// The files to generate with their source-retention options, which `proto_file` lacks.
     #[prost(bytes = "vec", repeated, tag = "17")]
     source_file_descriptors: Vec<Vec<u8>>,
+}
+
+/// A `CodeGeneratorResponse`, with the editions it supports, which `prost_types` lacks.
+#[derive(Clone, PartialEq, Message)]
+struct Response {
+    #[prost(string, optional, tag = "1")]
+    error: Option<String>,
+    #[prost(uint64, optional, tag = "2")]
+    supported_features: Option<u64>,
+    #[prost(int32, optional, tag = "3")]
+    minimum_edition: Option<i32>,
+    #[prost(int32, optional, tag = "4")]
+    maximum_edition: Option<i32>,
+    #[prost(message, repeated, tag = "15")]
+    file: Vec<code_generator_response::File>,
+}
+
+/// The encoded `CodeGeneratorRequest` that protoc would send a generator to generate `files`,
+/// as its `CommandLineInterface::CreateCodeGeneratorRequest` builds it: the files to generate and
+/// every file they import, each after its imports, the files to generate without their
+/// source-retention options, which `source_file_descriptors` keeps, in the same order.
+fn request(schema: &Schema, files: &[String], parameter: Option<&str>) -> Vec<u8> {
+    let generated = |name: &str| files.iter().any(|file| file == name);
+    let closure = scope::closure(schema, files);
+    let (major, minor, patch, suffix) = libprotoc::version();
+    EncodedRequest {
+        file_to_generate: files.to_vec(),
+        parameter: parameter.map(str::to_owned),
+        compiler_version: Some(prost_types::compiler::Version {
+            major: Some(major),
+            minor: Some(minor),
+            patch: Some(patch),
+            suffix: Some(suffix),
+        }),
+        proto_file: closure
+            .iter()
+            .map(|file| {
+                if generated(&file.name) {
+                    file.stripped.clone()
+                } else {
+                    file.retained.clone()
+                }
+            })
+            .collect(),
+        source_file_descriptors: closure
+            .iter()
+            .filter(|file| generated(&file.name))
+            .map(|file| file.retained.clone())
+            .collect(),
+    }
+    .encode_to_vec()
 }
 
 /// Runs `invocation` on `schema` and returns the files it generated.
@@ -233,31 +316,20 @@ pub fn run(
     let name = &invocation.name;
     let files = scope::select(schema, invocation.scope);
     let parameter = (!invocation.options.is_empty()).then(|| invocation.options.join(","));
-    // protoc gives a generator the files it generates and every file they import, in dependency
-    // order.
-    let proto_file: Vec<Vec<u8>> = scope::closure(schema, &files)
-        .into_iter()
-        .map(|file| file.encoded.clone())
-        .collect();
-    let request = || {
-        EncodedRequest {
-            source_file_descriptors: files
-                .iter()
-                .filter_map(|name| schema.file(name))
-                .map(|file| file.encoded.clone())
-                .collect(),
-            file_to_generate: files.clone(),
-            parameter: parameter.clone(),
-            proto_file: proto_file.clone(),
-        }
-        .encode_to_vec()
-    };
+    let request = || request(schema, &files, parameter.as_deref());
 
     let response = match invocation.runner {
         Runner::Protoc => {
+            // protoc's own generators read the files with every option, as protoc parsed them.
+            let proto_file = scope::closure(schema, &files)
+                .into_iter()
+                .map(|file| file.retained.clone())
+                .collect();
             return run_protoc(invocation, &files, proto_file, parameter, locator);
         }
         Runner::Builtin(builtin) => {
+            // Before it runs, so that a generator that can't read an edition never sees it.
+            check_editions(name, &builtin.support(), schema, &files)?;
             (builtin.generate)(&request()).map_err(|error| format!("{name}: {error}"))?
         }
         Runner::External => {
@@ -275,19 +347,63 @@ pub fn run(
         }
     };
 
-    let response = CodeGeneratorResponse::decode(response.as_slice())
+    let response = Response::decode(response.as_slice())
         .map_err(|error| format!("{name}: failed to decode its response: {error}"))?;
     if let Some(error) = response.error {
         return Err(format!("{name}: {error}"));
     }
-    if response.supported_features.unwrap_or(0) & PROTO3_OPTIONAL == 0
-        && scope::uses_proto3_optional(schema, &files)
-    {
+    let features = response.supported_features.unwrap_or(0);
+    if features & PROTO3_OPTIONAL == 0 && scope::uses_proto3_optional(schema, &files) {
         return Err(format!(
             "{name} does not support proto3 optional fields, which the files it would generate have"
         ));
     }
+    check_editions(name, &response, schema, &files)?;
     response_files(name, response.file)
+}
+
+/// Fails as protoc's `CommandLineInterface::EnforceEditionsSupport` does when the generator
+/// doesn't support the edition of a file it would generate.
+fn check_editions(
+    name: &str,
+    response: &Response,
+    schema: &Schema,
+    files: &[String],
+) -> Result<(), String> {
+    let features = response.supported_features.unwrap_or(0);
+    let minimum = response.minimum_edition.unwrap_or(0);
+    let maximum = response.maximum_edition.unwrap_or(0);
+    for file in files.iter().filter_map(|file| schema.file(file)) {
+        let edition = file.descriptor.effective_edition();
+        if edition < EDITION_2023 || libprotoc::can_skip_edition_check(&file.name) {
+            continue;
+        }
+        let file = &file.name;
+        if features & SUPPORTS_EDITIONS == 0 {
+            return Err(format!(
+                "{file}: is an editions file, but code generator {name} hasn't been updated to \
+                 support editions yet. Please ask the owner of this code generator to add support \
+                 or switch back to proto2/proto3."
+            ));
+        }
+        let edition_name = libprotoc::edition_name(edition);
+        if edition < minimum {
+            return Err(format!(
+                "{file}: is a file using edition {edition_name}, which isn't supported by code \
+                 generator {name}. Please upgrade your file to at least edition {}.",
+                libprotoc::edition_name(minimum)
+            ));
+        }
+        if edition > maximum {
+            return Err(format!(
+                "{file}: is a file using edition {edition_name}, which isn't supported by code \
+                 generator {name}. Please ask the owner of this code generator to add support or \
+                 switch back to a maximum of edition {}.",
+                libprotoc::edition_name(maximum)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The files of a response, whose nameless files continue the file before them.
@@ -454,11 +570,11 @@ fn is_extern(package: &str, extern_paths: &[(String, String)]) -> bool {
     })
 }
 
-fn encode_response(files: Vec<code_generator_response::File>) -> Vec<u8> {
-    CodeGeneratorResponse {
-        supported_features: Some(PROTO3_OPTIONAL),
+/// The response of the built-in generator `builtin`, with the features and editions it declares.
+fn encode_response(builtin: &Builtin, files: Vec<code_generator_response::File>) -> Vec<u8> {
+    Response {
         file: files,
-        ..CodeGeneratorResponse::default()
+        ..builtin.support()
     }
     .encode_to_vec()
 }
@@ -475,6 +591,17 @@ fn generate_trevrpc_rust(request: &[u8]) -> Result<Vec<u8>, String> {
 fn generate_prost(request: &[u8]) -> Result<Vec<u8>, String> {
     let request = prost_types::compiler::CodeGeneratorRequest::decode(request)
         .map_err(|error| format!("failed to decode the request: {error}"))?;
+    // prost-build panics on the files of editions, which every file going in would include.
+    if let Some(file) = request
+        .proto_file
+        .iter()
+        .find(|file| file.syntax() == "editions")
+    {
+        return Err(format!(
+            "{}: is an editions file, which prost-build can't read",
+            file.name()
+        ));
+    }
     let mut config = prost_build::Config::new();
     for (key, value) in options(request.parameter.as_deref()) {
         match key {
@@ -522,7 +649,7 @@ fn generate_prost(request: &[u8]) -> Result<Vec<u8>, String> {
         })
         .collect();
     files.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(encode_response(files))
+    Ok(encode_response(&PROST, files))
 }
 
 /// Generates the `buffa` messages of the requested files, a file per package.
@@ -565,7 +692,7 @@ fn generate_buffa(request: &[u8]) -> Result<Vec<u8>, String> {
             ..code_generator_response::File::default()
         })
         .collect();
-    Ok(encode_response(files))
+    Ok(encode_response(&BUFFA, files))
 }
 
 #[cfg(test)]

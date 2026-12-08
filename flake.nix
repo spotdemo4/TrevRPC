@@ -72,6 +72,7 @@
               rustfmt
               clippy
               cargo-audit
+              pkg-config # finds protobuf's libprotoc for the code generator (cli/build.rs)
 
               # go
               go-latest
@@ -324,15 +325,6 @@
                 exit 1
               fi
               sed -i -E "s|hash = \"sha256-[^\"]*\";|hash = \"$hash\";|" trevrpc-swift/default.nix
-            '';
-          };
-
-          # The well-known types the code generator carries, from the flake's protoc (see
-          # cli/wkt.nix). Renovate runs it after updating nixpkgs.
-          sync-wkt = {
-            packages = [ pkgs.coreutils ];
-            script = ''
-              cp --no-preserve=mode ${pkgs.callPackage ./cli/wkt.nix { }} cli/proto/wkt.binpb
             '';
           };
 

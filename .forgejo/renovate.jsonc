@@ -12,8 +12,7 @@
     "^nix run \\.#update-kotlin-deps$",
     "^nix run \\.#update-swift-deps( -- --update)?$",
     "^nix run \\.#sync-erlang-deps$",
-    "^nix run \\.#sync-playwright$",
-    "^nix run \\.#sync-wkt$"
+    "^nix run \\.#sync-playwright$"
   ],
   "allowedUnsafeExecutions": ["gradleWrapper"],
   // Renovate sanitizes child environments, so configure this through its
@@ -62,8 +61,7 @@
         "nix run .#update-go-deps",
         "nix run .#sync-playwright",
         "nix run .#sync-erlang-deps",
-        "nix run .#update-swift-deps -- --update",
-        "nix run .#sync-wkt"
+        "nix run .#update-swift-deps -- --update"
       ],
       "fileFilters": [
         "trevrpc-go/go.mod",
@@ -84,8 +82,7 @@
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock",
         "trevrpc-swift/Package.resolved",
-        "trevrpc-swift/default.nix",
-        "cli/proto/wkt.binpb"
+        "trevrpc-swift/default.nix"
       ],
       "executionMode": "branch"
     }
@@ -155,7 +152,7 @@
       "addLabels": ["swift"]
     },
 
-    // sync playwright from nix to npm, and the code generator's well-known types from nix's protoc
+    // sync playwright from nix to npm
     {
       "matchManagers": ["npm"],
       "matchPackageNames": ["playwright", "playwright-core"],
@@ -164,12 +161,8 @@
     {
       "matchManagers": ["nix"],
       "postUpgradeTasks": {
-        "commands": ["nix run .#sync-playwright", "nix run .#sync-wkt"],
-        "fileFilters": [
-          "trevrpc-js/package.json",
-          "trevrpc-js/package-lock.json",
-          "cli/proto/wkt.binpb"
-        ],
+        "commands": ["nix run .#sync-playwright"],
+        "fileFilters": ["trevrpc-js/package.json", "trevrpc-js/package-lock.json"],
         "executionMode": "branch"
       }
     },

@@ -30,13 +30,9 @@ clap = { version = "4.6", default-features = false, features = [
 prost = "0.14.4"
 # The messages of the Rust code, built in. Only its generator runs, never protoc.
 prost-build = "0.14.4"
-# The descriptors protox compiles, for working out which files each generator needs.
-prost-reflect = "0.16.5"
 prost-types = "0.14.4"
 # The service code of the Rust code, built in.
 protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../trevrpc-rust/crates/protoc-gen-trevrpc-rust" }
-# The protobuf compiler, in place of protoc.
-protox = "0.10.0"
 # The files of buf Schema Registry modules, which the BSR sends base64-encoded.
 base64 = "0.22"
 # The TLS crypto provider of the BSR client, as the Rust runtime's default. Held at one release, as
@@ -61,6 +57,12 @@ ureq = { version = "3.6", default-features = false, features = [
   "rustls-no-provider",
   "rustls-webpki-roots",
 ] }
+
+[build-dependencies]
+# libprotoc/compile.cc, the C++ side of the protobuf compiler.
+cc = "1.13"
+# The protobuf whose libprotoc compiles the protos, and whose well-known types the binary carries.
+pkg-config = "0.3.34"
 
 # The trevrpc-rust workspace's lints (trevrpc-rust/Cargo.toml), which a crate outside it can't
 # inherit.

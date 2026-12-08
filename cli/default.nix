@@ -2,6 +2,7 @@
   lib,
   stdenv,
   mkRustPackage,
+  pkg-config,
   protobuf,
   git,
   clippy,
@@ -25,6 +26,15 @@ let
   # Cross and static builds, such as trevrpc-cli.x86_64-unknown-linux-musl, are only built: the
   # tests and lints run on the native one.
   checked = lib.systems.equals stdenv.buildPlatform stdenv.hostPlatform;
+
+  # The protobuf whose libprotoc compiles the protos (build.rs), and whose well-known types the
+  # binary carries. Its static build fails upb's ArenaTest.FuzzRefArenaRace with a segfault; upb
+  # is protobuf's C runtime, which libprotoc's compiler doesn't use.
+  libprotoc =
+    if stdenv.hostPlatform.isStatic then
+      protobuf.overrideAttrs { GTEST_FILTER = "-ArenaTest.FuzzRefArenaRace"; }
+    else
+      protobuf;
 in
 mkRustPackage (final: {
   pname = "trevrpc-cli";
@@ -46,6 +56,9 @@ mkRustPackage (final: {
   };
   sourceRoot = "${final.src.name}/cli";
   cargoLock.lockFile = ./Cargo.lock;
+
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ libprotoc ];
 
   # The trevrpc-cli-test check runs testCommands.
   doCheck = false;
@@ -88,7 +101,13 @@ mkRustPackage (final: {
   meta = {
     mainProgram = "trevrpc";
     description = "Generates TrevRPC and protobuf code for every TrevRPC language, without protoc or buf";
-    license = lib.licenses.mit;
+    # The binary links libprotoc and libprotobuf (BSD-3-Clause) and Abseil (Apache-2.0), statically
+    # in static builds.
+    license = with lib.licenses; [
+      mit
+      bsd3
+      asl20
+    ];
     platforms = lib.platforms.all;
     homepage = "https://trev.zip/llc/TrevRPC";
     downloadPage = "https://trev.zip/llc/TrevRPC/releases";

@@ -1,9 +1,7 @@
 //! The files each generator generates, which differ between the protobuf runtimes: buf leaves them
 //! to `include_imports` in every user's `buf.gen.yaml`.
 
-use std::collections::BTreeSet;
-
-use prost_reflect::{ExtensionDescriptor, FileDescriptor, Kind, MessageDescriptor};
+use std::collections::{BTreeSet, HashSet};
 
 use crate::compile::{Schema, SchemaFile};
 
@@ -17,10 +15,21 @@ pub enum Scope {
     /// ships. Files imported only for their options, such as `trevrpc/options.proto`, are left
     /// out.
     Used,
-    /// The files the inputs name, and every file they import, but not the well-known types.
+    /// The files the inputs name, and every file they import, but not the well-known types. Files
+    /// imported with `import option`, which generated code doesn't import, are left out.
     Imports,
-    /// The files the inputs name, and every file they import, the well-known types included.
+    /// The files the inputs name, and every file they import, the well-known types included, but
+    /// not those imported with `import option`.
     All,
+}
+
+/// Which imports a closure follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// `import`s only: those generated code depends on.
+    Imports,
+    /// `import`s and `import option`s, as protoc sends generators the files.
+    AllImports,
 }
 
 /// Whether `name` is one of the well-known types, which the protobuf runtimes ship.
@@ -40,7 +49,7 @@ pub fn select(schema: &Schema, scope: Scope) -> Vec<String> {
         Scope::Used => used(schema, own),
         Scope::Imports | Scope::All => {
             let own: Vec<String> = own.collect();
-            closure(schema, &own)
+            follow(schema, &own, Follow::Imports)
                 .into_iter()
                 .filter(|file| file.own || scope == Scope::All || !is_well_known(&file.name))
                 .map(|file| file.name.clone())
@@ -52,23 +61,46 @@ pub fn select(schema: &Schema, scope: Scope) -> Vec<String> {
     selected
 }
 
-/// The files `names` and every file they import, each after the files it imports.
+/// The files `names` and every file they import, for options too, each after the files it
+/// imports: the files protoc sends a generator, in its order.
 pub fn closure<'a>(schema: &'a Schema, names: &[String]) -> Vec<&'a SchemaFile> {
-    let mut seen = BTreeSet::new();
-    let mut pending: Vec<FileDescriptor> = names
-        .iter()
-        .filter_map(|name| schema.pool().get_file_by_name(name))
-        .collect();
-    while let Some(file) = pending.pop() {
-        if seen.insert(file.name().to_owned()) {
-            pending.extend(file.dependencies());
+    follow(schema, names, Follow::AllImports)
+}
+
+/// The files `names` and the files they import as `follow` says, in the order of protoc's
+/// `CommandLineInterface::GetTransitiveDependencies`: each file after its imports, then its
+/// option imports, in the order it lists them.
+fn follow<'a>(schema: &'a Schema, names: &[String], follow: Follow) -> Vec<&'a SchemaFile> {
+    fn visit<'a>(
+        schema: &'a Schema,
+        name: &str,
+        follow: Follow,
+        seen: &mut HashSet<String>,
+        order: &mut Vec<&'a SchemaFile>,
+    ) {
+        let Some(file) = schema.file(name) else {
+            return;
+        };
+        if !seen.insert(file.name.clone()) {
+            return;
         }
+        for dependency in &file.descriptor.dependency {
+            visit(schema, dependency, follow, seen, order);
+        }
+        if follow == Follow::AllImports {
+            for dependency in &file.descriptor.option_dependency {
+                visit(schema, dependency, follow, seen, order);
+            }
+        }
+        order.push(file);
     }
-    schema
-        .files()
-        .iter()
-        .filter(|file| seen.contains(&file.name))
-        .collect()
+
+    let mut seen = HashSet::new();
+    let mut order = Vec::new();
+    for name in names {
+        visit(schema, name, follow, &mut seen, &mut order);
+    }
+    order
 }
 
 /// The own files and the non-well-known files whose definitions they use, through any number of
@@ -80,84 +112,28 @@ fn used(schema: &Schema, own: impl Iterator<Item = String>) -> BTreeSet<String> 
         if !selected.insert(name.clone()) {
             continue;
         }
-        let Some(file) = schema.pool().get_file_by_name(&name) else {
+        let Some(file) = schema.file(&name) else {
             continue;
         };
-        let mut referenced = BTreeSet::new();
-        file_references(&file, &mut referenced);
         pending.extend(
-            referenced
+            file.descriptor
+                .referenced_types()
                 .into_iter()
+                .filter_map(|type_name| schema.type_file(type_name))
+                .map(|file| file.name.clone())
                 .filter(|name| !is_well_known(name) && !selected.contains(name)),
         );
     }
     selected
 }
 
-/// Adds the files of the messages and enums that `file`'s definitions refer to.
-fn file_references(file: &FileDescriptor, referenced: &mut BTreeSet<String>) {
-    for message in file.messages() {
-        message_references(&message, referenced);
-    }
-    for extension in file.extensions() {
-        extension_references(&extension, referenced);
-    }
-    for service in file.services() {
-        for method in service.methods() {
-            referenced.insert(method.input().parent_file().name().to_owned());
-            referenced.insert(method.output().parent_file().name().to_owned());
-        }
-    }
-}
-
-fn message_references(message: &MessageDescriptor, referenced: &mut BTreeSet<String>) {
-    for field in message.fields() {
-        kind_reference(&field.kind(), referenced);
-    }
-    for extension in message.child_extensions() {
-        extension_references(&extension, referenced);
-    }
-    for nested in message.child_messages() {
-        message_references(&nested, referenced);
-    }
-}
-
-fn extension_references(extension: &ExtensionDescriptor, referenced: &mut BTreeSet<String>) {
-    kind_reference(&extension.kind(), referenced);
-    referenced.insert(
-        extension
-            .containing_message()
-            .parent_file()
-            .name()
-            .to_owned(),
-    );
-}
-
-fn kind_reference(kind: &Kind, referenced: &mut BTreeSet<String>) {
-    match kind {
-        Kind::Message(message) => {
-            referenced.insert(message.parent_file().name().to_owned());
-        }
-        Kind::Enum(enumeration) => {
-            referenced.insert(enumeration.parent_file().name().to_owned());
-        }
-        _ => {}
-    }
-}
-
 /// Whether any of the files `names` has a proto3 `optional` field, which a generator must declare
 /// support for, as protoc requires.
 pub fn uses_proto3_optional(schema: &Schema, names: &[String]) -> bool {
-    fn message_uses(message: &MessageDescriptor) -> bool {
-        message
-            .fields()
-            .any(|field| field.field_descriptor_proto().proto3_optional())
-            || message.child_messages().any(|nested| message_uses(&nested))
-    }
     names
         .iter()
-        .filter_map(|name| schema.pool().get_file_by_name(name))
-        .any(|file| file.messages().any(|message| message_uses(&message)))
+        .filter_map(|name| schema.file(name))
+        .any(|file| file.descriptor.has_proto3_optional())
 }
 
 #[cfg(test)]
@@ -245,6 +221,50 @@ message Reply {
                 .any(|file| file == "google/protobuf/descriptor.proto")
         );
         assert_eq!(all.last().map(String::as_str), Some("app.proto"));
+    }
+
+    /// Files imported with `import option` go to generators, as protoc sends them, but aren't
+    /// generated with the imports: generated code doesn't import them.
+    #[test]
+    fn option_imports_are_sent_but_not_generated() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("opts.proto"),
+            r#"edition = "2024";
+package opts;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string label = 50000;
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("app.proto"),
+            r#"edition = "2024";
+package app;
+import option "opts.proto";
+message App {
+  option (opts.label) = "app";
+}
+"#,
+        )
+        .unwrap();
+        let schema = compile(&[dir.path().join("app.proto")], &[dir.path().to_path_buf()]).unwrap();
+        let sent: Vec<&str> = closure(&schema, &["app.proto".to_owned()])
+            .into_iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "google/protobuf/descriptor.proto",
+                "opts.proto",
+                "app.proto"
+            ]
+        );
+        assert_eq!(select(&schema, Scope::Imports), ["app.proto"]);
+        assert_eq!(select(&schema, Scope::All), ["app.proto"]);
     }
 
     #[test]

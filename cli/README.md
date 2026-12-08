@@ -1,6 +1,6 @@
 # trevrpc
 
-`trevrpc` generates TrevRPC services and protobuf messages for every TrevRPC language from `.proto` files, without protoc or buf. It compiles the files in-process with [protox](https://github.com/andrewhickman/protox), carries `trevrpc/options.proto`, `buf/validate/validate.proto` and the well-known types so schemas import them without an include path, and runs each language's generators with the files that language's protobuf runtime needs.
+`trevrpc` generates TrevRPC services and protobuf messages for every TrevRPC language from `.proto` files, without protoc or buf. It compiles the files in-process with libprotoc, the library protoc is built on, carries `trevrpc/options.proto`, `buf/validate/validate.proto` and the well-known types so schemas import them without an include path, and runs each language's generators with the files that language's protobuf runtime needs.
 
 ```sh
 trevrpc generate --go gen proto
@@ -86,6 +86,8 @@ nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli.x86_64-unknown-linux-
 cargo install --path cli
 ```
 
+Building it needs protobuf 36 or later, found with pkg-config (`protobuf.pc`), with its headers, libprotoc and a C++20 compiler; static targets link them statically. The Nix builds and the repository's dev shell have them.
+
 ## Languages
 
 | Flag       | Generators                                                                      | Files generated                                                                                                          |
@@ -138,16 +140,14 @@ Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the bi
 
 ## Compared with protoc
 
-protox compiles files as protoc does: the tests compare the descriptors of the interop protos with protoc's, extension options and the well-known types included, and the Rust services with those of protoc running the same generator. The Go, JavaScript and Python code of the interop protos was compared by hand with protoc's runs of the same generators. The differences:
+libprotoc compiles the files as protoc does: the binary sets up the compiler and makes the checks after parsing as protoc's command line does, sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. Errors and warnings are printed as protoc prints them, with the path each file was read from.
 
-- Source locations come in a different order. Generators look comments up by path, so the code is the same.
-- Imported files lack their source-retention options, such as `descriptor.proto`'s extension declarations, which protoc strips from `--descriptor_set_out` but keeps in what it gives generators. Code generators ignore them, but code that embeds descriptors, such as the Rust services' validator, embeds them without.
-- An option set twice, such as two `(buf.validate.message).cel` rules, is encoded once with both values, as protoc encodes `proto_file`. protoc's `source_file_descriptors` keep the two, which Python's serialized descriptors show.
-- protoc-gen-go's header says `protoc (unknown)`, as it does with buf.
-- Editions are not supported.
+Editions files go only to the generators that declare their edition, as protoc checks: of the built-in generators, buffa does (up to 2024), and prost and `protoc-gen-trevrpc-rust` don't. protoc-gen-go's header gives libprotoc's version, as it gives protoc's.
 
 A generator can insert into a file that one before it generated in the same directory, at an `@@protoc_insertion_point(NAME)`, as protoc lets it: the languages' generators run first, in the order of the table above, then each `--plugin` in order.
 
-The well-known types are protoc's: protox can't parse current protobuf releases' `descriptor.proto`, so the binary carries the descriptors protoc compiles from them (`proto/wkt.binpb`, which `wkt.nix` builds with the flake's protoc and `nix run .#sync-wkt` updates), comments included.
+The well-known types (`google/protobuf/**/*.proto`) are those of the protobuf whose libprotoc the binary links, carried as their sources, so they always match the compiler.
+
+The binary links libprotoc and libprotobuf (BSD-3-Clause) and Abseil (Apache-2.0).
 
 `--descriptor-set-out FILE` writes the compiled files and every file they import, as protoc's `--descriptor_set_out` with `--include_imports` and `--include_source_info` does.

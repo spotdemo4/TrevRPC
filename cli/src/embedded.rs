@@ -1,12 +1,9 @@
-//! The protos the binary carries, which schemas import without an include path for them.
+//! The protos the binary carries, which schemas import without an include path for them. They
+//! come after the import roots, so a schema's own copy of one of them wins.
 
-use protox::Error;
-use protox::file::{DescriptorSetFileResolver, File, FileResolver};
-
-/// The well-known types (`google/protobuf/*.proto`), as protoc compiles them, with their comments:
-/// protox can't parse current protobuf releases' `descriptor.proto`, and its own copies are older
-/// and have none. `cli/wkt.nix` builds it, and `nix run .#sync-wkt` updates it.
-const WELL_KNOWN_TYPES: &[u8] = include_bytes!("../proto/wkt.binpb");
+// The well-known types (`google/protobuf/**/*.proto`) of the protobuf whose libprotoc compiles
+// the protos, which build.rs lists, so that they always match the compiler.
+include!(concat!(env!("OUT_DIR"), "/well_known_types.rs"));
 
 /// The carried protos by import name: `TrevRPC`'s schema options, and protovalidate's rules, which
 /// the request validation of every runtime reads.
@@ -21,22 +18,30 @@ pub const FILES: [(&str, &str); 2] = [
     ),
 ];
 
-/// Resolves the imports of [`FILES`]. It comes after the include paths, so a schema's own copy of
-/// one of them wins.
-#[derive(Debug, Default)]
-pub struct EmbeddedFileResolver;
-
-impl FileResolver for EmbeddedFileResolver {
-    fn open_file(&self, name: &str) -> Result<File, Error> {
-        match FILES.iter().find(|(file, _)| *file == name) {
-            Some((file, source)) => File::from_source(file, source),
-            None => Err(Error::file_not_found(name)),
-        }
-    }
+/// The source of the carried proto `name`.
+pub fn source(name: &str) -> Option<&'static str> {
+    FILES
+        .iter()
+        .chain(WELL_KNOWN_TYPES)
+        .find(|(file, _)| *file == name)
+        .map(|(_, source)| *source)
 }
 
-/// Resolves the well-known types from [`WELL_KNOWN_TYPES`], after the include paths.
-pub fn well_known_types() -> Result<DescriptorSetFileResolver, String> {
-    DescriptorSetFileResolver::decode(WELL_KNOWN_TYPES)
-        .map_err(|error| format!("failed to decode the built-in well-known types: {error}"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carries_the_well_known_types_and_trevrpc_options() {
+        for name in [
+            "google/protobuf/descriptor.proto",
+            "google/protobuf/timestamp.proto",
+            "google/protobuf/compiler/plugin.proto",
+            "trevrpc/options.proto",
+            "buf/validate/validate.proto",
+        ] {
+            assert!(source(name).is_some(), "{name}");
+        }
+        assert!(source("google/protobuf/nonexistent.proto").is_none());
+    }
 }

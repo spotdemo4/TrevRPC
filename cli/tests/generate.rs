@@ -18,7 +18,6 @@ use std::time::{Duration, SystemTime};
 
 use buffa::Message as _;
 use prost::Message;
-use prost_types::SourceCodeInfo;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -58,6 +57,22 @@ fn copy_interop_protos(dir: &Path) {
             fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
         }
     }
+}
+
+/// The import names of every proto under `dir`, `buf/validate/validate.proto` among the interop
+/// protos included, sorted, as `trevrpc` orders the files of a directory: protoc orders them as its
+/// arguments do.
+fn proto_names_under(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<std::ffi::OsString> = read_tree(dir)
+        .into_keys()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "proto")
+        })
+        .map(|path| path.to_string_lossy().replace('\\', "/").into())
+        .collect();
+    names.sort();
+    names
 }
 
 /// The names of the interop protos, sorted, as `trevrpc` orders the files it is given: protoc
@@ -134,118 +149,293 @@ fn rust_services_match_the_plugin_run_by_protoc() {
     );
 }
 
-/// The top-level fields of an encoded message, by field number, each with its encoded key and
-/// value, in order.
-fn fields(mut bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
-    let mut fields = Vec::new();
-    while !bytes.is_empty() {
-        let start = bytes;
-        let (tag, wire_type) = prost::encoding::decode_key(&mut bytes).unwrap();
-        prost::encoding::skip_field(
-            wire_type,
-            tag,
-            &mut bytes,
-            prost::encoding::DecodeContext::default(),
-        )
-        .unwrap();
-        let length = start.len() - bytes.len();
-        fields.push((tag, start[..length].to_vec()));
-    }
-    fields
-}
-
-/// A file of a `FileDescriptorSet`, as its encoded fields but source info, and its encoded source
-/// locations, sorted.
-#[derive(Debug, PartialEq, Eq)]
-struct DescriptorFile {
-    definitions: Vec<Vec<u8>>,
-    locations: Vec<Vec<u8>>,
-}
-
-/// The files of an encoded `FileDescriptorSet` by name.
-fn descriptor_files(set: &[u8]) -> BTreeMap<String, DescriptorFile> {
-    #[derive(Message)]
-    struct Set {
-        #[prost(bytes = "vec", repeated, tag = "1")]
-        file: Vec<Vec<u8>>,
-    }
-    #[derive(Message)]
-    struct Name {
-        #[prost(string, optional, tag = "1")]
-        name: Option<String>,
-    }
-    Set::decode(set)
+/// The names of the files of an encoded `FileDescriptorSet`, in order.
+fn descriptor_names(set: &[u8]) -> Vec<String> {
+    prost_types::FileDescriptorSet::decode(set)
         .unwrap()
         .file
         .into_iter()
-        .map(|file| {
-            let name = Name::decode(file.as_slice()).unwrap().name.unwrap();
-            let mut definitions = Vec::new();
-            let mut locations = Vec::new();
-            for (tag, field) in fields(&file) {
-                if tag == 9 {
-                    let mut value = &field[1..];
-                    let length = prost::encoding::decode_varint(&mut value).unwrap();
-                    assert_eq!(Ok(length), u64::try_from(value.len()));
-                    locations.extend(
-                        SourceCodeInfo::decode(value)
-                            .unwrap()
-                            .location
-                            .iter()
-                            .map(Message::encode_to_vec),
-                    );
-                } else {
-                    definitions.push(field);
-                }
-            }
-            locations.sort();
-            (
-                name,
-                DescriptorFile {
-                    definitions,
-                    locations,
-                },
-            )
-        })
+        .map(|file| file.name().to_owned())
         .collect()
 }
 
-/// protox compiles the files as protoc does, extension options included, but it orders the
-/// source locations differently. The well-known types are protoc's own, compiled by the flake's
-/// protoc (cli/wkt.nix), which is the one on `PATH` in its shells and checks.
-#[test]
-fn descriptors_match_protoc_but_for_the_order_of_source_locations() {
+/// protoc's `--descriptor_set_out` of the protos `names` in `dir`, with the imports and their
+/// source info, with `-I` for each of `includes` after `dir`.
+fn protoc_descriptor_set(
+    dir: &Path,
+    includes: &[PathBuf],
+    names: &[std::ffi::OsString],
+) -> Vec<u8> {
     let temp = tempfile::tempdir().unwrap();
-    let (by_protoc, by_trevrpc) = (
-        temp.path().join("protoc.binpb"),
-        temp.path().join("trevrpc.binpb"),
-    );
-    let protos = interop_proto_names();
-    run(Command::new("protoc")
-        .current_dir(interop_protos())
-        .arg("-I.")
-        .arg(format!("-I{}", repo().join("proto").display()))
+    let out = temp.path().join("protoc.binpb");
+    let mut command = Command::new("protoc");
+    command.current_dir(dir).arg("-I.");
+    for include in includes {
+        command.arg(format!("-I{}", include.display()));
+    }
+    run(command
         .args(["--include_imports", "--include_source_info"])
-        .arg(format!("--descriptor_set_out={}", by_protoc.display()))
-        .args(&protos));
+        .arg(format!("--descriptor_set_out={}", out.display()))
+        .args(names));
+    fs::read(out).unwrap()
+}
+
+/// libprotoc compiles the files as protoc does, and the binary carries the well-known types of the
+/// protobuf it is built with, which the flake's protoc on `PATH` in its shells and checks is.
+#[test]
+fn descriptors_match_protoc() {
+    let temp = tempfile::tempdir().unwrap();
+    let by_trevrpc = temp.path().join("trevrpc.binpb");
+    let by_protoc = protoc_descriptor_set(
+        &interop_protos(),
+        &[repo().join("proto")],
+        &proto_names_under(&interop_protos()),
+    );
     run(trevrpc()
         .arg("generate")
         .arg("--descriptor-set-out")
         .arg(&by_trevrpc)
         .arg(interop_protos()));
-
-    let by_protoc = descriptor_files(&fs::read(by_protoc).unwrap());
-    let by_trevrpc = descriptor_files(&fs::read(by_trevrpc).unwrap());
-    assert_eq!(
-        by_protoc.keys().collect::<Vec<_>>(),
-        by_trevrpc.keys().collect::<Vec<_>>()
+    let by_trevrpc = fs::read(by_trevrpc).unwrap();
+    assert_eq!(descriptor_names(&by_trevrpc), descriptor_names(&by_protoc));
+    assert!(
+        by_trevrpc == by_protoc,
+        "the descriptors differ from protoc's"
     );
-    for (name, file) in &by_protoc {
-        assert!(
-            by_trevrpc.get(name) == Some(file),
-            "{name} differs from protoc's"
-        );
-    }
+}
+
+/// Writes the stub `protoc-gen-stub` into `dir`, which writes the request it gets to `requests`
+/// and responds with `response`, given as `printf` escapes.
+#[cfg(unix)]
+fn stub_plugin(dir: &Path, requests: &Path, response: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join("protoc-gen-stub");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\ncat > \"{}\"\nprintf '{response}'\n",
+            requests.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A response that generates nothing and supports proto3 optional fields: `supported_features`
+/// (2) = 1.
+const PROTO3_OPTIONAL_RESPONSE: &str = "\\020\\001";
+
+/// A generator gets the same request from the binary as from protoc: the files it generates
+/// without their source-retention options, which `source_file_descriptors` keeps, the files they
+/// import with them, JSON names, source info, and protoc's version.
+#[cfg(unix)]
+#[test]
+fn generators_get_the_request_protoc_sends() {
+    use prost_types::compiler::CodeGeneratorRequest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let requests = temp.path().join("request.binpb");
+    let plugin = stub_plugin(
+        &temp.path().join("bin"),
+        &requests,
+        PROTO3_OPTIONAL_RESPONSE,
+    );
+    run(trevrpc()
+        .arg("generate")
+        .arg("--plugin")
+        .arg(format!("stub={}", temp.path().join("out").display()))
+        .arg("--plugin-path")
+        .arg(format!("stub={}", plugin.display()))
+        .arg(interop_protos()));
+    let by_trevrpc = fs::read(&requests).unwrap();
+    // protoc orders file_to_generate as its arguments.
+    let files = CodeGeneratorRequest::decode(by_trevrpc.as_slice())
+        .unwrap()
+        .file_to_generate;
+    fs::create_dir_all(temp.path().join("protoc")).unwrap();
+    run(Command::new("protoc")
+        .current_dir(interop_protos())
+        .arg("-I.")
+        .arg(format!("-I{}", repo().join("proto").display()))
+        .arg(format!("--plugin=protoc-gen-stub={}", plugin.display()))
+        .arg(format!(
+            "--stub_out={}",
+            temp.path().join("protoc").display()
+        ))
+        .args(&files));
+    let by_protoc = fs::read(&requests).unwrap();
+    assert!(by_trevrpc == by_protoc, "the request differs from protoc's");
+}
+
+/// An editions schema, whose file sets features and imports a message of a proto3 file.
+fn editions_schema(dir: &Path) -> PathBuf {
+    let protos = dir.join("editions");
+    fs::create_dir_all(&protos).unwrap();
+    fs::write(
+        protos.join("app.proto"),
+        r#"edition = "2024";
+package app;
+import "lib.proto";
+import "google/protobuf/timestamp.proto";
+option features.field_presence = IMPLICIT;
+// An event.
+message Event {
+  google.protobuf.Timestamp at = 1;
+  string name = 2 [features.field_presence = EXPLICIT];
+  lib.Shared shared = 3;
+  local message Hidden {}
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        protos.join("lib.proto"),
+        "syntax = \"proto3\";\npackage lib;\nmessage Shared { string name = 1; }\n",
+    )
+    .unwrap();
+    protos
+}
+
+/// Editions files compile as protoc compiles them, and go only to generators that support their
+/// edition, as protoc checks: buffa does, prost and a generator that declares nothing don't.
+#[cfg(unix)]
+#[test]
+fn editions_go_to_the_generators_that_support_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let protos = editions_schema(temp.path());
+    let descriptors = temp.path().join("trevrpc.binpb");
+    run(trevrpc()
+        .arg("generate")
+        .arg("--descriptor-set-out")
+        .arg(&descriptors)
+        .arg(&protos));
+    let by_protoc = protoc_descriptor_set(&protos, &[], &["app.proto".into(), "lib.proto".into()]);
+    assert!(
+        fs::read(&descriptors).unwrap() == by_protoc,
+        "the descriptors differ from protoc's"
+    );
+
+    let buffa = temp.path().join("buffa");
+    run(trevrpc()
+        .arg("generate")
+        .arg("--plugin")
+        .arg(format!("buffa={}", buffa.display()))
+        .arg(&protos));
+    let messages = read_tree(&buffa);
+    assert!(
+        messages
+            .values()
+            .any(|content| String::from_utf8_lossy(content).contains("pub struct Event")),
+        "{:?}",
+        messages.keys().collect::<Vec<_>>()
+    );
+
+    let refused = |plugin: &str, extra: &[&str]| {
+        let output = trevrpc()
+            .arg("generate")
+            .arg("--plugin")
+            .arg(format!("{plugin}={}", temp.path().join(plugin).display()))
+            .args(extra)
+            .arg(&protos)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{plugin} took an editions file");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let stderr = refused("prost", &[]);
+    assert!(
+        stderr.contains(
+            "app.proto: is an editions file, but code generator prost hasn't been updated to \
+             support editions yet"
+        ),
+        "{stderr}"
+    );
+    let requests = temp.path().join("request.binpb");
+    let stub = stub_plugin(
+        &temp.path().join("bin"),
+        &requests,
+        PROTO3_OPTIONAL_RESPONSE,
+    );
+    let stderr = refused(
+        "stub",
+        &["--plugin-path", &format!("stub={}", stub.display())],
+    );
+    assert!(
+        stderr.contains("code generator stub hasn't been updated"),
+        "{stderr}"
+    );
+    // EDITION_PROTO2 (998) to EDITION_2023 (1000): minimum_edition (3), maximum_edition (4).
+    let stub = stub_plugin(
+        &temp.path().join("bin"),
+        &requests,
+        "\\020\\003\\030\\346\\007\\040\\350\\007",
+    );
+    let stderr = refused(
+        "stub",
+        &["--plugin-path", &format!("stub={}", stub.display())],
+    );
+    assert!(
+        stderr.contains(
+            "app.proto: is a file using edition 2024, which isn't supported by code generator \
+             stub. Please ask the owner of this code generator to add support or switch back to \
+             a maximum of edition 2023."
+        ),
+        "{stderr}"
+    );
+}
+
+/// The compiler's errors and warnings say where they are, in protoc's format, with the path the
+/// file was read from, so that editors can jump to them.
+#[test]
+fn compile_errors_point_at_the_file_line_and_column() {
+    let temp = tempfile::tempdir().unwrap();
+    let protos = temp.path().join("proto");
+    fs::create_dir_all(&protos).unwrap();
+    fs::write(
+        protos.join("lib.proto"),
+        "syntax = \"proto3\";\npackage lib;\n",
+    )
+    .unwrap();
+    fs::write(
+        protos.join("bad.proto"),
+        "syntax = \"proto3\";\nimport \"lib.proto\";\nmessage Bad {\n  int32 a = 1\n}\n",
+    )
+    .unwrap();
+    let output = trevrpc()
+        .current_dir(temp.path())
+        .args(["generate", "--descriptor-set-out", "out.binpb", "proto"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("proto/bad.proto:5:1: Expected \";\"."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("trevrpc: failed to compile the protos"),
+        "{stderr}"
+    );
+
+    fs::write(
+        protos.join("bad.proto"),
+        "syntax = \"proto3\";\nimport \"lib.proto\";\nmessage Bad {}\n",
+    )
+    .unwrap();
+    let output = run(trevrpc().current_dir(temp.path()).args([
+        "generate",
+        "--descriptor-set-out",
+        "out.binpb",
+        "proto",
+    ]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("proto/bad.proto:2:1: warning: Import lib.proto is unused."),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -407,16 +597,17 @@ fn rust_messages_match_their_generators_run_in_a_build_script() {
         .into_iter()
         .map(|name| name.into_string().unwrap())
         .collect();
-    let mut compiler =
-        protox::Compiler::new([protos.clone(), repo().join("proto"), interop_protos()]).unwrap();
-    compiler.include_imports(true).include_source_info(true);
-    compiler.open_files(&names).unwrap();
+    let descriptors = protoc_descriptor_set(
+        &protos,
+        &[repo().join("proto"), interop_protos()],
+        &interop_proto_names(),
+    );
 
     let prost_reference = temp.path().join("prost-reference");
     fs::create_dir(&prost_reference).unwrap();
     prost_build::Config::new()
         .out_dir(&prost_reference)
-        .compile_fds(compiler.file_descriptor_set())
+        .compile_fds(prost_types::FileDescriptorSet::decode(descriptors.as_slice()).unwrap())
         .unwrap();
     let prost = temp.path().join("prost");
     run(trevrpc()
@@ -429,18 +620,16 @@ fn rust_messages_match_their_generators_run_in_a_build_script() {
     let name = Path::new("trevrpc.interop.v1.rs");
     assert!(messages.get(name) == reference.get(name) && reference.contains_key(name));
 
-    let set = buffa_descriptor::generated::descriptor::FileDescriptorSet::decode_from_slice(
-        &compiler.encode_file_descriptor_set(),
-    )
-    .unwrap();
+    let set =
+        buffa_descriptor::generated::descriptor::FileDescriptorSet::decode_from_slice(&descriptors)
+            .unwrap();
     let mut config = buffa_codegen::CodeGenConfig::default();
     config.file_per_package = true;
     // In dependency order, as trevrpc requests them: buffa-codegen orders a package's messages as
     // their files are requested.
-    let requested: Vec<String> = compiler
-        .files()
-        .filter(|file| !file.is_import())
-        .map(|file| file.name().to_owned())
+    let requested: Vec<String> = descriptor_names(&descriptors)
+        .into_iter()
+        .filter(|name| names.contains(name))
         .collect();
     let buffa_reference: BTreeMap<PathBuf, Vec<u8>> =
         buffa_codegen::generate(&set.file, &requested, &config)

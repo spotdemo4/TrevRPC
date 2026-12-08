@@ -181,7 +181,7 @@ with the cross-runtime [interop](interop) suite:
 nix run .#trevrpc-interop
 ```
 
-`cli/proto/wkt.binpb` holds the well-known types as the flake's protoc compiles them. When nixpkgs updates protobuf, `nix run .#sync-wkt` rebuilds it; Renovate runs it, and the `trevrpc-cli-wkt` check fails until it has.
+The code generator in `cli/` links libprotoc, which its build finds with pkg-config (both are in the dev shell), and carries the well-known types of that same protobuf, so updating nixpkgs' protobuf updates both.
 
 ### build
 

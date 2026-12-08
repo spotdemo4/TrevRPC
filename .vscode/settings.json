@@ -34,7 +34,6 @@
     "**/*.trevrpc.swift": true,
     "trevrpc-erlang/interop/src/generated/**": true,
     "interop/proto/buf/validate/validate.proto": true,
-    "cli/proto/wkt.binpb": true,
     "**/gradle-wrapper.jar": true
   },
 
