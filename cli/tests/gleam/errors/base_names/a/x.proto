@@ -1,6 +1,0 @@
-// Two files with one base name, which gpb names files by.
-syntax = "proto3";
-
-package example.errors.a;
-
-message A {}

@@ -288,13 +288,48 @@ module_names() ->
     {_, Service} = lists:keyfind(<<"my_example_methods_v1_methods_svc.erl">>, 1, Files),
     ?assertMatch({match, _}, re:run(Service, <<"my_methods_proto:decode_msg">>)).
 
-%% A file in a subdirectory, which gpb names by its base name.
+%% A file in a subdirectory, alone with its base name, which is all of its
+%% gpb key.
 subdirectory_test_() ->
     trevrpc_gen_test:generating(fun subdirectory/0).
 
 subdirectory() ->
     {ok, Files} = generate(["nested/v1/point.proto"], <<>>),
     ?assertEqual([<<"point_pb.erl">>], [Name || {Name, _} <- Files]).
+
+%% Files gpb can only tell apart by their directories: a file with the base
+%% name of trevrpc/options.proto, which it imports, and one that imports a
+%% file of its base name, whose message its module holds.
+file_names_test_() ->
+    trevrpc_gen_test:generating(fun file_names/0).
+
+file_names() ->
+    {ok, Options} = generate(["options.proto"], <<>>),
+    ?assertEqual(
+        [<<"example_files_v1_files.erl">>, <<"options_pb.erl">>],
+        lists:sort([Name || {Name, _} <- Options])
+    ),
+    {ok, Thing} = generate(["files/app/thing.proto"], <<>>),
+    ?assertEqual([<<"thing_pb.erl">>], [Name || {Name, _} <- Thing]),
+    {_, Module} = lists:keyfind(<<"thing_pb.erl">>, 1, Thing),
+    ?assertMatch({match, _}, re:run(Module, <<"'example.files.lib.Item'">>)).
+
+%% gpb's keys, checked against the paths they key: a key that isn't the end
+%% of its file's path, or a key too few, is an error.
+keyed_test() ->
+    Paths = [<<"options.proto">>, <<"trevrpc/options.proto">>, <<"x.protodevel">>],
+    ?assertEqual(
+        {ok, #{
+            <<"options.proto">> => "./options",
+            <<"trevrpc/options.proto">> => "trevrpc/options",
+            <<"x.protodevel">> => "x.protodevel"
+        }},
+        trevrpc_gen_messages:keyed(Paths, ["./options", "trevrpc/options", "x.protodevel"])
+    ),
+    Error = {error, <<"gpb's keys of the proto files are not the ends of their paths">>},
+    ?assertEqual(Error, trevrpc_gen_messages:keyed(Paths, ["trevrpc/options", "./options", "x"])),
+    ?assertEqual(Error, trevrpc_gen_messages:keyed(Paths, ["./options", "trevrpc/options"])),
+    ?assertEqual(Error, trevrpc_gen_messages:keyed([<<"a/thing.proto">>], ["b/thing"])).
 
 %% A service whose file imports buf/validate/validate.proto, here through
 %% another file, gets descriptor_set/0: the descriptors of its file and

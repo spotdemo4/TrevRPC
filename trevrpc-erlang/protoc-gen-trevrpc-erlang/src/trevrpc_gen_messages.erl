@@ -18,45 +18,104 @@ as protoc-gen-trevrpc-gleam's do: the atoms Gleam gives the constructors
 of its types, so that a Gleam value is gpb's record.
 """.
 
--export([defs/1, generate/4, generate_files/4, gpb_name/1]).
+-export([defs/1, definitions/1, keys/1, map_definitions/2, generate/4, generate_files/4]).
 
 -export_type([defs/0, format/0]).
 
--type defs() :: list().
+-ifdef(TEST).
+-export([keyed/2]).
+-endif.
+
+-doc """
+gpb's definitions (`definitions`), and the key gpb gives each proto
+file, by its path (`keys`), which names the file in the definitions.
+""".
+-opaque defs() :: #{definitions := list(), keys := #{binary() => string()}}.
 -type format() :: maps | records | {records, #{atom() => atom()}}.
 
 -doc """
 The definitions of every message, enum and service in a
-`FileDescriptorSet`. gpb names each file by its base name, so two files
-with the same base name cannot be generated together.
+`FileDescriptorSet`.
+
+gpb keys each file by its base name without the extension, and by as
+many of its directories before it as tell it apart from the others:
+`a/thing.proto` and `b/thing.proto` are `a/thing` and `b/thing`. A file
+whose path ends another's, as `options.proto` ends
+`trevrpc/options.proto`, runs out of directories first, which gpb does
+not expect. So every path goes to gpb after a `./`, whose `.` only a
+path that has run out of directories reaches: `./options` beside
+`trevrpc/options`, and every other key as gpb gives it.
 """.
 -spec defs(binary()) -> {ok, defs()} | {error, binary()}.
 defs(FileSet) ->
-    %% Version 2 represents proto3 optional fields. gpb builds gpb_parse_descr
-    %% from descr_src, which ELP does not look in.
+    %% gpb builds gpb_descriptor and gpb_parse_descr from descr_src, which
+    %% ELP does not look in.
     % elp:ignore W0017 (undefined_function)
-    case gpb_parse_descr:defs_from_descriptors(FileSet, [use_packages, {proto_defs_version, 2}]) of
+    {'FileDescriptorSet', Files} = gpb_descriptor:decode_msg(FileSet, 'FileDescriptorSet'),
+    Paths = [unicode:characters_to_binary(name(File)) || File <- Files],
+    Dotted = {'FileDescriptorSet', [dotted(File) || File <- Files]},
+    %% Version 2 represents proto3 optional fields.
+    % elp:ignore W0017 (undefined_function)
+    case gpb_parse_descr:defs_from_descriptors(Dotted, [use_packages, {proto_defs_version, 2}]) of
         {ok, Defs} ->
-            Names = [unicode:characters_to_binary(Name) || {file, {_, Name}} <- Defs],
-            case Names -- lists:usort(Names) of
-                [] ->
-                    {ok, Defs};
-                [Name | _] ->
-                    {error, <<
-                        "two proto files are named ",
-                        Name/binary,
-                        ", which gpb cannot tell apart, as it names files by their base name"
-                    >>}
+            case keyed(Paths, [Key || {file, {Key, _}} <- Defs]) of
+                {ok, Keys} -> {ok, #{definitions => Defs, keys => Keys}};
+                {error, _} = Error -> Error
             end;
         {error, Reason} ->
             % elp:ignore W0017 (undefined_function)
             {error, iolist_to_binary(gpb_parse_descr:format_error(Reason))}
     end.
 
--doc "The name gpb gives proto file `File`: its base name.".
--spec gpb_name(binary()) -> binary().
-gpb_name(File) ->
-    lists:last(binary:split(File, <<"/">>, [global])).
+%% Each path's key, from gpb's keys of the files in their order
+%% (`gpb_defs:shorten_file_paths/1` keeps it). Checked to be one per file,
+%% each the end of its file's path, as a gpb that keyed files otherwise
+%% would give them the wrong definitions.
+keyed(Paths, Keys) ->
+    case length(Keys) =:= length(Paths) andalso lists:all(fun ends/1, lists:zip(Paths, Keys)) of
+        true -> {ok, maps:from_list(lists:zip(Paths, Keys))};
+        false -> {error, <<"gpb's keys of the proto files are not the ends of their paths">>}
+    end.
+
+%% Whether gpb's key of the file at `Path` is the end of its dotted path,
+%% whole parts of it, with or without the extension.
+ends({Path, Key}) ->
+    Parts = filename:split(Key),
+    Dotted = dotted_path(Path),
+    lists:any(
+        fun(Whole) -> lists:suffix(Parts, filename:split(Whole)) end,
+        [Dotted, filename:rootname(Dotted)]
+    ).
+
+%% gpb's records of descriptor.proto's messages, whose header gpb keeps out
+%% of its include directory: a `FileDescriptorProto` has its name in place
+%% 2 and its dependencies in place 4.
+name(File) when element(1, File) =:= 'FileDescriptorProto' ->
+    element(2, File).
+
+dotted(File) when element(1, File) =:= 'FileDescriptorProto' ->
+    Dependencies = element(4, File),
+    setelement(
+        4, setelement(2, File, dotted_path(name(File))), [dotted_path(D) || D <- Dependencies]
+    ).
+
+dotted_path(Path) ->
+    "./" ++ unicode:characters_to_list(Path).
+
+-doc "gpb's definitions.".
+-spec definitions(defs()) -> list().
+definitions(#{definitions := Definitions}) ->
+    Definitions.
+
+-doc "`Defs` with `Fun` of gpb's definitions in their place.".
+-spec map_definitions(fun((list()) -> list()), defs()) -> defs().
+map_definitions(Fun, #{definitions := Definitions} = Defs) ->
+    Defs#{definitions := Fun(Definitions)}.
+
+-doc "The key gpb gives each proto file, by its path.".
+-spec keys(defs()) -> #{binary() => string()}.
+keys(#{keys := Keys}) ->
+    Keys.
 
 -doc """
 The files of module `Module`, which encodes and decodes the messages
@@ -65,8 +124,9 @@ of proto file `File` and the services' messages: `Module.erl`, and
 """.
 -spec generate(binary(), binary(), defs(), format()) ->
     {ok, [{binary(), iodata()}]} | {error, binary()}.
-generate(File, Module, Defs, Format) ->
-    Own = own(File, Defs),
+generate(File, Module, #{definitions := Defs, keys := Keys}, Format) ->
+    Key = maps:get(File, Keys),
+    Own = own(Key, Defs),
     Needed = needed(Own, Defs),
     Self = self(),
     Ref = make_ref(),
@@ -91,7 +151,7 @@ generate(File, Module, Defs, Format) ->
             {records, _} -> [defs_as_proplists, mapfields_as_maps]
         end
     ],
-    Kept = keep(File, Needed, Defs),
+    Kept = keep(Key, Needed, Defs),
     Named =
         case Format of
             {records, Names} -> rename(Kept, Names);
@@ -186,10 +246,9 @@ written(Ref, Files) ->
     after 0 -> Files
     end.
 
-%% The messages and enums file `File` defines, and those its services
-%% take and return. gpb names a file by its base name.
-own(File, Defs) ->
-    Key = gpb_key(File, Defs),
+%% The messages and enums the file gpb keys `Key` defines, and those its
+%% services take and return.
+own(Key, Defs) ->
     Contained = lists:append([
         Names
      || {{Kind, K}, Names} <- Defs,
@@ -202,10 +261,6 @@ own(File, Defs) ->
     ],
     Rpcs = lists:append([Rpcs || {{service, S}, Rpcs} <- Defs, lists:member(S, Services)]),
     Contained ++ lists:append([[element(3, Rpc), element(4, Rpc)] || Rpc <- Rpcs]).
-
-gpb_key(File, Defs) ->
-    Base = gpb_name(File),
-    hd([Key || {file, {Key, Name}} <- Defs, unicode:characters_to_binary(Name) =:= Base]).
 
 %% `Names` and the messages and enums they use, all the way down.
 needed(Names, Defs) ->
@@ -240,11 +295,10 @@ refs(Terms) when is_list(Terms) ->
 refs(_Term) ->
     [].
 
-%% The definitions that concern the needed types, the services of `File`,
-%% and the files they come from, whose definitions follow their `file`
-%% entries.
-keep(File, Needed, Defs) ->
-    Key = gpb_key(File, Defs),
+%% The definitions that concern the needed types, the services of the file
+%% gpb keys `Key`, and the files they come from, whose definitions follow
+%% their `file` entries.
+keep(Key, Needed, Defs) ->
     Types = #{Name => Kind || {{Kind, Name}, _} <- Defs, type_kind(Kind)},
     Files = maps:from_list(
         [{Key, true}] ++

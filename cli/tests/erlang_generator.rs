@@ -96,6 +96,14 @@ const CASES: &[Case] = &[
     },
     // Services whose file imports buf/validate/validate.proto, directly or through another file,
     // get descriptor_set/0; one that imports neither doesn't.
+    // A file with the base name of trevrpc/options.proto, which it imports: gpb's keys tell them
+    // apart.
+    Case {
+        name: "options-file",
+        dir: "options_file",
+        options: &[],
+        error: None,
+    },
     Case {
         name: "validated",
         dir: "validated",

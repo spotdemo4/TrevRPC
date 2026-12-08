@@ -45,6 +45,14 @@ const CASES: &[Case] = &[
         options: &[],
         error: None,
     },
+    // A file with the base name of trevrpc/options.proto, which it imports: gpb's keys tell them
+    // apart.
+    Case {
+        name: "options-file",
+        dir: "options_file",
+        options: &[],
+        error: None,
+    },
     Case {
         name: "shapes-modules",
         dir: "shapes",

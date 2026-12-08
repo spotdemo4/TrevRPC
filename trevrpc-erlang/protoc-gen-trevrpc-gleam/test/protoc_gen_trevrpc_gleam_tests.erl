@@ -52,6 +52,22 @@ gleam_options_import() ->
     {_, Header} = lists:keyfind(<<"google/protobuf/google@protobuf@descriptor_pb.hrl">>, 1, Files),
     ?assertMatch({match, [_]}, re:run(Header, <<"-record\\(method_options,">>, [global])).
 
+%% Files gpb can only tell apart by their directories, which Gleam generates
+%% together: a file with the base name of trevrpc/options.proto, beside it,
+%% and two files of one base name, the one importing the other.
+gleam_file_names_test_() ->
+    trevrpc_gen_test:generating(fun gleam_file_names/0).
+
+gleam_file_names() ->
+    {ok, Options} = generate(["options.proto", "trevrpc/options.proto"], <<>>),
+    Names = [Name || {Name, _} <- Options],
+    ?assert(lists:member(<<"options.gleam">>, Names)),
+    ?assert(lists:member(<<"trevrpc/options.gleam">>, Names)),
+    {ok, Things} = generate(["files/app/thing.proto", "files/lib/thing.proto"], <<>>),
+    {_, App} = lists:keyfind(<<"files/app/thing.gleam">>, 1, Things),
+    ?assertNotEqual(nomatch, binary:match(App, <<"import files/lib/thing">>)),
+    ?assert(lists:keymember(<<"files/lib/files@lib@thing_pb.erl">>, 1, Things)).
+
 %% A service gets a module beside its file's, over the Gleam binding: a method
 %% description, a handler and a client function per method, and routes.
 gleam_service_test_() ->

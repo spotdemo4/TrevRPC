@@ -1,4 +1,4 @@
-// A file in a subdirectory, which gpb names by its base name.
+// A file in a subdirectory, alone with its base name, which is all of its gpb key.
 syntax = "proto3";
 
 package example.nested.v1;

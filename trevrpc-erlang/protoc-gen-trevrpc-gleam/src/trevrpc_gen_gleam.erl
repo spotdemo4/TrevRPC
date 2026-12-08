@@ -162,8 +162,8 @@ files(#{files_to_generate := Names, files := Files, file_set := FileSet} = Reque
     maybe
         ok ?= trevrpc_gen_service:check_files(Generate),
         {ok, AllDefs} ?= trevrpc_gen_messages:defs(FileSet),
-        Defs = without_foreign_extensions(AllDefs),
-        {ok, World} ?= world(Defs, [Name || #{name := Name} <- Files]),
+        Defs = trevrpc_gen_messages:map_definitions(fun without_foreign_extensions/1, AllDefs),
+        {ok, World} ?= world(Defs),
         Descriptors = #{
             descriptors => #{Name => File || #{name := Name} = File <- Files},
             %% The descriptor set of each file to generate whose rules a
@@ -245,15 +245,11 @@ renumber([{gpb_oneof, Name, _, Fields, Opts} | Rest], Place) ->
     [{gpb_oneof, Name, Place, Members, Opts} | renumber(Rest, Place + 1)].
 
 %% Everything about every message and enum of the request, by full name,
-%% and the names each file gives them in Gleam. gpb names a file by its base
-%% name, which `ProtoPaths`, the files' paths, give back.
-world(Defs, ProtoPaths) ->
-    Paths = #{trevrpc_gen_messages:gpb_name(P) => P || P <- ProtoPaths},
-    Files =
-        #{
-            Key => maps:get(unicode:characters_to_binary(Name), Paths)
-         || {file, {Key, Name}} <- Defs
-        },
+%% and the names each file gives them in Gleam. Files go by the keys gpb
+%% gives them.
+world(AllDefs) ->
+    Defs = trevrpc_gen_messages:definitions(AllDefs),
+    Files = #{Key => Path || Path := Key <- trevrpc_gen_messages:keys(AllDefs)},
     Packages = #{Key => atom_to_binary(Package) || {{pkg_containment, Key}, Package} <- Defs},
     Owners = maps:from_list(
         [{Name, Key} || {{Kind, Key}, Names} <- Defs, contains(Kind), Name <- Names]
