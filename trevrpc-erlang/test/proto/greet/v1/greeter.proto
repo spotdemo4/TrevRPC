@@ -52,3 +52,7 @@ service Greeter {
   rpc Server(HelloRequest) returns (HelloReply);
   rpc Status(HelloRequest) returns (HelloReply);
 }
+
+// A service without methods, whose module compiles all the same: routes
+// takes a Handlers record with no fields and gives no routes.
+service Idle {}

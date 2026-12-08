@@ -112,6 +112,21 @@ gleam_sorted_introspection() ->
             2
     ).
 
+%% A service without methods gets a Handlers record without fields, which
+%% its routes take, as the Erlang plugin's take handlers, and no routes; its
+%% module imports only the server it names.
+gleam_service_without_methods_test_() ->
+    trevrpc_gen_test:generating(fun gleam_service_without_methods/0).
+
+gleam_service_without_methods() ->
+    {ok, Files} = generate(["empty.proto"], <<>>),
+    {_, Service} = lists:keyfind(<<"empty_trevrpc.gleam">>, 1, Files),
+    Has = fun(Text) -> ?assertNotEqual(nomatch, binary:match(Service, Text), Text) end,
+    Has(<<"\nimport trevrpc/server\n\n">>),
+    Has(<<"pub type Handlers {\n  Handlers\n}\n">>),
+    Has(<<"pub fn routes(_handlers: Handlers) -> List(server.Route) {\n  []\n}\n">>),
+    ?assertEqual(1, length(binary:matches(Service, <<"\nimport ">>))).
+
 %% A service gets a module beside its file's, over the Gleam binding: a method
 %% description, a handler and a client function per method, and routes.
 gleam_service_test_() ->

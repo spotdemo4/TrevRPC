@@ -78,7 +78,10 @@ snake(#{name := Name}) -> trevrpc_gen_names:snake(Name).
 
 label(#{name := Name}) -> trevrpc_gen_gleam:label(Name).
 
-%% The modules of the methods' messages, and the Gleam binding's.
+%% The modules of the methods' messages, and the Gleam binding's: only its
+%% server, for `routes/1`, without methods.
+imports([], _Context) ->
+    ["import trevrpc/server\n", "\n"];
 imports(Methods, #{modules := Modules, owners := Owners}) ->
     Keys = lists:usort([
         maps:get(binary_to_existing_atom(Type), Owners)
@@ -207,7 +210,9 @@ descriptor_set(#{descriptor_set := none}) ->
     [].
 
 handlers([], _Context) ->
-    [];
+    %% `routes/1` takes the record all the same, as the Erlang plugin's takes
+    %% handlers for a service without methods.
+    "/// A handler per method of the service, which has none.\npub type Handlers {\n  Handlers\n}\n\n";
 handlers(Methods, Context) ->
     [
         "/// A handler per method of the service.\npub type Handlers {\n  Handlers(\n",
@@ -231,6 +236,9 @@ handler_type(#{input := Input, output := Output} = Method, Context) ->
         end,
     ["fn(", Arguments, ") -> Result(", Result, ", Status)"].
 
+routes([]) ->
+    "/// The service's routes, for `server.Config`: none, as it has no methods.\n"
+    "pub fn routes(_handlers: Handlers) -> List(server.Route) {\n  []\n}\n\n";
 routes(Methods) ->
     [
         "/// The service's routes, for `server.Config`.\n"

@@ -3,17 +3,15 @@
 //// The `example.services.v1.Nothing` service: a route per method for `trevrpc/server`, and a
 //// function per method that calls it on a `trevrpc/channel`.
 
-import gleam/option
-import trevrpc/channel.{type Channel}
-import trevrpc/client
-import trevrpc/handler
-import trevrpc/schema
 import trevrpc/server
-import trevrpc/status.{type Status}
 
-/// The service's routes, for `server.Config`.
-pub fn routes(handlers: Handlers) -> List(server.Route) {
-  [
-  ]
+/// A handler per method of the service, which has none.
+pub type Handlers {
+  Handlers
+}
+
+/// The service's routes, for `server.Config`: none, as it has no methods.
+pub fn routes(_handlers: Handlers) -> List(server.Route) {
+  []
 }
 
