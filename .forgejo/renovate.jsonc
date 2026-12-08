@@ -12,7 +12,7 @@
     "^nix run \\.#update-kotlin-deps$",
     "^nix run \\.#update-swift-deps( -- --update)?$",
     "^nix run \\.#sync-erlang-deps$",
-    "^nix run \\.#sync-go-wasm$",
+    "^nix run \\.#sync-wasm$",
     "^nix run \\.#sync-playwright$"
   ],
   "allowedUnsafeExecutions": ["gradleWrapper"],
@@ -63,7 +63,7 @@
         "nix run .#sync-playwright",
         "nix run .#sync-erlang-deps",
         "nix run .#update-swift-deps -- --update",
-        "nix run .#sync-go-wasm"
+        "nix run .#sync-wasm"
       ],
       "fileFilters": [
         "trevrpc-go/go.mod",
@@ -164,7 +164,7 @@
     {
       "matchManagers": ["nix"],
       "postUpgradeTasks": {
-        "commands": ["nix run .#sync-playwright", "nix run .#sync-go-wasm"],
+        "commands": ["nix run .#sync-playwright", "nix run .#sync-wasm"],
         "fileFilters": [
           "trevrpc-js/package.json",
           "trevrpc-js/package-lock.json",
@@ -174,13 +174,13 @@
       }
     },
 
-    // rebuild the Go service generator's WebAssembly module, which protoc-gen-trevrpc-go embeds,
-    // from the code generator's crates; the trevrpc-cli-go-wasm check fails until it matches
+    // rebuild the committed WebAssembly modules (Go's, which protoc-gen-trevrpc-go embeds) from the
+    // code generator's crates; the trevrpc-cli-wasm check fails until they match
     {
       "matchManagers": ["cargo"],
       "matchFileNames": ["cli/**"],
       "postUpgradeTasks": {
-        "commands": ["nix run .#sync-go-wasm"],
+        "commands": ["nix run .#sync-wasm"],
         "fileFilters": ["trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm"],
         "executionMode": "branch"
       }

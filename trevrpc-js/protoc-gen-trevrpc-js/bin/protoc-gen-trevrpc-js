@@ -1,6 +1,32 @@
 #!/usr/bin/env node
-import { runNodeJs } from "@bufbuild/protoplugin";
+// Reads a CodeGeneratorRequest on stdin and writes the CodeGeneratorResponse to stdout, as protoc
+// and buf run plugins. An error goes to stderr, as `protoc-gen-trevrpc-js: <error>`, with exit
+// status 1, as `trevrpc` reports it when it runs as protoc-gen-trevrpc-js.
+import packageJson from "../package.json" with { type: "json" };
+import { generate } from "../src/plugin.js";
 
-import { protocGenTrevrpcJs } from "../src/plugin.js";
+const name = "protoc-gen-trevrpc-js";
+const args = process.argv.slice(2);
 
-runNodeJs(protocGenTrevrpcJs);
+if ((args.length === 1 && args[0] === "-v") || args[0] === "--version") {
+  process.stdout.write(`${name} v${packageJson.version}\n`);
+} else if (args.length !== 0) {
+  process.stderr.write(
+    `${name} accepts a google.protobuf.compiler.CodeGeneratorRequest on stdin and writes a CodeGeneratorResponse to stdout\n`,
+  );
+  process.exitCode = 1;
+} else {
+  try {
+    const chunks = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(chunk);
+    }
+    const response = await generate(Buffer.concat(chunks));
+    await new Promise((resolve, reject) => {
+      process.stdout.write(response, (error) => (error ? reject(error) : resolve()));
+    });
+  } catch (error) {
+    process.stderr.write(`${name}: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  }
+}

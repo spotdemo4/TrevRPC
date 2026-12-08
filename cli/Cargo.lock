@@ -937,7 +937,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "trevrpc-go-wasm"
+name = "trevrpc-generators-wasm"
 version = "0.0.0"
 dependencies = [
  "trevrpc-generators",

@@ -16,6 +16,8 @@
   trevrpcProto,
   trevrpc-js-qmux,
   trevrpc-js-zstd,
+  # The JavaScript generator as WebAssembly, which protoc-gen-trevrpc-js runs.
+  jsWasm,
 }:
 let
   jsPackage = builtins.fromJSON (builtins.readFile ./package.json);
@@ -61,7 +63,7 @@ let
   # protoc-gen-trevrpc-js, which this package provides like the Go, Rust and Kotlin packages provide
   # their plugins. It is an npm package of its own, and flake-release publishes one package.json per
   # flake attribute, so the release publishes it from `.#trevrpc-js.protocGen`.
-  protocGen = callPackage ./protoc-gen-trevrpc-js { inherit interopProto trevrpcProto; };
+  protocGen = callPackage ./protoc-gen-trevrpc-js { inherit interopProto trevrpcProto jsWasm; };
   # On Linux the interop CLI runs the Playwright browsers with libeatmydata preloaded, so their
   # throwaway profiles never wait on fsync (#625; see browserEnvironment in
   # interop-browser/driver.js). --set-default lets an empty TREVRPC_BROWSER_PRELOAD turn it off.
@@ -76,7 +78,8 @@ let
   # live outside this directory, as does the root oxlint config that ours extends. The Effect adapter
   # in effect/ and the protovalidate adapter in protovalidate/ are packages of their own, which
   # adapter.nix builds, and so are @trevrpc/qmux in qmux/ and @trevrpc/zstd in zstd/. The source of
-  # protoc-gen-trevrpc-js/ is kept: the build runs it to generate the codecs it tests.
+  # protoc-gen-trevrpc-js/ is kept: the build runs it to generate the codecs it tests, with its
+  # generator module embedded first.
   sourceTree = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -131,9 +134,12 @@ buildNpmPackage (final: {
     packageLock = installedLock;
   };
 
-  # The build, the bundles and the tests import @trevrpc/qmux and @trevrpc/zstd like any dependency.
+  # The build, the bundles and the tests import @trevrpc/qmux and @trevrpc/zstd like any dependency,
+  # and run protoc-gen-trevrpc-js from the source, which needs its generator module.
+  TREVRPC_JS_WASM = "${jsWasm}/trevrpc-js.wasm";
   preBuild = ''
     ${linkWorkspaces "node_modules"}
+    node protoc-gen-trevrpc-js/tools/embed.js
   '';
 
   # Generates the protobuf-es descriptors of the interop and test protos with protoc, and bundles

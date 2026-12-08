@@ -3,8 +3,8 @@
 // It runs the Go generator of the trevrpc code generator (cli/generators/src/go),
 // which it embeds as WebAssembly (trevrpc-go.wasm), so that a Go module that pins
 // this plugin in its go.mod generates what `trevrpc generate --go` does, from the
-// same code. `nix run .#sync-go-wasm` builds the module again from that code, and
-// the trevrpc-cli-go-wasm check fails until it has.
+// same code. `nix run .#sync-wasm` builds the module again from that code, and
+// the trevrpc-cli-wasm check fails until it has.
 package main
 
 import (
