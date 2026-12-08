@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+// No package: names are not prefixed, and the method paths are "/Root/Call".
+service Root {
+  rpc Call(Msg) returns (Msg);
+}
+
+message Msg {
+  message Nested {}
+}

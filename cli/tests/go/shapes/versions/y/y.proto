@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package versions.y;
+
+option go_package = "example.com/y/v1";
+
+message Y {}

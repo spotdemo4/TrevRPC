@@ -785,6 +785,12 @@ fn each_language_generates_the_files_its_runtime_needs() {
         .env("PATH", path)
         .env("TREVRPC_TEST_REQUESTS", &requests)
         .arg("generate")
+        // The stub stands in for the built-in Go generator, to record its request.
+        .arg("--plugin-path")
+        .arg(format!(
+            "trevrpc-go={}",
+            temp.path().join("bin/protoc-gen-trevrpc-go").display()
+        ))
         .args(["--js-opt", "target=ts,codecs"]);
     for language in ["go", "js", "python", "swift", "erlang", "gleam", "elixir"] {
         command.arg(format!("--{language}")).arg(out.join(language));
@@ -974,7 +980,7 @@ fn fake_go(bin: &Path) {
 }
 
 /// A generator that the `go.mod` of the output's module pins as a tool runs with `go tool` in
-/// that module, before one on `PATH`.
+/// that module, before one on `PATH`. One built in runs before one on `PATH` it doesn't pin.
 #[cfg(unix)]
 #[test]
 fn generators_pinned_in_go_mod_run_with_go_tool() {
@@ -983,7 +989,13 @@ fn generators_pinned_in_go_mod_run_with_go_tool() {
     let backend = repo.join("backend");
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir_all(&backend).unwrap();
-    copy_interop_protos(&repo.join("proto"));
+    fs::create_dir_all(repo.join("proto")).unwrap();
+    fs::write(
+        repo.join("proto/greeter.proto"),
+        "syntax = \"proto3\";\npackage greeter;\noption go_package = \"example.com/backend/gen\";\n\
+         service Greeter { rpc Greet(Hello) returns (Hello); }\nmessage Hello {}\n",
+    )
+    .unwrap();
     fs::write(
         backend.join("go.mod"),
         "module example.com/backend\n\ngo 1.24\n\ntool example.com/backend/cmd/protoc-gen-go\n",
@@ -1006,7 +1018,40 @@ fn generators_pinned_in_go_mod_run_with_go_tool() {
         )
     );
     assert!(!requests.join("protoc-gen-go").exists());
-    assert!(requests.join("protoc-gen-trevrpc-go").exists());
+    assert!(!requests.join("protoc-gen-trevrpc-go").exists());
+    assert!(backend.join("gen/greeter.trevrpc.go").is_file());
+}
+
+/// A `go.mod` that pins `protoc-gen-trevrpc-go` keeps that version: it runs with `go tool` in
+/// place of the built-in generator.
+#[cfg(unix)]
+#[test]
+fn a_go_mod_that_pins_the_go_service_generator_replaces_the_built_in_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    copy_interop_protos(&repo.join("proto"));
+    fs::write(
+        repo.join("go.mod"),
+        "module example.com/repo\n\ngo 1.24\n\ntool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go\n",
+    )
+    .unwrap();
+    let requests = temp.path().join("requests");
+    let path = stub_plugins(temp.path(), &requests, &["go"]);
+    fake_go(&temp.path().join("bin"));
+    run(trevrpc()
+        .current_dir(&repo)
+        .env("PATH", path)
+        .env("TREVRPC_TEST_REQUESTS", &requests)
+        .args(["generate", "--go", "gen", "proto"]));
+    assert_eq!(
+        fs::read_to_string(requests.join("go")).unwrap().trim(),
+        format!(
+            "{} tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go",
+            fs::canonicalize(&repo).unwrap().display()
+        )
+    );
+    assert!(!repo.join("gen/interop.trevrpc.go").exists());
 }
 
 /// A buf Schema Registry answering the Connect calls `trevrpc dep update` and `generate` make, one

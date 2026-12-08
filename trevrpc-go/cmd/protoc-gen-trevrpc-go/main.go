@@ -1,3 +1,8 @@
+// Command protoc-gen-trevrpc-go generates the services of Go code.
+//
+// The trevrpc CLI carries a port of it (cli/src/generators/go), which the
+// trevrpc-cli-test check compares with it byte for byte: a change here needs the
+// same change there.
 package main
 
 import (
@@ -91,9 +96,12 @@ func generate(request *plugin.CodeGeneratorRequest) *plugin.CodeGeneratorRespons
 	if err != nil {
 		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
 	}
-	// The generated code only names message types, so proto3 optional fields
-	// need nothing from it.
-	generator.SupportedFeatures = uint64(plugin.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL)
+	// The generated code only names message types and reads the trevrpc.method
+	// option, so proto3 optional fields and editions features need nothing from
+	// it. It takes the editions protoc-gen-go generates the messages of.
+	generator.SupportedFeatures = uint64(plugin.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL | plugin.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
+	generator.SupportedEditionsMinimum = descriptorpb.Edition_EDITION_PROTO2
+	generator.SupportedEditionsMaximum = descriptorpb.Edition_EDITION_2024
 	if err := options.validate(); err != nil {
 		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
 	}

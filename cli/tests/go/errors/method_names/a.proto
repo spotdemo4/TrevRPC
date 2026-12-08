@@ -1,0 +1,9 @@
+syntax = "proto3";
+package a;
+
+option go_package = "example.com/a";
+service A {
+  rpc GetThing(M) returns (M);
+  rpc Get_thing(M) returns (M);
+}
+message M {}

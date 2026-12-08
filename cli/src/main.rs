@@ -10,6 +10,7 @@ mod config;
 mod deps;
 mod digest;
 mod embedded;
+mod generators;
 mod git;
 mod gotool;
 mod languages;

@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+import "google/protobuf/empty.proto";
+import "greeter/v1/types.proto";
+import "shared/a/shared.proto";
+import "shared/b/shared.proto";
+import "shared/str/str.proto";
+import "versions/x/x.proto";
+import "versions/y/y.proto";
+
+option go_package = "example.com/app/gen/greeter/v1;greeterv1";
+
+// Every shape of method, message types from this package, nested ones, and those of other
+// packages whose import paths end alike or in a name Go predeclares.
+service Greeter {
+  rpc SayHello(HelloRequest) returns (HelloReply);
+  rpc say_hello_again(HelloRequest.Inner) returns (google.protobuf.Empty);
+  rpc ServerStream(shared.a.Thing) returns (stream shared.b.Thing);
+  rpc ClientStream(stream shared.b.Thing) returns (shared.a.Thing);
+  rpc Bidi(stream Outer.Middle.Inner) returns (stream HelloReply);
+  rpc _private(HelloRequest) returns (HelloReply);
+  rpc get2_things(shared.str.Text) returns (versions.y.Y);
+  rpc Versions(versions.x.X) returns (versions.y.Y);
+}
+
+service empty_service {}
+
+service Second {
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+}

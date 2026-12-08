@@ -84,16 +84,44 @@ func TestGenerateAllRPCShapes(t *testing.T) {
 	}
 }
 
-// TestGeneratorSupportsProto3Optional checks the response declares proto3
-// optional support, without which protoc refuses files with optional fields.
-func TestGeneratorSupportsProto3Optional(t *testing.T) {
+// TestGeneratorDeclaresProto3OptionalAndEditions checks the response declares
+// proto3 optional and editions support, up to the edition protoc-gen-go takes,
+// without which protoc refuses files with optional fields and editions files.
+func TestGeneratorDeclaresProto3OptionalAndEditions(t *testing.T) {
 	response := generate(greeterRequest(""))
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
-	want := uint64(plugin.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL)
-	if response.GetSupportedFeatures()&want == 0 {
-		t.Fatalf("supported features %#x lack FEATURE_PROTO3_OPTIONAL", response.GetSupportedFeatures())
+	want := uint64(plugin.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL | plugin.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
+	if response.GetSupportedFeatures() != want {
+		t.Fatalf("supported features %#x, want %#x", response.GetSupportedFeatures(), want)
+	}
+	if minimum, maximum := response.GetMinimumEdition(), response.GetMaximumEdition(); minimum != int32(descriptor.Edition_EDITION_PROTO2) || maximum != int32(descriptor.Edition_EDITION_2024) {
+		t.Fatalf("editions %d to %d, want PROTO2 to 2024", minimum, maximum)
+	}
+}
+
+// TestGeneratorReadsEditionsFiles checks an editions file, whose message fields
+// may be delimited, generates as a proto3 one does.
+func TestGeneratorReadsEditionsFiles(t *testing.T) {
+	for _, edition := range []descriptor.Edition{descriptor.Edition_EDITION_2023, descriptor.Edition_EDITION_2024} {
+		request := greeterRequest("")
+		file := request.ProtoFile[0]
+		file.Syntax = new("editions")
+		file.Edition = edition.Enum()
+		file.MessageType[0].Field = []*descriptor.FieldDescriptorProto{{
+			Name: new("reply"), Number: new(int32(1)), Label: descriptor.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+			Type: descriptor.FieldDescriptorProto_TYPE_GROUP.Enum(), TypeName: new(".hello.v1.HelloReply"), JsonName: new("reply"),
+			Options: &descriptor.FieldOptions{Features: &descriptor.FeatureSet{MessageEncoding: descriptor.FeatureSet_DELIMITED.Enum()}},
+		}}
+		response := generate(request)
+		if response.GetError() != "" {
+			t.Fatalf("%v: generator returned error: %s", edition, response.GetError())
+		}
+		files := response.GetFile()
+		if len(files) != 1 || !strings.Contains(files[0].GetContent(), "SayHello(context.Context, *HelloRequest) (*HelloReply, error)") {
+			t.Fatalf("%v: unexpected files %v", edition, files)
+		}
 	}
 }
 

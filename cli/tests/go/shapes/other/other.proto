@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package other;
+
+import "greeter/v1/types.proto";
+
+option go_package = "example.com/app/gen/other";
+
+service Other {
+  rpc Relay(greeter.v1.HelloRequest) returns (greeter.v1.HelloReply);
+}

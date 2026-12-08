@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package dep.v1;
+
+// The import path holds a soft hyphen, which Go quotes as \u00ad.
+option go_package = "example.com/soft­hyphen/v1";
+
+message Dep {}

@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package unicode.v1;
+
+import "dep.proto";
+
+// The path's base, x², takes a superscript digit, which Go's package names refuse.
+option go_package = "example.com/ünï/x²";
+
+service Greeter {
+  rpc Get(dep.v1.Dep) returns (dep.v1.Dep);
+}
