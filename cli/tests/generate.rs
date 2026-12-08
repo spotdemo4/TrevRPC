@@ -504,6 +504,74 @@ fn a_missing_plugin_says_how_to_install_it_and_nothing_is_written() {
 }
 
 #[test]
+fn a_missing_trevrpc_plugin_says_how_to_install_it() {
+    const ERLANG: &str = "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds \
+                          it into result/bin, or `rebar3 escriptize` in its directory of \
+                          trevrpc-erlang";
+    let languages: [(&str, &[&str], &str); 8] = [
+        (
+            "go",
+            &[],
+            "install it with `go install \
+             trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`, or pin it in \
+             go.mod with `go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go`",
+        ),
+        (
+            "js",
+            &["--js-opt", "codecs"],
+            "install it with `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`",
+        ),
+        (
+            "kotlin",
+            &[],
+            "run the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from Maven \
+             Central with `java -jar` from a script of that name, or `nix shell \
+             git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`",
+        ),
+        (
+            "py",
+            &[],
+            "install it with `pip install protoc-gen-trevrpc-py` or `uv tool install \
+             protoc-gen-trevrpc-py`",
+        ),
+        (
+            "swift",
+            &[],
+            "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a \
+             package that depends on trevrpc-swift",
+        ),
+        ("erlang", &[], ERLANG),
+        ("elixir", &[], ERLANG),
+        ("gleam", &[], ERLANG),
+    ];
+    for (language, options, install) in languages {
+        let temp = tempfile::tempdir().unwrap();
+        let output = trevrpc()
+            .current_dir(temp.path())
+            .env("PATH", "")
+            .arg("generate")
+            .arg(format!("--{language}"))
+            .arg("out")
+            .args(options)
+            .arg(interop_protos())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{language}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error = format!(
+            "trevrpc: protoc-gen-trevrpc-{language} was not found; {install}, or name it with \
+             --plugin-path trevrpc-{language}=PATH\n"
+        );
+        assert!(stderr.contains(&error), "{language}: {stderr}");
+        assert!(
+            stderr.ends_with("nothing was written\n"),
+            "{language}: {stderr}"
+        );
+        assert!(!temp.path().join("out").exists(), "{language}");
+    }
+}
+
+#[test]
 fn generator_errors_name_the_generator() {
     let temp = tempfile::tempdir().unwrap();
     let output = trevrpc()
