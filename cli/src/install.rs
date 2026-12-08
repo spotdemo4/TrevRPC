@@ -76,6 +76,8 @@ pub struct Installer {
     /// The directory it runs in, whose project it installs into, or `None` for one that installs
     /// for the user.
     dir: Option<PathBuf>,
+    /// What its error adds when it fails.
+    advice: Option<String>,
 }
 
 impl fmt::Display for Installer {
@@ -127,18 +129,26 @@ impl Installer {
                     Some(module) => {
                         // At the version of the module the module already requires, such as the
                         // runtime the generated code is for, rather than an upgrade of it.
-                        let version = gotool::required(&module, command)
-                            .unwrap_or_else(|| "latest".to_owned());
+                        let required = gotool::required(&module, command);
+                        let version = required.as_deref().unwrap_or("latest");
                         Self {
                             program: go,
                             args: strings(&["get", "-tool", &format!("{command}@{version}")]),
                             dir: Some(module),
+                            advice: required.map(|version| {
+                                format!(
+                                    "{version} is the version go.mod requires of its module: if \
+                                     that version doesn't provide it, upgrade the module, or run \
+                                     `go get -tool {command}@latest` there"
+                                )
+                            }),
                         }
                     }
                     None => Self {
                         program: go,
                         args: strings(&["install", &format!("{command}@latest")]),
                         dir: None,
+                        advice: None,
                     },
                 }
             }
@@ -159,12 +169,14 @@ impl Installer {
                         program: find(manager)?,
                         args,
                         dir: Some(dir),
+                        advice: None,
                     }
                 }
                 None => Self {
                     program: find("npm")?,
                     args: strings(&["install", "--global", package]),
                     dir: None,
+                    advice: None,
                 },
             },
             Package::Python(package) => {
@@ -173,16 +185,19 @@ impl Installer {
                         program: uv,
                         args: strings(&["add", "--dev", package]),
                         dir: Some(dir),
+                        advice: None,
                     },
                     (_, Some(uv), _) => Self {
                         program: uv,
                         args: strings(&["tool", "install", package]),
                         dir: None,
+                        advice: None,
                     },
                     (_, None, Some(pipx)) => Self {
                         program: pipx,
                         args: strings(&["install", package]),
                         dir: None,
+                        advice: None,
                     },
                     (_, None, None) => {
                         return Err(
@@ -210,7 +225,12 @@ impl Installer {
         if status.success() {
             Ok(())
         } else {
-            Err(format!("{self} failed ({status})"))
+            let advice = self
+                .advice
+                .as_ref()
+                .map(|advice| format!("; {advice}"))
+                .unwrap_or_default();
+            Err(format!("{self} failed ({status}){advice}"))
         }
     }
 }
@@ -340,6 +360,7 @@ mod tests {
             program: PathBuf::from(format!("/bin/{program}")),
             args: strings(args),
             dir,
+            advice: None,
         }
     }
 
@@ -367,11 +388,19 @@ mod tests {
         );
         assert_eq!(
             project.install(GO, "backend/gen", "", &["go"]),
-            Ok(install(
-                "go",
-                &["get", "-tool", "example.com/cmd/protoc-gen-x@v1.2.3"],
-                Some(project.root.join("backend"))
-            ))
+            Ok(Installer {
+                advice: Some(
+                    "v1.2.3 is the version go.mod requires of its module: if that version \
+                     doesn't provide it, upgrade the module, or run `go get -tool \
+                     example.com/cmd/protoc-gen-x@latest` there"
+                        .to_owned()
+                ),
+                ..install(
+                    "go",
+                    &["get", "-tool", "example.com/cmd/protoc-gen-x@v1.2.3"],
+                    Some(project.root.join("backend"))
+                )
+            })
         );
         // Or else in the current directory's.
         assert_eq!(

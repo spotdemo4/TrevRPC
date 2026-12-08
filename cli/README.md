@@ -142,6 +142,8 @@ A generator that isn't found and that its language's package manager installs, t
 - a JavaScript generator as a dev dependency of the nearest `package.json` in the current directory or above it, up to the root of its Git repository, with the package manager its lockfile names (npm, pnpm, yarn or bun), into `node_modules/.bin`; outside a project, with `npm install --global`;
 - a Python generator with `uv add --dev` into the uv project of the current directory (the nearest `uv.lock`, found as `package.json` is), into `.venv/bin`; outside one, with `uv tool install`, or `pipx install` without uv.
 
+Only the Go generators are installed at the version the project already uses: the JavaScript and Python ones are installed at their latest release, which may be newer than the runtime the project depends on, such as an older `@trevrpc/trevrpc` or `trevrpc-py`. Match them by hand, or upgrade the runtime.
+
 On a terminal, `trevrpc generate` asks before it installs each one, naming the command and the directory it runs in; `--install` installs them without asking, for scripts and CI. Without a terminal or `--install`, nothing is installed, and the error says how to install the generator. Swift's, Kotlin's and the Erlang family's generators, which no package manager installs, are never installed: their errors say how to build or fetch them.
 
 ## As a protoc plugin

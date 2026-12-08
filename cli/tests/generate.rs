@@ -596,7 +596,13 @@ impl Installs {
         let repo = temp.path().join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
         copy_interop_protos(&repo.join("proto"));
-        fs::write(repo.join("go.mod"), "module example.com/app\n\ngo 1.24\n").unwrap();
+        // The Go runtime, required, pins protoc-gen-trevrpc-go to its version; protobuf, not
+        // required, leaves protoc-gen-go at the latest.
+        fs::write(
+            repo.join("go.mod"),
+            "module example.com/app\n\ngo 1.24\n\nrequire trev.zip/llc/trevrpc/trevrpc-go v1.14.1\n",
+        )
+        .unwrap();
         fs::write(repo.join("package.json"), "{}").unwrap();
         fs::write(repo.join("pyproject.toml"), "").unwrap();
         fs::write(repo.join("uv.lock"), "").unwrap();
@@ -620,14 +626,14 @@ impl Installs {
         fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
         let log = temp.path().join("installs");
         let (generator, log) = (generator.display(), log.display());
-        // Each records how it was run, then installs: `go get -tool PACKAGE@latest` pins it, and
+        // Each records how it was run, then installs: `go get -tool PACKAGE@VERSION` pins it, and
         // `go tool PACKAGE` runs it.
         let tools = [
             (
                 "go",
                 format!(
                     "#!/bin/sh\ncase $1 in\n\
-                     get) echo \"$PWD go $*\" >> \"{log}\"; echo \"tool ${{3%@latest}}\" >> go.mod ;;\n\
+                     get) echo \"$PWD go $*\" >> \"{log}\"; echo \"tool ${{3%@*}}\" >> go.mod ;;\n\
                      tool) exec \"{generator}\" ;;\nesac\n"
                 ),
             ),
@@ -694,7 +700,7 @@ fn install_installs_the_missing_generators_into_the_project() {
         installs.log(),
         format!(
             "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
-             {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest\n\
+             {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1\n\
              {repo} npm install --save-dev @bufbuild/protoc-gen-es\n\
              {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js\n\
              {repo} uv add --dev protoc-gen-py\n\
@@ -773,7 +779,7 @@ fn on_a_terminal_each_install_is_asked_first() {
         installs.log(),
         format!(
             "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
-             {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest\n\
+             {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1\n\
              {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js\n\
              {repo} uv add --dev protoc-gen-py\n"
         )
@@ -828,6 +834,33 @@ fn a_failed_install_stops_the_run() {
         "{stderr}"
     );
     assert!(!installs.repo.join("gen").exists());
+}
+
+/// A Go generator installed at the version go.mod requires of its module that fails names the
+/// version, which may not provide it.
+#[cfg(unix)]
+#[test]
+fn a_failed_install_at_the_required_version_names_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let installs = Installs::new();
+    let go = installs.bin.join("go");
+    fs::write(&go, "#!/bin/sh\ncase $3 in\n*@latest) ;;\n*) exit 1 ;;\nesac\necho \"tool ${3%@*}\" >> go.mod\n").unwrap();
+    fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = installs.generate(&["--install"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-go: `go get -tool \
+             trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1` in {} failed \
+             (exit status: 1); v1.14.1 is the version go.mod requires of its module: if that \
+             version doesn't provide it, upgrade the module, or run `go get -tool \
+             trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest` there\n",
+            installs.repo.display()
+        )),
+        "{stderr}"
+    );
 }
 
 #[cfg(unix)]
