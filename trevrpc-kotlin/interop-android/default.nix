@@ -4,8 +4,6 @@
   interopHarness,
   interopProto,
   jdk25,
-  # The generator module protoc-gen-trevrpc-kotlin compiles and runs (see ../default.nix).
-  kotlinWasm,
   lib,
   licenseFile,
   openssl,
@@ -43,8 +41,6 @@ stdenvNoCC.mkDerivation (final: {
     protobuf
     python3
   ];
-
-  env.TREVRPC_KOTLIN_WASM = "${kotlinWasm}/trevrpc-kotlin.wasm";
 
   # Shares the dependency state with the parent package: the update script resolves every module.
   mitmCache = gradle_9.fetchDeps {

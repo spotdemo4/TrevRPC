@@ -21,8 +21,6 @@ The Go runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework lik
 
 The `trevrpc-go` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-go`.
 
-The plugin runs the [`trevrpc` code generator](../cli)'s Go generator, which it carries as WebAssembly. It keeps the compiled module in `trevrpc/wazero` in the user's cache directory (`os.UserCacheDir`), one entry per plugin and wazero version, which only makes later runs faster: the directory is safe to delete, and where it can't be written, such as in a read-only or sandboxed environment, the plugin compiles the module on every run instead.
-
 ## Example
 
 Generate code for a service with `protoc-gen-go` and `protoc-gen-trevrpc-go`:

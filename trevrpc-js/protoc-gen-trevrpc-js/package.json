@@ -29,12 +29,14 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node tools/embed.js",
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
-    "lint": "oxlint --deny-warnings bin src test tools",
-    "test": "npm run build && node --test test/*.test.js",
-    "check": "npm run format:check && npm run lint && npm test"
+    "lint": "oxlint --deny-warnings bin src",
+    "check": "npm run format:check && npm run lint"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^2.17.0",
+    "@bufbuild/protoplugin": "^2.17.0"
   },
   "peerDependencies": {
     "@trevrpc/trevrpc-js": "^1.14.1"

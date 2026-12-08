@@ -92,8 +92,8 @@ pub const TREVRPC_GLEAM: Builtin = Builtin {
     },
     half: true,
 };
-/// The services of Go code, which `protoc-gen-trevrpc-go` runs as WebAssembly, with the editions
-/// it and protoc-gen-go declare.
+/// The services of Go code, ported from `protoc-gen-trevrpc-go`, with the editions it and
+/// protoc-gen-go declare.
 pub const TREVRPC_GO: Builtin = Builtin {
     name: "trevrpc-go",
     generate: go::generate,

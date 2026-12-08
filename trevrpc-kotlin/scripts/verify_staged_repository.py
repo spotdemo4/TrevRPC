@@ -41,11 +41,8 @@ GENERATOR_LEGAL_ENTRIES = {
     "META-INF/third-party/jetbrains-annotations/LICENSE.txt",
     "META-INF/third-party/kotlin-stdlib/LICENSE.txt",
     "META-INF/third-party/kotlin-stdlib/NOTICE.txt",
-    "META-INF/third-party/chicory/LICENSE.txt",
+    "META-INF/third-party/protobuf-java/LICENSE.txt",
 }
-# The generator's module, compiled from WebAssembly by Chicory's build-time compiler, which writes
-# class files for an older JVM than the generator targets.
-GENERATOR_MODULE_CLASSES = "zip/trev/trevrpc/generator/GeneratorModuleMachine"
 
 
 def require(condition: bool, message: str) -> None:
@@ -69,7 +66,6 @@ def verify_archive(
     expected_major: int | None = None,
     maximum_major: int | None = None,
     required_suffixes: tuple[str, ...] = (),
-    older_classes: str | None = None,
 ) -> None:
     require(path.is_file(), f"missing archive {path}")
     require(path.stat().st_size > 0, f"empty archive {path}")
@@ -94,13 +90,6 @@ def verify_archive(
             require(bool(classes), f"no class files in {path}")
             for name in classes:
                 major = read_class_major(archive, path, name)
-                if older_classes is not None and name.startswith(older_classes):
-                    if expected_major is not None:
-                        require(
-                            major <= expected_major,
-                            f"{path}!{name} has class major {major}, maximum {expected_major}",
-                        )
-                    continue
                 if expected_major is not None:
                     require(
                         major == expected_major,
@@ -159,7 +148,6 @@ def verify_pom(
     runtime_version: str,
     minimum_kotlin_version: str,
     protobuf_version: str,
-    chicory_version: str,
 ) -> None:
     require(path.is_file(), f"missing POM {path}")
     verify_checksums(path)
@@ -259,14 +247,9 @@ def verify_pom(
             f"protovalidate POM must say it needs protobuf-java: {description!r}",
         )
     else:
-        for artifact in ("runtime", "wasm"):
-            require(
-                ("com.dylibso.chicory", artifact, chicory_version, "runtime", None) in rows,
-                f"the generator's Chicory {artifact} must be runtime scope",
-            )
         require(
-            not any(row[0] == "com.google.protobuf" for row in rows),
-            "the generator runs its WebAssembly module and needs no protobuf runtime",
+            any(row[1] == "protobuf-java" and row[3] == "runtime" for row in rows),
+            "generator protobuf must be runtime scope",
         )
 
 
@@ -343,9 +326,9 @@ def verify_generator_legal_metadata(
         f"wrong Kotlin notice in {path}",
     )
     require(
-        "Apache License"
-        in archive.read("META-INF/third-party/chicory/LICENSE.txt").decode("utf-8"),
-        f"wrong Chicory license in {path}",
+        "Copyright 2008 Google Inc."
+        in archive.read("META-INF/third-party/protobuf-java/LICENSE.txt").decode("utf-8"),
+        f"wrong protobuf license in {path}",
     )
 
 
@@ -356,7 +339,6 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         "version",
         "protovalidate-version",
         "protobuf-version",
-        "chicory-version",
         "kotlin-version",
         "minimum-kotlin-version",
         "gradle-version",
@@ -371,13 +353,11 @@ def main() -> None:
     runtime_version: str = arguments.version
     protovalidate_version: str = arguments.protovalidate_version
     protobuf_version: str = arguments.protobuf_version
-    chicory_version: str = arguments.chicory_version
     kotlin_version: str = arguments.kotlin_version
     minimum_kotlin_version: str = arguments.minimum_kotlin_version
     gradle_version: str = arguments.gradle_version
     expected_generator_coordinates = [
-        f"com.dylibso.chicory:runtime:{chicory_version}",
-        f"com.dylibso.chicory:wasm:{chicory_version}",
+        f"com.google.protobuf:protobuf-java:{protobuf_version}",
         "org.jetbrains:annotations:13.0",
         f"org.jetbrains.kotlin:kotlin-stdlib:{kotlin_version}",
     ]
@@ -398,13 +378,7 @@ def main() -> None:
         pom = pathlib.Path(f"{base}.pom")
         module_metadata = pathlib.Path(f"{base}.module")
 
-        verify_archive(
-            main_jar,
-            class_major,
-            older_classes=GENERATOR_MODULE_CLASSES
-            if module == "protoc-gen-trevrpc-kotlin"
-            else None,
-        )
+        verify_archive(main_jar, class_major)
         if module == "core":
             verify_shrinker_rules(main_jar)
         if module == "transport-cronet":
@@ -424,15 +398,7 @@ def main() -> None:
                 f"/src/tag/trevrpc-kotlin/v{version}/trevrpc-kotlin/README.md" in page,
                 f"{javadoc_jar} does not point to the README of {version}",
             )
-        verify_pom(
-            pom,
-            module,
-            version,
-            runtime_version,
-            minimum_kotlin_version,
-            protobuf_version,
-            chicory_version,
-        )
+        verify_pom(pom, module, version, runtime_version, minimum_kotlin_version, protobuf_version)
         verify_module_metadata(module_metadata, module, gradle_version)
 
         version_directory = main_jar.parent

@@ -59,7 +59,7 @@ The [JavaScript guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide) cover
 ```sh
 npm ci
 npm run check      # format check, lint, typecheck, tests
-npm run build      # embed the libzstd module in zstd/ and the codec generator's module in protoc-gen-trevrpc-js/ (from TREVRPC_ZSTD_WASM and TREVRPC_JS_WASM, which the development shell sets), generate the interop and test descriptors, and bundle the interop and benchmark pages into build/interop/
+npm run build      # embed the libzstd module in zstd/ (from TREVRPC_ZSTD_WASM, which the development shell sets), generate the interop and test descriptors, and bundle the interop and benchmark pages into build/interop/
 npm test           # the tests alone, which read what npm run build generates
 npm run interop -- --browser chromium --url ... --cert-hash ...
 ```

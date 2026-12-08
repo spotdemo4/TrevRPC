@@ -41,11 +41,6 @@ cachePackages = [
   'github.com/quic-go/quic-go/qlogwriter/jsontext',
   'github.com/quic-go/quic-go/quicvarint',
   'github.com/quic-go/webtransport-go',
-  'github.com/tetratelabs/wazero',
-  'github.com/tetratelabs/wazero/api',
-  'github.com/tetratelabs/wazero/experimental',
-  'github.com/tetratelabs/wazero/experimental/sys',
-  'github.com/tetratelabs/wazero/sys',
   'go.yaml.in/yaml/v3',
   'golang.org/x/crypto/chacha20',
   'golang.org/x/crypto/chacha20poly1305',
@@ -148,10 +143,6 @@ cachePackages = [
   [mod.'github.com/quic-go/webtransport-go']
     version = 'v0.14.0'
     hash = 'sha256-+GVaN2gTjbnevilxXtUt3P9hSAndoYXBEaV4mHbyz4o='
-
-  [mod.'github.com/tetratelabs/wazero']
-    version = 'v1.12.0'
-    hash = 'sha256-KXFBskHF9Esld7gn77BOyQpeeIDa/0OXuJFwrpNDRFc='
 
   [mod.'go.yaml.in/yaml/v3']
     version = 'v3.0.5'

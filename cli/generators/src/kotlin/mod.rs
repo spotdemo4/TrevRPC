@@ -1,9 +1,7 @@
-//! The clients of Kotlin code. Ported from `protoc-gen-trevrpc-kotlin`'s Kotlin implementation on
-//! protobuf-java: its options, errors, file names and content are that implementation's, byte for
-//! byte, which `tests/kotlin/expected` in the code generator holds. The plugin
-//! (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin`) now runs this generator as WebAssembly (see
-//! `wasm/`), compiled to JVM classes with Chicory, and the `trevrpc-cli-test` check compares the
-//! two.
+//! The clients of Kotlin code, ported from `protoc-gen-trevrpc-kotlin`
+//! (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin`, Kotlin on protobuf-java), whose options, errors,
+//! file names and content it keeps byte for byte: `tests/kotlin/expected` in the code generator
+//! holds that plugin's output, and a check compares the two on every case.
 
 mod declarations;
 mod names;

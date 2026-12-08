@@ -20,23 +20,16 @@ let
         go run main.go > $out
       '';
 
-  # The WebAssembly modules committed beside their plugins (see default.nix), and the x86_64-linux
-  # build of a language's module, which they must be.
-  inherit (package) committedWasm;
-  builtWasm =
-    language: "${self.packages.x86_64-linux.trevrpc-cli.wasm.${language}}/trevrpc-${language}.wasm";
-
   # The plugins the built-in generators were ported from: the test that compares each with its
   # generator, the variable that names the plugin to it, and the plugin.
   plugins = [
-    # protoc-gen-trevrpc-go, which now runs the Go service generator as WebAssembly.
+    # protoc-gen-trevrpc-go, the Go plugin the Go service generator was ported from.
     {
       test = "go_generator";
       variable = "TREVRPC_GO_PLUGIN";
       executable = lib.getExe packages.trevrpc-go;
     }
-    # protoc-gen-trevrpc-kotlin, which now runs the Kotlin client generator as WebAssembly, compiled
-    # to JVM classes with Chicory.
+    # protoc-gen-trevrpc-kotlin, the Kotlin plugin the Kotlin client generator was ported from.
     {
       test = "kotlin_generator";
       variable = "TREVRPC_KOTLIN_PLUGIN";
@@ -69,7 +62,7 @@ let
       variable = "TREVRPC_GLEAM_PLUGIN";
       executable = lib.getExe packages.trevrpc-erlang.protocGenGleam;
     }
-    # protoc-gen-trevrpc-js, which now runs the JavaScript codec generator as WebAssembly.
+    # protoc-gen-trevrpc-js, the Node plugin the JavaScript codec generator was ported from.
     {
       test = "js_generator";
       variable = "TREVRPC_JS_PLUGIN";
@@ -101,20 +94,6 @@ in
         ${plugin.variable}=${plugin.executable} \
           cargo test --offline -p trevrpc-cli --test ${plugin.test} -- --ignored
       '') plugins;
-  };
-
-  # That each WebAssembly module committed beside its plugin is the one its generator builds into,
-  # on x86_64-linux on every system (see generators/wasm/default.nix): `nix run .#sync-wasm` writes
-  # them.
-  wasm = {
-    root = ../.;
-    files = map (module: ../. + "/${module.file}") committedWasm;
-    script = lib.concatMapStrings (module: ''
-      if ! cmp ${builtWasm module.language} ${module.file}; then
-        echo "${module.file} is out of date: run nix run .#sync-wasm" >&2
-        exit 1
-      fi
-    '') committedWasm;
   };
 
   lint = {

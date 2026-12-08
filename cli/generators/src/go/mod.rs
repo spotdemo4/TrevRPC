@@ -1,7 +1,7 @@
-//! The services of Go code. `protoc-gen-trevrpc-go` (`trevrpc-go/cmd/protoc-gen-trevrpc-go`) runs
-//! this generator as WebAssembly. It was ported from that plugin's Go implementation, whose
-//! options, errors, file names and content it keeps byte for byte: `tests/go/expected` in the
-//! code generator holds that implementation's output.
+//! The services of Go code, ported from `protoc-gen-trevrpc-go`
+//! (`trevrpc-go/cmd/protoc-gen-trevrpc-go`), whose options, errors, file names and content it keeps
+//! byte for byte: `tests/go/expected` in the code generator holds that plugin's output, and a check
+//! compares the two on every case.
 
 mod names;
 mod protogen;
