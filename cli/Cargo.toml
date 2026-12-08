@@ -37,8 +37,12 @@ prost-types = "0.14.4"
 protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../trevrpc-rust/crates/protoc-gen-trevrpc-rust" }
 # The protobuf compiler, in place of protoc.
 protox = "0.10.0"
-# The output directory of protoc's built-in generators, such as the Java one Kotlin needs.
+# trevrpc.toml.
+serde = { version = "1.0.228", features = ["derive"] }
+# The output directory of protoc's built-in generators, such as the Java one Kotlin needs, and the
+# files written before they replace the generated ones.
 tempfile = "3.27"
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
 
 # The trevrpc-rust workspace's lints (trevrpc-rust/Cargo.toml), which a crate outside it can't
 # inherit.

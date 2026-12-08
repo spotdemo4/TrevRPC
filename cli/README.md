@@ -10,6 +10,34 @@ trevrpc generate -I vendor --python gen proto/greeter.proto
 
 Each input is a `.proto` file or a directory. Every `.proto` file under a directory is generated, and the directory is an import root, as a buf module is. `-I DIR` adds an import root whose files are imported but not generated. Without a directory or `-I`, the current directory is the import root, as it is for protoc.
 
+## trevrpc.toml
+
+A project can keep its settings in a `trevrpc.toml`, so that `trevrpc generate` alone regenerates everything. It holds what the command line does, and relative paths in it are relative to it:
+
+```toml
+inputs = ["proto"]
+includes = ["vendor"]
+descriptor_set_out = "gen/schema.binpb" # optional
+
+[go]
+out = "gen/go"
+opt = ["module=example.com/app/gen"]
+
+[rust]
+out = "src/gen"
+
+[[plugin]] # --plugin NAME=DIR
+name = "connect-go"
+out = "gen/go"
+opt = ["simple"]
+
+[generators.trevrpc-go] # --plugin-opt and --plugin-path for one generator
+opt = ["service_prefix=Api"]
+path = "bin/protoc-gen-trevrpc-go"
+```
+
+`trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
+
 ## Install
 
 From a checkout, or with Nix:
@@ -53,7 +81,7 @@ Without `paths` or `module`, both Go generators get `paths=source_relative`, pro
 
 ### Other generators
 
-`--plugin NAME=DIR` also runs `protoc-gen-NAME` on the given files into `DIR`, or protoc's built-in generator `NAME` (such as `cpp` or `python`) when there is no such executable. protoc's built-in generators, which Kotlin's messages also come from, need protoc on `PATH`; they read the compiled descriptors, not the `.proto` files.
+`--plugin NAME=DIR` also runs `protoc-gen-NAME` on the given files into `DIR` (repeat it for each generator: its value is one `NAME=DIR`, commas and all), or protoc's built-in generator `NAME` (such as `cpp` or `python`) when there is no such executable. protoc's built-in generators, which Kotlin's messages also come from, need protoc on `PATH`; they read the compiled descriptors, not the `.proto` files.
 
 ### Finding generators
 
@@ -71,12 +99,14 @@ Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the bi
 
 ## Compared with protoc
 
-protox compiles files as protoc does: the tests compare the descriptors of the interop protos with protoc's, extension options included, and the Rust services with those of protoc running the same generator. The Go, JavaScript and Python code of the interop protos was compared by hand with protoc's runs of the same generators. The differences:
+protox compiles files as protoc does: the tests compare the descriptors of the interop protos with protoc's, extension options and the well-known types included, and the Rust services with those of protoc running the same generator. The Go, JavaScript and Python code of the interop protos was compared by hand with protoc's runs of the same generators. The differences:
 
 - Source locations come in a different order. Generators look comments up by path, so the code is the same.
-- The well-known types are the ones prost-reflect carries: an older `descriptor.proto` than recent protoc releases, and without comments. Code that embeds descriptors, such as the Rust services' validator, embeds that version.
+- Imported files lack their source-retention options, such as `descriptor.proto`'s extension declarations, which protoc strips from `--descriptor_set_out` but keeps in what it gives generators. Code generators ignore them, but code that embeds descriptors, such as the Rust services' validator, embeds them without.
 - An option set twice, such as two `(buf.validate.message).cel` rules, is encoded once with both values, as protoc encodes `proto_file`. protoc's `source_file_descriptors` keep the two, which Python's serialized descriptors show.
 - protoc-gen-go's header says `protoc (unknown)`, as it does with buf.
 - Editions are not supported, nor are insertion points or buf's BSR dependencies.
+
+The well-known types are protoc's: protox can't parse current protobuf releases' `descriptor.proto`, so the binary carries the descriptors protoc compiles from them (`proto/wkt.binpb`, which `wkt.nix` builds with the flake's protoc and `nix run .#sync-wkt` updates), comments included.
 
 `--descriptor-set-out FILE` writes the compiled files and every file they import, as protoc's `--descriptor_set_out` with `--include_imports` and `--include_source_info` does.

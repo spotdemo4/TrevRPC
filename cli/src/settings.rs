@@ -1,0 +1,193 @@
+//! What a run generates, from `trevrpc.toml` and the command line, which both fill these
+//! settings, and the generators it runs.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::languages::LANGUAGES;
+use crate::plugin::{self, Invocation, Locator, Runner};
+use crate::scope::Scope;
+
+/// What a run generates.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// Proto files and directories to generate.
+    pub inputs: Vec<PathBuf>,
+    /// Import roots whose files are imported but not generated.
+    pub includes: Vec<PathBuf>,
+    /// Where to write the compiled descriptors.
+    pub descriptor_set_out: Option<PathBuf>,
+    /// The languages to generate, by name.
+    pub languages: BTreeMap<&'static str, Language>,
+    /// Other generators to run.
+    pub plugins: Vec<Plugin>,
+    /// Options for single generators, by generator name, after those of their language.
+    pub generator_options: Vec<(String, String)>,
+    /// The executables of generators, by generator name.
+    pub generator_paths: BTreeMap<String, PathBuf>,
+}
+
+/// A language to generate.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Language {
+    pub out: Option<PathBuf>,
+    pub options: Vec<String>,
+}
+
+/// A generator to run besides those of the languages: `protoc-gen-<name>`, or protoc's built-in
+/// generator `<name>`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plugin {
+    pub name: String,
+    pub out: PathBuf,
+    pub options: Vec<String>,
+}
+
+/// Options as `key[=value]` entries: each value can hold several separated by commas, as protoc's
+/// `--<name>_opt` can.
+pub fn split_options<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    values
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .filter(|option| !option.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+impl Settings {
+    /// The language named `name`, or `alias`, as `--<name>` and `[<name>]` take it.
+    pub fn language_name(name: &str) -> Option<&'static str> {
+        LANGUAGES
+            .iter()
+            .find(|language| language.name == name || language.alias == Some(name))
+            .map(|language| language.name)
+    }
+
+    /// The generators to run: those of each language, in the order of [`LANGUAGES`], then the
+    /// plugins, with the options for single generators after their language's.
+    pub fn invocations(&self, locator: &Locator) -> Result<Vec<Invocation>, String> {
+        let mut invocations = Vec::new();
+        for language in &LANGUAGES {
+            let Some(settings) = self.languages.get(language.name) else {
+                continue;
+            };
+            let Some(out) = &settings.out else {
+                return Err(format!(
+                    "the {} options need an output directory: --{} DIR, or out in [{}]",
+                    language.name, language.name, language.name
+                ));
+            };
+            for (plugin, options) in language.plan(&settings.options)? {
+                // A path for a built-in generator swaps it for that executable.
+                let runner = if locator.overrides(plugin.name) {
+                    Runner::External
+                } else {
+                    plugin.runner
+                };
+                invocations.push(Invocation {
+                    name: plugin.name.to_owned(),
+                    runner,
+                    scope: plugin.scope,
+                    install: plugin.install,
+                    options,
+                    out: out.clone(),
+                });
+            }
+        }
+        for extra in &self.plugins {
+            let name = extra.name.as_str();
+            let runner = match plugin::builtin(name) {
+                _ if locator.overrides(name) => Runner::External,
+                Some(builtin) => Runner::Builtin(*builtin),
+                None if plugin::is_protoc_generator(name)
+                    && locator.find(name, &format!("protoc-gen-{name}")).is_none() =>
+                {
+                    Runner::Protoc
+                }
+                None => Runner::External,
+            };
+            invocations.push(Invocation {
+                name: name.to_owned(),
+                runner,
+                scope: Scope::Own,
+                install: None,
+                options: extra.options.clone(),
+                out: extra.out.clone(),
+            });
+        }
+        for (name, option) in &self.generator_options {
+            let mut found = false;
+            for invocation in invocations
+                .iter_mut()
+                .filter(|invocation| invocation.name == *name)
+            {
+                invocation.options.push(option.clone());
+                found = true;
+            }
+            if !found {
+                return Err(format!(
+                    "options are given for the generator {name}, which this run does not run"
+                ));
+            }
+        }
+        Ok(invocations)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_split_at_commas() {
+        assert_eq!(
+            split_options(["a=1,b", "", "c"]),
+            ["a=1".to_owned(), "b".to_owned(), "c".to_owned()]
+        );
+    }
+
+    #[test]
+    fn languages_go_by_name_or_alias() {
+        assert_eq!(Settings::language_name("py"), Some("python"));
+        assert_eq!(Settings::language_name("go"), Some("go"));
+        assert_eq!(Settings::language_name("golang"), None);
+    }
+
+    #[test]
+    fn language_options_need_an_output_directory() {
+        let mut settings = Settings::default();
+        settings.languages.insert(
+            "go",
+            Language {
+                out: None,
+                options: vec!["module=x".to_owned()],
+            },
+        );
+        let Err(error) = settings.invocations(&Locator::new(BTreeMap::new())) else {
+            panic!("the settings were accepted");
+        };
+        assert!(error.contains("--go DIR, or out in [go]"), "{error}");
+    }
+
+    #[test]
+    fn generator_options_must_name_a_generator_of_the_run() {
+        let settings = Settings {
+            languages: BTreeMap::from([(
+                "rust",
+                Language {
+                    out: Some(PathBuf::from("gen")),
+                    options: Vec::new(),
+                },
+            )]),
+            generator_options: vec![
+                ("trevrpc-rust".to_owned(), "validate=true".to_owned()),
+                ("trevrpc-go".to_owned(), "x".to_owned()),
+            ],
+            ..Settings::default()
+        };
+        let Err(error) = settings.invocations(&Locator::new(BTreeMap::new())) else {
+            panic!("the settings were accepted");
+        };
+        assert!(error.contains("trevrpc-go"), "{error}");
+    }
+}

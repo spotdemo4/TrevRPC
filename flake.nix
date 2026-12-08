@@ -327,6 +327,15 @@
             '';
           };
 
+          # The well-known types the code generator carries, from the flake's protoc (see
+          # cli/wkt.nix). Renovate runs it after updating nixpkgs.
+          sync-wkt = {
+            packages = [ pkgs.coreutils ];
+            script = ''
+              cp --no-preserve=mode ${pkgs.callPackage ./cli/wkt.nix { }} cli/proto/wkt.binpb
+            '';
+          };
+
           sync-playwright = {
             packages = [ pkgs.nodejs_26 ];
             script = ''

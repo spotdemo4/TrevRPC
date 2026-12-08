@@ -1,6 +1,5 @@
 //! The command line.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,10 +7,11 @@ use std::process::ExitCode;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 use crate::compile::compile;
+use crate::config;
 use crate::languages::LANGUAGES;
 use crate::output::Output;
-use crate::plugin::{self, Invocation, Locator, Runner};
-use crate::scope::Scope;
+use crate::plugin::{self, Locator};
+use crate::settings::{Plugin, Settings, split_options};
 
 const GENERATE_ABOUT: &str = "Generate code from protobuf files";
 
@@ -22,6 +22,11 @@ and the well-known types are built in, so schemas import them without an include
 language generates the files its protobuf runtime needs: the given files and, for runtimes that \
 need them, the files they import.
 
+The settings can also come from a trevrpc.toml in the current directory or a directory above it up \
+to the root of its Git repository, which names the inputs, the languages and their options as the \
+command line does. The command line adds to it, and its inputs, output directories and generator \
+paths replace the file's: a --plugin that names a plugin of the file sends it to its directory.
+
 Generators that are not built in are found by --plugin-path, then in node_modules/.bin and \
 .venv/bin of the current directory or a directory above it up to the root of its Git repository, \
 then on PATH. Every generator runs before anything is written, and the files are written to \
@@ -31,7 +36,8 @@ unchanged are not rewritten.";
 const GENERATE_EXAMPLES: &str = "Examples:
   trevrpc generate --go gen --go-opt module=example.com/app/gen proto
   trevrpc generate --rust src/gen --js web/src/gen --js-opt target=ts proto
-  trevrpc generate -I vendor --python gen proto/greeter.proto";
+  trevrpc generate -I vendor --python gen proto/greeter.proto
+  trevrpc generate                 # with a trevrpc.toml";
 
 fn command() -> Command {
     let mut generate = Command::new("generate")
@@ -42,13 +48,27 @@ fn command() -> Command {
         .arg(
             Arg::new("input")
                 .value_name("INPUT")
-                .required(true)
-                .num_args(1..)
+                .num_args(0..)
                 .value_parser(value_parser!(PathBuf))
                 .help(
                     "Proto files to generate, or directories whose .proto files are all \
-                     generated; a directory is also an import root",
+                     generated; a directory is also an import root. They replace the inputs of \
+                     trevrpc.toml",
                 ),
+        )
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .conflicts_with("no-config")
+                .help("The trevrpc.toml to read, instead of the project's"),
+        )
+        .arg(
+            Arg::new("no-config")
+                .long("no-config")
+                .action(ArgAction::SetTrue)
+                .help("Ignore the project's trevrpc.toml"),
         )
         .arg(
             Arg::new("include")
@@ -70,6 +90,18 @@ fn command() -> Command {
                      --include_source_info does",
                 ),
         );
+    generate = plugin_args(language_args(generate));
+
+    Command::new("trevrpc")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about("TrevRPC's code generator: protobuf to TrevRPC services and messages")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(generate)
+}
+
+/// `--<language>` and `--<language>-opt` for each language.
+fn language_args(mut generate: Command) -> Command {
     for language in &LANGUAGES {
         let mut out = Arg::new(language.name)
             .long(language.name)
@@ -89,7 +121,12 @@ fn command() -> Command {
                 .help(language.opt_help),
         );
     }
-    generate = generate
+    generate
+}
+
+/// `--plugin`, `--plugin-opt` and `--plugin-path`.
+fn plugin_args(generate: Command) -> Command {
+    generate
         .arg(
             Arg::new("plugin")
                 .long("plugin")
@@ -122,14 +159,7 @@ fn command() -> Command {
                     "The executable to run as protoc-gen-NAME, built-in generators included; \
                      protoc=PATH names protoc, which runs its built-in generators",
                 ),
-        );
-
-    Command::new("trevrpc")
-        .version(env!("CARGO_PKG_VERSION"))
-        .about("TrevRPC's code generator: protobuf to TrevRPC services and messages")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-        .subcommand(generate)
+        )
 }
 
 pub fn main(args: Vec<OsString>) -> ExitCode {
@@ -157,36 +187,25 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     }
 }
 
-/// The values of a repeatable option, comma-separated lists split, as protoc splits them.
-fn list(matches: &ArgMatches, id: &str) -> Vec<String> {
-    matches
-        .get_many::<String>(id)
-        .unwrap_or_default()
-        .flat_map(|value| value.split(','))
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 fn generate(matches: &ArgMatches) -> Result<(), String> {
-    let paths = |id: &str| -> Vec<PathBuf> {
-        matches
-            .get_many::<PathBuf>(id)
-            .unwrap_or_default()
-            .cloned()
-            .collect()
-    };
-    let locator = Locator::new(plugin_paths(matches)?);
-    let invocations = invocations(matches, &locator)?;
-    let descriptor_set = matches.get_one::<PathBuf>("descriptor-set-out");
-    if invocations.is_empty() && descriptor_set.is_none() {
+    let settings = settings(matches)?;
+    let locator = Locator::new(settings.generator_paths.clone());
+    let invocations = settings.invocations(&locator)?;
+    if invocations.is_empty() && settings.descriptor_set_out.is_none() {
         return Err(
             "nothing to generate: name a language, such as --go DIR, a --plugin NAME=DIR, or \
-             --descriptor-set-out FILE"
+             --descriptor-set-out FILE, or give them in trevrpc.toml"
                 .to_owned(),
         );
     }
-    let schema = compile(&paths("input"), &paths("include"))?;
+    if settings.inputs.is_empty() {
+        return Err(
+            "no inputs: give the proto files or directories to generate, or inputs in \
+             trevrpc.toml"
+                .to_owned(),
+        );
+    }
+    let schema = compile(&settings.inputs, &settings.includes)?;
 
     // Every generator runs at once: most are processes of their own.
     let results: Vec<_> = std::thread::scope(|scope| {
@@ -210,7 +229,7 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
 
     let mut output = Output::default();
     let mut errors = Vec::new();
-    if let Some(path) = descriptor_set {
+    if let Some(path) = &settings.descriptor_set_out {
         output.add(path, "--descriptor-set-out", schema.encode())?;
     }
     for (invocation, result) in invocations.iter().zip(results) {
@@ -236,97 +255,100 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-/// The executables that `--plugin-path` names, by generator name.
-fn plugin_paths(matches: &ArgMatches) -> Result<BTreeMap<String, PathBuf>, String> {
-    let mut overrides = BTreeMap::new();
-    for value in matches
-        .get_many::<String>("plugin-path")
-        .unwrap_or_default()
-    {
-        let (name, path) = value
-            .split_once('=')
-            .filter(|(name, path)| !name.is_empty() && !path.is_empty())
-            .ok_or_else(|| format!("invalid --plugin-path {value:?}: expected NAME=PATH"))?;
-        overrides.insert(name.to_owned(), PathBuf::from(path));
-    }
-    Ok(overrides)
-}
+/// The settings of the run: those of the command line over those of `trevrpc.toml`.
+fn settings(matches: &ArgMatches) -> Result<Settings, String> {
+    let file = if matches.get_flag("no-config") {
+        None
+    } else if let Some(path) = matches.get_one::<PathBuf>("config") {
+        Some(path.clone())
+    } else {
+        std::env::current_dir()
+            .ok()
+            .and_then(|current| config::find(&current))
+    };
+    let mut settings = match file {
+        Some(path) => config::load(&path)?,
+        None => Settings::default(),
+    };
+    let values = |id: &str| -> Vec<String> {
+        matches
+            .get_many::<String>(id)
+            .unwrap_or_default()
+            .cloned()
+            .collect()
+    };
+    let paths = |id: &str| -> Vec<PathBuf> {
+        matches
+            .get_many::<PathBuf>(id)
+            .unwrap_or_default()
+            .cloned()
+            .collect()
+    };
 
-/// The generators to run: those of each language given, then each `--plugin`, with the options of
-/// `--plugin-opt` after their language's.
-fn invocations(matches: &ArgMatches, locator: &Locator) -> Result<Vec<Invocation>, String> {
-    let mut invocations = Vec::new();
-    for language in &LANGUAGES {
-        let options = list(matches, language.opt_flag);
-        let Some(out) = matches.get_one::<PathBuf>(language.name) else {
-            if !options.is_empty() {
-                return Err(format!(
-                    "--{} needs --{} DIR",
-                    language.opt_flag, language.name
-                ));
-            }
-            continue;
-        };
-        for (plugin, options) in language.plan(&options)? {
-            // --plugin-path swaps a built-in generator for an executable.
-            let runner = if locator.overrides(plugin.name) {
-                Runner::External
-            } else {
-                plugin.runner
-            };
-            invocations.push(Invocation {
-                name: plugin.name.to_owned(),
-                runner,
-                scope: plugin.scope,
-                install: plugin.install,
-                options,
-                out: out.clone(),
-            });
-        }
+    let inputs = paths("input");
+    if !inputs.is_empty() {
+        settings.inputs = inputs;
     }
-    for value in list(matches, "plugin") {
+    settings.includes.extend(paths("include"));
+    if let Some(path) = matches.get_one::<PathBuf>("descriptor-set-out") {
+        settings.descriptor_set_out = Some(path.clone());
+    }
+    for language in &LANGUAGES {
+        let out = matches.get_one::<PathBuf>(language.name);
+        let options = split_options(values(language.opt_flag).iter().map(String::as_str));
+        if out.is_none() && options.is_empty() {
+            continue;
+        }
+        let settings = settings.languages.entry(language.name).or_default();
+        if let Some(out) = out {
+            settings.out = Some(out.clone());
+        }
+        settings.options.extend(options);
+    }
+    // A plugin of the file that the command line names again goes into the command line's
+    // directory instead, as a language does; one it names more often runs more often.
+    let mut replaced = vec![false; settings.plugins.len()];
+    for value in values("plugin") {
         let (name, out) = value
             .split_once('=')
             .filter(|(name, out)| !name.is_empty() && !out.is_empty())
             .ok_or_else(|| format!("invalid --plugin {value:?}: expected NAME=DIR"))?;
-        let runner = match plugin::builtin(name) {
-            _ if locator.overrides(name) => Runner::External,
-            Some(builtin) => Runner::Builtin(*builtin),
-            None if plugin::is_protoc_generator(name)
-                && locator.find(name, &format!("protoc-gen-{name}")).is_none() =>
-            {
-                Runner::Protoc
-            }
-            None => Runner::External,
-        };
-        invocations.push(Invocation {
-            name: name.to_owned(),
-            runner,
-            scope: Scope::Own,
-            install: None,
-            options: Vec::new(),
-            out: PathBuf::from(out),
-        });
-    }
-    for value in list(matches, "plugin-opt") {
-        let (name, option) = value
-            .split_once(':')
-            .ok_or_else(|| format!("invalid --plugin-opt {value:?}: expected NAME:KEY[=VALUE]"))?;
-        let mut found = false;
-        for invocation in invocations
+        // Only the file's plugins have a flag, so only they can be replaced.
+        let file_plugin = settings
+            .plugins
             .iter_mut()
-            .filter(|invocation| invocation.name == name)
-        {
-            invocation.options.push(option.to_owned());
-            found = true;
-        }
-        if !found {
-            return Err(format!(
-                "--plugin-opt names {name}, which this run does not run"
-            ));
+            .zip(replaced.iter_mut())
+            .find(|(plugin, replaced)| !**replaced && plugin.name == name);
+        if let Some((plugin, replaced)) = file_plugin {
+            plugin.out = PathBuf::from(out);
+            *replaced = true;
+        } else {
+            settings.plugins.push(Plugin {
+                name: name.to_owned(),
+                out: PathBuf::from(out),
+                options: Vec::new(),
+            });
         }
     }
-    Ok(invocations)
+    for value in values("plugin-opt") {
+        let (name, options) = value
+            .split_once(':')
+            .filter(|(name, _)| !name.is_empty())
+            .ok_or_else(|| format!("invalid --plugin-opt {value:?}: expected NAME:KEY[=VALUE]"))?;
+        for option in split_options([options]) {
+            settings.generator_options.push((name.to_owned(), option));
+        }
+    }
+    for value in values("plugin-path") {
+        let (name, path) = value
+            .split_once('=')
+            .filter(|(name, path)| !name.is_empty() && !path.is_empty())
+            .ok_or_else(|| format!("invalid --plugin-path {value:?}: expected NAME=PATH"))?;
+        settings
+            .generator_paths
+            .insert(name.to_owned(), PathBuf::from(path));
+    }
+    Ok(settings)
 }
 
 #[cfg(test)]
@@ -336,5 +358,76 @@ mod tests {
     #[test]
     fn the_command_is_well_formed() {
         command().debug_assert();
+    }
+
+    fn settings_of(args: &[&str]) -> Settings {
+        let matches = command()
+            .try_get_matches_from(["trevrpc", "generate", "--no-config"].iter().chain(args))
+            .unwrap();
+        settings(matches.subcommand_matches("generate").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn plugin_options_split_after_the_generator_name() {
+        assert_eq!(
+            settings_of(&["--plugin-opt", "go:a=1,b=2"]).generator_options,
+            [
+                ("go".to_owned(), "a=1".to_owned()),
+                ("go".to_owned(), "b=2".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plugin_of_the_file_named_again_goes_where_the_command_line_says() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("trevrpc.toml");
+        std::fs::write(
+            &file,
+            "[[plugin]]\nname = \"cpp\"\nout = \"gen\"\nopt = [\"lite\"]\n",
+        )
+        .unwrap();
+        let config = file.to_str().unwrap();
+        let plugins = |args: &[&str]| {
+            let matches = command()
+                .try_get_matches_from(
+                    ["trevrpc", "generate", "--config", config]
+                        .iter()
+                        .chain(args),
+                )
+                .unwrap();
+            settings(matches.subcommand_matches("generate").unwrap())
+                .unwrap()
+                .plugins
+        };
+        let plugin = |out: PathBuf, options: &[&str]| Plugin {
+            name: "cpp".to_owned(),
+            out,
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+        };
+        assert_eq!(
+            plugins(&["--plugin", "cpp=other"]),
+            [plugin(PathBuf::from("other"), &["lite"])]
+        );
+        assert_eq!(
+            plugins(&["--plugin", "cpp=other", "--plugin", "cpp=third"]),
+            [
+                plugin(PathBuf::from("other"), &["lite"]),
+                plugin(PathBuf::from("third"), &[])
+            ]
+        );
+        assert_eq!(plugins(&[]), [plugin(temp.path().join("gen"), &["lite"])]);
+    }
+
+    #[test]
+    fn plugin_directories_keep_their_commas() {
+        assert_eq!(
+            settings_of(&["--plugin", "cpp=out,dir"]).plugins,
+            [Plugin {
+                name: "cpp".to_owned(),
+                out: PathBuf::from("out,dir"),
+                options: Vec::new()
+            }]
+        );
     }
 }

@@ -1,7 +1,12 @@
 //! The protos the binary carries, which schemas import without an include path for them.
 
 use protox::Error;
-use protox::file::{File, FileResolver};
+use protox::file::{DescriptorSetFileResolver, File, FileResolver};
+
+/// The well-known types (`google/protobuf/*.proto`), as protoc compiles them, with their comments:
+/// protox can't parse current protobuf releases' `descriptor.proto`, and its own copies are older
+/// and have none. `cli/wkt.nix` builds it, and `nix run .#sync-wkt` updates it.
+const WELL_KNOWN_TYPES: &[u8] = include_bytes!("../proto/wkt.binpb");
 
 /// The carried protos by import name: `TrevRPC`'s schema options, and protovalidate's rules, which
 /// the request validation of every runtime reads.
@@ -28,4 +33,10 @@ impl FileResolver for EmbeddedFileResolver {
             None => Err(Error::file_not_found(name)),
         }
     }
+}
+
+/// Resolves the well-known types from [`WELL_KNOWN_TYPES`], after the include paths.
+pub fn well_known_types() -> Result<DescriptorSetFileResolver, String> {
+    DescriptorSetFileResolver::decode(WELL_KNOWN_TYPES)
+        .map_err(|error| format!("failed to decode the built-in well-known types: {error}"))
 }

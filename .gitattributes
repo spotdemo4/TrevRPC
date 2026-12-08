@@ -34,6 +34,9 @@ trevrpc-erlang/interop/src/generated/** linguist-generated=true
 # Linguist: vendored copy of Buf's protovalidate rules
 interop/proto/buf/validate/validate.proto linguist-vendored=true
 
+# Linguist: the well-known types the code generator carries, as protoc compiles them (see cli/wkt.nix)
+cli/proto/wkt.binpb binary linguist-generated=true
+
 # Rust source files use Rust diff driver
 *.rs text diff=rust linguist-language=Rust
 

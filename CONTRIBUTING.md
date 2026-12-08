@@ -81,7 +81,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-and in `cli/`, whose tests compare it with `protoc`:
+and in `cli/`, whose tests compare it with the dev shell's `protoc`:
 
 ```sh
 cargo test
@@ -180,6 +180,8 @@ with the cross-runtime [interop](interop) suite:
 ```sh
 nix run .#trevrpc-interop
 ```
+
+`cli/proto/wkt.binpb` holds the well-known types as the flake's protoc compiles them. When nixpkgs updates protobuf, `nix run .#sync-wkt` rebuilds it; Renovate runs it, and the `trevrpc-cli-wkt` check fails until it has.
 
 ### build
 

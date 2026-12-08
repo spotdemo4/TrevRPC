@@ -4,11 +4,14 @@
 
 mod cli;
 mod compile;
+mod config;
 mod embedded;
 mod languages;
 mod output;
 mod plugin;
+mod project;
 mod scope;
+mod settings;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

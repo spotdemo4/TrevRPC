@@ -13,6 +13,7 @@ use prost_types::compiler::{CodeGeneratorResponse, code_generator_response};
 
 use crate::compile::{EncodedFileSet, Schema};
 use crate::output::{GeneratedFile, relative_path};
+use crate::project;
 use crate::scope::{self, Scope};
 
 /// `CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL`.
@@ -96,7 +97,7 @@ impl Locator {
     pub fn new(overrides: BTreeMap<String, PathBuf>) -> Self {
         let mut dirs = Vec::new();
         if let Ok(current) = std::env::current_dir() {
-            for dir in project_dirs(&current) {
+            for dir in project::dirs(&current) {
                 dirs.push(dir.join("node_modules").join(".bin"));
                 dirs.push(
                     dir.join(".venv")
@@ -132,20 +133,6 @@ impl Locator {
             })
         })
     }
-}
-
-/// The directories whose generators are the project's: `current` and those above it up to the
-/// root of its repository, the nearest that holds a `.git`, nearest first. Outside a repository,
-/// `current` alone: a directory above it, such as `/tmp`, may be anyone's, and what is installed
-/// there would run before `PATH`.
-fn project_dirs(current: &Path) -> Vec<&Path> {
-    current
-        .ancestors()
-        .position(|dir| dir.join(".git").exists())
-        .map_or_else(
-            || vec![current],
-            |root| current.ancestors().take(root.saturating_add(1)).collect(),
-        )
 }
 
 #[cfg(unix)]
@@ -524,22 +511,6 @@ fn generate_buffa(request: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn project_generators_are_searched_up_to_the_repository_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        let nested = repo.join("web").join("app");
-        fs::create_dir_all(&nested).unwrap();
-        fs::create_dir(repo.join(".git")).unwrap();
-        assert_eq!(
-            project_dirs(&nested),
-            [nested.as_path(), &repo.join("web"), &repo]
-        );
-        let outside = temp.path().join("loose");
-        fs::create_dir(&outside).unwrap();
-        assert_eq!(project_dirs(&outside), [outside.as_path()]);
-    }
 
     #[test]
     fn nameless_files_continue_the_file_before_them() {

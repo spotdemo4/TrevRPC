@@ -35,6 +35,7 @@
     "**/*.trevrpc.swift",
     "trevrpc-erlang/interop/src/generated/**",
     "interop/proto/buf/validate/validate.proto",
+    "cli/proto/wkt.binpb",
     "**/gradle-wrapper.jar"
   ],
   "lsp": {

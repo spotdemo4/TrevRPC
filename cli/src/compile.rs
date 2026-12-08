@@ -8,9 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use prost::Message;
 use prost_reflect::DescriptorPool;
 use protox::Compiler;
-use protox::file::{ChainFileResolver, GoogleFileResolver, IncludeFileResolver};
+use protox::file::{ChainFileResolver, IncludeFileResolver};
 
-use crate::embedded::EmbeddedFileResolver;
+use crate::embedded::{self, EmbeddedFileResolver};
 
 /// A compiled schema: the files the inputs name, and every file they import.
 pub struct Schema {
@@ -130,7 +130,7 @@ pub fn compile(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Schema, Strin
         resolver.add(IncludeFileResolver::new(root.clone()));
     }
     resolver.add(EmbeddedFileResolver);
-    resolver.add(GoogleFileResolver::new());
+    resolver.add(embedded::well_known_types()?);
     let mut compiler = Compiler::with_file_resolver(resolver);
     compiler.include_imports(true).include_source_info(true);
     for name in own.keys() {

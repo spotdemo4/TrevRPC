@@ -211,9 +211,10 @@ fn descriptor_files(set: &[u8]) -> BTreeMap<String, DescriptorFile> {
 }
 
 /// protox compiles the files as protoc does, extension options included, but it orders the
-/// source locations differently, and its well-known types are an older version without comments.
+/// source locations differently. The well-known types are protoc's own, compiled by the flake's
+/// protoc (cli/wkt.nix), which is the one on `PATH` in its shells and checks.
 #[test]
-fn descriptors_match_protoc_but_the_well_known_types() {
+fn descriptors_match_protoc_but_for_the_order_of_source_locations() {
     let temp = tempfile::tempdir().unwrap();
     let (by_protoc, by_trevrpc) = (
         temp.path().join("protoc.binpb"),
@@ -240,9 +241,6 @@ fn descriptors_match_protoc_but_the_well_known_types() {
         by_trevrpc.keys().collect::<Vec<_>>()
     );
     for (name, file) in &by_protoc {
-        if name.starts_with("google/protobuf/") {
-            continue;
-        }
         assert!(
             by_trevrpc.get(name) == Some(file),
             "{name} differs from protoc's"
@@ -709,4 +707,64 @@ fn kotlin_messages_cover_every_import() {
         );
     }
     assert!(!java.keys().any(|path| path.starts_with("com/google")));
+}
+
+/// `trevrpc generate` alone takes everything from the project's `trevrpc.toml`, whose relative
+/// paths are relative to it, and the command line adds to it.
+#[test]
+fn trevrpc_toml_holds_the_settings_and_the_command_line_adds_to_them() {
+    let temp = tempfile::tempdir().unwrap();
+    // A repository, so that the file is found from a directory below it.
+    let project = temp.path().join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    copy_interop_protos(&project.join("proto"));
+    fs::write(
+        project.join("trevrpc.toml"),
+        "inputs = [\"proto\"]\n\n[rust]\nout = \"gen/rust\"\nopt = [\"runtime_path=::rpc\"]\n",
+    )
+    .unwrap();
+    let below = project.join("src");
+    fs::create_dir(&below).unwrap();
+
+    run(trevrpc().current_dir(&below).arg("generate"));
+    let services = project.join("gen/rust/trevrpc.interop.v1.trevrpc.rs");
+    let text = fs::read_to_string(&services).unwrap();
+    assert!(text.contains("::rpc::client::"));
+    assert!(!text.contains("TREVRPC_VALIDATOR"));
+
+    // An option from the command line comes after the file's.
+    run(trevrpc()
+        .current_dir(&below)
+        .args(["generate", "--rust-opt", "validate=true"]));
+    let text = fs::read_to_string(&services).unwrap();
+    assert!(text.contains("::rpc::client::") && text.contains("TREVRPC_VALIDATOR"));
+
+    // Without the file there is nothing to generate.
+    let output = trevrpc()
+        .current_dir(&below)
+        .args(["generate", "--no-config"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nothing to generate"));
+}
+
+#[test]
+fn a_mistake_in_trevrpc_toml_names_the_file_and_the_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("custom.toml");
+    fs::write(&config, "[rust]\nouts = \"gen\"\n").unwrap();
+    let output = trevrpc()
+        .arg("generate")
+        .arg("--config")
+        .arg(&config)
+        .arg(interop_protos())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("custom.toml: rust: unknown field `outs`"),
+        "{stderr}"
+    );
 }
