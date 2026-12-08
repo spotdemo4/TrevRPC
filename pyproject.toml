@@ -1,7 +1,7 @@
 [tool.ruff]
 target-version = "py314"
 line-length = 100
-# Kept as the Python client generator generates them, which its tests compare against.
+# Kept as protoc-gen-trevrpc-py generates them, which the CLI's tests compare against.
 extend-exclude = ["cli/tests/py/expected"]
 
 [tool.ruff.lint]

@@ -504,6 +504,74 @@ fn a_missing_plugin_says_how_to_install_it_and_nothing_is_written() {
 }
 
 #[test]
+fn a_missing_trevrpc_plugin_says_how_to_install_it() {
+    const ERLANG: &str = "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds \
+                          it into result/bin, or `rebar3 escriptize` in its directory of \
+                          trevrpc-erlang";
+    let languages: [(&str, &[&str], &str); 8] = [
+        (
+            "go",
+            &[],
+            "install it with `go install \
+             trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`, or pin it in \
+             go.mod with `go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go`",
+        ),
+        (
+            "js",
+            &["--js-opt", "codecs"],
+            "install it with `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`",
+        ),
+        (
+            "kotlin",
+            &[],
+            "run the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from Maven \
+             Central with `java -jar` from a script of that name, or `nix shell \
+             git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`",
+        ),
+        (
+            "py",
+            &[],
+            "install it with `pip install protoc-gen-trevrpc-py` or `uv tool install \
+             protoc-gen-trevrpc-py`",
+        ),
+        (
+            "swift",
+            &[],
+            "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a \
+             package that depends on trevrpc-swift",
+        ),
+        ("erlang", &[], ERLANG),
+        ("elixir", &[], ERLANG),
+        ("gleam", &[], ERLANG),
+    ];
+    for (language, options, install) in languages {
+        let temp = tempfile::tempdir().unwrap();
+        let output = trevrpc()
+            .current_dir(temp.path())
+            .env("PATH", "")
+            .arg("generate")
+            .arg(format!("--{language}"))
+            .arg("out")
+            .args(options)
+            .arg(interop_protos())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{language}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error = format!(
+            "trevrpc: protoc-gen-trevrpc-{language} was not found; {install}, or name it with \
+             --plugin-path trevrpc-{language}=PATH\n"
+        );
+        assert!(stderr.contains(&error), "{language}: {stderr}");
+        assert!(
+            stderr.ends_with("nothing was written\n"),
+            "{language}: {stderr}"
+        );
+        assert!(!temp.path().join("out").exists(), "{language}");
+    }
+}
+
+#[test]
 fn generator_errors_name_the_generator() {
     let temp = tempfile::tempdir().unwrap();
     let output = trevrpc()
@@ -754,16 +822,6 @@ fn stub_plugins(dir: &Path, requests: &Path, plugins: &[&str]) -> std::ffi::OsSt
 /// Stub plugins record the request each language's generators get: the files each generates,
 /// which differ between the protobuf runtimes, and their options.
 #[cfg(unix)]
-/// The built-in generators the stubs stand in for, to record their requests: Gleam's as the whole
-/// plugin, whose request is the built-in generator's.
-const STUBBED_BUILTINS: [&str; 5] = [
-    "trevrpc-go",
-    "trevrpc-js",
-    "trevrpc-py",
-    "trevrpc-swift",
-    "trevrpc-gleam",
-];
-
 #[test]
 fn each_language_generates_the_files_its_runtime_needs() {
     use prost_types::compiler::CodeGeneratorRequest;
@@ -796,11 +854,6 @@ fn each_language_generates_the_files_its_runtime_needs() {
         .env("TREVRPC_TEST_REQUESTS", &requests)
         .arg("generate")
         .args(["--js-opt", "target=ts,codecs"]);
-    for builtin in STUBBED_BUILTINS {
-        let stub = temp.path().join(format!("bin/protoc-gen-{builtin}"));
-        let path = format!("{builtin}={}", stub.display());
-        command.arg("--plugin-path").arg(path);
-    }
     for language in ["go", "js", "python", "swift", "erlang", "gleam", "elixir"] {
         command.arg(format!("--{language}")).arg(out.join(language));
     }
@@ -858,9 +911,10 @@ fn each_language_generates_the_files_its_runtime_needs() {
             "{plugin}"
         );
     }
-    // The Erlang and Elixir plugins write gpb's messages, beside their built-in generators.
-    let half = |plugin: &str| request(plugin).parameter.as_deref() == Some("messages_only");
-    assert!(half("trevrpc-erlang") && half("trevrpc-elixir"));
+    // The Erlang family's plugins write gpb's messages too, whole, without options of trevrpc's.
+    for plugin in ["trevrpc-erlang", "trevrpc-gleam", "trevrpc-elixir"] {
+        assert_eq!(request(plugin).parameter, None, "{plugin}");
+    }
     // Every file a request generates comes with those it imports, as protoc sends them.
     let go = request("go");
     let sent: Vec<_> = go
@@ -889,12 +943,6 @@ fn kotlin_messages_cover_every_import() {
         .env("PATH", path)
         .env("TREVRPC_TEST_REQUESTS", &requests)
         .arg("generate")
-        // The stub stands in for the built-in Kotlin generator, to record its request.
-        .arg("--plugin-path")
-        .arg(format!(
-            "trevrpc-kotlin={}",
-            temp.path().join("bin/protoc-gen-trevrpc-kotlin").display()
-        ))
         .args(["--kotlin-opt", "lite", "--kotlin"])
         .arg(&out)
         .arg("-I")
@@ -999,7 +1047,7 @@ fn fake_go(bin: &Path) {
 }
 
 /// A generator that the `go.mod` of the output's module pins as a tool runs with `go tool` in
-/// that module, before one on `PATH`. One built in runs before one on `PATH` it doesn't pin.
+/// that module, before one on `PATH`; one it doesn't pin runs from `PATH`.
 #[cfg(unix)]
 #[test]
 fn generators_pinned_in_go_mod_run_with_go_tool() {
@@ -1037,15 +1085,14 @@ fn generators_pinned_in_go_mod_run_with_go_tool() {
         )
     );
     assert!(!requests.join("protoc-gen-go").exists());
-    assert!(!requests.join("protoc-gen-trevrpc-go").exists());
-    assert!(backend.join("gen/greeter.trevrpc.go").is_file());
+    assert!(requests.join("protoc-gen-trevrpc-go").is_file());
 }
 
-/// A `go.mod` that pins `protoc-gen-trevrpc-go` keeps that version: it runs with `go tool` in
-/// place of the built-in generator.
+/// A `go.mod` that pins `protoc-gen-trevrpc-go` keeps that version: it runs with `go tool`, with
+/// none on `PATH`.
 #[cfg(unix)]
 #[test]
-fn a_go_mod_that_pins_the_go_service_generator_replaces_the_built_in_one() {
+fn a_go_mod_that_pins_the_go_service_generator_runs_it_with_go_tool() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();

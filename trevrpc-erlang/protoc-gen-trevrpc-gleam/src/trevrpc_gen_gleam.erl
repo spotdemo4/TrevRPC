@@ -44,7 +44,7 @@ service gets a module of its own, over the Gleam binding (see
 `m:trevrpc_gen_gleam_service`).
 """.
 
--export([files/2, gleam_snake/1, upper_camel/1]).
+-export([files/1, gleam_snake/1, upper_camel/1]).
 %% Used by trevrpc_gen_gleam_service.
 -export([label/1, alias/2, type_name_of/2]).
 
@@ -150,14 +150,9 @@ upper(C) -> C.
 
 %%% Files
 
--doc """
-The files for the proto files a `CodeGeneratorRequest` asks for: all
-of them, or gpb's modules alone (`messages_only`), which the `trevrpc`
-code generator's port of the rest leaves to the plugin. Either way, every
-file is generated and checked, so that both fail alike.
-""".
--spec files(map(), all | messages_only) -> {ok, [{binary(), iodata()}]} | {error, binary()}.
-files(#{files_to_generate := Names, files := Files} = Request, Mode) ->
+-doc "The files for the proto files a `CodeGeneratorRequest` asks for.".
+-spec files(map()) -> {ok, [{binary(), iodata()}]} | {error, binary()}.
+files(#{files_to_generate := Names, files := Files} = Request) ->
     {Generate, Messages} = trevrpc_gen_descriptor:to_generate(Request),
     maybe
         ok ?= trevrpc_gen_service:check_files(Generate),
@@ -172,8 +167,7 @@ files(#{files_to_generate := Names, files := Files} = Request, Mode) ->
                 #{Name => trevrpc_gen_descriptor:descriptor_set(Request, Name) || Name <- Names},
             %% Every message of the request, for the fields marked
             %% debug_redact, as trevrpc_gen_service:modes/2 takes them.
-            descriptor_messages => Messages,
-            mode => Mode
+            descriptor_messages => Messages
         },
         generate(Names, Defs, maps:merge(World, Descriptors), [])
     end.
@@ -552,18 +546,12 @@ file(Name, Defs, #{files := Files, modules := Modules, owners := Owners} = World
             descriptor_set => maps:get(Name, maps:get(descriptor_sets, World))
         },
         {ok, ServiceFiles} ?= services(Name, Dir, Context),
-        Messages = [{<<Dir/binary, File/binary>>, Data} || {File, Data} <- PbFiles],
-        case World of
-            #{mode := messages_only} ->
-                {ok, Messages};
-            #{mode := all} ->
-                {ok,
-                    Messages ++
-                        [
-                            {<<Path/binary, ".gleam">>, gleam_module(Name, Context)},
-                            {<<Dir/binary, Shim/binary, ".erl">>, shim_module(Name, Context)}
-                        ] ++ ServiceFiles}
-        end
+        {ok,
+            [{<<Dir/binary, File/binary>>, Data} || {File, Data} <- PbFiles] ++
+                [
+                    {<<Path/binary, ".gleam">>, gleam_module(Name, Context)},
+                    {<<Dir/binary, Shim/binary, ".erl">>, shim_module(Name, Context)}
+                ] ++ ServiceFiles}
     else
         {error, Message} -> {error, Message}
     end.

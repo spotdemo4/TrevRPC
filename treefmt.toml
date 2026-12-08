@@ -9,7 +9,7 @@ includes = ["*.rs"]
 command = "golangci-lint"
 options = ["fmt"]
 includes = ["*.go"]
-# Kept as the Go service generator generates them, which its tests compare against.
+# Kept as protoc-gen-trevrpc-go generates them, which the CLI's tests compare against.
 excludes = ["cli/tests/go/expected/**"]
 
 [formatter.nixfmt]
@@ -20,8 +20,7 @@ includes = ["*.nix"]
 command = "ktlint"
 options = ["--format"]
 includes = ["*.kt", "*.kts"]
-# Kept as protoc-gen-trevrpc-kotlin generates them, which the Kotlin client generator's tests compare
-# against.
+# Kept as protoc-gen-trevrpc-kotlin generates them, which the CLI's tests compare against.
 excludes = ["cli/tests/kotlin/expected/**"]
 
 [formatter.buf]
@@ -36,11 +35,12 @@ no-positional-arg-support = true
 command = "erlfmt"
 options = ["--write"]
 includes = ["*.erl", "*.hrl", "*.app.src", "rebar.config"]
-# Kept as protoc-gen-trevrpc-erlang, protoc-gen-trevrpc-gleam and the Erlang and Gleam generators
-# generate them, which checks compare against.
+# Kept as protoc-gen-trevrpc-erlang, protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir generate
+# them, which checks compare against.
 excludes = [
   "trevrpc-erlang/interop/src/generated/*",
   "cli/tests/erlang/expected/**",
+  "cli/tests/elixir/expected/**",
   "cli/tests/gleam/expected/**",
 ]
 
@@ -48,7 +48,7 @@ excludes = [
 command = "gleam"
 options = ["format"]
 includes = ["*.gleam"]
-# Kept as protoc-gen-trevrpc-gleam and the Gleam generator generate them.
+# Kept as protoc-gen-trevrpc-gleam generates them.
 excludes = [
   "cli/tests/gleam/expected/**",
   "trevrpc-erlang/test/greet/**",
@@ -69,12 +69,12 @@ excludes = [
 command = "ruff"
 options = ["format"]
 includes = ["*.py"]
-# Kept as the Python client generator generates them, which its tests compare against.
+# Kept as protoc-gen-trevrpc-py generates them, which the CLI's tests compare against.
 excludes = ["cli/tests/py/expected/**"]
 
 [formatter.oxfmt]
 command = "oxfmt"
 options = ["--write", "--no-error-on-unmatched-pattern"]
 includes = ["*.js", "*.ts", "*.html", "*.json", "*.jsonc", "*.yaml", "*.toml", "*.md"]
-# Kept as the JavaScript codec generator generates them, which its tests compare against.
+# Kept as protoc-gen-trevrpc-js generates them, which the CLI's tests compare against.
 excludes = ["cli/tests/js/expected/**"]

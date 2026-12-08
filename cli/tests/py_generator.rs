@@ -1,31 +1,27 @@
-//! The built-in Python client generator on every proto of `tests/py`, with each set of options.
+//! `protoc-gen-trevrpc-py`, as `trevrpc` runs it, on every proto of `tests/py` with each set of
+//! options, against the files and errors of `tests/py/expected`: a change to the plugin's output
+//! must change them too.
 //!
-//! Its output is checked against the files of `tests/py/expected`, which come from
-//! `protoc-gen-trevrpc-py`, the Python plugin it was ported from: a change to the output must
-//! change them too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test py_generator` writes them
-//! again.
-//!
-//! The plugin is checked against the built-in generator: the same files and errors, but for the
-//! traceback before the plugin's error, which the built-in generator doesn't have.
-//! `TREVRPC_PY_PLUGIN` names its executable; the Nix checks build it from `trevrpc-py`, and
-//! locally:
+//! `TREVRPC_PY_PLUGIN` names the plugin's executable; the Nix checks build it from `trevrpc-py`,
+//! and locally:
 //!
 //! ```sh
-//! TREVRPC_PY_PLUGIN=$(nix build --no-link --print-out-paths .#trevrpc-py.protocGen)/bin/protoc-gen-trevrpc-py \
-//!   cargo test -p trevrpc-cli --test py_generator -- --ignored
+//! plugin=$(nix build --no-link --print-out-paths .#trevrpc-py.protocGen)/bin/protoc-gen-trevrpc-py
+//! TREVRPC_PY_PLUGIN=$plugin cargo test -p trevrpc-cli --test py_generator -- --ignored
 //! ```
+//!
+//! `TREVRPC_BLESS=1` with those writes the expected files again.
 
 #[path = "support/generators.rs"]
 mod generators;
 
-use generators::{Case, Failure, Generator};
+use generators::{Case, Generator};
 
 const PY: Generator = Generator {
     name: "trevrpc-py",
     corpus: "py",
-    failure: Failure::Traceback,
+    variable: "TREVRPC_PY_PLUGIN",
     cases: CASES,
-    language: None,
 };
 
 const CASES: &[Case] = &[
@@ -266,12 +262,7 @@ const CASES: &[Case] = &[
 ];
 
 #[test]
-fn generates_the_expected_files() {
+#[ignore = "needs TREVRPC_PY_PLUGIN, the protoc-gen-trevrpc-py to test"]
+fn protoc_gen_trevrpc_py_writes_the_expected_files_and_errors() {
     PY.check_expected();
-}
-
-#[test]
-#[ignore = "needs the Python plugin: TREVRPC_PY_PLUGIN names it"]
-fn the_python_plugin_generates_the_same_files() {
-    PY.check_plugin("TREVRPC_PY_PLUGIN");
 }

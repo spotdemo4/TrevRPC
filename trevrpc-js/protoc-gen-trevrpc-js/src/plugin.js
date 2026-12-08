@@ -13,8 +13,8 @@
 // JSON object), get a codec that runs protobuf-es, as do fields of message types that weren't
 // generated in the same run, such as the well-known types.
 //
-// The trevrpc code generator carries a port of this plugin (cli/generators/src/js/), which the
-// trevrpc-cli-test check compares with it byte for byte: a change here needs the same change there.
+// The trevrpc-cli-test check runs this plugin through the trevrpc code generator on the protos of
+// cli/tests/js, against cli/tests/js/expected: a change to its output needs those files too.
 import { ScalarType } from "@bufbuild/protobuf";
 import { isWrapperDesc } from "@bufbuild/protobuf/wkt";
 import { createEcmaScriptPlugin } from "@bufbuild/protoplugin";

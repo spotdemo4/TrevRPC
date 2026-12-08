@@ -15,19 +15,7 @@ Parameters, as `--trevrpc-erlang_opt=name=value,...`:
 - `msg_format`: `maps` (the default) or `records`;
 - `module_prefix`: put before every module name (none by default);
 - `pb_suffix`: put after the names of message modules (`_pb`);
-- `service_suffix`: put after the names of service modules (none);
-- `messages_only`: write gpb's message modules only (`messages_only`
-  or `messages_only=true`; `false` by default).
-
-The `trevrpc` code generator carries a port of the service half of this
-plugin, its built-in generator `trevrpc-erlang`
-(`cli/generators/src/erlang/` in the repository), which writes
-everything this plugin writes but gpb's message modules, and runs this
-plugin with `messages_only` beside it for those. Both halves take the
-same options and run the same checks, in the same order, so an error
-reads the same from either: a change to the options, the checks or the
-service modules here must be made there too, where
-`cli/tests/erlang_generator.rs` checks that the two agree.
+- `service_suffix`: put after the names of service modules (none).
 
 The plugin protocol and the modules protoc-gen-trevrpc-gleam and
 protoc-gen-trevrpc-elixir build on are shared with them: see
@@ -60,11 +48,7 @@ files(Request) ->
 
 options(Parameter) ->
     Defaults = #{
-        msg_format => maps,
-        prefix => <<>>,
-        pb_suffix => <<"_pb">>,
-        service_suffix => <<>>,
-        messages_only => false
+        msg_format => maps, prefix => <<>>, pb_suffix => <<"_pb">>, service_suffix => <<>>
     },
     trevrpc_gen_plugin:options(Parameter, Defaults, fun option/2).
 
@@ -89,8 +73,6 @@ option([<<"service_suffix">> = Name, Value], Options) ->
         ok ?= trevrpc_gen_names:check_part(Name, Value),
         {ok, Options#{service_suffix := Value}}
     end;
-option([<<"messages_only">> | _] = Option, Options) ->
-    trevrpc_gen_plugin:messages_only(Option, Options);
 option([Name | _], _Options) ->
     {error, <<"unknown trevrpc-erlang option \"", Name/binary, "\"">>}.
 
@@ -128,9 +110,6 @@ check_modules(Files, Options) ->
     ]),
     trevrpc_gen_errors:distinct(Modules, <<"module">>).
 
-%% The service modules, unless only the messages are asked for.
-service_files(_Request, _Files, _Messages, #{messages_only := true}) ->
-    [];
 service_files(Request, Files, Messages, #{msg_format := Format} = Options) ->
     [
         begin

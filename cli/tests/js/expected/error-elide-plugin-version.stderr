@@ -1,2 +1,3 @@
-trevrpc: trevrpc-js: invalid option "elide_plugin_version=yes"
+protoc-gen-trevrpc-js: invalid option "elide_plugin_version=yes"
+trevrpc: trevrpc-js: protoc-gen-trevrpc-js failed (exit status: 1)
 nothing was written

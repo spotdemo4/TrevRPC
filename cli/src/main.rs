@@ -26,14 +26,14 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
-    // Run under the name `protoc-gen-<plugin>`, the binary is that built-in plugin, so protoc and
-    // buf can run it too: not a port of half a plugin, which would write only that half.
+    // Run under the name `protoc-gen-<plugin>`, the binary is that built-in plugin, one of the Rust
+    // generators, so protoc and buf can run it too.
     if let Some(plugin) = args
         .first()
         .and_then(|arg0| Path::new(arg0).file_stem())
         .and_then(|stem| stem.to_str())
         .and_then(|stem| stem.strip_prefix("protoc-gen-"))
-        .and_then(plugin::plugin_builtin)
+        .and_then(plugin::builtin)
     {
         return serve_plugin(plugin);
     }

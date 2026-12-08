@@ -1,6 +1,6 @@
-The protos the JavaScript codec generator is tested on, by `../js_generator.rs`, which lists the
-options each directory runs with. `expected/` holds what each run generates, or the error it
-prints, as `protoc-gen-trevrpc-js`, the Node plugin the generator was ported from, generated them.
+The protos `protoc-gen-trevrpc-js` is tested on, as `trevrpc` runs it, by `../js_generator.rs`,
+which lists the options each directory runs with. `expected/` holds what each run generates, or the
+error `trevrpc` prints.
 
 - `shapes`: proto3 messages of every field type and label, nested, imported and well-known
   messages, wrapper and `Struct` fields, names that need escaping, and files of services or enums

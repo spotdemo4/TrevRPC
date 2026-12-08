@@ -12,7 +12,7 @@ use crate::config;
 use crate::deps;
 use crate::languages::LANGUAGES;
 use crate::output::Output;
-use crate::plugin::{self, Invocation, Locator};
+use crate::plugin::{self, Locator};
 use crate::settings::{Plugin, Settings, split_options};
 
 const GENERATE_ABOUT: &str = "Generate code from protobuf files";
@@ -283,11 +283,7 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     if let Some(path) = &settings.descriptor_set_out {
         output.add(path, "--descriptor-set-out", schema.files.descriptor_set())?;
     }
-    let repeated = repeated_errors(&invocations, &results);
-    for ((invocation, result), repeated) in invocations.iter().zip(results).zip(repeated) {
-        if repeated {
-            continue;
-        }
+    for (invocation, result) in invocations.iter().zip(results) {
         match result {
             Ok(files) => {
                 // In the order of the generators, as protoc runs them, so that a generator can
@@ -314,49 +310,6 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     }
     output.write()?;
     Ok(())
-}
-
-/// Which of `results`, those of `invocations`, repeat another's error. A half of a plugin runs the
-/// same checks as the built-in generator it completes, so when both fail with the same error, it is
-/// reported once, as the generator's. A half that fails otherwise, such as a plugin that is missing
-/// or crashes, is reported too.
-fn repeated_errors<T>(invocations: &[Invocation], results: &[Result<T, String>]) -> Vec<bool> {
-    let failed: Vec<(&str, &std::path::Path, &str)> = invocations
-        .iter()
-        .zip(results)
-        .filter_map(|(invocation, result)| {
-            let error = result.as_ref().err()?;
-            Some((
-                invocation.name.as_str(),
-                invocation.out.as_path(),
-                error_message(&invocation.name, error),
-            ))
-        })
-        .collect();
-    invocations
-        .iter()
-        .zip(results)
-        .map(
-            |(invocation, result)| match (result, invocation.completes.as_deref()) {
-                (Err(error), Some(completes)) => {
-                    // Checks that name the generator, as libprotoc's of the editions it
-                    // supports, name the half in its error.
-                    let message =
-                        error_message(&invocation.name, error).replace(&invocation.name, completes);
-                    failed.contains(&(completes, invocation.out.as_path(), message.as_str()))
-                }
-                _ => false,
-            },
-        )
-        .collect()
-}
-
-/// The message of a generator's error, without the generator's name before it.
-fn error_message<'a>(name: &str, error: &'a str) -> &'a str {
-    error
-        .strip_prefix(name)
-        .and_then(|rest| rest.strip_prefix(": "))
-        .unwrap_or(error)
 }
 
 /// `trevrpc dep update`.

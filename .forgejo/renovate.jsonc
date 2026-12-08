@@ -167,16 +167,6 @@
       }
     },
 
-    // unicode-properties is held at the Unicode version of the flake's Go (cli/generators/Cargo.toml),
-    // which the trevrpc-cli-test check compares it with: open an update only once it's approved on the
-    // dependency dashboard, after the flake's Go has its Unicode version, and review it then
-    {
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["unicode-properties"],
-      "dependencyDashboardApproval": true,
-      "automerge": false
-    },
-
     // update go deps
     {
       "matchManagers": ["gomod"],

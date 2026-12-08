@@ -2,7 +2,6 @@
 {
   clippy,
   lib,
-  runCommand,
   rustfmt,
   stdenv,
   self,
@@ -11,66 +10,47 @@ let
   packages = self.packages.${stdenv.hostPlatform.system};
   package = packages.trevrpc-cli;
 
-  # The Unicode version of the flake's Go (unicode.Version), which unicode-properties is held at.
-  goUnicodeVersion =
-    runCommand "go-unicode-version" { nativeBuildInputs = [ packages.trevrpc-go.go ]; }
-      ''
-        export HOME=$TMPDIR GOCACHE=$TMPDIR/go-cache
-        printf 'package main\nimport ("fmt"; "unicode")\nfunc main() { fmt.Print(unicode.Version) }\n' > main.go
-        go run main.go > $out
-      '';
-
-  # The plugins the built-in generators were ported from: the test that compares each with its
-  # generator, the variable that names the plugin to it, and the plugin.
+  # TrevRPC's plugins, which trevrpc runs: the test of each on its corpus, the variable that names
+  # the plugin to it, and the plugin.
   plugins = [
-    # protoc-gen-trevrpc-go, the Go plugin the Go service generator was ported from.
     {
       test = "go_generator";
       variable = "TREVRPC_GO_PLUGIN";
       executable = lib.getExe packages.trevrpc-go;
     }
-    # protoc-gen-trevrpc-kotlin, the Kotlin plugin the Kotlin client generator was ported from.
     {
       test = "kotlin_generator";
       variable = "TREVRPC_KOTLIN_PLUGIN";
       executable = lib.getExe packages.trevrpc-kotlin;
     }
-    # protoc-gen-trevrpc-py, the Python plugin the Python client generator was ported from.
     {
       test = "py_generator";
       variable = "TREVRPC_PY_PLUGIN";
       executable = lib.getExe packages.trevrpc-py.protocGen;
     }
-    # protoc-gen-trevrpc-erlang, the escript the Erlang service generator was ported from, which
-    # writes gpb's message modules beside it; checked through --erlang (see tests/erlang_generator.rs).
     {
       test = "erlang_generator";
       variable = "TREVRPC_ERLANG_PLUGIN";
       executable = lib.getExe packages.trevrpc-erlang.protocGen;
     }
-    # protoc-gen-trevrpc-elixir, the escript the Elixir service generator was ported from, which
-    # writes gpb's message modules beside it; checked through --elixir (see tests/elixir_generator.rs).
     {
       test = "elixir_generator";
       variable = "TREVRPC_ELIXIR_PLUGIN";
       executable = "${packages.trevrpc-erlang.protocGenElixir}/bin/protoc-gen-trevrpc-elixir";
     }
-    # protoc-gen-trevrpc-gleam, the escript the Gleam generator was ported from, which writes gpb's
-    # modules beside it; checked through --gleam (see tests/gleam_generator.rs).
     {
       test = "gleam_generator";
       variable = "TREVRPC_GLEAM_PLUGIN";
       executable = lib.getExe packages.trevrpc-erlang.protocGenGleam;
     }
-    # protoc-gen-trevrpc-js, the Node plugin the JavaScript codec generator was ported from.
     {
       test = "js_generator";
       variable = "TREVRPC_JS_PLUGIN";
       executable = lib.getExe packages.trevrpc-js.protocGen;
     }
   ]
-  # protoc-gen-trevrpc-swift, which the Swift client generator was ported from; the package builds
-  # on Linux only, and the flake leaves it out elsewhere.
+  # protoc-gen-trevrpc-swift, whose package builds on Linux only, and the flake leaves out
+  # elsewhere.
   ++ lib.optional (packages ? trevrpc-swift) {
     test = "swift_generator";
     variable = "TREVRPC_SWIFT_PLUGIN";
@@ -78,18 +58,11 @@ let
   };
 in
 {
-  # The tests, then that unicode-properties has the Unicode version of the flake's Go
-  # (generators/src/go/names.rs), then each plugin a built-in generator was ported from against that
-  # generator, on the protos of the generator's corpus (tests/<test>.rs and
-  # tests/support/generators.rs).
+  # The tests, then each plugin on its corpus (tests/<test>.rs and tests/support/generators.rs).
   test = {
     src = package;
     script =
       package.testCommands
-      + ''
-        TREVRPC_GO_UNICODE_VERSION=$(< ${goUnicodeVersion}) \
-          cargo test --workspace --offline --lib go::names::tests::unicode_version_is_go_s -- --ignored --exact
-      ''
       + lib.concatMapStrings (plugin: ''
         ${plugin.variable}=${plugin.executable} \
           cargo test --offline -p trevrpc-cli --test ${plugin.test} -- --ignored

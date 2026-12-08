@@ -1,30 +1,27 @@
-//! The built-in Swift client generator on every proto of `tests/swift`, with each set of options.
+//! `protoc-gen-trevrpc-swift`, as `trevrpc` runs it, on every proto of `tests/swift` with each set
+//! of options, against the files and errors of `tests/swift/expected`: a change to the plugin's
+//! output must change them too.
 //!
-//! Its output is checked against the files of `tests/swift/expected`, which come from
-//! `protoc-gen-trevrpc-swift`, the Swift plugin it was ported from: a change to the output must
-//! change them too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test swift_generator` writes them
-//! again.
-//!
-//! The plugin is checked against the built-in generator: the same files and errors.
-//! `TREVRPC_SWIFT_PLUGIN` names its executable; the Nix checks build it from `trevrpc-swift`, and
-//! locally:
+//! `TREVRPC_SWIFT_PLUGIN` names the plugin's executable; the Nix checks build it from
+//! `trevrpc-swift`, and locally:
 //!
 //! ```sh
 //! plugin=$(nix build --no-link --print-out-paths .#trevrpc-swift)/bin/protoc-gen-trevrpc-swift
 //! TREVRPC_SWIFT_PLUGIN=$plugin cargo test -p trevrpc-cli --test swift_generator -- --ignored
 //! ```
+//!
+//! `TREVRPC_BLESS=1` with those writes the expected files again.
 
 #[path = "support/generators.rs"]
 mod generators;
 
-use generators::{Case, Failure, Generator};
+use generators::{Case, Generator};
 
 const SWIFT: Generator = Generator {
     name: "trevrpc-swift",
     corpus: "swift",
-    failure: Failure::Response,
+    variable: "TREVRPC_SWIFT_PLUGIN",
     cases: CASES,
-    language: None,
 };
 
 const CASES: &[Case] = &[
@@ -332,12 +329,7 @@ const CASES: &[Case] = &[
 ];
 
 #[test]
-fn the_swift_generator_writes_the_expected_files_and_errors() {
+#[ignore = "needs TREVRPC_SWIFT_PLUGIN, the protoc-gen-trevrpc-swift to test"]
+fn protoc_gen_trevrpc_swift_writes_the_expected_files_and_errors() {
     SWIFT.check_expected();
-}
-
-#[test]
-#[ignore = "needs TREVRPC_SWIFT_PLUGIN, the protoc-gen-trevrpc-swift to compare with"]
-fn protoc_gen_trevrpc_swift_matches_the_built_in_generator() {
-    SWIFT.check_plugin("TREVRPC_SWIFT_PLUGIN");
 }

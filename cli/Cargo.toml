@@ -15,9 +15,9 @@ name = "trevrpc"
 path = "src/main.rs"
 
 # The code generator; libprotoc, its protobuf compiler, a crate of its own so that other crates can
-# compile protos as protoc does; and the service generators it carries.
+# compile protos as protoc does.
 [workspace]
-members = [".", "libprotoc", "generators"]
+members = [".", "libprotoc"]
 resolver = "3"
 
 [lints]
@@ -42,18 +42,6 @@ prost-build = "0.14.4"
 prost-types = "0.14.4"
 # The protobuf compiler: protoc's own, in-process.
 libprotoc = { path = "libprotoc" }
-# TrevRPC's generators of Elixir, Erlang, Gleam, Go, JavaScript, Kotlin, Python and Swift code,
-# built in.
-trevrpc-generators = { path = "generators", features = [
-  "elixir",
-  "erlang",
-  "gleam",
-  "go",
-  "js",
-  "kotlin",
-  "py",
-  "swift",
-] }
 # The service code of the Rust code, built in.
 protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../trevrpc-rust/crates/protoc-gen-trevrpc-rust" }
 # The files of buf Schema Registry modules, which the BSR sends base64-encoded.

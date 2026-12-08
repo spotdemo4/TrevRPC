@@ -1,28 +1,27 @@
-//! The built-in JavaScript codec generator on every proto of `tests/js`, with each set of options.
+//! `protoc-gen-trevrpc-js`, as `trevrpc` runs it, on every proto of `tests/js` with each set of
+//! options, against the files and errors of `tests/js/expected`: a change to the plugin's output
+//! must change them too.
 //!
-//! Its output is checked against the files of `tests/js/expected`, which come from
-//! `protoc-gen-trevrpc-js`, the Node plugin it was ported from: a change to the output must change
-//! them too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test js_generator` writes them again.
-//!
-//! The plugin is checked against the built-in generator: the same files and errors.
-//! `TREVRPC_JS_PLUGIN` names its executable; the Nix checks build it, and locally:
+//! `TREVRPC_JS_PLUGIN` names the plugin's executable; the Nix checks build it from `trevrpc-js`,
+//! and locally:
 //!
 //! ```sh
-//! TREVRPC_JS_PLUGIN=$(nix build --no-link --print-out-paths .#trevrpc-js.protocGen)/bin/protoc-gen-trevrpc-js \
-//!   cargo test -p trevrpc-cli --test js_generator -- --ignored
+//! plugin=$(nix build --no-link --print-out-paths .#trevrpc-js.protocGen)/bin/protoc-gen-trevrpc-js
+//! TREVRPC_JS_PLUGIN=$plugin cargo test -p trevrpc-cli --test js_generator -- --ignored
 //! ```
+//!
+//! `TREVRPC_BLESS=1` with those writes the expected files again.
 
 #[path = "support/generators.rs"]
 mod generators;
 
-use generators::{Case, Failure, Generator};
+use generators::{Case, Generator};
 
 const JS: Generator = Generator {
     name: "trevrpc-js",
     corpus: "js",
-    failure: Failure::Exit,
+    variable: "TREVRPC_JS_PLUGIN",
     cases: CASES,
-    language: None,
 };
 
 /// A case that generates `options`, a small corpus, with `options`.
@@ -219,12 +218,7 @@ const CASES: &[Case] = &[
 ];
 
 #[test]
-fn the_js_generator_writes_the_expected_files_and_errors() {
+#[ignore = "needs TREVRPC_JS_PLUGIN, the protoc-gen-trevrpc-js to test"]
+fn protoc_gen_trevrpc_js_writes_the_expected_files_and_errors() {
     JS.check_expected();
-}
-
-#[test]
-#[ignore = "needs TREVRPC_JS_PLUGIN, the protoc-gen-trevrpc-js to compare with"]
-fn protoc_gen_trevrpc_js_matches_the_built_in_generator() {
-    JS.check_plugin("TREVRPC_JS_PLUGIN");
 }

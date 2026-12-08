@@ -40,8 +40,7 @@ file, by its path (`keys`), which names the file in the definitions.
 -doc """
 The definitions of every message, enum and service of a request's
 files, which gpb reads as proto2 or proto3 only: a file of another
-syntax, an editions file, is an error that names it, as the
-`trevrpc` code generator's port of the Gleam generator words it.
+syntax, an editions file, is an error that names it.
 
 gpb keys each file by its base name without the extension, and by as
 many of its directories before it as tell it apart from the others:

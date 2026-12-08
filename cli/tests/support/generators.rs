@@ -1,18 +1,15 @@
-//! Tests of the generators built into `trevrpc`, one test file per generator, each with a corpus
-//! of protos in `tests/<corpus>` and a list of [`Case`]s, the options each run takes.
+//! Tests of the `protoc-gen-trevrpc-<language>` plugins as `trevrpc` runs them, one test file per
+//! plugin, each with a corpus of protos in `tests/<corpus>` and a list of [`Case`]s, the options
+//! each run takes.
 //!
-//! [`Generator::check_expected`] checks each run's output against `tests/<corpus>/expected`, which
-//! holds the output of the plugin the generator was ported from: a change to the output must
-//! change those files too. `TREVRPC_BLESS=1` writes them again.
+//! [`Generator::check_expected`] runs every case through `trevrpc` with the plugin, which an
+//! environment variable names, and checks the files it writes and the errors `trevrpc` reports
+//! against `tests/<corpus>/expected`: a change to a plugin's output must change those files too.
+//! `TREVRPC_BLESS=1` writes them again. The Nix checks build each plugin and run its tests;
+//! locally, set the variable and run the test with `-- --ignored`.
 //!
-//! [`Generator::check_plugin`] checks the plugin, named by an environment variable, against the
-//! built-in generator: the same files and errors, which a plugin either puts in its response or
-//! prints as it exits (see [`Failure`]). The Nix checks build it; locally, set the variable and
-//! run the test with `-- --ignored`.
-//!
-//! A built-in generator that ports only half of its plugin, which writes the other half with an
-//! option (see [`Language`]), is checked through its language instead: the built-in generator
-//! with the plugin's half beside it, as the language runs them, against the whole plugin.
+//! The files gpb writes for the Erlang family's plugins are kept as their first attribute alone
+//! (see [`snapshot`]): their names are the plugins', their bodies gpb's.
 
 // Helpers fail by panicking, like the tests themselves.
 #![expect(
@@ -27,63 +24,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A run of a generator.
+/// A run of a plugin.
 pub struct Case {
     /// The name of its expected output in `tests/<corpus>/expected`: a directory of the files it
     /// generates, or `<name>.stderr`, the error it prints.
     pub name: &'static str,
     /// The directory of the corpus it generates.
     pub dir: &'static str,
-    /// The generator's options.
+    /// The plugin's options.
     pub options: &'static [&'static str],
-    /// `None` when it generates files, or a part of the generator's error when it fails, so that a
+    /// `None` when it generates files, or a part of the plugin's error when it fails, so that a
     /// case can't pass by failing elsewhere.
     pub error: Option<&'static str>,
 }
 
-/// How the plugin a generator was ported from reports an error.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "each generator's test file uses one variant")]
-pub enum Failure {
-    /// In its response, which `trevrpc` reports as it reports the built-in generator's errors.
-    Response,
-    /// On stderr, as `protoc-gen-<name>: <error>`, exiting with status 1, which `trevrpc` follows
-    /// with a line of its own. The built-in generator's error is the same `<error>`.
-    Exit,
-    /// As [`Failure::Response`], but the plugin is in Python, and its errors carry the traceback of
-    /// the exception before its last line, which the built-in generator reports alone: the plugin's
-    /// stderr is compared without it.
-    Traceback,
-}
-
-/// The language of a built-in generator that ports half of its plugin, whose other half `trevrpc`
-/// runs beside it, as the plugin with an option that writes that half alone: Erlang's services
-/// are built in, and its plugin writes gpb's message modules with `messages_only`.
-#[allow(dead_code, reason = "only the test files of such generators use it")]
-pub struct Language {
-    /// The language's flag, `--<flag> DIR`, whose options `--<flag>-opt` takes.
-    pub flag: &'static str,
-    /// The name of the generator of the plugin's half, which `--plugin-path` names it by.
-    pub half: &'static str,
-    /// Cases that only the whole language tells apart, as their errors or files come from the
-    /// plugin's half alone, or that the expected files can't hold: [`Generator::check_plugin`] runs
-    /// them besides the generator's cases, and [`Generator::check_expected`] doesn't.
-    pub cases: &'static [Case],
-}
-
-/// A built-in generator and its corpus.
+/// A plugin and its corpus.
 pub struct Generator {
-    /// The generator's name, the `<name>` of `--plugin <name>=DIR` and `protoc-gen-<name>`.
+    /// The plugin's generator name, the `<name>` of `--plugin <name>=DIR` and `protoc-gen-<name>`.
     pub name: &'static str,
     /// The directory of `tests` that holds the corpus.
     pub corpus: &'static str,
-    /// How the plugin it was ported from reports errors.
-    pub failure: Failure,
+    /// The environment variable that names the plugin's executable.
+    pub variable: &'static str,
     pub cases: &'static [Case],
-    /// Its language, when it ports half of its plugin: [`Generator::check_plugin`] then runs each
-    /// case through the language, with the plugin's half beside the built-in generator, against
-    /// the whole plugin in its place.
-    pub language: Option<Language>,
 }
 
 impl Generator {
@@ -93,64 +56,43 @@ impl Generator {
             .join(self.corpus)
     }
 
-    /// Generates `case` into `out`, with the built-in generator, or with `plugin` in its place.
-    fn generate(&self, case: &Case, out: &Path, plugin: Option<&Path>) -> Output {
+    /// The plugin's executable, which [`Generator::variable`] names.
+    fn plugin(&self) -> PathBuf {
+        let variable = self.variable;
+        let Some(plugin) = std::env::var_os(variable) else {
+            panic!("{variable} names protoc-gen-{} to test", self.name);
+        };
+        PathBuf::from(plugin)
+    }
+
+    /// Generates `dir` of the corpus into `out` with the plugin and `options`, and returns the
+    /// output with its stderr made the same wherever the plugin is (see [`Generator::stderr`]).
+    fn generate(&self, plugin: &Path, dir: &str, options: &[&str], out: &Path) -> Output {
         let name = self.name;
         let mut command = Command::new(env!("CARGO_BIN_EXE_trevrpc"));
         command
-            .current_dir(self.corpus().join(case.dir))
+            .current_dir(self.corpus().join(dir))
             .arg("generate")
+            .arg("--plugin-path")
+            .arg(format!("{name}={}", plugin.display()))
             .arg("--plugin")
             .arg(format!("{name}={}", out.display()));
-        for option in case.options {
+        for option in options {
             command.arg("--plugin-opt").arg(format!("{name}:{option}"));
         }
-        match (plugin, &self.language) {
-            (Some(plugin), _) => {
-                command
-                    .arg("--plugin-path")
-                    .arg(format!("{name}={}", plugin.display()));
-            }
-            // The built-in generator alone: the half of the plugin that `--plugin` runs beside it
-            // is a stub that writes nothing.
-            (None, Some(language)) => {
-                let stub = out.with_file_name("half-stub");
-                write_empty_plugin(&stub);
-                command
-                    .arg("--plugin-path")
-                    .arg(format!("{}={}", language.half, stub.display()));
-            }
-            (None, None) => {}
-        }
-        command.arg(".").output().unwrap()
+        let mut output = command.arg(".").output().unwrap();
+        output.stderr = self.stderr(&output.stderr, plugin).into_bytes();
+        output
     }
 
-    /// Generates `case` into `out` through the language `language`, its options as the language's,
-    /// with `plugin` as the generator `generator`.
-    fn generate_language(
-        &self,
-        language: &Language,
-        case: &Case,
-        out: &Path,
-        generator: &str,
-        plugin: &Path,
-    ) -> Output {
-        let flag = language.flag;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_trevrpc"));
-        command
-            .current_dir(self.corpus().join(case.dir))
-            .arg("generate")
-            .arg(format!("--{flag}"))
-            .arg(out);
-        for option in case.options {
-            command.arg(format!("--{flag}-opt")).arg(option);
-        }
-        command
-            .arg("--plugin-path")
-            .arg(format!("{generator}={}", plugin.display()))
-            .arg(".")
-            .output()
-            .unwrap()
+    /// `stderr` with the plugin's path as `protoc-gen-<name>`, as `trevrpc` names a plugin that
+    /// fails as it exits, and without the tracebacks a plugin in Python carries in its errors,
+    /// which name the files of its installation.
+    fn stderr(&self, stderr: &[u8], plugin: &Path) -> String {
+        without_traceback(&String::from_utf8_lossy(stderr).replace(
+            &plugin.display().to_string(),
+            &format!("protoc-gen-{}", self.name),
+        ))
     }
 
     /// Checks that `output` succeeded or failed as `case` says it does.
@@ -168,9 +110,10 @@ impl Generator {
         }
     }
 
-    /// Checks the built-in generator's output for every case against `tests/<corpus>/expected`,
-    /// or writes it there with `TREVRPC_BLESS` set.
+    /// Checks the plugin's output for every case against `tests/<corpus>/expected`, or writes it
+    /// there with `TREVRPC_BLESS` set.
     pub fn check_expected(&self) {
+        let plugin = self.plugin();
         let bless = std::env::var_os("TREVRPC_BLESS").is_some();
         let expected = self.corpus().join("expected");
         if bless {
@@ -185,9 +128,12 @@ impl Generator {
             );
             let temp = tempfile::tempdir().unwrap();
             let out = temp.path().join("out");
-            let output = self.generate(case, &out, None);
+            let output = self.generate(&plugin, case.dir, case.options, &out);
             self.check_outcome(case, &output);
-            let files = read_tree(&out);
+            let files: BTreeMap<_, _> = read_tree(&out)
+                .into_iter()
+                .map(|(name, content)| (name, snapshot(content)))
+                .collect();
             assert_eq!(
                 files.is_empty(),
                 case.error.is_some(),
@@ -248,118 +194,41 @@ impl Generator {
         }
     }
 
-    /// The stderr of `trevrpc` with `plugin` in place of the built-in generator, given its stderr
-    /// with the built-in generator.
-    fn plugin_stderr(&self, built_in: &str, plugin: &Path) -> String {
-        let name = self.name;
-        let prefix = format!("trevrpc: {name}: ");
-        if self.failure != Failure::Exit {
-            return built_in.to_owned();
-        }
-        built_in
-            .split_inclusive('\n')
-            .map(|line| match line.strip_prefix(&prefix) {
-                Some(error) => format!(
-                    "protoc-gen-{name}: {error}{prefix}{} failed (exit status: 1)\n",
-                    plugin.display()
-                ),
-                None => line.to_owned(),
-            })
-            .collect()
-    }
-
-    /// Checks the plugin that the environment variable `variable` names against the built-in
-    /// generator, on every case: the same files, errors and exit status.
-    pub fn check_plugin(&self, variable: &str) {
-        if let Some(language) = &self.language {
-            self.check_language(language, variable);
-            return;
-        }
-        self.check_plugin_with(
-            variable,
-            if self.failure == Failure::Traceback {
-                without_traceback
-            } else {
-                str::to_owned
-            },
+    /// Checks that `trevrpc` refuses `tests/<corpus>/editions`, an editions file, for the plugin,
+    /// whose responses declare no editions support. The error is `trevrpc`'s, not the plugin's,
+    /// so it is no [`Case`].
+    #[allow(dead_code, reason = "only the plugins with an editions corpus use it")]
+    pub fn check_refuses_editions(&self) {
+        let temp = tempfile::tempdir().unwrap();
+        let output = self.generate(&self.plugin(), "editions", &[], &temp.path().join("out"));
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "trevrpc: service.proto: is an editions file, but code generator {} hasn't been \
+                 updated to support editions yet. Please ask the owner of this code generator to \
+                 add support or switch back to proto2/proto3.\nnothing was written\n",
+                self.name
+            )
         );
-    }
-
-    /// [`Generator::check_plugin`], with the plugin's stderr passed through `normalize` first.
-    fn check_plugin_with(&self, variable: &str, normalize: fn(&str) -> String) {
-        let Some(plugin) = std::env::var_os(variable) else {
-            panic!("{variable} names the plugin to compare the built-in generator with");
-        };
-        let plugin = PathBuf::from(plugin);
-        for case in self.cases {
-            let temp = tempfile::tempdir().unwrap();
-            let (built_in_out, plugin_out) =
-                (temp.path().join("built-in"), temp.path().join("plugin"));
-            let built_in = self.generate(case, &built_in_out, None);
-            let mut external = self.generate(case, &plugin_out, Some(&plugin));
-            external.stderr = normalize(&String::from_utf8_lossy(&external.stderr)).into_bytes();
-            self.check_outcome(case, &external);
-            assert_eq!(
-                self.plugin_stderr(&String::from_utf8_lossy(&built_in.stderr), &plugin),
-                String::from_utf8_lossy(&external.stderr),
-                "{}: stderr",
-                case.name
-            );
-            assert_eq!(
-                built_in.status.success(),
-                external.status.success(),
-                "{}: status",
-                case.name
-            );
-            assert_eq!(
-                read_tree(&built_in_out),
-                read_tree(&plugin_out),
-                "{}: files",
-                case.name
-            );
-        }
     }
 }
 
-impl Generator {
-    /// [`Generator::check_plugin`] through `language`: on every case, the language as it runs, the
-    /// built-in generator with the plugin as its half beside it, against the whole plugin in place
-    /// of the built-in generator. An error of the half alone names the half, which the whole
-    /// plugin's names the built-in generator: the stderr is compared with the half's name
-    /// replaced.
-    fn check_language(&self, language: &Language, variable: &str) {
-        let Some(plugin) = std::env::var_os(variable) else {
-            panic!("{variable} names the plugin to compare the built-in generator with");
-        };
-        let plugin = PathBuf::from(plugin);
-        let half_prefix = format!("trevrpc: {}: ", language.half);
-        let prefix = format!("trevrpc: {}: ", self.name);
-        for case in self.cases.iter().chain(language.cases) {
-            let temp = tempfile::tempdir().unwrap();
-            let (split_out, whole_out) = (temp.path().join("split"), temp.path().join("whole"));
-            let split = self.generate_language(language, case, &split_out, language.half, &plugin);
-            let whole = self.generate_language(language, case, &whole_out, self.name, &plugin);
-            self.check_outcome(case, &whole);
-            assert_eq!(
-                String::from_utf8_lossy(&split.stderr).replace(&half_prefix, &prefix),
-                String::from_utf8_lossy(&whole.stderr),
-                "{}: stderr",
-                case.name
-            );
-            assert_eq!(
-                split.status.success(),
-                whole.status.success(),
-                "{}: status",
-                case.name
-            );
-            assert_eq!(
-                read_tree(&split_out),
-                read_tree(&whole_out),
-                "{}: files",
-                case.name
-            );
-        }
+/// The expected form of a generated file: a file gpb generated as its first attribute, the
+/// `-module` of a module or the `-ifndef` of a header, as the plugins name gpb's files, and gpb
+/// alone writes the rest, which the runtimes' tests compile and run; any other file as it is.
+fn snapshot(content: Vec<u8>) -> Vec<u8> {
+    let text = String::from_utf8_lossy(&content);
+    let mut lines = text.lines();
+    if !lines
+        .by_ref()
+        .take_while(|line| line.starts_with("%%"))
+        .any(|line| line.starts_with("%% Generated by gpb_compile version "))
+    {
+        return content;
     }
+    let attribute = lines.find(|line| line.starts_with('-')).unwrap_or_default();
+    format!("%% gpb's file, but for its name\n{attribute}\n").into_bytes()
 }
 
 /// `stderr` without the tracebacks Python prints before an exception: each `Traceback (most recent
@@ -377,17 +246,6 @@ fn without_traceback(stderr: &str) -> String {
     }
     kept.push_str(rest);
     kept
-}
-
-/// Writes at `path` a plugin that answers every request with an empty response that supports proto3
-/// optional fields (`supported_features` = 1).
-pub fn write_empty_plugin(path: &Path) {
-    fs::write(path, "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
 }
 
 /// The files under `dir`, by path relative to it.

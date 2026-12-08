@@ -1,29 +1,27 @@
-//! The built-in Go service generator on every proto of `tests/go`, with each set of options.
+//! `protoc-gen-trevrpc-go`, as `trevrpc` runs it, on every proto of `tests/go` with each set of
+//! options, against the files and errors of `tests/go/expected`: a change to the plugin's output
+//! must change them too.
 //!
-//! Its output is checked against the files of `tests/go/expected`, which come from
-//! `protoc-gen-trevrpc-go`, the plugin it was ported from: a change to the output must change them
-//! too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test go_generator` writes them again.
-//!
-//! The plugin is checked against the built-in generator: the same files and errors.
-//! `TREVRPC_GO_PLUGIN` names its executable; the Nix checks build it from `trevrpc-go`, and
-//! locally:
+//! `TREVRPC_GO_PLUGIN` names the plugin's executable; the Nix checks build it from `trevrpc-go`,
+//! and locally:
 //!
 //! ```sh
 //! (cd trevrpc-go && go build -o /tmp/ ./cmd/protoc-gen-trevrpc-go)
 //! TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test -p trevrpc-cli --test go_generator -- --ignored
 //! ```
+//!
+//! `TREVRPC_BLESS=1` with those writes the expected files again.
 
 #[path = "support/generators.rs"]
 mod generators;
 
-use generators::{Case, Failure, Generator};
+use generators::{Case, Generator};
 
 const GO: Generator = Generator {
     name: "trevrpc-go",
     corpus: "go",
-    failure: Failure::Response,
+    variable: "TREVRPC_GO_PLUGIN",
     cases: CASES,
-    language: None,
 };
 
 const CASES: &[Case] = &[
@@ -325,12 +323,7 @@ const CASES: &[Case] = &[
 ];
 
 #[test]
-fn the_go_generator_writes_the_expected_files_and_errors() {
+#[ignore = "needs TREVRPC_GO_PLUGIN, the protoc-gen-trevrpc-go to test"]
+fn protoc_gen_trevrpc_go_writes_the_expected_files_and_errors() {
     GO.check_expected();
-}
-
-#[test]
-#[ignore = "needs TREVRPC_GO_PLUGIN, the protoc-gen-trevrpc-go to compare with"]
-fn protoc_gen_trevrpc_go_matches_the_built_in_generator() {
-    GO.check_plugin("TREVRPC_GO_PLUGIN");
 }
