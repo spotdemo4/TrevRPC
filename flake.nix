@@ -173,6 +173,10 @@
           release = pkgs.mkShell {
             packages = with pkgs; [
               flake-release
+              # git subtree, which splits trevrpc-swift out for its GitHub mirror, and ssh, which
+              # pushes it there
+              git
+              openssh
               # protobuf
               buf
               # rust

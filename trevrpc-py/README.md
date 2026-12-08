@@ -7,10 +7,11 @@ QMux over TLS on the server's TCP listener where UDP is blocked, on messages gen
 [protobuf-py](https://github.com/bufbuild/protobuf-py). It is a client only, asyncio only, and requires
 Python 3.14.
 
-> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version
-> are compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
-> `trevrpc-kotlin` 1.14.1, `trevrpc-erlang` 1.14.1, and `trevrpc-py` 1.14.1. Compatibility across different versions
-> isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations have versions of their own.
+> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version are
+> compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
+> `trevrpc-kotlin` 1.14.1, `trevrpc-erlang` 1.14.1, `trevrpc-py` 1.14.1, and `trevrpc-swift` 1.14.1. Compatibility
+> across different versions isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations
+> have versions of their own.
 
 See the [Python Guide](https://trev.zip/llc/TrevRPC/wiki/Python-Guide) for the whole API and its
 [limitations](https://trev.zip/llc/TrevRPC/wiki/Python-Guide#limitations).

@@ -14,6 +14,42 @@ QUIC implementation with Apple's Network.framework: it is the open-source protoc
 [swift-network-evolution](https://github.com/apple/swift-network-evolution), which ships inside Apple's platforms as
 Network.framework.
 
+> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version
+> are compatible with each other: `trevrpc-swift` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-rust` 1.14.1, and
+> `trevrpc-erlang` 1.14.1. Compatibility across different versions isn't guaranteed yet; that's a milestone for 2.0.
+
+## Installing
+
+trevrpc-swift is developed in the [TrevRPC](https://trev.zip/llc/TrevRPC) repository, where issues and pull requests
+go. SwiftPM only reads a package at the root of a repository, so each release is also pushed to
+[github.com/trev-zip/trevrpc-swift](https://github.com/trev-zip/trevrpc-swift), a read-only mirror of this directory:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/trev-zip/trevrpc-swift.git", from: "1.14.1"),
+],
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [
+            .product(name: "TrevRPC", package: "trevrpc-swift"),
+            .product(name: "TrevRPCNIOQUIC", package: "trevrpc-swift"),
+            .product(name: "TrevRPCQMux", package: "trevrpc-swift"),
+        ]
+    ),
+]
+```
+
+Each release is also in the Swift package registry of trev.zip as `llc.trevrpc-swift`:
+
+```sh
+swift package-registry set --scope llc https://trev.zip/api/packages/llc/swift
+```
+
+```swift
+.package(id: "llc.trevrpc-swift", from: "1.14.1"),
+```
+
 ## Products
 
 | Product                    | What it is                                                                        |
@@ -141,7 +177,7 @@ Implemented, and checked against every server by the interop matrix:
   a dictionary on `COMPRESSION_MESSAGE` methods, and stream compression on `COMPRESSION_STREAM` methods, optimistic
   from the first call, with the replay of a call the server refuses. The codec is libzstd, built from the reference
   sources through their own SwiftPM manifest, so it is the same on Linux and iOS. See
-  [Compression](../wiki/Compression.md#swift).
+  [Compression](https://trev.zip/llc/TrevRPC/wiki/Compression#swift).
 - Flow control both ways. A call's sends wait until the server's flow control lets each message through, and a
   stream holds at most the message being written. A call reads ahead at most 32 messages or 1 MiB, and a QUIC stream
   takes what arrives from the stack on its own while it holds less than 64 KiB nobody read; beyond both it reads
@@ -175,9 +211,9 @@ Implemented, and checked against every server by the interop matrix:
   without the option. The transport stamps the reads that bring the call's bytes, over QUIC each read the call takes
   from swift-nio-quic, over QMux each record as it arrives, and datagrams and message streams as they arrive; a call
   without the option reads no clock. See
-  [Message Arrival Timing](../wiki/Connection-Lifecycle.md#message-arrival-timing).
+  [Message Arrival Timing](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle#message-arrival-timing).
 - The load-benchmark client: `trevrpc-interop-swift bench` runs every scenario and compression mode of
-  [`bench/README.md`](../bench/README.md#client), and the packaged `trevrpc-bench` runs it against the Go and Rust
+  [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#client), and the packaged `trevrpc-bench` runs it against the Go and Rust
   servers. It reports no wire bytes per message, which needs the bytes the connection sent and received: the connection
   stats count no bytes received.
 
@@ -196,6 +232,9 @@ swift build                              # in trevrpc-swift/
 SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0 swift test
 bash interop/generate.sh                 # after changing interop/proto or the plugin
 ```
+
+The tests read the golden vectors in the repository's `testdata/`, so they run from a TrevRPC checkout, not from the
+GitHub mirror, which holds this directory alone.
 
 Set `SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0` for the tests: swift-testing captures a backtrace for every thrown error,
 and with this toolchain on Linux, unwinding through `Task.sleep` crashes the test runner.

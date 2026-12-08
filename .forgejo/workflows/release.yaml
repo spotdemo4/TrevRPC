@@ -212,6 +212,77 @@ jobs:
             packages.x86_64-linux.trevrpc-rust-otel
             packages.x86_64-linux.trevrpc-rust-protovalidate
 
+  swift:
+    # zizmor: ignore[excessive-permissions]
+    name: trevrpc-swift
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@09a624b635f8ee545144558337949ada5dee8bc4 # v1.84.0
+        with:
+          token: ${{ secrets.DOCTOR_TOKEN }}
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+          fetch_depth: 0
+          shell: release
+
+      # flake-release archives the package's source into the Forgejo Swift registry as
+      # llc.trevrpc-swift, with package-metadata.json as its metadata.
+      - name: Release to Forgejo
+        run: flake-release
+        env:
+          GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+          DELETE_OLD_RELEASE_ARTIFACTS: 2
+          PACKAGES: packages.x86_64-linux.trevrpc-swift
+
+      # SwiftPM only reads a Package.swift at the root of a repository, tagged with a bare version,
+      # and the Swift Package Index only lists GitHub repositories. So trevrpc-swift/ goes to
+      # github.com/trev-zip/trevrpc-swift as its own history: git subtree split rebuilds the same
+      # commits from the same history every time, and the release's trevrpc-swift/vX.Y.Z tag becomes
+      # vX.Y.Z there. main only moves forward: it takes the split only when the mirror's main is an
+      # ancestor of it, so an older release, rerun or run behind a newer one, pushes just its tag.
+      # The push is atomic, so a tag on the mirror that points elsewhere fails it without moving
+      # main, and so does a newer release that moved main after the check; a rerun then pushes the
+      # tag alone. Rerunning the newest release pushes the same commits again, which changes nothing.
+      - name: Mirror to GitHub
+        run: |
+          set -euo pipefail
+          tag=$(git tag --points-at HEAD --list 'trevrpc-swift/v*')
+          if [ -z "$tag" ]; then
+            echo "no trevrpc-swift tag on $(git rev-parse HEAD), nothing to mirror"
+            exit 0
+          fi
+          split=$(git subtree split --quiet --prefix=trevrpc-swift HEAD)
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$MIRROR_KEY" > "$ssh_dir/key"
+          chmod 600 "$ssh_dir/key"
+          printf 'github.com %s\n' "$GITHUB_HOST_KEY" > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
+          mirror=git@github.com:trev-zip/trevrpc-swift.git
+          refs=("$split:refs/tags/${tag#trevrpc-swift/}")
+          # Assigned first, so that set -e stops at a failed ls-remote instead of reading it as an
+          # empty mirror.
+          mirror_main=$(git ls-remote "$mirror" refs/heads/main)
+          if [ -z "$mirror_main" ]; then
+            refs+=("$split:refs/heads/main")
+          else
+            git fetch --quiet "$mirror" main
+            if git merge-base --is-ancestor FETCH_HEAD "$split"; then
+              refs+=("$split:refs/heads/main")
+            else
+              echo "the mirror's main is not an ancestor of $tag, pushing only its tag"
+            fi
+          fi
+          git push --atomic "$mirror" "${refs[@]}"
+        env:
+          # A deploy key with write access to the mirror only.
+          MIRROR_KEY: ${{ secrets.SWIFT_MIRROR_KEY }}
+          # github.com's published Ed25519 host key (`gh api meta`).
+          GITHUB_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+
   buf:
     # zizmor: ignore[excessive-permissions]
     name: buf.build/trevrpc/trevrpc

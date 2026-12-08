@@ -36,4 +36,5 @@ packages = [
   "trevrpc-rust",
   "trevrpc-rust/crates/protoc-gen-trevrpc-rust",
   "trevrpc-rust/crates/trevrpc-interop",
+  "trevrpc-swift",
 ]

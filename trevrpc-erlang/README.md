@@ -2,10 +2,11 @@
 
 The BEAM runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2: one Hex package, `trevrpc`, for Erlang, Gleam and Elixir projects, with servers that serve native QUIC and QMux over TLS (and, when enabled, the HTTP mapping over HTTP/3 and HTTP/2 and browser sessions over WebTransport and QMux over WebSocket), and native QUIC clients that fall back to QMux over TLS when UDP is blocked. It is pure Erlang, built on [erlang_quic](https://github.com/benoitc/erlang_quic), [erlang-webtransport](https://github.com/benoitc/erlang-webtransport), [erlang_h2](https://github.com/benoitc/erlang_h2), [erlang_h1](https://github.com/benoitc/erlang_h1), [erlang_ws](https://github.com/benoitc/erlang_ws), [telemetry](https://hex.pm/packages/telemetry) and OTP's `ssl` and `zstd`, with its QMux implementation in a Hex package of its own, [`qmux`](qmux), and needs Erlang/OTP 29 or later. A typed Gleam binding is part of the package, and `protoc-gen-trevrpc-elixir` generates Elixir code over the runtime.
 
-> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version
-> are compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
-> `trevrpc-kotlin` 1.14.1, `trevrpc-erlang` 1.14.1, and `trevrpc-py` 1.14.1. Compatibility across different versions
-> isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations have versions of their own.
+> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version are
+> compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
+> `trevrpc-kotlin` 1.14.1, `trevrpc-erlang` 1.14.1, `trevrpc-py` 1.14.1, and `trevrpc-swift` 1.14.1. Compatibility
+> across different versions isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations
+> have versions of their own.
 
 ## Packages
 

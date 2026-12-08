@@ -1,0 +1,9 @@
+{
+  "description": "A client and code generator for TrevRPC, a protobuf RPC framework over QUIC",
+  "licenseURL": "https://github.com/trev-zip/trevrpc-swift/blob/main/LICENSE",
+  "readmeURL": "https://github.com/trev-zip/trevrpc-swift/blob/main/README.md",
+  "repositoryURLs": [
+    "https://github.com/trev-zip/trevrpc-swift.git",
+    "https://github.com/trev-zip/trevrpc-swift"
+  ]
+}

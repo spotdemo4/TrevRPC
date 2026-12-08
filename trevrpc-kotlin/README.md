@@ -2,10 +2,11 @@
 
 The Kotlin client for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2. It is client-only and targets Android: calls are `POST /trevrpc` over HTTP/3 through [Cronet](https://developer.android.com/develop/connectivity/cronet), and when UDP is blocked Cronet falls back to HTTP/2 over TCP on its own, so there is nothing to configure. Servers are written in Go, Rust, or Erlang.
 
-> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version
-> are compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
-> `trevrpc-kotlin` 1.14.1, `trevrpc-erlang` 1.14.1, and `trevrpc-py` 1.14.1. Compatibility across different versions
-> isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations have versions of their own.
+> **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version are
+> compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
+> `trevrpc-kotlin` 1.14.1, `trevrpc-erlang` 1.14.1, `trevrpc-py` 1.14.1, and `trevrpc-swift` 1.14.1. Compatibility
+> across different versions isn't guaranteed yet; that's a milestone for 2.0. The QMux packages and the integrations
+> have versions of their own.
 
 ## Packages
 

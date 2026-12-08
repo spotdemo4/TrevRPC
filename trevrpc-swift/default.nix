@@ -17,9 +17,14 @@ stdenv.mkDerivation (finalAttrs: {
   pname = "trevrpc-swift";
   version = "1.14.1";
 
+  # flake-release archives this source as the registry release, so it holds the README, the
+  # license and the registry metadata too.
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
+      ./LICENSE
+      ./README.md
+      ./package-metadata.json
       ./Package.swift
       ./Package.resolved
       ./Sources
