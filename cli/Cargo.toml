@@ -48,7 +48,7 @@ trevrpc-generators = { path = "generators" }
 # The service code of the Rust code, built in.
 protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../trevrpc-rust/crates/protoc-gen-trevrpc-rust" }
 # The files of buf Schema Registry modules, which the BSR sends base64-encoded.
-base64 = "0.22"
+base64 = "0.23"
 # The TLS crypto provider of the BSR client, as the Rust runtime's default. Held at one release, as
 # trevrpc-rust holds it: rind ships API changes in patch releases.
 rind-rustls = "=0.23.5"
