@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package shared.str;
+
+option go_package = "example.com/types/string";
+
+message Text {}

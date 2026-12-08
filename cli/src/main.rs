@@ -12,6 +12,7 @@ mod deps;
 mod descriptor;
 mod digest;
 mod embedded;
+mod generators;
 mod git;
 mod gotool;
 mod languages;

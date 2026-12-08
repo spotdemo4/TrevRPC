@@ -116,8 +116,9 @@ impl Settings {
                 ));
             };
             for (plugin, options) in language.plan(&settings.options)? {
-                // A path for a built-in generator swaps it for that executable.
-                let runner = if locator.overrides(plugin.name) {
+                // A path for a built-in generator, or a go.mod that pins it, swaps it for that
+                // executable.
+                let runner = if locator.replaces(plugin.name, out) {
                     Runner::External
                 } else {
                     plugin.runner
@@ -135,7 +136,7 @@ impl Settings {
         for extra in &self.plugins {
             let name = extra.name.as_str();
             let runner = match plugin::builtin(name) {
-                _ if locator.overrides(name) => Runner::External,
+                _ if locator.replaces(name, &extra.out) => Runner::External,
                 Some(builtin) => Runner::Builtin(*builtin),
                 None if plugin::is_protoc_generator(name)
                     && locator.plugin(name, &extra.out)?.is_none() =>

@@ -41,12 +41,7 @@ const GO: Plugin = external(
     "install it with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`, or pin it \
      in go.mod with `go get -tool google.golang.org/protobuf/cmd/protoc-gen-go`",
 );
-const TREVRPC_GO: Plugin = external(
-    "trevrpc-go",
-    Scope::Own,
-    "install it with `go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`, \
-     or pin it in go.mod with `go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go`",
-);
+const TREVRPC_GO: Plugin = builtin(plugin::TREVRPC_GO, Scope::Own);
 // Rust: the messages of every file whose messages the services use.
 const PROST: Plugin = builtin(plugin::PROST, Scope::Used);
 const BUFFA: Plugin = builtin(plugin::BUFFA, Scope::Used);
@@ -131,10 +126,10 @@ pub const LANGUAGES: [Language; 9] = [
         name: "go",
         alias: None,
         opt_flag: "go-opt",
-        help: "Go: messages with protoc-gen-go and services with protoc-gen-trevrpc-go",
-        opt_help: "Go option: paths (source_relative unless module is given), module, \
-                   import_path and M<file> go to both generators, runtime_import, file_suffix \
-                   and service_prefix to protoc-gen-trevrpc-go, and the others to protoc-gen-go",
+        help: "Go: messages with protoc-gen-go and services with trevrpc-go, built in",
+        opt_help: "Go option: paths (source_relative unless module is given), module and \
+                   M<file> go to both generators, runtime_import, file_suffix and service_prefix \
+                   to trevrpc-go, and the others to protoc-gen-go",
         plan: |options| Ok(plan_go(options)),
     },
     Language {
@@ -242,7 +237,7 @@ fn plan_go(options: &[String]) -> Plan {
     // agree.
     let (mut messages, mut services) = split(
         options,
-        |key| matches!(key, "paths" | "module" | "import_path") || key.starts_with('M'),
+        |key| matches!(key, "paths" | "module") || key.starts_with('M'),
         |key| matches!(key, "runtime_import" | "file_suffix" | "service_prefix"),
     );
     // protoc-gen-trevrpc-go writes files beside their protos without paths or module, and
@@ -361,7 +356,6 @@ mod tests {
                 &[
                     "paths=source_relative",
                     "Mfoo.proto=example.com/foo",
-                    "import_path=example.com/x",
                     "service_prefix=X",
                     "annotate_code"
                 ]
@@ -372,7 +366,6 @@ mod tests {
                     strings(&[
                         "paths=source_relative",
                         "Mfoo.proto=example.com/foo",
-                        "import_path=example.com/x",
                         "annotate_code"
                     ])
                 ),
@@ -381,7 +374,6 @@ mod tests {
                     strings(&[
                         "paths=source_relative",
                         "Mfoo.proto=example.com/foo",
-                        "import_path=example.com/x",
                         "service_prefix=X"
                     ])
                 ),

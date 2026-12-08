@@ -24,7 +24,7 @@ direnv allow
 | `trevrpc-kotlin/` | Android client and its [packages](trevrpc-kotlin#packages): `core/`, `transport-cronet/`, `protovalidate/`, `protoc-gen-trevrpc-kotlin/`; the Android interop app (`interop-android/`)                                                                                                     |
 | `trevrpc-erlang/` | Erlang runtime with its Gleam binding (`src/trevrpc/`) and its [packages](trevrpc-erlang#packages): `qmux/`, `opentelemetry/`, `autocert/`, `protovalidate/`, `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/`, `protoc-gen-trevrpc-elixir/`; the interop executable (`interop/`) |
 | `trevrpc-py/`     | Python client and its [packages](trevrpc-py#installing): `protoc-gen-trevrpc-py/`; the interop client (`interop/`)                                                                                                                                                                         |
-| `cli/`            | `trevrpc`, the code generator: compiles protos without protoc and runs every language's generators, the Rust ones built in                                                                                                                                                                 |
+| `cli/`            | `trevrpc`, the code generator: compiles protos without protoc and runs every language's generators, the Rust ones and Go's services built in                                                                                                                                               |
 | `interop/`        | cross-runtime test suite                                                                                                                                                                                                                                                                   |
 | `bench/`          | load benchmarks and the grpc-go and connect-go baselines                                                                                                                                                                                                                                   |
 | `testdata/`       | wire, QMux, and zstd golden vectors shared by the runtimes                                                                                                                                                                                                                                 |
@@ -86,6 +86,15 @@ and in `cli/`, whose tests compare it with the dev shell's `protoc`:
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
+```
+
+The CLI's built-in `trevrpc-go` is a port of `trevrpc-go/cmd/protoc-gen-trevrpc-go/`, so a change to one needs the same
+change in the other, in `cli/src/generators/go/`. The `trevrpc-cli-test` check compares the two on the protos of
+`cli/tests/go`; to compare them locally:
+
+```sh
+(cd trevrpc-go && go build -o /tmp/ ./cmd/protoc-gen-trevrpc-go)
+(cd cli && TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test --test go_parity -- --ignored)
 ```
 
 with [npm](https://docs.npmjs.com/) and [oxlint](https://oxc.rs/), in `trevrpc-js/`, then in `trevrpc-js/effect/`, `trevrpc-js/protovalidate/` and

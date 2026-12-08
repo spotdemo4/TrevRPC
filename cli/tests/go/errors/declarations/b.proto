@@ -1,0 +1,8 @@
+syntax = "proto3";
+package b;
+
+option go_package = "example.com/same";
+service Greeter {
+  rpc Put(N) returns (N);
+}
+message N {}

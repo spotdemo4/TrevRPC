@@ -1,0 +1,38 @@
+edition = "2023";
+
+package editions.v2023;
+
+import "google/protobuf/go_features.proto";
+import "trevrpc/options.proto";
+
+option features.(pb.go).api_level = API_OPAQUE;
+option features.field_presence = IMPLICIT;
+option go_package = "example.com/editions/v2023";
+
+message Secret {
+  string token = 1 [debug_redact = true];
+}
+
+// A delimited field, which descriptors give as a group, still holds the redacted field.
+message Envelope {
+  Secret secret = 1 [features.message_encoding = DELIMITED];
+  string note = 2 [features.field_presence = EXPLICIT];
+}
+
+message Plain {
+  string a = 1;
+}
+
+service Editions {
+  rpc Send(stream Plain) returns (stream Envelope) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_STREAM
+      response_delivery: DELIVERY_DROPPABLE
+    };
+  }
+  rpc Get(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {urgency: 1}
+    };
+  }
+}

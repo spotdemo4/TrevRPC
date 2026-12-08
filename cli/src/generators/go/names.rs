@@ -1,0 +1,281 @@
+//! Go names, as protogen (`google.golang.org/protobuf/compiler/protogen` and its `internal/strs`)
+//! makes them, so that the generated code names what protoc-gen-go generates.
+
+use std::fmt::Write as _;
+
+/// Go's keywords, which `GoSanitized` prefixes with `_`.
+const KEYWORDS: [&str; 25] = [
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+];
+
+/// The names of Go's universe scope (`types.Universe.Names()`), which an import may not take.
+pub const UNIVERSE: [&str; 44] = [
+    "any",
+    "append",
+    "bool",
+    "byte",
+    "cap",
+    "clear",
+    "close",
+    "comparable",
+    "complex",
+    "complex128",
+    "complex64",
+    "copy",
+    "delete",
+    "error",
+    "false",
+    "float32",
+    "float64",
+    "imag",
+    "int",
+    "int16",
+    "int32",
+    "int64",
+    "int8",
+    "iota",
+    "len",
+    "make",
+    "max",
+    "min",
+    "new",
+    "nil",
+    "panic",
+    "print",
+    "println",
+    "real",
+    "recover",
+    "rune",
+    "string",
+    "true",
+    "uint",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uint8",
+    "uintptr",
+];
+
+/// `strs.GoCamelCase`: camel-cases a protobuf name for a Go identifier, byte by byte. An interior
+/// `_` or `.` before a lower case letter is dropped and the letter upper-cased; a leading `_`, or
+/// one after a `.`, becomes `X`; another `.` becomes `_`.
+pub fn go_camel_case(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let lower = |index: usize| bytes.get(index).is_some_and(u8::is_ascii_lowercase);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        let next = index.saturating_add(1);
+        match byte {
+            b'.' if lower(next) => {}
+            b'.' => out.push(b'_'),
+            b'_' if index == 0 || bytes.get(index.wrapping_sub(1)) == Some(&b'.') => out.push(b'X'),
+            b'_' if lower(next) => {}
+            byte if byte.is_ascii_digit() => out.push(byte),
+            byte => {
+                out.push(byte.to_ascii_uppercase());
+                while lower(index.saturating_add(1)) {
+                    index = index.saturating_add(1);
+                    out.extend(bytes.get(index));
+                }
+            }
+        }
+        index = index.saturating_add(1);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `strs.GoSanitized`: a valid Go identifier for `name`. Characters other than letters and digits
+/// become `_`, and a keyword, or a name that doesn't start with a letter, takes a leading `_`.
+pub fn go_sanitized(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphabetic() || c.is_numeric() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let starts_with_letter = sanitized.chars().next().is_some_and(char::is_alphabetic);
+    if KEYWORDS.contains(&sanitized.as_str()) || !starts_with_letter {
+        format!("_{sanitized}")
+    } else {
+        sanitized
+    }
+}
+
+/// `cleanPackageName`: the Go package name for `name`.
+pub fn clean_package_name(name: &str) -> String {
+    go_sanitized(name)
+}
+
+/// `path.Base`: the last element of a `/`-separated path, trailing slashes removed.
+pub fn path_base(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if path.is_empty() { "." } else { "/" };
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
+}
+
+/// `path.Join` of two elements, cleaned as Go's `path.Clean` cleans it.
+pub fn path_join(a: &str, b: &str) -> String {
+    let joined = match (a.is_empty(), b.is_empty()) {
+        (true, true) => return String::new(),
+        (true, false) => b.to_owned(),
+        (false, true) => a.to_owned(),
+        (false, false) => format!("{a}/{b}"),
+    };
+    path_clean(&joined)
+}
+
+/// `path.Clean`.
+fn path_clean(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_owned();
+    }
+    let rooted = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    match (rooted, joined.is_empty()) {
+        (true, _) => format!("/{joined}"),
+        (false, true) => ".".to_owned(),
+        (false, false) => joined,
+    }
+}
+
+/// Go's `%q` of a string, `strconv.Quote`, for the ASCII names and paths of a schema: `"` and `\`
+/// escaped, control characters as Go escapes them.
+pub fn quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len().saturating_add(2));
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{b}' => out.push_str("\\v"),
+            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Whether `name` is a Go identifier, as `go/token.IsIdentifier` has it.
+pub fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let starts = chars.next().is_some_and(|c| c == '_' || c.is_alphabetic());
+    starts && chars.all(|c| c == '_' || c.is_alphanumeric()) && !KEYWORDS.contains(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camel_case_matches_protogen() {
+        for (name, expected) in [
+            ("greeter", "Greeter"),
+            ("say_hello", "SayHello"),
+            ("SayHello", "SayHello"),
+            ("_private", "XPrivate"),
+            ("v2_thing", "V2Thing"),
+            ("get2_things", "Get2Things"),
+            ("Outer.Inner", "Outer_Inner"),
+            ("outer.inner", "OuterInner"),
+            ("a.b_c", "ABC"),
+            ("HTTPServer", "HTTPServer"),
+            ("snake_Case", "Snake_Case"),
+            ("x__y", "X_Y"),
+            ("", ""),
+        ] {
+            assert_eq!(go_camel_case(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn sanitized_names_are_go_identifiers() {
+        assert_eq!(go_sanitized("trevrpc-go"), "trevrpc_go");
+        assert_eq!(
+            go_sanitized("hello/v1/greeter.proto"),
+            "hello_v1_greeter_proto"
+        );
+        assert_eq!(go_sanitized("1x.proto"), "_1x_proto");
+        assert_eq!(go_sanitized("func"), "_func");
+        assert_eq!(go_sanitized("v1"), "v1");
+    }
+
+    #[test]
+    fn paths_join_and_clean_as_go_does() {
+        assert_eq!(path_base("example.com/a/v1"), "v1");
+        assert_eq!(path_base("example.com/a/"), "a");
+        assert_eq!(
+            path_join("example.com/a", "greeter"),
+            "example.com/a/greeter"
+        );
+        assert_eq!(path_join("example.com/./a/../b", "x"), "example.com/b/x");
+    }
+
+    #[test]
+    fn quoting_escapes_as_go_does() {
+        assert_eq!(quoted("/a.B/C"), "\"/a.B/C\"");
+        assert_eq!(quoted("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn identifiers_are_checked_as_go_does() {
+        assert!(is_identifier("ApiService"));
+        assert!(is_identifier("_x"));
+        assert!(!is_identifier("1x"));
+        assert!(!is_identifier("a-b"));
+        assert!(!is_identifier("func"));
+    }
+}

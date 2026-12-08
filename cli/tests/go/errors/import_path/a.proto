@@ -1,0 +1,8 @@
+syntax = "proto3";
+package a;
+
+option go_package = "nodots";
+service A {
+  rpc Get(M) returns (M);
+}
+message M {}

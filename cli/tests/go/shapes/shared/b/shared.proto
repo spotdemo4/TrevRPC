@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package shared.b;
+
+option go_package = "b.example/shared";
+
+message Thing {}

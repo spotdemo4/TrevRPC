@@ -44,6 +44,13 @@ pub const TREVRPC_RUST: Builtin = Builtin {
     generate: generate_trevrpc_rust,
     maximum_edition: None,
 };
+/// The services of Go code, ported from `protoc-gen-trevrpc-go`, with the editions it and
+/// protoc-gen-go declare.
+pub const TREVRPC_GO: Builtin = Builtin {
+    name: "trevrpc-go",
+    generate: crate::generators::go::generate,
+    maximum_edition: Some(EDITION_2024),
+};
 /// The `prost` messages of Rust code, from `prost-build`, which reads every file as proto2 or
 /// proto3.
 pub const PROST: Builtin = Builtin {
@@ -61,7 +68,7 @@ pub const BUFFA: Builtin = Builtin {
 
 impl Builtin {
     /// The features and editions its responses declare.
-    fn support(&self) -> Response {
+    pub fn support(&self) -> Response {
         Response {
             supported_features: Some(if self.maximum_edition.is_some() {
                 PROTO3_OPTIONAL | SUPPORTS_EDITIONS
@@ -75,7 +82,7 @@ impl Builtin {
     }
 }
 
-const BUILTINS: [Builtin; 3] = [TREVRPC_RUST, PROST, BUFFA];
+const BUILTINS: [Builtin; 4] = [TREVRPC_GO, TREVRPC_RUST, PROST, BUFFA];
 
 /// The built-in generator named `name`.
 pub fn builtin(name: &str) -> Option<&'static Builtin> {
@@ -177,12 +184,7 @@ impl Locator {
         if let Some(path) = self.overrides.get(name) {
             return Ok(Some(Executable::at(path.clone())));
         }
-        let tool = gotool::find(&executable, out).or_else(|| {
-            self.current
-                .as_deref()
-                .and_then(|current| gotool::find(&executable, current))
-        });
-        if let Some(tool) = tool {
+        if let Some(tool) = self.go_tool(&executable, out) {
             // go itself, which --plugin-path, whose names are those of generators, doesn't name.
             let go = self.search("go").ok_or_else(|| {
                 format!(
@@ -199,9 +201,22 @@ impl Locator {
         Ok(self.find(name, &executable).map(Executable::at))
     }
 
-    /// Whether `--plugin-path` names `name`.
-    pub fn overrides(&self, name: &str) -> bool {
+    /// The tool named `executable` that the `go.mod` of the module holding `out`, or else of the
+    /// current directory, pins.
+    fn go_tool(&self, executable: &str, out: &Path) -> Option<gotool::Tool> {
+        gotool::find(executable, out).or_else(|| {
+            self.current
+                .as_deref()
+                .and_then(|current| gotool::find(executable, current))
+        })
+    }
+
+    /// Whether an executable replaces the built-in generator `name` for output into `out`: one
+    /// that `--plugin-path` names, or a `protoc-gen-<name>` that a `go.mod` pins, so that a Go
+    /// module keeps the generator it pins.
+    pub fn replaces(&self, name: &str, out: &Path) -> bool {
         self.overrides.contains_key(name)
+            || self.go_tool(&format!("protoc-gen-{name}"), out).is_some()
     }
 
     /// The executable that `--plugin-path` names for `name`, or else the one named `executable`.
@@ -258,17 +273,17 @@ struct EncodedRequest {
 
 /// A `CodeGeneratorResponse`, with the editions it supports, which `prost_types` lacks.
 #[derive(Clone, PartialEq, Message)]
-struct Response {
+pub struct Response {
     #[prost(string, optional, tag = "1")]
-    error: Option<String>,
+    pub error: Option<String>,
     #[prost(uint64, optional, tag = "2")]
-    supported_features: Option<u64>,
+    pub supported_features: Option<u64>,
     #[prost(int32, optional, tag = "3")]
-    minimum_edition: Option<i32>,
+    pub minimum_edition: Option<i32>,
     #[prost(int32, optional, tag = "4")]
-    maximum_edition: Option<i32>,
+    pub maximum_edition: Option<i32>,
     #[prost(message, repeated, tag = "15")]
-    file: Vec<code_generator_response::File>,
+    pub file: Vec<code_generator_response::File>,
 }
 
 /// The encoded `CodeGeneratorRequest` that protoc would send a generator to generate `files`,

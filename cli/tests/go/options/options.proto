@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package opts;
+
+import "trevrpc/options.proto";
+
+option go_package = "example.com/opts";
+
+message Plain {
+  string a = 1;
+}
+
+message Secret {
+  string token = 1 [debug_redact = true];
+}
+
+message HoldsSecret {
+  Secret secret = 1;
+}
+
+message Recursive {
+  Recursive next = 1;
+  HoldsSecret held = 2;
+}
+
+message RecursiveClean {
+  RecursiveClean next = 1;
+  string a = 2;
+}
+
+message MapHolder {
+  map<string, Secret> secrets = 1;
+}
+
+// The method options, and message types that hold a redacted field, which no compression without a
+// dictionary may touch.
+service Opts {
+  rpc Droppable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  rpc OnlyResponses(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc StreamCompressed(stream Plain) returns (stream HoldsSecret) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamClient(stream Recursive) returns (RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamServer(RecursiveClean) returns (stream RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc Message(MapHolder) returns (RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc Urgent(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {
+        urgency: 0
+        incremental: true
+      }
+    };
+  }
+  rpc DefaultUrgency(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {}
+    };
+  }
+  rpc Incremental(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {incremental: true}
+    };
+  }
+  rpc Everything(stream Plain) returns (stream Secret) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_UNRELIABLE
+      compression: COMPRESSION_STREAM
+      priority: {urgency: 7}
+    };
+  }
+  rpc Nothing(Plain) returns (Plain) {
+    option deprecated = true;
+  }
+}

@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+option go_package = "example.com/app/gen/greeter/v1;greeterv1";
+
+message HelloRequest {
+  message Inner {
+    string name = 1;
+  }
+  Inner inner = 1;
+}
+
+message HelloReply {
+  string message = 1;
+}
+
+message Outer {
+  message Middle {
+    message Inner {}
+  }
+}
