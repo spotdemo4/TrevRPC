@@ -120,8 +120,8 @@ cachePackages = [
     hash = 'sha256-beAuxHNRUuhzcSJUh/8ztVf1zCUiaT72fg2Jvx0AuNQ='
 
   [mod.'github.com/coder/websocket']
-    version = 'v1.8.15'
-    hash = 'sha256-6QnIQMMUSzrDXaUfO+9cl4uDh0SHizFUf4GpHmJedtk='
+    version = 'v1.8.16'
+    hash = 'sha256-QNdHVL+btSHHfr958+h4QpId8n/hO+BYplL0oMzFaM0='
 
   [mod.'github.com/dunglas/httpsfv']
     version = 'v1.1.1'
