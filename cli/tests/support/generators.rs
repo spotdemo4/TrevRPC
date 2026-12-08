@@ -105,10 +105,22 @@ impl Generator {
         for option in case.options {
             command.arg("--plugin-opt").arg(format!("{name}:{option}"));
         }
-        if let Some(plugin) = plugin {
-            command
-                .arg("--plugin-path")
-                .arg(format!("{name}={}", plugin.display()));
+        match (plugin, &self.language) {
+            (Some(plugin), _) => {
+                command
+                    .arg("--plugin-path")
+                    .arg(format!("{name}={}", plugin.display()));
+            }
+            // The built-in generator alone: the half of the plugin that `--plugin` runs beside it
+            // is a stub that writes nothing.
+            (None, Some(language)) => {
+                let stub = out.with_file_name("half-stub");
+                write_empty_plugin(&stub);
+                command
+                    .arg("--plugin-path")
+                    .arg(format!("{}={}", language.half, stub.display()));
+            }
+            (None, None) => {}
         }
         command.arg(".").output().unwrap()
     }
@@ -429,6 +441,17 @@ fn without_traceback(stderr: &str) -> String {
     }
     kept.push_str(rest);
     kept
+}
+
+/// Writes at `path` a plugin that answers every request with an empty response that supports proto3
+/// optional fields (`supported_features` = 1).
+pub fn write_empty_plugin(path: &Path) {
+    fs::write(path, "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 /// The files under `dir`, by path relative to it.

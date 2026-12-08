@@ -378,15 +378,57 @@ fn erlang_needs_the_plugin_for_its_messages() {
     );
 }
 
-/// The built-in generator's error stands for its half's, which runs the same checks.
+/// A built-in generator's error and its half's are both reported when they differ, as when the
+/// plugin is missing.
 #[test]
-fn erlang_reports_the_built_in_generators_error_alone() {
+fn erlang_reports_the_built_in_generators_error_and_a_missing_plugin() {
     let output = generate_without_plugin("errors/compression");
     assert!(!output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         "trevrpc: trevrpc-erlang: example.errors.StreamUnary.Unary: COMPRESSION_STREAM requires a \
-         streaming method\nnothing was written\n"
+         streaming method\ntrevrpc: protoc-gen-trevrpc-erlang was not found; `nix build \
+         git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds it into result/bin, or \
+         `rebar3 escriptize` in its directory of trevrpc-erlang, or name it with --plugin-path \
+         trevrpc-erlang-messages=PATH\nnothing was written\n"
+    );
+}
+
+/// The half runs the same checks as the built-in generator: when it fails with the same error,
+/// that error is reported once, as the generator's.
+#[cfg(unix)]
+#[test]
+fn erlang_reports_an_error_both_halves_give_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let error = "example.errors.StreamUnary.Unary: COMPRESSION_STREAM requires a streaming method";
+    let temp = tempfile::tempdir().unwrap();
+    // A plugin whose response is that error: CodeGeneratorResponse.error (1).
+    let response = temp.path().join("response");
+    let mut encoded = vec![0x0a, u8::try_from(error.len()).unwrap()];
+    encoded.extend_from_slice(error.as_bytes());
+    std::fs::write(&response, encoded).unwrap();
+    let plugin = temp.path().join("plugin");
+    std::fs::write(
+        &plugin,
+        format!("#!/bin/sh\ncat > /dev/null\ncat '{}'\n", response.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_trevrpc"))
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erlang/errors/compression"))
+        .arg("generate")
+        .arg("--erlang")
+        .arg(temp.path().join("out"))
+        .arg("--plugin-path")
+        .arg(format!("trevrpc-erlang-messages={}", plugin.display()))
+        .arg(".")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("trevrpc: trevrpc-erlang: {error}\nnothing was written\n")
     );
 }
 

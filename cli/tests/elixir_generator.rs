@@ -496,15 +496,19 @@ fn elixir_needs_the_plugin_for_its_messages() {
     );
 }
 
-/// The built-in generator's error stands for its half's, which runs the same checks.
+/// A built-in generator's error and its half's are both reported when they differ, as when the
+/// plugin is missing.
 #[test]
-fn elixir_reports_the_built_in_generators_error_alone() {
+fn elixir_reports_the_built_in_generators_error_and_a_missing_plugin() {
     let output = generate_without_plugin("errors/when");
     assert!(!output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         "trevrpc: trevrpc-elixir: service example.errors.Guards RPC method When requires Elixir \
-         function when, which Elixir does not allow\nnothing was written\n"
+         function when, which Elixir does not allow\ntrevrpc: protoc-gen-trevrpc-elixir was not \
+         found; `nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds it into \
+         result/bin, or `rebar3 escriptize` in its directory of trevrpc-erlang, or name it with \
+         --plugin-path trevrpc-elixir-messages=PATH\nnothing was written\n"
     );
 }
 

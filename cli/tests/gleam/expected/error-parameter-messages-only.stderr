@@ -1,2 +1,2 @@
-trevrpc: trevrpc-gleam: protoc-gen-trevrpc-gleam takes no parameters, got "messages_only=true"
+trevrpc: trevrpc-gleam: protoc-gen-trevrpc-gleam takes no parameters but messages_only, got "messages_only=true"
 nothing was written

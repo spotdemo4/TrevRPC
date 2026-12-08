@@ -142,6 +142,19 @@ const TREVRPC_GLEAM_MESSAGES: Plugin = messages(
     ERLANG_INSTALL,
 );
 
+/// The half of a plugin that completes the built-in generator `name`, which ports the plugin's
+/// other half: what writes gpb's message modules beside `trevrpc-erlang`, `trevrpc-gleam` and
+/// `trevrpc-elixir`.
+pub fn half_completing(name: &str) -> Option<Plugin> {
+    [
+        TREVRPC_ERLANG_MESSAGES,
+        TREVRPC_GLEAM_MESSAGES,
+        TREVRPC_ELIXIR_MESSAGES,
+    ]
+    .into_iter()
+    .find(|half| half.completes == Some(name))
+}
+
 /// The generators of a language, each with its options.
 pub type Plan = Vec<(Plugin, Vec<String>)>;
 
@@ -398,9 +411,18 @@ fn plan_swift(options: &[String]) -> Plan {
 /// services' generator runs first, whose error `trevrpc` reports alone (see
 /// [`Plugin::completes`]).
 fn messages_only(services: Plugin, messages: Plugin, options: &[String]) -> Plan {
+    vec![
+        (services, options.to_vec()),
+        (messages, messages_only_options(options)),
+    ]
+}
+
+/// The options of the half of a plugin that writes gpb's message modules: those of the built-in
+/// generator it completes, and `messages_only`.
+pub fn messages_only_options(options: &[String]) -> Vec<String> {
     let mut messages_options = options.to_vec();
     messages_options.push("messages_only".to_owned());
-    vec![(services, options.to_vec()), (messages, messages_options)]
+    messages_options
 }
 
 fn plan_erlang(options: &[String]) -> Plan {

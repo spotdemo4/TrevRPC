@@ -49,15 +49,22 @@ pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
 ///
 /// # Errors
 ///
-/// Any other parameter, as the plugin takes none.
+/// Any other parameter, as the plugin takes none. The error names the others alone, so that this
+/// generator and the plugin beside it, which `trevrpc` gives `messages_only` too, report the same.
 fn messages_only(parameter: &str) -> Result<bool, String> {
     if parameter.is_empty() {
-        Ok(false)
-    } else if parameter.split(',').all(|part| part == "messages_only") {
+        return Ok(false);
+    }
+    let others: Vec<&str> = parameter
+        .split(',')
+        .filter(|part| *part != "messages_only")
+        .collect();
+    if others.is_empty() {
         Ok(true)
     } else {
         Err(format!(
-            "protoc-gen-trevrpc-gleam takes no parameters, got \"{parameter}\""
+            "protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"{}\"",
+            others.join(",")
         ))
     }
 }
@@ -218,7 +225,10 @@ mod tests {
         assert_eq!(messages_only("messages_only,messages_only"), Ok(true));
         assert_eq!(
             messages_only("messages_only,x"),
-            Err("protoc-gen-trevrpc-gleam takes no parameters, got \"messages_only,x\"".to_owned())
+            Err(
+                "protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"x\""
+                    .to_owned()
+            )
         );
         assert!(messages_only("messages_only=true").is_err());
         assert!(messages_only(",").is_err());

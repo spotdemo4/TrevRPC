@@ -156,13 +156,13 @@ gleam_messages_only_errors_test_() ->
             [
                 ?_assertEqual(
                     {error, <<
-                        "protoc-gen-trevrpc-gleam takes no parameters, got \"messages_only,x\""
+                        "protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"x\""
                     >>},
                     generate(["empty.proto"], <<"messages_only,x">>)
                 ),
                 ?_assertEqual(
                     {error,
-                        <<"protoc-gen-trevrpc-gleam takes no parameters, got \"messages_only=true\"">>},
+                        <<"protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"messages_only=true\"">>},
                     generate(["empty.proto"], <<"messages_only=true">>)
                 )
             ]
@@ -171,7 +171,8 @@ gleam_messages_only_errors_test_() ->
 gleam_errors_test_() ->
     trevrpc_gen_test:generating([
         ?_assertEqual(
-            {error, <<"protoc-gen-trevrpc-gleam takes no parameters, got \"x=y\"">>},
+            {error,
+                <<"protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"x=y\"">>},
             generate(["empty.proto"], <<"x=y">>)
         ),
         ?_assertEqual(

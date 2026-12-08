@@ -73,13 +73,16 @@ const CASES: &[Case] = &[
         name: "error-parameter",
         dir: "services",
         options: &["x=y"],
-        error: Some("protoc-gen-trevrpc-gleam takes no parameters, got \"x=y\""),
+        error: Some("protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"x=y\""),
     },
     Case {
         name: "error-parameter-messages-only",
         dir: "services",
         options: &["messages_only=true"],
-        error: Some("protoc-gen-trevrpc-gleam takes no parameters, got \"messages_only=true\""),
+        error: Some(
+            "protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \
+             \"messages_only=true\"",
+        ),
     },
     // The Erlang plugin's checks of methods come first.
     Case {
@@ -278,13 +281,18 @@ fn gleam_needs_the_plugin_for_its_messages() {
 
 /// Two files with one base name, by which gpb names files: the plugin fails as it reads gpb's
 /// definitions (it crashes, as it looks a file up by its base name), which the built-in generator
-/// reports as the plugin means to. Not a [`Case`], as the plugin's crash can't be compared.
+/// reports as the plugin means to. Not a [`Case`], as the plugin's crash can't be compared. The
+/// half that `--plugin trevrpc-gleam` runs too is a plugin that writes nothing.
 #[test]
 fn the_gleam_generator_refuses_two_files_with_one_base_name() {
     let output = generate("errors/base_names", |out| {
+        let half = out.with_file_name("half-stub");
+        generators::write_empty_plugin(&half);
         vec![
             "--plugin".to_owned(),
             format!("trevrpc-gleam={}", out.display()),
+            "--plugin-path".to_owned(),
+            format!("trevrpc-gleam-messages={}", half.display()),
         ]
     });
     assert!(!output.status.success());

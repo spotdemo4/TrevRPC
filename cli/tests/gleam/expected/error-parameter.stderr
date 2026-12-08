@@ -1,2 +1,2 @@
-trevrpc: trevrpc-gleam: protoc-gen-trevrpc-gleam takes no parameters, got "x=y"
+trevrpc: trevrpc-gleam: protoc-gen-trevrpc-gleam takes no parameters but messages_only, got "x=y"
 nothing was written

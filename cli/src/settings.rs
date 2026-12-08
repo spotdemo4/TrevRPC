@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::languages::LANGUAGES;
+use crate::languages::{self, LANGUAGES};
 use crate::plugin::{self, Invocation, Locator, Runner};
 use crate::scope::Scope;
 
@@ -159,6 +159,10 @@ impl Settings {
                 }
                 None => Runner::External,
             };
+            let half = match runner {
+                Runner::Builtin(_) => languages::half_completing(name),
+                _ => None,
+            };
             invocations.push(Invocation {
                 name: name.to_owned(),
                 executable: name.to_owned(),
@@ -169,6 +173,21 @@ impl Settings {
                 out: extra.out.clone(),
                 completes: None,
             });
+            // A built-in generator that ports half of a plugin, as `--plugin trevrpc-erlang=DIR`
+            // runs, gets the plugin's other half beside it, as its language does, or it would
+            // write services without their messages.
+            if let Some(half) = half {
+                invocations.push(Invocation {
+                    name: half.name.to_owned(),
+                    executable: half.executable.to_owned(),
+                    runner: half.runner,
+                    scope: Scope::Own,
+                    install: half.install,
+                    options: languages::messages_only_options(&extra.options),
+                    out: extra.out.clone(),
+                    completes: Some(name.to_owned()),
+                });
+            }
         }
         for (name, option) in &self.generator_options {
             let mut found = false;
@@ -354,6 +373,70 @@ mod tests {
                 false,
                 strings(&["msg_format=records"])
             )]
+        );
+    }
+
+    /// A plugin run as `--plugin trevrpc-erlang=DIR`, which names a built-in generator that ports
+    /// half of a plugin, gets the plugin's other half beside it, as `--erlang` does, so that the
+    /// messages aren't missing; a path for it runs the whole plugin alone.
+    #[test]
+    fn plugins_of_half_built_in_generators_run_the_other_half_too() {
+        let invocations = |paths: &[&str]| -> Vec<(String, bool, Vec<String>)> {
+            let settings = Settings {
+                plugins: ["trevrpc-erlang", "trevrpc-gleam", "trevrpc-elixir"]
+                    .into_iter()
+                    .map(|name| Plugin {
+                        name: name.to_owned(),
+                        out: PathBuf::from("gen"),
+                        options: vec!["pb_suffix=_proto".to_owned()],
+                    })
+                    .collect(),
+                ..Settings::default()
+            };
+            let overrides = paths
+                .iter()
+                .map(|name| ((*name).to_owned(), PathBuf::from("/bin/plugin")))
+                .collect();
+            settings
+                .invocations(&Locator::new(overrides))
+                .unwrap()
+                .into_iter()
+                .map(|invocation| {
+                    (
+                        invocation.name,
+                        matches!(invocation.runner, Runner::Builtin(_)),
+                        invocation.options,
+                    )
+                })
+                .collect()
+        };
+        let mut expected = Vec::new();
+        for language in ["erlang", "gleam", "elixir"] {
+            expected.push((
+                format!("trevrpc-{language}"),
+                true,
+                strings(&["pb_suffix=_proto"]),
+            ));
+            expected.push((
+                format!("trevrpc-{language}-messages"),
+                false,
+                strings(&["pb_suffix=_proto", "messages_only"]),
+            ));
+        }
+        assert_eq!(invocations(&[]), expected);
+        assert_eq!(
+            invocations(&["trevrpc-erlang"]).first(),
+            Some(&(
+                "trevrpc-erlang".to_owned(),
+                false,
+                strings(&["pb_suffix=_proto"])
+            ))
+        );
+        assert_eq!(
+            invocations(&["trevrpc-erlang"])
+                .get(1)
+                .map(|(name, ..)| name.as_str()),
+            Some("trevrpc-gleam")
         );
     }
 

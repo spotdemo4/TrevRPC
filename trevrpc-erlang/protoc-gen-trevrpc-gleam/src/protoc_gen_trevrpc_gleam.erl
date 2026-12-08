@@ -11,7 +11,7 @@ checks and options of methods.
 
 It takes no parameters, but for `messages_only` (given more than once,
 it means the same), with which it writes gpb's modules alone, after the
-same checks.
+same checks. Its error for others names them alone.
 
 The `trevrpc` code generator carries a port of the rest of this plugin,
 its built-in generator `trevrpc-gleam` (`cli/generators/src/gleam/` in
@@ -45,10 +45,18 @@ generate(Bin) ->
 files(#{parameter := <<>>} = Request) ->
     trevrpc_gen_gleam:files(Request, all);
 files(#{parameter := Parameter} = Request) ->
-    case lists:usort(binary:split(Parameter, <<",">>, [global])) of
-        [<<"messages_only">>] ->
+    %% The error names the parameters but `messages_only`, which `trevrpc` adds for this plugin
+    %% beside its built-in generator: both then report the same error.
+    case
+        [Part || Part <- binary:split(Parameter, <<",">>, [global]), Part =/= <<"messages_only">>]
+    of
+        [] ->
             trevrpc_gen_gleam:files(Request, messages_only);
-        _ ->
+        Others ->
             {error,
-                <<"protoc-gen-trevrpc-gleam takes no parameters, got \"", Parameter/binary, "\"">>}
+                iolist_to_binary([
+                    <<"protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"">>,
+                    lists:join(<<",">>, Others),
+                    <<"\"">>
+                ])}
     end.
