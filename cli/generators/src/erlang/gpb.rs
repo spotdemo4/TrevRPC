@@ -646,10 +646,19 @@ mod tests {
             keys(&["y/options.proto", "x/y/options.proto", "options.proto"]),
             ["./y/options", "x/y/options", "./options"]
         );
-        // The same but for the extension: the keys keep it.
+        // The same but for the extension: the keys keep it, and directories tell those apart that
+        // are the same with it too.
         assert_eq!(
             keys(&["x.proto", "x.protodevel"]),
             ["x.proto", "x.protodevel"]
+        );
+        assert_eq!(
+            keys(&["a/x.proto", "b/x.proto", "a/x.protodevel"]),
+            ["a/x.proto", "b/x.proto", "x.protodevel"]
+        );
+        assert_eq!(
+            keys(&["x.proto", "x.protodevel", "sub/x.proto"]),
+            ["./x.proto", "x.protodevel", "sub/x.proto"]
         );
         // A leading dot is no extension.
         assert_eq!(keys(&[".hidden"]), [".hidden"]);

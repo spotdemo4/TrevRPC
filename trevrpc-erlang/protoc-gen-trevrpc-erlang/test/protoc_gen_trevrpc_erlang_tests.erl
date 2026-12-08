@@ -288,7 +288,8 @@ module_names() ->
     {_, Service} = lists:keyfind(<<"my_example_methods_v1_methods_svc.erl">>, 1, Files),
     ?assertMatch({match, _}, re:run(Service, <<"my_methods_proto:decode_msg">>)).
 
-%% A file in a subdirectory, which gpb names by its base name.
+%% A file in a subdirectory, alone with its base name, which is all of its
+%% gpb key.
 subdirectory_test_() ->
     trevrpc_gen_test:generating(fun subdirectory/0).
 

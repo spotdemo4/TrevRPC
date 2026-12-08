@@ -54,21 +54,40 @@ defs(FileSet) ->
     % elp:ignore W0017 (undefined_function)
     case gpb_parse_descr:defs_from_descriptors(Dotted, [use_packages, {proto_defs_version, 2}]) of
         {ok, Defs} ->
-            %% gpb keeps the files in the set's order.
+            %% gpb keeps the files in the set's order, each key the end of its
+            %% file's path: checked, as a gpb that did otherwise would give
+            %% files the wrong definitions.
             Keys = [Key || {file, {Key, _}} <- Defs],
-            {ok, #{definitions => Defs, keys => maps:from_list(lists:zip(Paths, Keys))}};
+            case
+                length(Keys) =:= length(Paths) andalso lists:all(fun ends/1, lists:zip(Paths, Keys))
+            of
+                true ->
+                    {ok, #{definitions => Defs, keys => maps:from_list(lists:zip(Paths, Keys))}};
+                false ->
+                    {error, <<"gpb's keys of the proto files are not the ends of their paths">>}
+            end;
         {error, Reason} ->
             % elp:ignore W0017 (undefined_function)
             {error, iolist_to_binary(gpb_parse_descr:format_error(Reason))}
     end.
 
+%% Whether gpb's key of the file at `Path` is the end of its dotted path,
+%% whole parts of it, with or without the extension.
+ends({Path, Key}) ->
+    Parts = filename:split(Key),
+    Dotted = dotted_path(Path),
+    lists:any(
+        fun(Whole) -> lists:suffix(Parts, filename:split(Whole)) end,
+        [Dotted, gpb_lib:drop_filename_ext(Dotted)]
+    ).
+
 %% gpb's records of descriptor.proto's messages, whose header gpb keeps out
 %% of its include directory: a `FileDescriptorProto` has its name in place
 %% 2 and its dependencies in place 4.
-name(File) ->
+name(File) when element(1, File) =:= 'FileDescriptorProto' ->
     element(2, File).
 
-dotted(File) ->
+dotted(File) when element(1, File) =:= 'FileDescriptorProto' ->
     Dependencies = element(4, File),
     setelement(
         4, setelement(2, File, dotted_path(name(File))), [dotted_path(D) || D <- Dependencies]
