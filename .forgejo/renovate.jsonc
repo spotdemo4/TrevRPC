@@ -10,6 +10,7 @@
   "allowedCommands": [
     "^nix run \\.#update-go-deps$",
     "^nix run \\.#update-kotlin-deps$",
+    "^nix run \\.#update-swift-deps( -- --update)?$",
     "^nix run \\.#sync-erlang-deps$",
     "^nix run \\.#sync-playwright$"
   ],
@@ -33,11 +34,6 @@
   },
   "gradle": {
     "ignorePaths": []
-  },
-  // trevrpc-swift/default.nix pins its SwiftPM dependencies with a fetchSwiftPMDeps hash, which
-  // nothing refreshes after an update yet, so trevrpc-swift's dependencies are updated by hand
-  "swift": {
-    "enabled": false
   },
   // the only submodule is wiki/, which is bumped by hand alongside the
   // changes it documents
@@ -64,7 +60,8 @@
       "commands": [
         "nix run .#update-go-deps",
         "nix run .#sync-playwright",
-        "nix run .#sync-erlang-deps"
+        "nix run .#sync-erlang-deps",
+        "nix run .#update-swift-deps -- --update"
       ],
       "fileFilters": [
         "trevrpc-go/go.mod",
@@ -83,7 +80,9 @@
         "trevrpc-erlang/protoc-gen-trevrpc-gleam/rebar.config",
         "trevrpc-erlang/protoc-gen-trevrpc-gleam/rebar.lock",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
-        "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock"
+        "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock",
+        "trevrpc-swift/Package.resolved",
+        "trevrpc-swift/default.nix"
       ],
       "executionMode": "branch"
     }
@@ -148,6 +147,10 @@
       "matchManagers": ["pep621"],
       "addLabels": ["python"]
     },
+    {
+      "matchManagers": ["swift"],
+      "addLabels": ["swift"]
+    },
 
     // sync playwright from nix to npm
     {
@@ -211,6 +214,33 @@
       }
     },
 
+    // update swift deps: renovate edits Package.swift and the updated packages' pins in
+    // Package.resolved, then update-swift-deps resolves their dependencies and refreshes the
+    // fetchSwiftPMDeps hash in trevrpc-swift/default.nix
+    {
+      "matchManagers": ["swift"],
+      "postUpgradeTasks": {
+        "commands": ["nix run .#update-swift-deps"],
+        "fileFilters": ["trevrpc-swift/Package.resolved", "trevrpc-swift/default.nix"],
+        "executionMode": "branch"
+      }
+    },
+
+    // apple publishes every release of these as a GitHub prerelease, which renovate takes as
+    // unstable and so would never update them past the release they're on. They're 0.x, so a
+    // breaking release counts as minor, and trevrpc-swift reads swift-network-evolution's SPI:
+    // review each update instead of automerging it
+    {
+      "matchManagers": ["swift"],
+      "matchPackageNames": [
+        "apple/swift-nio-quic",
+        "apple/swift-nio-quic-helpers",
+        "apple/swift-network-evolution"
+      ],
+      "ignoreUnstable": false,
+      "automerge": false
+    },
+
     // update python deps: the pep621 manager raises the ranges in each pyproject.toml and updates
     // its uv.lock with uv, which the Nix packages build from, so no hash needs updating. The runtime's
     // aioquic range stays one minor version wide (its flow-control internals): a new minor release
@@ -252,6 +282,16 @@
       "matchManagers": ["cargo"],
       "matchPackageNames": ["zstd-safe", "zstd-sys"],
       "groupName": "zstd-rs",
+      "separateMajorMinor": false
+    },
+
+    // group swift-nio-quic with swift-network-evolution, its QUIC implementation, which
+    // trevrpc-swift pins to the version swift-nio-quic resolves so it can read connection stats
+    // through its SPI
+    {
+      "matchManagers": ["swift"],
+      "matchPackageNames": ["apple/swift-nio-quic", "apple/swift-network-evolution"],
+      "groupName": "swift-nio-quic",
       "separateMajorMinor": false
     },
 

@@ -184,3 +184,9 @@ Set `SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0` for the tests: swift-testing capture
 and with this toolchain on Linux, unwinding through `Task.sleep` crashes the test runner.
 
 Building for iOS needs Xcode, and so a Mac; the Linux build covers the runtime, the plugin and the interop client.
+
+The Nix package builds from the dependencies `Package.resolved` pins, fetched with `fetchSwiftPMDeps`, whose hash in
+`default.nix` covers every pin. Renovate updates `Package.swift` and the updated packages' pins, then runs
+`nix run .#update-swift-deps`, which resolves the package again and refreshes that hash; its weekly lock file
+maintenance runs `nix run .#update-swift-deps -- --update`, which moves every pin to the newest version `Package.swift`
+allows. Run it from the repository root after changing a dependency by hand.

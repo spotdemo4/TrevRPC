@@ -287,6 +287,46 @@
             '';
           };
 
+          # trevrpc-swift's Package.resolved, resolved again from Package.swift, and the
+          # fetchSwiftPMDeps hash in trevrpc-swift/default.nix, which covers every pin in it.
+          # Renovate edits only the pins of the packages it updates, so it runs this afterwards to
+          # resolve their dependencies and refresh the hash. With --update, as lock file
+          # maintenance runs it, every pin moves to the newest version Package.swift allows.
+          update-swift-deps = {
+            packages = with pkgs; [
+              git
+              gnused
+              prefetch-swiftpm-deps
+              swift
+              swiftpm
+            ];
+            script = ''
+              case "''${1-}" in
+                "") command=resolve ;;
+                --update) command=update ;;
+                *)
+                  echo "usage: update-swift-deps [--update]" >&2
+                  exit 1
+                  ;;
+              esac
+
+              scratch=$(mktemp -d)
+              trap 'rm -rf -- "$scratch"' EXIT
+              swift package --package-path trevrpc-swift --scratch-path "$scratch" "$command"
+
+              hash=$(prefetch-swiftpm-deps trevrpc-swift/Package.resolved | tail -n 1)
+              if [[ $hash != sha256-* ]]; then
+                echo "prefetch-swiftpm-deps printed no hash" >&2
+                exit 1
+              fi
+              if [ "$(grep -c 'hash = "sha256-' trevrpc-swift/default.nix)" != 1 ]; then
+                echo "trevrpc-swift/default.nix should have exactly one hash" >&2
+                exit 1
+              fi
+              sed -i -E "s|hash = \"sha256-[^\"]*\";|hash = \"$hash\";|" trevrpc-swift/default.nix
+            '';
+          };
+
           sync-playwright = {
             packages = [ pkgs.nodejs_26 ];
             script = ''
