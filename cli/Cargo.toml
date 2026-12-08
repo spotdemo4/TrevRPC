@@ -43,7 +43,7 @@ prost-build = "0.14.4"
 prost-types = "0.14.4"
 # The protobuf compiler: protoc's own, in-process.
 libprotoc = { path = "libprotoc" }
-# The service code of Go code and the message codecs of JavaScript code, built in.
+# TrevRPC's generators of Go, JavaScript, Kotlin, Python and Swift code, built in.
 trevrpc-generators = { path = "generators", features = ["go", "js", "kotlin", "py", "swift"] }
 # The service code of the Rust code, built in.
 protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../trevrpc-rust/crates/protoc-gen-trevrpc-rust" }

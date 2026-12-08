@@ -108,14 +108,14 @@ The files each language generates are the ones buf's `include_imports` would nee
 
 `--<language>-opt KEY[=VALUE]` passes an option to the language's generators; it can be repeated or take a comma-separated list. Most generators refuse options they don't know, so each option goes only to the generators that take it:
 
-| Language | Both generators                                        | The TrevRPC generator only                            | The messages generator only      |
-| -------- | ------------------------------------------------------ | ----------------------------------------------------- | -------------------------------- |
-| Go       | `paths`, `module`, `M<file>`                           | `runtime_import`, `file_suffix`, `service_prefix`     | the others                       |
-| Rust     | `extern_path`                                          | the others (`codec` also picks the messages' library) |                                  |
-| JS       | all (they must match)                                  |                                                       |                                  |
-| Kotlin   |                                                        | `runtime_package`, `file_suffix`, `paths`             | the others, such as `lite`       |
-| Python   | `no_fmt_off`, `escape_module_with_hash`, `map_imports` |                                                       | the others, such as `init_files` |
-| Swift    | `Visibility`, `ProtoPathModuleMappings`                |                                                       | the others                       |
+| Language | Both generators                                        | The TrevRPC generator only                            | The messages generator only                    |
+| -------- | ------------------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------- |
+| Go       | `paths`, `module`, `M<file>`                           | `runtime_import`, `file_suffix`, `service_prefix`     | the others                                     |
+| Rust     | `extern_path`                                          | the others (`codec` also picks the messages' library) |                                                |
+| JS       | the others (they must match)                           |                                                       | `json_types`, `valid_types`, `erasable_syntax` |
+| Kotlin   |                                                        | `runtime_package`, `file_suffix`, `paths`             | the others, such as `lite`                     |
+| Python   | `no_fmt_off`, `escape_module_with_hash`, `map_imports` |                                                       | the others, such as `init_files`               |
+| Swift    | `Visibility`, `ProtoPathModuleMappings`                |                                                       | the others                                     |
 
 Without `paths` or `module`, both Go generators get `paths=source_relative`, trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. Both Python generators build on protobuf-py's plugin framework, whose options they share: `escape_module_with_hash` and `map_imports` name the messages' modules, which the client imports, and `trevrpc-py` takes no others. `--js-opt codecs` also runs `trevrpc-js`, the message codecs, which gets every JavaScript option but protoc-gen-es's own: `json_types`, `valid_types` and `erasable_syntax`. Both Swift generators take `ProtoPathModuleMappings`, which names the modules of the messages the client imports. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`.
 
