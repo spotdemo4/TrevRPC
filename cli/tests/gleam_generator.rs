@@ -23,7 +23,7 @@ mod generators;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use generators::{Case, Failure, Generator, Language, Through};
+use generators::{Case, Failure, Generator, Language};
 
 const GLEAM: Generator = Generator {
     name: "trevrpc-gleam",
@@ -210,26 +210,6 @@ const LANGUAGE_CASES: &[Case] = &[
     },
 ];
 
-/// How `--gleam` is checked against the whole plugin.
-const THROUGH: Through = Through {
-    normalize: unordered_gpb_modules,
-};
-
-/// A file's content, with the lines of gpb's modules sorted: the plugin doesn't write their
-/// introspection functions' clauses in the same order from one run to the next. gpb lists them
-/// from maps keyed by the records' atoms, which Erlang/OTP orders by when each atom was made, and
-/// the plugin names records after Gleam's constructors, short atoms such as `choice` that the VM
-/// may have made already, at a moment that varies.
-fn unordered_gpb_modules(name: &str, content: &[u8]) -> String {
-    let content = String::from_utf8_lossy(content);
-    if !name.ends_with("_pb.erl") {
-        return content.into_owned();
-    }
-    let mut lines: Vec<&str> = content.lines().collect();
-    lines.sort_unstable();
-    lines.join("\n")
-}
-
 #[test]
 fn the_gleam_generator_writes_the_expected_files_and_errors() {
     GLEAM.check_expected();
@@ -238,7 +218,7 @@ fn the_gleam_generator_writes_the_expected_files_and_errors() {
 #[test]
 #[ignore = "needs TREVRPC_GLEAM_PLUGIN, the protoc-gen-trevrpc-gleam to compare with"]
 fn protoc_gen_trevrpc_gleam_matches_the_built_in_generator_and_its_messages() {
-    GLEAM.check_plugin_through("TREVRPC_GLEAM_PLUGIN", &THROUGH);
+    GLEAM.check_plugin("TREVRPC_GLEAM_PLUGIN");
 }
 
 /// Generates `tests/gleam/<dir>` with `args` for the output directory `out`, without

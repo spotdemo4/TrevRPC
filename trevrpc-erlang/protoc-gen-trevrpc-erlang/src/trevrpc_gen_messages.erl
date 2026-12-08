@@ -164,7 +164,7 @@ generate(File, Module, #{definitions := Defs, keys := Keys}, Format) ->
     case Result of
         {ok, _Warnings} ->
             {ok, [
-                {unicode:characters_to_binary(Name), Data}
+                {unicode:characters_to_binary(Name), in_order(Format, Name, Data)}
              || {Name, Data} <- lists:sort(Files)
             ]};
         {error, Reason, _Warnings} ->
@@ -193,6 +193,69 @@ generate_files(Files, Module, Defs, Format) ->
         {ok, []},
         Files
     ).
+
+%% gpb's module with the clauses of its functions in the same order from one
+%% run to the next. gpb writes the clauses of a few introspection functions
+%% from maps keyed by atoms, which Erlang/OTP orders by when each atom was
+%% made. The records of `{records, Names}` take names such as `choice`,
+%% short atoms the VM may or may not have made by then, so those clauses
+%% would come out in an order that varies; they are sorted, their last
+%% clause, for anything else, kept last.
+in_order({records, _}, Name, Data) ->
+    case filename:extension(Name) of
+        ".erl" -> sorted_clauses(iolist_to_binary(Data));
+        _ -> Data
+    end;
+in_order(_Format, _Name, Data) ->
+    Data.
+
+-define(MAP_ORDERED, [
+    <<"get_proto_by_msg_name_as_fqbin(">>,
+    <<"get_proto_by_service_name_as_fqbin(">>,
+    <<"get_proto_by_enum_name_as_fqbin(">>,
+    <<"get_protos_by_pkg_name_as_fqbin(">>
+]).
+
+sorted_clauses(Source) ->
+    Lines = binary:split(Source, <<"\n">>, [global]),
+    iolist_to_binary(lists:join(<<"\n">>, sorted_clauses(Lines, []))).
+
+%% Each function's clauses start at the start of a line with its name, and
+%% the last ends with a full stop, after which the function ends.
+sorted_clauses([], Acc) ->
+    lists:reverse(Acc);
+sorted_clauses([Line | Rest] = Lines, Acc) ->
+    case
+        [
+            Head
+         || Head <- ?MAP_ORDERED, binary:longest_common_prefix([Line, Head]) =:= byte_size(Head)
+        ]
+    of
+        [Head] ->
+            {Function, After} = function_lines(Lines, []),
+            Clauses = clauses(Function, Head, []),
+            {Others, [Last]} = lists:split(length(Clauses) - 1, Clauses),
+            sorted_clauses(After, lists:reverse(lists:append(lists:sort(Others) ++ [Last]), Acc));
+        [] ->
+            sorted_clauses(Rest, [Line | Acc])
+    end.
+
+function_lines([Line | Rest], Acc) ->
+    case binary:last(<<" ", Line/binary>>) of
+        $. -> {lists:reverse([Line | Acc]), Rest};
+        _ -> function_lines(Rest, [Line | Acc])
+    end;
+function_lines([], Acc) ->
+    {lists:reverse(Acc), []}.
+
+%% The function's lines, a list of lines per clause.
+clauses([], _Head, Acc) ->
+    lists:reverse([lists:reverse(Clause) || Clause <- Acc]);
+clauses([Line | Rest], Head, Acc) ->
+    case binary:longest_common_prefix([Line, Head]) =:= byte_size(Head) of
+        true -> clauses(Rest, Head, [[Line] | Acc]);
+        false -> clauses(Rest, Head, [[Line | hd(Acc)] | tl(Acc)])
+    end.
 
 %% Gives the messages in `Names` their new names where definitions name a
 %% message: their own definitions and entries keyed by them, field types

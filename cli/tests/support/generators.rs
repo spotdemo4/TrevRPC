@@ -270,19 +270,9 @@ impl Generator {
 
     /// Checks the plugin that the environment variable `variable` names against the built-in
     /// generator, on every case: the same files, errors and exit status.
-    #[allow(
-        dead_code,
-        reason = "a test file that checks its language with exceptions uses check_plugin_through"
-    )]
     pub fn check_plugin(&self, variable: &str) {
-        self.check_plugin_through(variable, &Through::EXACTLY);
-    }
-
-    /// [`Generator::check_plugin`], with the exceptions of `through` to how the generator's
-    /// language is checked.
-    pub fn check_plugin_through(&self, variable: &str, through: &Through) {
         if let Some(language) = &self.language {
-            self.check_language(language, variable, through);
+            self.check_language(language, variable);
             return;
         }
         self.check_plugin_with(
@@ -337,7 +327,7 @@ impl Generator {
     /// of the built-in generator. An error of the half alone names the half, which the whole
     /// plugin's names the built-in generator: the stderr is compared with the half's name
     /// replaced.
-    fn check_language(&self, language: &Language, variable: &str, through: &Through) {
+    fn check_language(&self, language: &Language, variable: &str) {
         let Some(plugin) = std::env::var_os(variable) else {
             panic!("{variable} names the plugin to compare the built-in generator with");
         };
@@ -362,40 +352,14 @@ impl Generator {
                 "{}: status",
                 case.name
             );
-            let (split_files, whole_files) = (read_tree(&split_out), read_tree(&whole_out));
             assert_eq!(
-                split_files.keys().collect::<Vec<_>>(),
-                whole_files.keys().collect::<Vec<_>>(),
+                read_tree(&split_out),
+                read_tree(&whole_out),
                 "{}: files",
                 case.name
             );
-            for (name, content) in &split_files {
-                assert_eq!(
-                    (through.normalize)(name, content),
-                    (through.normalize)(name, &whole_files[name]),
-                    "{}: {name}",
-                    case.name
-                );
-            }
         }
     }
-}
-
-/// Exceptions to how [`Generator::check_plugin_through`] checks a generator through its language.
-pub struct Through {
-    /// What of each file, by its path and content, is compared: a plugin whose output isn't the
-    /// same from one run to the next can't be compared byte for byte.
-    pub normalize: fn(&str, &[u8]) -> String,
-}
-
-impl Through {
-    /// No exceptions: every file byte for byte.
-    pub const EXACTLY: Self = Self { normalize: exactly };
-}
-
-/// A file's content as it is.
-fn exactly(_name: &str, content: &[u8]) -> String {
-    String::from_utf8_lossy(content).into_owned()
 }
 
 /// `stderr` without the tracebacks Python prints before an exception: each `Traceback (most recent
