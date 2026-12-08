@@ -1,0 +1,82 @@
+# trevrpc
+
+`trevrpc` generates TrevRPC services and protobuf messages for every TrevRPC language from `.proto` files, without protoc or buf. It compiles the files in-process with [protox](https://github.com/andrewhickman/protox), carries `trevrpc/options.proto`, `buf/validate/validate.proto` and the well-known types so schemas import them without an include path, and runs each language's generators with the files that language's protobuf runtime needs.
+
+```sh
+trevrpc generate --go gen proto
+trevrpc generate --rust src/gen --js web/src/gen --js-opt target=ts proto
+trevrpc generate -I vendor --python gen proto/greeter.proto
+```
+
+Each input is a `.proto` file or a directory. Every `.proto` file under a directory is generated, and the directory is an import root, as a buf module is. `-I DIR` adds an import root whose files are imported but not generated. Without a directory or `-I`, the current directory is the import root, as it is for protoc.
+
+## Install
+
+From a checkout, or with Nix:
+
+```sh
+nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli                            # result/bin/trevrpc
+nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli.x86_64-unknown-linux-musl  # a static executable
+cargo install --path cli
+```
+
+## Languages
+
+| Flag       | Generators                                                                      | Files generated                                                                                                          |
+| ---------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `--go`     | `protoc-gen-go`, `protoc-gen-trevrpc-go`                                        | the given files                                                                                                          |
+| `--rust`   | prost (or buffa with `codec=buffa`) and `protoc-gen-trevrpc-rust`, all built in | the services of the given files; the messages of those and of the files whose messages they use                          |
+| `--js`     | `protoc-gen-es`, and `protoc-gen-trevrpc-js` with `codecs`                      | the given files and every file they import, but the well-known types                                                     |
+| `--kotlin` | protoc's built-in Java generator, `protoc-gen-trevrpc-kotlin`                   | the Java messages of the given files and every file they import, but the well-known types; the client of the given files |
+| `--python` | `protoc-gen-py`, `protoc-gen-trevrpc-py`                                        | the messages of the given files and of the files whose messages they use; the client of the given files                  |
+| `--swift`  | `protoc-gen-swift`, `protoc-gen-trevrpc-swift`                                  | the messages of the given files and of the files whose messages they use; the client of the given files                  |
+| `--erlang` | `protoc-gen-trevrpc-erlang`                                                     | the given files                                                                                                          |
+| `--gleam`  | `protoc-gen-trevrpc-gleam`                                                      | the given files and every file they import, the well-known types included                                                |
+| `--elixir` | `protoc-gen-trevrpc-elixir`                                                     | the given files                                                                                                          |
+
+The files each language generates are the ones buf's `include_imports` would need in that language's `buf.gen.yaml` (see [Getting Started](https://trev.zip/llc/TrevRPC/wiki/Getting-Started#with-buf)): files imported only for their options, such as `trevrpc/options.proto`, are generated only where the generated code imports them.
+
+### Options
+
+`--<language>-opt KEY[=VALUE]` passes an option to the language's generators; it can be repeated or take a comma-separated list. Most generators refuse options they don't know, so each option goes only to the generators that take it:
+
+| Language | Both generators                             | The TrevRPC generator only                            | The messages generator only |
+| -------- | ------------------------------------------- | ----------------------------------------------------- | --------------------------- |
+| Go       | `paths`, `module`, `import_path`, `M<file>` | `runtime_import`, `file_suffix`, `service_prefix`     | the others                  |
+| Rust     | `extern_path`                               | the others (`codec` also picks the messages' library) |                             |
+| JS       | all (they must match)                       |                                                       |                             |
+| Kotlin   |                                             | `runtime_package`, `file_suffix`, `paths`             | the others, such as `lite`  |
+| Python   |                                             |                                                       | all                         |
+| Swift    | `Visibility`                                |                                                       | the others                  |
+
+Without `paths` or `module`, both Go generators get `paths=source_relative`, protoc-gen-trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. `--js-opt codecs` also runs `protoc-gen-trevrpc-js`. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`.
+
+### Other generators
+
+`--plugin NAME=DIR` also runs `protoc-gen-NAME` on the given files into `DIR`, or protoc's built-in generator `NAME` (such as `cpp` or `python`) when there is no such executable. protoc's built-in generators, which Kotlin's messages also come from, need protoc on `PATH`; they read the compiled descriptors, not the `.proto` files.
+
+### Finding generators
+
+The Rust generators are built in. Others are found in this order:
+
+1. `--plugin-path NAME=PATH`, which also replaces a built-in generator, and `--plugin-path protoc=PATH` for protoc;
+2. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
+3. `PATH`.
+
+A missing generator's error says how to install it. Every generator runs, all at once, before anything is written: if one fails, nothing is. The files are then written to temporary files beside them, which replace them once all are written, so a failure to write one, such as a full disk, leaves them all as they were. A file whose content is unchanged is not rewritten, so build tools that compare modification times don't rebuild.
+
+## As a protoc plugin
+
+Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the binary is that plugin, so protoc and buf can run it too.
+
+## Compared with protoc
+
+protox compiles files as protoc does: the tests compare the descriptors of the interop protos with protoc's, extension options included, and the Rust services with those of protoc running the same generator. The Go, JavaScript and Python code of the interop protos was compared by hand with protoc's runs of the same generators. The differences:
+
+- Source locations come in a different order. Generators look comments up by path, so the code is the same.
+- The well-known types are the ones prost-reflect carries: an older `descriptor.proto` than recent protoc releases, and without comments. Code that embeds descriptors, such as the Rust services' validator, embeds that version.
+- An option set twice, such as two `(buf.validate.message).cel` rules, is encoded once with both values, as protoc encodes `proto_file`. protoc's `source_file_descriptors` keep the two, which Python's serialized descriptors show.
+- protoc-gen-go's header says `protoc (unknown)`, as it does with buf.
+- Editions are not supported, nor are insertion points or buf's BSR dependencies.
+
+`--descriptor-set-out FILE` writes the compiled files and every file they import, as protoc's `--descriptor_set_out` with `--include_imports` and `--include_source_info` does.

@@ -24,6 +24,7 @@ direnv allow
 | `trevrpc-kotlin/` | Android client and its [packages](trevrpc-kotlin#packages): `core/`, `transport-cronet/`, `protoc-gen-trevrpc-kotlin/`; the Android interop app (`interop-android/`)                                                                                                                       |
 | `trevrpc-erlang/` | Erlang runtime with its Gleam binding (`src/trevrpc/`) and its [packages](trevrpc-erlang#packages): `qmux/`, `opentelemetry/`, `autocert/`, `protovalidate/`, `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/`, `protoc-gen-trevrpc-elixir/`; the interop executable (`interop/`) |
 | `trevrpc-py/`     | Python client and its [packages](trevrpc-py#installing): `protoc-gen-trevrpc-py/`; the interop client (`interop/`)                                                                                                                                                                         |
+| `cli/`            | `trevrpc`, the code generator: compiles protos without protoc and runs every language's generators, the Rust ones built in                                                                                                                                                                 |
 | `interop/`        | cross-runtime test suite                                                                                                                                                                                                                                                                   |
 | `bench/`          | load benchmarks and the grpc-go and connect-go baselines                                                                                                                                                                                                                                   |
 | `testdata/`       | wire, QMux, and zstd golden vectors shared by the runtimes                                                                                                                                                                                                                                 |
@@ -78,6 +79,13 @@ with [cargo](https://doc.rust-lang.org/cargo/), in `trevrpc-rust/`:
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+```
+
+and in `cli/`, whose tests compare it with `protoc`:
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
 with [npm](https://docs.npmjs.com/) and [oxlint](https://oxc.rs/), in `trevrpc-js/`, then in `trevrpc-js/effect/`, `trevrpc-js/protovalidate/` and

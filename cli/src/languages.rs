@@ -1,0 +1,455 @@
+//! The languages: the generators each runs, the files each of those generates, and which of
+//! them gets each of the language's options, since most generators refuse options they don't know.
+
+use crate::plugin::{self, Runner};
+use crate::scope::Scope;
+
+/// A generator of a language.
+#[derive(Clone, Copy)]
+pub struct Plugin {
+    /// The `<name>` of `protoc-gen-<name>`, which `--plugin-opt` and `--plugin-path` take.
+    pub name: &'static str,
+    pub runner: Runner,
+    pub scope: Scope,
+    /// How to install it, for the error when it can't be found.
+    pub install: Option<&'static str>,
+}
+
+const fn external(name: &'static str, scope: Scope, install: &'static str) -> Plugin {
+    Plugin {
+        name,
+        runner: Runner::External,
+        scope,
+        install: Some(install),
+    }
+}
+
+const fn builtin(builtin: plugin::Builtin, scope: Scope) -> Plugin {
+    Plugin {
+        name: builtin.name,
+        runner: Runner::Builtin(builtin),
+        scope,
+        install: None,
+    }
+}
+
+// Go: protobuf-go code for the files given only; that of imported files, trevrpc/options.proto
+// included, ships in its own Go packages.
+const GO: Plugin = external(
+    "go",
+    Scope::Own,
+    "install it with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`",
+);
+const TREVRPC_GO: Plugin = external(
+    "trevrpc-go",
+    Scope::Own,
+    "install it with `go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`",
+);
+// Rust: the messages of every file whose messages the services use.
+const PROST: Plugin = builtin(plugin::PROST, Scope::Used);
+const BUFFA: Plugin = builtin(plugin::BUFFA, Scope::Used);
+const TREVRPC_RUST: Plugin = builtin(plugin::TREVRPC_RUST, Scope::Own);
+// JavaScript: protobuf-es files import the files of every import, trevrpc/options_pb included.
+const ES: Plugin = external(
+    "es",
+    Scope::Imports,
+    "install it with `npm install --save-dev @bufbuild/protoc-gen-es`",
+);
+const TREVRPC_JS: Plugin = external(
+    "trevrpc-js",
+    Scope::Imports,
+    "install it with `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`",
+);
+// Kotlin: protobuf-java code refers to the descriptors of every import.
+const JAVA: Plugin = Plugin {
+    name: "java",
+    runner: Runner::Protoc,
+    scope: Scope::Imports,
+    install: None,
+};
+const TREVRPC_KOTLIN: Plugin = external(
+    "trevrpc-kotlin",
+    Scope::Own,
+    "build it with `./gradlew :protoc-gen-trevrpc-kotlin:installDist` in trevrpc-kotlin, or use \
+     the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin JAR from Maven Central",
+);
+// Python: protobuf-py modules import the modules of the messages they use.
+const PY: Plugin = external(
+    "py",
+    Scope::Used,
+    "install it with `pip install protoc-gen-py` or `uv tool install protoc-gen-py`",
+);
+const TREVRPC_PY: Plugin = external(
+    "trevrpc-py",
+    Scope::Own,
+    "install it with `pip install protoc-gen-trevrpc-py` or `uv tool install protoc-gen-trevrpc-py`",
+);
+// Swift: a module needs the messages its files use.
+const SWIFT: Plugin = external(
+    "swift",
+    Scope::Used,
+    "install swift-protobuf's protoc-gen-swift, for example with `brew install swift-protobuf`",
+);
+const TREVRPC_SWIFT: Plugin = external(
+    "trevrpc-swift",
+    Scope::Own,
+    "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in trevrpc-swift",
+);
+const ERLANG_INSTALL: &str = "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` \
+     builds it into result/bin, or `rebar3 escriptize` in its directory of trevrpc-erlang";
+// Erlang and Elixir: the message modules carry the messages they use from imported files.
+const TREVRPC_ERLANG: Plugin = external("trevrpc-erlang", Scope::Own, ERLANG_INSTALL);
+const TREVRPC_ELIXIR: Plugin = external("trevrpc-elixir", Scope::Own, ERLANG_INSTALL);
+// Gleam: the types of every imported file, the well-known types included.
+const TREVRPC_GLEAM: Plugin = external("trevrpc-gleam", Scope::All, ERLANG_INSTALL);
+
+/// The generators of a language, each with its options.
+pub type Plan = Vec<(Plugin, Vec<String>)>;
+
+/// A language, which `--<name> DIR` generates.
+pub struct Language {
+    pub name: &'static str,
+    pub alias: Option<&'static str>,
+    /// The flag of its options, `<name>-opt`.
+    pub opt_flag: &'static str,
+    pub help: &'static str,
+    pub opt_help: &'static str,
+    plan: fn(&[String]) -> Result<Plan, String>,
+}
+
+impl Language {
+    /// The generators to run, given the options of `--<name>-opt`, each `key` or `key=value`.
+    pub fn plan(&self, options: &[String]) -> Result<Plan, String> {
+        (self.plan)(options)
+    }
+}
+
+pub const LANGUAGES: [Language; 9] = [
+    Language {
+        name: "go",
+        alias: None,
+        opt_flag: "go-opt",
+        help: "Go: messages with protoc-gen-go and services with protoc-gen-trevrpc-go",
+        opt_help: "Go option: paths (source_relative unless module is given), module, \
+                   import_path and M<file> go to both generators, runtime_import, file_suffix \
+                   and service_prefix to protoc-gen-trevrpc-go, and the others to protoc-gen-go",
+        plan: |options| Ok(plan_go(options)),
+    },
+    Language {
+        name: "rust",
+        alias: None,
+        opt_flag: "rust-opt",
+        help: "Rust: prost or buffa messages and TrevRPC services, built in",
+        opt_help: "Rust option: codec=buffa generates buffa messages instead of prost ones, \
+                   extern_path goes to both generators, and the others, such as runtime_path, \
+                   to the services'",
+        plan: plan_rust,
+    },
+    Language {
+        name: "js",
+        alias: None,
+        opt_flag: "js-opt",
+        help: "JavaScript and TypeScript: messages and service descriptors with protoc-gen-es",
+        opt_help: "JavaScript option, such as target=ts, which goes to every generator; \
+                   codecs also generates TrevRPC's message codecs with protoc-gen-trevrpc-js",
+        plan: plan_js,
+    },
+    Language {
+        name: "kotlin",
+        alias: None,
+        opt_flag: "kotlin-opt",
+        help: "Kotlin: messages with protoc's Java generator and a client with \
+               protoc-gen-trevrpc-kotlin",
+        opt_help: "Kotlin option: runtime_package, file_suffix and paths go to \
+                   protoc-gen-trevrpc-kotlin, and the others, such as lite, to protoc's Java \
+                   generator",
+        plan: |options| Ok(plan_kotlin(options)),
+    },
+    Language {
+        name: "python",
+        alias: Some("py"),
+        opt_flag: "python-opt",
+        help: "Python: messages with protoc-gen-py and a client with protoc-gen-trevrpc-py",
+        opt_help: "Python option, which goes to protoc-gen-py",
+        plan: |options| Ok(plan_python(options)),
+    },
+    Language {
+        name: "swift",
+        alias: None,
+        opt_flag: "swift-opt",
+        help: "Swift: messages with protoc-gen-swift and a client with protoc-gen-trevrpc-swift",
+        opt_help: "Swift option: Visibility goes to both generators, and the others to \
+                   protoc-gen-swift",
+        plan: |options| Ok(plan_swift(options)),
+    },
+    Language {
+        name: "erlang",
+        alias: None,
+        opt_flag: "erlang-opt",
+        help: "Erlang: messages and services with protoc-gen-trevrpc-erlang",
+        opt_help: "Erlang option, such as msg_format=records",
+        plan: |options| Ok(plan_erlang(options)),
+    },
+    Language {
+        name: "gleam",
+        alias: None,
+        opt_flag: "gleam-opt",
+        help: "Gleam: messages and services with protoc-gen-trevrpc-gleam",
+        opt_help: "Gleam option",
+        plan: |options| Ok(plan_gleam(options)),
+    },
+    Language {
+        name: "elixir",
+        alias: None,
+        opt_flag: "elixir-opt",
+        help: "Elixir: messages and services with protoc-gen-trevrpc-elixir",
+        opt_help: "Elixir option",
+        plan: |options| Ok(plan_elixir(options)),
+    },
+];
+
+/// The key of an option, before its `=`.
+fn key(option: &str) -> &str {
+    option.split_once('=').map_or(option, |(key, _)| key)
+}
+
+/// Splits `options` between two generators: `shared` keys go to both, `second` keys to the
+/// second, and the others to the first.
+fn split(
+    options: &[String],
+    shared: impl Fn(&str) -> bool,
+    second: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let (mut first_options, mut second_options) = (Vec::new(), Vec::new());
+    for option in options {
+        let key = key(option);
+        if shared(key) {
+            first_options.push(option.clone());
+            second_options.push(option.clone());
+        } else if second(key) {
+            second_options.push(option.clone());
+        } else {
+            first_options.push(option.clone());
+        }
+    }
+    (first_options, second_options)
+}
+
+fn plan_go(options: &[String]) -> Plan {
+    // protogen, which both generators build on, takes these: they place the output, which must
+    // agree.
+    let (mut messages, mut services) = split(
+        options,
+        |key| matches!(key, "paths" | "module" | "import_path") || key.starts_with('M'),
+        |key| matches!(key, "runtime_import" | "file_suffix" | "service_prefix"),
+    );
+    // protoc-gen-trevrpc-go writes files beside their protos without paths or module, and
+    // protoc-gen-go under their import paths, so both get protoc-gen-trevrpc-go's default.
+    if !options
+        .iter()
+        .any(|option| matches!(key(option), "paths" | "module"))
+    {
+        messages.insert(0, "paths=source_relative".to_owned());
+        services.insert(0, "paths=source_relative".to_owned());
+    }
+    vec![(GO, messages), (TREVRPC_GO, services)]
+}
+
+fn plan_rust(options: &[String]) -> Result<Plan, String> {
+    let mut messages_plugin = PROST;
+    for option in options {
+        if key(option) == "codec" {
+            messages_plugin = match option.split_once('=').map(|(_, value)| value) {
+                Some("prost") => PROST,
+                Some("buffa") => BUFFA,
+                _ => {
+                    return Err(format!(
+                        "unknown Rust option {option:?}: expected codec=prost or codec=buffa"
+                    ));
+                }
+            };
+        }
+    }
+    // The services' generator takes every option but extern_path's, which both take.
+    let (messages, services) = split(options, |key| key == "extern_path", |_| true);
+    Ok(vec![(messages_plugin, messages), (TREVRPC_RUST, services)])
+}
+
+fn plan_js(options: &[String]) -> Result<Plan, String> {
+    let mut codecs = false;
+    let mut shared = Vec::new();
+    for option in options {
+        match option.as_str() {
+            "codecs" | "codecs=true" => codecs = true,
+            "codecs=false" => codecs = false,
+            _ if key(option) == "codecs" => {
+                return Err(format!(
+                    "unknown JavaScript option {option:?}: expected codecs, codecs=true or \
+                     codecs=false"
+                ));
+            }
+            // protoc-gen-trevrpc-js takes protoc-gen-es's options, which must match.
+            _ => shared.push(option.clone()),
+        }
+    }
+    let mut plan = vec![(ES, shared.clone())];
+    if codecs {
+        plan.push((TREVRPC_JS, shared));
+    }
+    Ok(plan)
+}
+
+fn plan_kotlin(options: &[String]) -> Plan {
+    let (messages, client) = split(
+        options,
+        |_| false,
+        |key| matches!(key, "runtime_package" | "file_suffix" | "paths"),
+    );
+    vec![(JAVA, messages), (TREVRPC_KOTLIN, client)]
+}
+
+fn plan_python(options: &[String]) -> Plan {
+    // protoc-gen-trevrpc-py takes no options.
+    vec![(PY, options.to_vec()), (TREVRPC_PY, Vec::new())]
+}
+
+fn plan_swift(options: &[String]) -> Plan {
+    let (messages, client) = split(options, |key| key == "Visibility", |_| false);
+    vec![(SWIFT, messages), (TREVRPC_SWIFT, client)]
+}
+
+fn plan_erlang(options: &[String]) -> Plan {
+    vec![(TREVRPC_ERLANG, options.to_vec())]
+}
+
+fn plan_gleam(options: &[String]) -> Plan {
+    vec![(TREVRPC_GLEAM, options.to_vec())]
+}
+
+fn plan_elixir(options: &[String]) -> Plan {
+    vec![(TREVRPC_ELIXIR, options.to_vec())]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(language: &str, options: &[&str]) -> Vec<(&'static str, Vec<String>)> {
+        let options: Vec<String> = options.iter().map(|option| (*option).to_owned()).collect();
+        LANGUAGES
+            .iter()
+            .find(|candidate| candidate.name == language)
+            .unwrap()
+            .plan(&options)
+            .unwrap()
+            .into_iter()
+            .map(|(plugin, options)| (plugin.name, options))
+            .collect()
+    }
+
+    fn strings(options: &[&str]) -> Vec<String> {
+        options.iter().map(|option| (*option).to_owned()).collect()
+    }
+
+    #[test]
+    fn go_options_go_to_the_generators_that_take_them() {
+        assert_eq!(
+            plan(
+                "go",
+                &[
+                    "paths=source_relative",
+                    "Mfoo.proto=example.com/foo",
+                    "import_path=example.com/x",
+                    "service_prefix=X",
+                    "annotate_code"
+                ]
+            ),
+            [
+                (
+                    "go",
+                    strings(&[
+                        "paths=source_relative",
+                        "Mfoo.proto=example.com/foo",
+                        "import_path=example.com/x",
+                        "annotate_code"
+                    ])
+                ),
+                (
+                    "trevrpc-go",
+                    strings(&[
+                        "paths=source_relative",
+                        "Mfoo.proto=example.com/foo",
+                        "import_path=example.com/x",
+                        "service_prefix=X"
+                    ])
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn go_files_go_beside_their_protos_unless_told_otherwise() {
+        assert_eq!(
+            plan("go", &[]),
+            [
+                ("go", strings(&["paths=source_relative"])),
+                ("trevrpc-go", strings(&["paths=source_relative"]))
+            ]
+        );
+        assert_eq!(
+            plan("go", &["module=example.com/app"]),
+            [
+                ("go", strings(&["module=example.com/app"])),
+                ("trevrpc-go", strings(&["module=example.com/app"]))
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_codec_picks_the_messages_generator() {
+        assert_eq!(
+            plan(
+                "rust",
+                &["codec=buffa", "extern_path=.a=::a", "runtime_path=::t"]
+            ),
+            [
+                ("buffa", strings(&["extern_path=.a=::a"])),
+                (
+                    "trevrpc-rust",
+                    strings(&["codec=buffa", "extern_path=.a=::a", "runtime_path=::t"])
+                ),
+            ]
+        );
+        assert_eq!(
+            plan("rust", &[]).first().map(|(name, _)| *name),
+            Some("prost")
+        );
+        assert!(LANGUAGES[1].plan(&strings(&["codec=json"])).is_err());
+    }
+
+    #[test]
+    fn js_codecs_are_opt_in_and_share_the_options() {
+        assert_eq!(
+            plan("js", &["target=ts"]),
+            [("es", strings(&["target=ts"]))]
+        );
+        assert_eq!(
+            plan("js", &["codecs", "target=ts"]),
+            [
+                ("es", strings(&["target=ts"])),
+                ("trevrpc-js", strings(&["target=ts"]))
+            ]
+        );
+    }
+
+    #[test]
+    fn kotlin_lite_goes_to_java() {
+        assert_eq!(
+            plan("kotlin", &["lite", "paths=source_relative"]),
+            [
+                ("java", strings(&["lite"])),
+                ("trevrpc-kotlin", strings(&["paths=source_relative"]))
+            ]
+        );
+    }
+}

@@ -1,0 +1,90 @@
+{
+  lib,
+  stdenv,
+  mkRustPackage,
+  protobuf,
+  clippy,
+  licenseFile,
+  trevrpcProto,
+  interopProto,
+}:
+let
+  # The tests, which the trevrpc-cli-test check runs. They compare the binary with protoc.
+  testCommands = ''
+    cargo test --offline
+  '';
+
+  # Clippy's run, which the trevrpc-cli-lint check runs after rustfmt's. The dependency derivation
+  # runs it as it is, so that the check finds its artifacts fresh, and ignores its failures, which
+  # are the lint check's to report.
+  lintCommands = ''
+    cargo clippy --all-targets --offline -- -D warnings
+  '';
+
+  # Cross and static builds, such as trevrpc-cli.x86_64-unknown-linux-musl, are only built: the
+  # tests and lints run on the native one.
+  checked = lib.systems.equals stdenv.buildPlatform stdenv.hostPlatform;
+in
+mkRustPackage (final: {
+  pname = "trevrpc-cli";
+  version = "0.1.0";
+
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      licenseFile
+      # The protos the binary carries: trevrpc/options.proto, and buf/validate/validate.proto from
+      # the interop protos, which the tests generate.
+      trevrpcProto
+      interopProto
+      # The Rust services generator, and the workspace manifest whose lints it inherits.
+      ../trevrpc-rust/Cargo.toml
+      ../trevrpc-rust/crates/protoc-gen-trevrpc-rust
+      (lib.fileset.difference ./. (lib.fileset.fileFilter (file: file.hasExt "nix") ./.))
+    ];
+  };
+  sourceRoot = "${final.src.name}/cli";
+  cargoLock.lockFile = ./Cargo.lock;
+
+  # The trevrpc-cli-test check runs testCommands.
+  doCheck = false;
+  # The tests run protoc, and the binary under its plugin names.
+  nativeCheckInputs = [ protobuf ];
+
+  # The dependencies of the tests and of Clippy, which run in the checks.
+  cargoArtifactsArgs = lib.optionalAttrs checked {
+    doCheck = true;
+    nativeCheckInputs = [
+      protobuf
+      clippy
+    ];
+    checkPhase = ''
+      runHook preCheck
+      ${testCommands}
+      (
+        ${lintCommands}
+      ) || true
+      runHook postCheck
+    '';
+  };
+
+  passthru = { inherit lintCommands testCommands; };
+
+  doInstallCheck = checked;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    "$out/bin/trevrpc" --version
+    runHook postInstallCheck
+  '';
+
+  meta = {
+    mainProgram = "trevrpc";
+    description = "Generates TrevRPC and protobuf code for every TrevRPC language, without protoc or buf";
+    license = lib.licenses.mit;
+    platforms = lib.platforms.all;
+    homepage = "https://trev.zip/llc/TrevRPC";
+    downloadPage = "https://trev.zip/llc/TrevRPC/releases";
+    sourceProvenance = [ lib.sourceTypes.fromSource ];
+    maintainers = [ lib.maintainers.spotdemo4 ];
+  };
+})

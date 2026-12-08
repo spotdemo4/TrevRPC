@@ -474,6 +474,9 @@
             # nix run .#trevrpc-bench-micro: the Go and Rust microbenchmarks, from the checkout.
             trevrpc-bench-micro = pkgs.callPackage ./bench/micro.nix { };
             trevrpc-bench-baseline = pkgs.callPackage ./bench/baseline { inherit interopProto; };
+            # nix run .#trevrpc-cli -- generate ...: the code generator; see cli/README.md. Its static
+            # executable is trevrpc-cli.x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl).
+            trevrpc-cli = pkgs.callPackage ./cli { inherit licenseFile trevrpcProto interopProto; };
           };
 
         # nix fmt
@@ -515,6 +518,7 @@
             trevrpc-rust = callChecks ./trevrpc-rust;
             trevrpc-swift = callChecks ./trevrpc-swift;
             trevrpc-bench-baseline = callChecks ./bench/baseline;
+            trevrpc-cli = callChecks ./cli;
 
             bench = pkgs.callPackage ./bench/check.nix {
               inherit (packages) trevrpc-bench;

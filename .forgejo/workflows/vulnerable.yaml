@@ -178,3 +178,7 @@ jobs:
       - name: Run cargo audit on the JavaScript zstd module
         working-directory: trevrpc-js/zstd/wasm
         run: cargo-audit audit
+
+      - name: Run cargo audit on the code generator
+        working-directory: cli
+        run: cargo-audit audit
