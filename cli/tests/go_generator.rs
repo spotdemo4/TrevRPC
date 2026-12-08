@@ -4,8 +4,9 @@
 //! `protoc-gen-trevrpc-go`, the plugin it was ported from: a change to the output must change them
 //! too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test go_generator` writes them again.
 //!
-//! The plugin is checked against the built-in generator: the same files and errors. `TREVRPC_GO_PLUGIN` names its executable; the
-//! Nix checks build it from `trevrpc-go`, and locally:
+//! The plugin is checked against the built-in generator: the same files and errors.
+//! `TREVRPC_GO_PLUGIN` names its executable; the Nix checks build it from `trevrpc-go`, and
+//! locally:
 //!
 //! ```sh
 //! (cd trevrpc-go && go build -o /tmp/ ./cmd/protoc-gen-trevrpc-go)
