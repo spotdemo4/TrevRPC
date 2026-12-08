@@ -917,8 +917,24 @@ dependencies = [
  "sha3",
  "tempfile",
  "toml",
- "unicode-properties",
+ "trevrpc-generators",
  "ureq",
+]
+
+[[package]]
+name = "trevrpc-generators"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "unicode-properties",
+]
+
+[[package]]
+name = "trevrpc-go-wasm"
+version = "0.0.0"
+dependencies = [
+ "trevrpc-generators",
 ]
 
 [[package]]

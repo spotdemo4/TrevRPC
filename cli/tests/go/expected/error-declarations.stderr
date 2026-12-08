@@ -1,0 +1,2 @@
+trevrpc: trevrpc-go: go package "example.com/same" services a.Greeter and b.Greeter both require generated declaration GreeterServer
+nothing was written

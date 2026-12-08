@@ -1,3 +1,4 @@
-The protos the built-in Go service generator is checked against `protoc-gen-trevrpc-go` with, by
-`the_built_in_go_generator_matches_protoc_gen_trevrpc_go` in `../go_parity.rs`, which also lists the
-options each directory runs with.
+The protos the Go service generator is tested on, by `../go_generator.rs`, which lists the options
+each directory runs with. `expected/` holds what each run generates, or the error it prints, as
+`protoc-gen-trevrpc-go`'s Go implementation generated them before it ran this generator as
+WebAssembly.

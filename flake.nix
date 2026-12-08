@@ -281,6 +281,18 @@
             '';
           };
 
+          # The Go service generator as the WebAssembly module protoc-gen-trevrpc-go embeds, built
+          # from cli/generators on x86_64-linux, wherever this runs (see
+          # cli/generators/wasm/default.nix). Run it after changing the generator; Renovate runs it
+          # after updating the CLI's crates or nixpkgs, whose Rust and Binaryen build the module.
+          sync-go-wasm = {
+            packages = [ pkgs.coreutils ];
+            script = ''
+              cp --no-preserve=mode ${self.packages.x86_64-linux.trevrpc-cli.goWasm}/trevrpc-go.wasm \
+                trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm
+            '';
+          };
+
           # trevrpc's rebar3 files, from gleam.toml and manifest.toml (see the script). Renovate runs
           # it after updating them.
           sync-erlang-deps = {

@@ -1,6 +1,7 @@
 {
   lib,
   stdenv,
+  callPackage,
   mkRustPackage,
   pkg-config,
   protobuf,
@@ -90,7 +91,14 @@ mkRustPackage (final: {
     '';
   };
 
-  passthru = { inherit lintCommands testCommands; };
+  passthru = {
+    inherit lintCommands testCommands;
+    # The Go service generator as the WebAssembly module protoc-gen-trevrpc-go embeds.
+    goWasm = callPackage ./generators/wasm {
+      inherit (final) src;
+      lockFile = ./Cargo.lock;
+    };
+  };
 
   doInstallCheck = checked;
   installCheckPhase = ''

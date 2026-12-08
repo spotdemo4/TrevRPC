@@ -14,10 +14,11 @@ categories = ["command-line-utilities", "development-tools"]
 name = "trevrpc"
 path = "src/main.rs"
 
-# The code generator, and libprotoc, its protobuf compiler, a crate of its own so that other
-# crates can compile protos as protoc does.
+# The code generator; libprotoc, its protobuf compiler, a crate of its own so that other crates can
+# compile protos as protoc does; and the service generators it carries, which build for WebAssembly
+# too, and the module that protoc-gen-trevrpc-go runs them as.
 [workspace]
-members = [".", "libprotoc"]
+members = [".", "libprotoc", "generators", "generators/wasm"]
 resolver = "3"
 
 [lints]
@@ -42,6 +43,8 @@ prost-build = "0.14.4"
 prost-types = "0.14.4"
 # The protobuf compiler: protoc's own, in-process.
 libprotoc = { path = "libprotoc" }
+# The service code of Go code, built in.
+trevrpc-generators = { path = "generators" }
 # The service code of the Rust code, built in.
 protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../trevrpc-rust/crates/protoc-gen-trevrpc-rust" }
 # The files of buf Schema Registry modules, which the BSR sends base64-encoded.
@@ -52,12 +55,6 @@ rind-rustls = "=0.23.5"
 # trevrpc.toml, trevrpc.lock, and the BSR's JSON.
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.143"
-# The Unicode general categories behind the built-in Go generator's names and quoting, as Go's
-# unicode and strconv packages have them. Held at the Unicode version of the flake's Go
-# (unicode.Version, 17.0.0 in Go 1.27), so that both name the same characters alike.
-unicode-properties = { version = "=0.1.4", default-features = false, features = [
-  "general-category",
-] }
 # The shake256 digests of BSR modules (buf's b5 digests).
 sha3 = "0.11"
 # The output directory of protoc's built-in generators, such as the Java one Kotlin needs, and the

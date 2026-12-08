@@ -1,0 +1,2 @@
+trevrpc: trevrpc-go: service a.A RPC methods GetThing and GetThing (a.A.GetThing and a.A.Get_thing) both require generated Go method GetThing
+nothing was written

@@ -1,5 +1,7 @@
-//! The services of Go code, as `protoc-gen-trevrpc-go` (`trevrpc-go/cmd/protoc-gen-trevrpc-go`)
-//! generates them, byte for byte: the same options, errors, file names and content.
+//! The services of Go code. `protoc-gen-trevrpc-go` (`trevrpc-go/cmd/protoc-gen-trevrpc-go`) runs
+//! this generator as WebAssembly. It was ported from that plugin's Go implementation, whose
+//! options, errors, file names and content it keeps byte for byte: `tests/go/expected` in the
+//! code generator holds that implementation's output.
 
 mod names;
 mod protogen;
@@ -11,9 +13,7 @@ use prost::Message;
 use prost_types::compiler::{CodeGeneratorRequest, code_generator_response};
 use prost_types::{MethodDescriptorProto, ServiceDescriptorProto};
 
-use crate::plugin::{self, Response};
-
-use super::schema::{
+use crate::schema::{
     COMPRESSION_MESSAGE, COMPRESSION_STREAM, COMPRESSION_UNSPECIFIED, Delivery, MAX_URGENCY, Marks,
     MethodMarks,
 };
@@ -21,26 +21,49 @@ use names::{go_camel_case, is_identifier, quoted};
 use protogen::{File, GoIdent, Plugin};
 use source::Source;
 
+use crate::{
+    EDITION_2024, EDITION_PROTO2, FEATURE_PROTO3_OPTIONAL, FEATURE_SUPPORTS_EDITIONS, Response,
+};
+
+/// The features the generator's responses declare, as protoc-gen-go's do: proto3 optional fields
+/// and editions, whose features the code doesn't depend on, since it only names message types and
+/// reads the `trevrpc.method` option.
+pub const FEATURES: u64 = FEATURE_PROTO3_OPTIONAL | FEATURE_SUPPORTS_EDITIONS;
+/// The oldest edition it supports, as protoc-gen-go does.
+pub const MINIMUM_EDITION: i32 = EDITION_PROTO2;
+/// The latest edition it supports, as protoc-gen-go does.
+pub const MAXIMUM_EDITION: i32 = EDITION_2024;
+
 /// The import path of `context`.
 const CONTEXT: &str = "context";
 
-/// Generates the services of the requested files, as `protoc-gen-trevrpc-go` does: takes an
-/// encoded `CodeGeneratorRequest` and returns an encoded `CodeGeneratorResponse`.
+/// Generates the services of the requested files: takes an encoded `CodeGeneratorRequest` and
+/// returns an encoded `CodeGeneratorResponse`.
+///
+/// # Errors
+///
+/// A request that can't be decoded. Errors in the request, such as a bad option, go in the
+/// response, as they do from the plugin.
 pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
     let marks = Marks::from_request(request)
         .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
     let request = CodeGeneratorRequest::decode(request)
         .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
-    // As protogen does, only a response with files declares what the generator supports: proto3
-    // optional fields and editions, whose features the code doesn't depend on.
-    Ok(match respond(&request, &marks) {
-        Ok(files) => plugin::encode_response(&plugin::TREVRPC_GO, files),
+    // As protogen does, only a response with files declares what the generator supports.
+    let response = match respond(&request, &marks) {
+        Ok(file) => Response {
+            supported_features: Some(FEATURES),
+            minimum_edition: Some(MINIMUM_EDITION),
+            maximum_edition: Some(MAXIMUM_EDITION),
+            file,
+            ..Response::default()
+        },
         Err(error) => Response {
             error: Some(error),
             ..Response::default()
-        }
-        .encode_to_vec(),
-    })
+        },
+    };
+    Ok(response.encode_to_vec())
 }
 
 /// The plugin's options, `runtime_import`, `file_suffix` and `service_prefix`.

@@ -8,6 +8,7 @@ require (
 	github.com/klauspost/compress v1.20.5
 	github.com/quic-go/quic-go v0.66.0
 	github.com/quic-go/webtransport-go v0.14.0
+	github.com/tetratelabs/wazero v1.12.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0

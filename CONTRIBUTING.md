@@ -183,14 +183,19 @@ nix run .#trevrpc-interop
 
 The code generator in `cli/` links libprotoc through the `libprotoc` crate in `cli/libprotoc/`, whose build finds it with pkg-config (both are in the dev shell), and carries the well-known types of that same protobuf, so updating nixpkgs' protobuf updates both.
 
-The CLI's built-in `trevrpc-go` is a port of `trevrpc-go/cmd/protoc-gen-trevrpc-go/`, so a change to one needs the same
-change in the other, in `cli/src/generators/go/`. The `trevrpc-cli-test` check compares the two on the protos of
-`cli/tests/go`; to compare them locally:
+The Go service generator lives in `cli/generators/` and is built into the CLI; `trevrpc-go/cmd/protoc-gen-trevrpc-go/`
+embeds it as WebAssembly (`trevrpc-go.wasm`) and runs it with [wazero](https://wazero.io/), so that a Go module that
+pins the plugin runs the same code. After changing the generator, write the changed output it generates for the
+protos of `cli/tests/go` into `cli/tests/go/expected` and rebuild the module:
 
 ```sh
-(cd trevrpc-go && go build -o /tmp/ ./cmd/protoc-gen-trevrpc-go)
-(cd cli && TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test -p trevrpc-cli --test go_parity -- --ignored)
+(cd cli && TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test go_generator)
+nix run .#sync-go-wasm
 ```
+
+The `trevrpc-cli-go-wasm` check fails until the module matches the generator, and the `trevrpc-cli-test` check runs
+the plugin against the built-in generator on those protos. The module is always the x86_64-linux build, which comes out
+byte for byte the same on every machine, so on macOS `sync-go-wasm` needs a Linux builder or the binary cache.
 
 ### build
 

@@ -1,0 +1,9 @@
+trevrpc: trevrpc-go: unable to determine Go import path for "dep.proto"
+
+Please specify either:
+	• a "go_package" option in the .proto source file, or
+	• a "M" argument on the command line.
+
+See https://protobuf.dev/reference/go/go-generated#package for more information.
+
+nothing was written

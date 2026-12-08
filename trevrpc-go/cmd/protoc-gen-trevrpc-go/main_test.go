@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -19,7 +22,7 @@ import (
 )
 
 func TestGenerateAllRPCShapes(t *testing.T) {
-	response := generate(greeterRequest(""))
+	response := generateRequest(greeterRequest(""))
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -88,7 +91,7 @@ func TestGenerateAllRPCShapes(t *testing.T) {
 // proto3 optional and editions support, up to the edition protoc-gen-go takes,
 // without which protoc refuses files with optional fields and editions files.
 func TestGeneratorDeclaresProto3OptionalAndEditions(t *testing.T) {
-	response := generate(greeterRequest(""))
+	response := generateRequest(greeterRequest(""))
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -114,7 +117,7 @@ func TestGeneratorReadsEditionsFiles(t *testing.T) {
 			Type: descriptor.FieldDescriptorProto_TYPE_GROUP.Enum(), TypeName: new(".hello.v1.HelloReply"), JsonName: new("reply"),
 			Options: &descriptor.FieldOptions{Features: &descriptor.FeatureSet{MessageEncoding: descriptor.FeatureSet_DELIMITED.Enum()}},
 		}}
-		response := generate(request)
+		response := generateRequest(request)
 		if response.GetError() != "" {
 			t.Fatalf("%v: generator returned error: %s", edition, response.GetError())
 		}
@@ -128,7 +131,7 @@ func TestGeneratorReadsEditionsFiles(t *testing.T) {
 func TestGeneratedAllRPCShapesCompileAndRoundTripMetadata(t *testing.T) {
 	runtimeRoot, root, relativeRoot, importPrefix := newInModuleFixture(t)
 	request := greeterRequestWithPackage("", importPrefix+"/hello/v1;hellov1")
-	response := generate(request)
+	response := generateRequest(request)
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -367,7 +370,7 @@ func TestGeneratedClientAndServerRoundTripMetadata(t *testing.T) {
 func TestGeneratedMultiFilePackageAndImportIdentityCompiles(t *testing.T) {
 	runtimeRoot, root, relativeRoot, importPrefix := newInModuleFixture(t)
 	request := importIdentityRequest(importPrefix)
-	response := generate(request)
+	response := generateRequest(request)
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -398,7 +401,7 @@ func TestGeneratorParameterBehavior(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			response := generate(greeterRequest(test.parameter))
+			response := generateRequest(greeterRequest(test.parameter))
 			if response.GetError() != "" {
 				t.Fatalf("generator returned error: %s", response.GetError())
 			}
@@ -414,7 +417,7 @@ func TestGeneratorParameterBehavior(t *testing.T) {
 	}
 
 	mapped := greeterRequest("paths=import,Mhello/v1/greeter.proto=example.com/override;alias")
-	mappedResponse := generate(mapped)
+	mappedResponse := generateRequest(mapped)
 	if mappedResponse.GetError() != "" {
 		t.Fatalf("M mapping failed: %s", mappedResponse.GetError())
 	}
@@ -428,7 +431,7 @@ func TestGeneratorParameterBehavior(t *testing.T) {
 
 func TestGeneratorRejectsInvalidInputs(t *testing.T) {
 	t.Run("unknown option", func(t *testing.T) {
-		response := generate(greeterRequest("bogus=1"))
+		response := generateRequest(greeterRequest("bogus=1"))
 		if !strings.Contains(response.GetError(), "unknown trevrpc-go option") {
 			t.Fatalf("unexpected error: %q", response.GetError())
 		}
@@ -437,7 +440,7 @@ func TestGeneratorRejectsInvalidInputs(t *testing.T) {
 	t.Run("missing Go import path", func(t *testing.T) {
 		request := greeterRequest("")
 		request.ProtoFile[0].Options.GoPackage = nil
-		response := generate(request)
+		response := generateRequest(request)
 		if !strings.Contains(response.GetError(), "unable to determine Go import path") {
 			t.Fatalf("unexpected error: %q", response.GetError())
 		}
@@ -449,18 +452,173 @@ func TestGeneratorRejectsInvalidInputs(t *testing.T) {
 			{Name: new("foo_bar"), InputType: new(".hello.v1.HelloRequest"), OutputType: new(".hello.v1.HelloReply")},
 			{Name: new("fooBar"), InputType: new(".hello.v1.HelloRequest"), OutputType: new(".hello.v1.HelloReply")},
 		}
-		response := generate(request)
+		response := generateRequest(request)
 		if !strings.Contains(response.GetError(), "hello.v1.Greeter.foo_bar") || !strings.Contains(response.GetError(), "hello.v1.Greeter.fooBar") || !strings.Contains(response.GetError(), "FooBar") {
 			t.Fatalf("unexpected normalized collision error: %q", response.GetError())
 		}
 	})
 
 	t.Run("package-wide service collision", func(t *testing.T) {
-		response := generate(packageServiceCollisionRequest("service_prefix=Native"))
+		response := generateRequest(packageServiceCollisionRequest("service_prefix=Native"))
 		if !strings.Contains(response.GetError(), "NativeEchoServer") || !strings.Contains(response.GetError(), "first.v1.Echo") || !strings.Contains(response.GetError(), "second.v1.Echo") {
 			t.Fatalf("unexpected package collision error: %q", response.GetError())
 		}
 	})
+}
+
+// generateRequest runs the generator on request, and returns its response, or
+// a response holding the error that kept it from answering.
+func generateRequest(request *plugin.CodeGeneratorRequest) *plugin.CodeGeneratorResponse {
+	encoded, err := proto.Marshal(request)
+	if err != nil {
+		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
+	}
+	output, err := generateCaching(context.Background(), encoded, "")
+	if err != nil {
+		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
+	}
+	response := &plugin.CodeGeneratorResponse{}
+	if err := proto.Unmarshal(output, response); err != nil {
+		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
+	}
+	return response
+}
+
+// TestGenerateRequestReturnsTheResponseOrTheError checks the helper the other
+// tests run the generator through: it decodes a response, and returns the
+// error of a request that can't be decoded as one.
+func TestGenerateRequestReturnsTheResponseOrTheError(t *testing.T) {
+	if response := generateRequest(greeterRequest("")); response.GetError() != "" || len(response.GetFile()) != 1 {
+		t.Fatalf("unexpected response %v", response)
+	}
+	request := greeterRequest("")
+	request.ProtoFile[0].Service[0].Method[0].InputType = new(".hello.v1.Missing")
+	if response := generateRequest(request); !strings.Contains(response.GetError(), "Missing") {
+		t.Fatalf("expected an error naming the missing message, got %v", response)
+	}
+}
+
+// TestRunWritesTheEncodedResponse runs the plugin as protoc does, on its
+// standard input and output.
+func TestRunWritesTheEncodedResponse(t *testing.T) {
+	// The compiled module goes in the user's cache directory: a temporary one.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("LocalAppData", filepath.Join(home, "AppData"))
+	encoded, err := proto.Marshal(greeterRequest(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := run(context.Background(), bytes.NewReader(encoded), &output); err != nil {
+		t.Fatal(err)
+	}
+	response := &plugin.CodeGeneratorResponse{}
+	if err := proto.Unmarshal(output.Bytes(), response); err != nil {
+		t.Fatal(err)
+	}
+	if response.GetError() != "" || len(response.GetFile()) != 1 || response.GetFile()[0].GetName() != "hello/v1/greeter.trevrpc.go" {
+		t.Fatalf("unexpected response %v", response)
+	}
+	if entries, err := os.ReadDir(cacheDir()); err != nil || len(entries) == 0 {
+		t.Fatalf("no compilation cache in %s: %v", cacheDir(), err)
+	}
+}
+
+// TestRunRejectsARequestItCannotDecode checks the generator's error for bytes
+// that aren't a CodeGeneratorRequest reaches the caller, as protoc reports a
+// plugin that fails.
+func TestRunRejectsARequestItCannotDecode(t *testing.T) {
+	err := run(context.Background(), bytes.NewReader([]byte{0xff}), &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "decode CodeGeneratorRequest") {
+		t.Fatalf("expected a decoding error, got %v", err)
+	}
+}
+
+// trappingModule exports what the generator does, but traps in generate with
+// "boom" in its output, as a panic in the generator leaves it:
+//
+//	(module
+//	  (memory (export "memory") 1)
+//	  (data (i32.const 16) "boom")
+//	  (func (export "input") (param i32) (result i32) i32.const 0)
+//	  (func (export "generate") (result i32) unreachable)
+//	  (func (export "output") (result i32) i32.const 16)
+//	  (func (export "output_length") (result i32) i32.const 4))
+var trappingModule = []byte{
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+	// types: (i32) -> i32, () -> i32
+	0x01, 0x0a, 0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+	// functions
+	0x03, 0x05, 0x04, 0x00, 0x01, 0x01, 0x01,
+	// memory
+	0x05, 0x03, 0x01, 0x00, 0x01,
+	// exports
+	0x07, 0x36, 0x05,
+	0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x00,
+	0x05, 'i', 'n', 'p', 'u', 't', 0x00, 0x00,
+	0x08, 'g', 'e', 'n', 'e', 'r', 'a', 't', 'e', 0x00, 0x01,
+	0x06, 'o', 'u', 't', 'p', 'u', 't', 0x00, 0x02,
+	0x0d, 'o', 'u', 't', 'p', 'u', 't', '_', 'l', 'e', 'n', 'g', 't', 'h', 0x00, 0x03,
+	// code
+	0x0a, 0x14, 0x04,
+	0x04, 0x00, 0x41, 0x00, 0x0b,
+	0x03, 0x00, 0x00, 0x0b,
+	0x04, 0x00, 0x41, 0x10, 0x0b,
+	0x04, 0x00, 0x41, 0x04, 0x0b,
+	// data
+	0x0b, 0x0a, 0x01, 0x00, 0x41, 0x10, 0x0b, 0x04, 'b', 'o', 'o', 'm',
+}
+
+// TestAPanicInTheGeneratorReportsItsMessage checks that a trap in generate,
+// which is how a panic in the generator ends, reaches the caller with the
+// message the panic left in the output.
+func TestAPanicInTheGeneratorReportsItsMessage(t *testing.T) {
+	_, err := runWasm(context.Background(), trappingModule, []byte{1}, "")
+	if err == nil || !strings.Contains(err.Error(), "the generator failed in generate") || !strings.HasSuffix(err.Error(), ": boom") {
+		t.Fatalf("expected the trap with the module's message, got %v", err)
+	}
+}
+
+// TestGeneratorOutlivesADamagedCache checks the compilation cache only makes
+// runs faster: a damaged entry, which fails wazero's loading of the module,
+// makes the plugin load it again without the cache.
+func TestGeneratorOutlivesADamagedCache(t *testing.T) {
+	encoded, err := proto.Marshal(greeterRequest(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	want, err := generateCaching(context.Background(), encoded, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := 0
+	err = filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		damaged++
+		return os.WriteFile(path, []byte("WAZEVO damaged"), 0o600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if damaged == 0 {
+		t.Skip("wazero kept no compiled module on this platform")
+	}
+	// The damaged entry must fail the load, or the fallback goes untested.
+	if _, err := runModule(context.Background(), encoded, dir); !errors.Is(err, errLoad) {
+		t.Fatalf("a damaged cache entry did not fail the module's loading (%v): this test no longer covers the fallback", err)
+	}
+	got, err := generateCaching(context.Background(), encoded, dir)
+	if err != nil {
+		t.Fatalf("a damaged cache failed the run: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("the run without the cache answered differently")
+	}
 }
 
 func greeterRequest(parameter string) *plugin.CodeGeneratorRequest {
@@ -765,7 +923,7 @@ func TestGeneratorEmitsStreamCompressionOptions(t *testing.T) {
 		deliveryMethod{name: "Leaky", clientStreaming: true, serverStreaming: true, compression: stream, input: "Secret"},
 		deliveryMethod{name: "SecretUpload", clientStreaming: true, compression: stream, input: "Secret"},
 	)
-	response := generate(request)
+	response := generateRequest(request)
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -802,7 +960,7 @@ func TestGeneratorEmitsPlainCompressionOptions(t *testing.T) {
 		deliveryMethod{name: "SecretCall", compression: message, input: "Secret"},
 		deliveryMethod{name: "Bare"},
 	)
-	response := generate(request)
+	response := generateRequest(request)
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -827,7 +985,7 @@ func TestGeneratorEmitsPriorityOptions(t *testing.T) {
 		deliveryMethod{name: "Feed", serverStreaming: true, priority: &trevrpcpb.Priority{Incremental: true}},
 		deliveryMethod{name: "Bare"},
 	)
-	response := generate(request)
+	response := generateRequest(request)
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -850,21 +1008,21 @@ func TestGeneratorEmitsPriorityOptions(t *testing.T) {
 }
 
 func TestGeneratorRejectsUrgencyAboveSeven(t *testing.T) {
-	response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(8)}}))
+	response := generateRequest(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", priority: &trevrpcpb.Priority{Urgency: proto.Uint32(8)}}))
 	if want := "hello.v1.Greeter.Call: priority urgency 8 is above 7"; response.GetError() != want {
 		t.Fatalf("error = %q, want %q", response.GetError(), want)
 	}
 }
 
 func TestGeneratorRejectsStreamCompressionOnUnaryMethods(t *testing.T) {
-	response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", compression: stream}))
+	response := generateRequest(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", compression: stream}))
 	if want := "hello.v1.Greeter.Call: COMPRESSION_STREAM requires a streaming method"; response.GetError() != want {
 		t.Fatalf("error = %q, want %q", response.GetError(), want)
 	}
 }
 
 func TestGeneratorRejectsUnknownCompression(t *testing.T) {
-	response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", compression: 7}))
+	response := generateRequest(deliveryRequest(t, "example.test/hello/v1;hellov1", deliveryMethod{name: "Call", compression: 7}))
 	if want := "hello.v1.Greeter.Call: unknown compression 7"; response.GetError() != want {
 		t.Fatalf("error = %q, want %q", response.GetError(), want)
 	}
@@ -882,7 +1040,7 @@ func TestGeneratorEmitsDeliveryOptions(t *testing.T) {
 		// that does not stream.
 		deliveryMethod{name: "Future", clientStreaming: true, requests: unknownDelivery, responses: unknownDelivery},
 	)
-	response := generate(request)
+	response := generateRequest(request)
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}
@@ -932,7 +1090,7 @@ func TestGeneratorRejectsDeliveryDirectionsThatDoNotStream(t *testing.T) {
 		{"client-streaming droppable responses", deliveryMethod{name: "Upload", clientStreaming: true, responses: droppable}, "hello.v1.Greeter.Upload: " + responsesError},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", tt.method))
+			response := generateRequest(deliveryRequest(t, "example.test/hello/v1;hellov1", tt.method))
 			if response.GetError() != tt.want {
 				t.Fatalf("error = %q, want %q", response.GetError(), tt.want)
 			}
@@ -947,7 +1105,7 @@ func TestGeneratedDeliveryOptionsCompile(t *testing.T) {
 		deliveryMethod{name: "Upload", clientStreaming: true, requests: unreliable, priority: &trevrpcpb.Priority{Urgency: proto.Uint32(6)}},
 		deliveryMethod{name: "Download", serverStreaming: true, responses: unreliable, compression: stream},
 	)
-	response := generate(request)
+	response := generateRequest(request)
 	if response.GetError() != "" {
 		t.Fatalf("generator returned error: %s", response.GetError())
 	}

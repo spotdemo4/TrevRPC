@@ -9,6 +9,8 @@ includes = ["*.rs"]
 command = "golangci-lint"
 options = ["fmt"]
 includes = ["*.go"]
+# Kept as the Go service generator generates them, which its tests compare against.
+excludes = ["cli/tests/go/expected/**"]
 
 [formatter.nixfmt]
 command = "nixfmt"

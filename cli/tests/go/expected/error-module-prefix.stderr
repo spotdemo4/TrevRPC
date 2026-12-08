@@ -1,0 +1,2 @@
+trevrpc: trevrpc-go: example.com/app/gen/greeter/v1/greeter.trevrpc.go: generated file does not match prefix "wrong.example"
+nothing was written
