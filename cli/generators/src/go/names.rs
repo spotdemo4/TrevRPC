@@ -313,4 +313,26 @@ mod tests {
         assert!(is_identifier("ünï٣"));
         assert!(!is_identifier("x²"));
     }
+
+    /// That the general categories are those of the flake's Go, whose letters and digits the names
+    /// must take: `unicode-properties` is held at its Unicode version (Cargo.toml).
+    /// `TREVRPC_GO_UNICODE_VERSION` is Go's `unicode.Version`; the trevrpc-cli-test check sets it
+    /// from the flake's Go, and locally:
+    ///
+    /// ```sh
+    /// TREVRPC_GO_UNICODE_VERSION=$(go doc unicode.Version | sed -n 's/^const Version = "\(.*\)"/\1/p') \
+    ///   cargo test --workspace --lib unicode_version_is_go_s -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs TREVRPC_GO_UNICODE_VERSION, Go's unicode.Version"]
+    fn unicode_version_is_go_s() {
+        let go = std::env::var("TREVRPC_GO_UNICODE_VERSION")
+            .expect("TREVRPC_GO_UNICODE_VERSION is Go's unicode.Version");
+        let (major, minor, update) = unicode_properties::UNICODE_VERSION;
+        assert_eq!(
+            format!("{major}.{minor}.{update}"),
+            go.trim(),
+            "unicode-properties has another Unicode version than Go's unicode package"
+        );
+    }
 }

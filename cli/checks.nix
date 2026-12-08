@@ -2,6 +2,7 @@
 {
   clippy,
   lib,
+  runCommand,
   rustfmt,
   stdenv,
   self,
@@ -9,6 +10,15 @@
 let
   packages = self.packages.${stdenv.hostPlatform.system};
   package = packages.trevrpc-cli;
+
+  # The Unicode version of the flake's Go (unicode.Version), which unicode-properties is held at.
+  goUnicodeVersion =
+    runCommand "go-unicode-version" { nativeBuildInputs = [ packages.trevrpc-go.go ]; }
+      ''
+        export HOME=$TMPDIR GOCACHE=$TMPDIR/go-cache
+        printf 'package main\nimport ("fmt"; "unicode")\nfunc main() { fmt.Print(unicode.Version) }\n' > main.go
+        go run main.go > $out
+      '';
 
   # The plugins the built-in generators were ported from: the test that compares each with its
   # generator, the variable that names the plugin to it, and the plugin.
@@ -47,12 +57,18 @@ let
   };
 in
 {
-  # The tests, then each plugin a built-in generator was ported from against that generator, on the
-  # protos of the generator's corpus (tests/<test>.rs and tests/support/generators.rs).
+  # The tests, then that unicode-properties has the Unicode version of the flake's Go
+  # (generators/src/go/names.rs), then each plugin a built-in generator was ported from against that
+  # generator, on the protos of the generator's corpus (tests/<test>.rs and
+  # tests/support/generators.rs).
   test = {
     src = package;
     script =
       package.testCommands
+      + ''
+        TREVRPC_GO_UNICODE_VERSION=$(< ${goUnicodeVersion}) \
+          cargo test --workspace --offline --lib go::names::tests::unicode_version_is_go_s -- --ignored --exact
+      ''
       + lib.concatMapStrings (plugin: ''
         ${plugin.variable}=${plugin.executable} \
           cargo test --offline -p trevrpc-cli --test ${plugin.test} -- --ignored

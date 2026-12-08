@@ -34,7 +34,8 @@ sha2 = { version = "0.11.3", default-features = false, optional = true }
 # The Unicode general categories behind the Go generator's names and quoting, as Go's unicode and
 # strconv packages have them, and the Kotlin generator's identifiers. Held at the Unicode version
 # of the flake's Go (unicode.Version, 17.0.0 in Go 1.27), so that both name the same characters
-# alike.
+# alike: the trevrpc-cli-test check compares the two, and Renovate waits for approval of each update
+# on its dependency dashboard. unicode-properties 0.1.5 has Unicode 18.0.0.
 unicode-properties = { version = "=0.1.4", default-features = false, features = [
   "general-category",
 ] }
