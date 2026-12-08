@@ -16,12 +16,19 @@ final class FakeConnection: ClientConnection {
     }
 
     private let state = Mutex(State())
+    /// The connection's datagrams and unidirectional streams; none by default, as over QMux.
+    let flows: FakeFlows?
+
+    init(flows: FakeFlows? = nil) {
+        self.flows = flows
+    }
 
     var kind: TransportKind { .quic }
     var isOpen: Bool { state.withLock { $0.open } }
+    var flowTransport: (any FlowTransport)? { flows }
 
     func openStream(priority: Priority?) async throws -> any ClientStream {
-        let stream = FakeStream()
+        let stream = FakeStream(priority: priority)
         let acceptor = try state.withLock { state throws(RPCError) -> CheckedContinuation<FakeStream, Never>? in
             guard state.open else { throw RPCError(.unavailable, "connection closed") }
             if state.refusedStreams > 0 {
@@ -81,6 +88,7 @@ final class FakeConnection: ClientConnection {
             return state.streams
         }
         for stream in streams { stream.failConnection(reason) }
+        flows?.drop(reason)
     }
 
     /// Makes the next `openStream` fail while the connection stays open, as a transient refusal
@@ -133,10 +141,16 @@ final class FakeStream: ClientStream {
         var writesHeld = false
         var heldWriters = 0
         var refusedWrites = 0
+        var priority: Priority?
         var waiters: [CheckedContinuation<Void, Never>] = []
     }
 
-    private let state = Mutex(State())
+    private let state: Mutex<State>
+
+    /// A stream the client opened for a call of `priority`.
+    init(priority: Priority? = nil) {
+        state = Mutex(State(priority: priority))
+    }
 
     private func changed(_ body: (inout State) -> Void) {
         let waiters = state.withLock { state in
@@ -177,6 +191,11 @@ final class FakeStream: ClientStream {
                 if counted { state.heldWriters -= 1 }
                 return .some(.connectionClosed(reason))
             }
+            if state.clientReset != nil {
+                // As a QUIC stack fails a write that waits when the send side is reset.
+                if counted { state.heldWriters -= 1 }
+                return .some(.connectionClosed("the send side was reset"))
+            }
             if state.writesHeld {
                 if !counted { state.heldWriters += 1 }
                 counted = true
@@ -216,6 +235,10 @@ final class FakeStream: ClientStream {
 
     func close() {
         changed { $0.closed = true }
+    }
+
+    func prioritize(_ priority: Priority) {
+        changed { $0.priority = priority }
     }
 
     // MARK: The server's side
@@ -283,6 +306,14 @@ final class FakeStream: ClientStream {
         changed { $0.serverStopped = code }
     }
 
+    /// Everything the client wrote, once it ended its send side, or `nil` once it reset it.
+    func receiveAll() async -> [UInt8]? {
+        await wait { state -> [UInt8]?? in
+            if state.clientReset != nil { return .some(nil) }
+            return state.clientFIN ? .some(state.written) : nil
+        }
+    }
+
     /// Waits until the client reset its send side, and returns the code.
     func clientResetCode() async -> UInt64 {
         await wait { $0.clientReset }
@@ -299,5 +330,9 @@ final class FakeStream: ClientStream {
     }
 
     var clientReset: UInt64? { state.withLock { $0.clientReset } }
+    var clientStopped: UInt64? { state.withLock { $0.clientStopped } }
+    /// The priority the client's data goes by: the call's when it opened the stream, or the last
+    /// it gave since.
+    var priority: Priority? { state.withLock { $0.priority } }
     var clientFIN: Bool { state.withLock { $0.clientFIN } }
 }

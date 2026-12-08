@@ -57,12 +57,15 @@ public struct QUICDialer: Dialer {
         configuration.initialMaxStreamDataBidiLocal = ReceiveWindows.stream(maxFrameSize: target.maxFrameSize)
         configuration.initialMaxData = ReceiveWindows.connection(maxFrameSize: target.maxFrameSize)
         // The server opens no bidirectional streams, and unidirectional ones only for message
-        // streams, which this client does not offer.
+        // streams, each with the window of a call's stream. Datagrams are on by default.
         configuration.initialMaxStreamsBidi = 0
+        configuration.initialMaxStreamsUni = maxServerUnidirectionalStreams
+        configuration.initialMaxStreamDataUni = ReceiveWindows.stream(maxFrameSize: target.maxFrameSize)
         let logger = logger
         let quicConfiguration = configuration
         let local = remote.protocol == .inet6 ? "::" : "0.0.0.0"
         let trustRootsPath = trustRootsPath
+        let sink = FlowSink()
         let channel: any NIOCore.Channel
         do {
             channel = try await DatagramBootstrap(group: eventLoopGroup)
@@ -77,7 +80,7 @@ public struct QUICDialer: Dialer {
                         asyncVerifier: verifier,
                         authenticator: nil,
                         logger: logger,
-                        makeConsumer: { _ in StreamConsumer() }
+                        makeConsumer: { connection in StreamConsumer(connection: connection, sink: sink) }
                     )
                     try channel.pipeline.syncOperations.addHandler(handler)
                     return channel
@@ -97,7 +100,11 @@ public struct QUICDialer: Dialer {
             } onCancel: {
                 channel.close(promise: nil)
             }
-            return QUICClientConnection(channel: channel, connection: connection)
+            // The connection's datagrams go to its calls' flows.
+            try await connection.eventLoop.submit {
+                try connection.channel.pipeline.syncOperations.addHandler(DatagramReader(sink: sink))
+            }.get()
+            return QUICClientConnection(channel: channel, connection: connection, sink: sink)
         } catch {
             channel.close(promise: nil)
             if Task.isCancelled { throw CancellationError() }
@@ -109,12 +116,16 @@ public struct QUICDialer: Dialer {
 /// One QUIC connection and the UDP socket it owns.
 final class QUICClientConnection: ClientConnection {
     private let channel: any NIOCore.Channel
-    private let connection: QUICStreamConnection<StreamConsumer>
+    let connection: QUICStreamConnection<StreamConsumer>
+    /// Where the connection's datagrams and the server's unidirectional streams go.
+    let sink: FlowSink
     private let open = Atomic(true)
+    private let datagramsAccepted = Atomic(true)
 
-    init(channel: any NIOCore.Channel, connection: QUICStreamConnection<StreamConsumer>) {
+    init(channel: any NIOCore.Channel, connection: QUICStreamConnection<StreamConsumer>, sink: FlowSink) {
         self.channel = channel
         self.connection = connection
+        self.sink = sink
         // The connection's channel closes with the connection, by either side or on idle timeout.
         connection.channel.closeFuture.whenComplete { [weak self] _ in
             self?.markClosed()
@@ -134,19 +145,32 @@ final class QUICClientConnection: ClientConnection {
 
     private func markClosed() {
         open.store(false, ordering: .releasing)
+        sink.closed("connection closed")
+    }
+
+    /// Whether the server may accept datagrams: until a send found it advertised none.
+    var peerAcceptsDatagrams: Bool { datagramsAccepted.load(ordering: .relaxed) }
+
+    func refuseDatagrams() {
+        datagramsAccepted.store(false, ordering: .relaxed)
     }
 
     /// Opens a stream and waits for the stack to give it an ID, which waits for the server's
     /// stream limit to allow another stream.
     /// swift-nio-quic has no stream priorities, so the stream's priority reaches only the server.
     func openStream(priority: Priority?) async throws -> any ClientStream {
+        try await openStream(.clientInitiatedBidirectional)
+    }
+
+    /// Opens a stream of `type`, bidirectional for a call or unidirectional for a message stream.
+    func openStream(_ type: QUICStreamType) async throws -> any ClientStream {
         guard isOpen else {
             throw RPCError(.unavailable, "connection closed")
         }
         let stream = QUICClientStream(connection: connection) { [weak self] in self?.markClosed() }
         do {
             let opened = try await connection.withStreams { streams -> Bool in
-                stream.handle = try streams.open(.clientInitiatedBidirectional, state: stream)
+                stream.handle = try streams.open(type, state: stream)
                 return true
             }.get()
             guard opened != nil else { throw QUICError.quicHandlerShutdown }

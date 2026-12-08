@@ -179,6 +179,14 @@ struct FileGenerator {
                         )
                     }
                 }
+                // SwiftProtobuf keeps no field options at run time, so the runtime learns here which
+                // message types hold a field marked debug_redact.
+                if hasRedactedField(method.inputType) {
+                    arguments.append("requestRedacted: true")
+                }
+                if hasRedactedField(method.outputType) {
+                    arguments.append("responseRedacted: true")
+                }
                 p.print("/// The \(service.fullName).\(method.name) method.")
                 p.print(
                     "\(visibility) static let \(methodName(method)) = TrevRPC.MethodDescriptor<\(request), \(response)>("
@@ -255,6 +263,21 @@ struct FileGenerator {
         }
         p.print("}")
     }
+}
+
+/// Whether messages of `message` contain a field marked `debug_redact`, directly or in a message
+/// field, map value or repeated message, however deeply nested.
+func hasRedactedField(_ message: Descriptor) -> Bool {
+    var visiting = Set<String>()
+    func walk(_ message: Descriptor) -> Bool {
+        guard visiting.insert(message.fullName).inserted else { return false }
+        for field in message.fields {
+            if field.options.debugRedact { return true }
+            if let nested = field.messageType, walk(nested) { return true }
+        }
+        return false
+    }
+    return walk(message)
 }
 
 /// `name` with an underscore when it names a member a client already has, and in backquotes when it

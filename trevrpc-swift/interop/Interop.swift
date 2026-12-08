@@ -307,12 +307,46 @@ func priority(_ c: Clients) async throws {
     }
 }
 
+/// The server reads back each call's latest priority, which a priority update changes: a
+/// server-streaming call's with the request FIN held back, and a bidirectional call's in order with
+/// its requests.
+func priorityUpdate(_ c: Clients) async throws {
+    let initial = Priority(urgency: 6, incremental: true)
+    let updated = Priority(urgency: 1)
+    let metadata = Metadata(strings: ["interop-priority-update": "u=1"])
+
+    let stream = c.echo.serverStream(
+        EchoRequest(), options: CallOptions(metadata: metadata, priority: initial, priorityUpdates: true))
+    try expectResponse(try await stream.receive(), "u=6, i", 0)
+    stream.setPriority(updated)
+    try expectResponse(try await stream.receive(), "u=1", 1)
+    try expect(nil, try await stream.receive(), "server stream: end of the responses")
+
+    let call = c.echo.bidi(options: CallOptions(metadata: metadata, priority: initial))
+    try await call.send(request("a"))
+    try expectResponse(try await call.receive(), "u=6, i", 0)
+    call.setPriority(updated)
+    try await call.send(request("b"))
+    try expectResponse(try await call.receive(), "u=1", 1)
+    await call.closeSend()
+    try expect(nil, try await call.receive(), "bidi: end of the responses")
+}
+
+/// The count a server reports in trailing metadata `key`, as a decimal string.
+func metadataCount(_ metadata: Metadata, _ key: String) throws -> Int {
+    guard let value = metadata[key], case let text = String(decoding: value, as: UTF8.self), let count = Int(text),
+        text.allSatisfy(\.isASCII)
+    else {
+        throw ScenarioError(
+            description: "trailing metadata \(key) = \(String(describing: metadata[key])), want a count")
+    }
+    return count
+}
+
 enum Scenario {
     case run(@Sendable (Clients) async throws -> Void)
     case skip(String)
 }
-
-let notCompressing = "this client does not compress messages yet"
 
 /// Every scenario of interop/README.md, in order; those this client cannot run yet name why.
 let scenarios: [(String, Scenario)] = [
@@ -328,17 +362,17 @@ let scenarios: [(String, Scenario)] = [
     ("bidi-error", .run(bidiError)),
     ("unary-headers", .run(unaryHeaders)),
     ("server-stream-headers", .run(serverStreamHeaders)),
-    ("unreliable", .skip("this client does not send datagram messages yet")),
-    ("droppable", .skip("this client does not open message streams yet")),
-    ("compressed", .skip(notCompressing)),
-    ("compressed-stream", .skip(notCompressing)),
-    ("refused-stream", .skip(notCompressing)),
-    ("compressed-plain", .skip(notCompressing)),
+    ("unreliable", .run(unreliable)),
+    ("droppable", .run(droppable)),
+    ("compressed", .run(compressed)),
+    ("compressed-stream", .run(compressedStream)),
+    ("refused-stream", .run(refusedStream)),
+    ("compressed-plain", .run(compressedPlain)),
     ("connection-metadata", .run(connectionMetadata)),
     ("validation", .run(validation)),
     ("transport", .run(transport)),
     ("priority", .run(priority)),
-    ("priority-update", .skip("this client does not send priority updates yet")),
+    ("priority-update", .run(priorityUpdate)),
 ]
 
 let deadline = Duration.seconds(10)
@@ -378,6 +412,7 @@ struct Arguments {
     var tcpAddr: String?
     var expectTransport: String?
     var scenarios: Set<String>?
+    var dictionary: String?
 }
 
 func parseArguments() -> Arguments {
@@ -407,8 +442,7 @@ func parseArguments() -> Arguments {
             parsed.expectTransport = value
         case "--scenarios": parsed.scenarios = Set(value.split(separator: ",").map(String.init))
         case "--tcp-addr": parsed.tcpAddr = value
-        // The compression dictionary is for scenarios this client does not have yet.
-        case "--dictionary": break
+        case "--dictionary": parsed.dictionary = value
         default: fail("client: unknown flag \(flag)\n\(usage)", code: 2)
         }
     }
@@ -440,8 +474,23 @@ struct Interop {
             case "auto": FallbackDialer(primary: quic, fallback: qmux)
             default: quic
             }
+        // Every channel holds compression settings, so it compresses without a dictionary and
+        // stream-compresses, and with --dictionary, compresses Echo messages with it.
+        let compression: Compression
+        do {
+            var dictionaries: [CompressionDictionary] = []
+            if let path = args.dictionary {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                dictionaries.append(CompressionDictionary(Array(data), messages: interopMessageTypes))
+            }
+            compression = try Compression(dictionaries: dictionaries)
+        } catch {
+            fail("client: invalid --dictionary: \(error)", code: 2)
+        }
         let newChannel: @Sendable (ChannelOptions) throws -> Channel = { options in
-            try Channel(address: args.addr, dialer: dialer, options: options)
+            var options = options
+            options.compression = options.compression ?? compression
+            return try Channel(address: args.addr, dialer: dialer, options: options)
         }
         let channel: Channel
         do {

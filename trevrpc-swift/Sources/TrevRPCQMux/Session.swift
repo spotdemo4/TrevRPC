@@ -115,6 +115,24 @@ struct SendQueue {
         }
     }
 
+    /// Gives a stream a new priority while its call runs, moving it in the queue if it is queued. A
+    /// stream that is not incremental then goes after those of its urgency that were given their
+    /// priority before.
+    mutating func reprioritize(_ state: StreamState, _ priority: Priority) {
+        guard state.ready else {
+            prioritize(state, priority)
+            return
+        }
+        if state.incremental {
+            shared[state.urgency].removeAll { $0 === state }
+        } else {
+            sequential[state.urgency].removeAll { $0 === state }
+        }
+        state.ready = false
+        prioritize(state, priority)
+        push(state)
+    }
+
     var hasPending: Bool {
         func pending(_ levels: [[StreamState]]) -> Bool {
             levels.contains { level in level.contains { $0.pending.readableBytes > 0 } }
@@ -306,6 +324,13 @@ final class QMuxSession: ChannelInboundHandler, @unchecked Sendable {
         if let error { return StreamError.connectionClosed(error.message) }
         if let code = state?.client.stoppedCode { return StreamError.stopped(code: code) }
         return StreamError.stopped(code: 0)
+    }
+
+    /// The call changed its priority: what the stream has not sent goes by the new one, from the
+    /// next record.
+    func prioritize(_ id: UInt64, _ priority: Priority) {
+        guard let state = states[id], !state.sendDone else { return }
+        queue.reprioritize(state, priority)
     }
 
     /// The call read `size` bytes of the stream: they go back to the server as stream credit.

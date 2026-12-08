@@ -1,0 +1,134 @@
+// The delivery scenarios of interop/README.md: `unreliable` (datagram messages) and `droppable`
+// (message streams).
+
+import TrevRPC
+
+let unreliableRequests = 50
+/// Too large for a datagram, compressed or not.
+let unreliableLargeSize = 4096
+let droppableRequests = 20
+let droppableLargeSize = 16384
+
+/// Base64 digits from the same xorshift generator as the other clients'.
+func incompressible(_ count: Int) -> String {
+    let digits = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+    var out = ""
+    out.reserveCapacity(count)
+    for _ in 0..<count {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        out.append(digits[Int(state % 64)])
+    }
+    return out
+}
+
+/// Small messages that may travel as datagrams both ways, and one too large for a datagram.
+func unreliable(_ c: Clients) async throws {
+    let large = incompressible(unreliableLargeSize)
+    let messages = (0..<unreliableRequests).map(String.init) + [large]
+    var pending = Set(messages)
+    var responses = 0
+    let call = Trevrpc_Interop_V1_UnreliableEchoClient(c.channel).bidi()
+    func receive() async throws -> Bool {
+        guard let response = try await call.receive() else { return false }
+        guard pending.contains(response.message), response.index == 0 else {
+            throw ScenarioError(
+                description: "unexpected or repeated response (\(response.message.prefix(32)), \(response.index))")
+        }
+        pending.remove(response.message)
+        responses += 1
+        return true
+    }
+    for message in messages.prefix(unreliableRequests) {
+        try await call.send(request(message, count: 1))
+    }
+    // The stream may overtake the datagrams still queued, and the server drops those that arrive
+    // after the requests end: send the rest once one came back.
+    guard try await receive() else {
+        throw ScenarioError(description: "the stream ended before the first response")
+    }
+    try await call.send(request(large, count: 1))
+    await call.closeSend()
+    while try await receive() {}
+    let status = try await call.status()
+    if pending.contains(large) {
+        throw ScenarioError(description: "the 4096-byte echo, which cannot be a datagram, is missing")
+    }
+    let received = try metadataCount(status.metadata, "interop-received")
+    let datagrams = try metadataCount(status.metadata, "interop-datagrams-received")
+    let total = messages.count
+    guard c.channel.transport == .quic else {
+        try expect([total, total, 0], [responses, received, datagrams], "responses, received, datagrams")
+        return
+    }
+    guard (1...total).contains(received), datagrams >= 1 else {
+        throw ScenarioError(
+            description:
+                "on QUIC: interop-received = \(received), interop-datagrams-received = \(datagrams); want 1...\(total) and at least 1"
+        )
+    }
+    guard c.channel.datagramsReceived > 0 else {
+        throw ScenarioError(
+            description: "the connection received no DATAGRAM frames, so the server sent no response as a datagram")
+    }
+}
+
+/// Twenty large requests sent without waiting, then superseded, then a last one that has the server
+/// supersede the large responses it is still writing. Which large messages are dropped depends on
+/// timing: every response must be one that was sent, at most once, and "first" and "last", which
+/// nothing supersedes, must be there.
+func droppable(_ c: Clients) async throws {
+    // Distinct messages of the full size, so that a repeated response is told from a repeated
+    // request.
+    let digits = incompressible(droppableLargeSize).dropFirst(2)
+    let larges = (0..<droppableRequests).map { index in (index < 10 ? "0\(index)" : "\(index)") + digits }
+    let requests = 2 + droppableRequests
+    let total = 1 + droppableRequests + 3
+    var counts: [String: Int] = [:]
+    func key(_ message: String, _ index: UInt32) -> String { "\(message)#\(index)" }
+    let call = Trevrpc_Interop_V1_DroppableEchoClient(c.channel).bidi()
+    func receive() async throws -> Bool {
+        guard let response = try await call.receive() else { return false }
+        counts[key(response.message, response.index), default: 0] += 1
+        return true
+    }
+    try await call.send(request("first", count: 1))
+    guard try await receive() else {
+        throw ScenarioError(description: "the stream ended before the first response")
+    }
+    for large in larges {
+        try await call.send(request(large, count: 1))
+    }
+    call.supersedeRequests()
+    var last = request("last", count: 3)
+    last.supersede = true
+    try await call.send(last)
+    await call.closeSend()
+    while try await receive() {}
+    let status = try await call.status()
+
+    let required = [key("first", 0), key("last", 0), key("last", 1), key("last", 2)]
+    let sent = Set(required + larges.map { key($0, 0) })
+    for (response, times) in counts where times > 1 || !sent.contains(response) {
+        throw ScenarioError(description: "unexpected or repeated response (\(response.prefix(32))) x\(times)")
+    }
+    let missing = required.filter { counts[$0] == nil }
+    guard missing.isEmpty else {
+        throw ScenarioError(description: "responses missing: \(missing)")
+    }
+    let received = try metadataCount(status.metadata, "interop-received")
+    let streams = try metadataCount(status.metadata, "interop-message-streams-received")
+    let responses = counts.values.reduce(0, +)
+    guard c.channel.transport == .quic else {
+        try expect([total, requests, 0], [responses, received, streams], "responses, received, message streams")
+        return
+    }
+    guard (2...requests).contains(received), streams >= 1 else {
+        throw ScenarioError(
+            description:
+                "on QUIC: interop-received = \(received), interop-message-streams-received = \(streams); want 2...\(requests) and at least 1"
+        )
+    }
+}

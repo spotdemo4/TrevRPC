@@ -33,6 +33,8 @@ final class ServerSide: Sendable {
         var resetCode: UInt64?
         /// The client stopped its receive side with this code.
         var stopSendingCode: UInt64?
+        /// The stack closed the stream: both sides ended, and nothing more arrives on it.
+        var closed = false
     }
 
     private struct State {
@@ -130,11 +132,17 @@ struct ServerConsumer: QUICStreamConsumer {
             let stop = visit.stopSendingCode?.rawValue
             side.update(handle) { received in
                 if events.contains(.readable) { received.readable = true }
+                if events.contains(.closed) { received.closed = true }
                 if let reset { received.resetCode = reset }
                 if let stop { received.stopSendingCode = stop }
             }
             let side = side
             visit.withStream { stream, _ in
+                // A stream the server opened carries what was written on it, and its end, once it
+                // has an ID.
+                if events.contains(.opened), stream.id?.type.isServerInitiated == true {
+                    try? stream.flush(fin: true)
+                }
                 if events.contains(.readable) && side.reading.load(ordering: .acquiring) {
                     side.read(&stream, handle)
                 }
@@ -158,7 +166,8 @@ struct TestServer {
     let side: ServerSide
     let port: Int
 
-    init(certificates: TestCertificates, window: Int = 64 * 1024, streams: Int = 8) async throws {
+    init(certificates: TestCertificates, window: Int = 64 * 1024, streams: Int = 8, datagrams: Bool = true) async throws
+    {
         var configuration = QUICConfiguration.forServer(
             serverName: "localhost",
             authenticationConfiguration: .x509Certificates(
@@ -168,6 +177,7 @@ struct TestServer {
         configuration.initialMaxStreamDataBidiRemote = window
         configuration.initialMaxData = 16 * window
         configuration.initialMaxStreamsBidi = streams
+        if !datagrams { configuration.maxDatagramFrameSize = 0 }
         let side = ServerSide()
         let server = configuration
         let chain = certificates.chain

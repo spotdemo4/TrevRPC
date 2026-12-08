@@ -1,0 +1,381 @@
+// Datagram messages and message streams: the wire formats, and calls of droppable and unreliable
+// methods against a scripted server whose connection has datagrams and unidirectional streams.
+
+import SwiftProtobuf
+import Testing
+
+@testable import TrevRPC
+
+let unreliableMethod = MethodDescriptor<Text, Text>(
+    path: "/test.Echo/Unreliable", kind: .bidiStreaming, requestDelivery: .unreliable, responseDelivery: .unreliable)
+let droppableMethod = MethodDescriptor<Text, Text>(
+    path: "/test.Echo/Droppable", kind: .bidiStreaming, requestDelivery: .droppable, responseDelivery: .droppable)
+let unreliableResponsesMethod = MethodDescriptor<Text, Text>(
+    path: "/test.Echo/Watch", kind: .serverStreaming, responseDelivery: .unreliable)
+
+func makeFlowChannel(options: ChannelOptions = ChannelOptions()) throws -> (Channel, FakeConnection, FakeFlows) {
+    let flows = FakeFlows()
+    let connection = FakeConnection(flows: flows)
+    let channel = try Channel(address: "localhost:1", dialer: FakeDialer(connection: connection), options: options)
+    return (channel, connection, flows)
+}
+
+func answer(messageStreams: Bool) -> [UInt8] {
+    var out = ProtoWriter()
+    out.boolField(4, messageStreams)
+    return out.bytes
+}
+
+func messageFrame(_ value: String) -> [UInt8] {
+    encodeFrame(.message, encoded(value))
+}
+
+/// Answers a call's REQUEST with message streams and HEADERS, then echoes one message on the stream,
+/// so that once the client received it, it has read the ANSWER.
+func acceptMessageStreams(_ stream: FakeStream, _ call: BidiStreamingCall<Text, Text>) async throws {
+    stream.send(FrameType.answer.rawValue, answer(messageStreams: true))
+    stream.send(FrameType.headers.rawValue)
+    stream.send(FrameType.message.rawValue, encoded("ready"))
+    let ready = try await call.receive()
+    #expect(ready?.value == "ready")
+}
+
+@Suite struct FlowWireTests {
+    @Test func aDatagramsMessageFramesMustFillItExactly() {
+        var datagram = encodeDatagram(flow: 7, frame: messageFrame("a"))
+        appendFrame(.headers, [1, 2], to: &datagram)
+        Varint.append(0x21, to: &datagram)
+        Varint.append(1, to: &datagram)
+        datagram.append(9)
+        datagram += messageFrame("b")
+        let (flow, start) = datagramFlow(datagram)!
+        #expect(flow == 7)
+        let frames = datagramFrames(datagram, from: start)?.map(\.payload)
+        #expect(frames == [encoded("a"), encoded("b")])
+        // A length past the end, or a ZSTD_STREAM_MESSAGE, drops it whole.
+        #expect(datagramFrames(Array(datagram.dropLast()), from: start) == nil)
+        var streamCompressed = encodeDatagram(flow: 7, frame: messageFrame("a"))
+        appendFrame(.zstdStreamMessage, [1], to: &streamCompressed)
+        #expect(datagramFrames(streamCompressed, from: start) == nil)
+        #expect(datagramFlow([0, 0]) == nil)
+    }
+
+    @Test func aMessageStreamIsReadInPiecesSkippingUnknownFrames() {
+        var bytes = encodeMessageStream(flow: 300, frame: [])
+        Varint.append(0x40, to: &bytes)
+        Varint.append(3, to: &bytes)
+        bytes += [1, 2, 3]
+        bytes += messageFrame("hello")
+        var reader = MessageStreamReader()
+        for byte in bytes.prefix(2) {
+            #expect(reader.feed([byte]) == nil)
+        }
+        #expect(reader.flow == nil)
+        #expect(reader.feed([bytes[2]]) == nil)
+        #expect(reader.flow == 300)
+        reader.maxFrameSize = 100
+        for byte in bytes.dropFirst(3) {
+            #expect(reader.feed([byte]) == nil)
+        }
+        #expect(reader.finish() == .received(Frame(type: .message, payload: encoded("hello"))))
+    }
+
+    @Test func aMessageStreamThatBreaksTheFormatIsReportedAsSoonAsItIsKnown() {
+        func read(_ bytes: [UInt8], limit: Int = 100) -> MessageStreamResult {
+            var reader = MessageStreamReader()
+            reader.maxFrameSize = limit
+            return reader.feed(bytes) ?? reader.finish()
+        }
+        #expect(read([0x21, 1]) == .ignored)
+        #expect(read([0, 0]) == .ignored)
+        #expect(read([0]) == .ignored)
+        #expect(read(encodeMessageStream(flow: 1, frame: [])) == .invalid("no message"))
+        #expect(
+            read(encodeMessageStream(flow: 1, frame: messageFrame("a") + messageFrame("b")))
+                == .invalid("more than one message"))
+        #expect(read(encodeMessageStream(flow: 1, frame: encodeFrame(.headers, []))) == .invalid("frame of type 2"))
+        #expect(
+            read(encodeMessageStream(flow: 1, frame: Array(messageFrame("abc").dropLast())))
+                == .invalid("truncated frame"))
+        // The declared length is checked before the payload arrives.
+        var reader = MessageStreamReader()
+        reader.maxFrameSize = 4
+        #expect(
+            reader.feed(encodeMessageStream(flow: 1, frame: [0, 5]))
+                == .overLimit("frame of 5 bytes exceeds the 4-byte limit"))
+    }
+}
+
+@Suite struct FlowCallTests {
+    @Test func aCallOfAnUnreliableMethodGetsAFlowOfItsOwnAndOffersMessageStreams() async throws {
+        let (channel, connection, _) = try makeFlowChannel()
+        var calls: [BidiStreamingCall<Text, Text>] = []
+        for (method, flow) in [(unreliableMethod, 1), (droppableMethod, 2), (bidiMethod, 0), (unreliableMethod, 3)] {
+            calls.append(channel.bidiStream(method))
+            let stream = await connection.accept()
+            let request = try #require(await stream.receiveFrame())
+            #expect(
+                request.payload
+                    == RpcRequest(
+                        method: method.path, kind: .bidiStreaming, datagramFlow: UInt64(flow), messageStreams: flow != 0
+                    ).encode())
+        }
+    }
+
+    @Test func withoutDatagramsAndUnidirectionalStreamsEveryMessageGoesOnTheStream() async throws {
+        let (channel, connection) = try makeChannel()
+        let call = channel.bidiStream(unreliableMethod)
+        try await call.send(text("a"))
+        await call.closeSend()
+        let stream = await connection.accept()
+        let request = try #require(await stream.receiveFrame())
+        #expect(request.payload == RpcRequest(method: unreliableMethod.path, kind: .bidiStreaming).encode())
+        let message = try #require(await stream.receiveFrame())
+        #expect(message.type == FrameType.message.rawValue && message.payload == encoded("a"))
+        #expect(await stream.receiveFrame() == nil)
+    }
+
+    @Test func smallUnreliableRequestsTravelAsDatagramsAndTheEndCountsThem() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(unreliableMethod)
+        try await call.send(text("a"))
+        try await call.send(text("b"))
+        await call.closeSend()
+        let datagrams = await flows.datagrams(count: 2)
+        #expect(
+            datagrams == [
+                encodeDatagram(flow: 1, frame: messageFrame("a")), encodeDatagram(flow: 1, frame: messageFrame("b")),
+            ])
+        let stream = await connection.accept()
+        #expect(await stream.receiveFrame()?.type == FrameType.request.rawValue)
+        let count = try #require(await stream.receiveFrame())
+        #expect(count.type == FrameType.datagramCount.rawValue && count.payload == [2])
+        #expect(await stream.receiveFrame() == nil)
+    }
+
+    @Test func aDatagramTheStackRefusesGoesOnTheStreamAndIsNotCounted() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        flows.refuseDatagrams()
+        let call = channel.bidiStream(unreliableMethod)
+        try await call.send(text("a"))
+        await call.closeSend()
+        let stream = await connection.accept()
+        #expect(await stream.receiveFrame()?.type == FrameType.request.rawValue)
+        let message = try #require(await stream.receiveFrame())
+        #expect(message.type == FrameType.message.rawValue && message.payload == encoded("a"))
+        #expect(await stream.receiveFrame() == nil)
+    }
+
+    @Test func anUnreliableRequestTooLargeForADatagramGoesOnAMessageStreamOnceAnswered() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        flows.setMaxDatagramSize(8)
+        let call = channel.bidiStream(unreliableMethod)
+        // Before the ANSWER, on the call's stream.
+        try await call.send(text("early"))
+        let stream = await connection.accept()
+        #expect(await stream.receiveFrame()?.type == FrameType.request.rawValue)
+        let early = try #require(await stream.receiveFrame())
+        #expect(early.type == FrameType.message.rawValue && early.payload == encoded("early"))
+        try await acceptMessageStreams(stream, call)
+        try await call.send(text("large"))
+        let messageStream = await flows.acceptStream()
+        #expect(await messageStream.receiveAll() == encodeMessageStream(flow: 1, frame: messageFrame("large")))
+        await call.closeSend()
+        let count = try #require(await stream.receiveFrame())
+        #expect(count.type == FrameType.streamCount.rawValue && count.payload == [1])
+        #expect(await stream.receiveFrame() == nil)
+    }
+
+    @Test func supersedeResetsTheMessageStreamsStillBeingWrittenAndLeavesThemUncounted() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        try await call.send(text("first"))
+        let stream = await connection.accept()
+        #expect(await stream.receiveFrame()?.type == FrameType.request.rawValue)
+        #expect(await stream.receiveFrame()?.payload == encoded("first"))
+        try await acceptMessageStreams(stream, call)
+        flows.holdNewStreams(true)
+        try await call.send(text("stale"))
+        let stale = await flows.acceptStream()
+        flows.holdNewStreams(false)
+        call.supersedeRequests()
+        #expect(await stale.clientResetCode() == cancelCode)
+        try await call.send(text("fresh"))
+        let fresh = await flows.acceptStream()
+        #expect(await fresh.receiveAll() == encodeMessageStream(flow: 1, frame: messageFrame("fresh")))
+        // A stream whose end went out is never reset.
+        call.supersedeRequests()
+        await call.closeSend()
+        #expect(fresh.clientReset == nil)
+        let count = try #require(await stream.receiveFrame())
+        #expect(count.type == FrameType.streamCount.rawValue && count.payload == [1])
+        #expect(await stream.receiveFrame() == nil)
+    }
+
+    @Test func aMessageThatWaitsForStreamCreditEndsWithTheCall() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        try await call.send(text("first"))
+        let stream = await connection.accept()
+        try await acceptMessageStreams(stream, call)
+        flows.setCredit(0)
+        let send = Task { try await call.send(text("waits")) }
+        call.cancel()
+        let result = await send.result
+        #expect(throws: RPCError.self) { try result.get() }
+        #expect(flows.openedStreams == 0)
+    }
+
+    @Test func datagramMessagesWaitForTheHeadersThenJoinTheResponsesInArrivalOrder() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.serverStream(unreliableResponsesMethod, text("go"))
+        let stream = await connection.accept()
+        #expect(await stream.receiveFrame()?.type == FrameType.request.rawValue)
+        flows.sendToClient(encodeDatagram(flow: 1, frame: messageFrame("d1")))
+        let held = call.core.queuedMessages
+        #expect(held == 0)
+        stream.send(FrameType.headers.rawValue)
+        stream.send(FrameType.message.rawValue, encoded("s1"))
+        #expect(try await call.receive()?.value == "d1")
+        #expect(try await call.receive()?.value == "s1")
+        // Datagrams of other flows, and malformed ones, are dropped.
+        flows.sendToClient(encodeDatagram(flow: 2, frame: messageFrame("other")))
+        flows.sendToClient(Array(encodeDatagram(flow: 1, frame: messageFrame("cut")).dropLast()))
+        flows.sendToClient(encodeDatagram(flow: 1, frame: messageFrame("d2")))
+        #expect(try await call.receive()?.value == "d2")
+        stream.send(FrameType.datagramCount.rawValue, [4])
+        stream.send(FrameType.status.rawValue, status(), end: true)
+        #expect(try await call.receive() == nil)
+    }
+
+    @Test func theDatagramsHeldBeforeTheHeadersAreBounded() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.serverStream(unreliableResponsesMethod, text("go"))
+        let stream = await connection.accept()
+        _ = await stream.receiveFrame()
+        for index in 0..<200 {
+            flows.sendToClient(encodeDatagram(flow: 1, frame: messageFrame("\(index)")))
+        }
+        stream.send(FrameType.headers.rawValue)
+        stream.send(FrameType.datagramCount.rawValue, Varint.encode(200))
+        stream.send(FrameType.status.rawValue, status(), end: true)
+        var received = 0
+        while try await call.receive() != nil {
+            received += 1
+        }
+        #expect(received == heldDatagramMessages)
+    }
+
+    @Test func theResponsesWaitForTheDatagramsTheirCountAnnouncedButNotLong() async throws {
+        let (channel, connection, _) = try makeFlowChannel()
+        let call = channel.serverStream(unreliableResponsesMethod, text("go"))
+        let stream = await connection.accept()
+        _ = await stream.receiveFrame()
+        stream.send(FrameType.headers.rawValue)
+        let start = ContinuousClock.now
+        stream.send(FrameType.datagramCount.rawValue, [1])
+        stream.send(FrameType.status.rawValue, status(), end: true)
+        #expect(try await call.receive() == nil)
+        let waited = ContinuousClock.now - start
+        #expect(waited >= datagramCountWait)
+    }
+
+    @Test func aResponseMessageStreamIsDeliveredAndTheEndWaitsForTheStreamsItsCountAnnounced() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        let stream = await connection.accept()
+        _ = await stream.receiveFrame()
+        stream.send(FrameType.headers.rawValue)
+        let first = flows.openToClient()
+        first.sendRaw(encodeMessageStream(flow: 1, frame: messageFrame("m1")), end: true)
+        #expect(try await call.receive()?.value == "m1")
+        // The second stream's end comes after the STATUS that counts it.
+        let second = flows.openToClient()
+        second.sendRaw(encodeMessageStream(flow: 1, frame: messageFrame("m2")))
+        stream.send(FrameType.streamCount.rawValue, [2])
+        stream.send(FrameType.status.rawValue, status(), end: true)
+        try await eventually("the end waits for the stream its count announced") {
+            call.core.responseIntake?.isAwaitingStreams == true
+        }
+        second.sendRaw([], end: true)
+        #expect(try await call.receive()?.value == "m2")
+        #expect(try await call.receive() == nil)
+    }
+
+    @Test func aResetMessageStreamIsDroppedAndAnInvalidOneFailsTheCall() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        let stream = await connection.accept()
+        _ = await stream.receiveFrame()
+        stream.send(FrameType.headers.rawValue)
+        let reset = flows.openToClient()
+        reset.sendRaw(Array(encodeMessageStream(flow: 1, frame: messageFrame("gone")).dropLast()))
+        reset.reset(cancelCode)
+        let invalid = flows.openToClient()
+        invalid.sendRaw(encodeMessageStream(flow: 1, frame: messageFrame("a") + messageFrame("b")), end: true)
+        let error = await #expect(throws: RPCError.self) { _ = try await call.receive() }
+        #expect(error?.code == .internal)
+        #expect(error?.message == "invalid message stream: more than one message")
+    }
+
+    @Test func streamsOfNoCallAreStopped() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        let stream = await connection.accept()
+        _ = await stream.receiveFrame()
+        let unknownType = flows.openToClient()
+        unknownType.sendRaw([0x21, 1])
+        let unknownFlow = flows.openToClient()
+        unknownFlow.sendRaw(encodeMessageStream(flow: 9, frame: messageFrame("x")))
+        #expect(await unknownType.clientStopCode() == cancelCode)
+        #expect(await unknownFlow.clientStopCode() == cancelCode)
+        _ = call
+    }
+
+    @Test func aCallReadsAtMostSixteenMessageStreamsAtOnce() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        let stream = await connection.accept()
+        _ = await stream.receiveFrame()
+        stream.send(FrameType.headers.rawValue)
+        // Each stream's type and flow ID arrive, which hand it to the call, but not its message.
+        let bytes = encodeMessageStream(flow: 1, frame: messageFrame("m"))
+        var streams: [FakeStream] = []
+        for _ in 0...messageStreamLimit {
+            let opened = flows.openToClient()
+            opened.sendRaw(Array(bytes.prefix(2)))
+            streams.append(opened)
+        }
+        try await eventually("every stream is read") { streams.allSatisfy { $0.unread == 0 } }
+        // The call reads sixteen of them, and leaves the rest of the other unread.
+        for stream in streams {
+            stream.sendRaw(Array(bytes.dropFirst(2).prefix(2)))
+        }
+        try await eventually("the limit's worth of streams is read") {
+            streams.filter { $0.unread == 0 }.count == messageStreamLimit
+        }
+        try await eventually("the seventeenth stream waits for a slot") {
+            call.core.responseIntake?.queuedStreams == 1
+        }
+        let waiting = streams.filter { $0.unread > 0 }.count
+        #expect(waiting == 1)
+        for stream in streams {
+            stream.sendRaw(Array(bytes.dropFirst(4)), end: true)
+        }
+        for _ in streams {
+            #expect(try await call.receive()?.value == "m")
+        }
+    }
+
+    @Test func aCallThatEndsStopsTheMessageStreamsItIsReading() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        let stream = await connection.accept()
+        _ = await stream.receiveFrame()
+        let open = flows.openToClient()
+        open.sendRaw(Array(encodeMessageStream(flow: 1, frame: messageFrame("m")).prefix(3)))
+        try await eventually("the partial stream is read") { open.unread == 0 }
+        call.cancel()
+        #expect(await open.clientStopCode() == cancelCode)
+    }
+}

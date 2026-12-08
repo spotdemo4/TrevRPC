@@ -14,15 +14,28 @@ public struct ChannelOptions: Sendable {
     /// call's own metadata wins for a key both have. ``Channel/setConnectionMetadata(_:)`` replaces
     /// it.
     public var connectionMetadata: Metadata
+    /// Dictionaries to compress messages with, and the zstd level. Compression without a
+    /// dictionary and stream compression, on the methods whose schema allows them, need none:
+    /// without settings they run at level 1.
+    public var compression: Compression?
+    /// The memory, in bytes, that stream compression may hold for the channel's calls: about 350
+    /// KiB for a direction it decodes and 585 KiB for one it compresses, and the requests an
+    /// optimistic call keeps until the server answers, up to 1 MiB per call. Calls beyond it
+    /// compress per message. 64 MiB by default; a negative value turns stream compression off.
+    public var streamCompressionMemory: Int
 
     public init(
         maxFrameSize: Int = defaultMaxFrameSize,
         connectTimeout: Duration = .seconds(10),
-        connectionMetadata: Metadata = [:]
+        connectionMetadata: Metadata = [:],
+        compression: Compression? = nil,
+        streamCompressionMemory: Int = defaultStreamCompressionMemory
     ) {
         self.maxFrameSize = maxFrameSize
         self.connectTimeout = connectTimeout
         self.connectionMetadata = connectionMetadata
+        self.compression = compression
+        self.streamCompressionMemory = streamCompressionMemory
     }
 }
 
@@ -36,6 +49,9 @@ public final class Channel: Sendable {
     struct Connection: Sendable {
         let transport: any ClientConnection
         let metadataState: ConnectionMetadataState
+        /// The connection's flows, on a transport with datagrams and unidirectional streams.
+        let flows: FlowTable?
+        let compression = ConnectionCompression()
     }
 
     private struct State {
@@ -46,6 +62,9 @@ public final class Channel: Sendable {
 
     let options: ChannelOptions
     let connectionMetadata: ConnectionMetadataSource
+    let compression: Compression
+    /// The budget of stream compression, or `nil` when it is off.
+    let streamBudget: StreamBudget?
     private let host: String
     private let port: Int
     private let dialer: any Dialer
@@ -61,6 +80,8 @@ public final class Channel: Sendable {
         self.dialer = dialer
         self.options = options
         connectionMetadata = try ConnectionMetadataSource(options.connectionMetadata)
+        compression = options.compression ?? .standard
+        streamBudget = options.streamCompressionMemory < 0 ? nil : StreamBudget(limit: options.streamCompressionMemory)
     }
 
     /// The transport of the current connection, or `nil` while there is none.
@@ -69,6 +90,11 @@ public final class Channel: Sendable {
             return nil
         }
         return connection.transport.kind
+    }
+
+    /// The DATAGRAM frames the current connection received, for diagnostics; `0` without one.
+    public var datagramsReceived: Int {
+        state.withLock { $0.connection }?.flows?.datagramsReceived ?? 0
     }
 
     /// Replaces the channel's connection metadata, for example when a token is refreshed; empty
@@ -161,7 +187,9 @@ public final class Channel: Sendable {
             }
             return transport
         }
-        let connection = Connection(transport: transport, metadataState: ConnectionMetadataState())
+        let connection = Connection(
+            transport: transport, metadataState: ConnectionMetadataState(),
+            flows: transport.flowTransport.map(FlowTable.init))
         let closed = state.withLock { state -> Bool in
             state.dialing = nil
             if state.closed { return true }
@@ -183,8 +211,8 @@ public final class Channel: Sendable {
     ) async throws(RPCError) -> Response {
         try checkKind(method.kind, .unary, method.path)
         let core = CallCore(
-            channel: self, path: method.path, kind: .unary, options: options, defaultPriority: method.priority,
-            first: try serialize(request))
+            channel: self, path: method.path, traits: CompressionTraits(method), options: options,
+            defaultPriority: method.priority, first: try serialize(request))
         return try await withTaskCancellationHandler { () async throws(RPCError) -> Response in
             _ = try await core.status()
             guard let payload = try await core.receive() else {
@@ -230,8 +258,10 @@ public final class Channel: Sendable {
             failure = error
         }
         return CallCore(
-            channel: self, path: method.path, kind: kind, options: options, defaultPriority: method.priority,
-            first: kind.streamsRequests ? nil : (encoded ?? []), failure: failure)
+            channel: self, path: method.path, traits: CompressionTraits(method), options: options,
+            defaultPriority: method.priority, first: kind.streamsRequests ? nil : (encoded ?? []), failure: failure,
+            requestDelivery: method.requestDelivery,
+            responseDelivery: method.responseDelivery)
     }
 }
 

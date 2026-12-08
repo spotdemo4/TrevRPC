@@ -5,6 +5,8 @@
 struct ResponseGrammar {
     private let kind: MethodKind
     private let connectionMetadata: CallConnectionMetadata
+    private let compression: CallCompression
+    private let maxFrameSize: Int
     private var seen = false
     private var answered = false
     private var counted = false
@@ -15,20 +17,29 @@ struct ResponseGrammar {
     private(set) var headers: Metadata?
     private(set) var messages = 0
     private(set) var status: RpcStatus?
+    /// The ANSWER, once it arrived.
+    private(set) var answer: RpcAnswer?
+    /// The datagrams and message streams the server sent, from DATAGRAM_COUNT and STREAM_COUNT.
+    private(set) var datagramCount: UInt64 = 0
+    private(set) var streamCount: UInt64 = 0
 
-    init(kind: MethodKind, connectionMetadata: CallConnectionMetadata) {
+    init(
+        kind: MethodKind, connectionMetadata: CallConnectionMetadata, compression: CallCompression, maxFrameSize: Int
+    ) {
         self.kind = kind
         self.connectionMetadata = connectionMetadata
+        self.compression = compression
+        self.maxFrameSize = maxFrameSize
     }
 
-    /// Takes one known frame; returns a message's payload.
+    /// Takes one known frame; returns a message's payload, decompressed.
     mutating func handle(_ frame: Frame) throws(RPCError) -> [UInt8]? {
         guard status == nil else {
             throw RPCError(.internal, "frame of type \(frame.type.rawValue) after STATUS")
         }
         do {
             switch frame.type {
-            case .message:
+            case .message, .zstdMessage, .zstdStreamMessage:
                 if streamCounted { throw RPCError(.internal, "MESSAGE after STREAM_COUNT") }
                 if counted { throw RPCError(.internal, "MESSAGE after DATAGRAM_COUNT") }
                 if headers == nil { headers = [:] }
@@ -37,10 +48,7 @@ struct ResponseGrammar {
                     throw RPCError(.internal, "more than one response message")
                 }
                 seen = true
-                return frame.payload
-            case .zstdMessage, .zstdStreamMessage:
-                // Never negotiated: this client offers no dictionaries and no stream compression.
-                throw RPCError(.internal, "compressed message on a call that did not negotiate compression")
+                return try compression.decode(frame, maxSize: maxFrameSize)
             case .status:
                 let decoded = try RpcStatus.decode(frame.payload)
                 try validateMetadata(decoded.metadata, code: .internal)
@@ -58,16 +66,18 @@ struct ResponseGrammar {
                 if seen || answered { throw RPCError(.internal, "ANSWER after another frame") }
                 let answer = try RpcAnswer.decode(frame.payload)
                 answered = true
+                self.answer = answer
+                compression.learn(answer)
                 connectionMetadata.learn(answer)
             case .datagramCount:
                 if streamCounted { throw RPCError(.internal, "DATAGRAM_COUNT after STREAM_COUNT") }
                 if counted { throw RPCError(.internal, "second DATAGRAM_COUNT") }
-                _ = try Self.count(frame.payload, "DATAGRAM_COUNT")
+                datagramCount = try Self.count(frame.payload, "DATAGRAM_COUNT")
                 counted = true
                 seen = true
             case .streamCount:
                 if streamCounted { throw RPCError(.internal, "second STREAM_COUNT") }
-                _ = try Self.count(frame.payload, "STREAM_COUNT")
+                streamCount = try Self.count(frame.payload, "STREAM_COUNT")
                 streamCounted = true
                 seen = true
             case .request, .priorityUpdate:

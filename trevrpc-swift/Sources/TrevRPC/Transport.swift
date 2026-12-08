@@ -40,9 +40,14 @@ public protocol ClientConnection: AnyObject, Sendable {
     func openStream(priority: Priority?) async throws -> any ClientStream
     /// Closes the connection; its streams fail.
     func close()
+    /// The connection's datagrams and unidirectional streams, `nil` on a transport without them.
+    var flowTransport: (any FlowTransport)? { get }
 }
 
 extension ClientConnection {
+    /// No datagrams or unidirectional streams, as over QMux.
+    public var flowTransport: (any FlowTransport)? { nil }
+
     /// Opens a bidirectional stream for a call without a priority.
     public func openStream() async throws -> any ClientStream {
         try await openStream(priority: nil)
@@ -73,6 +78,14 @@ public protocol ClientStream: AnyObject, Sendable {
     func stopReceiving(code: UInt64)
     /// Releases the stream once the call is done with it.
     func close()
+    /// Sends what the stream has not sent yet by `priority`, where the transport schedules its
+    /// streams itself; others ignore it. Never blocks.
+    func prioritize(_ priority: Priority)
+}
+
+extension ClientStream {
+    /// A transport without stream priorities ignores a call's priority.
+    public func prioritize(_ priority: Priority) {}
 }
 
 /// The stream error code of a cancelled call.

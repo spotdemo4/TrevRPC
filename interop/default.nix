@@ -16,8 +16,7 @@ callPackage ./runner.nix {
   runtimeInputs = [ trevrpc-js ];
   # Every server and native client, and the browsers playwright-driver ships, which is only on
   # Linux, as the Swift client is. Safari needs its CA trusted through sudo, so it runs only when
-  # asked for. The Swift client has none of the compression, datagram, message stream and priority
-  # update scenarios yet, so its cells may skip them.
+  # asked for. Every client runs every scenario, so a skip fails the run.
   defaults = {
     server = [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
@@ -33,7 +32,6 @@ callPackage ./runner.nix {
     ++ lib.optionals (lib.meta.availableOn stdenv.hostPlatform trevrpc-swift) [
       "swift=${lib.getExe' trevrpc-swift "trevrpc-interop-swift"}"
     ];
-    may-skip = lib.optionals (lib.meta.availableOn stdenv.hostPlatform trevrpc-swift) [ "swift" ];
     browser = lib.optionals stdenv.hostPlatform.isLinux [
       "chromium"
       "firefox"

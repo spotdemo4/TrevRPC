@@ -5,14 +5,14 @@ import Testing
 
 @testable import TrevRPC
 
-/// The entries of testdata/wire-golden-vectors.txt as text, from `TREVRPC_WIRE_GOLDEN` or the
-/// checkout.
-let goldenText: [String: String] = {
+/// The entries of a golden vector file of testdata/ as text, from the environment variable
+/// `variable` or the checkout.
+func goldenEntries(_ variable: String, _ file: String) -> [String: String] {
     let path =
-        ProcessInfo.processInfo.environment["TREVRPC_WIRE_GOLDEN"]
+        ProcessInfo.processInfo.environment[variable]
         ?? URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        .deletingLastPathComponent().appendingPathComponent("testdata/wire-golden-vectors.txt").path
+        .deletingLastPathComponent().appendingPathComponent("testdata/\(file)").path
     let text = try! String(contentsOfFile: path, encoding: .utf8)
     var entries: [String: String] = [:]
     for line in text.split(separator: "\n") where !line.hasPrefix("#") {
@@ -22,12 +22,21 @@ let goldenText: [String: String] = {
         entries[parts[0]] = parts[1]
     }
     return entries
-}()
+}
+
+/// The hex entries of `entries`, decoded; an empty value is zero bytes.
+func goldenBytes(_ entries: [String: String]) -> [String: [UInt8]] {
+    entries.compactMapValues { value in
+        value.allSatisfy(\.isHexDigit) && value.count % 2 == 0 ? hex(value) : nil
+    }
+}
+
+/// The entries of testdata/wire-golden-vectors.txt as text, from `TREVRPC_WIRE_GOLDEN` or the
+/// checkout.
+let goldenText = goldenEntries("TREVRPC_WIRE_GOLDEN", "wire-golden-vectors.txt")
 
 /// The hex entries, decoded.
-let golden: [String: [UInt8]] = goldenText.compactMapValues { value in
-    value.allSatisfy(\.isHexDigit) && value.count % 2 == 0 ? hex(value) : nil
-}
+let golden = goldenBytes(goldenText)
 
 func hex(_ text: String) -> [UInt8] {
     var bytes: [UInt8] = []

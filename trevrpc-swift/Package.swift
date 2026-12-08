@@ -32,12 +32,15 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-asn1", from: "1.7.6"),
         .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.0"),
         .package(url: "https://github.com/apple/swift-nio-quic-helpers", .upToNextMinor(from: "0.1.2")),
+        // libzstd, built from the reference sources with their own SwiftPM manifest.
+        .package(url: "https://github.com/meta/zstd", exact: "1.6.0"),
     ],
     targets: [
         .target(
             name: "TrevRPC",
             dependencies: [
-                .product(name: "SwiftProtobuf", package: "swift-protobuf")
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+                .product(name: "libzstd", package: "zstd"),
             ],
             swiftSettings: swiftSettings
         ),

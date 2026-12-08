@@ -200,6 +200,28 @@ struct SessionTests {
         #expect(order == [urgent.id, ordinary.id, background.id])
     }
 
+    @Test func aQueuedStreamMovesWithItsCallsNewPriority() async throws {
+        let peer = try await Peer.make()
+        var noCredit = server
+        noCredit.initialMaxData = 0
+        try await peer.handshake(noCredit)
+        let bulk = try await peer.session.openStream(priority: Priority(urgency: 6, incremental: true))
+        let ordinary = try await peer.session.openStream(priority: nil)
+        let first = try await peer.session.openStream(priority: Priority(urgency: 2))
+        let second = try await peer.session.openStream(priority: Priority(urgency: 2))
+        for stream in [bulk, ordinary, first, second] {
+            try await stream.write([UInt8(stream.id)], end: true)
+        }
+        // Queued, the bulk stream jumps ahead of everything, and the first stream, given its
+        // priority again, goes after the second, which had it since.
+        bulk.prioritize(Priority(urgency: 0))
+        first.prioritize(Priority(urgency: 2))
+        try await peer.send(maxDataFrame(100))
+        let frames = try await peer.receive(until: FrameCode.stream | FrameCode.length | FrameCode.fin)
+        let order = frames.filter { $0.type & ~0x07 == FrameCode.stream }.map(\.streamID)
+        #expect(order == [bulk.id, second.id, first.id, ordinary.id])
+    }
+
     @Test func theServersCloseFailsTheStreams() async throws {
         let peer = try await Peer.make()
         try await peer.handshake(server)

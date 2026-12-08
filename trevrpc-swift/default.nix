@@ -1,6 +1,6 @@
 # The Swift client: the TrevRPC library, its native QUIC transport over swift-nio-quic, the protoc
-# plugin and the interop client. The tests check the runtime against the wire golden vectors and a
-# scripted transport; the interop matrix checks it against every server.
+# plugin and the interop client. The tests check the runtime against the wire, QMux and zstd golden
+# vectors and a scripted transport; the interop matrix checks it against every server.
 {
   lib,
   stdenv,
@@ -10,6 +10,7 @@
   swiftpm,
   qmuxGolden,
   wireGolden,
+  zstdGolden,
 }:
 stdenv.mkDerivation (finalAttrs: {
   pname = "trevrpc-swift";
@@ -33,7 +34,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   swiftpmDeps = fetchSwiftPMDeps {
     inherit (finalAttrs) pname version src;
-    hash = "sha256-FkXwreNjsUVIVQ+SqiWpHq4Ja1NTuJ1+OS8N2RpbS9M=";
+    hash = "sha256-41jPr+Usner1COtKpxUmAbrnnb9QuRHwtsWFJqoT7jc=";
   };
 
   # So that swiftpmFlags reaches the SwiftPM hook as an array.
@@ -56,6 +57,7 @@ stdenv.mkDerivation (finalAttrs: {
   env = {
     TREVRPC_WIRE_GOLDEN = "${wireGolden}";
     TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
+    TREVRPC_ZSTD_GOLDEN = "${zstdGolden}";
     # swift-testing captures a backtrace for every thrown error, and with this toolchain on Linux
     # unwinding through Task.sleep crashes the test runner.
     SWT_SWIFT_ERROR_BACKTRACING_ENABLED = "0";
@@ -80,13 +82,21 @@ stdenv.mkDerivation (finalAttrs: {
     syntax = "proto3";
     package echo;
     message Message { string text = 1; }
-    service Echo { rpc Say(Message) returns (Message); }
+    message Secret { string token = 1 [debug_redact = true]; }
+    message Wrapper { map<string, Secret> secrets = 1; }
+    service Echo {
+      rpc Say(Message) returns (Message);
+      rpc Keep(Wrapper) returns (Message);
+    }
     EOF
     protoc --plugin=protoc-gen-swift="$out/bin/protoc-gen-swift" \
       --plugin=protoc-gen-trevrpc-swift="$out/bin/protoc-gen-trevrpc-swift" \
       --swift_out="$TMPDIR/generated" --trevrpc-swift_out="$TMPDIR/generated" \
       --proto_path="$TMPDIR/proto" echo.proto
     grep -q 'struct Echo_EchoClient' "$TMPDIR/generated/echo.trevrpc.swift"
+    # A field marked debug_redact, however deeply nested, marks its message type.
+    test "$(grep -c 'requestRedacted: true' "$TMPDIR/generated/echo.trevrpc.swift")" = 1
+    ! grep -q 'responseRedacted' "$TMPDIR/generated/echo.trevrpc.swift"
     test -s "$TMPDIR/generated/echo.pb.swift"
     $out/bin/trevrpc-interop-swift client --help >/dev/null
     runHook postInstallCheck

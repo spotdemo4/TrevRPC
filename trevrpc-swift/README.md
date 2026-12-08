@@ -85,7 +85,10 @@ Calls throw `RPCError`, with the status code, message, trailing metadata and det
 `google.rpc.RetryInfo` detail, and `details(_:)` decodes others, such as `Buf_Validate_Violations`. Cancelling the task
 that waits on a call cancels the call, and so does dropping a streaming call before it finished. `CallOptions` carries
 the timeout, metadata, priority, frame size limit and callbacks for response headers and trailing metadata;
-`ChannelOptions` carries connection metadata, which each connection sends once its server has confirmed it.
+`ChannelOptions` carries connection metadata, which each connection sends once its server has confirmed it, and
+compression settings. On a client-streaming or bidirectional call whose requests are droppable or unreliable,
+`supersedeRequests()` abandons the requests still being written on message streams, as a sender of live data does
+before a newer one.
 
 ## Status
 
@@ -93,19 +96,35 @@ Implemented, and checked against every server by the interop matrix:
 
 - All four RPC kinds, deadlines, cancellation with the protocol's reset semantics, response headers and trailing
   metadata, status details and retry delays, connection metadata, and call priority in the REQUEST.
+- Priority updates: `setPriority(_:)` changes a running streaming call's priority with a PRIORITY_UPDATE, in order with
+  its requests and without waiting on the network; changes made while the stream waits on flow control go out as one,
+  the latest. A server-streaming call takes them only with `CallOptions(priorityUpdates: true)`, which holds its
+  request FIN back until the response ends, so leave it off against servers of TrevRPC 1.14 and earlier. Over QMux the
+  call's own stream sends by the new priority at once; swift-nio-quic has no stream priorities, so over QUIC only the
+  server applies it.
 - The TCP fallback: QMux over TLS (`QMuxDialer`), and the race between QUIC and it (`FallbackDialer`).
+- Compression: zstd with dictionaries (`ChannelOptions.compression`), negotiated per connection, compression without
+  a dictionary on `COMPRESSION_MESSAGE` methods, and stream compression on `COMPRESSION_STREAM` methods, optimistic
+  from the first call, with the replay of a call the server refuses. The codec is libzstd, built from the reference
+  sources through their own SwiftPM manifest, so it is the same on Linux and iOS. See
+  [Compression](../wiki/Compression.md#swift).
 - Flow control both ways. A call's sends wait until the server's flow control lets each message through, and a
   stream holds at most the message being written. A call reads ahead at most 32 messages or 1 MiB, and reads
   nothing from the QUIC stack beyond that, so the server waits. SwiftNetwork grows a stream's receive window with
   the rate data arrives, up to 4 MiB, the frame size limit.
+- Datagram messages and message streams, over native QUIC, for the methods whose schema marks a direction
+  `DELIVERY_UNRELIABLE` or `DELIVERY_DROPPABLE`. An unreliable request goes in a datagram when it fits (1100 bytes
+  with its flow ID and frame header), and otherwise, like every droppable request, on a message stream of its own
+  once the server's ANSWER accepted them, or on the call's stream before that. `supersedeRequests()` resets the
+  message streams still being written, and requests end with the DATAGRAM_COUNT and STREAM_COUNT the server waits
+  for. The server's datagram messages and message streams join the responses: datagrams are held until HEADERS, at
+  most 128 or 64 KiB beyond the read-ahead, a call reads at most 16 message streams at once and a connection holds
+  at most 128, and the responses end once the streams their STREAM_COUNT announced arrived and the datagrams their
+  DATAGRAM_COUNT announced did, or 10 ms passed. Over QMux every message goes on the call's stream.
 
-Not implemented yet; the interop client skips the scenarios that need them:
+Not implemented yet:
 
-- Compression: zstd with dictionaries, without one, and stream compression. The client offers none, so servers send it
-  uncompressed messages.
-- Datagram messages and message streams. The client keeps every message of unreliable and droppable methods on the
-  call's stream, as the protocol does wherever they are unavailable.
-- Priority updates, and applying a call's priority to its own stream over QUIC: swift-nio-quic has no stream
+- Applying a call's priority to its own stream and its message streams over QUIC: swift-nio-quic has no stream
   priorities. Over QMux the client sends by it.
 - A transport over Network.framework, which iOS apps should prefer for its handling of network changes.
 - Client stats, message timing, request validation and the load benchmark client.

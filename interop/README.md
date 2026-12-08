@@ -26,9 +26,7 @@ The Python client calls native QUIC and QMux over TLS, falling back from one to 
 every scenario.
 
 The Swift client calls native QUIC and QMux over TLS, on Linux, falling back from one to the other,
-and skips the compression, datagram, message stream and priority update scenarios, which it does not
-implement yet; the packaged matrix passes `--may-skip swift` for it, so those scenarios are reported
-as skipped.
+and runs every scenario.
 
 `run.py` drives the desktop matrix. `nix run .#trevrpc-interop` runs it with the
 packaged Go, Rust and Erlang servers and clients and, on Linux, Chromium and Firefox,
@@ -60,8 +58,8 @@ what it does, and what it skips is reported, never counted as passed:
 
 Only the cells of runtimes named with `--may-skip` (a client, browser or server
 name) may skip; a skipped cell or scenario anywhere else fails the run, so a
-regression in a complete runtime cannot pass as a skip. The packaged matrix passes it only for
-the Swift client, and the `safari` workflow not at all, as every other runtime runs every cell. The Android runner takes a
+regression in a complete runtime cannot pass as a skip. Neither the packaged matrix nor the
+`safari` workflow passes it, as every runtime runs every cell. The Android runner takes a
 `--may-skip` of its own, which lets it skip only the scenarios the server leaves out of its
 readiness line; the `android` workflow passes it to none, as every server lists every scenario.
 Every run that skipped

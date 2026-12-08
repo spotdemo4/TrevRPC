@@ -15,11 +15,19 @@ import TrevRPC
 
 /// Visits a connection's streams for their ``QUICClientStream``s.
 struct StreamConsumer: QUICStreamConsumer {
-    /// The client's stream, or `nil` for a stream the server opened.
+    /// The stream's ``QUICClientStream``, or `nil` for a stream of the server's nothing reads.
     typealias StreamState = QUICClientStream?
 
+    let connection: QUICStreamConnection<StreamConsumer>
+    /// Where the server's unidirectional streams go.
+    let sink: FlowSink
+
+    /// The server's unidirectional streams, which carry its message streams, go to the connection's
+    /// flows; its bidirectional ones, which the client never allows, are refused.
     mutating func makeStreamState(_ stream: inout QUICStream<Self>) -> QUICClientStream? {
-        nil
+        guard let id = stream.id, id.type == .serverInitiatedUnidirectional else { return nil }
+        let received = QUICClientStream(connection: connection, received: stream.handle)
+        return sink.stream(received) ? received : nil
     }
 
     mutating func processStreams(_ streams: inout QUICStreamIterator<Self>) {
@@ -34,8 +42,7 @@ struct StreamConsumer: QUICStreamConsumer {
                 if let client = state {
                     client.visit(&stream, news)
                 } else if !news.events.contains(.closed) {
-                    // Server-initiated streams carry only message streams, which this client never
-                    // accepted.
+                    // A stream of the server's that nothing reads.
                     refuse(&stream)
                 }
             }
@@ -82,6 +89,9 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         /// How much of the write in progress the stack has not taken, or `nil` with none.
         var held: Int?
         var sendEnded = false
+        /// The stack took the end of the send side: the stream is never reset after it, since the
+        /// peer may have read it all.
+        var finSent = false
         /// The call reset the send side: a write being handed over fails.
         var sendReset = false
         /// The peer stopped the send side.
@@ -101,6 +111,17 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
     init(connection: QUICStreamConnection<StreamConsumer>, connectionClosed: @escaping @Sendable () -> Void) {
         self.connection = connection
         self.connectionClosed = connectionClosed
+    }
+
+    /// A unidirectional stream the server opened, which is read and stopped like a call's.
+    init(connection: QUICStreamConnection<StreamConsumer>, received handle: QUICStreamHandle) {
+        self.connection = connection
+        connectionClosed = {}
+        state.withLock { state in
+            state.handle = handle
+            state.opened = true
+            state.sendEnded = true
+        }
     }
 
     /// How much of the write in progress the stack has not taken yet, or `nil` with no write in
@@ -273,6 +294,9 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
                 stream.write(pending.data.readSlice(length: min(room, pending.data.readableBytes))!)
                 try stream.flush(fin: pending.data.readableBytes == 0 && pending.fin)
             }
+            if pending.fin && pending.data.readableBytes == 0 {
+                state.withLock { $0.finSent = true }
+            }
         } catch {
             // The stack refuses writes once the peer stopped the send side, which is what the
             // write reports then.
@@ -372,8 +396,10 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         }
         pending?.continuation.resume(throwing: StreamError.connectionClosed("the send side was reset"))
         guard let code = QUICApplicationErrorCode(code) else { return }
-        onStream { stream in
-            if stream.isSendOpen { stream.sendResetStream(code: code) }
+        onStream { [self] stream in
+            // On the event loop, where the end is handed over: a stream whose end went first keeps
+            // it, and its write succeeds.
+            if stream.isSendOpen && !state.withLock({ $0.finSent }) { stream.sendResetStream(code: code) }
         }
     }
 

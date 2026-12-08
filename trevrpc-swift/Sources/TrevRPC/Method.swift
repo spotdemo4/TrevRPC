@@ -5,10 +5,10 @@ public import SwiftProtobuf
 /// How the messages of a streamed direction travel, from the method's
 /// `(trevrpc.method).request_delivery` and `response_delivery` options: in order on the call's
 /// stream (`reliable`), each on a stream of its own that the sender may abandon (`droppable`), or in
-/// datagrams where they fit (`unreliable`).
+/// datagrams where they fit, otherwise as `droppable` (`unreliable`).
 ///
-/// This client does not implement datagrams or message streams yet, so it keeps every message on
-/// the call's stream, which is what the protocol does wherever they are unavailable.
+/// Datagrams and message streams exist only on native QUIC. Over QMux every message travels on the
+/// call's stream, reliably and in order, as the protocol does wherever they are unavailable.
 public enum Delivery: Sendable, Hashable {
     case reliable
     case droppable
@@ -29,8 +29,10 @@ public enum MethodCompression: Sendable, Hashable {
 /// time, ahead of the incremental calls, which share what is left in turns. A call without a
 /// priority ranks as urgency 3, incremental.
 ///
-/// The client sends it to the server, which schedules the response stream by it. swift-nio-quic has
-/// no stream priorities, so the client's own request stream is not scheduled by it.
+/// The client sends it to the server, which schedules the response stream by it, and a streaming
+/// call can change it while it runs (see ``ServerStreamingCall/setPriority(_:)``). Over QMux the
+/// client schedules its own request stream by it too; swift-nio-quic has no stream priorities, so
+/// over native QUIC it does not.
 public struct Priority: Sendable, Hashable {
     /// From 0, most urgent, to 7, least urgent; larger values count as 7.
     public var urgency: UInt32
@@ -58,6 +60,11 @@ public struct MethodDescriptor<Request: SwiftProtobuf.Message, Response: SwiftPr
     public let compression: MethodCompression
     /// The default priority of the method's calls, which ``CallOptions/priority`` overrides.
     public let priority: Priority?
+    /// Whether the request type contains a field marked `debug_redact`, directly or in a nested
+    /// message, which keeps requests from compressing without a dictionary or with the stream.
+    public let requestRedacted: Bool
+    /// As ``requestRedacted``, for the response type.
+    public let responseRedacted: Bool
 
     public init(
         path: String,
@@ -65,7 +72,9 @@ public struct MethodDescriptor<Request: SwiftProtobuf.Message, Response: SwiftPr
         requestDelivery: Delivery = .reliable,
         responseDelivery: Delivery = .reliable,
         compression: MethodCompression = .unspecified,
-        priority: Priority? = nil
+        priority: Priority? = nil,
+        requestRedacted: Bool = false,
+        responseRedacted: Bool = false
     ) {
         self.path = path
         self.kind = kind
@@ -73,5 +82,7 @@ public struct MethodDescriptor<Request: SwiftProtobuf.Message, Response: SwiftPr
         self.responseDelivery = responseDelivery
         self.compression = compression
         self.priority = priority
+        self.requestRedacted = requestRedacted
+        self.responseRedacted = responseRedacted
     }
 }

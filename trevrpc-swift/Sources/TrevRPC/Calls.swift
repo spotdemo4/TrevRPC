@@ -34,6 +34,17 @@ public final class ServerStreamingCall<Response: SwiftProtobuf.Message>: AsyncSe
         try await core.status()
     }
 
+    /// Changes the call's priority while it runs, with the meaning of ``CallOptions/priority``.
+    /// The server applies it, in a priority update, to the responses it has not sent yet; priority
+    /// is advisory, and a server may ignore it. Returns at once, without waiting on the network:
+    /// changes made while the request stream waits on flow control go out as one, the latest.
+    ///
+    /// It needs ``CallOptions/priorityUpdates``, which holds the call's request side open for
+    /// updates until the response ends. Without it, and once the call ended, it does nothing.
+    public func setPriority(_ priority: Priority) {
+        core.setPriority(priority)
+    }
+
     /// Cancels the call unless it already finished.
     public func cancel() {
         core.cancel()
@@ -71,6 +82,16 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
         try await core.send(try serialize(request))
     }
 
+    /// Abandons the request messages still being written on message streams, and those waiting for
+    /// one, as a call whose earlier requests went stale does before it sends a newer one: their
+    /// streams are reset, and the server never sees them. Only the requests of a droppable or
+    /// unreliable method travel on message streams, on native QUIC, once the server accepted them;
+    /// this does nothing for a request that went out as a datagram or on the call's stream, or after
+    /// the request stream ended.
+    public func supersedeRequests() {
+        core.supersedeRequests()
+    }
+
     /// Ends the request stream and returns the response.
     public func closeAndReceive() async throws(RPCError) -> Response {
         await core.closeSend()
@@ -90,6 +111,15 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
     /// The final OK status, once it arrived; throws the call's error otherwise.
     public func status() async throws(RPCError) -> Status {
         try await core.status()
+    }
+
+    /// Changes the call's priority while it runs, as ``ServerStreamingCall/setPriority(_:)`` does,
+    /// but without ``CallOptions/priorityUpdates``, until the request stream is closed: the change
+    /// goes out ahead of the requests sent after it, and the call's own stream sends by it where
+    /// the transport schedules streams (QMux). After ``closeAndReceive()``, and once the call ended, it does
+    /// nothing.
+    public func setPriority(_ priority: Priority) {
+        core.setPriority(priority)
     }
 
     /// Cancels the call unless it already finished.
@@ -122,6 +152,16 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
         try await core.send(try serialize(request))
     }
 
+    /// Abandons the request messages still being written on message streams, and those waiting for
+    /// one, as a call whose earlier requests went stale does before it sends a newer one: their
+    /// streams are reset, and the server never sees them. Only the requests of a droppable or
+    /// unreliable method travel on message streams, on native QUIC, once the server accepted them;
+    /// this does nothing for a request that went out as a datagram or on the call's stream, or after
+    /// the request stream ended.
+    public func supersedeRequests() {
+        core.supersedeRequests()
+    }
+
     /// Ends the request stream while the responses stay readable.
     public func closeSend() async {
         await core.closeSend()
@@ -142,6 +182,15 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
     /// The final OK status, once it arrived; throws the call's error otherwise.
     public func status() async throws(RPCError) -> Status {
         try await core.status()
+    }
+
+    /// Changes the call's priority while it runs, as ``ServerStreamingCall/setPriority(_:)`` does,
+    /// but without ``CallOptions/priorityUpdates``, until the request stream is closed: the change
+    /// goes out ahead of the requests sent after it, and the call's own stream sends by it where
+    /// the transport schedules streams (QMux). After ``closeSend()``, and once the call ended, it does
+    /// nothing.
+    public func setPriority(_ priority: Priority) {
+        core.setPriority(priority)
     }
 
     /// Cancels the call unless it already finished.

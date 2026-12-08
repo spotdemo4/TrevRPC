@@ -13,6 +13,12 @@ public struct CallOptions: Sendable {
     public var maxFrameSize: Int?
     /// The call's priority, over its method's default.
     public var priority: Priority?
+    /// Lets a server-streaming call change its priority while it runs, with
+    /// ``ServerStreamingCall/setPriority(_:)``: the call holds its request side open for priority
+    /// updates and ends it when the response ends, which costs an open stream for the whole call.
+    /// Servers of TrevRPC 1.14 and earlier wait for that end before they run the call, so leave it
+    /// off against them. Client-streaming and bidirectional calls take changes without it.
+    public var priorityUpdates: Bool
     /// Called with the response headers, empty when the server sent none, as soon as they, the
     /// first message or the final status arrive.
     public var onResponseHeaders: (@Sendable (Metadata) -> Void)?
@@ -25,6 +31,7 @@ public struct CallOptions: Sendable {
         metadata: Metadata = [:],
         maxFrameSize: Int? = nil,
         priority: Priority? = nil,
+        priorityUpdates: Bool = false,
         onResponseHeaders: (@Sendable (Metadata) -> Void)? = nil,
         onResponseMetadata: (@Sendable (Metadata) -> Void)? = nil
     ) {
@@ -32,14 +39,15 @@ public struct CallOptions: Sendable {
         self.metadata = metadata
         self.maxFrameSize = maxFrameSize
         self.priority = priority
+        self.priorityUpdates = priorityUpdates
         self.onResponseHeaders = onResponseHeaders
         self.onResponseMetadata = onResponseMetadata
     }
 }
 
 /// A streaming call reads at most this far ahead of its caller, plus one message.
-private let readAheadMessages = 32
-private let readAheadBytes = 1024 * 1024
+let readAheadMessages = 32
+let readAheadBytes = 1024 * 1024
 
 private func cancelledError() -> RPCError { RPCError(.cancelled, "call cancelled") }
 private func uploadAfterOK() -> RPCError { RPCError(.cancelled, "the call ended before the request stream did") }
@@ -62,12 +70,12 @@ func streamFailure(_ error: any Error) -> RPCError {
 /// the queue pauses reading once it holds `readAheadMessages` messages or `readAheadBytes` bytes,
 /// which holds back the server through flow control.
 final class CallCore: Sendable {
-    private enum End {
+    enum End {
         case ok(Status)
         case failed(RPCError)
     }
 
-    private struct State {
+    struct State {
         var stream: (any ClientStream)?
         /// Whether the REQUEST was written, after which request messages may follow.
         var requestWritten = false
@@ -87,15 +95,44 @@ final class CallCore: Sendable {
         /// Whether the caller ended the request stream.
         var uploadEnded = false
         var sending = false
+        /// Whether somebody writes the request stream: the REQUEST, a send, the end of the requests
+        /// or a priority update. Each writes the pending update first, so updates go out in order
+        /// with the requests.
+        var writing = false
+        var updates: PriorityUpdates
+        /// The call's latest priority, which its stream sends by.
+        var priority: Priority?
+        /// Whether a task writes the pending priority update once nobody else writes.
+        var flushing = false
+        /// Whether the end of a request side held open for priority updates is being written.
+        var endingHeld = false
         /// Whether reading ahead is paused for room in the queue.
         var waitingForRoom = false
         var timer: Task<Void, Never>?
         /// The task that dials and opens the call's stream, which a call that fails while it waits,
         /// for a connection or for the server's stream limit, cancels.
         var starting: Task<Void, Never>?
+        /// The call's connection, its compression on it and its connection metadata, once its
+        /// stream opened.
+        var connection: Channel.Connection?
+        var compression: CallCompression?
+        var metadata: CallConnectionMetadata?
+        /// Whether an optimistic call was accepted or refused, or the call ended; always true for
+        /// other calls. Sends that find no room to keep their message for a replay wait for it.
+        var settled = true
+        /// Whether a refused optimistic call is being replayed on a new stream: sends wait for it.
+        var replaying = false
         var waiters: [CheckedContinuation<Void, Never>] = []
+        /// The call's datagrams and message streams, on a connection that has them.
+        var flow: Flow?
 
         var queuedCount: Int { queue.count - queueHead }
+
+        /// Whether a writer may take the request stream now, or nothing can be written to it any
+        /// more.
+        /// Whether a writer may take the request stream: not while another writes it, or while a
+        /// replay moves the call to a new stream.
+        var mayWrite: Bool { sendDone || (requestWritten && !writing && !replaying) }
 
         mutating func takeWaiters() -> [CheckedContinuation<Void, Never>] {
             defer { waiters = [] }
@@ -105,25 +142,41 @@ final class CallCore: Sendable {
 
     private let channel: Channel
     private let path: String
-    private let kind: MethodKind
-    private let maxFrameSize: Int
-    private let request: RpcRequest
+    let kind: MethodKind
+    let traits: CompressionTraits
+    let maxFrameSize: Int
+    let requestDelivery: Delivery
+    let responseDelivery: Delivery
+    let request: RpcRequest
     private let deadline: ContinuousClock.Instant?
     private let onResponseHeaders: (@Sendable (Metadata) -> Void)?
     private let onResponseMetadata: (@Sendable (Metadata) -> Void)?
-    private let state = Mutex(State())
+    /// Whether the call holds its request FIN back for priority updates until the response ends.
+    private let held: Bool
+    let state: Mutex<State>
 
     /// Starts a call: opens its stream, then writes its REQUEST, with `first`, the encoded request
     /// message of a unary or server-streaming call, and the end of the request stream after it.
     init(
-        channel: Channel, path: String, kind: MethodKind, options: CallOptions, defaultPriority: Priority?,
-        first: [UInt8]?, failure: RPCError? = nil
+        channel: Channel, path: String, traits: CompressionTraits, options: CallOptions, defaultPriority: Priority?,
+        first: [UInt8]?, failure: RPCError? = nil, requestDelivery: Delivery = .reliable,
+        responseDelivery: Delivery = .reliable
     ) {
         self.channel = channel
         self.path = path
+        self.traits = traits
+        let kind = traits.kind
         self.kind = kind
+        self.requestDelivery = requestDelivery
+        self.responseDelivery = responseDelivery
         onResponseHeaders = options.onResponseHeaders
         onResponseMetadata = options.onResponseMetadata
+        let held = kind == .serverStreaming && options.priorityUpdates
+        self.held = held
+        state = Mutex(
+            State(
+                updates: PriorityUpdates(enabled: held || kind.streamsRequests),
+                priority: options.priority ?? defaultPriority))
         var prepared: Result<(RpcRequest, Int, ContinuousClock.Instant?), RPCError>
         do throws(RPCError) {
             prepared = .success(
@@ -226,64 +279,108 @@ final class CallCore: Sendable {
             fail(streamFailure(error))
             return
         }
+        // A priority changed before the stream opens is the one it opens with.
+        let opened = state.withLock { $0.priority }
         do {
-            stream = try await connection.transport.openStream(
-                priority: request.priority.map { Priority(urgency: $0.urgency, incremental: $0.incremental) })
+            stream = try await connection.transport.openStream(priority: opened)
         } catch {
             // A connection that has closed reports it through isOpen, and the next call dials
             // again; one that is still open keeps serving the channel's other calls.
             fail(streamFailure(error))
             return
         }
-        let attached = state.withLock { state -> Bool in
+        let flow = openFlow(on: connection)
+        // A call with a flow is never optimistic: its replay would need a flow of its own.
+        let compression = CallCompression(
+            config: channel.compression, connection: connection.compression, budget: channel.streamBudget,
+            traits: traits, flow: flow != nil)
+        var metadata = CallConnectionMetadata(channel.connectionMetadata)
+        var request = self.request
+        request.connectionMetadata = metadata.prepare(connection.metadataState)
+        if let flow {
+            request.datagramFlow = flow.id
+            request.messageStreams = true
+        }
+        request.acceptDictionaries = compression.acceptDictionaries
+        request.dictionaryQuery = compression.dictionaryQuery
+        request.streamCompression = compression.streamCompression
+        let attached = state.withLock { [metadata] state -> Bool in
             guard state.end == nil && state.error == nil else { return false }
             state.stream = stream
+            state.connection = connection
+            state.compression = compression
+            state.metadata = metadata
+            state.settled = compression.settled
+            // A priority change made while the stream opened found no stream to reschedule.
+            if let priority = state.priority, priority != opened {
+                stream.prioritize(priority)
+            }
             return true
         }
         guard attached else {
+            flow?.close()
+            compression.close()
             stream.resetSend(code: cancelCode)
             stream.stopReceiving(code: cancelCode)
             stream.close()
             return
         }
-        var metadata = CallConnectionMetadata(channel.connectionMetadata)
-        var request = self.request
-        request.connectionMetadata = metadata.prepare(connection.metadataState)
         var frame = encodeFrame(.request, request.encode())
         if let first {
-            appendFrame(.message, first, to: &frame)
+            frame.append(contentsOf: compression.encodeMessage(first))
         }
-        let grammar = ResponseGrammar(kind: kind, connectionMetadata: metadata)
-        Task { await self.pump(stream, grammar) }
+        // A priority change made before goes right after the REQUEST and its message.
+        frame += state.withLock { state in
+            state.updates.opened()
+            return state.updates.take()
+        }
+        let grammar = ResponseGrammar(
+            kind: kind, connectionMetadata: metadata, compression: compression, maxFrameSize: maxFrameSize)
+        Task { await self.pump(stream, grammar, compression) }
+        let end = first != nil && !held
         do {
-            try await stream.write(frame, end: first != nil)
+            try await stream.write(frame, end: end)
             let waiters = state.withLock { state in
                 state.requestWritten = true
-                if first != nil {
+                if end {
                     state.sendDone = true
                 }
                 return state.takeWaiters()
             }
             for waiter in waiters { waiter.resume() }
             maybeClose()
-        } catch StreamError.stopped {
+        } catch {
+            // A refused optimistic call resets its first stream, maybe before this write returns, and
+            // a server that refuses may stop it before the refusal arrives: once the call is decided,
+            // a replay carries the REQUEST, and owns the call's send side.
+            if !compression.settled {
+                await wait { $0.settled || $0.end != nil || $0.error != nil }
+            }
+            let replayed = compression.generation > 0
+            var stopped = false
+            if case StreamError.stopped = error { stopped = true }
+            guard replayed || stopped else {
+                fail(uploadError(streamFailure(error)))
+                return
+            }
             // A server that ends the call early stops the request after its STATUS, which the
             // response then reports.
             let waiters = state.withLock { state in
                 state.requestWritten = true
-                state.sendDone = true
+                if !replayed {
+                    state.sendDone = true
+                }
                 return state.takeWaiters()
             }
             for waiter in waiters { waiter.resume() }
             maybeClose()
-        } catch {
-            fail(uploadError(streamFailure(error)))
         }
     }
 
     // MARK: Responses
 
-    private func pump(_ stream: any ClientStream, _ grammar: ResponseGrammar) async {
+    private func pump(_ stream: any ClientStream, _ grammar: ResponseGrammar, _ compression: CallCompression) async {
+        var stream = stream
         var grammar = grammar
         var reader = FrameReader(maxFrameSize: maxFrameSize)
         var headersReported = false
@@ -292,15 +389,31 @@ final class CallCore: Sendable {
                 guard let frame = try await nextFrame(stream, &reader) else {
                     throw RPCError(.internal, "response stream ended before STATUS")
                 }
+                if !compression.settled {
+                    // An optimistic call's response starts with its acceptance or refusal.
+                    if refusesOptimisticCall(frame) {
+                        guard let replay = try await replay(refused: stream, compression) else { return }
+                        (stream, grammar) = replay
+                        reader = FrameReader(maxFrameSize: maxFrameSize)
+                        continue
+                    }
+                    settle(compression)
+                    try checkOptimisticAnswer(frame)
+                }
                 let payload = try grammar.handle(frame)
                 if !headersReported, let headers = grammar.headers {
                     headersReported = true
                     onResponseHeaders?(headers)
-                    let waiters = state.withLock { state in
+                    let (waiters, flow) = state.withLock { state in
                         state.headers = headers
-                        return state.takeWaiters()
+                        return (state.takeWaiters(), state.flow)
                     }
                     for waiter in waiters { waiter.resume() }
+                    // Datagram messages and message streams are delivered once HEADERS were read.
+                    flow?.open()
+                }
+                if frame.type == .answer, grammar.answer?.messageStreams == true {
+                    flowSender?.enable()
                 }
                 if let payload {
                     guard await enqueue(payload) else { return }
@@ -308,6 +421,9 @@ final class CallCore: Sendable {
                 if grammar.status != nil {
                     break
                 }
+            }
+            if let failure = await endFlowResponses(grammar) {
+                throw failure
             }
             let outcome = grammar.outcome()
             if case .success(let status) = outcome {
@@ -318,6 +434,138 @@ final class CallCore: Sendable {
         } catch {
             fail(streamFailure(error))
         }
+    }
+
+    // MARK: Optimistic stream compression
+
+    /// The optimistic call was accepted: its copies go, and sends waiting for room go on.
+    private func settle(_ compression: CallCompression) {
+        compression.settle()
+        let waiters = state.withLock { state in
+            state.settled = true
+            return state.takeWaiters()
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Replays a refused optimistic call on a new stream of the same connection, once: the REQUEST
+    /// without optimism, with the time left of the deadline, then the kept requests, and the end of
+    /// the request stream if it ended. Sends wait meanwhile; those whose writes failed on the refused
+    /// stream succeed once the replay carries their messages.
+    ///
+    /// The replay is written beside the response reader, which goes on with the new stream at once:
+    /// a server that echoes, and stops reading requests while its responses are not read, would
+    /// otherwise stall the write until the deadline. A call never moves between connections, so one
+    /// whose connection ended fails with `UNAVAILABLE`. Returns `nil` once the call failed.
+    private func replay(refused: any ClientStream, _ compression: CallCompression) async throws(RPCError)
+        -> (any ClientStream, ResponseGrammar)?
+    {
+        let refusal = state.withLock {
+            state -> (Channel.Connection, CallConnectionMetadata, [UInt8], [CheckedContinuation<Void, Never>])? in
+            guard state.end == nil, state.error == nil, let connection = state.connection, let metadata = state.metadata
+            else { return nil }
+            let kept = compression.refused()
+            state.replaying = true
+            state.settled = true
+            return (connection, metadata, kept, state.takeWaiters())
+        }
+        guard let (connection, callMetadata, kept, waiters) = refusal else { return nil }
+        for waiter in waiters { waiter.resume() }
+        refused.resetSend(code: cancelCode)
+        refused.stopReceiving(code: cancelCode)
+        refused.close()
+        let stream: any ClientStream
+        // The call's latest priority: the replay's REQUEST carries it, so a change still pending, or
+        // lost with the refused stream, needs no update of its own.
+        let opened = state.withLock { state in
+            state.updates.drop()
+            return state.priority
+        }
+        do {
+            stream = try await connection.transport.openStream(priority: opened)
+        } catch {
+            throw RPCError(
+                .unavailable, "transport unavailable: the connection ended before a refused call was replayed")
+        }
+        var metadata = callMetadata
+        var request = self.request
+        request.priority = opened?.wire
+        request.streamCompression = compression.streamCompression
+        request.acceptDictionaries = compression.acceptDictionaries
+        request.dictionaryQuery = compression.dictionaryQuery
+        // The call's set again: a reference only while it is still the channel's current one, since
+        // the server may have dropped a set replaced since the first REQUEST.
+        request.connectionMetadata = metadata.prepare(connection.metadataState)
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            let (seconds, attoseconds) = remaining.components
+            let nanos =
+                seconds * 1_000_000_000 + attoseconds / 1_000_000_000 + (attoseconds % 1_000_000_000 > 0 ? 1 : 0)
+            request.timeoutNanos = UInt64(max(1, nanos))
+        }
+        let attached = state.withLock { [metadata] state -> Bool in
+            guard state.end == nil && state.error == nil else { return false }
+            state.stream = stream
+            state.metadata = metadata
+            // A priority change made while the stream opened found no stream to reschedule.
+            if let priority = state.priority, priority != opened {
+                stream.prioritize(priority)
+            }
+            state.sendDone = false
+            state.readFinished = false
+            state.closed = false
+            return true
+        }
+        guard attached else {
+            stream.resetSend(code: cancelCode)
+            stream.stopReceiving(code: cancelCode)
+            stream.close()
+            return nil
+        }
+        let frame = encodeFrame(.request, request.encode()) + kept
+        Task { await self.writeReplay(stream, frame) }
+        let grammar = ResponseGrammar(
+            kind: kind, connectionMetadata: metadata, compression: compression, maxFrameSize: maxFrameSize)
+        return (stream, grammar)
+    }
+
+    /// Writes a replay's REQUEST and kept requests, with the end of the request stream if the caller
+    /// already ended it, then lets sends go on.
+    private func writeReplay(_ stream: any ClientStream, _ frame: [UInt8]) async {
+        // A write still in progress on the refused stream fails with it, and gives the slot up.
+        await wait { !$0.writing || $0.end != nil || $0.error != nil }
+        let (end, update) = state.withLock { state in
+            state.writing = true
+            // A priority change made since the REQUEST was built goes right after it and the kept
+            // requests; if the requests ended meanwhile, the updates end with them.
+            let update = state.updates.take()
+            if state.uploadEnded { state.updates.end() }
+            return (state.uploadEnded, update)
+        }
+        defer { releaseWrite() }
+        var failure: RPCError?
+        var sendDone = end
+        do {
+            try await stream.write(frame + update, end: end)
+        } catch StreamError.stopped {
+            // A server that ends the call early stops the request after its STATUS, which the
+            // response then reports.
+            sendDone = true
+        } catch {
+            failure = uploadError(streamFailure(error))
+        }
+        let waiters = state.withLock { state in
+            state.replaying = false
+            if sendDone {
+                state.sendDone = true
+            }
+            return state.takeWaiters()
+        }
+        for waiter in waiters { waiter.resume() }
+        if let failure {
+            fail(failure)
+        }
+        maybeClose()
     }
 
     /// The next known frame of `stream`, or `nil` at its end.
@@ -463,6 +711,8 @@ final class CallCore: Sendable {
 
     /// Sends one encoded request message, waiting while the transport is not ready for more.
     func send(_ payload: [UInt8]) async throws(RPCError) {
+        // A supersede from now on drops this message if it waits for a message stream.
+        let epoch = flowSender?.epoch ?? 0
         let begun = state.withLock { state -> RPCError? in
             if state.uploadEnded {
                 return uploadError(in: state, RPCError(.failedPrecondition, "the request stream is closed"))
@@ -486,32 +736,85 @@ final class CallCore: Sendable {
             throw RPCError(
                 .resourceExhausted, "request message of \(payload.count) bytes exceeds the \(maxFrameSize)-byte limit")
         }
-        await waitCancellable { $0.requestWritten || $0.end != nil || $0.error != nil }
-        let stream = state.withLock { state -> Result<any ClientStream, RPCError> in
-            if state.end != nil || state.error != nil || state.sendDone {
-                return .failure(uploadError(in: state, cancelledError()))
+        while true {
+            await waitCancellable { ($0.requestWritten && !$0.replaying) || $0.end != nil || $0.error != nil }
+            let ready = state.withLock { state -> Result<(CallCompression, Int), RPCError>? in
+                if state.end != nil || state.error != nil || state.sendDone {
+                    return .failure(uploadError(in: state, cancelledError()))
+                }
+                // A replay that began since the wait still writes to the refused stream's
+                // successor, which it has not opened yet: wait for it again.
+                if state.replaying { return nil }
+                return .success((state.compression!, state.compression!.generation))
             }
-            return .success(state.stream!)
-        }
-        let target = try stream.get()
-        do {
-            try await withTaskCancellationHandler {
-                try await target.write(encodeFrame(.message, payload), end: false)
-            } onCancel: {
-                self.cancel()
+            guard let ready else { continue }
+            let (compression, generation) = try ready.get()
+            let frame: [UInt8]
+            let kept: Bool
+            switch compression.prepare(payload, generation: generation) {
+            case .stale:
+                continue
+            case .wait:
+                // No room to keep the message for a replay: wait for the server's answer.
+                await waitCancellable { $0.settled || $0.end != nil || $0.error != nil }
+                continue
+            case .frame(let encoded, let keeps):
+                frame = encoded
+                kept = keeps
             }
-        } catch StreamError.stopped(let code) {
-            state.withLock { $0.sendDone = true }
-            // The server stopped the requests, which it does after writing its STATUS.
-            await waitCancellable { $0.end != nil || $0.error != nil || $0.waitingForRoom }
-            throw uploadError(RPCError(.cancelled, "stream stopped by peer with error code \(code)"))
-        } catch {
-            throw uploadError(streamFailure(error))
+            // A message that goes on the call's flow, in a datagram or on a message stream of its
+            // own, leaves the request stream's write slot to the others.
+            if try await sendOnFlow(frame, epoch: epoch) { return }
+            guard let (target, update) = try await takeWrite(generation: generation, compression) else {
+                // The call was replayed since the message was prepared, which kept it: the replay
+                // carries it.
+                await waitCancellable { !$0.replaying || $0.end != nil || $0.error != nil }
+                if let failure = state.withLock({ $0.error }) { throw failure }
+                return
+            }
+            var failure: (any Error)?
+            do {
+                try await withTaskCancellationHandler {
+                    // A priority change made before goes out ahead of this request.
+                    try await target.write(update + frame, end: false)
+                } onCancel: {
+                    self.cancel()
+                }
+            } catch {
+                failure = error
+            }
+            // Before any wait below: a replay takes the slot to write the new stream.
+            releaseWrite()
+            if let error = failure {
+                if kept {
+                    // A server that refuses the call may also stop its request stream, before the
+                    // refusal arrives: whether the replay carries this message is known once the
+                    // call is accepted or refused.
+                    await waitCancellable { $0.settled || $0.end != nil || $0.error != nil }
+                }
+                if compression.generation != generation {
+                    // The refused call's stream: the replay carries this message, and the change
+                    // that went with it, as its REQUEST has the latest priority.
+                    await waitCancellable { !$0.replaying || $0.end != nil || $0.error != nil }
+                    if let failure = state.withLock({ $0.error }) { throw failure }
+                    return
+                }
+                guard case StreamError.stopped(let code) = error else {
+                    throw uploadError(streamFailure(error))
+                }
+                state.withLock { $0.sendDone = true }
+                // The server stopped the requests, which it does after writing its STATUS.
+                await waitCancellable { $0.end != nil || $0.error != nil || $0.waitingForRoom }
+                throw uploadError(RPCError(.cancelled, "stream stopped by peer with error code \(code)"))
+            }
+            return
         }
     }
 
     /// Ends the request stream while the responses stay readable, after any send in progress.
     func closeSend() async {
+        // Later priority changes do nothing; one made before still goes out ahead of the end.
+        state.withLock { $0.updates.close() }
         while true {
             let next = state.withLock { state -> Bool? in
                 if state.uploadEnded { return false }
@@ -523,23 +826,83 @@ final class CallCore: Sendable {
             if next == true { break }
             await waitCancellable { !$0.sending || $0.end != nil || $0.error != nil }
         }
-        await waitCancellable { $0.requestWritten || $0.end != nil || $0.error != nil }
-        let stream = state.withLock { state -> (any ClientStream)? in
-            if state.end != nil || state.error != nil || state.sendDone { return nil }
-            return state.stream
+        var target: (CallCompression, Int)?
+        while true {
+            await waitCancellable { ($0.requestWritten && !$0.replaying) || $0.end != nil || $0.error != nil }
+            let next = state.withLock { state -> (CallCompression, Int)?? in
+                if state.end != nil || state.error != nil || state.sendDone { return .some(nil) }
+                // A replay that began since the wait ends the request stream itself, or after it.
+                if state.replaying { return nil }
+                return .some((state.compression!, state.compression!.generation))
+            }
+            guard let next else { continue }
+            target = next
+            break
         }
-        guard let stream else { return }
+        guard let (compression, generation) = target else { return }
+        // The requests' message streams go out first, and the counts that announce them go after
+        // any priority update and before the end.
+        let counts = await endFlowRequests()
+        let taken: (any ClientStream, [UInt8])?
         do {
-            try await stream.write([], end: true)
+            taken = try await takeWrite(generation: generation, compression, ending: true)
         } catch {
-            // The responses report how the call ended.
+            return
         }
-        state.withLock { $0.sendDone = true }
+        // A replay since ends the new stream's requests itself, with the change still pending.
+        guard let (stream, update) = taken else { return }
+        do {
+            try await stream.write(update + counts, end: true)
+        } catch {
+            // The responses report how the call ended; a replay since carries the end itself.
+        }
+        state.withLock { state in
+            // Only for the stream it ended: a call replayed meanwhile has a send side of its own.
+            if state.stream === stream {
+                state.sendDone = true
+            }
+        }
+        releaseWrite()
         maybeClose()
     }
 
+    /// Takes the request stream's write slot, for the stream of the replay generation `generation`,
+    /// with the pending priority update, which the writer writes ahead of its own data; with
+    /// `ending`, the updates end with the requests. Returns `nil` once the call was replayed since,
+    /// and throws once it ended.
+    private func takeWrite(
+        generation: Int, _ compression: CallCompression, ending: Bool = false
+    ) async throws(RPCError) -> (any ClientStream, [UInt8])? {
+        while true {
+            await waitCancellable { $0.mayWrite || $0.end != nil || $0.error != nil }
+            let slot = state.withLock { state -> Result<(any ClientStream, [UInt8])?, RPCError>? in
+                if state.end != nil || state.error != nil {
+                    return .failure(uploadError(in: state, cancelledError()))
+                }
+                if compression.generation != generation { return .success(nil) }
+                if state.writing || state.replaying { return nil }
+                if state.sendDone { return .failure(uploadError(in: state, cancelledError())) }
+                state.writing = true
+                let update = state.updates.take()
+                if ending { state.updates.end() }
+                return .success((state.stream!, update))
+            }
+            guard let slot else { continue }
+            return try slot.get()
+        }
+    }
+
+    /// Gives up the request stream's write slot, which the next writer waits for.
+    private func releaseWrite() {
+        let waiters = state.withLock { state in
+            state.writing = false
+            return state.takeWaiters()
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
     /// What a failed write reports: the call's outcome once it has one.
-    private func uploadError(_ error: RPCError) -> RPCError {
+    func uploadError(_ error: RPCError) -> RPCError {
         state.withLock { uploadError(in: $0, error) }
     }
 
@@ -552,29 +915,118 @@ final class CallCore: Sendable {
         }
     }
 
+    // MARK: Priority updates
+
+    /// Changes the call's priority while it runs, without waiting on the network: the call's stream
+    /// sends by it from now on, where its transport schedules streams, and a PRIORITY_UPDATE tells
+    /// the server, in order with the requests. Does nothing once the call ended its requests, or
+    /// ended, or for a call that takes no updates.
+    func setPriority(_ priority: Priority) {
+        let flush = state.withLock { state -> Bool in
+            guard state.end == nil, state.updates.set(priority.wire) else { return false }
+            state.priority = priority
+            state.stream?.prioritize(priority)
+            guard !state.flushing && state.updates.writable else { return false }
+            state.flushing = true
+            return true
+        }
+        if flush {
+            Task { await self.flushUpdates() }
+        }
+    }
+
+    /// Writes the pending priority update once nobody else writes the request stream, unless
+    /// whoever does took it first, and again for changes made while it wrote.
+    private func flushUpdates() async {
+        while true {
+            // Once the requests close, their end writes the pending change, ahead of the counts and
+            // the FIN.
+            await wait { $0.mayWrite || !$0.updates.writable || $0.updates.isClosed }
+            enum Next {
+                case write(any ClientStream, [UInt8])
+                case wait
+                case done
+            }
+            let next = state.withLock { state -> Next in
+                guard state.updates.writable, !state.updates.isClosed, !state.sendDone, let stream = state.stream
+                else {
+                    state.flushing = false
+                    return .done
+                }
+                // Another writer took the stream since the wait ended.
+                if state.writing { return .wait }
+                state.writing = true
+                return .write(stream, state.updates.take())
+            }
+            guard case .write(let stream, let frame) = next else {
+                if case .done = next { return }
+                continue
+            }
+            do {
+                try await stream.write(frame, end: false)
+            } catch {
+                // The call failed, or the server stopped the request side as it ended the call,
+                // which the responses report: nothing more can be written.
+                state.withLock { state in
+                    state.updates.end()
+                    if case StreamError.stopped = error { state.sendDone = true }
+                }
+            }
+            releaseWrite()
+        }
+    }
+
     // MARK: Ending
 
     /// Ends the call with its final status, after the queued messages.
     private func finish(_ outcome: Result<Status, RPCError>) {
-        let (stream, resetSend, timer, waiters) = state.withLock {
-            state -> ((any ClientStream)?, Bool, Task<Void, Never>?, [CheckedContinuation<Void, Never>]) in
-            guard state.error == nil && state.end == nil else { return (nil, false, nil, []) }
+        let (stream, resetSend, endHeld, timer, waiters) = state.withLock {
+            state -> ((any ClientStream)?, Bool, Bool, Task<Void, Never>?, [CheckedContinuation<Void, Never>]) in
+            guard state.error == nil && state.end == nil else { return (nil, false, false, nil, []) }
             switch outcome {
             case .success(let status): state.end = .ok(status)
             case .failure(let error): state.end = .failed(error)
             }
             let timer = state.timer
             state.timer = nil
+            state.compression?.close()
+            state.settled = true
+            state.updates.end()
+            // A request side held open for priority updates ends with the response, unless a write
+            // is in progress, which may be blocked partway through a frame: then it is reset.
+            if held && !state.sendDone && state.requestWritten && !state.writing {
+                state.writing = true
+                state.endingHeld = true
+                return (state.stream, false, true, timer, state.takeWaiters())
+            }
             // An upload still in progress is abandoned: nobody needs its requests now.
             let resetSend = !state.sendDone
             state.sendDone = true
-            return (state.stream, resetSend, timer, state.takeWaiters())
+            return (state.stream, resetSend, false, timer, state.takeWaiters())
         }
         timer?.cancel()
         if resetSend {
             stream?.resetSend(code: cancelCode)
         }
+        if endHeld, let stream {
+            Task { await self.endHeldRequest(stream) }
+        }
         for waiter in waiters { waiter.resume() }
+    }
+
+    /// Ends the request side a server-streaming call held open for priority updates, once its
+    /// response ended. The server stops the request side after its STATUS, so a FIN that fails then
+    /// is no error.
+    private func endHeldRequest(_ stream: any ClientStream) async {
+        try? await stream.write([], end: true)
+        let waiters = state.withLock { state in
+            state.sendDone = true
+            state.writing = false
+            state.endingHeld = false
+            return state.takeWaiters()
+        }
+        for waiter in waiters { waiter.resume() }
+        maybeClose()
     }
 
     /// Ends the call with `error`: the queued messages are dropped, and the stream is reset and
@@ -594,12 +1046,15 @@ final class CallCore: Sendable {
             state -> ((any ClientStream)?, Bool, Bool, Task<Void, Never>?, [CheckedContinuation<Void, Never>]) in
             guard state.error == nil, state.end == nil else { return (nil, false, false, nil, []) }
             state.error = error
+            state.updates.end()
             state.queue = []
             state.queueHead = 0
             state.queuedBytes = 0
             state.end = .failed(error)
             let timer = state.timer
             state.timer = nil
+            state.compression?.close()
+            state.settled = true
             // Cancelling the start gives up a stream still waiting to open; one already attached is
             // reset below.
             state.starting?.cancel()
@@ -615,6 +1070,7 @@ final class CallCore: Sendable {
             if stopReceiving { stream.stopReceiving(code: cancelCode) }
         }
         for waiter in waiters { waiter.resume() }
+        state.withLock { $0.flow }?.close()
         maybeClose()
     }
 
@@ -636,6 +1092,9 @@ final class CallCore: Sendable {
     func cancel() {
         let (finished, stream, resetSend) = state.withLock { state -> (Bool, (any ClientStream)?, Bool) in
             guard state.end != nil else { return (false, nil, false) }
+            // A request side held open for priority updates ends with a FIN once the response
+            // ended, even when the caller drops the call right after.
+            if state.endingHeld { return (true, nil, false) }
             let resetSend = !state.sendDone
             state.sendDone = true
             return (true, state.stream, resetSend)
@@ -666,7 +1125,7 @@ final class CallCore: Sendable {
     }
 
     /// Waits until `ready` holds of the state, checking it again at each change.
-    private func wait(_ ready: @Sendable (inout State) -> Bool) async {
+    func wait(_ ready: @Sendable (inout State) -> Bool) async {
         while true {
             var holds = false
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -682,7 +1141,7 @@ final class CallCore: Sendable {
     }
 
     /// As `wait`, and cancelling the waiting task cancels the call.
-    private func waitCancellable(_ ready: @Sendable (inout State) -> Bool) async {
+    func waitCancellable(_ ready: @Sendable (inout State) -> Bool) async {
         await withTaskCancellationHandler {
             await wait(ready)
         } onCancel: {
@@ -694,6 +1153,12 @@ final class CallCore: Sendable {
 
     /// How many tasks wait on the call's state.
     var waiterCount: Int { state.withLock { $0.waiters.count } }
+
+    /// Whether the call takes no more priority changes: it ended its requests, or takes none.
+    var priorityUpdatesClosed: Bool { state.withLock { $0.updates.isClosed } }
+
+    /// The intake of the call's response message streams, if it has a flow that takes them.
+    var responseIntake: MessageStreamIntake? { state.withLock { $0.flow?.intake } }
 
     /// How many response messages wait for the caller.
     var queuedMessages: Int { state.withLock { $0.queuedCount } }

@@ -114,4 +114,8 @@ final class QMuxClientStream: ClientStream, @unchecked Sendable {
     func close() {
         session.eventLoop.execute { [session, id] in session.finished(id) }
     }
+
+    func prioritize(_ priority: Priority) {
+        session.eventLoop.execute { [session, id] in session.prioritize(id, priority) }
+    }
 }
