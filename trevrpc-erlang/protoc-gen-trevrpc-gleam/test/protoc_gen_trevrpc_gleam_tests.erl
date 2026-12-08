@@ -31,6 +31,27 @@ gleam_files() ->
     %% gpb's record takes the Gleam constructor's name.
     ?assertNotEqual(nomatch, binary:match(Pb, <<"-record(point,">>)).
 
+%% A file that imports trevrpc/options.proto generates with its imports, as
+%% `trevrpc generate --gleam` asks: descriptor.proto's `MethodOptions` is
+%% without the `trevrpc.method` field options.proto adds, so that the Gleam
+%% module of descriptor.proto doesn't import that of options.proto, and gpb's
+%% module of descriptor.proto holds one message Gleam names `MethodOptions`.
+gleam_options_import_test_() ->
+    trevrpc_gen_test:generating(fun gleam_options_import/0).
+
+gleam_options_import() ->
+    {ok, Files} = generate(
+        ["methods.proto", "trevrpc/options.proto", "google/protobuf/descriptor.proto"], <<>>
+    ),
+    {_, Gleam} = lists:keyfind(<<"google/protobuf/descriptor.gleam">>, 1, Files),
+    ?assertEqual(nomatch, binary:match(Gleam, <<"import trevrpc/options">>)),
+    [_, Rest] = binary:split(Gleam, <<"pub type MethodOptions {">>),
+    [MethodOptions | _] = binary:split(Rest, <<"\n}\n">>),
+    ?assertNotEqual(nomatch, binary:match(MethodOptions, <<"idempotency_level:">>)),
+    ?assertEqual(nomatch, binary:match(MethodOptions, <<"method:">>)),
+    {_, Header} = lists:keyfind(<<"google/protobuf/google@protobuf@descriptor_pb.hrl">>, 1, Files),
+    ?assertMatch({match, [_]}, re:run(Header, <<"-record\\(method_options,">>, [global])).
+
 %% A service gets a module beside its file's, over the Gleam binding: a method
 %% description, a handler and a client function per method, and routes.
 gleam_service_test_() ->

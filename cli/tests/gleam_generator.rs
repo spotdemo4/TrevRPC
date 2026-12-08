@@ -53,7 +53,9 @@ const CASES: &[Case] = &[
         options: &[],
         error: None,
     },
-    // Every (trevrpc.method) option.
+    // Every (trevrpc.method) option. Through `--gleam`, which generates the imports too, it
+    // generates `trevrpc/options.proto` and `google/protobuf/descriptor.proto`, whose
+    // `MethodOptions` leaves out the field of the extension options.proto declares.
     Case {
         name: "options",
         dir: "options",
@@ -200,16 +202,7 @@ const LANGUAGE_CASES: &[Case] = &[
 ];
 
 /// How `--gleam` is checked against the whole plugin.
-const THROUGH: Through<'static> = Through {
-    // `--gleam` generates every import too, which fails though the corpus's own files don't: with
-    // `trevrpc/options.proto`, `google/protobuf/descriptor.proto`'s `MethodOptions` has its
-    // `trevrpc.method` field, so gpb's module of descriptor.proto holds both `MethodOptions`,
-    // which Gleam names alike.
-    failures: &[(
-        "options",
-        "google/protobuf/descriptor.proto: two messages this file uses would both be Gleam's \
-         method_options, which a gpb module cannot tell apart",
-    )],
+const THROUGH: Through = Through {
     normalize: unordered_gpb_modules,
 };
 
