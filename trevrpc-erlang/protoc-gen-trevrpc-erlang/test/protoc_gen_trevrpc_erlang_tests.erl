@@ -314,6 +314,23 @@ file_names() ->
     {_, Module} = lists:keyfind(<<"thing_pb.erl">>, 1, Thing),
     ?assertMatch({match, _}, re:run(Module, <<"'example.files.lib.Item'">>)).
 
+%% gpb's keys, checked against the paths they key: a key that isn't the end
+%% of its file's path, or a key too few, is an error.
+keyed_test() ->
+    Paths = [<<"options.proto">>, <<"trevrpc/options.proto">>, <<"x.protodevel">>],
+    ?assertEqual(
+        {ok, #{
+            <<"options.proto">> => "./options",
+            <<"trevrpc/options.proto">> => "trevrpc/options",
+            <<"x.protodevel">> => "x.protodevel"
+        }},
+        trevrpc_gen_messages:keyed(Paths, ["./options", "trevrpc/options", "x.protodevel"])
+    ),
+    Error = {error, <<"gpb's keys of the proto files are not the ends of their paths">>},
+    ?assertEqual(Error, trevrpc_gen_messages:keyed(Paths, ["trevrpc/options", "./options", "x"])),
+    ?assertEqual(Error, trevrpc_gen_messages:keyed(Paths, ["./options", "trevrpc/options"])),
+    ?assertEqual(Error, trevrpc_gen_messages:keyed([<<"a/thing.proto">>], ["b/thing"])).
+
 %% A service whose file imports buf/validate/validate.proto, here through
 %% another file, gets descriptor_set/0: the descriptors of its file and
 %% every file it imports, imports first, without source code info.

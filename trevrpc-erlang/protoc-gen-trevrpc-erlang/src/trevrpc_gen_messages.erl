@@ -22,6 +22,10 @@ of its types, so that a Gleam value is gpb's record.
 
 -export_type([defs/0, format/0]).
 
+-ifdef(TEST).
+-export([keyed/2]).
+-endif.
+
 -doc """
 gpb's definitions (`definitions`), and the key gpb gives each proto
 file, by its path (`keys`), which names the file in the definitions.
@@ -54,21 +58,23 @@ defs(FileSet) ->
     % elp:ignore W0017 (undefined_function)
     case gpb_parse_descr:defs_from_descriptors(Dotted, [use_packages, {proto_defs_version, 2}]) of
         {ok, Defs} ->
-            %% gpb keeps the files in the set's order, each key the end of its
-            %% file's path: checked, as a gpb that did otherwise would give
-            %% files the wrong definitions.
-            Keys = [Key || {file, {Key, _}} <- Defs],
-            case
-                length(Keys) =:= length(Paths) andalso lists:all(fun ends/1, lists:zip(Paths, Keys))
-            of
-                true ->
-                    {ok, #{definitions => Defs, keys => maps:from_list(lists:zip(Paths, Keys))}};
-                false ->
-                    {error, <<"gpb's keys of the proto files are not the ends of their paths">>}
+            case keyed(Paths, [Key || {file, {Key, _}} <- Defs]) of
+                {ok, Keys} -> {ok, #{definitions => Defs, keys => Keys}};
+                {error, _} = Error -> Error
             end;
         {error, Reason} ->
             % elp:ignore W0017 (undefined_function)
             {error, iolist_to_binary(gpb_parse_descr:format_error(Reason))}
+    end.
+
+%% Each path's key, from gpb's keys of the files in their order
+%% (`gpb_defs:shorten_file_paths/1` keeps it). Checked to be one per file,
+%% each the end of its file's path, as a gpb that keyed files otherwise
+%% would give them the wrong definitions.
+keyed(Paths, Keys) ->
+    case length(Keys) =:= length(Paths) andalso lists:all(fun ends/1, lists:zip(Paths, Keys)) of
+        true -> {ok, maps:from_list(lists:zip(Paths, Keys))};
+        false -> {error, <<"gpb's keys of the proto files are not the ends of their paths">>}
     end.
 
 %% Whether gpb's key of the file at `Path` is the end of its dotted path,
@@ -78,7 +84,7 @@ ends({Path, Key}) ->
     Dotted = dotted_path(Path),
     lists:any(
         fun(Whole) -> lists:suffix(Parts, filename:split(Whole)) end,
-        [Dotted, gpb_lib:drop_filename_ext(Dotted)]
+        [Dotted, filename:rootname(Dotted)]
     ).
 
 %% gpb's records of descriptor.proto's messages, whose header gpb keeps out
