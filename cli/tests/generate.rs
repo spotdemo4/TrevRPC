@@ -768,3 +768,391 @@ fn a_mistake_in_trevrpc_toml_names_the_file_and_the_key() {
         "{stderr}"
     );
 }
+
+/// Writes a `go` into `bin` that records how it was run in `$TREVRPC_TEST_REQUESTS/go`, and
+/// answers as a generator.
+#[cfg(unix)]
+fn fake_go(bin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let go = bin.join("go");
+    fs::write(
+        &go,
+        "#!/bin/sh\necho \"$PWD $*\" > \"$TREVRPC_TEST_REQUESTS/go\"\ncat > /dev/null\nprintf '\\020\\001'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A generator that the `go.mod` of the output's module pins as a tool runs with `go tool` in
+/// that module, before one on `PATH`.
+#[cfg(unix)]
+#[test]
+fn generators_pinned_in_go_mod_run_with_go_tool() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&backend).unwrap();
+    copy_interop_protos(&repo.join("proto"));
+    fs::write(
+        backend.join("go.mod"),
+        "module example.com/backend\n\ngo 1.24\n\ntool example.com/backend/cmd/protoc-gen-go\n",
+    )
+    .unwrap();
+    let requests = temp.path().join("requests");
+    let path = stub_plugins(temp.path(), &requests, &["go", "trevrpc-go"]);
+    fake_go(&temp.path().join("bin"));
+
+    run(trevrpc()
+        .current_dir(&repo)
+        .env("PATH", path)
+        .env("TREVRPC_TEST_REQUESTS", &requests)
+        .args(["generate", "--go", "backend/gen", "proto"]));
+    assert_eq!(
+        fs::read_to_string(requests.join("go")).unwrap().trim(),
+        format!(
+            "{} tool example.com/backend/cmd/protoc-gen-go",
+            fs::canonicalize(&backend).unwrap().display()
+        )
+    );
+    assert!(!requests.join("protoc-gen-go").exists());
+    assert!(requests.join("protoc-gen-trevrpc-go").exists());
+}
+
+/// A buf Schema Registry of two modules, `buf.build/acme/base` and `buf.build/acme/api`, which
+/// depends on it, answering the Connect calls `trevrpc dep update` and `generate` make, one per
+/// connection. With `corrupt` set, it sends `base` with changed files.
+mod registry {
+    use std::fmt::Write as _;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use base64::Engine;
+    use serde_json::{Value, json};
+    use sha3::Shake256;
+    use sha3::digest::{ExtendableOutput, Update};
+
+    pub const BASE: &str = "acme/base/v1/base.proto";
+    pub const API: &str = "acme/api/v1/api.proto";
+
+    fn shake256(data: &[u8]) -> String {
+        let mut hasher = Shake256::default();
+        hasher.update(data);
+        let mut digest = [0u8; 64];
+        hasher.finalize_xof_into(&mut digest);
+        digest.iter().fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+    }
+
+    /// buf's b5 digest, written out again here to check the binary's.
+    pub fn b5(files: &[(&str, &str)], deps: &[&str]) -> String {
+        let mut files = files.to_vec();
+        files.sort_unstable();
+        let manifest = files
+            .iter()
+            .fold(String::new(), |mut manifest, (path, content)| {
+                let _ = writeln!(
+                    manifest,
+                    "shake256:{}  {path}",
+                    shake256(content.as_bytes())
+                );
+                manifest
+            });
+        let mut lines = vec![format!("shake256:{}", shake256(manifest.as_bytes()))];
+        let mut deps: Vec<String> = deps.iter().map(|dep| (*dep).to_owned()).collect();
+        deps.sort();
+        lines.extend(deps);
+        format!("b5:{}", shake256(lines.join("\n").as_bytes()))
+    }
+
+    pub fn base_files() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                BASE,
+                "syntax = \"proto3\";\npackage acme.base.v1;\nmessage Thing { string id = 1; }\n",
+            ),
+            ("LICENSE", "MIT\n"),
+        ]
+    }
+
+    pub fn api_files() -> Vec<(&'static str, &'static str)> {
+        vec![(
+            API,
+            "syntax = \"proto3\";\npackage acme.api.v1;\nimport \"acme/base/v1/base.proto\";\nmessage GetThing { acme.base.v1.Thing thing = 1; }\n",
+        )]
+    }
+
+    pub fn base_digest() -> String {
+        b5(&base_files(), &[])
+    }
+
+    pub fn api_digest() -> String {
+        b5(&api_files(), &[&base_digest()])
+    }
+
+    fn commit(id: &str, module: &str, digest: &str) -> Value {
+        let value: Vec<u8> = digest.as_bytes()[3..]
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        json!({
+            "id": id, "ownerId": "owner-acme", "moduleId": module,
+            "digest": {"type": "DIGEST_TYPE_B5", "value": base64::engine::general_purpose::STANDARD.encode(value)}
+        })
+    }
+
+    fn respond(path: &str, request: &Value, corrupt: bool) -> Value {
+        let api = commit("commit-api", "module-api", &api_digest());
+        let base = commit("commit-base", "module-base", &base_digest());
+        let id = request
+            .pointer("/resourceRefs/0/id")
+            .or_else(|| request.pointer("/values/0/resourceRef/id"))
+            .and_then(Value::as_str);
+        match path {
+            "/buf.registry.module.v1.GraphService/GetGraph" => match id {
+                Some("commit-base") => json!({"graph": {"commits": [base]}}),
+                _ => json!({"graph": {"commits": [api, base]}}),
+            },
+            "/buf.registry.module.v1.ModuleService/GetModules" => json!({"modules": [
+                {"id": "module-api", "name": "api", "ownerId": "owner-acme"},
+                {"id": "module-base", "name": "base", "ownerId": "owner-acme"},
+            ]}),
+            "/buf.registry.owner.v1.OwnerService/GetOwners" => {
+                json!({"owners": [{"organization": {"id": "owner-acme", "name": "acme"}}]})
+            }
+            "/buf.registry.module.v1.DownloadService/Download" => {
+                let files = if id == Some("commit-api") {
+                    api_files()
+                } else if corrupt {
+                    vec![
+                        (BASE, "syntax = \"proto3\";\npackage changed;\n"),
+                        ("LICENSE", "MIT\n"),
+                    ]
+                } else {
+                    base_files()
+                };
+                let files: Vec<Value> = files
+                    .iter()
+                    .map(|(path, content)| {
+                        json!({"path": path, "content": base64::engine::general_purpose::STANDARD.encode(content)})
+                    })
+                    .collect();
+                json!({"contents": [{"files": files}]})
+            }
+            _ => json!({}),
+        }
+    }
+
+    /// A running registry.
+    pub struct Registry {
+        pub url: String,
+        /// Whether it sends `base` with changed files.
+        pub corrupt: Arc<AtomicBool>,
+        /// The `Authorization` headers of the requests it got.
+        pub authorizations: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// Starts the registry.
+    pub fn start() -> Registry {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let corrupt = Arc::new(AtomicBool::new(false));
+        let authorizations = Arc::new(Mutex::new(Vec::new()));
+        let switch = Arc::clone(&corrupt);
+        let seen = Arc::clone(&authorizations);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("authorization") {
+                            seen.lock().unwrap().push(value.trim().to_owned());
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let response = respond(&path, &request, switch.load(Ordering::SeqCst)).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+            }
+        });
+        Registry {
+            url,
+            corrupt,
+            authorizations,
+        }
+    }
+}
+
+/// `trevrpc dep update` locks a module and what it depends on, and `generate` compiles against
+/// them, checking every download against its digest.
+#[test]
+fn bsr_dependencies_are_locked_checked_and_imported() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let registry = registry::start();
+    let url = registry.url.clone();
+    let corrupt = Arc::clone(&registry.corrupt);
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(project.join("proto")).unwrap();
+    fs::write(
+        project.join("trevrpc.toml"),
+        "inputs = [\"proto\"]\ndeps = [\"buf.build/acme/api\"]\n\n[rust]\nout = \"gen\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("proto/app.proto"),
+        "syntax = \"proto3\";\npackage app;\nimport \"acme/api/v1/api.proto\";\nservice App {\n  rpc Get(acme.api.v1.GetThing) returns (acme.api.v1.GetThing);\n}\n",
+    )
+    .unwrap();
+    let trevrpc_in = |cache: &str| {
+        let mut command = trevrpc();
+        command
+            .current_dir(&project)
+            .env("TREVRPC_BSR_URL", &url)
+            .env("TREVRPC_CACHE_DIR", temp.path().join(cache))
+            .env_remove("BUF_TOKEN");
+        command
+    };
+
+    run(trevrpc_in("cache").args(["dep", "update"]));
+    let lock = fs::read_to_string(project.join("trevrpc.lock")).unwrap();
+    for expected in [
+        "name = \"buf.build/acme/api\"\ncommit = \"commit-api\"".to_owned(),
+        format!("digest = \"{}\"", registry::api_digest()),
+        format!("dep_digests = [\"{}\"]", registry::base_digest()),
+        "name = \"buf.build/acme/base\"\ncommit = \"commit-base\"".to_owned(),
+        format!("digest = \"{}\"", registry::base_digest()),
+    ] {
+        assert!(lock.contains(&expected), "{expected} in {lock}");
+    }
+
+    run(trevrpc_in("cache").arg("generate"));
+    let services = fs::read_to_string(project.join("gen/app.trevrpc.rs")).unwrap();
+    assert!(services.contains("acme::api::v1::GetThing"), "{services}");
+    // The messages of the modules whose messages the services use.
+    assert!(project.join("gen/acme.base.v1.rs").is_file());
+
+    // Changed deps, here a reference, make the lock stale.
+    fs::write(
+        project.join("trevrpc.toml"),
+        "inputs = [\"proto\"]\ndeps = [\"buf.build/acme/api:v2\"]\n\n[rust]\nout = \"gen\"\n",
+    )
+    .unwrap();
+    let output = trevrpc_in("cache").arg("generate").output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("deps differ from those") && stderr.contains("run `trevrpc dep update`"),
+        "{stderr}"
+    );
+    fs::write(
+        project.join("trevrpc.toml"),
+        "inputs = [\"proto\"]\ndeps = [\"buf.build/acme/api\"]\n\n[rust]\nout = \"gen\"\n",
+    )
+    .unwrap();
+
+    // A download that doesn't match its locked digest is refused.
+    corrupt.store(true, Ordering::SeqCst);
+    let output = trevrpc_in("fresh-cache").arg("generate").output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("buf.build/acme/base commit commit-base does not match its digest"),
+        "{stderr}"
+    );
+}
+
+/// A token alone in `BUF_TOKEN` is buf.build's, so a dependency on another registry, which anyone
+/// can add to trevrpc.toml, doesn't receive it; a token for that registry does go to it.
+#[test]
+fn buf_token_goes_only_to_the_registry_it_names() {
+    let registry = registry::start();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("trevrpc.toml"),
+        "deps = [\"other.example/acme/api\"]\n",
+    )
+    .unwrap();
+    let update = |token: &str| {
+        run(trevrpc()
+            .current_dir(&project)
+            .env("TREVRPC_BSR_URL", &registry.url)
+            .env("TREVRPC_CACHE_DIR", temp.path().join("cache"))
+            .env("BUF_TOKEN", token)
+            .args(["dep", "update"]));
+    };
+    update("secret");
+    assert!(registry.authorizations.lock().unwrap().is_empty());
+    update("secret@other.example");
+    let authorizations = registry.authorizations.lock().unwrap().clone();
+    // Every call of the update carries it.
+    assert_ne!(authorizations, Vec::<String>::new());
+    assert!(authorizations.iter().all(|value| value == "Bearer secret"));
+}
+
+/// `--plugin-path go=...` names protoc-gen-go, not the go that runs the tools a go.mod pins.
+#[cfg(unix)]
+#[test]
+fn go_tool_ignores_a_plugin_path_for_the_go_generator() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    copy_interop_protos(&repo.join("proto"));
+    fs::write(
+        repo.join("go.mod"),
+        "module example.com/repo\n\ngo 1.24\n\ntool example.com/repo/cmd/protoc-gen-trevrpc-go\n",
+    )
+    .unwrap();
+    let requests = temp.path().join("requests");
+    let path = stub_plugins(temp.path(), &requests, &["go"]);
+    fake_go(&temp.path().join("bin"));
+    run(trevrpc()
+        .current_dir(&repo)
+        .env("PATH", path)
+        .env("TREVRPC_TEST_REQUESTS", &requests)
+        .arg("generate")
+        .arg("--plugin-path")
+        .arg(format!(
+            "go={}",
+            temp.path().join("bin/protoc-gen-go").display()
+        ))
+        .args(["--go", "gen", "proto"]));
+    assert!(requests.join("protoc-gen-go").exists());
+    assert!(
+        fs::read_to_string(requests.join("go"))
+            .unwrap()
+            .trim()
+            .ends_with(" tool example.com/repo/cmd/protoc-gen-trevrpc-go")
+    );
+}

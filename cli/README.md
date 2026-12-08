@@ -38,6 +38,20 @@ path = "bin/protoc-gen-trevrpc-go"
 
 `trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
 
+## buf Schema Registry dependencies
+
+`deps` in `trevrpc.toml` names modules of the buf Schema Registry whose files the inputs import, as `deps` in `buf.yaml` does: `registry/owner/module`, with a label or commit after a `:`.
+
+```toml
+deps = ["buf.build/googleapis/googleapis", "buf.build/bufbuild/protovalidate:v1.1.0"]
+```
+
+`trevrpc dep update` resolves them and every module they depend on to one commit per module, and writes `trevrpc.lock` beside `trevrpc.toml`, which pins each module's commit and its b5 digest, as `buf.lock` does, and records the `deps` it was written for: when they change, a reference included, `trevrpc generate` asks for `trevrpc dep update` again. `trevrpc generate` imports the locked modules' files without generating them, after the `includes`, so a schema's own copy of a file wins. It takes them from the cache (`TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory), and needs the network only for commits the cache lacks.
+
+Every module's files are checked against the locked digest when they are downloaded and whenever they are read from the cache, so a changed module is refused, and a changed cache entry is downloaded again. The lock also records the digests of the commits each module was pushed with, which its digest covers, so the check needs no registry.
+
+`BUF_TOKEN` authenticates the requests, as it does buf's: `token@registry` entries separated by commas, or a token alone, which is `buf.build`'s. A token goes only to the registry it names, as a change to `trevrpc.toml` can name any registry. Modules that depend on modules of another registry aren't supported, and `buf.lock` isn't read: run `trevrpc dep update` once when moving from buf.
+
 ## Install
 
 From a checkout, or with Nix:
@@ -88,8 +102,9 @@ Without `paths` or `module`, both Go generators get `paths=source_relative`, pro
 The Rust generators are built in. Others are found in this order:
 
 1. `--plugin-path NAME=PATH`, which also replaces a built-in generator, and `--plugin-path protoc=PATH` for protoc;
-2. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
-3. `PATH`.
+2. a tool that the `go.mod` of the module the files are generated into pins (the nearest `go.mod` in the output directory or above it, or else in the current directory or above it), which runs with `go tool` in that module, so Go projects pin `protoc-gen-go` and `protoc-gen-trevrpc-go` with `go get -tool` as they pin their other tools;
+3. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
+4. `PATH`.
 
 A missing generator's error says how to install it. Every generator runs, all at once, before anything is written: if one fails, nothing is. The files are then written to temporary files beside them, which replace them once all are written, so a failure to write one, such as a full disk, leaves them all as they were. A file whose content is unchanged is not rewritten, so build tools that compare modification times don't rebuild.
 
@@ -105,7 +120,7 @@ protox compiles files as protoc does: the tests compare the descriptors of the i
 - Imported files lack their source-retention options, such as `descriptor.proto`'s extension declarations, which protoc strips from `--descriptor_set_out` but keeps in what it gives generators. Code generators ignore them, but code that embeds descriptors, such as the Rust services' validator, embeds them without.
 - An option set twice, such as two `(buf.validate.message).cel` rules, is encoded once with both values, as protoc encodes `proto_file`. protoc's `source_file_descriptors` keep the two, which Python's serialized descriptors show.
 - protoc-gen-go's header says `protoc (unknown)`, as it does with buf.
-- Editions are not supported, nor are insertion points or buf's BSR dependencies.
+- Editions are not supported, nor are insertion points.
 
 The well-known types are protoc's: protox can't parse current protobuf releases' `descriptor.proto`, so the binary carries the descriptors protoc compiles from them (`proto/wkt.binpb`, which `wkt.nix` builds with the flake's protoc and `nix run .#sync-wkt` updates), comments included.
 

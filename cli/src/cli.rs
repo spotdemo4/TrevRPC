@@ -8,6 +8,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 use crate::compile::compile;
 use crate::config;
+use crate::deps;
 use crate::languages::LANGUAGES;
 use crate::output::Output;
 use crate::plugin::{self, Locator};
@@ -24,10 +25,12 @@ need them, the files they import.
 
 The settings can also come from a trevrpc.toml in the current directory or a directory above it up \
 to the root of its Git repository, which names the inputs, the languages and their options as the \
-command line does. The command line adds to it, and its inputs, output directories and generator \
+command line does, and the buf Schema Registry modules its deps name, which trevrpc dep update \
+pins in trevrpc.lock. The command line adds to it, and its inputs, output directories and generator \
 paths replace the file's: a --plugin that names a plugin of the file sends it to its directory.
 
-Generators that are not built in are found by --plugin-path, then in node_modules/.bin and \
+Generators that are not built in are found by --plugin-path, then as tools that the go.mod of the \
+output's module pins, which run with go tool, then in node_modules/.bin and \
 .venv/bin of the current directory or a directory above it up to the root of its Git repository, \
 then on PATH. Every generator runs before anything is written, and the files are written to \
 temporary files first, which replace theirs once all are written. Files whose content is \
@@ -92,12 +95,31 @@ fn command() -> Command {
         );
     generate = plugin_args(language_args(generate));
 
+    let dep = Command::new("dep")
+        .about("Manage the buf Schema Registry modules of trevrpc.toml's deps")
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("update")
+                .about(
+                    "Resolve deps and everything they depend on to commits, download and check \
+                     them, and write trevrpc.lock",
+                )
+                .arg(
+                    Arg::new("config")
+                        .long("config")
+                        .value_name("FILE")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("The trevrpc.toml to read, instead of the project's"),
+                ),
+        );
+
     Command::new("trevrpc")
         .version(env!("CARGO_PKG_VERSION"))
         .about("TrevRPC's code generator: protobuf to TrevRPC services and messages")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(generate)
+        .subcommand(dep)
 }
 
 /// `--<language>` and `--<language>-opt` for each language.
@@ -176,6 +198,10 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     };
     let result = match matches.subcommand() {
         Some(("generate", matches)) => generate(matches),
+        Some(("dep", matches)) => match matches.subcommand() {
+            Some(("update", matches)) => dep_update(matches),
+            _ => Err("unknown command".to_owned()),
+        },
         _ => Err("unknown command".to_owned()),
     };
     match result {
@@ -188,7 +214,17 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
 }
 
 fn generate(matches: &ArgMatches) -> Result<(), String> {
-    let settings = settings(matches)?;
+    let mut settings = settings(matches)?;
+    if !settings.deps.is_empty() {
+        let lock = settings
+            .lock
+            .as_ref()
+            .ok_or("deps need a trevrpc.toml, beside which trevrpc.lock goes")?;
+        // After the include paths, so a schema's own copy of a file wins, as it does over the
+        // built-in protos.
+        let roots = deps::import_roots(&settings.deps, lock)?;
+        settings.includes.extend(roots);
+    }
     let locator = Locator::new(settings.generator_paths.clone());
     let invocations = settings.invocations(&locator)?;
     if invocations.is_empty() && settings.descriptor_set_out.is_none() {
@@ -255,9 +291,33 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-/// The settings of the run: those of the command line over those of `trevrpc.toml`.
-fn settings(matches: &ArgMatches) -> Result<Settings, String> {
-    let file = if matches.get_flag("no-config") {
+/// `trevrpc dep update`.
+fn dep_update(matches: &ArgMatches) -> Result<(), String> {
+    let file = config_file(matches).ok_or(
+        "no trevrpc.toml: dep update resolves the deps of one, in the current directory or a \
+         directory above it, or one --config names",
+    )?;
+    let settings = config::load(&file)?;
+    let lock = settings
+        .lock
+        .ok_or_else(|| format!("{}: no directory for trevrpc.lock", file.display()))?;
+    if settings.deps.is_empty() {
+        return Err(format!("{} has no deps", file.display()));
+    }
+    let count = deps::update(&settings.deps, &lock)?;
+    eprintln!("trevrpc: locked {count} modules in {}", lock.display());
+    Ok(())
+}
+
+/// The `trevrpc.toml` of the run: `--config`'s, or the project's, unless `--no-config`.
+fn config_file(matches: &ArgMatches) -> Option<PathBuf> {
+    let no_config = matches
+        .try_get_one::<bool>("no-config")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false);
+    if no_config {
         None
     } else if let Some(path) = matches.get_one::<PathBuf>("config") {
         Some(path.clone())
@@ -265,8 +325,12 @@ fn settings(matches: &ArgMatches) -> Result<Settings, String> {
         std::env::current_dir()
             .ok()
             .and_then(|current| config::find(&current))
-    };
-    let mut settings = match file {
+    }
+}
+
+/// The settings of the run: those of the command line over those of `trevrpc.toml`.
+fn settings(matches: &ArgMatches) -> Result<Settings, String> {
+    let mut settings = match config_file(matches) {
         Some(path) => config::load(&path)?,
         None => Settings::default(),
     };

@@ -50,6 +50,8 @@ mkRustPackage (final: {
   doCheck = false;
   # The tests run protoc, and the binary under its plugin names.
   nativeCheckInputs = [ protobuf ];
+  # The dependency tests serve a buf Schema Registry on a loopback socket.
+  __darwinAllowLocalNetworking = true;
 
   # The dependencies of the tests and of Clippy, which run in the checks.
   cargoArtifactsArgs = lib.optionalAttrs checked {

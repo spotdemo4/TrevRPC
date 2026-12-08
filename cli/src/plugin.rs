@@ -12,6 +12,7 @@ use prost::Message;
 use prost_types::compiler::{CodeGeneratorResponse, code_generator_response};
 
 use crate::compile::{EncodedFileSet, Schema};
+use crate::gotool;
 use crate::output::{GeneratedFile, relative_path};
 use crate::project;
 use crate::scope::{self, Scope};
@@ -86,18 +87,40 @@ pub struct Invocation {
     pub out: PathBuf,
 }
 
-/// Finds the executables of generators: those `--plugin-path` names, then those of the project,
-/// in `node_modules/.bin` and `.venv/bin`, as npx and uv run find them, then those on `PATH`.
+/// Finds the executables of generators: those `--plugin-path` names, then those the `go.mod` of
+/// the output's module pins as tools, then those of the project, in `node_modules/.bin` and
+/// `.venv/bin`, as npx and uv run find them, then those on `PATH`.
 pub struct Locator {
     overrides: BTreeMap<String, PathBuf>,
+    current: Option<PathBuf>,
     dirs: Vec<PathBuf>,
+}
+
+/// How to run a generator.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Executable {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// The directory to run it in, or the current one.
+    pub dir: Option<PathBuf>,
+}
+
+impl Executable {
+    fn at(program: PathBuf) -> Self {
+        Self {
+            program,
+            args: Vec::new(),
+            dir: None,
+        }
+    }
 }
 
 impl Locator {
     pub fn new(overrides: BTreeMap<String, PathBuf>) -> Self {
+        let current = std::env::current_dir().ok();
         let mut dirs = Vec::new();
-        if let Ok(current) = std::env::current_dir() {
-            for dir in project::dirs(&current) {
+        if let Some(current) = &current {
+            for dir in project::dirs(current) {
                 dirs.push(dir.join("node_modules").join(".bin"));
                 dirs.push(
                     dir.join(".venv")
@@ -108,7 +131,41 @@ impl Locator {
         if let Some(path) = std::env::var_os("PATH") {
             dirs.extend(std::env::split_paths(&path));
         }
-        Self { overrides, dirs }
+        Self {
+            overrides,
+            current,
+            dirs,
+        }
+    }
+
+    /// How to run `protoc-gen-<name>` for output into `out`. A tool that the `go.mod` of the
+    /// module holding `out`, or else of the current directory, pins runs with `go tool` in the
+    /// module's directory.
+    pub fn plugin(&self, name: &str, out: &Path) -> Result<Option<Executable>, String> {
+        let executable = format!("protoc-gen-{name}");
+        if let Some(path) = self.overrides.get(name) {
+            return Ok(Some(Executable::at(path.clone())));
+        }
+        let tool = gotool::find(&executable, out).or_else(|| {
+            self.current
+                .as_deref()
+                .and_then(|current| gotool::find(&executable, current))
+        });
+        if let Some(tool) = tool {
+            // go itself, which --plugin-path, whose names are those of generators, doesn't name.
+            let go = self.search("go").ok_or_else(|| {
+                format!(
+                    "{} pins {executable} as a tool, but go was not found",
+                    tool.module.join("go.mod").display()
+                )
+            })?;
+            return Ok(Some(Executable {
+                program: go,
+                args: vec![OsString::from("tool"), OsString::from(tool.package)],
+                dir: Some(tool.module),
+            }));
+        }
+        Ok(self.find(name, &executable).map(Executable::at))
     }
 
     /// Whether `--plugin-path` names `name`.
@@ -121,6 +178,11 @@ impl Locator {
         if let Some(path) = self.overrides.get(name) {
             return Some(path.clone());
         }
+        self.search(executable)
+    }
+
+    /// The executable named `executable` in the project's directories or on `PATH`.
+    fn search(&self, executable: &str) -> Option<PathBuf> {
         let candidates: &[&str] = if cfg!(windows) {
             &[".exe", ".cmd", ".bat"]
         } else {
@@ -199,17 +261,17 @@ pub fn run(
             (builtin.generate)(&request()).map_err(|error| format!("{name}: {error}"))?
         }
         Runner::External => {
-            let executable = format!("protoc-gen-{name}");
-            let Some(path) = locator.find(name, &executable) else {
+            let Some(executable) = locator.plugin(name, &invocation.out)? else {
                 let install = invocation
                     .install
                     .map(|install| format!("; {install}"))
                     .unwrap_or_default();
                 return Err(format!(
-                    "{executable} was not found{install}, or name it with --plugin-path {name}=PATH"
+                    "protoc-gen-{name} was not found{install}, or name it with --plugin-path \
+                     {name}=PATH"
                 ));
             };
-            run_process(&path, &[], Some(request())).map_err(|error| format!("{name}: {error}"))?
+            run_process(&executable, Some(request())).map_err(|error| format!("{name}: {error}"))?
         }
     };
 
@@ -261,15 +323,16 @@ fn response_files(
     Ok(generated)
 }
 
-/// Runs `program` with `args`, writing `input` to its stdin, and returns its stdout. Its stderr
-/// is the user's, where generators print their warnings.
-fn run_process(
-    program: &Path,
-    args: &[OsString],
-    input: Option<Vec<u8>>,
-) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(program)
-        .args(args)
+/// Runs `executable`, writing `input` to its stdin, and returns its stdout. Its stderr is the
+/// user's, where generators print their warnings.
+fn run_process(executable: &Executable, input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let program = &executable.program;
+    let mut command = Command::new(program);
+    command.args(&executable.args);
+    if let Some(dir) = &executable.dir {
+        command.current_dir(dir);
+    }
+    let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -334,7 +397,12 @@ fn run_protoc(
         args.push(OsString::from(format!("--{name}_opt={parameter}")));
     }
     args.extend(files.iter().map(OsString::from));
-    run_process(&protoc, &args, None).map_err(|error| format!("{name}: {error}"))?;
+    let protoc = Executable {
+        program: protoc,
+        args,
+        dir: None,
+    };
+    run_process(&protoc, None).map_err(|error| format!("{name}: {error}"))?;
 
     let mut generated = Vec::new();
     let mut pending = vec![out.clone()];

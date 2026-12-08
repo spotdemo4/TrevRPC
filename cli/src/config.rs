@@ -16,6 +16,9 @@
 //! [generators.trevrpc-go]
 //! opt = ["service_prefix=Api"]
 //! path = "bin/protoc-gen-trevrpc-go"
+//!
+//! # buf Schema Registry modules, which trevrpc.lock pins (see crate::deps)
+//! deps = ["buf.build/googleapis/googleapis"]
 //! ```
 //!
 //! Relative paths are relative to the file's directory.
@@ -27,6 +30,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::deps;
 use crate::languages::LANGUAGES;
 use crate::project;
 use crate::settings::{Language, Plugin, Settings, split_options};
@@ -35,12 +39,13 @@ use crate::settings::{Language, Plugin, Settings, split_options};
 pub const FILE_NAME: &str = "trevrpc.toml";
 
 /// The keys of the file besides the languages'.
-const KEYS: [&str; 5] = [
+const KEYS: [&str; 6] = [
     "inputs",
     "includes",
     "descriptor_set_out",
     "plugin",
     "generators",
+    "deps",
 ];
 
 /// `[<language>]`: `--<language>` and `--<language>-opt`.
@@ -94,7 +99,10 @@ fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
         .parse()
         .map_err(|error: toml::de::Error| error.to_string())?;
     let resolve = |path: PathBuf| dir.join(path);
-    let mut settings = Settings::default();
+    let mut settings = Settings {
+        lock: Some(dir.join(deps::LOCK_FILE)),
+        ..Settings::default()
+    };
     // The key that set each language, which [py] or [python] can be.
     let mut language_keys = BTreeMap::new();
     for (key, value) in table {
@@ -111,6 +119,7 @@ fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
                     .map(resolve)
                     .collect();
             }
+            "deps" => settings.deps = field(&key, value)?,
             "descriptor_set_out" => {
                 settings.descriptor_set_out = Some(resolve(field(&key, value)?));
             }
@@ -179,6 +188,7 @@ mod tests {
 inputs = ["proto"]
 includes = ["vendor", "/abs/include"]
 descriptor_set_out = "gen/schema.binpb"
+deps = ["buf.build/googleapis/googleapis"]
 
 [go]
 out = "gen/go"
@@ -236,6 +246,8 @@ path = "bin/protoc-gen-trevrpc-go"
                     "trevrpc-go".to_owned(),
                     path("/project/bin/protoc-gen-trevrpc-go")
                 )]),
+                deps: vec!["buf.build/googleapis/googleapis".to_owned()],
+                lock: Some(path("/project/trevrpc.lock")),
             }
         );
     }

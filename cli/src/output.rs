@@ -15,7 +15,7 @@ pub struct GeneratedFile {
 /// The relative path of a generated file named `name`, as protoc checks it: a file can't leave the
 /// output directory.
 pub fn relative_path(name: &str) -> Result<PathBuf, String> {
-    let invalid = || format!("invalid generated file name {name:?}");
+    let invalid = || format!("invalid file path {name:?}");
     if name.starts_with('/') || name.contains('\\') {
         return Err(invalid());
     }

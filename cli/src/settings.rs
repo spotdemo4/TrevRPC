@@ -25,6 +25,10 @@ pub struct Settings {
     pub generator_options: Vec<(String, String)>,
     /// The executables of generators, by generator name.
     pub generator_paths: BTreeMap<String, PathBuf>,
+    /// buf Schema Registry modules whose files the inputs import (see [`crate::deps`]).
+    pub deps: Vec<String>,
+    /// The lock file of `deps`, beside `trevrpc.toml`.
+    pub lock: Option<PathBuf>,
 }
 
 /// A language to generate.
@@ -100,7 +104,7 @@ impl Settings {
                 _ if locator.overrides(name) => Runner::External,
                 Some(builtin) => Runner::Builtin(*builtin),
                 None if plugin::is_protoc_generator(name)
-                    && locator.find(name, &format!("protoc-gen-{name}")).is_none() =>
+                    && locator.plugin(name, &extra.out)?.is_none() =>
                 {
                     Runner::Protoc
                 }

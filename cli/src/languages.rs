@@ -38,12 +38,14 @@ const fn builtin(builtin: plugin::Builtin, scope: Scope) -> Plugin {
 const GO: Plugin = external(
     "go",
     Scope::Own,
-    "install it with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`",
+    "install it with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`, or pin it \
+     in go.mod with `go get -tool google.golang.org/protobuf/cmd/protoc-gen-go`",
 );
 const TREVRPC_GO: Plugin = external(
     "trevrpc-go",
     Scope::Own,
-    "install it with `go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`",
+    "install it with `go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest`, \
+     or pin it in go.mod with `go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go`",
 );
 // Rust: the messages of every file whose messages the services use.
 const PROST: Plugin = builtin(plugin::PROST, Scope::Used);

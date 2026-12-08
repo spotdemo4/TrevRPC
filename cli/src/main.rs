@@ -2,10 +2,14 @@
 //! `trevrpc`, which compiles protobuf schemas and generates `TrevRPC` services and messages for
 //! every `TrevRPC` language, without protoc or buf.
 
+mod bsr;
 mod cli;
 mod compile;
 mod config;
+mod deps;
+mod digest;
 mod embedded;
+mod gotool;
 mod languages;
 mod output;
 mod plugin;
