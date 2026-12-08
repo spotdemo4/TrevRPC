@@ -314,6 +314,80 @@ file_names() ->
     {_, Module} = lists:keyfind(<<"thing_pb.erl">>, 1, Thing),
     ?assertMatch({match, _}, re:run(Module, <<"'example.files.lib.Item'">>)).
 
+%% The clauses of the introspection functions gpb writes from maps keyed by
+%% atoms, sorted, the clause for anything else kept last, and the rest of
+%% the module, a function with that clause alone included, as it was.
+sorted_clauses_test() ->
+    Source = <<
+        "-module(m_pb).\n"
+        "get_proto_by_msg_name_as_fqbin(<<\"b\">>) -> \"m\";\n"
+        "get_proto_by_msg_name_as_fqbin(<<\"c\">>) ->\n"
+        "    \"m\";\n"
+        "get_proto_by_msg_name_as_fqbin(<<\"a\">>) -> \"m\";\n"
+        "get_proto_by_msg_name_as_fqbin(E) -> error({gpb_error, {badmsg, E}}).\n"
+        "\n"
+        "-spec get_proto_by_enum_name_as_fqbin(_) -> no_return().\n"
+        "get_proto_by_enum_name_as_fqbin(E) -> error({gpb_error, {badenum, E}}).  \n"
+        "other(<<\"b\">>) -> 1;\n"
+        "other(<<\"a\">>) -> 2.\n"
+    >>,
+    ?assertEqual(
+        {ok, <<
+            "-module(m_pb).\n"
+            "get_proto_by_msg_name_as_fqbin(<<\"a\">>) -> \"m\";\n"
+            "get_proto_by_msg_name_as_fqbin(<<\"b\">>) -> \"m\";\n"
+            "get_proto_by_msg_name_as_fqbin(<<\"c\">>) ->\n"
+            "    \"m\";\n"
+            "get_proto_by_msg_name_as_fqbin(E) -> error({gpb_error, {badmsg, E}}).\n"
+            "\n"
+            "-spec get_proto_by_enum_name_as_fqbin(_) -> no_return().\n"
+            "get_proto_by_enum_name_as_fqbin(E) -> error({gpb_error, {badenum, E}}).  \n"
+            "other(<<\"b\">>) -> 1;\n"
+            "other(<<\"a\">>) -> 2.\n"
+        >>},
+        trevrpc_gen_messages:sorted_clauses(Source)
+    ),
+    %% gpb's output as the sorting doesn't expect it is an error: a function
+    %% that doesn't end, or one whose last clause isn't for anything else.
+    Error = {error, <<"cannot sort the clauses of gpb's get_proto_by_msg_name_as_fqbin/1">>},
+    ?assertEqual(
+        Error,
+        trevrpc_gen_messages:sorted_clauses(
+            <<"get_proto_by_msg_name_as_fqbin(<<\"b\">>) -> \"m\";\n">>
+        )
+    ),
+    ?assertEqual(
+        Error,
+        trevrpc_gen_messages:sorted_clauses(
+            <<
+                "get_proto_by_msg_name_as_fqbin(<<\"b\">>) -> \"m\";\n"
+                "get_proto_by_msg_name_as_fqbin(<<\"a\">>) -> \"m\".\n"
+            >>
+        )
+    ).
+
+%% Only the modules of records Gleam names are sorted: not their headers,
+%% nor modules of other formats.
+in_order_test() ->
+    Unsorted = <<
+        "get_proto_by_msg_name_as_fqbin(<<\"b\">>) -> \"m\";\n"
+        "get_proto_by_msg_name_as_fqbin(<<\"a\">>) -> \"m\";\n"
+        "get_proto_by_msg_name_as_fqbin(E) -> error({gpb_error, {badmsg, E}}).\n"
+    >>,
+    Sorted = <<
+        "get_proto_by_msg_name_as_fqbin(<<\"a\">>) -> \"m\";\n"
+        "get_proto_by_msg_name_as_fqbin(<<\"b\">>) -> \"m\";\n"
+        "get_proto_by_msg_name_as_fqbin(E) -> error({gpb_error, {badmsg, E}}).\n"
+    >>,
+    ?assertEqual(
+        {ok, Sorted}, trevrpc_gen_messages:in_order({records, #{}}, <<"m_pb.erl">>, Unsorted)
+    ),
+    ?assertEqual(
+        {ok, Unsorted}, trevrpc_gen_messages:in_order({records, #{}}, <<"m_pb.hrl">>, Unsorted)
+    ),
+    ?assertEqual({ok, Unsorted}, trevrpc_gen_messages:in_order(maps, <<"m_pb.erl">>, Unsorted)),
+    ?assertEqual({ok, Unsorted}, trevrpc_gen_messages:in_order(records, <<"m_pb.erl">>, Unsorted)).
+
 %% gpb's keys, checked against the paths they key: a key that isn't the end
 %% of its file's path, or a key too few, is an error.
 keyed_test() ->

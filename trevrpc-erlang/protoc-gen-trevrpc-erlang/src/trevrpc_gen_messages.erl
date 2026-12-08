@@ -23,7 +23,7 @@ of its types, so that a Gleam value is gpb's record.
 -export_type([defs/0, format/0]).
 
 -ifdef(TEST).
--export([keyed/2]).
+-export([keyed/2, in_order/3, sorted_clauses/1]).
 -endif.
 
 -doc """
@@ -163,10 +163,10 @@ generate(File, Module, #{definitions := Defs, keys := Keys}, Format) ->
     Files = written(Ref, []),
     case Result of
         {ok, _Warnings} ->
-            {ok, [
-                {unicode:characters_to_binary(Name), in_order(Format, Name, Data)}
+            ordered(Format, [
+                {unicode:characters_to_binary(Name), Data}
              || {Name, Data} <- lists:sort(Files)
-            ]};
+            ]);
         {error, Reason, _Warnings} ->
             {error, iolist_to_binary(gpb_compile:format_error(Reason))}
     end.
@@ -194,65 +194,91 @@ generate_files(Files, Module, Defs, Format) ->
         Files
     ).
 
-%% gpb's module with the clauses of its functions in the same order from one
-%% run to the next. gpb writes the clauses of a few introspection functions
-%% from maps keyed by atoms, which Erlang/OTP orders by when each atom was
-%% made. The records of `{records, Names}` take names such as `choice`,
-%% short atoms the VM may or may not have made by then, so those clauses
-%% would come out in an order that varies; they are sorted, their last
-%% clause, for anything else, kept last.
+%% gpb's files, each module with the clauses of its functions in the same
+%% order from one run to the next (see in_order/3).
+ordered(Format, Files) ->
+    Results = [{Name, in_order(Format, Name, Data)} || {Name, Data} <- Files],
+    case [Message || {_, {error, Message}} <- Results] of
+        [] -> {ok, [{Name, Data} || {Name, {ok, Data}} <- Results]};
+        [Message | _] -> {error, Message}
+    end.
+
+%% gpb's file `Name`, a module with the clauses of its functions in the same
+%% order from one run to the next. gpb writes the clauses of a few
+%% introspection functions from maps keyed by atoms, which Erlang/OTP orders
+%% by when each atom was made. The records of `{records, Names}` take names
+%% such as `choice`, short atoms the VM may or may not have made by then, so
+%% those clauses would come out in an order that varies; they are sorted
+%% (see sorted_clauses/1). Other files, and modules of other formats, whose
+%% atoms are gpb's full names, are as gpb wrote them.
 in_order({records, _}, Name, Data) ->
     case filename:extension(Name) of
-        ".erl" -> sorted_clauses(iolist_to_binary(Data));
-        _ -> Data
+        <<".erl">> -> sorted_clauses(iolist_to_binary(Data));
+        _ -> {ok, Data}
     end;
 in_order(_Format, _Name, Data) ->
-    Data.
+    {ok, Data}.
 
 -define(MAP_ORDERED, [
-    <<"get_proto_by_msg_name_as_fqbin(">>,
-    <<"get_proto_by_service_name_as_fqbin(">>,
-    <<"get_proto_by_enum_name_as_fqbin(">>,
-    <<"get_protos_by_pkg_name_as_fqbin(">>
+    <<"get_proto_by_msg_name_as_fqbin">>,
+    <<"get_proto_by_service_name_as_fqbin">>,
+    <<"get_proto_by_enum_name_as_fqbin">>,
+    <<"get_protos_by_pkg_name_as_fqbin">>
 ]).
 
+%% `Source`, gpb's module, with the clauses of the functions gpb writes from
+%% maps sorted, their last clause kept last. gpb starts each clause of these
+%% functions at the start of a line with the function's name, and ends the
+%% last, for anything else (`Function(E)`), with a full stop. A module that
+%% doesn't is an error, so that the order can't vary unnoticed.
 sorted_clauses(Source) ->
-    Lines = binary:split(Source, <<"\n">>, [global]),
-    iolist_to_binary(lists:join(<<"\n">>, sorted_clauses(Lines, []))).
+    case sorted_clauses(binary:split(Source, <<"\n">>, [global]), []) of
+        {ok, Lines} -> {ok, iolist_to_binary(lists:join(<<"\n">>, Lines))};
+        {error, Function} -> {error, <<"cannot sort the clauses of gpb's ", Function/binary, "/1">>}
+    end.
 
-%% Each function's clauses start at the start of a line with its name, and
-%% the last ends with a full stop, after which the function ends.
 sorted_clauses([], Acc) ->
-    lists:reverse(Acc);
+    {ok, lists:reverse(Acc)};
 sorted_clauses([Line | Rest] = Lines, Acc) ->
-    case
-        [
-            Head
-         || Head <- ?MAP_ORDERED, binary:longest_common_prefix([Line, Head]) =:= byte_size(Head)
-        ]
-    of
-        [Head] ->
-            {Function, After} = function_lines(Lines, []),
-            Clauses = clauses(Function, Head, []),
-            {Others, [Last]} = lists:split(length(Clauses) - 1, Clauses),
-            sorted_clauses(After, lists:reverse(lists:append(lists:sort(Others) ++ [Last]), Acc));
+    case [F || F <- ?MAP_ORDERED, starts(Line, <<F/binary, "(">>)] of
+        [Function] ->
+            maybe
+                {ok, Body, After} ?= function_lines(Lines, []),
+                Clauses = clauses(Body, <<Function/binary, "(">>, []),
+                {Others, [[First | _] = Last]} = lists:split(length(Clauses) - 1, Clauses),
+                true ?= starts(First, <<Function/binary, "(E)">>),
+                Sorted = lists:append(lists:sort(Others) ++ [Last]),
+                sorted_clauses(After, lists:reverse(Sorted, Acc))
+            else
+                _ -> {error, Function}
+            end;
         [] ->
             sorted_clauses(Rest, [Line | Acc])
     end.
 
+starts(Line, Prefix) ->
+    binary:longest_common_prefix([Line, Prefix]) =:= byte_size(Prefix).
+
+%% The lines of a function, up to the one that ends it with a full stop,
+%% and the lines after it.
 function_lines([Line | Rest], Acc) ->
-    case binary:last(<<" ", Line/binary>>) of
-        $. -> {lists:reverse([Line | Acc]), Rest};
-        _ -> function_lines(Rest, [Line | Acc])
+    case string:trim(Line, trailing) of
+        <<_/binary>> = Trimmed when byte_size(Trimmed) > 0 ->
+            case binary:last(Trimmed) of
+                $. -> {ok, lists:reverse([Line | Acc]), Rest};
+                _ -> function_lines(Rest, [Line | Acc])
+            end;
+        _ ->
+            function_lines(Rest, [Line | Acc])
     end;
-function_lines([], Acc) ->
-    {lists:reverse(Acc), []}.
+function_lines([], _Acc) ->
+    {error, unterminated}.
 
 %% The function's lines, a list of lines per clause.
 clauses([], _Head, Acc) ->
     lists:reverse([lists:reverse(Clause) || Clause <- Acc]);
 clauses([Line | Rest], Head, Acc) ->
-    case binary:longest_common_prefix([Line, Head]) =:= byte_size(Head) of
+    case starts(Line, Head) of
         true -> clauses(Rest, Head, [[Line] | Acc]);
         false -> clauses(Rest, Head, [[Line | hd(Acc)] | tl(Acc)])
     end.

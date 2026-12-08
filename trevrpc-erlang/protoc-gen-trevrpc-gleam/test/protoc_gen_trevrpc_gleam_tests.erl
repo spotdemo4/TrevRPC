@@ -71,7 +71,9 @@ gleam_file_names() ->
 %% gpb writes a few introspection functions from maps keyed by the records'
 %% atoms, whose order varies with when the VM made them: their clauses come
 %% out sorted, the clause for anything else last, so that the module is the
-%% same from one run to the next.
+%% same from one run to the next. Here on a module the plugin writes, whose
+%% clauses this VM may have put in order already; sorted_clauses_test in
+%% protoc-gen-trevrpc-erlang's tests checks the sorting itself.
 gleam_sorted_introspection_test_() ->
     trevrpc_gen_test:generating(fun gleam_sorted_introspection/0).
 
