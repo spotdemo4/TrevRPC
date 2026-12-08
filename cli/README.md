@@ -50,7 +50,9 @@ deps = ["buf.build/googleapis/googleapis", "buf.build/bufbuild/protovalidate:v1.
 
 Every module's files are checked against the locked digest when they are downloaded and whenever they are read from the cache, so a changed module is refused, and a changed cache entry is downloaded again. The lock also records the digests of the commits each module was pushed with, which its digest covers, so the check needs no registry.
 
-`BUF_TOKEN` authenticates the requests, as it does buf's: `token@registry` entries separated by commas, or a token alone, which is `buf.build`'s. A token goes only to the registry it names, as a change to `trevrpc.toml` can name any registry. Modules that depend on modules of another registry aren't supported, and `buf.lock` isn't read: run `trevrpc dep update` once when moving from buf.
+`BUF_TOKEN` authenticates the requests, as it does buf's: `token@registry` entries separated by commas, or a token alone, which is `buf.build`'s. A token goes only to the registry it names, as a change to `trevrpc.toml` can name any registry. A module that federation puts on another registry is named, locked and downloaded there.
+
+When moving from buf, copy `deps` from `buf.yaml` and run `trevrpc dep update --buf-lock`: it keeps the commits that `buf.lock` beside `trevrpc.toml` pins (or the one `--buf-lock FILE` names), those of the modules the deps depend on included, rather than resolving them to their latest, and checks `buf.lock`'s b5 digests against the registry's. A reference in `deps` wins over a pin, and every pin must hold: one the resolved modules differ from, or that names a module the deps don't reach, is an error. A module that federation brings in from another registry can't be pinned.
 
 ## Install
 
@@ -120,7 +122,9 @@ protox compiles files as protoc does: the tests compare the descriptors of the i
 - Imported files lack their source-retention options, such as `descriptor.proto`'s extension declarations, which protoc strips from `--descriptor_set_out` but keeps in what it gives generators. Code generators ignore them, but code that embeds descriptors, such as the Rust services' validator, embeds them without.
 - An option set twice, such as two `(buf.validate.message).cel` rules, is encoded once with both values, as protoc encodes `proto_file`. protoc's `source_file_descriptors` keep the two, which Python's serialized descriptors show.
 - protoc-gen-go's header says `protoc (unknown)`, as it does with buf.
-- Editions are not supported, nor are insertion points.
+- Editions are not supported.
+
+A generator can insert into a file that one before it generated in the same directory, at an `@@protoc_insertion_point(NAME)`, as protoc lets it: the languages' generators run first, in the order of the table above, then each `--plugin` in order.
 
 The well-known types are protoc's: protox can't parse current protobuf releases' `descriptor.proto`, so the binary carries the descriptors protoc compiles from them (`proto/wkt.binpb`, which `wkt.nix` builds with the flake's protoc and `nix run .#sync-wkt` updates), comments included.
 

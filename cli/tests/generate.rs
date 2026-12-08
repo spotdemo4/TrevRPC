@@ -820,9 +820,15 @@ fn generators_pinned_in_go_mod_run_with_go_tool() {
     assert!(requests.join("protoc-gen-trevrpc-go").exists());
 }
 
-/// A buf Schema Registry of two modules, `buf.build/acme/base` and `buf.build/acme/api`, which
-/// depends on it, answering the Connect calls `trevrpc dep update` and `generate` make, one per
-/// connection. With `corrupt` set, it sends `base` with changed files.
+/// A buf Schema Registry answering the Connect calls `trevrpc dep update` and `generate` make, one
+/// per connection, at `<url>/<registry>/<service>/<method>`, as `TREVRPC_BSR_URL`'s `{registry}`
+/// lays them out.
+///
+/// buf.build has `acme/base`, at `commit-base` and the older `commit-base-old`, and `acme/api`,
+/// which was pushed with `commit-base`. other.example has `acme/thing`, which was pushed with
+/// buf.build's `commit-base-old`, which its graphs bring in by federation. With `corrupt` set, it
+/// sends `commit-base` with changed files; with `federated` set, buf.build's graphs put
+/// `commit-base` on other.example.
 mod registry {
     use std::fmt::Write as _;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -837,6 +843,7 @@ mod registry {
 
     pub const BASE: &str = "acme/base/v1/base.proto";
     pub const API: &str = "acme/api/v1/api.proto";
+    pub const THING: &str = "acme/thing/v1/thing.proto";
 
     fn shake256(data: &[u8]) -> String {
         let mut hasher = Shake256::default();
@@ -880,6 +887,13 @@ mod registry {
         ]
     }
 
+    pub fn base_old_files() -> Vec<(&'static str, &'static str)> {
+        vec![(
+            BASE,
+            "syntax = \"proto3\";\npackage acme.base.v1;\nmessage Thing { string id = 1; string old = 2; }\n",
+        )]
+    }
+
     pub fn api_files() -> Vec<(&'static str, &'static str)> {
         vec![(
             API,
@@ -887,12 +901,27 @@ mod registry {
         )]
     }
 
+    pub fn thing_files() -> Vec<(&'static str, &'static str)> {
+        vec![(
+            THING,
+            "syntax = \"proto3\";\npackage acme.thing.v1;\nimport \"acme/base/v1/base.proto\";\nmessage Box { acme.base.v1.Thing thing = 1; }\n",
+        )]
+    }
+
     pub fn base_digest() -> String {
         b5(&base_files(), &[])
     }
 
+    pub fn base_old_digest() -> String {
+        b5(&base_old_files(), &[])
+    }
+
     pub fn api_digest() -> String {
         b5(&api_files(), &[&base_digest()])
+    }
+
+    pub fn thing_digest() -> String {
+        b5(&thing_files(), &[&base_old_digest()])
     }
 
     fn commit(id: &str, module: &str, digest: &str) -> Value {
@@ -906,65 +935,121 @@ mod registry {
         })
     }
 
-    fn respond(path: &str, request: &Value, corrupt: bool) -> Value {
-        let api = commit("commit-api", "module-api", &api_digest());
-        let base = commit("commit-base", "module-base", &base_digest());
+    fn files(files: &[(&str, &str)]) -> Value {
+        let files: Vec<Value> = files
+            .iter()
+            .map(|(path, content)| {
+                json!({"path": path, "content": base64::engine::general_purpose::STANDARD.encode(content)})
+            })
+            .collect();
+        json!({"contents": [{"files": files}]})
+    }
+
+    /// The commits of a graph of `refs`, and the registries federation puts some of them on.
+    fn graph(refs: &[Value]) -> (Vec<Value>, Vec<Value>) {
+        let api = || commit("commit-api", "module-api", &api_digest());
+        let base = || commit("commit-base", "module-base", &base_digest());
+        let base_old = || commit("commit-base-old", "module-base", &base_old_digest());
+        let thing = || commit("commit-thing", "module-thing", &thing_digest());
+        let federated_base_old = || json!({"commitId": "commit-base-old", "registry": "buf.build"});
+        if let [only] = refs
+            && let Some(id) = only.get("id").and_then(Value::as_str)
+        {
+            return match id {
+                "commit-api" => (vec![api(), base()], vec![]),
+                "commit-base-old" => (vec![base_old()], vec![]),
+                "commit-thing" => (vec![thing(), base_old()], vec![federated_base_old()]),
+                _ => (vec![base()], vec![]),
+            };
+        }
+        let named = |module: &str| {
+            refs.iter()
+                .find(|reference| reference.pointer("/name/module") == Some(&json!(module)))
+        };
+        let old_base = named("base")
+            .and_then(|reference| reference.pointer("/name/ref"))
+            .is_some_and(|reference| reference == "commit-base-old");
+        let mut commits = Vec::new();
+        let mut federated = Vec::new();
+        if named("api").is_some() {
+            commits.push(api());
+        }
+        if named("thing").is_some() {
+            commits.push(thing());
+            commits.push(base_old());
+            federated.push(federated_base_old());
+        } else if old_base {
+            commits.push(base_old());
+        } else if named("api").is_some() || named("base").is_some() {
+            commits.push(base());
+        }
+        (commits, federated)
+    }
+
+    fn respond(method: &str, request: &Value, corrupt: bool) -> Value {
         let id = request
-            .pointer("/resourceRefs/0/id")
-            .or_else(|| request.pointer("/values/0/resourceRef/id"))
+            .pointer("/values/0/resourceRef/id")
             .and_then(Value::as_str);
-        match path {
-            "/buf.registry.module.v1.GraphService/GetGraph" => match id {
-                Some("commit-base") => json!({"graph": {"commits": [base]}}),
-                _ => json!({"graph": {"commits": [api, base]}}),
-            },
-            "/buf.registry.module.v1.ModuleService/GetModules" => json!({"modules": [
+        match method {
+            "GetGraph" => {
+                let refs = request["resourceRefs"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let (commits, federated) = graph(&refs);
+                json!({"graph": {"commits": commits, "registryCommitIds": federated}})
+            }
+            "GetModules" => json!({"modules": [
                 {"id": "module-api", "name": "api", "ownerId": "owner-acme"},
                 {"id": "module-base", "name": "base", "ownerId": "owner-acme"},
+                {"id": "module-thing", "name": "thing", "ownerId": "owner-acme"},
             ]}),
-            "/buf.registry.owner.v1.OwnerService/GetOwners" => {
+            "GetOwners" => {
                 json!({"owners": [{"organization": {"id": "owner-acme", "name": "acme"}}]})
             }
-            "/buf.registry.module.v1.DownloadService/Download" => {
-                let files = if id == Some("commit-api") {
-                    api_files()
-                } else if corrupt {
-                    vec![
-                        (BASE, "syntax = \"proto3\";\npackage changed;\n"),
-                        ("LICENSE", "MIT\n"),
-                    ]
-                } else {
-                    base_files()
-                };
-                let files: Vec<Value> = files
-                    .iter()
-                    .map(|(path, content)| {
-                        json!({"path": path, "content": base64::engine::general_purpose::STANDARD.encode(content)})
-                    })
-                    .collect();
-                json!({"contents": [{"files": files}]})
-            }
+            "Download" => match id {
+                Some("commit-api") => files(&api_files()),
+                Some("commit-base-old") => files(&base_old_files()),
+                Some("commit-thing") => files(&thing_files()),
+                _ if corrupt => files(&[
+                    (BASE, "syntax = \"proto3\";\npackage changed;\n"),
+                    ("LICENSE", "MIT\n"),
+                ]),
+                _ => files(&base_files()),
+            },
             _ => json!({}),
         }
     }
 
     /// A running registry.
     pub struct Registry {
+        /// The `TREVRPC_BSR_URL` of the registry.
         pub url: String,
-        /// Whether it sends `base` with changed files.
+        /// Whether it sends `commit-base` with changed files.
         pub corrupt: Arc<AtomicBool>,
         /// The `Authorization` headers of the requests it got.
         pub authorizations: Arc<Mutex<Vec<String>>>,
+        /// Whether buf.build's graphs put `commit-base` on other.example, as federation has it.
+        pub federated: Arc<AtomicBool>,
+        /// The calls it got: their registry, method, and request.
+        pub calls: Arc<Mutex<Vec<(String, String, Value)>>>,
     }
 
     /// Starts the registry.
     pub fn start() -> Registry {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let corrupt = Arc::new(AtomicBool::new(false));
-        let authorizations = Arc::new(Mutex::new(Vec::new()));
-        let switch = Arc::clone(&corrupt);
-        let seen = Arc::clone(&authorizations);
+        let url = format!("http://{}/{{registry}}", listener.local_addr().unwrap());
+        let registry = Registry {
+            url,
+            corrupt: Arc::new(AtomicBool::new(false)),
+            authorizations: Arc::new(Mutex::new(Vec::new())),
+            federated: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let corrupt = Arc::clone(&registry.corrupt);
+        let authorizations = Arc::clone(&registry.authorizations);
+        let federated = Arc::clone(&registry.federated);
+        let calls = Arc::clone(&registry.calls);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -987,14 +1072,29 @@ mod registry {
                         if name.eq_ignore_ascii_case("content-length") {
                             length = value.trim().parse().unwrap();
                         } else if name.eq_ignore_ascii_case("authorization") {
-                            seen.lock().unwrap().push(value.trim().to_owned());
+                            authorizations.lock().unwrap().push(value.trim().to_owned());
                         }
                     }
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let response = respond(&path, &request, switch.load(Ordering::SeqCst)).to_string();
+                // /<registry>/<service>/<method>
+                let parts: Vec<&str> = path.split('/').collect();
+                let (registry, method) = (parts[1].to_owned(), parts[3].to_owned());
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((registry.clone(), method.clone(), request.clone()));
+                let mut response = respond(&method, &request, corrupt.load(Ordering::SeqCst));
+                if federated.load(Ordering::SeqCst)
+                    && registry == "buf.build"
+                    && method == "GetGraph"
+                {
+                    response["graph"]["registryCommitIds"] =
+                        json!([{"commitId": "commit-base", "registry": "other.example"}]);
+                }
+                let response = response.to_string();
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -1002,11 +1102,7 @@ mod registry {
                 );
             }
         });
-        Registry {
-            url,
-            corrupt,
-            authorizations,
-        }
+        registry
     }
 }
 
@@ -1155,4 +1251,361 @@ fn go_tool_ignores_a_plugin_path_for_the_go_generator() {
             .trim()
             .ends_with(" tool example.com/repo/cmd/protoc-gen-trevrpc-go")
     );
+}
+
+/// A generator can insert into the file of one before it in the same directory, at an insertion
+/// point, as protoc lets it.
+#[cfg(unix)]
+#[test]
+fn generators_insert_at_the_insertion_points_of_those_before_them() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use prost_types::compiler::{CodeGeneratorResponse, code_generator_response::File};
+
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let file = |name: &str, point: Option<&str>, content: &str| File {
+        name: Some(name.to_owned()),
+        insertion_point: point.map(str::to_owned),
+        content: Some(content.to_owned()),
+        ..File::default()
+    };
+    // Each stub answers with its response, whatever it is asked.
+    for (plugin, files) in [
+        (
+            "base",
+            vec![file(
+                "things.py",
+                None,
+                "class Things:\n    # @@protoc_insertion_point(class_scope:Things)\n    pass\n",
+            )],
+        ),
+        (
+            "inject",
+            vec![file(
+                "things.py",
+                Some("class_scope:Things"),
+                "extra = True",
+            )],
+        ),
+    ] {
+        let response = bin.join(format!("{plugin}.response"));
+        fs::write(
+            &response,
+            CodeGeneratorResponse {
+                supported_features: Some(1),
+                file: files,
+                ..CodeGeneratorResponse::default()
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let stub = bin.join(format!("protoc-gen-{plugin}"));
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\ncat > /dev/null\ncat '{}'\n", response.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = temp.path().join("gen");
+    let plugin_path = |plugin: &str| {
+        format!(
+            "{plugin}={}",
+            bin.join(format!("protoc-gen-{plugin}")).display()
+        )
+    };
+    run(trevrpc()
+        .current_dir(temp.path())
+        .args(["generate", "--no-config"])
+        .arg("--plugin")
+        .arg(format!("base={}", out.display()))
+        .arg("--plugin")
+        .arg(format!("inject={}", out.display()))
+        .arg("--plugin-path")
+        .arg(plugin_path("base"))
+        .arg("--plugin-path")
+        .arg(plugin_path("inject"))
+        .arg(interop_protos()));
+    assert_eq!(
+        fs::read_to_string(out.join("things.py")).unwrap(),
+        "class Things:\n    extra = True\n    # @@protoc_insertion_point(class_scope:Things)\n    pass\n"
+    );
+}
+
+/// A module that federation puts on another registry is named, locked and downloaded there.
+#[test]
+fn modules_of_other_registries_are_locked_under_their_registry() {
+    use std::sync::atomic::Ordering;
+
+    let registry = registry::start();
+    registry.federated.store(true, Ordering::SeqCst);
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(project.join("proto")).unwrap();
+    fs::write(
+        project.join("trevrpc.toml"),
+        "inputs = [\"proto\"]\ndeps = [\"buf.build/acme/api\"]\n\n[rust]\nout = \"gen\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("proto/app.proto"),
+        "syntax = \"proto3\";\npackage app;\nimport \"acme/api/v1/api.proto\";\nmessage Wrapper { acme.api.v1.GetThing thing = 1; }\n",
+    )
+    .unwrap();
+    let trevrpc_in = || {
+        let mut command = trevrpc();
+        command
+            .current_dir(&project)
+            .env("TREVRPC_BSR_URL", &registry.url)
+            .env("TREVRPC_CACHE_DIR", temp.path().join("cache"))
+            .env_remove("BUF_TOKEN");
+        command
+    };
+    run(trevrpc_in().args(["dep", "update"]));
+    let lock = fs::read_to_string(project.join("trevrpc.lock")).unwrap();
+    assert!(
+        lock.contains("name = \"other.example/acme/base\"\ncommit = \"commit-base\""),
+        "{lock}"
+    );
+    assert!(lock.contains("name = \"buf.build/acme/api\""), "{lock}");
+    run(trevrpc_in().arg("generate"));
+    assert!(project.join("gen/acme.base.v1.rs").is_file());
+
+    // base's name, its own graph and its files come from other.example.
+    let calls = registry.calls.lock().unwrap().clone();
+    let called = |registry: &str, method: &str, id: Option<&str>| {
+        calls.iter().any(|(called, called_method, request)| {
+            called == registry
+                && called_method == method
+                && id.is_none_or(|id| request.to_string().contains(id))
+        })
+    };
+    assert!(called("other.example", "GetModules", Some("module-base")));
+    assert!(called("other.example", "GetGraph", Some("commit-base")));
+    assert!(called("other.example", "Download", Some("commit-base")));
+    assert!(!called("buf.build", "Download", Some("commit-base\"")));
+}
+
+/// A project depending on `deps`, with `trevrpc dep update` against `registry`.
+struct DepProject {
+    temp: tempfile::TempDir,
+    url: String,
+}
+
+impl DepProject {
+    fn new(registry: &registry::Registry, deps: &[&str]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("project")).unwrap();
+        let project = Self {
+            temp,
+            url: registry.url.clone(),
+        };
+        project.write("trevrpc.toml", &format!("deps = {deps:?}\n"));
+        project
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.temp.path().join("project")
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.dir().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn lock(&self) -> String {
+        fs::read_to_string(self.dir().join("trevrpc.lock")).unwrap()
+    }
+
+    /// `trevrpc dep update` with `args`, and its stderr if it failed.
+    fn update(&self, args: &[&str]) -> Result<(), String> {
+        let output = trevrpc()
+            .current_dir(self.dir())
+            .env("TREVRPC_BSR_URL", &self.url)
+            .env("TREVRPC_CACHE_DIR", self.temp.path().join("cache"))
+            .env_remove("BUF_TOKEN")
+            .args(["dep", "update"])
+            .args(args)
+            .output()
+            .unwrap();
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8(output.stderr).unwrap())
+        }
+    }
+}
+
+/// A buf.lock of version 2 pinning `pins`, each `(name, commit, digest)`.
+fn buf_lock_v2(pins: &[(&str, &str, String)]) -> String {
+    use std::fmt::Write as _;
+
+    let mut lock = "# Generated by buf. DO NOT EDIT.\nversion: v2\ndeps:\n".to_owned();
+    for (name, commit, digest) in pins {
+        let _ = write!(
+            lock,
+            "  - name: {name}\n    commit: {commit}\n    digest: {digest}\n"
+        );
+    }
+    lock
+}
+
+/// `trevrpc dep update --buf-lock` keeps the commits buf.lock pins, those of the modules the deps
+/// depend on included, rather than the latest ones.
+#[test]
+fn dep_update_keeps_the_commits_of_buf_lock() {
+    let registry = registry::start();
+    let project = DepProject::new(&registry, &["buf.build/acme/api"]);
+    let pinned = buf_lock_v2(&[
+        ("buf.build/acme/api", "commit-api", registry::api_digest()),
+        (
+            "buf.build/acme/base",
+            "commit-base-old",
+            registry::base_old_digest(),
+        ),
+    ]);
+
+    // Without buf.lock, base resolves to its latest commit.
+    project.update(&[]).unwrap();
+    assert!(project.lock().contains("commit = \"commit-base\""));
+
+    // With it, to the older one buf.lock pins, which base, a dependency of api, takes from a
+    // second graph.
+    project.write("buf.lock", &pinned);
+    project.update(&["--buf-lock"]).unwrap();
+    let lock = project.lock();
+    assert!(
+        lock.contains(&format!(
+            "name = \"buf.build/acme/base\"\ncommit = \"commit-base-old\"\ndigest = \"{}\"",
+            registry::base_old_digest()
+        )),
+        "{lock}"
+    );
+    assert!(lock.contains("commit = \"commit-api\""));
+    let pinned_graph = registry
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, method, request)| {
+            method == "GetGraph" && request.to_string().contains("\"ref\":\"commit-base-old\"")
+        });
+    assert!(pinned_graph);
+
+    // Another buf.lock that --buf-lock names, here of version 1, whose digests aren't checked.
+    project.write(
+        "migrating/buf.lock",
+        "version: v1\ndeps:\n  - remote: buf.build\n    owner: acme\n    repository: base\n    commit: commit-base-old\n    digest: shake256:00\n",
+    );
+    fs::remove_file(project.dir().join("trevrpc.lock")).unwrap();
+    project
+        .update(&["--buf-lock", "migrating/buf.lock"])
+        .unwrap();
+    assert!(project.lock().contains("commit = \"commit-base-old\""));
+}
+
+#[test]
+fn a_buf_lock_that_disagrees_with_the_registry_or_the_deps_is_refused() {
+    let registry = registry::start();
+    let project = DepProject::new(&registry, &["buf.build/acme/api"]);
+    let refused = |lock: String, deps: &[&str], expected: &str| {
+        project.write("trevrpc.toml", &format!("deps = {deps:?}\n"));
+        project.write("buf.lock", &lock);
+        let error = project.update(&["--buf-lock"]).unwrap_err();
+        assert!(error.contains(expected), "{expected} in {error}");
+    };
+    let api = || ("buf.build/acme/api", "commit-api", registry::api_digest());
+
+    // A digest that differs from the registry's.
+    refused(
+        buf_lock_v2(&[(
+            "buf.build/acme/api",
+            "commit-api",
+            format!("b5:{}", "00".repeat(64)),
+        )]),
+        &["buf.build/acme/api"],
+        "buf.lock's digest of buf.build/acme/api does not match",
+    );
+    // A pin the graph doesn't keep.
+    refused(
+        buf_lock_v2(&[
+            api(),
+            (
+                "buf.build/acme/base",
+                "commit-older",
+                registry::base_digest(),
+            ),
+        ]),
+        &["buf.build/acme/api"],
+        "buf.lock pins buf.build/acme/base at commit-older, but the deps resolve it to commit-base",
+    );
+    // A reference in deps wins over a pin, which it disagrees with.
+    refused(
+        buf_lock_v2(&[(
+            "buf.build/acme/base",
+            "commit-base-old",
+            registry::base_old_digest(),
+        )]),
+        &["buf.build/acme/base:commit-base"],
+        "buf.lock pins buf.build/acme/base at commit-base-old, but the deps resolve it to commit-base",
+    );
+    // A pin of a module the deps don't reach.
+    refused(
+        buf_lock_v2(&[
+            api(),
+            (
+                "buf.build/acme/gone",
+                "commit-gone",
+                registry::base_digest(),
+            ),
+        ]),
+        &["buf.build/acme/api"],
+        "buf.lock pins buf.build/acme/gone, which the deps don't reach",
+    );
+    // A buf.lock that pins nothing, such as one whose deps aren't indented.
+    refused(
+        "version: v2\ndeps:\n".to_owned(),
+        &["buf.build/acme/api"],
+        "pins no modules",
+    );
+}
+
+/// A module that the graphs of two registries resolve to different commits is refused.
+#[test]
+fn a_module_two_registries_resolve_differently_is_refused() {
+    let registry = registry::start();
+    let project = DepProject::new(
+        &registry,
+        &["buf.build/acme/api", "other.example/acme/thing"],
+    );
+    let error = project.update(&[]).unwrap_err();
+    assert!(
+        error.contains(
+            "buf.build/acme/base resolves to two commits, commit-base and commit-base-old"
+        ),
+        "{error}"
+    );
+}
+
+/// buf.lock can't pin a module that federation brings in from another registry.
+#[test]
+fn buf_lock_cannot_pin_a_module_of_another_registry() {
+    use std::sync::atomic::Ordering;
+
+    let registry = registry::start();
+    registry.federated.store(true, Ordering::SeqCst);
+    let project = DepProject::new(&registry, &["buf.build/acme/api"]);
+    project.write(
+        "buf.lock",
+        &buf_lock_v2(&[(
+            "other.example/acme/base",
+            "commit-base-old",
+            registry::base_old_digest(),
+        )]),
+    );
+    let error = project.update(&["--buf-lock"]).unwrap_err();
+    assert!(error.contains("which --buf-lock can't pin"), "{error}");
 }

@@ -297,21 +297,12 @@ fn response_files(
 ) -> Result<Vec<GeneratedFile>, String> {
     let mut generated: Vec<GeneratedFile> = Vec::with_capacity(files.len());
     for file in files {
-        if file
-            .insertion_point
-            .as_deref()
-            .is_some_and(|point| !point.is_empty())
-        {
-            return Err(format!(
-                "{name}: insertion points, which {:?} uses, are not supported",
-                file.name.unwrap_or_default()
-            ));
-        }
         let content = file.content.unwrap_or_default().into_bytes();
         match file.name.filter(|file_name| !file_name.is_empty()) {
             Some(file_name) => generated.push(GeneratedFile {
                 path: relative_path(&file_name).map_err(|error| format!("{name}: {error}"))?,
                 content,
+                insertion_point: file.insertion_point.filter(|point| !point.is_empty()),
             }),
             None => generated
                 .last_mut()
@@ -421,6 +412,7 @@ fn run_protoc(
             generated.push(GeneratedFile {
                 path: relative,
                 content,
+                insertion_point: None,
             });
         }
     }
@@ -607,12 +599,26 @@ mod tests {
     }
 
     #[test]
-    fn insertion_points_are_refused() {
-        let file = code_generator_response::File {
-            name: Some("a.txt".to_owned()),
-            insertion_point: Some("imports".to_owned()),
-            ..code_generator_response::File::default()
+    fn insertions_keep_their_point_and_take_the_chunks_after_them() {
+        let file = |name: Option<&str>, point: Option<&str>, content: &str| {
+            code_generator_response::File {
+                name: name.map(str::to_owned),
+                insertion_point: point.map(str::to_owned),
+                content: Some(content.to_owned()),
+                ..code_generator_response::File::default()
+            }
         };
-        assert!(response_files("x", vec![file]).is_err());
+        let files = response_files(
+            "x",
+            vec![
+                file(Some("a.py"), Some("imports"), "import os\n"),
+                file(None, None, "import sys\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        let first = files.first().unwrap();
+        assert_eq!(first.insertion_point.as_deref(), Some("imports"));
+        assert_eq!(first.content, b"import os\nimport sys\n");
     }
 }

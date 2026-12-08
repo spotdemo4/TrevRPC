@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
+use crate::buflock;
 use crate::compile::compile;
 use crate::config;
 use crate::deps;
@@ -110,6 +111,18 @@ fn command() -> Command {
                         .value_name("FILE")
                         .value_parser(value_parser!(PathBuf))
                         .help("The trevrpc.toml to read, instead of the project's"),
+                )
+                .arg(
+                    Arg::new("buf-lock")
+                        .long("buf-lock")
+                        .value_name("FILE")
+                        .num_args(0..=1)
+                        .value_parser(value_parser!(PathBuf))
+                        .help(
+                            "Keep the commits that buf's buf.lock pins, the one beside \
+                             trevrpc.toml unless FILE is given, rather than resolving the deps \
+                             to their latest: for a project moving from buf",
+                        ),
                 ),
         );
 
@@ -271,9 +284,15 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     for (invocation, result) in invocations.iter().zip(results) {
         match result {
             Ok(files) => {
+                // In the order of the generators, as protoc runs them, so that a generator can
+                // insert into the files of those before it.
                 for file in files {
                     let path = invocation.out.join(&file.path);
-                    if let Err(error) = output.add(&path, &invocation.name, file.content) {
+                    let result = match &file.insertion_point {
+                        Some(point) => output.insert(&path, &invocation.name, point, file.content),
+                        None => output.add(&path, &invocation.name, file.content),
+                    };
+                    if let Err(error) = result {
                         errors.push(error);
                     }
                 }
@@ -304,7 +323,20 @@ fn dep_update(matches: &ArgMatches) -> Result<(), String> {
     if settings.deps.is_empty() {
         return Err(format!("{} has no deps", file.display()));
     }
-    let count = deps::update(&settings.deps, &lock)?;
+    let pins = match matches.get_raw("buf-lock") {
+        None => Vec::new(),
+        Some(mut values) => {
+            let path = values
+                .next()
+                .map_or_else(|| file.with_file_name("buf.lock"), PathBuf::from);
+            let pins = buflock::read(&path)?;
+            if pins.is_empty() {
+                return Err(format!("{} pins no modules", path.display()));
+            }
+            pins
+        }
+    };
+    let count = deps::update(&settings.deps, &lock, &pins)?;
     eprintln!("trevrpc: locked {count} modules in {}", lock.display());
     Ok(())
 }

@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bsr::{Client, ModuleRef};
+use crate::bsr::{Client, Commit, ModuleRef};
+use crate::buflock::Pin;
 use crate::digest;
 use crate::output::relative_path;
 
@@ -87,13 +88,23 @@ fn write_lock(path: &Path, lock: &Lock) -> Result<(), String> {
 
 /// Resolves `deps` and everything they depend on, downloads and checks every module, and writes
 /// `lock`. Returns the number of modules it locked.
-pub fn update(deps: &[String], lock: &Path) -> Result<usize, String> {
+///
+/// The modules that `pins`, from `buf.lock`, pin keep their commits, which the registry's digests
+/// must match.
+pub fn update(deps: &[String], lock: &Path, pins: &[Pin]) -> Result<usize, String> {
     let mut by_registry = BTreeMap::<String, Vec<ModuleRef>>::new();
     let mut names = BTreeSet::new();
     for dep in deps {
-        let module = ModuleRef::parse(dep)?;
+        let mut module = ModuleRef::parse(dep)?;
         if !names.insert(module.name()) {
             return Err(format!("deps names {} twice", module.name()));
+        }
+        // An explicit reference wins, and the check of the pins below reports a pin it differs
+        // from.
+        if module.reference.is_none()
+            && let Some(pin) = pins.iter().find(|pin| pin.name == module.name())
+        {
+            module.reference = Some(pin.commit.clone());
         }
         by_registry
             .entry(module.registry.clone())
@@ -104,32 +115,50 @@ pub fn update(deps: &[String], lock: &Path) -> Result<usize, String> {
     let client = Client::new();
     let mut locked = Vec::new();
     for (registry, modules) in &by_registry {
-        let graph = client.graph(registry, modules)?;
-        let names = client.module_names(registry, &graph.commits)?;
-        for commit in &graph.commits {
-            let name = names
-                .get(&commit.module_id)
-                .ok_or_else(|| format!("{registry}: no name for module {}", commit.module_id))?;
-            // The commits this one was pushed with, which its digest covers.
-            let own = client.commit_graph(registry, &commit.id)?;
-            let mut dep_digests = own
-                .commits
-                .iter()
-                .filter(|other| other.id != commit.id)
-                .map(crate::bsr::Commit::b5)
-                .collect::<Result<Vec<_>, _>>()?;
-            dep_digests.sort();
-            let module = LockedModule {
-                name: name.clone(),
-                commit: commit.id.clone(),
-                digest: commit.b5()?,
-                dep_digests,
-            };
-            cached(&client, &module)?;
-            locked.push(module);
+        locked.extend(resolve(&client, registry, modules, pins)?);
+    }
+    // The graphs of two registries can share a module, which must resolve to one commit.
+    locked.sort_by(|a, b| (&a.name, &a.commit).cmp(&(&b.name, &b.commit)));
+    locked.dedup_by(|a, b| a.name == b.name && a.commit == b.commit);
+    if let Some([a, b]) = locked
+        .windows(2)
+        .find(|pair| matches!(pair, [a, b] if a.name == b.name))
+    {
+        return Err(format!(
+            "{} resolves to two commits, {} and {}, through the deps of different registries: \
+             name one of them in deps with its commit",
+            a.name, a.commit, b.commit
+        ));
+    }
+    for pin in pins {
+        let Some(module) = locked.iter().find(|module| module.name == pin.name) else {
+            return Err(format!(
+                "buf.lock pins {}, which the deps don't reach: remove it from buf.lock, or add \
+                 the module that needs it to deps",
+                pin.name
+            ));
+        };
+        if pin.commit != module.commit {
+            return Err(format!(
+                "buf.lock pins {} at {}, but the deps resolve it to {}",
+                module.name, pin.commit, module.commit
+            ));
+        }
+        if pin
+            .digest
+            .as_ref()
+            .is_some_and(|digest| *digest != module.digest)
+        {
+            return Err(format!(
+                "buf.lock's digest of {} does not match the registry's, {}",
+                module.name, module.digest
+            ));
         }
     }
-    locked.sort_by(|a, b| a.name.cmp(&b.name));
+
+    for module in &locked {
+        cached(&client, module)?;
+    }
     let count = locked.len();
     write_lock(
         lock,
@@ -140,6 +169,107 @@ pub fn update(deps: &[String], lock: &Path) -> Result<usize, String> {
         },
     )?;
     Ok(count)
+}
+
+/// A commit of a graph, with the name of its module and its registry.
+struct NamedCommit {
+    registry: String,
+    name: String,
+    commit: Commit,
+}
+
+/// The modules of `registry`'s graph of `modules`. The modules of the graph that `pins` pin, but
+/// `modules` don't name, take their pinned commits too, which takes a second graph: only the
+/// first tells which modules it reaches.
+fn resolve(
+    client: &Client,
+    registry: &str,
+    modules: &[ModuleRef],
+    pins: &[Pin],
+) -> Result<Vec<LockedModule>, String> {
+    let mut graph = named_graph(client, registry, modules)?;
+    let mut pinned: Vec<ModuleRef> = Vec::new();
+    for named in &graph {
+        if modules.iter().any(|module| module.name() == named.name) {
+            continue;
+        }
+        let Some(pin) = pins
+            .iter()
+            .find(|pin| pin.name == named.name && pin.commit != named.commit.id)
+        else {
+            continue;
+        };
+        // Only this registry's modules can be named in its graph.
+        if named.registry != registry {
+            return Err(format!(
+                "buf.lock pins {} at {}, a module that {registry}'s graph brings in from \
+                 another registry, which --buf-lock can't pin: the deps resolve it to {}",
+                pin.name, pin.commit, named.commit.id
+            ));
+        }
+        let mut reference = ModuleRef::parse(&pin.name)?;
+        reference.reference = Some(pin.commit.clone());
+        pinned.push(reference);
+    }
+    if !pinned.is_empty() {
+        let all: Vec<ModuleRef> = modules.iter().cloned().chain(pinned).collect();
+        graph = named_graph(client, registry, &all)?;
+    }
+    graph
+        .into_iter()
+        .map(|named| lock_module(client, named))
+        .collect()
+}
+
+/// The commits of `registry`'s graph of `modules`, named. A module of another registry, which
+/// federation adds, is named there.
+fn named_graph(
+    client: &Client,
+    registry: &str,
+    modules: &[ModuleRef],
+) -> Result<Vec<NamedCommit>, String> {
+    let graph = client.graph(registry, modules)?;
+    let mut by_commit_registry = BTreeMap::<&str, Vec<&Commit>>::new();
+    for commit in &graph.commits {
+        by_commit_registry
+            .entry(graph.registry_of(&commit.id, registry)?)
+            .or_default()
+            .push(commit);
+    }
+    let mut commits_named = Vec::new();
+    for (commit_registry, commits) in by_commit_registry {
+        let module_names = client.module_names(commit_registry, &commits)?;
+        for commit in commits {
+            let name = module_names.get(&commit.module_id).ok_or_else(|| {
+                format!("{commit_registry}: no name for module {}", commit.module_id)
+            })?;
+            commits_named.push(NamedCommit {
+                registry: commit_registry.to_owned(),
+                name: name.clone(),
+                commit: commit.clone(),
+            });
+        }
+    }
+    Ok(commits_named)
+}
+
+/// The lock entry of `named`, with the digests of the commits it was pushed with, which its own
+/// covers.
+fn lock_module(client: &Client, named: NamedCommit) -> Result<LockedModule, String> {
+    let own = client.commit_graph(&named.registry, &named.commit.id)?;
+    let mut dep_digests = own
+        .commits
+        .iter()
+        .filter(|other| other.id != named.commit.id)
+        .map(Commit::b5)
+        .collect::<Result<Vec<_>, _>>()?;
+    dep_digests.sort();
+    Ok(LockedModule {
+        digest: named.commit.b5()?,
+        name: named.name,
+        commit: named.commit.id,
+        dep_digests,
+    })
 }
 
 /// The directories of the modules that `lock` pins, from the cache or downloaded into it, each

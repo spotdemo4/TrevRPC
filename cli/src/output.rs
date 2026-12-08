@@ -10,6 +10,9 @@ use std::path::{Component, Path, PathBuf};
 pub struct GeneratedFile {
     pub path: PathBuf,
     pub content: Vec<u8>,
+    /// The insertion point, `@@protoc_insertion_point(<name>)`, in the file at `path` that an
+    /// earlier generator generated, where `content` goes, as protoc inserts it.
+    pub insertion_point: Option<String>,
 }
 
 /// The relative path of a generated file named `name`, as protoc checks it: a file can't leave the
@@ -65,6 +68,27 @@ impl Output {
         Ok(())
     }
 
+    /// Inserts `content`, which `owner`, a generator, generated, at the insertion point `point` of
+    /// the file at `path`, which an earlier generator or `owner` itself generated, as protoc does.
+    pub fn insert(
+        &mut self,
+        path: &Path,
+        owner: &str,
+        point: &str,
+        content: Vec<u8>,
+    ) -> Result<(), String> {
+        let absolute =
+            std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let (_, target) = self.files.get_mut(&absolute).ok_or_else(|| {
+            format!(
+                "{owner}: tried to insert into {}, which no generator before it generated",
+                path.display()
+            )
+        })?;
+        insert_at(target, point, content)
+            .map_err(|error| format!("{owner}: {}: {error}", path.display()))
+    }
+
     /// Writes every file whose content changed, leaving the others untouched for build tools
     /// that compare modification times, and returns how many it wrote.
     ///
@@ -86,6 +110,53 @@ impl Output {
         }
         Ok(written)
     }
+}
+
+/// Inserts `data` into `target` at `@@protoc_insertion_point(<point>)`, as protoc's
+/// `GeneratorContext` does: at the start of its line, so that insertions at one point stay in
+/// order, with each line indented as that line is, or right at an inline
+/// `/* @@protoc_insertion_point(<point>) */`.
+///
+/// protoc's rules, from `MemoryOutputStream::~MemoryOutputStream` in its
+/// `command_line_interface.cc`: data that doesn't end with a line break gets one, inline points
+/// included, as protoc adds it before it looks for the point; an inline point is one whose marker
+/// follows `/*` and one character; and the indent goes before every line of the data, empty lines
+/// included.
+fn insert_at(target: &mut Vec<u8>, point: &str, mut data: Vec<u8>) -> Result<(), String> {
+    if data.last().is_some_and(|byte| *byte != b'\n') {
+        data.push(b'\n');
+    }
+    let marker = format!("@@protoc_insertion_point({point})");
+    let found = target
+        .windows(marker.len())
+        .position(|window| window == marker.as_bytes())
+        .ok_or_else(|| format!("insertion point {point:?} not found"))?;
+    let inline = found
+        .checked_sub(3)
+        .and_then(|start| target.get(start..start.saturating_add(2)))
+        == Some(b"/*".as_slice());
+    let at = if inline {
+        found.saturating_sub(3)
+    } else {
+        target
+            .get(..found)
+            .and_then(|before| before.iter().rposition(|byte| *byte == b'\n'))
+            .map_or(0, |newline| newline.saturating_add(1))
+    };
+    let indent: Vec<u8> = target
+        .get(at..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|byte| **byte == b' ' || **byte == b'\t')
+        .copied()
+        .collect();
+    let mut inserted = Vec::with_capacity(data.len());
+    for line in data.split_inclusive(|byte| *byte == b'\n') {
+        inserted.extend_from_slice(&indent);
+        inserted.extend_from_slice(line);
+    }
+    target.splice(at..at, inserted);
+    Ok(())
 }
 
 /// Writes `content` to a new temporary file in the directory of `path`, which it replaces when
@@ -117,6 +188,53 @@ fn stage(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inserted(target: &str, point: &str, data: &str) -> Result<String, String> {
+        let mut target = target.as_bytes().to_vec();
+        insert_at(&mut target, point, data.as_bytes().to_vec())?;
+        Ok(String::from_utf8(target).unwrap())
+    }
+
+    #[test]
+    fn insertions_go_before_the_insertion_point_with_its_indent() {
+        let target = "class A:\n    # @@protoc_insertion_point(class_scope:A)\n    pass\n";
+        assert_eq!(
+            inserted(target, "class_scope:A", "x = 1\n\ny = 2").unwrap(),
+            "class A:\n    x = 1\n    \n    y = 2\n    # @@protoc_insertion_point(class_scope:A)\n    pass\n"
+        );
+        // A second insertion at the same point comes after the first.
+        let once = inserted("// @@protoc_insertion_point(p)\n", "p", "first\n").unwrap();
+        assert_eq!(
+            inserted(&once, "p", "second\n").unwrap(),
+            "first\nsecond\n// @@protoc_insertion_point(p)\n"
+        );
+    }
+
+    #[test]
+    fn inline_insertion_points_take_the_data_where_they_are() {
+        assert_eq!(
+            inserted(
+                "f(a, /* @@protoc_insertion_point(args) */);\n",
+                "args",
+                "b,"
+            )
+            .unwrap(),
+            "f(a, b,\n/* @@protoc_insertion_point(args) */);\n"
+        );
+    }
+
+    #[test]
+    fn a_missing_insertion_point_is_an_error() {
+        assert!(inserted("nothing here\n", "p", "x").is_err());
+        let mut output = Output::default();
+        let error = output
+            .insert(Path::new("gen/a.py"), "x", "p", Vec::new())
+            .unwrap_err();
+        assert!(
+            error.contains("which no generator before it generated"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn a_failed_write_leaves_every_file_as_it_was() {

@@ -3,6 +3,7 @@
 //! every `TrevRPC` language, without protoc or buf.
 
 mod bsr;
+mod buflock;
 mod cli;
 mod compile;
 mod config;

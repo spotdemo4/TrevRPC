@@ -5,7 +5,7 @@
 //! token alone, which is `buf.build`'s only. The registry of a module comes from `trevrpc.toml` and
 //! `trevrpc.lock`, which a change to a repository can point anywhere, so a token is only ever sent
 //! to the registry it names. `TREVRPC_BSR_URL` replaces `https://<registry>` for every registry,
-//! which the tests point at a local server.
+//! with `{registry}` in it replaced by the registry, which the tests point at a local server.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -41,7 +41,7 @@ impl ModuleRef {
         let parts: Vec<&str> = name.split('/').collect();
         match parts.as_slice() {
             [registry, owner, module]
-                if !registry.is_empty() && !owner.is_empty() && !module.is_empty() =>
+                if is_registry(registry) && !owner.is_empty() && !module.is_empty() =>
             {
                 Ok(Self {
                     registry: (*registry).to_owned(),
@@ -102,9 +102,35 @@ impl Commit {
 pub struct Graph {
     #[serde(default)]
     pub commits: Vec<Commit>,
-    /// Commits of other registries, which federation adds.
+    /// The registries of the commits of other registries, which federation adds.
     #[serde(default)]
-    registry_commit_ids: Vec<Value>,
+    registry_commit_ids: Vec<RegistryCommitId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistryCommitId {
+    commit_id: String,
+    registry: String,
+}
+
+impl Graph {
+    /// The registry of `commit`: `queried`, which returned the graph, unless federation names
+    /// another, which must be a host name, as it goes into URLs, module names and the cache.
+    pub fn registry_of<'a>(&'a self, commit: &str, queried: &'a str) -> Result<&'a str, String> {
+        match self
+            .registry_commit_ids
+            .iter()
+            .find(|entry| entry.commit_id == commit)
+        {
+            None => Ok(queried),
+            Some(entry) if is_registry(&entry.registry) => Ok(&entry.registry),
+            Some(entry) => Err(format!(
+                "{queried}: commit {commit} is of an invalid registry {:?}",
+                entry.registry
+            )),
+        }
+    }
 }
 
 /// The most a response other than a download may be.
@@ -151,10 +177,10 @@ impl Client {
         request: &Value,
         limit: u64,
     ) -> Result<T, String> {
-        let base = self
-            .base_url
-            .clone()
-            .unwrap_or_else(|| format!("https://{registry}"));
+        let base = self.base_url.as_ref().map_or_else(
+            || format!("https://{registry}"),
+            |url| url.replace("{registry}", registry),
+        );
         let url = format!("{}/{service}/{method}", base.trim_end_matches('/'));
         let mut call = self
             .agent
@@ -229,20 +255,15 @@ impl Client {
                 RESPONSE_LIMIT,
             )?
             .graph;
-        if !graph.registry_commit_ids.is_empty() {
-            return Err(format!(
-                "{registry}: the dependencies depend on modules of other registries, which are \
-                 not supported"
-            ));
-        }
         Ok(graph)
     }
 
-    /// The names, `registry/owner/module`, of the modules of `commits`, by module ID.
+    /// The names, `registry/owner/module`, of the modules of `commits`, which are `registry`'s,
+    /// by module ID.
     pub fn module_names(
         &self,
         registry: &str,
-        commits: &[Commit],
+        commits: &[&Commit],
     ) -> Result<HashMap<String, String>, String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -363,6 +384,28 @@ impl Client {
     }
 }
 
+/// Whether `registry` is a host name, with an optional port: what goes into
+/// `https://<registry>`.
+fn is_registry(registry: &str) -> bool {
+    let (host, port) = match registry.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (registry, None),
+    };
+    let valid_port = port.is_none_or(|port| {
+        !port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    valid_port && !host.is_empty() && host.len() <= 253 && host.split('.').all(valid_label)
+}
+
 /// `BUF_TOKEN`: `token@registry` entries separated by commas, or a token alone, which is
 /// `buf.build`'s.
 fn parse_tokens(value: Option<&str>) -> BTreeMap<String, String> {
@@ -401,12 +444,33 @@ mod tests {
             "buf.build/googleapis/googleapis"
         );
         for invalid in [
+            "buf.build@evil/a/b",
+            "host?x/a/b",
             "googleapis/googleapis",
             "buf.build/a/b/c",
             "buf.build//b",
             "buf.build/a/b:",
         ] {
             assert!(ModuleRef::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn registries_are_host_names_with_an_optional_port() {
+        for valid in ["buf.build", "buf.example.com", "localhost:8080", "a-b.c"] {
+            assert!(is_registry(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "host@evil",
+            "host?x",
+            "host/x",
+            "-a.b",
+            "a..b",
+            "host:",
+            "host:123456",
+        ] {
+            assert!(!is_registry(invalid), "{invalid}");
         }
     }
 
