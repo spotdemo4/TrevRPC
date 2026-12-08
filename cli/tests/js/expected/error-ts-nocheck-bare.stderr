@@ -1,2 +1,3 @@
-trevrpc: trevrpc-js: invalid option "ts_nocheck"
+protoc-gen-trevrpc-js: invalid option "ts_nocheck"
+trevrpc: trevrpc-js: protoc-gen-trevrpc-js failed (exit status: 1)
 nothing was written

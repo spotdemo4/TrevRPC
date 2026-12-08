@@ -1,2 +1,3 @@
-trevrpc: trevrpc-js: invalid option "target=js+tsx"
+protoc-gen-trevrpc-js: invalid option "target=js+tsx"
+trevrpc: trevrpc-js: protoc-gen-trevrpc-js failed (exit status: 1)
 nothing was written

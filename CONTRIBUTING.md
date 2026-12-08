@@ -183,40 +183,22 @@ nix run .#trevrpc-interop
 
 The code generator in `cli/` links libprotoc through the `libprotoc` crate in `cli/libprotoc/`, whose build finds it with pkg-config (both are in the dev shell), and carries the well-known types of that same protobuf, so updating nixpkgs' protobuf updates both.
 
-The CLI carries ports of the Go, JavaScript, Kotlin, Python and Swift plugins (`trevrpc-go/cmd/protoc-gen-trevrpc-go/`,
-`trevrpc-js/protoc-gen-trevrpc-js/`, `trevrpc-kotlin/protoc-gen-trevrpc-kotlin/`, `trevrpc-py/protoc-gen-trevrpc-py/` and
-`trevrpc-swift/Sources/protoc-gen-trevrpc-swift/`), in `cli/generators/src/<language>/`, which generate the same files
-byte for byte. A change to a plugin needs the same change to its port, and its changed output for the protos of
-`cli/tests/<language>` written into `cli/tests/<language>/expected`. The `trevrpc-cli-test` check runs each plugin
-against its port; to do it locally, for the Python plugin for example:
+The CLI runs TrevRPC's Go, JavaScript, Kotlin, Python, Swift, Erlang, Gleam and Elixir plugins as protoc runs them
+(only the Rust generators are built in), and tests each on the protos of `cli/tests/<language>`: a change to a plugin's
+output needs its changed output written into `cli/tests/<language>/expected`, but for the modules gpb writes for the
+Erlang family, which are kept as their first attribute alone. The `trevrpc-cli-test` check runs each plugin's test; to
+do it locally, for the Python plugin for example:
 
 ```sh
 plugin=$(nix build --no-link --print-out-paths .#trevrpc-py.protocGen)/bin/protoc-gen-trevrpc-py
 (cd cli && TREVRPC_PY_PLUGIN=$plugin cargo test -p trevrpc-cli --test py_generator -- --ignored)
-(cd cli && TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test py_generator)
+(cd cli && TREVRPC_PY_PLUGIN=$plugin TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test py_generator -- --ignored)
 ```
 
-The other plugins are `.#trevrpc-go`, `.#trevrpc-js.protocGen`, `.#trevrpc-kotlin` and `.#trevrpc-swift` (on Linux),
-with `TREVRPC_GO_PLUGIN`, `TREVRPC_JS_PLUGIN`, `TREVRPC_KOTLIN_PLUGIN` and `TREVRPC_SWIFT_PLUGIN`.
-
-It carries a port of the services' half of the Erlang plugin (`trevrpc-erlang/protoc-gen-trevrpc-erlang/`) too, in
-`cli/generators/src/erlang/`, whose modules the Gleam and Elixir ports build on, as their plugins build on the
-Erlang plugin's. The plugin still writes gpb's message modules, which `--erlang` runs it for with `messages_only`, so
-`cli/tests/erlang/expected` holds its output but those modules, and the check runs it through `--erlang`: the port with
-the plugin's messages beside it, against the whole plugin. A change to the plugin's options, checks or service modules
-needs the same change to the port. The plugin is `.#trevrpc-erlang.protocGen`, with `TREVRPC_ERLANG_PLUGIN`.
-
-The Gleam plugin (`trevrpc-erlang/protoc-gen-trevrpc-gleam/`) is ported the same way, in `cli/generators/src/gleam/`, on
-the Erlang port's modules: the port writes the Gleam modules, shims and service modules, and `--gleam` runs the plugin
-with `messages_only` for gpb's modules. What the Gleam types need of gpb's representation, the port computes from the
-descriptors as gpb does (`cli/generators/src/erlang/gpb.rs`). A change to the plugin's checks, types, shims or service
-modules needs the same change to the port. The plugin is `.#trevrpc-erlang.protocGenGleam`, with `TREVRPC_GLEAM_PLUGIN`.
-
-The Elixir plugin's services (`trevrpc-erlang/protoc-gen-trevrpc-elixir/`) are ported the same way, in
-`cli/generators/src/elixir/` on the Erlang port's modules: `--elixir` runs the plugin with `messages_only` for gpb's
-message modules, `cli/tests/elixir/expected` holds its output but those, and the check runs it through `--elixir`. A
-change to the plugin's options, checks or service modules needs the same change to the port. The plugin is
-`.#trevrpc-erlang.protocGenElixir`, with `TREVRPC_ELIXIR_PLUGIN`.
+The other plugins are `.#trevrpc-go`, `.#trevrpc-js.protocGen`, `.#trevrpc-kotlin`, `.#trevrpc-swift` (on Linux),
+`.#trevrpc-erlang.protocGen`, `.#trevrpc-erlang.protocGenGleam` and `.#trevrpc-erlang.protocGenElixir`, with
+`TREVRPC_GO_PLUGIN`, `TREVRPC_JS_PLUGIN`, `TREVRPC_KOTLIN_PLUGIN`, `TREVRPC_SWIFT_PLUGIN`, `TREVRPC_ERLANG_PLUGIN`,
+`TREVRPC_GLEAM_PLUGIN` and `TREVRPC_ELIXIR_PLUGIN`.
 
 ### build
 

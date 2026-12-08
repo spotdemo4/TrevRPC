@@ -37,8 +37,7 @@ in Elixir: the same routes and call options, from the same checks.
 -type options() :: #{
     module_prefix := binary(),
     prefix := binary(),
-    pb_suffix := binary(),
-    messages_only := boolean()
+    pb_suffix := binary()
 }.
 
 %% Elixir's reserved words, which a function's definition takes only
@@ -77,15 +76,10 @@ files(Request, Options) ->
             trevrpc_gen_messages:generate_files(
                 Generate, fun(Name) -> message_module(Name, Options) end, Defs, maps
             ),
-        {ok, MessageFiles ++ service_files(Request, Services, Messages, Options)}
+        {ok,
+            MessageFiles ++
+                [service_file(Request, Service, Messages, Options) || Service <- Services]}
     end.
-
-%% The service modules, unless only the messages are asked for: the
-%% trevrpc code generator writes them itself.
-service_files(_Request, _Services, _Messages, #{messages_only := true}) ->
-    [];
-service_files(Request, Services, Messages, Options) ->
-    [service_file(Request, Service, Messages, Options) || Service <- Services].
 
 message_module(File, Options) ->
     trevrpc_gen_names:message_module(File, Options).

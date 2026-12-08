@@ -10,6 +10,8 @@ pub const EDITION_PROTO2: i32 = 998;
 pub const EDITION_PROTO3: i32 = 999;
 /// `Edition.EDITION_2023`, the first edition.
 pub const EDITION_2023: i32 = 1000;
+/// `Edition.EDITION_2024`.
+pub const EDITION_2024: i32 = 1001;
 
 /// A `FileDescriptorProto`.
 #[derive(Clone, PartialEq, Message)]

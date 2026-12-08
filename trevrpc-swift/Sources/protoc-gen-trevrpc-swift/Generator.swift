@@ -9,9 +9,8 @@
 //   ProtoPathModuleMappings=<file>      protoc-gen-swift's module mappings, for message types and
 //                                       imports from other modules
 //
-// The trevrpc code generator carries a port of this plugin, with what it takes from
-// SwiftProtobufPluginLibrary, as its built-in trevrpc-swift (cli/generators/src/swift), which the
-// trevrpc-cli-test check compares with this plugin: a change here needs the same change there.
+// The trevrpc-cli-test check runs this plugin through the trevrpc code generator on the protos of
+// cli/tests/swift, against cli/tests/swift/expected: a change to its output needs those files too.
 
 import SwiftProtobuf
 import SwiftProtobufPluginLibrary

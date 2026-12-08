@@ -1,37 +1,27 @@
-//! The built-in Kotlin client generator on every proto of `tests/kotlin`, with each set of
-//! options.
-
-// Tests fail by panicking.
-#![expect(clippy::unwrap_used, reason = "tests")]
+//! `protoc-gen-trevrpc-kotlin`, as `trevrpc` runs it, on every proto of `tests/kotlin` with each
+//! set of options, against the files and errors of `tests/kotlin/expected`: a change to the
+//! plugin's output must change them too.
 //!
-//! Its output is checked against the files of `tests/kotlin/expected`, which come from
-//! `protoc-gen-trevrpc-kotlin`, the plugin it was ported from: a change to the output must change
-//! them too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test kotlin_generator` writes them
-//! again.
-//!
-//! The plugin is checked against the built-in generator: the same files and errors.
-//! `TREVRPC_KOTLIN_PLUGIN` names its executable; the Nix checks build it from `trevrpc-kotlin`,
-//! and locally:
+//! `TREVRPC_KOTLIN_PLUGIN` names the plugin's executable; the Nix checks build it from
+//! `trevrpc-kotlin`, and locally:
 //!
 //! ```sh
-//! TREVRPC_KOTLIN_PLUGIN=$(nix build --no-link --print-out-paths .#trevrpc-kotlin)/bin/protoc-gen-trevrpc-kotlin \
-//!   cargo test -p trevrpc-cli --test kotlin_generator -- --ignored
+//! plugin=$(nix build --no-link --print-out-paths .#trevrpc-kotlin)/bin/protoc-gen-trevrpc-kotlin
+//! TREVRPC_KOTLIN_PLUGIN=$plugin cargo test -p trevrpc-cli --test kotlin_generator -- --ignored
 //! ```
+//!
+//! `TREVRPC_BLESS=1` with those writes the expected files again.
 
 #[path = "support/generators.rs"]
 mod generators;
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-use generators::{Case, Failure, Generator};
+use generators::{Case, Generator};
 
 const KOTLIN: Generator = Generator {
     name: "trevrpc-kotlin",
     corpus: "kotlin",
-    failure: Failure::Response,
+    variable: "TREVRPC_KOTLIN_PLUGIN",
     cases: CASES,
-    language: None,
 };
 
 const CASES: &[Case] = &[
@@ -233,58 +223,13 @@ const CASES: &[Case] = &[
 ];
 
 #[test]
-fn the_kotlin_generator_writes_the_expected_files_and_errors() {
+#[ignore = "needs TREVRPC_KOTLIN_PLUGIN, the protoc-gen-trevrpc-kotlin to test"]
+fn protoc_gen_trevrpc_kotlin_writes_the_expected_files_and_errors() {
     KOTLIN.check_expected();
 }
 
 #[test]
-#[ignore = "needs TREVRPC_KOTLIN_PLUGIN, the protoc-gen-trevrpc-kotlin to compare with"]
-fn protoc_gen_trevrpc_kotlin_matches_the_built_in_generator() {
-    KOTLIN.check_plugin("TREVRPC_KOTLIN_PLUGIN");
-}
-
-/// Generates `tests/kotlin/editions`, an editions file, with the built-in generator, or with
-/// `plugin` in its place. Its error is the code generator's, from the features the generator's
-/// responses declare, so it is no [`Case`], whose errors are the generator's own.
-fn generate_editions(plugin: Option<&Path>) -> Output {
-    let temp = tempfile::tempdir().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trevrpc"));
-    command
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kotlin/editions"))
-        .arg("generate")
-        .arg("--plugin")
-        .arg(format!(
-            "trevrpc-kotlin={}",
-            temp.path().join("out").display()
-        ));
-    if let Some(plugin) = plugin {
-        command
-            .arg("--plugin-path")
-            .arg(format!("trevrpc-kotlin={}", plugin.display()));
-    }
-    command.arg(".").output().unwrap()
-}
-
-#[test]
-fn the_kotlin_generator_refuses_editions() {
-    let output = generate_editions(None);
-    assert!(!output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "trevrpc: service.proto: is an editions file, but code generator trevrpc-kotlin hasn't \
-         been updated to support editions yet. Please ask the owner of this code generator to \
-         add support or switch back to proto2/proto3.\nnothing was written\n"
-    );
-}
-
-#[test]
-#[ignore = "needs TREVRPC_KOTLIN_PLUGIN, the protoc-gen-trevrpc-kotlin to compare with"]
-fn protoc_gen_trevrpc_kotlin_refuses_editions_too() {
-    let plugin = PathBuf::from(std::env::var_os("TREVRPC_KOTLIN_PLUGIN").unwrap());
-    let (built_in, external) = (generate_editions(None), generate_editions(Some(&plugin)));
-    assert!(!external.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&built_in.stderr),
-        String::from_utf8_lossy(&external.stderr)
-    );
+#[ignore = "needs TREVRPC_KOTLIN_PLUGIN, the protoc-gen-trevrpc-kotlin to test"]
+fn trevrpc_refuses_editions_for_protoc_gen_trevrpc_kotlin() {
+    KOTLIN.check_refuses_editions();
 }
