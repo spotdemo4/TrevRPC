@@ -4,9 +4,6 @@
   gnugrep,
   gradle-packages,
   jdk25,
-  # The trevrpc code generator's Kotlin generator as WebAssembly (trevrpc-cli.wasm.kotlin), which
-  # protoc-gen-trevrpc-kotlin compiles to JVM classes and runs.
-  kotlinWasm,
   lib,
   licenseFile,
   makeWrapper,
@@ -96,7 +93,6 @@ let
     inherit
       interopHarness
       interopProto
-      kotlinWasm
       licenseFile
       trevrpcProto
       wireGolden
@@ -163,8 +159,6 @@ stdenvNoCC.mkDerivation (final: {
     protobuf
     python3
   ];
-
-  env.TREVRPC_KOTLIN_WASM = "${kotlinWasm}/trevrpc-kotlin.wasm";
 
   mitmCache = gradle9.fetchDeps {
     pkg = final.finalPackage;

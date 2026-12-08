@@ -3,11 +3,8 @@
 //! carries, ported from their plugins. Each takes an encoded `CodeGeneratorRequest` and returns an encoded
 //! `CodeGeneratorResponse`, as the plugin it replaces does.
 //!
-//! Each generator is a feature of its own. The crate builds for `wasm32-unknown-unknown` too:
-//! `protoc-gen-trevrpc-go` runs the Go generator, the `go` feature alone, as WebAssembly (see
-//! `wasm/`), so that a Go module that pins it runs this code. So the crate reads no files itself: a
-//! generator that needs one, as the Swift generator's `ProtoPathModuleMappings` does, takes a
-//! function that reads it.
+//! Each generator is a feature of its own. The crate reads no files itself: a generator that needs
+//! one, as the Swift generator's `ProtoPathModuleMappings` does, takes a function that reads it.
 
 #[cfg(feature = "elixir")]
 pub mod elixir;

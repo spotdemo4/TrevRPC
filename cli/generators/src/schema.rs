@@ -78,60 +78,22 @@ pub struct Marks {
     redacted: HashSet<String>,
 }
 
-/// Why the marks of a request couldn't be read.
-#[derive(Debug)]
-pub enum MarksError {
-    /// The request isn't a `CodeGeneratorRequest`.
-    Request(prost::DecodeError),
-    /// The options of one method or field are malformed: `what` they are, and `place`, the
-    /// method's or field's full name.
-    Options {
-        place: String,
-        what: &'static str,
-        error: prost::DecodeError,
-    },
-}
-
-impl std::fmt::Display for MarksError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Request(error) => write!(f, "{error}"),
-            Self::Options { place, what, error } => write!(f, "{place}: malformed {what}: {error}"),
-        }
-    }
-}
-
 impl Marks {
     /// Reads the marks of an encoded `CodeGeneratorRequest`.
-    ///
-    /// # Errors
-    ///
-    /// A request that isn't a `CodeGeneratorRequest`, and a method's or field's options that are
-    /// malformed, which `CodeGeneratorRequest` leaves undecoded or doesn't know: each method's and
-    /// field's are decoded on their own, so that the error names the one.
-    pub fn from_request(request: &[u8]) -> Result<Self, MarksError> {
-        let request = mirror::Request::decode(request).map_err(MarksError::Request)?;
+    pub fn from_request(request: &[u8]) -> Result<Self, prost::DecodeError> {
+        let request = mirror::Request::decode(request)?;
         let mut methods = HashMap::new();
         let mut messages = HashMap::new();
         for (file_index, file) in request.proto_file.iter().enumerate() {
-            let package = file.package.as_deref().unwrap_or_default();
-            index_messages(package, &file.message_type, &mut messages)?;
+            index_messages(
+                file.package.as_deref().unwrap_or_default(),
+                &file.message_type,
+                &mut messages,
+            );
             for (service_index, service) in file.service.iter().enumerate() {
                 for (method_index, method) in service.method.iter().enumerate() {
-                    let Some(options) = method.options.as_deref() else {
-                        continue;
-                    };
-                    let options = mirror::MethodOptions::decode(options).map_err(|error| {
-                        MarksError::Options {
-                            place: qualified(
-                                &qualified(package, service.name.as_deref().unwrap_or_default()),
-                                method.name.as_deref().unwrap_or_default(),
-                            ),
-                            what: "(trevrpc.method) option",
-                            error,
-                        }
-                    })?;
-                    let Some(options) = options.trevrpc else {
+                    let Some(options) = method.options.as_ref().and_then(|options| options.trevrpc)
+                    else {
                         continue;
                     };
                     methods.insert(
@@ -185,27 +147,24 @@ fn index_messages(
     scope: &str,
     messages: &[mirror::MessageType],
     index: &mut HashMap<String, MessageFields>,
-) -> Result<(), MarksError> {
+) {
     for message in messages {
-        let full_name = qualified(scope, message.name.as_deref().unwrap_or_default());
-        index_messages(&full_name, &message.nested_type, index)?;
-        let mut redacted = false;
-        for field in &message.field {
-            let Some(options) = field.options.as_deref() else {
-                continue;
-            };
-            let options =
-                mirror::FieldOptions::decode(options).map_err(|error| MarksError::Options {
-                    place: qualified(&full_name, field.name.as_deref().unwrap_or_default()),
-                    what: "field options",
-                    error,
-                })?;
-            redacted |= options.debug_redact;
-        }
+        let name = message.name.as_deref().unwrap_or_default();
+        let full_name = if scope.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{scope}.{name}")
+        };
+        index_messages(&full_name, &message.nested_type, index);
         index.insert(
             full_name,
             MessageFields {
-                redacted,
+                redacted: message.field.iter().any(|field| {
+                    field
+                        .options
+                        .as_ref()
+                        .is_some_and(|options| options.debug_redact)
+                }),
                 field_types: message
                     .field
                     .iter()
@@ -214,16 +173,6 @@ fn index_messages(
                     .collect(),
             },
         );
-    }
-    Ok(())
-}
-
-/// `name` in `scope`, a package or an enclosing declaration's full name.
-fn qualified(scope: &str, name: &str) -> String {
-    if scope.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{scope}.{name}")
     }
 }
 
@@ -259,8 +208,7 @@ fn holding_redacted(messages: &HashMap<String, MessageFields>) -> HashSet<String
 /// 4) -> `MethodOptions` (extension 58247) -> `trevrpc.MethodOptions`, and the path to
 /// `FieldOptions.debug_redact` (16), `FileDescriptorProto` (`package` 2, `message_type` 4) ->
 /// `DescriptorProto` (`name` 1, `field` 2, `nested_type` 3) -> `FieldDescriptorProto`
-/// (`name` 1, `type_name` 6, `options` 8), with the names of services (1) and methods (1) to name
-/// one whose options are malformed.
+/// (`type_name` 6, `options` 8).
 mod mirror {
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct Request {
@@ -290,13 +238,10 @@ mod mirror {
 
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct Field {
-        #[prost(string, optional, tag = "1")]
-        pub name: Option<String>,
         #[prost(string, optional, tag = "6")]
         pub type_name: Option<String>,
-        /// Encoded `FieldOptions`, which `Marks::from_request` decodes on their own.
-        #[prost(bytes = "vec", optional, tag = "8")]
-        pub options: Option<Vec<u8>>,
+        #[prost(message, optional, tag = "8")]
+        pub options: Option<FieldOptions>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -307,19 +252,14 @@ mod mirror {
 
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct Service {
-        #[prost(string, optional, tag = "1")]
-        pub name: Option<String>,
         #[prost(message, repeated, tag = "2")]
         pub method: Vec<Method>,
     }
 
-    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
     pub struct Method {
-        #[prost(string, optional, tag = "1")]
-        pub name: Option<String>,
-        /// Encoded `MethodOptions`, which `Marks::from_request` decodes on their own.
-        #[prost(bytes = "vec", optional, tag = "4")]
-        pub options: Option<Vec<u8>>,
+        #[prost(message, optional, tag = "4")]
+        pub options: Option<MethodOptions>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -346,109 +286,5 @@ mod mirror {
         pub urgency: Option<u32>,
         #[prost(bool, tag = "2")]
         pub incremental: bool,
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    /// A field `field_number` of wire type length-delimited holding `content`.
-    fn length_delimited(field_number: u32, content: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        prost::encoding::encode_key(
-            field_number,
-            prost::encoding::WireType::LengthDelimited,
-            &mut out,
-        );
-        prost::encoding::encode_varint(u64::try_from(content.len()).unwrap_or(u64::MAX), &mut out);
-        out.extend_from_slice(content);
-        out
-    }
-
-    /// Encoded `MethodOptions` whose `(trevrpc.method)` option is `option`.
-    pub(crate) fn method_options(option: &[u8]) -> Vec<u8> {
-        length_delimited(58247, option)
-    }
-
-    /// An encoded `CodeGeneratorRequest` of one file of package `pkg`, with a message `M` of one
-    /// field `f` with the options `field_options`, and a service `Svc` of one method `Call` with
-    /// the options `method_options`.
-    pub(crate) fn request(
-        method_options: Option<Vec<u8>>,
-        field_options: Option<Vec<u8>>,
-    ) -> Vec<u8> {
-        mirror::Request {
-            proto_file: vec![mirror::File {
-                package: Some("pkg".to_owned()),
-                message_type: vec![mirror::MessageType {
-                    name: Some("M".to_owned()),
-                    field: vec![mirror::Field {
-                        name: Some("f".to_owned()),
-                        type_name: None,
-                        options: field_options,
-                    }],
-                    nested_type: Vec::new(),
-                }],
-                service: vec![mirror::Service {
-                    name: Some("Svc".to_owned()),
-                    method: vec![mirror::Method {
-                        name: Some("Call".to_owned()),
-                        options: method_options,
-                    }],
-                }],
-            }],
-        }
-        .encode_to_vec()
-    }
-
-    #[test]
-    fn marks_are_read_from_each_method_and_field() {
-        // compression (5) = COMPRESSION_MESSAGE; debug_redact (16) = true.
-        let option = mirror::TrevrpcOptions {
-            compression: COMPRESSION_MESSAGE,
-            ..mirror::TrevrpcOptions::default()
-        }
-        .encode_to_vec();
-        let redact = mirror::FieldOptions { debug_redact: true }.encode_to_vec();
-        let marks = Marks::from_request(&request(Some(method_options(&option)), Some(redact)))
-            .unwrap_or_else(|error| panic!("{error}"));
-        assert_eq!(marks.method(0, 0, 0).compression, COMPRESSION_MESSAGE);
-        assert!(marks.is_redacted("pkg.M"));
-    }
-
-    #[test]
-    fn a_malformed_method_option_names_its_method() {
-        // A varint key without its value.
-        let error = Marks::from_request(&request(Some(method_options(&[0x08])), None)).unwrap_err();
-        assert!(
-            matches!(&error, MarksError::Options { place, what: "(trevrpc.method) option", .. } if place == "pkg.Svc.Call"),
-            "{error:?}"
-        );
-        assert!(
-            error
-                .to_string()
-                .starts_with("pkg.Svc.Call: malformed (trevrpc.method) option: "),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn malformed_field_options_name_their_field() {
-        // debug_redact (16), a bool, as length-delimited.
-        let error =
-            Marks::from_request(&request(None, Some(length_delimited(16, &[0])))).unwrap_err();
-        assert!(
-            matches!(&error, MarksError::Options { place, what: "field options", .. } if place == "pkg.M.f"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_request_that_does_not_decode_is_no_options_error() {
-        assert!(matches!(
-            Marks::from_request(&[0x7a, 0x05]),
-            Err(MarksError::Request(_))
-        ));
     }
 }

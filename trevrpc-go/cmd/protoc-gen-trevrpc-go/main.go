@@ -1,164 +1,599 @@
 // Command protoc-gen-trevrpc-go generates the services of Go code.
 //
-// It runs the Go generator of the trevrpc code generator (cli/generators/src/go),
-// which it embeds as WebAssembly (trevrpc-go.wasm), so that a Go module that pins
-// this plugin in its go.mod generates what `trevrpc generate --go` does, from the
-// same code. `nix run .#sync-wasm` builds the module again from that code, and
-// the trevrpc-cli-wasm check fails until it has.
+// The trevrpc CLI carries a port of it (cli/src/generators/go), which the
+// trevrpc-cli-test check compares with it byte for byte: a change here needs the
+// same change there.
 package main
 
 import (
-	"context"
-	_ "embed"
-	"errors"
 	"fmt"
+	"go/token"
 	"io"
 	"os"
-	"path/filepath"
+	"strings"
 
-	"github.com/tetratelabs/wazero"
-	"github.com/tetratelabs/wazero/api"
+	"google.golang.org/protobuf/compiler/protogen"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
+	plugin "google.golang.org/protobuf/types/pluginpb"
+
+	"trev.zip/llc/trevrpc/trevrpc-go/trevrpcpb"
 )
 
-// generatorModule is the Go generator as a WebAssembly module, which imports
-// nothing and exports its memory and the functions run calls (see
-// cli/generators/wasm/src/lib.rs).
-//
-//go:embed trevrpc-go.wasm
-var generatorModule []byte
+type pluginOptions struct {
+	runtimeImport protogen.GoImportPath
+	fileSuffix    string
+	servicePrefix string
+}
+
+func defaultPluginOptions() pluginOptions {
+	return pluginOptions{
+		runtimeImport: "trev.zip/llc/trevrpc/trevrpc-go",
+		fileSuffix:    ".trevrpc.go",
+	}
+}
+
+func (o *pluginOptions) set(name, value string) error {
+	switch name {
+	case "runtime_import":
+		o.runtimeImport = protogen.GoImportPath(value)
+	case "file_suffix":
+		o.fileSuffix = value
+	case "service_prefix":
+		o.servicePrefix = value
+	default:
+		return fmt.Errorf("unknown trevrpc-go option %q", name)
+	}
+	return nil
+}
+
+func (o pluginOptions) validate() error {
+	if o.runtimeImport == "" || (!strings.Contains(string(o.runtimeImport), ".") && !strings.Contains(string(o.runtimeImport), "/")) {
+		return fmt.Errorf("invalid runtime_import %q: expected a usable Go import path", o.runtimeImport)
+	}
+	if o.fileSuffix == "" {
+		return fmt.Errorf("file_suffix must not be empty")
+	}
+	if o.servicePrefix != "" && !token.IsIdentifier(o.servicePrefix+"Service") {
+		return fmt.Errorf("invalid service_prefix %q: expected a Go identifier prefix", o.servicePrefix)
+	}
+	return nil
+}
 
 func main() {
-	if err := run(context.Background(), os.Stdin, os.Stdout); err != nil {
+	if err := run(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "protoc-gen-trevrpc-go: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
-	request, err := io.ReadAll(reader)
+func run(reader io.Reader, writer io.Writer) error {
+	input, err := io.ReadAll(reader)
 	if err != nil {
 		return err
 	}
-	response, err := generate(ctx, request)
-	if err != nil {
-		return err
+
+	request := &plugin.CodeGeneratorRequest{}
+	if err := proto.Unmarshal(input, request); err != nil {
+		return fmt.Errorf("decode CodeGeneratorRequest: %w", err)
 	}
-	_, err = writer.Write(response)
+
+	response := generate(request)
+	output, err := proto.Marshal(response)
+	if err != nil {
+		return fmt.Errorf("encode CodeGeneratorResponse: %w", err)
+	}
+
+	_, err = writer.Write(output)
 	return err
 }
 
-// generate runs the generator on an encoded CodeGeneratorRequest and returns
-// the encoded CodeGeneratorResponse. Errors in the request go in the response;
-// the error is for a request the generator can't decode, or for the module.
-func generate(ctx context.Context, request []byte) ([]byte, error) {
-	return generateCaching(ctx, request, cacheDir())
-}
+func generate(request *plugin.CodeGeneratorRequest) *plugin.CodeGeneratorResponse {
+	request = withDefaultSourceRelative(request)
+	options := defaultPluginOptions()
+	generator, err := (protogen.Options{ParamFunc: options.set}).New(request)
+	if err != nil {
+		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
+	}
+	// The generated code only names message types and reads the trevrpc.method
+	// option, so proto3 optional fields and editions features need nothing from
+	// it. It takes the editions protoc-gen-go generates the messages of.
+	generator.SupportedFeatures = uint64(plugin.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL | plugin.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
+	generator.SupportedEditionsMinimum = descriptorpb.Edition_EDITION_PROTO2
+	generator.SupportedEditionsMaximum = descriptorpb.Edition_EDITION_2024
+	if err := options.validate(); err != nil {
+		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
+	}
+	if err := validateGeneratedNames(generator.Files, options); err != nil {
+		return &plugin.CodeGeneratorResponse{Error: new(err.Error())}
+	}
 
-// errLoad marks a failure to load the module.
-var errLoad = errors.New("load the generator")
-
-// generateCaching is generate with the compiled module kept in cacheDir, or
-// not kept when it is "". Compiling the module takes most of a run. A cache
-// that can't be written, or that holds a damaged entry, fails the module's
-// loading in wazero, so the module then loads again without it.
-func generateCaching(ctx context.Context, request []byte, cacheDir string) ([]byte, error) {
-	if cacheDir != "" {
-		if output, err := runModule(ctx, request, cacheDir); !errors.Is(err, errLoad) {
-			return output, err
+	for _, file := range generator.Files {
+		if !file.Generate || len(file.Services) == 0 {
+			continue
+		}
+		if err := generateFile(generator, file, options); err != nil {
+			generator.Error(err)
+			break
 		}
 	}
-	return runModule(ctx, request, "")
+	return generator.Response()
 }
 
-// runModule loads the module, with the compilation cache in cacheDir unless it
-// is "", and runs it on request.
-func runModule(ctx context.Context, request []byte, cacheDir string) ([]byte, error) {
-	return runWasm(ctx, generatorModule, request, cacheDir)
-}
-
-// runWasm is runModule for the module wasm.
-func runWasm(ctx context.Context, wasm, request []byte, cacheDir string) ([]byte, error) {
-	config := wazero.NewRuntimeConfig()
-	if cacheDir != "" {
-		cache, err := wazero.NewCompilationCacheWithDir(cacheDir)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errLoad, err)
+func withDefaultSourceRelative(request *plugin.CodeGeneratorRequest) *plugin.CodeGeneratorRequest {
+	clone := proto.Clone(request).(*plugin.CodeGeneratorRequest)
+	for parameter := range strings.SplitSeq(clone.GetParameter(), ",") {
+		name, _, _ := strings.Cut(parameter, "=")
+		if name == "paths" || name == "module" {
+			return clone
 		}
-		defer func() { _ = cache.Close(ctx) }()
-		config = config.WithCompilationCache(cache)
 	}
-	runtime := wazero.NewRuntimeWithConfig(ctx, config)
-	defer func() { _ = runtime.Close(ctx) }()
+	if clone.GetParameter() == "" {
+		clone.Parameter = new("paths=source_relative")
+	} else {
+		clone.Parameter = new(clone.GetParameter() + ",paths=source_relative")
+	}
+	return clone
+}
 
-	module, err := runtime.Instantiate(ctx, wasm)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errLoad, err)
+type fileGenerator struct {
+	generated *protogen.GeneratedFile
+	file      *protogen.File
+	options   pluginOptions
+}
+
+func generateFile(plugin *protogen.Plugin, file *protogen.File, options pluginOptions) error {
+	generated := plugin.NewGeneratedFile(file.GeneratedFilenamePrefix+options.fileSuffix, file.GoImportPath)
+	g := fileGenerator{generated: generated, file: file, options: options}
+	generated.P("// Code generated by protoc-gen-trevrpc-go. DO NOT EDIT.")
+	generated.P()
+	generated.P("package ", file.GoPackageName)
+	generated.P()
+
+	for _, service := range file.Services {
+		g.generateService(service)
 	}
-	address, err := call(ctx, module, "input", uint64(len(request)))
-	if err != nil {
-		return nil, err
-	}
-	if !module.Memory().Write(uint32(address), request) {
-		return nil, errors.New("the request does not fit in the generator's memory")
-	}
-	status, err := call(ctx, module, "generate")
-	if err != nil {
-		// A panic traps the module, with its message in the output.
-		if message, readErr := readOutput(ctx, module); readErr == nil && len(message) > 0 {
-			return nil, fmt.Errorf("%w: %s", err, message)
+	return nil
+}
+
+func validateGeneratedNames(files []*protogen.File, options pluginOptions) error {
+	packageOwners := make(map[protogen.GoImportPath]map[string]*protogen.Service)
+	for _, file := range files {
+		if !file.Generate || len(file.Services) == 0 {
+			continue
 		}
-		return nil, err
+		owners := packageOwners[file.GoImportPath]
+		if owners == nil {
+			owners = make(map[string]*protogen.Service)
+			packageOwners[file.GoImportPath] = owners
+		}
+
+		for _, service := range file.Services {
+			if err := validateGeneratedMethodNames(service); err != nil {
+				return err
+			}
+			if err := validateMethodOptions(service); err != nil {
+				return err
+			}
+			for _, generatedName := range generatedServiceNames(service, options) {
+				if owner, exists := owners[generatedName]; exists && owner != service {
+					return fmt.Errorf("go package %s services %s and %s both require generated declaration %s", file.GoImportPath, owner.Desc.FullName(), service.Desc.FullName(), generatedName)
+				}
+				owners[generatedName] = service
+			}
+		}
 	}
-	output, err := readOutput(ctx, module)
-	if err != nil {
-		return nil, err
-	}
-	if status != 0 {
-		return nil, errors.New(string(output))
-	}
-	return output, nil
+	return nil
 }
 
-// readOutput copies the module's output buffer, which goes away with the
-// runtime.
-func readOutput(ctx context.Context, module api.Module) ([]byte, error) {
-	address, err := call(ctx, module, "output")
-	if err != nil {
-		return nil, err
+func generatedServiceNames(service *protogen.Service, options pluginOptions) []string {
+	serviceName := options.servicePrefix + service.GoName
+	serverName := serviceName + "Server"
+	clientName := serviceName + "Client"
+	names := []string{
+		serverName,
+		clientName,
+		"New" + clientName,
+		"Register" + serverName,
+		"(*" + clientName + ").mergedCallOptions",
 	}
-	length, err := call(ctx, module, "output_length")
-	if err != nil {
-		return nil, err
+	for _, method := range service.Methods {
+		names = append(names, "(*"+clientName+")."+method.GoName, fullMethodConstName(serviceName, method))
 	}
-	output, ok := module.Memory().Read(uint32(address), uint32(length))
-	if !ok {
-		return nil, errors.New("the generator's output is outside its memory")
-	}
-	return append([]byte(nil), output...), nil
+	return names
 }
 
-// call calls the module's function name, which returns one value.
-func call(ctx context.Context, module api.Module, name string, arguments ...uint64) (uint64, error) {
-	function := module.ExportedFunction(name)
-	if function == nil {
-		return 0, fmt.Errorf("the generator has no function %s", name)
+func validateGeneratedMethodNames(service *protogen.Service) error {
+	owners := make(map[string]*protogen.Method)
+	for _, method := range service.Methods {
+		if owner, exists := owners[method.GoName]; exists {
+			return fmt.Errorf("service %s RPC methods %s and %s (%s and %s) both require generated Go method %s", service.Desc.FullName(), owner.GoName, method.GoName, owner.Desc.FullName(), method.Desc.FullName(), method.GoName)
+		}
+		owners[method.GoName] = method
 	}
-	results, err := function.Call(ctx, arguments...)
-	if err != nil {
-		return 0, fmt.Errorf("the generator failed in %s: %w", name, err)
-	}
-	if len(results) != 1 {
-		return 0, fmt.Errorf("the generator's %s returned %d values", name, len(results))
-	}
-	return results[0], nil
+	return nil
 }
 
-// cacheDir is where the compiled module is kept, in the user's cache directory,
-// or "" when there is none.
-func cacheDir() string {
-	dir, err := os.UserCacheDir()
-	if err != nil {
+// methodOptions returns the trevrpc.method option of method, which is the zero
+// value when the method does not set it.
+func methodOptions(method *protogen.Method) *trevrpcpb.MethodOptions {
+	options, _ := proto.GetExtension(method.Desc.Options(), trevrpcpb.E_Method).(*trevrpcpb.MethodOptions)
+	return options
+}
+
+// validateMethodOptions rejects a delivery other than DELIVERY_UNSPECIFIED for a
+// direction of a method that does not stream it, stream compression on a unary method, and a
+// compression this generator does not know.
+func validateMethodOptions(service *protogen.Service) error {
+	for _, method := range service.Methods {
+		options := methodOptions(method)
+		switch compression := options.GetCompression(); compression {
+		case trevrpcpb.Compression_COMPRESSION_UNSPECIFIED, trevrpcpb.Compression_COMPRESSION_MESSAGE:
+		case trevrpcpb.Compression_COMPRESSION_STREAM:
+			if !method.Desc.IsStreamingClient() && !method.Desc.IsStreamingServer() {
+				return fmt.Errorf("%s: COMPRESSION_STREAM requires a streaming method", method.Desc.FullName())
+			}
+		default:
+			return fmt.Errorf("%s: unknown compression %d", method.Desc.FullName(), compression)
+		}
+		if requestDelivery(options) != deliveryReliable && !method.Desc.IsStreamingClient() {
+			return fmt.Errorf("%s: request_delivery requires a client-streaming or bidirectional method", method.Desc.FullName())
+		}
+		if responseDelivery(options) != deliveryReliable && !method.Desc.IsStreamingServer() {
+			return fmt.Errorf("%s: response_delivery requires a server-streaming or bidirectional method", method.Desc.FullName())
+		}
+		if urgency := options.GetPriority().GetUrgency(); urgency > maxUrgency {
+			return fmt.Errorf("%s: priority urgency %d is above %d", method.Desc.FullName(), urgency, maxUrgency)
+		}
+	}
+	return nil
+}
+
+// maxUrgency is the least urgent priority urgency.
+const maxUrgency = 7
+
+// defaultUrgency is the urgency of a priority that sets none.
+const defaultUrgency = 3
+
+// priorityArguments returns the urgency and incremental arguments of the
+// method's priority, or "" when the method sets none.
+func priorityArguments(method *protogen.Method) string {
+	priority := methodOptions(method).GetPriority()
+	if priority == nil {
 		return ""
 	}
-	return filepath.Join(dir, "trevrpc", "wazero")
+	urgency := uint32(defaultUrgency)
+	if priority.Urgency != nil {
+		urgency = priority.GetUrgency()
+	}
+	return fmt.Sprintf("%d, %t", urgency, priority.GetIncremental())
+}
+
+// deliveryReliable is DELIVERY_UNSPECIFIED, which is also what the generator takes
+// every value it does not know for.
+const deliveryReliable = trevrpcpb.Delivery_DELIVERY_UNSPECIFIED
+
+// requestDelivery returns the request_delivery of options, DELIVERY_UNSPECIFIED
+// for a value this generator does not know.
+func requestDelivery(options *trevrpcpb.MethodOptions) trevrpcpb.Delivery {
+	return knownDelivery(options.GetRequestDelivery())
+}
+
+// responseDelivery returns the response_delivery of options, DELIVERY_UNSPECIFIED
+// for a value this generator does not know.
+func responseDelivery(options *trevrpcpb.MethodOptions) trevrpcpb.Delivery {
+	return knownDelivery(options.GetResponseDelivery())
+}
+
+func knownDelivery(delivery trevrpcpb.Delivery) trevrpcpb.Delivery {
+	switch delivery {
+	case trevrpcpb.Delivery_DELIVERY_DROPPABLE, trevrpcpb.Delivery_DELIVERY_UNRELIABLE:
+		return delivery
+	default:
+		return deliveryReliable
+	}
+}
+
+// deliveryConstant returns the Go expression of the runtime's Delivery of d.
+func (g fileGenerator) deliveryConstant(d trevrpcpb.Delivery) string {
+	switch d {
+	case trevrpcpb.Delivery_DELIVERY_DROPPABLE:
+		return g.runtime("DeliveryDroppable")
+	case trevrpcpb.Delivery_DELIVERY_UNRELIABLE:
+		return g.runtime("DeliveryUnreliable")
+	default:
+		return g.runtime("DeliveryReliable")
+	}
+}
+
+// deliveryLiteral returns the Go expression of the MethodDelivery of method, or
+// "" when both directions are reliable.
+func (g fileGenerator) deliveryLiteral(method *protogen.Method) string {
+	options := methodOptions(method)
+	requests, responses := requestDelivery(options), responseDelivery(options)
+	if requests == deliveryReliable && responses == deliveryReliable {
+		return ""
+	}
+	return fmt.Sprintf("%s{Requests: %s, Responses: %s}", g.runtime("MethodDelivery"), g.deliveryConstant(requests), g.deliveryConstant(responses))
+}
+
+// streamCompressionLiteral returns the Go expression of the StreamCompression
+// value of method, or "" when no direction may be stream-compressed.
+func (g fileGenerator) streamCompressionLiteral(method *protogen.Method) string {
+	requests, responses := streamCompressionDirections(method)
+	if !requests && !responses {
+		return ""
+	}
+	return fmt.Sprintf("%s{Requests: %t, Responses: %t}", g.runtime("StreamCompression"), requests, responses)
+}
+
+// streamCompressionDirections returns the directions of method that
+// COMPRESSION_STREAM lets be stream-compressed: those that stream and whose
+// message type has no field marked debug_redact.
+func streamCompressionDirections(method *protogen.Method) (requests, responses bool) {
+	if methodOptions(method).GetCompression() != trevrpcpb.Compression_COMPRESSION_STREAM {
+		return false, false
+	}
+	requests = method.Desc.IsStreamingClient() && !hasRedactedField(method.Input.Desc, map[protoreflect.FullName]bool{})
+	responses = method.Desc.IsStreamingServer() && !hasRedactedField(method.Output.Desc, map[protoreflect.FullName]bool{})
+	return requests, responses
+}
+
+// plainCompressionLiteral returns the Go expression of the PlainCompression
+// value of method, or "" when no direction may be compressed without a
+// dictionary.
+func (g fileGenerator) plainCompressionLiteral(method *protogen.Method) string {
+	requests, responses := plainCompressionDirections(method)
+	if !requests && !responses {
+		return ""
+	}
+	return fmt.Sprintf("%s{Requests: %t, Responses: %t}", g.runtime("PlainCompression"), requests, responses)
+}
+
+// plainCompressionDirections returns the directions of method that
+// COMPRESSION_MESSAGE, or COMPRESSION_STREAM, which includes it, lets be
+// compressed without a dictionary: those whose message type has no field
+// marked debug_redact.
+func plainCompressionDirections(method *protogen.Method) (requests, responses bool) {
+	if methodOptions(method).GetCompression() == trevrpcpb.Compression_COMPRESSION_UNSPECIFIED {
+		return false, false
+	}
+	requests = !hasRedactedField(method.Input.Desc, map[protoreflect.FullName]bool{})
+	responses = !hasRedactedField(method.Output.Desc, map[protoreflect.FullName]bool{})
+	return requests, responses
+}
+
+// hasRedactedField reports whether message has a field marked debug_redact,
+// directly or in a message type it contains. seen holds the types already
+// looked at, so recursive types end.
+func hasRedactedField(message protoreflect.MessageDescriptor, seen map[protoreflect.FullName]bool) bool {
+	if seen[message.FullName()] {
+		return false
+	}
+	seen[message.FullName()] = true
+	fields := message.Fields()
+	for i := range fields.Len() {
+		field := fields.Get(i)
+		if options, ok := field.Options().(*descriptorpb.FieldOptions); ok && options.GetDebugRedact() {
+			return true
+		}
+		if nested := field.Message(); nested != nil && hasRedactedField(nested, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// schemaCallOptions returns the call options the schema sets on method, as Go
+// expressions.
+func (g fileGenerator) schemaCallOptions(method *protogen.Method) []string {
+	var options []string
+	if delivery := g.deliveryLiteral(method); delivery != "" {
+		options = append(options, g.runtime("WithDelivery")+"("+delivery+")")
+	}
+	if streams := g.streamCompressionLiteral(method); streams != "" {
+		options = append(options, g.runtime("WithStreamCompression")+"("+streams+")")
+	}
+	if plain := g.plainCompressionLiteral(method); plain != "" {
+		options = append(options, g.runtime("WithPlainCompression")+"("+plain+")")
+	}
+	if priority := priorityArguments(method); priority != "" {
+		options = append(options, g.runtime("WithPriority")+"("+priority+")")
+	}
+	return options
+}
+
+// schemaRouteOptions returns the route options the schema sets on method, as
+// Go expressions, and last the route's descriptor of the method, which is
+// looked up by name in methods, the expression for the
+// protoreflect.MethodDescriptors of the method's service.
+func (g fileGenerator) schemaRouteOptions(method *protogen.Method, methods string) []string {
+	var options []string
+	if delivery := g.deliveryLiteral(method); delivery != "" {
+		options = append(options, g.runtime("RouteDelivery")+"("+delivery+")")
+	}
+	if streams := g.streamCompressionLiteral(method); streams != "" {
+		options = append(options, g.runtime("RouteStreamCompression")+"("+streams+")")
+	}
+	if plain := g.plainCompressionLiteral(method); plain != "" {
+		options = append(options, g.runtime("RoutePlainCompression")+"("+plain+")")
+	}
+	if priority := priorityArguments(method); priority != "" {
+		options = append(options, g.runtime("RoutePriority")+"("+priority+")")
+	}
+	return append(options, g.runtime("RouteMethodDescriptor")+"("+methods+".ByName("+quoted(string(method.Desc.Name()))+"))")
+}
+
+func (g fileGenerator) generateService(service *protogen.Service) {
+	serviceName := g.options.servicePrefix + service.GoName
+	serverName := serviceName + "Server"
+	clientName := serviceName + "Client"
+	contextType := g.qualified(protogen.GoImportPath("context").Ident("Context"))
+
+	g.generated.P("// Full method paths (\"/package.Service/Method\") of the ", service.GoName, " service.")
+	g.generated.P("const (")
+	for _, method := range service.Methods {
+		g.generated.P(fullMethodConstName(serviceName, method), " = ", quoted(fullMethodPath(method)))
+	}
+	g.generated.P(")")
+	g.generated.P()
+
+	g.generated.P("// ", serverName, " handles the ", service.GoName, " service.")
+	g.generated.P("type ", serverName, " interface {")
+	for _, method := range service.Methods {
+		g.generated.P("// ", method.GoName, " handles the ", method.Desc.Name(), " RPC.")
+		g.generated.P(method.GoName, "(", contextType, ", ", g.serverRequestType(method), ") (", g.serverResponseType(method), ", error)")
+	}
+	g.generated.P("}")
+	g.generated.P()
+
+	g.generated.P("// ", clientName, " calls the ", service.GoName, " service.")
+	g.generated.P("type ", clientName, " struct {")
+	g.generated.P("transport ", g.runtime("Transport"))
+	g.generated.P("options []", g.runtime("CallOption"))
+	g.generated.P("}")
+	g.generated.P()
+	g.generated.P("// New", clientName, " creates a client for the ", service.GoName, " service.")
+	g.generated.P("func New", clientName, "(transport ", g.runtime("Transport"), ", options ...", g.runtime("CallOption"), ") *", clientName, " {")
+	g.generated.P("return &", clientName, "{transport: transport, options: options}")
+	g.generated.P("}")
+	g.generated.P()
+	g.generateMergeOptions(clientName)
+
+	for _, method := range service.Methods {
+		g.generateClientMethods(clientName, serviceName, method)
+	}
+
+	g.generated.P("// Register", serverName, " registers handlers for the ", service.GoName, " service.")
+	g.generated.P("func Register", serverName, "(server *", g.runtime("Server"), ", implementation ", serverName, ") {")
+	if len(service.Methods) > 0 {
+		// Looked up once per registration, not per call.
+		g.generated.P("methods := ", g.qualified(g.file.GoDescriptorIdent), ".Services().ByName(", quoted(string(service.Desc.Name())), ").Methods()")
+	}
+	for _, method := range service.Methods {
+		g.generateServerRegistration(serviceName, method)
+	}
+	g.generated.P("}")
+	g.generated.P()
+}
+
+func (g fileGenerator) generateMergeOptions(clientName string) {
+	callOption := g.runtime("CallOption")
+	g.generated.P("// mergedCallOptions puts the options of the schema first, then those of the client, then the call's own.")
+	g.generated.P("func (c *", clientName, ") mergedCallOptions(overrides []", callOption, ", schema ...", callOption, ") []", callOption, " {")
+	g.generated.P("if len(schema) == 0 {")
+	g.generated.P("if len(c.options) == 0 {")
+	g.generated.P("return overrides")
+	g.generated.P("}")
+	g.generated.P("if len(overrides) == 0 {")
+	g.generated.P("return c.options")
+	g.generated.P("}")
+	g.generated.P("}")
+	g.generated.P("merged := make([]", callOption, ", 0, len(schema)+len(c.options)+len(overrides))")
+	g.generated.P("merged = append(merged, schema...)")
+	g.generated.P("merged = append(merged, c.options...)")
+	g.generated.P("merged = append(merged, overrides...)")
+	g.generated.P("return merged")
+	g.generated.P("}")
+	g.generated.P()
+}
+
+func (g fileGenerator) generateClientMethods(clientName, serviceName string, method *protogen.Method) {
+	contextType := g.qualified(protogen.GoImportPath("context").Ident("Context"))
+	inputType := g.messageType(method.Input)
+	outputType := g.messageType(method.Output)
+	factory := g.messageFactory(method.Output)
+	options := "options ..." + g.runtime("CallOption")
+	merged := "c.mergedCallOptions(options)..."
+	if schema := g.schemaCallOptions(method); len(schema) > 0 {
+		merged = "c.mergedCallOptions(options, " + strings.Join(schema, ", ") + ")..."
+	}
+	methodName := method.GoName
+	callPrefix := "(ctx, c.transport, " + fullMethodConstName(serviceName, method) + ", "
+
+	g.generated.P("// ", methodName, " calls the ", method.Desc.Name(), " RPC.")
+	switch {
+	case method.Desc.IsStreamingClient() && method.Desc.IsStreamingServer():
+		g.generated.P("func (c *", clientName, ") ", methodName, "(ctx ", contextType, ", ", options, ") (", g.runtime("BidirectionalStreamingCall"), "[", inputType, ", ", outputType, "], error) {")
+		g.generated.P("return ", g.runtime("BidirectionalStreaming"), "[", inputType, ", ", outputType, "]", callPrefix, factory, ", ", merged, ")")
+	case method.Desc.IsStreamingClient():
+		g.generated.P("func (c *", clientName, ") ", methodName, "(ctx ", contextType, ", ", options, ") (", g.runtime("ClientStreamingCall"), "[", inputType, ", ", outputType, "], error) {")
+		g.generated.P("return ", g.runtime("ClientStreaming"), "[", inputType, ", ", outputType, "]", callPrefix, factory, ", ", merged, ")")
+	case method.Desc.IsStreamingServer():
+		g.generated.P("func (c *", clientName, ") ", methodName, "(ctx ", contextType, ", request ", inputType, ", ", options, ") (", g.runtime("ServerStreamingCall"), "[", outputType, "], error) {")
+		g.generated.P("return ", g.runtime("ServerStreaming"), "[", inputType, ", ", outputType, "]", callPrefix, "request, ", factory, ", ", merged, ")")
+	default:
+		g.generated.P("func (c *", clientName, ") ", methodName, "(ctx ", contextType, ", request ", inputType, ", ", options, ") (", outputType, ", error) {")
+		g.generated.P("return ", g.runtime("Unary"), "[", inputType, ", ", outputType, "]", callPrefix, "request, ", factory, ", ", merged, ")")
+	}
+	g.generated.P("}")
+	g.generated.P()
+}
+
+func (g fileGenerator) generateServerRegistration(serviceName string, method *protogen.Method) {
+	inputType := g.messageType(method.Input)
+	outputType := g.messageType(method.Output)
+	factory := g.messageFactory(method.Input)
+	var helper string
+	switch {
+	case method.Desc.IsStreamingClient() && method.Desc.IsStreamingServer():
+		helper = g.runtime("RegisterBidirectionalStreaming")
+	case method.Desc.IsStreamingClient():
+		helper = g.runtime("RegisterClientStreaming")
+	case method.Desc.IsStreamingServer():
+		helper = g.runtime("RegisterServerStreaming")
+	default:
+		helper = g.runtime("RegisterUnary")
+	}
+	route := strings.Join(g.schemaRouteOptions(method, "methods"), ", ")
+	g.generated.P(helper, "[", inputType, ", ", outputType, "](server, ", fullMethodConstName(serviceName, method), ", ", factory, ", implementation.", method.GoName, ", ", route, ")")
+}
+
+func (g fileGenerator) serverRequestType(method *protogen.Method) string {
+	if method.Desc.IsStreamingClient() {
+		return g.runtime("MessageStream") + "[" + g.messageType(method.Input) + "]"
+	}
+	return g.messageType(method.Input)
+}
+
+func (g fileGenerator) serverResponseType(method *protogen.Method) string {
+	outputType := g.messageType(method.Output)
+	if method.Desc.IsStreamingServer() {
+		return g.runtime("MessageStream") + "[" + outputType + "]"
+	}
+	return outputType
+}
+
+func (g fileGenerator) messageType(message *protogen.Message) string {
+	return "*" + g.qualified(message.GoIdent)
+}
+
+func (g fileGenerator) messageFactory(message *protogen.Message) string {
+	typeName := g.qualified(message.GoIdent)
+	return "func() *" + typeName + " { return &" + typeName + "{} }"
+}
+
+func (g fileGenerator) runtime(name string) string {
+	return g.qualified(g.options.runtimeImport.Ident(name))
+}
+
+func (g fileGenerator) qualified(ident protogen.GoIdent) string {
+	return g.generated.QualifiedGoIdent(ident)
+}
+
+// fullMethodPath returns the method path "/package.Service/Method" that
+// identifies method on the wire.
+func fullMethodPath(method *protogen.Method) string {
+	return "/" + string(method.Parent.Desc.FullName()) + "/" + string(method.Desc.Name())
+}
+
+// fullMethodConstName returns the name of the generated constant holding
+// method's full path, such as Greeter_SayHello_FullMethodName.
+func fullMethodConstName(serviceName string, method *protogen.Method) string {
+	return serviceName + "_" + method.GoName + "_FullMethodName"
+}
+
+func quoted(value string) string {
+	return fmt.Sprintf("%q", value)
 }

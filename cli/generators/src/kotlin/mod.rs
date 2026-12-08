@@ -1,9 +1,7 @@
-//! The clients of Kotlin code. Ported from `protoc-gen-trevrpc-kotlin`'s Kotlin implementation on
-//! protobuf-java: its options, errors, file names and content are that implementation's, byte for
-//! byte, which `tests/kotlin/expected` in the code generator holds. The plugin
-//! (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin`) now runs this generator as WebAssembly (see
-//! `wasm/`), compiled to JVM classes with Chicory, and the `trevrpc-cli-test` check compares the
-//! two.
+//! The clients of Kotlin code, ported from `protoc-gen-trevrpc-kotlin`
+//! (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin`, Kotlin on protobuf-java), whose options, errors,
+//! file names and content it keeps byte for byte: `tests/kotlin/expected` in the code generator
+//! holds that plugin's output, and a check compares the two on every case.
 
 mod declarations;
 mod names;
@@ -18,7 +16,7 @@ use prost_types::{FileDescriptorProto, MethodDescriptorProto, ServiceDescriptorP
 
 use crate::schema::{
     COMPRESSION_MESSAGE, COMPRESSION_STREAM, COMPRESSION_UNSPECIFIED, Delivery, MAX_URGENCY, Marks,
-    MarksError, MethodMarks,
+    MethodMarks,
 };
 use crate::{FEATURE_PROTO3_OPTIONAL, Response};
 use names::{
@@ -38,9 +36,10 @@ pub const FEATURES: u64 = FEATURE_PROTO3_OPTIONAL;
 ///
 /// A request that can't be decoded, and a file without `java_multiple_files` whose outer class
 /// can't be named, on which the plugin fails rather than responds. Other errors in the request,
-/// such as a bad or malformed option, go in the response, as they do from the plugin.
+/// such as a bad option, go in the response, as they do from the plugin.
 pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
-    let marks = Marks::from_request(request);
+    let marks = Marks::from_request(request)
+        .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
     let request = CodeGeneratorRequest::decode(request)
         .map_err(|error| format!("decode CodeGeneratorRequest: {error}"))?;
     // The plugin declares its features on errors too.
@@ -56,14 +55,6 @@ pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
             ..Response::default()
         }
         .encode_to_vec()
-    };
-    // The plugin reported a malformed option in the response, naming its method.
-    let marks = match marks {
-        Ok(marks) => marks,
-        Err(error @ MarksError::Options { .. }) => return Ok(response(Err(error.to_string()))),
-        Err(MarksError::Request(error)) => {
-            return Err(format!("decode CodeGeneratorRequest: {error}"));
-        }
     };
     let options = match Options::parse(request.parameter()) {
         Ok(options) => options,
@@ -655,21 +646,6 @@ const fn delivery_name(delivery: Delivery) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::tests::{method_options, request};
-
-    #[test]
-    fn a_malformed_method_option_is_reported_in_the_response() {
-        let response = generate(&request(Some(method_options(&[0x08])), None))
-            .unwrap_or_else(|error| panic!("{error}"));
-        let response =
-            Response::decode(response.as_slice()).unwrap_or_else(|error| panic!("{error}"));
-        let error = response.error.unwrap_or_default();
-        assert!(
-            error.starts_with("pkg.Svc.Call: malformed (trevrpc.method) option: "),
-            "{error}"
-        );
-        assert_eq!(response.file.len(), 0);
-    }
 
     #[test]
     fn options_are_parsed_as_the_plugin_parses_them() {

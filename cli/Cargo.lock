@@ -937,13 +937,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "trevrpc-generators-wasm"
-version = "0.0.0"
-dependencies = [
- "trevrpc-generators",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -71,8 +71,7 @@ impl Request {
     /// A request that can't be decoded, with the plugin's message.
     pub fn decode(request: &[u8]) -> Result<Self, String> {
         let malformed = |_| "malformed CodeGeneratorRequest".to_owned();
-        let marks = Marks::from_request(request)
-            .map_err(|_| "malformed CodeGeneratorRequest".to_owned())?;
+        let marks = Marks::from_request(request).map_err(malformed)?;
         let decoded = mirror::Request::decode(request).map_err(malformed)?;
         let mut files = Vec::with_capacity(decoded.proto_file.len());
         for (file_index, raw) in decoded.proto_file.iter().enumerate() {

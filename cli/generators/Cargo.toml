@@ -3,17 +3,16 @@ name = "trevrpc-generators"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95.0"
-description = "The TrevRPC service generators built into the trevrpc code generator, and into protoc-gen-trevrpc-go and protoc-gen-trevrpc-js as WebAssembly"
+description = "The TrevRPC service generators built into the trevrpc code generator"
 repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
-# Only the code generator and the WebAssembly module use it.
+# Only the code generator uses it.
 publish = false
 
 [lints]
 workspace = true
 
-# A feature per generator. The code generator carries them all; each WebAssembly module (wasm/)
-# has only its language's, so that a change to another generator doesn't change the module.
+# A feature per generator, which the code generator carries all of.
 [features]
 erlang = []
 # Elixir's services build on Erlang's generator, as protoc-gen-trevrpc-elixir on
@@ -27,8 +26,6 @@ kotlin = ["dep:sha2"]
 py = ["dep:sha2"]
 swift = []
 
-# Nothing that can't build for wasm32-unknown-unknown: the modules run this crate as
-# WebAssembly (see wasm/).
 [dependencies]
 # The requests and responses of the plugin protocol.
 prost = "0.14.4"

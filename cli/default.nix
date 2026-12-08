@@ -97,27 +97,6 @@ mkRustPackage (final: {
 
   passthru = {
     inherit lintCommands testCommands;
-    # The generators that plugins run as WebAssembly, each language's module of its own:
-    # wasm.go for protoc-gen-trevrpc-go, wasm.js for protoc-gen-trevrpc-js, and wasm.kotlin for
-    # protoc-gen-trevrpc-kotlin.
-    wasm = lib.genAttrs [ "go" "js" "kotlin" ] (
-      language:
-      callPackage ./generators/wasm {
-        inherit (final) src;
-        inherit language;
-        lockFile = ./Cargo.lock;
-      }
-    );
-    # The modules committed beside their plugins, where a package manager fetches the plugin's
-    # source, as Go's fetches protoc-gen-trevrpc-go's: the language, and the module's path from the
-    # repository's root. `nix run .#sync-wasm` writes them, and the trevrpc-cli-wasm check compares
-    # them with the modules. The npm package of protoc-gen-trevrpc-js embeds its module instead.
-    committedWasm = [
-      {
-        language = "go";
-        file = "trevrpc-go/cmd/protoc-gen-trevrpc-go/trevrpc-go.wasm";
-      }
-    ];
   };
 
   doInstallCheck = checked;

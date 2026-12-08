@@ -1,9 +1,8 @@
 //! The message codecs of JavaScript and TypeScript code, next to protoc-gen-es's. Ported from
-//! `protoc-gen-trevrpc-js`'s Node implementation on `@bufbuild/protoplugin`, with what it took from
-//! protoplugin and protobuf-es: its options, errors, file names and content are that
-//! implementation's, byte for byte, which `tests/js/expected` in the code generator holds. The
-//! plugin (`trevrpc-js/protoc-gen-trevrpc-js`) now runs this generator as WebAssembly (see
-//! `wasm/`), and the `trevrpc-cli-test` check compares the two.
+//! `protoc-gen-trevrpc-js` (`trevrpc-js/protoc-gen-trevrpc-js/src/plugin.js`), with what it takes
+//! from `@bufbuild/protoplugin` and protobuf-es: its options, errors, file names and content are
+//! the plugin's, byte for byte. `tests/js/expected` in the code generator holds the plugin's
+//! output, and the `trevrpc-cli-test` check compares the two.
 
 mod codecs;
 mod descriptor;
@@ -60,7 +59,7 @@ fn version() -> Result<String, String> {
 ///
 /// A request that can't be decoded, and the errors the plugin fails with, such as a bad option.
 /// The plugin exits with them rather than putting them in its response, as protoplugin's
-/// `runNodeJs` did, and so does `trevrpc` run as `protoc-gen-trevrpc-js`.
+/// `runNodeJs` does, and so does `trevrpc` run as `protoc-gen-trevrpc-js`.
 pub fn generate(request: &[u8]) -> Result<Vec<u8>, String> {
     let request = Request::decode(request).map_err(|error| error.to_string())?;
     let file = run(&request)?;

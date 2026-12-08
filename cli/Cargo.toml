@@ -15,10 +15,9 @@ name = "trevrpc"
 path = "src/main.rs"
 
 # The code generator; libprotoc, its protobuf compiler, a crate of its own so that other crates can
-# compile protos as protoc does; and the service generators it carries, which build for WebAssembly
-# too, and the modules that protoc-gen-trevrpc-go and protoc-gen-trevrpc-js run them as.
+# compile protos as protoc does; and the service generators it carries.
 [workspace]
-members = [".", "libprotoc", "generators", "generators/wasm"]
+members = [".", "libprotoc", "generators"]
 resolver = "3"
 
 [lints]

@@ -48,11 +48,13 @@ The plugin takes protobuf-es's plugin options: `target` (`js`, `ts`, `dts`, or a
 
 ## Development
 
-The generator is the [`trevrpc` code generator](../../cli)'s own (`cli/generators/src/js/`), the one `trevrpc generate --js-opt codecs` runs, compiled to WebAssembly (`cli/generators/wasm/`). The package carries the module as `src/trevrpc-js.wasm` and runs it with Node's WebAssembly, so it has no dependencies; changes to the generated code go to the generator, whose tests compare its output with `cli/tests/js/expected` and with this plugin's. A checkout doesn't hold the module: `npm run build` writes it from `TREVRPC_JS_WASM`, which the development shell sets to `nix build .#trevrpc-cli.wasm.js`'s.
+The plugin runs from this directory with the dependencies of trevrpc-js, whose tests generate codecs with it and check them against protobuf-es (`test/codec.test.js`):
 
 ```sh
-npm run build      # embed the generator module
-npm run check      # format check, lint, and the tests of the loader and the plugin
+npm ci --prefix ..
+npm run build --prefix ..
+npm test --prefix ..
+npm run check      # format check, lint
 ```
 
-trevrpc-js's tests generate codecs with the plugin and check them against protobuf-es (`test/codec.test.js`); its `npm run build` embeds the module here first. `nix build .#trevrpc-js.protocGen` builds the source with the module embedded, which the release publishes, runs the tests and the installed plugin; `nix build .#trevrpc-js` builds it too and puts it next to `trevrpc-interop-browser`.
+`nix build .#trevrpc-js.protocGen` checks the published files and runs the installed plugin; `nix build .#trevrpc-js` builds it too and puts it next to `trevrpc-interop-browser`.

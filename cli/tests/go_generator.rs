@@ -1,12 +1,10 @@
 //! The built-in Go service generator on every proto of `tests/go`, with each set of options.
 //!
 //! Its output is checked against the files of `tests/go/expected`, which come from
-//! `protoc-gen-trevrpc-go` as it was in Go, before it ran this generator as WebAssembly: a change
-//! to the output must change them too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test
-//! go_generator` writes them again.
+//! `protoc-gen-trevrpc-go`, the plugin it was ported from: a change to the output must change them
+//! too. `TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test go_generator` writes them again.
 //!
-//! `protoc-gen-trevrpc-go`, which runs the generator as WebAssembly, is checked against the
-//! built-in generator: the same files and errors. `TREVRPC_GO_PLUGIN` names its executable; the
+//! The plugin is checked against the built-in generator: the same files and errors. `TREVRPC_GO_PLUGIN` names its executable; the
 //! Nix checks build it from `trevrpc-go`, and locally:
 //!
 //! ```sh
