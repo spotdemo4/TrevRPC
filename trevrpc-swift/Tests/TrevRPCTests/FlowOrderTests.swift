@@ -33,7 +33,7 @@ private final class RecordingOwner: FlowOwner {
         return frame.payload
     }
 
-    func deliverDatagramMessages(_ messages: [[UInt8]]) {
+    func deliverDatagramMessages(_ messages: [[UInt8]], timings: [MessageTiming]?) {
         let delivery = state.withLock { state -> Int in
             state.deliveries += 1
             return state.deliveries
@@ -48,7 +48,7 @@ private final class RecordingOwner: FlowOwner {
         state.withLock { $0.delivered += messages }
     }
 
-    func deliverStreamMessage(_ message: [UInt8]) async -> Bool { true }
+    func deliverStreamMessage(_ message: [UInt8], timing: MessageTiming?) async -> Bool { true }
 
     func fail(_ error: RPCError) {}
 }

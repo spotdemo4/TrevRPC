@@ -310,6 +310,12 @@ final class QMuxConnection: ClientConnection {
         return try await session.openStream(priority: priority)
     }
 
+    /// The stats of the TCP connection under the session's TLS, as this end sees them.
+    func connectionStats() async -> ConnectionStats {
+        guard isOpen else { return ConnectionStats(transport: .qmux) }
+        return await tcpStats(channel)
+    }
+
     func close() {
         markClosed()
         channel.eventLoop.execute { [session] in session.close() }

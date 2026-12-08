@@ -81,6 +81,10 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         var opened = false
         var openWaiter: CheckedContinuation<Void, any Error>?
         var received: [UInt8] = []
+        /// Whether the reads from the stack are stamped, for a call that times its messages.
+        var timed = false
+        /// The stamps of the reads that brought `received`, when they are stamped.
+        var reads: [ArrivedRead] = []
         var fin = false
         /// A reader waits for the stack's next `readable` event.
         var wantsRead = false
@@ -264,6 +268,9 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         let reader = state.withLock { state -> CheckedContinuation<Void, Never>? in
             if buffer.readableBytes > 0 {
                 state.received.append(contentsOf: buffer.readableBytesView)
+                if state.timed {
+                    state.reads.append(ArrivedRead(size: buffer.readableBytes, at: .now))
+                }
             }
             switch outcome {
             case .endOfStream: state.fin = true
@@ -350,17 +357,34 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
     }
 
     func read() async throws -> [UInt8]? {
+        try await receive()?.bytes
+    }
+
+    func recordArrivals() {
+        state.withLock { $0.timed = true }
+    }
+
+    func readTimed() async throws -> TimedBytes? {
+        try await receive()
+    }
+
+    /// What the stream received since the last read, with the stamps of the reads from the stack
+    /// that brought it when they are stamped, or `nil` at the end.
+    private func receive() async throws -> TimedBytes? {
         while true {
             enum Next {
-                case data([UInt8])
+                case data(TimedBytes)
                 case end
                 case failure(StreamError)
                 case wait
             }
             let next = state.withLock { state -> Next in
                 if !state.received.isEmpty {
-                    defer { state.received = [] }
-                    return .data(state.received)
+                    defer {
+                        state.received = []
+                        if state.timed { state.reads = [] }
+                    }
+                    return .data(TimedBytes(bytes: state.received, reads: state.reads))
                 }
                 if state.fin { return .end }
                 if let failure = state.failure { return .failure(failure) }

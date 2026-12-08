@@ -86,9 +86,32 @@ Calls throw `RPCError`, with the status code, message, trailing metadata and det
 that waits on a call cancels the call, and so does dropping a streaming call before it finished. `CallOptions` carries
 the timeout, metadata, priority, frame size limit and callbacks for response headers and trailing metadata;
 `ChannelOptions` carries connection metadata, which each connection sends once its server has confirmed it, and
-compression settings. On a client-streaming or bidirectional call whose requests are droppable or unreliable,
+compression settings. A server-streaming or bidirectional call started with `CallOptions(messageTiming: true)` reports
+when each response arrived and how many bytes it took:
+
+```swift
+let replies = greeter.watch(.with { $0.name = "Ada" }, options: CallOptions(messageTiming: true))
+for try await (reply, timing) in replies.timed() {
+    if let timing, timing.laterBytes > 0, timing.lastByteAt > timing.firstByteAt {
+        let seconds = (timing.lastByteAt - timing.firstByteAt) / .seconds(1)
+        report(rate: Double(timing.laterBytes) / seconds)  // bytes per second
+    }
+}
+```
+
+On a client-streaming or bidirectional call whose requests are droppable or unreliable,
 `supersedeRequests()` abandons the requests still being written on message streams, as a sender of live data does
 before a newer one.
+
+`channel.transport` says which transport the current connection uses (`.quic` or `.qmux`), and
+`await channel.connectionStats()` reads its round-trip time, congestion window and loss as a `ConnectionStats`, or
+`nil` without a connection. Durations are `Duration`s, and a field the transport does not know is `nil`.
+
+```swift
+if let stats = await channel.connectionStats(), let rtt = stats.smoothedRTT {
+    print("\(stats.transport) RTT \(rtt), window \(stats.congestionWindow ?? 0) bytes")
+}
+```
 
 ## Status
 
@@ -103,6 +126,14 @@ Implemented, and checked against every server by the interop matrix:
   call's own stream sends by the new priority at once; swift-nio-quic has no stream priorities, so over QUIC only the
   server applies it.
 - The TCP fallback: QMux over TLS (`QMuxDialer`), and the race between QUIC and it (`FallbackDialer`).
+- Connection stats (`channel.connectionStats()`), read on the connection's event loop. Over native QUIC they are the
+  RTTs and the congestion window: swift-nio-quic has no API for them, so the client finds SwiftNetwork's connection
+  under swift-nio-quic's by reflection and reads its snapshot through SwiftNetwork's SPI, which the exact pins of
+  swift-nio-quic and swift-network-evolution keep in reach and the transport tests check. SwiftNetwork's counts of
+  what it sent and lost are outside its SPI, so they are unknown, and the latest RTT is the latest sample less the
+  server's ACK delay. Over QMux they come from `TCP_INFO` on Linux, which has every field but the latest RTT (the
+  byte counts from Linux 4.19), and `TCP_CONNECTION_INFO` on Apple platforms, which has every field but the minimum
+  RTT, in whole milliseconds. Once the connection has closed, a channel has none.
 - Compression: zstd with dictionaries (`ChannelOptions.compression`), negotiated per connection, compression without
   a dictionary on `COMPRESSION_MESSAGE` methods, and stream compression on `COMPRESSION_STREAM` methods, optimistic
   from the first call, with the replay of a call the server refuses. The codec is libzstd, built from the reference
@@ -121,13 +152,24 @@ Implemented, and checked against every server by the interop matrix:
   most 128 or 64 KiB beyond the read-ahead, a call reads at most 16 message streams at once and a connection holds
   at most 128, and the responses end once the streams their STREAM_COUNT announced arrived and the datagrams their
   DATAGRAM_COUNT announced did, or 10 ms passed. Over QMux every message goes on the call's stream.
+- Message arrival timing: a server-streaming or bidirectional call with `CallOptions(messageTiming: true)` records
+  when each response message arrived, which `receiveTimed()` and the `timed()` sequence return with it, as a
+  `MessageTiming` (`firstByteAt` and `lastByteAt`, `ContinuousClock` instants, `wireSize` and `laterBytes`), and `nil`
+  without the option. The transport stamps the reads that bring the call's bytes, over QUIC each read the call takes
+  from swift-nio-quic, over QMux each record as it arrives, and datagrams and message streams as they arrive; a call
+  without the option reads no clock. See
+  [Message Arrival Timing](../wiki/Connection-Lifecycle.md#message-arrival-timing).
+- The load-benchmark client: `trevrpc-interop-swift bench` runs every scenario and compression mode of
+  [`bench/README.md`](../bench/README.md#client), and the packaged `trevrpc-bench` runs it against the Go and Rust
+  servers. It reports no wire bytes per message, which needs the bytes the connection sent and received: the connection
+  stats count no bytes received.
 
 Not implemented yet:
 
 - Applying a call's priority to its own stream and its message streams over QUIC: swift-nio-quic has no stream
   priorities. Over QMux the client sends by it.
 - A transport over Network.framework, which iOS apps should prefer for its handling of network changes.
-- Client stats, message timing, request validation and the load benchmark client.
+- Request validation.
 
 ## Developing
 

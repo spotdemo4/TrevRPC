@@ -42,11 +42,19 @@ public protocol ClientConnection: AnyObject, Sendable {
     func close()
     /// The connection's datagrams and unidirectional streams, `nil` on a transport without them.
     var flowTransport: (any FlowTransport)? { get }
+    /// A snapshot of what the transport knows about the connection, read now; only its transport
+    /// on a transport that keeps no stats, and once the connection has closed.
+    func connectionStats() async -> ConnectionStats
 }
 
 extension ClientConnection {
     /// No datagrams or unidirectional streams, as over QMux.
     public var flowTransport: (any FlowTransport)? { nil }
+
+    /// Only the transport, on a transport that keeps no stats.
+    public func connectionStats() async -> ConnectionStats {
+        ConnectionStats(transport: kind)
+    }
 
     /// Opens a bidirectional stream for a call without a priority.
     public func openStream() async throws -> any ClientStream {
@@ -81,6 +89,12 @@ public protocol ClientStream: AnyObject, Sendable {
     /// Sends what the stream has not sent yet by `priority`, where the transport schedules its
     /// streams itself; others ignore it. Never blocks.
     func prioritize(_ priority: Priority)
+    /// Starts stamping the reads that bring the stream's bytes, for ``readTimed()``. A call that
+    /// times its messages asks before any byte can arrive; others never ask, and pay nothing.
+    func recordArrivals()
+    /// The next bytes received, as ``read()`` returns them, with when the transport's reads that
+    /// brought them returned (see ``MessageTiming``). Throws ``StreamError``.
+    func readTimed() async throws -> TimedBytes?
 }
 
 extension ClientStream {

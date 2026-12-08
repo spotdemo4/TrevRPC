@@ -14,7 +14,7 @@ extension CallCore: FlowOwner {
         guard requests || (responses && responseDelivery != .reliable), let flows = connection.flows,
             let flow = flows.open(
                 owner: self, sendsDatagrams: requests && requestDelivery == .unreliable, sendsStreams: requests,
-                receives: responses, maxFrameSize: maxFrameSize)
+                receives: responses, maxFrameSize: maxFrameSize, timed: timed)
         else { return nil }
         let attached = state.withLock { state -> Bool in
             guard state.end == nil && state.error == nil else { return false }
@@ -104,16 +104,17 @@ extension CallCore: FlowOwner {
         }
     }
 
-    func deliverDatagramMessages(_ messages: [[UInt8]]) {
+    func deliverDatagramMessages(_ messages: [[UInt8]], timings: [MessageTiming]?) {
         let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
             guard state.error == nil && state.end == nil else { return [] }
-            for message in messages {
+            for (index, message) in messages.enumerated() {
                 // Datagrams cannot be paced, so those the call has no room for are dropped.
                 guard message.count <= maxFrameSize,
                     state.queuedCount < readAheadMessages + heldDatagramMessages,
                     state.queuedBytes + message.count <= readAheadBytes + heldDatagramBytes
                 else { continue }
                 state.queue.append(message)
+                if timed { state.timings.append(timings?[index]) }
                 state.queuedBytes += message.count
             }
             return state.takeWaiters()
@@ -121,12 +122,13 @@ extension CallCore: FlowOwner {
         for waiter in waiters { waiter.resume() }
     }
 
-    func deliverStreamMessage(_ message: [UInt8]) async -> Bool {
+    func deliverStreamMessage(_ message: [UInt8], timing: MessageTiming?) async -> Bool {
         while true {
             let delivered = state.withLock { state -> (Bool, [CheckedContinuation<Void, Never>])? in
                 if state.error != nil || state.end != nil { return (false, []) }
                 guard state.headers != nil && Self.hasRoom(state) else { return nil }
                 state.queue.append(message)
+                if timed { state.timings.append(timing) }
                 state.queuedBytes += message.count
                 return (true, state.takeWaiters())
             }

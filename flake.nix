@@ -429,6 +429,7 @@
                 trevrpc-py-interop
                 trevrpc-rust
                 ;
+              inherit trevrpc-swift;
             };
             # nix run .#trevrpc-bench-micro: the Go and Rust microbenchmarks, from the checkout.
             trevrpc-bench-micro = pkgs.callPackage ./bench/micro.nix { };

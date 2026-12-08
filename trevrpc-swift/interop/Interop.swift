@@ -459,6 +459,10 @@ struct Interop {
             handler.logLevel = .warning
             return handler
         }
+        // The load-benchmark client of bench/README.md, in Bench.swift.
+        if CommandLine.arguments.dropFirst().first == "bench" {
+            exit(await Bench.main(Array(CommandLine.arguments.dropFirst(2))))
+        }
         let args = parseArguments()
         if let selected = args.scenarios {
             let unknown = selected.subtracting(scenarios.map(\.0))

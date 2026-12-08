@@ -101,10 +101,11 @@ public struct QUICDialer: Dialer {
                 channel.close(promise: nil)
             }
             // The connection's datagrams go to its calls' flows.
-            try await connection.eventLoop.submit {
+            let stats = try await connection.eventLoop.submit {
                 try connection.channel.pipeline.syncOperations.addHandler(DatagramReader(sink: sink))
+                return QUICStatsSource(channel: connection.channel)
             }.get()
-            return QUICClientConnection(channel: channel, connection: connection, sink: sink)
+            return QUICClientConnection(channel: channel, connection: connection, sink: sink, stats: stats)
         } catch {
             channel.close(promise: nil)
             if Task.isCancelled { throw CancellationError() }
@@ -119,13 +120,19 @@ final class QUICClientConnection: ClientConnection {
     let connection: QUICStreamConnection<StreamConsumer>
     /// Where the connection's datagrams and the server's unidirectional streams go.
     let sink: FlowSink
+    /// Where the connection's stats come from.
+    let stats: QUICStatsSource
     private let open = Atomic(true)
     private let datagramsAccepted = Atomic(true)
 
-    init(channel: any NIOCore.Channel, connection: QUICStreamConnection<StreamConsumer>, sink: FlowSink) {
+    init(
+        channel: any NIOCore.Channel, connection: QUICStreamConnection<StreamConsumer>, sink: FlowSink,
+        stats: QUICStatsSource
+    ) {
         self.channel = channel
         self.connection = connection
         self.sink = sink
+        self.stats = stats
         // The connection's channel closes with the connection, by either side or on idle timeout.
         connection.channel.closeFuture.whenComplete { [weak self] _ in
             self?.markClosed()
@@ -194,6 +201,10 @@ final class QUICClientConnection: ClientConnection {
             throw RPCError(.unavailable, "cannot open a stream: \(error)")
         }
         return stream
+    }
+
+    func connectionStats() async -> ConnectionStats {
+        await stats.read(open: isOpen)
     }
 
     func close() {

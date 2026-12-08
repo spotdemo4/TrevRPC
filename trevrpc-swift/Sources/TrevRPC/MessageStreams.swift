@@ -200,7 +200,8 @@ final class MessageStreamSender: Sendable {
 /// others wait unread, which their flow control bounds. A completed stream's message is delivered
 /// once the call has read the response's HEADERS and has room for it, and then counts toward the
 /// response's STREAM_COUNT. A stream that breaks the protocol fails the call; one that is reset is
-/// dropped silently.
+/// dropped silently. A `timed` intake resolves each message's timing from the stamps of the reads
+/// that brought its stream, from the stream's first byte.
 final class MessageStreamIntake: Sendable {
     private struct State {
         var reading = 0
@@ -218,11 +219,13 @@ final class MessageStreamIntake: Sendable {
 
     private weak let owner: (any FlowOwner)?
     private let maxFrameSize: Int
+    private let timed: Bool
     private let state = Guarded(State())
 
-    init(owner: any FlowOwner, maxFrameSize: Int) {
+    init(owner: any FlowOwner, maxFrameSize: Int, timed: Bool = false) {
         self.owner = owner
         self.maxFrameSize = maxFrameSize
+        self.timed = timed
     }
 
     /// The message streams of the direction counted so far.
@@ -235,8 +238,10 @@ final class MessageStreamIntake: Sendable {
     var isAwaitingStreams: Bool { state.peek { $0.awaiting != nil } }
 
     /// Reads a stream whose flow ID `reader` read, and delivers its message. `ended` says the stream
-    /// already ended.
-    func read(_ stream: any ClientStream, _ reader: MessageStreamReader, ended: Bool) async {
+    /// already ended, and `arrivals` holds the stamps of the reads so far, if the stream is stamped.
+    func read(_ stream: any ClientStream, _ reader: MessageStreamReader, ended: Bool, arrivals: ArrivalLog? = nil)
+        async
+    {
         let id = ObjectIdentifier(stream)
         var queued = false
         let admitted = await state.wait { state -> Bool? in
@@ -266,11 +271,15 @@ final class MessageStreamIntake: Sendable {
         }
         var reader = reader
         reader.maxFrameSize = maxFrameSize
+        // A call that does not time its messages reads without the stamps, which the stream may
+        // carry when another call on the connection times its messages.
+        var arrivals = timed ? arrivals : nil
         var result = ended ? reader.finish() : reader.feed([])
+        var timing: MessageTiming?
         while result == nil {
             let chunk: [UInt8]?
             do {
-                chunk = try await stream.read()
+                chunk = try await stream.read(recording: &arrivals)
             } catch {
                 // Reset, or stopped when the direction ended: dropped, and the call goes on.
                 stream.close()
@@ -281,6 +290,17 @@ final class MessageStreamIntake: Sendable {
                 return
             }
             result = chunk.map { reader.feed($0) } ?? reader.finish()
+            if arrivals != nil {
+                if reader.hasMessage, let span = reader.messageSpan {
+                    // The message arrived whole: its timing is known, and what follows it is not
+                    // recorded, so that frames after it do not grow the log.
+                    timing = arrivals?.frame(span)
+                    arrivals = nil
+                } else {
+                    arrivals?.discard(upTo: reader.messageSpan?.lowerBound ?? reader.scanned)
+                    if let log = arrivals { owner?.observeArrivals(log.count) }
+                }
+            }
         }
         guard let owner else {
             stop(stream)
@@ -296,7 +316,10 @@ final class MessageStreamIntake: Sendable {
                 owner.fail(error)
                 return
             }
-            guard await owner.deliverStreamMessage(message) else { return }
+            if timing == nil {
+                timing = reader.messageSpan.flatMap { arrivals?.frame($0) }
+            }
+            guard await owner.deliverStreamMessage(message, timing: timing) else { return }
             state.withLock { state in
                 if !state.ended { state.counted += 1 }
             }

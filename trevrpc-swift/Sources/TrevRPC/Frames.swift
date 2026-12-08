@@ -72,7 +72,11 @@ func encodeFrame<C: Collection>(_ type: FrameType, _ payload: C) -> [UInt8] wher
 struct FrameReader {
     private var buffer: [UInt8] = []
     private var offset = 0
+    /// The bytes of the stream dropped from the front of `buffer`.
+    private var discarded = 0
     private let maxFrameSize: Int
+    /// The stream offsets of the frame ``next()`` returned last, header included.
+    private(set) var lastFrame = 0..<0
 
     init(maxFrameSize: Int = defaultMaxFrameSize) {
         self.maxFrameSize = maxFrameSize
@@ -81,10 +85,14 @@ struct FrameReader {
     /// The bytes received but not yet read as part of a frame.
     var buffered: Int { buffer.count - offset }
 
+    /// The stream offset of the next frame to read: every frame before it was returned or skipped.
+    var consumed: Int { discarded + offset }
+
     /// Appends received bytes.
     mutating func feed<C: Collection>(_ data: C) where C.Element == UInt8 {
         if offset > 0 && offset * 2 >= buffer.count {
             buffer.removeFirst(offset)
+            discarded += offset
             offset = 0
         }
         buffer.append(contentsOf: data)
@@ -93,6 +101,7 @@ struct FrameReader {
     /// The next known frame, or `nil` until more bytes arrive.
     mutating func next() throws(RPCError) -> Frame? {
         while true {
+            let start = offset
             guard let (type, afterType) = Varint.decode(buffer, at: offset),
                 let (length, afterLength) = Varint.decode(buffer, at: afterType)
             else {
@@ -106,6 +115,7 @@ struct FrameReader {
             guard end <= buffer.count else { return nil }
             offset = end
             if let known = FrameType(rawValue: type) {
+                lastFrame = discarded + start..<discarded + end
                 return Frame(type: known, payload: Array(buffer[afterLength..<end]))
             }
         }

@@ -92,6 +92,19 @@ public final class Channel: Sendable {
         return connection.transport.kind
     }
 
+    /// A snapshot of the stats of the current connection, read now: its round-trip time, congestion
+    /// window and loss, as the client sees them (see ``ConnectionStats``), or `nil` while there is
+    /// none. It reads them on the connection's event loop, a few fields over QUIC or one getsockopt
+    /// call over QMux. Each read is a hop onto that event loop, which over QUIC is also the one that
+    /// carries every call's packets and can be the connection's bottleneck under load, so sample on a
+    /// timer rather than for every message.
+    public func connectionStats() async -> ConnectionStats? {
+        guard let connection = state.withLock({ $0.connection }), connection.transport.isOpen else {
+            return nil
+        }
+        return await connection.transport.connectionStats()
+    }
+
     /// The DATAGRAM frames the current connection received, for diagnostics; `0` without one.
     public var datagramsReceived: Int {
         state.withLock { $0.connection }?.flows?.datagramsReceived ?? 0

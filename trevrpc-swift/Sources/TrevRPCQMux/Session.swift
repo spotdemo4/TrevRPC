@@ -184,6 +184,8 @@ final class QMuxSession: ChannelInboundHandler, @unchecked Sendable {
 
     private var idleTimeout: TimeAmount = .zero
     private var lastActivity = NIODeadline.now()
+    /// When the record being handled arrived, once a stream that times its messages asked.
+    private var recordArrival: ContinuousClock.Instant?
     private var idleTimer: RepeatedTask?
     private var flushScheduled = false
     private var closeFrame: [UInt8]?
@@ -439,8 +441,18 @@ final class QMuxSession: ChannelInboundHandler, @unchecked Sendable {
             inbound.moveReaderIndex(forwardBy: headerLength)
             let data = inbound.readBytes(length: Int(size))!
             lastActivity = .now()
+            recordArrival = nil
             try handleRecord(data)
         }
+    }
+
+    /// When the record whose frames are being handled arrived, for the streams that time their
+    /// messages: the clock is read once per record, and only when one asks.
+    func arrivalTime() -> ContinuousClock.Instant {
+        if let at = recordArrival { return at }
+        let at = ContinuousClock.now
+        recordArrival = at
+        return at
     }
 
     private func handleRecord(_ data: [UInt8]) throws(QMuxError) {

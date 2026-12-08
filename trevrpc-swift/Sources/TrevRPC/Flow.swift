@@ -32,13 +32,20 @@ protocol FlowOwner: AnyObject, Sendable {
     /// The message a message frame carries; throws for one the call cannot accept.
     func decodeFlowMessage(_ frame: Frame) throws(RPCError) -> [UInt8]
     /// Queues datagram messages behind the messages that arrived before them, dropping those the
-    /// call has no room for. It must not block.
-    func deliverDatagramMessages(_ messages: [[UInt8]])
-    /// Queues a message stream's message once the call read the response's HEADERS and has room,
-    /// waiting until then. Returns `false` once the call ended.
-    func deliverStreamMessage(_ message: [UInt8]) async -> Bool
+    /// call has no room for, with their timings, at the same indices, when the flow is timed. It
+    /// must not block.
+    func deliverDatagramMessages(_ messages: [[UInt8]], timings: [MessageTiming]?)
+    /// Queues a message stream's message, with its timing when the flow is timed, once the call read
+    /// the response's HEADERS and has room, waiting until then. Returns `false` once the call ended.
+    func deliverStreamMessage(_ message: [UInt8], timing: MessageTiming?) async -> Bool
     /// Fails the call.
     func fail(_ error: RPCError)
+    /// For tests: the size of a timed message stream's arrival log after each of its reads.
+    func observeArrivals(_ count: Int)
+}
+
+extension FlowOwner {
+    func observeArrivals(_ count: Int) {}
 }
 
 /// The flows of one connection: gives calls their flow IDs, and hands each datagram and each of the
@@ -50,6 +57,9 @@ final class FlowTable: FlowReceiver {
         var closed: String?
         var heldStreams = 0
         var datagramsReceived = 0
+        /// The open flows whose calls time their messages: while there are any, the server's
+        /// streams are stamped from their first byte, before their flow ID says whose they are.
+        var timedFlows = 0
     }
 
     let transport: any FlowTransport
@@ -64,24 +74,29 @@ final class FlowTable: FlowReceiver {
     var datagramsReceived: Int { state.peek { $0.datagramsReceived } }
 
     /// Opens a flow for a call, `nil` once the connection closed. IDs count up from 1 and are never
-    /// reused on the connection.
-    func open(owner: any FlowOwner, sendsDatagrams: Bool, sendsStreams: Bool, receives: Bool, maxFrameSize: Int)
-        -> Flow?
-    {
+    /// reused on the connection. A `timed` flow stamps the datagrams and message streams it
+    /// receives (see ``MessageTiming``).
+    func open(
+        owner: any FlowOwner, sendsDatagrams: Bool, sendsStreams: Bool, receives: Bool, maxFrameSize: Int,
+        timed: Bool = false
+    ) -> Flow? {
         state.withLock { state -> Flow? in
             guard state.closed == nil else { return nil }
             let id = state.next
             state.next += 1
             let flow = Flow(
                 id: id, table: self, owner: owner, sendsDatagrams: sendsDatagrams, sendsStreams: sendsStreams,
-                receives: receives, maxFrameSize: maxFrameSize)
+                receives: receives, maxFrameSize: maxFrameSize, timed: timed)
             state.flows[id] = flow
+            if timed { state.timedFlows += 1 }
             return flow
         }
     }
 
     func remove(_ id: UInt64) {
-        state.withLock { _ = $0.flows.removeValue(forKey: id) }
+        state.withLock { state in
+            if state.flows.removeValue(forKey: id)?.timed == true { state.timedFlows -= 1 }
+        }
     }
 
     // MARK: FlowReceiver
@@ -104,6 +119,7 @@ final class FlowTable: FlowReceiver {
     func connectionClosed(_ reason: String) {
         let flows = state.withLock { state -> [Flow] in
             state.closed = state.closed ?? reason
+            state.timedFlows = 0
             defer { state.flows = [:] }
             return Array(state.flows.values)
         }
@@ -126,12 +142,14 @@ final class FlowTable: FlowReceiver {
             return
         }
         defer { state.withLock { $0.heldStreams -= 1 } }
+        var arrivals: ArrivalLog? = state.peek { $0.timedFlows > 0 } ? ArrivalLog() : nil
+        if arrivals != nil { stream.recordArrivals() }
         var reader = MessageStreamReader()
         var ended = false
         while reader.flow == nil {
             let chunk: [UInt8]?
             do {
-                chunk = try await stream.read()
+                chunk = try await stream.read(recording: &arrivals)
             } catch {
                 // Reset before its flow ID: it belongs to no call.
                 stream.close()
@@ -152,7 +170,7 @@ final class FlowTable: FlowReceiver {
             if ended { stream.close() } else { stop(stream) }
             return
         }
-        await intake.read(stream, reader, ended: ended)
+        await intake.read(stream, reader, ended: ended, arrivals: arrivals)
     }
 }
 
@@ -174,6 +192,8 @@ final class Flow: Sendable {
         var sendEnded = false
         var opened = false
         var held: [[UInt8]] = []
+        /// The timings of the held messages, at the same indices, when the flow is timed.
+        var heldTimings: [MessageTiming] = []
         var heldBytes = 0
         /// Datagrams the stack took, which DATAGRAM_COUNT reports.
         var sent: UInt64 = 0
@@ -190,19 +210,22 @@ final class Flow: Sendable {
     private weak let owner: (any FlowOwner)?
     private let sendsDatagrams: Bool
     private let receives: Bool
+    /// Whether the flow's call times its messages.
+    let timed: Bool
     private let state = Guarded(State())
 
     fileprivate init(
         id: UInt64, table: FlowTable, owner: any FlowOwner, sendsDatagrams: Bool, sendsStreams: Bool, receives: Bool,
-        maxFrameSize: Int
+        maxFrameSize: Int, timed: Bool
     ) {
         self.id = id
         self.table = table
         self.owner = owner
         self.sendsDatagrams = sendsDatagrams
         self.receives = receives
+        self.timed = timed
         sender = sendsStreams ? MessageStreamSender(transport: table.transport, flow: id) : nil
-        intake = receives ? MessageStreamIntake(owner: owner, maxFrameSize: maxFrameSize) : nil
+        intake = receives ? MessageStreamIntake(owner: owner, maxFrameSize: maxFrameSize, timed: timed) : nil
     }
 
     // MARK: Requests
@@ -240,6 +263,7 @@ final class Flow: Sendable {
     // MARK: Responses
 
     fileprivate func receiveDatagram(_ datagram: [UInt8], from start: Int) {
+        let arrived: ContinuousClock.Instant? = timed ? .now : nil
         let accepted = state.withLock { state -> Bool in
             guard receives && !state.closed else { return false }
             state.received += 1
@@ -247,7 +271,11 @@ final class Flow: Sendable {
         }
         guard accepted, let owner, let frames = datagramFrames(datagram, from: start) else { return }
         var messages: [[UInt8]] = []
-        for frame in frames {
+        var timings: [MessageTiming]?
+        if let arrived {
+            timings = frames.map { MessageTiming.datagram(at: arrived, wireSize: $0.wireSize) }
+        }
+        for (frame, _) in frames {
             // A message the call cannot take drops its datagram whole.
             guard let message = try? owner.decodeFlowMessage(frame) else { return }
             messages.append(message)
@@ -257,10 +285,10 @@ final class Flow: Sendable {
         state.withLock { state in
             guard !state.closed else { return }
             if state.opened {
-                owner.deliverDatagramMessages(messages)
+                owner.deliverDatagramMessages(messages, timings: timings)
                 return
             }
-            for message in messages {
+            for (index, message) in messages.enumerated() {
                 if !state.held.isEmpty
                     && (state.held.count >= heldDatagramMessages
                         || state.heldBytes + message.count > heldDatagramBytes)
@@ -268,6 +296,7 @@ final class Flow: Sendable {
                     break
                 }
                 state.held.append(message)
+                if let timings { state.heldTimings.append(timings[index]) }
                 state.heldBytes += message.count
             }
         }
@@ -282,9 +311,10 @@ final class Flow: Sendable {
             guard !state.opened else { return }
             state.opened = true
             if !state.held.isEmpty {
-                owner?.deliverDatagramMessages(state.held)
+                owner?.deliverDatagramMessages(state.held, timings: timed ? state.heldTimings : nil)
             }
             state.held = []
+            state.heldTimings = []
             state.heldBytes = 0
         }
     }
@@ -309,6 +339,7 @@ final class Flow: Sendable {
         let first = state.withLock { state -> Bool in
             defer { state.closed = true }
             state.held = []
+            state.heldTimings = []
             state.heldBytes = 0
             return !state.closed
         }

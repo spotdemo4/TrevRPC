@@ -19,6 +19,11 @@ public struct CallOptions: Sendable {
     /// Servers of TrevRPC 1.14 and earlier wait for that end before they run the call, so leave it
     /// off against them. Client-streaming and bidirectional calls take changes without it.
     public var priorityUpdates: Bool
+    /// Records when each response message of a server-streaming or bidirectional call arrives,
+    /// which `receiveTimed()` returns with it (see ``MessageTiming``). It reads the clock once per
+    /// read of the transport that brings bytes of the call's streams, which a call that does not
+    /// use the times need not pay for. Unary and client-streaming calls ignore it.
+    public var messageTiming: Bool
     /// Called with the response headers, empty when the server sent none, as soon as they, the
     /// first message or the final status arrive.
     public var onResponseHeaders: (@Sendable (Metadata) -> Void)?
@@ -32,6 +37,7 @@ public struct CallOptions: Sendable {
         maxFrameSize: Int? = nil,
         priority: Priority? = nil,
         priorityUpdates: Bool = false,
+        messageTiming: Bool = false,
         onResponseHeaders: (@Sendable (Metadata) -> Void)? = nil,
         onResponseMetadata: (@Sendable (Metadata) -> Void)? = nil
     ) {
@@ -40,6 +46,7 @@ public struct CallOptions: Sendable {
         self.maxFrameSize = maxFrameSize
         self.priority = priority
         self.priorityUpdates = priorityUpdates
+        self.messageTiming = messageTiming
         self.onResponseHeaders = onResponseHeaders
         self.onResponseMetadata = onResponseMetadata
     }
@@ -76,11 +83,16 @@ final class CallCore: Sendable {
     }
 
     struct State {
+        /// For tests: told the size of a timed call's arrival logs after each read.
+        var arrivalsObserver: (@Sendable (Int) -> Void)?
         var stream: (any ClientStream)?
         /// Whether the REQUEST was written, after which request messages may follow.
         var requestWritten = false
         var headers: Metadata?
         var queue: [[UInt8]] = []
+        /// The timing of each message in `queue`, at the same index, on a call that times its
+        /// messages; empty on others.
+        var timings: [MessageTiming?] = []
         var queueHead = 0
         var queuedBytes = 0
         /// What follows the queued messages: the OK status or the call's error.
@@ -153,7 +165,12 @@ final class CallCore: Sendable {
     private let onResponseMetadata: (@Sendable (Metadata) -> Void)?
     /// Whether the call holds its request FIN back for priority updates until the response ends.
     private let held: Bool
+    /// Whether the call records when its response messages arrive.
+    let timed: Bool
     let state: Mutex<State>
+    /// Whether a test observes the call's arrival logs, so that reads of a timed call take the
+    /// state's lock for the observer only then.
+    private let observingArrivals = Atomic(false)
 
     /// Starts a call: opens its stream, then writes its REQUEST, with `first`, the encoded request
     /// message of a unary or server-streaming call, and the end of the request stream after it.
@@ -173,6 +190,7 @@ final class CallCore: Sendable {
         onResponseMetadata = options.onResponseMetadata
         let held = kind == .serverStreaming && options.priorityUpdates
         self.held = held
+        timed = options.messageTiming && kind.streamsResponses
         state = Mutex(
             State(
                 updates: PriorityUpdates(enabled: held || kind.streamsRequests),
@@ -289,6 +307,8 @@ final class CallCore: Sendable {
             fail(streamFailure(error))
             return
         }
+        // Before the REQUEST, so before any response byte can arrive.
+        if timed { stream.recordArrivals() }
         let flow = openFlow(on: connection)
         // A call with a flow is never optimistic: its replay would need a flow of its own.
         let compression = CallCompression(
@@ -383,10 +403,11 @@ final class CallCore: Sendable {
         var stream = stream
         var grammar = grammar
         var reader = FrameReader(maxFrameSize: maxFrameSize)
+        var arrivals: ArrivalLog? = timed ? ArrivalLog() : nil
         var headersReported = false
         do {
             while true {
-                guard let frame = try await nextFrame(stream, &reader) else {
+                guard let frame = try await nextFrame(stream, &reader, &arrivals) else {
                     throw RPCError(.internal, "response stream ended before STATUS")
                 }
                 if !compression.settled {
@@ -395,6 +416,7 @@ final class CallCore: Sendable {
                         guard let replay = try await replay(refused: stream, compression) else { return }
                         (stream, grammar) = replay
                         reader = FrameReader(maxFrameSize: maxFrameSize)
+                        arrivals = timed ? ArrivalLog() : nil
                         continue
                     }
                     settle(compression)
@@ -416,7 +438,8 @@ final class CallCore: Sendable {
                     flowSender?.enable()
                 }
                 if let payload {
-                    guard await enqueue(payload) else { return }
+                    let timing = arrivals?.frame(reader.lastFrame)
+                    guard await enqueue(payload, timing) else { return }
                 }
                 if grammar.status != nil {
                     break
@@ -487,6 +510,7 @@ final class CallCore: Sendable {
             throw RPCError(
                 .unavailable, "transport unavailable: the connection ended before a refused call was replayed")
         }
+        if timed { stream.recordArrivals() }
         var metadata = callMetadata
         var request = self.request
         request.priority = opened?.wire
@@ -568,13 +592,20 @@ final class CallCore: Sendable {
         maybeClose()
     }
 
-    /// The next known frame of `stream`, or `nil` at its end.
-    private func nextFrame(_ stream: any ClientStream, _ reader: inout FrameReader) async throws -> Frame? {
+    /// The next known frame of `stream`, or `nil` at its end; `arrivals` records the reads of a call
+    /// that times its messages.
+    private func nextFrame(
+        _ stream: any ClientStream, _ reader: inout FrameReader, _ arrivals: inout ArrivalLog?
+    ) async throws -> Frame? {
         while true {
             if let frame = try reader.next() {
                 return frame
             }
-            guard let chunk = try await stream.read() else {
+            // The frames read so far were handled or skipped: their reads can go, so that frames
+            // never resolved, as unknown ones, do not grow the log.
+            arrivals?.discard(upTo: reader.consumed)
+            if let log = arrivals { observeArrivals(log.count) }
+            guard let chunk = try await stream.read(recording: &arrivals) else {
                 state.withLock { $0.readFinished = true }
                 if reader.buffered > 0 {
                     throw RPCError(.internal, "stream ended in the middle of a frame")
@@ -588,8 +619,9 @@ final class CallCore: Sendable {
     /// Reads what follows STATUS to the end of the stream: a known frame aborts the stream instead
     /// of changing the reported outcome.
     private func drain(_ stream: any ClientStream, _ reader: inout FrameReader) async {
+        var untimed: ArrivalLog? = nil
         do {
-            if let frame = try await nextFrame(stream, &reader) {
+            if let frame = try await nextFrame(stream, &reader, &untimed) {
                 abort(stream, reason: RPCError(.internal, "frame of type \(frame.type.rawValue) after STATUS"))
                 return
             }
@@ -609,7 +641,7 @@ final class CallCore: Sendable {
 
     /// Queues a response message, waiting while the queue is full. Returns false once the call
     /// failed.
-    private func enqueue(_ payload: [UInt8]) async -> Bool {
+    private func enqueue(_ payload: [UInt8], _ timing: MessageTiming?) async -> Bool {
         while true {
             let ready = state.withLock { state -> Bool? in
                 if state.error != nil { return nil }
@@ -625,6 +657,7 @@ final class CallCore: Sendable {
             case true?:
                 let waiters = state.withLock { state in
                     state.queue.append(payload)
+                    if timed { state.timings.append(timing) }
                     state.queuedBytes += payload.count
                     return state.takeWaiters()
                 }
@@ -649,18 +682,26 @@ final class CallCore: Sendable {
 
     /// The next response message, or `nil` after the final OK status.
     func receive() async throws(RPCError) -> [UInt8]? {
+        try await receivePayload()?.payload
+    }
+
+    /// The next response message with its timing, `nil` unless the call times its messages, or
+    /// `nil` after the final OK status.
+    func receivePayload() async throws(RPCError) -> (payload: [UInt8], timing: MessageTiming?)? {
         while true {
-            let taken = state.withLock { state -> Result<[UInt8]?, RPCError>? in
+            let taken = state.withLock { state -> Result<([UInt8], MessageTiming?)?, RPCError>? in
                 if state.queuedCount > 0 {
                     let payload = state.queue[state.queueHead]
+                    let timing = timed ? state.timings[state.queueHead] : nil
                     state.queue[state.queueHead] = []
                     state.queueHead += 1
                     state.queuedBytes -= payload.count
                     if state.queueHead >= 64 && state.queueHead * 2 >= state.queue.count {
                         state.queue.removeFirst(state.queueHead)
+                        if timed { state.timings.removeFirst(state.queueHead) }
                         state.queueHead = 0
                     }
-                    return .success(payload)
+                    return .success((payload, timing))
                 }
                 switch state.end {
                 case .ok?: return .success(nil)
@@ -1048,6 +1089,7 @@ final class CallCore: Sendable {
             state.error = error
             state.updates.end()
             state.queue = []
+            state.timings = []
             state.queueHead = 0
             state.queuedBytes = 0
             state.end = .failed(error)
@@ -1153,6 +1195,19 @@ final class CallCore: Sendable {
 
     /// How many tasks wait on the call's state.
     var waiterCount: Int { state.withLock { $0.waiters.count } }
+
+    /// Tells the test observing the call the size of an arrival log; only timed calls ask, and
+    /// without an observer it reads one atomic flag.
+    func observeArrivals(_ count: Int) {
+        guard observingArrivals.load(ordering: .acquiring) else { return }
+        state.withLock { $0.arrivalsObserver }?(count)
+    }
+
+    /// Has a test told the size of the call's arrival logs after each read.
+    func observeArrivals(with observer: @escaping @Sendable (Int) -> Void) {
+        state.withLock { $0.arrivalsObserver = observer }
+        observingArrivals.store(true, ordering: .releasing)
+    }
 
     /// Whether the call takes no more priority changes: it ended its requests, or takes none.
     var priorityUpdatesClosed: Bool { state.withLock { $0.updates.isClosed } }

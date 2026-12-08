@@ -134,6 +134,11 @@ final class FakeStream: ClientStream {
         var closed = false
         // Server to client.
         var toClient: [UInt8] = []
+        /// When each part of `toClient` arrived, as a transport that stamps its reads reports it.
+        var stamps: [ArrivedRead] = []
+        /// Whether the client asked for its reads to be stamped, and how many timed reads it made.
+        var recordsArrivals = false
+        var timedReads = 0
         var serverFIN = false
         var serverReset: UInt64?
         var serverStopped: UInt64?
@@ -212,10 +217,27 @@ final class FakeStream: ClientStream {
     }
 
     func read() async throws -> [UInt8]? {
-        let result: Result<[UInt8]?, StreamError> = await wait { state in
+        try await receive()?.bytes
+    }
+
+    func recordArrivals() {
+        changed { $0.recordsArrivals = true }
+    }
+
+    /// What the server sent since the last read, stamped as ``sendRaw(_:end:at:)`` scripted it.
+    func readTimed() async throws -> TimedBytes? {
+        changed { $0.timedReads += 1 }
+        return try await receive()
+    }
+
+    private func receive() async throws -> TimedBytes? {
+        let result: Result<TimedBytes?, StreamError> = await wait { state in
             if !state.toClient.isEmpty {
-                defer { state.toClient = [] }
-                return .success(state.toClient)
+                defer {
+                    state.toClient = []
+                    state.stamps = []
+                }
+                return .success(TimedBytes(bytes: state.toClient, reads: state.stamps))
             }
             if let code = state.serverReset { return .failure(.reset(code: code)) }
             if state.serverFIN { return .success(nil) }
@@ -283,17 +305,21 @@ final class FakeStream: ClientStream {
         }
     }
 
-    func send(_ type: UInt64, _ payload: [UInt8] = [], end: Bool = false) {
+    func send(_ type: UInt64, _ payload: [UInt8] = [], end: Bool = false, at: ContinuousClock.Instant? = nil) {
         var frame: [UInt8] = []
         Varint.append(type, to: &frame)
         Varint.append(UInt64(payload.count), to: &frame)
         frame.append(contentsOf: payload)
-        sendRaw(frame, end: end)
+        sendRaw(frame, end: end, at: at)
     }
 
-    func sendRaw(_ bytes: [UInt8], end: Bool = false) {
+    /// Sends `bytes` to the client, which a timed read reports as one read that returned `at`, now
+    /// by default.
+    func sendRaw(_ bytes: [UInt8], end: Bool = false, at: ContinuousClock.Instant? = nil) {
+        let stamp = ArrivedRead(size: bytes.count, at: at ?? .now)
         changed { state in
             state.toClient.append(contentsOf: bytes)
+            if !bytes.isEmpty { state.stamps.append(stamp) }
             if end { state.serverFIN = true }
         }
     }
@@ -335,4 +361,8 @@ final class FakeStream: ClientStream {
     /// it gave since.
     var priority: Priority? { state.withLock { $0.priority } }
     var clientFIN: Bool { state.withLock { $0.clientFIN } }
+    /// Whether the client asked for its reads to be stamped.
+    var recordsArrivals: Bool { state.withLock { $0.recordsArrivals } }
+    /// How many timed reads the client made.
+    var timedReads: Int { state.withLock { $0.timedReads } }
 }

@@ -750,28 +750,31 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 4, "tcp": 6}, cells("priority"))
         self.assertEqual({"quic": 12, "tcp": 0}, cells("live"))
 
-    def test_tables_run_the_python_client_against_the_go_server(self) -> None:
-        def cells(table: str, server: str) -> dict[str, int]:
+    def test_tables_run_the_python_and_swift_clients_against_the_go_server(self) -> None:
+        def cells(client: str, table: str, server: str) -> dict[str, int]:
             args = run.parse_args(
                 ["--table", table, "--server", "go=go", "--server", "rust=rust",
-                 "--client", "python=python"]
+                 "--client", f"{client}={client}"]
             )  # fmt: skip
             matrix = run.build_matrix(args)
             return {
                 transport: sum(
-                    len(matrix.cells("python", server, transport, profile))
+                    len(matrix.cells(client, server, transport, profile))
                     for profile in args.netem or [None]
                 )
                 for transport in run.NATIVE_TRANSPORTS
             }
 
-        # Python has no server, so it runs the Go client's cells, against the Go server only.
-        self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison", "go"))
-        self.assertEqual({"quic": 0, "tcp": 0}, cells("comparison", "rust"))
-        self.assertEqual({"quic": 18, "tcp": 15}, cells("lossy", "go"))
-        self.assertEqual({"quic": 24, "tcp": 0}, cells("validation", "go"))
-        self.assertEqual({"quic": 12, "tcp": 0}, cells("live", "go"))
-        self.assertEqual({"quic": 0, "tcp": 0}, cells("live", "rust"))
+        # Python and Swift have no server, so they run the Go client's cells, against the Go
+        # server only.
+        for client in ("python", "swift"):
+            with self.subTest(client=client):
+                self.assertEqual({"quic": 12, "tcp": 12}, cells(client, "comparison", "go"))
+                self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "comparison", "rust"))
+                self.assertEqual({"quic": 18, "tcp": 15}, cells(client, "lossy", "go"))
+                self.assertEqual({"quic": 24, "tcp": 0}, cells(client, "validation", "go"))
+                self.assertEqual({"quic": 12, "tcp": 0}, cells(client, "live", "go"))
+                self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "live", "rust"))
 
     def test_the_live_table_runs_two_loads_not_their_cross_product_over_three_links(self) -> None:
         args = run.parse_args(["--table", "live", "--baseline", "b"])

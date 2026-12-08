@@ -50,7 +50,7 @@ func acceptMessageStreams(_ stream: FakeStream, _ call: BidiStreamingCall<Text, 
         datagram += messageFrame("b")
         let (flow, start) = datagramFlow(datagram)!
         #expect(flow == 7)
-        let frames = datagramFrames(datagram, from: start)?.map(\.payload)
+        let frames = datagramFrames(datagram, from: start)?.map { $0.frame.payload }
         #expect(frames == [encoded("a"), encoded("b")])
         // A length past the end, or a ZSTD_STREAM_MESSAGE, drops it whole.
         #expect(datagramFrames(Array(datagram.dropLast()), from: start) == nil)

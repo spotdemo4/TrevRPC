@@ -22,7 +22,7 @@ protoc \
 	-I "$root/proto" \
 	--swift_out="$out" \
 	--trevrpc-swift_out="$out" \
-	interop.proto compressed.proto unreliable.proto validated.proto \
+	interop.proto compressed.proto unreliable.proto validated.proto live_bench.proto validation_bench.proto \
 	buf/validate/validate.proto
 
 if [ $# -eq 0 ]; then

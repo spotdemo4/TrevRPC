@@ -31,11 +31,11 @@ func datagramFlow(_ datagram: [UInt8]) -> (flow: UInt64, frames: Int)? {
     return (flow, start)
 }
 
-/// The message frames (MESSAGE and ZSTD_MESSAGE) of a datagram's frames, or `nil` for a datagram to
-/// drop whole: frames that do not exactly fill it, or a ZSTD_STREAM_MESSAGE. Other frame types,
-/// known or not, are skipped.
-func datagramFrames(_ datagram: [UInt8], from start: Int) -> [Frame]? {
-    var frames: [Frame] = []
+/// The message frames (MESSAGE and ZSTD_MESSAGE) of a datagram's frames, each with its size on the
+/// wire, header included, or `nil` for a datagram to drop whole: frames that do not exactly fill it,
+/// or a ZSTD_STREAM_MESSAGE. Other frame types, known or not, are skipped.
+func datagramFrames(_ datagram: [UInt8], from start: Int) -> [(frame: Frame, wireSize: Int)]? {
+    var frames: [(frame: Frame, wireSize: Int)] = []
     var offset = start
     while offset < datagram.count {
         guard let (rawType, afterType) = Varint.decode(datagram, at: offset),
@@ -46,7 +46,8 @@ func datagramFrames(_ datagram: [UInt8], from start: Int) -> [Frame]? {
         switch FrameType(rawValue: rawType) {
         case .zstdStreamMessage: return nil
         case .message, .zstdMessage:
-            frames.append(Frame(type: FrameType(rawValue: rawType)!, payload: Array(datagram[afterLength..<end])))
+            frames.append(
+                (Frame(type: FrameType(rawValue: rawType)!, payload: Array(datagram[afterLength..<end])), end - offset))
         default: break
         }
         offset = end
@@ -78,13 +79,23 @@ struct MessageStreamReader {
     var maxFrameSize: Int?
     /// The stream's flow ID, once its type and flow ID arrived and it is a message stream.
     private(set) var flow: UInt64?
+    /// The stream offsets of the message frame, header included, once its header arrived.
+    private(set) var messageSpan: Range<Int>?
     private var buffer: [UInt8] = []
+    /// The bytes of the stream dropped from the front of `buffer`.
+    private var consumed = 0
     /// Payload bytes of an unknown frame still to skip.
     private var skip = 0
     /// The type and length of the message frame whose payload is being collected.
     private var wanted: (FrameType, Int)?
     private var message: Frame?
     private(set) var result: MessageStreamResult?
+
+    /// The stream offset of the bytes not scanned yet.
+    var scanned: Int { consumed }
+
+    /// Whether the message frame arrived whole.
+    var hasMessage: Bool { message != nil }
 
     init() {}
 
@@ -100,6 +111,7 @@ struct MessageStreamReader {
             guard id != 0 else { return decide(.ignored) }
             flow = id
             buffer.removeFirst(afterFlow)
+            consumed += afterFlow
         }
         guard maxFrameSize != nil else { return nil }
         return scan()
@@ -118,7 +130,12 @@ struct MessageStreamReader {
     private mutating func scan() -> MessageStreamResult? {
         let limit = maxFrameSize!
         var offset = 0
-        defer { if result == nil { buffer.removeFirst(offset) } }
+        defer {
+            if result == nil {
+                buffer.removeFirst(offset)
+                consumed += offset
+            }
+        }
         while true {
             if skip > 0 {
                 let skipped = min(skip, buffer.count - offset)
@@ -132,6 +149,7 @@ struct MessageStreamReader {
                 offset += length
                 wanted = nil
             }
+            let start = offset
             guard let (rawType, afterType) = Varint.decode(buffer, at: offset),
                 let (length, afterLength) = Varint.decode(buffer, at: afterType)
             else { return nil }
@@ -142,6 +160,7 @@ struct MessageStreamReader {
             case .message?, .zstdMessage?:
                 if message != nil { return decide(.invalid("more than one message")) }
                 wanted = (FrameType(rawValue: rawType)!, Int(length))
+                messageSpan = consumed + start..<consumed + afterLength + Int(length)
             case let known?:
                 return decide(.invalid("frame of type \(known.rawValue)"))
             case nil:

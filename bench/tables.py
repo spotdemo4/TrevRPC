@@ -2,13 +2,13 @@
 
 A table names its options, which become the defaults of the command line (explicit flags still
 win), and a filter over the cells those options span. Tables refer to the packaged servers and
-clients by name: `go` and `rust` run against their own server only, `python`, which has no server,
-against the Go server, and the baseline's clients are `grpc` and `connect`. Browsers are clients
-named after themselves, such as `chromium`, whose TrevRPC lanes run against every TrevRPC server
-and whose fetch lanes run against `connect`. The Erlang runtime, which the packaged runner leaves
-out, is `erlang` when named on the command line, and the Android client, which runs on a device
-against a `--remote` server or on an emulator the runner boots, is `android`, with the Go server
-as its home server.
+clients by name: `go` and `rust` run against their own server only, `python` and `swift`, which
+have no server, against the Go server, and the baseline's clients are `grpc` and `connect`.
+Browsers are clients named after themselves, such as `chromium`, whose TrevRPC lanes run against
+every TrevRPC server and whose fetch lanes run against `connect`. The Erlang runtime, which the
+packaged runner leaves out, is `erlang` when named on the command line, and the Android client,
+which runs on a device against a `--remote` server or on an emulator the runner boots, is
+`android`, with the Go server as its home server.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def refused(cell: Cell) -> bool:
 
 
 # The server a client runs against when its runtime has none.
-HOME_SERVERS = {"python": "go", "android": "go"}
+HOME_SERVERS = {"python": "go", "swift": "go", "android": "go"}
 
 
 def own_server(cell: Cell) -> bool:

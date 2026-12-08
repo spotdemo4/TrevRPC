@@ -32,6 +32,9 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-asn1", from: "1.7.6"),
         .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.0"),
         .package(url: "https://github.com/apple/swift-nio-quic-helpers", .upToNextMinor(from: "0.1.2")),
+        // swift-nio-quic's QUIC implementation, whose connection stats TrevRPCNIOQUIC reads through
+        // its SPI, so pinned to the version swift-nio-quic 0.9.0 resolves.
+        .package(url: "https://github.com/apple/swift-network-evolution", exact: "0.8.0"),
         // libzstd, built from the reference sources with their own SwiftPM manifest.
         .package(url: "https://github.com/meta/zstd", exact: "1.6.0"),
     ],
@@ -53,6 +56,7 @@ let package = Package(
                 .product(name: "NIOQUIC", package: "swift-nio-quic"),
                 .product(name: "NIOQUICHelpers", package: "swift-nio-quic-helpers"),
                 .product(name: "Logging", package: "swift-log"),
+                .product(name: "SwiftNetwork", package: "swift-network-evolution"),
             ],
             swiftSettings: swiftSettings
         ),
@@ -113,6 +117,7 @@ let package = Package(
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "SwiftASN1", package: "swift-asn1"),
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+                .product(name: "SwiftNetwork", package: "swift-network-evolution"),
             ],
             swiftSettings: swiftSettings
         ),
@@ -127,6 +132,16 @@ let package = Package(
                 .product(name: "NIOPosix", package: "swift-nio"),
                 .product(name: "NIOSSL", package: "swift-nio-ssl"),
                 .product(name: "NIOTLS", package: "swift-nio"),
+            ],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TrevRPCInteropTests",
+            dependencies: [
+                "TestSupport",
+                "TrevRPCInterop",
+                "TrevRPC",
+                .product(name: "Crypto", package: "swift-crypto"),
             ],
             swiftSettings: swiftSettings
         ),
