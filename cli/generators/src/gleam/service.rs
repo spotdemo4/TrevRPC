@@ -66,8 +66,12 @@ impl File<'_, '_> {
         Ok(out)
     }
 
-    /// The modules of the methods' messages, and the Gleam binding's.
+    /// The modules of the methods' messages, and the Gleam binding's: only its server, for
+    /// `routes`, without methods.
     fn service_imports(&self, methods: &[Method]) -> String {
+        if methods.is_empty() {
+            return "import trevrpc/server\n\n".to_owned();
+        }
         let world = self.world;
         let mut owners: Vec<usize> = methods
             .iter()
@@ -154,6 +158,12 @@ impl File<'_, '_> {
 
     fn handlers(&self, methods: &[Method], out: &mut String) {
         if methods.is_empty() {
+            // `routes` takes the record all the same, as the Erlang plugin's takes handlers for a
+            // service without methods.
+            out.push_str(
+                "/// A handler per method of the service, which has none.\npub type Handlers {\n  \
+                 Handlers\n}\n\n",
+            );
             return;
         }
         out.push_str(
@@ -249,6 +259,13 @@ fn check_names(full: &str, methods: &[Method]) -> Result<(), String> {
 }
 
 fn routes(methods: &[Method], out: &mut String) {
+    if methods.is_empty() {
+        out.push_str(
+            "/// The service's routes, for `server.Config`: none, as it has no methods.\npub fn \
+             routes(_handlers: Handlers) -> List(server.Route) {\n  []\n}\n\n",
+        );
+        return;
+    }
     out.push_str(
         "/// The service's routes, for `server.Config`.\npub fn routes(handlers: Handlers) -> \
          List(server.Route) {\n  [\n",

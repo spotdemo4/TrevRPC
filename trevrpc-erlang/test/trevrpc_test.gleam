@@ -16,6 +16,7 @@ import gleam/string
 import gleeunit/should
 import greet/v1/greeter.{HelloReply, HelloRequest}
 import greet/v1/greeter_trevrpc
+import greet/v1/idle_trevrpc
 import trevrpc/bearer
 import trevrpc/channel
 import trevrpc/client
@@ -363,6 +364,13 @@ fn int_trailer(trailers: metadata.Metadata, name: String) -> Int {
 }
 
 // Calls
+
+// A service without methods has a Handlers record with no fields, and no
+// routes.
+pub fn service_without_methods_test() {
+  idle_trevrpc.routes(idle_trevrpc.Handlers)
+  |> should.equal([])
+}
 
 pub fn unary_test() {
   use _, ch <- both()
