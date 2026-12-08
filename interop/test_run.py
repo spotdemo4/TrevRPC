@@ -281,6 +281,59 @@ class KeychainTest(unittest.TestCase):
         )
 
 
+class KeychainCleanupTest(unittest.TestCase):
+    """Runs trust and untrust with Keychain's commands faked: `_security` records each command
+    and answers with `added` for add-trusted-cert, and `_contains` answers with `contains`."""
+
+    certificate: harness.Certificate
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.certificate = harness.generate_certificate(Path(directory.name))
+
+    def trust_and_untrust(self, *, added: bool, contains: bool) -> tuple[list[str], str]:
+        commands: list[str] = []
+
+        def security(*arguments: str) -> bool:
+            commands.append(arguments[0])
+            return added if arguments[0] == "add-trusted-cert" else True
+
+        keychain = run.Keychain(self.certificate)
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(run.Keychain, "_security", side_effect=security),
+            mock.patch.object(run.Keychain, "_contains", return_value=contains),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                keychain.trust()
+            except harness.RunnerError:
+                self.assertFalse(added)
+            keychain.untrust()
+        self.assertIsNone(keychain.fingerprint)
+        return commands, stderr.getvalue()
+
+    def test_deletes_a_trusted_certificate(self) -> None:
+        self.assertEqual(
+            (["add-trusted-cert", "delete-certificate"], ""),
+            self.trust_and_untrust(added=True, contains=True),
+        )
+
+    def test_deletes_a_certificate_whose_trust_failed(self) -> None:
+        self.assertEqual(
+            (["add-trusted-cert", "delete-certificate"], ""),
+            self.trust_and_untrust(added=False, contains=True),
+        )
+
+    def test_deletes_nothing_when_the_add_left_no_certificate(self) -> None:
+        self.assertEqual(
+            (["add-trusted-cert"], ""), self.trust_and_untrust(added=False, contains=False)
+        )
+
+
 class ArgumentsTest(unittest.TestCase):
     def test_requires_a_server_and_a_client_or_browser(self) -> None:
         for argv in [["--client", "go=a"], ["--server", "go=a"]]:

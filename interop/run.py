@@ -306,7 +306,8 @@ class Keychain:
     password in a dialog before it changes or removes trust settings that exist, even for root,
     and nobody answers that dialog on a CI runner. Trust settings left for a certificate whose
     private key went with the run's scratch directory let nobody impersonate anything. Adding
-    trust to a certificate that has none, as every run's new one, needs no dialog."""
+    trust to a certificate that has none, as every run's new one, needs no dialog only where
+    System Integrity Protection is disabled, since macOS 15."""
 
     certificate: Certificate
     fingerprint: str | None = None
@@ -328,16 +329,38 @@ class Keychain:
             print(f"{shlex.join(command)} timed out after {KEYCHAIN_TIMEOUT}s", file=sys.stderr)
         return result.returncode == 0
 
+    @staticmethod
+    def _contains(fingerprint: str) -> bool:
+        """Whether the System keychain may have the certificate, which reading needs no root for.
+        A keychain that can't be read is taken to have it, so that it's still deleted."""
+        try:
+            result = subprocess.run(
+                ["security", "find-certificate", "-a", "-Z", SYSTEM_KEYCHAIN],
+                capture_output=True,
+                text=True,
+                timeout=KEYCHAIN_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return True
+        return result.returncode != 0 or f"SHA-1 hash: {fingerprint}" in result.stdout.splitlines()
+
     def trust(self) -> None:
         ca = str(self.certificate.ca)
+        # Known before adding: add-trusted-cert puts the certificate in the keychain before it
+        # sets its trust, so one that fails or times out there leaves the certificate to delete.
+        self.fingerprint = hashlib.sha1(self.certificate.ca_der()).hexdigest().upper()
         if not self._security(
             "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", SYSTEM_KEYCHAIN, ca
         ):
             raise RunnerError(f"could not trust {ca} in {SYSTEM_KEYCHAIN}")
-        self.fingerprint = hashlib.sha1(self.certificate.ca_der()).hexdigest().upper()
 
     def untrust(self) -> None:
         if self.fingerprint is None:
+            return
+        # An add that failed before it imported the certificate left nothing to delete.
+        if not self._contains(self.fingerprint):
+            self.fingerprint = None
             return
         if not self._security("delete-certificate", "-Z", self.fingerprint, SYSTEM_KEYCHAIN):
             print(

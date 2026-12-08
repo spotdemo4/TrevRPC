@@ -427,7 +427,9 @@ requires ECDSA and at most 14 days validity. The WSS lanes cannot pin a hash, so
 Chromium and Firefox ignore certificate errors instead. Safari cannot, so with
 `--browser safari` `run.py` adds the CA to the macOS System keychain as a
 trusted root through `sudo` and deletes it when the run ends. It never prompts: `sudo` must not need a password,
-as on CI runners, or must already be authenticated (`sudo -v`). The CA's
+as on CI runners, or must already be authenticated (`sudo -v`). Since macOS 15, adding the
+trust also asks for an admin password in a dialog unless System Integrity Protection is
+disabled, as on the CI Mac; the run fails after 30 seconds rather than wait for it. The CA's
 admin trust settings stay behind, because macOS asks for an admin password in a
 dialog before it removes them, even under `sudo`, and nobody answers it on a CI
 runner. They are harmless: the CA's private key is deleted with the run's scratch

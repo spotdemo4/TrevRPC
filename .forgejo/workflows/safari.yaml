@@ -19,18 +19,17 @@ concurrency:
 enable-openid-connect: true
 
 jobs:
+  # One job runs the servers one after another, rather than a matrix job per server: the macOS
+  # runner is one shared Mac that takes more than one job at a time, Safari takes one WebDriver
+  # session at a time, and Forgejo ignores strategy.max-parallel. trevrpc-interop runs its cells
+  # in turn, and runs every server's even after one fails.
   interop:
     # zizmor: ignore[excessive-permissions]
-    name: safari-to-${{ matrix.server }}
+    name: safari
     runs-on: macos-27
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        server: [go, rust, erlang]
     env:
-      SERVER: ${{ matrix.server }}
-      CELL: safari-to-${{ matrix.server }}
+      CELL: safari
     steps:
       - name: Initialize
         uses: spotdemo4/nix-init@572569d9aa135d0d439a0b07cb819a0f4862c380 # v1.83.0
@@ -53,7 +52,9 @@ jobs:
         run: |
           trevrpc-interop \
             --out "$OUTPUT" \
-            --server "$SERVER=trevrpc-interop-$SERVER" \
+            --server go=trevrpc-interop-go \
+            --server rust=trevrpc-interop-rust \
+            --server erlang=trevrpc-interop-erlang \
             --browser safari
 
       - name: Upload failure diagnostics
