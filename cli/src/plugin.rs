@@ -16,6 +16,7 @@ use libprotoc::{EncodedFileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Sup
 
 use crate::compile::Schema;
 use crate::gotool;
+use crate::install::Install;
 use crate::output::{GeneratedFile, relative_path};
 use crate::project;
 use crate::scope::{self, Scope};
@@ -118,8 +119,8 @@ pub struct Invocation {
     pub name: String,
     pub runner: Runner,
     pub scope: Scope,
-    /// How to install the generator, for the error when it can't be found.
-    pub install: Option<&'static str>,
+    /// How to install the generator, for the error when it can't be found and for `--install`.
+    pub install: Option<Install>,
     /// The options, which the generator gets joined with commas.
     pub options: Vec<String>,
     pub out: PathBuf,
@@ -228,7 +229,7 @@ impl Locator {
     }
 
     /// The executable named `executable` in the project's directories or on `PATH`.
-    fn search(&self, executable: &str) -> Option<PathBuf> {
+    pub fn search(&self, executable: &str) -> Option<PathBuf> {
         let candidates: &[&str] = if cfg!(windows) {
             &[".exe", ".cmd", ".bat"]
         } else {
@@ -290,7 +291,7 @@ pub fn run(
             let Some(executable) = locator.plugin(name, &invocation.out)? else {
                 let install = invocation
                     .install
-                    .map(|install| format!("; {install}"))
+                    .map(|install| format!("; {}", install.hint()))
                     .unwrap_or_default();
                 return Err(format!(
                     "protoc-gen-{name} was not found{install}, or name it with --plugin-path \

@@ -12,6 +12,7 @@ mod digest;
 mod embedded;
 mod git;
 mod gotool;
+mod install;
 mod languages;
 mod output;
 mod plugin;
