@@ -38,7 +38,9 @@ path = "bin/protoc-gen-trevrpc-go"
 
 `trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
 
-## buf Schema Registry dependencies
+## Dependencies
+
+### buf Schema Registry modules
 
 `deps` in `trevrpc.toml` names modules of the buf Schema Registry whose files the inputs import, as `deps` in `buf.yaml` does: `registry/owner/module`, with a label or commit after a `:`.
 
@@ -53,6 +55,26 @@ Every module's files are checked against the locked digest when they are downloa
 `BUF_TOKEN` authenticates the requests, as it does buf's: `token@registry` entries separated by commas, or a token alone, which is `buf.build`'s. A token goes only to the registry it names, as a change to `trevrpc.toml` can name any registry. A module that federation puts on another registry is named, locked and downloaded there.
 
 When moving from buf, copy `deps` from `buf.yaml` and run `trevrpc dep update --buf-lock`: it keeps the commits that `buf.lock` beside `trevrpc.toml` pins (or the one `--buf-lock FILE` names), those of the modules the deps depend on included, rather than resolving them to their latest, and checks `buf.lock`'s b5 digests against the registry's. A reference in `deps` wins over a pin, and every pin must hold: one the resolved modules differ from, or that names a module the deps don't reach, is an error. A module that federation brings in from another registry can't be pinned.
+
+### Git repositories
+
+`deps` also takes git repositories, for schemas that aren't on the buf Schema Registry:
+
+```toml
+deps = [
+  "buf.build/googleapis/googleapis",
+  { git = "https://github.com/open-telemetry/opentelemetry-proto", ref = "v1.5.0" },
+  { git = "git@github.com:acme/schemas.git", ref = "main", path = "proto" },
+]
+```
+
+`ref` is a tag, a branch, or a full commit SHA; a tag wins over a branch of the same name, as it does in git. `path` is the directory of the repository that becomes an import root, the repository's root by default; it can't leave the repository. A relative local path in `git` is relative to `trevrpc.toml`.
+
+`trevrpc dep update` resolves `ref` to a commit, fetches that commit alone, shallowly, and keeps only the `.proto` files under `path`, which it reads from the commit rather than checking it out. `trevrpc.lock` pins the commit and a digest of the kept files, which the cache is checked against on every read, as a module's is. A branch moves only with `trevrpc dep update`: `trevrpc generate` keeps the locked commit, fetching that exact commit when the cache lacks it, and runs offline once it has it. A changed `ref` or `path` makes the lock stale.
+
+The system `git` fetches the repositories, so SSH keys, credential helpers and `insteadOf` rules apply as they do to other git commands; without `git` on `PATH`, git dependencies are an error. URLs and refs follow `--` on git's command line and can't start with `-`, and unless `GIT_ALLOW_PROTOCOL` is set, git may use only the file, git, http, https and ssh transports. A git command that runs longer than ten minutes is stopped, as is an HTTP transfer slower than 1 kB/s for a minute (unless `GIT_HTTP_LOW_SPEED_LIMIT` or `GIT_HTTP_LOW_SPEED_TIME` is set), and a repository's kept files may hold at most 64 MiB each and 512 MiB in all.
+
+A git repository has no manifest, so its own dependencies aren't followed: `deps` names every repository and module the inputs import, those that the repositories' files import included.
 
 ## Install
 

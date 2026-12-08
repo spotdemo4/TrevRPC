@@ -3,6 +3,7 @@
   stdenv,
   mkRustPackage,
   protobuf,
+  git,
   clippy,
   licenseFile,
   trevrpcProto,
@@ -48,8 +49,12 @@ mkRustPackage (final: {
 
   # The trevrpc-cli-test check runs testCommands.
   doCheck = false;
-  # The tests run protoc, and the binary under its plugin names.
-  nativeCheckInputs = [ protobuf ];
+  # The tests run protoc, the binary under its plugin names, and git, which serves the git
+  # dependencies' repositories.
+  nativeCheckInputs = [
+    protobuf
+    git
+  ];
   # The dependency tests serve a buf Schema Registry on a loopback socket.
   __darwinAllowLocalNetworking = true;
 
@@ -58,6 +63,7 @@ mkRustPackage (final: {
     doCheck = true;
     nativeCheckInputs = [
       protobuf
+      git
       clippy
     ];
     checkPhase = ''

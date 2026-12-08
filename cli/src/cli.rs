@@ -26,7 +26,8 @@ need them, the files they import.
 
 The settings can also come from a trevrpc.toml in the current directory or a directory above it up \
 to the root of its Git repository, which names the inputs, the languages and their options as the \
-command line does, and the buf Schema Registry modules its deps name, which trevrpc dep update \
+command line does, and the buf Schema Registry modules and git repositories its deps name, which \
+trevrpc dep update \
 pins in trevrpc.lock. The command line adds to it, and its inputs, output directories and generator \
 paths replace the file's: a --plugin that names a plugin of the file sends it to its directory.
 
@@ -97,13 +98,14 @@ fn command() -> Command {
     generate = plugin_args(language_args(generate));
 
     let dep = Command::new("dep")
-        .about("Manage the buf Schema Registry modules of trevrpc.toml's deps")
+        .about("Manage trevrpc.toml's deps: buf Schema Registry modules and git repositories")
         .subcommand_required(true)
         .subcommand(
             Command::new("update")
                 .about(
-                    "Resolve deps and everything they depend on to commits, download and check \
-                     them, and write trevrpc.lock",
+                    "Resolve deps to commits, buf Schema Registry modules with everything they \
+                     depend on and git repositories at their refs, fetch and check them, and \
+                     write trevrpc.lock",
                 )
                 .arg(
                     Arg::new("config")
@@ -336,8 +338,11 @@ fn dep_update(matches: &ArgMatches) -> Result<(), String> {
             pins
         }
     };
-    let count = deps::update(&settings.deps, &lock, &pins)?;
-    eprintln!("trevrpc: locked {count} modules in {}", lock.display());
+    let (modules, repos) = deps::update(&settings.deps, &lock, &pins)?;
+    eprintln!(
+        "trevrpc: locked {modules} modules and {repos} git repositories in {}",
+        lock.display()
+    );
     Ok(())
 }
 

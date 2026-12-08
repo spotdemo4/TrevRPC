@@ -17,8 +17,11 @@
 //! opt = ["service_prefix=Api"]
 //! path = "bin/protoc-gen-trevrpc-go"
 //!
-//! # buf Schema Registry modules, which trevrpc.lock pins (see crate::deps)
-//! deps = ["buf.build/googleapis/googleapis"]
+//! # buf Schema Registry modules and git repositories, which trevrpc.lock pins (see crate::deps)
+//! deps = [
+//!   "buf.build/googleapis/googleapis",
+//!   { git = "https://github.com/acme/schemas", ref = "v1.0.0", path = "proto" },
+//! ]
 //! ```
 //!
 //! Relative paths are relative to the file's directory.
@@ -31,9 +34,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::deps;
+use crate::git;
 use crate::languages::LANGUAGES;
 use crate::project;
-use crate::settings::{Language, Plugin, Settings, split_options};
+use crate::settings::{Dep, GitDep, Language, Plugin, Settings, split_options};
 
 /// The name of the file, which `trevrpc generate` finds in the current directory or above it.
 pub const FILE_NAME: &str = "trevrpc.toml";
@@ -119,7 +123,7 @@ fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
                     .map(resolve)
                     .collect();
             }
-            "deps" => settings.deps = field(&key, value)?,
+            "deps" => settings.deps = parse_deps(value)?,
             "descriptor_set_out" => {
                 settings.descriptor_set_out = Some(resolve(field(&key, value)?));
             }
@@ -161,6 +165,37 @@ fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
     Ok(settings)
 }
 
+/// `deps`: buf Schema Registry modules as strings, and git repositories as tables.
+fn parse_deps(value: toml::Value) -> Result<Vec<Dep>, String> {
+    let toml::Value::Array(entries) = value else {
+        return Err("deps: expected an array".to_owned());
+    };
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let key = format!("deps[{index}]");
+            match entry {
+                toml::Value::String(module) => Ok(Dep::Bsr(module)),
+                table @ toml::Value::Table(_) => {
+                    let mut dep: GitDep = field(&key, table)?;
+                    git::check_url(&dep.git).map_err(|error| format!("{key}: {error}"))?;
+                    git::check_ref(&dep.reference).map_err(|error| format!("{key}: {error}"))?;
+                    let path = git::normalize_path(dep.path.as_deref())
+                        .map_err(|error| format!("{key}: {error}"))?;
+                    dep.path = (!path.is_empty()).then_some(path);
+                    Ok(Dep::Git(dep))
+                }
+                _ => Err(format!(
+                    "{key}: expected a buf Schema Registry module, such as \
+                     \"buf.build/googleapis/googleapis\", or a git repository, such as \
+                     {{ git = \"https://github.com/acme/schemas\", ref = \"v1.0.0\" }}"
+                )),
+            }
+        })
+        .collect()
+}
+
 /// The value of `key`, deserialized.
 fn field<T: DeserializeOwned>(key: &str, value: toml::Value) -> Result<T, String> {
     value
@@ -188,7 +223,11 @@ mod tests {
 inputs = ["proto"]
 includes = ["vendor", "/abs/include"]
 descriptor_set_out = "gen/schema.binpb"
-deps = ["buf.build/googleapis/googleapis"]
+deps = [
+  "buf.build/googleapis/googleapis",
+  { git = "https://github.com/open-telemetry/opentelemetry-proto", ref = "v1.5.0" },
+  { git = "git@github.com:acme/schemas.git", ref = "main", path = "proto/" },
+]
 
 [go]
 out = "gen/go"
@@ -246,7 +285,19 @@ path = "bin/protoc-gen-trevrpc-go"
                     "trevrpc-go".to_owned(),
                     path("/project/bin/protoc-gen-trevrpc-go")
                 )]),
-                deps: vec!["buf.build/googleapis/googleapis".to_owned()],
+                deps: vec![
+                    Dep::Bsr("buf.build/googleapis/googleapis".to_owned()),
+                    Dep::Git(GitDep {
+                        git: "https://github.com/open-telemetry/opentelemetry-proto".to_owned(),
+                        reference: "v1.5.0".to_owned(),
+                        path: None,
+                    }),
+                    Dep::Git(GitDep {
+                        git: "git@github.com:acme/schemas.git".to_owned(),
+                        reference: "main".to_owned(),
+                        path: Some("proto".to_owned()),
+                    }),
+                ],
                 lock: Some(path("/project/trevrpc.lock")),
             }
         );
@@ -255,6 +306,18 @@ path = "bin/protoc-gen-trevrpc-go"
     #[test]
     fn mistakes_are_reported_with_their_key() {
         let error = |source: &str| parse(source, Path::new("")).unwrap_err();
+        assert!(error("deps = [{ git = \"x\" }]").contains("deps[0]: missing field `ref`"));
+        assert!(
+            error("deps = [{ git = \"-u\", ref = \"main\" }]").contains("deps[0]: invalid git")
+        );
+        assert!(
+            error("deps = [{ git = \"x\", ref = \"-x\" }]").contains("deps[0]: invalid git ref")
+        );
+        assert!(
+            error("deps = [\"a/b/c\", { git = \"x\", ref = \"v1\", path = \"../up\" }]")
+                .contains("deps[1]: invalid path")
+        );
+        assert!(error("deps = [1]").contains("deps[0]: expected a buf Schema Registry module"));
         assert!(error("inptus = [\"proto\"]").contains("unknown key \"inptus\": expected inputs"));
         assert!(error("[go]\nout = 1").contains("go: "));
         assert!(error("[go]\nouts = \"gen\"").contains("go: "));

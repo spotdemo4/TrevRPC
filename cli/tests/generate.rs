@@ -1609,3 +1609,431 @@ fn buf_lock_cannot_pin_a_module_of_another_registry() {
     let error = project.update(&["--buf-lock"]).unwrap_err();
     assert!(error.contains("which --buf-lock can't pin"), "{error}");
 }
+
+/// Keeps a git command, the binary's included, from the user's and the system's git config, such
+/// as commit signing or `insteadOf` rules.
+fn isolate_git(command: &mut Command) -> &mut Command {
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_ALLOW_PROTOCOL")
+}
+
+/// A git repository, served from the bare repository `remote.git`, which commits from the work
+/// tree `work` are pushed to.
+struct GitRepo {
+    dir: PathBuf,
+}
+
+impl GitRepo {
+    fn new(dir: &Path) -> Self {
+        let repo = Self {
+            dir: dir.to_path_buf(),
+        };
+        fs::create_dir_all(dir).unwrap();
+        Self::git(dir, &["init", "--quiet", "--bare", "remote.git"]);
+        Self::git(dir, &["init", "--quiet", "-b", "main", "work"]);
+        repo
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = run(isolate_git(Command::new("git").current_dir(dir))
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn url(&self) -> String {
+        format!("file://{}", self.dir.join("remote.git").display())
+    }
+
+    /// Commits `files`, each `(path, content)`, and pushes `main` and the tags; returns the commit.
+    fn commit(&self, files: &[(&str, &str)]) -> String {
+        let work = self.dir.join("work");
+        for (path, content) in files {
+            let path = work.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        Self::git(&work, &["add", "-A"]);
+        Self::git(&work, &["commit", "--quiet", "-m", "change"]);
+        self.push();
+        Self::git(&work, &["rev-parse", "HEAD"])
+    }
+
+    /// Runs git with `args` in the work tree.
+    fn work(&self, args: &[&str]) -> String {
+        Self::git(&self.dir.join("work"), args)
+    }
+
+    /// Tags the last commit with an annotated tag, which git peels to it, and pushes it.
+    fn tag(&self, name: &str) {
+        let work = self.dir.join("work");
+        Self::git(&work, &["tag", "-a", name, "-m", name]);
+        self.push();
+    }
+
+    fn push(&self) {
+        let work = self.dir.join("work");
+        let remote = self.dir.join("remote.git");
+        let remote = remote.to_str().unwrap();
+        Self::git(&work, &["push", "--quiet", "--tags", remote, "main"]);
+    }
+}
+
+const THING_V1: &str = "syntax = \"proto3\";\npackage acme.v1;\nmessage Thing { string id = 1; }\n";
+const THING_V2: &str =
+    "syntax = \"proto3\";\npackage acme.v1;\nmessage Thing { string id = 1; string extra = 2; }\n";
+
+/// A project whose input imports `acme/v1/thing.proto` from the git repository of `dep`, a
+/// `deps` table, generating Rust into `gen`.
+fn git_project(dir: &Path, dep: &str) -> PathBuf {
+    let project = dir.join("project");
+    fs::create_dir_all(project.join("proto")).unwrap();
+    fs::write(
+        project.join("trevrpc.toml"),
+        format!("inputs = [\"proto\"]\ndeps = [{dep}]\n\n[rust]\nout = \"gen\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        project.join("proto/app.proto"),
+        "syntax = \"proto3\";\npackage app;\nimport \"acme/v1/thing.proto\";\nmessage Box { acme.v1.Thing thing = 1; }\n",
+    )
+    .unwrap();
+    project
+}
+
+/// `trevrpc` in `project` with the cache `cache` and an isolated git.
+fn trevrpc_in(project: &Path, cache: &Path) -> Command {
+    let mut command = trevrpc();
+    command.current_dir(project).env("TREVRPC_CACHE_DIR", cache);
+    isolate_git(&mut command);
+    command
+}
+
+/// Every file under `dir`, by path relative to it.
+fn tree(dir: &Path) -> Vec<String> {
+    let mut files: Vec<String> = read_tree(dir)
+        .into_keys()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn git_deps_pin_a_tag_and_keep_the_protos_under_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = GitRepo::new(&temp.path().join("repo"));
+    let tagged = repo.commit(&[
+        ("proto/acme/v1/thing.proto", THING_V1),
+        ("proto/README.md", "not a proto\n"),
+        (
+            "other/outside.proto",
+            "syntax = \"proto3\";\npackage other;\n",
+        ),
+    ]);
+    repo.tag("v1.0.0");
+    // A later commit on main, which the tag doesn't move to.
+    repo.commit(&[("proto/acme/v1/thing.proto", THING_V2)]);
+    let project = git_project(
+        temp.path(),
+        &format!(
+            "{{ git = \"{}\", ref = \"v1.0.0\", path = \"proto\" }}",
+            repo.url()
+        ),
+    );
+    let cache = temp.path().join("cache");
+
+    run(trevrpc_in(&project, &cache).args(["dep", "update"]));
+    let lock = fs::read_to_string(project.join("trevrpc.lock")).unwrap();
+    assert!(
+        lock.contains(&format!(
+            "[[git]]\nurl = \"{}\"\nref = \"v1.0.0\"\npath = \"proto\"\ncommit = \"{tagged}\"",
+            repo.url()
+        )),
+        "{lock}"
+    );
+    run(trevrpc_in(&project, &cache).arg("generate"));
+    let messages = fs::read_to_string(project.join("gen/acme.v1.rs")).unwrap();
+    assert!(!messages.contains("extra"), "{messages}");
+    // Only the .proto files under path, relative to it.
+    let cached = fs::read_dir(cache.join("git"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(tree(&cached), ["acme/v1/thing.proto"]);
+
+    // A changed ref, or a changed path, makes the lock stale.
+    for dep in [
+        format!(
+            "{{ git = \"{}\", ref = \"main\", path = \"proto\" }}",
+            repo.url()
+        ),
+        format!("{{ git = \"{}\", ref = \"v1.0.0\" }}", repo.url()),
+    ] {
+        git_project(temp.path(), &dep);
+        let output = trevrpc_in(&project, &cache)
+            .arg("generate")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("run `trevrpc dep update`"), "{stderr}");
+    }
+}
+
+#[test]
+fn a_git_branch_moves_only_with_dep_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = GitRepo::new(&temp.path().join("repo"));
+    let first = repo.commit(&[("acme/v1/thing.proto", THING_V1)]);
+    let project = git_project(
+        temp.path(),
+        &format!("{{ git = \"{}\", ref = \"main\" }}", repo.url()),
+    );
+    let cache = temp.path().join("cache");
+    run(trevrpc_in(&project, &cache).args(["dep", "update"]));
+
+    // main moves on, but generate keeps the locked commit, from the cache or, with a fresh cache,
+    // fetching that exact commit.
+    let second = repo.commit(&[("acme/v1/thing.proto", THING_V2)]);
+    for cache in [cache.clone(), temp.path().join("fresh-cache")] {
+        run(trevrpc_in(&project, &cache).arg("generate"));
+        let messages = fs::read_to_string(project.join("gen/acme.v1.rs")).unwrap();
+        assert!(!messages.contains("extra"), "{messages}");
+    }
+    let lock = fs::read_to_string(project.join("trevrpc.lock")).unwrap();
+    assert!(lock.contains(&format!("commit = \"{first}\"")), "{lock}");
+
+    // dep update follows it.
+    run(trevrpc_in(&project, &cache).args(["dep", "update"]));
+    let lock = fs::read_to_string(project.join("trevrpc.lock")).unwrap();
+    assert!(lock.contains(&format!("commit = \"{second}\"")), "{lock}");
+    run(trevrpc_in(&project, &cache).arg("generate"));
+    let messages = fs::read_to_string(project.join("gen/acme.v1.rs")).unwrap();
+    assert!(messages.contains("extra"), "{messages}");
+}
+
+#[test]
+fn a_tampered_git_cache_is_fetched_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = GitRepo::new(&temp.path().join("repo"));
+    let commit = repo.commit(&[("acme/v1/thing.proto", THING_V1)]);
+    let project = git_project(
+        temp.path(),
+        &format!("{{ git = \"{}\", ref = \"main\" }}", repo.url()),
+    );
+    let cache = temp.path().join("cache");
+    run(trevrpc_in(&project, &cache).args(["dep", "update"]));
+    let cached = fs::read_dir(cache.join("git"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file = cached.join("acme/v1/thing.proto");
+
+    // Generating offline needs nothing but the cache.
+    fs::rename(repo.dir.join("remote.git"), repo.dir.join("away.git")).unwrap();
+    run(trevrpc_in(&project, &cache).arg("generate"));
+
+    // A changed file is refused, and needs the repository to be fetched again.
+    fs::write(&file, THING_V2).unwrap();
+    let output = trevrpc_in(&project, &cache)
+        .arg("generate")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("fetching {commit} of ")),
+        "{stderr}"
+    );
+    fs::rename(repo.dir.join("away.git"), repo.dir.join("remote.git")).unwrap();
+    run(trevrpc_in(&project, &cache).arg("generate"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), THING_V1);
+    // The changed directory, renamed aside, is gone.
+    let leftovers: Vec<_> = fs::read_dir(cache.join("git"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".trevrpc-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn git_deps_need_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = GitRepo::new(&temp.path().join("repo"));
+    repo.commit(&[("acme/v1/thing.proto", THING_V1)]);
+    let project = git_project(
+        temp.path(),
+        &format!("{{ git = \"{}\", ref = \"main\" }}", repo.url()),
+    );
+    let output = trevrpc_in(&project, &temp.path().join("cache"))
+        .env("PATH", "")
+        .args(["dep", "update"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("git was not found on PATH"), "{stderr}");
+}
+
+/// Sets git's protocol to version 0, whose servers won't send a commit that no ref points at by its
+/// SHA, which the fallback to fetching the ref covers.
+fn protocol_v0(command: &mut Command) -> &mut Command {
+    command
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "protocol.version")
+        .env("GIT_CONFIG_VALUE_0", "0")
+}
+
+#[test]
+fn a_server_that_wont_send_a_commit_by_its_sha_is_fetched_by_ref() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = GitRepo::new(&temp.path().join("repo"));
+    let tagged = repo.commit(&[("acme/v1/thing.proto", THING_V1)]);
+    repo.tag("v1");
+    // main moves past the tag, which only the tag then points at.
+    repo.commit(&[("acme/v1/thing.proto", THING_V2)]);
+    // The precondition: the server won't send the tag's commit by its SHA, so that the fetch below
+    // takes the fallback.
+    let scratch = temp.path().join("scratch.git");
+    GitRepo::git(temp.path(), &["init", "--quiet", "--bare", "scratch.git"]);
+    // The flags of the binary's fetch by SHA, and git's messages in English.
+    let by_sha = protocol_v0(isolate_git(Command::new("git").current_dir(&scratch)))
+        .env("LC_ALL", "C")
+        .args([
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--no-tags",
+            "--",
+            &repo.url(),
+            &tagged,
+        ])
+        .output()
+        .unwrap();
+    assert!(!by_sha.status.success());
+    assert!(
+        String::from_utf8_lossy(&by_sha.stderr).contains("unadvertised object"),
+        "{}",
+        String::from_utf8_lossy(&by_sha.stderr)
+    );
+    let project = git_project(
+        temp.path(),
+        &format!("{{ git = \"{}\", ref = \"v1\" }}", repo.url()),
+    );
+    let cache = temp.path().join("cache");
+    run(protocol_v0(&mut trevrpc_in(&project, &cache)).args(["dep", "update"]));
+    let lock = fs::read_to_string(project.join("trevrpc.lock")).unwrap();
+    assert!(lock.contains(&format!("commit = \"{tagged}\"")), "{lock}");
+    run(protocol_v0(&mut trevrpc_in(&project, &temp.path().join("fresh"))).arg("generate"));
+    let messages = fs::read_to_string(project.join("gen/acme.v1.rs")).unwrap();
+    assert!(!messages.contains("extra"), "{messages}");
+
+    // A branch that moved past the locked commit no longer leads to it.
+    let project = git_project(
+        temp.path(),
+        &format!("{{ git = \"{}\", ref = \"main\" }}", repo.url()),
+    );
+    run(protocol_v0(&mut trevrpc_in(&project, &cache)).args(["dep", "update"]));
+    repo.commit(&[("acme/v1/thing.proto", THING_V1)]);
+    let output = protocol_v0(&mut trevrpc_in(&project, &temp.path().join("fresher")))
+        .arg("generate")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no longer has commit"), "{stderr}");
+}
+
+/// The ext transport, which runs a command, isn't allowed.
+#[test]
+fn git_deps_refuse_the_ext_transport() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let project = git_project(
+        temp.path(),
+        &format!(
+            "{{ git = \"ext::sh -c touch% {}\", ref = \"main\" }}",
+            marker.display()
+        ),
+    );
+    let output = trevrpc_in(&project, &temp.path().join("cache"))
+        .args(["dep", "update"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("transport 'ext' not allowed"), "{stderr}");
+    assert!(!marker.exists());
+}
+
+/// Symbolic links and submodules of a repository aren't kept, only regular files.
+#[cfg(unix)]
+#[test]
+fn git_deps_keep_regular_files_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = GitRepo::new(&temp.path().join("repo"));
+    let work = repo.dir.join("work");
+    fs::create_dir_all(work.join("acme/v1")).unwrap();
+    fs::write(work.join("acme/v1/thing.proto"), THING_V1).unwrap();
+    std::os::unix::fs::symlink("acme/v1/thing.proto", work.join("link.proto")).unwrap();
+    repo.work(&["add", "-A"]);
+    // A submodule, as git records it: a commit in the tree.
+    repo.work(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000,71c9e417bb721e3f3a6f10ee164c8a2e28cc9c7a,vendor/sub.proto",
+    ]);
+    repo.work(&["commit", "--quiet", "-m", "links"]);
+    repo.push();
+    let project = git_project(
+        temp.path(),
+        &format!("{{ git = \"{}\", ref = \"main\" }}", repo.url()),
+    );
+    let cache = temp.path().join("cache");
+    run(trevrpc_in(&project, &cache).args(["dep", "update"]));
+    let cached = fs::read_dir(cache.join("git"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(tree(&cached), ["acme/v1/thing.proto"]);
+}
+
+/// A lock whose entries don't match its requested deps, as a hand edit leaves it, is stale.
+#[test]
+fn a_lock_without_the_entries_its_deps_need_is_stale() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = GitRepo::new(&temp.path().join("repo"));
+    repo.commit(&[("acme/v1/thing.proto", THING_V1)]);
+    let project = git_project(
+        temp.path(),
+        &format!("{{ git = \"{}\", ref = \"main\" }}", repo.url()),
+    );
+    let cache = temp.path().join("cache");
+    run(trevrpc_in(&project, &cache).args(["dep", "update"]));
+    let lock_path = project.join("trevrpc.lock");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let (without_repos, _) = lock.split_once("[[git]]").unwrap();
+    fs::write(&lock_path, without_repos).unwrap();
+    let output = trevrpc_in(&project, &cache)
+        .arg("generate")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("doesn't hold what its requested deps need"),
+        "{stderr}"
+    );
+}

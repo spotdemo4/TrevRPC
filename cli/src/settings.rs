@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::languages::LANGUAGES;
 use crate::plugin::{self, Invocation, Locator, Runner};
 use crate::scope::Scope;
@@ -25,10 +27,42 @@ pub struct Settings {
     pub generator_options: Vec<(String, String)>,
     /// The executables of generators, by generator name.
     pub generator_paths: BTreeMap<String, PathBuf>,
-    /// buf Schema Registry modules whose files the inputs import (see [`crate::deps`]).
-    pub deps: Vec<String>,
+    /// buf Schema Registry modules and git repositories whose files the inputs import (see
+    /// [`crate::deps`]).
+    pub deps: Vec<Dep>,
     /// The lock file of `deps`, beside `trevrpc.toml`.
     pub lock: Option<PathBuf>,
+}
+
+/// A dependency of `deps`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Dep {
+    /// A buf Schema Registry module, `registry/owner/module[:ref]`.
+    Bsr(String),
+    /// A git repository.
+    Git(GitDep),
+}
+
+/// A git repository of `deps`: `{ git = URL, ref = REF, path = DIR }`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitDep {
+    /// The repository, as git takes it; a relative local path is relative to `trevrpc.toml`.
+    pub git: String,
+    /// A tag, a branch, or a full commit SHA.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The directory of the repository that is an import root, normalized; the root when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl GitDep {
+    /// The import root's directory in the repository, empty for its root.
+    pub fn dir(&self) -> &str {
+        self.path.as_deref().unwrap_or_default()
+    }
 }
 
 /// A language to generate.

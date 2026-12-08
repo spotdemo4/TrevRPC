@@ -17,6 +17,11 @@ fn shake256_hex(data: &[u8]) -> String {
     hex(&digest)
 }
 
+/// A short name for `data`, such as a cache directory's: the first 128 bits of its shake256.
+pub fn id(data: &[u8]) -> String {
+    shake256_hex(data).chars().take(32).collect()
+}
+
 /// `bytes` in lowercase hexadecimal.
 pub fn hex(bytes: &[u8]) -> String {
     let mut hex = String::new();
@@ -28,8 +33,8 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// The digest of a module's files: the shake256 of its manifest, a `shake256:<hex>  <path>` line
-/// per file in path order, as buf's `cas` package encodes it.
-fn files_digest(files: &[(String, Vec<u8>)]) -> String {
+/// per file in path order, as buf's `cas` package encodes it. Git dependencies are locked with it.
+pub fn files_digest(files: &[(String, Vec<u8>)]) -> String {
     let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut manifest = String::new();
