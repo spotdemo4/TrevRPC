@@ -73,6 +73,11 @@ func generateCaching(ctx context.Context, request []byte, cacheDir string) ([]by
 // runModule loads the module, with the compilation cache in cacheDir unless it
 // is "", and runs it on request.
 func runModule(ctx context.Context, request []byte, cacheDir string) ([]byte, error) {
+	return runWasm(ctx, generatorModule, request, cacheDir)
+}
+
+// runWasm is runModule for the module wasm.
+func runWasm(ctx context.Context, wasm, request []byte, cacheDir string) ([]byte, error) {
 	config := wazero.NewRuntimeConfig()
 	if cacheDir != "" {
 		cache, err := wazero.NewCompilationCacheWithDir(cacheDir)
@@ -85,7 +90,7 @@ func runModule(ctx context.Context, request []byte, cacheDir string) ([]byte, er
 	runtime := wazero.NewRuntimeWithConfig(ctx, config)
 	defer func() { _ = runtime.Close(ctx) }()
 
-	module, err := runtime.Instantiate(ctx, generatorModule)
+	module, err := runtime.Instantiate(ctx, wasm)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errLoad, err)
 	}
@@ -98,9 +103,26 @@ func runModule(ctx context.Context, request []byte, cacheDir string) ([]byte, er
 	}
 	status, err := call(ctx, module, "generate")
 	if err != nil {
+		// A panic traps the module, with its message in the output.
+		if message, readErr := readOutput(ctx, module); readErr == nil && len(message) > 0 {
+			return nil, fmt.Errorf("%w: %s", err, message)
+		}
 		return nil, err
 	}
-	address, err = call(ctx, module, "output")
+	output, err := readOutput(ctx, module)
+	if err != nil {
+		return nil, err
+	}
+	if status != 0 {
+		return nil, errors.New(string(output))
+	}
+	return output, nil
+}
+
+// readOutput copies the module's output buffer, which goes away with the
+// runtime.
+func readOutput(ctx context.Context, module api.Module) ([]byte, error) {
+	address, err := call(ctx, module, "output")
 	if err != nil {
 		return nil, err
 	}
@@ -112,12 +134,7 @@ func runModule(ctx context.Context, request []byte, cacheDir string) ([]byte, er
 	if !ok {
 		return nil, errors.New("the generator's output is outside its memory")
 	}
-	// The memory goes away with the runtime.
-	output = append([]byte(nil), output...)
-	if status != 0 {
-		return nil, errors.New(string(output))
-	}
-	return output, nil
+	return append([]byte(nil), output...), nil
 }
 
 // call calls the module's function name, which returns one value.

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -535,6 +536,51 @@ func TestRunRejectsARequestItCannotDecode(t *testing.T) {
 	}
 }
 
+// trappingModule exports what the generator does, but traps in generate with
+// "boom" in its output, as a panic in the generator leaves it:
+//
+//	(module
+//	  (memory (export "memory") 1)
+//	  (data (i32.const 16) "boom")
+//	  (func (export "input") (param i32) (result i32) i32.const 0)
+//	  (func (export "generate") (result i32) unreachable)
+//	  (func (export "output") (result i32) i32.const 16)
+//	  (func (export "output_length") (result i32) i32.const 4))
+var trappingModule = []byte{
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+	// types: (i32) -> i32, () -> i32
+	0x01, 0x0a, 0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+	// functions
+	0x03, 0x05, 0x04, 0x00, 0x01, 0x01, 0x01,
+	// memory
+	0x05, 0x03, 0x01, 0x00, 0x01,
+	// exports
+	0x07, 0x36, 0x05,
+	0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x00,
+	0x05, 'i', 'n', 'p', 'u', 't', 0x00, 0x00,
+	0x08, 'g', 'e', 'n', 'e', 'r', 'a', 't', 'e', 0x00, 0x01,
+	0x06, 'o', 'u', 't', 'p', 'u', 't', 0x00, 0x02,
+	0x0d, 'o', 'u', 't', 'p', 'u', 't', '_', 'l', 'e', 'n', 'g', 't', 'h', 0x00, 0x03,
+	// code
+	0x0a, 0x14, 0x04,
+	0x04, 0x00, 0x41, 0x00, 0x0b,
+	0x03, 0x00, 0x00, 0x0b,
+	0x04, 0x00, 0x41, 0x10, 0x0b,
+	0x04, 0x00, 0x41, 0x04, 0x0b,
+	// data
+	0x0b, 0x0a, 0x01, 0x00, 0x41, 0x10, 0x0b, 0x04, 'b', 'o', 'o', 'm',
+}
+
+// TestAPanicInTheGeneratorReportsItsMessage checks that a trap in generate,
+// which is how a panic in the generator ends, reaches the caller with the
+// message the panic left in the output.
+func TestAPanicInTheGeneratorReportsItsMessage(t *testing.T) {
+	_, err := runWasm(context.Background(), trappingModule, []byte{1}, "")
+	if err == nil || !strings.Contains(err.Error(), "the generator failed in generate") || !strings.HasSuffix(err.Error(), ": boom") {
+		t.Fatalf("expected the trap with the module's message, got %v", err)
+	}
+}
+
 // TestGeneratorOutlivesADamagedCache checks the compilation cache only makes
 // runs faster: a damaged entry, which fails wazero's loading of the module,
 // makes the plugin load it again without the cache.
@@ -561,6 +607,10 @@ func TestGeneratorOutlivesADamagedCache(t *testing.T) {
 	}
 	if damaged == 0 {
 		t.Skip("wazero kept no compiled module on this platform")
+	}
+	// The damaged entry must fail the load, or the fallback goes untested.
+	if _, err := runModule(context.Background(), encoded, dir); !errors.Is(err, errLoad) {
+		t.Fatalf("a damaged cache entry did not fail the module's loading (%v): this test no longer covers the fallback", err)
 	}
 	got, err := generateCaching(context.Background(), encoded, dir)
 	if err != nil {
