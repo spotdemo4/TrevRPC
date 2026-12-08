@@ -1,0 +1,11 @@
+// Two files with one base name, the one importing the other, which gpb tells apart by their
+// directories.
+syntax = "proto3";
+
+package example.files.a;
+
+import "b/thing.proto";
+
+message Thing {
+  example.files.b.Item item = 1;
+}

@@ -100,6 +100,8 @@ pub struct Value {
 #[derive(Clone, Debug, Default)]
 pub struct File {
     pub name: String,
+    /// The key gpb gives the file, which names it in gpb's definitions (see [`keys`]).
+    pub key: String,
     pub package: String,
     /// The messages and enums it defines, nested ones included, by full name: the messages in the
     /// order of gpb's definitions, then the enums. Map entries and groups are no messages.
@@ -129,27 +131,21 @@ impl Defs {
     ///
     /// # Errors
     ///
-    /// Two files with one base name, by which gpb names files, as `trevrpc_gen_messages:defs/1`
-    /// words it; a file it can't decode; or an editions file, which gpb refuses.
+    /// A file it can't decode, or an editions file, which gpb refuses.
     pub fn from_request(request: &Request) -> Result<Self, String> {
-        let mut bases: Vec<&str> = Vec::new();
-        for file in &request.files {
-            let base = base_name(&file.name);
-            if bases.contains(&base) {
-                return Err(format!(
-                    "two proto files are named {base}, which gpb cannot tell apart, as it names \
-                     files by their base name"
-                ));
-            }
-            bases.push(base);
-        }
         let mut builder = Builder::default();
         for file in &request.files {
             let descriptor = FileDescriptorProto::decode(file.raw.as_slice())
                 .map_err(|_| "malformed CodeGeneratorRequest".to_owned())?;
             builder.file(&descriptor)?;
         }
-        Ok(builder.finish())
+        let mut defs = builder.finish();
+        let names: Vec<&str> = defs.files.iter().map(|file| file.name.as_str()).collect();
+        let keys = keys(&names);
+        for (file, key) in defs.files.iter_mut().zip(keys) {
+            file.key = key;
+        }
+        Ok(defs)
     }
 
     /// The messages and enums `roots` refer to through their fields, all the way down, and `roots`
@@ -196,10 +192,82 @@ fn refs<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
     }
 }
 
-/// The name gpb gives a proto file: its base name.
-#[must_use]
-pub fn base_name(file: &str) -> &str {
-    file.rsplit('/').next().unwrap_or(file)
+/// The keys gpb gives the files of `paths`, as `trevrpc_gen_messages:defs/1` has gpb give them
+/// (`gpb_defs:shorten_file_paths`): each file's base name without its extension, and as many of its
+/// directories before it as tell it apart from the others, `a/thing` and `b/thing` for
+/// `a/thing.proto` and `b/thing.proto`. The plugins give gpb every path after a `./`, whose `.`
+/// only a path that ran out of directories reaches, `./options` beside `trevrpc/options`. Paths
+/// that are the same without their extensions keep them, as gpb has it.
+fn keys(paths: &[&str]) -> Vec<String> {
+    let dotted: Vec<Vec<String>> = paths
+        .iter()
+        .map(|path| {
+            std::iter::once(".")
+                .chain(path.split('/').filter(|part| !part.is_empty()))
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect();
+    let without_extensions: Vec<Vec<String>> = dotted
+        .iter()
+        .map(|parts| {
+            let mut parts = parts.clone();
+            if let Some(last) = parts.last_mut() {
+                *last = without_extension(last).to_owned();
+            }
+            parts
+        })
+        .collect();
+    let distinct = without_extensions.iter().enumerate().all(|(index, parts)| {
+        !without_extensions
+            .iter()
+            .take(index)
+            .any(|other| other == parts)
+    });
+    unique_tails(if distinct { without_extensions } else { dotted })
+}
+
+/// A file name without its extension, as `filename:extension/1` has it: from its last dot, unless
+/// that starts the name.
+fn without_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name.get(..dot).unwrap_or(name),
+        _ => name,
+    }
+}
+
+/// Each path's last part, with as many of the parts before it as tell it apart from the others',
+/// joined with `/`: `gpb_lib:basenameify_ish/1`.
+fn unique_tails(paths: Vec<Vec<String>>) -> Vec<String> {
+    let mut tails: Vec<(Vec<String>, Vec<String>)> = paths
+        .into_iter()
+        .map(|mut parts| {
+            let last = parts.pop().unwrap_or_default();
+            (vec![last], parts)
+        })
+        .collect();
+    loop {
+        let shared: Vec<Vec<String>> = tails
+            .iter()
+            .enumerate()
+            .filter(|(index, (tail, _))| tails.iter().take(*index).any(|(other, _)| other == tail))
+            .map(|(_, (tail, _))| tail.clone())
+            .collect();
+        let mut longer = false;
+        for (tail, rest) in &mut tails {
+            if shared.contains(tail)
+                && let Some(part) = rest.pop()
+            {
+                tail.insert(0, part);
+                longer = true;
+            }
+        }
+        // Only two files of one path, which a request can't hold, run out of parts together.
+        if !longer {
+            break;
+        }
+    }
+    tails.into_iter().map(|(tail, _)| tail.join("/")).collect()
 }
 
 /// A message as it is read, before map entries and groups are told apart.
@@ -274,6 +342,7 @@ impl Builder {
         );
         self.files.push(File {
             name,
+            key: String::new(),
             package,
             contains,
             rpc_types,
@@ -546,5 +615,43 @@ const fn scalar(ty: i32) -> Scalar {
         17 => Scalar::Sint32,
         18 => Scalar::Sint64,
         _ => Scalar::Int32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys `gpb_lib:basenameify_ish/1` gives the paths after `./`, as the plugins give them
+    /// to gpb.
+    #[test]
+    fn keys_are_gpbs() {
+        assert_eq!(
+            keys(&[
+                "greeter.proto",
+                "google/protobuf/descriptor.proto",
+                "trevrpc/options.proto"
+            ]),
+            ["greeter", "descriptor", "options"]
+        );
+        assert_eq!(
+            keys(&["a/thing.proto", "b/thing.proto"]),
+            ["a/thing", "b/thing"]
+        );
+        assert_eq!(
+            keys(&["options.proto", "trevrpc/options.proto"]),
+            ["./options", "trevrpc/options"]
+        );
+        assert_eq!(
+            keys(&["y/options.proto", "x/y/options.proto", "options.proto"]),
+            ["./y/options", "x/y/options", "./options"]
+        );
+        // The same but for the extension: the keys keep it.
+        assert_eq!(
+            keys(&["x.proto", "x.protodevel"]),
+            ["x.proto", "x.protodevel"]
+        );
+        // A leading dot is no extension.
+        assert_eq!(keys(&[".hidden"]), [".hidden"]);
     }
 }

@@ -1,0 +1,16 @@
+// A file with the base name of trevrpc/options.proto, which it imports and gpb tells apart from it.
+syntax = "proto3";
+
+package example.files;
+
+import "trevrpc/options.proto";
+
+service Files {
+  rpc Get(File) returns (File) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+}
+
+message File {
+  string name = 1;
+}

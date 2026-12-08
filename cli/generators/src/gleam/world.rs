@@ -96,8 +96,7 @@ pub struct World<'a> {
     pub defs: &'a Defs,
     /// The file each message and enum is in, by full name.
     pub owners: HashMap<&'a str, usize>,
-    /// Each file's gpb key, its base name without its extension, which orders files as the plugin's
-    /// maps of them do.
+    /// Each file's gpb key (`gpb::File::key`), which orders files as the plugin's maps of them do.
     pub keys: Vec<String>,
     pub modules: Vec<Module>,
     pub names: Names,
@@ -119,7 +118,7 @@ impl<'a> World<'a> {
                 owners.insert(name.as_str(), index);
             }
         }
-        let keys = defs.files.iter().map(|file| key(&file.name)).collect();
+        let keys = defs.files.iter().map(|file| file.key.clone()).collect();
         let mut world = Self {
             defs,
             owners,
@@ -481,15 +480,6 @@ fn occurrence_slot(occurrence: crate::erlang::gpb::Occurrence, ty: &Type) -> Slo
         (Occurrence::Optional, base) => Slot::Option(Box::new(base)),
         (Occurrence::Defaulty, msg @ Slot::Msg(_)) => Slot::Option(Box::new(msg)),
         (_, base) => base,
-    }
-}
-
-/// A file's gpb key: its base name without its extension, as `filename:extension/1` has it.
-fn key(name: &str) -> String {
-    let base = crate::erlang::gpb::base_name(name);
-    match base.rfind('.') {
-        Some(dot) if dot > 0 => base.get(..dot).unwrap_or(base).to_owned(),
-        _ => base.to_owned(),
     }
 }
 

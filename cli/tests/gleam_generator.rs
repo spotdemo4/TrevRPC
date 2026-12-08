@@ -150,6 +150,15 @@ const CASES: &[Case] = &[
         options: &[],
         error: Some("two Gleam constructors are named ColorUnrecognized"),
     },
+    // File names gpb tells apart by their directories: a file with the base name of
+    // trevrpc/options.proto, which it imports, and two files with one base name, one importing the
+    // other.
+    Case {
+        name: "file-names",
+        dir: "file_names",
+        options: &[],
+        error: None,
+    },
     Case {
         name: "error-labels",
         dir: "errors/labels",
@@ -269,30 +278,6 @@ fn gleam_needs_the_plugin_for_its_messages() {
          git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds it into result/bin, or \
          `rebar3 escriptize` in its directory of trevrpc-erlang, or name it with --plugin-path \
          trevrpc-gleam-messages=PATH\nnothing was written\n"
-    );
-}
-
-/// Two files with one base name, by which gpb names files: the plugin fails as it reads gpb's
-/// definitions (it crashes, as it looks a file up by its base name), which the built-in generator
-/// reports as the plugin means to. Not a [`Case`], as the plugin's crash can't be compared. The
-/// half that `--plugin trevrpc-gleam` runs too is a plugin that writes nothing.
-#[test]
-fn the_gleam_generator_refuses_two_files_with_one_base_name() {
-    let output = generate("errors/base_names", |out| {
-        let half = out.with_file_name("half-stub");
-        generators::write_empty_plugin(&half);
-        vec![
-            "--plugin".to_owned(),
-            format!("trevrpc-gleam={}", out.display()),
-            "--plugin-path".to_owned(),
-            format!("trevrpc-gleam-messages={}", half.display()),
-        ]
-    });
-    assert!(!output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "trevrpc: trevrpc-gleam: two proto files are named x.proto, which gpb cannot tell apart, \
-         as it names files by their base name\nnothing was written\n"
     );
 }
 
