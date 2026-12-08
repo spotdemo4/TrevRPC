@@ -1,0 +1,10 @@
+// A method whose function is the module's routes.
+syntax = "proto3";
+
+package example.errors;
+
+message Empty {}
+
+service Reserved {
+  rpc Routes(Empty) returns (Empty);
+}

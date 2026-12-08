@@ -1,0 +1,10 @@
+// A service whose file imports no buf.validate rules, which gets no descriptor_set/0.
+syntax = "proto3";
+
+package example.validated.v1;
+
+message Plain {}
+
+service Unvalidated {
+  rpc Check(Plain) returns (Plain);
+}

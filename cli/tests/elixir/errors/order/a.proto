@@ -1,0 +1,16 @@
+syntax = "proto3";
+package example.errors;
+
+import "trevrpc/options.proto";
+message M {}
+
+service A {
+  rpc Bad(M) returns (M) {
+    option (trevrpc.method) = {
+      priority: {urgency: 9}
+    };
+  }
+  rpc Routes(M) returns (M);
+  rpc Y_Z(M) returns (M);
+  rpc y_z(M) returns (M);
+}

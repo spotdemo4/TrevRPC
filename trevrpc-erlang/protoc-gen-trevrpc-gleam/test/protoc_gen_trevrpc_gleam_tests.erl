@@ -110,10 +110,69 @@ gleam_enums() ->
     {_, Shim} = lists:keyfind(<<"gleamgen/gleamgen@enums_shim.erl">>, 1, Files),
     ?assertEqual(nomatch, binary:match(Shim, <<"-export">>)).
 
+%% messages_only writes gpb's files alone, as they are without it: the
+%% trevrpc code generator writes the rest itself.
+gleam_messages_only_test_() ->
+    trevrpc_gen_test:generating(fun gleam_messages_only/0).
+
+gleam_messages_only() ->
+    Protos = ["methods.proto", "nested/v1/point.proto"],
+    {ok, Whole} = generate(Protos, <<>>),
+    Messages = [File || {Name, _} = File <- Whole, is_pb(Name)],
+    ?assertEqual(
+        [
+            <<"methods_pb.erl">>,
+            <<"methods_pb.hrl">>,
+            <<"nested/v1/nested@v1@point_pb.erl">>,
+            <<"nested/v1/nested@v1@point_pb.hrl">>
+        ],
+        lists:sort([Name || {Name, _} <- Messages])
+    ),
+    ?assertEqual({ok, Messages}, generate(Protos, <<"messages_only">>)),
+    ?assertEqual({ok, Messages}, generate(Protos, <<"messages_only,messages_only">>)).
+
+is_pb(Name) ->
+    lists:any(fun(Suffix) -> binary:longest_common_suffix([Name, Suffix]) =:= 7 end, [
+        <<"_pb.erl">>, <<"_pb.hrl">>
+    ]).
+
+%% messages_only runs every check the whole plugin does, so that an error
+%% reads the same from either half of the code generator's Gleam.
+gleam_messages_only_errors_test_() ->
+    trevrpc_gen_test:generating(
+        [
+            ?_assertEqual(
+                generate([Proto], <<>>),
+                generate([Proto], <<"messages_only">>)
+            )
+         || Proto <- [
+                "gleamgen/both.proto",
+                "gleamgen/names.proto",
+                "gleamgen/types.proto",
+                "gleamgen/Upper.proto",
+                "errors/collision.proto"
+            ]
+        ] ++
+            [
+                ?_assertEqual(
+                    {error, <<
+                        "protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"x\""
+                    >>},
+                    generate(["empty.proto"], <<"messages_only,x">>)
+                ),
+                ?_assertEqual(
+                    {error,
+                        <<"protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"messages_only=true\"">>},
+                    generate(["empty.proto"], <<"messages_only=true">>)
+                )
+            ]
+    ).
+
 gleam_errors_test_() ->
     trevrpc_gen_test:generating([
         ?_assertEqual(
-            {error, <<"protoc-gen-trevrpc-gleam takes no parameters, got \"x=y\"">>},
+            {error,
+                <<"protoc-gen-trevrpc-gleam takes no parameters but messages_only, got \"x=y\"">>},
             generate(["empty.proto"], <<"x=y">>)
         ),
         ?_assertEqual(

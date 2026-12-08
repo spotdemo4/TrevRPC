@@ -13,7 +13,9 @@ use prost_types::compiler::code_generator_response;
 
 use libprotoc::descriptor::EDITION_PROTO2;
 use libprotoc::{EncodedFileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
-use trevrpc_generators::{EDITION_2024, Response, go, js, kotlin, py, swift};
+use trevrpc_generators::{
+    EDITION_2024, Response, elixir, erlang, gleam, go, js, kotlin, py, swift,
+};
 
 use crate::compile::Schema;
 use crate::gotool;
@@ -44,6 +46,10 @@ pub struct Builtin {
     /// What its responses declare. The files it would generate are checked against it before it
     /// runs, as protoc checks them after a plugin's response.
     pub support: Support,
+    /// Whether it ports half of its plugin, which writes the other half beside it (see
+    /// `languages::Plugin::completes`): the binary run as `protoc-gen-<name>` isn't it, since that
+    /// is the whole plugin's name.
+    pub half: bool,
 }
 
 /// The services of Rust code, from `protoc-gen-trevrpc-rust`.
@@ -51,6 +57,40 @@ pub const TREVRPC_RUST: Builtin = Builtin {
     name: "trevrpc-rust",
     generate: generate_trevrpc_rust,
     support: NO_EDITIONS,
+    half: false,
+};
+/// The services of Erlang code, from `protoc-gen-trevrpc-erlang`, which supports no edition. The
+/// plugin writes gpb's message modules too, which this generator leaves to it.
+pub const TREVRPC_ERLANG: Builtin = Builtin {
+    name: "trevrpc-erlang",
+    generate: erlang::generate,
+    support: Support {
+        features: erlang::FEATURES,
+        ..NO_EDITIONS
+    },
+    half: true,
+};
+/// The services of Elixir code, from `protoc-gen-trevrpc-elixir`, which supports no edition. The
+/// plugin writes gpb's message modules too, which this generator leaves to it.
+pub const TREVRPC_ELIXIR: Builtin = Builtin {
+    name: "trevrpc-elixir",
+    generate: elixir::generate,
+    support: Support {
+        features: elixir::FEATURES,
+        ..NO_EDITIONS
+    },
+    half: true,
+};
+/// The Gleam modules, shims and services of Gleam code, from `protoc-gen-trevrpc-gleam`, which
+/// supports no edition. The plugin writes gpb's modules too, which this generator leaves to it.
+pub const TREVRPC_GLEAM: Builtin = Builtin {
+    name: "trevrpc-gleam",
+    generate: gleam::generate,
+    support: Support {
+        features: gleam::FEATURES,
+        ..NO_EDITIONS
+    },
+    half: true,
 };
 /// The services of Go code, which `protoc-gen-trevrpc-go` runs as WebAssembly, with the editions
 /// it and protoc-gen-go declare.
@@ -62,6 +102,7 @@ pub const TREVRPC_GO: Builtin = Builtin {
         minimum_edition: go::MINIMUM_EDITION,
         maximum_edition: go::MAXIMUM_EDITION,
     },
+    half: false,
 };
 /// The message codecs of JavaScript code, ported from `protoc-gen-trevrpc-js`, with the editions
 /// protobuf-es supports.
@@ -73,6 +114,7 @@ pub const TREVRPC_JS: Builtin = Builtin {
         minimum_edition: js::MINIMUM_EDITION,
         maximum_edition: js::MAXIMUM_EDITION,
     },
+    half: false,
 };
 /// The clients of Kotlin code, from `protoc-gen-trevrpc-kotlin`, which supports no edition.
 pub const TREVRPC_KOTLIN: Builtin = Builtin {
@@ -82,6 +124,7 @@ pub const TREVRPC_KOTLIN: Builtin = Builtin {
         features: kotlin::FEATURES,
         ..NO_EDITIONS
     },
+    half: false,
 };
 /// The clients of Python code, from `protoc-gen-trevrpc-py`, with the editions it and
 /// protoc-gen-py declare.
@@ -93,6 +136,7 @@ pub const TREVRPC_PY: Builtin = Builtin {
         minimum_edition: py::MINIMUM_EDITION,
         maximum_edition: py::MAXIMUM_EDITION,
     },
+    half: false,
 };
 /// The clients of Swift code, from `protoc-gen-trevrpc-swift`, with the editions it declares.
 pub const TREVRPC_SWIFT: Builtin = Builtin {
@@ -103,6 +147,7 @@ pub const TREVRPC_SWIFT: Builtin = Builtin {
         minimum_edition: swift::MINIMUM_EDITION,
         maximum_edition: swift::MAXIMUM_EDITION,
     },
+    half: false,
 };
 /// The `prost` messages of Rust code, from `prost-build`, which reads every file as proto2 or
 /// proto3.
@@ -110,6 +155,7 @@ pub const PROST: Builtin = Builtin {
     name: "prost",
     generate: generate_prost,
     support: NO_EDITIONS,
+    half: false,
 };
 /// The `buffa` messages of Rust code, from `buffa-codegen`, with the editions
 /// `protoc-gen-buffa` declares.
@@ -117,9 +163,13 @@ pub const BUFFA: Builtin = Builtin {
     name: "buffa",
     generate: generate_buffa,
     support: EDITIONS_TO_2024,
+    half: false,
 };
 
-const BUILTINS: [Builtin; 8] = [
+const BUILTINS: [Builtin; 11] = [
+    TREVRPC_ELIXIR,
+    TREVRPC_ERLANG,
+    TREVRPC_GLEAM,
     TREVRPC_GO,
     TREVRPC_JS,
     TREVRPC_KOTLIN,
@@ -135,6 +185,12 @@ pub fn builtin(name: &str) -> Option<&'static Builtin> {
     const { &BUILTINS }
         .iter()
         .find(|builtin| builtin.name == name)
+}
+
+/// The built-in generator the binary is when run as `protoc-gen-<name>`: any but a port of half a
+/// plugin, whose name is the whole plugin's.
+pub fn plugin_builtin(name: &str) -> Option<&'static Builtin> {
+    builtin(name).filter(|builtin| !builtin.half)
 }
 
 /// The generators built into protoc, which have no `protoc-gen-<name>` executable.
@@ -160,8 +216,10 @@ pub enum Runner {
 
 /// A run of one generator into one output directory.
 pub struct Invocation {
-    /// The generator's name, the `<name>` of `protoc-gen-<name>`.
+    /// The generator's name, which `--plugin-path` and errors name it by.
     pub name: String,
+    /// The `<executable>` of `protoc-gen-<executable>`, its name but for the half of a plugin.
+    pub executable: String,
     pub runner: Runner,
     pub scope: Scope,
     /// How to install the generator, for the error when it can't be found.
@@ -169,6 +227,9 @@ pub struct Invocation {
     /// The options, which the generator gets joined with commas.
     pub options: Vec<String>,
     pub out: PathBuf,
+    /// The built-in generator whose output this half of a plugin completes, whose errors it shares
+    /// (see `languages::Plugin::completes`).
+    pub completes: Option<String>,
 }
 
 /// Finds the executables of generators: those `--plugin-path` names, then those the `go.mod` of
@@ -222,11 +283,16 @@ impl Locator {
         }
     }
 
-    /// How to run `protoc-gen-<name>` for output into `out`. A tool that the `go.mod` of the
-    /// module holding `out`, or else of the current directory, pins runs with `go tool` in the
-    /// module's directory.
-    pub fn plugin(&self, name: &str, out: &Path) -> Result<Option<Executable>, String> {
-        let executable = format!("protoc-gen-{name}");
+    /// How to run the generator `name`, `protoc-gen-<executable>`, for output into `out`. A tool
+    /// that the `go.mod` of the module holding `out`, or else of the current directory, pins runs
+    /// with `go tool` in the module's directory.
+    pub fn plugin(
+        &self,
+        name: &str,
+        executable: &str,
+        out: &Path,
+    ) -> Result<Option<Executable>, String> {
+        let executable = format!("protoc-gen-{executable}");
         if let Some(path) = self.overrides.get(name) {
             return Ok(Some(Executable::at(path.clone())));
         }
@@ -333,14 +399,23 @@ pub fn run(
             (builtin.generate)(&request()).map_err(|error| format!("{name}: {error}"))?
         }
         Runner::External => {
-            let Some(executable) = locator.plugin(name, &invocation.out)? else {
+            // The half of a plugin declares what the port of its other half does: it isn't run on
+            // files it would refuse, as a whole plugin can fail on them before protoc refuses them.
+            if let Some(completed) = invocation.completes.as_deref().and_then(builtin) {
+                schema
+                    .files
+                    .check_support(name, completed.support, &files)?;
+            }
+            let Some(executable) = locator.plugin(name, &invocation.executable, &invocation.out)?
+            else {
                 let install = invocation
                     .install
                     .map(|install| format!("; {install}"))
                     .unwrap_or_default();
                 return Err(format!(
-                    "protoc-gen-{name} was not found{install}, or name it with --plugin-path \
-                     {name}=PATH"
+                    "protoc-gen-{} was not found{install}, or name it with --plugin-path \
+                     {name}=PATH",
+                    invocation.executable
                 ));
             };
             run_process(&executable, Some(request())).map_err(|error| format!("{name}: {error}"))?
@@ -680,6 +755,18 @@ mod tests {
             Some(&b"one two"[..])
         );
         assert!(response_files("x", vec![file(None, "orphan")]).is_err());
+    }
+
+    /// `protoc-gen-trevrpc-erlang` is the whole plugin, which the built-in generator is half of.
+    #[test]
+    fn the_binary_is_no_half_of_a_plugin() {
+        assert!(builtin("trevrpc-erlang").is_some());
+        assert!(plugin_builtin("trevrpc-erlang").is_none());
+        assert!(builtin("trevrpc-elixir").is_some());
+        assert!(plugin_builtin("trevrpc-elixir").is_none());
+        assert!(builtin("trevrpc-gleam").is_some());
+        assert!(plugin_builtin("trevrpc-gleam").is_none());
+        assert!(plugin_builtin("trevrpc-go").is_some());
     }
 
     #[test]

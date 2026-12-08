@@ -1,0 +1,13 @@
+// A file and a package whose names are no Elixir aliases until camelized.
+syntax = "proto2";
+
+package Example.MIXED_Case.v2;
+
+message Ping {
+  optional string note = 1;
+  required int64 at = 2;
+}
+
+service HTTPPinger {
+  rpc SendPing(Ping) returns (Ping);
+}

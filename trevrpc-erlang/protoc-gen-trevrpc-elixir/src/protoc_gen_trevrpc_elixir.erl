@@ -15,7 +15,19 @@ Parameters, as `--trevrpc-elixir_opt=name=value,...`:
 - `module_prefix`: an Elixir alias put before every service module's
   name, such as `MyApp.Rpc` (none by default);
 - `pb_prefix`: put before the names of message modules (none);
-- `pb_suffix`: put after the names of message modules (`_pb`).
+- `pb_suffix`: put after the names of message modules (`_pb`);
+- `messages_only`: write gpb's message modules only (`messages_only`
+  or `messages_only=true`; `false` by default).
+
+The `trevrpc` code generator carries a port of the service half of this
+plugin, its built-in generator `trevrpc-elixir`
+(`cli/generators/src/elixir/` in the repository), which writes
+everything this plugin writes but gpb's message modules, and runs this
+plugin with `messages_only` beside it for those. Both halves take the
+same options and run the same checks, in the same order, so an error
+reads the same from either: a change to the options, the checks or the
+service modules here, or in `m:trevrpc_gen_elixir`, must be made there
+too, where `cli/tests/elixir_generator.rs` checks that the two agree.
 """.
 
 -export([main/1, generate/1]).
@@ -37,7 +49,9 @@ generate(Bin) ->
     trevrpc_gen_plugin:generate(fun files/1, Bin).
 
 files(#{parameter := Parameter} = Request) ->
-    Defaults = #{module_prefix => <<>>, prefix => <<>>, pb_suffix => <<"_pb">>},
+    Defaults = #{
+        module_prefix => <<>>, prefix => <<>>, pb_suffix => <<"_pb">>, messages_only => false
+    },
     maybe
         {ok, Options} ?= trevrpc_gen_plugin:options(Parameter, Defaults, fun option/2),
         trevrpc_gen_elixir:files(Request, Options)
@@ -58,5 +72,7 @@ option([<<"pb_suffix">> = Name, Value], Options) ->
         ok ?= trevrpc_gen_names:check_part(Name, Value),
         {ok, Options#{pb_suffix := Value}}
     end;
+option([<<"messages_only">> | _] = Option, Options) ->
+    trevrpc_gen_plugin:messages_only(Option, Options);
 option([Name | _], _Options) ->
     {error, <<"unknown trevrpc-elixir option \"", Name/binary, "\"">>}.

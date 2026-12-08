@@ -1,0 +1,10 @@
+// A file whose messages' module starts with a digit, which Elixir must quote.
+syntax = "proto3";
+
+package example.first;
+
+message M {}
+
+service First {
+  rpc Call(M) returns (M);
+}

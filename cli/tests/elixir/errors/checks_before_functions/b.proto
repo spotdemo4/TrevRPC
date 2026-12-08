@@ -1,0 +1,13 @@
+// A method the Erlang plugin's checks refuse, checked before any Elixir function, in the second
+// file.
+syntax = "proto3";
+package example.b;
+
+import "trevrpc/options.proto";
+message M {}
+
+service S {
+  rpc Unary(M) returns (M) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+}

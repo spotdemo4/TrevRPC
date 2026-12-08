@@ -1,0 +1,12 @@
+// Uses two messages Gleam names alike, which one gpb module can't hold.
+syntax = "proto3";
+
+package example.errors;
+
+import "a.proto";
+import "b.proto";
+
+message Both {
+  example.errors.a.Point a = 1;
+  example.errors.b.Point b = 2;
+}

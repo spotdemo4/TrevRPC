@@ -1,0 +1,2 @@
+trevrpc: trevrpc-elixir: service example.fooBar.Svc and service example.foo_bar.Svc both require module Example.FooBar.Svc
+nothing was written

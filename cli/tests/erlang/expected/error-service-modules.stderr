@@ -1,0 +1,2 @@
+trevrpc: trevrpc-erlang: service a.b.C and service a_b.C both require module a_b_c
+nothing was written

@@ -1,0 +1,11 @@
+// Two methods whose Gleam functions share a name: Foo's foo_method, and FooMethod.
+syntax = "proto3";
+
+package example.errors;
+
+message Empty {}
+
+service Names {
+  rpc Foo(Empty) returns (Empty);
+  rpc FooMethod(Empty) returns (Empty);
+}

@@ -1,0 +1,9 @@
+// A file whose module's last part is a module the generated code imports: other modules import it
+// by its whole path.
+syntax = "proto3";
+
+package example.status.v1;
+
+message Status {
+  int32 code = 1;
+}

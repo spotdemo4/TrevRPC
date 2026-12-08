@@ -1,0 +1,8 @@
+// A message of another package, which a service of v1/shapes.proto takes.
+syntax = "proto3";
+
+package example.messages.v1;
+
+message Note {
+  string body = 1;
+}

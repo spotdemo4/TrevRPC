@@ -15,6 +15,12 @@ workspace = true
 # A feature per generator. The code generator carries them all; the WebAssembly module of the Go
 # generator has only `go`, so that a change to another generator doesn't change the module.
 [features]
+erlang = []
+# Elixir's services build on Erlang's generator, as protoc-gen-trevrpc-elixir on
+# protoc-gen-trevrpc-erlang.
+elixir = ["erlang"]
+# The Gleam generator builds on the Erlang generator's modules.
+gleam = ["erlang"]
 go = []
 js = []
 kotlin = ["dep:sha2"]

@@ -1,0 +1,57 @@
+// proto2: required, optional and repeated fields, defaults, closed enums whose first value isn't
+// zero, aliases, and extensions, of a message of this file and of the descriptors'.
+syntax = "proto2";
+
+package example.legacy.v1;
+
+import "google/protobuf/descriptor.proto";
+
+enum Priority {
+  option allow_alias = true;
+  PRIORITY_HIGH = 2;
+  PRIORITY_LOW = 1;
+  PRIORITY_URGENT = 2;
+  PRIORITY_NEGATIVE = -1;
+}
+
+message Legacy {
+  required int32 id = 1;
+  optional string name = 2 [default = "anonymous"];
+  repeated int64 values = 3 [packed = true];
+  optional Priority priority = 4 [default = PRIORITY_LOW];
+  required Priority required_priority = 5;
+  required Part part = 6;
+  optional Part maybe_part = 7;
+  repeated Part parts = 8;
+  optional bytes data = 9 [default = "\001\377"];
+  optional double ratio = 10 [default = inf];
+
+  extensions 100 to 199;
+}
+
+message Part {
+  optional string label = 1;
+}
+
+extend Legacy {
+  optional int32 extra = 100;
+  repeated Part extra_parts = 101;
+}
+
+// A custom option: the descriptors' message gets its field.
+extend google.protobuf.MessageOptions {
+  optional string tag = 50001;
+}
+
+message Tagged {
+  option (tag) = "tagged";
+
+  oneof choice {
+    string word = 1;
+    Part piece = 2;
+  }
+
+  extend Legacy {
+    optional Tagged nested_extra = 102;
+  }
+}

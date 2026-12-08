@@ -1,0 +1,14 @@
+// A method whose option the Erlang plugin's checks refuse, which come before Gleam's names.
+syntax = "proto3";
+
+package example.errors;
+
+import "trevrpc/options.proto";
+
+message Result {}
+
+service StreamUnary {
+  rpc Unary(Result) returns (Result) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+}

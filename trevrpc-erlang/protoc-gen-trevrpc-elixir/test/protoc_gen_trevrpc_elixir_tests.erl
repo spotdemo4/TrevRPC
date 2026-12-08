@@ -146,6 +146,65 @@ options() ->
     ),
     ?assertNotEqual(nomatch, binary:match(Service, <<"&:my_methods_proto.encode_msg(&1, ">>)).
 
+%%% Messages only
+
+%% messages_only writes gpb's files alone, as they are without it: the
+%% trevrpc code generator writes the service modules itself.
+messages_only_test_() ->
+    trevrpc_gen_test:generating(fun messages_only/0).
+
+messages_only() ->
+    Protos = ["methods.proto", "nested/v1/point.proto"],
+    {ok, Whole} = generate(Protos, <<"pb_prefix=my_">>),
+    Messages = [File || {Name, _} = File <- Whole, filename:extension(Name) =:= <<".erl">>],
+    ?assertEqual(
+        [<<"my_methods_pb.erl">>, <<"my_point_pb.erl">>],
+        lists:sort([Name || {Name, _} <- Messages])
+    ),
+    ?assertEqual({ok, Messages}, generate(Protos, <<"pb_prefix=my_,messages_only">>)),
+    ?assertEqual({ok, Messages}, generate(Protos, <<"messages_only=true,pb_prefix=my_">>)),
+    ?assertEqual(
+        {ok, Whole}, generate(Protos, <<"messages_only,messages_only=false,pb_prefix=my_">>)
+    ).
+
+%% messages_only runs every check the whole plugin does, so that an error
+%% reads the same from either half of the code generator's Elixir.
+messages_only_errors_test_() ->
+    trevrpc_gen_test:generating(
+        [
+            ?_assertEqual(
+                generate([Proto], <<>>),
+                generate([Proto], <<"messages_only">>)
+            )
+         || Proto <- [
+                "errors/collision.proto",
+                "errors/stream_unary.proto",
+                "elixirgen/when.proto",
+                "elixirgen/digit.proto",
+                "elixirgen/paths.proto"
+            ]
+        ] ++
+            [
+                ?_assertMatch(
+                    {error,
+                        <<"service elixirgen.fooBar.Svc and service elixirgen.foo_bar.Svc",
+                            _/binary>>},
+                    generate(
+                        ["elixirgen/same.proto", "elixirgen/same_other.proto"], <<"messages_only">>
+                    )
+                ),
+                ?_assertEqual(
+                    {error,
+                        <<"invalid module_prefix \"my_app\": expected an Elixir alias, such as MyApp.Rpc">>},
+                    generate(["empty.proto"], <<"messages_only,module_prefix=my_app">>)
+                ),
+                ?_assertEqual(
+                    {error, <<"invalid messages_only \"yes\": expected true or false">>},
+                    generate(["empty.proto"], <<"messages_only=yes">>)
+                )
+            ]
+    ).
+
 errors_test_() ->
     trevrpc_gen_test:generating([
         ?_assertEqual(

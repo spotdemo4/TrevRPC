@@ -1,0 +1,8 @@
+// A service without methods or package. With pb_suffix= its Erlang module would be its messages'
+// module, but its Elixir module is Empty.
+syntax = "proto3";
+
+message Lonely {
+  int32 value = 1;
+}
+service Empty {}

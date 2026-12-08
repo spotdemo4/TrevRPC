@@ -22,6 +22,7 @@ const JS: Generator = Generator {
     corpus: "js",
     failure: Failure::Exit,
     cases: CASES,
+    language: None,
 };
 
 /// A case that generates `options`, a small corpus, with `options`.

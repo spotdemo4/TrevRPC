@@ -1,0 +1,2 @@
+trevrpc: trevrpc-elixir: invalid module_prefix "MyApp.2fa": expected an Elixir alias, such as MyApp.Rpc
+nothing was written

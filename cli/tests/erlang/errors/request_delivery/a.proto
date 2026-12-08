@@ -1,0 +1,11 @@
+syntax = "proto3";
+package example.errors;
+
+import "trevrpc/options.proto";
+message M {}
+
+service DeliveryRequests {
+  rpc ServerStream(M) returns (stream M) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+}

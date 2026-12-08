@@ -754,6 +754,16 @@ fn stub_plugins(dir: &Path, requests: &Path, plugins: &[&str]) -> std::ffi::OsSt
 /// Stub plugins record the request each language's generators get: the files each generates,
 /// which differ between the protobuf runtimes, and their options.
 #[cfg(unix)]
+/// The built-in generators the stubs stand in for, to record their requests: Gleam's as the whole
+/// plugin, whose request is the built-in generator's.
+const STUBBED_BUILTINS: [&str; 5] = [
+    "trevrpc-go",
+    "trevrpc-js",
+    "trevrpc-py",
+    "trevrpc-swift",
+    "trevrpc-gleam",
+];
+
 #[test]
 fn each_language_generates_the_files_its_runtime_needs() {
     use prost_types::compiler::CodeGeneratorRequest;
@@ -786,8 +796,7 @@ fn each_language_generates_the_files_its_runtime_needs() {
         .env("TREVRPC_TEST_REQUESTS", &requests)
         .arg("generate")
         .args(["--js-opt", "target=ts,codecs"]);
-    // The stubs stand in for the built-in Go, JavaScript, Python and Swift generators, to record their requests.
-    for builtin in ["trevrpc-go", "trevrpc-js", "trevrpc-py", "trevrpc-swift"] {
+    for builtin in STUBBED_BUILTINS {
         let stub = temp.path().join(format!("bin/protoc-gen-{builtin}"));
         let path = format!("{builtin}={}", stub.display());
         command.arg("--plugin-path").arg(path);
@@ -849,6 +858,9 @@ fn each_language_generates_the_files_its_runtime_needs() {
             "{plugin}"
         );
     }
+    // The Erlang and Elixir plugins write gpb's messages, beside their built-in generators.
+    let half = |plugin: &str| request(plugin).parameter.as_deref() == Some("messages_only");
+    assert!(half("trevrpc-erlang") && half("trevrpc-elixir"));
     // Every file a request generates comes with those it imports, as protoc sends them.
     let go = request("go");
     let sent: Vec<_> = go

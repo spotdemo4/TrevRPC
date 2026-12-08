@@ -1,0 +1,32 @@
+// A file without a package: names are atoms a field or an enum value can share.
+syntax = "proto3";
+
+enum Mode {
+  NONE = 0;
+  FAST = 1;
+}
+
+// A capital per letter: Gleam's atom is h_t_t_p_status.
+message HTTPStatus {
+  int32 code = 1;
+}
+
+message Point3D {
+  double x = 1;
+}
+
+// Its atom, end, is a reserved word in Erlang.
+message End {}
+
+message Holder {
+  enum Kind {
+    HTTPStatus = 0;
+    Mode = 1;
+  }
+
+  Kind kind = 1;
+  Point3D Point3D = 2;
+  Mode mode = 3;
+  map<string, Mode> modes = 4;
+  End end = 5;
+}

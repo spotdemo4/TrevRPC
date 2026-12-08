@@ -1,0 +1,12 @@
+// A service whose file imports buf/validate/validate.proto only through v1/rules.proto,
+// and whose module carries the descriptors of both.
+syntax = "proto3";
+
+package example.validated.v1;
+
+import "v1/rules.proto";
+
+service Validated {
+  rpc Check(Name) returns (Name);
+  rpc Stream(stream Name) returns (stream Name);
+}

@@ -1,0 +1,11 @@
+syntax = "proto3";
+package example.errors;
+
+import "trevrpc/options.proto";
+message M {}
+
+service Negative {
+  rpc Stream(stream M) returns (M) {
+    option (trevrpc.method) = {compression: -1};
+  }
+}

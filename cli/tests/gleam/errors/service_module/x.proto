@@ -1,0 +1,10 @@
+// A service whose module is foo_trevrpc, which foo_trevrpc.proto's module is too.
+syntax = "proto3";
+
+package example.errors;
+
+message Empty {}
+
+service Foo {
+  rpc Get(Empty) returns (Empty);
+}

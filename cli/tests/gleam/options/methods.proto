@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package example.options.v1;
+
+import "trevrpc/options.proto";
+
+message Plain {
+  string a = 1;
+}
+
+message Secret {
+  string token = 1 [debug_redact = true];
+}
+
+message HoldsSecret {
+  Secret secret = 1;
+}
+
+// Reaches the redacted field two messages down, through a cycle.
+message Recursive {
+  Recursive next = 1;
+  Deeper deeper = 2;
+
+  message Deeper {
+    HoldsSecret held = 1;
+  }
+}
+
+message RecursiveClean {
+  RecursiveClean next = 1;
+  string a = 2;
+}
+
+message MapHolder {
+  map<string, Secret> secrets = 1;
+}
+
+message OneofHolder {
+  oneof choice {
+    string name = 1;
+    Secret secret = 2;
+  }
+}
+
+// debug_redact = false redacts nothing.
+message NotRedacted {
+  string token = 1 [debug_redact = false];
+}
+
+// Every (trevrpc.method) option, and message types that hold a redacted field, which no compression
+// may touch.
+service Opts {
+  rpc Droppable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  rpc BothUnreliable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_UNRELIABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  rpc OnlyRequests(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+  rpc OnlyResponses(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc ReliableExplicitly(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNSPECIFIED};
+  }
+  // A delivery value this generator does not know is reliable.
+  rpc FutureDelivery(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: 9
+      response_delivery: 3
+    };
+  }
+  rpc Compressed(Plain) returns (Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc StreamCompressed(stream Plain) returns (stream HoldsSecret) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamBoth(stream Plain) returns (stream RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamClient(stream Recursive) returns (RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamServer(RecursiveClean) returns (stream RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamRedacted(stream Recursive.Deeper) returns (stream MapHolder) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc MessageRedacted(Secret) returns (OneofHolder) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc MessageNotRedacted(NotRedacted) returns (Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  // Redacted messages without compression.
+  rpc UncompressedRedacted(Secret) returns (Secret);
+  rpc Explicit(Plain) returns (Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_UNSPECIFIED};
+  }
+  rpc Background(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {urgency: 6}
+    };
+  }
+  rpc Incremental(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {incremental: true}
+    };
+  }
+  rpc Urgent(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      priority: {
+        urgency: 0
+        incremental: false
+      }
+    };
+  }
+  rpc EmptyPriority(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {}
+    };
+  }
+  rpc Everything(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_STREAM
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+      priority: {
+        urgency: 7
+        incremental: true
+      }
+    };
+  }
+}

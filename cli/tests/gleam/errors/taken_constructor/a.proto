@@ -1,0 +1,6 @@
+// A message named as a constructor of Gleam's prelude.
+syntax = "proto3";
+
+package example.errors;
+
+message Ok {}

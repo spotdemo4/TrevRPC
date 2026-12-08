@@ -1,0 +1,8 @@
+// A method whose function would be __info__, which Elixir defines.
+syntax = "proto3";
+package example.errors;
+message M {}
+
+service Info {
+  rpc __Info__(M) returns (M);
+}

@@ -1,0 +1,46 @@
+// Every method shape, nested and imported messages, and method names Gleam must rename.
+syntax = "proto3";
+
+package example.services.v1;
+
+import "google/protobuf/empty.proto";
+import "v1/messages.proto";
+
+message Request {
+  string text = 1;
+}
+
+message Reply {
+  string text = 1;
+}
+
+message Outer {
+  message Inner {
+    bytes data = 1;
+  }
+
+  Inner inner = 1;
+}
+
+service Shapes {
+  rpc Unary(Request) returns (Reply);
+  rpc ClientStream(stream Request) returns (Reply);
+  rpc ServerStream(Request) returns (stream Reply);
+  rpc Bidi(stream Request) returns (stream Reply);
+  // Nested messages, messages of another file and package, and a well-known type.
+  rpc Nested(Outer.Inner) returns (Outer);
+  rpc Imported(example.messages.v1.Note) returns (google.protobuf.Empty);
+  // A Gleam keyword, an Erlang reserved word, and a run of capitals.
+  rpc Type(Request) returns (Reply);
+  rpc Receive(stream Request) returns (Reply);
+  rpc GetHTTPStatus(Request) returns (stream Reply);
+  rpc get_v2(stream Request) returns (stream Reply);
+}
+
+// A service without methods.
+service Nothing {}
+
+// A second service of the file.
+service Second_Service {
+  rpc Echo(Reply) returns (Reply);
+}

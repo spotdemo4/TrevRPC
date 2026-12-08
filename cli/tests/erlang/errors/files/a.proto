@@ -1,0 +1,6 @@
+syntax = "proto3";
+package example.files.a;
+message M {}
+service A {
+  rpc Fine(M) returns (M);
+}

@@ -31,6 +31,7 @@ const KOTLIN: Generator = Generator {
     corpus: "kotlin",
     failure: Failure::Response,
     cases: CASES,
+    language: None,
 };
 
 const CASES: &[Case] = &[

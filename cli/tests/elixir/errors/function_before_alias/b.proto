@@ -1,0 +1,8 @@
+// A method whose function Elixir doesn't allow, checked before any module, in the second file.
+syntax = "proto3";
+package example.b;
+message M {}
+
+service S {
+  rpc When(M) returns (M);
+}

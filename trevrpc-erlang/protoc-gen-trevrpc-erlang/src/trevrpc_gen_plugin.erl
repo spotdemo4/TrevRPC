@@ -7,7 +7,7 @@ protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir share: a
 error, on standard output.
 """.
 
--export([main/1, generate/2, options/3]).
+-export([main/1, generate/2, options/3, messages_only/2]).
 
 -export_type([generator/0]).
 
@@ -73,3 +73,20 @@ options(Parameter, Defaults, Option) ->
         {ok, Defaults},
         Pairs
     ).
+
+-doc """
+The `messages_only` option of the plugins whose other files the
+`trevrpc` code generator writes itself, given to `options/3`'s `Option`
+as `[<<"messages_only">> | _]`: `messages_only` or `messages_only=true`
+sets `messages_only` in `Options`, and `messages_only=false` clears it.
+""".
+-spec messages_only([binary()], Options) -> {ok, Options} | {error, binary()} when
+    Options :: #{messages_only := boolean(), atom() => term()}.
+messages_only([<<"messages_only">>], Options) ->
+    {ok, Options#{messages_only := true}};
+messages_only([<<"messages_only">>, <<"true">>], Options) ->
+    {ok, Options#{messages_only := true}};
+messages_only([<<"messages_only">>, <<"false">>], Options) ->
+    {ok, Options#{messages_only := false}};
+messages_only([<<"messages_only">>, Value], _Options) ->
+    {error, <<"invalid messages_only \"", Value/binary, "\": expected true or false">>}.

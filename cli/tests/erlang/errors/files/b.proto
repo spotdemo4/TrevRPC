@@ -1,0 +1,13 @@
+syntax = "proto3";
+package example.files.b;
+
+import "trevrpc/options.proto";
+message M {}
+service B {
+  rpc Unary(M) returns (M) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+  rpc Other(M) returns (M) {
+    option (trevrpc.method) = {compression: 4};
+  }
+}

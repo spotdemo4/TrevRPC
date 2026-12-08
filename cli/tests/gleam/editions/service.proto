@@ -1,0 +1,12 @@
+// An editions file, which the Gleam plugin, and gpb, can't read.
+edition = "2023";
+
+package example.editions;
+
+message Request {
+  string text = 1;
+}
+
+service Editions {
+  rpc Get(Request) returns (Request);
+}

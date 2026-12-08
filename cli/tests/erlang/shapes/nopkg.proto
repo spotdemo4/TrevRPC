@@ -1,0 +1,15 @@
+// A file without a package, whose message names need no dots, and one of them quotes.
+syntax = "proto3";
+
+message lonely {
+  int32 value = 1;
+}
+
+message receive {
+  lonely inner = 1;
+}
+
+service Lonely {
+  rpc Get(lonely) returns (receive);
+  rpc Stream(stream receive) returns (stream lonely);
+}

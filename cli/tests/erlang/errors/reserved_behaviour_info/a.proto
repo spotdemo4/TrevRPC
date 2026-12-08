@@ -1,0 +1,7 @@
+syntax = "proto3";
+package example.errors;
+message M {}
+
+service Reserved {
+  rpc behaviour_info(M) returns (M);
+}

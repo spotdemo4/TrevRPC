@@ -1,0 +1,135 @@
+// Every scalar type, label and presence of proto3, enums, maps, oneofs, nested messages and
+// messages of other files (v1/known.proto has the well-known types).
+syntax = "proto3";
+
+package example.types.v1;
+
+import "common/v1/common.proto";
+import "v1/status.proto";
+
+enum Color {
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  // A value without the enum's prefix gets it in Gleam.
+  GREEN = 2;
+  COLOR_DEEP_BLUE = 3;
+}
+
+// Every scalar, alone, repeated and optional.
+message Scalars {
+  int32 i32 = 1;
+  int64 i64 = 2;
+  uint32 u32 = 3;
+  uint64 u64 = 4;
+  sint32 s32 = 5;
+  sint64 s64 = 6;
+  fixed32 f32 = 7;
+  fixed64 f64 = 8;
+  sfixed32 sf32 = 9;
+  sfixed64 sf64 = 10;
+  bool flag = 11;
+  float real = 12;
+  double precise = 13;
+  string text = 14;
+  bytes data = 15;
+  repeated int32 ints = 16;
+  repeated float reals = 17;
+  repeated double precises = 18;
+  repeated string texts = 19;
+  repeated bytes datas = 20;
+  repeated bool flags = 21;
+  optional int64 maybe_int = 22;
+  optional double maybe_real = 23;
+  optional string maybe_text = 24;
+  optional bytes maybe_data = 25;
+  optional bool maybe_flag = 26;
+}
+
+// Enums, alone, repeated, optional and as map values.
+message Colors {
+  Color color = 1;
+  repeated Color colors = 2;
+  optional Color maybe_color = 3;
+  map<string, Color> by_name = 4;
+  example.common.v1.Level level = 5;
+}
+
+// Maps of every kind of key, and of values that need converting or not.
+message Maps {
+  map<string, int32> counts = 1;
+  map<int64, Scalars> by_id = 2;
+  map<bool, string> labels = 3;
+  map<uint32, bytes> blobs = 4;
+  map<sint64, double> weights = 5;
+  map<string, string> names = 6;
+  map<fixed32, example.common.v1.Item> items = 7;
+  map<string, Blank> blanks = 8;
+}
+
+// Oneofs of scalars, messages and enums; a field after one keeps its place.
+message Choice {
+  string before = 1;
+  oneof value {
+    int32 number = 2;
+    string word = 3;
+    Scalars scalars = 4;
+    Color hue = 5;
+    double ratio = 6;
+  }
+  string after = 7;
+  oneof other {
+    // A field named as a constructor of the prelude takes the longer name.
+    bool ok = 8;
+    // Two oneofs of the file with a field of one name: both take the longer names.
+    int32 shared = 9;
+  }
+}
+
+message Other {
+  oneof pick {
+    int64 shared = 1;
+  }
+}
+
+// Nested messages and enums, and a message that holds itself.
+message Outer {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_INNER = 1;
+  }
+
+  message Inner {
+    message Innermost {
+      bytes data = 1;
+      Outer.Kind kind = 2;
+    }
+
+    Innermost deepest = 1;
+    repeated Outer outers = 2;
+  }
+
+  Inner inner = 1;
+  Kind kind = 2;
+  repeated Inner inners = 3;
+  Outer parent = 4;
+}
+
+// No fields: Gleam makes its constructor an atom, gpb a 1-tuple.
+message Blank {}
+
+// Fields named as Gleam keywords, or that need snake case.
+message Keywords {
+  string type = 1;
+  int32 fn = 2;
+  string camelCase = 3;
+  bool HTTPStatus = 4;
+  int32 use = 5;
+}
+
+// Messages from other files.
+message Imported {
+  example.common.v1.Item item = 1;
+  repeated example.common.v1.Item items = 2;
+  example.common.v1.Level level = 3;
+  example.status.v1.Status status = 4;
+}

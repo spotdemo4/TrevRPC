@@ -1,0 +1,10 @@
+// A group, which gpb reads as a message of its own, but Gleam can't take.
+syntax = "proto2";
+
+package example.errors;
+
+message Holder {
+  optional group Thing = 1 {
+    optional int32 a = 2;
+  }
+}

@@ -7,29 +7,61 @@ use crate::scope::Scope;
 /// A generator of a language.
 #[derive(Clone, Copy)]
 pub struct Plugin {
-    /// The `<name>` of `protoc-gen-<name>`, which `--plugin-opt` and `--plugin-path` take.
+    /// Its name, which `--plugin-opt` and `--plugin-path` take.
     pub name: &'static str,
+    /// The `<executable>` of `protoc-gen-<executable>`, its name but for the half of a plugin (see
+    /// `completes`).
+    pub executable: &'static str,
     pub runner: Runner,
     pub scope: Scope,
     /// How to install it, for the error when it can't be found.
     pub install: Option<&'static str>,
+    /// The built-in generator whose output this one completes: a plugin that runs in a mode that
+    /// writes what the built-in generator, a port of its other half, doesn't. It runs only when
+    /// that generator is built in, as the whole plugin in its place writes everything, and gets
+    /// its options too.
+    pub completes: Option<&'static str>,
 }
 
 const fn external(name: &'static str, scope: Scope, install: &'static str) -> Plugin {
     Plugin {
         name,
+        executable: name,
         runner: Runner::External,
         scope,
         install: Some(install),
+        completes: None,
     }
 }
 
 const fn builtin(builtin: plugin::Builtin, scope: Scope) -> Plugin {
     Plugin {
         name: builtin.name,
+        executable: builtin.name,
         runner: Runner::Builtin(builtin),
         scope,
         install: None,
+        completes: None,
+    }
+}
+
+/// The half of the plugin `protoc-gen-<executable>` that the built-in generator `completes`, a
+/// port of its other half, leaves to it, named `<completes>-messages`: the plugin with the option
+/// `messages_only` (see [`messages_only`]).
+const fn messages(
+    name: &'static str,
+    executable: &'static str,
+    completes: &'static str,
+    scope: Scope,
+    install: &'static str,
+) -> Plugin {
+    Plugin {
+        name,
+        executable,
+        runner: Runner::External,
+        scope,
+        install: Some(install),
+        completes: Some(completes),
     }
 }
 
@@ -56,9 +88,11 @@ const TREVRPC_JS: Plugin = builtin(plugin::TREVRPC_JS, Scope::Imports);
 // Kotlin: protobuf-java code refers to the descriptors of every import.
 const JAVA: Plugin = Plugin {
     name: "java",
+    executable: "java",
     runner: Runner::Protoc,
     scope: Scope::Imports,
     install: None,
+    completes: None,
 };
 const TREVRPC_KOTLIN: Plugin = builtin(plugin::TREVRPC_KOTLIN, Scope::Own);
 // Python: protobuf-py modules import the modules of the messages they use.
@@ -77,11 +111,49 @@ const SWIFT: Plugin = external(
 const TREVRPC_SWIFT: Plugin = builtin(plugin::TREVRPC_SWIFT, Scope::Own);
 const ERLANG_INSTALL: &str = "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` \
      builds it into result/bin, or `rebar3 escriptize` in its directory of trevrpc-erlang";
-// Erlang and Elixir: the message modules carry the messages they use from imported files.
-const TREVRPC_ERLANG: Plugin = external("trevrpc-erlang", Scope::Own, ERLANG_INSTALL);
-const TREVRPC_ELIXIR: Plugin = external("trevrpc-elixir", Scope::Own, ERLANG_INSTALL);
-// Gleam: the types of every imported file, the well-known types included.
-const TREVRPC_GLEAM: Plugin = external("trevrpc-gleam", Scope::All, ERLANG_INSTALL);
+// Erlang and Elixir: the message modules carry the messages they use from imported files. The
+// services are built in, and gpb's message modules come from protoc-gen-trevrpc-erlang.
+const TREVRPC_ERLANG: Plugin = builtin(plugin::TREVRPC_ERLANG, Scope::Own);
+const TREVRPC_ERLANG_MESSAGES: Plugin = messages(
+    "trevrpc-erlang-messages",
+    "trevrpc-erlang",
+    "trevrpc-erlang",
+    Scope::Own,
+    ERLANG_INSTALL,
+);
+// Elixir's services are built in too, and its message modules come from
+// protoc-gen-trevrpc-elixir.
+const TREVRPC_ELIXIR: Plugin = builtin(plugin::TREVRPC_ELIXIR, Scope::Own);
+const TREVRPC_ELIXIR_MESSAGES: Plugin = messages(
+    "trevrpc-elixir-messages",
+    "trevrpc-elixir",
+    "trevrpc-elixir",
+    Scope::Own,
+    ERLANG_INSTALL,
+);
+// Gleam: the types of every imported file, the well-known types included. The Gleam modules, shims
+// and services are built in, and gpb's modules come from protoc-gen-trevrpc-gleam.
+const TREVRPC_GLEAM: Plugin = builtin(plugin::TREVRPC_GLEAM, Scope::All);
+const TREVRPC_GLEAM_MESSAGES: Plugin = messages(
+    "trevrpc-gleam-messages",
+    "trevrpc-gleam",
+    "trevrpc-gleam",
+    Scope::All,
+    ERLANG_INSTALL,
+);
+
+/// The half of a plugin that completes the built-in generator `name`, which ports the plugin's
+/// other half: what writes gpb's message modules beside `trevrpc-erlang`, `trevrpc-gleam` and
+/// `trevrpc-elixir`.
+pub fn half_completing(name: &str) -> Option<Plugin> {
+    [
+        TREVRPC_ERLANG_MESSAGES,
+        TREVRPC_GLEAM_MESSAGES,
+        TREVRPC_ELIXIR_MESSAGES,
+    ]
+    .into_iter()
+    .find(|half| half.completes == Some(name))
+}
 
 /// The generators of a language, each with its options.
 pub type Plan = Vec<(Plugin, Vec<String>)>;
@@ -167,24 +239,28 @@ pub const LANGUAGES: [Language; 9] = [
         name: "erlang",
         alias: None,
         opt_flag: "erlang-opt",
-        help: "Erlang: messages and services with protoc-gen-trevrpc-erlang",
-        opt_help: "Erlang option, such as msg_format=records",
+        help: "Erlang: services with trevrpc-erlang, built in, and gpb's messages with \
+               protoc-gen-trevrpc-erlang",
+        opt_help: "Erlang option, such as msg_format=records, which goes to both generators",
         plan: |options| Ok(plan_erlang(options)),
     },
     Language {
         name: "gleam",
         alias: None,
         opt_flag: "gleam-opt",
-        help: "Gleam: messages and services with protoc-gen-trevrpc-gleam",
-        opt_help: "Gleam option",
+        help: "Gleam: types, shims and services with trevrpc-gleam, built in, and gpb's modules \
+               with protoc-gen-trevrpc-gleam",
+        opt_help: "Gleam option, which goes to both generators; they take none",
         plan: |options| Ok(plan_gleam(options)),
     },
     Language {
         name: "elixir",
         alias: None,
         opt_flag: "elixir-opt",
-        help: "Elixir: messages and services with protoc-gen-trevrpc-elixir",
-        opt_help: "Elixir option",
+        help: "Elixir: services with trevrpc-elixir, built in, and gpb's messages with \
+               protoc-gen-trevrpc-elixir",
+        opt_help: "Elixir option, such as module_prefix=MyApp.Rpc, which goes to both \
+                   generators",
         plan: |options| Ok(plan_elixir(options)),
     },
 ];
@@ -329,16 +405,36 @@ fn plan_swift(options: &[String]) -> Plan {
     vec![(SWIFT, messages), (TREVRPC_SWIFT, client)]
 }
 
+/// The generators of a language whose plugin writes services and gpb's message modules: the
+/// generator of its services, then the plugin's half that writes the messages, which takes the
+/// same options and `messages_only`. Both run the same checks, so either fails alike; the
+/// services' generator runs first, whose error `trevrpc` reports alone (see
+/// [`Plugin::completes`]).
+fn messages_only(services: Plugin, messages: Plugin, options: &[String]) -> Plan {
+    vec![
+        (services, options.to_vec()),
+        (messages, messages_only_options(options)),
+    ]
+}
+
+/// The options of the half of a plugin that writes gpb's message modules: those of the built-in
+/// generator it completes, and `messages_only`.
+pub fn messages_only_options(options: &[String]) -> Vec<String> {
+    let mut messages_options = options.to_vec();
+    messages_options.push("messages_only".to_owned());
+    messages_options
+}
+
 fn plan_erlang(options: &[String]) -> Plan {
-    vec![(TREVRPC_ERLANG, options.to_vec())]
+    messages_only(TREVRPC_ERLANG, TREVRPC_ERLANG_MESSAGES, options)
 }
 
 fn plan_gleam(options: &[String]) -> Plan {
-    vec![(TREVRPC_GLEAM, options.to_vec())]
+    messages_only(TREVRPC_GLEAM, TREVRPC_GLEAM_MESSAGES, options)
 }
 
 fn plan_elixir(options: &[String]) -> Plan {
-    vec![(TREVRPC_ELIXIR, options.to_vec())]
+    messages_only(TREVRPC_ELIXIR, TREVRPC_ELIXIR_MESSAGES, options)
 }
 
 #[cfg(test)]
@@ -554,6 +650,29 @@ mod tests {
                     "trevrpc-swift",
                     strings(&["Visibility=Public", "ProtoPathModuleMappings=mappings.txt"])
                 )
+            ]
+        );
+    }
+
+    /// The built-in services' generator, then the plugin's half that writes gpb's messages, with
+    /// the same options and `messages_only`.
+    #[test]
+    fn erlang_options_go_to_both_halves() {
+        assert_eq!(
+            plan("erlang", &["msg_format=records"]),
+            [
+                ("trevrpc-erlang", strings(&["msg_format=records"])),
+                (
+                    "trevrpc-erlang-messages",
+                    strings(&["msg_format=records", "messages_only"])
+                )
+            ]
+        );
+        assert_eq!(
+            plan("gleam", &[]),
+            [
+                ("trevrpc-gleam", strings(&[])),
+                ("trevrpc-gleam-messages", strings(&["messages_only"]))
             ]
         );
     }

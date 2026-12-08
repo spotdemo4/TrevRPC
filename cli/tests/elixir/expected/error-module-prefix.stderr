@@ -1,0 +1,2 @@
+trevrpc: trevrpc-elixir: invalid module_prefix "my_app": expected an Elixir alias, such as MyApp.Rpc
+nothing was written

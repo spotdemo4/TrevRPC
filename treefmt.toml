@@ -36,15 +36,21 @@ no-positional-arg-support = true
 command = "erlfmt"
 options = ["--write"]
 includes = ["*.erl", "*.hrl", "*.app.src", "rebar.config"]
-# Kept as protoc-gen-trevrpc-erlang generates them, which a check compares against.
-excludes = ["trevrpc-erlang/interop/src/generated/*"]
+# Kept as protoc-gen-trevrpc-erlang, protoc-gen-trevrpc-gleam and the Erlang and Gleam generators
+# generate them, which checks compare against.
+excludes = [
+  "trevrpc-erlang/interop/src/generated/*",
+  "cli/tests/erlang/expected/**",
+  "cli/tests/gleam/expected/**",
+]
 
 [formatter.gleam]
 command = "gleam"
 options = ["format"]
 includes = ["*.gleam"]
-# Kept as protoc-gen-trevrpc-gleam generates them.
+# Kept as protoc-gen-trevrpc-gleam and the Gleam generator generate them.
 excludes = [
+  "cli/tests/gleam/expected/**",
   "trevrpc-erlang/test/greet/**",
   "trevrpc-erlang/protoc-gen-trevrpc-gleam/test/gleam/src/**",
 ]
