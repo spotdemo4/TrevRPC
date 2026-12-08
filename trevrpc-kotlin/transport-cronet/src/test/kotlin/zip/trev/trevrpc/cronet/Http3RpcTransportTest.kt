@@ -40,6 +40,7 @@ import zip.trev.trevrpc.MessageTiming
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.QuicVarint
+import zip.trev.trevrpc.RequestValidator
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcClientStream
 import zip.trev.trevrpc.RpcHeaders
@@ -162,6 +163,27 @@ class Http3RpcTransportTest {
             assertNull(stream.receive())
             assertTrue(fake.awaitCancel())
             assertEquals(1, fake.cancelCalls)
+        }
+
+    @Test
+    fun `the channel checks requests with its validator, and a rejected one opens no stream`() =
+        runTest {
+            val validator =
+                object : RequestValidator {
+                    override fun <T : Any> validateFunc(messageClass: Class<T>): ((T) -> Unit) =
+                        { message -> if (message == "") throw TrevRpcException(Status.invalidArgument("empty")) }
+                }
+            val fake = FakeFactory()
+            val transport =
+                Http3RpcTransport(fake, CronetTransportOptions(validator = validator), coroutineContext, shutdownContext = coroutineContext)
+            val strings = MessageCodec(String::encodeToByteArray, ByteArray::decodeToString)
+
+            val error =
+                assertThrows(TrevRpcException::class.java) { runBlocking { Client(transport).unary("/svc/method", "", strings, strings) } }
+            assertEquals(Code.INVALID_ARGUMENT, error.status.code)
+            assertEquals(0, transport.activeExchangeCount)
+            assertNull(Http3RpcTransport(FakeFactory(), coroutineContext = coroutineContext).messageValidator)
+            transport.close()
         }
 
     @Test

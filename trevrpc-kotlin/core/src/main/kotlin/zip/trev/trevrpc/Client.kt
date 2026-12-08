@@ -130,6 +130,15 @@ interface RpcTransport {
         get() = null
 
     /**
+     * Checks every request message of the calls on this transport before [Client] encodes it, or
+     * null for none; see [RequestValidator]. A request it rejects is not sent: a unary or
+     * server-streaming call fails with its error, and `send` of a client-streaming or bidirectional
+     * call throws it while the call goes on.
+     */
+    val messageValidator: MessageValidator?
+        get() = null
+
+    /**
      * Opens one call stream and writes REQUEST. When [firstMessage] is present (unary and
      * server-streaming calls) it is written in the same write as REQUEST, and when [finishSend] is
      * also set the request side is half-closed in that write too. Implementations clean up after
@@ -195,6 +204,11 @@ interface RpcClientStream {
  *
  * Call deadlines ([CallOptions.timeout]) are measured on [timeSource]. Tests on a virtual clock pass
  * theirs, such as `testScheduler.timeSource`.
+ *
+ * Requests are checked with the transport's [RpcTransport.messageValidator], when it has one, before
+ * they are encoded. A unary or server-streaming call whose request it rejects fails with its error
+ * before anything is sent. A client-streaming or bidirectional call keeps going when `send` throws
+ * it, but [clientStreaming] and [bidirectionalStreaming], which send for the caller, fail with it.
  */
 class Client(
     private val transport: RpcTransport,
@@ -219,7 +233,7 @@ class Client(
                 path,
                 RpcKind.UNARY,
                 requestCodec,
-                requestCodec.encode(request),
+                requestEncoder(requestCodec)(request),
                 responseCodec,
                 options,
                 finishSend = true,
@@ -321,7 +335,7 @@ class Client(
                 path,
                 RpcKind.SERVER_STREAMING,
                 requestCodec,
-                requestCodec.encode(request),
+                requestEncoder(requestCodec)(request),
                 responseCodec,
                 options,
                 finishSend = true,
@@ -351,7 +365,7 @@ class Client(
                 compressStream = compressStream,
                 compressMessages = compressMessages,
             )
-        return ClientStreamingCall(state.writer, requestCodec, state.reader)
+        return ClientStreamingCall(state.writer, requestEncoder(requestCodec), state.reader)
     }
 
     /**
@@ -377,7 +391,19 @@ class Client(
                 compressStream = compressStream,
                 compressMessages = compressMessages,
             )
-        return BidirectionalStreamingCall(state.writer, requestCodec, state.reader)
+        return BidirectionalStreamingCall(state.writer, requestEncoder(requestCodec), state.reader)
+    }
+
+    /**
+     * Encodes the requests of one call with [codec], each after the transport's
+     * [RpcTransport.messageValidator] found it valid; it throws the error of one it rejects.
+     */
+    private fun <Req> requestEncoder(codec: MessageCodec<Req>): (Req) -> ByteArray {
+        val validator = transport.messageValidator ?: return codec.encode
+        return { request ->
+            if (request != null) validator.validate(request)
+            codec.encode(request)
+        }
     }
 
     private suspend fun <Res> open(
@@ -660,7 +686,7 @@ class ServerStreamingCall<T> internal constructor(
 
 class ClientStreamingCall<Req, Res> internal constructor(
     private val writer: RequestWriter,
-    private val requestCodec: MessageCodec<Req>,
+    private val encode: (Req) -> ByteArray,
     private val reader: ResponseReader<Res>,
 ) {
     private val received = AtomicBoolean(false)
@@ -678,15 +704,18 @@ class ClientStreamingCall<Req, Res> internal constructor(
      * - A failure of the response side (a lost connection, a protocol violation, an exceeded
      *   response limit) is what [send] throws, rather than a generic "closed" error.
      * - After [closeSend] or [close] it fails with [Code.CANCELLED].
+     * - A request that the transport's [RpcTransport.messageValidator] rejects is not sent: [send]
+     *   throws its error, normally [Code.INVALID_ARGUMENT], and the call goes on.
      */
-    suspend fun send(request: Req) = writer.send(requestCodec.encode(request))
+    suspend fun send(request: Req) = writer.send(encode(request))
 
     /**
      * Sends every request of [requests], then half-closes the request side. If the server ends the
      * call first the remaining requests are dropped and nothing is thrown; [receive] reports the
-     * outcome. Other failures are thrown like [send] does.
+     * outcome. Other failures are thrown like [send] does, a rejected request included, which leaves
+     * the request side open.
      */
-    suspend fun sendAll(requests: Flow<Req>) = writer.sendAll(requests.map(requestCodec.encode))
+    suspend fun sendAll(requests: Flow<Req>) = writer.sendAll(requests.map(encode))
 
     /** Half-closes the request side. Does nothing if the call already ended. */
     suspend fun closeSend() = writer.finishSend()
@@ -717,7 +746,7 @@ class ClientStreamingCall<Req, Res> internal constructor(
 
 class BidirectionalStreamingCall<Req, Res> internal constructor(
     private val writer: RequestWriter,
-    private val requestCodec: MessageCodec<Req>,
+    private val encode: (Req) -> ByteArray,
     private val reader: ResponseReader<Res>,
 ) {
     val terminalStatus: Status?
@@ -740,10 +769,10 @@ class BidirectionalStreamingCall<Req, Res> internal constructor(
      * need no concurrent [receive]: the response is watched for the server's status while the call
      * uploads, and responses read ahead for that are returned by later [receive] calls.
      */
-    suspend fun send(request: Req) = writer.send(requestCodec.encode(request))
+    suspend fun send(request: Req) = writer.send(encode(request))
 
     /** Sends every request of [requests], then half-closes; see [ClientStreamingCall.sendAll]. */
-    suspend fun sendAll(requests: Flow<Req>) = writer.sendAll(requests.map(requestCodec.encode))
+    suspend fun sendAll(requests: Flow<Req>) = writer.sendAll(requests.map(encode))
 
     /** Half-closes the request side. Does nothing if the call already ended. */
     suspend fun closeSend() = writer.finishSend()

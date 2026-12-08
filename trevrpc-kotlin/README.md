@@ -11,15 +11,18 @@ The Kotlin client for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework 
 
 Published to Maven Central under the group `zip.trev.trevrpc`.
 
-| Package                                                                                                         | Install                                                         | Purpose                                                      |
-| --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------ |
-| [`zip.trev.trevrpc:core`](https://central.sonatype.com/artifact/zip.trev.trevrpc/core)                          | `implementation("zip.trev.trevrpc:core:<version>")`             | Client runtime: calls, framing, metadata, status, wire codec |
-| [`zip.trev.trevrpc:transport-cronet`](https://central.sonatype.com/artifact/zip.trev.trevrpc/transport-cronet)  | `implementation("zip.trev.trevrpc:transport-cronet:<version>")` | `CronetRpcChannel`, the Cronet HTTP/3 transport              |
-| [`protoc-gen-trevrpc-kotlin`](https://central.sonatype.com/artifact/zip.trev.trevrpc/protoc-gen-trevrpc-kotlin) | `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21`    | `protoc` plugin: one client class per service                |
+| Package                                                                                                         | Install                                                         | Purpose                                                                                                   |
+| --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| [`zip.trev.trevrpc:core`](https://central.sonatype.com/artifact/zip.trev.trevrpc/core)                          | `implementation("zip.trev.trevrpc:core:<version>")`             | Client runtime: calls, framing, metadata, status, wire codec                                              |
+| [`zip.trev.trevrpc:transport-cronet`](https://central.sonatype.com/artifact/zip.trev.trevrpc/transport-cronet)  | `implementation("zip.trev.trevrpc:transport-cronet:<version>")` | `CronetRpcChannel`, the Cronet HTTP/3 transport                                                           |
+| [`protoc-gen-trevrpc-kotlin`](https://central.sonatype.com/artifact/zip.trev.trevrpc/protoc-gen-trevrpc-kotlin) | `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21`    | `protoc` plugin: one client class per service                                                             |
+| [`zip.trev.trevrpc:protovalidate`](https://central.sonatype.com/artifact/zip.trev.trevrpc/protovalidate)        | `implementation("zip.trev.trevrpc:protovalidate:<version>")`    | [protovalidate](https://github.com/bufbuild/protovalidate) request validation, for protobuf-java messages |
 
 The plugin is an executable JAR with its dependencies that runs with `java -jar` on JDK 21+; `protoc` needs a small wrapper script that calls it. The `trevrpc-kotlin` Nix package also provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`. From a checkout, `./gradlew :protoc-gen-trevrpc-kotlin:installDist` builds it under `protoc-gen-trevrpc-kotlin/build/install/protoc-gen-trevrpc-kotlin/bin/`.
 
 `core` compiles against the API that protobuf-javalite and protobuf-java share and depends on neither, since the two hold the same classes and clash on one classpath. The application adds the runtime its generated messages use: `com.google.protobuf:protobuf-javalite` on Android, or `com.google.protobuf:protobuf-java`, at the version TrevRPC is tested with in [`libs.versions.toml`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-kotlin/gradle/libs.versions.toml) or newer.
+
+`protovalidate` has a version of its own and needs protobuf-java, since protovalidate-java reads messages through their descriptors, which protobuf-javalite messages lack; see [its README](protovalidate).
 
 Compression calls zstd-jni, which `core` doesn't depend on either; an application that configures compression adds it. `core`'s JAR carries R8 and ProGuard rules (`META-INF/proguard/trevrpc-core.pro`), which both apply on their own, so an application can shrink with R8 with or without zstd-jni. With it, the rules keep the names and members of the zstd-jni classes the application uses, which zstd-jni's native code looks up by name.
 

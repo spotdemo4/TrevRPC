@@ -17,12 +17,16 @@ MODULE_TARGETS = {
     "core": 52,
     "transport-cronet": 61,
     "protoc-gen-trevrpc-kotlin": 65,
+    "protovalidate": 52,
 }
 TARGET_JVM = {
     "core": 8,
     "transport-cronet": 17,
     "protoc-gen-trevrpc-kotlin": 21,
+    "protovalidate": 8,
 }
+# Modules released at a version of their own, rather than the runtime's.
+OWN_VERSION_MODULES = {"protovalidate"}
 # R8 and ProGuard apply META-INF/proguard/*.pro from a JAR dependency. zstd-jni is optional, so
 # core's rules let an app shrink it without zstd-jni and keep what zstd-jni's native code looks up.
 CORE_SHRINKER_RULES = "META-INF/proguard/trevrpc-core.pro"
@@ -141,7 +145,9 @@ def verify_pom(
     path: pathlib.Path,
     module: str,
     version: str,
+    runtime_version: str,
     minimum_kotlin_version: str,
+    protobuf_version: str,
 ) -> None:
     require(path.is_file(), f"missing POM {path}")
     verify_checksums(path)
@@ -181,7 +187,7 @@ def verify_pom(
     )
 
     rows = dependency_rows(root)
-    if module in {"core", "transport-cronet"}:
+    if module in {"core", "transport-cronet", "protovalidate"}:
         require(
             ("org.jetbrains.kotlin", "kotlin-stdlib", minimum_kotlin_version, "compile", None)
             in rows,
@@ -216,6 +222,29 @@ def verify_pom(
         require(
             "JVM 17" in description,
             f"Cronet POM has an untruthful platform description: {description!r}",
+        )
+    elif module == "protovalidate":
+        # Each release depends on the core it was built with, whatever its own version.
+        require(
+            (GROUP, "core", runtime_version, "compile", None) in rows,
+            f"protovalidate must depend on core {runtime_version} in compile scope",
+        )
+        require(
+            ("com.google.protobuf", "protobuf-java", protobuf_version, "compile", None) in rows,
+            "protovalidate needs protobuf-java, whose messages have descriptors, in compile scope",
+        )
+        require(
+            not any(row[1] == "protobuf-javalite" for row in rows),
+            "protovalidate must not depend on protobuf-javalite, which clashes with protobuf-java",
+        )
+        require(
+            any(row[:2] == ("build.buf", "protovalidate") and row[3] == "compile" for row in rows),
+            "protovalidate-java must be compile scope",
+        )
+        description = root.findtext("m:description", namespaces=POM_NAMESPACE) or ""
+        require(
+            "protobuf-java" in description,
+            f"protovalidate POM must say it needs protobuf-java: {description!r}",
         )
     else:
         require(
@@ -308,6 +337,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     _ = parser.add_argument("repository", type=pathlib.Path)
     for option in (
         "version",
+        "protovalidate-version",
         "protobuf-version",
         "kotlin-version",
         "minimum-kotlin-version",
@@ -320,7 +350,8 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 def main() -> None:
     arguments = parse_arguments(sys.argv[1:])
     repository: pathlib.Path = arguments.repository.resolve()
-    version: str = arguments.version
+    runtime_version: str = arguments.version
+    protovalidate_version: str = arguments.protovalidate_version
     protobuf_version: str = arguments.protobuf_version
     kotlin_version: str = arguments.kotlin_version
     minimum_kotlin_version: str = arguments.minimum_kotlin_version
@@ -339,6 +370,7 @@ def main() -> None:
     )
 
     for module, class_major in MODULE_TARGETS.items():
+        version = protovalidate_version if module in OWN_VERSION_MODULES else runtime_version
         base = artifact_path(repository, module, "", version)
         main_jar = pathlib.Path(f"{base}.jar")
         sources_jar = artifact_path(repository, module, "-sources.jar", version)
@@ -366,7 +398,7 @@ def main() -> None:
                 f"/src/tag/trevrpc-kotlin/v{version}/trevrpc-kotlin/README.md" in page,
                 f"{javadoc_jar} does not point to the README of {version}",
             )
-        verify_pom(pom, module, version, minimum_kotlin_version)
+        verify_pom(pom, module, version, runtime_version, minimum_kotlin_version, protobuf_version)
         verify_module_metadata(module_metadata, module, gradle_version)
 
         version_directory = main_jar.parent

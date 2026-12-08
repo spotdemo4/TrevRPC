@@ -57,8 +57,9 @@ messages as QUIC datagrams.
   that every client reads
 - [OpenTelemetry](https://opentelemetry.io/) metrics and tracing for every server
 - [protovalidate](https://github.com/bufbuild/protovalidate) request validation with CEL rules for every server,
-  whose violations every client reads from the status's details, and for every client but Kotlin's, which check
-  requests before sending them
+  whose violations every client reads from the status's details, and for every client but Swift's
+  ([#987](https://trev.zip/llc/TrevRPC/issues/987)), which check requests before sending them; Kotlin's checks
+  protobuf-java messages, and protobuf-javalite ones are [#999](https://trev.zip/llc/TrevRPC/issues/999)
 - built for deployment: certificates from ACME (TLS-ALPN-01 on the TCP port), PROXY protocol from TCP and UDP
   load balancers, QUIC address validation with Retry, and other HTTP content served from the same ports
 - development certificates that browsers trust by hash, so local WebTransport needs no trusted CA

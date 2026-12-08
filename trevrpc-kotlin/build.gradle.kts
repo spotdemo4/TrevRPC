@@ -130,7 +130,7 @@ val updateGradleDependencyState =
     }
 
 // Libraries compile at the oldest supported Kotlin so applications on that compiler can consume them.
-listOf("core", "transport-cronet").forEach { moduleName ->
+listOf("core", "transport-cronet", "protovalidate").forEach { moduleName ->
     project(":$moduleName") {
         pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
             extensions.configure<KotlinJvmProjectExtension> {
@@ -158,6 +158,12 @@ val publishableModules =
             (
                 "TrevRPC Kotlin Protobuf Generator" to
                     "JDK 21 protobuf client generator for the TrevRPC Kotlin runtime."
+            ),
+        // Released at a version of its own; see protovalidate/build.gradle.kts.
+        "protovalidate" to
+            (
+                "TrevRPC Kotlin protovalidate" to
+                    "buf.validate request validation for TrevRPC Kotlin clients on protobuf-java, with protovalidate-java."
             ),
     )
 
@@ -281,7 +287,7 @@ val stagedPublicationTasks =
 
 tasks.register("stageMavenRepository") {
     group = "publishing"
-    description = "Stages the three TrevRPC Kotlin artifacts in a repository-local Maven repository."
+    description = "Stages the TrevRPC Kotlin artifacts in a repository-local Maven repository."
     dependsOn(cleanStagingRepository)
     dependsOn(stagedPublicationTasks)
 }
@@ -310,5 +316,9 @@ tasks.register<Exec>("verifyStagedMavenRepository") {
 gradle.projectsEvaluated {
     stagedPublicationTasks.forEach { taskPath ->
         tasks.getByPath(taskPath).mustRunAfter(cleanStagingRepository)
+    }
+    // protovalidate sets its own version in its build script, which runs after this one.
+    tasks.named<Exec>("verifyStagedMavenRepository") {
+        args("--protovalidate-version", project(":protovalidate").version.toString())
     }
 }

@@ -877,7 +877,14 @@ private fun datagramCount(count: Long): ResponseFrame = ResponseFrame.DatagramCo
 
 private fun streamCount(count: Long): ResponseFrame = ResponseFrame.StreamCount(count)
 
-private class LoopbackTransport : RpcTransport {
+/**
+ * A server in memory: unary and server-streaming calls answer `u:<request>` and `<request>-1`,
+ * `<request>-2`; client-streaming calls answer their requests joined with commas, and bidirectional
+ * calls echo each request as `echo:<request>`. [messageValidator] checks the requests of its calls.
+ */
+internal class LoopbackTransport(
+    override val messageValidator: MessageValidator? = null,
+) : RpcTransport {
     override suspend fun openStream(
         request: RpcRequest,
         firstMessage: ByteArray?,

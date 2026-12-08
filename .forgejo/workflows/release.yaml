@@ -150,7 +150,11 @@ jobs:
           MAVEN_CENTRAL_SIGNING_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           MAVEN_CENTRAL_SIGNING_PASSWORD: ${{ secrets.GPG_PASSWORD }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: packages.x86_64-linux.trevrpc-kotlin
+          # protovalidate, which keeps its own version, goes out from its own directory after the
+          # core its POM requires; the root's release leaves it out (see its build.gradle.kts).
+          PACKAGES: |
+            packages.x86_64-linux.trevrpc-kotlin
+            packages.x86_64-linux.trevrpc-kotlin.protovalidate
 
   python:
     # zizmor: ignore[excessive-permissions]

@@ -23,8 +23,10 @@ import zip.trev.trevrpc.DEFAULT_MAX_FRAME_SIZE
 import zip.trev.trevrpc.DEFAULT_STREAM_COMPRESSION_MEMORY
 import zip.trev.trevrpc.FrameDecoder
 import zip.trev.trevrpc.HttpProtocol
+import zip.trev.trevrpc.MessageValidator
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.Priority
+import zip.trev.trevrpc.RequestValidator
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.RpcClientStream
@@ -62,6 +64,11 @@ internal const val RESPONSE_READ_AHEAD_CHUNKS = 4
  * with every call of the channel, such as a bearer token, which the server merges into each call's
  * metadata, the call's own entries winning; [RpcChannel.setConnectionMetadata] replaces it. Cronet
  * does not say which calls share a connection, so every call carries the whole set.
+ * [validator] checks every request message of the channel's calls before it is sent, such as
+ * `ProtovalidateValidator()` from `zip.trev.trevrpc:protovalidate` for `buf.validate` rules. A
+ * request it rejects is not sent: a unary or server-streaming call fails with its error, and `send`
+ * of a client-streaming or bidirectional call throws it while the call goes on. It is asked once per
+ * request class for the channel's lifetime.
  * [readBufferSize] sizes the direct buffer each call allocates once and reuses for every response
  * read. A call asks Cronet for the next read while it decodes the last one, and stops reading while
  * four reads wait to be decoded; [responseChannelCapacity] bounds the decoded frames waiting for the
@@ -81,6 +88,7 @@ data class CronetTransportOptions(
     val compression: Compression? = null,
     val streamCompressionMemory: Long = DEFAULT_STREAM_COMPRESSION_MEMORY,
     val connectionMetadata: Metadata = Metadata.EMPTY,
+    val validator: RequestValidator? = null,
 ) {
     init {
         require(streamCompressionMemory >= 0) { "streamCompressionMemory must be non-negative" }
@@ -198,6 +206,8 @@ internal class Http3RpcTransport(
         get() = connectionMetadataSource.current()
 
     override fun setConnectionMetadata(metadata: Metadata) = connectionMetadataSource.set(metadata)
+
+    override val messageValidator: MessageValidator? = options.validator?.let(::MessageValidator)
 
     internal val activeExchangeCount: Int
         get() = exchanges.activeCount
