@@ -25,7 +25,7 @@ jobs:
       # and abort, so files with one are left to the offline audits in the
       # actions-fj flake checks.
       - name: Run zizmor
-        run: zizmor $(find .forgejo/workflows .forgejo/actions -name "*.yaml" -exec grep -LE "uses:\s*['\"]?https?://" {} +)
+        run: zizmor $(find .forgejo/workflows -name "*.yaml" -exec grep -LE "uses:\s*['\"]?https?://" {} +)
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
 

@@ -16,14 +16,16 @@ concurrency:
 # yaml-language-server-disable is not allowed
 enable-openid-connect: true
 
-# The harness steps are in .forgejo/actions/android-interop, which each job runs for its server.
 jobs:
-  android-to-go:
+  # One job runs the servers one after another, rather than a job per server, so the runner holds
+  # one emulator at a time: two on a shared runner slowed boots and calls past their timeouts.
+  interop:
     # zizmor: ignore[excessive-permissions]
+    name: android
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
-      CELL: android-to-go
+      CELL: android
     steps:
       - name: Initialize
         uses: spotdemo4/nix-init@572569d9aa135d0d439a0b07cb819a0f4862c380 # v1.83.0
@@ -32,77 +34,36 @@ jobs:
           niks3_url: https://niks3.trev.zip
           shell: android
 
+      # One step runs every server over HTTP/3 and then HTTP/2 (with QUIC disabled, as on a network
+      # that blocks UDP), so every run happens even after one fails, and the step fails if any did.
+      # Each run's scratch directory holds an AVD of a few GiB, so it is removed once the run ends.
+      # The runs share the job's timeout, so each has its own, and a hung run costs only itself: a
+      # run takes a few minutes. SIGINT lets the runner stop its server and emulator on the way out.
       - name: Run Android interop
-        # Forgejo takes a local path here, not GitHub's `$/` syntax.
-        uses: ./.forgejo/actions/android-interop # zizmor: ignore[self-repository]
-        with:
-          server: go
-          output: ${{ runner.temp }}/${{ env.CELL }}
-
-      - name: Upload failure diagnostics
-        if: ${{ failure() }}
-        uses: https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
-        with:
-          name: ${{ env.CELL }}
-          path: ${{ runner.temp }}/${{ env.CELL }}
-          if-no-files-found: ignore
-
-  android-to-rust:
-    # zizmor: ignore[excessive-permissions]
-    # Runs after the go job, pass or fail, so the runner holds one emulator at a time: two on a
-    # shared runner slowed boots and calls past their timeouts.
-    needs: android-to-go
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    env:
-      CELL: android-to-rust
-    steps:
-      - name: Initialize
-        uses: spotdemo4/nix-init@572569d9aa135d0d439a0b07cb819a0f4862c380 # v1.83.0
-        with:
-          github_token: ${{ secrets.GH_TOKEN }}
-          niks3_url: https://niks3.trev.zip
-          shell: android
-
-      - name: Run Android interop
-        # Forgejo takes a local path here, not GitHub's `$/` syntax.
-        uses: ./.forgejo/actions/android-interop # zizmor: ignore[self-repository]
-        with:
-          server: rust
-          output: ${{ runner.temp }}/${{ env.CELL }}
-
-      - name: Upload failure diagnostics
-        if: ${{ failure() }}
-        uses: https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
-        with:
-          name: ${{ env.CELL }}
-          path: ${{ runner.temp }}/${{ env.CELL }}
-          if-no-files-found: ignore
-
-  android-to-erlang:
-    # zizmor: ignore[excessive-permissions]
-    # Runs after the rust job, pass or fail, for the same reason as that job.
-    needs: android-to-rust
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    env:
-      CELL: android-to-erlang
-    steps:
-      - name: Initialize
-        uses: spotdemo4/nix-init@572569d9aa135d0d439a0b07cb819a0f4862c380 # v1.83.0
-        with:
-          github_token: ${{ secrets.GH_TOKEN }}
-          niks3_url: https://niks3.trev.zip
-          shell: android
-
-      - name: Run Android interop
-        # Forgejo takes a local path here, not GitHub's `$/` syntax.
-        uses: ./.forgejo/actions/android-interop # zizmor: ignore[self-repository]
-        with:
-          server: erlang
-          output: ${{ runner.temp }}/${{ env.CELL }}
+        env:
+          OUTPUT: ${{ runner.temp }}/${{ env.CELL }}
+          WORK_DIR: ${{ runner.temp }}/android-work
+        run: |
+          status=0
+          for server in go rust erlang; do
+            for transport in http3 http2; do
+              echo "android-to-$server over $transport"
+              timeout --signal=INT --kill-after=2m 20m \
+                trevrpc-interop-android \
+                --server-command "trevrpc-interop-$server" \
+                --transport "$transport" \
+                --output "$OUTPUT/$server/$transport" \
+                --work-dir "$WORK_DIR" || {
+                code=$?
+                if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+                  echo "android-to-$server over $transport timed out after 20 minutes"
+                fi
+                status=1
+              }
+              rm -rf "$WORK_DIR"
+            done
+          done
+          exit "$status"
 
       - name: Upload failure diagnostics
         if: ${{ failure() }}
