@@ -1,5 +1,4 @@
-// Only the bindings to libprotoc are unsafe.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 //! `trevrpc`, which compiles protobuf schemas and generates `TrevRPC` services and messages for
 //! every `TrevRPC` language, without protoc or buf.
 
@@ -9,14 +8,11 @@ mod cli;
 mod compile;
 mod config;
 mod deps;
-mod descriptor;
 mod digest;
 mod embedded;
 mod git;
 mod gotool;
 mod languages;
-#[allow(unsafe_code)]
-mod libprotoc;
 mod output;
 mod plugin;
 mod project;

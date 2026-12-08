@@ -1,4 +1,4 @@
-//! libprotoc, the library protoc is built on, through the C interface of `libprotoc/compile.cc`.
+//! The C interface of `src/compile.cc`: the only unsafe code of the crate.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -40,7 +40,7 @@ struct RawDiagnostic {
     message: Slice,
 }
 
-/// A `trevrpc_compilation`, which only the C++ side looks into.
+/// A `libprotoc_shim_compilation`, which only the C++ side looks into.
 #[repr(C)]
 struct RawCompilation {
     _private: [u8; 0],
@@ -49,25 +49,25 @@ struct RawCompilation {
 type OpenFn = unsafe extern "C" fn(*mut c_void, Slice, *mut Slice) -> c_int;
 
 unsafe extern "C" {
-    fn trevrpc_compile(
+    fn libprotoc_shim_compile(
         inputs: *const Slice,
         count: usize,
         open: OpenFn,
         context: *mut c_void,
     ) -> *mut RawCompilation;
-    fn trevrpc_compilation_ok(compilation: *const RawCompilation) -> c_int;
-    fn trevrpc_compilation_retained(compilation: *const RawCompilation) -> Slice;
-    fn trevrpc_compilation_stripped(compilation: *const RawCompilation) -> Slice;
-    fn trevrpc_compilation_diagnostic_count(compilation: *const RawCompilation) -> usize;
-    fn trevrpc_compilation_diagnostic(
+    fn libprotoc_shim_compilation_ok(compilation: *const RawCompilation) -> c_int;
+    fn libprotoc_shim_compilation_retained(compilation: *const RawCompilation) -> Slice;
+    fn libprotoc_shim_compilation_stripped(compilation: *const RawCompilation) -> Slice;
+    fn libprotoc_shim_compilation_diagnostic_count(compilation: *const RawCompilation) -> usize;
+    fn libprotoc_shim_compilation_diagnostic(
         compilation: *const RawCompilation,
         index: usize,
     ) -> RawDiagnostic;
-    fn trevrpc_compilation_free(compilation: *mut RawCompilation);
-    fn trevrpc_can_skip_edition_check(name: Slice) -> c_int;
-    fn trevrpc_edition_name(edition: c_int, out: *mut c_char, capacity: usize) -> usize;
-    fn trevrpc_libprotoc_version() -> c_int;
-    fn trevrpc_libprotoc_version_suffix() -> Slice;
+    fn libprotoc_shim_compilation_free(compilation: *mut RawCompilation);
+    fn libprotoc_shim_can_skip_edition_check(name: Slice) -> c_int;
+    fn libprotoc_shim_edition_name(edition: c_int, out: *mut c_char, capacity: usize) -> usize;
+    fn libprotoc_shim_version() -> c_int;
+    fn libprotoc_shim_version_suffix() -> Slice;
 }
 
 /// What opening a file found.
@@ -90,7 +90,7 @@ pub struct Diagnostic {
 }
 
 /// The outcome of [`compile`].
-pub struct Compilation {
+pub(crate) struct Compilation {
     pub ok: bool,
     /// Every file, each after the files it imports and imports for options, as an encoded
     /// `FileDescriptorSet` with source info, JSON names and every option, as protoc gives
@@ -110,7 +110,7 @@ struct Opener<'a> {
     last: Vec<u8>,
 }
 
-/// The `trevrpc_open_fn` libprotoc calls, which runs the [`Opener`] that `context` points to.
+/// The `libprotoc_shim_open_fn` libprotoc calls, which runs the [`Opener`] that `context` points to.
 unsafe extern "C" fn open_trampoline(context: *mut c_void, name: Slice, out: *mut Slice) -> c_int {
     // SAFETY: `compile` passes a pointer to its `Opener`, which outlives the compilation, and
     // libprotoc calls this from the thread that called `compile` only.
@@ -133,7 +133,7 @@ unsafe extern "C" fn open_trampoline(context: *mut c_void, name: Slice, out: *mu
 
 /// Compiles the files `inputs`, by import name, and every file they import, as protoc does,
 /// reading each file with `open`.
-pub fn compile(
+pub(crate) fn compile(
     inputs: &[String],
     open: &mut dyn FnMut(&str) -> Opened,
 ) -> Result<Compilation, String> {
@@ -147,7 +147,7 @@ pub fn compile(
     };
     // SAFETY: `names` and `opener` outlive the call, and the trampoline matches `OpenFn`.
     let raw = unsafe {
-        trevrpc_compile(
+        libprotoc_shim_compile(
             names.as_ptr(),
             names.len(),
             open_trampoline,
@@ -160,10 +160,10 @@ pub fn compile(
     // SAFETY: `raw` is a live compilation until it is freed below, and the slices it returns
     // point into it.
     let compilation = unsafe {
-        let count = trevrpc_compilation_diagnostic_count(raw);
+        let count = libprotoc_shim_compilation_diagnostic_count(raw);
         let diagnostics = (0..count)
             .map(|index| {
-                let diagnostic = trevrpc_compilation_diagnostic(raw, index);
+                let diagnostic = libprotoc_shim_compilation_diagnostic(raw, index);
                 Diagnostic {
                     warning: diagnostic.warning != 0,
                     file: String::from_utf8_lossy(diagnostic.file.bytes()).into_owned(),
@@ -175,46 +175,50 @@ pub fn compile(
             })
             .collect();
         let compilation = Compilation {
-            ok: trevrpc_compilation_ok(raw) != 0,
-            retained: trevrpc_compilation_retained(raw).bytes().to_vec(),
-            stripped: trevrpc_compilation_stripped(raw).bytes().to_vec(),
+            ok: libprotoc_shim_compilation_ok(raw) != 0,
+            retained: libprotoc_shim_compilation_retained(raw).bytes().to_vec(),
+            stripped: libprotoc_shim_compilation_stripped(raw).bytes().to_vec(),
             diagnostics,
         };
-        trevrpc_compilation_free(raw);
+        libprotoc_shim_compilation_free(raw);
         compilation
     };
     Ok(compilation)
 }
 
 /// Whether protoc skips its editions checks for the file `name`, such as the well-known types.
+#[must_use]
 pub fn can_skip_edition_check(name: &str) -> bool {
     // SAFETY: the name's bytes are valid for the call.
-    unsafe { trevrpc_can_skip_edition_check(Slice::of(name.as_bytes())) != 0 }
+    unsafe { libprotoc_shim_can_skip_edition_check(Slice::of(name.as_bytes())) != 0 }
 }
 
 /// The name of `edition` as protoc's messages give it, such as `2024`.
+#[must_use]
 pub fn edition_name(edition: i32) -> String {
     let mut buffer = [0_u8; 64];
     // SAFETY: the buffer has room for `buffer.len()` bytes, which is all it writes.
-    let length = unsafe { trevrpc_edition_name(edition, buffer.as_mut_ptr().cast(), buffer.len()) };
+    let length =
+        unsafe { libprotoc_shim_edition_name(edition, buffer.as_mut_ptr().cast(), buffer.len()) };
     String::from_utf8_lossy(buffer.get(..length).unwrap_or_default()).into_owned()
 }
 
-/// libprotoc's version, as protoc gives generators its own: major, minor, patch and suffix.
-pub fn version() -> (i32, i32, i32, String) {
+/// libprotoc's version, which protoc gives generators as its own.
+#[must_use]
+pub fn version() -> crate::Version {
     // SAFETY: neither takes arguments, and the suffix is a static string.
     let (version, suffix) = unsafe {
         (
-            trevrpc_libprotoc_version(),
-            String::from_utf8_lossy(trevrpc_libprotoc_version_suffix().bytes()).into_owned(),
+            libprotoc_shim_version(),
+            String::from_utf8_lossy(libprotoc_shim_version_suffix().bytes()).into_owned(),
         )
     };
-    (
-        version / 1_000_000,
-        version / 1000 % 1000,
-        version % 1000,
+    crate::Version {
+        major: version / 1_000_000,
+        minor: version / 1000 % 1000,
+        patch: version % 1000,
         suffix,
-    )
+    }
 }
 
 #[cfg(test)]
@@ -270,7 +274,7 @@ mod tests {
         assert_eq!(edition_name(1001), "2024");
         assert!(can_skip_edition_check("google/protobuf/descriptor.proto"));
         assert!(!can_skip_edition_check("app.proto"));
-        let (major, minor, _, _) = version();
-        assert!(major >= 1 && minor >= 36);
+        let version = version();
+        assert!(version.major >= 1 && version.minor >= 36, "{version:?}");
     }
 }

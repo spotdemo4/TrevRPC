@@ -1,9 +1,11 @@
 //! The files each generator generates, which differ between the protobuf runtimes: buf leaves them
 //! to `include_imports` in every user's `buf.gen.yaml`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
-use crate::compile::{Schema, SchemaFile};
+use libprotoc::Imports;
+
+use crate::compile::Schema;
 
 /// The files a generator generates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,15 +25,6 @@ pub enum Scope {
     All,
 }
 
-/// Which imports a closure follows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Follow {
-    /// `import`s only: those generated code depends on.
-    Imports,
-    /// `import`s and `import option`s, as protoc sends generators the files.
-    AllImports,
-}
-
 /// Whether `name` is one of the well-known types, which the protobuf runtimes ship.
 fn is_well_known(name: &str) -> bool {
     name.starts_with("google/protobuf/")
@@ -39,68 +32,30 @@ fn is_well_known(name: &str) -> bool {
 
 /// The names of the files `scope` generates, each after the files it imports.
 pub fn select(schema: &Schema, scope: Scope) -> Vec<String> {
-    let own = schema
+    let files = &schema.files;
+    let own = files
         .files()
         .iter()
-        .filter(|file| file.own)
+        .filter(|file| schema.is_own(&file.name))
         .map(|file| file.name.clone());
     let selected: BTreeSet<String> = match scope {
         Scope::Own => own.collect(),
         Scope::Used => used(schema, own),
         Scope::Imports | Scope::All => {
             let own: Vec<String> = own.collect();
-            follow(schema, &own, Follow::Imports)
+            files
+                .closure(&own, Imports::Regular)
                 .into_iter()
-                .filter(|file| file.own || scope == Scope::All || !is_well_known(&file.name))
+                .filter(|file| {
+                    schema.is_own(&file.name) || scope == Scope::All || !is_well_known(&file.name)
+                })
                 .map(|file| file.name.clone())
                 .collect()
         }
     };
     let mut selected: Vec<String> = selected.into_iter().collect();
-    selected.sort_by_key(|name| schema.position(name));
+    selected.sort_by_key(|name| files.position(name));
     selected
-}
-
-/// The files `names` and every file they import, for options too, each after the files it
-/// imports: the files protoc sends a generator, in its order.
-pub fn closure<'a>(schema: &'a Schema, names: &[String]) -> Vec<&'a SchemaFile> {
-    follow(schema, names, Follow::AllImports)
-}
-
-/// The files `names` and the files they import as `follow` says, in the order of protoc's
-/// `CommandLineInterface::GetTransitiveDependencies`: each file after its imports, then its
-/// option imports, in the order it lists them.
-fn follow<'a>(schema: &'a Schema, names: &[String], follow: Follow) -> Vec<&'a SchemaFile> {
-    fn visit<'a>(
-        schema: &'a Schema,
-        name: &str,
-        follow: Follow,
-        seen: &mut HashSet<String>,
-        order: &mut Vec<&'a SchemaFile>,
-    ) {
-        let Some(file) = schema.file(name) else {
-            return;
-        };
-        if !seen.insert(file.name.clone()) {
-            return;
-        }
-        for dependency in &file.descriptor.dependency {
-            visit(schema, dependency, follow, seen, order);
-        }
-        if follow == Follow::AllImports {
-            for dependency in &file.descriptor.option_dependency {
-                visit(schema, dependency, follow, seen, order);
-            }
-        }
-        order.push(file);
-    }
-
-    let mut seen = HashSet::new();
-    let mut order = Vec::new();
-    for name in names {
-        visit(schema, name, follow, &mut seen, &mut order);
-    }
-    order
 }
 
 /// The own files and the non-well-known files whose definitions they use, through any number of
@@ -112,28 +67,19 @@ fn used(schema: &Schema, own: impl Iterator<Item = String>) -> BTreeSet<String> 
         if !selected.insert(name.clone()) {
             continue;
         }
-        let Some(file) = schema.file(&name) else {
+        let Some(file) = schema.files.file(&name) else {
             continue;
         };
         pending.extend(
             file.descriptor
                 .referenced_types()
                 .into_iter()
-                .filter_map(|type_name| schema.type_file(type_name))
+                .filter_map(|type_name| schema.files.type_file(type_name))
                 .map(|file| file.name.clone())
                 .filter(|name| !is_well_known(name) && !selected.contains(name)),
         );
     }
     selected
-}
-
-/// Whether any of the files `names` has a proto3 `optional` field, which a generator must declare
-/// support for, as protoc requires.
-pub fn uses_proto3_optional(schema: &Schema, names: &[String]) -> bool {
-    names
-        .iter()
-        .filter_map(|name| schema.file(name))
-        .any(|file| file.descriptor.has_proto3_optional())
 }
 
 #[cfg(test)]
@@ -251,7 +197,9 @@ message App {
         )
         .unwrap();
         let schema = compile(&[dir.path().join("app.proto")], &[dir.path().to_path_buf()]).unwrap();
-        let sent: Vec<&str> = closure(&schema, &["app.proto".to_owned()])
+        let sent: Vec<&str> = schema
+            .files
+            .closure(&["app.proto"], Imports::WithOptionImports)
             .into_iter()
             .map(|file| file.name.as_str())
             .collect();
@@ -268,12 +216,20 @@ message App {
     }
 
     #[test]
-    fn detects_proto3_optional_fields() {
+    fn generators_must_support_the_proto3_optional_fields_they_get() {
         let (_dir, schema) = schema();
-        assert!(uses_proto3_optional(&schema, &["app.proto".to_owned()]));
-        assert!(!uses_proto3_optional(
-            &schema,
-            &["lib/shared.proto".to_owned()]
-        ));
+        let none = libprotoc::Support::default();
+        assert!(
+            schema
+                .files
+                .check_support("g", none, &["app.proto"])
+                .is_err()
+        );
+        assert!(
+            schema
+                .files
+                .check_support("g", none, &["lib/shared.proto"])
+                .is_ok()
+        );
     }
 }

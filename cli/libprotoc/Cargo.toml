@@ -1,0 +1,32 @@
+[package]
+name = "libprotoc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+description = "Compiles protobuf schemas in-process with libprotoc, as protoc does, editions included"
+readme = "README.md"
+repository = "https://trev.zip/llc/TrevRPC"
+# This crate is MIT; the binaries it builds link libprotoc and libprotobuf (BSD-3-Clause) and
+# Abseil (Apache-2.0).
+license = "MIT"
+keywords = ["protobuf", "protoc", "compiler", "editions"]
+categories = ["compilers", "development-tools"]
+# Not yet: crates.io users would need a build of protobuf from source.
+publish = false
+links = "protoc"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The descriptors it decodes and the requests it encodes.
+prost = "0.14.4"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[build-dependencies]
+# src/compile.cc, the C++ side.
+cc = "1.13"
+# The protobuf whose libprotoc compiles the protos, and whose well-known types it carries.
+pkg-config = "0.3.34"

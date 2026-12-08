@@ -395,6 +395,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libprotoc"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "prost",
+ "tempfile",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -895,9 +905,8 @@ dependencies = [
  "buffa",
  "buffa-codegen",
  "buffa-descriptor",
- "cc",
  "clap",
- "pkg-config",
+ "libprotoc",
  "prost",
  "prost-build",
  "prost-types",

@@ -21,7 +21,7 @@ in
       clippy
     ];
     script = ''
-      cargo fmt --check
+      cargo fmt --package trevrpc-cli --package libprotoc --check
       ${package.lintCommands}
     '';
   };

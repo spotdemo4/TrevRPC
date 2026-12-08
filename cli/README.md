@@ -140,7 +140,7 @@ Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the bi
 
 ## Compared with protoc
 
-libprotoc compiles the files as protoc does: the binary sets up the compiler and makes the checks after parsing as protoc's command line does, sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. Errors and warnings are printed as protoc prints them, with the path each file was read from.
+libprotoc compiles the files as protoc does, through the [`libprotoc` crate](libprotoc) beside the binary, which sets up the compiler and makes the checks after parsing as protoc's command line does. The binary sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. Errors and warnings are printed as protoc prints them, with the path each file was read from.
 
 Editions files go only to the generators that declare their edition, as protoc checks: of the built-in generators, buffa does (up to 2024), and prost and `protoc-gen-trevrpc-rust` don't. protoc-gen-go's header gives libprotoc's version, as it gives protoc's.
 

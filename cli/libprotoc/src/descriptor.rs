@@ -90,6 +90,7 @@ pub struct Method {
 
 impl File {
     /// The edition, with `EDITION_PROTO2` and `EDITION_PROTO3` for the syntaxes before editions.
+    #[must_use]
     pub fn effective_edition(&self) -> i32 {
         match self.syntax.as_deref() {
             Some("editions") => self.edition.unwrap_or(EDITION_2023),
@@ -100,6 +101,7 @@ impl File {
 
     /// The fully qualified names, such as `.example.v1.Request`, of the messages and enums the
     /// file defines, nested ones included.
+    #[must_use]
     pub fn defined_types(&self) -> Vec<String> {
         let mut names = Vec::new();
         let prefix = match self.package.as_deref() {
@@ -117,6 +119,7 @@ impl File {
 
     /// The fully qualified names of the messages and enums the file's definitions refer to: field
     /// types, extended messages, and method inputs and outputs.
+    #[must_use]
     pub fn referenced_types(&self) -> Vec<&str> {
         let mut names = Vec::new();
         for message in &self.message_type {

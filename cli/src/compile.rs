@@ -1,206 +1,41 @@
 //! Compiles the input protos with libprotoc, as protoc does, into the descriptors that generators
 //! get.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use prost::Message;
+use libprotoc::{Compiler, FileSet, Origin};
 
-use crate::descriptor;
 use crate::embedded;
-use crate::libprotoc::{self, Diagnostic, Opened};
 
 /// A compiled schema: the files the inputs name, and every file they import.
 pub struct Schema {
     /// Every file, each after the files it imports.
-    files: Vec<SchemaFile>,
-    /// The indexes of `files` by name.
-    index: HashMap<String, usize>,
-    /// The index of the file that defines each message and enum, by fully qualified name.
-    types: HashMap<String, usize>,
-}
-
-/// A file of a [`Schema`].
-pub struct SchemaFile {
-    /// The import name, such as `example/v1/greeter.proto`.
-    pub name: String,
-    /// The encoded `FileDescriptorProto` with source info, JSON names and every option, as protoc
-    /// gives generators the files they don't generate.
-    pub retained: Vec<u8>,
-    /// The same without its source-retention options, as protoc gives generators the files they
-    /// generate and writes `--descriptor_set_out`.
-    pub stripped: Vec<u8>,
-    /// What the CLI reads of the file.
-    pub descriptor: descriptor::File,
-    /// Whether the inputs name the file, rather than only import it.
-    pub own: bool,
-}
-
-/// A `FileDescriptorSet` whose files stay encoded.
-#[derive(Clone, PartialEq, Message)]
-pub struct EncodedFileSet {
-    #[prost(bytes = "vec", repeated, tag = "1")]
-    pub file: Vec<Vec<u8>>,
+    pub files: FileSet,
+    /// The files the inputs name, rather than only import.
+    own: BTreeSet<String>,
 }
 
 impl Schema {
-    /// The files, each after the files it imports.
-    pub fn files(&self) -> &[SchemaFile] {
-        &self.files
+    /// Whether the inputs name the file `name`, rather than only import it.
+    pub fn is_own(&self, name: &str) -> bool {
+        self.own.contains(name)
     }
-
-    /// The file named `name`.
-    pub fn file(&self, name: &str) -> Option<&SchemaFile> {
-        self.index
-            .get(name)
-            .and_then(|&index| self.files.get(index))
-    }
-
-    /// The file that defines the message or enum `type_name`, such as `.example.v1.Request`.
-    pub fn type_file(&self, type_name: &str) -> Option<&SchemaFile> {
-        self.types
-            .get(type_name)
-            .and_then(|&index| self.files.get(index))
-    }
-
-    /// Every file, encoded as protoc writes `--descriptor_set_out` with `--include_imports` and
-    /// `--include_source_info`.
-    pub fn encode(&self) -> Vec<u8> {
-        EncodedFileSet {
-            file: self
-                .files
-                .iter()
-                .map(|file| file.stripped.clone())
-                .collect(),
-        }
-        .encode_to_vec()
-    }
-
-    /// The position of `name` in [`Self::files`], which orders files by their dependencies.
-    pub fn position(&self, name: &str) -> Option<usize> {
-        self.index.get(name).copied()
-    }
-
-    fn new(
-        retained: &[u8],
-        stripped: &[u8],
-        own: &BTreeMap<String, PathBuf>,
-    ) -> Result<Self, String> {
-        let decode = |bytes: &[u8]| {
-            EncodedFileSet::decode(bytes)
-                .map_err(|error| format!("failed to decode the compiled descriptors: {error}"))
-        };
-        let (retained, stripped) = (decode(retained)?.file, decode(stripped)?.file);
-        if retained.len() != stripped.len() {
-            return Err("libprotoc encoded the files differently".to_owned());
-        }
-        let mut files = Vec::with_capacity(retained.len());
-        let mut index = HashMap::with_capacity(retained.len());
-        let mut types = HashMap::new();
-        for (retained, stripped) in retained.into_iter().zip(stripped) {
-            let descriptor = descriptor::File::decode(retained.as_slice())
-                .map_err(|error| format!("failed to decode a compiled descriptor: {error}"))?;
-            let name = descriptor.name().to_owned();
-            for type_name in descriptor.defined_types() {
-                types.insert(type_name, files.len());
-            }
-            index.insert(name.clone(), files.len());
-            files.push(SchemaFile {
-                own: own.contains_key(&name),
-                name,
-                retained,
-                stripped,
-                descriptor,
-            });
-        }
-        Ok(Self {
-            files,
-            index,
-            types,
-        })
-    }
-}
-
-/// Where a file the compiler opened came from.
-enum Origin {
-    Disk(PathBuf),
-    Carried,
-}
-
-/// Finds the files the compiler opens: in the import roots, in order, then among the protos the
-/// binary carries.
-struct Resolver<'a> {
-    /// The roots, absolute, so that the start of an import name is never mistaken for a root,
-    /// each with the path the user gave for it, which errors show.
-    roots: &'a [(PathBuf, PathBuf)],
-    opened: HashMap<String, Origin>,
-}
-
-impl Resolver<'_> {
-    fn open(&mut self, name: &str) -> Opened {
-        // Import names are relative paths of plain components, as protoc's source tree requires.
-        if !is_import_name(name) {
-            return Opened::NotFound;
-        }
-        for (root, _) in self.roots {
-            let path = root.join(name);
-            match fs::read(&path) {
-                Ok(content) => {
-                    self.opened.insert(name.to_owned(), Origin::Disk(path));
-                    return Opened::Found(content);
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound || path.is_dir() => {}
-                Err(error) => return Opened::Unreadable(format!("{}: {error}", path.display())),
-            }
-        }
-        match embedded::source(name) {
-            Some(source) => {
-                self.opened.insert(name.to_owned(), Origin::Carried);
-                Opened::Found(source.as_bytes().to_vec())
-            }
-            None => Opened::NotFound,
-        }
-    }
-
-    /// The path the user would recognize for the file `name`: where it was read from, under the
-    /// root as they gave it, or the import name of a carried proto.
-    fn display(&self, name: &str) -> String {
-        match self.opened.get(name) {
-            Some(Origin::Disk(path)) => self
-                .roots
-                .iter()
-                .find_map(|(root, given)| path.strip_prefix(root).ok().map(|rest| given.join(rest)))
-                .unwrap_or_else(|| path.clone())
-                .display()
-                .to_string(),
-            _ => name.to_owned(),
-        }
-    }
-}
-
-/// Whether `name` is a relative path of plain components joined with `/`.
-fn is_import_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('\\')
-        && name
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// Compiles the protos that `inputs` name: files, and directories whose `.proto` files are all
-/// generated. The directories are import roots, before `includes`. Without either, the current
-/// directory is the import root, as it is for protoc. The compiler's errors and warnings are
-/// printed as protoc prints them.
+/// generated. The directories are import roots, before `includes`, and the protos the binary
+/// carries come after both. Without either, the current directory is the import root, as it is for
+/// protoc. The compiler's errors and warnings are printed as protoc prints them.
 pub fn compile(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Schema, String> {
-    let mut given = Vec::new();
+    let mut roots = Vec::new();
     for input in inputs {
         if fs::metadata(input)
             .map_err(|error| format!("{}: {error}", input.display()))?
             .is_dir()
         {
-            given.push(input.clone());
+            roots.push(input.clone());
         }
     }
     for include in includes {
@@ -210,20 +45,11 @@ pub fn compile(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Schema, Strin
                 include.display()
             ));
         }
-        given.push(include.clone());
+        roots.push(include.clone());
     }
-    if given.is_empty() {
-        given.push(PathBuf::from("."));
+    if roots.is_empty() {
+        roots.push(PathBuf::from("."));
     }
-    let roots = given
-        .into_iter()
-        .map(|root| {
-            std::path::absolute(&root)
-                .map(|absolute| (absolute, root.clone()))
-                .map_err(|error| format!("{}: {error}", root.display()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let absolute: Vec<PathBuf> = roots.iter().map(|(root, _)| root.clone()).collect();
 
     let mut own = BTreeMap::new();
     for input in inputs {
@@ -232,37 +58,34 @@ pub fn compile(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Schema, Strin
                 add_own(&mut own, name, path)?;
             }
         } else {
-            add_own(&mut own, name_in_roots(input, &absolute)?, input.clone())?;
+            add_own(&mut own, name_in_roots(input, &roots)?, input.clone())?;
         }
     }
     if own.is_empty() {
         return Err("the inputs have no .proto files".to_owned());
     }
 
-    let mut resolver = Resolver {
-        roots: &roots,
-        opened: HashMap::new(),
-    };
-    let names: Vec<String> = own.keys().cloned().collect();
-    let compilation = libprotoc::compile(&names, &mut |name| resolver.open(name))?;
-    for diagnostic in &compilation.diagnostics {
-        eprintln!("{}", describe(diagnostic, &resolver));
+    let mut compiler = Compiler::new();
+    for root in &roots {
+        compiler.include(root);
     }
-    if !compilation.ok {
-        let errors = compilation
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| !diagnostic.warning)
-            .count();
-        return Err(format!(
-            "failed to compile the protos ({errors} error{})",
-            if errors == 1 { "" } else { "s" }
-        ));
+    for (name, source) in embedded::FILES {
+        compiler.source(name, source);
+    }
+    let names: Vec<&String> = own.keys().collect();
+    let output = compiler.compile(&names)?;
+    for diagnostic in output.diagnostics() {
+        let described = output.describe(diagnostic);
+        if diagnostic.file.is_empty() {
+            eprintln!("trevrpc: {described}");
+        } else {
+            eprintln!("{described}");
+        }
     }
 
     // An earlier root can hold a file of the same name, which the compiler opens instead.
     for (name, expected) in &own {
-        if let Some(Origin::Disk(opened)) = resolver.opened.get(name)
+        if let Some(Origin::Disk(opened)) = output.origin(name)
             && !same_file(expected, opened)
         {
             return Err(format!(
@@ -273,29 +96,20 @@ pub fn compile(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Schema, Strin
         }
     }
 
-    Schema::new(&compilation.retained, &compilation.stripped, &own)
-}
-
-/// Formats a diagnostic as protoc prints it, with the path of its file: `file:line:column:
-/// message`, with `warning: ` before the message of a warning.
-fn describe(diagnostic: &Diagnostic, resolver: &Resolver<'_>) -> String {
-    let file = if diagnostic.file.is_empty() {
-        "trevrpc".to_owned()
-    } else {
-        resolver.display(&diagnostic.file)
-    };
-    let location = diagnostic
-        .location
-        .map(|(line, column)| {
-            format!(
-                ":{}:{}",
-                u64::from(line).saturating_add(1),
-                u64::from(column).saturating_add(1)
-            )
-        })
-        .unwrap_or_default();
-    let kind = if diagnostic.warning { "warning: " } else { "" };
-    format!("{file}{location}: {kind}{}", diagnostic.message)
+    let files = output.into_files().map_err(|diagnostics| {
+        let errors = diagnostics
+            .iter()
+            .filter(|diagnostic| !diagnostic.warning)
+            .count();
+        format!(
+            "failed to compile the protos ({errors} error{})",
+            if errors == 1 { "" } else { "s" }
+        )
+    })?;
+    Ok(Schema {
+        files,
+        own: own.into_keys().collect(),
+    })
 }
 
 fn add_own(own: &mut BTreeMap<String, PathBuf>, name: String, path: PathBuf) -> Result<(), String> {
@@ -398,21 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn imports_are_plain_relative_paths() {
-        assert!(is_import_name("a/b.proto"));
-        for name in [
-            "",
-            "/a.proto",
-            "a//b.proto",
-            "../a.proto",
-            "a/./b.proto",
-            "a\\b.proto",
-        ] {
-            assert!(!is_import_name(name), "{name:?}");
-        }
-    }
-
-    #[test]
     fn a_schema_file_shadowed_by_an_earlier_root_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (first, second) = (dir.path().join("first"), dir.path().join("second"));
@@ -441,6 +240,6 @@ mod tests {
         )
         .unwrap();
         let schema = compile(&[dir.path().join("app.proto")], &[dir.path().to_path_buf()]).unwrap();
-        assert!(schema.type_file(".mine.Mine").is_some());
+        assert!(schema.files.type_file(".mine.Mine").is_some());
     }
 }
