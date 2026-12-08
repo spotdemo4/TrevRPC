@@ -8,6 +8,8 @@ import { generate } from "../src/plugin.js";
 const name = "protoc-gen-trevrpc-js";
 const args = process.argv.slice(2);
 
+// The flags of @bufbuild/protoplugin's runNodeJs, which the plugin ran on, kept as they were:
+// `-v` alone, or `--version` first, whatever follows it.
 if ((args.length === 1 && args[0] === "-v") || args[0] === "--version") {
   process.stdout.write(`${name} v${packageJson.version}\n`);
 } else if (args.length !== 0) {

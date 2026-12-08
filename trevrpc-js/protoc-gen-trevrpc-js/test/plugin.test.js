@@ -55,8 +55,19 @@ test("the executable prints its version", async () => {
   assert.equal(stdout.toString(), `protoc-gen-trevrpc-js v${packageJson.version}\n`);
 });
 
-test("the executable takes no arguments", async () => {
-  const { code, stderr } = await run(["out"]);
-  assert.equal(code, 1);
-  assert.match(stderr, /accepts a google\.protobuf\.compiler\.CodeGeneratorRequest on stdin/u);
+test("the executable prints its version for -v alone, or --version first, as runNodeJs did", async () => {
+  for (const args of [["-v"], ["--version", "extra"]]) {
+    const { code, stdout } = await run(args);
+    assert.equal(code, 0, args.join(" "));
+    assert.equal(stdout.toString(), `protoc-gen-trevrpc-js v${packageJson.version}\n`);
+  }
+});
+
+test("the executable takes no other arguments", async () => {
+  for (const args of [["out"], ["-v", "extra"], ["extra", "--version"]]) {
+    const { code, stdout, stderr } = await run(args);
+    assert.equal(code, 1, args.join(" "));
+    assert.equal(stdout.length, 0);
+    assert.match(stderr, /accepts a google\.protobuf\.compiler\.CodeGeneratorRequest on stdin/u);
+  }
 });

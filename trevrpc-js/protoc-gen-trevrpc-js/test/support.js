@@ -36,6 +36,8 @@ const End = 0x0b;
 export const returns = (value) => [I32Const, ...sleb(value)];
 /** An instruction that traps. */
 export const traps = [Unreachable];
+/** Instructions of `generate` that call it again until the stack overflows. */
+export const recurses = [0x10, 1];
 
 /** Where a test module keeps its output; the request goes at RequestAddress. */
 const OutputAddress = 16;
@@ -51,13 +53,14 @@ const body = (instructions) => vector([0x00, ...instructions, End].map((byte) =>
 
 /**
  * A module that exports what the generator module does: its memory, with `output` in it, and
- * `input`, `output` and `output_length` as the generator's are, and `generate`, which runs
- * `generate`'s instructions, such as `returns(1)` or `traps`.
+ * `output` and `output_length` as the generator's are, `generate`, which runs `generate`'s
+ * instructions, such as `returns(1)` or `traps`, and `input`, which runs `input`'s, by default
+ * returning where the request goes.
  *
- * @param {{ generate: number[], output: string }} options
+ * @param {{ input?: number[], generate: number[], output: string }} options
  * @returns {Uint8Array}
  */
-export function generatorModule({ generate, output }) {
+export function generatorModule({ input = returns(RequestAddress), generate, output }) {
   const outputBytes = [...new TextEncoder().encode(output)];
   const i32 = 0x7f;
   return new Uint8Array([
@@ -87,7 +90,7 @@ export function generatorModule({ generate, output }) {
     ...section(
       0x0a,
       vector([
-        body(returns(RequestAddress)),
+        body(input),
         body(generate),
         body(returns(OutputAddress)),
         body(returns(outputBytes.length)),

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { GeneratorError, runModule } from "../src/generator.js";
-import { Preamble, generatorModule, returns, sleb, traps, uleb } from "./support.js";
+import { Preamble, generatorModule, recurses, returns, sleb, traps, uleb } from "./support.js";
 
 const compile = (options) => new WebAssembly.Module(generatorModule(options));
 const decode = (bytes) => new TextDecoder().decode(bytes);
@@ -66,6 +66,28 @@ test("a trap without a message is reported alone", () => {
     () => runModule(compile({ generate: traps, output: "" }), Uint8Array.of(1)),
     (error) =>
       error instanceof GeneratorError &&
+      error.message === `the generator failed in generate: ${error.cause.message}`,
+  );
+});
+
+test("a trap in input is reported as a trap in generate is", () => {
+  assert.throws(
+    () =>
+      runModule(compile({ input: traps, generate: returns(0), output: "boom" }), Uint8Array.of(1)),
+    (error) =>
+      error instanceof GeneratorError &&
+      error.cause instanceof WebAssembly.RuntimeError &&
+      error.message.startsWith("the generator failed in input: ") &&
+      error.message.endsWith(": boom"),
+  );
+});
+
+test("a stack overflow in the generator, which V8 throws as a RangeError, is reported", () => {
+  assert.throws(
+    () => runModule(compile({ generate: recurses, output: "" }), Uint8Array.of(1)),
+    (error) =>
+      error instanceof GeneratorError &&
+      error.cause instanceof RangeError &&
       error.message === `the generator failed in generate: ${error.cause.message}`,
   );
 });

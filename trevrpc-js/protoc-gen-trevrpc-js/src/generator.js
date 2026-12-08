@@ -5,6 +5,9 @@
 // an encoded CodeGeneratorResponse, or 1 when it is an error message; `output()` and
 // `output_length()` give the output's address and length. A panic in the generator traps
 // `generate()`, with its message in the output.
+//
+// A trap, or V8's RangeError for a stack overflow, in any of them is a GeneratorError
+// `the generator failed in <function>: <error>`, followed by the message in the output if any.
 
 /** An error the generator reports, such as a bad option, which the plugin exits with. */
 export class GeneratorError extends Error {
@@ -32,20 +35,7 @@ export function runModule(module, request) {
     throw new GeneratorError("the request does not fit in the generator's memory");
   }
   new Uint8Array(memory.buffer, address, request.byteLength).set(request);
-  let status;
-  try {
-    status = call(instance, "generate");
-  } catch (error) {
-    // A panic traps the module, with its message in the output.
-    if (error instanceof WebAssembly.RuntimeError) {
-      const message = new TextDecoder().decode(readOutput(instance, memory));
-      throw new GeneratorError(
-        `the generator failed in generate: ${error.message}${message === "" ? "" : `: ${message}`}`,
-        { cause: error },
-      );
-    }
-    throw error;
-  }
+  const status = call(instance, "generate");
   const output = readOutput(instance, memory);
   if (status !== 0) {
     throw new GeneratorError(new TextDecoder().decode(output));
@@ -63,12 +53,36 @@ function readOutput(instance, memory) {
   return new Uint8Array(memory.buffer, address, length).slice();
 }
 
-/** Calls the instance's function `name`, which returns an address, a length or a status. */
+/**
+ * Calls the instance's function `name`, which returns an address, a length or a status. A trap or
+ * a stack overflow in it is a GeneratorError, with the message a panic left in the output.
+ */
 function call(instance, name, ...args) {
   const fn = instance.exports[name];
   if (typeof fn !== "function") {
     throw new GeneratorError(`the generator has no function ${name}`);
   }
-  // wasm32 returns them as i32s: addresses and lengths are unsigned.
-  return fn(...args) >>> 0;
+  try {
+    // wasm32 returns them as i32s: addresses and lengths are unsigned.
+    return fn(...args) >>> 0;
+  } catch (error) {
+    if (!(error instanceof WebAssembly.RuntimeError || error instanceof RangeError)) {
+      throw error;
+    }
+    const message = panicMessage(instance);
+    throw new GeneratorError(
+      `the generator failed in ${name}: ${error.message}${message === "" ? "" : `: ${message}`}`,
+      { cause: error },
+    );
+  }
+}
+
+/** The message a panic left in the instance's output, or "" when there is none to read. */
+function panicMessage(instance) {
+  const { memory } = instance.exports;
+  try {
+    return new TextDecoder().decode(readOutput(instance, memory));
+  } catch {
+    return "";
+  }
 }
