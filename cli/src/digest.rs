@@ -3,8 +3,7 @@
 
 use std::fmt::Write as _;
 
-use sha3::Shake256;
-use sha3::digest::{ExtendableOutput, Update};
+use shake::{ExtendableOutput, Shake256, Update};
 
 /// The length of buf's shake256 digests.
 const LENGTH: usize = 64;

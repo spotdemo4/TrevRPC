@@ -1079,8 +1079,7 @@ mod registry {
 
     use base64::Engine;
     use serde_json::{Value, json};
-    use sha3::Shake256;
-    use sha3::digest::{ExtendableOutput, Update};
+    use shake::{ExtendableOutput, Shake256, Update};
 
     pub const BASE: &str = "acme/base/v1/base.proto";
     pub const API: &str = "acme/api/v1/api.proto";
