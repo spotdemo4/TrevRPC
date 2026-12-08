@@ -22,6 +22,9 @@ workspace = true
 go = ["trevrpc-generators/go"]
 # protoc-gen-trevrpc-js's module, trevrpc-js.wasm (trevrpc-js/protoc-gen-trevrpc-js).
 js = ["trevrpc-generators/js"]
+# protoc-gen-trevrpc-kotlin's module, trevrpc-kotlin.wasm
+# (trevrpc-kotlin/protoc-gen-trevrpc-kotlin).
+kotlin = ["trevrpc-generators/kotlin"]
 
 [dependencies]
 trevrpc-generators = { path = "..", default-features = false }

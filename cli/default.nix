@@ -98,8 +98,9 @@ mkRustPackage (final: {
   passthru = {
     inherit lintCommands testCommands;
     # The generators that plugins run as WebAssembly, each language's module of its own:
-    # wasm.go for protoc-gen-trevrpc-go, and wasm.js for protoc-gen-trevrpc-js.
-    wasm = lib.genAttrs [ "go" "js" ] (
+    # wasm.go for protoc-gen-trevrpc-go, wasm.js for protoc-gen-trevrpc-js, and wasm.kotlin for
+    # protoc-gen-trevrpc-kotlin.
+    wasm = lib.genAttrs [ "go" "js" "kotlin" ] (
       language:
       callPackage ./generators/wasm {
         inherit (final) src;

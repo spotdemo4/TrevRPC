@@ -189,13 +189,16 @@ nix run .#trevrpc-interop
 
 The code generator in `cli/` links libprotoc through the `libprotoc` crate in `cli/libprotoc/`, whose build finds it with pkg-config (both are in the dev shell), and carries the well-known types of that same protobuf, so updating nixpkgs' protobuf updates both.
 
-The Go and JavaScript generators live in `cli/generators/` and are built into the CLI; their plugins run them as
-WebAssembly, built from `cli/generators/wasm/` with one module per language, so that the plugins run the same code.
+The Go, JavaScript and Kotlin generators live in `cli/generators/` and are built into the CLI; their plugins run them
+as WebAssembly, built from `cli/generators/wasm/` with one module per language, so that the plugins run the same code.
 `trevrpc-go/cmd/protoc-gen-trevrpc-go/` embeds `trevrpc-go.wasm`, which is committed, as Go modules fetch the plugin's
 source, and runs it with [wazero](https://wazero.io/). `trevrpc-js/protoc-gen-trevrpc-js/` runs `src/trevrpc-js.wasm`
 with Node, which the npm package carries and a checkout doesn't: `npm run build` (or `npm test`) writes it there from
-`TREVRPC_JS_WASM`, which the dev shell sets. After changing a generator, write the changed output it generates for the
-protos of `cli/tests/<language>` into `cli/tests/<language>/expected` and rebuild the committed module:
+`TREVRPC_JS_WASM`, which the dev shell sets. `trevrpc-kotlin/protoc-gen-trevrpc-kotlin/` runs `trevrpc-kotlin.wasm`
+with [Chicory](https://chicory.dev/), whose build-time compiler turns it into JVM classes in the plugin's jar: Gradle's
+`compileGeneratorModule` reads it from `TREVRPC_KOTLIN_WASM`, which the dev shell sets. After changing a generator,
+write the changed output it generates for the protos of `cli/tests/<language>` into `cli/tests/<language>/expected`
+and rebuild the committed module:
 
 ```sh
 (cd cli && TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test go_generator)
@@ -205,10 +208,11 @@ nix run .#sync-wasm
 The `trevrpc-cli-wasm` check fails until the committed module matches its generator, and the `trevrpc-cli-test` check
 runs each plugin against its built-in generator on those protos. A committed module is always the x86_64-linux build,
 which comes out byte for byte the same on every machine, so on macOS `sync-wasm` needs a Linux builder or the binary
-cache. With the dev shell reloaded after a change to the JavaScript generator, `npm run build` embeds the new module.
+cache. With the dev shell reloaded after a change to the JavaScript or Kotlin generator, `npm run build` or Gradle
+embeds the new module.
 
-The CLI also carries ports of the Kotlin, Python and Swift plugins (`trevrpc-kotlin/protoc-gen-trevrpc-kotlin/`,
-`trevrpc-py/protoc-gen-trevrpc-py/` and `trevrpc-swift/Sources/protoc-gen-trevrpc-swift/`), in
+The CLI also carries ports of the Python and Swift plugins (`trevrpc-py/protoc-gen-trevrpc-py/` and
+`trevrpc-swift/Sources/protoc-gen-trevrpc-swift/`), in
 `cli/generators/src/<language>/`, which generate the same files byte for byte. A change to a plugin needs the same
 change to its port, and its changed output for the protos of `cli/tests/<language>` written into
 `cli/tests/<language>/expected`. The `trevrpc-cli-test` check runs each plugin against its port; to do it locally, for

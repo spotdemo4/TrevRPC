@@ -20,7 +20,8 @@
 # and the trevrpc-cli-wasm check fails until the copy matches. Both use the x86_64-linux build on
 # every system, as nixpkgs builds Rust's standard library for WebAssembly on each platform with
 # crate hashes of its own, which the module's symbols and type IDs carry. Elsewhere, as in the npm
-# package of protoc-gen-trevrpc-js, the build embeds the module. Its size is optimized for, as the
+# package of protoc-gen-trevrpc-js and the jar of protoc-gen-trevrpc-kotlin, the build embeds the
+# module. Its size is optimized for, as the
 # plugin's users download it.
 stdenv.mkDerivation {
   pname = "trevrpc-${language}-wasm";

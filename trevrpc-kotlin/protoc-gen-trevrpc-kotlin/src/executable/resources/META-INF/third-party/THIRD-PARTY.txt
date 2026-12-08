@@ -5,10 +5,15 @@ This inventory describes every external runtime artifact unpacked into the
 protoc-gen-trevrpc-kotlin jdk21 classifier. Entries are sorted by Maven
 coordinate.
 
-com.google.protobuf:protobuf-java:${protobufVersion}
-  Project: Protocol Buffers
-  License: BSD 3-Clause
-  License file: META-INF/third-party/protobuf-java/LICENSE.txt
+com.dylibso.chicory:runtime:${chicoryVersion}
+  Project: Chicory
+  License: Apache License 2.0
+  License file: META-INF/third-party/chicory/LICENSE.txt
+
+com.dylibso.chicory:wasm:${chicoryVersion}
+  Project: Chicory
+  License: Apache License 2.0
+  License file: META-INF/third-party/chicory/LICENSE.txt
 
 org.jetbrains:annotations:13.0
   Project: IntelliJ IDEA Annotations

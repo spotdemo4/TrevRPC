@@ -2,8 +2,16 @@
 # Manual edits can break the build and are not advised.
 # This file is expected to be part of source control.
 # To regenerate this file, run: ./gradlew :protoc-gen-trevrpc-kotlin:dependencies --write-locks
-com.google.protobuf:protobuf-java:4.36.2=compileClasspath,runtimeClasspath,testCompileClasspath,testRuntimeClasspath
+com.dylibso.chicory:build-time-compiler-cli-experimental:1.7.5=chicoryCompiler
+com.dylibso.chicory:build-time-compiler:1.7.5=chicoryCompiler
+com.dylibso.chicory:codegen:1.7.5=chicoryCompiler
+com.dylibso.chicory:compiler:1.7.5=chicoryCompiler
+com.dylibso.chicory:runtime:1.7.5=chicoryCompiler,compileClasspath,runtimeClasspath,testCompileClasspath,testRuntimeClasspath
+com.dylibso.chicory:wasm:1.7.5=chicoryCompiler,compileClasspath,runtimeClasspath,testCompileClasspath,testRuntimeClasspath
+com.github.javaparser:javaparser-core:3.28.0=chicoryCompiler
+com.google.protobuf:protobuf-java:4.36.2=testCompileClasspath,testRuntimeClasspath
 com.google.protobuf:protobuf-javalite:4.36.2=protobufLite
+info.picocli:picocli:4.7.7=chicoryCompiler
 org.apiguardian:apiguardian-api:1.1.2=testCompileClasspath
 org.bouncycastle:bcpg-jdk18on:1.84=kotlinBouncyCastleConfiguration
 org.bouncycastle:bcpkix-jdk18on:1.84=kotlinBouncyCastleConfiguration
@@ -52,4 +60,9 @@ org.junit.platform:junit-platform-engine:6.1.3=testRuntimeClasspath
 org.junit.platform:junit-platform-launcher:6.1.3=testRuntimeClasspath
 org.junit:junit-bom:6.1.3=testCompileClasspath,testRuntimeClasspath
 org.opentest4j:opentest4j:1.3.0=testCompileClasspath,testRuntimeClasspath
+org.ow2.asm:asm-analysis:9.9.1=chicoryCompiler
+org.ow2.asm:asm-commons:9.9.1=chicoryCompiler
+org.ow2.asm:asm-tree:9.9.1=chicoryCompiler
+org.ow2.asm:asm-util:9.9.1=chicoryCompiler
+org.ow2.asm:asm:9.9.1=chicoryCompiler
 empty=annotationProcessor,implementationDependenciesMetadata,kotlinCompilerPluginClasspath,kotlinNativeCompilerPluginClasspath,kotlinScriptDefExtensions,testAnnotationProcessor,testImplementationDependenciesMetadata,testKotlinScriptDefExtensions

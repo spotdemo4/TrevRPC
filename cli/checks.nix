@@ -35,7 +35,8 @@ let
       variable = "TREVRPC_GO_PLUGIN";
       executable = lib.getExe packages.trevrpc-go;
     }
-    # protoc-gen-trevrpc-kotlin, the Kotlin plugin the Kotlin client generator was ported from.
+    # protoc-gen-trevrpc-kotlin, which now runs the Kotlin client generator as WebAssembly, compiled
+    # to JVM classes with Chicory.
     {
       test = "kotlin_generator";
       variable = "TREVRPC_KOTLIN_PLUGIN";
