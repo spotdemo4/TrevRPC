@@ -280,19 +280,7 @@ impl Generator {
 
     /// [`Generator::check_plugin`], with the exceptions of `through` to how the generator's
     /// language is checked.
-    pub fn check_plugin_through(&self, variable: &str, through: &Through<'_>) {
-        let failures = through.failures;
-        for (name, _) in failures {
-            assert!(
-                self.language.is_some(),
-                "{}: has no language to fail through",
-                self.name
-            );
-            assert!(
-                self.cases.iter().any(|case| case.name == *name),
-                "{name}: no such case"
-            );
-        }
+    pub fn check_plugin_through(&self, variable: &str, through: &Through) {
         if let Some(language) = &self.language {
             self.check_language(language, variable, through);
             return;
@@ -349,7 +337,7 @@ impl Generator {
     /// of the built-in generator. An error of the half alone names the half, which the whole
     /// plugin's names the built-in generator: the stderr is compared with the half's name
     /// replaced.
-    fn check_language(&self, language: &Language, variable: &str, through: &Through<'_>) {
+    fn check_language(&self, language: &Language, variable: &str, through: &Through) {
         let Some(plugin) = std::env::var_os(variable) else {
             panic!("{variable} names the plugin to compare the built-in generator with");
         };
@@ -361,16 +349,7 @@ impl Generator {
             let (split_out, whole_out) = (temp.path().join("split"), temp.path().join("whole"));
             let split = self.generate_language(language, case, &split_out, language.half, &plugin);
             let whole = self.generate_language(language, case, &whole_out, self.name, &plugin);
-            let error = through
-                .failures
-                .iter()
-                .find(|(name, _)| *name == case.name)
-                .map(|(_, error)| *error);
-            let outcome = Case {
-                error: error.or(case.error),
-                ..*case
-            };
-            self.check_outcome(&outcome, &whole);
+            self.check_outcome(case, &whole);
             assert_eq!(
                 String::from_utf8_lossy(&split.stderr).replace(&half_prefix, &prefix),
                 String::from_utf8_lossy(&whole.stderr),
@@ -403,22 +382,15 @@ impl Generator {
 }
 
 /// Exceptions to how [`Generator::check_plugin_through`] checks a generator through its language.
-pub struct Through<'a> {
-    /// Cases that fail through the language with the error given, a part of it, though the
-    /// built-in generator alone succeeds: the language generates the files of every import too, as
-    /// Gleam's does, which can fail where the corpus's own files don't.
-    pub failures: &'a [(&'a str, &'static str)],
+pub struct Through {
     /// What of each file, by its path and content, is compared: a plugin whose output isn't the
     /// same from one run to the next can't be compared byte for byte.
     pub normalize: fn(&str, &[u8]) -> String,
 }
 
-impl Through<'_> {
-    /// No exceptions: every case as it says, every file byte for byte.
-    pub const EXACTLY: Through<'static> = Through {
-        failures: &[],
-        normalize: exactly,
-    };
+impl Through {
+    /// No exceptions: every file byte for byte.
+    pub const EXACTLY: Self = Self { normalize: exactly };
 }
 
 /// A file's content as it is.

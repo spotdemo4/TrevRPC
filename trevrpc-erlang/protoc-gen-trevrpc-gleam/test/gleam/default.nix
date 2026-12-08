@@ -6,6 +6,7 @@
   beamMinimal29Packages,
   mkGleamPackage,
   protobuf,
+  trevrpcProto,
   protocGen,
 }:
 
@@ -36,7 +37,8 @@ mkGleamPackage (finalAttrs: {
 
   # gleam build compiles the generated code.
   preBuild = ''
-    PROTOC_GEN_TREVRPC_GLEAM=${lib.getExe' protocGen "protoc-gen-trevrpc-gleam"} bash generate.sh
+    PROTOC_GEN_TREVRPC_GLEAM=${lib.getExe' protocGen "protoc-gen-trevrpc-gleam"} \
+      TREVRPC_PROTO=${trevrpcProto} bash generate.sh
   '';
 
   postCheck = ''

@@ -3,7 +3,13 @@
 //! that writes code over gpb's modules needs to know of their representation, without gpb's code
 //! generator, which the plugins keep. Per message, its fields in the order of its record, each
 //! with its presence (`occurrence`), oneofs as one field, map fields as maps, and the fields of
-//! extensions appended; per enum, its values; and per file, what it contains.
+//! extensions its own file declares appended; per enum, its values; and per file, what it contains.
+//!
+//! gpb appends the fields of every extension, but protoc-gen-trevrpc-gleam, the one plugin whose
+//! generator reads these, leaves out those another file declares (`without_foreign_extensions`):
+//! `trevrpc/options.proto`'s `trevrpc.method` would make the Gleam module of `descriptor.proto`
+//! import that of the file that imports it, and put two messages Gleam names `MethodOptions` in
+//! gpb's module of `descriptor.proto`.
 //!
 //! gpb names messages and enums by their full names (`use_packages`), map entries are no messages
 //! of their own, and a message that a group field takes is a group, not a message.
@@ -199,6 +205,8 @@ pub fn base_name(file: &str) -> &str {
 /// A message as it is read, before map entries and groups are told apart.
 struct Read {
     name: String,
+    /// The file that defines it, by its index in the request.
+    file: usize,
     fields: Vec<Field>,
     map_entry: bool,
 }
@@ -207,8 +215,9 @@ struct Read {
 struct Builder {
     files: Vec<File>,
     messages: Vec<Read>,
-    /// The fields of extensions, by the message they extend, in the order of gpb's definitions.
-    extensions: Vec<(String, Vec<Field>)>,
+    /// The fields of extensions, by the message they extend and the file that declares them, in
+    /// the order of gpb's definitions.
+    extensions: Vec<(String, usize, Vec<Field>)>,
     enums: BTreeMap<String, Vec<Value>>,
     /// The messages group fields take.
     groups: HashSet<String>,
@@ -243,7 +252,7 @@ impl Builder {
         for message in &descriptor.message_type {
             self.message(&package, message, index, proto3);
         }
-        self.extension_fields(&descriptor.extension, proto3);
+        self.extension_fields(&descriptor.extension, index, proto3);
         let rpc_types = descriptor
             .service
             .iter()
@@ -298,6 +307,7 @@ impl Builder {
         let fields = message_fields(descriptor, proto3, &mut self.groups);
         self.messages.push(Read {
             name: name.clone(),
+            file,
             fields,
             map_entry: descriptor
                 .options
@@ -305,7 +315,7 @@ impl Builder {
                 .and_then(|options| options.map_entry)
                 .unwrap_or(false),
         });
-        self.extension_fields(&descriptor.extension, proto3);
+        self.extension_fields(&descriptor.extension, file, proto3);
         for nested in &descriptor.nested_type {
             self.message(&name, nested, file, proto3);
         }
@@ -314,16 +324,17 @@ impl Builder {
         }
     }
 
-    /// The fields of extensions, grouped by consecutive runs of one extendee, as gpb groups them.
-    fn extension_fields(&mut self, extensions: &[FieldDescriptorProto], proto3: bool) {
-        let mut runs: Vec<(String, Vec<Field>)> = Vec::new();
+    /// The fields of extensions file `file` declares, grouped by consecutive runs of one extendee,
+    /// as gpb groups them.
+    fn extension_fields(&mut self, extensions: &[FieldDescriptorProto], file: usize, proto3: bool) {
+        let mut runs: Vec<(String, usize, Vec<Field>)> = Vec::new();
         for extension in extensions {
             let extendee = extension.extendee();
             let extendee = extendee.strip_prefix('.').unwrap_or(extendee).to_owned();
             let field = plain_field(extension, proto3, &mut self.groups);
             match runs.last_mut() {
-                Some((last, fields)) if *last == extendee => fields.push(field),
-                _ => runs.push((extendee, vec![field])),
+                Some((last, _, fields)) if *last == extendee => fields.push(field),
+                _ => runs.push((extendee, file, vec![field])),
             }
         }
         self.extensions.extend(runs);
@@ -350,6 +361,10 @@ impl Builder {
                 _ => None,
             })
             .collect();
+        let message_files: HashMap<&str, usize> = messages
+            .iter()
+            .map(|message| (message.name.as_str(), message.file))
+            .collect();
         let mut by_name: BTreeMap<String, Vec<Field>> = BTreeMap::new();
         let mut order = Vec::new();
         let mut group_order = Vec::new();
@@ -360,8 +375,12 @@ impl Builder {
             order.push(message.name.clone());
             by_name.insert(message.name.clone(), message.fields.clone());
         }
-        // Extensions extend the messages of the request, after their own fields.
-        for (extendee, fields) in extensions {
+        // Extensions extend the messages of their own file, after the messages' own fields; those
+        // of other files are left out, as protoc-gen-trevrpc-gleam leaves them out.
+        for (extendee, file, fields) in extensions {
+            if message_files.get(extendee.as_str()) != Some(&file) {
+                continue;
+            }
             if let Some(extended) = by_name.get_mut(&extendee) {
                 extended.extend(fields);
             }

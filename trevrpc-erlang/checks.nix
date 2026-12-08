@@ -133,6 +133,7 @@ in
   # The Gleam code protoc-gen-trevrpc-gleam generates compiles, every value survives gpb, and
   # protoc reads the bytes.
   protoc-gen-gleam = callPackage ./protoc-gen-trevrpc-gleam/test/gleam {
+    inherit trevrpcProto;
     protocGen = packages.trevrpc-erlang.protocGenGleam;
   };
 

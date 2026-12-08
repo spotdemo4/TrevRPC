@@ -35,8 +35,13 @@ Where they differ:
 - messages without fields: Gleam makes their constructor an atom, gpb a
   one-element tuple.
 
-Unknown fields are dropped, as gpb drops them. Each service gets a module
-of its own, over the Gleam binding (see `m:trevrpc_gen_gleam_service`).
+Unknown fields are dropped, as gpb drops them. An extension's field is a
+field of the message it extends only when the message's own file declares
+the extension: one another file declares, such as `trevrpc.method` on
+`google.protobuf.MethodOptions`, is left out, as the Gleam module of the
+message's file cannot import that of the file that imports it. Each
+service gets a module of its own, over the Gleam binding (see
+`m:trevrpc_gen_gleam_service`).
 """.
 
 -export([files/2, gleam_snake/1, upper_camel/1]).
@@ -156,7 +161,8 @@ files(#{files_to_generate := Names, files := Files, file_set := FileSet} = Reque
     {Generate, Messages} = trevrpc_gen_descriptor:to_generate(Request),
     maybe
         ok ?= trevrpc_gen_service:check_files(Generate),
-        {ok, Defs} ?= trevrpc_gen_messages:defs(FileSet),
+        {ok, AllDefs} ?= trevrpc_gen_messages:defs(FileSet),
+        Defs = without_foreign_extensions(AllDefs),
         {ok, World} ?= world(Defs, [Name || #{name := Name} <- Files]),
         Descriptors = #{
             descriptors => #{Name => File || #{name := Name} = File <- Files},
@@ -179,6 +185,64 @@ generate([Name | Rest], Defs, World, Acc) ->
         {ok, Files} -> generate(Rest, Defs, World, [Files | Acc]);
         {error, Message} -> {error, <<Name/binary, ": ", Message/binary>>}
     end.
+
+%% The definitions without the fields that extensions declared in other files
+%% add to a message. gpb appends an extension's fields to the message it
+%% extends, so `trevrpc/options.proto`'s `trevrpc.method` would be a field of
+%% `google.protobuf.MethodOptions`: the Gleam module of descriptor.proto would
+%% import that of the file that imports it, which Gleam refuses, and gpb's
+%% module of descriptor.proto would hold `trevrpc.MethodOptions` beside
+%% `google.protobuf.MethodOptions`, which Gleam names alike. Extensions of a
+%% file's own messages stay.
+without_foreign_extensions(Defs) ->
+    Owners = #{Name => Key || {{msg_containment, Key}, Names} <- Defs, Name <- Names},
+    Foreign = foreign_extensions(Defs, Owners, undefined, []),
+    Dropped = maps:from_list([
+        {{Message, Number}, true}
+     || {{ext_origin, Message}, {_, Fields}} <- Foreign,
+        {field, _, Number, _, _, _, _} <- Fields
+    ]),
+    [
+        without_fields(Def, Dropped)
+     || Def <- Defs, not lists:member(Def, Foreign)
+    ].
+
+%% The `ext_origin` entries that follow the `file` entry of a file other than
+%% the one that defines the message they extend.
+foreign_extensions([], _Owners, _Current, Acc) ->
+    lists:reverse(Acc);
+foreign_extensions([{file, {Key, _}} | Rest], Owners, _Current, Acc) ->
+    foreign_extensions(Rest, Owners, Key, Acc);
+foreign_extensions([{{ext_origin, Message}, _} = Def | Rest], Owners, Current, Acc) ->
+    case maps:get(Message, Owners, Current) of
+        Current -> foreign_extensions(Rest, Owners, Current, Acc);
+        _Other -> foreign_extensions(Rest, Owners, Current, [Def | Acc])
+    end;
+foreign_extensions([_ | Rest], Owners, Current, Acc) ->
+    foreign_extensions(Rest, Owners, Current, Acc).
+
+%% A message without the dropped fields, its record's places numbered again
+%% from 2, as gpb numbers them.
+without_fields({{msg, Message}, Fields} = Def, Dropped) ->
+    case [F || F <- Fields, not dropped(Message, F, Dropped)] of
+        Fields -> Def;
+        Kept -> {{msg, Message}, renumber(Kept, 2)}
+    end;
+without_fields(Def, _Dropped) ->
+    Def.
+
+dropped(Message, {field, _, Number, _, _, _, _}, Dropped) ->
+    is_map_key({Message, Number}, Dropped);
+dropped(_Message, _Field, _Dropped) ->
+    false.
+
+renumber([], _Place) ->
+    [];
+renumber([{field, Name, Number, _, Type, Occurrence, Opts} | Rest], Place) ->
+    [{field, Name, Number, Place, Type, Occurrence, Opts} | renumber(Rest, Place + 1)];
+renumber([{gpb_oneof, Name, _, Fields, Opts} | Rest], Place) ->
+    Members = [setelement(4, Field, Place) || Field <- Fields],
+    [{gpb_oneof, Name, Place, Members, Opts} | renumber(Rest, Place + 1)].
 
 %% Everything about every message and enum of the request, by full name,
 %% and the names each file gives them in Gleam. gpb names a file by its base
