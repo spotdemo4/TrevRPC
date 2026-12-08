@@ -1,0 +1,119 @@
+name: ios
+
+# Runs the Swift client's interop suite on iOS: Xcode builds the interop client for the iOS
+# Simulator, and every cell runs it in a simulator against the Go, Rust and Erlang servers on the
+# host, over QUIC, QMux over TLS and the fallback from one to the other. The nix flake check runs
+# the same client on Linux. Every cell must pass against every server.
+
+# The emulator and browser runs are the slowest and most expensive jobs, so they run weekly and on
+# demand rather than on every push. This one starts after the safari workflow's usually ends, so the
+# macOS runner holds one simulator or browser run at a time.
+on:
+  schedule:
+    - cron: "0 12 * * 0" # every Sunday at 12:00 UTC
+  workflow_dispatch:
+
+# A manual run waits for a run already in progress.
+concurrency:
+  group: ${{ github.workflow }}
+
+# yaml-language-server-disable is not allowed
+enable-openid-connect: true
+
+jobs:
+  # One job runs the servers one after another, rather than a matrix job per server: the macOS
+  # runner is one shared Mac that takes more than one job at a time, and Forgejo ignores
+  # strategy.max-parallel. trevrpc-interop runs its cells in turn, and runs every server's even
+  # after one fails.
+  interop:
+    # zizmor: ignore[excessive-permissions]
+    name: ios
+    runs-on: macos-27
+    timeout-minutes: 60
+    env:
+      CELL: ios
+      # The runner's Mac persists between jobs, so the run's simulator has a name of its own that
+      # the run deletes, with whatever an earlier run left behind.
+      SIMULATOR: trevrpc-interop-ios
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@09a624b635f8ee545144558337949ada5dee8bc4 # v1.84.0
+        with:
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+          shell: interop
+
+      # The newest Xcode in /Applications, wherever xcode-select points, since changing that needs
+      # root. Every later step's xcrun and swift come from it.
+      - name: Select Xcode
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -n 1)
+          if [ -z "$xcode" ]; then
+            echo "no Xcode in /Applications" >&2
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
+
+      # For the simulator rather than macOS, as an app would build it: with no version in the
+      # triple, every package builds for its own minimum iOS version, TrevRPC's 27.
+      - name: Build the Swift interop client
+        run: |
+          flags=(-c release --package-path trevrpc-swift --scratch-path "$RUNNER_TEMP/swift-build"
+            --triple "$(uname -m)-apple-ios-simulator" --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)")
+          swift build "${flags[@]}" --product trevrpc-interop-swift
+          echo "SWIFT_CLIENT=$(swift build "${flags[@]}" --show-bin-path)/trevrpc-interop-swift" \
+            >> "$GITHUB_ENV"
+
+      # A new iPhone on the newest iOS runtime, booted once for every cell. A runtime that Xcode
+      # ships for one device, such as iOS-27-2-iPhone19-4, has the version of the plain runtime
+      # but offers that device alone, so only the plain runtimes are considered. simctl takes one
+      # device per name at a time, so the loop deletes every one left.
+      - name: Boot a simulator
+        run: |
+          while xcrun simctl shutdown "$SIMULATOR" 2>/dev/null; xcrun simctl delete "$SIMULATOR" 2>/dev/null; do :; done
+          choice=$(xcrun simctl list -j runtimes ios available | jq -r '
+            [.runtimes[] | select(.identifier | test("^com\\.apple\\.CoreSimulator\\.SimRuntime\\.iOS-[0-9]+-[0-9]+$"))]
+            | max_by(.version | split(".") | map(tonumber)) // empty
+            | [.identifier, (first(.supportedDeviceTypes[] | select(.productFamily == "iPhone")) // empty).identifier]
+            | @tsv')
+          read -r runtime device <<< "$choice" || true
+          if [ -z "$runtime" ] || [ -z "$device" ]; then
+            echo "no iOS simulator runtime with an iPhone is available" >&2
+            xcrun simctl list runtimes >&2
+            exit 1
+          fi
+          echo "$device on $runtime"
+          udid=$(xcrun simctl create "$SIMULATOR" "$device" "$runtime")
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+
+      # simctl spawn runs the client inside the simulator, which shares the host's network and
+      # files, with its arguments, output and exit status. It forwards SIGQUIT and SIGTERM to the
+      # client, so a cell that times out stops its client with the first signal the runner sends.
+      # Only a SIGKILL to simctl, after both, would leave the client running in the simulator,
+      # until the next step deletes it.
+      - name: Run iOS interop
+        env:
+          OUTPUT: ${{ runner.temp }}/${{ env.CELL }}
+        run: |
+          trevrpc-interop \
+            --out "$OUTPUT" \
+            --server go=trevrpc-interop-go \
+            --server rust=trevrpc-interop-rust \
+            --server erlang=trevrpc-interop-erlang \
+            --client "ios=xcrun simctl spawn $SIMULATOR_UDID $SWIFT_CLIENT"
+
+      - name: Delete the simulator
+        if: ${{ always() }}
+        run: |
+          while xcrun simctl shutdown "$SIMULATOR" 2>/dev/null; xcrun simctl delete "$SIMULATOR" 2>/dev/null; do :; done
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        with:
+          name: ${{ env.CELL }}
+          path: ${{ runner.temp }}/${{ env.CELL }}
+          if-no-files-found: ignore
