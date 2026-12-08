@@ -381,6 +381,22 @@ mod tests {
         );
     }
 
+    /// protoc-gen-go's old `import_path`, which neither generator takes any more, goes to
+    /// protoc-gen-go alone, which reports it, rather than to trevrpc-go as a protogen option.
+    #[test]
+    fn go_import_path_goes_to_the_messages_generator_only() {
+        assert_eq!(
+            plan("go", &["paths=import", "import_path=example.com/x"]),
+            [
+                (
+                    "go",
+                    strings(&["paths=import", "import_path=example.com/x"])
+                ),
+                ("trevrpc-go", strings(&["paths=import"])),
+            ]
+        );
+    }
+
     #[test]
     fn go_files_go_beside_their_protos_unless_told_otherwise() {
         assert_eq!(

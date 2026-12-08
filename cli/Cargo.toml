@@ -52,6 +52,12 @@ rind-rustls = "=0.23.5"
 # trevrpc.toml, trevrpc.lock, and the BSR's JSON.
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.143"
+# The Unicode general categories behind the built-in Go generator's names and quoting, as Go's
+# unicode and strconv packages have them. Held at the Unicode version of the flake's Go
+# (unicode.Version, 17.0.0 in Go 1.27), so that both name the same characters alike.
+unicode-properties = { version = "=0.1.4", default-features = false, features = [
+  "general-category",
+] }
 # The shake256 digests of BSR modules (buf's b5 digests).
 sha3 = "0.11"
 # The output directory of protoc's built-in generators, such as the Java one Kotlin needs, and the

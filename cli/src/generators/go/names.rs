@@ -3,6 +3,8 @@
 
 use std::fmt::Write as _;
 
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
+
 /// Go's keywords, which `GoSanitized` prefixes with `_`.
 const KEYWORDS: [&str; 25] = [
     "break",
@@ -114,20 +116,40 @@ pub fn go_camel_case(name: &str) -> String {
 pub fn go_sanitized(name: &str) -> String {
     let sanitized: String = name
         .chars()
-        .map(|c| {
-            if c.is_alphabetic() || c.is_numeric() {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if is_letter(c) || is_digit(c) { c } else { '_' })
         .collect();
-    let starts_with_letter = sanitized.chars().next().is_some_and(char::is_alphabetic);
+    let starts_with_letter = sanitized.chars().next().is_some_and(is_letter);
     if KEYWORDS.contains(&sanitized.as_str()) || !starts_with_letter {
         format!("_{sanitized}")
     } else {
         sanitized
     }
+}
+
+/// `unicode.IsLetter`: whether `c` is in a letter category (L), which is narrower than Rust's
+/// alphabetic, which takes letter numbers and some marks too.
+fn is_letter(c: char) -> bool {
+    c.general_category_group() == GeneralCategoryGroup::Letter
+}
+
+/// `unicode.IsDigit`: whether `c` is a decimal digit (Nd), which is narrower than Rust's numeric,
+/// which takes other numbers, such as `²`, too.
+fn is_digit(c: char) -> bool {
+    c.general_category() == GeneralCategory::DecimalNumber
+}
+
+/// `strconv.IsPrint`: whether `c` is a letter, mark, number, punctuation or symbol, or the ASCII
+/// space, which `strconv.Quote` writes as it is.
+fn is_print(c: char) -> bool {
+    c == ' '
+        || matches!(
+            c.general_category_group(),
+            GeneralCategoryGroup::Letter
+                | GeneralCategoryGroup::Mark
+                | GeneralCategoryGroup::Number
+                | GeneralCategoryGroup::Punctuation
+                | GeneralCategoryGroup::Symbol
+        )
 }
 
 /// `cleanPackageName`: the Go package name for `name`.
@@ -183,37 +205,39 @@ fn path_clean(path: &str) -> String {
     }
 }
 
-/// Go's `%q` of a string, `strconv.Quote`, for the ASCII names and paths of a schema: `"` and `\`
-/// escaped, control characters as Go escapes them.
+/// Go's `%q` of a string, `strconv.Quote`: `"` and `\\` escaped, printable characters as they
+/// are, and the others as Go escapes them.
 pub fn quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len().saturating_add(2));
     out.push('"');
     for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
-                let _ = write!(out, "\\x{:02x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
+        let code = u32::from(c);
+        let _ = match c {
+            '"' => write!(out, "\\\""),
+            '\\' => write!(out, "\\\\"),
+            c if is_print(c) => write!(out, "{c}"),
+            '\u{7}' => write!(out, "\\a"),
+            '\u{8}' => write!(out, "\\b"),
+            '\u{c}' => write!(out, "\\f"),
+            '\n' => write!(out, "\\n"),
+            '\r' => write!(out, "\\r"),
+            '\t' => write!(out, "\\t"),
+            '\u{b}' => write!(out, "\\v"),
+            _ if code < 0x20 || code == 0x7f => write!(out, "\\x{code:02x}"),
+            _ if code < 0x1_0000 => write!(out, "\\u{code:04x}"),
+            _ => write!(out, "\\U{code:08x}"),
+        };
     }
     out.push('"');
     out
 }
 
-/// Whether `name` is a Go identifier, as `go/token.IsIdentifier` has it.
+/// Whether `name` is a Go identifier, as `go/token.IsIdentifier` has it: a letter or `_`, then
+/// letters, decimal digits and `_`, and not a keyword.
 pub fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    let starts = chars.next().is_some_and(|c| c == '_' || c.is_alphabetic());
-    starts && chars.all(|c| c == '_' || c.is_alphanumeric()) && !KEYWORDS.contains(&name)
+    let starts = chars.next().is_some_and(|c| c == '_' || is_letter(c));
+    starts && chars.all(|c| c == '_' || is_letter(c) || is_digit(c)) && !KEYWORDS.contains(&name)
 }
 
 #[cfg(test)]
@@ -251,6 +275,10 @@ mod tests {
         assert_eq!(go_sanitized("1x.proto"), "_1x_proto");
         assert_eq!(go_sanitized("func"), "_func");
         assert_eq!(go_sanitized("v1"), "v1");
+        // Go's letters and digits, not Rust's alphabetic and numeric characters.
+        assert_eq!(go_sanitized("x²"), "x_");
+        assert_eq!(go_sanitized("ⅻ"), "__");
+        assert_eq!(go_sanitized("ünï٣"), "ünï٣");
     }
 
     #[test]
@@ -268,6 +296,11 @@ mod tests {
     fn quoting_escapes_as_go_does() {
         assert_eq!(quoted("/a.B/C"), "\"/a.B/C\"");
         assert_eq!(quoted("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+        assert_eq!(quoted("ünï x²\u{1}\u{7f}"), "\"ünï x²\\x01\\x7f\"");
+        assert_eq!(
+            quoted("a\u{ad}\u{a0}\u{e0001}"),
+            "\"a\\u00ad\\u00a0\\U000e0001\""
+        );
     }
 
     #[test]
@@ -277,5 +310,7 @@ mod tests {
         assert!(!is_identifier("1x"));
         assert!(!is_identifier("a-b"));
         assert!(!is_identifier("func"));
+        assert!(is_identifier("ünï٣"));
+        assert!(!is_identifier("x²"));
     }
 }

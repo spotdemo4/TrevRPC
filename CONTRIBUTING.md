@@ -88,15 +88,6 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-The CLI's built-in `trevrpc-go` is a port of `trevrpc-go/cmd/protoc-gen-trevrpc-go/`, so a change to one needs the same
-change in the other, in `cli/src/generators/go/`. The `trevrpc-cli-test` check compares the two on the protos of
-`cli/tests/go`; to compare them locally:
-
-```sh
-(cd trevrpc-go && go build -o /tmp/ ./cmd/protoc-gen-trevrpc-go)
-(cd cli && TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test -p trevrpc-cli --test go_parity -- --ignored)
-```
-
 with [npm](https://docs.npmjs.com/) and [oxlint](https://oxc.rs/), in `trevrpc-js/`, then in `trevrpc-js/effect/`, `trevrpc-js/protovalidate/` and
 `trevrpc-js/protoc-gen-trevrpc-js/` (whose tests are those of `trevrpc-js/`, which generate codecs with it):
 
@@ -191,6 +182,15 @@ nix run .#trevrpc-interop
 ```
 
 The code generator in `cli/` links libprotoc through the `libprotoc` crate in `cli/libprotoc/`, whose build finds it with pkg-config (both are in the dev shell), and carries the well-known types of that same protobuf, so updating nixpkgs' protobuf updates both.
+
+The CLI's built-in `trevrpc-go` is a port of `trevrpc-go/cmd/protoc-gen-trevrpc-go/`, so a change to one needs the same
+change in the other, in `cli/src/generators/go/`. The `trevrpc-cli-test` check compares the two on the protos of
+`cli/tests/go`; to compare them locally:
+
+```sh
+(cd trevrpc-go && go build -o /tmp/ ./cmd/protoc-gen-trevrpc-go)
+(cd cli && TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test -p trevrpc-cli --test go_parity -- --ignored)
+```
 
 ### build
 

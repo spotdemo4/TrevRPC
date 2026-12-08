@@ -72,6 +72,9 @@ const CASES: &[Case] = &[
     // protogen leaves out.
     ("editions", &[], None),
     ("editions", &["paths=import"], None),
+    // Non-ASCII file names and import paths, which take Go's Unicode classes and quoting.
+    ("unicode", &[], None),
+    ("unicode", &["paths=import"], None),
     (
         "no_package",
         &[
@@ -162,6 +165,16 @@ const CASES: &[Case] = &[
         Some(
             "example.com/app/gen/greeter/v1/greeter.trevrpc.go: generated file does not match prefix \"wrong.example\"",
         ),
+    ),
+    (
+        "unicode",
+        &["service_prefix=x²"],
+        Some("invalid service_prefix \"x²\""),
+    ),
+    (
+        "unicode",
+        &["runtime_import=a\u{ad}b"],
+        Some("invalid runtime_import"),
     ),
     (
         "errors/compression",
