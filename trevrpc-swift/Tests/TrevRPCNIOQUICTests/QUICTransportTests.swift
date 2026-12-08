@@ -486,14 +486,28 @@ struct QUICTransportTests {
         let handles = try streams.map { try #require($0.handle) }
         let ops = connection.ops
         ops.setHopLimit(4)
-        let before = ops.hopsRun.hops
 
         // The event loop is busy while 10 operations queue, so one hop takes them, and a task
-        // submitted after that hop waits behind it.
+        // submitted after that hop waits behind it. It's made busy once the connection's ops are
+        // idle: opening the streams leaves a hop running or scheduled for a while, which would
+        // take some of the 10 and count before them.
         let eventLoop = connection.connection.eventLoop
         let busy = DispatchSemaphore(value: 0)
         defer { busy.signal() }
-        eventLoop.execute { busy.wait() }
+        // Not a promise: waiting on a future off the event loop needs a task on it.
+        let idle = Latch()
+        let hopsIdle = Mutex(0)
+        @Sendable func blockOnceIdle() {
+            let run = ops.hopsRun
+            // A scheduled hop runs before a task queued now.
+            guard !run.scheduled else { return eventLoop.execute(blockOnceIdle) }
+            hopsIdle.withLock { $0 = run.hops }
+            idle.open()
+            busy.wait()
+        }
+        eventLoop.execute(blockOnceIdle)
+        await idle.wait()
+        let before = hopsIdle.withLock { $0 }
         for index in 0..<10 {
             ops.run(.read, on: streams[index % 2], handle: handles[index % 2])
         }
