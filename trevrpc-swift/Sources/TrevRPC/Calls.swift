@@ -3,7 +3,8 @@
 public import SwiftProtobuf
 
 /// The responses of a server-streaming call, which are also an `AsyncSequence` that ends after the
-/// final OK status and throws the call's ``RPCError`` otherwise.
+/// final OK status and throws the call's ``RPCError`` otherwise, or when the iterating task is
+/// cancelled, as ``receive()`` does.
 public final class ServerStreamingCall<Response: SwiftProtobuf.Message>: AsyncSequence, Sendable {
     public typealias Element = Response
 
@@ -18,6 +19,11 @@ public final class ServerStreamingCall<Response: SwiftProtobuf.Message>: AsyncSe
     }
 
     /// The next response message, or `nil` after the final OK status.
+    ///
+    /// Cancelling the receiving task cancels the call, unless it already finished, and throws a
+    /// `cancelled` ``RPCError`` (or the call's failure), even when responses were already read ahead:
+    /// a loop that receives as fast as the server sends still stops. A finished call keeps its
+    /// queued responses for a task that is not cancelled.
     public func receive() async throws(RPCError) -> Response? {
         guard let payload = try await core.receive() else { return nil }
         return try deserialize(payload)
@@ -92,14 +98,11 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
         core.supersedeRequests()
     }
 
-    /// Ends the request stream and returns the response.
+    /// Ends the request stream and returns the response. A task cancelled once the call finished
+    /// still gets the response, as a unary call's does.
     public func closeAndReceive() async throws(RPCError) -> Response {
         await core.closeSend()
-        _ = try await core.status()
-        guard let payload = try await core.receive() else {
-            throw RPCError(.internal, "OK status without a response message")
-        }
-        return try deserialize(payload)
+        return try deserialize(try await core.response())
     }
 
     /// The response headers, empty when the server sent none, once they, the response or the final
@@ -168,6 +171,11 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
     }
 
     /// The next response message, or `nil` after the final OK status.
+    ///
+    /// Cancelling the receiving task cancels the call, unless it already finished, and throws a
+    /// `cancelled` ``RPCError`` (or the call's failure), even when responses were already read ahead:
+    /// a loop that receives as fast as the server sends still stops. A finished call keeps its
+    /// queued responses for a task that is not cancelled.
     public func receive() async throws(RPCError) -> Response? {
         guard let payload = try await core.receive() else { return nil }
         return try deserialize(payload)

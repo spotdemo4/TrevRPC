@@ -168,7 +168,7 @@ struct ArrivalLog {
 
 /// The responses of a streaming call with when each arrived, as `receiveTimed()` returns them: an
 /// `AsyncSequence` that ends after the final OK status and throws the call's ``RPCError``
-/// otherwise. It keeps its call alive.
+/// otherwise, or when the iterating task is cancelled. It keeps its call alive.
 public struct TimedResponses<Response: SwiftProtobuf.Message>: AsyncSequence, Sendable {
     public typealias Element = (message: Response, timing: MessageTiming?)
 
@@ -200,7 +200,7 @@ extension CallCore {
 extension ServerStreamingCall {
     /// The next response message with when it arrived (see ``MessageTiming``), or `nil` after the
     /// final OK status. The timing is `nil` unless the call was started with
-    /// ``CallOptions/messageTiming``.
+    /// ``CallOptions/messageTiming``. A cancelled task gets no response, as with ``receive()``.
     public func receiveTimed() async throws(RPCError) -> (message: Response, timing: MessageTiming?)? {
         try await core.receiveTimed()
     }
@@ -214,7 +214,7 @@ extension ServerStreamingCall {
 extension BidiStreamingCall {
     /// The next response message with when it arrived (see ``MessageTiming``), or `nil` after the
     /// final OK status. The timing is `nil` unless the call was started with
-    /// ``CallOptions/messageTiming``.
+    /// ``CallOptions/messageTiming``. A cancelled task gets no response, as with ``receive()``.
     public func receiveTimed() async throws(RPCError) -> (message: Response, timing: MessageTiming?)? {
         try await core.receiveTimed()
     }

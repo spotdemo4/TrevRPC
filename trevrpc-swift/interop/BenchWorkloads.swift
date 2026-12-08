@@ -451,7 +451,7 @@ struct PacedWorkload: BenchWorkload {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 defer { log.state.withLock { $0.receiverDone = true } }
-                while !Task.isCancelled, let response = try await call.receive() {
+                while let response = try await call.receive() {
                     try log.echoed(response.message, at: clock.now())
                 }
             }
@@ -616,7 +616,7 @@ struct LiveWorkload: BenchWorkload {
             group.addTask {
                 var arrivals: [Arrival] = []
                 do {
-                    while !Task.isCancelled, let frame = try await stream.receive() {
+                    while let frame = try await stream.receive() {
                         let arrived = wall()
                         guard frame.payload.count == size else {
                             return .received(
@@ -627,9 +627,7 @@ struct LiveWorkload: BenchWorkload {
                     }
                     return .received(
                         arrivals,
-                        Task.isCancelled
-                            ? CancellationError()
-                            : BenchError(description: "the call ended; the server sends frames until it is cancelled"))
+                        BenchError(description: "the call ended; the server sends frames until it is cancelled"))
                 } catch {
                     return .received(arrivals, error)
                 }
@@ -678,17 +676,18 @@ let bulkRequest = request(String(repeating: "b", count: bulkMessageSize), count:
 /// arrive and counting them in `count`, and starts another whenever one ends or fails.
 func runBulk(_ start: () -> any BenchResponses<EchoResponse>, count: BulkCount, clock: BenchClock) async {
     while !Task.isCancelled {
+        let call = start()
+        let failed: Bool
         do {
-            let call = start()
-            // A call's receive returns the responses it read ahead without waiting, and so without
-            // seeing the task cancelled: the bulk call always has some.
-            while !Task.isCancelled, try await call.receive() != nil {
+            while try await call.receive() != nil {
                 count.add()
             }
-            call.cancel()
+            failed = false
         } catch {
-            await clock.sleep(errorBackoff)
+            failed = true
         }
+        call.cancel()
+        if failed { await clock.sleep(errorBackoff) }
     }
 }
 

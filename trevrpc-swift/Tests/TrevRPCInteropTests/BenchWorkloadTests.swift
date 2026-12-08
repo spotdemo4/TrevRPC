@@ -324,7 +324,7 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
 }
 
 /// A server stream that always has a response ready, as a fast bulk call read ahead does: its
-/// receive never waits, and so never sees its task cancelled.
+/// receive never waits, and fails only once its task is cancelled, as a call's receive does.
 final class EndlessResponses: BenchResponses {
     let first = Latch()
     private let cancelled = Atomic(false)
@@ -333,6 +333,7 @@ final class EndlessResponses: BenchResponses {
 
     func receive() async throws -> EchoResponse? {
         first.open()
+        if Task.isCancelled { throw RPCError(.cancelled, "call cancelled") }
         return response("b")
     }
 

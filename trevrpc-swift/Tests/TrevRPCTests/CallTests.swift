@@ -188,6 +188,24 @@ final class Box<Value: Sendable>: Sendable {
         #expect(await stream.clientStopCode() == 1)
     }
 
+    @Test func aTaskCancelledOnceTheCallFinishedStillGetsTheResponse() async throws {
+        let (channel, connection) = try makeChannel()
+        // The call `unary` makes, so that the test can wait for its outcome before the task that
+        // takes the response is cancelled.
+        let core = CallCore(
+            channel: channel, path: unaryMethod.path, traits: CompressionTraits(unaryMethod), options: CallOptions(),
+            defaultPriority: unaryMethod.priority, first: encoded("hi"))
+        let stream = await connection.accept()
+        stream.send(0, encoded("hello"))
+        stream.send(3, status(), end: true)
+        _ = try await core.status()
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await core.response()
+        }
+        #expect(try await cancelled.value == encoded("hello"))
+    }
+
     @Test func invalidMetadataFailsBeforeAnythingIsSent() async throws {
         let (channel, _) = try makeChannel()
         let error = try await #require(throws: RPCError.self) {
@@ -229,6 +247,66 @@ final class Box<Value: Sendable>: Sendable {
         #expect(error.code == .failedPrecondition && error.message == "stop")
     }
 
+    @Test func aCancelledTaskGetsNoQueuedResponseAndCancelsTheCall() async throws {
+        let (channel, connection) = try makeChannel()
+        let call = channel.serverStream(serverStreamMethod, text("s"))
+        let stream = await connection.accept()
+        for index in 0..<3 {
+            stream.send(0, encoded("m\(index)"))
+        }
+        await call.core.wait { $0.queuedCount == 3 }
+        let received = Box<String>()
+        let loop = Task {
+            for try await message in call {
+                received.append(message.value)
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        let error = try await #require(throws: RPCError.self) { try await loop.value }
+        #expect(error.code == .cancelled)
+        #expect(received.all == ["m0"])
+        #expect(await stream.clientStopCode() == 1)
+        // The call is cancelled, so its queued responses are gone for every task.
+        let later = try await #require(throws: RPCError.self) { try await call.receive() }
+        #expect(later.code == .cancelled)
+    }
+
+    @Test func aFinishedCallKeepsItsQueuedResponsesFromACancelledTask() async throws {
+        let (channel, connection) = try makeChannel()
+        let call = channel.serverStream(serverStreamMethod, text("s"))
+        let stream = await connection.accept()
+        stream.send(0, encoded("a"))
+        stream.send(0, encoded("b"))
+        stream.send(3, status(), end: true)
+        _ = try await call.status()
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await call.receive()
+        }
+        let error = try await #require(throws: RPCError.self) { try await cancelled.value }
+        #expect(error.code == .cancelled)
+        #expect(try await call.receive() == text("a"))
+        #expect(try await call.receive() == text("b"))
+        #expect(try await call.receive() == nil)
+        #expect(try await call.status() == Status())
+    }
+
+    @Test func aCancelledTaskGetsTheFailureOfAFailedCall() async throws {
+        let (channel, connection) = try makeChannel()
+        let call = channel.serverStream(serverStreamMethod, text("s"))
+        let stream = await connection.accept()
+        stream.send(0, encoded("a"))
+        stream.send(3, status(9, "stop"), end: true)
+        await call.core.wait { $0.end != nil }
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await call.receive()
+        }
+        let error = try await #require(throws: RPCError.self) { try await cancelled.value }
+        #expect(error.code == .failedPrecondition && error.message == "stop")
+        #expect(try await call.receive() == text("a"))
+    }
+
     @Test func clientStreamingSendsThenEndsThenReceives() async throws {
         let (channel, connection) = try makeChannel()
         let call = channel.clientStream(clientStreamMethod)
@@ -248,6 +326,21 @@ final class Box<Value: Sendable>: Sendable {
         }
         #expect(try await call.closeAndReceive() == text("abc"))
         #expect(await server.value == ["a", "b", "c"])
+    }
+
+    @Test func closeAndReceiveInATaskCancelledOnceTheCallFinishedReturnsTheResponse() async throws {
+        let (channel, connection) = try makeChannel()
+        let call = channel.clientStream(clientStreamMethod)
+        try await call.send(text("a"))
+        let stream = await connection.accept()
+        stream.send(0, encoded("done"))
+        stream.send(3, status(), end: true)
+        _ = try await call.status()
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await call.closeAndReceive()
+        }
+        #expect(try await cancelled.value == text("done"))
     }
 
     @Test func aSendAfterTheServerStoppedTheRequestsThrowsTheStatus() async throws {

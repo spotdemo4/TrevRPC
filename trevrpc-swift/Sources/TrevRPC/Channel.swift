@@ -218,7 +218,8 @@ public final class Channel: Sendable {
 
     // MARK: Calls, which generated clients make
 
-    /// Sends one request and returns the response.
+    /// Sends one request and returns the response. Cancelling the task cancels the call unless it
+    /// already finished; a task cancelled once it finished still gets the response.
     public func unary<Request, Response>(
         _ method: MethodDescriptor<Request, Response>, _ request: Request, options: CallOptions = CallOptions()
     ) async throws(RPCError) -> Response {
@@ -226,15 +227,7 @@ public final class Channel: Sendable {
         let core = CallCore(
             channel: self, path: method.path, traits: CompressionTraits(method), options: options,
             defaultPriority: method.priority, first: try serialize(request))
-        return try await withTaskCancellationHandler { () async throws(RPCError) -> Response in
-            _ = try await core.status()
-            guard let payload = try await core.receive() else {
-                throw RPCError(.internal, "OK status without a response message")
-            }
-            return try deserialize(payload)
-        } onCancel: {
-            core.cancel()
-        }
+        return try deserialize(try await core.response())
     }
 
     /// Sends one request and returns the stream of responses.

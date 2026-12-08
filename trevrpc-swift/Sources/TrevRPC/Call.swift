@@ -687,33 +687,63 @@ final class CallCore: Sendable {
 
     /// The next response message with its timing, `nil` unless the call times its messages, or
     /// `nil` after the final OK status.
+    ///
+    /// A cancelled task gets no message, even one already read ahead: the call is cancelled, as
+    /// cancelling a waiting receive does, and its error thrown. A call that already has its outcome
+    /// keeps it, and the messages queued before it, for a task that is not cancelled; the cancelled
+    /// one gets the call's failure, or `cancelled` after an OK status.
     func receivePayload() async throws(RPCError) -> (payload: [UInt8], timing: MessageTiming?)? {
         while true {
-            let taken = state.withLock { state -> Result<([UInt8], MessageTiming?)?, RPCError>? in
-                if state.queuedCount > 0 {
-                    let payload = state.queue[state.queueHead]
-                    let timing = timed ? state.timings[state.queueHead] : nil
-                    state.queue[state.queueHead] = []
-                    state.queueHead += 1
-                    state.queuedBytes -= payload.count
-                    if state.queueHead >= 64 && state.queueHead * 2 >= state.queue.count {
-                        state.queue.removeFirst(state.queueHead)
-                        if timed { state.timings.removeFirst(state.queueHead) }
-                        state.queueHead = 0
-                    }
-                    return .success((payload, timing))
-                }
-                switch state.end {
-                case .ok?: return .success(nil)
-                case .failed(let error)?: return .failure(error)
-                case nil: return nil
-                }
-            }
-            if let taken {
-                wakeAll()
-                return try taken.get()
-            }
+            if Task.isCancelled { throw cancelReceive() }
+            if let taken = take() { return try taken.get() }
             await waitCancellable { $0.queuedCount > 0 || $0.end != nil }
+        }
+    }
+
+    /// The one response of a unary-shaped call, once its final OK status arrived. A task cancelled
+    /// after the call finished still gets it, as it gets the status: the call is complete, and its
+    /// response already queued.
+    func response() async throws(RPCError) -> [UInt8] {
+        _ = try await status()
+        guard case .success(let taken?)? = take() else {
+            throw RPCError(.internal, "OK status without a response message")
+        }
+        return taken.payload
+    }
+
+    /// Takes the next queued response, `nil` after the final OK status, or the call's failure;
+    /// `nil` while the call waits for either.
+    private func take() -> Result<(payload: [UInt8], timing: MessageTiming?)?, RPCError>? {
+        let taken = state.withLock { state -> Result<(payload: [UInt8], timing: MessageTiming?)?, RPCError>? in
+            if state.queuedCount > 0 {
+                let payload = state.queue[state.queueHead]
+                let timing = timed ? state.timings[state.queueHead] : nil
+                state.queue[state.queueHead] = []
+                state.queueHead += 1
+                state.queuedBytes -= payload.count
+                if state.queueHead >= 64 && state.queueHead * 2 >= state.queue.count {
+                    state.queue.removeFirst(state.queueHead)
+                    if timed { state.timings.removeFirst(state.queueHead) }
+                    state.queueHead = 0
+                }
+                return .success((payload, timing))
+            }
+            switch state.end {
+            case .ok?: return .success(nil)
+            case .failed(let error)?: return .failure(error)
+            case nil: return nil
+            }
+        }
+        if taken != nil { wakeAll() }
+        return taken
+    }
+
+    /// Cancels the call for a receive whose task was cancelled, and returns what it throws.
+    private func cancelReceive() -> RPCError {
+        cancel()
+        return state.withLock { state in
+            if case .failed(let error)? = state.end { return error }
+            return cancelledError()
         }
     }
 

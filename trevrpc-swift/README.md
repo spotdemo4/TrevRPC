@@ -83,11 +83,13 @@ await chat.closeSend()
 
 Calls throw `RPCError`, with the status code, message, trailing metadata and details; `retryDelay` reads a
 `google.rpc.RetryInfo` detail, and `details(_:)` decodes others, such as `Buf_Validate_Violations`. Cancelling the task
-that waits on a call cancels the call, and so does dropping a streaming call before it finished. `CallOptions` carries
-the timeout, metadata, priority, frame size limit and callbacks for response headers and trailing metadata;
-`ChannelOptions` carries connection metadata, which each connection sends once its server has confirmed it, and
-compression settings. A server-streaming or bidirectional call started with `CallOptions(messageTiming: true)` reports
-when each response arrived and how many bytes it took:
+that waits on a call cancels the call, and so does dropping a streaming call before it finished. A streaming call's
+`receive()` in a cancelled task throws `cancelled` even when responses were already read ahead, so a receive loop stops;
+a unary call, or `closeAndReceive()`, that finished before its task was cancelled still returns its response.
+`CallOptions` carries the timeout, metadata, priority, frame size limit and callbacks for response headers and trailing
+metadata; `ChannelOptions` carries connection metadata, which each connection sends once its server has confirmed it,
+and compression settings. A server-streaming or bidirectional call started with `CallOptions(messageTiming: true)`
+reports when each response arrived and how many bytes it took:
 
 ```swift
 let replies = greeter.watch(.with { $0.name = "Ada" }, options: CallOptions(messageTiming: true))
