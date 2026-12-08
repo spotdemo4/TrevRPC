@@ -1,0 +1,6 @@
+syntax = "proto3";
+
+// A package that starts with a digit once its underscores go.
+package _3d.x_y;
+
+message Digit {}

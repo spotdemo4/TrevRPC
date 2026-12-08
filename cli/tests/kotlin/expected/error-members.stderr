@@ -1,0 +1,2 @@
+trevrpc: trevrpc-kotlin: generated Kotlin declaration "fun a.AClient.`get`(a.M, my.in.rt.CallOptions.() -> my.in.rt.CallOptions)" conflicts between protobuf symbols "a.A.Get" and "a.A.get"
+nothing was written

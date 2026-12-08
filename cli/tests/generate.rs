@@ -785,13 +785,13 @@ fn each_language_generates_the_files_its_runtime_needs() {
         .env("PATH", path)
         .env("TREVRPC_TEST_REQUESTS", &requests)
         .arg("generate")
-        // The stub stands in for the built-in Go generator, to record its request.
-        .arg("--plugin-path")
-        .arg(format!(
-            "trevrpc-go={}",
-            temp.path().join("bin/protoc-gen-trevrpc-go").display()
-        ))
         .args(["--js-opt", "target=ts,codecs"]);
+    // The stubs stand in for the built-in Go, JavaScript, Python and Swift generators, to record their requests.
+    for builtin in ["trevrpc-go", "trevrpc-js", "trevrpc-py", "trevrpc-swift"] {
+        let stub = temp.path().join(format!("bin/protoc-gen-{builtin}"));
+        let path = format!("{builtin}={}", stub.display());
+        command.arg("--plugin-path").arg(path);
+    }
     for language in ["go", "js", "python", "swift", "erlang", "gleam", "elixir"] {
         command.arg(format!("--{language}")).arg(out.join(language));
     }
@@ -876,7 +876,14 @@ fn kotlin_messages_cover_every_import() {
         .current_dir(temp.path())
         .env("PATH", path)
         .env("TREVRPC_TEST_REQUESTS", &requests)
-        .args(["generate", "--kotlin-opt", "lite", "--kotlin"])
+        .arg("generate")
+        // The stub stands in for the built-in Kotlin generator, to record its request.
+        .arg("--plugin-path")
+        .arg(format!(
+            "trevrpc-kotlin={}",
+            temp.path().join("bin/protoc-gen-trevrpc-kotlin").display()
+        ))
+        .args(["--kotlin-opt", "lite", "--kotlin"])
         .arg(&out)
         .arg("-I")
         .arg(&vendor)

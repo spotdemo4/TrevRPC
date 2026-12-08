@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package a;
+
+option java_multiple_files = true;
+option java_package = "com.example";
+
+message Shared {}
+
+service A {
+  rpc Get(Shared) returns (Shared);
+}

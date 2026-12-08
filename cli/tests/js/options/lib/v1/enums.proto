@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package lib.v1;
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+}

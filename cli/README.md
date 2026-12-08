@@ -94,10 +94,10 @@ Building it needs protobuf 36 or later, found with pkg-config (`protobuf.pc`), w
 | ---------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `--go`     | `protoc-gen-go`, and `trevrpc-go`, built in                                     | the given files                                                                                                          |
 | `--rust`   | prost (or buffa with `codec=buffa`) and `protoc-gen-trevrpc-rust`, all built in | the services of the given files; the messages of those and of the files whose messages they use                          |
-| `--js`     | `protoc-gen-es`, and `protoc-gen-trevrpc-js` with `codecs`                      | the given files and every file they import, but the well-known types                                                     |
-| `--kotlin` | protoc's built-in Java generator, `protoc-gen-trevrpc-kotlin`                   | the Java messages of the given files and every file they import, but the well-known types; the client of the given files |
-| `--python` | `protoc-gen-py`, `protoc-gen-trevrpc-py`                                        | the messages of the given files and of the files whose messages they use; the client of the given files                  |
-| `--swift`  | `protoc-gen-swift`, `protoc-gen-trevrpc-swift`                                  | the messages of the given files and of the files whose messages they use; the client of the given files                  |
+| `--js`     | `protoc-gen-es`, and `trevrpc-js`, built in, with `codecs`                      | the given files and every file they import, but the well-known types                                                     |
+| `--kotlin` | protoc's built-in Java generator, and `trevrpc-kotlin`, built in                | the Java messages of the given files and every file they import, but the well-known types; the client of the given files |
+| `--python` | `protoc-gen-py`, and `trevrpc-py`, built in                                     | the messages of the given files and of the files whose messages they use; the client of the given files                  |
+| `--swift`  | `protoc-gen-swift`, and `trevrpc-swift`, built in                               | the messages of the given files and of the files whose messages they use; the client of the given files                  |
 | `--erlang` | `protoc-gen-trevrpc-erlang`                                                     | the given files                                                                                                          |
 | `--gleam`  | `protoc-gen-trevrpc-gleam`                                                      | the given files and every file they import, the well-known types included                                                |
 | `--elixir` | `protoc-gen-trevrpc-elixir`                                                     | the given files                                                                                                          |
@@ -108,16 +108,16 @@ The files each language generates are the ones buf's `include_imports` would nee
 
 `--<language>-opt KEY[=VALUE]` passes an option to the language's generators; it can be repeated or take a comma-separated list. Most generators refuse options they don't know, so each option goes only to the generators that take it:
 
-| Language | Both generators              | The TrevRPC generator only                            | The messages generator only |
-| -------- | ---------------------------- | ----------------------------------------------------- | --------------------------- |
-| Go       | `paths`, `module`, `M<file>` | `runtime_import`, `file_suffix`, `service_prefix`     | the others                  |
-| Rust     | `extern_path`                | the others (`codec` also picks the messages' library) |                             |
-| JS       | all (they must match)        |                                                       |                             |
-| Kotlin   |                              | `runtime_package`, `file_suffix`, `paths`             | the others, such as `lite`  |
-| Python   |                              |                                                       | all                         |
-| Swift    | `Visibility`                 |                                                       | the others                  |
+| Language | Both generators                                        | The TrevRPC generator only                            | The messages generator only      |
+| -------- | ------------------------------------------------------ | ----------------------------------------------------- | -------------------------------- |
+| Go       | `paths`, `module`, `M<file>`                           | `runtime_import`, `file_suffix`, `service_prefix`     | the others                       |
+| Rust     | `extern_path`                                          | the others (`codec` also picks the messages' library) |                                  |
+| JS       | all (they must match)                                  |                                                       |                                  |
+| Kotlin   |                                                        | `runtime_package`, `file_suffix`, `paths`             | the others, such as `lite`       |
+| Python   | `no_fmt_off`, `escape_module_with_hash`, `map_imports` |                                                       | the others, such as `init_files` |
+| Swift    | `Visibility`, `ProtoPathModuleMappings`                |                                                       | the others                       |
 
-Without `paths` or `module`, both Go generators get `paths=source_relative`, trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. `--js-opt codecs` also runs `protoc-gen-trevrpc-js`. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`.
+Without `paths` or `module`, both Go generators get `paths=source_relative`, trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. Both Python generators build on protobuf-py's plugin framework, whose options they share: `escape_module_with_hash` and `map_imports` name the messages' modules, which the client imports, and `trevrpc-py` takes no others. `--js-opt codecs` also runs `trevrpc-js`, the message codecs, which gets every JavaScript option but protoc-gen-es's own: `json_types`, `valid_types` and `erasable_syntax`. Both Swift generators take `ProtoPathModuleMappings`, which names the modules of the messages the client imports. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`.
 
 ### Other generators
 
@@ -125,7 +125,7 @@ Without `paths` or `module`, both Go generators get `paths=source_relative`, tre
 
 ### Finding generators
 
-The Rust generators and the Go services generator, `trevrpc-go`, are built in. Others are found in this order:
+The Rust generators and TrevRPC's generators of Go, JavaScript, Kotlin, Python and Swift (`trevrpc-go`, `trevrpc-js`, `trevrpc-kotlin`, `trevrpc-py` and `trevrpc-swift`) are built in. Others are found in this order:
 
 1. `--plugin-path NAME=PATH`, which also replaces a built-in generator, and `--plugin-path protoc=PATH` for protoc;
 2. a tool that the `go.mod` of the module the files are generated into pins (the nearest `go.mod` in the output directory or above it, or else in the current directory or above it), which runs with `go tool` in that module, so Go projects pin `protoc-gen-go` with `go get -tool` as they pin their other tools. A pinned `protoc-gen-trevrpc-go` also replaces the built-in `trevrpc-go`, so a project that pins it keeps the version it pins: the plugin runs the same generator, which it carries as WebAssembly;
@@ -136,13 +136,13 @@ A missing generator's error says how to install it. Every generator runs, all at
 
 ## As a protoc plugin
 
-Run under the name `protoc-gen-trevrpc-rust` or `protoc-gen-trevrpc-go` (a symbolic link or a copy), the binary is that plugin, so protoc and buf can run it too.
+Run under the name `protoc-gen-trevrpc-rust`, `protoc-gen-trevrpc-go`, `protoc-gen-trevrpc-js`, `protoc-gen-trevrpc-kotlin`, `protoc-gen-trevrpc-py` or `protoc-gen-trevrpc-swift` (a symbolic link or a copy), the binary is that plugin, so protoc and buf can run it too.
 
 ## Compared with protoc
 
-libprotoc compiles the files as protoc does, through the [`libprotoc` crate](libprotoc) beside the binary, which sets up the compiler and makes the checks after parsing as protoc's command line does. The binary sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. The built-in `trevrpc-go` was ported from `protoc-gen-trevrpc-go`'s Go implementation: `tests/go/expected` holds that implementation's output for the protos of `tests/go` with each set of options `tests/go_generator.rs` lists, which the tests compare the generator's with, and the Nix checks compare the plugin, which now runs the generator as WebAssembly, with the built-in generator. Errors and warnings are printed as protoc prints them, with the path each file was read from.
+libprotoc compiles the files as protoc does, through the [`libprotoc` crate](libprotoc) beside the binary, which sets up the compiler and makes the checks after parsing as protoc's command line does. The binary sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. The built-in `trevrpc-go` was ported from `protoc-gen-trevrpc-go`'s Go implementation: `tests/go/expected` holds that implementation's output for the protos of `tests/go` with each set of options `tests/go_generator.rs` lists, which the tests compare the generator's with, and the Nix checks compare the plugin, which now runs the generator as WebAssembly, with the built-in generator. The built-in `trevrpc-js`, `trevrpc-kotlin`, `trevrpc-py` and `trevrpc-swift` were ported the same way from their languages' plugins, which those languages still use, with the parts of protobuf-es, protobuf-java, protobuf-py and swift-protobuf the plugins rely on: `tests/<language>/expected` holds each plugin's output for the protos of `tests/<language>` with each set of options `tests/<language>_generator.rs` lists, and the Nix checks compare each plugin with its built-in generator (the Python plugin's errors without the traceback before them, which the built-in generator doesn't print). Errors and warnings are printed as protoc prints them, with the path each file was read from.
 
-Editions files go only to the generators that declare their edition, as protoc checks: of the built-in generators, buffa and `trevrpc-go` do (up to 2024, as protoc-gen-go does), and prost and `protoc-gen-trevrpc-rust` don't. protoc-gen-go's header gives libprotoc's version, as it gives protoc's.
+Editions files go only to the generators that declare their edition, as protoc checks: of the built-in generators, buffa and `trevrpc-go` do up to 2024 (as protoc-gen-go does), `trevrpc-js` and `trevrpc-py` up to 2026 (as protobuf-es and protobuf-py do), and `trevrpc-swift` up to 2023, as their plugins do, and prost, `protoc-gen-trevrpc-rust` and `trevrpc-kotlin` don't. protoc-gen-go's header gives libprotoc's version, as it gives protoc's.
 
 A generator can insert into a file that one before it generated in the same directory, at an `@@protoc_insertion_point(NAME)`, as protoc lets it: the languages' generators run first, in the order of the table above, then each `--plugin` in order.
 

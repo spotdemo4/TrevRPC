@@ -1,0 +1,3 @@
+trevrpc: trevrpc-py: ValueError: option 'map_imports': target 'x.1y' must be a Python package path
+
+nothing was written

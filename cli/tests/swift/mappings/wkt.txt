@@ -1,0 +1,2 @@
+# The well-known types are in SwiftProtobuf already, so this maps nothing new.
+mapping { module_name: "SwiftProtobuf" proto_file_path: "google/protobuf/empty.proto" }

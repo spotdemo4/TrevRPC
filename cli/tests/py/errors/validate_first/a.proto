@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package errors;
+
+import "trevrpc/options.proto";
+
+message Plain {}
+
+// Every service of a file is checked for deliveries before its code is generated, so the second
+// service's delivery error comes before the first one's urgency error.
+service First {
+  rpc Urgent(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {urgency: 8}
+    };
+  }
+}
+
+service Second {
+  rpc Unary(Plain) returns (Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+}

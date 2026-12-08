@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package errs.a;
+
+import "trevrpc/options.proto";
+
+message M {}
+
+// The first file is checked and generated before the second is checked.
+service A {
+  rpc Urgency(M) returns (M) {
+    option (trevrpc.method) = {
+      priority: {urgency: 10}
+    };
+  }
+}

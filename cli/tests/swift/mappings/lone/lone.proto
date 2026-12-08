@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package lone;
+
+message L {}
+
+// A file without imports needs no modules.
+service Lone {
+  rpc Get(L) returns (L);
+}

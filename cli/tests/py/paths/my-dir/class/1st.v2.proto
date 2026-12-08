@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package paths.escaped;
+
+import "x_pb/svc.proto";
+
+// A path whose components need escaping: a dash, a keyword, a leading digit and a dot.
+service Escaped {
+  rpc Call(paths.pb.Message) returns (paths.pb.Message);
+}

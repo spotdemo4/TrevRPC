@@ -1,0 +1,6 @@
+syntax = "proto3";
+
+// No service, so nothing is generated for it.
+package nothing;
+
+message Unused {}

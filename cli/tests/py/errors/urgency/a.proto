@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package errors;
+
+import "trevrpc/options.proto";
+
+message Plain {}
+
+service Bad {
+  rpc Urgent(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {urgency: 8}
+    };
+  }
+}

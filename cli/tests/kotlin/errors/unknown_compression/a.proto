@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package a;
+
+import "trevrpc/options.proto";
+
+service A {
+  rpc Stream(stream M) returns (stream M) {
+    option (trevrpc.method) = {compression: 5};
+  }
+}
+
+message M {}

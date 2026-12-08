@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package app.v1;
+
+import "google/protobuf/timestamp.proto";
+import "lib/v1/lib.proto";
+
+// What each option changes: imports of the runtime, of protoc-gen-es's files, of other codecs
+// and of the well-known types, exports, and TypeScript annotations.
+message Request {
+  lib.v1.Item item = 1;
+  map<string, lib.v1.Item> items = 2;
+  google.protobuf.Timestamp at = 3;
+  int64 count = 4;
+  bytes data = 5;
+  map<int32, string> names = 6;
+}
+
+message Response {
+  repeated lib.v1.Item items = 1;
+}
+
+service App {
+  rpc Get(Request) returns (Response);
+  rpc Item(lib.v1.Item) returns (lib.v1.Item);
+}

@@ -1,0 +1,32 @@
+syntax = "proto2";
+
+package legacy;
+
+// proto2 messages are left to protobuf-es: closed enums, groups, required fields and defaults.
+enum Level {
+  LEVEL_LOW = 1;
+  LEVEL_HIGH = 2;
+}
+
+message Legacy {
+  required string id = 1;
+  optional int32 count = 2 [default = 7];
+  optional Level level = 3 [default = LEVEL_HIGH];
+  repeated int32 packed = 4 [packed = true];
+  optional group Item = 5 {
+    optional string name = 6;
+  }
+  map<string, Legacy> children = 7;
+  extensions 100 to 200;
+}
+
+extend Legacy {
+  optional string note = 100;
+}
+
+message Holder {
+  extend Legacy {
+    optional int32 extra = 101;
+  }
+  optional Legacy legacy = 1;
+}

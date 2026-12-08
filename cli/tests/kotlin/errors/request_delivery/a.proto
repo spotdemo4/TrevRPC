@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package a;
+
+import "trevrpc/options.proto";
+
+service A {
+  rpc Unary(M) returns (stream M) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+}
+
+message M {}

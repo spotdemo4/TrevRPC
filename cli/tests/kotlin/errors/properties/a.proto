@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package a;
+
+option java_multiple_files = true;
+
+message M {}
+
+service Foo {
+  rpc BarBaz(M) returns (M);
+}
+
+service FooBar {
+  rpc Baz(M) returns (M);
+}

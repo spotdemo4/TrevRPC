@@ -24,7 +24,7 @@ direnv allow
 | `trevrpc-kotlin/` | Android client and its [packages](trevrpc-kotlin#packages): `core/`, `transport-cronet/`, `protovalidate/`, `protoc-gen-trevrpc-kotlin/`; the Android interop app (`interop-android/`)                                                                                                     |
 | `trevrpc-erlang/` | Erlang runtime with its Gleam binding (`src/trevrpc/`) and its [packages](trevrpc-erlang#packages): `qmux/`, `opentelemetry/`, `autocert/`, `protovalidate/`, `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/`, `protoc-gen-trevrpc-elixir/`; the interop executable (`interop/`) |
 | `trevrpc-py/`     | Python client and its [packages](trevrpc-py#installing): `protoc-gen-trevrpc-py/`; the interop client (`interop/`)                                                                                                                                                                         |
-| `cli/`            | `trevrpc`, the code generator: compiles protos without protoc and runs every language's generators, the Rust ones and Go's services built in                                                                                                                                               |
+| `cli/`            | `trevrpc`, the code generator: compiles protos without protoc and runs every language's generators, the Rust ones and TrevRPC's Go, JavaScript, Kotlin, Python and Swift generators built in                                                                                               |
 | `interop/`        | cross-runtime test suite                                                                                                                                                                                                                                                                   |
 | `bench/`          | load benchmarks and the grpc-go and connect-go baselines                                                                                                                                                                                                                                   |
 | `testdata/`       | wire, QMux, and zstd golden vectors shared by the runtimes                                                                                                                                                                                                                                 |
@@ -196,6 +196,22 @@ nix run .#sync-go-wasm
 The `trevrpc-cli-go-wasm` check fails until the module matches the generator, and the `trevrpc-cli-test` check runs
 the plugin against the built-in generator on those protos. The module is always the x86_64-linux build, which comes out
 byte for byte the same on every machine, so on macOS `sync-go-wasm` needs a Linux builder or the binary cache.
+
+The CLI also carries ports of the JavaScript, Kotlin, Python and Swift plugins (`trevrpc-js/protoc-gen-trevrpc-js/`,
+`trevrpc-kotlin/protoc-gen-trevrpc-kotlin/`, `trevrpc-py/protoc-gen-trevrpc-py/` and
+`trevrpc-swift/Sources/protoc-gen-trevrpc-swift/`), in `cli/generators/src/<language>/`, which generate the same files
+byte for byte. A change to a plugin needs the same change to its port, and its changed output for the protos of
+`cli/tests/<language>` written into `cli/tests/<language>/expected`. The `trevrpc-cli-test` check runs each plugin
+against its port; to do it locally, for the Python plugin for example:
+
+```sh
+plugin=$(nix build --no-link --print-out-paths .#trevrpc-py.protocGen)/bin/protoc-gen-trevrpc-py
+(cd cli && TREVRPC_PY_PLUGIN=$plugin cargo test -p trevrpc-cli --test py_generator -- --ignored)
+(cd cli && TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test py_generator)
+```
+
+The other plugins are `.#trevrpc-js.protocGen`, `.#trevrpc-kotlin` and `.#trevrpc-swift` (on Linux), with
+`TREVRPC_JS_PLUGIN`, `TREVRPC_KOTLIN_PLUGIN` and `TREVRPC_SWIFT_PLUGIN`.
 
 ### build
 

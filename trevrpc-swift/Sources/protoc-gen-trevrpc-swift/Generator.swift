@@ -8,6 +8,10 @@
 //   Visibility=Internal|Public|Package  the access level of what it declares (Internal by default)
 //   ProtoPathModuleMappings=<file>      protoc-gen-swift's module mappings, for message types and
 //                                       imports from other modules
+//
+// The trevrpc code generator carries a port of this plugin, with what it takes from
+// SwiftProtobufPluginLibrary, as its built-in trevrpc-swift (cli/generators/src/swift), which the
+// trevrpc-cli-test check compares with this plugin: a change here needs the same change there.
 
 import SwiftProtobuf
 import SwiftProtobufPluginLibrary

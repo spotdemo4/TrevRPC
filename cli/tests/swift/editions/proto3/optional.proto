@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package editions.proto3;
+
+// proto3 optional fields, which the plugin declares it supports.
+message Optional {
+  optional string value = 1;
+}
+
+service Proto3 {
+  rpc Get(Optional) returns (Optional);
+}

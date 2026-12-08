@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package a;
+
+option java_multiple_files = true;
+
+message M {}
+
+service A {
+  rpc Get(M) returns (M);
+  rpc get(M) returns (stream M);
+}

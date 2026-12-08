@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+// No package, so no prefix: reserved names take the disambiguator.
+message Type {}
+message Int {}
+message Swift {}
+message SwiftProtobuf {}
+message Message {}
+message TypeMessage {}
+message __ {}
+message Sendable {}
+
+service Bare {
+  rpc Get(Type) returns (Int);
+  rpc Swifts(stream Swift) returns (stream SwiftProtobuf);
+  rpc Messages(Message) returns (TypeMessage);
+  rpc Underscores(__) returns (Sendable);
+}

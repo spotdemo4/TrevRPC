@@ -1,0 +1,2 @@
+trevrpc: trevrpc-kotlin: generated Kotlin declaration "output file generator/compat/shared/shared.trevrpc.kt" conflicts between protobuf symbols "protobuf file left/shared.proto" and "protobuf file right/shared.proto"; rename one of the files or pass paths=source_relative
+nothing was written

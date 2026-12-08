@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+import "shared/a/shared.proto";
+
+// No services: nothing is generated for this file.
+message Unused {
+  shared.a.Shared shared = 1;
+}
+
+// Methods named after keywords, and the client's own attributes; a service without comments, in a
+// file of its own.
+service Keywords {
+  rpc Lambda(Unused) returns (Unused);
+  rpc Class(stream Unused) returns (Unused);
+  rpc Channel(Unused) returns (stream Unused);
+  rpc Import_(stream Unused) returns (stream Unused);
+  rpc _Private(Unused) returns (Unused);
+}
+
+service _Internal {
+  rpc None(Unused) returns (Unused);
+}
+
+service Empty {}

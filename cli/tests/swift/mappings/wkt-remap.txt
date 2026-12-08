@@ -1,0 +1,1 @@
+mapping { module_name: "Mine" proto_file_path: "google/protobuf/empty.proto" }

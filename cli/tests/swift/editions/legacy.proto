@@ -1,0 +1,18 @@
+syntax = "proto2";
+
+package editions.legacy;
+
+// A group whose message holds a redacted field.
+message WithGroup {
+  optional group Item = 1 {
+    optional string secret = 2 [debug_redact = true];
+  }
+}
+
+message Optional {
+  optional string value = 1;
+}
+
+service Legacy {
+  rpc Get(WithGroup.Item) returns (Optional);
+}

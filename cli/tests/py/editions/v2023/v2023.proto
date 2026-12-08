@@ -1,0 +1,19 @@
+edition = "2023";
+
+package editions.v2023;
+
+import "trevrpc/options.proto";
+
+message Request {
+  string name = 1;
+}
+
+message Response {
+  string text = 1 [features.field_presence = IMPLICIT];
+}
+
+service Service2023 {
+  rpc Call(Request) returns (Response) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+}

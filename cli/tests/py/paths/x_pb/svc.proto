@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package paths.pb;
+
+import "1st/types.proto";
+
+message Message {}
+
+// A directory whose name ends in _pb, which only protobuf-py's modules may.
+service Pb {
+  rpc Call(Message) returns (paths.first.Local);
+}

@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package app;
+
+import "google/protobuf/timestamp.proto";
+import "vendor/lib.proto";
+
+// Messages of files that aren't generated in the run are read and written by protobuf-es.
+message App {
+  vendor.lib.Lib lib = 1;
+  repeated vendor.lib.Lib libs = 2;
+  map<string, vendor.lib.Lib> by_name = 3;
+  google.protobuf.Timestamp at = 4;
+}
+
+service AppService {
+  rpc Get(vendor.lib.Lib) returns (App);
+}

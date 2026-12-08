@@ -1,0 +1,33 @@
+edition = "2023";
+
+package editions.v2023;
+
+import "legacy.proto";
+import "trevrpc/options.proto";
+
+option features.field_presence = IMPLICIT;
+
+message Plain {
+  string value = 1;
+}
+
+// A delimited (group-encoded) field whose message holds a redacted field.
+message Envelope {
+  Wrapped wrapped = 1 [features.message_encoding = DELIMITED];
+}
+
+message Wrapped {
+  string secret = 1 [debug_redact = true];
+}
+
+service Edition {
+  rpc Echo(Plain) returns (Envelope) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc Groups(stream editions.legacy.WithGroup) returns (stream editions.legacy.Optional) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_STREAM
+      priority: {incremental: true}
+    };
+  }
+}

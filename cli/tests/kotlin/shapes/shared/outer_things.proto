@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+// No java_package and no java_outer_classname: the protobuf package and the file's name.
+package shared;
+
+message Thing {
+  string id = 1;
+
+  message Inner {
+    double value = 1;
+  }
+}

@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+// Kotlin keywords as package parts, message, service and method names, which take backticks.
+package kw.in.fun;
+
+option java_multiple_files = true;
+
+message object {
+  message when {}
+}
+
+message val {}
+
+service typealias {
+  rpc Is(object) returns (val);
+  rpc in(object.when) returns (stream val);
+  rpc Return(stream val) returns (object);
+  rpc value(stream object.when) returns (stream object.when);
+  rpc field(val) returns (val);
+}

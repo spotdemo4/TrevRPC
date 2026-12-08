@@ -1,0 +1,16 @@
+edition = "2024";
+
+package legacy.v2024;
+
+import "legacy/edition2023.proto";
+
+option features.default_symbol_visibility = EXPORT_ALL;
+option features.enforce_naming_style = STYLE_LEGACY;
+
+message Wrapper {
+  legacy.v2023.Envelope envelope = 1;
+  local message Hidden {
+    int32 x = 1;
+  }
+  Hidden hidden = 2;
+}

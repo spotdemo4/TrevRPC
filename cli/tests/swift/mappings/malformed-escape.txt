@@ -1,0 +1,1 @@
+mapping { module_name: "\q" proto_file_path: "a.proto" }

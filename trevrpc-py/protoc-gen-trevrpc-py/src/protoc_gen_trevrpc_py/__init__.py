@@ -3,6 +3,9 @@
 For each `.proto` file with services it writes `<file>_trevrpc.py`, next to protoc-gen-py's
 `<file>_pb.py`. Each service gets a `Method` descriptor per method, carrying its
 `(trevrpc.method)` options, and a client class whose methods call them on a `trevrpc.Channel`.
+
+The `trevrpc` code generator carries a port of this plugin, `cli/generators/src/py/`, which the
+`trevrpc-cli-test` check compares with it: change both alike.
 """
 
 from __future__ import annotations

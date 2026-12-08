@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+message HelloRequest {
+  message Inner {
+    string name = 1;
+  }
+  Inner inner = 1;
+}
+
+message HelloReply {
+  string message = 1;
+}
+
+// A prefixed name that would be reserved alone.
+message Type {}
+
+message Outer {
+  message Middle {
+    message Inner {}
+  }
+  // Nested names that are reserved, or that end in the disambiguator.
+  message Type {}
+  message Extensions {}
+  message FooMessage {}
+  message TypeMessage {}
+  message __ {}
+}

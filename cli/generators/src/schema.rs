@@ -2,6 +2,15 @@
 //! `(trevrpc.method)` option of each method, and which message types hold a field marked
 //! `debug_redact`, which `prost-types` drops or doesn't know.
 
+// Each generator that reads the marks uses its own part of them.
+#![cfg_attr(
+    not(all(feature = "go", feature = "kotlin", feature = "py", feature = "swift")),
+    allow(
+        dead_code,
+        reason = "a build without some of the generators leaves their part unused"
+    )
+)]
+
 use std::collections::{HashMap, HashSet};
 
 use prost::Message;

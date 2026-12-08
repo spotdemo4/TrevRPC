@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package errors.a;
+
+import "trevrpc/options.proto";
+
+message Plain {}
+
+// An urgency error in the first file's code comes before a delivery error in the second file,
+// whose services are only checked after the first file is generated.
+service First {
+  rpc Fine(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc Urgent(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {urgency: 100}
+    };
+  }
+}

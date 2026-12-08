@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+import "bare.proto";
+import "blank/blank.proto";
+import "digits/digits.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+import "greeter/v1/types.proto";
+import "other/other.proto";
+import "prefixed/prefixed.proto";
+import "unicode/unicode.proto";
+
+// A detached comment, which the client leaves out.
+
+// Every shape of method, with message types from this package, nested ones,
+// those of other packages and prefixes, and the well-known types.
+//
+//   An indented line, and a blank one above it.
+//
+service Greeter {
+  // Says hello.
+  rpc SayHello(HelloRequest) returns (HelloReply);
+  rpc say_hello_again(HelloRequest.Inner) returns (google.protobuf.Empty); // A trailing comment.
+  rpc ServerStream(other.Thing) returns (stream Outer.Middle.Inner);
+  /* A block comment
+   * over two lines. */
+  rpc ClientStream(stream Outer.Type) returns (prefixed.pkg.Prefixed);
+  // A leading comment wins over a trailing one.
+  rpc Bidi(stream blank.pkg.Type) returns (stream _3d.x_y.Digit); // Trailing.
+  rpc _private(google.protobuf.Timestamp) returns (Type);
+  rpc get2_things(Outer.Extensions) returns (Outer.FooMessage);
+  rpc get_http_url_id(Outer.__) returns (Outer.TypeMessage);
+  rpc Unicode(unicode.pkg.U) returns (unicode.pkg.U.Nested);
+  // Separators split lines: line separator here next line hereand a form feedthere.
+  rpc Lines(HelloRequest) returns (HelloReply);
+}
+
+service empty_service {}
+
+// Method names that are Swift keywords or that a client already has.
+service Keywords {
+  rpc self(HelloRequest) returns (HelloReply);
+  rpc init(HelloRequest) returns (HelloReply);
+  rpc Init(HelloRequest) returns (HelloReply);
+  rpc channel(HelloRequest) returns (HelloReply);
+  rpc Channel(HelloRequest) returns (HelloReply);
+  rpc Type(HelloRequest) returns (HelloReply);
+  rpc Protocol(HelloRequest) returns (HelloReply);
+  rpc protocol(HelloRequest) returns (HelloReply);
+  rpc default(HelloRequest) returns (HelloReply);
+  rpc Self(HelloRequest) returns (HelloReply);
+  rpc IS(HelloRequest) returns (HelloReply);
+  rpc Any(HelloRequest) returns (HelloReply);
+  rpc __x__(HelloRequest) returns (HelloReply);
+  rpc a__b_(HelloRequest) returns (HelloReply);
+  rpc HTTPServer(HelloRequest) returns (HelloReply);
+  rpc url2id(HelloRequest) returns (HelloReply);
+  rpc Description(.Type) returns (.Int);
+}

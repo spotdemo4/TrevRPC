@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package errs;
+
+import "trevrpc/options.proto";
+
+message M {}
+
+// The plugin checks every delivery of a file before it checks the urgencies of its first
+// service.
+service First {
+  rpc Urgency(M) returns (M) {
+    option (trevrpc.method) = {
+      priority: {urgency: 9}
+    };
+  }
+}
+
+service Second {
+  rpc Delivery(M) returns (M) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
+  }
+}

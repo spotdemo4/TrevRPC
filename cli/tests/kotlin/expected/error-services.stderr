@@ -1,0 +1,2 @@
+trevrpc: trevrpc-kotlin: generated Kotlin declaration "class a.GreeterClient" conflicts between protobuf symbols "a.Greeter" and "b.Greeter"
+nothing was written

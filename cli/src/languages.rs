@@ -52,11 +52,7 @@ const ES: Plugin = external(
     Scope::Imports,
     "install it with `npm install --save-dev @bufbuild/protoc-gen-es`",
 );
-const TREVRPC_JS: Plugin = external(
-    "trevrpc-js",
-    Scope::Imports,
-    "install it with `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`",
-);
+const TREVRPC_JS: Plugin = builtin(plugin::TREVRPC_JS, Scope::Imports);
 // Kotlin: protobuf-java code refers to the descriptors of every import.
 const JAVA: Plugin = Plugin {
     name: "java",
@@ -64,34 +60,21 @@ const JAVA: Plugin = Plugin {
     scope: Scope::Imports,
     install: None,
 };
-const TREVRPC_KOTLIN: Plugin = external(
-    "trevrpc-kotlin",
-    Scope::Own,
-    "build it with `./gradlew :protoc-gen-trevrpc-kotlin:installDist` in trevrpc-kotlin, or use \
-     the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin JAR from Maven Central",
-);
+const TREVRPC_KOTLIN: Plugin = builtin(plugin::TREVRPC_KOTLIN, Scope::Own);
 // Python: protobuf-py modules import the modules of the messages they use.
 const PY: Plugin = external(
     "py",
     Scope::Used,
     "install it with `pip install protoc-gen-py` or `uv tool install protoc-gen-py`",
 );
-const TREVRPC_PY: Plugin = external(
-    "trevrpc-py",
-    Scope::Own,
-    "install it with `pip install protoc-gen-trevrpc-py` or `uv tool install protoc-gen-trevrpc-py`",
-);
+const TREVRPC_PY: Plugin = builtin(plugin::TREVRPC_PY, Scope::Own);
 // Swift: a module needs the messages its files use.
 const SWIFT: Plugin = external(
     "swift",
     Scope::Used,
     "install swift-protobuf's protoc-gen-swift, for example with `brew install swift-protobuf`",
 );
-const TREVRPC_SWIFT: Plugin = external(
-    "trevrpc-swift",
-    Scope::Own,
-    "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in trevrpc-swift",
-);
+const TREVRPC_SWIFT: Plugin = builtin(plugin::TREVRPC_SWIFT, Scope::Own);
 const ERLANG_INSTALL: &str = "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` \
      builds it into result/bin, or `rebar3 escriptize` in its directory of trevrpc-erlang";
 // Erlang and Elixir: the message modules carry the messages they use from imported files.
@@ -147,36 +130,37 @@ pub const LANGUAGES: [Language; 9] = [
         alias: None,
         opt_flag: "js-opt",
         help: "JavaScript and TypeScript: messages and service descriptors with protoc-gen-es",
-        opt_help: "JavaScript option, such as target=ts, which goes to every generator; \
-                   codecs also generates TrevRPC's message codecs with protoc-gen-trevrpc-js",
+        opt_help: "JavaScript option, such as target=ts, which goes to every generator but \
+                   json_types, valid_types and erasable_syntax, which go to protoc-gen-es; codecs \
+                   also generates TrevRPC's message codecs with trevrpc-js, built in",
         plan: plan_js,
     },
     Language {
         name: "kotlin",
         alias: None,
         opt_flag: "kotlin-opt",
-        help: "Kotlin: messages with protoc's Java generator and a client with \
-               protoc-gen-trevrpc-kotlin",
-        opt_help: "Kotlin option: runtime_package, file_suffix and paths go to \
-                   protoc-gen-trevrpc-kotlin, and the others, such as lite, to protoc's Java \
-                   generator",
+        help: "Kotlin: messages with protoc's Java generator and a client with trevrpc-kotlin, \
+               built in",
+        opt_help: "Kotlin option: runtime_package, file_suffix and paths go to trevrpc-kotlin, \
+                   and the others, such as lite, to protoc's Java generator",
         plan: |options| Ok(plan_kotlin(options)),
     },
     Language {
         name: "python",
         alias: Some("py"),
         opt_flag: "python-opt",
-        help: "Python: messages with protoc-gen-py and a client with protoc-gen-trevrpc-py",
-        opt_help: "Python option, which goes to protoc-gen-py",
+        help: "Python: messages with protoc-gen-py and a client with trevrpc-py, built in",
+        opt_help: "Python option: no_fmt_off, escape_module_with_hash and map_imports go to both \
+                   generators, and the others to protoc-gen-py",
         plan: |options| Ok(plan_python(options)),
     },
     Language {
         name: "swift",
         alias: None,
         opt_flag: "swift-opt",
-        help: "Swift: messages with protoc-gen-swift and a client with protoc-gen-trevrpc-swift",
-        opt_help: "Swift option: Visibility goes to both generators, and the others to \
-                   protoc-gen-swift",
+        help: "Swift: messages with protoc-gen-swift and a client with trevrpc-swift, built in",
+        opt_help: "Swift option: Visibility and ProtoPathModuleMappings go to both generators, and \
+                   the others to protoc-gen-swift",
         plan: |options| Ok(plan_swift(options)),
     },
     Language {
@@ -274,6 +258,7 @@ fn plan_rust(options: &[String]) -> Result<Plan, String> {
 
 fn plan_js(options: &[String]) -> Result<Plan, String> {
     let mut codecs = false;
+    let mut messages = Vec::new();
     let mut shared = Vec::new();
     for option in options {
         match option.as_str() {
@@ -285,11 +270,23 @@ fn plan_js(options: &[String]) -> Result<Plan, String> {
                      codecs=false"
                 ));
             }
-            // protoc-gen-trevrpc-js takes protoc-gen-es's options, which must match.
-            _ => shared.push(option.clone()),
+            // protoc-gen-es's own options, which trevrpc-js refuses.
+            _ if matches!(
+                key(option),
+                "json_types" | "valid_types" | "erasable_syntax"
+            ) =>
+            {
+                messages.push(option.clone());
+            }
+            // trevrpc-js takes protoplugin's options, which protoc-gen-es takes too, and which
+            // must match.
+            _ => {
+                messages.push(option.clone());
+                shared.push(option.clone());
+            }
         }
     }
-    let mut plan = vec![(ES, shared.clone())];
+    let mut plan = vec![(ES, messages)];
     if codecs {
         plan.push((TREVRPC_JS, shared));
     }
@@ -306,12 +303,29 @@ fn plan_kotlin(options: &[String]) -> Plan {
 }
 
 fn plan_python(options: &[String]) -> Plan {
-    // protoc-gen-trevrpc-py takes no options.
-    vec![(PY, options.to_vec()), (TREVRPC_PY, Vec::new())]
+    // trevrpc-py takes only the options of protobuf-py's plugin framework, which protoc-gen-py
+    // takes too: escape_module_with_hash and map_imports name the messages' modules, which must
+    // agree, and no_fmt_off the files' preamble.
+    let (messages, client) = split(
+        options,
+        |key| {
+            matches!(
+                key,
+                "escape_module_with_hash" | "map_imports" | "no_fmt_off"
+            )
+        },
+        |_| false,
+    );
+    vec![(PY, messages), (TREVRPC_PY, client)]
 }
 
 fn plan_swift(options: &[String]) -> Plan {
-    let (messages, client) = split(options, |key| key == "Visibility", |_| false);
+    // trevrpc-swift names message types, and imports their modules, as protoc-gen-swift does.
+    let (messages, client) = split(
+        options,
+        |key| matches!(key, "Visibility" | "ProtoPathModuleMappings"),
+        |_| false,
+    );
     vec![(SWIFT, messages), (TREVRPC_SWIFT, client)]
 }
 
@@ -450,6 +464,59 @@ mod tests {
                 ("trevrpc-js", strings(&["target=ts"]))
             ]
         );
+        // protoc-gen-es's own options go to it alone.
+        assert_eq!(
+            plan(
+                "js",
+                &[
+                    "codecs",
+                    "json_types=true",
+                    "valid_types=legacy_required",
+                    "target=ts"
+                ]
+            ),
+            [
+                (
+                    "es",
+                    strings(&[
+                        "json_types=true",
+                        "valid_types=legacy_required",
+                        "target=ts"
+                    ])
+                ),
+                ("trevrpc-js", strings(&["target=ts"]))
+            ]
+        );
+    }
+
+    /// The options of protobuf-py's plugin framework go to both generators, so that the client
+    /// imports the messages from the modules protoc-gen-py writes them to.
+    #[test]
+    fn python_framework_options_go_to_both_generators() {
+        assert_eq!(
+            plan(
+                "python",
+                &[
+                    "init_files=false",
+                    "map_imports=lib/**:vendor",
+                    "escape_module_with_hash"
+                ]
+            ),
+            [
+                (
+                    "py",
+                    strings(&[
+                        "init_files=false",
+                        "map_imports=lib/**:vendor",
+                        "escape_module_with_hash"
+                    ])
+                ),
+                (
+                    "trevrpc-py",
+                    strings(&["map_imports=lib/**:vendor", "escape_module_with_hash"])
+                )
+            ]
+        );
     }
 
     #[test]
@@ -459,6 +526,34 @@ mod tests {
             [
                 ("java", strings(&["lite"])),
                 ("trevrpc-kotlin", strings(&["paths=source_relative"]))
+            ]
+        );
+    }
+
+    #[test]
+    fn swift_module_mappings_and_visibility_go_to_both_generators() {
+        assert_eq!(
+            plan(
+                "swift",
+                &[
+                    "Visibility=Public",
+                    "ProtoPathModuleMappings=mappings.txt",
+                    "FileNaming=DropPath"
+                ]
+            ),
+            [
+                (
+                    "swift",
+                    strings(&[
+                        "Visibility=Public",
+                        "ProtoPathModuleMappings=mappings.txt",
+                        "FileNaming=DropPath"
+                    ])
+                ),
+                (
+                    "trevrpc-swift",
+                    strings(&["Visibility=Public", "ProtoPathModuleMappings=mappings.txt"])
+                )
             ]
         );
     }

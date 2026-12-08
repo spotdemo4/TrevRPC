@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package other.v1;
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_OK = 1;
+}
+
+message Foo {
+  string id = 1;
+  Status status = 2;
+}

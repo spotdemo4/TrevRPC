@@ -1,0 +1,22 @@
+edition = "2023";
+
+// Editions files are left to protobuf-es too; the preamble shows the features the file sets.
+package legacy.v2023;
+
+option features.enum_type = CLOSED;
+option features.field_presence = IMPLICIT;
+option features.utf8_validation = NONE;
+
+message Envelope {
+  Payload payload = 1 [features.message_encoding = DELIMITED];
+  string note = 2 [features.field_presence = EXPLICIT];
+  repeated int32 values = 3 [features.repeated_field_encoding = EXPANDED];
+}
+
+message Payload {
+  string data = 1;
+}
+
+service Mail {
+  rpc Send(Envelope) returns (Payload);
+}

@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+import "explicit/explicit.proto";
+import "google/protobuf/empty.proto";
+import "greeter/v1/types.proto";
+import "shared/outer_things.proto";
+import "shared/widget.proto";
+
+option java_multiple_files = true;
+option java_package = "com.example.greeter.v1";
+
+// Every shape of method, message types from this package, nested ones, those of other packages and
+// files, with and without java_multiple_files, and the well-known types.
+service Greeter {
+  rpc SayHello(HelloRequest) returns (HelloReply);
+  rpc say_hello_again(HelloRequest.Inner) returns (google.protobuf.Empty);
+  rpc ServerStream(shared.Thing) returns (stream shared.Thing.Inner);
+  rpc ClientStream(stream shared.Widget) returns (explicit.Explicit);
+  rpc Bidi(stream Outer.Middle.Inner) returns (stream HelloReply);
+  rpc _private(HelloRequest) returns (HelloReply);
+  rpc get2_things(explicit.Explicit.Nested) returns (shared.Widget);
+  rpc HTTPGet(HelloRequest) returns (HelloReply);
+}
+
+service empty_service {}
+
+service Second {
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+}

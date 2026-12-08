@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+// The outer class takes OuterClass after it, as the message takes the file's name.
+package shared;
+
+message Widget {
+  repeated float sizes = 1;
+}

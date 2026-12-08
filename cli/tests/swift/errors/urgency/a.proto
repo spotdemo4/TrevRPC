@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package errs;
+
+import "trevrpc/options.proto";
+
+message M {}
+
+service S {
+  rpc Bad(M) returns (M) {
+    option (trevrpc.method) = {
+      priority: {urgency: 8}
+    };
+  }
+  rpc Worse(M) returns (M) {
+    option (trevrpc.method) = {
+      priority: {urgency: 4294967295}
+    };
+  }
+}

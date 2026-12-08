@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package shapes.v1;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+import "other/v1/other.proto";
+import "shapes/v1/scalars.proto";
+
+// Nested messages, which the codecs of their file read and write, recursion included.
+message Tree {
+  message Node {
+    message Leaf {
+      string label = 1;
+    }
+    repeated Node children = 1;
+    Leaf leaf = 2;
+    Tree tree = 3;
+  }
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_BINARY = 1;
+  }
+  Node root = 1;
+  Kind kind = 2;
+  map<string, Node> index = 3;
+  repeated Node.Leaf leaves = 4;
+}
+
+// Messages of another file generated in the same run, whose codecs read and write them.
+message Imported {
+  other.v1.Foo foo = 1;
+  repeated other.v1.Foo foos = 2;
+  map<int32, other.v1.Foo> by_id = 3;
+  other.v1.Status status = 4;
+  Scalars scalars = 5;
+  oneof choice {
+    other.v1.Foo picked = 6;
+  }
+}
+
+// The well-known types, which protobuf-es reads and writes.
+message WellKnown {
+  google.protobuf.Timestamp at = 1;
+  repeated google.protobuf.Duration durations = 2;
+  map<string, google.protobuf.Any> details = 3;
+  google.protobuf.Value value = 4;
+  google.protobuf.ListValue list = 5;
+  oneof wrapped {
+    google.protobuf.StringValue in_oneof = 6;
+  }
+  repeated google.protobuf.Int32Value wrapper_list = 7;
+  map<string, google.protobuf.BoolValue> wrapper_map = 8;
+}
+
+// A wrapper field, which protobuf-es unboxes, leaves the message to it.
+message Wrapped {
+  google.protobuf.StringValue name = 1;
+  int32 count = 2;
+}
+
+// So does a Struct field, which protobuf-es represents as a JSON object.
+message Structured {
+  google.protobuf.Struct attributes = 1;
+}
+
+message StructList {
+  repeated google.protobuf.Struct items = 1;
+}
+
+message StructMap {
+  map<string, google.protobuf.Struct> items = 1;
+}
+
+message StructOneof {
+  oneof value {
+    google.protobuf.Struct item = 1;
+  }
+}
+
+// A message that refers to messages left to protobuf-es.
+message HoldsFallbacks {
+  Wrapped wrapped = 1;
+  Structured structured = 2;
+}

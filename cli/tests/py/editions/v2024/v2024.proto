@@ -1,0 +1,15 @@
+edition = "2024";
+
+package editions.v2024;
+
+import "v2023/v2023.proto";
+
+option features.enforce_naming_style = STYLE_LEGACY;
+
+local message Request {
+  editions.v2023.Request inner = 1;
+}
+
+service Service2024 {
+  rpc Stream(stream Request) returns (stream editions.v2023.Response);
+}

@@ -13,7 +13,7 @@ use prost_types::compiler::code_generator_response;
 
 use libprotoc::descriptor::EDITION_PROTO2;
 use libprotoc::{EncodedFileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
-use trevrpc_generators::{EDITION_2024, Response, go};
+use trevrpc_generators::{EDITION_2024, Response, go, js, kotlin, py, swift};
 
 use crate::compile::Schema;
 use crate::gotool;
@@ -63,6 +63,47 @@ pub const TREVRPC_GO: Builtin = Builtin {
         maximum_edition: go::MAXIMUM_EDITION,
     },
 };
+/// The message codecs of JavaScript code, ported from `protoc-gen-trevrpc-js`, with the editions
+/// protobuf-es supports.
+pub const TREVRPC_JS: Builtin = Builtin {
+    name: "trevrpc-js",
+    generate: js::generate,
+    support: Support {
+        features: js::FEATURES,
+        minimum_edition: js::MINIMUM_EDITION,
+        maximum_edition: js::MAXIMUM_EDITION,
+    },
+};
+/// The clients of Kotlin code, from `protoc-gen-trevrpc-kotlin`, which supports no edition.
+pub const TREVRPC_KOTLIN: Builtin = Builtin {
+    name: "trevrpc-kotlin",
+    generate: kotlin::generate,
+    support: Support {
+        features: kotlin::FEATURES,
+        ..NO_EDITIONS
+    },
+};
+/// The clients of Python code, from `protoc-gen-trevrpc-py`, with the editions it and
+/// protoc-gen-py declare.
+pub const TREVRPC_PY: Builtin = Builtin {
+    name: "trevrpc-py",
+    generate: py::generate,
+    support: Support {
+        features: py::FEATURES,
+        minimum_edition: py::MINIMUM_EDITION,
+        maximum_edition: py::MAXIMUM_EDITION,
+    },
+};
+/// The clients of Swift code, from `protoc-gen-trevrpc-swift`, with the editions it declares.
+pub const TREVRPC_SWIFT: Builtin = Builtin {
+    name: "trevrpc-swift",
+    generate: generate_trevrpc_swift,
+    support: Support {
+        features: swift::FEATURES,
+        minimum_edition: swift::MINIMUM_EDITION,
+        maximum_edition: swift::MAXIMUM_EDITION,
+    },
+};
 /// The `prost` messages of Rust code, from `prost-build`, which reads every file as proto2 or
 /// proto3.
 pub const PROST: Builtin = Builtin {
@@ -78,7 +119,16 @@ pub const BUFFA: Builtin = Builtin {
     support: EDITIONS_TO_2024,
 };
 
-const BUILTINS: [Builtin; 4] = [TREVRPC_GO, TREVRPC_RUST, PROST, BUFFA];
+const BUILTINS: [Builtin; 8] = [
+    TREVRPC_GO,
+    TREVRPC_JS,
+    TREVRPC_KOTLIN,
+    TREVRPC_PY,
+    TREVRPC_RUST,
+    TREVRPC_SWIFT,
+    PROST,
+    BUFFA,
+];
 
 /// The built-in generator named `name`.
 pub fn builtin(name: &str) -> Option<&'static Builtin> {
@@ -494,6 +544,12 @@ fn generate_trevrpc_rust(request: &[u8]) -> Result<Vec<u8>, String> {
     protoc_gen_trevrpc_rust::run_plugin(request, &mut response)
         .map_err(|error| error.to_string())?;
     Ok(response)
+}
+
+/// Generates the Swift clients of the requested files. A `ProtoPathModuleMappings` file is read
+/// relative to the current directory, which the plugin's process would run in.
+fn generate_trevrpc_swift(request: &[u8]) -> Result<Vec<u8>, String> {
+    swift::generate(request, &|path| fs::read(path).ok())
 }
 
 /// Generates the `prost` messages of the requested files, a file per package, named as

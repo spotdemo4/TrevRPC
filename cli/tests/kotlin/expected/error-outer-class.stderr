@@ -1,0 +1,2 @@
+trevrpc: trevrpc-kotlin: protobuf file "widget.proto" requires an explicit java_outer_classname because protoc-derived outer class "WidgetOuterClass" conflicts with a top-level declaration
+nothing was written

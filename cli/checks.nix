@@ -9,17 +9,54 @@
 let
   packages = self.packages.${stdenv.hostPlatform.system};
   package = packages.trevrpc-cli;
+
+  # The plugins the built-in generators were ported from: the test that compares each with its
+  # generator, the variable that names the plugin to it, and the plugin.
+  plugins = [
+    # protoc-gen-trevrpc-go, which now runs the Go service generator as WebAssembly.
+    {
+      test = "go_generator";
+      variable = "TREVRPC_GO_PLUGIN";
+      executable = lib.getExe packages.trevrpc-go;
+    }
+    # protoc-gen-trevrpc-kotlin, the Kotlin plugin the Kotlin client generator was ported from.
+    {
+      test = "kotlin_generator";
+      variable = "TREVRPC_KOTLIN_PLUGIN";
+      executable = lib.getExe packages.trevrpc-kotlin;
+    }
+    # protoc-gen-trevrpc-py, the Python plugin the Python client generator was ported from.
+    {
+      test = "py_generator";
+      variable = "TREVRPC_PY_PLUGIN";
+      executable = lib.getExe packages.trevrpc-py.protocGen;
+    }
+    # protoc-gen-trevrpc-js, the Node plugin the JavaScript codec generator was ported from.
+    {
+      test = "js_generator";
+      variable = "TREVRPC_JS_PLUGIN";
+      executable = lib.getExe packages.trevrpc-js.protocGen;
+    }
+  ]
+  # protoc-gen-trevrpc-swift, which the Swift client generator was ported from; the package builds
+  # on Linux only, and the flake leaves it out elsewhere.
+  ++ lib.optional (packages ? trevrpc-swift) {
+    test = "swift_generator";
+    variable = "TREVRPC_SWIFT_PLUGIN";
+    executable = "${packages.trevrpc-swift}/bin/protoc-gen-trevrpc-swift";
+  };
 in
 {
-  # The tests, then protoc-gen-trevrpc-go, which runs the Go service generator as WebAssembly,
-  # against the built-in generator, on the protos of tests/go (tests/go_generator.rs).
+  # The tests, then each plugin a built-in generator was ported from against that generator, on the
+  # protos of the generator's corpus (tests/<test>.rs and tests/support/generators.rs).
   test = {
     src = package;
-    script = ''
-      ${package.testCommands}
-      TREVRPC_GO_PLUGIN=${lib.getExe packages.trevrpc-go} \
-        cargo test --offline -p trevrpc-cli --test go_generator -- --ignored
-    '';
+    script =
+      package.testCommands
+      + lib.concatMapStrings (plugin: ''
+        ${plugin.variable}=${plugin.executable} \
+          cargo test --offline -p trevrpc-cli --test ${plugin.test} -- --ignored
+      '') plugins;
   };
 
   # That the WebAssembly module protoc-gen-trevrpc-go embeds is the one the Go service generator

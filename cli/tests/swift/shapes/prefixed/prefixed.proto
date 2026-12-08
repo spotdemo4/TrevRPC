@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package prefixed.pkg;
+
+option swift_prefix = "PX";
+
+message Prefixed {}
+
+service Service {
+  rpc Get(Prefixed) returns (Prefixed);
+}

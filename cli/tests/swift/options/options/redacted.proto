@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package redacted;
+
+message Imported {
+  repeated string tokens = 1 [debug_redact = true];
+}

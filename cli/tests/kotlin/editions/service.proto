@@ -1,0 +1,14 @@
+edition = "2023";
+
+// An editions file, which the plugin's responses don't support.
+package editions;
+
+option java_multiple_files = true;
+
+message Plain {
+  string a = 1;
+}
+
+service Editions {
+  rpc Get(Plain) returns (Plain);
+}

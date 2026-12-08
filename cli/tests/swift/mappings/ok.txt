@@ -1,0 +1,19 @@
+# The text format as swift-protobuf reads it: comments, both kinds of brackets, lists, separators,
+# field numbers, joined strings and escapes.
+mapping {
+  module_name: "App"
+  proto_file_path: "app/service.proto"
+  proto_file_path: ["local/local.proto"]
+}
+mapping: <
+  module_name: 'D\x65p';
+  proto_file_path: "dep/" 'dep.proto'
+>,
+mapping [
+  { 1: "Pub" 2: ["dep/pub.proto", "dep/pub.proto"] },
+  < module_name: "Pub2" proto_file_path: "dep/pub2\056proto" >
+]
+1 {
+  module_name: "Lone"
+  proto_file_path: "lone/lone.proto"
+} # A comment that runs to the end
