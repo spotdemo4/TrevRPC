@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package b;
+
+option java_outer_classname = "Shared";
+option java_package = "com.example";
+
+message M {}

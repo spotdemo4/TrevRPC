@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+import "shared/a/shared.proto";
+import "shared/b/shared.proto";
+
+// A detached comment, which no docstring carries.
+
+// Greets people.
+//
+// Its comments become the client's docstring: a "quoted" word, a """triple""" quote and a
+// back\slash are escaped.
+//    An indented line keeps all but one space.
+service Greeter {
+  // Says hello.
+  rpc SayHello(HelloRequest) returns (HelloResponse); // And replies.
+
+  /* A block comment
+   * over lines. */
+  rpc ListGreetings(HelloRequest) returns (stream Outer.Inner);
+
+  rpc RecordGreetings(stream Outer.Inner.Deeper) returns (google.protobuf.Empty);
+
+  rpc Chat(stream shared.a.Shared) returns (stream shared.b.Shared); // Only a trailing comment.
+
+  // Message names that the runtime's and typing's names, and each other, already take.
+  rpc Clash(Method) returns (Channel);
+  rpc MoreClash(Final) returns (TYPE_CHECKING);
+  rpc Underscored(shared.a.Shared_) returns (google.protobuf.Timestamp);
+  rpc HTTPGetV2(int) returns (ext_Thing);
+  rpc Hidden(_Hidden) returns (pb_Thing);
+}
+
+message HelloRequest {
+  string name = 1;
+}
+
+message HelloResponse {
+  string message = 1;
+}
+
+message Outer {
+  message Inner {
+    message Deeper {}
+  }
+}
+
+message Method {}
+
+message Channel {}
+
+message Final {}
+
+message TYPE_CHECKING {}
+
+message int {}
+
+message ext_Thing {}
+
+message _Hidden {}
+
+message pb_Thing {}

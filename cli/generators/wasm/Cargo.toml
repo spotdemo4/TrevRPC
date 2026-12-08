@@ -15,4 +15,5 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
-trevrpc-generators = { path = ".." }
+# The Go generator alone.
+trevrpc-generators = { path = "..", default-features = false, features = ["go"] }

@@ -1,0 +1,137 @@
+syntax = "proto3";
+
+package opts;
+
+import "options/redacted.proto";
+import "trevrpc/options.proto";
+
+message Plain {
+  string a = 1;
+}
+
+message Secret {
+  string token = 1 [debug_redact = true];
+}
+
+message HoldsSecret {
+  Secret secret = 1;
+}
+
+message Recursive {
+  Recursive next = 1;
+  HoldsSecret held = 2;
+}
+
+message RecursiveClean {
+  RecursiveClean next = 1;
+  string a = 2;
+}
+
+message MapHolder {
+  map<string, Secret> secrets = 1;
+}
+
+message ListHolder {
+  repeated Recursive items = 1;
+}
+
+message Nests {
+  message Inner {
+    string token = 1 [debug_redact = true];
+  }
+  Inner inner = 1;
+}
+
+// A message that holds a redacted field of a message of another file.
+message HoldsImported {
+  redacted.Imported imported = 1;
+}
+
+// A field marked debug_redact = false.
+message NotRedacted {
+  string token = 1 [debug_redact = false];
+}
+
+// Every method option, and message types that hold a redacted field.
+service Opts {
+  rpc Droppable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  rpc OnlyResponses(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc OnlyRequests(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+  rpc Reliable(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_UNSPECIFIED
+      response_delivery: DELIVERY_UNSPECIFIED
+    };
+  }
+  rpc StreamCompressed(stream Plain) returns (stream HoldsSecret) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  // Stream compression on a unary method, which the Swift plugin passes on.
+  rpc StreamUnary(Plain) returns (Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc Message(MapHolder) returns (RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc Unspecified(Plain) returns (Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_UNSPECIFIED};
+  }
+  // Values the plugin doesn't know, which it leaves out.
+  rpc Unknown(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      compression: 9
+      request_delivery: 7
+      response_delivery: 8
+    };
+  }
+  rpc Urgent(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {urgency: 0}
+    };
+  }
+  rpc Background(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      priority: {
+        urgency: 7
+        incremental: true
+      }
+    };
+  }
+  // A priority without an urgency, which is 3.
+  rpc Incremental(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {incremental: true}
+    };
+  }
+  rpc EmptyPriority(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {}
+    };
+  }
+  rpc EmptyOptions(Plain) returns (Plain) {
+    option (trevrpc.method) = {};
+  }
+  rpc Everything(stream Recursive) returns (stream Nests) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_DROPPABLE
+      compression: COMPRESSION_STREAM
+      priority: {
+        urgency: 5
+        incremental: false
+      }
+    };
+  }
+  rpc Lists(ListHolder) returns (Nests.Inner);
+  rpc Imported(HoldsImported) returns (NotRedacted);
+  rpc Clean(RecursiveClean) returns (redacted.Imported);
+}

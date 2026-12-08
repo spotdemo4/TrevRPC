@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package explicit;
+
+option java_outer_classname = "ExplicitProtos";
+option java_package = "org.example.explicit";
+
+message Explicit {
+  message Nested {}
+}

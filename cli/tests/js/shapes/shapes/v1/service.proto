@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package shapes.v1;
+
+import "google/protobuf/empty.proto";
+import "other/v1/other.proto";
+import "shapes/v1/messages.proto";
+import "shapes/v1/scalars.proto";
+
+// A file of services only: their codecs are those of other files, and the well-known types, which
+// have none, are left out.
+service Greeter {
+  rpc Greet(Scalars) returns (Tree);
+  rpc Again(Scalars) returns (stream Tree);
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc Import(stream other.v1.Foo) returns (stream Imported);
+}
+
+service Nothing {}

@@ -53,6 +53,10 @@ mkRustPackage (final: {
       # The Rust services generator, and the workspace manifest whose lints it inherits.
       ../trevrpc-rust/Cargo.toml
       ../trevrpc-rust/crates/protoc-gen-trevrpc-rust
+      # The Python plugin's manifest, whose version the Python client generator's files name.
+      ../trevrpc-py/protoc-gen-trevrpc-py/pyproject.toml
+      # The JavaScript codec generator's version, which its generated files carry.
+      ../trevrpc-js/protoc-gen-trevrpc-js/package.json
       (lib.fileset.difference ./. (lib.fileset.fileFilter (file: file.hasExt "nix") ./.))
     ];
   };

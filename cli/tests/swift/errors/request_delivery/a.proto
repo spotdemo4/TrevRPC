@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package errs;
+
+import "trevrpc/options.proto";
+
+message M {}
+
+service S {
+  rpc Fine(stream M) returns (M) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc Bad(M) returns (stream M) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+}

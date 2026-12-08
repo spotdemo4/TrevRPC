@@ -1,0 +1,3 @@
+trevrpc: trevrpc-py: ValueError: errors.Bad.Unary: request_delivery requires a client-streaming or bidirectional method
+
+nothing was written

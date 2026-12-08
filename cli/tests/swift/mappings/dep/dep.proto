@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package dep;
+
+import public "dep/pub.proto";
+
+message Dep {
+  message Inner {}
+}
+
+service DepService {
+  rpc Get(Dep) returns (pub.Pub);
+}

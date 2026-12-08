@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+import "greeter/v1/greeter.proto";
+import "shared/b/shared.proto";
+
+message Request {}
+
+service Root {
+  // Without a package, the method path is the service's bare name.
+  rpc Call(Request) returns (greeter.v1.HelloResponse);
+  rpc Shared(shared.b.Shared) returns (Request);
+}

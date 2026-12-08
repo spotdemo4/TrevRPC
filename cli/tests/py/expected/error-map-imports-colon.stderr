@@ -1,0 +1,3 @@
+trevrpc: trevrpc-py: ValueError: option 'map_imports' value 'shared' must contain ':' to separate key and value
+
+nothing was written

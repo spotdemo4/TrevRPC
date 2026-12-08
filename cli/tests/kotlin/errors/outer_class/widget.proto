@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+// The outer class can't be named from the file: Widget and WidgetOuterClass are both taken.
+package a;
+
+option java_multiple_files = true;
+
+message Widget {}
+
+message WidgetOuterClass {}
+
+service A {
+  rpc Get(Widget) returns (Widget);
+}

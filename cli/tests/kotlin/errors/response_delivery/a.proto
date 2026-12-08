@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package a;
+
+import "trevrpc/options.proto";
+
+service A {
+  rpc ClientStream(stream M) returns (M) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_UNRELIABLE};
+  }
+}
+
+message M {}

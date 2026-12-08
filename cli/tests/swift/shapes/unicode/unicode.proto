@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package unicode.pkg;
+
+option swift_prefix = "Ünï_";
+
+message U {
+  message Nested {}
+}

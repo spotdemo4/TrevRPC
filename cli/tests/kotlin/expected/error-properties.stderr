@@ -1,0 +1,2 @@
+trevrpc: trevrpc-kotlin: generated Kotlin declaration "val a.FOO_BAR_BAZ_PATH" conflicts between protobuf symbols "a.Foo.BarBaz" and "a.FooBar.Baz"
+nothing was written

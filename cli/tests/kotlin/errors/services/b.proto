@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package b;
+
+option java_multiple_files = true;
+option java_package = "a";
+
+message B {}
+
+service Greeter {
+  rpc Put(B) returns (B);
+}

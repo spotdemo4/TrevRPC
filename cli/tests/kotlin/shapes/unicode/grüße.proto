@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+// A file name outside ASCII, which names the output file and, by its UTF-8 digest, the file facade.
+package unicode;
+
+option java_multiple_files = true;
+
+message Gruss {}
+
+service Greetings {
+  rpc Send(Gruss) returns (Gruss);
+}

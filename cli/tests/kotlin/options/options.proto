@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package opts;
+
+import "trevrpc/options.proto";
+
+option java_multiple_files = true;
+option java_package = "com.example.opts";
+
+message Plain {
+  string a = 1;
+}
+
+message Secret {
+  string token = 1 [debug_redact = true];
+}
+
+message HoldsSecret {
+  Secret secret = 1;
+}
+
+// Reaches the redacted field two messages down, through a cycle.
+message Recursive {
+  Recursive next = 1;
+  Deeper deeper = 2;
+
+  message Deeper {
+    HoldsSecret held = 1;
+  }
+}
+
+message RecursiveClean {
+  RecursiveClean next = 1;
+  string a = 2;
+}
+
+message MapHolder {
+  map<string, Secret> secrets = 1;
+}
+
+// Every (trevrpc.method) option, and message types that hold a redacted field, which no compression
+// may touch.
+service Opts {
+  rpc Droppable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+  rpc BothDroppable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_DROPPABLE
+    };
+  }
+  rpc OnlyRequests(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+  rpc OnlyResponses(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+  }
+  rpc ReliableExplicitly(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNSPECIFIED};
+  }
+  rpc StreamCompressed(stream Plain) returns (stream HoldsSecret) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamBoth(stream Plain) returns (stream RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamClient(stream Recursive) returns (RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamServer(RecursiveClean) returns (stream RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc StreamRedacted(stream Recursive.Deeper) returns (stream MapHolder) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  // Stream compression leaves out the droppable requests, but not their plain compression.
+  rpc StreamDroppable(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_STREAM
+      request_delivery: DELIVERY_DROPPABLE
+    };
+  }
+  rpc Message(MapHolder) returns (RecursiveClean) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc MessageBoth(Plain) returns (Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc MessageRedacted(Secret) returns (Secret) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc Unspecified(Plain) returns (Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_UNSPECIFIED};
+  }
+  rpc Urgent(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {
+        urgency: 0
+        incremental: true
+      }
+    };
+  }
+  rpc DefaultUrgency(Plain) returns (Plain) {
+    option (trevrpc.method) = {
+      priority: {}
+    };
+  }
+  rpc Incremental(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      priority: {incremental: true}
+    };
+  }
+  // Options set one field at a time, which protoc encodes as separate occurrences that merge.
+  rpc Merged(Plain) returns (stream Plain) {
+    option (trevrpc.method).priority.urgency = 5;
+    option (trevrpc.method).priority.incremental = true;
+    option (trevrpc.method).compression = COMPRESSION_MESSAGE;
+    option (trevrpc.method).response_delivery = DELIVERY_UNRELIABLE;
+  }
+  rpc Everything(stream Plain) returns (stream Secret) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_UNRELIABLE
+      compression: COMPRESSION_STREAM
+      priority: {urgency: 7}
+    };
+  }
+  rpc Nothing(Plain) returns (Plain) {
+    option deprecated = true;
+  }
+}
+
+// A second service, whose client follows the first's in the same file.
+service More {
+  rpc Again(HoldsSecret) returns (Recursive) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_MESSAGE
+      priority: {urgency: 2}
+    };
+  }
+}

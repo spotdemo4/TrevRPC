@@ -1,3 +1,6 @@
+// The trevrpc code generator carries a port of this plugin, in cli/generators/src/kotlin/, which the
+// trevrpc-cli-test check compares with it on the protos of cli/tests/kotlin: a change here needs the
+// same change there.
 package zip.trev.trevrpc.generator
 
 import com.google.protobuf.ByteString

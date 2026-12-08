@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package a;
+
+import "trevrpc/options.proto";
+
+service A {
+  rpc Unary(M) returns (M) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_STREAM
+      priority: {urgency: 9}
+      response_delivery: DELIVERY_DROPPABLE
+    };
+  }
+}
+
+message M {}

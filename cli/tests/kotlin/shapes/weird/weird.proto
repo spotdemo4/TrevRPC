@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+// A Java package of empty parts, parts that aren't identifiers, and letters outside the Basic
+// Multilingual Plane, and an empty outer class.
+package weird;
+
+option java_outer_classname = "";
+option java_package = "com..exämple.1x.$money.𝐀";
+
+message Odd {}
+
+service Weird {
+  rpc Echo(Odd) returns (Odd);
+}

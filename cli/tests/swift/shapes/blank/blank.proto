@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package blank.pkg;
+
+// A blank prefix still wins over the package.
+option swift_prefix = "";
+
+message Type {}
+message String {}
+
+service Blank {
+  rpc Get(Type) returns (String);
+}

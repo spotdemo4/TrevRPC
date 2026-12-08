@@ -1,0 +1,2 @@
+trevrpc: trevrpc-swift: failToOpen(path: "bad-utf8.txt")
+nothing was written

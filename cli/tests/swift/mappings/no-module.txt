@@ -1,0 +1,2 @@
+mapping { module_name: "A" proto_file_path: "a.proto" }
+mapping { proto_file_path: "b.proto" }

@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package shapes.v1;
+
+import "other/v1/other.proto";
+
+// Field and oneof names that take a dollar sign, as built-in object properties.
+message Properties {
+  string constructor = 1;
+  string to_string = 2;
+  string value_of = 3;
+  string to_j_s_o_n = 4;
+  string snake_case_name = 5;
+  string name_2_x = 6;
+  oneof constructor_ {
+    string first = 7;
+  }
+}
+
+// Oneof members aren't escaped.
+message OneofProperties {
+  oneof value_of_ {
+    string constructor = 1;
+    int32 value_of = 2;
+  }
+}
+
+// Names that identifiers can't take.
+message Object {
+  Object self = 1;
+}
+
+message Partial {
+  string x = 1;
+}
+
+message string {
+  int32 x = 1;
+}
+
+// A codec that takes the name of a runtime export, which is imported as defineCodec$1.
+message define {
+  int32 x = 1;
+}
+
+// A codec that takes the name of the runtime's type, MessageCodec.
+message Message {
+  int32 x = 1;
+}
+
+// A message whose name is another one's schema, which takes FooSchema$ instead.
+message Foo {
+  other.v1.Foo theirs = 1;
+  map<string, other.v1.Foo> by_name = 2;
+}
+
+message FooSchema {
+  Foo foo = 1;
+}
+
+// Outer.Inner and Outer_Inner take one name, so the second takes another.
+message Outer {
+  message Inner {
+    int32 x = 1;
+  }
+  Inner inner = 1;
+}
+
+message Outer_Inner {
+  Outer.Inner inner = 1;
+}
+
+// A service named as another message's schema, which takes PartialSchema$, and one that
+// identifiers can't take.
+service PartialSchema {
+  rpc Get(Foo) returns (other.v1.Foo);
+  rpc Again(Foo) returns (Partial);
+}
+
+service Uint8Array {
+  rpc Get(Object) returns (Object);
+}

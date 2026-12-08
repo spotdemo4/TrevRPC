@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+// No package at all: the file's Kotlin code has none either.
+message Bare {}
+
+service Lonely {
+  rpc Echo(Bare) returns (Bare);
+}

@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package app;
+
+import "dep/dep.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/empty.proto";
+import "local/local.proto";
+import "plain/plain.proto";
+
+message Req {
+  message Nested {}
+}
+
+// Message types from this module, other modules, files no mapping names, and the well-known
+// types, which are in SwiftProtobuf.
+service App {
+  rpc Own(Req) returns (Req.Nested);
+  rpc Dep(dep.Dep) returns (dep.Dep.Inner);
+  // Exposed by dep/dep.proto's import public, and by dep/pub.proto's in turn.
+  rpc Public(pub.Pub) returns (pub2.Pub2);
+  rpc Local(local.Local) returns (plain.Plain);
+  rpc Wkt(google.protobuf.Empty) returns (google.protobuf.Any);
+}

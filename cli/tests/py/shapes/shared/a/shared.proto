@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package shared.a;
+
+message Shared {}
+
+message Shared_ {}

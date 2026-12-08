@@ -1,0 +1,15 @@
+// A detached comment before the syntax.
+
+// The syntax's comment,
+// over two lines.
+syntax = "proto3";
+
+// No package, so type names have none either.
+
+message Bare {
+  message Nested {
+    int32 x = 1;
+  }
+  Nested nested = 1;
+  map<string, Nested> by_name = 2;
+}

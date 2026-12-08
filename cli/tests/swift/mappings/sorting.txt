@@ -1,0 +1,6 @@
+mapping { module_name: "App" proto_file_path: "app/service.proto" }
+mapping { module_name: "aLower" proto_file_path: "dep/dep.proto" }
+mapping { module_name: "_Under" proto_file_path: "dep/pub.proto" }
+mapping { module_name: "Zé" proto_file_path: "dep/pub2.proto" }
+mapping { module_name: "App" proto_file_path: ["local/local.proto", "app/service.proto"] }
+mapping { module_name: "Plain" proto_file_path: "plain/plain.proto" }

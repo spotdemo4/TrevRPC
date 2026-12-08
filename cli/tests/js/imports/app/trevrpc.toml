@@ -1,0 +1,2 @@
+# The vendored protos are imported, but not generated.
+includes = ["../vendor"]

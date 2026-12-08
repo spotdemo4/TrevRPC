@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package paths.collide.dash;
+
+message Message {}
+
+// a-b.proto and a_b.proto both escape to the module a_b_trevrpc, unless escape_module_with_hash
+// tells them apart: the plugin keeps the first file's place and the last file's content.
+service Dash {
+  rpc Call(Message) returns (Message);
+}

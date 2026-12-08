@@ -1,0 +1,2 @@
+trevrpc: trevrpc-kotlin: generated Kotlin declaration "class com.example.Shared" conflicts between protobuf symbols "a.Shared" and "protobuf descriptor for file b.proto"
+nothing was written

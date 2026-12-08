@@ -1,0 +1,2 @@
+trevrpc: trevrpc-swift: duplicateProtoPathMapping(path: "google/protobuf/empty.proto", firstModule: "SwiftProtobuf", secondModule: "Mine")
+nothing was written

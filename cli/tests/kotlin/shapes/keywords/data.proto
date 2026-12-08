@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package kw.data;
+
+option java_outer_classname = "data";
+
+message Payload {}
+
+service Data {
+  rpc Get(Payload) returns (Payload);
+}

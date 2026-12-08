@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package pub;
+
+import public "dep/pub2.proto";
+
+message Pub {}

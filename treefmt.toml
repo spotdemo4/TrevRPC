@@ -20,6 +20,9 @@ includes = ["*.nix"]
 command = "ktlint"
 options = ["--format"]
 includes = ["*.kt", "*.kts"]
+# Kept as protoc-gen-trevrpc-kotlin generates them, which the Kotlin client generator's tests compare
+# against.
+excludes = ["cli/tests/kotlin/expected/**"]
 
 [formatter.buf]
 command = "buf"
@@ -60,8 +63,12 @@ excludes = [
 command = "ruff"
 options = ["format"]
 includes = ["*.py"]
+# Kept as the Python client generator generates them, which its tests compare against.
+excludes = ["cli/tests/py/expected/**"]
 
 [formatter.oxfmt]
 command = "oxfmt"
 options = ["--write", "--no-error-on-unmatched-pattern"]
 includes = ["*.js", "*.ts", "*.html", "*.json", "*.jsonc", "*.yaml", "*.toml", "*.md"]
+# Kept as the JavaScript codec generator generates them, which its tests compare against.
+excludes = ["cli/tests/js/expected/**"]

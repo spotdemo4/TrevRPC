@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package paths.collide.underscore;
+
+message Message {}
+
+service Underscore {
+  rpc Call(Message) returns (Message);
+}

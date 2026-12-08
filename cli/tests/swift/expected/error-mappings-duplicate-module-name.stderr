@@ -1,0 +1,2 @@
+trevrpc: trevrpc-swift: TextFormat decoding error (at SourceLocation(function: "checkSingularField()", file: "SwiftProtobuf/TextFormatDecoder.swift", line: 93)): A singular field occurred more than once in the same message.
+nothing was written

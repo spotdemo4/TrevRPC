@@ -14,27 +14,17 @@
 //! TREVRPC_GO_PLUGIN=/tmp/protoc-gen-trevrpc-go cargo test -p trevrpc-cli --test go_generator -- --ignored
 //! ```
 
-// Helpers outside `#[test]` functions fail by panicking, like the tests themselves.
-#![expect(clippy::unwrap_used, reason = "tests")]
+#[path = "support/generators.rs"]
+mod generators;
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use generators::{Case, Failure, Generator};
 
-/// A run of the generator.
-struct Case {
-    /// The name of its expected output in `tests/go/expected`: a directory of the files it
-    /// generates, or `<name>.stderr`, the error it prints.
-    name: &'static str,
-    /// The directory of `tests/go` it generates.
-    dir: &'static str,
-    /// The generator's options.
-    options: &'static [&'static str],
-    /// `None` when it generates files, or a part of the generator's error when it fails, so that a
-    /// case can't pass by failing elsewhere.
-    error: Option<&'static str>,
-}
+const GO: Generator = Generator {
+    name: "trevrpc-go",
+    corpus: "go",
+    failure: Failure::Response,
+    cases: CASES,
+};
 
 const CASES: &[Case] = &[
     Case {
@@ -334,176 +324,13 @@ const CASES: &[Case] = &[
     },
 ];
 
-fn corpus() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/go")
-}
-
-/// The files under `dir`, by path relative to it.
-fn read_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(root, &path, files);
-            } else {
-                let name = path.strip_prefix(root).unwrap().display().to_string();
-                files.insert(name, fs::read(&path).unwrap());
-            }
-        }
-    }
-    let mut files = BTreeMap::new();
-    walk(dir, dir, &mut files);
-    files
-}
-
-/// Generates the case into `out`, with the built-in generator, or with `plugin` in its place.
-fn generate(case: &Case, out: &Path, plugin: Option<&Path>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trevrpc"));
-    command
-        .current_dir(corpus().join(case.dir))
-        .arg("generate")
-        .arg("--plugin")
-        .arg(format!("trevrpc-go={}", out.display()));
-    for option in case.options {
-        command
-            .arg("--plugin-opt")
-            .arg(format!("trevrpc-go:{option}"));
-    }
-    if let Some(plugin) = plugin {
-        command
-            .arg("--plugin-path")
-            .arg(format!("trevrpc-go={}", plugin.display()));
-    }
-    command.arg(".").output().unwrap()
-}
-
-/// Checks that `output` succeeded or failed as `case` says it does.
-fn check_outcome(case: &Case, output: &Output) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match case.error {
-        None => assert!(output.status.success(), "{}: failed: {stderr}", case.name),
-        Some(error) => assert!(
-            !output.status.success()
-                && stderr.contains("trevrpc: trevrpc-go: ")
-                && stderr.contains(error),
-            "{}: expected the error {error:?}, got: {stderr}",
-            case.name
-        ),
-    }
-}
-
 #[test]
 fn the_go_generator_writes_the_expected_files_and_errors() {
-    let bless = std::env::var_os("TREVRPC_BLESS").is_some();
-    let expected = corpus().join("expected");
-    if bless {
-        let _ = fs::remove_dir_all(&expected);
-    }
-    let mut names = std::collections::HashSet::new();
-    for case in CASES {
-        assert!(
-            names.insert(case.name),
-            "{}: two cases share the name",
-            case.name
-        );
-        let temp = tempfile::tempdir().unwrap();
-        let out = temp.path().join("out");
-        let output = generate(case, &out, None);
-        check_outcome(case, &output);
-        let files = read_tree(&out);
-        assert_eq!(
-            files.is_empty(),
-            case.error.is_some(),
-            "{}: generated files",
-            case.name
-        );
-        let stderr_path = expected.join(format!("{}.stderr", case.name));
-        let files_path = expected.join(case.name);
-        if bless {
-            if case.error.is_some() {
-                fs::create_dir_all(&expected).unwrap();
-                fs::write(&stderr_path, &output.stderr).unwrap();
-            }
-            for (name, content) in &files {
-                let path = files_path.join(name);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, content).unwrap();
-            }
-            continue;
-        }
-        if case.error.is_some() {
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr),
-                fs::read_to_string(&stderr_path).unwrap_or_default(),
-                "{}: stderr differs from {}",
-                case.name,
-                stderr_path.display()
-            );
-        }
-        let want = read_tree(&files_path);
-        assert_eq!(
-            files.keys().collect::<Vec<_>>(),
-            want.keys().collect::<Vec<_>>(),
-            "{}: files differ from {}",
-            case.name,
-            files_path.display()
-        );
-        for (name, content) in &files {
-            assert_eq!(
-                String::from_utf8_lossy(content),
-                String::from_utf8_lossy(&want[name]),
-                "{}: {name} differs from {}",
-                case.name,
-                files_path.display()
-            );
-        }
-    }
-    // No expected output belongs to no case.
-    for entry in fs::read_dir(&expected).unwrap() {
-        let file_name = entry.unwrap().file_name();
-        let file_name = file_name.to_string_lossy();
-        let name = file_name.strip_suffix(".stderr").unwrap_or(&file_name);
-        assert!(
-            names.contains(name),
-            "{} belongs to no case",
-            expected.join(&*file_name).display()
-        );
-    }
+    GO.check_expected();
 }
 
 #[test]
 #[ignore = "needs TREVRPC_GO_PLUGIN, the protoc-gen-trevrpc-go to compare with"]
 fn protoc_gen_trevrpc_go_matches_the_built_in_generator() {
-    let plugin = PathBuf::from(
-        std::env::var_os("TREVRPC_GO_PLUGIN")
-            .expect("TREVRPC_GO_PLUGIN names protoc-gen-trevrpc-go"),
-    );
-    for case in CASES {
-        let temp = tempfile::tempdir().unwrap();
-        let (built_in_out, plugin_out) = (temp.path().join("built-in"), temp.path().join("plugin"));
-        let built_in = generate(case, &built_in_out, None);
-        let wrapped = generate(case, &plugin_out, Some(&plugin));
-        check_outcome(case, &wrapped);
-        assert_eq!(
-            String::from_utf8_lossy(&built_in.stderr),
-            String::from_utf8_lossy(&wrapped.stderr),
-            "{}: stderr",
-            case.name
-        );
-        assert_eq!(
-            built_in.status.success(),
-            wrapped.status.success(),
-            "{}: status",
-            case.name
-        );
-        assert_eq!(
-            read_tree(&built_in_out),
-            read_tree(&plugin_out),
-            "{}: files",
-            case.name
-        );
-    }
+    GO.check_plugin("TREVRPC_GO_PLUGIN");
 }

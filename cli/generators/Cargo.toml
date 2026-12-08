@@ -12,15 +12,29 @@ publish = false
 [lints]
 workspace = true
 
+# A feature per generator. The code generator carries them all; the WebAssembly module of the Go
+# generator has only `go`, so that a change to another generator doesn't change the module.
+[features]
+go = []
+js = []
+kotlin = ["dep:sha2"]
+py = ["dep:sha2"]
+swift = []
+
 # Nothing that can't build for wasm32-unknown-unknown: the Go module runs this crate as
 # WebAssembly (see wasm/).
 [dependencies]
 # The requests and responses of the plugin protocol.
 prost = "0.14.4"
 prost-types = "0.14.4"
+# SHA-256: of a proto file's name, which names the JVM class of the file the Kotlin generator
+# generates, as protoc-gen-trevrpc-kotlin's MessageDigest does, and of a module name the Python
+# generator escapes with escape_module_with_hash, as protobuf-py does.
+sha2 = { version = "0.11.3", default-features = false, optional = true }
 # The Unicode general categories behind the Go generator's names and quoting, as Go's unicode and
-# strconv packages have them. Held at the Unicode version of the flake's Go (unicode.Version,
-# 17.0.0 in Go 1.27), so that both name the same characters alike.
+# strconv packages have them, and the Kotlin generator's identifiers. Held at the Unicode version
+# of the flake's Go (unicode.Version, 17.0.0 in Go 1.27), so that both name the same characters
+# alike.
 unicode-properties = { version = "=0.1.4", default-features = false, features = [
   "general-category",
 ] }

@@ -1,0 +1,1 @@
+﻿mapping { module_name: "Bom" proto_file_path: "dep/dep.proto" }
