@@ -155,14 +155,19 @@
             meta.platforms = self.packages.${system}.trevrpc-kotlin.interopAndroid.meta.platforms;
           };
 
-          # The interop runner and every server, for the safari workflow.
-          safari = pkgs.mkShell {
-            packages = with self.packages.${system}; [
+          # The interop runner and every server, for the safari and ios workflows on macOS. Without
+          # a C compiler, so that Xcode builds the Swift client: a stdenv with one points
+          # DEVELOPER_DIR and SDKROOT at nixpkgs' macOS SDK and puts its own xcrun on the PATH.
+          interop = pkgs.mkShellNoCC {
+            packages = [
+              pkgs.jq
+            ]
+            ++ (with self.packages.${system}; [
               trevrpc-erlang-interop
               trevrpc-go-interop
               trevrpc-interop
               trevrpc-rust
-            ];
+            ]);
           };
 
           release = pkgs.mkShell {

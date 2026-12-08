@@ -4,6 +4,7 @@
 [![vulnerable](https://trev.zip/llc/TrevRPC/actions/workflows/vulnerable.yaml/badge.svg?branch=main&logo=forgejo&logoColor=%23bac2de&label=vulnerable&labelColor=%23313244)](https://trev.zip/llc/TrevRPC/actions?workflow=vulnerable.yaml)
 [![android](https://trev.zip/llc/TrevRPC/actions/workflows/android.yaml/badge.svg?branch=main&logo=android&logoColor=%23bac2de&label=android&labelColor=%23313244)](https://trev.zip/llc/TrevRPC/actions?workflow=android.yaml)
 [![safari](https://trev.zip/llc/TrevRPC/actions/workflows/safari.yaml/badge.svg?branch=main&logo=safari&logoColor=%23bac2de&label=safari&labelColor=%23313244)](https://trev.zip/llc/TrevRPC/actions?workflow=safari.yaml)
+[![ios](https://trev.zip/llc/TrevRPC/actions/workflows/ios.yaml/badge.svg?branch=main&logo=apple&logoColor=%23bac2de&label=ios&labelColor=%23313244)](https://trev.zip/llc/TrevRPC/actions?workflow=ios.yaml)
 [![nixpkgs](https://nix-shield.trev.zip/?url=https://trev.zip/llc/TrevRPC/raw/branch/main/flake.lock&input=nixpkgs&logoColor=%23bac2de&labelColor=%23313244&color=%235277C3)](https://nixos.org/)
 
 [![erlang](<https://shields.trev.zip/badge/dynamic/regex?url=https://trev.zip/llc/TrevRPC/raw/branch/main/trevrpc-erlang/rebar.config&search=minimum_otp_vsn,%20%22(.*)%22&replace=%3E%3D%241&logo=erlang&logoColor=%23bac2de&label=version&labelColor=%23313244&color=%23A90533>)](https://www.erlang.org/downloads)

@@ -8,7 +8,8 @@ QMux over TLS on the server's TCP listener where UDP is blocked, on messages gen
 concurrency, and early: see [Status](#status).
 
 swift-nio-quic runs on Linux as well as on Apple platforms, so the runtime, its tests and the interop client build and
-run on Linux, and the interop matrix checks it against the Go, Rust and Erlang servers there. swift-nio-quic shares its
+run on Linux, and the interop matrix checks it against the Go, Rust and Erlang servers there. The weekly `ios` CI
+workflow runs the same interop client, built by Xcode, in the iOS Simulator against every server. swift-nio-quic shares its
 QUIC implementation with Apple's Network.framework: it is the open-source protocol code of
 [swift-network-evolution](https://github.com/apple/swift-network-evolution), which ships inside Apple's platforms as
 Network.framework.
@@ -199,7 +200,11 @@ bash interop/generate.sh                 # after changing interop/proto or the p
 Set `SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0` for the tests: swift-testing captures a backtrace for every thrown error,
 and with this toolchain on Linux, unwinding through `Task.sleep` crashes the test runner.
 
-Building for iOS needs Xcode, and so a Mac; the Linux build covers the runtime, the plugin and the interop client.
+Building for iOS needs Xcode, and so a Mac; the Linux build covers the runtime, the plugin and the interop client. The
+`ios` workflow (`.forgejo/workflows/ios.yaml`) shows how to run the interop client in the iOS Simulator from the
+`interop` dev shell: `swift build --triple arm64-apple-ios-simulator` with the simulator SDK, and `xcrun simctl spawn`
+as the client command, which passes its arguments, output and exit status through and shares the Mac's network and
+files.
 
 The Nix package builds from the dependencies `Package.resolved` pins, fetched with `fetchSwiftPMDeps`, whose hash in
 `default.nix` covers every pin. Renovate updates `Package.swift` and the updated packages' pins, then runs

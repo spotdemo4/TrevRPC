@@ -13,6 +13,7 @@ client also has a TCP fallback for networks that block UDP.
 | JavaScript (Firefox)     | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 | Python                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
 | Swift                    | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
+| Swift (iOS Simulator)    | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
 | Kotlin (Cronet, Android) | HTTP/3            | HTTP/2              | Go, Rust, Erlang |
 | JavaScript (Safari)      | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
 
@@ -25,16 +26,18 @@ included, with `trevrpc_protovalidate`.
 The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario.
 
-The Swift client calls native QUIC and QMux over TLS, on Linux, falling back from one to the other,
-and runs every scenario.
+The Swift client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
+every scenario: on Linux in the packaged matrix, and in the iOS Simulator in the `ios` workflow.
 
 `run.py` drives the desktop matrix. `nix run .#trevrpc-interop` runs it with the
 packaged Go, Rust and Erlang servers and clients and, on Linux, Chromium and Firefox,
 unless the command line names any `--server`, `--client`, or `--browser`, which
 then replace all three. `nix flake check` runs that default matrix. CI runs the Android client on an emulator because it needs
-KVM (once over HTTP/3 and once over HTTP/2 with QUIC disabled), and runs Safari
+KVM (once over HTTP/3 and once over HTTP/2 with QUIC disabled), runs Safari
 on macOS through `safaridriver` (not Playwright's WebKit, whose builds decide on
-their own whether to expose WebTransport). Every Safari lane must pass against every server.
+their own whether to expose WebTransport), and runs the Swift client, built by Xcode, in the
+iOS Simulator through `simctl spawn` as the `ios` client. Every Safari and iOS cell must pass
+against every server.
 
 Each cell's output is printed as it finishes and kept in `CELL.log` under
 `--out`. A run that fails ends with a summary of every failed cell and the lines
@@ -59,7 +62,7 @@ what it does, and what it skips is reported, never counted as passed:
 Only the cells of runtimes named with `--may-skip` (a client, browser or server
 name) may skip; a skipped cell or scenario anywhere else fails the run, so a
 regression in a complete runtime cannot pass as a skip. Neither the packaged matrix nor the
-`safari` workflow passes it, as every runtime runs every cell. The Android runner takes a
+`safari` and `ios` workflows pass it, as every runtime runs every cell. The Android runner takes a
 `--may-skip` of its own, which lets it skip only the scenarios the server leaves out of its
 readiness line; the `android` workflow passes it to none, as every server lists every scenario.
 Every run that skipped
