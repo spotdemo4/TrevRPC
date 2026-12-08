@@ -66,6 +66,7 @@ public struct QUICDialer: Dialer {
         let local = remote.protocol == .inet6 ? "::" : "0.0.0.0"
         let trustRootsPath = trustRootsPath
         let sink = FlowSink()
+        let ops = StreamOps()
         let channel: any NIOCore.Channel
         do {
             channel = try await DatagramBootstrap(group: eventLoopGroup)
@@ -80,7 +81,10 @@ public struct QUICDialer: Dialer {
                         asyncVerifier: verifier,
                         authenticator: nil,
                         logger: logger,
-                        makeConsumer: { connection in StreamConsumer(connection: connection, sink: sink) }
+                        makeConsumer: { connection in
+                            ops.attach(connection)
+                            return StreamConsumer(ops: ops, sink: sink)
+                        }
                     )
                     try channel.pipeline.syncOperations.addHandler(handler)
                     return channel
@@ -105,7 +109,8 @@ public struct QUICDialer: Dialer {
                 try connection.channel.pipeline.syncOperations.addHandler(DatagramReader(sink: sink))
                 return QUICStatsSource(channel: connection.channel)
             }.get()
-            return QUICClientConnection(channel: channel, connection: connection, sink: sink, stats: stats)
+            return QUICClientConnection(
+                channel: channel, connection: connection, ops: ops, sink: sink, stats: stats)
         } catch {
             channel.close(promise: nil)
             if Task.isCancelled { throw CancellationError() }
@@ -118,6 +123,8 @@ public struct QUICDialer: Dialer {
 final class QUICClientConnection: ClientConnection {
     private let channel: any NIOCore.Channel
     let connection: QUICStreamConnection<StreamConsumer>
+    /// Runs the operations of the connection's streams.
+    let ops: StreamOps
     /// Where the connection's datagrams and the server's unidirectional streams go.
     let sink: FlowSink
     /// Where the connection's stats come from.
@@ -126,11 +133,12 @@ final class QUICClientConnection: ClientConnection {
     private let datagramsAccepted = Atomic(true)
 
     init(
-        channel: any NIOCore.Channel, connection: QUICStreamConnection<StreamConsumer>, sink: FlowSink,
-        stats: QUICStatsSource
+        channel: any NIOCore.Channel, connection: QUICStreamConnection<StreamConsumer>, ops: StreamOps,
+        sink: FlowSink, stats: QUICStatsSource
     ) {
         self.channel = channel
         self.connection = connection
+        self.ops = ops
         self.sink = sink
         self.stats = stats
         // The connection's channel closes with the connection, by either side or on idle timeout.
@@ -174,7 +182,7 @@ final class QUICClientConnection: ClientConnection {
         guard isOpen else {
             throw RPCError(.unavailable, "connection closed")
         }
-        let stream = QUICClientStream(connection: connection) { [weak self] in self?.markClosed() }
+        let stream = QUICClientStream(ops: ops) { [weak self] in self?.markClosed() }
         do {
             let opened = try await connection.withStreams { streams -> Bool in
                 stream.handle = try streams.open(type, state: stream)
@@ -205,6 +213,10 @@ final class QUICClientConnection: ClientConnection {
 
     func connectionStats() async -> ConnectionStats {
         await stats.read(open: isOpen)
+    }
+
+    func load() -> ConnectionLoad? {
+        ConnectionLoad(bytes: ops.bytesMoved, smoothedRTT: stats.smoothedRTT())
     }
 
     func close() {

@@ -16,6 +16,7 @@
 
 import NIOCore
 @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetwork
+import Synchronization
 import TrevRPC
 
 /// The SwiftNetwork connection under one swift-nio-quic connection, which it reads the stats of.
@@ -24,6 +25,8 @@ final class QUICStatsSource: @unchecked Sendable {
     // where SwiftNetwork changes it.
     private weak var connection: SwiftNetwork.QUICConnection?
     private let eventLoop: any EventLoop
+    /// The smoothed RTT in nanoseconds as last read, or -1 while unmeasured.
+    private let smoothedRTTNanos = Atomic(-1)
 
     /// Finds the connection under `channel`, a swift-nio-quic connection channel. Runs on its
     /// event loop.
@@ -31,6 +34,9 @@ final class QUICStatsSource: @unchecked Sendable {
         channel.eventLoop.preconditionInEventLoop()
         eventLoop = channel.eventLoop
         connection = Self.find(in: channel)
+        // After the handshake, which took the first RTT sample, so that a channel spreading its
+        // calls knows the round trip from the start.
+        readRTT()
     }
 
     /// Whether it found the connection, for the tests that check the reflection path.
@@ -47,6 +53,30 @@ final class QUICStatsSource: @unchecked Sendable {
             return nil
         }
         return storage.quicInstance(for: linkage)
+    }
+
+    /// The smoothed RTT as last read, without waiting, and has the event loop read it again.
+    func smoothedRTT() -> Duration? {
+        eventLoop.execute { [self] in readRTT() }
+        let nanos = smoothedRTTNanos.load(ordering: .relaxed)
+        return nanos < 0 ? nil : .nanoseconds(nanos)
+    }
+
+    /// Reads the smoothed RTT into the cache, on the event loop.
+    private func readRTT() {
+        guard let connection else { return }
+        var snapshot = DataTransferSnapshot()
+        connection.updateDataTransferSnapshot(flow: .allFlows, &snapshot)
+        if let rtt = quicStats(snapshot).smoothedRTT {
+            let (seconds, attoseconds) = rtt.components
+            smoothedRTTNanos.store(Int(seconds) * 1_000_000_000 + Int(attoseconds / 1_000_000_000), ordering: .relaxed)
+        }
+    }
+
+    /// The smoothed RTT as last read, for tests.
+    var cachedSmoothedRTT: Duration? {
+        let nanos = smoothedRTTNanos.load(ordering: .relaxed)
+        return nanos < 0 ? nil : .nanoseconds(nanos)
     }
 
     /// The stats of the connection, read now on its event loop: only the transport once it has

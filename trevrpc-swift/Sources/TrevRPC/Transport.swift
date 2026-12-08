@@ -27,6 +27,30 @@ public protocol Dialer: Sendable {
     /// Connects to `target`. Throws an `UNAVAILABLE` ``RPCError`` when the server cannot be
     /// reached.
     func connect(to target: DialTarget) async throws -> any ClientConnection
+    /// Connects another connection of the transport the channel's connection uses, which the
+    /// channel spreads its calls over (see ``ChannelOptions/maxQUICConnections``); what `connect`
+    /// does by default. A dialer that races transports dials only its primary one here.
+    func connectAnother(to target: DialTarget) async throws -> any ClientConnection
+}
+
+extension Dialer {
+    public func connectAnother(to target: DialTarget) async throws -> any ClientConnection {
+        try await connect(to: target)
+    }
+}
+
+/// What a connection carried, and its round trip, which a channel reads to spread its calls over
+/// several connections.
+public struct ConnectionLoad: Sendable, Hashable {
+    /// The bytes the connection's streams sent and received so far.
+    public var bytes: Int
+    /// The connection's smoothed round-trip time, as last measured; `nil` while unmeasured.
+    public var smoothedRTT: Duration?
+
+    public init(bytes: Int, smoothedRTT: Duration?) {
+        self.bytes = bytes
+        self.smoothedRTT = smoothedRTT
+    }
 }
 
 /// One connection to a server, on which calls open streams.
@@ -45,6 +69,9 @@ public protocol ClientConnection: AnyObject, Sendable {
     /// A snapshot of what the transport knows about the connection, read now; only its transport
     /// on a transport that keeps no stats, and once the connection has closed.
     func connectionStats() async -> ConnectionStats
+    /// What the connection carried so far, read without waiting, once per 100 ms by a channel that
+    /// works its connections hard; `nil` on a transport whose channels keep one connection.
+    func load() -> ConnectionLoad?
 }
 
 extension ClientConnection {
@@ -55,6 +82,9 @@ extension ClientConnection {
     public func connectionStats() async -> ConnectionStats {
         ConnectionStats(transport: kind)
     }
+
+    /// Nothing, on a transport whose channels keep one connection.
+    public func load() -> ConnectionLoad? { nil }
 
     /// Opens a bidirectional stream for a call without a priority.
     public func openStream() async throws -> any ClientStream {

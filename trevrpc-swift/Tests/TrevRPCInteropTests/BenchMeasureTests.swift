@@ -4,6 +4,7 @@
 import Crypto
 import Foundation
 import Testing
+import TrevRPC
 
 @testable import TrevRPCInterop
 
@@ -342,6 +343,20 @@ func liveCall(_ origin: Int64, _ indices: [UInt64], rate: Double = 100, ended: I
         #expect(config.rate == 2.5)
         #expect(config.metadataScope == "connection")
         #expect(config.timelineMillis == 50)
+    }
+
+    @Test func quicConnectionsReachTheChannelsButABulkScenarioKeepsOne() throws {
+        let base = ["--addr", "a:1", "--ca", "c", "--transport", "quic"]
+        let pooled = try BenchConfig.parse(
+            base + ["--scenario", "unary", "--min-quic-connections", "2", "--max-quic-connections", "3"])
+        var options = ChannelOptions()
+        pooled.applyConnections(to: &options)
+        #expect(options.minQUICConnections == 2 && options.maxQUICConnections == 3)
+        let bulk = try BenchConfig.parse(base + ["--scenario", "paced-bulk", "--max-quic-connections", "3"])
+        options = ChannelOptions()
+        bulk.applyConnections(to: &options)
+        #expect(options.minQUICConnections == 1 && options.maxQUICConnections == 1)
+        #expect(problem(["--max-quic-connections", "0"]) == "--max-quic-connections must be at least 1")
     }
 
     @Test func everyScenarioRuns() {

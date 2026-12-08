@@ -4,8 +4,10 @@
 //
 // Writes hand the stack only as much as it has room for (`writableBytes`, which the peer's flow
 // control bounds) and finish on its `writable` events, so a call's write returns once the peer can
-// take it, and a stream holds at most the one frame being written. Reads take from the stack only
-// when a call asks, so a stream nobody reads holds the server back through flow control.
+// take it, and a stream holds at most the one frame being written. Reads take from the stack on its
+// `readable` events while the stream holds less than `eagerReadBytes` nobody read, so a reader
+// that waits finds the bytes without a hop onto the event loop, and a stream nobody reads holds the
+// server back through flow control.
 
 import NIOCore
 import NIOQUIC
@@ -18,7 +20,8 @@ struct StreamConsumer: QUICStreamConsumer {
     /// The stream's ``QUICClientStream``, or `nil` for a stream of the server's nothing reads.
     typealias StreamState = QUICClientStream?
 
-    let connection: QUICStreamConnection<StreamConsumer>
+    /// Runs the streams' operations.
+    let ops: StreamOps
     /// Where the server's unidirectional streams go.
     let sink: FlowSink
 
@@ -26,7 +29,7 @@ struct StreamConsumer: QUICStreamConsumer {
     /// flows; its bidirectional ones, which the client never allows, are refused.
     mutating func makeStreamState(_ stream: inout QUICStream<Self>) -> QUICClientStream? {
         guard let id = stream.id, id.type == .serverInitiatedUnidirectional else { return nil }
-        let received = QUICClientStream(connection: connection, received: stream.handle)
+        let received = QUICClientStream(ops: ops, received: stream.handle)
         return sink.stream(received) ? received : nil
     }
 
@@ -64,9 +67,13 @@ struct StreamNews {
     var closeError: (any Error)?
 }
 
+/// How many bytes a stream takes from the stack ahead of its reader: it reads on the stack's
+/// `readable` events while it holds less than this, and otherwise once its reader asks.
+let eagerReadBytes = 64 * 1024
+
 /// One bidirectional QUIC stream of a call.
 final class QUICClientStream: ClientStream, @unchecked Sendable {
-    // @unchecked: the state is behind the mutex, and the connection's methods hop to its event loop.
+    // @unchecked: the state is behind the mutex, and the stream's operations run on the event loop.
 
     /// A write the stack has not taken all of yet.
     private struct PendingWrite {
@@ -86,8 +93,14 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         /// The stamps of the reads that brought `received`, when they are stamped.
         var reads: [ArrivedRead] = []
         var fin = false
-        /// A reader waits for the stack's next `readable` event.
-        var wantsRead = false
+        /// The stack holds bytes the stream did not take, since it held `eagerReadBytes` when they
+        /// arrived: a reader that waits has them read.
+        var unread = false
+        /// How many reads waiting readers asked the event loop for, for tests.
+        var readsAsked = 0
+        /// Told, for tests, how many bytes the stream holds after each read from the stack, and
+        /// each time it left bytes there.
+        var readObserver: (@Sendable (_ held: Int, _ leftInStack: Bool) -> Void)?
         var reader: CheckedContinuation<Void, Never>?
         var pending: PendingWrite?
         /// How much of the write in progress the stack has not taken, or `nil` with none.
@@ -108,18 +121,18 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         var abandoned = false
     }
 
-    private let connection: QUICStreamConnection<StreamConsumer>
+    private let ops: StreamOps
     private let connectionClosed: @Sendable () -> Void
     private let state = Mutex(State())
 
-    init(connection: QUICStreamConnection<StreamConsumer>, connectionClosed: @escaping @Sendable () -> Void) {
-        self.connection = connection
+    init(ops: StreamOps, connectionClosed: @escaping @Sendable () -> Void) {
+        self.ops = ops
         self.connectionClosed = connectionClosed
     }
 
     /// A unidirectional stream the server opened, which is read and stopped like a call's.
-    init(connection: QUICStreamConnection<StreamConsumer>, received handle: QUICStreamHandle) {
-        self.connection = connection
+    init(ops: StreamOps, received handle: QUICStreamHandle) {
+        self.ops = ops
         connectionClosed = {}
         state.withLock { state in
             state.handle = handle
@@ -131,6 +144,16 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
     /// How much of the write in progress the stack has not taken yet, or `nil` with no write in
     /// progress.
     var pendingBytes: Int? { state.withLock { $0.held } }
+
+    /// How many reads waiting readers asked the event loop for, rather than finding the bytes the
+    /// stream took on its own.
+    var readsAsked: Int { state.withLock { $0.readsAsked } }
+
+    /// Has `observer` told, on the event loop, how many bytes the stream holds after each read
+    /// from the stack (`leftInStack` false), and each time it left bytes there (true).
+    func observeReads(_ observer: @escaping @Sendable (_ held: Int, _ leftInStack: Bool) -> Void) {
+        state.withLock { $0.readObserver = observer }
+    }
 
     var handle: QUICStreamHandle? {
         get { state.withLock { $0.handle } }
@@ -147,7 +170,7 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
             return state.openWaiter.take()
         }
         opener?.resume(throwing: error)
-        onStream { stream in Self.close(&stream) }
+        onStream(.close)
     }
 
     /// Resets the send side and stops the receive side with the cancel code, where still open.
@@ -172,20 +195,32 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         }
     }
 
-    /// Runs `body` on the stream, on the connection's event loop; `nil` once the stream is gone.
-    private func onStream(_ body: @escaping @Sendable (inout QUICStream<StreamConsumer>) -> Void) {
+    /// Has the stream do `op` on the connection's event loop; nothing once the stream is gone.
+    private func onStream(_ op: StreamOp) {
         guard let handle else { return }
-        let reached = connection.withStreams { streams in
-            streams.withStream(handle: handle) { stream, _ in body(&stream) } != nil
-        }
-        reached.whenComplete { [weak self] result in
-            if case .success(true) = result { return }
-            self?.gone()
+        ops.run(op, on: self, handle: handle)
+    }
+
+    /// Does `op`, on the event loop.
+    func perform(_ op: StreamOp, on stream: inout QUICStream<StreamConsumer>) {
+        switch op {
+        case .pump:
+            pump(&stream)
+        case .read:
+            readNow(&stream)
+        case .close:
+            Self.close(&stream)
+        case .resetSend(let code):
+            // Where the end is handed over: a stream whose end went first keeps it, and its write
+            // succeeds.
+            if stream.isSendOpen && !state.withLock({ $0.finSent }) { stream.sendResetStream(code: code) }
+        case .stopSending(let code):
+            if stream.isReceiveOpen { stream.sendStopSending(code: code) }
         }
     }
 
     /// The stream no longer reaches the stack: fails whatever waits on it.
-    private func gone() {
+    func gone() {
         fail(.connectionClosed("stream closed"))
     }
 
@@ -220,8 +255,18 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
                 pump(&stream)
             }
         }
-        if news.events.contains(.readable) && state.withLock({ $0.wantsRead }) {
-            readNow(&stream)
+        if news.events.contains(.readable) {
+            // A stream that holds enough leaves the rest in the stack until its reader asks.
+            let left = state.withLock { state -> (held: Int, observer: (@Sendable (Int, Bool) -> Void)?)? in
+                if state.received.count < eagerReadBytes { return nil }
+                state.unread = true
+                return (state.received.count, state.readObserver)
+            }
+            if let left {
+                left.observer?(left.held, true)
+            } else {
+                readNow(&stream)
+            }
         }
         if news.events.contains(.writable) {
             pump(&stream)
@@ -261,26 +306,26 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         opener?.resume(throwing: error)
     }
 
-    /// Takes what the stack holds for the stream, or waits for its next `readable` event.
+    /// Takes what the stack holds for the stream, waking a reader that waits for it. What arrives
+    /// later comes with the stack's next `readable` event.
     private func readNow(_ stream: inout QUICStream<StreamConsumer>) {
         var buffer = ByteBuffer()
         let outcome = stream.read(into: &buffer)
-        let reader = state.withLock { state -> CheckedContinuation<Void, Never>? in
+        ops.count(buffer.readableBytes)
+        let (reader, observer, held) = state.withLock {
+            state -> (CheckedContinuation<Void, Never>?, (@Sendable (Int, Bool) -> Void)?, Int) in
+            state.unread = false
             if buffer.readableBytes > 0 {
                 state.received.append(contentsOf: buffer.readableBytesView)
                 if state.timed {
                     state.reads.append(ArrivedRead(size: buffer.readableBytes, at: .now))
                 }
             }
-            switch outcome {
-            case .endOfStream: state.fin = true
-            case .nothingAvailable: state.wantsRead = true
-            case .read: break
-            }
-            guard !state.received.isEmpty || state.fin else { return nil }
-            state.wantsRead = false
-            return state.reader.take()
+            if case .endOfStream = outcome { state.fin = true }
+            let woken = !state.received.isEmpty || state.fin ? state.reader.take() : nil
+            return (woken, state.readObserver, state.received.count)
         }
+        observer?(held, false)
         reader?.resume()
     }
 
@@ -298,7 +343,9 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
             while pending.data.readableBytes > 0 {
                 let room = stream.writableBytes
                 guard room > 0 else { break }
-                stream.write(pending.data.readSlice(length: min(room, pending.data.readableBytes))!)
+                let slice = pending.data.readSlice(length: min(room, pending.data.readableBytes))!
+                ops.count(slice.readableBytes)
+                stream.write(slice)
                 try stream.flush(fin: pending.data.readableBytes == 0 && pending.fin)
             }
             if pending.fin && pending.data.readableBytes == 0 {
@@ -352,7 +399,7 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
                 continuation.resume(throwing: refused)
                 return
             }
-            onStream { [self] stream in pump(&stream) }
+            onStream(.pump)
         }
     }
 
@@ -396,15 +443,20 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
             case .failure(let error): throw error
             case .wait:
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    let ready = state.withLock { state -> Bool in
-                        if !state.received.isEmpty || state.fin || state.failure != nil { return true }
+                    enum Wait { case ready, event, read }
+                    let wait = state.withLock { state -> Wait in
+                        if !state.received.isEmpty || state.fin || state.failure != nil { return .ready }
                         state.reader = continuation
-                        return false
+                        // Bytes that arrive later come with a `readable` event, and only those the
+                        // stream left in the stack need a read.
+                        guard state.unread else { return .event }
+                        state.readsAsked += 1
+                        return .read
                     }
-                    if ready {
-                        continuation.resume()
-                    } else {
-                        onStream { [self] stream in readNow(&stream) }
+                    switch wait {
+                    case .ready: continuation.resume()
+                    case .read: onStream(.read)
+                    case .event: break
                     }
                 }
             }
@@ -420,18 +472,12 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         }
         pending?.continuation.resume(throwing: StreamError.connectionClosed("the send side was reset"))
         guard let code = QUICApplicationErrorCode(code) else { return }
-        onStream { [self] stream in
-            // On the event loop, where the end is handed over: a stream whose end went first keeps
-            // it, and its write succeeds.
-            if stream.isSendOpen && !state.withLock({ $0.finSent }) { stream.sendResetStream(code: code) }
-        }
+        onStream(.resetSend(code))
     }
 
     func stopReceiving(code: UInt64) {
         guard let code = QUICApplicationErrorCode(code) else { return }
-        onStream { stream in
-            if stream.isReceiveOpen { stream.sendStopSending(code: code) }
-        }
+        onStream(.stopSending(code))
     }
 
     func close() {

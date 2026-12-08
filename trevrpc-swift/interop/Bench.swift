@@ -44,6 +44,7 @@ enum Bench {
                 return 2
             }
         }
+        config.applyConnections(to: &options)
         if config.metadataScope == "connection" && config.metadataSize > 0 {
             options.connectionMetadata = Metadata(strings: [
                 padKey: String(repeating: "x", count: config.metadataSize)

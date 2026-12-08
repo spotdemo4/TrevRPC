@@ -18,10 +18,16 @@ final class FakeConnection: ClientConnection {
     private let state = Mutex(State())
     /// The connection's datagrams and unidirectional streams; none by default, as over QMux.
     let flows: FakeFlows?
+    /// The load the connection reports, which lets a channel spread calls over several; none by
+    /// default, which keeps one connection.
+    private let reportedLoad: ConnectionLoad?
 
-    init(flows: FakeFlows? = nil) {
+    init(flows: FakeFlows? = nil, load: ConnectionLoad? = nil) {
         self.flows = flows
+        reportedLoad = load
     }
+
+    func load() -> ConnectionLoad? { reportedLoad }
 
     var kind: TransportKind { .quic }
     var isOpen: Bool { state.withLock { $0.open } }

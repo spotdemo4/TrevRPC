@@ -3,6 +3,7 @@
 // result line of bench/README.md.
 
 import Foundation
+import TrevRPC
 
 /// Every scenario of bench/README.md, all of which the Swift client runs.
 let benchScenarios = [
@@ -66,6 +67,10 @@ struct BenchConfig: Sendable {
     var validation = "none"
     var slowMicros = 0
     var timelineMillis = 0
+    /// The channels' `minQUICConnections`, or their default.
+    var minQUICConnections: Int?
+    /// The channels' `maxQUICConnections`, or their default.
+    var maxQUICConnections: Int?
 
     var live: Bool { liveScenarios.contains(scenario) }
     var burst: Bool { scenario == "burst-stream" }
@@ -81,7 +86,8 @@ struct BenchConfig: Sendable {
                                            [--pause SECONDS] [--metadata-size BYTES] [--metadata-scope call|connection]
                                            [--payload repeat|records] [--compression MODE] [--dictionary FILE]
                                            [--validation none|standard|cel] [--slow-us MICROSECONDS]
-                                           [--timeline-ms MILLISECONDS]
+                                           [--timeline-ms MILLISECONDS] [--min-quic-connections N]
+                                           [--max-quic-connections N]
         """
 
     /// The settings of `arguments`, the command line after `bench`; throws why they do not make a
@@ -128,6 +134,8 @@ struct BenchConfig: Sendable {
             case "--validation": config.validation = try choice(flag, value, benchValidations.keys.sorted())
             case "--slow-us": config.slowMicros = try integer(flag, value)
             case "--timeline-ms": config.timelineMillis = try integer(flag, value)
+            case "--min-quic-connections": config.minQUICConnections = try integer(flag, value)
+            case "--max-quic-connections": config.maxQUICConnections = try integer(flag, value)
             default: throw BenchError(description: "unknown flag \(flag)")
             }
         }
@@ -165,7 +173,20 @@ struct BenchConfig: Sendable {
         if !(warmup >= 0 && warmup.isFinite) { return "--warmup must not be negative" }
         if slowMicros < 0 { return "--slow-us must not be negative" }
         if timelineMillis < 0 { return "--timeline-ms must not be negative" }
+        if let count = minQUICConnections, count < 1 { return "--min-quic-connections must be at least 1" }
+        if let count = maxQUICConnections, count < 1 { return "--max-quic-connections must be at least 1" }
         return nil
+    }
+
+    /// Sets how many QUIC connections each channel spreads its calls over. A bulk scenario's
+    /// channels keep one, which the bulk call must share with the paced calls.
+    func applyConnections(to options: inout ChannelOptions) {
+        if let count = minQUICConnections { options.minQUICConnections = count }
+        if let count = maxQUICConnections { options.maxQUICConnections = count }
+        if bulk {
+            options.minQUICConnections = 1
+            options.maxQUICConnections = 1
+        }
     }
 }
 

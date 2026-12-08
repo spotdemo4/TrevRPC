@@ -393,6 +393,129 @@ struct QUICTransportTests {
         next.cancel()
     }
 
+    /// Opens a stream, which the server sees once it carries a byte; `observe` sees the stream
+    /// before anything arrives on it.
+    func opened(
+        _ connection: any ClientConnection, _ server: TestServer, observe: (QUICClientStream) -> Void = { _ in }
+    ) async throws -> QUICClientStream {
+        let stream = try #require(try await connection.openStream() as? QUICClientStream)
+        observe(stream)
+        try await stream.write([0], end: true)
+        await server.side.wait { $0.first?.readable == true }
+        return stream
+    }
+
+    /// Has the server answer `data` on its first stream, and the end of the stream with `end`.
+    func answer(_ server: TestServer, _ data: [UInt8], end: Bool) async throws {
+        try await server.side.on(0) { stream, _ in
+            stream.write(ByteBuffer(bytes: data))
+            try? stream.flush(fin: end)
+        }
+    }
+
+    /// `count` bytes to answer.
+    func answerData(_ count: Int) -> [UInt8] {
+        (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+    }
+
+    /// Reads `stream` to its end.
+    func readAll(_ stream: QUICClientStream) async throws -> [UInt8] {
+        var bytes: [UInt8] = []
+        while let chunk = try await stream.read() { bytes += chunk }
+        return bytes
+    }
+
+    @Test func aStreamTakesWhatArrivesWithoutItsReaderAsking() async throws {
+        let server = try await TestServer(certificates: certificates)
+        defer { server.channel.close(promise: nil) }
+        let connection = try await connect(server)
+        defer { connection.close() }
+        let stream = try await opened(connection, server)
+        let data = answerData(1000)
+        try await answer(server, data, end: true)
+        // Whether the bytes came before the reader or after it, the stream read them on the
+        // stack's `readable` events.
+        let received = try await readAll(stream)
+        #expect(received == data)
+        let asked = stream.readsAsked
+        #expect(asked == 0)
+    }
+
+    @Test func aStreamThatHoldsEnoughLeavesTheRestInTheStackUntilItsReaderAsks() async throws {
+        let server = try await TestServer(certificates: certificates)
+        defer { server.channel.close(promise: nil) }
+        let connection = try await connect(server)
+        defer { connection.close() }
+        let took = Latch()
+        let left = Latch()
+        let held = Mutex(0)
+        let stream = try await opened(connection, server) { stream in
+            stream.observeReads { count, leftInStack in
+                if leftInStack {
+                    held.withLock { $0 = count }
+                    left.open()
+                } else if count >= eagerReadBytes {
+                    took.open()
+                }
+            }
+        }
+        // Nothing reads, and the stream takes what arrives until it holds `eagerReadBytes`.
+        let data = answerData(1 << 20)
+        try await answer(server, Array(data[..<(2 * eagerReadBytes)]), end: false)
+        await took.wait()
+        // So what arrives after that stays in the stack.
+        try await answer(server, Array(data[(2 * eagerReadBytes)...]), end: true)
+        await left.wait()
+        let count = held.withLock { $0 }
+        #expect(count >= eagerReadBytes)
+        #expect(count < data.count)
+
+        // A reader that took what the stream held has the rest read, in order.
+        let received = try await readAll(stream)
+        #expect(received == data)
+        let asked = stream.readsAsked
+        #expect(asked > 0)
+    }
+
+    @Test func aHopRunsAtMostItsLimitAndLetsTheEventLoopRunInBetween() async throws {
+        let server = try await TestServer(certificates: certificates)
+        defer { server.channel.close(promise: nil) }
+        let connection = try #require(try await connect(server) as? QUICClientConnection)
+        defer { connection.close() }
+        let streams = try await (0..<2).asyncMap { _ in try await opened(connection, server) }
+        let handles = try streams.map { try #require($0.handle) }
+        let ops = connection.ops
+        ops.setHopLimit(4)
+        let before = ops.hopsRun.hops
+
+        // The event loop is busy while 10 operations queue, so one hop takes them, and a task
+        // submitted after that hop waits behind it.
+        let eventLoop = connection.connection.eventLoop
+        let busy = DispatchSemaphore(value: 0)
+        defer { busy.signal() }
+        eventLoop.execute { busy.wait() }
+        for index in 0..<10 {
+            ops.run(.read, on: streams[index % 2], handle: handles[index % 2])
+        }
+        // Tasks run in the order they were queued: each hop queues the next as it ends, so a task
+        // that each of the tasks after a hop queues runs after the following hop.
+        let after = eventLoop.makePromise(of: (hops: Int, scheduled: Bool).self)
+        let between = eventLoop.submit {
+            let hops = ops.hopsRun.hops
+            eventLoop.execute { eventLoop.execute { after.succeed(ops.hopsRun) } }
+            return hops
+        }
+        busy.signal()
+
+        // The first hop ran 4 of them and gave the event loop back, so the task ran next; the rest
+        // took two more hops, and nothing is left scheduled.
+        let hopsBetween = try await between.get()
+        #expect(hopsBetween == before + 1)
+        let end = try await after.futureResult.get()
+        #expect(end.hops == before + 3)
+        #expect(!end.scheduled)
+    }
+
     @Test func writesInTurnDeliverEveryByteInOrder() async throws {
         let server = try await TestServer(certificates: certificates)
         defer { server.channel.close(promise: nil) }
@@ -410,5 +533,13 @@ struct QUICTransportTests {
         await server.side.wait { $0.first?.fin == true }
         let received = server.side.streams.first?.bytes
         #expect(received == sent)
+    }
+}
+
+extension Sequence where Element: Sendable {
+    func asyncMap<T>(_ transform: (Element) async throws -> T) async rethrows -> [T] {
+        var results: [T] = []
+        for element in self { results.append(try await transform(element)) }
+        return results
     }
 }

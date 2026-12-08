@@ -50,6 +50,12 @@ public final class FallbackDialer: Dialer {
         fallbackWonAt.withLock { $0 = fallbackWon ? .now : nil }
         return connection
     }
+
+    /// Connects with the primary only: a channel spreads calls only over connections of its own
+    /// connection's transport, which the primary is when it spreads.
+    public func connectAnother(to target: DialTarget) async throws -> any ClientConnection {
+        try await primary.connectAnother(to: target)
+    }
 }
 
 /// One race between a primary and a fallback dialer, whose attempts run as tasks of their own, so

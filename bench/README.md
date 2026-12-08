@@ -539,8 +539,8 @@ for the whole run.
   QMux over TLS at `--tcp-addr`. `--transport grpc` and `--transport connect`
   are the baseline's gRPC and Connect clients at `--addr`. Every worker shares
   one channel, which uses one connection, except that a TrevRPC client uses
-  its runtime's defaults: the Rust channel spreads QUIC calls over several
-  connections (see the Rust guide).
+  its runtime's defaults: the Rust, Erlang and Swift channels spread QUIC
+  calls over several connections (see the Rust guide).
 - The Python client runs every worker as a task on one asyncio event loop,
   which also runs its connections: aioquic processes every QUIC packet in
   Python, so its cells measure what one Python thread carries. Its QUIC
@@ -597,14 +597,17 @@ for the whole run.
 - `--messages` (default 100) is the number of messages per streaming call, and
   per burst of `burst-stream`. The `client-stream` response is
   `messages × size` bytes, so that product must stay under the 4 MiB frame limit.
-- `--min-quic-connections` (Rust and Erlang clients, default 1) sets
-  `ChannelConfig::with_min_quic_connections`, or the Erlang channel's
-  `min_quic_connections`: the channel opens that many QUIC connections when it
-  connects and spreads every call over them.
-- `--max-quic-connections` (Erlang client) sets the Erlang channel's
-  `max_quic_connections`, the connections its pool grows to under load: by
-  default the schedulers online, from one to four. (The Rust channel's
-  default is half the available parallelism.)
+- `--min-quic-connections` (Rust, Erlang and Swift clients, default 1) sets
+  `ChannelConfig::with_min_quic_connections`, the Erlang channel's
+  `min_quic_connections`, or the Swift channel's `minQUICConnections`: the
+  channel opens that many QUIC connections when it connects and spreads every
+  call over them.
+- `--max-quic-connections` (Erlang and Swift clients) sets the Erlang
+  channel's `max_quic_connections`, or the Swift channel's
+  `maxQUICConnections`, the connections its pool grows to under load: by
+  default the schedulers online, from one to four, in Erlang, and half the
+  processors online, from one to four, in Swift. (The Rust channel's default
+  is half the available parallelism.)
 - `--rate` (default 100) is the number of messages per second each
   worker of a paced scenario sends. Fractions are allowed. A worker sends on a
   schedule, message `i` at `i / rate` seconds after it starts, as precisely as
@@ -657,7 +660,7 @@ for the whole run.
 | `live`                     | `LiveBench.Frames {size, rate}` for the whole run, reading every frame (see [Live frames](#live-frames))                       | frames received        |
 | `live-droppable`           | `live` on `LiveBench.DroppableFrames`                                                                                          | frames received        |
 
-`paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust and Erlang channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show. It leaves out Erlang's `paced-bulk` over QUIC, where no paced echo arrives in the window next to a bulk call of the same urgency ([#893](https://trev.zip/llc/TrevRPC/issues/893)).
+`paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust, Erlang and Swift channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show. It leaves out Erlang's `paced-bulk` over QUIC, where no paced echo arrives in the window next to a bulk call of the same urgency ([#893](https://trev.zip/llc/TrevRPC/issues/893)).
 
 `burst-stream` measures how a transport delivers a burst after an idle pause on a warm stream, the way a watch that is quiet for seconds delivers a batch of changes, or a feed a page at a time. `Echo.Bidi` answers a request with `count` echoes (see [`interop/README.md`](../interop/README.md#service)), so one request asks for the whole burst, and the stream is idle in both directions during the pause. Each worker opens its stream when it starts and keeps it until the end of the window, opening a new one after a failed burst, which counts one error. A stream is opened before its first burst begins, but where a call sends its headers with its first request, as Python's does, that burst carries them; the first burst on a stream normally falls in the warmup. A burst is one operation, from its request to its last echo, and counts when it finishes inside the window; each echo counts in `msgs` when it arrives inside the window, and its latency is the time from the request to its arrival, so `latency_us` is per message, with `p50` about half a burst. Only the time in bursts counts towards `msgs_per_sec`: the part of each successful burst inside the window adds to the workers' `busy_s`, and `msgs_per_sec` is `msgs` over each worker's mean busy time, `msgs / (busy_s / concurrency)`: a worker's rate within its bursts, times the workers. That is what the workers carry together only while their bursts overlap; they start together, but bursts of different lengths drift apart. `ops_per_sec` counts bursts over the whole window. The baselines do not run `burst-stream`, and the browsers run it on their TrevRPC lanes. The `burst` table runs it over loopback with one worker and with 64, at 64 bytes and 4 KiB, in bursts of 100 messages a second apart, for 20 s after 2 s of warmup, so that each worker bursts about 20 times in a window; see the wiki's Benchmarks page for what it shows.
 
@@ -689,8 +692,8 @@ HTTP/2 they would show what `tcp` does.
 - Every worker holds one stream for the whole run, so a run needs one stream
   per worker. TrevRPC servers allow 64 concurrent streams per connection by
   default: 256 workers on one connection fail to open most of theirs, unless
-  the client spreads its calls over several connections, as the Rust channel
-  does over QUIC.
+  the client spreads its calls over several connections, as the Rust, Erlang
+  and Swift channels do over QUIC.
 
 The client prints exactly one JSON line to stdout and exits 0, or exits
 non-zero if it could not connect or measure:

@@ -9,6 +9,15 @@ let
   packages = self.packages.${stdenv.hostPlatform.system};
 in
 {
+  # The tests, on the package's source and vendored dependencies. A check of its own, so that the
+  # package's release binaries are built without the testability the tests need.
+  test = {
+    src = packages.trevrpc-swift;
+    # The package's postBuild builds protoc-gen-swift, which the tests don't need.
+    postBuild = "";
+    script = packages.trevrpc-swift.testCommands;
+  };
+
   # The interop bindings are what interop/generate.sh generates from interop/proto with the
   # package's protoc-gen-swift and protoc-gen-trevrpc-swift, and the plugin's own
   # trevrpc/options.pb.swift what protoc-gen-swift generates from proto/.

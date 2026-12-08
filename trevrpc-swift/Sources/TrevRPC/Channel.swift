@@ -23,24 +23,64 @@ public struct ChannelOptions: Sendable {
     /// optimistic call keeps until the server answers, up to 1 MiB per call. Calls beyond it
     /// compress per message. 64 MiB by default; a negative value turns stream compression off.
     public var streamCompressionMemory: Int
+    /// The most native QUIC connections the channel spreads its calls over while it works them hard
+    /// (see ``Channel``); half the processors online, from one to four, by default. One keeps a
+    /// single connection.
+    public var maxQUICConnections: Int
+    /// The QUIC connections the channel keeps open from the start and spreads every call over,
+    /// whatever the load; 1 by default. Each brings its own congestion controller, which takes a
+    /// larger share of a slow or lossy link than one connection would.
+    public var minQUICConnections: Int
+    /// The calls per second, per connection, at which the channel spreads its calls and adds
+    /// connections; 5,000 by default.
+    public var quicConnectionCallRate: Int
+    /// The bytes per second, per connection, at which the channel spreads its calls and adds
+    /// connections; 20 MB/s by default.
+    public var quicConnectionByteRate: Int
+    /// How long a streaming call that finds every connection crowded waits for the connection the
+    /// channel dials; 100 ms by default, and zero never waits.
+    public var quicCrowdedDialWait: Duration
+    /// How long a connection the channel added may go unused before it closes; 30 s by default.
+    public var quicConnectionIdleTimeout: Duration
 
     public init(
         maxFrameSize: Int = defaultMaxFrameSize,
         connectTimeout: Duration = .seconds(10),
         connectionMetadata: Metadata = [:],
         compression: Compression? = nil,
-        streamCompressionMemory: Int = defaultStreamCompressionMemory
+        streamCompressionMemory: Int = defaultStreamCompressionMemory,
+        maxQUICConnections: Int = defaultMaxQUICConnections(),
+        minQUICConnections: Int = 1,
+        quicConnectionCallRate: Int = defaultQUICConnectionCallRate,
+        quicConnectionByteRate: Int = defaultQUICConnectionByteRate,
+        quicCrowdedDialWait: Duration = defaultQUICCrowdedDialWait,
+        quicConnectionIdleTimeout: Duration = defaultQUICConnectionIdleTimeout
     ) {
         self.maxFrameSize = maxFrameSize
         self.connectTimeout = connectTimeout
         self.connectionMetadata = connectionMetadata
         self.compression = compression
         self.streamCompressionMemory = streamCompressionMemory
+        self.maxQUICConnections = maxQUICConnections
+        self.minQUICConnections = minQUICConnections
+        self.quicConnectionCallRate = quicConnectionCallRate
+        self.quicConnectionByteRate = quicConnectionByteRate
+        self.quicCrowdedDialWait = quicCrowdedDialWait
+        self.quicConnectionIdleTimeout = quicConnectionIdleTimeout
     }
 }
 
 /// A connection to one server, opened when first needed and again after it fails. A call never
 /// moves between connections: one that was running when its connection failed fails too.
+///
+/// Over native QUIC, a channel that starts calls faster than ``ChannelOptions/quicConnectionCallRate``
+/// or moves bytes faster than ``ChannelOptions/quicConnectionByteRate`` spreads its calls over
+/// several connections, up to ``ChannelOptions/maxQUICConnections``: each connection runs on one
+/// event loop thread, which such a load saturates. Below both rates every call goes to the
+/// channel's own connection, and the others close once idle. Streaming calls stay on the
+/// connection they start on, so a connection whose streams could make round trips faster than the
+/// call rate counts as busy too: over loopback a few streams do, over a 20 ms round trip even 64 do
+/// not. QMux over TLS always uses one connection.
 ///
 /// Generated clients take a channel; its ``unary(_:_:options:)``, ``serverStream(_:_:options:)``,
 /// ``clientStream(_:options:)`` and ``bidiStream(_:options:)`` methods are what they call.
@@ -55,8 +95,9 @@ public final class Channel: Sendable {
     }
 
     private struct State {
-        var connection: Connection?
-        var dialing: Task<Connection, any Error>?
+        /// The current generation: the channel's own connection and those it spreads calls over.
+        var pool: ConnectionPool?
+        var dialing: Task<ConnectionPool, any Error>?
         var closed = false
     }
 
@@ -68,6 +109,7 @@ public final class Channel: Sendable {
     private let host: String
     private let port: Int
     private let dialer: any Dialer
+    private let poolSettings: PoolSettings
     private let state = Mutex(State())
 
     /// Creates a channel to `address`, the server's `host:port`, which connects through `dialer` at
@@ -82,32 +124,41 @@ public final class Channel: Sendable {
         connectionMetadata = try ConnectionMetadataSource(options.connectionMetadata)
         compression = options.compression ?? .standard
         streamBudget = options.streamCompressionMemory < 0 ? nil : StreamBudget(limit: options.streamCompressionMemory)
+        poolSettings = PoolSettings(options)
+    }
+
+    /// The current generation's own connection, while it is open.
+    private var current: Connection? {
+        guard let connection = state.withLock({ $0.pool?.primary.connection }), connection.transport.isOpen else {
+            return nil
+        }
+        return connection
     }
 
     /// The transport of the current connection, or `nil` while there is none.
     public var transport: TransportKind? {
-        guard let connection = state.withLock({ $0.connection }), connection.transport.isOpen else {
-            return nil
-        }
-        return connection.transport.kind
+        current?.transport.kind
     }
 
-    /// A snapshot of the stats of the current connection, read now: its round-trip time, congestion
+    /// A snapshot of the stats of the channel's own connection, read now: its round-trip time, congestion
     /// window and loss, as the client sees them (see ``ConnectionStats``), or `nil` while there is
     /// none. It reads them on the connection's event loop, a few fields over QUIC or one getsockopt
     /// call over QMux. Each read is a hop onto that event loop, which over QUIC is also the one that
     /// carries every call's packets and can be the connection's bottleneck under load, so sample on a
     /// timer rather than for every message.
     public func connectionStats() async -> ConnectionStats? {
-        guard let connection = state.withLock({ $0.connection }), connection.transport.isOpen else {
-            return nil
-        }
-        return await connection.transport.connectionStats()
+        await current?.transport.connectionStats()
     }
 
-    /// The DATAGRAM frames the current connection received, for diagnostics; `0` without one.
+    /// The DATAGRAM frames the channel's own connection received, for diagnostics; `0` without one.
+    /// Calls with datagram messages always use that connection.
     public var datagramsReceived: Int {
-        state.withLock { $0.connection }?.flows?.datagramsReceived ?? 0
+        state.withLock { $0.pool }?.primary.connection.flows?.datagramsReceived ?? 0
+    }
+
+    /// The open connections of the current generation, the channel's own first, for tests.
+    var connections: [Connection] {
+        state.withLock { $0.pool }?.connections.filter { $0.transport.isOpen } ?? []
     }
 
     /// Replaces the channel's connection metadata, for example when a token is refreshed; empty
@@ -122,60 +173,69 @@ public final class Channel: Sendable {
     /// server cannot be reached.
     public func connect() async throws(RPCError) {
         do {
-            _ = try await connection()
+            _ = try await pool()
         } catch {
             throw streamFailure(error)
         }
     }
 
-    /// Closes the connection; calls still running fail.
+    /// Closes the connections; calls still running fail.
     public func close() {
-        let (connection, dialing) = state.withLock { state in
+        let (pool, dialing) = state.withLock { state in
             state.closed = true
             defer {
-                state.connection = nil
+                state.pool = nil
                 state.dialing = nil
             }
-            return (state.connection, state.dialing)
+            return (state.pool, state.dialing)
         }
         dialing?.cancel()
-        connection?.transport.close()
+        pool?.close()
     }
 
     deinit {
-        let (connection, dialing) = state.withLock { ($0.connection, $0.dialing) }
+        let (pool, dialing) = state.withLock { ($0.pool, $0.dialing) }
         dialing?.cancel()
-        connection?.transport.close()
+        pool?.close()
     }
 
-    /// The current connection, dialing one when there is none.
-    func connection() async throws -> Connection {
+    /// Places a new call on a connection of the current generation, dialing one when there is
+    /// none; the call counts against it until it releases the lease. See `ConnectionPool.place`.
+    func place(streaming: Bool, primaryOnly: Bool) async throws -> ConnectionLease {
+        try await pool().place(streaming: streaming, primaryOnly: primaryOnly)
+    }
+
+    /// The current generation, dialing a new one when there is none or its own connection closed.
+    private func pool() async throws -> ConnectionPool {
         enum Next {
-            case ready(Connection)
-            case dialing(Task<Connection, any Error>)
+            case ready(ConnectionPool)
+            case dialing(Task<ConnectionPool, any Error>)
         }
-        let next = try state.withLock { state throws(RPCError) -> Next in
+        let (next, ended) = try state.withLock { state throws(RPCError) -> (Next, ConnectionPool?) in
             if state.closed {
                 throw RPCError(.cancelled, "channel closed")
             }
-            if let connection = state.connection, connection.transport.isOpen {
-                return .ready(connection)
+            if let pool = state.pool, pool.primary.transport.isOpen {
+                return (.ready(pool), nil)
             }
+            // A generation lives as long as its own connection.
+            let ended = state.pool
+            state.pool = nil
             if let dialing = state.dialing {
-                return .dialing(dialing)
+                return (.dialing(dialing), ended)
             }
             let dialing = Task { try await self.dial() }
             state.dialing = dialing
-            return .dialing(dialing)
+            return (.dialing(dialing), ended)
         }
-        let dialing: Task<Connection, any Error>
+        ended?.retire()
+        let dialing: Task<ConnectionPool, any Error>
         switch next {
-        case .ready(let connection): return connection
+        case .ready(let pool): return pool
         case .dialing(let task): dialing = task
         }
         do {
-            let connection = try await dialing.value
-            return connection
+            return try await dialing.value
         } catch {
             state.withLock { state in
                 if state.dialing == dialing { state.dialing = nil }
@@ -184,11 +244,36 @@ public final class Channel: Sendable {
         }
     }
 
-    private func dial() async throws -> Connection {
+    /// Dials a new generation: its own connection, then the rest of its minimum.
+    private func dial() async throws -> ConnectionPool {
         let target = DialTarget(host: host, port: port, maxFrameSize: options.maxFrameSize)
+        let connection = try await connection(to: target) { try await $0.connect(to: $1) }
+        let pool = ConnectionPool(primary: connection, settings: poolSettings) { [weak self] in
+            guard let self else { throw RPCError(.cancelled, "channel closed") }
+            return try await self.connection(to: target) { try await $0.connectAnother(to: $1) }
+        }
+        await pool.fillMinimum()
+        let closed = state.withLock { state -> Bool in
+            state.dialing = nil
+            if state.closed { return true }
+            state.pool = pool
+            return false
+        }
+        if closed {
+            pool.close()
+            throw RPCError(.cancelled, "channel closed")
+        }
+        return pool
+    }
+
+    /// Connects to `target` with `connect`, within the connect timeout.
+    private func connection(
+        to target: DialTarget,
+        _ connect: @escaping @Sendable (any Dialer, DialTarget) async throws -> any ClientConnection
+    ) async throws -> Connection {
         let timeout = options.connectTimeout
         let transport = try await withThrowingTaskGroup(of: (any ClientConnection)?.self) { group in
-            group.addTask { try await self.dialer.connect(to: target) }
+            group.addTask { try await connect(self.dialer, target) }
             group.addTask {
                 try await Task.sleep(for: timeout)
                 return nil
@@ -200,20 +285,9 @@ public final class Channel: Sendable {
             }
             return transport
         }
-        let connection = Connection(
+        return Connection(
             transport: transport, metadataState: ConnectionMetadataState(),
             flows: transport.flowTransport.map(FlowTable.init))
-        let closed = state.withLock { state -> Bool in
-            state.dialing = nil
-            if state.closed { return true }
-            state.connection = connection
-            return false
-        }
-        if closed {
-            transport.close()
-            throw RPCError(.cancelled, "channel closed")
-        }
-        return connection
     }
 
     // MARK: Calls, which generated clients make

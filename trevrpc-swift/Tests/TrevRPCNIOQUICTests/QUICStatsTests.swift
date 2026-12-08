@@ -67,6 +67,19 @@ struct QUICStatsTests {
         #expect(found)
     }
 
+    @Test func aConnectionsLoadHasItsRTTFromTheStart() async throws {
+        let server = try await TestServer(certificates: certificates)
+        defer { server.channel.close(promise: nil) }
+        let connection = try await connect(server)
+        defer { connection.close() }
+        // Read without waiting, before any refresh: the dial read the RTT the handshake measured,
+        // so a channel spreading its calls never takes a new connection's round trip for 0.
+        let load = try #require(connection.load())
+        let rtt = try #require(load.smoothedRTT)
+        #expect(rtt > .zero && rtt < .seconds(1))
+        #expect(load.bytes == 0)
+    }
+
     @Test func aConnectionReportsItsRTTsAndWindowUntilItCloses() async throws {
         let server = try await TestServer(certificates: certificates)
         defer { server.channel.close(promise: nil) }

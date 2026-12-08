@@ -142,9 +142,23 @@ Implemented, and checked against every server by the interop matrix:
   sources through their own SwiftPM manifest, so it is the same on Linux and iOS. See
   [Compression](../wiki/Compression.md#swift).
 - Flow control both ways. A call's sends wait until the server's flow control lets each message through, and a
-  stream holds at most the message being written. A call reads ahead at most 32 messages or 1 MiB, and reads
-  nothing from the QUIC stack beyond that, so the server waits. SwiftNetwork grows a stream's receive window with
-  the rate data arrives, up to 4 MiB, the frame size limit.
+  stream holds at most the message being written. A call reads ahead at most 32 messages or 1 MiB, and a QUIC stream
+  takes what arrives from the stack on its own while it holds less than 64 KiB nobody read; beyond both it reads
+  nothing from the stack, so the server waits. SwiftNetwork grows a stream's receive window with the rate data
+  arrives, up to 4 MiB, the frame size limit.
+- Several QUIC connections per channel, as the Rust and Erlang channels have. swift-nio-quic runs a connection's
+  packets, streams and every call's reads and writes on one event loop thread, which many concurrent calls saturate.
+  So while a channel starts calls faster than `quicConnectionCallRate` (5,000 a second per connection) or moves bytes
+  faster than `quicConnectionByteRate` (20 MB/s per connection), each call goes to the connection with the fewest in
+  flight, and the channel dials another, up to `maxQUICConnections` (half the processors online, from one to four),
+  when every one carries that rate and two calls. Streaming calls stay on the connection they start on, so a
+  connection whose streams could make round trips faster than the call rate counts as busy too, and a streaming call
+  that finds every connection busy waits up to `quicCrowdedDialWait` (100 ms) for the one the channel dials. Below
+  both rates every call goes to the channel's own connection, and the others close after `quicConnectionIdleTimeout`
+  (30 s) unused; a slow link or a phone's few calls keep one connection, and one congestion controller.
+  `minQUICConnections` keeps that many open from the start. Calls with datagram messages or message streams always
+  use the channel's own connection, which `connectionStats()` and `datagramsReceived` report. QMux over TLS always
+  uses one connection. On the bench host, 64 concurrent unary calls ran 2.9 times as fast as before.
 - Datagram messages and message streams, over native QUIC, for the methods whose schema marks a direction
   `DELIVERY_UNRELIABLE` or `DELIVERY_DROPPABLE`. An unreliable request goes in a datagram when it fits (1100 bytes
   with its flow ID and frame header), and otherwise, like every droppable request, on a message stream of its own
@@ -192,3 +206,14 @@ The Nix package builds from the dependencies `Package.resolved` pins, fetched wi
 `nix run .#update-swift-deps`, which resolves the package again and refreshes that hash; its weekly lock file
 maintenance runs `nix run .#update-swift-deps -- --update`, which moves every pin to the newest version `Package.swift`
 allows. Run it from the repository root after changing a dependency by hand.
+
+### Build settings
+
+Most of a busy QUIC connection's time goes to swift-nio-quic and SwiftNetwork, whose code pays for Swift's runtime
+exclusivity checks and for generics it cannot specialize across modules. An app that builds its dependencies with
+`-enforce-exclusivity=unchecked` (Xcode's "Exclusive Access to Memory" set to compile-time enforcement only) and
+`-cross-module-optimization` ran 64 concurrent calls about 29% faster on the bench host, and one call at a time about
+11% faster; TrevRPC's own code accounts for almost none of it. Unchecked exclusivity turns access conflicts in any
+module into undefined behavior instead of a trap, so weigh it as any app-wide setting. The Nix package builds its
+binaries as a release build without `-enable-testing`, which costs a few percent; its tests build separately, in the
+`trevrpc-swift-test` check.

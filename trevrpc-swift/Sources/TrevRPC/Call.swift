@@ -127,6 +127,9 @@ final class CallCore: Sendable {
         /// The call's connection, its compression on it and its connection metadata, once its
         /// stream opened.
         var connection: Channel.Connection?
+        /// The call's place on its connection, released once both sides of its stream ended, or
+        /// the call did without one.
+        var lease: ConnectionLease?
         var compression: CallCompression?
         var metadata: CallConnectionMetadata?
         /// Whether an optimistic call was accepted or refused, or the call ended; always true for
@@ -292,7 +295,18 @@ final class CallCore: Sendable {
         let stream: any ClientStream
         let connection: Channel.Connection
         do {
-            connection = try await channel.connection()
+            // A call with datagram messages or message streams stays on the channel's own
+            // connection, whose datagrams the channel reports.
+            let lease = try await channel.place(
+                streaming: kind != .unary,
+                primaryOnly: requestDelivery != .reliable || responseDelivery != .reliable)
+            connection = lease.connection
+            let ended = state.withLock { state -> Bool in
+                state.lease = lease
+                return state.sendDone && state.readFinished
+            }
+            // A call that ended meanwhile released nothing.
+            if ended { lease.release() }
         } catch {
             fail(streamFailure(error))
             return
@@ -1179,14 +1193,17 @@ final class CallCore: Sendable {
         }
     }
 
-    /// Releases the stream once both its sides have ended.
+    /// Releases the stream, and the call's place on its connection, once both its sides have ended.
     private func maybeClose() {
-        let stream = state.withLock { state -> (any ClientStream)? in
-            guard state.sendDone && state.readFinished && !state.closed, let stream = state.stream else { return nil }
+        let (stream, lease) = state.withLock { state -> ((any ClientStream)?, ConnectionLease?) in
+            guard state.sendDone && state.readFinished else { return (nil, nil) }
+            let lease = state.lease.take()
+            guard !state.closed, let stream = state.stream else { return (nil, lease) }
             state.closed = true
-            return stream
+            return (stream, lease)
         }
         stream?.close()
+        lease?.release()
     }
 
     // MARK: Waiting

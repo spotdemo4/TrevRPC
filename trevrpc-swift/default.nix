@@ -1,6 +1,7 @@
 # The Swift client: the TrevRPC library, its native QUIC transport over swift-nio-quic, the protoc
-# plugin and the interop client. The tests check the runtime against the wire, QMux and zstd golden
-# vectors and a scripted transport; the interop matrix checks it against every server.
+# plugin and the interop client, built for release as an app would build them. The trevrpc-swift-test
+# check runs the tests, which check the runtime against the wire, QMux and zstd golden vectors and a
+# scripted transport; the interop matrix checks it against every server.
 {
   lib,
   stdenv,
@@ -37,23 +38,26 @@ stdenv.mkDerivation (finalAttrs: {
     hash = "sha256-41jPr+Usner1COtKpxUmAbrnnb9QuRHwtsWFJqoT7jc=";
   };
 
-  # So that swiftpmFlags reaches the SwiftPM hook as an array.
-  __structuredAttrs = true;
-
-  # The tests reach the runtime's internals, so the release build they share allows it.
-  swiftpmFlags = [
-    "-Xswiftc"
-    "-enable-testing"
-  ];
-
   # protoc-gen-swift, from the swift-protobuf the runtime is built against, so that generated
-  # messages always match the runtime's SwiftProtobuf.
+  # messages always match the runtime's SwiftProtobuf. With the SwiftPM hook's flags, which find the
+  # toolchain's modules, as its build phase passes them.
   postBuild = ''
-    TERM=dumb swift build --disable-sandbox -c release -j "$NIX_BUILD_CORES" \
-      "''${swiftpmFlags[@]}" --product protoc-gen-swift
+    flags=()
+    concatTo flags swiftpmFlags swiftpmFlagsArray
+    TERM=dumb swift build --disable-sandbox -c release -j "$NIX_BUILD_CORES" "''${flags[@]}" \
+      --product protoc-gen-swift
   '';
 
-  doCheck = true;
+  # The trevrpc-swift-test check runs the tests, in a debug build of their own: they reach the
+  # runtime's internals, which a release build allows only with -enable-testing, and that costs the
+  # release binaries a few percent of their speed.
+  doCheck = false;
+  passthru.testCommands = ''
+    flags=()
+    concatTo flags swiftpmFlags swiftpmFlagsArray
+    TERM=dumb swift test --disable-sandbox -j "$NIX_BUILD_CORES" "''${flags[@]}"
+  '';
+  # The test check's.
   env = {
     TREVRPC_WIRE_GOLDEN = "${wireGolden}";
     TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
