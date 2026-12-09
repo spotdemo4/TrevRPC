@@ -83,8 +83,8 @@ cachePackages = [
     hash = 'sha256-dJDDT6qU8L/Xgj8A+wojca9zOYuUue9tZUa8vIkvA4s='
 
   [mod.'golang.org/x/net']
-    version = 'v0.63.0'
-    hash = 'sha256-CVMFUR5O5JBQEM78dg5gBubXIiseB55Yoy1OEutoU0I='
+    version = 'v0.64.0'
+    hash = 'sha256-UGTFxH0Z1PCu4ZB2OEBjfA7ZYeZZhatxOOxVjeWdnRo='
 
   [mod.'golang.org/x/sys']
     version = 'v0.50.0'
