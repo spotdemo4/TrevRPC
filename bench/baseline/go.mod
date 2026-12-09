@@ -3,7 +3,7 @@ module trev.zip/llc/trevrpc/bench/baseline
 go 1.26.0
 
 require (
-	connectrpc.com/connect/v2 v2.0.2
+	connectrpc.com/connect/v2 v2.1.0
 	github.com/klauspost/compress v1.20.5
 	github.com/quic-go/quic-go v0.66.0
 	google.golang.org/grpc v1.85.0

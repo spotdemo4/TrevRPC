@@ -91,8 +91,8 @@ cachePackages = [
 
 [mod]
   [mod.'connectrpc.com/connect/v2']
-    version = 'v2.0.2'
-    hash = 'sha256-I0Q4oLCrXJ/IibErlqgPpjxaxhEkCd/c3PaDhaW5DTY='
+    version = 'v2.1.0'
+    hash = 'sha256-ZVfNqLJeq6boPa9vc5+AMt5TFlSrxq6oAKbSD6On5ag='
 
   [mod.'github.com/klauspost/compress']
     version = 'v1.20.5'
