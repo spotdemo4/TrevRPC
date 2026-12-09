@@ -40,7 +40,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   swiftpmDeps = fetchSwiftPMDeps {
     inherit (finalAttrs) pname version src;
-    hash = "sha256-41jPr+Usner1COtKpxUmAbrnnb9QuRHwtsWFJqoT7jc=";
+    hash = "sha256-4xw6GBGgO2OqlsIs2n3b/ZHwcaWi3IEwlyIrrXHUEbw=";
   };
 
   # protoc-gen-swift, from the swift-protobuf the runtime is built against, so that generated
