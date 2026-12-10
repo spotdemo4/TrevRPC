@@ -127,8 +127,8 @@ cachePackages = [
     hash = 'sha256-ldJTTb7hhj1mdmzTn9IEkQVwCoj3KRlENZtUSEKHABU='
 
   [mod.'google.golang.org/grpc']
-    version = 'v1.85.0'
-    hash = 'sha256-sxkCMSO1ZctKJ2W4vmNJtchvqRzO4dJergLqmP0SbA8='
+    version = 'v1.85.1'
+    hash = 'sha256-cbKlePRKBLLSvMjJh6jGc+Inm8JElFoRY9NTnPk0mK4='
 
   [mod.'google.golang.org/grpc/cmd/protoc-gen-go-grpc']
     version = 'v1.6.2'
