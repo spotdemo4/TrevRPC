@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bsr::{Client, Commit, ModuleRef};
 use crate::buflock::Pin;
+use crate::cache;
 use crate::digest;
 use crate::git::{self, Git};
 use crate::output::relative_path;
@@ -475,11 +476,7 @@ fn repo_cache_dir(repo: &LockedRepo, dir: &Path) -> Result<PathBuf, String> {
         repo.commit,
         repo.path
     );
-    cache_root()
-        .map(|root| root.join("git").join(digest::id(key.as_bytes())))
-        .ok_or_else(|| {
-            "no cache directory: set TREVRPC_CACHE_DIR, or HOME or XDG_CACHE_HOME".to_owned()
-        })
+    cache::required().map(|root| root.join("git").join(digest::id(key.as_bytes())))
 }
 
 /// Checks the files in `dir` against `repo`'s digest.
@@ -549,38 +546,13 @@ fn cache_dir(module: &LockedModule) -> Result<Option<PathBuf>, String> {
         .ok()
         .filter(|path| path.components().count() == 1)
         .ok_or_else(|| format!("{}: invalid registry", module.name))?;
-    Ok(cache_root().map(|root| root.join("bsr").join(registry).join(commit)))
-}
-
-/// The cache: `TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory.
-fn cache_root() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("TREVRPC_CACHE_DIR").filter(|dir| !dir.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    let home = || {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        home().map(|home| home.join("Library").join("Caches"))
-    } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home().map(|home| home.join(".cache")))
-    };
-    base.map(|base| base.join("trevrpc"))
+    Ok(cache::root().map(|root| root.join("bsr").join(registry).join(commit)))
 }
 
 /// The directory of `module`'s files in the cache, downloading and checking them first if the
 /// cache doesn't have them, or has them changed.
 fn cached(client: &Client, module: &LockedModule) -> Result<PathBuf, String> {
-    let dir = cache_dir(module)?.ok_or_else(|| {
-        "no cache directory: set TREVRPC_CACHE_DIR, or HOME or XDG_CACHE_HOME".to_owned()
-    })?;
+    let dir = cache_dir(module)?.ok_or_else(cache::missing)?;
     if dir.is_dir() {
         if verify(&dir, module).is_ok() {
             return Ok(dir);

@@ -25,3 +25,10 @@ rebar3.crashdump
 # What the protovalidate package's rebar3 and Gleam builds write.
 /protovalidate/_build/
 /protovalidate/build/
+
+# What the protoc plugins' Gleam builds write, and what mix escript.build writes in the plugins
+# that have a mix.exs.
+/protoc-gen-trevrpc-erlang/build/
+/protoc-gen-trevrpc-gleam/build/
+/protoc-gen-trevrpc-erlang/deps/
+/protoc-gen-trevrpc-elixir/deps/

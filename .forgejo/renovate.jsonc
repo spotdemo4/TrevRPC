@@ -77,8 +77,11 @@
         "trevrpc-erlang/interop/rebar.lock",
         "trevrpc-erlang/protovalidate/rebar.config",
         "trevrpc-erlang/protovalidate/rebar.lock",
+        "trevrpc-erlang/protoc-gen-trevrpc-erlang/rebar.config",
+        "trevrpc-erlang/protoc-gen-trevrpc-erlang/rebar.lock",
         "trevrpc-erlang/protoc-gen-trevrpc-gleam/rebar.config",
         "trevrpc-erlang/protoc-gen-trevrpc-gleam/rebar.lock",
+        "trevrpc-erlang/protoc-gen-trevrpc-gleam/manifest.toml",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock",
         "trevrpc-swift/Package.resolved",
@@ -181,7 +184,11 @@
     // sync trevrpc's rebar3 files, which no manager updates, from gleam.toml and manifest.toml
     {
       "matchManagers": ["gleam"],
-      "matchFileNames": ["trevrpc-erlang/gleam.toml", "trevrpc-erlang/protovalidate/gleam.toml"],
+      "matchFileNames": [
+        "trevrpc-erlang/gleam.toml",
+        "trevrpc-erlang/protovalidate/gleam.toml",
+        "trevrpc-erlang/protoc-gen-trevrpc-erlang/gleam.toml"
+      ],
       "postUpgradeTasks": {
         "commands": ["nix run .#sync-erlang-deps"],
         "fileFilters": [
@@ -190,8 +197,11 @@
           "trevrpc-erlang/interop/rebar.lock",
           "trevrpc-erlang/protovalidate/rebar.config",
           "trevrpc-erlang/protovalidate/rebar.lock",
+          "trevrpc-erlang/protoc-gen-trevrpc-erlang/rebar.config",
+          "trevrpc-erlang/protoc-gen-trevrpc-erlang/rebar.lock",
           "trevrpc-erlang/protoc-gen-trevrpc-gleam/rebar.config",
           "trevrpc-erlang/protoc-gen-trevrpc-gleam/rebar.lock",
+          "trevrpc-erlang/protoc-gen-trevrpc-gleam/manifest.toml",
           "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
           "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock"
         ],

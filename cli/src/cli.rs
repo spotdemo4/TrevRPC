@@ -279,10 +279,7 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
 
     // Every generator runs at once: most are processes of their own.
     let results: Vec<_> = std::thread::scope(|scope| {
-        #[expect(
-            clippy::needless_collect,
-            reason = "every generator is spawned before any is joined"
-        )]
+        // Collected, so that every generator is spawned before any is joined.
         let handles: Vec<_> = invocations
             .iter()
             .map(|invocation| scope.spawn(|| plugin::run(invocation, &schema, &locator)))

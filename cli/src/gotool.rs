@@ -31,12 +31,7 @@ pub fn find(executable: &str, dir: &Path) -> Option<Tool> {
 /// The directory of the module holding `dir`: that of the nearest `go.mod` in `dir` or above it,
 /// within its project (see [`project::dirs`]). `dir` need not exist yet.
 pub fn module(dir: &Path) -> Option<PathBuf> {
-    let dir = std::path::absolute(dir).ok()?;
-    let existing = dir.ancestors().find(|ancestor| ancestor.is_dir())?;
-    project::dirs(existing)
-        .into_iter()
-        .find(|dir| dir.join("go.mod").is_file())
-        .map(Path::to_path_buf)
+    project::nearest(dir, "go.mod")
 }
 
 /// The version at which the `go.mod` in `module` requires the module that provides `package`: the

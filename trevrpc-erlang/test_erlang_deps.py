@@ -38,6 +38,18 @@ REBAR_CONFIG = """\
 
 PLUGIN_CONFIG = '{{deps, [{{gpb, "{}"}}, protoc_gen_trevrpc_erlang]}}.\n'
 
+# protoc-gen-trevrpc-erlang, which requires gpb alone.
+ERLANG_PLUGIN_CONFIG = '{{deps, [{{gpb, "{}"}}]}}.\n'
+
+ERLANG_PLUGIN_GLEAM_TOML = """\
+name = "protoc_gen_trevrpc_erlang"
+version = "1.0.0"
+
+[dependencies]
+gpb = "~> 5.0.0"
+"""
+
+
 # A package on the runtime, which takes it from a path.
 PACKAGE_GLEAM_TOML = """\
 name = "trevrpc_package"
@@ -107,6 +119,10 @@ PACKAGE_PACKAGES = [
 
 PACKAGE_LOCKED = [Locked("omega", "omega", "1.0.0", 0, "F1", "F0")]
 
+ERLANG_PLUGIN_PACKAGES = [package("gpb", "5.0.1", "EE0", build_tools=["rebar3", "make"])]
+
+ERLANG_PLUGIN_LOCKED = [Locked("gpb", "gpb", "5.0.1", 0, "EE1", "EE0")]
+
 
 class Runtime:
     """A runtime directory with the files erlang_deps reads."""
@@ -120,13 +136,23 @@ class Runtime:
         (root / "rebar.config").write_text(REBAR_CONFIG)
         (root / "rebar.lock").write_text(erlang_deps.render_lock(locked))
         (root / "interop" / "rebar.lock").write_text("")
-        (root / "protoc-gen-trevrpc-erlang" / "rebar.config").write_text(
-            PLUGIN_CONFIG.format("~> 5.0.0")
-        )
-        (root / "protoc-gen-trevrpc-erlang" / "rebar.lock").write_text("the gpb lock\n")
+        erlang_plugin = root / "protoc-gen-trevrpc-erlang"
+        (erlang_plugin / "gleam.toml").write_text(ERLANG_PLUGIN_GLEAM_TOML)
+        (erlang_plugin / "manifest.toml").write_text(manifest_toml(ERLANG_PLUGIN_PACKAGES))
+        (erlang_plugin / "rebar.config").write_text(ERLANG_PLUGIN_CONFIG.format("~> 4.0.0"))
+        (erlang_plugin / "rebar.lock").write_text(erlang_deps.render_lock(ERLANG_PLUGIN_LOCKED))
         for plugin in erlang_deps.PLUGINS_ON_ERLANG:
             (root / plugin / "rebar.config").write_text(PLUGIN_CONFIG.format("~> 4.0.0"))
             (root / plugin / "rebar.lock").write_text("")
+        # The Gleam plugin's own lock, with an older gpb and its local Erlang plugin.
+        (root / erlang_deps.GLEAM_PLUGIN / "manifest.toml").write_text(
+            manifest_toml(
+                [
+                    package("gpb", "5.0.0", "DD0", build_tools=["rebar3", "make"]),
+                    {"name": "protoc_gen_trevrpc_erlang", "version": "1.0.0", "source": "local"},
+                ]
+            )
+        )
         for name in erlang_deps.PACKAGES_ON_RUNTIME:
             self.package(name, PACKAGE_PACKAGES)
 
@@ -255,12 +281,51 @@ class SyncTest(TestCase):
             ),
         )
 
+    def test_gives_the_erlang_plugin_its_gleam_dependencies(self) -> None:
+        files = self.runtime().synced()
+        plugin = self.tmp / "protoc-gen-trevrpc-erlang"
+        self.assertEqual(files[plugin / "rebar.config"], ERLANG_PLUGIN_CONFIG.format("~> 5.0.0"))
+        self.assertEqual(
+            files[plugin / "rebar.lock"], erlang_deps.render_lock(ERLANG_PLUGIN_LOCKED)
+        )
+
     def test_gives_the_plugins_on_the_erlang_plugin_its_gpb(self) -> None:
         files = self.runtime().synced()
         for name in ("protoc-gen-trevrpc-gleam", "protoc-gen-trevrpc-elixir"):
             plugin = self.tmp / name
             self.assertEqual(files[plugin / "rebar.config"], PLUGIN_CONFIG.format("~> 5.0.0"))
-            self.assertEqual(files[plugin / "rebar.lock"], "the gpb lock\n")
+            self.assertEqual(
+                files[plugin / "rebar.lock"], erlang_deps.render_lock(ERLANG_PLUGIN_LOCKED)
+            )
+
+    def test_gives_the_gleam_plugins_manifest_the_erlang_plugins_gpb(self) -> None:
+        files = self.runtime().synced()
+        manifest = files[self.tmp / "protoc-gen-trevrpc-gleam" / "manifest.toml"]
+        self.assertEqual(
+            manifest,
+            manifest_toml(
+                [
+                    *ERLANG_PLUGIN_PACKAGES,
+                    {"name": "protoc_gen_trevrpc_erlang", "version": "1.0.0", "source": "local"},
+                ]
+            ),
+        )
+
+    def test_fails_when_the_gleam_plugins_manifest_lacks_gpb(self) -> None:
+        runtime = self.runtime()
+        (self.tmp / "protoc-gen-trevrpc-gleam" / "manifest.toml").write_text("packages = [\n]\n")
+        with self.assertRaisesRegex(SystemExit, "manifest.toml locks no gpb"):
+            runtime.synced()
+
+    def test_a_plugin_on_the_erlang_plugin_requires_it_by_name(self) -> None:
+        runtime = self.runtime()
+        (self.tmp / "protoc-gen-trevrpc-elixir" / "rebar.config").write_text(
+            '{deps, [{gpb, "~> 5.0.0"}]}.\n'
+        )
+        with self.assertRaisesRegex(
+            SystemExit, "gleam.toml takes protoc_gen_trevrpc_erlang from a path"
+        ):
+            runtime.synced()
 
     def test_downloads_the_inner_checksum_of_a_new_version_only(self) -> None:
         packages = [*PACKAGES]

@@ -8,14 +8,13 @@
 //! with `{registry}` in it replaced by the registry, which the tests point at a local server.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::http;
 use crate::output::relative_path;
 
 /// A reference to a module: `registry/owner/module`, and a label or commit after a `:`.
@@ -148,18 +147,7 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Self {
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::Rustls)
-            .root_certs(ureq::tls::RootCerts::WebPki)
-            .unversioned_rustls_crypto_provider(Arc::new(rind_rustls::default_provider()))
-            .build();
-        let agent = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(120)))
-            .user_agent(concat!("trevrpc/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .new_agent();
+        let agent = http::agent();
         let tokens = parse_tokens(std::env::var("BUF_TOKEN").ok().as_deref());
         Self {
             agent,

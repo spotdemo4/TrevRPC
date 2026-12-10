@@ -6,5 +6,7 @@
     {env, []},
     {modules, []},
     {licenses, ["MIT"]},
-    {links, [{"Source", "https://trev.zip/llc/TrevRPC"}]}
+    {links, [{"Source", "https://trev.zip/llc/TrevRPC"}]},
+    %% Ships the mix.exs that `mix escript.install hex` builds the escript with.
+    {include_paths, ["mix.exs"]}
 ]}.

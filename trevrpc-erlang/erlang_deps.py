@@ -22,9 +22,15 @@ executable use, so they take their Hex dependencies from the Gleam files:
   listed;
 - interop/rebar.lock is the runtime's lock and those packages' one level
   deeper, as they are checkouts there;
+- protoc-gen-trevrpc-erlang gets its rebar.config and rebar.lock the same way
+  from its own gleam.toml and manifest.toml, which let Gleam build it as
+  protoc-gen-trevrpc-gleam's path dependency;
 - protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir, whose escripts carry
-  protoc-gen-trevrpc-erlang's modules, require and lock gpb as
-  protoc-gen-trevrpc-erlang does.
+  protoc-gen-trevrpc-erlang's modules, require its Hex dependencies with its
+  ranges, and it by name, as rebar3 takes it from _checkouts, and lock what
+  it locks; so does protoc-gen-trevrpc-gleam's manifest.toml, with which the
+  Gleam package builds, whose entries for those dependencies are the ones in
+  protoc-gen-trevrpc-erlang's manifest.toml.
 
 `sync` rewrites the rebar3 files, downloading the tarballs of the packages
 rebar.lock does not lock yet at their versions. `check` fails, without the
@@ -51,8 +57,18 @@ from typing import Any, NoReturn
 # which rebar.config leaves out.
 GLEAM_ONLY = {"gleam_stdlib"}
 
+# The protoc plugin the others build on, and its application.
+ERLANG_PLUGIN = "protoc-gen-trevrpc-erlang"
+ERLANG_PLUGIN_APP = "protoc_gen_trevrpc_erlang"
+
 # The protoc plugins that carry protoc-gen-trevrpc-erlang's modules, and so its gpb.
 PLUGINS_ON_ERLANG = ("protoc-gen-trevrpc-gleam", "protoc-gen-trevrpc-elixir")
+
+# The plugin whose Gleam package builds from a manifest.toml of its own.
+GLEAM_PLUGIN = "protoc-gen-trevrpc-gleam"
+
+# A package's line in a manifest.toml, which Gleam writes one per line.
+MANIFEST_PACKAGE = re.compile(r'^  \{ name = "([^"]+)",.*\},$', re.MULTILINE)
 
 # The packages beside the runtime that rebar3 builds with the runtime as a
 # checkout, and the interop executable takes as checkouts.
@@ -67,7 +83,6 @@ DEPENDENCY = re.compile(r'\{(\w+), "([^"]*)"(?:, \{pkg, (\w+)\})?\}')
 # A dependency by its bare name, once the others and the comments are gone.
 BARE = re.compile(r"\b([a-z]\w*)\b")
 COMMENT = re.compile(r"%.*$", re.MULTILINE)
-GPB = re.compile(r'\{gpb, "([^"]*)"\}')
 LOCKED = re.compile(r'\{<<"(\w+)">>,\{pkg,<<"(\w+)">>,<<"([^"]+)">>\},(\d+)\}')
 HASH = re.compile(r'\{<<"(\w+)">>, <<"([0-9A-F]+)">>\}')
 
@@ -292,15 +307,54 @@ def synced(root: Path, offline: bool) -> dict[Path, str]:
         interop = merge(interop, deeper(own))
     files[root / "interop" / "rebar.lock"] = render_lock(interop)
 
-    erlang_plugin = root / "protoc-gen-trevrpc-erlang"
-    gpb = GPB.findall((erlang_plugin / "rebar.config").read_text())
+    erlang_plugin = root / ERLANG_PLUGIN
+    plugin_ranges, plugin_local = dependencies(
+        tomllib.loads((erlang_plugin / "gleam.toml").read_text())
+    )
+    files[erlang_plugin / "rebar.config"], plugin_required = synced_config(
+        erlang_plugin / "rebar.config", plugin_ranges, plugin_local
+    )
+    plugin_lock = render_lock(
+        lock(
+            tomllib.loads((erlang_plugin / "manifest.toml").read_text()),
+            plugin_required,
+            read_lock(erlang_plugin / "rebar.lock"),
+            offline,
+        )
+    )
+    files[erlang_plugin / "rebar.lock"] = plugin_lock
     for plugin in PLUGINS_ON_ERLANG:
-        config = (root / plugin / "rebar.config").read_text()
-        if len(gpb) != 1 or len(GPB.findall(config)) != 1:
-            fail("each protoc plugin's rebar.config must require gpb once")
-        files[root / plugin / "rebar.config"] = GPB.sub(f'{{gpb, "{gpb[0]}"}}', config)
-        files[root / plugin / "rebar.lock"] = (erlang_plugin / "rebar.lock").read_text()
+        files[root / plugin / "rebar.config"], _ = synced_config(
+            root / plugin / "rebar.config",
+            plugin_ranges,
+            plugin_local,
+            also_local={ERLANG_PLUGIN_APP},
+        )
+        files[root / plugin / "rebar.lock"] = plugin_lock
+    files[root / GLEAM_PLUGIN / "manifest.toml"] = synced_manifest(
+        root / GLEAM_PLUGIN / "manifest.toml",
+        (erlang_plugin / "manifest.toml").read_text(),
+        plugin_ranges.keys(),
+    )
     return files
+
+
+def synced_manifest(path: Path, source: str, names: AbstractSet[str]) -> str:
+    """The manifest.toml at `path` with the lines of the packages `names`
+    from the manifest.toml `source`."""
+    lines = {m.group(1): m.group(0) for m in MANIFEST_PACKAGE.finditer(source)}
+    text = path.read_text()
+    present = {m.group(1) for m in MANIFEST_PACKAGE.finditer(text)}
+    for name in sorted(names):
+        if name not in lines:
+            fail(f"{ERLANG_PLUGIN}/manifest.toml locks no {name}: run `gleam deps download` there")
+        if name not in present:
+            fail(f"{path} locks no {name}: run `gleam deps download` in {path.parent}")
+
+    def replaced(match: re.Match[str]) -> str:
+        return lines.get(match.group(1), match.group(0))
+
+    return MANIFEST_PACKAGE.sub(replaced, text)
 
 
 def main() -> None:

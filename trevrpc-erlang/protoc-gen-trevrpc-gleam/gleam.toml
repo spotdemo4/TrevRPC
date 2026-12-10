@@ -1,0 +1,21 @@
+# The protoc_gen_trevrpc_gleam Hex package, which gleam publish builds from the
+# plugin's Erlang modules and src/protoc_gen_trevrpc_gleam/run.gleam: a Gleam
+# project adds it as a dev dependency and runs the plugin with
+# `gleam run -m protoc_gen_trevrpc_gleam/run`, as `trevrpc generate --gleam`
+# does. rebar3 builds the escript from rebar.config.
+name = "protoc_gen_trevrpc_gleam"
+version = "1.14.1"
+description = "protoc plugin generating Gleam code for TrevRPC services"
+licences = ["MIT"]
+target = "erlang"
+
+[repository]
+type = "forgejo"
+host = "https://trev.zip"
+user = "llc"
+repo = "TrevRPC"
+
+[dependencies]
+# The plugin next door, which this builds on and which brings gpb, and which
+# flake-release replaces with its Hex version when it publishes both.
+protoc_gen_trevrpc_erlang = { path = "../protoc-gen-trevrpc-erlang" }

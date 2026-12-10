@@ -1,6 +1,7 @@
-//! Installs the generators that aren't found, with their language's package manager: `trevrpc
-//! generate` offers to on a terminal, and `--install` does without asking. Generators that no
-//! package manager installs, such as the Erlang family's escripts, keep their hint.
+//! Installs the generators that aren't found, with their language's package manager, or for one
+//! that runs as a JAR, by downloading it from Maven Central: `trevrpc generate` offers to on a
+//! terminal, and `--install` does without asking. Generators that neither installs, such as
+//! Swift's, keep their hint.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -8,7 +9,9 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::gleamtool;
 use crate::gotool;
+use crate::jar::{self, Jar};
 use crate::plugin::{Invocation, Locator, Runner};
 use crate::project;
 
@@ -21,6 +24,10 @@ pub enum Package {
     Npm(&'static str),
     /// A Python package on pypi.org.
     Python(&'static str),
+    /// A Hex package whose `mix.exs` builds an escript, which `mix escript.install` installs.
+    Mix(&'static str),
+    /// A module of a Hex package, which a Gleam project depends on and runs with `gleam run -m`.
+    Gleam(gleamtool::Tool),
 }
 
 impl Package {
@@ -34,6 +41,14 @@ impl Package {
             Self::Python(package) => {
                 format!("`uv tool install {package}` or `pip install {package}`")
             }
+            Self::Mix(package) => format!("`mix escript.install hex {package}`"),
+            Self::Gleam(tool) => {
+                return format!(
+                    "run again with --install in a Gleam project to add it as a dev dependency, \
+                     or add it with `gleam add --dev {}`",
+                    tool.package
+                );
+            }
         };
         format!("run again with --install to install it, or install it with {how}")
     }
@@ -44,6 +59,8 @@ impl Package {
 pub enum Install {
     /// With its package manager, which `--install` runs.
     Package(Package),
+    /// By downloading its JAR, which runs with java, from Maven Central into the cache.
+    Jar(Jar),
     /// By hand, as this says, such as "build it with ...".
     Hint(&'static str),
 }
@@ -53,6 +70,7 @@ impl Install {
     pub fn hint(self) -> String {
         match self {
             Self::Package(package) => package.hint(),
+            Self::Jar(jar) => jar.hint(),
             Self::Hint(hint) => hint.to_owned(),
         }
     }
@@ -104,7 +122,10 @@ impl Installer {
     /// - an npm package, as a dev dependency of the project of `current` with a `package.json`,
     ///   with the package manager its lockfile names, or else globally with npm;
     /// - a Python package, with `uv add --dev` into the uv project of `current`, or else with `uv
-    ///   tool install` or `pipx install`.
+    ///   tool install` or `pipx install`;
+    /// - a Hex package with an escript, with `mix escript.install`, into Mix's escripts directory;
+    /// - a Gleam project's tool, with `gleam add --dev` into the Gleam project the files are
+    ///   generated into, or else that of `current`.
     ///
     /// `program` finds a package manager.
     pub fn new(
@@ -116,98 +137,123 @@ impl Installer {
         let find = |name: &str| {
             program(name).ok_or_else(|| format!("{name} was not found, which would install it"))
         };
-        let project = |file: &str| {
-            project::dirs(current)
-                .into_iter()
-                .find(|dir| dir.join(file).is_file())
-                .map(Path::to_path_buf)
-        };
-        let install = match package {
-            Package::Go(command) => {
-                let go = find("go")?;
-                match gotool::module(out).or_else(|| gotool::module(current)) {
-                    Some(module) => {
-                        // At the version of the module the module already requires, such as the
-                        // runtime the generated code is for, rather than an upgrade of it.
-                        let required = gotool::required(&module, command);
-                        let version = required.as_deref().unwrap_or("latest");
-                        Self {
-                            program: go,
-                            args: strings(&["get", "-tool", &format!("{command}@{version}")]),
-                            dir: Some(module),
-                            advice: required.map(|version| {
-                                format!(
-                                    "{version} is the version go.mod requires of its module: if \
-                                     that version doesn't provide it, upgrade the module, or run \
-                                     `go get -tool {command}@latest` there"
-                                )
-                            }),
-                        }
-                    }
-                    None => Self {
-                        program: go,
-                        args: strings(&["install", &format!("{command}@latest")]),
-                        dir: None,
-                        advice: None,
-                    },
-                }
+        match package {
+            Package::Go(command) => Ok(Self::go(command, out, current, find("go")?)),
+            Package::Npm(package) => Self::npm(package, current, &find),
+            Package::Python(package) => Self::python(package, current, program),
+            // --force, as trevrpc has asked already, or was told to install.
+            Package::Mix(package) => Ok(Self::command(
+                find("mix")?,
+                &["escript.install", "hex", package, "--force"],
+                None,
+            )),
+            Package::Gleam(tool) => {
+                let project = gleamtool::project(out)
+                    .or_else(|| gleamtool::project(current))
+                    .ok_or_else(|| {
+                        "it runs in a Gleam project, but neither the output directory nor the \
+                         current directory is in one"
+                            .to_owned()
+                    })?;
+                Ok(Self::command(
+                    find("gleam")?,
+                    &["add", "--dev", tool.package],
+                    Some(project),
+                ))
             }
-            Package::Npm(package) => match project("package.json") {
-                Some(dir) => {
-                    let (manager, args): (&str, &[&str]) = if dir.join("pnpm-lock.yaml").is_file() {
-                        ("pnpm", &["add", "--save-dev"])
-                    } else if dir.join("yarn.lock").is_file() {
-                        ("yarn", &["add", "--dev"])
-                    } else if dir.join("bun.lock").is_file() || dir.join("bun.lockb").is_file() {
-                        ("bun", &["add", "--dev"])
-                    } else {
-                        ("npm", &["install", "--save-dev"])
-                    };
-                    let mut args = strings(args);
-                    args.push(package.to_owned());
-                    Self {
-                        program: find(manager)?,
-                        args,
-                        dir: Some(dir),
-                        advice: None,
-                    }
-                }
-                None => Self {
-                    program: find("npm")?,
-                    args: strings(&["install", "--global", package]),
-                    dir: None,
-                    advice: None,
-                },
-            },
-            Package::Python(package) => {
-                match (project("uv.lock"), program("uv"), program("pipx")) {
-                    (Some(dir), Some(uv), _) => Self {
-                        program: uv,
-                        args: strings(&["add", "--dev", package]),
-                        dir: Some(dir),
-                        advice: None,
-                    },
-                    (_, Some(uv), _) => Self {
-                        program: uv,
-                        args: strings(&["tool", "install", package]),
-                        dir: None,
-                        advice: None,
-                    },
-                    (_, None, Some(pipx)) => Self {
-                        program: pipx,
-                        args: strings(&["install", package]),
-                        dir: None,
-                        advice: None,
-                    },
-                    (_, None, None) => {
-                        return Err(
-                            "neither uv nor pipx was found, which would install it".to_owned()
-                        );
-                    }
-                }
-            }
+        }
+    }
+
+    fn command(program: PathBuf, args: &[&str], dir: Option<PathBuf>) -> Self {
+        Self {
+            program,
+            args: strings(args),
+            dir,
+            advice: None,
+        }
+    }
+
+    /// The nearest directory of the project of `current` that holds `file`.
+    fn project_with(current: &Path, file: &str) -> Option<PathBuf> {
+        project::dirs(current)
+            .into_iter()
+            .find(|dir| dir.join(file).is_file())
+            .map(Path::to_path_buf)
+    }
+
+    fn go(command: &str, out: &Path, current: &Path, go: PathBuf) -> Self {
+        let Some(module) = gotool::module(out).or_else(|| gotool::module(current)) else {
+            return Self::command(go, &["install", &format!("{command}@latest")], None);
         };
-        Ok(install)
+        // At the version of the module the module already requires, such as the runtime the
+        // generated code is for, rather than an upgrade of it.
+        let required = gotool::required(&module, command);
+        let install = Self::command(
+            go,
+            &[
+                "get",
+                "-tool",
+                &format!("{command}@{}", required.as_deref().unwrap_or("latest")),
+            ],
+            Some(module),
+        );
+        Self {
+            advice: required.map(|version| {
+                format!(
+                    "{version} is the version go.mod requires of its module: if that version \
+                     doesn't provide it, upgrade the module, or run `go get -tool \
+                     {command}@latest` there"
+                )
+            }),
+            ..install
+        }
+    }
+
+    fn npm(
+        package: &str,
+        current: &Path,
+        find: &dyn Fn(&str) -> Result<PathBuf, String>,
+    ) -> Result<Self, String> {
+        let Some(dir) = Self::project_with(current, "package.json") else {
+            return Ok(Self::command(
+                find("npm")?,
+                &["install", "--global", package],
+                None,
+            ));
+        };
+        let (manager, args): (&str, &[&str]) = if dir.join("pnpm-lock.yaml").is_file() {
+            ("pnpm", &["add", "--save-dev"])
+        } else if dir.join("yarn.lock").is_file() {
+            ("yarn", &["add", "--dev"])
+        } else if dir.join("bun.lock").is_file() || dir.join("bun.lockb").is_file() {
+            ("bun", &["add", "--dev"])
+        } else {
+            ("npm", &["install", "--save-dev"])
+        };
+        let mut args = args.to_vec();
+        args.push(package);
+        Ok(Self::command(find(manager)?, &args, Some(dir)))
+    }
+
+    fn python(
+        package: &str,
+        current: &Path,
+        program: &dyn Fn(&str) -> Option<PathBuf>,
+    ) -> Result<Self, String> {
+        match (
+            Self::project_with(current, "uv.lock"),
+            program("uv"),
+            program("pipx"),
+        ) {
+            (Some(dir), Some(uv), _) => {
+                Ok(Self::command(uv, &["add", "--dev", package], Some(dir)))
+            }
+            (_, Some(uv), _) => Ok(Self::command(uv, &["tool", "install", package], None)),
+            (_, None, Some(pipx)) => Ok(Self::command(pipx, &["install", package], None)),
+            (_, None, None) => {
+                Err("neither uv nor pipx was found, which would install it".to_owned())
+            }
+        }
     }
 
     /// Runs the command, with its output on stderr, as trevrpc's own.
@@ -235,13 +281,63 @@ impl Installer {
     }
 }
 
+/// How a missing generator is installed.
+enum Action {
+    Command(Installer),
+    Download(Jar),
+}
+
+impl fmt::Display for Action {
+    /// After "Install it" and "installing it".
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(install) => write!(f, "with {install}"),
+            Self::Download(jar) => f.write_str(&jar.describe()),
+        }
+    }
+}
+
+impl Action {
+    /// What installs the generator, as `install` says, for output into `out` from `current`.
+    fn new(
+        install: Install,
+        out: &Path,
+        current: &Path,
+        locator: &Locator,
+    ) -> Result<Option<Self>, String> {
+        match install {
+            Install::Package(package) => {
+                Installer::new(package, out, current, &|program| locator.search(program))
+                    .map(|install| Some(Self::Command(install)))
+            }
+            Install::Jar(jar) => {
+                jar::java(|program| locator.search(program)).ok_or_else(|| {
+                    "java was not found, which would run it: set JAVA_HOME, or put java \
+                         on PATH"
+                        .to_owned()
+                })?;
+                Ok(Some(Self::Download(jar)))
+            }
+            Install::Hint(_) => Ok(None),
+        }
+    }
+
+    fn run(&self) -> Result<(), String> {
+        match self {
+            Self::Command(install) => install.run(),
+            Self::Download(jar) => jar::download(jar).map(drop),
+        }
+    }
+}
+
 fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|&arg| arg.to_owned()).collect()
 }
 
-/// Installs the generators of `invocations` that `locator` doesn't find and a package manager
-/// installs: each one, with `Mode::Always`, or each one the user agrees to on the terminal, with
-/// `Mode::Ask`, which asks nothing without one. The others are left for their errors.
+/// Installs the generators of `invocations` that `locator` doesn't find and a package manager or a
+/// download installs: each one, with `Mode::Always`, or each one the user agrees to on the
+/// terminal, with `Mode::Ask`, which asks nothing without one. The others are left for their
+/// errors.
 pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Result<(), String> {
     let ask = match mode {
         Mode::Always => false,
@@ -252,38 +348,42 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
         .map_err(|error| format!("failed to read the current directory: {error}"))?;
     let mut seen = HashSet::new();
     for invocation in invocations {
-        let (Runner::External, Some(Install::Package(package))) =
-            (invocation.runner, invocation.install)
-        else {
+        let (Runner::External, Some(install)) = (invocation.runner, invocation.install) else {
             continue;
         };
         let name = &invocation.name;
-        if !seen.insert(name) || locator.plugin(name, &invocation.out)?.is_some() {
+        if !seen.insert(name)
+            || locator
+                .generator(name, &invocation.out, invocation.install)?
+                .is_some()
+        {
             continue;
         }
-        let install = match Installer::new(package, &invocation.out, &current, &|program| {
-            locator.search(program)
-        }) {
-            Ok(install) => install,
+        let action = match Action::new(install, &invocation.out, &current, locator) {
+            Ok(Some(action)) => action,
+            Ok(None) => continue,
             // Its error says how to install it by hand.
             Err(_) if ask => continue,
             Err(error) => return Err(format!("can't install protoc-gen-{name}: {error}")),
         };
         if ask {
-            let question = format!("protoc-gen-{name} was not found. Install it with {install}?");
+            let question = format!("protoc-gen-{name} was not found. Install it {action}?");
             if !confirm(&question, &mut io::stdin().lock(), &mut io::stderr())? {
                 continue;
             }
         } else {
-            eprintln!("trevrpc: installing protoc-gen-{name} with {install}");
+            eprintln!("trevrpc: installing protoc-gen-{name} {action}");
         }
-        install
+        action
             .run()
             .map_err(|error| format!("installing protoc-gen-{name}: {error}"))?;
-        if locator.plugin(name, &invocation.out)?.is_none() {
+        if locator
+            .generator(name, &invocation.out, invocation.install)?
+            .is_none()
+        {
             return Err(format!(
-                "{install} installed protoc-gen-{name}, but it is in neither the project nor \
-                 PATH: add the directory it went into to PATH, or name it with --plugin-path \
+                "protoc-gen-{name} was installed {action}, but it is in neither the project \
+                 nor PATH: add the directory it went into to PATH, or name it with --plugin-path \
                  {name}=PATH"
             ));
         }

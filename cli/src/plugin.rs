@@ -1,12 +1,13 @@
 //! Runs generators, through the protoc plugin protocol: `protoc-gen-<name>` executables,
 //! protoc's built-in generators, and the Rust generators built into this binary.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use prost::Message;
 use prost_types::compiler::code_generator_response;
@@ -15,8 +16,10 @@ use libprotoc::descriptor::{EDITION_2024, EDITION_PROTO2};
 use libprotoc::{EncodedFileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
 
 use crate::compile::Schema;
+use crate::gleamtool;
 use crate::gotool;
-use crate::install::Install;
+use crate::install::{Install, Package};
+use crate::jar;
 use crate::output::{GeneratedFile, relative_path};
 use crate::project;
 use crate::scope::{self, Scope};
@@ -128,11 +131,15 @@ pub struct Invocation {
 
 /// Finds the executables of generators: those `--plugin-path` names, then those the `go.mod` of
 /// the output's module pins as tools, then those of the project, in `node_modules/.bin` and
-/// `.venv/bin`, as npx and uv run find them, then those on `PATH`.
+/// `.venv/bin`, as npx and uv run find them, then those on `PATH`, then the escripts `mix
+/// escript.install` installed.
 pub struct Locator {
     overrides: BTreeMap<String, PathBuf>,
     current: Option<PathBuf>,
     dirs: Vec<PathBuf>,
+    /// The JARs in the cache whose checksums matched, by artifact, so that a run checks each one
+    /// once. Only those found are kept: a JAR installed during the run is found afterwards.
+    jars: Mutex<HashMap<&'static str, PathBuf>>,
 }
 
 /// How to run a generator.
@@ -142,6 +149,9 @@ pub struct Executable {
     pub args: Vec<OsString>,
     /// The directory to run it in, or the current one.
     pub dir: Option<PathBuf>,
+    /// Whether it writes its response to a file whose path follows its arguments, instead of to its
+    /// standard output, which then goes to the user's stderr.
+    pub response_file: bool,
 }
 
 impl Executable {
@@ -150,6 +160,7 @@ impl Executable {
             program,
             args: Vec::new(),
             dir: None,
+            response_file: false,
         }
     }
 }
@@ -170,10 +181,12 @@ impl Locator {
         if let Some(path) = std::env::var_os("PATH") {
             dirs.extend(std::env::split_paths(&path));
         }
+        dirs.extend(mix_escripts());
         Self {
             overrides,
             current,
             dirs,
+            jars: Mutex::new(HashMap::new()),
         }
     }
 
@@ -197,9 +210,89 @@ impl Locator {
                 program: go,
                 args: vec![OsString::from("tool"), OsString::from(tool.package)],
                 dir: Some(tool.module),
+                response_file: false,
             }));
         }
         Ok(self.find(name, &executable).map(Executable::at))
+    }
+
+    /// How to run the generator `name` for output into `out`: the one `--plugin-path` names; for one
+    /// that runs as a module of a Gleam project's dependency, with `gleam run -m` in the Gleam
+    /// project the files are generated into, or else that of the current directory, when it
+    /// depends on its package; as [`Self::plugin`] finds it; or else, for one that `install`
+    /// downloads as a JAR, the newest one in the cache, with java.
+    pub fn generator(
+        &self,
+        name: &str,
+        out: &Path,
+        install: Option<Install>,
+    ) -> Result<Option<Executable>, String> {
+        if let (false, Some(Install::Package(Package::Gleam(tool)))) =
+            (self.overrides.contains_key(name), install)
+            && let Some(project) = self.gleam_project(out, tool.package)
+        {
+            let gleam = self.search("gleam").ok_or_else(|| {
+                format!(
+                    "{} depends on {}, which runs protoc-gen-{name}, but gleam was not found",
+                    project.join("gleam.toml").display(),
+                    tool.package
+                )
+            })?;
+            return Ok(Some(Executable {
+                program: gleam,
+                args: tool.run_args(),
+                dir: Some(project),
+                // gleam run passes on what rebar3 prints while it builds a dependency.
+                response_file: true,
+            }));
+        }
+        if let Some(executable) = self.plugin(name, out)? {
+            return Ok(Some(executable));
+        }
+        let Some(Install::Jar(jar)) = install else {
+            return Ok(None);
+        };
+        let Some(path) = self.cached_jar(&jar) else {
+            return Ok(None);
+        };
+        let java = jar::java(|program| self.search(program)).ok_or_else(|| {
+            format!(
+                "protoc-gen-{name} is {}, but java, which runs it, was not found: set JAVA_HOME, \
+                 or put java on PATH",
+                path.display()
+            )
+        })?;
+        Ok(Some(Executable {
+            program: java,
+            args: vec![OsString::from("-jar"), path.into_os_string()],
+            dir: None,
+            response_file: false,
+        }))
+    }
+
+    /// The newest JAR of `jar` in the cache whose checksum matches, checked once per run.
+    fn cached_jar(&self, jar: &jar::Jar) -> Option<PathBuf> {
+        let jars = || {
+            self.jars
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let known = jars().get(jar.artifact).cloned();
+        if known.is_some() {
+            return known;
+        }
+        // Checked without the lock: two generators that run the same JAR check it at most twice.
+        let path = jar::cached(jar)?;
+        jars().insert(jar.artifact, path.clone());
+        Some(path)
+    }
+
+    /// The Gleam project holding `out`, or else the current directory, when it depends on `package`.
+    fn gleam_project(&self, out: &Path, package: &str) -> Option<PathBuf> {
+        gleamtool::project(out)
+            .into_iter()
+            .chain(self.current.as_deref().and_then(gleamtool::project))
+            .find(|project| gleamtool::depends(project, package))
     }
 
     /// The tool named `executable` that the `go.mod` of the module holding `out`, or else of the
@@ -242,6 +335,26 @@ impl Locator {
             })
         })
     }
+}
+
+/// The directory `mix escript.install` installs escripts into: `escripts` in Mix's home, which is
+/// `MIX_HOME`, or with `MIX_XDG` set, `mix` in the XDG data directory, or else `~/.mix`.
+fn mix_escripts() -> Option<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = set("MIX_HOME").map(PathBuf::from).or_else(|| {
+        let user = set("HOME")
+            .or_else(|| set("USERPROFILE"))
+            .map(PathBuf::from);
+        if set("MIX_XDG").is_some() {
+            set("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| user.map(|user| user.join(".local").join("share")))
+                .map(|data| data.join("mix"))
+        } else {
+            user.map(|user| user.join(".mix"))
+        }
+    })?;
+    Some(home.join("escripts"))
 }
 
 #[cfg(unix)]
@@ -288,7 +401,8 @@ pub fn run(
             (builtin.generate)(&request()).map_err(|error| format!("{name}: {error}"))?
         }
         Runner::External => {
-            let Some(executable) = locator.plugin(name, &invocation.out)? else {
+            let Some(executable) = locator.generator(name, &invocation.out, invocation.install)?
+            else {
                 let install = invocation
                     .install
                     .map(|install| format!("; {}", install.hint()))
@@ -340,8 +454,9 @@ fn response_files(
     Ok(generated)
 }
 
-/// Runs `executable`, writing `input` to its stdin, and returns its stdout. Its stderr is the
-/// user's, where generators print their warnings.
+/// Runs `executable`, writing `input` to its stdin, and returns its stdout, or for one that writes
+/// its response to a file, the file. Its stderr is the user's, where generators print their
+/// warnings.
 fn run_process(executable: &Executable, input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
     let program = &executable.program;
     let mut command = Command::new(program);
@@ -349,13 +464,27 @@ fn run_process(executable: &Executable, input: Option<Vec<u8>>) -> Result<Vec<u8
     if let Some(dir) = &executable.dir {
         command.current_dir(dir);
     }
+    let response = if executable.response_file {
+        let dir = tempfile::tempdir()
+            .map_err(|error| format!("failed to create a directory: {error}"))?;
+        let path = dir.path().join("response.binpb");
+        command.arg(&path);
+        Some((dir, path))
+    } else {
+        None
+    };
+    let stdout = if response.is_some() {
+        Stdio::from(std::io::stderr())
+    } else {
+        Stdio::piped()
+    };
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|error| format!("failed to run {}: {error}", program.display()))?;
@@ -378,7 +507,16 @@ fn run_process(executable: &Executable, input: Option<Vec<u8>>) -> Result<Vec<u8
             .map_err(|_| "the request writer panicked".to_owned())?
             .map_err(|error| format!("failed to write the request: {error}"))?;
     }
-    Ok(output.stdout)
+    match response {
+        Some((_dir, path)) => fs::read(&path).map_err(|error| {
+            format!(
+                "{} wrote no response to {}: {error}",
+                program.display(),
+                path.display()
+            )
+        }),
+        None => Ok(output.stdout),
+    }
 }
 
 /// Runs protoc's built-in generator `invocation.name`, which reads the compiled descriptors rather
@@ -418,6 +556,7 @@ fn run_protoc(
         program: protoc,
         args,
         dir: None,
+        response_file: false,
     };
     run_process(&protoc, None).map_err(|error| format!("{name}: {error}"))?;
 

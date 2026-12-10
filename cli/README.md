@@ -136,23 +136,29 @@ Without `paths` or `module`, both Go generators get `paths=source_relative`, pro
 The Rust generators are built in. Others are found in this order:
 
 1. `--plugin-path NAME=PATH`, which also replaces a built-in generator, and `--plugin-path protoc=PATH` for protoc;
-2. a tool that the `go.mod` of the module the files are generated into pins (the nearest `go.mod` in the output directory or above it, or else in the current directory or above it), which runs with `go tool` in that module, so Go projects pin `protoc-gen-go` and `protoc-gen-trevrpc-go` with `go get -tool` as they pin their other tools;
-3. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
-4. `PATH`.
+2. for `protoc-gen-trevrpc-gleam`, the `protoc_gen_trevrpc_gleam` dependency (or dev dependency) of the Gleam project the files are generated into (the nearest `gleam.toml` in the output directory or above it, or else in the current directory or above it), which runs as `gleam run -m protoc_gen_trevrpc_gleam/run` in that project and writes its response to a file, as `gleam run` prints what rebar3 says while it builds the generator's dependencies;
+3. a tool that the `go.mod` of the module the files are generated into pins (the nearest `go.mod` in the output directory or above it, or else in the current directory or above it), which runs with `go tool` in that module, so Go projects pin `protoc-gen-go` and `protoc-gen-trevrpc-go` with `go get -tool` as they pin their other tools;
+4. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
+5. `PATH`;
+6. the escripts `mix escript.install` installed, in `escripts` of Mix's home: `MIX_HOME`, or with `MIX_XDG` set, `mix` in `XDG_DATA_HOME` (or `~/.local/share`), or else `~/.mix`;
+7. for `protoc-gen-trevrpc-kotlin`, the newest JAR of `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin` in the cache (`TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory), which runs with `java -jar`, with `JAVA_HOME`'s java or else the one on `PATH`. A JAR whose checksum no longer matches the one written beside it is passed over.
 
 Every generator runs, all at once, before anything is written: if one fails, nothing is. The files are then written to temporary files beside them, which replace them once all are written, so a failure to write one, such as a full disk, leaves them all as they were. A file whose content is unchanged is not rewritten, so build tools that compare modification times don't rebuild.
 
 ### Installing generators
 
-A generator that isn't found and that its language's package manager installs, the Go, JavaScript and Python ones, can be installed for the run:
+A generator that isn't found can be installed for the run, all but Swift's:
 
 - a Go generator with `go get -tool` into the module the files are generated into (or else that of the current directory), at the version that module already requires of the generator's module, such as the runtime it generates for, or else the latest, so that the next run finds it with `go tool`; outside a module, with `go install`;
 - a JavaScript generator as a dev dependency of the nearest `package.json` in the current directory or above it, up to the root of its Git repository, with the package manager its lockfile names (npm, pnpm, yarn or bun), into `node_modules/.bin`; outside a project, with `npm install --global`;
-- a Python generator with `uv add --dev` into the uv project of the current directory (the nearest `uv.lock`, found as `package.json` is), into `.venv/bin`; outside one, with `uv tool install`, or `pipx install` without uv.
+- a Python generator with `uv add --dev` into the uv project of the current directory (the nearest `uv.lock`, found as `package.json` is), into `.venv/bin`; outside one, with `uv tool install`, or `pipx install` without uv;
+- the Erlang and Elixir generators with `mix escript.install hex protoc_gen_trevrpc_erlang` (or `_elixir`), which builds the escript from its Hex package and puts it in Mix's escripts, so it needs Elixir on Erlang/OTP 29 or later. Mix resolves gpb within the generator's requirement without a lock, so it may build a newer gpb release than the repository's builds lock;
+- the Gleam generator with `gleam add --dev protoc_gen_trevrpc_gleam` into the Gleam project the files are generated into, or else that of the current directory; outside one, it isn't installed;
+- the Kotlin generator by downloading the newest release of its JAR from Maven Central into the cache, checked against the SHA-1 checksum Maven Central publishes beside it, if java is found to run it. The checksum comes from the same server as the JAR, so it guards against a corrupted download, not a changed one: HTTPS is what vouches for the server. `TREVRPC_MAVEN_URL` replaces `https://repo1.maven.org/maven2`, for a mirror, and trevrpc warns when it isn't `https://`.
 
-Only the Go generators are installed at the version the project already uses: the JavaScript and Python ones are installed at their latest release, which may be newer than the runtime the project depends on, such as an older `@trevrpc/trevrpc` or `trevrpc-py`. Match them by hand, or upgrade the runtime.
+Only the Go generators are installed at the version the project already uses: the others are installed at their latest release, which may be newer than the runtime the project depends on, such as an older `@trevrpc/trevrpc`, `trevrpc-py` or `trevrpc`. Match them by hand, or upgrade the runtime. A Kotlin JAR stays in the cache until it is removed from it, and the newest one there runs.
 
-On a terminal, `trevrpc generate` asks before it installs each one, naming the command and the directory it runs in; `--install` installs them without asking, for scripts and CI. Without a terminal or `--install`, nothing is installed, and the error says how to install the generator. Swift's, Kotlin's and the Erlang family's generators, which no package manager installs, are never installed: their errors say how to build or fetch them.
+On a terminal, `trevrpc generate` asks before it installs each one, naming the command and the directory it runs in; `--install` installs them without asking, for scripts and CI. Without a terminal or `--install`, nothing is installed, and the error says how to install the generator. Swift's generator, which no package manager installs, is never installed: its error says how to build it.
 
 ## As a protoc plugin
 

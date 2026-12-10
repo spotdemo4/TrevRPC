@@ -400,6 +400,30 @@
               inherit (self.packages.${system}) trevrpc-erlang trevrpc-erlang-protovalidate;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
+            # The sources of the protoc plugins' Hex packages, which the release publishes: the
+            # Erlang and Elixir plugins with rebar3, which `mix escript.install hex` installs, and
+            # the Gleam plugin with Gleam, which Gleam projects run with `gleam run -m`. The
+            # trevrpc-erlang package builds and tests the plugins.
+            trevrpc-erlang-protoc-gen-erlang = erlang.callPackage ./trevrpc-erlang/hex-source.nix { } {
+              pname = "trevrpc-erlang-protoc-gen-erlang";
+              inherit (self.packages.${system}.trevrpc-erlang.protocGen) version;
+              directory = ./trevrpc-erlang/protoc-gen-trevrpc-erlang;
+              description = "protoc plugin generating Erlang code for TrevRPC services";
+            };
+            trevrpc-erlang-protoc-gen-gleam = erlang.callPackage ./trevrpc-erlang/hex-source.nix { } {
+              pname = "trevrpc-erlang-protoc-gen-gleam";
+              inherit (self.packages.${system}.trevrpc-erlang.protocGenGleam) version;
+              directory = ./trevrpc-erlang/protoc-gen-trevrpc-gleam;
+              dependencies = [ ./trevrpc-erlang/protoc-gen-trevrpc-erlang ];
+              description = "protoc plugin generating Gleam code for TrevRPC services";
+            };
+            trevrpc-erlang-protoc-gen-elixir = erlang.callPackage ./trevrpc-erlang/hex-source.nix { } {
+              pname = "trevrpc-erlang-protoc-gen-elixir";
+              inherit (self.packages.${system}.trevrpc-erlang.protocGenElixir) version;
+              directory = ./trevrpc-erlang/protoc-gen-trevrpc-elixir;
+              dependencies = [ ./trevrpc-erlang/protoc-gen-trevrpc-erlang ];
+              description = "protoc plugin generating Elixir code for TrevRPC services";
+            };
             trevrpc-go-protovalidate = pkgs.callPackage ./trevrpc-go/protovalidatetrevrpc { };
             # The Go interop and load benchmark executable, a module of its own so that the
             # TrevRPC module does not depend on protovalidate.

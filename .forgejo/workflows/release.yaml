@@ -44,6 +44,12 @@ jobs:
       # Hex requirements on. autocert, which only has gleam.toml and depends on none of them, goes
       # out with gleam publish too.
       #
+      # The protoc plugins go out after them: protoc_gen_trevrpc_erlang and
+      # protoc_gen_trevrpc_elixir with rebar3, each with a mix.exs that `mix escript.install hex`
+      # builds its escript with, and protoc_gen_trevrpc_gleam, whose Gleam module Gleam projects run
+      # it with, with gleam publish. The Elixir plugin's _checkouts link and the Gleam plugin's path
+      # dependency on the Erlang plugin become Hex requirements on the version this run publishes.
+      #
       # hex.pm holds a release published with an API key as a staged release until an owner
       # approves it on the dashboard. HEXPM_STAGED_TIMEOUT makes flake-release wait for that
       # approval, printing the approval link, before it verifies and publishes the packages that
@@ -65,6 +71,9 @@ jobs:
             packages.x86_64-linux.trevrpc-erlang-otel
             packages.x86_64-linux.trevrpc-erlang-protovalidate
             packages.x86_64-linux.trevrpc-erlang-autocert
+            packages.x86_64-linux.trevrpc-erlang-protoc-gen-erlang
+            packages.x86_64-linux.trevrpc-erlang-protoc-gen-gleam
+            packages.x86_64-linux.trevrpc-erlang-protoc-gen-elixir
 
   go:
     # zizmor: ignore[excessive-permissions]

@@ -1,7 +1,9 @@
 //! The languages: the generators each runs, the files each of those generates, and which of
 //! them gets each of the language's options, since most generators refuse options they don't know.
 
+use crate::gleamtool;
 use crate::install::{Install, Package};
+use crate::jar::Jar;
 use crate::plugin::{self, Runner};
 use crate::scope::Scope;
 
@@ -70,14 +72,16 @@ const JAVA: Plugin = Plugin {
     scope: Scope::Imports,
     install: None,
 };
+// An executable JAR on Maven Central, which runs on JDK 21 or later.
 const TREVRPC_KOTLIN: Plugin = external(
     "trevrpc-kotlin",
     Scope::Own,
-    Install::Hint(
-        "run the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from Maven \
-         Central with `java -jar` from a script of that name, or `nix shell \
-         git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`",
-    ),
+    Install::Jar(Jar {
+        group: "zip.trev.trevrpc",
+        artifact: "protoc-gen-trevrpc-kotlin",
+        classifier: "jdk21",
+        otherwise: "`nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`",
+    }),
 );
 // Python: protobuf-py modules import the modules of the messages they use.
 const PY: Plugin = external(
@@ -106,15 +110,28 @@ const TREVRPC_SWIFT: Plugin = external(
          that depends on trevrpc-swift",
     ),
 );
-const ERLANG_INSTALL: Install = Install::Hint(
-    "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds it into result/bin, \
-     or `rebar3 escriptize` in its directory of trevrpc-erlang",
+// Erlang and Elixir: the message modules carry the messages they use from imported files. Their
+// Hex packages build escripts with Mix.
+const TREVRPC_ERLANG: Plugin = external(
+    "trevrpc-erlang",
+    Scope::Own,
+    Install::Package(Package::Mix("protoc_gen_trevrpc_erlang")),
 );
-// Erlang and Elixir: the message modules carry the messages they use from imported files.
-const TREVRPC_ERLANG: Plugin = external("trevrpc-erlang", Scope::Own, ERLANG_INSTALL);
-const TREVRPC_ELIXIR: Plugin = external("trevrpc-elixir", Scope::Own, ERLANG_INSTALL);
-// Gleam: the types of every imported file, the well-known types included.
-const TREVRPC_GLEAM: Plugin = external("trevrpc-gleam", Scope::All, ERLANG_INSTALL);
+const TREVRPC_ELIXIR: Plugin = external(
+    "trevrpc-elixir",
+    Scope::Own,
+    Install::Package(Package::Mix("protoc_gen_trevrpc_elixir")),
+);
+// Gleam: the types of every imported file, the well-known types included. A Gleam project runs it
+// as a module of its dev dependency.
+const TREVRPC_GLEAM: Plugin = external(
+    "trevrpc-gleam",
+    Scope::All,
+    Install::Package(Package::Gleam(gleamtool::Tool {
+        package: "protoc_gen_trevrpc_gleam",
+        module: "protoc_gen_trevrpc_gleam/run",
+    })),
+);
 
 /// The generators of a language, each with its options.
 pub type Plan = Vec<(Plugin, Vec<String>)>;

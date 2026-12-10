@@ -508,9 +508,6 @@ fn a_missing_plugin_says_how_to_install_it_and_nothing_is_written() {
 
 #[test]
 fn a_missing_trevrpc_plugin_says_how_to_install_it() {
-    const ERLANG: &str = "`nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang` builds \
-                          it into result/bin, or `rebar3 escriptize` in its directory of \
-                          trevrpc-erlang";
     let languages: [(&str, &[&str], &str); 8] = [
         (
             "go",
@@ -528,8 +525,9 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
         (
             "kotlin",
             &[],
-            "run the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from Maven \
-             Central with `java -jar` from a script of that name, or `nix shell \
+            "run again with --install to download the \
+             zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from Maven Central, \
+             which runs with `java -jar`, or `nix shell \
              git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin`",
         ),
         (
@@ -544,15 +542,32 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
             "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a \
              package that depends on trevrpc-swift",
         ),
-        ("erlang", &[], ERLANG),
-        ("elixir", &[], ERLANG),
-        ("gleam", &[], ERLANG),
+        (
+            "erlang",
+            &[],
+            "run again with --install to install it, or install it with `mix escript.install \
+             hex protoc_gen_trevrpc_erlang`",
+        ),
+        (
+            "elixir",
+            &[],
+            "run again with --install to install it, or install it with `mix escript.install \
+             hex protoc_gen_trevrpc_elixir`",
+        ),
+        (
+            "gleam",
+            &[],
+            "run again with --install in a Gleam project to add it as a dev dependency, or add \
+             it with `gleam add --dev protoc_gen_trevrpc_gleam`",
+        ),
     ];
     for (language, options, install) in languages {
         let temp = tempfile::tempdir().unwrap();
         let output = trevrpc()
             .current_dir(temp.path())
             .env("PATH", "")
+            // No escripts that mix escript.install put in the user's ~/.mix.
+            .env("MIX_HOME", temp.path().join("mix"))
             .arg("generate")
             .arg(format!("--{language}"))
             .arg("out")
@@ -863,6 +878,467 @@ fn a_failed_install_at_the_required_version_names_it() {
     );
 }
 
+/// A Git repository with a Gleam project, whose files the Erlang family's generators generate,
+/// with `mix` and `gleam` in `bin` that record how they were run in `runs`, and `cat`, `mkdir`
+/// and `chmod`, which they run, as all of `PATH`: `mix escript.install` installs a generator that
+/// answers with nothing into `MIX_HOME`'s escripts, `gleam add --dev` adds the package to
+/// gleam.toml, and `gleam run` runs that generator.
+#[cfg(unix)]
+struct Beam {
+    temp: tempfile::TempDir,
+    bin: PathBuf,
+    runs: PathBuf,
+}
+
+#[cfg(unix)]
+impl Beam {
+    fn new() -> Self {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        copy_interop_protos(&repo.join("proto"));
+        fs::write(
+            repo.join("gleam.toml"),
+            "name = \"app\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for tool in ["cat", "mkdir", "chmod"] {
+            let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join(tool))
+                .find(|path| path.is_file())
+                .unwrap();
+            symlink(found, bin.join(tool)).unwrap();
+        }
+        let generator = temp.path().join("generator");
+        fs::write(
+            &generator,
+            "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+        let runs = temp.path().join("runs");
+        let (generator_path, log) = (generator.display(), runs.display());
+        let tools = [
+            (
+                "mix",
+                format!(
+                    "#!/bin/sh\necho \"$PWD mix $*\" >> \"{log}\"\nmkdir -p \"$MIX_HOME/escripts\"\n\
+                     escript=\"$MIX_HOME/escripts/$(echo \"$3\" | tr _ -)\"\n\
+                     cat \"{generator_path}\" > \"$escript\"\nchmod +x \"$escript\"\n"
+                ),
+            ),
+            (
+                "gleam",
+                format!(
+                    "#!/bin/sh\necho \"$PWD gleam $*\" >> \"{log}\"\ncase $1 in\n\
+                     add) printf '\\n[dev-dependencies]\\n%s = \">= 1.0.0 and < 2.0.0\"\\n' \"$3\" >> gleam.toml ;;\n\
+                     run) eval \"response=\\${{$#}}\"; exec \"{generator_path}\" > \"$response\" ;;\nesac\n"
+                ),
+            ),
+        ];
+        for (name, script) in tools {
+            let path = bin.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // tr, which the mix above runs.
+        let tr = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("tr"))
+            .find(|path| path.is_file())
+            .unwrap();
+        symlink(tr, bin.join("tr")).unwrap();
+        Self { temp, bin, runs }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.temp.path().join("repo")
+    }
+
+    fn mix_home(&self) -> PathBuf {
+        self.temp.path().join("mix")
+    }
+
+    /// `trevrpc generate` of Erlang, Elixir and Gleam, with `args`.
+    fn generate(&self, args: &[&str]) -> Output {
+        trevrpc()
+            .current_dir(self.repo())
+            .env("PATH", &self.bin)
+            .env("MIX_HOME", self.mix_home())
+            .args(["generate", "--erlang", "gen/erl", "--elixir", "gen/ex"])
+            .args(["--gleam", "src/gen"])
+            .args(args)
+            .arg("proto")
+            .output()
+            .unwrap()
+    }
+
+    fn runs(&self) -> String {
+        fs::read_to_string(&self.runs).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_installs_the_erlang_familys_generators_with_mix_and_gleam() {
+    let beam = Beam::new();
+    let output = beam.generate(&["--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let repo = beam.repo();
+    let repo = repo.display();
+    // mix escript.install installs the escripts for the user, and gleam add --dev adds the Gleam
+    // generator to the project, where gleam run runs it.
+    // The response file's path follows gleam run's arguments.
+    let runs = beam.runs();
+    assert!(runs.ends_with("/response.binpb\n"), "{runs}");
+    assert_eq!(
+        runs.rsplit_once(' ').unwrap().0,
+        format!(
+            "{repo} mix escript.install hex protoc_gen_trevrpc_erlang --force\n\
+             {repo} gleam add --dev protoc_gen_trevrpc_gleam\n\
+             {repo} mix escript.install hex protoc_gen_trevrpc_elixir --force\n\
+             {repo} gleam run --target erlang --no-print-progress -m protoc_gen_trevrpc_gleam/run --"
+        )
+    );
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-gleam with `gleam add --dev \
+             protoc_gen_trevrpc_gleam` in {repo}\n"
+        )),
+        "{stderr}"
+    );
+    assert!(
+        beam.mix_home()
+            .join("escripts/protoc-gen-trevrpc-erlang")
+            .is_file()
+    );
+
+    // Installed, they are found the next time: the escripts in MIX_HOME, and the Gleam generator
+    // as the project's dependency.
+    let output = beam.generate(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let last = beam.runs().lines().last().unwrap().to_owned();
+    assert!(
+        last.starts_with(&format!(
+            "{repo} gleam run --target erlang --no-print-progress -m protoc_gen_trevrpc_gleam/run -- "
+        )),
+        "{last}"
+    );
+    assert_eq!(beam.runs().lines().count(), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_gleam_generator_is_installed_only_into_a_gleam_project() {
+    let beam = Beam::new();
+    fs::remove_file(beam.repo().join("gleam.toml")).unwrap();
+    let output = trevrpc()
+        .current_dir(beam.repo())
+        .env("PATH", &beam.bin)
+        .env("MIX_HOME", beam.mix_home())
+        .args(["generate", "--gleam", "src/gen", "--install", "proto"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "trevrpc: can't install protoc-gen-trevrpc-gleam: it runs in a Gleam project, but \
+             neither the output directory nor the current directory is in one\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(beam.runs(), "");
+}
+
+/// A Maven repository with the Kotlin generator's version metadata, a JAR of `RELEASE`, and its
+/// checksum, served one request per connection at its `TREVRPC_MAVEN_URL`, which counts the
+/// requests it gets.
+#[cfg(unix)]
+mod maven {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sha1::{Digest, Sha1};
+
+    pub const RELEASE: &str = "1.14.1";
+    const DIR: &str = "/zip/trev/trevrpc/protoc-gen-trevrpc-kotlin";
+
+    /// The "JAR", which the fake java runs with sh: a generator that answers with one file,
+    /// `kotlin.txt`, holding `from the jar`, and its support for proto3 optional fields.
+    pub const JAR: &[u8] = b"cat > /dev/null\n\
+        printf '\\020\\001\\172\\032\\012\\012kotlin.txt\\172\\014from the jar'\n";
+
+    pub struct Repository {
+        pub url: String,
+        pub requests: Arc<AtomicUsize>,
+    }
+
+    /// Starts the repository, which sends `checksum` as the JAR's, or its own.
+    pub fn start(checksum: Option<&str>) -> Repository {
+        let sha1 = Sha1::digest(JAR)
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+        let jar = format!("{DIR}/{RELEASE}/protoc-gen-trevrpc-kotlin-{RELEASE}-jdk21.jar");
+        let files: BTreeMap<String, Vec<u8>> = [
+            (
+                format!("{DIR}/maven-metadata.xml"),
+                format!(
+                    "<metadata><versioning><latest>{RELEASE}</latest><release>{RELEASE}</release>\
+                     </versioning></metadata>"
+                )
+                .into_bytes(),
+            ),
+            (
+                format!("{jar}.sha1"),
+                checksum.unwrap_or(&sha1).as_bytes().to_vec(),
+            ),
+            (jar, JAR.to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = files
+                    .get(&path)
+                    .map_or(("404 Not Found", &b""[..]), |body| ("200 OK", body));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+        Repository { url, requests }
+    }
+}
+
+/// A project that generates Kotlin with `bin` as all of `PATH`, which holds a protoc that
+/// generates nothing, so that only the Kotlin generator writes, `cat`, and, with `java`, a java
+/// that runs its JAR with sh and records how it was run in `runs`.
+#[cfg(unix)]
+struct Kotlin {
+    temp: tempfile::TempDir,
+    bin: PathBuf,
+    cache: PathBuf,
+    runs: PathBuf,
+}
+
+#[cfg(unix)]
+impl Kotlin {
+    fn new(java: bool) -> Self {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("repo/.git")).unwrap();
+        copy_interop_protos(&temp.path().join("repo/proto"));
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let which = |tool: &str| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join(tool))
+                .find(|path| path.is_file())
+                .unwrap()
+        };
+        symlink(which("cat"), bin.join("cat")).unwrap();
+        let runs = temp.path().join("runs");
+        let mut scripts = vec![("protoc", "#!/bin/sh\nexit 0\n".to_owned())];
+        if java {
+            scripts.push((
+                "java",
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> \"{}\"\n[ \"$1\" = -jar ] || exit 9\nexec \"{}\" \"$2\"\n",
+                    runs.display(),
+                    which("sh").display()
+                ),
+            ));
+        }
+        for (name, script) in scripts {
+            let path = bin.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cache = temp.path().join("cache");
+        Self {
+            temp,
+            bin,
+            cache,
+            runs,
+        }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.temp.path().join("repo")
+    }
+
+    /// The JAR of `maven::RELEASE` in the cache.
+    fn jar(&self) -> PathBuf {
+        self.cache.join(format!(
+            "maven/zip.trev.trevrpc/protoc-gen-trevrpc-kotlin/{0}/protoc-gen-trevrpc-kotlin-{0}-jdk21.jar",
+            maven::RELEASE
+        ))
+    }
+
+    /// `trevrpc generate --kotlin gen` with `args`, from `repository`.
+    fn generate(&self, repository: &maven::Repository, args: &[&str]) -> Output {
+        trevrpc()
+            .current_dir(self.repo())
+            .env("PATH", &self.bin)
+            .env("TREVRPC_CACHE_DIR", &self.cache)
+            .env("TREVRPC_MAVEN_URL", &repository.url)
+            .env_remove("JAVA_HOME")
+            .args(["generate", "--kotlin", "gen"])
+            .args(args)
+            .arg("proto")
+            .output()
+            .unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_downloads_the_kotlin_generator_and_runs_it_with_java() {
+    use std::sync::atomic::Ordering;
+
+    let kotlin = Kotlin::new(true);
+    let repository = maven::start(None);
+    let output = kotlin.generate(&repository, &["--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-kotlin by downloading the newest release of \
+             zip.trev.trevrpc:protoc-gen-trevrpc-kotlin (jdk21 JAR) from Maven Central into {}\n",
+            kotlin
+                .cache
+                .join("maven/zip.trev.trevrpc/protoc-gen-trevrpc-kotlin")
+                .display()
+        )),
+        "{stderr}"
+    );
+    // The repository is plain HTTP, over which the checksum guards against corruption only.
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: warning: downloading protoc-gen-trevrpc-kotlin over {}/zip/trev/trevrpc/protoc-gen-trevrpc-kotlin/, which isn't https",
+            repository.url
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(kotlin.jar()).unwrap(), maven::JAR);
+    assert_eq!(
+        fs::read_to_string(kotlin.repo().join("gen/kotlin.txt")).unwrap(),
+        "from the jar"
+    );
+    assert_eq!(
+        fs::read_to_string(&kotlin.runs).unwrap(),
+        format!("-jar {}\n", kotlin.jar().display())
+    );
+    // The metadata, the JAR and its checksum.
+    assert_eq!(repository.requests.load(Ordering::SeqCst), 3);
+
+    // Installed, it runs from the cache the next time, without the repository.
+    fs::remove_dir_all(kotlin.repo().join("gen")).unwrap();
+    let output = kotlin.generate(&repository, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(kotlin.repo().join("gen/kotlin.txt").is_file());
+    assert_eq!(repository.requests.load(Ordering::SeqCst), 3);
+
+    // A cached JAR that changed since it was written isn't run.
+    fs::write(kotlin.jar(), "exit 1\n").unwrap();
+    let output = kotlin.generate(&repository, &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "trevrpc: protoc-gen-trevrpc-kotlin was not found; run again with --install to \
+             download the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21 JAR from \
+             Maven Central"
+        ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kotlin_generator_that_does_not_match_its_checksum_is_not_installed() {
+    let kotlin = Kotlin::new(true);
+    let repository = maven::start(Some("0000000000000000000000000000000000000000"));
+    let output = kotlin.generate(&repository, &["--install"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "protoc-gen-trevrpc-kotlin-{0}-jdk21.jar does not match its checksum: expected \
+             0000000000000000000000000000000000000000, got ",
+            maven::RELEASE
+        )),
+        "{stderr}"
+    );
+    assert!(!kotlin.jar().exists());
+    assert!(!kotlin.repo().join("gen").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_kotlin_generator_is_not_downloaded_without_java() {
+    use std::sync::atomic::Ordering;
+
+    let kotlin = Kotlin::new(false);
+    let repository = maven::start(None);
+    let output = kotlin.generate(&repository, &["--install"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "trevrpc: can't install protoc-gen-trevrpc-kotlin: java was not found, which would \
+             run it: set JAVA_HOME, or put java on PATH\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(repository.requests.load(Ordering::SeqCst), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_install_that_trevrpc_cant_find_afterwards_is_an_error() {
@@ -878,9 +1354,9 @@ fn an_install_that_trevrpc_cant_find_afterwards_is_an_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.ends_with(&format!(
-            "trevrpc: `npm install --save-dev @bufbuild/protoc-gen-es` in {} installed \
-             protoc-gen-es, but it is in neither the project nor PATH: add the directory it went \
-             into to PATH, or name it with --plugin-path es=PATH\n",
+            "trevrpc: protoc-gen-es was installed with `npm install --save-dev \
+             @bufbuild/protoc-gen-es` in {}, but it is in neither the project nor PATH: add the \
+             directory it went into to PATH, or name it with --plugin-path es=PATH\n",
             installs.repo.display()
         )),
         "{stderr}"

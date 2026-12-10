@@ -130,9 +130,9 @@ trevrpc-erlang/interop/generate.sh
 
 the Erlang runtime's Hex dependencies are declared in `trevrpc-erlang/gleam.toml` and locked in its `manifest.toml`,
 which Renovate updates. Renovate then runs `nix run .#sync-erlang-deps`, which copies them into rebar3's files:
-`rebar.config`, `rebar.lock`, the interop executable's `rebar.lock`, and `protoc-gen-trevrpc-gleam`'s and
-`protoc-gen-trevrpc-elixir`'s `gpb`, which follows `protoc-gen-trevrpc-erlang`'s. Run it after changing those by hand; the `trevrpc-erlang-deps` check fails
-when they drift
+`rebar.config`, `rebar.lock`, the interop executable's `rebar.lock`, and `protoc-gen-trevrpc-erlang`'s from its own
+`gleam.toml` and `manifest.toml`, whose `gpb` `protoc-gen-trevrpc-gleam` and `protoc-gen-trevrpc-elixir` follow. Run it
+after changing those by hand; the `trevrpc-erlang-deps` check fails when they drift
 
 with [ruff](https://docs.astral.sh/ruff/) and [pyrefly](https://pyrefly.org/), from the repository root, over the interop and bench
 harnesses and the other Python scripts. `bench/` and `trevrpc-kotlin/interop-android/` import `interop/`'s harness, so they have

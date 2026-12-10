@@ -1,6 +1,6 @@
 //! The project of the current directory: where its generators and its `trevrpc.toml` are found.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The directories of the project of `current`: `current` and those above it up to the root of its
 /// repository, the nearest that holds a `.git`, nearest first. Outside a repository, `current`
@@ -14,6 +14,17 @@ pub fn dirs(current: &Path) -> Vec<&Path> {
             || vec![current],
             |root| current.ancestors().take(root.saturating_add(1)).collect(),
         )
+}
+
+/// The directory of the nearest `file`, such as `go.mod`, in `dir` or above it, within its project.
+/// `dir` need not exist yet, as an output directory may not.
+pub fn nearest(dir: &Path, file: &str) -> Option<PathBuf> {
+    let dir = std::path::absolute(dir).ok()?;
+    let existing = dir.ancestors().find(|ancestor| ancestor.is_dir())?;
+    dirs(existing)
+        .into_iter()
+        .find(|dir| dir.join(file).is_file())
+        .map(Path::to_path_buf)
 }
 
 #[cfg(test)]

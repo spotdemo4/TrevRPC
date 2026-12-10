@@ -1,0 +1,22 @@
+# Lets Gleam build protoc_gen_trevrpc_erlang as protoc-gen-trevrpc-gleam's path
+# dependency. Without Gleam modules, it is published to Hex with rebar3, from
+# rebar.config and src/protoc_gen_trevrpc_erlang.app.src.
+# The Hex dependencies are declared here and locked in manifest.toml, which
+# Renovate updates; sync-erlang-deps (../erlang_deps.py) copies them into
+# rebar.config and rebar.lock, and those of protoc-gen-trevrpc-gleam and
+# protoc-gen-trevrpc-elixir, whose escripts carry this plugin.
+name = "protoc_gen_trevrpc_erlang"
+version = "1.14.1"
+description = "protoc plugin generating Erlang code for TrevRPC services"
+licences = ["MIT"]
+target = "erlang"
+
+[repository]
+type = "forgejo"
+host = "https://trev.zip"
+user = "llc"
+repo = "TrevRPC"
+
+[dependencies]
+# The message modules' generator, which the escript carries.
+gpb = "~> 5.0.0"

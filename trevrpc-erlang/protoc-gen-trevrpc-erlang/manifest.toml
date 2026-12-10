@@ -1,0 +1,14 @@
+# Do not manually edit this file, it is managed by Gleam.
+#
+# This file locks the dependency versions used, to make your build
+# deterministic and to prevent unexpected versions from being included
+# in your application.
+#
+# You should check this file into your source control repository.
+
+packages = [
+  { name = "gpb", version = "5.0.0", build_tools = ["rebar3", "make"], requirements = [], otp_app = "gpb", source = "hex", outer_checksum = "4AE10A4591B01F086CA759066CAA6BC8D41EEB3C9C94A3EEAFF429DB95388677" },
+]
+
+[requirements]
+gpb = { version = "~> 5.0.0" }

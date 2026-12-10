@@ -7,7 +7,7 @@ protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir share: a
 error, on standard output.
 """.
 
--export([main/1, generate/2, options/3]).
+-export([main/1, main_to/2, generate/2, options/3]).
 
 -export_type([generator/0]).
 
@@ -26,8 +26,22 @@ input, writes the response, and halts.
 """.
 -spec main(generator()) -> no_return().
 main(Generator) ->
+    respond(Generator, fun(Response) -> file:write(standard_io, Response) end).
+
+-doc """
+Runs a plugin with `Generator` as `main/1` does, but writes the response
+to the file `Path` instead of standard output, which a tool that starts
+the plugin may write to as well: `gleam run` passes on what rebar3
+prints while it builds a dependency.
+""".
+-spec main_to(generator(), file:name_all()) -> no_return().
+main_to(Generator, Path) ->
+    respond(Generator, fun(Response) -> file:write_file(Path, Response) end).
+
+-spec respond(generator(), fun((iodata()) -> ok | {error, term()})) -> no_return().
+respond(Generator, Write) ->
     ok = io:setopts(standard_io, [binary, {encoding, latin1}]),
-    ok = file:write(standard_io, generate(Generator, read(<<>>))),
+    ok = Write(generate(Generator, read(<<>>))),
     halt(0).
 
 read(Acc) ->

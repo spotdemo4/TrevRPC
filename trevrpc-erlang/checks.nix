@@ -130,6 +130,9 @@ in
   # loopback.
   gleam = packages.trevrpc-erlang.gleam;
 
+  # The protoc_gen_trevrpc_gleam Hex package builds with Gleam, and runs with gleam run -m.
+  protoc-gen-gleam-package = packages.trevrpc-erlang.protocGenGleam.gleam;
+
   # The Gleam code protoc-gen-trevrpc-gleam generates compiles, every value survives gpb, and
   # protoc reads the bytes.
   protoc-gen-gleam = callPackage ./protoc-gen-trevrpc-gleam/test/gleam {
@@ -158,18 +161,36 @@ in
     '';
   };
 
+  # The mix.exs with which `mix escript.install hex` builds the Erlang and Elixir plugins' escripts:
+  # protoc-gen-trevrpc-elixir's is a copy of protoc-gen-trevrpc-erlang's, and both are formatted.
+  mix = {
+    root = ./.;
+    files = [
+      ./protoc-gen-trevrpc-erlang/mix.exs
+      ./protoc-gen-trevrpc-elixir/mix.exs
+    ];
+    packages = [ beamMinimal29Packages.elixir ];
+    env = erlangBuildEnv;
+    script = ''
+      cmp protoc-gen-trevrpc-erlang/mix.exs protoc-gen-trevrpc-elixir/mix.exs
+      HOME=$(mktemp -d) mix format --check-formatted protoc-gen-trevrpc-erlang/mix.exs
+    '';
+  };
+
   gleam-lint = {
     root = ../.;
     files = [
       ./src
       ./test
       ./protoc-gen-trevrpc-gleam/test/gleam/test
+      ./protoc-gen-trevrpc-gleam/src/protoc_gen_trevrpc_gleam
     ];
     # pkgs.gleam, as gleam is the check above
     packages = [ pkgs.gleam ];
     script = ''
       gleam format --check trevrpc-erlang/src trevrpc-erlang/test \
-        trevrpc-erlang/protoc-gen-trevrpc-gleam/test/gleam/test
+        trevrpc-erlang/protoc-gen-trevrpc-gleam/test/gleam/test \
+        trevrpc-erlang/protoc-gen-trevrpc-gleam/src/protoc_gen_trevrpc_gleam
     '';
   };
 
@@ -195,10 +216,13 @@ in
       ./protovalidate/manifest.toml
       ./protovalidate/rebar.config
       ./protovalidate/rebar.lock
+      ./protoc-gen-trevrpc-erlang/gleam.toml
+      ./protoc-gen-trevrpc-erlang/manifest.toml
       ./protoc-gen-trevrpc-erlang/rebar.config
       ./protoc-gen-trevrpc-erlang/rebar.lock
       ./protoc-gen-trevrpc-gleam/rebar.config
       ./protoc-gen-trevrpc-gleam/rebar.lock
+      ./protoc-gen-trevrpc-gleam/manifest.toml
       ./protoc-gen-trevrpc-elixir/rebar.config
       ./protoc-gen-trevrpc-elixir/rebar.lock
     ];

@@ -4,6 +4,7 @@
 
 mod bsr;
 mod buflock;
+mod cache;
 mod cli;
 mod compile;
 mod config;
@@ -11,8 +12,11 @@ mod deps;
 mod digest;
 mod embedded;
 mod git;
+mod gleamtool;
 mod gotool;
+mod http;
 mod install;
+mod jar;
 mod languages;
 mod output;
 mod plugin;

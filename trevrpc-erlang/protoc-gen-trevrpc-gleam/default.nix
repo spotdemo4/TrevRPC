@@ -33,6 +33,7 @@ stdenv.mkDerivation (final: {
       (lib.fileset.difference ./. (
         lib.fileset.unions [
           ./default.nix
+          ./gleam.nix
           # The link to protoc-gen-trevrpc-erlang, which configurePhase copies instead.
           ./_checkouts
           # The Gleam fixture, which builds this.
@@ -95,6 +96,12 @@ stdenv.mkDerivation (final: {
     test -f $out_dir/fixture/v1/fixture@v1@shapes_shim.erl
     runHook postInstallCheck
   '';
+
+  # The package as gleam publish builds it for Hex, which Gleam projects run with gleam run -m.
+  passthru.gleam = callPackage ./gleam.nix {
+    inherit trevrpcProto;
+    inherit (final) version;
+  };
 
   meta = {
     mainProgram = "protoc-gen-trevrpc-gleam";

@@ -12,7 +12,7 @@ checks and options of methods.
 It takes no parameters.
 """.
 
--export([main/1, generate/1]).
+-export([main/1, run/0, generate/1]).
 
 -doc """
 Runs the plugin: reads a `CodeGeneratorRequest` from standard input
@@ -21,6 +21,27 @@ and writes the `CodeGeneratorResponse`.
 -spec main([string()]) -> no_return().
 main(_Args) ->
     trevrpc_gen_plugin:main(fun files/1).
+
+-doc """
+Runs the plugin from `gleam run -m protoc_gen_trevrpc_gleam/run`: with
+a path after the module, it writes the response to that file, as
+`trevrpc generate` asks, since `gleam run` passes on to standard output
+what rebar3 prints while it builds the plugin's dependencies; without
+one, to standard output, as `main/1` does.
+""".
+-spec run() -> no_return().
+run() ->
+    case init:get_plain_arguments() of
+        [Path] ->
+            trevrpc_gen_plugin:main_to(fun files/1, Path);
+        [] ->
+            main([]);
+        _ ->
+            io:format(
+                standard_error, "usage: gleam run -m protoc_gen_trevrpc_gleam/run [RESPONSE]~n", []
+            ),
+            halt(2)
+    end.
 
 -doc """
 The `CodeGeneratorResponse` to a `CodeGeneratorRequest`. Failures
