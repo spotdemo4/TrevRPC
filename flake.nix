@@ -449,6 +449,11 @@
             trevrpc-rust-protovalidate = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-protovalidate {
               inherit licenseFile;
             };
+            # The source of the protoc-gen-trevrpc-rust crate, which the release publishes to
+            # crates.io; the trevrpc-rust package builds the executable.
+            trevrpc-rust-protoc-gen = pkgs.callPackage ./trevrpc-rust/crates/protoc-gen-trevrpc-rust {
+              inherit licenseFile;
+            };
             trevrpc-rust = pkgs.callPackage ./trevrpc-rust {
               inherit
                 wireGolden

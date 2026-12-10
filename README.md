@@ -426,6 +426,9 @@ nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-swift   # Linux; protoc-g
 
 https://trev.zip/llc/TrevRPC/releases
 
+[`trevrpc`](cli), which generates every language's code without protoc or buf, has static Linux executables on its
+`cli/v*` releases.
+
 ## documentation
 
 the [wiki](https://trev.zip/llc/TrevRPC/wiki) has the full documentation:

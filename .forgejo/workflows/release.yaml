@@ -211,6 +211,7 @@ jobs:
             packages.x86_64-linux.trevrpc-rust
             packages.x86_64-linux.trevrpc-rust-otel
             packages.x86_64-linux.trevrpc-rust-protovalidate
+            packages.x86_64-linux.trevrpc-rust-protoc-gen
 
   swift:
     # zizmor: ignore[excessive-permissions]
@@ -282,6 +283,35 @@ jobs:
           MIRROR_KEY: ${{ secrets.SWIFT_MIRROR_KEY }}
           # github.com's published Ed25519 host key (`gh api meta`).
           GITHUB_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+
+  cli:
+    # zizmor: ignore[excessive-permissions]
+    name: trevrpc-cli
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@50aa4908bf4a30f8120117427c56b4ecc748f6af # v1.84.1
+        with:
+          token: ${{ secrets.DOCTOR_TOKEN }}
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+          fetch_depth: 0
+          shell: release
+
+      # The static executables, as trevrpc-cli_<version>_linux_<arch>.tar.xz on the cli/v<version>
+      # release, which keeps its own version. They link libprotoc, libprotobuf and Abseil
+      # statically, so they run on any Linux. The Windows and macOS cross builds fail in nixpkgs
+      # (Abseil under mingw, the Darwin cross linker), so there are none for those yet. The crate
+      # isn't published (see cli/Cargo.toml), so no registry token is passed.
+      - name: Release to Forgejo
+        run: flake-release
+        env:
+          GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          DELETE_OLD_RELEASE_ARTIFACTS: 2
+          PACKAGES: |
+            packages.x86_64-linux.trevrpc-cli.x86_64-unknown-linux-musl
+            packages.x86_64-linux.trevrpc-cli.aarch64-unknown-linux-musl
 
   buf:
     # zizmor: ignore[excessive-permissions]

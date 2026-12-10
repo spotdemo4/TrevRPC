@@ -10,12 +10,12 @@ The Rust runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework l
 
 ## Packages
 
-| Package                                                                                                               | Install                                                                        | Purpose                                                                                             |
-| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| [`trevrpc`](https://crates.io/crates/trevrpc)                                                                         | `cargo add trevrpc`                                                            | Client and server runtime                                                                           |
-| [`protoc-gen-trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/protoc-gen-trevrpc-rust) | `cargo install --git https://trev.zip/llc/TrevRPC.git protoc-gen-trevrpc-rust` | `protoc` plugin: service traits, `register_*` functions and typed clients                           |
-| [`trevrpc-opentelemetry`](https://crates.io/crates/trevrpc-opentelemetry)                                             | `cargo add trevrpc-opentelemetry`                                              | [OpenTelemetry](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#observability) metrics and tracing     |
-| [`trevrpc-protovalidate`](https://crates.io/crates/trevrpc-protovalidate)                                             | `cargo add trevrpc-protovalidate`                                              | [protovalidate](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#request-validation) request validation |
+| Package                                                                       | Install                                 | Purpose                                                                                             |
+| ----------------------------------------------------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| [`trevrpc`](https://crates.io/crates/trevrpc)                                 | `cargo add trevrpc`                     | Client and server runtime                                                                           |
+| [`protoc-gen-trevrpc-rust`](https://crates.io/crates/protoc-gen-trevrpc-rust) | `cargo install protoc-gen-trevrpc-rust` | `protoc` plugin: service traits, `register_*` functions and typed clients                           |
+| [`trevrpc-opentelemetry`](https://crates.io/crates/trevrpc-opentelemetry)     | `cargo add trevrpc-opentelemetry`       | [OpenTelemetry](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#observability) metrics and tracing     |
+| [`trevrpc-protovalidate`](https://crates.io/crates/trevrpc-protovalidate)     | `cargo add trevrpc-protovalidate`       | [protovalidate](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#request-validation) request validation |
 
 The `trevrpc-rust` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-rust`.
 

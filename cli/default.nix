@@ -52,7 +52,9 @@ mkRustPackage (final: {
       interopProto
       # The Rust services generator, and the workspace manifest whose lints it inherits.
       ../trevrpc-rust/Cargo.toml
-      ../trevrpc-rust/crates/protoc-gen-trevrpc-rust
+      (lib.fileset.difference ../trevrpc-rust/crates/protoc-gen-trevrpc-rust (
+        lib.fileset.fileFilter (file: file.hasExt "nix") ../trevrpc-rust/crates/protoc-gen-trevrpc-rust
+      ))
       (lib.fileset.difference ./. (lib.fileset.fileFilter (file: file.hasExt "nix") ./.))
     ];
   };

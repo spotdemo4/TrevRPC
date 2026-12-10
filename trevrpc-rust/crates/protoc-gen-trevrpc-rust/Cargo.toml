@@ -4,9 +4,13 @@ version = "1.14.1"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Buf/protoc plugin for TrevRPC service code generation"
-readme = "../../README.md"
+readme = "README.md"
 repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
+keywords = ["trevrpc", "protoc", "protobuf", "codegen", "rpc"]
+categories = ["development-tools::build-utils", "command-line-utilities"]
+# The Nix package of the source, and tests that read the repository's protos and examples.
+exclude = ["default.nix", "tests"]
 
 [lints]
 workspace = true

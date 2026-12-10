@@ -78,7 +78,15 @@ A git repository has no manifest, so its own dependencies aren't followed: `deps
 
 ## Install
 
-From a checkout, or with Nix:
+Each release of the CLI, tagged `cli/v<version>`, has static Linux executables for x86_64 and aarch64 on the [releases page](https://trev.zip/llc/TrevRPC/releases), as `trevrpc-cli_<version>_linux_amd64.tar.xz` and `trevrpc-cli_<version>_linux_arm64.tar.xz`. They link libprotoc statically, so they need neither it nor protoc installed, and `--rust`, whose generators are built in, needs nothing else; the other languages' generators are found or installed as [Finding generators](#finding-generators) says:
+
+```sh
+version=0.1.0 # the latest cli/v* release
+curl -fsSL "https://trev.zip/llc/TrevRPC/releases/download/cli%2Fv$version/trevrpc-cli_${version}_linux_amd64.tar.xz" | tar -xJ
+"./trevrpc-cli_${version}_linux_amd64/bin/trevrpc" --version
+```
+
+There are no macOS or Windows executables yet. The crate isn't on crates.io either: it builds against the system's libprotoc. Build it from a checkout, or with Nix:
 
 ```sh
 nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli                            # result/bin/trevrpc

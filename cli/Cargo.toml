@@ -9,6 +9,10 @@ repository = "https://trev.zip/llc/TrevRPC"
 license = "MIT"
 keywords = ["trevrpc", "protobuf", "codegen", "rpc", "quic"]
 categories = ["command-line-utilities", "development-tools"]
+# Released as static executables instead (see the cli job of .forgejo/workflows/release.yaml): the
+# libprotoc crate isn't published, and building from source needs protobuf 36's libprotoc, which
+# cargo install can't provide.
+publish = false
 
 [[bin]]
 name = "trevrpc"
