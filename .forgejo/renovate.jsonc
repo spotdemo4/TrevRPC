@@ -84,8 +84,7 @@
         "trevrpc-erlang/protoc-gen-trevrpc-gleam/manifest.toml",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock",
-        "trevrpc-swift/Package.resolved",
-        "trevrpc-swift/default.nix"
+        "trevrpc-swift/Package.resolved"
       ],
       "executionMode": "branch"
     }
@@ -225,13 +224,13 @@
     },
 
     // update swift deps: renovate edits Package.swift and the updated packages' pins in
-    // Package.resolved, then update-swift-deps resolves their dependencies and refreshes the
-    // fetchSwiftPMDeps hash in trevrpc-swift/default.nix
+    // Package.resolved, then update-swift-deps resolves their dependencies. The Nix package
+    // fetches each pin by its commit, so updates of different packages don't conflict
     {
       "matchManagers": ["swift"],
       "postUpgradeTasks": {
         "commands": ["nix run .#update-swift-deps"],
-        "fileFilters": ["trevrpc-swift/Package.resolved", "trevrpc-swift/default.nix"],
+        "fileFilters": ["trevrpc-swift/Package.resolved"],
         "executionMode": "branch"
       }
     },

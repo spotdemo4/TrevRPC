@@ -317,11 +317,17 @@ Building for iOS needs Xcode, and so a Mac; the Linux build covers the runtime, 
 as the client command, which passes its arguments, output and exit status through and shares the Mac's network and
 files.
 
-The Nix package builds from the dependencies `Package.resolved` pins, fetched with `fetchSwiftPMDeps`, whose hash in
-`default.nix` covers every pin. Renovate updates `Package.swift` and the updated packages' pins, then runs
-`nix run .#update-swift-deps`, which resolves the package again and refreshes that hash; its weekly lock file
-maintenance runs `nix run .#update-swift-deps -- --update`, which moves every pin to the newest version `Package.swift`
-allows. Run it from the repository root after changing a dependency by hand.
+The Nix package builds from the dependencies `Package.resolved` pins, each fetched by the commit it pins
+(`swiftpm-deps.nix`), so `Package.resolved` is the only lock file and there is no hash to update with it. Renovate
+updates `Package.swift` and the updated packages' pins, then runs `nix run .#update-swift-deps`, which resolves the
+package again; its weekly lock file maintenance runs `nix run .#update-swift-deps -- --update`, which moves every pin
+to the newest version `Package.swift` allows. Run it from the repository root after changing a dependency by hand.
+
+That is a tradeoff: so that updates of different packages don't conflict on one hash, Nix fetches the dependencies as
+it evaluates the package rather than as it builds it. Evaluating it, which `nix flake check`, `nix build` and any flake
+that uses the package do, clones each pinned repository the Nix fetcher cache doesn't hold yet, and needs network
+access to do so, even when a binary cache has the package itself. The commit ids, Git's SHA-1, are what pin the
+dependencies' contents, rather than a SHA-256 of them.
 
 ### Build settings
 

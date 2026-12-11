@@ -5,7 +5,7 @@
 {
   lib,
   stdenv,
-  fetchSwiftPMDeps,
+  callPackage,
   protobuf,
   swift,
   swiftpm,
@@ -40,9 +40,10 @@ stdenv.mkDerivation (finalAttrs: {
     swiftpm
   ];
 
-  swiftpmDeps = fetchSwiftPMDeps {
-    inherit (finalAttrs) pname version src;
-    hash = "sha256-7FGl2yFasPJXCyEuli3gFuwvGcCYKYZa7ZX1ghi7S6Q=";
+  # Each fetched by the commit Package.resolved pins, so there is no hash to update with them.
+  swiftpmDeps = callPackage ./swiftpm-deps.nix { } {
+    name = "${finalAttrs.pname}-${finalAttrs.version}";
+    resolved = ./Package.resolved;
   };
 
   # The products it installs, rather than every target: the TrevRPCGenerator plugin's protoc, which
