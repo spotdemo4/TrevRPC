@@ -26,7 +26,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-protobuf", from: "1.43.0"),
-        .package(url: "https://github.com/apple/swift-nio", from: "2.105.3"),
+        .package(url: "https://github.com/apple/swift-nio", from: "2.106.0"),
         .package(url: "https://github.com/apple/swift-log", from: "1.17.2"),
         .package(url: "https://github.com/apple/swift-nio-ssl", from: "2.38.1"),
         .package(url: "https://github.com/apple/swift-certificates", from: "1.22.0"),
