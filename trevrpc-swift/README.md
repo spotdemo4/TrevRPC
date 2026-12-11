@@ -58,6 +58,7 @@ swift package-registry set --scope llc https://trev.zip/api/packages/llc/swift
 | `TrevRPCNIOQUIC`           | `QUICDialer`, which connects channels over native QUIC with swift-nio-quic.       |
 | `TrevRPCQMux`              | `QMuxDialer`, which connects channels over QMux over TLS with swift-nio-ssl.      |
 | `protoc-gen-trevrpc-swift` | The protoc plugin, which generates clients next to `protoc-gen-swift`'s messages. |
+| `TrevRPCGenerator`         | The build tool plugin, which runs both on a target's protos as it builds.         |
 
 `TrevRPC` reaches its transport only through the `Dialer`, `ClientConnection` and `ClientStream` protocols, so a
 transport over Network.framework plugs in beside the others without touching them. `FallbackDialer`, in `TrevRPC`,
@@ -73,15 +74,81 @@ swift-nio-quic requires Swift 6.4 and, on Apple platforms, the 27 releases (iOS 
 
 ## Generating a client
 
-`protoc-gen-swift` generates the messages and `protoc-gen-trevrpc-swift` the clients, next to them:
+`protoc-gen-swift` generates the messages and `protoc-gen-trevrpc-swift` the clients, next to them.
+
+### In a Swift package or Xcode project
+
+The `TrevRPCGenerator` build plugin generates the messages and clients of a target's `.proto` files as part of each
+build, with protoc, `protoc-gen-swift` and `protoc-gen-trevrpc-swift` that SwiftPM builds from source (protoc and
+`protoc-gen-swift` from swift-protobuf), so there is nothing to install. The target depends on swift-protobuf, which
+the generated messages import:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/trev-zip/trevrpc-swift.git", from: "1.14.1"),
+    .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.43.0"),
+],
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [
+            .product(name: "TrevRPC", package: "trevrpc-swift"),
+            .product(name: "TrevRPCNIOQUIC", package: "trevrpc-swift"),
+            .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+        ],
+        plugins: [.plugin(name: "TrevRPCGenerator", package: "trevrpc-swift")]
+    ),
+]
+```
+
+It generates every `.proto` file of the target, whose imports are relative to the target's directory, or to the
+directory of a `trevrpc-swift-config.json` among the target's files, which then holds all of them, and
+`trevrpc/options.proto` and the well-known types are always importable. Each generated file is named after its proto's path, with `_` for `/`:
+`greeter/greeter.proto` gives `greeter_greeter.pb.swift` and `greeter_greeter.trevrpc.swift`, which live in the build
+directory and compile into the target. The config is optional in a package, and every field of it is:
+
+```json
+{
+  "visibility": "public",
+  "messages": true,
+  "importPaths": ["../../proto"],
+  "protoPathModuleMappings": "module-mappings.txt",
+  "protocPath": "/opt/homebrew/bin/protoc"
+}
+```
+
+| Field                     | What it does                                                                                      |
+| ------------------------- | ------------------------------------------------------------------------------------------------- |
+| `visibility`              | The generated code's access level: `internal` (the default), `public` or `package`.               |
+| `messages`                | Whether it generates the messages too (`true` by default): `false` when they come from elsewhere. |
+| `importPaths`             | Further directories that imports are found in, whose protos aren't generated.                     |
+| `protoPathModuleMappings` | `protoc-gen-swift`'s module mappings, for messages generated in other modules.                    |
+| `protocPath`              | A protoc to run instead of swift-protobuf's, as `PROTOC_PATH` names one too.                      |
+
+Relative paths are relative to the config. In an Xcode project, add `TrevRPCGenerator` to the target's "Run Build Tool
+Plug-ins" build phase, and the protos and a `trevrpc-swift-config.json` at their root to the target: an Xcode target
+has no directory of its own to compile them relative to.
+
+The first build compiles protoc, which takes a few minutes. On a Mac the plugin's tools are built for the Mac itself,
+and since the package needs macOS 27 they do too.
+
+### With protoc, buf or `trevrpc`
+
+[`trevrpc generate --swift gen`](https://trev.zip/llc/TrevRPC/src/branch/main/cli) runs both plugins, and with
+`--install` (or after asking, on a terminal) builds `protoc-gen-trevrpc-swift` from the newest release of the GitHub
+mirror with `swift build` into its cache. protoc takes both from `PATH`:
 
 ```sh
 protoc --swift_out=gen --trevrpc-swift_out=gen greeter.proto
 ```
 
 Both plugins take `Visibility=Public` (or `Package`; `Internal` by default), and `protoc-gen-trevrpc-swift` takes
-`ProtoPathModuleMappings` as `protoc-gen-swift` does, for messages in other modules. The Nix package
-(`nix shell .#trevrpc-swift`) provides both, the `protoc-gen-swift` built from the swift-protobuf the runtime uses.
+`ProtoPathModuleMappings` and `FileNaming` (`FullPath` by default, `PathToUnderscores` or `DropPath`) as
+`protoc-gen-swift` does, for messages in other modules and so that each client lands beside its messages.
+`EmptyFiles=true` gives a proto without services a `.trevrpc.swift` file too, with no code, for build systems that name
+their outputs before they run. To build `protoc-gen-trevrpc-swift` by hand, run `swift build -c release --product
+protoc-gen-trevrpc-swift` in a checkout of the mirror. The Nix package (`nix shell .#trevrpc-swift`) provides both
+plugins, the `protoc-gen-swift` built from the swift-protobuf the runtime uses.
 
 ## Calling a service
 
@@ -232,6 +299,11 @@ swift build                              # in trevrpc-swift/
 SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0 swift test
 bash interop/generate.sh                 # after changing interop/proto or the plugin
 ```
+
+`Tests/TrevRPCGeneratorTests` builds with the `TrevRPCGenerator` plugin from its `protos/`, so `swift test` checks the
+plugin too. The plugin compiles against `proto/trevrpc/options.proto`, a copy of the repository's, since the mirror
+holds this directory alone: copy it again after changing the repository's, which the `trevrpc-swift-generated` check
+compares.
 
 The tests read the golden vectors in the repository's `testdata/`, so they run from a TrevRPC checkout, not from the
 GitHub mirror, which holds this directory alone.

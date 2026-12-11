@@ -6,6 +6,7 @@ use crate::install::{Install, Package};
 use crate::jar::Jar;
 use crate::plugin::{self, Runner};
 use crate::scope::Scope;
+use crate::swiftpm;
 
 /// A generator of a language.
 #[derive(Clone, Copy)]
@@ -102,13 +103,18 @@ const SWIFT: Plugin = external(
         "install swift-protobuf's protoc-gen-swift, for example with `brew install swift-protobuf`",
     ),
 );
+// Built from the trevrpc-swift package's mirror, which SwiftPM resolves it from. A Swift package or
+// Xcode project needs neither: trevrpc-swift's TrevRPCGenerator build plugin runs it as it builds.
 const TREVRPC_SWIFT: Plugin = external(
     "trevrpc-swift",
     Scope::Own,
-    Install::Hint(
-        "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a package \
-         that depends on trevrpc-swift",
-    ),
+    Install::SwiftPM(swiftpm::Product {
+        repository: "https://github.com/trev-zip/trevrpc-swift",
+        name: "protoc-gen-trevrpc-swift",
+        otherwise: "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a \
+                    package that depends on trevrpc-swift; a Swift package or Xcode project can \
+                    generate its client with trevrpc-swift's TrevRPCGenerator build plugin instead",
+    }),
 );
 // Erlang and Elixir: the message modules carry the messages they use from imported files. Their
 // Hex packages build escripts with Mix.
@@ -210,8 +216,9 @@ pub const LANGUAGES: [Language; 9] = [
         alias: None,
         opt_flag: "swift-opt",
         help: "Swift: messages with protoc-gen-swift and a client with protoc-gen-trevrpc-swift",
-        opt_help: "Swift option: Visibility and ProtoPathModuleMappings go to both generators, and \
-                   the others to protoc-gen-swift",
+        opt_help: "Swift option: Visibility, ProtoPathModuleMappings and FileNaming go to both \
+                   generators, EmptyFiles to protoc-gen-trevrpc-swift, and the others to \
+                   protoc-gen-swift",
         plan: |options| Ok(plan_swift(options)),
     },
     Language {
@@ -371,11 +378,12 @@ fn plan_python(options: &[String]) -> Plan {
 }
 
 fn plan_swift(options: &[String]) -> Plan {
-    // trevrpc-swift names message types, and imports their modules, as protoc-gen-swift does.
+    // trevrpc-swift names message types, imports their modules and names its files as
+    // protoc-gen-swift does. EmptyFiles is its own.
     let (messages, client) = split(
         options,
-        |key| matches!(key, "Visibility" | "ProtoPathModuleMappings"),
-        |_| false,
+        |key| matches!(key, "Visibility" | "ProtoPathModuleMappings" | "FileNaming"),
+        |key| key == "EmptyFiles",
     );
     vec![(SWIFT, messages), (TREVRPC_SWIFT, client)]
 }
@@ -582,14 +590,16 @@ mod tests {
     }
 
     #[test]
-    fn swift_module_mappings_and_visibility_go_to_both_generators() {
+    fn swift_module_mappings_visibility_and_file_naming_go_to_both_generators() {
         assert_eq!(
             plan(
                 "swift",
                 &[
                     "Visibility=Public",
                     "ProtoPathModuleMappings=mappings.txt",
-                    "FileNaming=DropPath"
+                    "FileNaming=DropPath",
+                    "EmptyFiles=true",
+                    "UseAccessLevelOnImports=true"
                 ]
             ),
             [
@@ -598,12 +608,18 @@ mod tests {
                     strings(&[
                         "Visibility=Public",
                         "ProtoPathModuleMappings=mappings.txt",
-                        "FileNaming=DropPath"
+                        "FileNaming=DropPath",
+                        "UseAccessLevelOnImports=true"
                     ])
                 ),
                 (
                     "trevrpc-swift",
-                    strings(&["Visibility=Public", "ProtoPathModuleMappings=mappings.txt"])
+                    strings(&[
+                        "Visibility=Public",
+                        "ProtoPathModuleMappings=mappings.txt",
+                        "FileNaming=DropPath",
+                        "EmptyFiles=true"
+                    ])
                 )
             ]
         );

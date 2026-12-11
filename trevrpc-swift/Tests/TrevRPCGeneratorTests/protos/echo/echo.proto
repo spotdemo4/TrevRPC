@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package fixture.echo;
+
+import "google/protobuf/timestamp.proto";
+import "shared/echo.proto";
+import "trevrpc/options.proto";
+
+message Request {
+  shared.Text text = 1;
+  google.protobuf.Timestamp sent = 2;
+}
+
+message Response {
+  shared.Text text = 1;
+}
+
+service Echo {
+  rpc Say(Request) returns (Response) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc Track(stream Request) returns (stream Response) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+}

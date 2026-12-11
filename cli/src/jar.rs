@@ -4,7 +4,6 @@
 //! newest JAR in the cache whose checksum still matches is the one that runs. `TREVRPC_MAVEN_URL`
 //! replaces Maven Central's URL, for a mirror, and for the tests.
 
-use std::cmp::Reverse;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -101,17 +100,8 @@ pub fn cached(jar: &Jar) -> Option<PathBuf> {
 }
 
 fn cached_in(jar: &Jar, root: &Path) -> Option<PathBuf> {
-    let mut versions: Vec<(Vec<u64>, String)> = fs::read_dir(jar.dir(root))
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let version = entry.file_name().into_string().ok()?;
-            Some((version_key(&version)?, version))
-        })
-        .collect();
-    versions.sort_by_key(|(key, _)| Reverse(key.clone()));
-    versions.into_iter().find_map(|(_, version)| {
-        let path = jar.dir(root).join(&version).join(jar.file_name(&version));
+    cache::newest(&jar.dir(root), |dir, version| {
+        let path = dir.join(jar.file_name(version));
         let expected = fs::read_to_string(checksum_path(&path)).ok()?;
         let content = fs::read(&path).ok()?;
         (sha1_hex(&content) == expected.trim()).then_some(path)
@@ -123,19 +113,6 @@ fn checksum_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".sha1");
     PathBuf::from(name)
-}
-
-/// The numbers of a release's version, such as `1.14.1`, which order versions, or `None` for one
-/// that isn't a release's, such as a directory left by something else.
-fn version_key(version: &str) -> Option<Vec<u64>> {
-    version
-        .split('.')
-        .map(|part| {
-            (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-                .then(|| part.parse().ok())
-                .flatten()
-        })
-        .collect()
 }
 
 fn sha1_hex(content: &[u8]) -> String {
@@ -252,7 +229,7 @@ fn release(metadata: &str) -> Option<String> {
     };
     element("release")
         .or_else(|| element("latest"))
-        .filter(|version| version_key(version).is_some())
+        .filter(|version| cache::version_key(version).is_some())
 }
 
 #[cfg(test)]
@@ -292,15 +269,6 @@ mod tests {
         );
         assert_eq!(release(&metadata("")), None);
         assert_eq!(release("<release>1.0.0"), None);
-    }
-
-    #[test]
-    fn versions_order_by_their_numbers() {
-        assert!(version_key("1.10.0") > version_key("1.9.3"));
-        assert!(version_key("2.0") > version_key("1.99.99"));
-        for invalid in ["", "1..0", "1.0-rc.1", "v1.0.0", ".tmp"] {
-            assert_eq!(version_key(invalid), None, "{invalid}");
-        }
     }
 
     /// Writes `content` as the JAR of `version` in the cache at `root`, with `checksum`, or its own.

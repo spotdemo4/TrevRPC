@@ -13,14 +13,14 @@ in
   # package's release binaries are built without the testability the tests need.
   test = {
     src = packages.trevrpc-swift;
-    # The package's postBuild builds protoc-gen-swift, which the tests don't need.
-    postBuild = "";
     script = packages.trevrpc-swift.testCommands;
   };
 
   # The interop bindings are what interop/generate.sh generates from interop/proto with the
-  # package's protoc-gen-swift and protoc-gen-trevrpc-swift, and the plugin's own
-  # trevrpc/options.pb.swift what protoc-gen-swift generates from proto/.
+  # package's protoc-gen-swift and protoc-gen-trevrpc-swift, the plugin's own
+  # trevrpc/options.pb.swift what protoc-gen-swift generates from proto/, and the package's
+  # proto/trevrpc/options.proto, which the TrevRPCGenerator build plugin compiles against since the
+  # package's mirror and registry releases hold trevrpc-swift/ alone, a copy of proto/'s.
   generated = {
     root = ../.;
     files = [
@@ -29,6 +29,7 @@ in
       ./interop/generate.sh
       ./interop/gen
       ./Sources/protoc-gen-trevrpc-swift/trevrpc/options.pb.swift
+      ./proto
     ];
     packages = [
       protobuf
@@ -41,6 +42,7 @@ in
       protoc -I proto --swift_out="$TMPDIR/options" trevrpc/options.proto
       diff -u trevrpc-swift/Sources/protoc-gen-trevrpc-swift/trevrpc/options.pb.swift \
         "$TMPDIR/options/trevrpc/options.pb.swift"
+      diff -ru proto/trevrpc trevrpc-swift/proto/trevrpc
     '';
     meta.platforms = lib.platforms.linux;
   };

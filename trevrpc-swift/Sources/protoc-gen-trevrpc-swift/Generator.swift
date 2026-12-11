@@ -1,13 +1,20 @@
 // protoc-gen-trevrpc-swift: generates TrevRPC clients for the messages protoc-gen-swift generates.
 //
 // For each `.proto` file with services it writes `<file>.trevrpc.swift`, next to protoc-gen-swift's
-// `<file>.pb.swift`. Each service gets an enum of `MethodDescriptor`s, one per method, carrying its
+// `<file>.pb.swift`, and named as that is. Each service gets an enum of `MethodDescriptor`s, one per method, carrying its
 // `(trevrpc.method)` options, and a client struct whose methods call them on a `TrevRPC.Channel`.
 //
 // Parameters, comma separated as protoc-gen-swift's:
 //   Visibility=Internal|Public|Package  the access level of what it declares (Internal by default)
 //   ProtoPathModuleMappings=<file>      protoc-gen-swift's module mappings, for message types and
 //                                       imports from other modules
+//   FileNaming=FullPath|PathToUnderscores|DropPath
+//                                       protoc-gen-swift's naming of the files: `dir/file`, `dir_file`
+//                                       or `file` (FullPath by default)
+//   EmptyFiles=true|false               whether a file without services gets a file too, with no
+//                                       code, as a build system that names its outputs before it
+//                                       runs needs, such as the TrevRPCGenerator build plugin (false
+//                                       by default)
 //
 // The trevrpc-cli-test check runs this plugin through the trevrpc code generator on the protos of
 // cli/tests/swift, against cli/tests/swift/expected: a change to its output needs those files too.
@@ -36,6 +43,8 @@ struct TrevRPCGenerator: CodeGenerator {
     ) throws {
         var visibility = "internal"
         var mappings = ProtoFileToModuleMappings()
+        var naming = FileNaming.fullPath
+        var emptyFiles = false
         for (key, value) in parameter.parsedPairs {
             switch key {
             case "Visibility":
@@ -47,17 +56,28 @@ struct TrevRPCGenerator: CodeGenerator {
                 }
             case "ProtoPathModuleMappings":
                 mappings = try ProtoFileToModuleMappings(path: value)
+            case "FileNaming":
+                guard let value = FileNaming(value) else {
+                    throw GeneratorError(description: "unknown FileNaming \(value)")
+                }
+                naming = value
+            case "EmptyFiles":
+                switch value.lowercased() {
+                case "true": emptyFiles = true
+                case "false": emptyFiles = false
+                default: throw GeneratorError(description: "unknown EmptyFiles \(value)")
+                }
             default:
                 throw GeneratorError(description: "unknown parameter \(key)")
             }
         }
-        for file in files where !file.services.isEmpty {
+        for file in files where emptyFiles || !file.services.isEmpty {
             for service in file.services {
                 try validateOptions(service)
             }
             let generator = FileGenerator(file: file, visibility: visibility, mappings: mappings)
-            let name = NamingUtils.stripProto(filename: file.name) + ".trevrpc.swift"
-            try generatorOutputs.add(fileName: name, contents: try generator.generate(parameter: parameter.parameter))
+            try generatorOutputs.add(
+                fileName: naming.name(of: file.name), contents: try generator.generate(parameter: parameter.parameter))
         }
     }
 
@@ -75,6 +95,36 @@ struct TrevRPCGenerator: CodeGenerator {
                     description: "\(name): response_delivery requires a server-streaming or bidirectional method")
             }
         }
+    }
+}
+
+/// How the generated files are named, as protoc-gen-swift names its own with the same parameter.
+enum FileNaming {
+    case fullPath
+    case pathToUnderscores
+    case dropPath
+
+    init?(_ value: String) {
+        switch value.lowercased() {
+        case "fullpath", "full_path": self = .fullPath
+        case "pathtounderscores", "path_to_underscores": self = .pathToUnderscores
+        case "droppath", "drop_path": self = .dropPath
+        default: return nil
+        }
+    }
+
+    /// The name of the file generated for the `.proto` file named `proto`.
+    func name(of proto: String) -> String {
+        let path = NamingUtils.stripProto(filename: proto)
+        let base = path.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? path
+        let dir = path.dropLast(base.count)
+        let name =
+            switch self {
+            case .fullPath: path
+            case .pathToUnderscores: String(dir.replacing("/", with: "_")) + base
+            case .dropPath: base
+            }
+        return name + ".trevrpc.swift"
     }
 }
 
@@ -121,6 +171,11 @@ struct FileGenerator {
             // Source: \(file.name)
 
             """)
+        // A file without services, which EmptyFiles asks for, imports nothing: its module may not
+        // depend on TrevRPC.
+        if file.services.isEmpty {
+            return p.content
+        }
         let access = visibility == "internal" ? "" : "\(visibility) "
         var imports = ["SwiftProtobuf", "TrevRPC"]
         imports.append(contentsOf: mappings.neededModules(forFile: file) ?? [])

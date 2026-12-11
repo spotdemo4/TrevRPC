@@ -404,6 +404,7 @@ codecs.
 | [Kotlin](trevrpc-kotlin#packages)                | `zip.trev.trevrpc:core` and `zip.trev.trevrpc:transport-cronet` | `protoc-gen-trevrpc-kotlin`                                                          |
 | [Erlang, Gleam, Elixir](trevrpc-erlang#packages) | `trevrpc` on Hex                                                | `protoc-gen-trevrpc-erlang`, `protoc-gen-trevrpc-gleam`, `protoc-gen-trevrpc-elixir` |
 | [Python](trevrpc-py#installing)                  | `pip install trevrpc`                                           | protobuf-py's `protoc-gen-py`, and `protoc-gen-trevrpc-py`                           |
+| [Swift](trevrpc-swift#installing)                | `trevrpc-swift` from `github.com/trev-zip/trevrpc-swift`        | the `TrevRPCGenerator` build plugin, or `protoc-gen-trevrpc-swift`                   |
 
 Each runtime's README lists every package it publishes, with how to install it, including the add-ons for
 OpenTelemetry, request validation, and Effect.

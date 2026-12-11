@@ -3,7 +3,8 @@ name: ios
 # Runs the Swift client's interop suite on iOS: Xcode builds the interop client for the iOS
 # Simulator, and every cell runs it in a simulator against the Go, Rust and Erlang servers on the
 # host, over QUIC, QMux over TLS and the fallback from one to the other. The nix flake check runs
-# the same client on Linux. Every cell must pass against every server.
+# the same client on Linux. Every cell must pass against every server. It also builds the target
+# that the TrevRPCGenerator build plugin generates code for, on Apple's toolchain.
 
 # The emulator and browser runs are the slowest and most expensive jobs, so they run weekly and on
 # demand rather than on every push. This one starts after the safari workflow's usually ends, so the
@@ -64,6 +65,15 @@ jobs:
           swift build "${flags[@]}" --product trevrpc-interop-swift
           echo "SWIFT_CLIENT=$(swift build "${flags[@]}" --show-bin-path)/trevrpc-interop-swift" \
             >> "$GITHUB_ENV"
+
+      # The TrevRPCGenerator build plugin, as an app's build runs it on a Mac: SwiftPM builds protoc
+      # and the plugins for the Mac, in its sandbox, and the target they generate for the simulator.
+      # The Linux checks build and test it too; this is the one build on Apple's toolchain.
+      - name: Build the generator plugin's test target
+        run: |
+          swift build -c release --package-path trevrpc-swift --scratch-path "$RUNNER_TEMP/swift-build" \
+            --triple "$(uname -m)-apple-ios-simulator" --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            --target TrevRPCGeneratorTests
 
       # A new iPhone on the newest iOS runtime, booted once for every cell. A runtime that Xcode
       # ships for one device, such as iOS-27-2-iPhone19-4, has the version of the plain runtime

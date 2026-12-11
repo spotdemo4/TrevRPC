@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+// Messages alone, and with the base name of echo/echo.proto, whose generated files have names of
+// their own.
+package fixture.shared;
+
+message Text {
+  string value = 1;
+}

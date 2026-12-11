@@ -539,8 +539,11 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
         (
             "swift",
             &[],
-            "build it with `swift build -c release --product protoc-gen-trevrpc-swift` in a \
-             package that depends on trevrpc-swift",
+            "run again with --install to build it with `swift build` from the newest release of \
+             https://github.com/trev-zip/trevrpc-swift, or build it with `swift build -c release \
+             --product protoc-gen-trevrpc-swift` in a package that depends on trevrpc-swift; a \
+             Swift package or Xcode project can generate its client with trevrpc-swift's \
+             TrevRPCGenerator build plugin instead",
         ),
         (
             "erlang",
@@ -1148,6 +1151,209 @@ mod maven {
         });
         Repository { url, requests }
     }
+}
+
+/// A project that generates Swift with `bin` as all of `PATH`, which holds a protoc-gen-swift that
+/// generates nothing, `cat`, `cp` and `mkdir`, and, with `tools`, a git whose remote has the
+/// release tags v1.2.0 and v1.10.0 and a swift that builds `protoc-gen-trevrpc-swift` as a generator
+/// that writes `swift.txt`, holding `from source`. Both record how they were run in `runs`.
+#[cfg(unix)]
+struct Swift {
+    temp: tempfile::TempDir,
+    bin: PathBuf,
+    cache: PathBuf,
+    runs: PathBuf,
+}
+
+#[cfg(unix)]
+impl Swift {
+    const REPOSITORY: &str = "https://example.com/trevrpc-swift.git";
+
+    fn new(tools: bool) -> Self {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("repo/.git")).unwrap();
+        copy_interop_protos(&temp.path().join("repo/proto"));
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let which = |tool: &str| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join(tool))
+                .find(|path| path.is_file())
+                .unwrap()
+        };
+        for tool in ["cat", "cp", "mkdir"] {
+            symlink(which(tool), bin.join(tool)).unwrap();
+        }
+        let runs = temp.path().join("runs");
+        // The generator that the fake swift builds: it answers with `swift.txt` and its support for
+        // proto3 optional fields.
+        let generator = temp.path().join("generator");
+        fs::write(
+            &generator,
+            "#!/bin/sh\ncat > /dev/null\n\
+             printf '\\020\\001\\172\\030\\012\\011swift.txt\\172\\013from source'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut scripts = vec![(
+            "protoc-gen-swift",
+            "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n".to_owned(),
+        )];
+        if tools {
+            let runs = runs.display();
+            scripts.push((
+                "git",
+                format!(
+                    "#!/bin/sh\necho \"git $*\" >> \"{runs}\"\n\
+                     case \"$1\" in\n\
+                     ls-remote) printf '1111111111111111111111111111111111111111\\trefs/tags/v1.2.0\\n\
+                     2222222222222222222222222222222222222222\\trefs/tags/v1.10.0\\n' ;;\n\
+                     -c) for last; do :; done; mkdir -p \"$last\" ;;\n\
+                     *) exit 9 ;;\n\
+                     esac\n"
+                ),
+            ));
+            scripts.push((
+                "swift",
+                format!(
+                    "#!/bin/sh\necho \"swift $*\" >> \"{runs}\"\n\
+                     while [ $# -gt 0 ]; do\n\
+                     case \"$1\" in\n\
+                     --scratch-path) scratch=$2; shift ;;\n\
+                     --product) product=$2; shift ;;\n\
+                     --show-bin-path) echo \"$scratch/release\"; exit 0 ;;\n\
+                     esac\n\
+                     shift\n\
+                     done\n\
+                     mkdir -p \"$scratch/release\"\n\
+                     cp \"{}\" \"$scratch/release/$product\"\n",
+                    generator.display()
+                ),
+            ));
+        }
+        for (name, script) in scripts {
+            let path = bin.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cache = temp.path().join("cache");
+        Self {
+            temp,
+            bin,
+            cache,
+            runs,
+        }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.temp.path().join("repo")
+    }
+
+    /// The generator built from v1.10.0 in the cache.
+    fn built(&self) -> PathBuf {
+        self.cache
+            .join("swift/protoc-gen-trevrpc-swift/1.10.0/protoc-gen-trevrpc-swift")
+    }
+
+    /// `trevrpc generate --swift gen` with `args`.
+    fn generate(&self, args: &[&str]) -> Output {
+        trevrpc()
+            .current_dir(self.repo())
+            .env("PATH", &self.bin)
+            .env("TREVRPC_CACHE_DIR", &self.cache)
+            .env("TREVRPC_SWIFT_GIT_URL", Self::REPOSITORY)
+            .args(["generate", "--swift", "gen"])
+            .args(args)
+            .arg("proto")
+            .output()
+            .unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_builds_the_swift_generator_from_its_newest_release() {
+    let swift = Swift::new(true);
+    let output = swift.generate(&["--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-swift by building it with `swift build` from \
+             the newest release of {} into {}\n",
+            Swift::REPOSITORY,
+            swift.cache.join("swift/protoc-gen-trevrpc-swift").display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(swift.repo().join("gen/swift.txt")).unwrap(),
+        "from source"
+    );
+    assert!(swift.built().is_file());
+    // The newest tag, cloned into and built in a directory beside the versions, which is gone.
+    let runs = fs::read_to_string(&swift.runs).unwrap();
+    let lines: Vec<&str> = runs.lines().collect();
+    assert_eq!(lines.len(), 4, "{runs}");
+    assert_eq!(
+        lines[0],
+        format!("git ls-remote --tags --refs {}", Swift::REPOSITORY)
+    );
+    let clone = format!(
+        "git -c advice.detachedHead=false clone --quiet --depth 1 --branch v1.10.0 {} ",
+        Swift::REPOSITORY
+    );
+    let source = lines[1].strip_prefix(&clone).expect(&runs);
+    let dir = swift.cache.join("swift/protoc-gen-trevrpc-swift");
+    assert!(
+        Path::new(source).starts_with(&dir) && source.ends_with("/source"),
+        "{runs}"
+    );
+    let build = format!("swift build -c release --package-path {source} --scratch-path ");
+    assert!(
+        lines[2].starts_with(&build) && lines[2].ends_with(" --product protoc-gen-trevrpc-swift"),
+        "{runs}"
+    );
+    assert!(
+        lines[3].starts_with(&build) && lines[3].ends_with(" --show-bin-path"),
+        "{runs}"
+    );
+    let versions: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(versions, ["1.10.0"]);
+
+    // Built, it runs from the cache the next time, without git or swift.
+    fs::remove_dir_all(swift.repo().join("gen")).unwrap();
+    fs::remove_file(swift.bin.join("git")).unwrap();
+    fs::remove_file(swift.bin.join("swift")).unwrap();
+    let output = swift.generate(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(swift.repo().join("gen/swift.txt").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_of_the_swift_generator_needs_git_and_swift() {
+    let swift = Swift::new(false);
+    let output = swift.generate(&["--install"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "trevrpc: can't install protoc-gen-trevrpc-swift: git was not found, which would \
+             build it"
+        ),
+        "{stderr}"
+    );
+    assert!(!swift.cache.exists());
 }
 
 /// A project that generates Kotlin with `bin` as all of `PATH`, which holds a protoc that

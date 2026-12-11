@@ -23,6 +23,7 @@ mod plugin;
 mod project;
 mod scope;
 mod settings;
+mod swiftpm;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

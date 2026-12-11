@@ -1,5 +1,5 @@
 # The Swift client: the TrevRPC library, its native QUIC transport over swift-nio-quic, the protoc
-# plugin and the interop client, built for release as an app would build them. The trevrpc-swift-test
+# plugin, the TrevRPCGenerator build plugin that runs it, and the interop client, built for release as an app would build them. The trevrpc-swift-test
 # check runs the tests, which check the runtime against the wire, QMux and zstd golden vectors and a
 # scripted transport; the interop matrix checks it against every server.
 {
@@ -27,9 +27,11 @@ stdenv.mkDerivation (finalAttrs: {
       ./package-metadata.json
       ./Package.swift
       ./Package.resolved
+      ./Plugins
       ./Sources
       ./Tests
       ./interop
+      ./proto
     ];
   };
 
@@ -43,14 +45,20 @@ stdenv.mkDerivation (finalAttrs: {
     hash = "sha256-7FGl2yFasPJXCyEuli3gFuwvGcCYKYZa7ZX1ghi7S6Q=";
   };
 
-  # protoc-gen-swift, from the swift-protobuf the runtime is built against, so that generated
-  # messages always match the runtime's SwiftProtobuf. With the SwiftPM hook's flags, which find the
-  # toolchain's modules, as its build phase passes them.
-  postBuild = ''
+  # The products it installs, rather than every target: the TrevRPCGenerator plugin's protoc, which
+  # swift-protobuf builds from source, is only for the plugin's own test target. protoc-gen-swift
+  # comes from the swift-protobuf the runtime is built against, so that generated messages always
+  # match the runtime's SwiftProtobuf. With the SwiftPM hook's flags, which find the toolchain's
+  # modules, as its build phase passes them.
+  buildPhase = ''
+    runHook preBuild
     flags=()
     concatTo flags swiftpmFlags swiftpmFlagsArray
-    TERM=dumb swift build --disable-sandbox -c release -j "$NIX_BUILD_CORES" "''${flags[@]}" \
-      --product protoc-gen-swift
+    for product in protoc-gen-trevrpc-swift protoc-gen-swift trevrpc-interop-swift; do
+      TERM=dumb swift build --disable-sandbox -c release -j "$NIX_BUILD_CORES" "''${flags[@]}" \
+        --product "$product"
+    done
+    runHook postBuild
   '';
 
   # The trevrpc-swift-test check runs the tests, in a debug build of their own: they reach the

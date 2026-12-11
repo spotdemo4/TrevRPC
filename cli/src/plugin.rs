@@ -23,6 +23,7 @@ use crate::jar;
 use crate::output::{GeneratedFile, relative_path};
 use crate::project;
 use crate::scope::{self, Scope};
+use crate::swiftpm;
 
 /// What a built-in generator that supports no edition declares.
 const NO_EDITIONS: Support = Support {
@@ -220,7 +221,8 @@ impl Locator {
     /// that runs as a module of a Gleam project's dependency, with `gleam run -m` in the Gleam
     /// project the files are generated into, or else that of the current directory, when it
     /// depends on its package; as [`Self::plugin`] finds it; or else, for one that `install`
-    /// downloads as a JAR, the newest one in the cache, with java.
+    /// downloads as a JAR, the newest one in the cache, with java, and for one that it builds with
+    /// `SwiftPM`, the newest build in the cache.
     pub fn generator(
         &self,
         name: &str,
@@ -249,8 +251,12 @@ impl Locator {
         if let Some(executable) = self.plugin(name, out)? {
             return Ok(Some(executable));
         }
-        let Some(Install::Jar(jar)) = install else {
-            return Ok(None);
+        let jar = match install {
+            Some(Install::Jar(jar)) => jar,
+            Some(Install::SwiftPM(product)) => {
+                return Ok(swiftpm::cached(&product).map(Executable::at));
+            }
+            _ => return Ok(None),
         };
         let Some(path) = self.cached_jar(&jar) else {
             return Ok(None);

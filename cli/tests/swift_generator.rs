@@ -135,11 +135,49 @@ const CASES: &[Case] = &[
         ],
         error: None,
     },
+    // Named as protoc-gen-swift names its files. plain/, local/ and dep/pub*.proto have no services,
+    // and get files only with EmptyFiles.
+    Case {
+        name: "mappings-underscores",
+        dir: "mappings",
+        options: &["FileNaming=PathToUnderscores"],
+        error: None,
+    },
+    Case {
+        name: "mappings-underscores-empty",
+        dir: "mappings",
+        options: &["FileNaming=path_to_underscores", "EmptyFiles=true"],
+        error: None,
+    },
+    Case {
+        name: "mappings-drop-path",
+        dir: "mappings",
+        options: &["FileNaming=DropPath", "EmptyFiles=false"],
+        error: None,
+    },
+    Case {
+        name: "mappings-full-path-empty",
+        dir: "mappings",
+        options: &["FileNaming=fullpath", "EmptyFiles=TRUE"],
+        error: None,
+    },
     Case {
         name: "error-unknown-parameter",
         dir: "shapes",
-        options: &["FileNaming=DropPath"],
-        error: Some("unknown parameter FileNaming"),
+        options: &["UseAccessLevelOnImports=true"],
+        error: Some("unknown parameter UseAccessLevelOnImports"),
+    },
+    Case {
+        name: "error-file-naming",
+        dir: "shapes",
+        options: &["FileNaming=Flat"],
+        error: Some("unknown FileNaming Flat"),
+    },
+    Case {
+        name: "error-empty-files",
+        dir: "shapes",
+        options: &["EmptyFiles=yes"],
+        error: Some("unknown EmptyFiles yes"),
     },
     Case {
         name: "error-parameter-case",

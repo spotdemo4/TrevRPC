@@ -35,8 +35,9 @@ paths replace the file's: a --plugin that names a plugin of the file sends it to
 Generators that are not built in are found by --plugin-path, then as tools that the go.mod of the \
 output's module pins, which run with go tool, then in node_modules/.bin and \
 .venv/bin of the current directory or a directory above it up to the root of its Git repository, \
-then on PATH. A Go, JavaScript or Python generator that isn't found is installed with its \
-package manager, after asking on a terminal, or without asking with --install. Every generator \
+then on PATH. A generator that isn't found is installed with its package manager, the Kotlin \
+generator by downloading its JAR and the Swift generator by building it with swift build, \
+after asking on a terminal, or without asking with --install. Every generator \
 runs before anything is written, and the files are written to \
 temporary files first, which replace theirs once all are written. Files whose content is \
 unchanged are not rewritten.";
@@ -104,8 +105,10 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help(
                     "Install the generators that aren't found without asking, with go get -tool \
-                     or go install, the project's npm, pnpm, yarn or bun, or uv or pipx. Without \
-                     it, trevrpc asks first on a terminal, and doesn't install otherwise",
+                     or go install, the project's npm, pnpm, yarn or bun, uv or pipx, mix or \
+                     gleam, by downloading the Kotlin JAR, or by building the Swift generator \
+                     with swift build. Without it, trevrpc asks first on a terminal, and doesn't \
+                     install otherwise",
                 ),
         );
     generate = plugin_args(language_args(generate));

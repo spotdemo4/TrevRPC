@@ -1,7 +1,7 @@
-//! Installs the generators that aren't found, with their language's package manager, or for one
-//! that runs as a JAR, by downloading it from Maven Central: `trevrpc generate` offers to on a
-//! terminal, and `--install` does without asking. Generators that neither installs, such as
-//! Swift's, keep their hint.
+//! Installs the generators that aren't found, with their language's package manager, for one that
+//! runs as a JAR, by downloading it from Maven Central, or for a Swift package's, by building it
+//! with `SwiftPM`: `trevrpc generate` offers to on a terminal, and `--install` does without asking.
+//! Generators that none of these installs keep their hint.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -14,6 +14,7 @@ use crate::gotool;
 use crate::jar::{self, Jar};
 use crate::plugin::{Invocation, Locator, Runner};
 use crate::project;
+use crate::swiftpm;
 
 /// A generator's package, which its language's package manager installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub enum Install {
     Package(Package),
     /// By downloading its JAR, which runs with java, from Maven Central into the cache.
     Jar(Jar),
+    /// By building its Swift package's product with `SwiftPM` into the cache.
+    SwiftPM(swiftpm::Product),
     /// By hand, as this says, such as "build it with ...".
     Hint(&'static str),
 }
@@ -71,6 +74,7 @@ impl Install {
         match self {
             Self::Package(package) => package.hint(),
             Self::Jar(jar) => jar.hint(),
+            Self::SwiftPM(product) => product.hint(),
             Self::Hint(hint) => hint.to_owned(),
         }
     }
@@ -285,6 +289,7 @@ impl Installer {
 enum Action {
     Command(Installer),
     Download(Jar),
+    Build(swiftpm::Product, swiftpm::Tools),
 }
 
 impl fmt::Display for Action {
@@ -293,6 +298,7 @@ impl fmt::Display for Action {
         match self {
             Self::Command(install) => write!(f, "with {install}"),
             Self::Download(jar) => f.write_str(&jar.describe()),
+            Self::Build(product, _) => f.write_str(&product.describe()),
         }
     }
 }
@@ -318,6 +324,18 @@ impl Action {
                 })?;
                 Ok(Some(Self::Download(jar)))
             }
+            Install::SwiftPM(product) => {
+                let find = |name: &str| {
+                    locator
+                        .search(name)
+                        .ok_or_else(|| format!("{name} was not found, which would build it"))
+                };
+                let tools = swiftpm::Tools {
+                    git: find("git")?,
+                    swift: find("swift")?,
+                };
+                Ok(Some(Self::Build(product, tools)))
+            }
             Install::Hint(_) => Ok(None),
         }
     }
@@ -326,6 +344,7 @@ impl Action {
         match self {
             Self::Command(install) => install.run(),
             Self::Download(jar) => jar::download(jar).map(drop),
+            Self::Build(product, tools) => swiftpm::build(product, tools).map(drop),
         }
     }
 }
