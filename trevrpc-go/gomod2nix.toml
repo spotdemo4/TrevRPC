@@ -79,20 +79,20 @@ cachePackages = [
     hash = 'sha256-+GVaN2gTjbnevilxXtUt3P9hSAndoYXBEaV4mHbyz4o='
 
   [mod.'golang.org/x/crypto']
-    version = 'v0.60.0'
-    hash = 'sha256-dJDDT6qU8L/Xgj8A+wojca9zOYuUue9tZUa8vIkvA4s='
+    version = 'v0.61.0'
+    hash = 'sha256-VVBxzXw1XWn4/DnX40pFzu9nOnY02Kji77yJ8M73PQA='
 
   [mod.'golang.org/x/net']
     version = 'v0.64.0'
     hash = 'sha256-UGTFxH0Z1PCu4ZB2OEBjfA7ZYeZZhatxOOxVjeWdnRo='
 
   [mod.'golang.org/x/sys']
-    version = 'v0.50.0'
-    hash = 'sha256-3T1I5T5pgbQBxRhN9Q2Ajvsy1kJW9WM/uddR9cOUVNA='
+    version = 'v0.51.0'
+    hash = 'sha256-VwpekRCcFYNHyIV2SEU1sy4ws1DkDI19wj2zzkee6Sc='
 
   [mod.'golang.org/x/text']
-    version = 'v0.44.0'
-    hash = 'sha256-dTeEJZSwSLJ5jumnR+JjT4gSpXW6E22IxT0aCrcf2vQ='
+    version = 'v0.45.0'
+    hash = 'sha256-1HiaqQf9eLU4JZdFzwtRaMQXLYOp4aDmBu6r14ZUSZ4='
 
   [mod.'google.golang.org/protobuf']
     version = 'v1.36.12'
