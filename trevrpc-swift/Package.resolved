@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-nio-quic-helpers",
       "state" : {
-        "revision" : "e456909e3f6b157a0f1d410e77fe8a96da5dab69",
-        "version" : "0.1.2"
+        "revision" : "4e8df89a545eedb38d1dd2c5ac0abcc84c3ce2e8",
+        "version" : "0.1.3"
       }
     },
     {
