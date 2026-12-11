@@ -60,8 +60,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-network-evolution",
       "state" : {
-        "revision" : "5bc0f3f1597e1ac22c016d567472929311dcc13b",
-        "version" : "0.8.0"
+        "revision" : "35a86f9b773709bd92915675d794afd149577521",
+        "version" : "0.9.0"
       }
     },
     {
