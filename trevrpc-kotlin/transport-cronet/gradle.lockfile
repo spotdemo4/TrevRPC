@@ -3,11 +3,11 @@
 # This file is expected to be part of source control.
 # To regenerate this file, run: ./gradlew :transport-cronet:dependencies --write-locks
 com.fasterxml.jackson.core:jackson-annotations:2.22=dokkaHtmlGeneratorRuntimeResolver~internal
-com.fasterxml.jackson.core:jackson-core:2.22.2=dokkaHtmlGeneratorRuntimeResolver~internal
-com.fasterxml.jackson.core:jackson-databind:2.22.2=dokkaHtmlGeneratorRuntimeResolver~internal
-com.fasterxml.jackson.dataformat:jackson-dataformat-xml:2.22.2=dokkaHtmlGeneratorRuntimeResolver~internal
-com.fasterxml.jackson.module:jackson-module-kotlin:2.22.2=dokkaHtmlGeneratorRuntimeResolver~internal
-com.fasterxml.jackson:jackson-bom:2.22.2=dokkaHtmlGeneratorRuntimeResolver~internal
+com.fasterxml.jackson.core:jackson-core:2.22.4=dokkaHtmlGeneratorRuntimeResolver~internal
+com.fasterxml.jackson.core:jackson-databind:2.22.4=dokkaHtmlGeneratorRuntimeResolver~internal
+com.fasterxml.jackson.dataformat:jackson-dataformat-xml:2.22.4=dokkaHtmlGeneratorRuntimeResolver~internal
+com.fasterxml.jackson.module:jackson-module-kotlin:2.22.4=dokkaHtmlGeneratorRuntimeResolver~internal
+com.fasterxml.jackson:jackson-bom:2.22.4=dokkaHtmlGeneratorRuntimeResolver~internal
 com.fasterxml.woodstox:woodstox-core:7.2.0=dokkaHtmlGeneratorRuntimeResolver~internal
 org.apiguardian:apiguardian-api:1.1.2=testCompileClasspath
 org.bouncycastle:bcpg-jdk18on:1.84=kotlinBouncyCastleConfiguration
@@ -17,11 +17,11 @@ org.bouncycastle:bcutil-jdk18on:1.84=kotlinBouncyCastleConfiguration
 org.chromium.net:cronet:500.1.0=cronetAar
 org.codehaus.woodstox:stax2-api:4.3.0=dokkaHtmlGeneratorRuntimeResolver~internal
 org.freemarker:freemarker:2.3.35=dokkaHtmlGeneratorRuntimeResolver~internal
-org.jetbrains.dokka:analysis-kotlin-symbols:2.3.0=dokkaHtmlGeneratorRuntimeResolver~internal
-org.jetbrains.dokka:analysis-markdown:2.3.0=dokkaHtmlGeneratorRuntimeResolver~internal
-org.jetbrains.dokka:dokka-base:2.3.0=dokkaHtmlGeneratorRuntimeResolver~internal,dokkaHtmlPluginIntransitiveResolver~internal
-org.jetbrains.dokka:dokka-core:2.3.0=dokkaHtmlGeneratorRuntimeResolver~internal
-org.jetbrains.dokka:templating-plugin:2.3.0=dokkaHtmlGeneratorRuntimeResolver~internal,dokkaHtmlPluginIntransitiveResolver~internal
+org.jetbrains.dokka:analysis-kotlin-symbols:2.3.1=dokkaHtmlGeneratorRuntimeResolver~internal
+org.jetbrains.dokka:analysis-markdown:2.3.1=dokkaHtmlGeneratorRuntimeResolver~internal
+org.jetbrains.dokka:dokka-base:2.3.1=dokkaHtmlGeneratorRuntimeResolver~internal,dokkaHtmlPluginIntransitiveResolver~internal
+org.jetbrains.dokka:dokka-core:2.3.1=dokkaHtmlGeneratorRuntimeResolver~internal
+org.jetbrains.dokka:templating-plugin:2.3.1=dokkaHtmlGeneratorRuntimeResolver~internal,dokkaHtmlPluginIntransitiveResolver~internal
 org.jetbrains.kotlin:kotlin-build-tools-api:2.4.0=kotlinAbiValidationCompatClasspath
 org.jetbrains.kotlin:kotlin-build-tools-api:2.5.0=kotlinBuildToolsApiClasspath,kotlinCompilerClasspath,kotlinKlibCommonizerClasspath
 org.jetbrains.kotlin:kotlin-build-tools-compat:2.5.0=kotlinAbiValidationCompatClasspath,kotlinBuildToolsApiClasspath,kotlinCompilerClasspath
