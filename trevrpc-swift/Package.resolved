@@ -1,10 +1,10 @@
 {
-  "originHash" : "ff3efda6494def7ecf1ecd2351fd41ea6e0ab17b9a1a203926d92594a7c8d5d2",
+  "originHash" : "fe5892524728598dd9f02768ebc962dc5a3f6efe5452b92b5762018032b5649d",
   "pins" : [
     {
       "identity" : "swift-asn1",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-asn1.git",
+      "location" : "https://github.com/apple/swift-asn1",
       "state" : {
         "revision" : "811e7af3a1829600a9bc34e03ff70d2e849c28c7",
         "version" : "1.7.6"
@@ -22,7 +22,7 @@
     {
       "identity" : "swift-certificates",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-certificates.git",
+      "location" : "https://github.com/apple/swift-certificates",
       "state" : {
         "revision" : "64101f4859486cba9480e325a1faeac9343a1300",
         "version" : "1.22.0"
@@ -40,7 +40,7 @@
     {
       "identity" : "swift-crypto",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-crypto.git",
+      "location" : "https://github.com/apple/swift-crypto",
       "state" : {
         "revision" : "b0b1963823fe828065ef49c09c8c9489f43cf7be",
         "version" : "5.2.0"
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-log",
       "state" : {
-        "revision" : "c7413d967b97aae67c46452bf7645bdb7b200e8e",
-        "version" : "1.17.2"
+        "revision" : "a8e21d20ba39cdcbd148faf0ea78c7c28206449c",
+        "version" : "1.18.0"
       }
     },
     {
@@ -114,17 +114,17 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-system.git",
       "state" : {
-        "revision" : "640e5755b5826f4437eaeedd366fd776737db62c",
-        "version" : "1.9.0"
+        "revision" : "97add3185a407c9c2a8b5a09578c49bda2706dba",
+        "version" : "1.9.1"
       }
     },
     {
       "identity" : "swift-tls",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-tls",
+      "location" : "https://github.com/apple/swift-tls.git",
       "state" : {
-        "revision" : "d53282a1997c9f8b826d481464f71d205561a00b",
-        "version" : "0.2.0"
+        "revision" : "3d7ab16f905aee6c629e8a70d3bb1c10e61e2fee",
+        "version" : "0.2.1"
       }
     },
     {

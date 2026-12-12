@@ -9,7 +9,7 @@
 packages = [
   { name = "erlang_h1", version = "0.14.0", build_tools = ["rebar3"], requirements = [], otp_app = "h1", source = "hex", outer_checksum = "563A8F9195632BA6AA2DDDA5A6527DD570536B344E24FDC491F1F0ED56C50ECD" },
   { name = "erlang_ws", version = "0.5.0", build_tools = ["rebar3"], requirements = [], otp_app = "ws", source = "hex", outer_checksum = "CAD7961A5AF19C463948A77DDE525E43D55D71F709A21AE3EA929EC6E50B065F" },
-  { name = "gleam_stdlib", version = "1.3.0", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "2FE31576493850C4C865F816FA11E6821326FCEB2AB26E59630E5B07BD3AB5B0" },
+  { name = "gleam_stdlib", version = "1.3.1", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "69D902D3C23D5559956C5C1A2FAFD5B33CFEC98BD0E9BDD9309A45F2BA9FBA7D" },
   { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
   { name = "h2", version = "0.19.1", build_tools = ["rebar3"], requirements = [], otp_app = "h2", source = "hex", outer_checksum = "6ACEBCD21ED871B318C00BABA56AF4A43383E9053AC4446983C9A6EA65886C85" },
   { name = "idna", version = "8.0.0", build_tools = ["rebar3"], requirements = [], otp_app = "idna", source = "hex", outer_checksum = "E0C5CE7846F14515AF66142A55B8097D5F46D10DF9235E781F168BEF5622BCF9" },
