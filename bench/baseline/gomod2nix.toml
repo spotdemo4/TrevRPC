@@ -5,6 +5,7 @@ cachePackages = [
   'connectrpc.com/connect/v2/connectgzip',
   'connectrpc.com/connect/v2/connecthttp',
   'connectrpc.com/connect/v2/connectproto',
+  'github.com/coder/websocket',
   'github.com/klauspost/compress',
   'github.com/klauspost/compress/fse',
   'github.com/klauspost/compress/huff0',
@@ -91,8 +92,12 @@ cachePackages = [
 
 [mod]
   [mod.'connectrpc.com/connect/v2']
-    version = 'v2.1.0'
-    hash = 'sha256-ZVfNqLJeq6boPa9vc5+AMt5TFlSrxq6oAKbSD6On5ag='
+    version = 'v2.2.0'
+    hash = 'sha256-K0Dc/4au7H680YZ0Fuc9REBhsTmAajlkELSXKxoN/YQ='
+
+  [mod.'github.com/coder/websocket']
+    version = 'v1.8.15'
+    hash = 'sha256-6QnIQMMUSzrDXaUfO+9cl4uDh0SHizFUf4GpHmJedtk='
 
   [mod.'github.com/klauspost/compress']
     version = 'v1.20.5'
