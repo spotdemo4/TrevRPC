@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 prost = "0.14.4"
-prost-protovalidate = "0.6.0"
+prost-protovalidate = "0.7.0"
 prost-types = "0.14.4"
 tracing = "0.1.44"
 trevrpc = { version = "1.14.1", path = "../.." }
