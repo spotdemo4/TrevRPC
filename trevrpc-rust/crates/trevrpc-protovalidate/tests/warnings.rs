@@ -43,19 +43,20 @@ fn warnings(register: impl FnOnce()) -> Vec<String> {
 }
 
 /// Registration warns about the rules it cannot evaluate for an empty message, which a rule naming a
-/// missing field is among, and only about those.
+/// missing field through `dyn()` is among, and only about those. A rule naming a missing field
+/// directly does not compile, so registration panics on it instead.
 #[test]
 fn rules_that_cannot_be_evaluated_for_an_empty_message_are_logged() {
     let validator = validator();
     assert_eq!(
         warnings(|| {
             let _ = validator.message("test.rules.Request");
-            let _ = validator.message("test.rules.MissingField");
+            let _ = validator.message("test.rules.DynMissingField");
             let _ = validator.message("test.rules.Divisor");
             // Each type warns once, however many methods take it and clients check it.
-            let _ = validator.message("test.rules.MissingField");
+            let _ = validator.message("test.rules.DynMissingField");
             let _ = validator.clone().message("test.rules.Divisor");
         }),
-        ["test.rules.MissingField", "test.rules.Divisor"]
+        ["test.rules.DynMissingField", "test.rules.Divisor"]
     );
 }

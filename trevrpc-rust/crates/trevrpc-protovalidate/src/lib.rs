@@ -85,12 +85,15 @@ impl Validator {
     /// the empty message's default values, such as a division by a field that is 0 by default, is
     /// left to each message's own check, which fails a message it cannot evaluate with
     /// `Internal`. Such a rule is logged as a `tracing` warning, once per request type for a
-    /// validator and its clones: prost-protovalidate reports a rule that names a field the message
-    /// lacks the same way, and it fails every request of the type.
+    /// validator and its clones. prost-protovalidate type-checks rules when it compiles them, so a
+    /// rule that names a field the message lacks does not compile, unless it names it through an
+    /// operand whose type is not checked, such as `dyn(this)`: that rule fails every request of the
+    /// type, and the warning makes it visible at startup.
     ///
     /// # Panics
     ///
-    /// Panics when the set has no such type or its rules cannot compile.
+    /// Panics when the set has no such type or its rules cannot compile, which includes a rule that
+    /// names a field the message lacks.
     #[must_use]
     #[allow(clippy::panic)] // A rule that cannot be enforced is a schema error found at startup.
     pub fn message(&self, full_name: &'static str) -> MessageValidator {
@@ -122,16 +125,17 @@ impl Validator {
 
 /// Logs that the rules of `full_name` cannot be evaluated for an empty message. A rule that fails
 /// only for default values, such as a division by a field that is 0 by default, is fine, but
-/// prost-protovalidate also reports a rule that names a field the message lacks this way, which
-/// fails every request of the type: the warning makes that visible at startup.
+/// prost-protovalidate also reports a rule that names a field the message lacks through an operand
+/// whose type it does not check, such as `dyn(this)`, this way, and that rule fails every request
+/// of the type: the warning makes it visible at startup.
 fn warn_unevaluated(full_name: &str, error: &impl std::fmt::Display) {
     tracing::warn!(
         message_type = full_name,
         %error,
         "the buf.validate rules of a request type cannot be evaluated for an empty message; this \
          is expected of a rule that fails for default values, such as a division by a field that \
-         is 0 by default, but a rule that names a field the message lacks fails every request of \
-         the type with Internal"
+         is 0 by default, but a rule that names a field the message lacks through dyn() fails \
+         every request of the type with Internal"
     );
 }
 

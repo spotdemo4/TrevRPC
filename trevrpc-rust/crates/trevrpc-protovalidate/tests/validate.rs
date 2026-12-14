@@ -90,11 +90,18 @@ fn rules_that_cannot_compile_fail_at_registration() {
     let _ = validator().message("test.rules.BadRule");
 }
 
-/// prost-protovalidate reports a rule that names a field the message lacks only when it evaluates
-/// it, so it registers and fails every call.
 #[test]
-fn rules_naming_a_missing_field_fail_every_call() {
-    let validate = validator().message("test.rules.MissingField");
+#[should_panic(expected = "cannot validate test.rules.MissingField")]
+fn rules_naming_a_missing_field_fail_at_registration() {
+    let _ = validator().message("test.rules.MissingField");
+}
+
+/// prost-protovalidate does not type-check an operand of `dyn()`, so it reports a rule that names a
+/// field the message lacks through one only when it evaluates it: the rule registers and fails
+/// every call.
+#[test]
+fn rules_naming_a_missing_field_through_dyn_fail_every_call() {
+    let validate = validator().message("test.rules.DynMissingField");
     assert_eq!(
         validate
             .validate(&[])

@@ -26,11 +26,21 @@ message BadRule {
   }];
 }
 
-// A message rule that names a field the message lacks.
+// A message rule that names a field the message lacks, which fails to compile.
 message MissingField {
   option (buf.validate.message).cel = {
     id: "missing"
     expression: "this.missing == 1"
+  };
+  string name = 1;
+}
+
+// A message rule that names a field the message lacks through dyn(), whose type the compiler does
+// not check, so the rule compiles and fails every time it is evaluated.
+message DynMissingField {
+  option (buf.validate.message).cel = {
+    id: "dyn_missing"
+    expression: "dyn(this).missing == 1"
   };
   string name = 1;
 }
