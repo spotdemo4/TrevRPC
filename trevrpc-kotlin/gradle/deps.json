@@ -518,8 +518,8 @@
   "com/google/protobuf#protobuf-bom/3.25.5": {
    "pom": "sha256-CA4phBcyOLUOBkwiav/7sbAjNSApXHkKf9PWrkWT8GM="
   },
-  "com/google/protobuf#protobuf-bom/4.36.2": {
-   "pom": "sha256-1lkquqM14CUChU4j9UJaavSr+qWArUTdY9Kgf2o5ZkU="
+  "com/google/protobuf#protobuf-bom/4.37.0": {
+   "pom": "sha256-rwBDSM4h1Qg8BW4Zev9PwJyke/JZ6HptqtF86ky4Y9M="
   },
   "com/google/protobuf#protobuf-java-util/3.25.5": {
    "jar": "sha256-2sxYssPS+o1L3cGsuIHnjWz3wTfdeLwdZ/aspzJDao0=",
@@ -529,19 +529,19 @@
    "jar": "sha256-hUAkf62eBrrvqPtF6zE4AtAZ9IXxQwDg+da1Vu2I51M=",
    "pom": "sha256-51IDIVeno5vpvjeGaEB1RSpGzVhrKGWr0z5wdWikyK8="
   },
-  "com/google/protobuf#protobuf-java/4.36.2": {
-   "jar": "sha256-B3PnLq83XhKF3zMFdb/sW9pdpnTVRNDhQqF/icj3VNo=",
-   "pom": "sha256-fNQuWC/v85TJbbSzNxTxnroYlpHP6Ew013S2hlux2SM="
+  "com/google/protobuf#protobuf-java/4.37.0": {
+   "jar": "sha256-BD5geO8ywtaPFh4idAtrUAKAD0uFC27ZGDgfJB9Jx4E=",
+   "pom": "sha256-hSC59j87So98LTIFpSPANVoBhhiGYJY4X0E4L3bODQ8="
   },
-  "com/google/protobuf#protobuf-javalite/4.36.2": {
-   "jar": "sha256-j0+T0IyzcTDssLxp03bX0nw2/wTdsbsnQwsGyqn6Bi4=",
-   "pom": "sha256-yEU45IVihJ7jrV318AtF7He8fAUS9sv7QiNIkDKfT0g="
+  "com/google/protobuf#protobuf-javalite/4.37.0": {
+   "jar": "sha256-bzsnD41c4lIyjGLRA/GAuz+MoCUoZSKI5FNvwFn4kPg=",
+   "pom": "sha256-7QokUuW0h4hwy1HALHVPhQXW/9VGwyHl2KSuTuofXn8="
   },
   "com/google/protobuf#protobuf-parent/3.25.5": {
    "pom": "sha256-ZMwOOtboX1rsj53Pk0HRN56VJTZP9T4j4W2NWCRnPvc="
   },
-  "com/google/protobuf#protobuf-parent/4.36.2": {
-   "pom": "sha256-rKdv5XH8kEU2fRTkWm+theKmuPH1tBHSo4bfCJ4hEbI="
+  "com/google/protobuf#protobuf-parent/4.37.0": {
+   "pom": "sha256-WJpLd/cjbR+e3JDZoaMzwZiFxfh6VQZzruPIgp/3H2A="
   },
   "com/google/re2j#re2j/1.8": {
    "jar": "sha256-e1LHIVbdf5izI3pbNcHTT7o4GyEEjIkgiROtgKRd+9c=",
