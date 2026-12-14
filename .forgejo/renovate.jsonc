@@ -70,6 +70,11 @@
         "bench/baseline/go.mod",
         "bench/baseline/go.sum",
         "bench/baseline/gomod2nix.toml",
+        "trevrpc-go/trevrpcpb/*.pb.go",
+        "trevrpc-go/cmd/trevrpc-interop/interoppb/*.pb.go",
+        "trevrpc-go/cmd/trevrpc-interop/interoppb/*.trevrpc.go",
+        "bench/baseline/echopb/*.pb.go",
+        "bench/baseline/echopb/echopbconnect/*.connect.go",
         "trevrpc-js/package.json",
         "trevrpc-js/package-lock.json",
         "trevrpc-erlang/rebar.config",
@@ -169,13 +174,22 @@
       }
     },
 
-    // update go deps
+    // update go deps, and regenerate the go code whose generators they pin
     {
       "matchManagers": ["gomod"],
       "postUpdateOptions": ["gomodUpdateImportPaths"],
       "postUpgradeTasks": {
         "commands": ["nix run .#update-go-deps"],
-        "fileFilters": ["**/go.mod", "**/go.sum", "**/gomod2nix.toml"],
+        "fileFilters": [
+          "**/go.mod",
+          "**/go.sum",
+          "**/gomod2nix.toml",
+          "trevrpc-go/trevrpcpb/*.pb.go",
+          "trevrpc-go/cmd/trevrpc-interop/interoppb/*.pb.go",
+          "trevrpc-go/cmd/trevrpc-interop/interoppb/*.trevrpc.go",
+          "bench/baseline/echopb/*.pb.go",
+          "bench/baseline/echopb/echopbconnect/*.connect.go"
+        ],
         "executionMode": "branch"
       }
     },

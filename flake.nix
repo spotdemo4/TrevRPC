@@ -251,9 +251,14 @@
 
         # nix run [#...]
         apps = pkgs.mkApps {
+          # The Go modules' go.sum and gomod2nix.toml files, and the generated code they commit.
+          # Renovate runs it after updating Go modules. The generators are tool dependencies pinned
+          # in go.mod, so an update can change their output, which each package's
+          # TestGeneratedCodeMatchesProto fails on until -update rewrites it.
           update-go-deps = {
             packages = [
               pkgs.go-latest
+              pkgs.protobuf
               gomod2nix.packages.${system}.default
             ];
             script = ''
@@ -261,6 +266,10 @@
                 go -C "$module" mod tidy
                 gomod2nix generate --with-deps --dir "$module"
               done
+
+              go -C trevrpc-go test ./trevrpcpb -run '^TestGeneratedCodeMatchesProto$' -update
+              go -C trevrpc-go/cmd/trevrpc-interop test ./interoppb -run '^TestGeneratedCodeMatchesProto$' -update
+              go -C bench/baseline test ./echopb -run '^TestGeneratedCodeMatchesProto$' -update
             '';
           };
 
