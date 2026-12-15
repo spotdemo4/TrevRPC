@@ -46,9 +46,6 @@ own, which caps what the one process of a connection can send.
 -define(HTTP3_UNI_STREAMS, 8).
 %% The largest DATAGRAM frame a connection takes, as quinn advertises.
 -define(MAX_DATAGRAM_FRAME_SIZE, 65535).
-%% The shortest recovery period erlang_quic's congestion controllers take, in
-%% milliseconds; see transport_opts/3.
--define(MIN_RECOVERY_DURATION, 1).
 %% erlang_quic's cap on the bytes a connection queues to send; see
 %% min_bin_vheap_size/0.
 -define(MAX_SEND_QUEUE_BYTES, 16777216).
@@ -396,11 +393,10 @@ transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
         %% loss, where RFC 9002 leaves recovery once a packet sent after the
         %% loss is acknowledged. On a 20 ms path that is five round trips,
         %% and with loss every few round trips the window stays at about
-        %% one burst of paced datagrams, refusing the rest. It takes only
-        %% values above 0, so 1 ms is as close to RFC 9002 as it gets:
-        %% recovery then ends a round trip after the loss
+        %% one burst of paced datagrams, refusing the rest. 0 turns the
+        %% minimum off, so recovery ends as RFC 9002 Section 7.3.2 has it
         %% (benoitc/erlang_quic#605).
-        min_recovery_duration => ?MIN_RECOVERY_DURATION,
+        min_recovery_duration => 0,
         socket_backend => socket_backend(),
         min_bin_vheap_size => min_bin_vheap_size()
     }.

@@ -26,7 +26,7 @@ The plugin is an executable JAR with its dependencies that runs with `java -jar`
 
 `protovalidate` and `protovalidate-javalite` have versions of their own. `protovalidate` needs protobuf-java, since protovalidate-java reads messages through their descriptors, which protobuf-javalite messages lack; Android apps, which usually generate protobuf-javalite messages, use `protovalidate-javalite`, with rules compiled when the messages are generated. The two have the same API, built for each runtime; see [`protovalidate`](protovalidate) and [`protovalidate-javalite`](protovalidate-javalite).
 
-Compression calls zstd-jni, which `core` doesn't depend on either; an application that configures compression adds it. `core`'s JAR carries R8 and ProGuard rules (`META-INF/proguard/trevrpc-core.pro`), which both apply on their own, so an application can shrink with R8 with or without zstd-jni. With it, the rules keep the names and members of the zstd-jni classes the application uses, which zstd-jni's native code looks up by name.
+Compression calls zstd-jni, which `core` doesn't depend on either; an application that configures compression adds it. `core`'s JAR carries an R8 and ProGuard rule (`META-INF/proguard/trevrpc-core.pro`), which both apply on their own, so an application can shrink with R8 with or without zstd-jni. With it, an Android application that shrinks needs zstd-jni 1.6.0-2 or later, whose AAR carries the rules that keep what zstd-jni's native code looks up by name; earlier versions carry none, so R8 strips or renames fields such as `nativePtr` and compression fails at run time. zstd-jni's JAR carries no rules, so a JVM application that shrinks zstd-jni adds them itself, from the AAR's `proguard.txt`.
 
 ## Example
 
@@ -119,7 +119,7 @@ nix shell .#trevrpc-kotlin.interopAndroid .#trevrpc-go-interop --command \
 
 `--transport http3` (the default) runs the scenarios over HTTP/3. `--transport http2` runs them with Cronet's QUIC disabled, as on a network that blocks UDP, to exercise the HTTP/2 mapping on the server's TCP listener. The `android` workflow runs both for each server.
 
-The scenarios run on the debug build. The app's two minified builds check `core`'s shrinker rules, and the Nix package builds both: `release` leaves out zstd-jni, as an application without compression does, so R8 fails on `core`'s references to it without the rules; `zstd` adds it, and `:interop-android:verifyZstdShrinking` checks in R8's output that every zstd-jni class R8 keeps keeps its name and all of its fields.
+The scenarios run on the debug build. The app's two minified builds check `core`'s shrinker rules, and the Nix package builds both: `release` leaves out zstd-jni, as an application without compression does, so R8 fails on `core`'s references to it without the rules; `zstd` adds it, and `:interop-android:verifyZstdShrinking` checks in R8's output that zstd-jni's rules kept what its native code looks up, under its own name.
 
 The runner generates a certificate for `10.0.2.2` (the emulator's alias for the host), trusts it in the emulator's system store, turns the emulator's Wi-Fi off and waits until mobile data is its default network and reaches the host, so no network change interrupts the scenarios, and runs the server command with `server --cert <pem> --key <pem> --host 0.0.0.0 --dictionary <file>`. It prints `ok <name>` or `fail <name>: <reason>` per scenario and exits 0 only if every scenario passed and the server exited 0 once its stdin closed.
 

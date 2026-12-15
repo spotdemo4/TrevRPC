@@ -30,13 +30,10 @@ TARGET_JVM = {
 # Modules released at a version of their own, rather than the runtime's.
 OWN_VERSION_MODULES = {"protovalidate", "protovalidate-javalite"}
 # R8 and ProGuard apply META-INF/proguard/*.pro from a JAR dependency. zstd-jni is optional, so
-# core's rules let an app shrink it without zstd-jni and keep what zstd-jni's native code looks up.
+# core's rule lets an app shrink it without zstd-jni; zstd-jni's AAR keeps what its native code
+# looks up.
 CORE_SHRINKER_RULES = "META-INF/proguard/trevrpc-core.pro"
-CORE_SHRINKER_RULE_LINES = (
-    "-dontwarn com.github.luben.zstd.**",
-    "-keepnames class com.github.luben.zstd.**",
-    "-keepclassmembers class com.github.luben.zstd.** { *; }",
-)
+CORE_SHRINKER_RULE_LINES = ("-dontwarn com.github.luben.zstd.**",)
 POM_NAMESPACE = {"m": "http://maven.apache.org/POM/4.0.0"}
 GENERATOR_LEGAL_ENTRIES = {
     "META-INF/third-party/THIRD-PARTY.txt",
@@ -115,7 +112,7 @@ def read_class_major(archive: zipfile.ZipFile, path: pathlib.Path, name: str) ->
 
 
 def verify_shrinker_rules(path: pathlib.Path) -> None:
-    """Check that the core JAR at `path` ships the rules R8 and ProGuard need for zstd-jni."""
+    """Check that the core JAR at `path` ships the rule that lets apps shrink without zstd-jni."""
     with zipfile.ZipFile(path) as archive:
         try:
             rules = archive.read(CORE_SHRINKER_RULES).decode()

@@ -8,13 +8,18 @@ import org.gradle.api.tasks.TaskAction
 import zip.trev.trevrpc.buildlogic.GenerateProtoSources
 
 /**
- * Checks R8's output for a minified build that includes zstd-jni. zstd-jni's native code finds its
- * classes and fields by name, such as the `nativePtr` of the dictionaries, so every zstd-jni class R8
- * keeps must keep its name and all of its fields under their own names. The rules core ships do that;
- * without them R8 removes `ZstdDictCompress.nativePtr`.
+ * Checks R8's output for a minified build that includes zstd-jni. zstd-jni's native code finds what
+ * it uses by name: the classes and names of its native methods, the fields `long nativePtr`,
+ * `int consumed`, `int produced`, `long srcPos` and `long dstPos`, and `ZstdFrameProgression`'s
+ * constructor. zstd-jni's AAR ships the rules that keep them, and this checks what R8 made of them:
+ * that every class and method a rule kept keeps its name, and that R8 neither renamed nor removed
+ * any of those fields from a class it kept. Other zstd-jni classes and members may be renamed or
+ * removed, such as the fields zstd-jni hands to an `AtomicIntegerFieldUpdater`, which R8 keeps but
+ * renames along with the updater's lookup. Without the rules R8 removes
+ * `ZstdDictCompress.nativePtr`.
  */
 abstract class VerifyZstdShrinking : DefaultTask() {
-    /** R8's `mapping.txt`, which names each class and member it keeps, and any new name. */
+    /** R8's `mapping.txt`, which names each class it keeps and each member it renames. */
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val mappingFile: RegularFileProperty
@@ -31,18 +36,54 @@ abstract class VerifyZstdShrinking : DefaultTask() {
 
     @TaskAction
     fun verify() {
-        var keptClass: String? = null
+        val seeds =
+            seedsFile
+                .get()
+                .asFile
+                .readLines()
+                .toSet()
+        // Members the native code looks up in the classes the app uses. A rule keeping them shows
+        // that zstd-jni's rules reached R8, which the checks below can't tell: they pass on a
+        // build that keeps nothing of zstd-jni.
+        for (seed in REQUIRED_SEEDS) {
+            check(seed in seeds) { "no keep rule kept $seed" }
+        }
+        val keptClasses = seeds.filter { it.startsWith(ZSTD_PACKAGE) && ": " !in it }.toSet()
+        // "Class: type name(params)", as seeds.txt names a method. Methods are told apart by
+        // their parameters too, so an overload no rule kept may be renamed.
+        val keptMethods =
+            seeds
+                .filter { it.startsWith(ZSTD_PACKAGE) && ": " in it && "(" in it }
+                .map { seed ->
+                    val (owner, declaration) = seed.split(": ", limit = 2)
+                    owner to declaration
+                }.toSet()
+
+        var mappedClass: String? = null
         for (line in mappingFile.get().asFile.readLines()) {
-            if (line.startsWith("#") || line.isBlank()) continue
+            // R8 notes metadata on comment lines, indented under a class or member.
+            if (line.trimStart().startsWith("#") || line.isBlank()) continue
             if (!line.startsWith(" ")) {
                 val (original, renamed) = line.removeSuffix(":").split(" -> ")
-                keptClass = original.takeIf { it.startsWith(ZSTD_PACKAGE) }
-                keptClass?.let { check(renamed == it) { "R8 renamed $it to $renamed" } }
-            } else if (keptClass != null && "(" !in line) {
-                // A field: "    type name -> newName".
-                val (declaration, renamed) = line.trim().split(" -> ")
-                val name = declaration.substringAfterLast(' ')
-                check(renamed == name) { "R8 renamed $keptClass.$name to $renamed" }
+                mappedClass = original.takeIf { it.startsWith(ZSTD_PACKAGE) }
+                if (original in keptClasses) {
+                    check(renamed == original) { "R8 renamed $original to $renamed" }
+                }
+            } else if (mappedClass != null) {
+                // "    type name -> newName" for a field; a method's line has its parameters, and
+                // may have line ranges around them ("    1:2:type name(params):3:4 -> newName").
+                val (mapped, renamed) = line.trim().split(" -> ")
+                val declaration = mapped.replace(LINE_RANGE, "")
+                val name = memberName(declaration)
+                val keptName =
+                    if ("(" in declaration) {
+                        (mappedClass to declaration) in keptMethods
+                    } else {
+                        declaration in NATIVE_FIELDS
+                    }
+                if (keptName) {
+                    check(renamed == name) { "R8 renamed $mappedClass.$name to $renamed" }
+                }
             }
         }
 
@@ -51,30 +92,40 @@ abstract class VerifyZstdShrinking : DefaultTask() {
             if (!line.startsWith(" ")) {
                 removedFrom = line.removeSuffix(":").takeIf { line.endsWith(":") && it.startsWith(ZSTD_PACKAGE) }
             } else if (removedFrom != null && "(" !in line) {
-                error("R8 removed ${line.trim()} from $removedFrom")
+                // "    modifiers type name": the field's type and name.
+                val field =
+                    line
+                        .trim()
+                        .split(' ')
+                        .takeLast(2)
+                        .joinToString(" ")
+                check(field !in NATIVE_FIELDS) { "R8 removed ${line.trim()} from $removedFrom" }
             }
-        }
-
-        // The fields a rule must keep, which the checks above can't tell from a build that doesn't
-        // use them at all.
-        val seeds =
-            seedsFile
-                .get()
-                .asFile
-                .readLines()
-                .toSet()
-        for (field in KEPT_FIELDS) {
-            check(field in seeds) { "no keep rule kept $field" }
         }
     }
 
+    private fun memberName(declaration: String): String =
+        if ("(" in declaration) {
+            declaration.substringBefore('(').substringAfterLast(' ')
+        } else {
+            declaration.substringAfterLast(' ')
+        }
+
     private companion object {
         const val ZSTD_PACKAGE = "com.github.luben.zstd."
-        val KEPT_FIELDS =
+
+        // The fields zstd-jni's native code reads and writes with Get/Set<Type>Field, by type and
+        // name, as its rules keep them: other classes have fields of these names and other types.
+        val NATIVE_FIELDS = setOf("long nativePtr", "int consumed", "int produced", "long srcPos", "long dstPos")
+        val REQUIRED_SEEDS =
             listOf(
                 "com.github.luben.zstd.ZstdDictCompress: long nativePtr",
                 "com.github.luben.zstd.ZstdDictDecompress: long nativePtr",
+                "com.github.luben.zstd.ZstdCompressCtx: long init()",
+                "com.github.luben.zstd.ZstdDecompressCtx: long init()",
+                "com.github.luben.zstd.ZstdFrameProgression: ZstdFrameProgression(long,long,long,long,int,int)",
             )
+        val LINE_RANGE = Regex("""^\d+:\d+:|:\d+(:\d+)?$""")
     }
 }
 

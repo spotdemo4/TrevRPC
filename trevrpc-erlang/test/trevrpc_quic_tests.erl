@@ -8,10 +8,11 @@
 
 %% Both ends of a connection get the options, which this checks reach them:
 %%
-%% - Their congestion controllers get a minimum recovery period of 1 ms, not
-%%   erlang_quic's default of 100 ms. That recovery then ends a round trip
-%%   after a loss is erlang_quic's behaviour (quic_cc_newreno and
-%%   quic_cc_cubic), which the lossy benchmarks measure.
+%% - Their congestion controllers get no minimum recovery period, not
+%%   erlang_quic's default of 100 ms. That recovery then ends once a packet
+%%   sent during it is acknowledged is erlang_quic's behaviour
+%%   (quic_cc_newreno and quic_cc_cubic), which the lossy benchmarks
+%%   measure.
 %% - Their processes get the minimum binary virtual heap the options give,
 %%   not the VM's default of 46422 words, so a full send queue doesn't make
 %%   every other collection a major one. The streaming benchmarks measure
@@ -53,8 +54,8 @@ transport_opts() ->
                     {server_conn, Conn} -> Conn
                 after 10000 -> error(no_server_connection)
                 end,
-            ?assertEqual(1, recovery_period(Client)),
-            ?assertEqual(1, recovery_period(Server)),
+            ?assertEqual(0, recovery_period(Client)),
+            ?assertEqual(0, recovery_period(Server)),
             %% The VM rounds the minimum up to one of its heap sizes, 2097152
             %% words to 2487399 for instance.
             #{min_bin_vheap_size := Words} = Opts,
