@@ -30,6 +30,11 @@ public struct QMuxDialer: Dialer {
     public var trustRootsPath: String?
     /// How long the connection may stay silent before it closes; 30 seconds by default.
     public var idleTimeout: Duration
+    /// How long data sent on the connection may stay unacknowledged before the kernel drops it
+    /// (`TCP_USER_TIMEOUT` on Linux, `TCP_RXT_CONNDROPTIME`, in whole seconds, on Darwin), so that a
+    /// server that vanishes is noticed: QMux restarts its idle timeout on every record sent. `nil`,
+    /// the default, is ``idleTimeout``; zero leaves it to the kernel.
+    public var tcpUserTimeout: Duration?
     /// How long a dial may take, from the TCP connect to the server's transport parameters; 10
     /// seconds by default.
     public var handshakeTimeout: Duration
@@ -43,6 +48,7 @@ public struct QMuxDialer: Dialer {
         serverName: String? = nil,
         trustRootsPath: String? = nil,
         idleTimeout: Duration = .seconds(30),
+        tcpUserTimeout: Duration? = nil,
         handshakeTimeout: Duration = .seconds(10),
         eventLoopGroup: MultiThreadedEventLoopGroup = .singletonMultiThreadedEventLoopGroup
     ) {
@@ -50,6 +56,7 @@ public struct QMuxDialer: Dialer {
         self.serverName = serverName
         self.trustRootsPath = trustRootsPath
         self.idleTimeout = idleTimeout
+        self.tcpUserTimeout = tcpUserTimeout
         self.handshakeTimeout = handshakeTimeout
         self.eventLoopGroup = eventLoopGroup
     }
@@ -83,6 +90,10 @@ public struct QMuxDialer: Dialer {
             throw RPCError(.invalidArgument, "TLS configuration: \(error)")
         }
         let name = serverName ?? host
+        if let tcpUserTimeout, tcpUserTimeout < .zero {
+            throw RPCError(.invalidArgument, "tcpUserTimeout \(tcpUserTimeout) is negative")
+        }
+        let userTimeout = tcpUserTimeout ?? idleTimeout
         let parameters = Parameters.client(maxFrameSize: target.maxFrameSize, idleTimeout: idleTimeout)
         let maxFrameSize = target.maxFrameSize
         let dial = DialAttempt()
@@ -116,6 +127,7 @@ public struct QMuxDialer: Dialer {
                     }
                 channel = try await bootstrap.connect(host: host, port: port).get()
                 limitUnsent(channel)
+                boundUnacknowledged(channel, userTimeout)
                 await afterConnect?(channel)
                 // The server must have negotiated QMux; one that did not is not a TrevRPC listener.
                 let negotiated = try await channel.pipeline.handler(type: ALPNWaiter.self)
@@ -274,6 +286,45 @@ private func limitUnsent(_ channel: any NIOCore.Channel) {
     #endif
 }
 
+/// The socket option that bounds how long sent data may stay unacknowledged before the kernel drops
+/// the connection, and how many of its units a second holds: Linux's TCP_USER_TIMEOUT, in
+/// milliseconds, and Darwin's TCP_RXT_CONNDROPTIME, in seconds. Elsewhere there is none.
+#if os(Linux)
+    let userTimeoutOption: (name: CInt, perSecond: Int64)? = (18, 1000)  // TCP_USER_TIMEOUT
+#elseif canImport(Darwin)
+    let userTimeoutOption: (name: CInt, perSecond: Int64)? = (0x80, 1)  // TCP_RXT_CONNDROPTIME
+#else
+    let userTimeoutOption: (name: CInt, perSecond: Int64)? = nil
+#endif
+
+/// A positive `timeout` in units of which a second holds `perSecond` (at most 1000), rounded up so
+/// that a timeout shorter than a unit still sets one, and capped at the largest value the socket
+/// option holds. Seconds past that cap are capped before they are converted, so that no duration
+/// overflows the arithmetic.
+func socketOptionValue(_ timeout: Duration, perSecond: Int64) -> Int {
+    let (seconds, attoseconds) = timeout.components
+    guard seconds < Int64(CInt.max) else { return Int(CInt.max) }
+    let attosecondsPerUnit = 1_000_000_000_000_000_000 / perSecond
+    let total = seconds * perSecond + (attoseconds + attosecondsPerUnit - 1) / attosecondsPerUnit
+    return Int(CInt(clamping: total))
+}
+
+/// Has the kernel drop the connection once data sent on it stays unacknowledged for `timeout`,
+/// where the platform has the option; zero leaves it to the kernel. QMux restarts its idle timeout
+/// on every record sent (draft-ietf-quic-qmux-02 section 7.1), so while a call keeps writing to a
+/// server that vanished without closing the connection, the session would otherwise last until TCP
+/// gives up retransmitting: on Linux, 15 to 30 minutes. A socket that refuses it stays as it was.
+private func boundUnacknowledged(_ channel: any NIOCore.Channel, _ timeout: Duration) {
+    #if os(Linux) || canImport(Darwin)
+        guard let option = userTimeoutOption, timeout > .zero else { return }
+        let userTimeout = ChannelOptions.Types.SocketOption(
+            level: NIOBSDSocket.OptionLevel(rawValue: CInt(IPPROTO_TCP)),
+            name: NIOBSDSocket.Option(rawValue: option.name))
+        channel.setOption(userTimeout, value: socketOptionValue(timeout, perSecond: option.perSecond))
+            .whenFailure { _ in }
+    #endif
+}
+
 extension String {
     fileprivate var isIPAddress: Bool {
         (try? SocketAddress(ipAddress: self, port: 0)) != nil
@@ -282,7 +333,7 @@ extension String {
 
 /// One QMux session and the TCP connection it owns.
 final class QMuxConnection: ClientConnection {
-    private let channel: any NIOCore.Channel
+    let channel: any NIOCore.Channel
     private let session: QMuxSession
     private let open = Atomic(true)
 

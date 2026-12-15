@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, TypedDict, Unpack
@@ -80,6 +81,11 @@ class ChannelOptions(TypedDict, total=False):
     """How long a connection attempt may take, in seconds; 10 by default."""
     idle_timeout: float
     """How long the connection may stay silent before it closes, in seconds; 30 by default."""
+    tcp_user_timeout: float
+    """How long data sent on the QMux over TLS connection may stay unacknowledged before the kernel
+    drops it, in seconds (`TCP_USER_TIMEOUT` on Linux, `TCP_RXT_CONNDROPTIME` on macOS; elsewhere
+    it is not set), so that a server that vanishes is noticed: QMux restarts its idle timeout on
+    every record sent. `idle_timeout` by default; 0 leaves it to the kernel."""
     transport: TransportPolicy
     """`auto` (the default) connects over QUIC and falls back to QMux over TLS on the server's
     TCP listener when QUIC does not connect within `fallback_delay`; `quic` and `tcp` use one
@@ -146,6 +152,17 @@ class Channel:
         self.max_frame_size = options.get("max_frame_size", DEFAULT_MAX_FRAME_SIZE)
         self._connect_timeout = options.get("connect_timeout", DEFAULT_CONNECT_TIMEOUT)
         self._idle_timeout = options.get("idle_timeout", DEFAULT_IDLE_TIMEOUT)
+        tcp_user_timeout = options.get("tcp_user_timeout")
+        if tcp_user_timeout is not None and not (
+            math.isfinite(tcp_user_timeout) and tcp_user_timeout >= 0
+        ):
+            raise TrevRpcError(
+                Code.INVALID_ARGUMENT,
+                f"tcp_user_timeout {tcp_user_timeout!r} is not a number of seconds",
+            )
+        self._tcp_user_timeout = (
+            self._idle_timeout if tcp_user_timeout is None else tcp_user_timeout
+        )
         self._policy = options.get("transport", "auto")
         if self._policy not in ("auto", "quic", "tcp"):
             raise TrevRpcError(
@@ -325,6 +342,7 @@ class Channel:
             verify=self._verify,
             max_frame_size=self.max_frame_size,
             idle_timeout=self._idle_timeout,
+            tcp_user_timeout=self._tcp_user_timeout,
         )
 
     async def open_stream(self, max_frame_size: int, priority: RpcPriority | None = None) -> Stream:

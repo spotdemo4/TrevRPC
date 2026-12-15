@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import socket
 import ssl
+import sys
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -551,6 +553,37 @@ def _limit_unsent(writer: asyncio.StreamWriter) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, _TCP_NOTSENT_LOWAT, NOT_SENT_LOWAT)
 
 
+# The socket option that bounds how long sent data may stay unacknowledged before the kernel drops
+# the connection, and how many of its units a second holds: Linux's TCP_USER_TIMEOUT, in
+# milliseconds, which Python names, and Darwin's TCP_RXT_CONNDROPTIME, in seconds, which it does
+# not.
+_USER_TIMEOUT_OPTION: tuple[int, int] | None = (
+    (socket.TCP_USER_TIMEOUT, 1000)
+    if hasattr(socket, "TCP_USER_TIMEOUT")
+    else (0x80, 1)
+    if sys.platform == "darwin"
+    else None
+)
+_MAX_SOCKET_OPTION = 2**31 - 1
+
+
+def _bound_unacknowledged(writer: asyncio.StreamWriter, timeout: float) -> None:
+    """Has the kernel drop the writer's TCP connection once data sent on it stays unacknowledged
+    for `timeout` seconds, where the platform has the option (Linux and Darwin); zero, or a timeout
+    that is not a positive number, leaves it to the kernel. QMux restarts its idle timeout on every
+    record sent, so while a call keeps writing to a server that vanished without closing the
+    connection, the session would otherwise last until TCP gives up retransmitting: on Linux, 15
+    to 30 minutes (draft-ietf-quic-qmux-02 section 7.1; quicwg/qmux#81). A socket that refuses it,
+    or a transport without one, stays as it was."""
+    sock = writer.get_extra_info("socket")
+    if sock is None or _USER_TIMEOUT_OPTION is None or not (0 < timeout < math.inf):
+        return
+    option, per_second = _USER_TIMEOUT_OPTION
+    value = min(math.ceil(timeout * per_second), _MAX_SOCKET_OPTION)
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
 class QMuxSession:
     """A QMux session over a TLS connection, and the TrevRPC streams on it."""
 
@@ -630,9 +663,11 @@ class QMuxSession:
         verify: bool,
         max_frame_size: int,
         idle_timeout: float,
+        tcp_user_timeout: float,
     ) -> QMuxSession:
         """Connects over TLS with ALPN `qmux-02.trevrpc-1` and waits for the server's transport
-        parameters, with `client_parameters`."""
+        parameters, with `client_parameters`. Data sent on the TCP connection may stay
+        unacknowledged for `tcp_user_timeout` seconds (see `_bound_unacknowledged`)."""
         context = ssl.create_default_context()
         if verify:
             if cafile is not None or cadata is not None:
@@ -647,6 +682,7 @@ class QMuxSession:
             )
         except OSError as error:  # ssl.SSLError is one
             raise TrevRpcError(Code.UNAVAILABLE, f"transport unavailable: {error}") from error
+        _bound_unacknowledged(writer, tcp_user_timeout)
         protocol = writer.get_extra_info("ssl_object").selected_alpn_protocol()
         if protocol != QMUX_ALPN:
             writer.close()

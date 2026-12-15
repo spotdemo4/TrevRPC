@@ -4,6 +4,7 @@ peer that writes records by hand."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import signal
 import socket
@@ -12,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import trevrpc
 from trevrpc import Code, TrevRpcError
 from trevrpc._qmux import (
     APPLICATION_CLOSE,
@@ -25,6 +27,7 @@ from trevrpc._qmux import (
     Parameters,
     QMuxError,
     QMuxSession,
+    _bound_unacknowledged,
     _SendQueue,
     _StreamState,
     application_close_frame,
@@ -43,7 +46,7 @@ from trevrpc._qmux import (
 from trevrpc._varint import decode_varint, encode_varint
 from trevrpc._wire import RpcPriority
 
-from .server import WAIT
+from .server import WAIT, start_server
 
 
 def _golden() -> dict[str, bytes]:
@@ -237,6 +240,43 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             NOT_SENT_LOWAT, sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT)
         )
+
+    @unittest.skipUnless(sys.platform == "linux", "relies on Linux's TCP_USER_TIMEOUT")
+    async def test_a_server_that_takes_no_more_data_ends_the_session_after_the_user_timeout(
+        self,
+    ) -> None:
+        # A server whose receive window stays shut: the kernel answers the client's window probes,
+        # but none of its data is acknowledged. Without the bound, a session whose call keeps
+        # writing lasts as long as the server's connection does, its idle timer restarted by every
+        # record the socket takes; with it, the kernel gives up after the user timeout, as it does
+        # for a server that vanished.
+        accepted: asyncio.Future[RawPeer] = asyncio.get_running_loop().create_future()
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            accepted.set_result(RawPeer(reader, writer))
+
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        listener.bind(("127.0.0.1", 0))
+        server = await asyncio.start_server(serve, sock=listener)
+        self.addAsyncCleanup(self.stop, server)
+        reader, writer = await asyncio.open_connection("127.0.0.1", listener.getsockname()[1])
+        _bound_unacknowledged(writer, 0.5)
+        session = QMuxSession(
+            reader, writer, client=True, parameters=CLIENT_PARAMETERS, max_frame_size=1000
+        )
+        self.addCleanup(session.close)
+        peer = await asyncio.wait_for(accepted, WAIT)
+        await peer.receive()
+        # No idle timeout, which would end the session too.
+        peer.send(dataclasses.replace(SERVER_PARAMETERS, max_idle_timeout=0).encode())
+        await asyncio.wait_for(asyncio.shield(session._handshake), WAIT)
+        stream = await session.open_stream(1000)
+        sending = asyncio.create_task(stream.write(b"x" * (4 << 20)))
+        self.addCleanup(sending.cancel)
+        await asyncio.wait_for(asyncio.shield(session.closed), WAIT)
+        assert session.error is not None
+        self.assertEqual(session.error.code, Code.UNAVAILABLE)
 
     async def test_first_frame_must_be_the_parameters(self) -> None:
         accepted: asyncio.Future[RawPeer] = asyncio.get_running_loop().create_future()
@@ -490,6 +530,55 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TrevRpcError) as caught:
             await session.open_stream(1000)
         self.assertEqual(caught.exception.code, Code.CANCELLED)
+
+
+class TcpUserTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    """The TCP_USER_TIMEOUT a channel's QMux over TLS connection gets, against the test server."""
+
+    async def user_timeout(self, **timeouts: float) -> int:
+        """The TCP_USER_TIMEOUT, in milliseconds, of the connection of a channel with `timeouts`,
+        its `idle_timeout` and `tcp_user_timeout`."""
+        server = await start_server()
+        self.addCleanup(server.close)
+        options = trevrpc.ChannelOptions(ca=server.ca, server_name="localhost", transport="tcp")
+        if "idle_timeout" in timeouts:
+            options["idle_timeout"] = timeouts["idle_timeout"]
+        if "tcp_user_timeout" in timeouts:
+            options["tcp_user_timeout"] = timeouts["tcp_user_timeout"]
+        channel = trevrpc.Channel(f"127.0.0.1:{server.tcp_port}", **options)
+        self.addAsyncCleanup(channel.close)
+        await channel.connect()
+        session = channel._connection
+        assert isinstance(session, QMuxSession)
+        sock = session._writer.get_extra_info("socket")
+        return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads TCP_USER_TIMEOUT back on Linux")
+    async def test_the_idle_timeout_by_default(self) -> None:
+        self.assertEqual(await self.user_timeout(), 30000)
+        self.assertEqual(await self.user_timeout(idle_timeout=5), 5000)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads TCP_USER_TIMEOUT back on Linux")
+    async def test_an_explicit_value(self) -> None:
+        self.assertEqual(await self.user_timeout(tcp_user_timeout=7.5), 7500)
+        self.assertEqual(await self.user_timeout(tcp_user_timeout=0.0001), 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads TCP_USER_TIMEOUT back on Linux")
+    async def test_zero_leaves_it_to_the_kernel(self) -> None:
+        self.assertEqual(await self.user_timeout(tcp_user_timeout=0), 0)
+        self.assertEqual(await self.user_timeout(idle_timeout=0), 0)
+
+    def test_refuses_what_is_not_a_number_of_seconds(self) -> None:
+        for timeout in (-1.0, float("inf"), float("nan")):
+            with self.assertRaises(TrevRpcError) as caught:
+                trevrpc.Channel("127.0.0.1:1", tcp_user_timeout=timeout)
+            self.assertEqual(caught.exception.code, Code.INVALID_ARGUMENT)
+            self.assertIn("tcp_user_timeout", caught.exception.message)
+
+    def test_an_idle_timeout_it_follows_is_not_checked_as_one(self) -> None:
+        # The idle timeout has never been refused here, and a negative one leaves the user timeout
+        # to the kernel.
+        trevrpc.Channel("127.0.0.1:1", idle_timeout=-1.0)
 
 
 class SendQueueTest(unittest.TestCase):
