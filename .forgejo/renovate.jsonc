@@ -102,6 +102,7 @@
         "trevrpc-erlang/protoc-gen-trevrpc-gleam/manifest.toml",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock",
+        "trevrpc-erlang/interop/src/generated/*.erl",
         "trevrpc-swift/Package.resolved"
       ],
       "executionMode": "branch"
@@ -207,13 +208,14 @@
       }
     },
 
-    // move the updated package to its new version in every manifest.toml that locks it, and sync
-    // trevrpc's rebar3 files, which no manager updates, from gleam.toml and manifest.toml. The gleam
-    // manager unlocks the package alone, so when a package that depends on it doesn't allow the new
-    // version yet, it only widens the range and the locks, which CI tests, stay where they were:
-    // sync-erlang-deps unlocks those packages too, and fails, keeping the update from merging, when
-    // that isn't enough. Lock file maintenance updates no one package, so it has no depName or
-    // newVersion to name, and runs sync-erlang-deps without them (see lockFileMaintenance)
+    // move the updated package to its new version in every manifest.toml that locks it, sync
+    // trevrpc's rebar3 files, which no manager updates, from gleam.toml and manifest.toml, and
+    // regenerate the interop bindings, which change with gpb. The gleam manager unlocks the package
+    // alone, so when a package that depends on it doesn't allow the new version yet, it only widens
+    // the range and the locks, which CI tests, stay where they were: sync-erlang-deps unlocks those
+    // packages too, and fails, keeping the update from merging, when that isn't enough. Lock file
+    // maintenance updates no one package, so it has no depName or newVersion to name, and runs
+    // sync-erlang-deps without them (see lockFileMaintenance)
     {
       "matchManagers": ["gleam"],
       "matchUpdateTypes": ["!lockFileMaintenance"],
@@ -241,7 +243,9 @@
           "trevrpc-erlang/protoc-gen-trevrpc-gleam/rebar.lock",
           "trevrpc-erlang/protoc-gen-trevrpc-gleam/manifest.toml",
           "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
-          "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock"
+          "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock",
+          // regenerated with the plugin built from the synced locks, as gpb updates change them
+          "trevrpc-erlang/interop/src/generated/*.erl"
         ],
         // once for each package, so that depName and newVersion name one
         "executionMode": "update"

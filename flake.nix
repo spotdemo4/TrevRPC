@@ -294,19 +294,27 @@
             '';
           };
 
-          # trevrpc's rebar3 files, from gleam.toml and manifest.toml (see the script). Renovate runs
-          # it after updating them, with NAME@VERSION for the package it updated, which it first
-          # moves to VERSION in every manifest.toml with gleam.
+          # trevrpc's rebar3 files, from gleam.toml and manifest.toml (see the script), and the
+          # interop bindings, which gpb generates. Renovate runs it after updating them, with
+          # NAME@VERSION for the package it updated, which it first moves to VERSION in every
+          # manifest.toml with gleam. The plugin is built from the files the sync just wrote, so an
+          # update of gpb, which changes its output, rewrites the bindings that the
+          # trevrpc-erlang-interop-generated check holds to it.
           sync-erlang-deps = {
             packages = with pkgs; [
               python3
               gleam
+              protobuf
             ];
             # The tarballs it downloads from repo.hex.pm need CA certificates, which a runner may not
             # point Python at.
             script = ''
               export SSL_CERT_FILE="''${SSL_CERT_FILE:-${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt}"
               python3 -I trevrpc-erlang/erlang_deps.py sync "$@"
+
+              plugin=$(nix build --no-link --print-out-paths .#trevrpc-erlang.protocGen)
+              PROTOC_GEN_TREVRPC_ERLANG="$plugin/bin/protoc-gen-trevrpc-erlang" \
+                bash trevrpc-erlang/interop/generate.sh
             '';
           };
 
