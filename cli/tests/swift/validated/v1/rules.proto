@@ -1,0 +1,15 @@
+// Messages with buf.validate rules, which v1/service.proto imports.
+syntax = "proto3";
+
+package example.validated.v1;
+
+import "buf/validate/validate.proto";
+
+// A name, with a comment that source code info would keep.
+message Name {
+  string value = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+service Rules {
+  rpc Check(Name) returns (Name);
+}

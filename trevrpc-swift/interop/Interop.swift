@@ -14,6 +14,7 @@ import Logging
 import SwiftProtobuf
 import TrevRPC
 import TrevRPCNIOQUIC
+import TrevRPCProtoValidate
 import TrevRPCQMux
 
 typealias EchoRequest = Trevrpc_Interop_V1_EchoRequest
@@ -224,21 +225,47 @@ func connectionMetadata(_ c: Clients) async throws {
 }
 
 func validation(_ c: Clients) async throws {
+    try await validationCalls(c.validated, checked: false)
+    // The same calls on a channel that checks requests with protovalidate-swift: each broken request
+    // fails with the same violation, from the client's own check, and never reaches the server.
+    let counter = RejectionCounter(ProtoValidateValidator())
+    let channel = try c.newChannel(ChannelOptions(validator: counter))
+    defer { channel.close() }
+    try await validationCalls(Trevrpc_Interop_V1_ValidatedEchoClient(channel), checked: true)
+    let rejected = counter.rejected
+    guard rejected == 3 else {
+        throw ScenarioError(description: "expected the client to reject 3 requests, it rejected \(rejected)")
+    }
+}
+
+/// The validation scenario's calls on `client`. On a channel that `checked` requests, the streamed
+/// empty message fails its send and the call goes on, so the server answers with the first message
+/// only.
+func validationCalls(_ client: Trevrpc_Interop_V1_ValidatedEchoClient, checked: Bool) async throws {
+    let what = checked ? "checked " : ""
     var hello = ValidatedRequest()
     hello.message = "hello"
-    try expectResponse(try await c.validated.unary(hello), "hello", 0)
+    try expectResponse(try await client.unary(hello), "hello", 0)
     var empty = ValidatedRequest()
     empty.message = ""
     var forbidden = ValidatedRequest()
     forbidden.message = "forbidden"
-    try await expectViolation("empty message", "string.min_len", "message") { try await c.validated.unary(empty) }
-    try await expectViolation("forbidden message", "message.not_forbidden", "") {
-        try await c.validated.unary(forbidden)
+    try await expectViolation("\(what)empty message", "string.min_len", "message") { try await client.unary(empty) }
+    try await expectViolation("\(what)forbidden message", "message.not_forbidden", "") {
+        try await client.unary(forbidden)
+    }
+    var first = ValidatedRequest()
+    first.message = "a"
+    let call = client.clientStream()
+    if checked {
+        try await call.send(first)
+        try await expectViolation("\(what)streamed empty message", "string.min_len", "message") {
+            try await call.send(empty)
+        }
+        try expectResponse(try await call.closeAndReceive(), "a", 1)
+        return
     }
     try await expectViolation("streamed empty message", "string.min_len", "message") {
-        let call = c.validated.clientStream()
-        var first = ValidatedRequest()
-        first.message = "a"
         // The server may fail the call before the second message is sent; the response reports it
         // either way.
         do {
@@ -246,6 +273,30 @@ func validation(_ c: Clients) async throws {
             try await call.send(empty)
         } catch {}
         return try await call.closeAndReceive()
+    }
+}
+
+/// `validator`, counting the requests it rejects in `rejected`.
+final class RejectionCounter: RequestValidator {
+    private let validator: any RequestValidator
+    private let count = MutexBox(0)
+
+    init(_ validator: any RequestValidator) {
+        self.validator = validator
+    }
+
+    var rejected: Int { count.get() }
+
+    func validateFunc(for request: RequestType) throws(RPCError) -> ValidateFunc? {
+        guard let validate = try validator.validateFunc(for: request) else { return nil }
+        return { [count] message, encoded throws(RPCError) in
+            do throws(RPCError) {
+                try validate(message, encoded)
+            } catch {
+                count.update { $0 += 1 }
+                throw error
+            }
+        }
     }
 }
 

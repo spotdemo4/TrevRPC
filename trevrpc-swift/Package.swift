@@ -20,6 +20,7 @@ let package = Package(
         .library(name: "TrevRPC", targets: ["TrevRPC"]),
         .library(name: "TrevRPCNIOQUIC", targets: ["TrevRPCNIOQUIC"]),
         .library(name: "TrevRPCQMux", targets: ["TrevRPCQMux"]),
+        .library(name: "TrevRPCProtoValidate", targets: ["TrevRPCProtoValidate"]),
         .executable(name: "protoc-gen-trevrpc-swift", targets: ["protoc-gen-trevrpc-swift"]),
         .executable(name: "trevrpc-interop-swift", targets: ["TrevRPCInterop"]),
         .plugin(name: "TrevRPCGenerator", targets: ["TrevRPCGenerator"]),
@@ -39,6 +40,8 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-network-evolution", exact: "0.8.0"),
         // libzstd, built from the reference sources with their own SwiftPM manifest.
         .package(url: "https://github.com/meta/zstd", exact: "1.6.0"),
+        // protovalidate for TrevRPCProtoValidate; pre-1.0, so within a minor version.
+        .package(url: "https://trev.zip/llc/protovalidate-swift", .upToNextMinor(from: "0.1.0")),
     ],
     targets: [
         .target(
@@ -73,6 +76,16 @@ let package = Package(
             ],
             swiftSettings: swiftSettings
         ),
+        // Request validation with protovalidate-swift, which checks requests against the
+        // buf.validate rules of the descriptors protoc-gen-trevrpc-swift embeds.
+        .target(
+            name: "TrevRPCProtoValidate",
+            dependencies: [
+                "TrevRPC",
+                .product(name: "ProtoValidate", package: "protovalidate-swift"),
+            ],
+            swiftSettings: swiftSettings
+        ),
         .executableTarget(
             name: "protoc-gen-trevrpc-swift",
             dependencies: [
@@ -97,6 +110,7 @@ let package = Package(
                 "TrevRPC",
                 "TrevRPCNIOQUIC",
                 "TrevRPCQMux",
+                "TrevRPCProtoValidate",
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
                 .product(name: "Logging", package: "swift-log"),
             ],
@@ -154,6 +168,26 @@ let package = Package(
                 "TrevRPCInterop",
                 "TrevRPC",
                 .product(name: "Crypto", package: "swift-crypto"),
+            ],
+            swiftSettings: swiftSettings
+        ),
+        // The plugin's helpers, such as the base64 of the descriptors it embeds, which TrevRPC decodes.
+        .testTarget(
+            name: "ProtocGenTrevRPCSwiftTests",
+            dependencies: [
+                "protoc-gen-trevrpc-swift",
+                "TrevRPC",
+            ],
+            swiftSettings: swiftSettings
+        ),
+        // On the interop client's generated ValidatedEcho and ValidationBench methods.
+        .testTarget(
+            name: "TrevRPCProtoValidateTests",
+            dependencies: [
+                "TrevRPCInterop",
+                "TrevRPC",
+                "TrevRPCProtoValidate",
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
             ],
             swiftSettings: swiftSettings
         ),

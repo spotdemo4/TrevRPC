@@ -693,10 +693,26 @@ func runBulk(_ start: () -> any BenchResponses<EchoResponse>, count: BulkCount, 
 
 // MARK: Scenarios
 
-/// The request the validation scenarios send: values that keep every rule of StandardBenchRequest
-/// and CelBenchRequest, as the other clients send, around the payload.
-func benchRequest(_ message: String) -> BenchRequest {
-    var request = BenchRequest()
+/// The fields every ValidationBench request type has.
+protocol BenchRequestFields: SwiftProtobuf.Message {
+    var requestID: String { get set }
+    var email: String { get set }
+    var region: String { get set }
+    var quantity: UInt32 { get set }
+    var tags: [String] { get set }
+    var startMs: Int64 { get set }
+    var endMs: Int64 { get set }
+    var message: String { get set }
+}
+
+extension BenchRequest: BenchRequestFields {}
+extension Trevrpc_Interop_V1_StandardBenchRequest: BenchRequestFields {}
+extension Trevrpc_Interop_V1_CelBenchRequest: BenchRequestFields {}
+
+/// The request the validation scenarios send, of `type`: values that keep every rule of
+/// StandardBenchRequest and CelBenchRequest, as the other clients send, around the payload.
+func benchRequest<Request: BenchRequestFields>(_ type: Request.Type, _ message: String) -> Request {
+    var request = Request()
     request.requestID = "0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20"
     request.email = "alice@example.com"
     request.region = "eu-west-1"
@@ -708,10 +724,52 @@ func benchRequest(_ message: String) -> BenchRequest {
     return request
 }
 
-/// A ValidationBench method, sent BenchRequests: every request type of the service has
-/// BenchRequest's encoding, so only the server's work differs between them.
-func validationMethod(_ name: String, _ kind: MethodKind) -> MethodDescriptor<BenchRequest, EchoResponse> {
-    MethodDescriptor(path: "/trevrpc.interop.v1.ValidationBench/\(name)", kind: kind)
+/// A ValidationBench method, sent requests of `type`: every request type of the service has
+/// BenchRequest's encoding, so that only the checks differ between them. It carries the service's
+/// descriptors, which a validating channel reads the rules of `type` from.
+func validationMethod<Request: BenchRequestFields>(_ type: Request.Type, _ name: String, _ kind: MethodKind)
+    -> MethodDescriptor<Request, EchoResponse>
+{
+    MethodDescriptor(
+        path: "/trevrpc.interop.v1.ValidationBench/\(name)", kind: kind,
+        descriptorSet: Trevrpc_Interop_V1_ValidationBench.unary.descriptorSet)
+}
+
+/// What a worker of a validation scenario does: send BenchRequests on the method of the rule set,
+/// or with `--client-validation on`, the rule set's own type, which the channel checks against its
+/// rules before sending it.
+func validationOperation(
+    _ config: BenchConfig, _ channel: Channel, options: CallOptions, payload: any BenchPayload
+) -> any BenchOperation {
+    guard config.clientValidation == "on" else {
+        return validationOperation(BenchRequest.self, config, channel, options: options, payload: payload)
+    }
+    switch config.validation {
+    case "standard":
+        return validationOperation(
+            Trevrpc_Interop_V1_StandardBenchRequest.self, config, channel, options: options, payload: payload)
+    case "cel":
+        return validationOperation(
+            Trevrpc_Interop_V1_CelBenchRequest.self, config, channel, options: options, payload: payload)
+    default:
+        return validationOperation(BenchRequest.self, config, channel, options: options, payload: payload)
+    }
+}
+
+func validationOperation<Request: BenchRequestFields>(
+    _ type: Request.Type, _ config: BenchConfig, _ channel: Channel, options: CallOptions, payload: any BenchPayload
+) -> any BenchOperation {
+    let methods = benchValidations[config.validation]!
+    if config.scenario == "validation-unary" {
+        let method = validationMethod(type, methods.unary, .unary)
+        return UnaryOperation(payload: payload) { message in
+            try await channel.unary(method, benchRequest(type, message), options: options).message
+        }
+    }
+    let method = validationMethod(type, methods.clientStream, .clientStreaming)
+    return ClientStreamOperation(payload: payload, count: config.messages, request: { benchRequest(type, $0) }) {
+        channel.clientStream(method, options: options)
+    }
 }
 
 /// The options every call of `config` carries: the bench-pad entry, unless it is connection
@@ -771,17 +829,8 @@ func workload(
         return BurstWorkload(
             start: { echo.bidi(options: options) }, payload: payload, count: config.messages, pause: config.pause,
             clock: clock)
-    case "validation-unary":
-        let (channel, method) = (clients.channel, validationMethod(benchValidations[config.validation]!.unary, .unary))
-        operation = UnaryOperation(payload: payload) { message in
-            try await channel.unary(method, benchRequest(message), options: options).message
-        }
-    case "validation-client-stream":
-        let channel = clients.channel
-        let method = validationMethod(benchValidations[config.validation]!.clientStream, .clientStreaming)
-        operation = ClientStreamOperation(payload: payload, count: config.messages, request: benchRequest) {
-            channel.clientStream(method, options: options)
-        }
+    case "validation-unary", "validation-client-stream":
+        operation = validationOperation(config, clients.channel, options: options, payload: payload)
     case "live", "live-droppable":
         let live = clients.live
         let droppable = config.scenario == "live-droppable"

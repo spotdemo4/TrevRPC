@@ -42,6 +42,13 @@ public struct ChannelOptions: Sendable {
     public var quicCrowdedDialWait: Duration
     /// How long a connection the channel added may go unused before it closes; 30 s by default.
     public var quicConnectionIdleTimeout: Duration
+    /// Checks every request message before it is sent, such as `TrevRPCProtoValidate`'s
+    /// `ProtoValidateValidator()` for `buf.validate` rules. A request it rejects is not sent: a
+    /// unary or server-streaming call fails with its error, and `send(_:)` of a client-streaming or
+    /// bidirectional call throws it while the call goes on. The channel asks it for each request
+    /// type's check the first time a call sends the type, in the task that starts the call, which
+    /// waits for it. `nil` by default.
+    public var validator: (any RequestValidator)?
     /// Waits until a call's deadline on the continuous clock; tests replace it to pass deadlines
     /// when they choose.
     var deadlineSleep: @Sendable (ContinuousClock.Instant) async throws -> Void = { deadline in
@@ -59,7 +66,8 @@ public struct ChannelOptions: Sendable {
         quicConnectionCallRate: Int = defaultQUICConnectionCallRate,
         quicConnectionByteRate: Int = defaultQUICConnectionByteRate,
         quicCrowdedDialWait: Duration = defaultQUICCrowdedDialWait,
-        quicConnectionIdleTimeout: Duration = defaultQUICConnectionIdleTimeout
+        quicConnectionIdleTimeout: Duration = defaultQUICConnectionIdleTimeout,
+        validator: (any RequestValidator)? = nil
     ) {
         self.maxFrameSize = maxFrameSize
         self.connectTimeout = connectTimeout
@@ -72,6 +80,7 @@ public struct ChannelOptions: Sendable {
         self.quicConnectionByteRate = quicConnectionByteRate
         self.quicCrowdedDialWait = quicCrowdedDialWait
         self.quicConnectionIdleTimeout = quicConnectionIdleTimeout
+        self.validator = validator
     }
 }
 
@@ -111,6 +120,8 @@ public final class Channel: Sendable {
     let compression: Compression
     /// The budget of stream compression, or `nil` when it is off.
     let streamBudget: StreamBudget?
+    /// Checks request messages with ``ChannelOptions/validator``, if there is one.
+    let validator: MessageValidator?
     private let host: String
     private let port: Int
     private let dialer: any Dialer
@@ -130,6 +141,7 @@ public final class Channel: Sendable {
         compression = options.compression ?? .standard
         streamBudget = options.streamCompressionMemory < 0 ? nil : StreamBudget(limit: options.streamCompressionMemory)
         poolSettings = PoolSettings(options)
+        validator = options.validator.map(MessageValidator.init)
     }
 
     /// The current generation's own connection, while it is open.
@@ -303,9 +315,10 @@ public final class Channel: Sendable {
         _ method: MethodDescriptor<Request, Response>, _ request: Request, options: CallOptions = CallOptions()
     ) async throws(RPCError) -> Response {
         try checkKind(method.kind, .unary, method.path)
+        let first = try encode(request, validateFunc(for: method))
         let core = CallCore(
             channel: self, path: method.path, traits: CompressionTraits(method), options: options,
-            defaultPriority: method.priority, first: try serialize(request))
+            defaultPriority: method.priority, first: first)
         return try deserialize(try await core.response())
     }
 
@@ -313,21 +326,23 @@ public final class Channel: Sendable {
     public func serverStream<Request, Response>(
         _ method: MethodDescriptor<Request, Response>, _ request: Request, options: CallOptions = CallOptions()
     ) -> ServerStreamingCall<Response> {
-        ServerStreamingCall(start(method, .serverStreaming, options) { () throws(RPCError) in try serialize(request) })
+        let validate = validateFunc(for: method)
+        return ServerStreamingCall(
+            start(method, .serverStreaming, options) { () throws(RPCError) in try encode(request, validate) })
     }
 
     /// Starts a call that sends a stream of requests and receives one response.
     public func clientStream<Request, Response>(
         _ method: MethodDescriptor<Request, Response>, options: CallOptions = CallOptions()
     ) -> ClientStreamingCall<Request, Response> {
-        ClientStreamingCall(start(method, .clientStreaming, options, first: nil))
+        ClientStreamingCall(start(method, .clientStreaming, options, first: nil), validate: validateFunc(for: method))
     }
 
     /// Starts a call that sends and receives streams of messages.
     public func bidiStream<Request, Response>(
         _ method: MethodDescriptor<Request, Response>, options: CallOptions = CallOptions()
     ) -> BidiStreamingCall<Request, Response> {
-        BidiStreamingCall(start(method, .bidiStreaming, options, first: nil))
+        BidiStreamingCall(start(method, .bidiStreaming, options, first: nil), validate: validateFunc(for: method))
     }
 
     private func start<Request, Response>(
@@ -350,6 +365,14 @@ public final class Channel: Sendable {
     }
 }
 
+extension Channel {
+    /// The function that checks `method`'s requests, `nil` without a validator or for a type it
+    /// does not check.
+    fileprivate func validateFunc<Request, Response>(for method: MethodDescriptor<Request, Response>) -> ValidateFunc? {
+        validator?.validateFunc(for: method)
+    }
+}
+
 private func checkKind(_ actual: MethodKind, _ expected: MethodKind, _ path: String) throws(RPCError) {
     guard actual == expected else {
         throw RPCError(.invalidArgument, "\(path) is \(actual), not \(expected)")
@@ -363,6 +386,13 @@ func serialize(_ message: some SwiftProtobuf.Message) throws(RPCError) -> [UInt8
     } catch {
         throw RPCError(.invalidArgument, "failed to encode request message: \(error)")
     }
+}
+
+/// A request message's bytes, once `validate`, if any, found it valid.
+func encode(_ message: some SwiftProtobuf.Message, _ validate: ValidateFunc?) throws(RPCError) -> [UInt8] {
+    let encoded = try serialize(message)
+    try validate?(message, encoded)
+    return encoded
 }
 
 /// A response message from its bytes.

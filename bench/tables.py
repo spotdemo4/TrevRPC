@@ -70,9 +70,17 @@ ANDROID_SCENARIOS = (
     "validation-client-stream",
 )
 # The clients that check the validation scenarios' requests themselves with --client-validation on:
-# every TrevRPC client but Swift's, which has no request validation yet (#1102), and the browsers'
-# TrevRPC lanes.
-CLIENT_VALIDATION_CLIENTS = ("go", "rust", "erlang", "python", "android", "chromium", "firefox")
+# every native TrevRPC client and the browsers' TrevRPC lanes.
+CLIENT_VALIDATION_CLIENTS = (
+    "go",
+    "rust",
+    "erlang",
+    "python",
+    "swift",
+    "android",
+    "chromium",
+    "firefox",
+)
 
 
 def refused(cell: Cell) -> bool:

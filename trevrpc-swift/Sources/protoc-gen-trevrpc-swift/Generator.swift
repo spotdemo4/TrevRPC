@@ -3,6 +3,9 @@
 // For each `.proto` file with services it writes `<file>.trevrpc.swift`, next to protoc-gen-swift's
 // `<file>.pb.swift`, and named as that is. Each service gets an enum of `MethodDescriptor`s, one per method, carrying its
 // `(trevrpc.method)` options, and a client struct whose methods call them on a `TrevRPC.Channel`.
+// A file that imports `buf/validate/validate.proto`, directly or through other files, also embeds
+// the descriptors of itself and every file it imports, which its method descriptors carry for
+// request validators: SwiftProtobuf keeps no descriptors at run time.
 //
 // Parameters, comma separated as protoc-gen-swift's:
 //   Visibility=Internal|Public|Package  the access level of what it declares (Internal by default)
@@ -182,9 +185,18 @@ struct FileGenerator {
         for module in imports {
             p.print("\(access)import \(module)")
         }
+        let descriptorSet = validatedDescriptorSet(file)
+        if let descriptorSet {
+            p.print("")
+            p.print("/// The descriptors of \(file.name) and of every file it imports, which its method descriptors")
+            p.print(
+                "/// carry for request validators, such as TrevRPCProtoValidate's, to read buf.validate rules from.")
+            p.print(
+                "fileprivate let \(descriptorSetName) = TrevRPC.DescriptorSet(base64: \"\(base64(descriptorSet))\")")
+        }
         for service in file.services {
             p.print("")
-            try generateDescriptors(&p, service)
+            try generateDescriptors(&p, service, validated: descriptorSet != nil)
             p.print("")
             generateClient(&p, service)
         }
@@ -208,7 +220,7 @@ struct FileGenerator {
         }
     }
 
-    private func generateDescriptors(_ p: inout CodePrinter, _ service: ServiceDescriptor) throws {
+    private func generateDescriptors(_ p: inout CodePrinter, _ service: ServiceDescriptor, validated: Bool) throws {
         p.print("/// The methods of \(service.fullName).")
         p.print("\(visibility) enum \(serviceName(service)) {")
         p.withIndentation { p in
@@ -244,6 +256,9 @@ struct FileGenerator {
                 }
                 if hasRedactedField(method.outputType) {
                     arguments.append("responseRedacted: true")
+                }
+                if validated {
+                    arguments.append("descriptorSet: \(descriptorSetName)")
                 }
                 p.print("/// The \(service.fullName).\(method.name) method.")
                 p.print(
@@ -321,6 +336,52 @@ struct FileGenerator {
         }
         p.print("}")
     }
+}
+
+/// The file-private constant of a generated file's descriptor set.
+let descriptorSetName = "trevrpcDescriptorSet"
+
+/// The encoded `FileDescriptorSet` of `file` and every file it imports, directly or not, each before
+/// the files that import it, as protoc lists them, without source code info; `nil` when none of
+/// them is `buf/validate/validate.proto`, so that no file without `buf.validate` rules carries
+/// descriptors. The options keep the extensions the plugin does not know, such as the rules, as
+/// the unknown fields protoc sent them as.
+func validatedDescriptorSet(_ file: FileDescriptor) -> [UInt8]? {
+    var seen = Set<String>()
+    var files: [FileDescriptor] = []
+    func visit(_ file: FileDescriptor) {
+        guard seen.insert(file.name).inserted else { return }
+        for dependency in file.dependencies {
+            visit(dependency)
+        }
+        files.append(file)
+    }
+    visit(file)
+    guard seen.contains("buf/validate/validate.proto") else { return nil }
+    var set = Google_Protobuf_FileDescriptorSet()
+    set.file = files.map { $0.extractProto() }
+    // Encoding a descriptor protoc sent cannot fail: every string came from UTF-8.
+    return try! set.serializedBytes()
+}
+
+/// `bytes` as standard base64 text with padding (RFC 4648 §4), which `TrevRPC.DescriptorSet(base64:)`
+/// decodes.
+func base64(_ bytes: [UInt8]) -> String {
+    let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity((bytes.count + 2) / 3 * 4)
+    var index = 0
+    while index < bytes.count {
+        let count = min(3, bytes.count - index)
+        var triple = UInt32(bytes[index]) << 16
+        if count > 1 { triple |= UInt32(bytes[index + 1]) << 8 }
+        if count > 2 { triple |= UInt32(bytes[index + 2]) }
+        for offset in 0..<4 {
+            out.append(offset <= count ? alphabet[Int(triple >> (18 - 6 * offset) & 0x3F)] : UInt8(ascii: "="))
+        }
+        index += 3
+    }
+    return String(decoding: out, as: UTF8.self)
 }
 
 /// Whether messages of `message` contain a field marked `debug_redact`, directly or in a message

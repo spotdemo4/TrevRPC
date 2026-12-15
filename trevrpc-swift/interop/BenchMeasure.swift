@@ -65,6 +65,8 @@ struct BenchConfig: Sendable {
     var compression = "none"
     var dictionary: String?
     var validation = "none"
+    /// Whether the client checks each request against its rule set's rules before it sends it.
+    var clientValidation = "off"
     var slowMicros = 0
     var timelineMillis = 0
     /// The channels' `minQUICConnections`, or their default.
@@ -85,7 +87,8 @@ struct BenchConfig: Sendable {
                                            [--duration SECONDS] [--warmup SECONDS] [--messages N] [--rate N]
                                            [--pause SECONDS] [--metadata-size BYTES] [--metadata-scope call|connection]
                                            [--payload repeat|records] [--compression MODE] [--dictionary FILE]
-                                           [--validation none|standard|cel] [--slow-us MICROSECONDS]
+                                           [--validation none|standard|cel] [--client-validation off|on]
+                                           [--slow-us MICROSECONDS]
                                            [--timeline-ms MILLISECONDS] [--min-quic-connections N]
                                            [--max-quic-connections N]
         """
@@ -132,6 +135,7 @@ struct BenchConfig: Sendable {
             case "--compression": config.compression = try choice(flag, value, benchCompressions.keys.sorted())
             case "--dictionary": config.dictionary = value
             case "--validation": config.validation = try choice(flag, value, benchValidations.keys.sorted())
+            case "--client-validation": config.clientValidation = try choice(flag, value, ["off", "on"])
             case "--slow-us": config.slowMicros = try integer(flag, value)
             case "--timeline-ms": config.timelineMillis = try integer(flag, value)
             case "--min-quic-connections": config.minQUICConnections = try integer(flag, value)
@@ -158,6 +162,9 @@ struct BenchConfig: Sendable {
         }
         if validation != "none" && !validationScenarios.contains(scenario) {
             return "--validation \(validation) runs the validation scenarios only"
+        }
+        if clientValidation != "off" && !validationScenarios.contains(scenario) {
+            return "--client-validation \(clientValidation) runs the validation scenarios only"
         }
         if live && payload != "repeat" { return "--payload \(payload) does not run the \(scenario) scenario" }
         if size < 0 { return "--size must not be negative" }
@@ -604,6 +611,7 @@ func summarize(_ config: BenchConfig, transport: String, _ workers: [WorkerResul
     }
     if validationScenarios.contains(config.scenario) {
         result.append(("validation", .string(config.validation)))
+        result.append(("client_validation", .string(config.clientValidation)))
     }
     if config.slowMicros > 0 {
         let threshold = Double(config.slowMicros) / 1e6

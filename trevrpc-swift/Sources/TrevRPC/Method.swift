@@ -65,6 +65,11 @@ public struct MethodDescriptor<Request: SwiftProtobuf.Message, Response: SwiftPr
     public let requestRedacted: Bool
     /// As ``requestRedacted``, for the response type.
     public let responseRedacted: Bool
+    /// The descriptors of the method's proto file and of every file it imports, which a
+    /// ``RequestValidator`` reads the request type's rules from. protoc-gen-trevrpc-swift sets it
+    /// when one of those files is `buf/validate/validate.proto`, so that a request type has
+    /// `buf.validate` rules only if its method carries descriptors.
+    public let descriptorSet: DescriptorSet?
 
     public init(
         path: String,
@@ -74,7 +79,8 @@ public struct MethodDescriptor<Request: SwiftProtobuf.Message, Response: SwiftPr
         compression: MethodCompression = .unspecified,
         priority: Priority? = nil,
         requestRedacted: Bool = false,
-        responseRedacted: Bool = false
+        responseRedacted: Bool = false,
+        descriptorSet: DescriptorSet? = nil
     ) {
         self.path = path
         self.kind = kind
@@ -84,5 +90,6 @@ public struct MethodDescriptor<Request: SwiftProtobuf.Message, Response: SwiftPr
         self.priority = priority
         self.requestRedacted = requestRedacted
         self.responseRedacted = responseRedacted
+        self.descriptorSet = descriptorSet
     }
 }

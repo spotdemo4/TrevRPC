@@ -77,6 +77,15 @@ const CASES: &[Case] = &[
         options: &[],
         error: None,
     },
+    // Services whose file imports buf/validate/validate.proto, directly or through another file,
+    // carry the descriptors of the file and every file it imports; one that imports neither
+    // doesn't.
+    Case {
+        name: "validated",
+        dir: "validated",
+        options: &[],
+        error: None,
+    },
     Case {
         name: "mappings",
         dir: "mappings",

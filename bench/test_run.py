@@ -840,9 +840,7 @@ class TableTest(unittest.TestCase):
                 self.assertEqual({"quic": 12, "tcp": 12}, cells(client, "comparison", "go"))
                 self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "comparison", "rust"))
                 self.assertEqual({"quic": 18, "tcp": 15}, cells(client, "lossy", "go"))
-                # Swift's client has no request validation yet (#1102), so it runs half.
-                validation = 24 if client == "swift" else 48
-                self.assertEqual({"quic": validation, "tcp": 0}, cells(client, "validation", "go"))
+                self.assertEqual({"quic": 48, "tcp": 0}, cells(client, "validation", "go"))
                 self.assertEqual({"quic": 12, "tcp": 0}, cells(client, "live", "go"))
                 self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "live", "rust"))
 
@@ -1165,12 +1163,12 @@ class AndroidClientTest(unittest.TestCase):
         )  # fmt: skip
 
         self.assertFalse(tables.refused(cell))
-        for client in ("go", "rust", "erlang", "python", "chromium", "firefox"):
+        for client in ("go", "rust", "erlang", "python", "swift", "chromium", "firefox"):
             with self.subTest(client=client):
                 self.assertFalse(tables.refused(replace(cell, client=client)))
-        # Swift has no request validation yet (#1102).
-        self.assertTrue(tables.refused(replace(cell, client="swift")))
-        self.assertFalse(tables.refused(replace(cell, client="swift", client_validation="off")))
+        # A client that does not check requests itself runs only the server's checks.
+        self.assertTrue(tables.refused(replace(cell, client="other")))
+        self.assertFalse(tables.refused(replace(cell, client="other", client_validation="off")))
 
     def test_tables_run_no_android_cell_with_the_records_payload(self) -> None:
         def cells(table: str) -> dict[str, int]:

@@ -159,13 +159,12 @@ each cell once per rule set:
   request validation, as an application does: the Go client with `protovalidatetrevrpc` as its
   `DialOptions.Validator`, the Rust client with `trevrpc-protovalidate`'s request check, the
   Erlang client with `trevrpc_protovalidate` as its channel's `validator`, the Python client with
-  `trevrpc.protovalidate.RequestValidator`, the browser client with `@trevrpc/protovalidate`, and
-  the Android client with
+  `trevrpc.protovalidate.RequestValidator`, the Swift client with `TrevRPCProtoValidate`'s
+  `ProtoValidateValidator` as its `ChannelOptions.validator`, the browser client with
+  `@trevrpc/protovalidate`, and the Android client with
   [`zip.trev.trevrpc:protovalidate-javalite`](../trevrpc-kotlin/protovalidate-javalite), whose
-  rules `protoc-gen-protovalidate-javalite` compiled with the client. The Swift client has no
-  request validation yet (#1102), so the tables leave `on` out for it, and it refuses
-  `--client-validation`. The summary marks those cells `+client` in the `rules` column, as in
-  `cel+client`.
+  rules `protoc-gen-protovalidate-javalite` compiled with the client. The summary marks those
+  cells `+client` in the `rules` column, as in `cel+client`.
 
 ## Live frames
 
@@ -641,8 +640,8 @@ for the whole run.
   non-zero for a value other than `none` with any other scenario.
 - `--client-validation` (default `off`) makes the validation scenarios check each request against
   the rules of its rule set before sending it, as an application with client-side validation
-  does. Every TrevRPC client but Swift's takes it; `run.py` passes it only with `on`, so a client
-  without it runs every other cell. A client exits non-zero for `on` with any other scenario.
+  does. Every TrevRPC client takes it; `run.py` passes it only with `on`, so a client without it
+  runs every other cell. A client exits non-zero for `on` with any other scenario.
 - `--slow-us` (default 0) turns on the `slow` count: with a positive value, the
   result counts how many of the operations the window counts took longer than
   that many microseconds, and for the paced scenarios, how many of the messages

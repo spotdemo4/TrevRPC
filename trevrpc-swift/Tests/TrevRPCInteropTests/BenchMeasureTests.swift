@@ -92,6 +92,7 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
         #expect(field(result, "lost") == .int(1))
         #expect(field(result, "rate") == .double(100))
         #expect(field(result, "validation") == nil)
+        #expect(field(result, "client_validation") == nil)
         #expect(field(result, "transport") == .string("quic"))
     }
 
@@ -183,6 +184,15 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
             }, transport: "quic",
             [WorkerResult(latencies: [1], messages: 1)])
         #expect(field(result, "validation") == .string("cel"))
+        #expect(field(result, "client_validation") == .string("off"))
+        let checked = try summarize(
+            benchConfig {
+                $0.scenario = "validation-client-stream"
+                $0.validation = "standard"
+                $0.clientValidation = "on"
+            }, transport: "quic",
+            [WorkerResult(latencies: [1], messages: 1)])
+        #expect(field(checked, "client_validation") == .string("on"))
     }
 
     @Test func messagesWithoutAFinishedOperation() throws {
@@ -386,6 +396,18 @@ func liveCall(_ origin: Int64, _ indices: [UInt64], rate: Double = 100, ended: I
 
     @Test func rulesOnlyForTheValidationScenarios() {
         #expect(problem(["--validation", "cel"]) == "--validation cel runs the validation scenarios only")
+    }
+
+    @Test func clientValidationOnlyForTheValidationScenarios() throws {
+        for scenario in validationScenarios {
+            for value in ["off", "on"] {
+                #expect(problem(["--scenario", scenario, "--client-validation", value]) == nil, "\(scenario) \(value)")
+            }
+        }
+        #expect(problem(["--client-validation", "off"]) == nil)
+        #expect(
+            problem(["--client-validation", "on"]) == "--client-validation on runs the validation scenarios only")
+        #expect(problem(["--scenario", "validation-unary", "--client-validation", "yes"]) != nil)
     }
 
     @Test func liveScenariosRunOnlyTheRepeatPayloadWithoutCompression() {

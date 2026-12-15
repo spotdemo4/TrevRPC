@@ -72,9 +72,12 @@ public final class ServerStreamingCall<Response: SwiftProtobuf.Message>: AsyncSe
 /// A client-streaming call: requests sent one at a time, then one response.
 public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response: SwiftProtobuf.Message>: Sendable {
     let core: CallCore
+    /// Checks each request before it is sent, if the channel has a validator.
+    let validate: ValidateFunc?
 
-    init(_ core: CallCore) {
+    init(_ core: CallCore, validate: ValidateFunc?) {
         self.core = core
+        self.validate = validate
     }
 
     deinit {
@@ -83,9 +86,11 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
 
     /// Sends one request message, waiting while the transport is not ready for more: until the
     /// server's flow control lets the message through, over native QUIC. Throws the
-    /// call's status once the server ended it. Sends must not overlap.
+    /// call's status once the server ended it. Sends must not overlap. A request the channel's
+    /// ``ChannelOptions/validator`` rejects is not sent: this throws the validator's error, and the
+    /// call goes on.
     public func send(_ request: Request) async throws(RPCError) {
-        try await core.send(try serialize(request))
+        try await core.send(try encode(request, validate))
     }
 
     /// Abandons the request messages still being written on message streams, and those waiting for
@@ -139,9 +144,12 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
     public typealias Element = Response
 
     let core: CallCore
+    /// Checks each request before it is sent, if the channel has a validator.
+    let validate: ValidateFunc?
 
-    init(_ core: CallCore) {
+    init(_ core: CallCore, validate: ValidateFunc?) {
         self.core = core
+        self.validate = validate
     }
 
     deinit {
@@ -150,9 +158,11 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
 
     /// Sends one request message, waiting while the transport is not ready for more: until the
     /// server's flow control lets the message through, over native QUIC. Throws the
-    /// call's status once the server ended it. Sends must not overlap.
+    /// call's status once the server ended it. Sends must not overlap. A request the channel's
+    /// ``ChannelOptions/validator`` rejects is not sent: this throws the validator's error, and the
+    /// call goes on.
     public func send(_ request: Request) async throws(RPCError) {
-        try await core.send(try serialize(request))
+        try await core.send(try encode(request, validate))
     }
 
     /// Abandons the request messages still being written on message streams, and those waiting for

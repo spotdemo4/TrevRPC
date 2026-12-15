@@ -1,6 +1,24 @@
 {
-  "originHash" : "a65a112ef5326360db03fc74ed5507e3e999fce67e2627486cdc258a797cf967",
+  "originHash" : "a776d3c462ec01adf226977ba2e6ac21ad2bd672a79ece80038385c08dca85f8",
   "pins" : [
+    {
+      "identity" : "cel-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://trev.zip/forks/cel-swift",
+      "state" : {
+        "revision" : "669a52076e336e40fb86c5b3e4d20fb6322b8d09",
+        "version" : "0.1.2-fork.1"
+      }
+    },
+    {
+      "identity" : "protovalidate-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://trev.zip/llc/protovalidate-swift",
+      "state" : {
+        "revision" : "8677d0e1087e323fde3e4077df5cdce9c5c75a82",
+        "version" : "0.1.0"
+      }
+    },
     {
       "identity" : "swift-asn1",
       "kind" : "remoteSourceControl",
@@ -125,6 +143,15 @@
       "state" : {
         "revision" : "3d7ab16f905aee6c629e8a70d3bb1c10e61e2fee",
         "version" : "0.2.1"
+      }
+    },
+    {
+      "identity" : "yams",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/jpsim/Yams.git",
+      "state" : {
+        "revision" : "a2bfbce1e81b25c497111762e8082d1062c9cee0",
+        "version" : "6.3.0"
       }
     },
     {

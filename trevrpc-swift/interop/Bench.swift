@@ -13,6 +13,7 @@
 import Foundation
 import TrevRPC
 import TrevRPCNIOQUIC
+import TrevRPCProtoValidate
 import TrevRPCQMux
 
 /// How long operations still running when the window ends get to finish before they are cancelled.
@@ -45,6 +46,9 @@ enum Bench {
             }
         }
         config.applyConnections(to: &options)
+        if config.clientValidation == "on" {
+            options.validator = ProtoValidateValidator()
+        }
         if config.metadataScope == "connection" && config.metadataSize > 0 {
             options.connectionMetadata = Metadata(strings: [
                 padKey: String(repeating: "x", count: config.metadataSize)

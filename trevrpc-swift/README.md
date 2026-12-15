@@ -52,13 +52,14 @@ swift package-registry set --scope llc https://trev.zip/api/packages/llc/swift
 
 ## Products
 
-| Product                    | What it is                                                                        |
-| -------------------------- | --------------------------------------------------------------------------------- |
-| `TrevRPC`                  | The protocol: channels, calls, metadata, status. No transport and no NIO.         |
-| `TrevRPCNIOQUIC`           | `QUICDialer`, which connects channels over native QUIC with swift-nio-quic.       |
-| `TrevRPCQMux`              | `QMuxDialer`, which connects channels over QMux over TLS with swift-nio-ssl.      |
-| `protoc-gen-trevrpc-swift` | The protoc plugin, which generates clients next to `protoc-gen-swift`'s messages. |
-| `TrevRPCGenerator`         | The build tool plugin, which runs both on a target's protos as it builds.         |
+| Product                    | What it is                                                                          |
+| -------------------------- | ----------------------------------------------------------------------------------- |
+| `TrevRPC`                  | The protocol: channels, calls, metadata, status. No transport and no NIO.           |
+| `TrevRPCNIOQUIC`           | `QUICDialer`, which connects channels over native QUIC with swift-nio-quic.         |
+| `TrevRPCQMux`              | `QMuxDialer`, which connects channels over QMux over TLS with swift-nio-ssl.        |
+| `TrevRPCProtoValidate`     | `ProtoValidateValidator`, which checks requests against their `buf.validate` rules. |
+| `protoc-gen-trevrpc-swift` | The protoc plugin, which generates clients next to `protoc-gen-swift`'s messages.   |
+| `TrevRPCGenerator`         | The build tool plugin, which runs both on a target's protos as it builds.           |
 
 `TrevRPC` reaches its transport only through the `Dialer`, `ClientConnection` and `ClientStream` protocols, so a
 transport over Network.framework plugs in beside the others without touching them. `FallbackDialer`, in `TrevRPC`,
@@ -219,6 +220,57 @@ if let stats = await channel.connectionStats(), let rtt = stats.smoothedRTT {
 }
 ```
 
+## Validating requests
+
+A channel with `ChannelOptions(validator:)` checks every request message before it sends it. `ProtoValidateValidator`,
+from the `TrevRPCProtoValidate` product, checks them against their [`buf.validate`](https://protovalidate.com) rules,
+CEL rules included, with [protovalidate-swift](https://trev.zip/llc/protovalidate-swift):
+
+```swift
+import TrevRPCProtoValidate
+
+let channel = try Channel(
+    address: "example.com:443", dialer: dialer, options: ChannelOptions(validator: ProtoValidateValidator()))
+do {
+    _ = try await users.create(CreateUserRequest())
+} catch let error as RPCError {
+    // INVALID_ARGUMENT, whether the client or a validating server rejected it.
+    for violation in try error.details(Buf_Validate_Violations.self).flatMap(\.violations) {
+        print(violation.ruleID, violation.message)
+    }
+}
+```
+
+A request that breaks its rules is not sent. A unary or server-streaming call fails with `INVALID_ARGUMENT`, a
+message naming the first violation, and a `buf.validate.Violations` detail listing up to 100 of them, as a validating
+Go or Rust server fails it; `send(_:)` of a client-streaming or bidirectional call throws that error, and the call
+goes on. A rule that cannot be evaluated for a message fails it with `INTERNAL`, and so does every request of a type
+whose rules cannot compile. A type without rules, directly or in a message it holds, is not checked and costs nothing.
+The check reads the request's encoding, the bytes the call sends, so nothing is encoded twice.
+`MessageValidator(ProtoValidateValidator()).validate(request, for: Users.create)` checks a request as a channel does,
+for tests without a server. Checking requests on the client saves a round trip, but it does not replace checking them
+on the server, since clients can skip it.
+
+SwiftProtobuf keeps no descriptors at run time, so the rules come from the generated code: for each proto file that
+imports `buf/validate/validate.proto`, directly or through other files, protoc-gen-trevrpc-swift embeds the
+descriptors of the file and every file it imports, and gives them to the file's method descriptors
+(`MethodDescriptor.descriptorSet`). A method without them, such as one of a file that imports no rules, is not checked,
+since its request type cannot have any; a hand-written `MethodDescriptor` passes `descriptorSet:` itself, from
+`protoc --include_imports --descriptor_set_out`. Each descriptor set is parsed once, and each type's rules are
+compiled the first time a call sends it, in the task that starts the call: that call waits for it, and the work holds
+one of Swift's cooperative threads while it parses the descriptors and compiles the rules. To keep it off the first calls, check one
+request of each type at startup with `MessageValidator`, built on the same `ProtoValidateValidator` the channel uses,
+which keeps what it parsed and compiled. Each validated proto file embeds its whole import closure, `validate.proto`
+and `descriptor.proto` included, so an app with several such files carries, parses and compiles an environment for a
+copy of them for each file: about 70 KiB of descriptors each for a file that imports little else, so memory and
+startup time grow with the files. `Buf_Validate_Violations` comes from generating `buf/validate/validate.proto`
+too. Any other check plugs in as a `RequestValidator`: given a request type, it answers the function that checks its
+messages, or `nil` for a type it does not check.
+
+`TrevRPCProtoValidate` brings in protovalidate-swift and its CEL engine, [cel-swift](https://github.com/lustefaniak/cel-swift)
+(for now a [fork](https://trev.zip/forks/cel-swift) that allows the swift-protobuf TrevRPC needs), which SwiftPM
+resolves for every app that depends on trevrpc-swift but builds only for those that use the product.
+
 ## Status
 
 Implemented, and checked against every server by the interop matrix:
@@ -279,17 +331,20 @@ Implemented, and checked against every server by the interop matrix:
   from swift-nio-quic, over QMux each record as it arrives, and datagrams and message streams as they arrive; a call
   without the option reads no clock. See
   [Message Arrival Timing](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle#message-arrival-timing).
+- Request validation (`ChannelOptions.validator`), with `buf.validate` rules through `TrevRPCProtoValidate`'s
+  `ProtoValidateValidator`, on protovalidate-swift. The interop client runs the `validation` scenario's calls a
+  second time on a channel that checks them, and expects the same violations from its own check.
 - The load-benchmark client: `trevrpc-interop-swift bench` runs every scenario and compression mode of
   [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#client), and the packaged `trevrpc-bench` runs it against the Go and Rust
   servers. It reports no wire bytes per message, which needs the bytes the connection sent and received: the connection
-  stats count no bytes received.
+  stats count no bytes received. `--client-validation on` checks the validation scenarios' requests with
+  `ProtoValidateValidator` before they are sent.
 
 Not implemented yet:
 
 - Applying a call's priority to its own stream and its message streams over QUIC: swift-nio-quic has no stream
   priorities. Over QMux the client sends by it.
 - A transport over Network.framework, which iOS apps should prefer for its handling of network changes.
-- Request validation.
 
 ## Developing
 
