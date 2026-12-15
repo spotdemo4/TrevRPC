@@ -66,10 +66,20 @@ stdenv.mkDerivation (finalAttrs: {
   # runtime's internals, which a release build allows only with -enable-testing, and that costs the
   # release binaries a few percent of their speed.
   doCheck = false;
+  # Nix shows only the last 1000 lines of a failed build, and the targets that run first fall
+  # outside them, so a failed run ends with its failed tests and their issues again.
   passthru.testCommands = ''
     flags=()
     concatTo flags swiftpmFlags swiftpmFlagsArray
-    TERM=dumb swift test --disable-sandbox -j "$NIX_BUILD_CORES" "''${flags[@]}"
+    status=0
+    TERM=dumb swift test --disable-sandbox -j "$NIX_BUILD_CORES" "''${flags[@]}" 2>&1 \
+      | tee "$TMPDIR/swift-test.log" || status=$?
+    if [ "$status" != 0 ]; then
+      echo "swift test exited with $status. Its failures:"
+      awk '/^✘/ { issue = 1; print; next } issue && /^↳/ { print; next } { issue = 0 }' \
+        "$TMPDIR/swift-test.log"
+      exit "$status"
+    fi
   '';
   # The test check's.
   env = {

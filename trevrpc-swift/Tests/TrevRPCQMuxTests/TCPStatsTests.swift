@@ -142,13 +142,18 @@ struct TCPStatsTests {
             #expect(latest == nil)
             let window = try #require(stats.congestionWindow)
             #expect(window > 0)
-            // The TLS handshake was sent, and loopback loses nothing.
+            // The TLS handshake was sent. The lost counts are the kernel's retransmissions, which
+            // are not always 0 even on loopback: on a loaded machine, a tail loss probe can resend
+            // a segment whose ACK was merely late. They count within what was sent, which counts
+            // them too.
             let sent = try #require(stats.bytesSent)
             #expect(sent > 0)
             let packets = try #require(stats.packetsSent)
             #expect(packets > 0)
-            let lost = [stats.bytesLost, stats.packetsLost]
-            #expect(lost == [0, 0])
+            let bytesLost = try #require(stats.bytesLost)
+            #expect(bytesLost <= sent)
+            let packetsLost = try #require(stats.packetsLost)
+            #expect(packetsLost <= packets)
         #endif
 
         connection.close()
