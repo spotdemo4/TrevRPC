@@ -32,16 +32,33 @@ executable use, so they take their Hex dependencies from the Gleam files:
   Gleam package builds, whose entries for those dependencies are the ones in
   protoc-gen-trevrpc-erlang's manifest.toml.
 
+The packages that take the runtime from a path, protovalidate/ and
+opentelemetry/, lock its Hex dependencies again in their own manifest.toml,
+which must lock each at the runtime's version.
+
 `sync` rewrites the rebar3 files, downloading the tarballs of the packages
 rebar.lock does not lock yet at their versions. `check` fails, without the
 network, when sync would change anything. Adding or removing a dependency
 takes both gleam.toml and rebar.config. Run from the repository's root, or
 test with `python3 -I -m unittest discover -s trevrpc-erlang`.
+
+`sync NAME@VERSION...`, which Renovate runs after it updates NAME in a
+gleam.toml, first moves NAME to VERSION in every manifest.toml that locks it.
+Renovate's Gleam manager runs `gleam deps update NAME`, which unlocks NAME
+alone: when a package that depends on NAME is locked at a release that does
+not allow VERSION, Gleam keeps NAME where it was and the update only widens
+the range. So where NAME stays behind, this unlocks those packages too, and it
+updates the manifests of the packages on the runtime, where NAME is a
+dependency of the runtime's and the Gleam manager does not look. It fails when
+a manifest still locks an older NAME, as when no release of a package that
+depends on it allows VERSION yet, and Renovate does not merge an update whose
+command failed.
 """
 
 import hashlib
 import io
 import re
+import subprocess
 import sys
 import tarfile
 import time
@@ -74,6 +91,11 @@ MANIFEST_PACKAGE = re.compile(r'^  \{ name = "([^"]+)",.*\},$', re.MULTILINE)
 # checkout, and the interop executable takes as checkouts.
 PACKAGES_ON_RUNTIME = ("protovalidate",)
 
+# The Gleam packages that take the runtime from a path, and so lock its Hex
+# dependencies in their own manifest.toml: those rebar3 builds too, and the
+# one only Gleam builds.
+GLEAM_ON_RUNTIME = (*PACKAGES_ON_RUNTIME, "opentelemetry")
+
 # The build tools of the Hex packages that deps.nix's buildRebar3 builds:
 # rebar3's own, and Gleam's, which ship the Erlang Gleam compiled them to.
 REBAR3_BUILDS = {"rebar3", "gleam"}
@@ -85,6 +107,13 @@ BARE = re.compile(r"\b([a-z]\w*)\b")
 COMMENT = re.compile(r"%.*$", re.MULTILINE)
 LOCKED = re.compile(r'\{<<"(\w+)">>,\{pkg,<<"(\w+)">>,<<"([^"]+)">>\},(\d+)\}')
 HASH = re.compile(r'\{<<"(\w+)">>, <<"([0-9A-F]+)">>\}')
+
+# A Hex version, which is semver's: MAJOR.MINOR.PATCH, then an optional
+# pre-release and build.
+VERSION = re.compile(
+    r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 
 # Attempts at downloading a tarball, and the seconds before each retry.
 DOWNLOAD_RETRIES = (2, 5)
@@ -281,6 +310,8 @@ def synced(root: Path, offline: bool) -> dict[Path, str]:
     gleam = tomllib.loads((root / "gleam.toml").read_text())
     manifest = tomllib.loads((root / "manifest.toml").read_text())
     ranges, local = dependencies(gleam)
+    for name in GLEAM_ON_RUNTIME:
+        check_agrees(manifest, root / name / "manifest.toml")
 
     files: dict[Path, str] = {}
     files[root / "rebar.config"], required = synced_config(root / "rebar.config", ranges, local)
@@ -339,6 +370,115 @@ def synced(root: Path, offline: bool) -> dict[Path, str]:
     return files
 
 
+def hex_packages(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The Hex packages `manifest` locks, by name."""
+    return {p["name"]: p for p in manifest.get("packages", []) if p.get("source") == "hex"}
+
+
+type VersionKey = tuple[tuple[int, int, int], int, tuple[tuple[int, int, str], ...]]
+
+
+def version_key(version: str) -> VersionKey:
+    """`version` as it sorts among Hex versions, by semver's precedence: a
+    pre-release before its release, its identifiers compared in turn, numeric
+    ones numerically and before the others, and the build ignored."""
+    match = VERSION.fullmatch(version)
+    if match is None:
+        fail(f"{version!r} is not a Hex version")
+    major, minor, patch, pre = match.groups()
+    core = (int(major), int(minor), int(patch))
+    if pre is None:
+        return core, 1, ()
+    return core, 0, tuple((0, int(i), "") if i.isdigit() else (1, 0, i) for i in pre.split("."))
+
+
+def check_agrees(runtime: dict[str, Any], path: Path) -> None:
+    """Fails when the manifest.toml at `path`, of a package on the runtime,
+    locks a Hex package of the runtime's manifest.toml at another version."""
+    known = hex_packages(runtime)
+    for name, package in sorted(hex_packages(tomllib.loads(path.read_text())).items()):
+        theirs, ours = package["version"], known.get(name, package)["version"]
+        if theirs != ours:
+            newer = max(theirs, ours, key=version_key)
+            fail(
+                f"{path} locks {name} {theirs}, the runtime's manifest.toml {ours}: "
+                f"run `nix run .#sync-erlang-deps -- {name}@{newer}`"
+            )
+
+
+def gleam_packages(root: Path) -> list[Path]:
+    """The directories of the Gleam packages whose manifest.toml locks the
+    Hex packages that rebar3 builds."""
+    return [root, *(root / name for name in GLEAM_ON_RUNTIME), root / ERLANG_PLUGIN]
+
+
+def with_dependents(manifest: dict[str, Any], names: AbstractSet[str]) -> set[str]:
+    """The packages of `names` that `manifest` locks, and the Hex packages it
+    locks that depend on them, directly or not: what `gleam deps update` has
+    to unlock for them to move."""
+    packages = hex_packages(manifest)
+    found = names & packages.keys()
+    while more := {
+        name
+        for name, package in packages.items()
+        if name not in found and found & set(package.get("requirements", []))
+    }:
+        found |= more
+    return found
+
+
+def lagging(directory: Path, wanted: dict[str, str]) -> dict[str, str]:
+    """The packages of `wanted` that the manifest.toml in `directory` locks at
+    an older version, with that version."""
+    packages = hex_packages(tomllib.loads((directory / "manifest.toml").read_text()))
+    return {
+        name: packages[name]["version"]
+        for name, version in wanted.items()
+        if name in packages and version_key(packages[name]["version"]) < version_key(version)
+    }
+
+
+def gleam_update(directory: Path, names: AbstractSet[str]) -> None:
+    """Runs `gleam deps update` for `names` in `directory`."""
+    command = ["gleam", "deps", "update", *sorted(names)]
+    try:
+        subprocess.run(command, cwd=directory, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        fail(f"running `{' '.join(command)}` in {directory}: {error}")
+
+
+def update(root: Path, wanted: dict[str, str]) -> None:
+    """Moves each package of `wanted` to at least its version in every
+    manifest.toml under `root` that locks it. Fails when one stays behind.
+
+    In each, `gleam deps update` first unlocks the packages alone, and then,
+    for those still behind, also the packages that depend on them. Unlocking
+    those only when it is needed keeps an update from moving packages it has
+    nothing to do with: nearly every package depends on gleam_stdlib, say."""
+    locked: set[str] = set()
+    behind: list[str] = []
+    for directory in gleam_packages(root):
+        manifest = tomllib.loads((directory / "manifest.toml").read_text())
+        names = wanted.keys() & hex_packages(manifest).keys()
+        if not names:
+            continue
+        locked |= names
+        gleam_update(directory, names)
+        if stale := lagging(directory, wanted):
+            manifest = tomllib.loads((directory / "manifest.toml").read_text())
+            gleam_update(directory, with_dependents(manifest, stale.keys()))
+        for name, have in sorted(lagging(directory, wanted).items()):
+            behind.append(f"{directory / 'manifest.toml'} locks {name} {have}, not {wanted[name]}")
+    for name in sorted(wanted.keys() - locked):
+        fail(f"no manifest.toml under {root} locks {name}")
+    if behind:
+        fail(
+            "; ".join(behind)
+            + ": Gleam could not get there with it and the packages that depend on it unlocked,"
+            " so one of those may have no release that allows it yet"
+        )
+
+
 def synced_manifest(path: Path, source: str, names: AbstractSet[str]) -> str:
     """The manifest.toml at `path` with the lines of the packages `names`
     from the manifest.toml `source`."""
@@ -357,12 +497,27 @@ def synced_manifest(path: Path, source: str, names: AbstractSet[str]) -> str:
     return MANIFEST_PACKAGE.sub(replaced, text)
 
 
+def parse_wanted(arguments: list[str]) -> dict[str, str]:
+    """`sync`'s NAME@VERSION arguments, by name."""
+    wanted: dict[str, str] = {}
+    for argument in arguments:
+        name, at, version = argument.partition("@")
+        if not (at and re.fullmatch(r"[a-z]\w*", name) and VERSION.fullmatch(version)):
+            fail(f"expected NAME@VERSION, not {argument!r}")
+        wanted[name] = version
+    return wanted
+
+
 def main() -> None:
-    if len(sys.argv) != 2 or sys.argv[1] not in ("sync", "check"):
-        sys.exit(f"usage: {sys.argv[0]} sync|check")
-    check = sys.argv[1] == "check"
+    command, arguments = sys.argv[1:2], sys.argv[2:]
+    if command not in (["sync"], ["check"]) or (command == ["check"] and arguments):
+        sys.exit(f"usage: {sys.argv[0]} sync [NAME@VERSION...] | check")
+    check = command == ["check"]
+    root = Path("trevrpc-erlang")
+    if wanted := parse_wanted(arguments):
+        update(root, wanted)
     try:
-        files = synced(Path("trevrpc-erlang"), offline=check)
+        files = synced(root, offline=check)
     except Unlocked as unlocked:
         fail(f"rebar.lock does not lock {unlocked}: run `nix run .#sync-erlang-deps`")
     stale = sorted(path for path, text in files.items() if path.read_text() != text)

@@ -11,7 +11,7 @@
     "^nix run \\.#update-go-deps$",
     "^nix run \\.#update-kotlin-deps$",
     "^nix run \\.#update-swift-deps( -- --update)?$",
-    "^nix run \\.#sync-erlang-deps$",
+    "^nix run \\.#sync-erlang-deps( -- [a-z]\\w*@\\d+(\\.\\d+)*[0-9A-Za-z.+-]*)?$",
     "^nix run \\.#sync-playwright$"
   ],
   "allowedUnsafeExecutions": ["gradleWrapper"],
@@ -194,17 +194,27 @@
       }
     },
 
-    // sync trevrpc's rebar3 files, which no manager updates, from gleam.toml and manifest.toml
+    // move the updated package to its new version in every manifest.toml that locks it, and sync
+    // trevrpc's rebar3 files, which no manager updates, from gleam.toml and manifest.toml. The gleam
+    // manager unlocks the package alone, so when a package that depends on it doesn't allow the new
+    // version yet, it only widens the range and the locks, which CI tests, stay where they were:
+    // sync-erlang-deps unlocks those packages too, and fails, keeping the update from merging, when
+    // that isn't enough
     {
       "matchManagers": ["gleam"],
       "matchFileNames": [
         "trevrpc-erlang/gleam.toml",
+        "trevrpc-erlang/opentelemetry/gleam.toml",
         "trevrpc-erlang/protovalidate/gleam.toml",
         "trevrpc-erlang/protoc-gen-trevrpc-erlang/gleam.toml"
       ],
       "postUpgradeTasks": {
-        "commands": ["nix run .#sync-erlang-deps"],
+        "commands": ["nix run .#sync-erlang-deps -- {{{depName}}}@{{{newVersion}}}"],
         "fileFilters": [
+          "trevrpc-erlang/manifest.toml",
+          "trevrpc-erlang/opentelemetry/manifest.toml",
+          "trevrpc-erlang/protovalidate/manifest.toml",
+          "trevrpc-erlang/protoc-gen-trevrpc-erlang/manifest.toml",
           "trevrpc-erlang/rebar.config",
           "trevrpc-erlang/rebar.lock",
           "trevrpc-erlang/interop/rebar.lock",
@@ -218,7 +228,8 @@
           "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
           "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock"
         ],
-        "executionMode": "branch"
+        // once for each package, so that depName and newVersion name one
+        "executionMode": "update"
       }
     },
 

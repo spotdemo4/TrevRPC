@@ -155,6 +155,10 @@ class Runtime:
         )
         for name in erlang_deps.PACKAGES_ON_RUNTIME:
             self.package(name, PACKAGE_PACKAGES)
+        # The packages on the runtime that only Gleam builds have a manifest.toml alone.
+        for name in set(erlang_deps.GLEAM_ON_RUNTIME) - set(erlang_deps.PACKAGES_ON_RUNTIME):
+            (root / name).mkdir()
+            (root / name / "manifest.toml").write_text(manifest_toml(PACKAGE_PACKAGES))
 
     def package(self, name: str, packages: list[dict[str, Any]]) -> Path:
         """Writes the files of the package on the runtime `name`."""
@@ -254,23 +258,32 @@ class SyncTest(TestCase):
         self.assertEqual(erlang_deps.read_lock(interop)["gamma"].level, 2)
         self.inner_checksum.assert_not_called()
 
-    def test_fails_when_the_runtime_and_a_package_lock_two_versions(self) -> None:
-        runtime = self.runtime()
-        [name] = erlang_deps.PACKAGES_ON_RUNTIME
-        runtime.package(name, [*PACKAGE_PACKAGES, package("gamma", "3.0.1", "C2")])
-        (self.tmp / name / "rebar.lock").write_text(
-            erlang_deps.render_lock(
-                [*PACKAGE_LOCKED, Locked("gamma", "gamma", "3.0.1", 0, "C3", "C2")]
-            )
-        )
-        (self.tmp / name / "gleam.toml").write_text(
-            PACKAGE_GLEAM_TOML + 'gamma = ">= 3.0.0 and < 4.0.0"\n'
-        )
-        (self.tmp / name / "rebar.config").write_text(
-            PACKAGE_REBAR_CONFIG.replace("{omega,", '{gamma, "~> 3.0"},\n    {omega,')
-        )
-        with self.assertRaisesRegex(SystemExit, "gamma is locked at 3.0.1 and at 3.0.0"):
-            runtime.synced()
+    def test_fails_when_a_package_on_the_runtime_locks_another_version(self) -> None:
+        # Gleam builds each package on the runtime with its own manifest.toml, which must lock
+        # the runtime's packages as the runtime's does, or it builds and tests other versions.
+        for name in erlang_deps.GLEAM_ON_RUNTIME:
+            with self.subTest(name):
+                root = Path(tempfile.mkdtemp(dir=self.tmp))
+                runtime = Runtime(root, PACKAGES, LOCKED)
+                (root / name / "manifest.toml").write_text(
+                    manifest_toml([*PACKAGE_PACKAGES, package("gamma", "3.0.1", "C2")])
+                )
+                with self.assertRaisesRegex(
+                    SystemExit,
+                    f"{name}/manifest.toml locks gamma 3.0.1, the runtime's manifest.toml 3.0.0: "
+                    r"run `nix run \.#sync-erlang-deps -- gamma@3\.0\.1`",
+                ):
+                    runtime.synced()
+
+    def test_merge_keeps_each_application_at_its_shallowest_level(self) -> None:
+        deep, shallow = Locked("gamma", "gamma", "3.0.0", 2, "C1", "C0"), LOCKED[3]
+        self.assertEqual(erlang_deps.merge([deep], [shallow]), [shallow])
+
+    def test_merge_fails_on_one_application_at_two_versions(self) -> None:
+        # synced() can't get here, as the manifests must agree first; merge() still refuses.
+        newer = Locked("gamma", "gamma", "3.0.1", 0, "C3", "C2")
+        with self.assertRaisesRegex(SystemExit, "gamma is locked at 3.0.0 and at 3.0.1"):
+            erlang_deps.merge(LOCKED, [newer])
 
     def test_copies_gleam_ranges_into_rebar_config(self) -> None:
         files = self.runtime().synced()
@@ -409,6 +422,157 @@ class SyncTest(TestCase):
         (self.tmp / "gleam.toml").write_text(GLEAM_TOML.replace("alpha", "zeta"))
         with self.assertRaisesRegex(SystemExit, "requires alpha, which gleam.toml does not"):
             runtime.synced()
+
+
+# What `sync quic@3.4.0` starts from: Renovate widened quic's range, but
+# webtransport, which depends on it, is locked at a release that requires
+# quic ~> 3.3.0, so `gleam deps update quic` alone kept 3.3.2.
+STUCK = [
+    package("quic", "3.3.2", "Q0", requirements=["idna"]),
+    package("idna", "8.0.0", "I0"),
+    package("webtransport", "0.5.14", "W0", requirements=["h2", "quic"]),
+    package("h2", "0.19.1", "H0"),
+    package("gleam_stdlib", "1.0.5", "E0", build_tools=["gleam"]),
+    {"name": "trevrpc", "version": "1.0.0", "source": "local", "requirements": ["webtransport"]},
+]
+
+# What Gleam resolves with quic and webtransport unlocked.
+MOVED = [
+    package("quic", "3.4.0", "Q1", requirements=["idna"]),
+    *STUCK[1:2],
+    package("webtransport", "0.5.15", "W1", requirements=["h2", "quic"]),
+    *STUCK[3:],
+]
+
+
+class UpdateTest(TestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.runtime()
+        self.manifests = [d / "manifest.toml" for d in erlang_deps.gleam_packages(self.tmp)]
+        # The runtime and the packages on it lock quic; the Erlang plugin does not.
+        for path in self.manifests[:-1]:
+            path.write_text(manifest_toml(STUCK))
+        patcher = mock.patch.object(erlang_deps.subprocess, "run")
+        self.gleam = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def resolve(self, alone: list[dict[str, Any]], with_webtransport: list[dict[str, Any]]) -> None:
+        """Makes `gleam deps update` lock `alone`, or `with_webtransport` when it
+        unlocks webtransport too."""
+
+        def run(command: list[str], cwd: Path, check: bool) -> None:
+            packages = with_webtransport if "webtransport" in command else alone
+            (cwd / "manifest.toml").write_text(manifest_toml(packages))
+
+        self.gleam.side_effect = run
+
+    def calls(self, *names: list[str]) -> list[Any]:
+        """The calls of `gleam deps update` for each of `names` in turn, in
+        each manifest that locks quic."""
+        return [
+            mock.call(["gleam", "deps", "update", *unlocked], cwd=directory, check=True)
+            for directory in erlang_deps.gleam_packages(self.tmp)[:-1]
+            for unlocked in names
+        ]
+
+    def test_unlocks_the_packages_that_depend_on_it_where_it_stays_behind(self) -> None:
+        self.resolve(STUCK, MOVED)
+        erlang_deps.update(self.tmp, {"quic": "3.4.0"})
+        self.assertEqual(self.gleam.call_args_list, self.calls(["quic"], ["quic", "webtransport"]))
+
+    def test_unlocks_it_alone_when_that_moves_it(self) -> None:
+        # Unlocking the packages that depend on it would move them for nothing.
+        self.resolve(MOVED, MOVED)
+        erlang_deps.update(self.tmp, {"quic": "3.4.0"})
+        self.assertEqual(self.gleam.call_args_list, self.calls(["quic"]))
+
+    def test_accepts_a_newer_version_than_renovate_saw(self) -> None:
+        newer = [package("quic", "3.4.1", "Q2", requirements=["idna"]), *MOVED[1:]]
+        self.resolve(STUCK, newer)
+        erlang_deps.update(self.tmp, {"quic": "3.4.0"})
+
+    def test_fails_when_a_manifest_still_locks_the_old_version(self) -> None:
+        # No webtransport release allows quic 3.4.0 yet, so nothing moves.
+        self.resolve(STUCK, STUCK)
+        with self.assertRaises(SystemExit) as raised:
+            erlang_deps.update(self.tmp, {"quic": "3.4.0"})
+        message = str(raised.exception)
+        for path in self.manifests[:-1]:
+            self.assertIn(f"{path} locks quic 3.3.2, not 3.4.0", message)
+        self.assertIn("may have no release that allows it yet", message)
+
+    def test_fails_when_a_manifest_still_locks_an_older_pre_release(self) -> None:
+        rc = [package("quic", "3.4.0-rc.1", "Q3", requirements=["idna"]), *MOVED[1:]]
+        self.resolve(rc, rc)
+        with self.assertRaisesRegex(SystemExit, "locks quic 3.4.0-rc.1, not 3.4.0-rc.2"):
+            erlang_deps.update(self.tmp, {"quic": "3.4.0-rc.2"})
+
+    def test_fails_when_no_manifest_locks_it(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "no manifest.toml under .* locks nonesuch"):
+            erlang_deps.update(self.tmp, {"nonesuch": "1.0.0"})
+        self.gleam.assert_not_called()
+
+    def test_fails_when_gleam_fails(self) -> None:
+        self.gleam.side_effect = erlang_deps.subprocess.CalledProcessError(1, "gleam")
+        with self.assertRaisesRegex(SystemExit, "running `gleam deps update quic` in "):
+            erlang_deps.update(self.tmp, {"quic": "3.4.0"})
+
+    def test_with_dependents_follows_hex_packages_only(self) -> None:
+        manifest = {"packages": STUCK}
+        self.assertEqual(erlang_deps.with_dependents(manifest, {"quic"}), {"quic", "webtransport"})
+        self.assertEqual(
+            erlang_deps.with_dependents(manifest, {"idna"}), {"idna", "quic", "webtransport"}
+        )
+        self.assertEqual(erlang_deps.with_dependents(manifest, {"nonesuch"}), set())
+
+    def test_sorts_versions_by_semver_precedence(self) -> None:
+        # semver 2.0.0's example of precedence, then the core compared numerically.
+        versions = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.9.0",
+            "1.10.0",
+        ]
+        self.assertEqual(sorted(reversed(versions), key=erlang_deps.version_key), versions)
+        self.assertEqual(erlang_deps.version_key("1.0.0+build"), erlang_deps.version_key("1.0.0"))
+
+    def test_fails_on_a_version_that_is_not_semver(self) -> None:
+        for version in ("1.2x", "1.2", "01.2.3", "1.2.3-", "1.2.3-rc..1"):
+            with self.subTest(version), self.assertRaisesRegex(SystemExit, "not a Hex version"):
+                erlang_deps.version_key(version)
+
+    def test_check_agrees_names_the_newer_pre_release(self) -> None:
+        runtime = {"packages": [package("quic", "3.4.0-rc.2", "Q4")]}
+        path = self.tmp / "package.toml"
+        path.write_text(manifest_toml([package("quic", "3.4.0-rc.10", "Q5")]))
+        with self.assertRaisesRegex(SystemExit, "quic@3.4.0-rc.10`"):
+            erlang_deps.check_agrees(runtime, path)
+
+    def test_parses_name_at_version_arguments(self) -> None:
+        self.assertEqual(
+            erlang_deps.parse_wanted(["quic@3.4.0", "erlang_h1@0.15.0-rc.1"]),
+            {"quic": "3.4.0", "erlang_h1": "0.15.0-rc.1"},
+        )
+        for argument in (
+            "quic",
+            "quic@",
+            "@3.4.0",
+            "quic@latest",
+            "quic@1.2x",
+            "quic@3.4",
+            "Quic@1.0.0",
+            "a;b@1.0.0",
+        ):
+            with self.subTest(argument), self.assertRaisesRegex(SystemExit, "NAME@VERSION"):
+                erlang_deps.parse_wanted([argument])
 
 
 def tarball(checksum: str) -> bytes:

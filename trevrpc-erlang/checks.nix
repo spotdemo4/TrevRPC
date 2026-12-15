@@ -202,7 +202,8 @@ in
     '';
   };
 
-  # trevrpc's rebar3 files are what sync-erlang-deps makes of gleam.toml and manifest.toml.
+  # trevrpc's rebar3 files are what sync-erlang-deps makes of gleam.toml and manifest.toml, and
+  # the manifest.toml of each package on the runtime locks the runtime's packages at its versions.
   deps = {
     root = ../.;
     files = [
@@ -212,6 +213,7 @@ in
       ./rebar.config
       ./rebar.lock
       ./interop/rebar.lock
+      ./opentelemetry/manifest.toml
       ./protovalidate/gleam.toml
       ./protovalidate/manifest.toml
       ./protovalidate/rebar.config

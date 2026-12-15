@@ -129,10 +129,15 @@ trevrpc-erlang/interop/generate.sh
 ```
 
 the Erlang runtime's Hex dependencies are declared in `trevrpc-erlang/gleam.toml` and locked in its `manifest.toml`,
-which Renovate updates. Renovate then runs `nix run .#sync-erlang-deps`, which copies them into rebar3's files:
-`rebar.config`, `rebar.lock`, the interop executable's `rebar.lock`, and `protoc-gen-trevrpc-erlang`'s from its own
-`gleam.toml` and `manifest.toml`, whose `gpb` `protoc-gen-trevrpc-gleam` and `protoc-gen-trevrpc-elixir` follow. Run it
-after changing those by hand; the `trevrpc-erlang-deps` check fails when they drift
+which Renovate updates. Renovate then runs `nix run .#sync-erlang-deps -- NAME@VERSION` for the package it updated.
+That first runs `gleam deps update` in every Gleam package whose `manifest.toml` locks NAME (the runtime, `protovalidate/`,
+`opentelemetry/` and `protoc-gen-trevrpc-erlang/`), unlocking the packages that depend on NAME as well where NAME alone
+can't move, and fails when a manifest still locks a version older than VERSION. It then copies the locks into rebar3's
+files: `rebar.config`, `rebar.lock`, the interop executable's `rebar.lock`, and `protoc-gen-trevrpc-erlang`'s from its
+own `gleam.toml` and `manifest.toml`, whose `gpb` `protoc-gen-trevrpc-gleam` and `protoc-gen-trevrpc-elixir` follow. Run
+it without arguments after changing those by hand. The `trevrpc-erlang-deps` check fails when rebar3's files drift from
+the Gleam ones, or when `protovalidate/`'s or `opentelemetry/`'s `manifest.toml` locks one of the runtime's packages at
+another version than the runtime's.
 
 with [ruff](https://docs.astral.sh/ruff/) and [pyrefly](https://pyrefly.org/), from the repository root, over the interop and bench
 harnesses and the other Python scripts. `bench/` and `trevrpc-kotlin/interop-android/` import `interop/`'s harness, so they have

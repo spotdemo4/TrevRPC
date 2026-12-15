@@ -295,14 +295,18 @@
           };
 
           # trevrpc's rebar3 files, from gleam.toml and manifest.toml (see the script). Renovate runs
-          # it after updating them.
+          # it after updating them, with NAME@VERSION for the package it updated, which it first
+          # moves to VERSION in every manifest.toml with gleam.
           sync-erlang-deps = {
-            packages = [ pkgs.python3 ];
+            packages = with pkgs; [
+              python3
+              gleam
+            ];
             # The tarballs it downloads from repo.hex.pm need CA certificates, which a runner may not
             # point Python at.
             script = ''
               export SSL_CERT_FILE="''${SSL_CERT_FILE:-${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt}"
-              python3 -I trevrpc-erlang/erlang_deps.py sync
+              python3 -I trevrpc-erlang/erlang_deps.py sync "$@"
             '';
           };
 
