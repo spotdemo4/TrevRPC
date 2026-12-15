@@ -22,10 +22,12 @@ pub type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error +
 pub use within::TimedOut;
 
 use std::future::Future;
+use std::net::SocketAddr;
 
 use futures_util::StreamExt;
+use quinn::rustls::pki_types::CertificateDer;
 use tokio::task::JoinHandle;
-use trevrpc::client::{RpcTransport, StreamingRpcTransport};
+use trevrpc::client::{Channel, ChannelConfig, QmuxTransport, RpcTransport, StreamingRpcTransport};
 use trevrpc::framing::{self, DEFAULT_MAX_FRAME_SIZE, frame_type};
 use trevrpc::{
     BoxStream, Error, Metadata, ResponseEnvelope, ResponseFrame, Result, RpcHeaders, RpcRequest,
@@ -474,4 +476,37 @@ pub async fn connect_webtransport(
         .connect(webtransport::ConnectRequest::new(uri))
         .await?;
     Ok((client, session))
+}
+
+/// Connects a native QUIC client, configured as `ChannelConfig::quic_config` has it and offering
+/// `alpn` to the TLS of a raw client, to `addr`, trusting `cert`. The endpoint must outlive the
+/// connection.
+pub async fn connect_quic(
+    addr: SocketAddr,
+    cert: &CertificateDer<'static>,
+    alpn: &[&[u8]],
+) -> TestResult<(quinn::Endpoint, quinn::Connection)> {
+    let config = ChannelConfig::new().quic_config(client_tls(cert, alpn)?)?;
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    endpoint.set_default_client_config(config);
+    let connection = endpoint.connect(addr, "localhost")?.await?;
+    Ok((endpoint, connection))
+}
+
+/// Connects a `QMux` over TLS client to the TCP fallback at `addr`, trusting `cert`.
+pub async fn connect_qmux(
+    addr: SocketAddr,
+    cert: &CertificateDer<'static>,
+) -> TestResult<QmuxTransport> {
+    Ok(QmuxTransport::connect(addr, "localhost", client_tls(cert, &[trevrpc::QMUX_ALPN])?).await?)
+}
+
+/// Connects a `Channel` to the server's native QUIC endpoint, trusting its certificate.
+pub async fn connect_channel(server: &Serving) -> TestResult<Channel> {
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let config = ChannelConfig::new();
+    endpoint.set_default_client_config(
+        config.quic_config(client_tls(&server.cert, &[trevrpc::ALPN])?)?,
+    );
+    Ok(Channel::connect_with_config(endpoint, server.udp, "localhost", config).await?)
 }

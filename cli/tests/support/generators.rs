@@ -38,6 +38,37 @@ pub struct Case {
     pub error: Option<&'static str>,
 }
 
+impl Case {
+    /// A run that generates files.
+    pub const fn ok(
+        name: &'static str,
+        dir: &'static str,
+        options: &'static [&'static str],
+    ) -> Self {
+        Self {
+            name,
+            dir,
+            options,
+            error: None,
+        }
+    }
+
+    /// A run that fails with `error`.
+    pub const fn fails(
+        name: &'static str,
+        dir: &'static str,
+        options: &'static [&'static str],
+        error: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            dir,
+            options,
+            error: Some(error),
+        }
+    }
+}
+
 /// A plugin and its corpus.
 pub struct Generator {
     /// The plugin's generator name, the `<name>` of `--plugin <name>=DIR` and `protoc-gen-<name>`.

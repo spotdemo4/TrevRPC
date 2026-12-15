@@ -489,24 +489,13 @@ func newChannelEventDispatcher(hook func(ChannelEvent)) *channelEventDispatcher 
 	return dispatcher
 }
 
-func (d *channelEventDispatcher) emit(event ChannelEvent) {
-	if d.hook == nil {
-		return
-	}
-	d.mu.Lock()
-	if !d.closed {
-		if len(d.queue) == channelEventQueueCapacity {
-			copy(d.queue, d.queue[1:])
-			d.queue = d.queue[:channelEventQueueCapacity-1]
-			d.dropped.Add(1)
-		}
-		d.queue = append(d.queue, event)
-	}
-	d.mu.Unlock()
-	d.signal()
-}
+func (d *channelEventDispatcher) emit(event ChannelEvent) { d.enqueue(event, false) }
 
-func (d *channelEventDispatcher) close(event ChannelEvent) {
+// close queues the last event, after which the dispatcher drops events and its
+// goroutine exits once it has delivered the queue.
+func (d *channelEventDispatcher) close(event ChannelEvent) { d.enqueue(event, true) }
+
+func (d *channelEventDispatcher) enqueue(event ChannelEvent, last bool) {
 	if d.hook == nil {
 		return
 	}
@@ -518,7 +507,7 @@ func (d *channelEventDispatcher) close(event ChannelEvent) {
 			d.dropped.Add(1)
 		}
 		d.queue = append(d.queue, event)
-		d.closed = true
+		d.closed = last
 	}
 	d.mu.Unlock()
 	d.signal()

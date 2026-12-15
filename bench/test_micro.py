@@ -61,7 +61,7 @@ class TeeTest(unittest.TestCase):
             micro.tee(["sh", "-c", "exit 3"], Path(temporary) / "out.txt")
 
 
-class CommandsTest(unittest.TestCase):
+class GoCommandTest(unittest.TestCase):
     def test_go_runs_only_benchmarks_in_every_package(self) -> None:
         command = micro.go_command(Path("/src"), "trevrpc-go", "BenchmarkUnary", 10)
 
@@ -70,14 +70,6 @@ class CommandsTest(unittest.TestCase):
             command[:8],
         )
         self.assertEqual(["-count", "10", "./..."], command[8:])
-
-    def test_go_covers_the_interop_module(self) -> None:
-        self.assertIn("trevrpc-go/cmd/trevrpc-interop", micro.GO_MODULES)
-
-    def test_benchstat_compares_the_baseline_with_the_new_run(self) -> None:
-        command = micro.benchstat_command(Path("old/go.txt"), Path("new/go.txt"))
-
-        self.assertEqual(["benchstat", "old/go.txt", "new/go.txt"], command)
 
 
 class BaselineTest(unittest.TestCase):

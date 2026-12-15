@@ -3,7 +3,7 @@
 // it. Times are microseconds since the Unix epoch by the wall clock, as integers.
 
 /** The interval of the staleness samples, in microseconds: one per millisecond of the window. */
-export const SampleUs = 1000;
+const SampleUs = 1000;
 
 /**
  * The staleness of the newest frame, in microseconds, at every millisecond of the window

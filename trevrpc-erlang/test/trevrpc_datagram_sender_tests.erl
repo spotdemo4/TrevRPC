@@ -19,7 +19,7 @@
 %% connection keeps the first datagram it gets, telling the test, and
 %% answers it once released.
 conn(Max) ->
-    flush_mailbox(),
+    trevrpc_test_support:flush(),
     Test = self(),
     spawn_link(fun() ->
         conn_loop(#{
@@ -79,12 +79,6 @@ next([Result | Rest]) -> {Result, Rest}.
 set(Conn, Changes) ->
     Conn ! {set, Changes},
     ok.
-
-flush_mailbox() ->
-    receive
-        _ -> flush_mailbox()
-    after 0 -> ok
-    end.
 
 %% The next datagram the connection got: its messages and its result.
 next_datagram() ->

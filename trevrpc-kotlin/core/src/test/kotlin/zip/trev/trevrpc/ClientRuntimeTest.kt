@@ -25,8 +25,6 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 class ClientRuntimeTest {
-    private val strings = MessageCodec<String>(String::encodeToByteArray, ByteArray::decodeToString)
-
     @Test
     fun `all four shapes encode requests and decode responses`() =
         runBlocking {

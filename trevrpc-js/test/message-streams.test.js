@@ -16,11 +16,7 @@ import {
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
-import {
-  MessageStreamStopCode,
-  encodeOutgoingMessageStream,
-  readMessageStream,
-} from "../src/message-stream.js";
+import { MessageStreamStopCode, encodeOutgoingMessageStream } from "../src/message-stream.js";
 import { Code } from "../src/status.js";
 import {
   concatBytes,
@@ -29,7 +25,10 @@ import {
   fakeTransport,
   fakeUnidirectionalStreams,
   isPending,
+  readMessageStream,
+  readRequestFrames,
   readerOf,
+  serving,
   turn,
 } from "./support.js";
 import { encodeStatusFrame } from "./wire-server.js";
@@ -63,15 +62,6 @@ function sessionWith({ uni = fakeUnidirectionalStreams(), datagrams } = {}, hand
   return transport;
 }
 
-/** Serves a call: reports its REQUEST, then runs `serve(stream, request)`. */
-function serving(requests, serve) {
-  return async (stream) => {
-    const request = await stream.readRequest();
-    requests.push(request);
-    await serve?.(stream, request);
-  };
-}
-
 /**
  * Serves a call like a server that implements message streams: it answers at dispatch, once
  * `answer` (a promise, if given) settles, and sends HEADERS.
@@ -83,19 +73,6 @@ function answering(serve, { answer = Promise.resolve(), accept = true } = {}) {
     await stream.writeHeaders();
     await serve?.(stream, request);
   };
-}
-
-/** The frames of the request stream after REQUEST, as `[type, payload]`; a reset ends the list. */
-async function readRequestFrames(stream) {
-  const frames = [];
-  try {
-    for (let frame; (frame = await stream.readFrame()) !== null;) {
-      frames.push([frame.type, frame.payload]);
-    }
-  } catch {
-    // The request stream was reset.
-  }
-  return frames;
 }
 
 const frameTypes = (frames) => frames.map(([type]) => type);

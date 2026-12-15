@@ -11,8 +11,6 @@ import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class ValidatorTest {
-    private val strings = MessageCodec<String>(String::encodeToByteArray, ByteArray::decodeToString)
-
     /** The detail a [rejectingEmpty] rejection carries, so tests can tell it arrives unchanged. */
     private val detail = StatusDetail("test.Rejection", byteArrayOf(1, 2, 3))
 

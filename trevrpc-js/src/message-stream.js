@@ -163,26 +163,6 @@ export class MessageStreamReader {
 }
 
 /**
- * Reads a whole message stream from `reader`: `{ kind: "message", flow, frame, charged }`, `{ kind:
- * "invalid", reason, charged }` for a protocol error, or `{ kind: "ignored", charged: 0 }` for a
- * stream of unknown type, one that ended before its flow ID, or one on flow 0. `budget` is the
- * call's remaining cumulative limit. See MessageStreamReader.readMessage() for the rest.
- */
-export async function readMessageStream(
-  reader,
-  maxFrameSize = DefaultMaxFrameSize,
-  budget = Infinity,
-) {
-  const stream = new MessageStreamReader(reader);
-  const header = await stream.readHeader();
-  if (header.kind !== "flow") {
-    return { kind: "ignored", charged: 0 };
-  }
-  const result = await stream.readMessage(maxFrameSize, budget);
-  return result.kind === "message" ? { ...result, flow: header.flow } : result;
-}
-
-/**
  * The bytes of a stream as the header reader and the frame reader take them in turn: the header
  * reader hands back what it did not use, and the stream's end is remembered. It also stamps each
  * read of the stream with the `performance.now()` time it returned, as `at`, which is also the

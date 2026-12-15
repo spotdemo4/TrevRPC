@@ -26,6 +26,22 @@ func queueStream(s *Session, id uint64, size int, urgency int8, incremental bool
 	return st
 }
 
+// contains reports whether st is queued.
+func (q *sendQueue) contains(st *Stream) bool { return q.count(st) > 0 }
+
+// count reports how many times st is queued.
+func (q *sendQueue) count(st *Stream) int {
+	n := 0
+	for i := range q.levels {
+		for _, queued := range slices.Concat(q.levels[i].sequential, q.levels[i].shared) {
+			if queued == st {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 // sendOrder builds records of limit bytes until nothing more is sent, and
 // returns the stream of each STREAM frame with its length, as "id:length".
 func sendOrder(t *testing.T, s *Session, limit int) []string {

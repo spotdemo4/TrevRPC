@@ -85,15 +85,9 @@ fallback_test_() ->
 %% Handlers report to the test that runs. The tests share a process, so
 %% what earlier ones left behind goes first.
 run(Test, Env) ->
-    flush(),
+    trevrpc_test_support:flush(),
     persistent_term:put(?MODULE, self()),
     Test(Env).
-
-flush() ->
-    receive
-        _ -> flush()
-    after 0 -> ok
-    end.
 
 setup() ->
     {ok, _} = application:ensure_all_started(trevrpc),
@@ -113,24 +107,19 @@ cleanup(#{server := Server}) ->
     persistent_term:erase(?MODULE),
     logger:set_primary_config(level, notice).
 
-start_server(#{cert := Cert, key := Key}, Opts) ->
-    {ok, Server} = trevrpc_server:start(
-        maps:merge(
-            #{
-                ip => {127, 0, 0, 1},
-                cert => Cert,
-                key => Key,
-                max_streams_per_connection => 2,
-                webtransport_admission => fun(_) -> true end,
-                routes => #{
-                    ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
-                },
-                http_fallback => fun fallback/1
+start_server(Credentials, Opts) ->
+    trevrpc_test_support:start_server(
+        Credentials,
+        #{
+            max_streams_per_connection => 2,
+            webtransport_admission => fun(_) -> true end,
+            routes => #{
+                ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
             },
-            Opts
-        )
-    ),
-    Server.
+            http_fallback => fun fallback/1
+        },
+        Opts
+    ).
 
 fallback(Req) ->
     Test = persistent_term:get(?MODULE),

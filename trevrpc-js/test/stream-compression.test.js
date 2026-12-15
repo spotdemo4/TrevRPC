@@ -19,7 +19,7 @@ import {
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
-import { Code, TrevRpcError } from "../src/status.js";
+import { Code } from "../src/status.js";
 import {
   CallStreams,
   DefaultStreamCompressionMemory,
@@ -31,29 +31,25 @@ import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
 import {
   ServerStreams,
+  compressible,
   deferred,
   fakeDatagrams,
   fakeTransport,
+  fromHex,
   hex,
   isPending,
+  isStatus,
   readGoldenVectors,
   turn,
 } from "./support.js";
 import { RpcAnswer, RpcPriority, RpcRequest, RpcStatus } from "./wire-server.js";
 
 const vectors = await readGoldenVectors("zstd-golden-vectors.txt");
-const fromHex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
 const withDictionary = await createCompression({
   dictionaries: [{ data: fromHex(vectors.get("dict.d1.dictionary")) }],
 });
 const dictionary = withDictionary.dictionary(1);
 const plain = await createCompression();
-
-const isStatus = (code) => (error) => error instanceof TrevRpcError && error.code === code;
-
-/** The i-th message of the interop `compressed-stream` scenario. */
-const compressible = (i) =>
-  `{"service":"search","region":"us-east-1","status":404,"latency_ms":${100 + i}}`;
 
 /** A client's response side that offered stream compression and accepts dict.d1. */
 function responseReceiver() {

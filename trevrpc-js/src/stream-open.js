@@ -9,7 +9,7 @@ import { TrevRpcError, statusFromTransportError } from "./status.js";
  * credit is used up, where the WebTransport spec has it wait for more. Credit comes back about two
  * round trips after a stream opens, so the call waits for it itself, doubling the delay from 1 ms.
  */
-export const StreamRefusalRetryMs = 2000;
+const StreamRefusalRetryMs = 2000;
 const StreamRefusalFirstDelayMs = 1;
 const StreamRefusalMaxDelayMs = 64;
 

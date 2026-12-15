@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::greeter;
 use crate::support::{self, Serving, TestResult};
-use trevrpc::client::{ChannelConfig, QmuxTransport, QuicTransport};
+use trevrpc::client::{ChannelConfig, QuicTransport};
 use trevrpc::server::{
     RateLimit, RateLimitOptions, RatePolicy, RequestContext, Server, ServerOptions,
 };
@@ -127,11 +127,7 @@ async fn a_client_over_qmux_reads_the_retry_delay() -> TestResult {
     let (server, handled) = spawn_server().await?;
     let transport = within!(
         TEST_TIMEOUT,
-        QmuxTransport::connect(
-            server.tcp,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        ),
+        support::connect_qmux(server.tcp, &server.cert)
     )??;
     let client = greeter::GreeterClient::new(transport.clone());
 

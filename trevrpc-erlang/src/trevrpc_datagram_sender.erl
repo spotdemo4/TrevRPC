@@ -56,7 +56,7 @@
 -module(trevrpc_datagram_sender).
 -moduledoc false.
 
--export([new/2, new/3, send/3, finish/2, sent/1]).
+-export([new/2, new/3, send/3, finish/2]).
 
 -export_type([sender/0]).
 
@@ -188,9 +188,7 @@ finish(Deadline, #sender{atomics = Atomics, pid = Pid} = Sender) ->
         Sent -> trevrpc_frame:encode_datagram_count(Sent)
     end.
 
--doc "How many datagrams the transport accepted so far.".
--spec sent(sender() | undefined) -> non_neg_integer().
-sent(undefined) -> 0;
+-spec sent(sender()) -> non_neg_integer().
 sent(#sender{atomics = Atomics}) -> atomics:get(Atomics, ?SENT).
 
 %%% The caller's side

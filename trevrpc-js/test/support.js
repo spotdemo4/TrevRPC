@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
+import { deferred } from "../src/async.js";
 import { encodeMessage, parseStreamChunk } from "../src/compression.js";
 import {
   FrameReader,
@@ -15,7 +16,8 @@ import {
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
-import { Code, invalidArgument } from "../src/status.js";
+import { MessageStreamReader } from "../src/message-stream.js";
+import { Code, TrevRpcError, invalidArgument } from "../src/status.js";
 import { readVarint, varintLength, writeVarint } from "../src/varint.js";
 import { StreamCompression } from "../src/wire.js";
 import {
@@ -204,15 +206,7 @@ export function fakeTransport(handler, { highWaterMark = 16 } = {}) {
   return transport;
 }
 
-export function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
+export { deferred };
 
 /** Resolves after the event loop turned a few times. */
 export function turn(count = 3) {
@@ -232,6 +226,18 @@ export async function isPending(promise) {
   await turn();
   return !settled;
 }
+
+/** A predicate for assert.rejects()/throws(): a TrevRpcError with `code`, and `message` if given. */
+export const isStatus = (code, message) => (error) =>
+  error instanceof TrevRpcError &&
+  error.code === code &&
+  (message === undefined || error.statusMessage === message);
+
+/** The i-th message of the interop `compressed-stream` scenario: JSON that compresses well. */
+export const compressible = (i) =>
+  `{"service":"search","region":"us-east-1","status":404,"latency_ms":${100 + i}}`;
+
+export const fromHex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
 
 export function hex(bytes) {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -264,6 +270,44 @@ export function chunked(bytes, size) {
     chunks.push(bytes.subarray(offset, offset + size));
   }
   return chunks;
+}
+
+/**
+ * Reads a whole message stream from `reader`: `{ kind: "message", flow, frame, charged }`, `{ kind:
+ * "invalid", reason, charged }` for a protocol error, or `{ kind: "ignored", charged: 0 }` for a
+ * stream of unknown type, one that ended before its flow ID, or one on flow 0. See
+ * MessageStreamReader.readMessage() for `maxFrameSize` and `budget`.
+ */
+export async function readMessageStream(reader, maxFrameSize, budget = Infinity) {
+  const stream = new MessageStreamReader(reader);
+  const header = await stream.readHeader();
+  if (header.kind !== "flow") {
+    return { kind: "ignored", charged: 0 };
+  }
+  const result = await stream.readMessage(maxFrameSize, budget);
+  return result.kind === "message" ? { ...result, flow: header.flow } : result;
+}
+
+/** Serves a call: reports its REQUEST, then runs `serve(stream, request)`. */
+export function serving(requests, serve) {
+  return async (stream) => {
+    const request = await stream.readRequest();
+    requests.push(request);
+    await serve?.(stream, request);
+  };
+}
+
+/** The frames of the request stream after REQUEST, as `[type, payload]`; a reset ends the list. */
+export async function readRequestFrames(stream) {
+  const frames = [];
+  try {
+    for (let frame; (frame = await stream.readFrame()) !== null;) {
+      frames.push([frame.type, frame.payload]);
+    }
+  } catch {
+    // The request stream was reset.
+  }
+  return frames;
 }
 
 /**

@@ -138,16 +138,9 @@ request_and_rest(Conn, MaxFrame) ->
 %% flow control).
 -spec conn() -> pid().
 conn() ->
-    flush_mailbox(),
+    trevrpc_test_support:flush(),
     Test = self(),
     spawn_link(fun() -> conn_loop(Test) end).
-
-%% Drops what an earlier test of the process left.
-flush_mailbox() ->
-    receive
-        _ -> flush_mailbox()
-    after 0 -> ok
-    end.
 
 conn_loop(Test) ->
     receive

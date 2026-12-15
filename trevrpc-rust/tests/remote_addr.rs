@@ -13,7 +13,7 @@ use quinn::rustls::pki_types::ServerName;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use trevrpc::Status;
-use trevrpc::client::{Channel, ChannelConfig, QmuxTransport};
+use trevrpc::client::{Channel, ChannelConfig};
 use trevrpc::server::{
     AddressValidation, AuthorizationRequest, Authorizer, HttpAdmission, HttpAdmissionRequest,
     RequestContext, Server, ServerOptions,
@@ -172,14 +172,7 @@ fn proxy_v2_header() -> Vec<u8> {
 
 /// Says hello over `QMux` over TLS to `addr` and returns the address the server reports.
 async fn qmux_remote_addr(server: &Serving, addr: SocketAddr) -> TestResult<String> {
-    let transport = within!(
-        TEST_TIMEOUT,
-        QmuxTransport::connect(
-            addr,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        ),
-    )??;
+    let transport = within!(TEST_TIMEOUT, support::connect_qmux(addr, &server.cert))??;
     let reply = greeter::GreeterClient::new(transport.clone())
         .say_hello(&greeter::HelloRequest::default())
         .await;

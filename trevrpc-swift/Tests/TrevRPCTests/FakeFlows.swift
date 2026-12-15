@@ -117,8 +117,6 @@ final class FakeFlows: FlowTransport {
         await wait { state in state.datagrams.count >= count ? state.datagrams : nil }
     }
 
-    var sentDatagrams: [[UInt8]] { state.withLock { $0.datagrams } }
-
     /// The client's next unidirectional stream.
     func acceptStream() async -> FakeStream {
         await wait { state -> FakeStream? in

@@ -71,29 +71,6 @@ func (q *sendQueue) remove(st *Stream) {
 	}
 }
 
-// contains reports whether st is queued; for tests.
-func (q *sendQueue) contains(st *Stream) bool {
-	return q.count(st) > 0
-}
-
-// count reports how many times st is queued; for tests.
-func (q *sendQueue) count(st *Stream) int {
-	n := 0
-	for i := range q.levels {
-		for _, queued := range q.levels[i].sequential {
-			if queued == st {
-				n++
-			}
-		}
-		for _, queued := range q.levels[i].shared {
-			if queued == st {
-				n++
-			}
-		}
-	}
-	return n
-}
-
 func compareOrder(a, b uint64) int {
 	switch {
 	case a < b:

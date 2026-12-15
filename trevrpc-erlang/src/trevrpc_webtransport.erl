@@ -74,7 +74,6 @@
     terminate/2
 ]).
 -export([
-    protocol/0,
     send/5,
     send_async/4,
     consume/3,
@@ -146,10 +145,6 @@
 -define(OVERFLOW, 4).
 
 %%% Writing to a session
-
--doc "The WebTransport protocol TrevRPC version 1 is negotiated as.".
--spec protocol() -> binary().
-protocol() -> ?PROTOCOL.
 
 -doc """
 Writes `Data` to stream `Id` of `Session`, finishing it with `Fin`,

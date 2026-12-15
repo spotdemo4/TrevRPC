@@ -70,10 +70,6 @@ def go_command(root: Path, module: str, pattern: str, count: int) -> list[str]:
     ]  # fmt: skip
 
 
-def benchstat_command(old: Path, new: Path) -> list[str]:
-    return ["benchstat", str(old), str(new)]
-
-
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="trevrpc-bench-micro",
@@ -126,7 +122,7 @@ def execute(args: argparse.Namespace) -> Path:
     if "rust" in runtimes:
         tee(RUST_COMMAND, out / "rust.txt", cwd=root / "trevrpc-rust")
     if baseline is not None:
-        tee(benchstat_command(baseline / "go.txt", out / "go.txt"), out / "benchstat.txt")
+        tee(["benchstat", str(baseline / "go.txt"), str(out / "go.txt")], out / "benchstat.txt")
     return out
 
 

@@ -155,15 +155,9 @@ func (*HelloReply) ProtoMessage() {}
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"io"
-	"math/big"
-	"net"
 	"testing"
 	"time"
 
@@ -240,35 +234,23 @@ func (service) BidiHello(_ context.Context, requests trevrpc.MessageStream[*Hell
 // returns a connected channel.
 func dialLoopback(t *testing.T, implementation GreeterServer) *trevrpc.Channel {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certificate, err := trevrpc.NewDevelopmentCertificate()
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		NotBefore:    time.Now().Add(-time.Minute),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf, err := x509.ParseCertificate(der)
+	certificatePEM, err := certificate.PEM()
 	if err != nil {
 		t.Fatal(err)
 	}
 	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
+	if !roots.AppendCertsFromPEM(certificatePEM) {
+		t.Fatal("PEM holds no certificates")
+	}
 
 	server := trevrpc.NewServer()
 	RegisterGreeterServer(server, implementation)
 	listener, err := trevrpc.Listen("127.0.0.1:0", server, trevrpc.ListenOptions{
-		TLSConfig: &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}},
+		TLSConfig: certificate.TLSConfig(),
 	})
 	if err != nil {
 		t.Fatal(err)

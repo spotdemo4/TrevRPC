@@ -9,8 +9,8 @@ import { Echo, EchoRequestSchema, EchoResponseSchema } from "../build/interop/ge
 import { createClient } from "../src/client.js";
 import { FrameType, unmarshalMessage } from "../src/framing.js";
 import { sendOrder } from "../src/priority.js";
-import { CancelledStreamErrorCode, Code, TrevRpcError } from "../src/status.js";
-import { deferred, fakeTransport, isPending } from "./support.js";
+import { CancelledStreamErrorCode, Code } from "../src/status.js";
+import { deferred, fakeTransport, isPending, isStatus } from "./support.js";
 import { RpcPriority } from "./wire-server.js";
 
 const Band = 2 ** 24;
@@ -65,7 +65,7 @@ function recording(seen) {
   };
 }
 
-const isInvalid = (error) => error instanceof TrevRpcError && error.code === Code.InvalidArgument;
+const isInvalid = isStatus(Code.InvalidArgument);
 
 test("a bidirectional call's priority changes go on its request stream in order with its requests", async () => {
   const seen = [];

@@ -424,10 +424,6 @@ class Operation(Protocol):
     async def close(self) -> None: ...
 
 
-class Lossy(Protocol):
-    def lost(self) -> int: ...
-
-
 class BenchError(Exception):
     pass
 

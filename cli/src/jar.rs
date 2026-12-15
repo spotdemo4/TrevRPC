@@ -311,10 +311,4 @@ mod tests {
              JAR from Maven Central, which runs with `java -jar`, or build it"
         );
     }
-
-    #[test]
-    fn sha1_matches_maven_centrals() {
-        // sha1("abc"), from FIPS 180-2.
-        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-    }
 }

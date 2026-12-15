@@ -37,12 +37,6 @@ arrived(Ref) ->
     after 0 -> false
     end.
 
-flush() ->
-    receive
-        _ -> flush()
-    after 0 -> ok
-    end.
-
 client_allocates_from_one_test() ->
     Flows0 = ?F:new(client, 0),
     {1, _, Flows1} = ?F:allocate(self(), make_ref(), true, Flows0),
@@ -66,7 +60,7 @@ held_until_registered_test() ->
     Flows = ?F:dispatch(datagram(7, [<<"early">>]), 0, ?F:new(server, 8)),
     {Ref, _Credit, _} = reg(7, Flows),
     ?assertEqual([[<<"early">>]], received(Ref)),
-    flush().
+    trevrpc_test_support:flush().
 
 held_datagrams_expire_test() ->
     Held = ?F:dispatch(datagram(7, [<<"early">>]), 0, ?F:new(server, 8)),
@@ -75,7 +69,7 @@ held_datagrams_expire_test() ->
     %% One that has not waited long enough stays.
     {Kept, _Credit2, _} = reg(7, ?F:expire(499, Held)),
     ?assertEqual([[<<"early">>]], received(Kept)),
-    flush().
+    trevrpc_test_support:flush().
 
 %% At most 64 datagrams are held; one past it is dropped, but counted on a
 %% datagram of its flow that is held.
@@ -92,7 +86,7 @@ hold_limit_test() ->
     ?assert(arrived(Ref1)),
     {Ref65, _, _} = reg(65, Await1),
     ?assertEqual([], received(Ref65)),
-    flush().
+    trevrpc_test_support:flush().
 
 hold_bytes_test() ->
     Big = binary:copy(<<"b">>, 40000),
@@ -103,7 +97,7 @@ hold_bytes_test() ->
     ?assertEqual([[Big]], received(Ref1)),
     {Ref2, _, _} = reg(2, Registered),
     ?assertEqual([], received(Ref2)),
-    flush().
+    trevrpc_test_support:flush().
 
 %% A server drops the late datagrams of a flow that ended, instead of
 %% holding them.
@@ -117,7 +111,7 @@ ended_flows_test() ->
     Evicted = ?F:release(4, ?F:release(3, Registered)),
     {Held, _, _} = reg(3, ?F:dispatch(datagram(3, [<<"held">>]), 0, Evicted)),
     ?assertEqual([[<<"held">>]], received(Held)),
-    flush().
+    trevrpc_test_support:flush().
 
 %% A malformed datagram delivers nothing, but counts.
 malformed_counts_test() ->
@@ -142,7 +136,7 @@ await_test() ->
     Gone = make_ref(),
     _ = ?F:await(9, self(), Gone, 1, Flows),
     ?assert(arrived(Gone)),
-    flush().
+    trevrpc_test_support:flush().
 
 %% The credit bounds what a reader that falls behind gets: 128 messages.
 credit_test() ->

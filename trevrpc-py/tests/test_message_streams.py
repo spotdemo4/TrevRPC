@@ -79,6 +79,21 @@ def stalled(connection: QuicTransport) -> Generator[None]:
     connection._transmit()
 
 
+@contextlib.contextmanager
+def entered(owner: type, name: str) -> Generator[asyncio.Event]:
+    """Sets the event once something calls the coroutine method `owner.name`, which still runs,
+    until the block ends: what the test waits on to know a call is waiting there."""
+    original = getattr(owner, name)
+    waiting = asyncio.Event()
+
+    async def spy(*args: object) -> None:
+        waiting.set()
+        await original(*args)
+
+    with mock.patch.object(owner, name, spy):
+        yield waiting
+
+
 def prefix(call: ServerCall, flow: int | None = None, stream_type: int = 0) -> bytes:
     """The start of a message stream of the call's flow: its type and flow ID."""
     return encode_varint(stream_type) + encode_varint(call.flow if flow is None else flow)
@@ -110,6 +125,13 @@ class MessageStreamTest(unittest.IsolatedAsyncioTestCase):
         connection = self.channel._connection
         assert isinstance(connection, QuicTransport)
         return connection
+
+    async def sink(self) -> trevrpc.ClientStreamingCall[StringValue, StringValue]:
+        """A client-streaming call to `SINK`, once its ANSWER and HEADERS came."""
+        call = self.channel.client_stream(SINK)
+        self.addAsyncCleanup(call.aclose)
+        await asyncio.wait_for(call.headers(), WAIT)
+        return call
 
     async def echo(
         self,
@@ -191,15 +213,8 @@ class ReceiveTest(MessageStreamTest):
                 call.message_stream(call.message(value))
 
         self.server.script = script
-        waiting = asyncio.Event()
-        await_streams = MessageStreamIntake.await_streams
-
-        async def spy(intake: MessageStreamIntake, count: int) -> None:
-            waiting.set()
-            await await_streams(intake, count)
-
         clock = stepped_clock(self)
-        with mock.patch.object(MessageStreamIntake, "await_streams", spy):
+        with entered(MessageStreamIntake, "await_streams") as waiting:
             async with self.channel.server_stream(SCRIPTED, StringValue(value="go")) as call:
                 collected = asyncio.create_task(self.collect(call))
                 # The client has the STATUS and waits: only the streams can end the responses.
@@ -227,15 +242,8 @@ class ReceiveTest(MessageStreamTest):
             call.send_status(stream_count=1)
 
         self.server.script = script
-        waiting = asyncio.Event()
-        await_streams = MessageStreamIntake.await_streams
-
-        async def spy(intake: MessageStreamIntake, count: int) -> None:
-            waiting.set()
-            await await_streams(intake, count)
-
         channel = self.new_channel()
-        with mock.patch.object(MessageStreamIntake, "await_streams", spy):
+        with entered(MessageStreamIntake, "await_streams") as waiting:
             call = channel.server_stream(SCRIPTED, StringValue(value="go"))
             collected = asyncio.create_task(self.collect(call))
             await asyncio.wait_for(waiting.wait(), WAIT)
@@ -262,14 +270,7 @@ class ReceiveTest(MessageStreamTest):
             call.open_stream(prefix(call) + frame + frame)
 
         self.server.script = script
-        waiting = asyncio.Event()
-        await_streams = MessageStreamIntake.await_streams
-
-        async def spy(intake: MessageStreamIntake, count: int) -> None:
-            waiting.set()
-            await await_streams(intake, count)
-
-        with mock.patch.object(MessageStreamIntake, "await_streams", spy):
+        with entered(MessageStreamIntake, "await_streams") as waiting:
             async with self.channel.server_stream(SCRIPTED, StringValue(value="go")) as call:
                 collected = asyncio.create_task(self.collect(call))
                 await asyncio.wait_for(waiting.wait(), WAIT)
@@ -511,17 +512,10 @@ class SendTest(MessageStreamTest):
         self.assertEqual(self.server.calls[0].client_stream_count, 0)
 
     async def test_the_sixteenth_stream_is_the_last_open_at_once(self) -> None:
-        waiting = asyncio.Event()
-        wait = MessageStreamSender.wait
-
-        async def spy(sender: MessageStreamSender) -> None:
-            waiting.set()
-            await wait(sender)
-
         total = MESSAGE_STREAM_LIMIT + 1
         async with self.channel.client_stream(SINK) as call:
             await asyncio.wait_for(call.headers(), WAIT)
-            with mock.patch.object(MessageStreamSender, "wait", spy):
+            with entered(MessageStreamSender, "wait") as waiting:
                 with stalled(self.connection()):
                     for i in range(MESSAGE_STREAM_LIMIT):
                         await call.send(StringValue(value=str(i)))
@@ -611,12 +605,6 @@ class SendTest(MessageStreamTest):
 class StoppedStreamTest(MessageStreamTest):
     """Request message streams that the server stops (STOP_SENDING) before their data went out."""
 
-    async def sink(self) -> trevrpc.ClientStreamingCall[StringValue, StringValue]:
-        call = self.channel.client_stream(SINK)
-        self.addAsyncCleanup(call.aclose)
-        await asyncio.wait_for(call.headers(), WAIT)
-        return call
-
     def count_stops(self, total: int) -> asyncio.Event:
         """An event set once the client has dealt with `total` stopped streams."""
         done = asyncio.Event()
@@ -669,13 +657,6 @@ class StoppedStreamTest(MessageStreamTest):
 
 
 class SupersedeTest(MessageStreamTest):
-    async def sink(self) -> trevrpc.ClientStreamingCall[StringValue, StringValue]:
-        call = self.channel.client_stream(SINK)
-        self.addAsyncCleanup(call.aclose)
-        # The ANSWER came before HEADERS.
-        await asyncio.wait_for(call.headers(), WAIT)
-        return call
-
     async def test_it_resets_the_streams_still_being_written_and_keeps_the_newest(self) -> None:
         call = await self.sink()
         with stalled(self.connection()):
@@ -714,16 +695,9 @@ class SupersedeTest(MessageStreamTest):
         call = channel.client_stream(SINK)
         self.addAsyncCleanup(call.aclose)
         await asyncio.wait_for(call.headers(), WAIT)
-        waiting = asyncio.Event()
-        wait = MessageStreamSender.wait
-
-        async def spy(sender: MessageStreamSender) -> None:
-            waiting.set()
-            await wait(sender)
-
         connection = channel._connection
         assert isinstance(connection, QuicTransport)
-        with mock.patch.object(MessageStreamSender, "wait", spy), stalled(connection):
+        with entered(MessageStreamSender, "wait") as waiting, stalled(connection):
             # The first message takes the server's only stream, which then cannot go out; the
             # second waits for credit.
             await call.send(StringValue(value="a"))
@@ -741,14 +715,7 @@ class SupersedeTest(MessageStreamTest):
 
     async def test_it_drops_a_message_that_waited_for_the_send_lock(self) -> None:
         call = await self.sink()
-        waiting = asyncio.Event()
-        wait = MessageStreamSender.wait
-
-        async def spy(sender: MessageStreamSender) -> None:
-            waiting.set()
-            await wait(sender)
-
-        with mock.patch.object(MessageStreamSender, "wait", spy), stalled(self.connection()):
+        with entered(MessageStreamSender, "wait") as waiting, stalled(self.connection()):
             for i in range(MESSAGE_STREAM_LIMIT):
                 await call.send(StringValue(value=str(i)))
             # The 17th holds the send lock, waiting for a stream, and the 18th queues behind it.

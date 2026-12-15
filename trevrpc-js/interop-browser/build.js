@@ -18,7 +18,7 @@ const optionsProtoDir = fileURLToPath(new URL("../../proto", import.meta.url));
 const outDir = fileURLToPath(new URL("../build/interop", import.meta.url));
 
 /** Generates build/interop/gen/, and bundles build/interop/page.js and build/interop/bench.js. */
-export async function buildInterop() {
+async function buildInterop() {
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
   await generateEs({

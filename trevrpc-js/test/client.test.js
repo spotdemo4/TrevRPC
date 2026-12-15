@@ -15,7 +15,7 @@ import {
 import { CancelledStreamErrorCode, Code, TrevRpcError } from "../src/status.js";
 import { RpcKind } from "../src/wire.js";
 import { echoHandler } from "./echo-server.js";
-import { concatBytes, deferred, fakeTransport, turn } from "./support.js";
+import { concatBytes, deferred, fakeTransport, isStatus, turn } from "./support.js";
 import { encodeAnswerFrame, encodeHeadersFrame, encodeStatusFrame } from "./wire-server.js";
 
 const text = new TextDecoder();
@@ -37,11 +37,6 @@ function captureResponse(seen) {
     },
   };
 }
-
-const isStatus = (code, message) => (error) =>
-  error instanceof TrevRpcError &&
-  error.code === code &&
-  (message === undefined || error.statusMessage === message);
 
 /** Answers a unary call: one response message and an OK status. */
 async function reply(stream, fields, trailers) {

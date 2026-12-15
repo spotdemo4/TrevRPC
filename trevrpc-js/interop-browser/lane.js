@@ -3,7 +3,7 @@
 import { connect } from "../src/index.js";
 
 /** The channel transports each lane allows. */
-export const LaneTransports = {
+const LaneTransports = {
   webtransport: ["webtransport"],
   websocket: ["websocket"],
   auto: ["webtransport", "websocket"],

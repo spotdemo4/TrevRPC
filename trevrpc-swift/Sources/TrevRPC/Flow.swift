@@ -326,7 +326,7 @@ final class Flow: Sendable {
             try? await Task.sleep(for: datagramCountWait)
             state.withLock { $0.countWaitOver = true }
         }
-        await state.wait { state in
+        _ = await state.wait { state in
             state.received >= count || state.closed || state.countWaitOver ? true : nil
         }
         timer.cancel()

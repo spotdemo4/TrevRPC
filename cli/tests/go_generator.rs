@@ -25,301 +25,235 @@ const GO: Generator = Generator {
 };
 
 const CASES: &[Case] = &[
-    Case {
-        name: "shapes",
-        dir: "shapes",
-        options: &[],
-        error: None,
-    },
-    Case {
-        name: "shapes-paths-import",
-        dir: "shapes",
-        options: &["paths=import"],
-        error: None,
-    },
-    Case {
-        name: "shapes-module",
-        dir: "shapes",
-        options: &["module=example.com/app"],
-        error: None,
-    },
-    Case {
-        name: "shapes-annotate-code",
-        dir: "shapes",
-        options: &["paths=source_relative,annotate_code"],
-        error: None,
-    },
-    Case {
-        name: "shapes-module-annotate-code",
-        dir: "shapes",
-        options: &["module=example.com/app,annotate_code=true"],
-        error: None,
-    },
-    Case {
-        name: "shapes-annotate-code-false",
-        dir: "shapes",
-        options: &["annotate_code=false"],
-        error: None,
-    },
-    Case {
-        name: "shapes-service-prefix",
-        dir: "shapes",
-        options: &["service_prefix=Api"],
-        error: None,
-    },
-    Case {
-        name: "shapes-service-prefix-underscore",
-        dir: "shapes",
-        options: &["service_prefix=_"],
-        error: None,
-    },
-    Case {
-        name: "shapes-runtime-import-own",
-        dir: "shapes",
-        options: &["runtime_import=example.com/app/gen/greeter/v1"],
-        error: None,
-    },
-    Case {
-        name: "shapes-runtime-import-universe",
-        dir: "shapes",
-        options: &["runtime_import=example.com/runtime/string"],
-        error: None,
-    },
-    Case {
-        name: "shapes-file-suffix",
-        dir: "shapes",
-        options: &["file_suffix=_rpc.go"],
-        error: None,
-    },
+    Case::ok("shapes", "shapes", &[]),
+    Case::ok("shapes-paths-import", "shapes", &["paths=import"]),
+    Case::ok("shapes-module", "shapes", &["module=example.com/app"]),
+    Case::ok(
+        "shapes-annotate-code",
+        "shapes",
+        &["paths=source_relative,annotate_code"],
+    ),
+    Case::ok(
+        "shapes-module-annotate-code",
+        "shapes",
+        &["module=example.com/app,annotate_code=true"],
+    ),
+    Case::ok(
+        "shapes-annotate-code-false",
+        "shapes",
+        &["annotate_code=false"],
+    ),
+    Case::ok("shapes-service-prefix", "shapes", &["service_prefix=Api"]),
+    Case::ok(
+        "shapes-service-prefix-underscore",
+        "shapes",
+        &["service_prefix=_"],
+    ),
+    Case::ok(
+        "shapes-runtime-import-own",
+        "shapes",
+        &["runtime_import=example.com/app/gen/greeter/v1"],
+    ),
+    Case::ok(
+        "shapes-runtime-import-universe",
+        "shapes",
+        &["runtime_import=example.com/runtime/string"],
+    ),
+    Case::ok("shapes-file-suffix", "shapes", &["file_suffix=_rpc.go"]),
     // Only .go files are formatted.
-    Case {
-        name: "shapes-file-suffix-txt",
-        dir: "shapes",
-        options: &["file_suffix=.trevrpc.txt"],
-        error: None,
-    },
-    Case {
-        name: "shapes-api-levels",
-        dir: "shapes",
-        options: &[
+    Case::ok(
+        "shapes-file-suffix-txt",
+        "shapes",
+        &["file_suffix=.trevrpc.txt"],
+    ),
+    Case::ok(
+        "shapes-api-levels",
+        "shapes",
+        &[
             "default_api_level=API_OPAQUE",
             "apilevelMgreeter/v1/types.proto=API_HYBRID",
         ],
-        error: None,
-    },
+    ),
     // M parameters take precedence over go_package; the package name still comes from go_package.
-    Case {
-        name: "shapes-m-import-path",
-        dir: "shapes",
-        options: &["Mother/other.proto=example.com/elsewhere/other2"],
-        error: None,
-    },
-    Case {
-        name: "shapes-m-package-name",
-        dir: "shapes",
-        options: &["Mother/other.proto=example.com/elsewhere;renamed"],
-        error: None,
-    },
-    Case {
-        name: "options",
-        dir: "options",
-        options: &[],
-        error: None,
-    },
+    Case::ok(
+        "shapes-m-import-path",
+        "shapes",
+        &["Mother/other.proto=example.com/elsewhere/other2"],
+    ),
+    Case::ok(
+        "shapes-m-package-name",
+        "shapes",
+        &["Mother/other.proto=example.com/elsewhere;renamed"],
+    ),
+    Case::ok("options", "options", &[]),
     // Editions 2023 and 2024: delimited fields, Go features, and option imports, whose files
     // protogen leaves out.
-    Case {
-        name: "editions",
-        dir: "editions",
-        options: &[],
-        error: None,
-    },
-    Case {
-        name: "editions-paths-import",
-        dir: "editions",
-        options: &["paths=import"],
-        error: None,
-    },
+    Case::ok("editions", "editions", &[]),
+    Case::ok("editions-paths-import", "editions", &["paths=import"]),
     // Non-ASCII file names and import paths, which take Go's Unicode classes and quoting.
-    Case {
-        name: "unicode",
-        dir: "unicode",
-        options: &[],
-        error: None,
-    },
-    Case {
-        name: "unicode-paths-import",
-        dir: "unicode",
-        options: &["paths=import"],
-        error: None,
-    },
-    Case {
-        name: "no-package-m",
-        dir: "no_package",
-        options: &[
+    Case::ok("unicode", "unicode", &[]),
+    Case::ok("unicode-paths-import", "unicode", &["paths=import"]),
+    Case::ok(
+        "no-package-m",
+        "no_package",
+        &[
             "Mbare.proto=example.com/bare;barepkg",
             "Mdep.proto=example.com/dep",
             "Mroot.proto=example.com/root",
         ],
-        error: None,
-    },
-    Case {
-        name: "no-package-m-paths-import",
-        dir: "no_package",
-        options: &[
+    ),
+    Case::ok(
+        "no-package-m-paths-import",
+        "no_package",
+        &[
             "Mbare.proto=example.com/bare",
             "Mdep.proto=example.com/dep",
             "Mroot.proto=example.com/x/root-pkg.v2",
             "paths=import",
         ],
-        error: None,
-    },
-    Case {
-        name: "error-no-import-path",
-        dir: "no_package",
-        options: &[],
-        error: Some("unable to determine Go import path for \"dep.proto\""),
-    },
-    Case {
-        name: "error-m-invalid-import-path",
-        dir: "no_package",
-        options: &[
+    ),
+    Case::fails(
+        "error-no-import-path",
+        "no_package",
+        &[],
+        "unable to determine Go import path for \"dep.proto\"",
+    ),
+    Case::fails(
+        "error-m-invalid-import-path",
+        "no_package",
+        &[
             "Mbare.proto=example.com/bare",
             "Mdep.proto=nodots",
             "Mroot.proto=example.com/root",
         ],
-        error: Some("invalid Go import path \"nodots\" for \"dep.proto\""),
-    },
-    Case {
-        name: "error-import-path-option",
-        dir: "shapes",
-        options: &["import_path=example.com/x"],
-        error: Some("unknown trevrpc-go option \"import_path\""),
-    },
-    Case {
-        name: "error-unknown-option",
-        dir: "shapes",
-        options: &["unknown"],
-        error: Some("unknown trevrpc-go option \"unknown\""),
-    },
-    Case {
-        name: "error-runtime-import",
-        dir: "shapes",
-        options: &["runtime_import=nodots"],
-        error: Some("invalid runtime_import"),
-    },
-    Case {
-        name: "error-file-suffix",
-        dir: "shapes",
-        options: &["file_suffix="],
-        error: Some("file_suffix must not be empty"),
-    },
-    Case {
-        name: "error-service-prefix",
-        dir: "shapes",
-        options: &["service_prefix=1x"],
-        error: Some("invalid service_prefix \"1x\""),
-    },
-    Case {
-        name: "error-paths",
-        dir: "shapes",
-        options: &["paths=bogus"],
-        error: Some("unknown path type \"bogus\""),
-    },
-    Case {
-        name: "error-paths-empty",
-        dir: "shapes",
-        options: &["paths"],
-        error: Some("unknown path type \"\""),
-    },
-    Case {
-        name: "error-annotate-code",
-        dir: "shapes",
-        options: &["annotate_code=maybe"],
-        error: Some("bad value for parameter \"annotate_code\""),
-    },
-    Case {
-        name: "error-default-api-level",
-        dir: "shapes",
-        options: &["default_api_level=API_NONE"],
-        error: Some("unknown API level \"API_NONE\" for parameter \"default_api_level\""),
-    },
-    Case {
-        name: "error-apilevel-m",
-        dir: "shapes",
-        options: &["apilevelMgreeter/v1/types.proto=API_NONE"],
-        error: Some(
-            "unknown API level \"API_NONE\" for parameter \"apilevelMgreeter/v1/types.proto\"",
-        ),
-    },
-    Case {
-        name: "error-module-source-relative",
-        dir: "shapes",
-        options: &["module=example.com/app,paths=source_relative"],
-        error: Some("cannot use module= with paths=source_relative"),
-    },
-    Case {
-        name: "error-module-prefix",
-        dir: "shapes",
-        options: &["module=wrong.example"],
-        error: Some(
-            "example.com/app/gen/greeter/v1/greeter.trevrpc.go: generated file does not match prefix \"wrong.example\"",
-        ),
-    },
-    Case {
-        name: "error-unicode-service-prefix",
-        dir: "unicode",
-        options: &["service_prefix=x²"],
-        error: Some("invalid service_prefix \"x²\""),
-    },
-    Case {
-        name: "error-unicode-runtime-import",
-        dir: "unicode",
-        options: &["runtime_import=a\u{ad}b"],
-        error: Some("invalid runtime_import"),
-    },
-    Case {
-        name: "error-compression",
-        dir: "errors/compression",
-        options: &[],
-        error: Some("COMPRESSION_STREAM requires a streaming method"),
-    },
-    Case {
-        name: "error-request-delivery",
-        dir: "errors/request_delivery",
-        options: &[],
-        error: Some("request_delivery requires a client-streaming"),
-    },
-    Case {
-        name: "error-response-delivery",
-        dir: "errors/response_delivery",
-        options: &[],
-        error: Some("response_delivery requires a server-streaming"),
-    },
-    Case {
-        name: "error-urgency",
-        dir: "errors/urgency",
-        options: &[],
-        error: Some("priority urgency 8 is above 7"),
-    },
-    Case {
-        name: "error-method-names",
-        dir: "errors/method_names",
-        options: &[],
-        error: Some("both require generated Go method GetThing"),
-    },
-    Case {
-        name: "error-declarations",
-        dir: "errors/declarations",
-        options: &[],
-        error: Some("both require generated declaration"),
-    },
-    Case {
-        name: "error-go-package-import-path",
-        dir: "errors/import_path",
-        options: &[],
-        error: Some("invalid Go import path \"nodots\" for \"a.proto\""),
-    },
+        "invalid Go import path \"nodots\" for \"dep.proto\"",
+    ),
+    Case::fails(
+        "error-import-path-option",
+        "shapes",
+        &["import_path=example.com/x"],
+        "unknown trevrpc-go option \"import_path\"",
+    ),
+    Case::fails(
+        "error-unknown-option",
+        "shapes",
+        &["unknown"],
+        "unknown trevrpc-go option \"unknown\"",
+    ),
+    Case::fails(
+        "error-runtime-import",
+        "shapes",
+        &["runtime_import=nodots"],
+        "invalid runtime_import",
+    ),
+    Case::fails(
+        "error-file-suffix",
+        "shapes",
+        &["file_suffix="],
+        "file_suffix must not be empty",
+    ),
+    Case::fails(
+        "error-service-prefix",
+        "shapes",
+        &["service_prefix=1x"],
+        "invalid service_prefix \"1x\"",
+    ),
+    Case::fails(
+        "error-paths",
+        "shapes",
+        &["paths=bogus"],
+        "unknown path type \"bogus\"",
+    ),
+    Case::fails(
+        "error-paths-empty",
+        "shapes",
+        &["paths"],
+        "unknown path type \"\"",
+    ),
+    Case::fails(
+        "error-annotate-code",
+        "shapes",
+        &["annotate_code=maybe"],
+        "bad value for parameter \"annotate_code\"",
+    ),
+    Case::fails(
+        "error-default-api-level",
+        "shapes",
+        &["default_api_level=API_NONE"],
+        "unknown API level \"API_NONE\" for parameter \"default_api_level\"",
+    ),
+    Case::fails(
+        "error-apilevel-m",
+        "shapes",
+        &["apilevelMgreeter/v1/types.proto=API_NONE"],
+        "unknown API level \"API_NONE\" for parameter \"apilevelMgreeter/v1/types.proto\"",
+    ),
+    Case::fails(
+        "error-module-source-relative",
+        "shapes",
+        &["module=example.com/app,paths=source_relative"],
+        "cannot use module= with paths=source_relative",
+    ),
+    Case::fails(
+        "error-module-prefix",
+        "shapes",
+        &["module=wrong.example"],
+        "example.com/app/gen/greeter/v1/greeter.trevrpc.go: generated file does not match prefix \"wrong.example\"",
+    ),
+    Case::fails(
+        "error-unicode-service-prefix",
+        "unicode",
+        &["service_prefix=x²"],
+        "invalid service_prefix \"x²\"",
+    ),
+    Case::fails(
+        "error-unicode-runtime-import",
+        "unicode",
+        &["runtime_import=a\u{ad}b"],
+        "invalid runtime_import",
+    ),
+    Case::fails(
+        "error-compression",
+        "errors/compression",
+        &[],
+        "COMPRESSION_STREAM requires a streaming method",
+    ),
+    Case::fails(
+        "error-request-delivery",
+        "errors/request_delivery",
+        &[],
+        "request_delivery requires a client-streaming",
+    ),
+    Case::fails(
+        "error-response-delivery",
+        "errors/response_delivery",
+        &[],
+        "response_delivery requires a server-streaming",
+    ),
+    Case::fails(
+        "error-urgency",
+        "errors/urgency",
+        &[],
+        "priority urgency 8 is above 7",
+    ),
+    Case::fails(
+        "error-method-names",
+        "errors/method_names",
+        &[],
+        "both require generated Go method GetThing",
+    ),
+    Case::fails(
+        "error-declarations",
+        "errors/declarations",
+        &[],
+        "both require generated declaration",
+    ),
+    Case::fails(
+        "error-go-package-import-path",
+        "errors/import_path",
+        &[],
+        "invalid Go import path \"nodots\" for \"a.proto\"",
+    ),
 ];
 
 #[test]

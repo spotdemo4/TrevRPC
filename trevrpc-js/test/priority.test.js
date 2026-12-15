@@ -8,15 +8,12 @@ import { Prioritized, UrgencyAboveSeven } from "../build/test/gen/methods_pb.js"
 import { createClient } from "../src/client.js";
 import { methodSettings } from "../src/method-options.js";
 import { checkPriority, sendOrder } from "../src/priority.js";
-import { Code, TrevRpcError } from "../src/status.js";
-import { fakeTransport } from "./support.js";
+import { Code } from "../src/status.js";
+import { fakeTransport, isStatus } from "./support.js";
 
 const Band = 2 ** 24;
 
-const isInvalid = (message) => (error) =>
-  error instanceof TrevRpcError &&
-  error.code === Code.InvalidArgument &&
-  (message === undefined || error.statusMessage === message);
+const isInvalid = (message) => isStatus(Code.InvalidArgument, message);
 
 /** Answers each call with its request's message, and records each REQUEST in `requests`. */
 function echoing(requests) {

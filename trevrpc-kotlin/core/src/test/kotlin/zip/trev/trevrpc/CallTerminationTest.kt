@@ -31,7 +31,6 @@ import kotlin.time.Duration.Companion.seconds
  * response side is controlled by the test.
  */
 class CallTerminationTest {
-    private val strings = MessageCodec<String>(String::encodeToByteArray, ByteArray::decodeToString)
     private val patience = 5.seconds
 
     private fun <T> bounded(block: suspend kotlinx.coroutines.CoroutineScope.() -> T): T = runBlocking { withTimeout(patience) { block() } }

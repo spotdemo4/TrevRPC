@@ -14,9 +14,7 @@ use futures_util::StreamExt;
 use quinn::rustls::pki_types::CertificateDer;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
-use trevrpc::client::{
-    CallOptions, ChannelConfig, QmuxTransport, QuicTransport, StreamingRpcTransport,
-};
+use trevrpc::client::{CallOptions, QuicTransport, StreamingRpcTransport};
 use trevrpc::server::{Finish, Interceptor, RequestContext, Server, ServerOptions};
 use trevrpc::{Code, RpcKind, Status};
 
@@ -160,20 +158,8 @@ async fn connect_quic_to(
     addr: SocketAddr,
     cert: &CertificateDer<'static>,
 ) -> TestResult<(quinn::Endpoint, QuicTransport)> {
-    let config = ChannelConfig::new().quic_config(support::client_tls(cert, &[trevrpc::ALPN])?)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    endpoint.set_default_client_config(config);
-    let connection = endpoint.connect(addr, "localhost")?.await?;
+    let (endpoint, connection) = support::connect_quic(addr, cert, &[trevrpc::ALPN]).await?;
     Ok((endpoint, QuicTransport::new(connection)))
-}
-
-async fn connect_qmux(server: &Serving) -> TestResult<QmuxTransport> {
-    Ok(QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-    )
-    .await?)
 }
 
 /// Runs `scenario` against a fresh server over `wire`.
@@ -193,7 +179,7 @@ where
             endpoint.wait_idle().await;
         }
         Wire::Qmux => {
-            let qmux = connect_qmux(&server).await?;
+            let qmux = support::connect_qmux(server.tcp, &server.cert).await?;
             tokio::time::timeout(TEST_TIMEOUT, scenario(Arc::new(qmux.clone())))
                 .await
                 .map_err(|_| "scenario timed out")??;
@@ -878,7 +864,7 @@ async fn connect(wire: Wire, server: &Serving) -> TestResult<Connected> {
             (Some(endpoint), Arc::new(quic), close)
         }
         Wire::Qmux => {
-            let qmux = connect_qmux(server).await?;
+            let qmux = support::connect_qmux(server.tcp, &server.cert).await?;
             let closing = qmux.clone();
             (None, Arc::new(qmux), Box::new(move || closing.close()))
         }

@@ -159,7 +159,7 @@ class WireCodecTest {
             val messages = raw.getValue("$name.messages").let { if (it.isEmpty()) emptyList() else it.split(',') }
             val expected =
                 messages.fold(QuicVarint.encode(flow)) { bytes, message ->
-                    bytes + encodeFrame(0, message.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+                    bytes + encodeFrame(0, hexBytes(message))
                 }
             assertArrayEquals(expected, vectors.getValue("$name.datagram"), "$name datagram")
             // The Cronet client never opens a flow, but a request carrying one still round-trips.
@@ -356,7 +356,7 @@ class WireCodecTest {
             1_073_741_824L to "c000000040000000",
             QuicVarint.MAX_VALUE to "ffffffffffffffff",
         ).forEach { (value, hex) ->
-            val encoded = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            val encoded = hexBytes(hex)
             assertArrayEquals(encoded, QuicVarint.encode(value), "encode $value")
             assertEquals(encoded.size, QuicVarint.size(value))
             assertEquals(value, QuicVarint.decode(encoded))
@@ -413,5 +413,5 @@ class WireCodecTest {
     private fun goldenVectors(): Map<String, ByteArray> =
         rawVectors()
             .filterKeys { !it.endsWith(".frames") && !it.endsWith(".messages") }
-            .mapValues { (_, value) -> value.chunked(2).map { it.toInt(16).toByte() }.toByteArray() }
+            .mapValues { (_, value) -> hexBytes(value) }
 }

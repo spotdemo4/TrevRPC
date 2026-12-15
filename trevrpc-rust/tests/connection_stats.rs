@@ -12,7 +12,7 @@ use crate::tcp_integration::{
     websocket_session,
 };
 use bytes::Bytes;
-use trevrpc::client::{ChannelConfig, QmuxTransport, StreamingRpcTransport, TransportPolicy};
+use trevrpc::client::{ChannelConfig, StreamingRpcTransport, TransportPolicy};
 use trevrpc::server::{
     ConnectionStats, RequestContext, Server, ServerOptions, WebTransportAdmission,
 };
@@ -195,11 +195,7 @@ async fn qmux_over_tls_calls_read_the_stats_of_their_connection() -> TestResult 
     let (server, recorder) = spawn_server().await?;
     let transport = within!(
         TEST_TIMEOUT,
-        QmuxTransport::connect(
-            server.tcp,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        ),
+        support::connect_qmux(server.tcp, &server.cert)
     )??;
     call_twice(transport.clone()).await?;
     ensure_stats(&recorder.take(), TransportKind::Qmux)?;
@@ -303,11 +299,7 @@ async fn qmux_transports_read_the_stats_of_their_connection() -> TestResult {
     let (server, _recorder) = spawn_server().await?;
     let transport = within!(
         TEST_TIMEOUT,
-        QmuxTransport::connect(
-            server.tcp,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        ),
+        support::connect_qmux(server.tcp, &server.cert)
     )??;
     ensure_fields(&transport.connection_stats(), TransportKind::Qmux)?;
     transport.close();

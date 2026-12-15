@@ -1,5 +1,6 @@
 """Unit tests for the records payload. Run with `python3 -I -m unittest discover -s bench`."""
 
+import hashlib
 import json
 import unittest
 
@@ -8,7 +9,12 @@ import payload
 
 class RecordsTest(unittest.TestCase):
     def test_matches_the_golden_digest(self) -> None:
-        self.assertEqual(payload.GOLDEN_SHA256, payload.golden_digest())
+        generator = payload.Records(payload.WORKER_SEED)
+        digest = hashlib.sha256()
+        for size in payload.TRAINING_SIZES:
+            digest.update(generator.message(size))
+
+        self.assertEqual(payload.GOLDEN_SHA256, digest.hexdigest())
 
     def test_messages_are_records_cut_to_size(self) -> None:
         generator = payload.Records(payload.WORKER_SEED)

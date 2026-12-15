@@ -87,6 +87,38 @@ fn interop_proto_names() -> Vec<std::ffi::OsString> {
     names
 }
 
+/// Writes the shell script `script` to `path`, executable.
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The executable `tool` in the test's own `PATH`.
+#[cfg(unix)]
+fn which(tool: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(tool))
+        .find(|path| path.is_file())
+        .unwrap()
+}
+
+/// Creates `bin`, a `PATH` of its own, with links to `tools` of the test's `PATH`.
+#[cfg(unix)]
+fn link_tools(bin: &Path, tools: &[&str]) {
+    fs::create_dir_all(bin).unwrap();
+    for tool in tools {
+        std::os::unix::fs::symlink(which(tool), bin.join(tool)).unwrap();
+    }
+}
+
+/// A generator that answers with nothing but its support for proto3 optional fields, which
+/// `trevrpc/options.proto` has: `supported_features` (2) = 1.
+#[cfg(unix)]
+const NOTHING_GENERATOR: &str = "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n";
+
 /// The binary under the name of a protoc plugin, which makes it that built-in plugin.
 fn as_plugin(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(format!("protoc-gen-{name}"));
@@ -208,19 +240,15 @@ fn descriptors_match_protoc() {
 /// and responds with `response`, given as `printf` escapes.
 #[cfg(unix)]
 fn stub_plugin(dir: &Path, requests: &Path, response: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     fs::create_dir_all(dir).unwrap();
     let path = dir.join("protoc-gen-stub");
-    fs::write(
+    write_executable(
         &path,
-        format!(
+        &format!(
             "#!/bin/sh\ncat > \"{}\"\nprintf '{response}'\n",
             requests.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
@@ -608,8 +636,6 @@ struct Installs {
 #[cfg(unix)]
 impl Installs {
     fn new() -> Self {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -625,23 +651,10 @@ impl Installs {
         fs::write(repo.join("pyproject.toml"), "").unwrap();
         fs::write(repo.join("uv.lock"), "").unwrap();
         let bin = temp.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        for tool in ["cat", "mkdir", "chmod"] {
-            let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|dir| dir.join(tool))
-                .find(|path| path.is_file())
-                .unwrap();
-            symlink(found, bin.join(tool)).unwrap();
-        }
-        // A generator that answers with nothing but its support for proto3 optional fields,
-        // which the package managers install copies of.
+        link_tools(&bin, &["cat", "mkdir", "chmod"]);
+        // The generator that the package managers install copies of.
         let generator = temp.path().join("generator");
-        fs::write(
-            &generator,
-            "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&generator, NOTHING_GENERATOR);
         let log = temp.path().join("installs");
         let (generator, log) = (generator.display(), log.display());
         // Each records how it was run, then installs: `go get -tool PACKAGE@VERSION` pins it, and
@@ -672,9 +685,7 @@ impl Installs {
             ),
         ];
         for (name, script) in tools {
-            let path = bin.join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&bin.join(name), &script);
         }
         let log = temp.path().join("installs");
         Self {
@@ -834,12 +845,11 @@ fn without_install_or_a_terminal_nothing_is_installed() {
 #[cfg(unix)]
 #[test]
 fn a_failed_install_stops_the_run() {
-    use std::os::unix::fs::PermissionsExt;
-
     let installs = Installs::new();
-    let npm = installs.bin.join("npm");
-    fs::write(&npm, "#!/bin/sh\necho npm is broken >&2\nexit 3\n").unwrap();
-    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &installs.bin.join("npm"),
+        "#!/bin/sh\necho npm is broken >&2\nexit 3\n",
+    );
     let output = installs.generate(&["--install"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -859,12 +869,11 @@ fn a_failed_install_stops_the_run() {
 #[cfg(unix)]
 #[test]
 fn a_failed_install_at_the_required_version_names_it() {
-    use std::os::unix::fs::PermissionsExt;
-
     let installs = Installs::new();
-    let go = installs.bin.join("go");
-    fs::write(&go, "#!/bin/sh\ncase $3 in\n*@latest) ;;\n*) exit 1 ;;\nesac\necho \"tool ${3%@*}\" >> go.mod\n").unwrap();
-    fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &installs.bin.join("go"),
+        "#!/bin/sh\ncase $3 in\n*@latest) ;;\n*) exit 1 ;;\nesac\necho \"tool ${3%@*}\" >> go.mod\n",
+    );
     let output = installs.generate(&["--install"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -896,8 +905,6 @@ struct Beam {
 #[cfg(unix)]
 impl Beam {
     fn new() -> Self {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -908,21 +915,10 @@ impl Beam {
         )
         .unwrap();
         let bin = temp.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        for tool in ["cat", "mkdir", "chmod"] {
-            let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|dir| dir.join(tool))
-                .find(|path| path.is_file())
-                .unwrap();
-            symlink(found, bin.join(tool)).unwrap();
-        }
+        // tr, which the mix below runs, besides cat, mkdir and chmod.
+        link_tools(&bin, &["cat", "mkdir", "chmod", "tr"]);
         let generator = temp.path().join("generator");
-        fs::write(
-            &generator,
-            "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&generator, NOTHING_GENERATOR);
         let runs = temp.path().join("runs");
         let (generator_path, log) = (generator.display(), runs.display());
         let tools = [
@@ -944,16 +940,8 @@ impl Beam {
             ),
         ];
         for (name, script) in tools {
-            let path = bin.join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&bin.join(name), &script);
         }
-        // tr, which the mix above runs.
-        let tr = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|dir| dir.join("tr"))
-            .find(|path| path.is_file())
-            .unwrap();
-        symlink(tr, bin.join("tr")).unwrap();
         Self { temp, bin, runs }
     }
 
@@ -1170,37 +1158,21 @@ impl Swift {
     const REPOSITORY: &str = "https://example.com/trevrpc-swift.git";
 
     fn new(tools: bool) -> Self {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join("repo/.git")).unwrap();
         copy_interop_protos(&temp.path().join("repo/proto"));
         let bin = temp.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        let which = |tool: &str| {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|dir| dir.join(tool))
-                .find(|path| path.is_file())
-                .unwrap()
-        };
-        for tool in ["cat", "cp", "mkdir"] {
-            symlink(which(tool), bin.join(tool)).unwrap();
-        }
+        link_tools(&bin, &["cat", "cp", "mkdir"]);
         let runs = temp.path().join("runs");
         // The generator that the fake swift builds: it answers with `swift.txt` and its support for
         // proto3 optional fields.
         let generator = temp.path().join("generator");
-        fs::write(
+        write_executable(
             &generator,
             "#!/bin/sh\ncat > /dev/null\n\
              printf '\\020\\001\\172\\030\\012\\011swift.txt\\172\\013from source'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut scripts = vec![(
-            "protoc-gen-swift",
-            "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n".to_owned(),
-        )];
+        );
+        let mut scripts = vec![("protoc-gen-swift", NOTHING_GENERATOR.to_owned())];
         if tools {
             let runs = runs.display();
             scripts.push((
@@ -1234,9 +1206,7 @@ impl Swift {
             ));
         }
         for (name, script) in scripts {
-            let path = bin.join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&bin.join(name), &script);
         }
         let cache = temp.path().join("cache");
         Self {
@@ -1370,20 +1340,11 @@ struct Kotlin {
 #[cfg(unix)]
 impl Kotlin {
     fn new(java: bool) -> Self {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join("repo/.git")).unwrap();
         copy_interop_protos(&temp.path().join("repo/proto"));
         let bin = temp.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        let which = |tool: &str| {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|dir| dir.join(tool))
-                .find(|path| path.is_file())
-                .unwrap()
-        };
-        symlink(which("cat"), bin.join("cat")).unwrap();
+        link_tools(&bin, &["cat"]);
         let runs = temp.path().join("runs");
         let mut scripts = vec![("protoc", "#!/bin/sh\nexit 0\n".to_owned())];
         if java {
@@ -1397,9 +1358,7 @@ impl Kotlin {
             ));
         }
         for (name, script) in scripts {
-            let path = bin.join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&bin.join(name), &script);
         }
         let cache = temp.path().join("cache");
         Self {
@@ -1548,13 +1507,9 @@ fn the_kotlin_generator_is_not_downloaded_without_java() {
 #[cfg(unix)]
 #[test]
 fn an_install_that_trevrpc_cant_find_afterwards_is_an_error() {
-    use std::os::unix::fs::PermissionsExt;
-
     let installs = Installs::new();
     // An npm that installs somewhere neither the project nor PATH has.
-    let npm = installs.bin.join("npm");
-    fs::write(&npm, "#!/bin/sh\n").unwrap();
-    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&installs.bin.join("npm"), "#!/bin/sh\n");
     let output = installs.generate(&["--install"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1812,21 +1767,16 @@ fn extern_path_goes_to_both_rust_generators() {
 /// them first.
 #[cfg(unix)]
 fn stub_plugins(dir: &Path, requests: &Path, plugins: &[&str]) -> std::ffi::OsString {
-    use std::os::unix::fs::PermissionsExt;
-
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(requests).unwrap();
     for plugin in plugins {
-        let path = bin.join(format!("protoc-gen-{plugin}"));
         // A response that generates nothing and supports proto3 optional fields, which
         // trevrpc/options.proto has: supported_features (2) = 1.
-        fs::write(
-            &path,
+        write_executable(
+            &bin.join(format!("protoc-gen-{plugin}")),
             "#!/bin/sh\ncat > \"$TREVRPC_TEST_REQUESTS/${0##*/}\"\nprintf '\\020\\001'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
     std::env::join_paths(
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -2050,15 +2000,10 @@ fn a_mistake_in_trevrpc_toml_names_the_file_and_the_key() {
 /// answers as a generator.
 #[cfg(unix)]
 fn fake_go(bin: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let go = bin.join("go");
-    fs::write(
-        &go,
+    write_executable(
+        &bin.join("go"),
         "#!/bin/sh\necho \"$PWD $*\" > \"$TREVRPC_TEST_REQUESTS/go\"\ncat > /dev/null\nprintf '\\020\\001'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 /// A generator that the `go.mod` of the output's module pins as a tool runs with `go tool` in
@@ -2572,8 +2517,6 @@ fn go_tool_ignores_a_plugin_path_for_the_go_generator() {
 #[cfg(unix)]
 #[test]
 fn generators_insert_at_the_insertion_points_of_those_before_them() {
-    use std::os::unix::fs::PermissionsExt;
-
     use prost_types::compiler::{CodeGeneratorResponse, code_generator_response::File};
 
     let temp = tempfile::tempdir().unwrap();
@@ -2615,13 +2558,10 @@ fn generators_insert_at_the_insertion_points_of_those_before_them() {
             .encode_to_vec(),
         )
         .unwrap();
-        let stub = bin.join(format!("protoc-gen-{plugin}"));
-        fs::write(
-            &stub,
-            format!("#!/bin/sh\ncat > /dev/null\ncat '{}'\n", response.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(
+            &bin.join(format!("protoc-gen-{plugin}")),
+            &format!("#!/bin/sh\ncat > /dev/null\ncat '{}'\n", response.display()),
+        );
     }
     let out = temp.path().join("gen");
     let plugin_path = |plugin: &str| {

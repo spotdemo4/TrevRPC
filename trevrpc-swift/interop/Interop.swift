@@ -12,6 +12,7 @@
 import Foundation
 import Logging
 import SwiftProtobuf
+import Synchronization
 import TrevRPC
 import TrevRPCNIOQUIC
 import TrevRPCProtoValidate
@@ -36,29 +37,12 @@ struct Clients: Sendable {
 
 /// A thread-safe box for what a call's callbacks report.
 final class Recorded<Value: Sendable>: Sendable {
-    private let values = MutexBox<[Value]>([])
+    private let values = Mutex<[Value]>([])
 
-    var all: [Value] { values.get() }
+    var all: [Value] { values.withLock { $0 } }
 
     func append(_ value: Value) {
-        values.update { $0.append(value) }
-    }
-}
-
-final class MutexBox<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Value
-
-    init(_ value: Value) {
-        self.value = value
-    }
-
-    func get() -> Value {
-        lock.withLock { value }
-    }
-
-    func update(_ body: (inout Value) -> Void) {
-        lock.withLock { body(&value) }
+        values.withLock { $0.append(value) }
     }
 }
 
@@ -279,21 +263,21 @@ func validationCalls(_ client: Trevrpc_Interop_V1_ValidatedEchoClient, checked: 
 /// `validator`, counting the requests it rejects in `rejected`.
 final class RejectionCounter: RequestValidator {
     private let validator: any RequestValidator
-    private let count = MutexBox(0)
+    private let count = Mutex(0)
 
     init(_ validator: any RequestValidator) {
         self.validator = validator
     }
 
-    var rejected: Int { count.get() }
+    var rejected: Int { count.withLock { $0 } }
 
     func validateFunc(for request: RequestType) throws(RPCError) -> ValidateFunc? {
         guard let validate = try validator.validateFunc(for: request) else { return nil }
-        return { [count] message, encoded throws(RPCError) in
+        return { [self] message, encoded throws(RPCError) in
             do throws(RPCError) {
                 try validate(message, encoded)
             } catch {
-                count.update { $0 += 1 }
+                count.withLock { $0 += 1 }
                 throw error
             }
         }

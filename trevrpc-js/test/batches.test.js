@@ -16,13 +16,19 @@ import {
   encodePriorityUpdateFrame,
   marshalMessage,
 } from "../src/framing.js";
-import { Code, TrevRpcError } from "../src/status.js";
+import { Code } from "../src/status.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
-import { concatBytes, deferred, fakeDatagrams, fakeTransport, isPending, turn } from "./support.js";
+import {
+  concatBytes,
+  deferred,
+  fakeDatagrams,
+  fakeTransport,
+  isPending,
+  isStatus,
+  turn,
+} from "./support.js";
 import { encodeStatusFrame } from "./wire-server.js";
-
-const isStatus = (code) => (error) => error instanceof TrevRpcError && error.code === code;
 
 /** The MESSAGE frame of a response whose message is `message`. */
 const messageFrame = (message, index = 0) =>

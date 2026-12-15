@@ -18,7 +18,7 @@ use prost::Message;
 use quinn::rustls::pki_types::CertificateDer;
 use tokio::task::JoinHandle;
 use trevrpc::MessageTiming;
-use trevrpc::client::{CallOptions, ChannelConfig, QmuxTransport, QuicTransport};
+use trevrpc::client::{CallOptions, QuicTransport};
 use trevrpc::codec::Prost;
 use trevrpc::framing::{self, DEFAULT_MAX_FRAME_SIZE, frame_type};
 use trevrpc::server::Server;
@@ -81,10 +81,7 @@ async fn connect_quic(
     addr: SocketAddr,
     cert: &CertificateDer<'static>,
 ) -> TestResult<(quinn::Endpoint, QuicTransport)> {
-    let config = ChannelConfig::new().quic_config(support::client_tls(cert, &[trevrpc::ALPN])?)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    endpoint.set_default_client_config(config);
-    let connection = endpoint.connect(addr, "localhost")?.await?;
+    let (endpoint, connection) = support::connect_quic(addr, cert, &[trevrpc::ALPN]).await?;
     Ok((endpoint, QuicTransport::new(connection)))
 }
 
@@ -335,12 +332,7 @@ async fn timed_calls_work_over_quic_and_qmux() -> TestResult {
     let frame_len = message_frame(&reply(100))?.len();
 
     let (_endpoint, quic) = connect_quic(server.udp, &server.cert).await?;
-    let qmux = QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-    )
-    .await?;
+    let qmux = support::connect_qmux(server.tcp, &server.cert).await?;
 
     for timed_call in [true, false] {
         let options = if timed_call {

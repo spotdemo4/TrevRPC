@@ -7,10 +7,9 @@ import {
   MessageStreamReader,
   MessageStreamStopCode,
   encodeMessageStream,
-  readMessageStream,
 } from "../src/message-stream.js";
 import { Code, TrevRpcError } from "../src/status.js";
-import { concatBytes, hex, readerOf } from "./support.js";
+import { chunked, concatBytes, hex, readMessageStream, readerOf } from "./support.js";
 
 const bytes = (...values) => Uint8Array.from(values);
 const text = (value) => new TextEncoder().encode(value);
@@ -22,11 +21,7 @@ async function readAll(parts, maxFrameSize, budget) {
   const wire = concatBytes(parts);
   const results = [];
   for (const size of [1, 2, 3, wire.byteLength || 1]) {
-    const chunks = [];
-    for (let offset = 0; offset < wire.byteLength; offset += size) {
-      chunks.push(wire.slice(offset, offset + size));
-    }
-    results.push(await readMessageStream(readerOf(chunks), maxFrameSize, budget));
+    results.push(await readMessageStream(readerOf(chunked(wire, size)), maxFrameSize, budget));
   }
   for (const result of results) {
     assert.deepEqual(result, results[0]);

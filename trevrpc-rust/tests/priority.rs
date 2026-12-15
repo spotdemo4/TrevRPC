@@ -3,14 +3,13 @@
 //! client changes the priority of a running streaming call with `set_priority`, which reaches the
 //! handler too (for a server-streaming call, one made with priority updates).
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 
 use crate::greeter;
 use crate::support::{self, TestResult};
-use trevrpc::client::{Channel, ChannelConfig, QmuxTransport, StreamingRpcTransport};
+use trevrpc::client::StreamingRpcTransport;
 use trevrpc::server::{RequestContext, Server};
 use trevrpc::{Priority, Status};
 
@@ -135,15 +134,7 @@ async fn the_call_priority_reaches_the_handler_over_quic_and_qmux() -> TestResul
     let priority = Priority::new(6, true);
     let expected = format!("{:?}", Some(priority));
 
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    let config = ChannelConfig::new();
-    endpoint.set_default_client_config(
-        config.quic_config(support::client_tls(&server.cert, &[trevrpc::ALPN])?)?,
-    );
-    let channel = within!(
-        TEST_TIMEOUT,
-        Channel::connect_with_config(endpoint, server.udp, "localhost", config),
-    )??;
+    let channel = within!(TEST_TIMEOUT, support::connect_channel(&server))??;
     let quic = greeter::GreeterClient::new(channel.clone());
     ensure_eq!(reported(&quic, Some(priority)).await?, expected);
     ensure_eq!(reported(&quic, None).await?, "None");
@@ -151,11 +142,7 @@ async fn the_call_priority_reaches_the_handler_over_quic_and_qmux() -> TestResul
 
     let transport = within!(
         TEST_TIMEOUT,
-        QmuxTransport::connect(
-            server.tcp,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        ),
+        support::connect_qmux(server.tcp, &server.cert)
     )??;
     let qmux = greeter::GreeterClient::new(transport.clone());
     ensure_eq!(reported(&qmux, Some(priority)).await?, expected);
@@ -248,25 +235,13 @@ async fn priority_changes_reach_the_handler_over_quic_and_qmux() -> TestResult {
     greeter::register_greeter(&mut server, Greeter);
     let server = support::serve(server, support::self_signed()?).await?;
 
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    let config = ChannelConfig::new();
-    endpoint.set_default_client_config(
-        config.quic_config(support::client_tls(&server.cert, &[trevrpc::ALPN])?)?,
-    );
-    let channel = within!(
-        TEST_TIMEOUT,
-        Channel::connect_with_config(endpoint, server.udp, "localhost", config),
-    )??;
+    let channel = within!(TEST_TIMEOUT, support::connect_channel(&server))??;
     priority_changes_reach_the_handler(&greeter::GreeterClient::new(channel.clone())).await?;
     channel.close();
 
     let transport = within!(
         TEST_TIMEOUT,
-        QmuxTransport::connect(
-            server.tcp,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        ),
+        support::connect_qmux(server.tcp, &server.cert)
     )??;
     priority_changes_reach_the_handler(&greeter::GreeterClient::new(transport.clone())).await?;
     transport.close();

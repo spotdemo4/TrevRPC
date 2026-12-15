@@ -26,9 +26,7 @@ class StatusTest {
         assertEquals(status, WireCodec.decodeStatus(WireCodec.encode(RpcStatus.fromStatus(status))).status)
     }
 
-    private fun hex(text: String): ByteArray = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-
-    private fun retryInfo(text: String) = StatusDetail("google.rpc.RetryInfo", hex(text))
+    private fun retryInfo(text: String) = StatusDetail("google.rpc.RetryInfo", hexBytes(text))
 
     private fun retryDelay(vararg details: StatusDetail): Duration? =
         Status.resourceExhausted("slow down").withDetails(details.toList()).retryDelay
@@ -73,7 +71,7 @@ class StatusTest {
 
     @Test
     fun `the retry delay skips details that are not a well-formed RetryInfo`() {
-        val delay = retryDelay(StatusDetail("other.Type", hex("0a020809")), retryInfo("0a09"), retryInfo("0a020803"))
+        val delay = retryDelay(StatusDetail("other.Type", hexBytes("0a020809")), retryInfo("0a09"), retryInfo("0a020803"))
 
         assertEquals(3.seconds, delay)
     }

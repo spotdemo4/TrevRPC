@@ -26,7 +26,6 @@ import {
   MessageStreamStopCode,
   MessageStreamType,
   encodeMessageStream,
-  readMessageStream,
 } from "../src/message-stream.js";
 import {
   MaxMetadataEntries,
@@ -39,7 +38,15 @@ import {
 import { Code, TrevRpcError } from "../src/status.js";
 import { readVarint, varintLength, writeVarint } from "../src/varint.js";
 import { RpcKind, sharedWriterKept } from "../src/wire.js";
-import { chunked, concatBytes, hex, readGoldenVectors, readerOf } from "./support.js";
+import {
+  chunked,
+  concatBytes,
+  fromHex,
+  hex,
+  readGoldenVectors,
+  readMessageStream,
+  readerOf,
+} from "./support.js";
 import {
   RpcAnswer,
   RpcHeaders,
@@ -52,7 +59,6 @@ import {
 } from "./wire-server.js";
 
 const bytes = (text) => new TextEncoder().encode(text);
-const fromHex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
 
 const request = { method: "/svc/m" };
 

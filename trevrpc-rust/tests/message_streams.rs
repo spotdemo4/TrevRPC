@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::support::{self, Serving, TestResult, WireRecv, WireSend};
 use futures_util::StreamExt;
 use prost::Message as _;
-use trevrpc::client::{CallOptions, ChannelConfig, QmuxTransport, QuicTransport};
+use trevrpc::client::{CallOptions, ChannelConfig, QuicTransport};
 use trevrpc::codec::Prost;
 use trevrpc::framing::frame_type;
 use trevrpc::server::{RouteOptions, Server, ServerOptions};
@@ -215,11 +215,6 @@ fn server_options() -> ServerOptions {
         .with_graceful_shutdown_timeout(Some(Duration::from_millis(500)))
 }
 
-async fn connect_quic(server: &Serving) -> TestResult<(quinn::Endpoint, quinn::Connection)> {
-    let config = ChannelConfig::new().quic_config(support::client_tls(&server.cert, &[])?)?;
-    connect_quic_with(server, config).await
-}
-
 async fn connect_quic_with(
     server: &Serving,
     config: quinn::ClientConfig,
@@ -244,15 +239,6 @@ async fn connect_quic_with_window(
     transport.max_concurrent_bidi_streams(0_u8.into());
     config.transport_config(Arc::new(transport));
     connect_quic_with(server, config).await
-}
-
-async fn connect_qmux(server: &Serving) -> TestResult<QmuxTransport> {
-    Ok(QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[])?,
-    )
-    .await?)
 }
 
 /// A raw connection of either wire.
@@ -309,7 +295,7 @@ async fn connect_wire(server: &Serving, webtransport: bool) -> TestResult<Wire> 
         let (client, session) = support::connect_webtransport(server).await?;
         Ok(Wire::WebTransport(client, session))
     } else {
-        let (endpoint, connection) = connect_quic(server).await?;
+        let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
         Ok(Wire::Quic(endpoint, connection))
     }
 }
@@ -470,7 +456,7 @@ async fn webtransport_sends_droppable_responses_on_message_streams() -> TestResu
 #[tokio::test]
 async fn a_client_that_asks_for_no_message_streams_gets_none() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     let request = droppable_request(PUSH, 1).with_message_streams(false);
@@ -574,7 +560,7 @@ async fn webtransport_takes_droppable_requests_on_message_streams_after_the_answ
 async fn the_end_of_the_requests_waits_for_the_streams_its_count_announces() -> TestResult {
     let signals = Signals::default();
     let server = spawn_server_with(server_options(), &signals).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
@@ -613,7 +599,7 @@ async fn the_end_of_the_requests_waits_for_the_streams_its_count_announces() -> 
 #[tokio::test]
 async fn a_stream_after_the_end_of_its_direction_is_stopped() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
@@ -646,7 +632,7 @@ async fn a_stream_after_the_end_of_its_direction_is_stopped() -> TestResult {
 #[tokio::test]
 async fn streams_that_belong_to_no_call_are_stopped_and_the_call_goes_on() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
@@ -697,7 +683,7 @@ async fn streams_that_belong_to_no_call_are_stopped_and_the_call_goes_on() -> Te
 #[tokio::test]
 async fn a_malformed_request_stream_fails_the_call_with_invalid_argument() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
@@ -731,7 +717,7 @@ async fn a_malformed_request_stream_fails_the_call_with_invalid_argument() -> Te
 #[tokio::test]
 async fn request_streams_share_the_calls_message_limit() -> TestResult {
     let server = spawn_server(server_options().with_max_stream_messages(Some(3))).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
@@ -765,7 +751,7 @@ async fn a_stream_that_fails_after_the_request_fin_fails_the_call(
 ) -> TestResult {
     let signals = Signals::default();
     let server = spawn_server_with(options, &signals).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
@@ -839,7 +825,7 @@ async fn sixteen_concurrent_large_streams_complete_on_a_small_window() -> TestRe
             .with_max_concurrent_streams_per_connection(None),
     )
     .await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let wire = Wire::Quic(endpoint, connection);
     let (mut send, mut recv) = wire.open_bi().await?;
     support::write_request(&mut send, &droppable_request(ECHO_ALL, 1)).await?;
@@ -974,7 +960,7 @@ async fn superseding_responses_resets_the_unfinished_streams_and_leaves_them_out
 #[tokio::test]
 async fn the_newest_request_after_a_supersede_always_arrives() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
     let options = CallOptions::new().with_delivery(MethodDelivery::DROPPABLE);
     let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
@@ -1028,7 +1014,7 @@ fn round_marker(round: usize) -> u8 {
 #[tokio::test]
 async fn a_rust_client_sends_and_receives_droppable_messages_on_streams() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
     let options = CallOptions::new().with_delivery(MethodDelivery::DROPPABLE);
     let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
@@ -1067,7 +1053,7 @@ async fn a_rust_client_sends_and_receives_droppable_messages_on_streams() -> Tes
 #[tokio::test]
 async fn a_timed_call_gets_the_arrival_of_each_message_stream_message() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
     // A message is a four-byte protobuf and a two-byte frame header; a stream's prefix is not
     // part of it.
@@ -1114,7 +1100,7 @@ async fn a_timed_call_gets_the_arrival_of_each_message_stream_message() -> TestR
 #[tokio::test]
 async fn unreliable_messages_too_large_for_a_datagram_go_on_message_streams() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
     let options = CallOptions::new().with_delivery(MethodDelivery::UNRELIABLE);
     let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
@@ -1156,7 +1142,7 @@ async fn unreliable_messages_too_large_for_a_datagram_go_on_message_streams() ->
 #[tokio::test]
 async fn qmux_keeps_droppable_messages_on_the_call_stream() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let transport = connect_qmux(&server).await?;
+    let transport = support::connect_qmux(server.tcp, &server.cert).await?;
     let options = CallOptions::new().with_delivery(MethodDelivery::DROPPABLE);
     let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
         &transport, ECHO_ALL, options, Prost,
@@ -1185,7 +1171,7 @@ async fn qmux_keeps_droppable_messages_on_the_call_stream() -> TestResult {
 #[tokio::test]
 async fn request_streams_work_on_a_route_whose_responses_are_reliable() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
     let options = CallOptions::new().with_delivery(MethodDelivery::DROPPABLE);
     let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(

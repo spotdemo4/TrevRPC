@@ -16,8 +16,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Barrier, mpsc};
 use tokio::task::JoinHandle;
 use trevrpc::client::{
-    CallOptions, Channel, ChannelConfig, QmuxTransport, RpcTransport, StreamingRpcTransport,
-    TransportKind, TransportPolicy,
+    CallOptions, Channel, ChannelConfig, RpcTransport, StreamingRpcTransport, TransportKind,
+    TransportPolicy,
 };
 use trevrpc::fallback::{FallbackBody, HttpFallback};
 use trevrpc::server::{
@@ -277,12 +277,7 @@ async fn exercise_greeter<T: StreamingRpcTransport>(
 #[tokio::test]
 async fn qmux_over_tls_round_trips_every_rpc_shape() -> TestResult {
     let server = spawn_server(test_options()).await?;
-    let transport = QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-    )
-    .await?;
+    let transport = support::connect_qmux(server.tcp, &server.cert).await?;
     let client = greeter::GreeterClient::new(transport.clone());
     within!(TEST_TIMEOUT, exercise_greeter(&client))??;
 
@@ -301,12 +296,7 @@ async fn qmux_over_tls_round_trips_every_rpc_shape() -> TestResult {
 #[tokio::test]
 async fn shutdown_closes_qmux_connections() -> TestResult {
     let server = spawn_server(test_options()).await?;
-    let transport = QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-    )
-    .await?;
+    let transport = support::connect_qmux(server.tcp, &server.cert).await?;
     let client = greeter::GreeterClient::new(transport.clone());
     client
         .say_hello(&greeter::HelloRequest {
@@ -542,12 +532,7 @@ async fn tcp_offers_only_enabled_protocols() -> TestResult {
             String::from_utf8_lossy(alpn)
         );
     }
-    let transport = QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-    )
-    .await?;
+    let transport = support::connect_qmux(server.tcp, &server.cert).await?;
     let reply = greeter::GreeterClient::new(transport)
         .say_hello(&greeter::HelloRequest {
             name: "native".to_owned(),
@@ -588,12 +573,7 @@ async fn tcp_keeps_acme_tls_alpn_from_the_tls_config() -> TestResult {
     let quic = within!(TEST_TIMEOUT, endpoint.connect(server.udp, "localhost")?)?;
     ensure!(quic.is_err(), "QUIC offered acme-tls/1");
 
-    let transport = QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-    )
-    .await?;
+    let transport = support::connect_qmux(server.tcp, &server.cert).await?;
     let reply = greeter::GreeterClient::new(transport)
         .say_hello(&greeter::HelloRequest {
             name: "native".to_owned(),
@@ -1031,14 +1011,7 @@ async fn ensure_unavailable(name: &str, call: JoinHandle<trevrpc::Result<()>>) -
 /// Checks that the server released the request slots of the lost calls: the barrier route only
 /// completes when `HANGING_ROUTES` calls are in it at once.
 async fn ensure_request_slots_released(server: &Serving) -> TestResult {
-    let transport = Arc::new(
-        QmuxTransport::connect(
-            server.tcp,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        )
-        .await?,
-    );
+    let transport = Arc::new(support::connect_qmux(server.tcp, &server.cert).await?);
     let calls = (0..HANGING_ROUTES).map(|_| {
         let transport = transport.clone();
         tokio::spawn(async move {
@@ -1067,12 +1040,7 @@ async fn qmux_calls_fail_promptly_when_the_session_dies() -> TestResult {
     .await?;
     let mut events = events.ok_or("routes were not registered")?;
     let relay = Relay::to(server.tcp).await?;
-    let transport = QmuxTransport::connect(
-        relay.addr,
-        "localhost",
-        support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-    )
-    .await?;
+    let transport = support::connect_qmux(relay.addr, &server.cert).await?;
 
     let hello = greeter::HelloRequest {
         name: "hang".to_owned(),

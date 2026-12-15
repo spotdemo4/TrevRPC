@@ -104,33 +104,12 @@ start_server(Credentials, Opts) ->
         (_Info) ->
             ok
     end,
-    {ok, Server} = trevrpc_server:start(
-        maps:merge(
-            #{
-                ip => {127, 0, 0, 1},
-                cert => maps:get(cert, Credentials),
-                key => maps:get(key, Credentials),
-                routes => routes(),
-                interceptors => [Gate]
-            },
-            Opts
-        )
-    ),
-    Server.
+    trevrpc_test_support:start_server(
+        Credentials, #{routes => routes(), interceptors => [Gate]}, Opts
+    ).
 
 connect(Credentials, Server) ->
-    {ok, Port} = trevrpc_server:port(Server),
-    {ok, TcpPort} = trevrpc_server:tcp_port(Server),
-    {ok, Channel} = trevrpc_channel:start(#{
-        host => {127, 0, 0, 1},
-        port => Port,
-        tcp_port => TcpPort,
-        transport => maps:get(transport, Credentials),
-        server_name => "localhost",
-        cacerts => maps:get(cacerts, Credentials)
-    }),
-    ok = trevrpc_channel:wait_until_ready(Channel, 30000),
-    Channel.
+    trevrpc_test_support:connect(Credentials, Server).
 
 setup(Transport) ->
     {ok, _} = application:ensure_all_started(quic),

@@ -15,7 +15,7 @@ export const LaunchTimeoutMs = 20_000;
 export const LaunchAttempts = 2;
 /** Every launch attempt, and loading the page. */
 export const SetupTimeoutMs = LaunchAttempts * LaunchTimeoutMs + 10_000;
-export const CloseTimeoutMs = 5_000;
+const CloseTimeoutMs = 5_000;
 
 /** The page that loads bundle, a script beside it: the path is relative, so the page also works
  * from a TrevRPC server's web root. */

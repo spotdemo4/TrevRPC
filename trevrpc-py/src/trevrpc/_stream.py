@@ -4,26 +4,27 @@ cancel semantics of the protocol, whatever the transport (native QUIC or QMux)."
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
 from ._arrival import Arrival, ArrivalLog
+from ._datagram import DatagramConnection, DatagramReceiver
 from ._frames import FrameReader
+from ._message_flow import MessageStreamWriter, UniStreamControl
 from ._status import Code, TrevRpcError
 
 if TYPE_CHECKING:
     from ._compression import ConnectionCompression
     from ._connection_metadata import ConnectionMetadataState
-    from ._datagram import DatagramReceiver
     from ._wire import RpcPriority
 
 CANCEL_CODE = 1
 """The stream error code of a cancelled call."""
 
 
-class StreamTransport(Protocol):
-    """What a `Stream` needs of the connection it belongs to. The connection feeds the stream
-    with `on_data`, `on_reset`, `on_stop_sending`, `on_connection_error` and `on_drained`."""
+class StreamTransport(DatagramConnection, MessageStreamWriter, UniStreamControl, Protocol):
+    """What a `Stream` needs of the connection it belongs to, which includes what its call's
+    datagram flow, message stream sender and intake need. The connection feeds the stream with
+    `on_data`, `on_reset`, `on_stop_sending`, `on_connection_error` and `on_drained`."""
 
     compression: ConnectionCompression
     """What the connection has negotiated for compressed messages."""
@@ -33,55 +34,9 @@ class StreamTransport(Protocol):
     message_streams: bool
     """Whether the connection has unidirectional streams, which message streams travel on."""
 
-    def arrival_time(self) -> float:
-        """When the read that brought the bytes now being handed to streams returned, on the event
-        loop's clock. The clock is read once per read, and only when asked."""
-        ...
-
     def open_flow(self, receiver: DatagramReceiver) -> int | None:
         """Registers a flow and returns its ID, or `None` when the connection has neither
         datagrams nor message streams."""
-        ...
-
-    def send_datagram(self, data: bytes) -> bool:
-        """Sends a datagram; `False` when it does not fit, the queue is full, or the connection
-        cannot send datagrams."""
-        ...
-
-    def close_flow(self, flow_id: int) -> None: ...
-
-    def write_message_stream(
-        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
-    ) -> int | None:
-        """Opens a unidirectional stream, writes `data` and its end on it and returns its ID;
-        `None` when the peer has granted no stream credit. `on_sent` is called with the ID once
-        the end has gone out in a packet, or `on_stopped` if the peer stopped the stream first."""
-        ...
-
-    def reset_message_stream(self, stream_id: int) -> bool:
-        """Resets a stream `write_message_stream` opened, unless its end has gone out already, and
-        returns whether it did."""
-        ...
-
-    def wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
-        """Calls `wake` once, when the peer next grants stream credit or the connection ends."""
-        ...
-
-    def cancel_wake_on_stream_credit(self, wake: Callable[[], None]) -> None:
-        """Forgets a `wake_on_stream_credit` that has not been called."""
-        ...
-
-    def stop_uni_stream(self, stream_id: int) -> None:
-        """Stops a received unidirectional stream, unless it ended, and ignores what still
-        arrives on it."""
-        ...
-
-    def release_uni_stream(self, stream_id: int) -> None:
-        """Lets the peer open another unidirectional stream for one a call is done with."""
-        ...
-
-    def consume_uni_stream(self, stream_id: int) -> None:
-        """Lets the peer send more on a received unidirectional stream: a call read what it has."""
         ...
 
     def write(self, stream: Stream, data: bytes, end: bool) -> bool:

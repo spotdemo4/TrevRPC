@@ -16,8 +16,6 @@ import kotlin.time.Duration.Companion.seconds
  * frame and surfaces as [CallOptions.onProtocol] and the `protocol` of the call objects.
  */
 class HttpProtocolTest {
-    private val strings = MessageCodec<String>(String::encodeToByteArray, ByteArray::decodeToString)
-
     private fun <T> bounded(block: suspend () -> T): T = runBlocking { withTimeout(5.seconds) { block() } }
 
     private fun ok(): List<ResponseFrame> =

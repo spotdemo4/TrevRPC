@@ -95,20 +95,9 @@ setup() ->
     }.
 
 start_server(Credentials, Opts) ->
-    {ok, Server} = trevrpc_server:start(
-        maps:merge(
-            #{
-                ip => {127, 0, 0, 1},
-                cert => maps:get(cert, Credentials),
-                key => maps:get(key, Credentials),
-                tcp => false,
-                max_frame_size => ?MAX_FRAME,
-                routes => routes()
-            },
-            Opts
-        )
-    ),
-    Server.
+    trevrpc_test_support:start_server(
+        Credentials, #{tcp => false, max_frame_size => ?MAX_FRAME, routes => routes()}, Opts
+    ).
 
 cleanup(#{server := Server, webtransport_server := WebTransportServer}) ->
     trevrpc_server:stop(Server),

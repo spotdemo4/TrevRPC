@@ -6,8 +6,6 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
 class ConnectionMetadataTest {
-    private val strings = MessageCodec(String::encodeToByteArray, ByteArray::decodeToString)
-
     private fun metadata(
         key: String,
         value: String,

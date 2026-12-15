@@ -57,38 +57,33 @@ cleanup(#{server := Server}) ->
     trevrpc_server:stop(Server),
     logger:set_primary_config(level, notice).
 
-start_server(#{cert := Cert, key := Key}, Opts) ->
-    {ok, Server} = trevrpc_server:start(
-        maps:merge(
-            #{
-                ip => {127, 0, 0, 1},
-                cert => Cert,
-                key => Key,
-                webtransport => true,
-                routes => #{
-                    ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end},
-                    %% Answers with the client's address, as the call knows it.
-                    %% Answers with what the call travelled over.
-                    ?TRANSPORT => #{
-                        kind => unary,
-                        handler => fun(_Request, Call) ->
-                            {ok, atom_to_binary(trevrpc_call:transport(Call))}
-                        end
-                    },
-                    ?PEER => #{
-                        kind => unary,
-                        handler => fun(_Request, Call) ->
-                            {ok, term_to_binary(trevrpc_call:peer(Call))}
-                        end
-                    },
-                    %% Answers with the stats of its connection.
-                    ?STATS => trevrpc_test_stats:route()
-                }
-            },
-            Opts
-        )
-    ),
-    Server.
+start_server(Credentials, Opts) ->
+    trevrpc_test_support:start_server(
+        Credentials,
+        #{
+            webtransport => true,
+            routes => #{
+                ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end},
+                %% Answers with what the call travelled over.
+                ?TRANSPORT => #{
+                    kind => unary,
+                    handler => fun(_Request, Call) ->
+                        {ok, atom_to_binary(trevrpc_call:transport(Call))}
+                    end
+                },
+                %% Answers with the client's address, as the call knows it.
+                ?PEER => #{
+                    kind => unary,
+                    handler => fun(_Request, Call) ->
+                        {ok, term_to_binary(trevrpc_call:peer(Call))}
+                    end
+                },
+                %% Answers with the stats of its connection.
+                ?STATS => trevrpc_test_stats:route()
+            }
+        },
+        Opts
+    ).
 
 tcp_port(Server) ->
     {ok, Port} = trevrpc_server:tcp_port(Server),

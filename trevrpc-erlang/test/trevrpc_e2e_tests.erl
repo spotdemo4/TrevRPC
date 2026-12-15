@@ -227,18 +227,7 @@ park(_Call) ->
     timer:sleep(infinity).
 
 start_server(Credentials, Opts) ->
-    {ok, Server} = trevrpc_server:start(
-        maps:merge(
-            #{
-                ip => {127, 0, 0, 1},
-                cert => maps:get(cert, Credentials),
-                key => maps:get(key, Credentials),
-                routes => routes()
-            },
-            Opts
-        )
-    ),
-    Server.
+    trevrpc_test_support:start_server(Credentials, #{routes => routes()}, Opts).
 
 %% The server's ports, for a next server to listen on.
 ports(Server) ->

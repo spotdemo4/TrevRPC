@@ -26,39 +26,19 @@ const JS: Generator = Generator {
 
 /// A case that generates `options`, a small corpus, with `options`.
 const fn options(name: &'static str, options: &'static [&'static str]) -> Case {
-    Case {
-        name,
-        dir: "options",
-        options,
-        error: None,
-    }
+    Case::ok(name, "options", options)
 }
 
 /// A case that fails with `options`, with `error`.
 const fn error(name: &'static str, options: &'static [&'static str], error: &'static str) -> Case {
-    Case {
-        name,
-        dir: "options",
-        options,
-        error: Some(error),
-    }
+    Case::fails(name, "options", options, error)
 }
 
 const CASES: &[Case] = &[
     // proto3: every field type and label, nested, imported and well-known messages, wrapper and
     // Struct fields, names that need escaping, and files of services or enums only.
-    Case {
-        name: "shapes",
-        dir: "shapes",
-        options: &[],
-        error: None,
-    },
-    Case {
-        name: "shapes-target-ts",
-        dir: "shapes",
-        options: &["target=ts"],
-        error: None,
-    },
+    Case::ok("shapes", "shapes", &[]),
+    Case::ok("shapes-target-ts", "shapes", &["target=ts"]),
     // Each option, on a corpus of a few messages.
     options("options", &[]),
     options("options-target-js", &["target=js"]),
@@ -108,31 +88,15 @@ const CASES: &[Case] = &[
         &["map_imports=google/protobuf/*.proto:@acme/wkt"],
     ),
     // proto2 and editions files, whose messages protobuf-es reads and writes.
-    Case {
-        name: "legacy",
-        dir: "legacy",
-        options: &[],
-        error: None,
-    },
-    Case {
-        name: "legacy-target-ts",
-        dir: "legacy",
-        options: &["target=ts"],
-        error: None,
-    },
+    Case::ok("legacy", "legacy", &[]),
+    Case::ok("legacy-target-ts", "legacy", &["target=ts"]),
     // Messages of imported files that aren't generated.
-    Case {
-        name: "imports",
-        dir: "imports/app",
-        options: &[],
-        error: None,
-    },
-    Case {
-        name: "imports-map-imports",
-        dir: "imports/app",
-        options: &["map_imports=vendor/:@acme/vendor", "target=ts"],
-        error: None,
-    },
+    Case::ok("imports", "imports/app", &[]),
+    Case::ok(
+        "imports-map-imports",
+        "imports/app",
+        &["map_imports=vendor/:@acme/vendor", "target=ts"],
+    ),
     error(
         "error-target",
         &["target=jsx"],

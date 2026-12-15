@@ -1608,47 +1608,40 @@ async fn say_hello_over_webtransport_offering(
 }
 
 #[tokio::test]
-async fn webtransport_rejects_an_offer_without_trevrpc_1() -> TestResult {
-    let server = spawn_greeter_server(|_| {})?;
-    let client = make_webtransport_client(&server)?;
-    let request =
-        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
-            .with_protocol("trevrpc-2");
+async fn webtransport_rejects_offers_without_trevrpc_1() -> TestResult {
+    for protocols in [&["trevrpc-2"][..], &["trevrpc-2", "other"][..]] {
+        async {
+            let server = spawn_greeter_server(|_| {})?;
+            let client = make_webtransport_client(&server)?;
+            let mut request =
+                support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
+            for protocol in protocols {
+                request = request.with_protocol(protocol);
+            }
 
-    let error = expect_webtransport_connect_error(&client, request).await?;
+            let error = expect_webtransport_connect_error(&client, request).await?;
 
-    assert_webtransport_connect_rejected(error, http::StatusCode::BAD_REQUEST)?;
-    server.shutdown().await
+            assert_webtransport_connect_rejected(error, http::StatusCode::BAD_REQUEST)?;
+            server.shutdown().await
+        }
+        .await
+        .map_err(|error| format!("offering {protocols:?}: {error}"))?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
-async fn webtransport_rejects_a_list_of_offers_without_trevrpc_1() -> TestResult {
-    let server = spawn_greeter_server(|_| {})?;
-    let client = make_webtransport_client(&server)?;
-    let request =
-        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?)
-            .with_protocol("trevrpc-2")
-            .with_protocol("other");
-
-    let error = expect_webtransport_connect_error(&client, request).await?;
-
-    assert_webtransport_connect_rejected(error, http::StatusCode::BAD_REQUEST)?;
-    server.shutdown().await
-}
-
-#[tokio::test]
-async fn webtransport_accepts_an_offer_of_trevrpc_1() -> TestResult {
-    say_hello_over_webtransport_offering(&["trevrpc-1"], Some("trevrpc-1")).await
-}
-
-#[tokio::test]
-async fn webtransport_accepts_an_offer_that_includes_trevrpc_1() -> TestResult {
-    say_hello_over_webtransport_offering(&["trevrpc-2", "trevrpc-1"], Some("trevrpc-1")).await
-}
-
-#[tokio::test]
-async fn webtransport_accepts_no_offer_as_version_1() -> TestResult {
-    say_hello_over_webtransport_offering(&[], None).await
+async fn webtransport_accepts_offers_that_are_empty_or_include_trevrpc_1() -> TestResult {
+    for (protocols, selected) in [
+        (&["trevrpc-1"][..], Some("trevrpc-1")),
+        (&["trevrpc-2", "trevrpc-1"][..], Some("trevrpc-1")),
+        (&[][..], None),
+    ] {
+        say_hello_over_webtransport_offering(protocols, selected)
+            .await
+            .map_err(|error| format!("offering {protocols:?}: {error}"))?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

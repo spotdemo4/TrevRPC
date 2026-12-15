@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use prost::Message;
 use tokio::sync::Notify;
-use trevrpc::client::{ChannelConfig, QmuxTransport, TransportPolicy};
+use trevrpc::client::{ChannelConfig, TransportPolicy};
 use trevrpc::server::{
     AuthorizationRequest, Authorizer, Interceptor, Metrics, RequestContext, RpcFinished,
     RpcStarted, Server, ServerOptions, WebTransportAdmission,
@@ -275,11 +275,7 @@ async fn qmux_over_tls_calls_see_qmux() -> TestResult {
     let (server, recorder) = spawn_server().await?;
     let transport = within!(
         TEST_TIMEOUT,
-        QmuxTransport::connect(
-            server.tcp,
-            "localhost",
-            support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?,
-        ),
+        support::connect_qmux(server.tcp, &server.cert)
     )??;
     ensure_typed_client_calls_see(&recorder, transport.clone(), TransportKind::Qmux).await?;
     transport.close();

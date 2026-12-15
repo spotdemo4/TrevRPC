@@ -19,7 +19,7 @@
 %% with the next of its write script (ok once it runs out), telling the test
 %% of every write, reset and priority.
 conn() ->
-    flush_mailbox(),
+    trevrpc_test_support:flush(),
     Test = self(),
     spawn_link(fun() ->
         conn_loop(#{test => Test, next => 2, opens => [], writes => []})
@@ -61,12 +61,6 @@ next([Result | Rest]) -> {Result, Rest}.
 set(Conn, Changes) ->
     Conn ! {set, Changes},
     ok.
-
-flush_mailbox() ->
-    receive
-        _ -> flush_mailbox()
-    after 0 -> ok
-    end.
 
 %% The next write: its stream, its message and its result.
 next_write() ->

@@ -15,12 +15,8 @@ import zip.trev.trevrpc.FrameType
 import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcClientStream
-import zip.trev.trevrpc.RpcKind
-import zip.trev.trevrpc.RpcRequest
-import zip.trev.trevrpc.RpcStatus
 import zip.trev.trevrpc.Status
 import zip.trev.trevrpc.TrevRpcException
-import zip.trev.trevrpc.WireCodec
 import zip.trev.trevrpc.encodeFrame
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -86,12 +82,10 @@ class Http3ExchangeStressTest {
         }
     }
 
-    private fun streamRequest() = RpcRequest("/example.Service/Stream", kindValue = RpcKind.BIDIRECTIONAL_STREAMING.value)
-
-    private fun RacingStream.awaitWrite(): Pair<ByteBuffer, Boolean> {
+    private fun ConcurrentLinkedQueue<Pair<ByteBuffer, Boolean>>.awaitFirst(): Pair<ByteBuffer, Boolean> {
         val deadline = System.nanoTime() + 5_000_000_000L
         while (System.nanoTime() < deadline) {
-            writes.poll()?.let { return it }
+            poll()?.let { return it }
             Thread.onSpinWait()
         }
         error("the exchange issued no write")
@@ -129,7 +123,7 @@ class Http3ExchangeStressTest {
                     assertTrue(factory.opened.await(5, TimeUnit.SECONDS))
                     assertTrue(factory.stream.startEntered.await(5, TimeUnit.SECONDS))
                     factory.stream.callback.onReady(factory.stream)
-                    factory.stream.completeWrite(factory.stream.awaitWrite())
+                    factory.stream.completeWrite(factory.stream.writes.awaitFirst())
                     val stream: RpcClientStream = opening.await()
 
                     // A send cancelled after its write completed may still finish normally (as cancelled),
@@ -144,7 +138,7 @@ class Http3ExchangeStressTest {
                                 throw error
                             }
                         }
-                    val write = factory.stream.awaitWrite()
+                    val write = factory.stream.writes.awaitFirst()
                     threads.round({ factory.stream.completeWrite(write) }, { send.cancel() })
                     send.join()
 
@@ -369,15 +363,4 @@ class Http3ExchangeStressTest {
                 network.shutdownNow()
             }
         }
-
-    private fun ConcurrentLinkedQueue<Pair<ByteBuffer, Boolean>>.awaitFirst(): Pair<ByteBuffer, Boolean> {
-        val deadline = System.nanoTime() + 5_000_000_000L
-        while (System.nanoTime() < deadline) {
-            poll()?.let { return it }
-            Thread.onSpinWait()
-        }
-        error("the exchange issued no write")
-    }
-
-    private fun statusFrame(status: Status): ByteArray = encodeFrame(FrameType.STATUS, WireCodec.encode(RpcStatus.fromStatus(status)))
 }

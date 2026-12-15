@@ -1,15 +1,12 @@
 //! Unreliable messages in datagrams: native QUIC, `WebTransport`, and the transports without
 //! datagrams.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::support::{self, Serving, TestResult};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use trevrpc::client::{
-    CallInfo, ChannelConfig, QmuxTransport, QuicTransport, StreamingRpcTransport,
-};
+use trevrpc::client::{CallInfo, QuicTransport, StreamingRpcTransport};
 use trevrpc::framing::{self, DEFAULT_MAX_FRAME_SIZE, frame_type};
 use trevrpc::server::{RouteOptions, Server, ServerOptions};
 use trevrpc::{Metadata, MethodDelivery, ResponseFrame, RpcKind, RpcRequest, Status};
@@ -97,23 +94,6 @@ fn server_options() -> ServerOptions {
         .with_graceful_shutdown_timeout(Some(Duration::from_millis(500)))
 }
 
-async fn connect_quic(server: &Serving) -> TestResult<(quinn::Endpoint, quinn::Connection)> {
-    let config = ChannelConfig::new().quic_config(support::client_tls(&server.cert, &[])?)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    endpoint.set_default_client_config(config);
-    let connection = endpoint.connect(server.udp, "localhost")?.await?;
-    Ok((endpoint, connection))
-}
-
-async fn connect_qmux(server: &Serving) -> TestResult<QmuxTransport> {
-    Ok(QmuxTransport::connect(
-        server.tcp,
-        "localhost",
-        support::client_tls(&server.cert, &[])?,
-    )
-    .await?)
-}
-
 /// What a bidirectional call received.
 struct Reply {
     messages: Vec<Vec<u8>>,
@@ -190,7 +170,7 @@ fn ensure_delivered_at_most_once(sent: &[Vec<u8>], delivered: &[Vec<u8>]) -> Tes
 #[tokio::test]
 async fn native_quic_carries_unreliable_messages_in_datagrams_both_ways() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
 
     let sent = numbered(40);
@@ -238,7 +218,7 @@ async fn native_quic_carries_unreliable_messages_in_datagrams_both_ways() -> Tes
 #[tokio::test]
 async fn a_timed_call_gets_the_arrival_of_each_datagram_message() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
 
     let sent = numbered(40);
@@ -286,7 +266,7 @@ async fn a_timed_call_gets_the_arrival_of_each_datagram_message() -> TestResult 
 #[tokio::test]
 async fn datagrams_and_qmux_work_with_connection_threads() -> TestResult {
     let server = spawn_server(server_options().with_connection_threads(2)).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
     let sent = numbered(40);
     let reply = run_call(
@@ -303,7 +283,7 @@ async fn datagrams_and_qmux_work_with_connection_threads() -> TestResult {
     );
 
     // QMux connections stay on the serving runtime.
-    let qmux = connect_qmux(&server).await?;
+    let qmux = support::connect_qmux(server.tcp, &server.cert).await?;
     let reply = run_call(&qmux, ECHO_ALL, MethodDelivery::UNRELIABLE, sent.clone()).await?;
     ensure_eq!(reply.messages, sent);
 
@@ -315,7 +295,7 @@ async fn datagrams_and_qmux_work_with_connection_threads() -> TestResult {
 #[tokio::test]
 async fn messages_too_large_for_a_datagram_travel_on_the_stream() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
 
     let max = connection
@@ -343,7 +323,7 @@ async fn messages_too_large_for_a_datagram_travel_on_the_stream() -> TestResult 
 #[tokio::test]
 async fn a_reliable_call_uses_no_datagrams_even_on_a_route_that_marks_responses() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
 
     let sent = numbered(10);
@@ -362,7 +342,7 @@ async fn a_reliable_call_uses_no_datagrams_even_on_a_route_that_marks_responses(
 #[tokio::test]
 async fn qmux_has_no_datagrams_and_keeps_every_message_on_the_stream() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let transport = connect_qmux(&server).await?;
+    let transport = support::connect_qmux(server.tcp, &server.cert).await?;
 
     let sent = numbered(20);
     let reply = run_call(
@@ -431,7 +411,7 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> TestResult<ResponseFrame> {
 #[tokio::test]
 async fn a_handler_that_sends_only_datagrams_still_gets_its_headers_flushed() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let mut call = open_raw(&connection, ECHO_ALL, 1).await?;
     for part in ["a", "b", "c"] {
         support::write_message(&mut call.send, part.as_bytes()).await?;
@@ -469,7 +449,7 @@ async fn a_handler_that_sends_only_datagrams_still_gets_its_headers_flushed() ->
 #[tokio::test]
 async fn the_server_announces_the_datagrams_it_sent_right_before_its_status() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let mut call = open_raw(&connection, ECHO_ALL, 1).await?;
     for part in ["a", "b", "c"] {
         support::write_message(&mut call.send, part.as_bytes()).await?;
@@ -521,7 +501,7 @@ async fn the_server_announces_the_datagrams_it_sent_right_before_its_status() ->
 #[tokio::test]
 async fn the_server_ends_the_requests_after_the_datagrams_their_count_announced() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let mut call = open_raw(&connection, ECHO_ALL_RELIABLE_RESPONSES, 4).await?;
 
     // The request ends, with its count, as the datagrams leave: it may reach the server before
@@ -550,7 +530,7 @@ async fn the_server_ends_the_requests_after_the_datagrams_their_count_announced(
 #[tokio::test]
 async fn the_server_gives_up_on_announced_datagrams_that_never_come() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let mut call = open_raw(&connection, ECHO_ALL_RELIABLE_RESPONSES, 4).await?;
 
     // The client announces three datagrams and sends two.
@@ -574,7 +554,7 @@ async fn the_server_gives_up_on_announced_datagrams_that_never_come() -> TestRes
 #[tokio::test]
 async fn the_server_rejects_a_datagram_count_that_is_not_followed_by_the_end() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let mut call = open_raw(&connection, ECHO_ALL_RELIABLE_RESPONSES, 4).await?;
 
     support::write_datagram_count(&mut call.send, 1).await?;
@@ -592,7 +572,7 @@ async fn the_server_rejects_a_datagram_count_that_is_not_followed_by_the_end() -
 #[tokio::test]
 async fn datagrams_that_overtake_their_request_are_held_and_then_claimed() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
 
     connection.send_datagram(datagram(7, b"early"))?;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -618,7 +598,7 @@ async fn datagrams_that_overtake_their_request_are_held_and_then_claimed() -> Te
 #[tokio::test]
 async fn a_datagram_carries_every_message_frame_in_it_and_a_malformed_one_none() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let mut call = open_raw(&connection, ECHO_ALL_RELIABLE_RESPONSES, 5).await?;
 
     // Two messages around an unknown frame, then a good message ahead of a truncated frame.
@@ -645,7 +625,7 @@ async fn a_datagram_carries_every_message_frame_in_it_and_a_malformed_one_none()
 #[tokio::test]
 async fn held_datagrams_that_wait_too_long_for_their_request_are_dropped() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
 
     connection.send_datagram(datagram(7, b"stale"))?;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -664,7 +644,7 @@ async fn held_datagrams_that_wait_too_long_for_their_request_are_dropped() -> Te
 #[tokio::test]
 async fn a_request_for_a_live_flow_fails_with_invalid_argument() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
 
     let mut first = open_raw(&connection, HOLD, 3).await?;
     // Give the server time to register the first call before the second names its flow.
@@ -710,7 +690,7 @@ async fn a_request_for_a_live_flow_fails_with_invalid_argument() -> TestResult {
 #[tokio::test]
 async fn a_nonzero_flow_is_ignored_where_there_are_no_datagrams() -> TestResult {
     let server = spawn_server(server_options()).await?;
-    let transport = connect_qmux(&server).await?;
+    let transport = support::connect_qmux(server.tcp, &server.cert).await?;
 
     // Even a client that names a flow gets an ordinary call over QMux, twice, so the flow does
     // not count as live.
@@ -737,7 +717,7 @@ async fn a_nonzero_flow_is_ignored_where_there_are_no_datagrams() -> TestResult 
 #[tokio::test]
 async fn request_datagrams_count_toward_the_message_limit() -> TestResult {
     let server = spawn_server(server_options().with_max_stream_messages(Some(5))).await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let transport = QuicTransport::new(connection.clone());
 
     // Ten messages, all small enough for datagrams.
@@ -773,7 +753,7 @@ async fn datagram_only_traffic_keeps_the_idle_timer_alive() -> TestResult {
     let server =
         spawn_server(server_options().with_stream_idle_timeout(Some(Duration::from_millis(400))))
             .await?;
-    let (endpoint, connection) = connect_quic(&server).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
     let mut call = open_raw(&connection, ECHO_ALL, 1).await?;
 
     // A datagram every 150 ms for a second: far longer than the 400 ms idle timeout, with

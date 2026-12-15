@@ -113,15 +113,9 @@ http_test_() ->
 %% Handlers and the admission report to the test that runs. The tests share
 %% a process, so what earlier ones left behind goes first.
 run(Test, Env) ->
-    flush(),
+    trevrpc_test_support:flush(),
     persistent_term:put(?MODULE, self()),
     Test(Env).
-
-flush() ->
-    receive
-        _ -> flush()
-    after 0 -> ok
-    end.
 
 setup() ->
     {ok, _} = application:ensure_all_started(trevrpc),
@@ -152,20 +146,8 @@ cleanup(#{server := Server}) ->
     persistent_term:erase(?MODULE),
     logger:set_primary_config(level, notice).
 
-start_server(#{cert := Cert, key := Key}, Opts) ->
-    {ok, Server} = trevrpc_server:start(
-        maps:merge(
-            #{
-                ip => {127, 0, 0, 1},
-                cert => Cert,
-                key => Key,
-                http => true,
-                routes => routes()
-            },
-            Opts
-        )
-    ),
-    Server.
+start_server(Credentials, Opts) ->
+    trevrpc_test_support:start_server(Credentials, #{http => true, routes => routes()}, Opts).
 
 routes() ->
     #{

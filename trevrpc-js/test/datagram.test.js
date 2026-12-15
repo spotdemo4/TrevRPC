@@ -18,7 +18,16 @@ import {
 } from "../src/framing.js";
 import { Code } from "../src/status.js";
 import { RpcKind } from "../src/wire.js";
-import { concatBytes, deferred, fakeDatagrams, fakeTransport, isPending, turn } from "./support.js";
+import {
+  concatBytes,
+  deferred,
+  fakeDatagrams,
+  fakeTransport,
+  isPending,
+  readRequestFrames,
+  serving,
+  turn,
+} from "./support.js";
 import { encodeAnswerFrame, encodeHeadersFrame, encodeStatusFrame } from "./wire-server.js";
 
 const ownFlow = (request) => Number(request.datagramFlow);
@@ -50,15 +59,6 @@ function sessionWith(datagrams, handler) {
   return transport;
 }
 
-/** Serves a call: reports its REQUEST, then runs `serve(stream, request)`. */
-function serving(requests, serve) {
-  return async (stream) => {
-    const request = await stream.readRequest();
-    requests.push(request);
-    await serve?.(stream, request);
-  };
-}
-
 async function finishCall(stream) {
   await stream.writeStatus();
   await stream.finish();
@@ -70,19 +70,6 @@ async function finishWithCount(stream, count) {
     concatBytes([encodeDatagramCountFrame(count), encodeStatusFrame({ code: Code.Ok })]),
   );
   await stream.finish();
-}
-
-/** The frames of the request stream after REQUEST, as `[type, payload]`; a reset ends the list. */
-async function readRequestFrames(stream) {
-  const frames = [];
-  try {
-    for (let frame; (frame = await stream.readFrame()) !== null;) {
-      frames.push([frame.type, frame.payload]);
-    }
-  } catch {
-    // The request stream was reset.
-  }
-  return frames;
 }
 
 test("a call to an unreliable method gets a flow per call, counted per session", async () => {

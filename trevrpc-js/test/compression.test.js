@@ -21,15 +21,23 @@ import {
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
-import { Code, TrevRpcError } from "../src/status.js";
+import { Code } from "../src/status.js";
 import { createCompression } from "../src/zstd.js";
-import { fakeDatagrams, fakeTransport, hex, readGoldenVectors, turn } from "./support.js";
+import {
+  compressible,
+  fakeDatagrams,
+  fakeTransport,
+  fromHex,
+  hex,
+  isStatus,
+  readGoldenVectors,
+  turn,
+} from "./support.js";
 import { RpcAnswer, RpcRequest, encodeAnswerFrame } from "./wire-server.js";
 
 const EchoTypes = ["trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.EchoResponse"];
 
 const vectors = await readGoldenVectors("zstd-golden-vectors.txt");
-const fromHex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
 const dictionaryData = fromHex(vectors.get("dict.d1.dictionary"));
 const fingerprint = fromHex(vectors.get("dict.d1.fingerprint"));
 const compression = await createCompression({
@@ -43,12 +51,6 @@ const plain = compression.plain;
 const accepting = (...dictionaries) => new Map(dictionaries.map((d) => [d.id, d]));
 /** The 315-byte JSON record of the plain.records vector, which compresses without a dictionary. */
 const record = Buffer.from(vectors.get("plain.records.message"), "hex").toString();
-
-/** The i-th message of the interop `compressed` scenario, which the dictionary compresses. */
-const compressible = (i) =>
-  `{"service":"search","region":"us-east-1","status":404,"latency_ms":${100 + i}}`;
-
-const isStatus = (code) => (error) => error instanceof TrevRpcError && error.code === code;
 
 test("a dictionary is identified by its ID and fingerprint", () => {
   assert.equal(dictionary.id, Number(vectors.get("dict.d1.id")));

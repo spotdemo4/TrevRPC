@@ -4,6 +4,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import java.util.concurrent.CopyOnWriteArrayList
 
+/** The codec of the plain strings that most tests send. */
+internal val strings = MessageCodec<String>(String::encodeToByteArray, ByteArray::decodeToString)
+
+internal fun hexBytes(text: String): ByteArray = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
 /** The compression golden vectors, every value decoded from hex. */
 internal fun zstdVectors(): Map<String, ByteArray> =
     checkNotNull(ScriptedTransport::class.java.classLoader.getResourceAsStream("zstd-golden-vectors.txt"))
@@ -14,7 +19,7 @@ internal fun zstdVectors(): Map<String, ByteArray> =
                 .filter { it.isNotEmpty() && !it.startsWith('#') }
                 .associate { line ->
                     val (name, value) = line.split('=', limit = 2).map(String::trim)
-                    name to value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                    name to hexBytes(value)
                 }
         }
 

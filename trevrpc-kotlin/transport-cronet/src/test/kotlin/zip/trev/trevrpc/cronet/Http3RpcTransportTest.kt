@@ -43,10 +43,8 @@ import zip.trev.trevrpc.QuicVarint
 import zip.trev.trevrpc.RequestValidator
 import zip.trev.trevrpc.ResponseFrame
 import zip.trev.trevrpc.RpcClientStream
-import zip.trev.trevrpc.RpcHeaders
 import zip.trev.trevrpc.RpcKind
 import zip.trev.trevrpc.RpcRequest
-import zip.trev.trevrpc.RpcStatus
 import zip.trev.trevrpc.Status
 import zip.trev.trevrpc.TimedMessage
 import zip.trev.trevrpc.TrevRpcException
@@ -1957,8 +1955,6 @@ private suspend fun <T> TestScope.openCall(
 private suspend fun RpcClientStream.receiveFailure(): Throwable =
     runCatching { receive() }.exceptionOrNull() ?: error("receive unexpectedly succeeded")
 
-private fun streamRequest(): RpcRequest = RpcRequest("/example.Service/Stream", kindValue = RpcKind.BIDIRECTIONAL_STREAMING.value)
-
 private fun validHeaders(
     contentType: String = TREV_RPC_CONTENT_TYPE,
     protocol: HttpProtocol? = null,
@@ -2004,19 +2000,12 @@ private fun decodeRequestFrame(bytes: ByteArray): RpcRequest {
     return WireCodec.decodeRequest(frame.payload)
 }
 
-private fun messageFrame(body: ByteArray): ByteArray = encodeFrame(FrameType.MESSAGE, body)
-
 /** `ok.small` of the compression golden vectors: a 71-byte message compressed into 23 bytes. */
 private val COMPRESSED_PAYLOAD =
     "2101478d0000203238397d047c00cac4a5bd2f4f413605".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
 /** `stream.plain.1` of the compression golden vectors: a 71-byte message in a 12-byte chunk. */
 private val STREAM_PAYLOAD = "40474c000010317d0100a2a00108".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-
-private fun headersFrame(metadata: Metadata = Metadata.EMPTY): ByteArray =
-    encodeFrame(FrameType.HEADERS, WireCodec.encode(RpcHeaders(metadata)))
-
-private fun statusFrame(status: Status): ByteArray = encodeFrame(FrameType.STATUS, WireCodec.encode(RpcStatus.fromStatus(status)))
 
 private fun assertMessageWrite(
     bytes: ByteArray,

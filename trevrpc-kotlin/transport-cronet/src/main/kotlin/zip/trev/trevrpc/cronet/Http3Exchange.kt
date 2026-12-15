@@ -913,9 +913,6 @@ internal class ExchangeLease(
     private var requestedCancel: Throwable? = null
     private var cancelDelivered = false
 
-    val isNativeDone: Boolean
-        get() = native.get()
-
     val isLogicalDone: Boolean
         get() = logical.get()
 

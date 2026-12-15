@@ -9,7 +9,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class MessageTimingTest {
-    private val strings = MessageCodec<String>(String::encodeToByteArray, ByteArray::decodeToString)
     private val vectors = zstdVectors()
     private val compressible = vectors.getValue("ok.small.message")
 

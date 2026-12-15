@@ -21,7 +21,6 @@
     pid/1,
     kind/1,
     name/1,
-    tag/1,
     send_response/4,
     respond/5,
     send_data/4,
@@ -96,15 +95,6 @@ name({qmux, _, _}) -> qmux;
 name({h3, _, _}) -> http3;
 name({h2, _}) -> http2;
 name({wt, _, _, _}) -> webtransport.
-
--doc "The tag of the events the connection sends its owner.".
--spec tag(t()) -> quic | qmux | quic_h3 | h2 | h1 | trevrpc_wt.
-tag({quic, _}) -> quic;
-tag({qmux, _, _}) -> qmux;
-tag({h3, _, _}) -> quic_h3;
-tag({h2, _}) -> h2;
-tag({h1, _}) -> h1;
-tag({wt, _, _, _}) -> trevrpc_wt.
 
 -doc """
 Writes the response head of HTTP request `Id`, whose body follows

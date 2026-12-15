@@ -27,153 +27,122 @@ const GLEAM: Generator = Generator {
 const CASES: &[Case] = &[
     // Every field type, label and presence, enums, maps, oneofs, nested and imported messages, the
     // well-known types, extensions, proto2, and a file without a package.
-    Case {
-        name: "types",
-        dir: "types",
-        options: &[],
-        error: None,
-    },
+    Case::ok("types", "types", &[]),
     // Every method shape, and method names Gleam renames.
-    Case {
-        name: "services",
-        dir: "services",
-        options: &[],
-        error: None,
-    },
+    Case::ok("services", "services", &[]),
     // Every (trevrpc.method) option. Through `--gleam`, which generates the imports too, it
     // generates `trevrpc/options.proto` and `google/protobuf/descriptor.proto`, whose
     // `MethodOptions` leaves out the field of the extension options.proto declares.
-    Case {
-        name: "options",
-        dir: "options",
-        options: &[],
-        error: None,
-    },
+    Case::ok("options", "options", &[]),
     // Services whose file imports buf/validate/validate.proto, directly or through another file,
     // get descriptor_set(); one that imports neither doesn't.
-    Case {
-        name: "validated",
-        dir: "validated",
-        options: &[],
-        error: None,
-    },
+    Case::ok("validated", "validated", &[]),
     // The plugin takes no parameters.
-    Case {
-        name: "error-parameter",
-        dir: "services",
-        options: &["x=y"],
-        error: Some("protoc-gen-trevrpc-gleam takes no parameters, got \"x=y\""),
-    },
+    Case::fails(
+        "error-parameter",
+        "services",
+        &["x=y"],
+        "protoc-gen-trevrpc-gleam takes no parameters, got \"x=y\"",
+    ),
     // The Erlang plugin's checks of methods come first.
-    Case {
-        name: "error-method-checks",
-        dir: "errors/method_checks",
-        options: &[],
-        error: Some(
-            "example.errors.StreamUnary.Unary: COMPRESSION_STREAM requires a streaming method",
-        ),
-    },
-    Case {
-        name: "error-reserved-routes",
-        dir: "errors/reserved_routes",
-        options: &[],
-        error: Some("RPC method Routes requires generated function routes, which is taken"),
-    },
-    Case {
-        name: "error-reserved-descriptor-set",
-        dir: "errors/reserved_descriptor_set",
-        options: &[],
-        error: Some("RPC method DescriptorSet requires generated function descriptor_set"),
-    },
+    Case::fails(
+        "error-method-checks",
+        "errors/method_checks",
+        &[],
+        "example.errors.StreamUnary.Unary: COMPRESSION_STREAM requires a streaming method",
+    ),
+    Case::fails(
+        "error-reserved-routes",
+        "errors/reserved_routes",
+        &[],
+        "RPC method Routes requires generated function routes, which is taken",
+    ),
+    Case::fails(
+        "error-reserved-descriptor-set",
+        "errors/reserved_descriptor_set",
+        &[],
+        "RPC method DescriptorSet requires generated function descriptor_set",
+    ),
     // Then what Gleam can't take: groups, modules, names.
-    Case {
-        name: "error-groups",
-        dir: "errors/groups",
-        options: &[],
-        error: Some("example.errors.Holder.Thing: groups are not supported"),
-    },
-    Case {
-        name: "error-module-upper",
-        dir: "errors/module_upper",
-        options: &[],
-        error: Some("Upper.proto: a Gleam module needs a path of lower-case letters"),
-    },
-    Case {
-        name: "error-module-keyword",
-        dir: "errors/module_keyword",
-        options: &[],
-        error: Some("type.proto: a Gleam module needs a path of lower-case letters"),
-    },
-    Case {
-        name: "error-taken-type",
-        dir: "errors/taken_type",
-        options: &[],
-        error: Some("Gleam type Result is taken by Gleam itself"),
-    },
-    Case {
-        name: "error-taken-constructor",
-        dir: "errors/taken_constructor",
-        options: &[],
-        error: Some("Gleam constructor Ok is taken by Gleam itself"),
-    },
-    Case {
-        name: "error-types",
-        dir: "errors/types",
-        options: &[],
-        error: Some("two Gleam types are named ShapeKind"),
-    },
-    Case {
-        name: "error-constructors",
-        dir: "errors/constructors",
-        options: &[],
-        error: Some("two Gleam constructors are named ColorUnrecognized"),
-    },
+    Case::fails(
+        "error-groups",
+        "errors/groups",
+        &[],
+        "example.errors.Holder.Thing: groups are not supported",
+    ),
+    Case::fails(
+        "error-module-upper",
+        "errors/module_upper",
+        &[],
+        "Upper.proto: a Gleam module needs a path of lower-case letters",
+    ),
+    Case::fails(
+        "error-module-keyword",
+        "errors/module_keyword",
+        &[],
+        "type.proto: a Gleam module needs a path of lower-case letters",
+    ),
+    Case::fails(
+        "error-taken-type",
+        "errors/taken_type",
+        &[],
+        "Gleam type Result is taken by Gleam itself",
+    ),
+    Case::fails(
+        "error-taken-constructor",
+        "errors/taken_constructor",
+        &[],
+        "Gleam constructor Ok is taken by Gleam itself",
+    ),
+    Case::fails(
+        "error-types",
+        "errors/types",
+        &[],
+        "two Gleam types are named ShapeKind",
+    ),
+    Case::fails(
+        "error-constructors",
+        "errors/constructors",
+        &[],
+        "two Gleam constructors are named ColorUnrecognized",
+    ),
     // File names gpb tells apart by their directories: a file with the base name of
     // trevrpc/options.proto, which it imports, and two files with one base name, one importing the
     // other.
-    Case {
-        name: "file-names",
-        dir: "file_names",
-        options: &[],
-        error: None,
-    },
-    Case {
-        name: "error-labels",
-        dir: "errors/labels",
-        options: &[],
-        error: Some("example.errors.Labels: two fields are labelled ab in Gleam"),
-    },
-    Case {
-        name: "error-invalid-label",
-        dir: "errors/invalid_label",
-        options: &[],
-        error: Some("example.errors.Invalid: field _hidden cannot be a Gleam label"),
-    },
+    Case::ok("file-names", "file_names", &[]),
+    Case::fails(
+        "error-labels",
+        "errors/labels",
+        &[],
+        "example.errors.Labels: two fields are labelled ab in Gleam",
+    ),
+    Case::fails(
+        "error-invalid-label",
+        "errors/invalid_label",
+        &[],
+        "example.errors.Invalid: field _hidden cannot be a Gleam label",
+    ),
     // The messages a file's gpb module holds, its own and those it uses, have distinct records.
-    Case {
-        name: "error-records",
-        dir: "errors/records",
-        options: &[],
-        error: Some(
-            "both.proto: two messages this file uses would both be Gleam's point, which a gpb \
+    Case::fails(
+        "error-records",
+        "errors/records",
+        &[],
+        "both.proto: two messages this file uses would both be Gleam's point, which a gpb \
              module cannot tell apart",
-        ),
-    },
+    ),
     // Services' modules.
-    Case {
-        name: "error-function-names",
-        dir: "errors/function_names",
-        options: &[],
-        error: Some(
-            "a.proto: service example.errors.Names: two Gleam functions are named foo_method",
-        ),
-    },
-    Case {
-        name: "error-service-module",
-        dir: "errors/service_module",
-        options: &[],
-        error: Some("x.proto: service Foo's module foo_trevrpc is a proto file's module too"),
-    },
+    Case::fails(
+        "error-function-names",
+        "errors/function_names",
+        &[],
+        "a.proto: service example.errors.Names: two Gleam functions are named foo_method",
+    ),
+    Case::fails(
+        "error-service-module",
+        "errors/service_module",
+        &[],
+        "x.proto: service Foo's module foo_trevrpc is a proto file's module too",
+    ),
 ];
 
 #[test]

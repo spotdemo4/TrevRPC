@@ -9,8 +9,6 @@ last record is discarded, and the next message starts a new record.
 
 from __future__ import annotations
 
-import hashlib
-
 # The seed of worker i is WORKER_SEED + i.
 WORKER_SEED = 0x9E3779B97F4A7C15
 # The seed of the dictionary's training samples.
@@ -83,14 +81,6 @@ class Records:
             parts.append(record)
             length += len(record)
         return "".join(parts).encode("ascii")[:size]
-
-
-def golden_digest() -> str:
-    generator = Records(WORKER_SEED)
-    digest = hashlib.sha256()
-    for size in TRAINING_SIZES:
-        digest.update(generator.message(size))
-    return digest.hexdigest()
 
 
 def training_samples() -> list[bytes]:

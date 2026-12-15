@@ -73,12 +73,6 @@ final class QUICStatsSource: @unchecked Sendable {
         }
     }
 
-    /// The smoothed RTT as last read, for tests.
-    var cachedSmoothedRTT: Duration? {
-        let nanos = smoothedRTTNanos.load(ordering: .relaxed)
-        return nanos < 0 ? nil : .nanoseconds(nanos)
-    }
-
     /// The stats of the connection, read now on its event loop: only the transport once it has
     /// closed, or if it was not found.
     func read(open: Bool) async -> ConnectionStats {
