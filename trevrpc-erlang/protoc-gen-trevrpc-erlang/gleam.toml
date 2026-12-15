@@ -18,5 +18,6 @@ user = "llc"
 repo = "TrevRPC"
 
 [dependencies]
-# The message modules' generator, which the escript carries.
-gpb = "~> 5.0.0"
+# The message modules' generator, which the escript carries. 5.0.1 renamed the
+# option that sends its files to the plugin (see trevrpc_gen_messages).
+gpb = "~> 5.0.1"

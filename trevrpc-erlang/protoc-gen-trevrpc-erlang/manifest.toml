@@ -7,8 +7,8 @@
 # You should check this file into your source control repository.
 
 packages = [
-  { name = "gpb", version = "5.0.0", build_tools = ["rebar3", "make"], requirements = [], otp_app = "gpb", source = "hex", outer_checksum = "4AE10A4591B01F086CA759066CAA6BC8D41EEB3C9C94A3EEAFF429DB95388677" },
+  { name = "gpb", version = "5.0.1", build_tools = ["rebar3", "make"], requirements = [], otp_app = "gpb", source = "hex", outer_checksum = "A5C55A3AC1476D4F88A4FA48B7833D062184F5D9AAEE7F7D95ECB587E632C6A1" },
 ]
 
 [requirements]
-gpb = { version = "~> 5.0.0" }
+gpb = { version = "~> 5.0.1" }

@@ -388,6 +388,19 @@ in_order_test() ->
     ?assertEqual({ok, Unsorted}, trevrpc_gen_messages:in_order(maps, <<"m_pb.erl">>, Unsorted)),
     ?assertEqual({ok, Unsorted}, trevrpc_gen_messages:in_order(records, <<"m_pb.erl">>, Unsorted)).
 
+%% gpb's files, by name in order; none, as from a gpb that did not write
+%% through the plugin's hook, is an error rather than no message module.
+compiled_test() ->
+    Files = [{"m_pb.hrl", <<"h">>}, {"m_pb.erl", <<"e">>}],
+    ?assertEqual(
+        {ok, [{<<"m_pb.erl">>, <<"e">>}, {<<"m_pb.hrl">>, <<"h">>}]},
+        trevrpc_gen_messages:compiled({ok, []}, Files, maps)
+    ),
+    ?assertEqual(
+        {error, <<"gpb wrote no files through file_op_write_file">>},
+        trevrpc_gen_messages:compiled({ok, []}, [], maps)
+    ).
+
 %% gpb's keys, checked against the paths they key: a key that isn't the end
 %% of its file's path, or a key too few, is an error.
 keyed_test() ->

@@ -23,7 +23,7 @@ of its types, so that a Gleam value is gpb's record.
 -export_type([defs/0, format/0]).
 
 -ifdef(TEST).
--export([keyed/2, in_order/3, sorted_clauses/1]).
+-export([keyed/2, compiled/3, in_order/3, sorted_clauses/1]).
 -endif.
 
 %% The syntaxes gpb reads: proto2's, which a file can leave out, and
@@ -152,9 +152,12 @@ generate(File, Module, #{definitions := Defs, keys := Keys}, Format) ->
         strings_as_binaries,
         %% gpb specifies only some of the functions it exports.
         {erlc_compile_options, "nowarn_missing_spec"},
-        %% The files go to Write, which keeps their names alone.
+        %% The files go to Write, which keeps their names alone. gpb
+        %% does not document this option, and before 5.0.1 it was
+        %% `{file_op, [{write_file, Fun}]}`, which 5.0.1 ignores, writing
+        %% the files to the working directory instead.
         {o, "."},
-        {file_op, [{write_file, Write}]},
+        {file_op_write_file, Write},
         return
         | case Format of
             maps -> [maps];
@@ -173,16 +176,20 @@ generate(File, Module, #{definitions := Defs, keys := Keys}, Format) ->
     %% gpb takes the module as an atom; the plugin is a short-lived escript.
     % elp:ignore W0023 (atoms_exhaustion)
     Result = gpb_compile:proto_defs(binary_to_atom(Module, utf8), Named, Opts),
-    Files = written(Ref, []),
-    case Result of
-        {ok, _Warnings} ->
-            ordered(Format, [
-                {unicode:characters_to_binary(Name), Data}
-             || {Name, Data} <- lists:sort(Files)
-            ]);
-        {error, Reason, _Warnings} ->
-            {error, iolist_to_binary(gpb_compile:format_error(Reason))}
-    end.
+    compiled(Result, written(Ref, []), Format).
+
+%% The files of gpb's `Result`, from `Files`, what it wrote through Write.
+%% gpb always writes the module, so none means it did not write through
+%% Write: a gpb that names the option otherwise.
+compiled({ok, _Warnings}, [], _Format) ->
+    {error, <<"gpb wrote no files through file_op_write_file">>};
+compiled({ok, _Warnings}, Files, Format) ->
+    ordered(Format, [
+        {unicode:characters_to_binary(Name), Data}
+     || {Name, Data} <- lists:sort(Files)
+    ]);
+compiled({error, Reason, _Warnings}, _Files, _Format) ->
+    {error, iolist_to_binary(gpb_compile:format_error(Reason))}.
 
 -doc """
 The files of the message modules of proto files `Files` (see

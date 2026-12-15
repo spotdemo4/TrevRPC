@@ -212,9 +212,11 @@
     // manager unlocks the package alone, so when a package that depends on it doesn't allow the new
     // version yet, it only widens the range and the locks, which CI tests, stay where they were:
     // sync-erlang-deps unlocks those packages too, and fails, keeping the update from merging, when
-    // that isn't enough
+    // that isn't enough. Lock file maintenance updates no one package, so it has no depName or
+    // newVersion to name, and runs sync-erlang-deps without them (see lockFileMaintenance)
     {
       "matchManagers": ["gleam"],
+      "matchUpdateTypes": ["!lockFileMaintenance"],
       "matchFileNames": [
         "trevrpc-erlang/gleam.toml",
         "trevrpc-erlang/opentelemetry/gleam.toml",
