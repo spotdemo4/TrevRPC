@@ -7,7 +7,7 @@
 # You should check this file into your source control repository.
 
 packages = [
-  { name = "erlang_h1", version = "0.14.0", build_tools = ["rebar3"], requirements = [], otp_app = "h1", source = "hex", outer_checksum = "563A8F9195632BA6AA2DDDA5A6527DD570536B344E24FDC491F1F0ED56C50ECD" },
+  { name = "erlang_h1", version = "0.15.0", build_tools = ["rebar3"], requirements = [], otp_app = "h1", source = "hex", outer_checksum = "C2C78538FD92CFC25BFBAFDCFBAF7506CD74F519270BF7079D46A68DF1B4AF17" },
   { name = "erlang_ws", version = "0.7.0", build_tools = ["rebar3"], requirements = [], otp_app = "ws", source = "hex", outer_checksum = "9DDF680F01B64486724C204EBA82F9FD37D279D2671D5AC7D59412036FE510AD" },
   { name = "gleam_stdlib", version = "1.3.0", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "2FE31576493850C4C865F816FA11E6821326FCEB2AB26E59630E5B07BD3AB5B0" },
   { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
