@@ -12,7 +12,7 @@ UDP payload the other clients count.
 -export([run/1, bench/1, flags/0]).
 
 -ifdef(TEST).
--export([config/1, loop/5, burst_loop/7, paced_tally/5, summarize/4, live_tally/4]).
+-export([config/1, connect/1, loop/5, burst_loop/7, paced_tally/5, summarize/4, live_tally/4]).
 -export([connected_transport/2, watch/3, unwatch/1, failure/1, failures/1, failure_report/1]).
 -endif.
 
@@ -88,6 +88,7 @@ UDP payload the other clients count.
     payload :: repeat | records,
     compression :: string(),
     validation :: string(),
+    client_validation :: boolean(),
     slow_us :: non_neg_integer(),
     timeline_ms :: non_neg_integer()
 }).
@@ -121,6 +122,7 @@ flags() ->
         "compression",
         "dictionary",
         "validation",
+        "client-validation",
         "slow-us",
         "timeline-ms"
     ].
@@ -197,6 +199,12 @@ config(Flags) ->
             end,
         compression = flag(Flags, "compression", "none"),
         validation = flag(Flags, "validation", "none"),
+        client_validation =
+            case flag(Flags, "client-validation", "off") of
+                "off" -> false;
+                "on" -> true;
+                Other -> usage("unknown --client-validation ~s", [Other])
+            end,
         slow_us = integer(Flags, "slow-us", 0),
         timeline_ms = integer(Flags, "timeline-ms", 0)
     },
@@ -224,6 +232,8 @@ validate(#config{scenario = Scenario} = Config) ->
         usage("unknown --validation ~p", [Config#config.validation]),
     Config#config.validation =:= "none" orelse validated(Config) orelse
         usage("--validation ~s runs the validation scenarios only", [Config#config.validation]),
+    not Config#config.client_validation orelse validated(Config) orelse
+        usage("--client-validation on runs the validation scenarios only", []),
     live(Config) andalso Config#config.payload =/= repeat andalso
         usage("--payload records does not run the ~s scenario", [Scenario]),
     Checks = [
@@ -339,16 +349,22 @@ usage(Format, Args) ->
 
 %%% Running
 
-%% One channel per --connections, each with its own connection, and with the
+%% One channel per --connections, each with its own connection, with the
 %% bench-pad entry as its connection metadata under --metadata-scope
-%% connection.
+%% connection, and with the validator that checks the requests of its calls
+%% under --client-validation on.
 connect(#config{connections = Count, transport = Transport, flags = Flags} = Config) ->
-    Metadata =
+    Pad =
         case Config of
             #config{metadata_scope = "connection", metadata = Size} when Size > 0 ->
                 #{connection_metadata => pad(Size)};
             #config{} ->
                 #{}
+        end,
+    Metadata =
+        case Config#config.client_validation of
+            true -> Pad#{validator => trevrpc_interop:validator()};
+            false -> Pad
         end,
     %% The bulk call must share its connection with the paced calls.
     Opts =
@@ -940,6 +956,10 @@ validation_methods(#config{validation = "standard"}) ->
     {fun ?VALIDATION_BENCH:standard_unary/3, fun ?VALIDATION_BENCH:standard_client_stream/2};
 validation_methods(#config{validation = "cel"}) ->
     {fun ?VALIDATION_BENCH:cel_unary/3, fun ?VALIDATION_BENCH:cel_client_stream/2}.
+
+%% --client-validation as the result echoes it.
+client_validation(#config{client_validation = true}) -> <<"on">>;
+client_validation(#config{client_validation = false}) -> <<"off">>.
 
 %% The service whose calls the compression mode uses.
 service(Config) ->
@@ -1641,8 +1661,13 @@ summarize(Config, Window, Transport, Tallies) ->
                 end,
             Validated =
                 case validated(Config) of
-                    true -> Bursts#{validation => list_to_binary(Config#config.validation)};
-                    false -> Bursts
+                    true ->
+                        Bursts#{
+                            validation => list_to_binary(Config#config.validation),
+                            client_validation => client_validation(Config)
+                        };
+                    false ->
+                        Bursts
                 end,
             Slow =
                 case Window#window.slow_ns of

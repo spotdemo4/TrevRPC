@@ -7,20 +7,28 @@ import { createServer as createNetServer } from "node:net";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { Echo } from "../build/interop/gen/interop_pb.js";
+import { toBinary } from "@bufbuild/protobuf";
+
+import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.js";
+import { Echo, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
+import { BenchRequestSchema } from "../build/interop/gen/validation_bench_pb.js";
 import { parseBenchArguments } from "../interop-browser/bench-cli.js";
 import {
+  benchRequest,
   echoOperations,
   measure,
   measureLive,
   percentile,
   runBench,
   summarize,
+  validationClient,
+  validationOperations,
 } from "../interop-browser/bench.js";
 import { createJsonClient, jsonLines } from "../interop-browser/json-client.js";
 import { framesLost, measureCalls, stalenessSamples } from "../interop-browser/live.js";
 import { Records, newPayload } from "../interop-browser/records.js";
 import { createClient } from "../src/client.js";
+import { Code, TrevRpcError } from "../src/status.js";
 import { echoHandler } from "./echo-server.js";
 import { fakeTransport } from "./support.js";
 
@@ -288,6 +296,29 @@ test("a run that cannot connect says so, for run.py to run it again", async (t) 
   );
 });
 
+test("the result line echoes the validation rule set and client validation, for the validation scenarios only", () => {
+  const input = {
+    transport: "webtransport",
+    size: 64,
+    metadataSize: 0,
+    concurrency: 1,
+    duration: 1,
+    payload: "repeat",
+    compression: "none",
+    validation: "cel",
+    clientValidation: "on",
+  };
+  const measured = { latencies: [5], messages: 1, errors: 0 };
+  for (const scenario of ["validation-unary", "validation-client-stream"]) {
+    const result = summarize({ ...input, scenario }, measured);
+    assert.equal(result.scenario, scenario);
+    assert.equal(result.validation, "cel");
+    assert.equal(result.client_validation, "on");
+  }
+  const echo = summarize({ ...input, scenario: "unary" }, measured);
+  assert.equal("validation" in echo || "client_validation" in echo, false);
+});
+
 test("the result line has the native clients' fields", () => {
   const input = {
     scenario: "unary",
@@ -480,6 +511,200 @@ test("burst-stream numbers its echoes by request and checks them, against the ec
   // Only a burst that ends after the window can have echoes outside it.
   assert.ok(measured.messages >= measured.ops * 3 && measured.messages <= measured.ops * 3 + 2);
   assert.ok(measured.busy > 0 && measured.busy < 200, `busy ${measured.busy}`);
+});
+
+/**
+ * A ValidationBench server that answers as Echo.Unary and Echo.ClientStream do, for every rule
+ * set's methods: it records the method and the decoded request of each message it receives. It
+ * does not check rules.
+ */
+function validationServer() {
+  const received = [];
+  const handler = async (stream) => {
+    const { method } = await stream.readRequest();
+    let message = "";
+    let count = 0;
+    for (let request; (request = await stream.readMessage(BenchRequestSchema)) !== null; count++) {
+      received.push({ method, request });
+      message += request.message;
+    }
+    const index = method.endsWith("Unary") ? 0 : count;
+    await stream.writeMessage(EchoResponseSchema, { message, index });
+    await stream.writeStatus();
+    await stream.finish();
+    await stream.stopSending();
+  };
+  return { received, handler };
+}
+
+/**
+ * Runs one operation of each validation scenario on a ValidationBench client of the rule set,
+ * against a server that records what it receives; resolves with what the server received and the
+ * messages the operations moved.
+ */
+async function runValidationScenarios(
+  validation,
+  clientValidation,
+  { message = "x".repeat(8) } = {},
+) {
+  const server = validationServer();
+  const client = validationClient(fakeTransport(server.handler), clientValidation);
+  const operations = validationOperations(client, validation, {});
+  const moved = {};
+  for (const [scenario, count] of [
+    ["validation-unary", 1],
+    ["validation-client-stream", 3],
+  ]) {
+    const operation = operations[scenario]({ next: () => message }, count);
+    let moves = 0;
+    const carried = await operation.run(() => moves++);
+    operation.close();
+    moved[scenario] = { carried, moves };
+  }
+  return { received: server.received, moved };
+}
+
+test("the validation scenarios call the rule set's ValidationBench methods and count as unary and client-stream", async () => {
+  const bytes = [];
+  for (const [validation, unary, clientStream] of [
+    ["none", "Unary", "ClientStream"],
+    ["standard", "StandardUnary", "StandardClientStream"],
+    ["cel", "CelUnary", "CelClientStream"],
+  ]) {
+    const { received, moved } = await runValidationScenarios(validation, "off");
+    const service = "/trevrpc.interop.v1.ValidationBench/";
+    assert.deepEqual(
+      received.map(({ method }) => method.replace(service, "")),
+      [unary, ...Array.from({ length: 3 }, () => clientStream)],
+    );
+    // A unary call carries its request; a client-stream call each request as it is sent.
+    assert.deepEqual(moved, {
+      "validation-unary": { carried: 1, moves: 0 },
+      "validation-client-stream": { carried: 3, moves: 3 },
+    });
+    // The request around the payload is the same in every rule set, whatever the method's type.
+    for (const { request } of received) {
+      assert.equal(request.message, "xxxxxxxx");
+      bytes.push(Buffer.from(toBinary(BenchRequestSchema, request)).toString("hex"));
+    }
+  }
+  assert.equal(new Set(bytes).size, 1);
+  const request = Object.fromEntries(
+    Object.entries(benchRequest("m")).map(([key, value]) => [key, String(value)]),
+  );
+  assert.deepEqual(request, {
+    requestId: "0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20",
+    email: "alice@example.com",
+    region: "eu-west-1",
+    quantity: "3",
+    tags: "checkout,mobile,beta",
+    startMs: "1790000000000",
+    endMs: "1790000060000",
+    message: "m",
+  });
+});
+
+test("the validation scenarios fail a response that does not answer as Echo does", async () => {
+  // A server that answers every call with a response of another length and another count.
+  const transport = fakeTransport(async (stream) => {
+    await stream.readRequest();
+    while ((await stream.readMessage(BenchRequestSchema)) !== null) {
+      // Reads the requests.
+    }
+    await stream.writeMessage(EchoResponseSchema, { message: "short", index: 7 });
+    await stream.writeStatus();
+    await stream.finish();
+  });
+  const operations = validationOperations(validationClient(transport, "off"), "standard", {});
+  await assert.rejects(
+    operations["validation-unary"]({ next: () => "x".repeat(8) }).run(() => {}),
+    /response has 5 bytes, want 8/,
+  );
+  await assert.rejects(
+    operations["validation-client-stream"]({ next: () => "x".repeat(8) }, 2).run(() => {}),
+    /received 7 responses, want 2/,
+  );
+});
+
+test("--client-validation on checks each request against the rule set's rules before it is sent", async () => {
+  // The message rule of StandardBenchRequest and CelBenchRequest is max_len 1 MiB; BenchRequest has
+  // no rules, so none runs unchecked, and so does every rule set with off.
+  const large = "x".repeat(1024 * 1024 + 1);
+  for (const validation of ["standard", "cel"]) {
+    const server = validationServer();
+    const client = validationClient(fakeTransport(server.handler), "on");
+    const operations = validationOperations(client, validation, {});
+    for (const [scenario, count] of [
+      ["validation-unary", 1],
+      ["validation-client-stream", 2],
+    ]) {
+      await assert.rejects(
+        operations[scenario]({ next: () => large }, count).run(() => {}),
+        (error) => {
+          assert.ok(error instanceof TrevRpcError, `${error}`);
+          assert.equal(error.code, Code.InvalidArgument);
+          const [detail] = error.findDetails(ViolationsSchema);
+          assert.deepEqual(
+            detail.violations.map((violation) => violation.ruleId),
+            ["string.max_len"],
+            validation,
+          );
+          return true;
+        },
+        `${validation} ${scenario}`,
+      );
+    }
+    // Nothing was sent, and the requests that keep the rules go through.
+    assert.deepEqual(server.received, []);
+    const ok = await runValidationScenarios(validation, "on");
+    assert.equal(ok.received.length, 4);
+  }
+
+  for (const [validation, clientValidation] of [
+    ["none", "on"],
+    ["none", "off"],
+    ["standard", "off"],
+    ["cel", "off"],
+  ]) {
+    const server = validationServer();
+    const operations = validationOperations(
+      validationClient(fakeTransport(server.handler), clientValidation),
+      validation,
+      {},
+    );
+    const operation = operations["validation-unary"]({ next: () => large });
+    assert.equal(await operation.run(() => {}), 1, `${validation} ${clientValidation}`);
+    assert.equal(server.received.length, 1);
+  }
+});
+
+test("--client-validation on checks the CEL rules of CelBenchRequest, and not StandardBenchRequest's", async () => {
+  const rejected = async (client, method, request) => {
+    try {
+      await client[method](request);
+    } catch (error) {
+      return error
+        .findDetails(ViolationsSchema)
+        .flatMap(({ violations }) => violations.map((violation) => violation.ruleId));
+    }
+    return [];
+  };
+  const server = validationServer();
+  const client = validationClient(fakeTransport(server.handler), "on");
+  const ordered = { ...benchRequest("m"), endMs: 1n };
+  const repeated = { ...benchRequest("m"), tags: ["eu-west-1"] };
+  const unknown = { ...benchRequest("m"), region: "mars" };
+  assert.deepEqual(await rejected(client, "celUnary", ordered), ["window.ordered"]);
+  assert.deepEqual(await rejected(client, "celUnary", repeated), ["tags.not_region"]);
+  assert.deepEqual(await rejected(client, "celUnary", unknown), ["string.in"]);
+  assert.deepEqual(await rejected(client, "standardUnary", ordered), []);
+  assert.deepEqual(await rejected(client, "standardUnary", repeated), []);
+  assert.deepEqual(await rejected(client, "standardUnary", unknown), ["string.in"]);
+  assert.deepEqual(await rejected(client, "unary", unknown), []);
+  assert.deepEqual(
+    server.received.map(({ method }) => method.split("/").pop()),
+    ["StandardUnary", "StandardUnary", "Unary"],
+  );
 });
 
 /** A call the server started at origin microseconds, whose frames arrived 100 µs after they were due. */
@@ -958,6 +1183,47 @@ test("the bench command validates its arguments before launching a browser", asy
     }
   }
 
+  // The validation scenarios run over the TrevRPC lanes, with a rule set and, with the page
+  // checking requests, --client-validation on; every other scenario takes only the defaults.
+  const defaults = await parseBenchArguments(webtransport);
+  assert.equal(defaults.validation, "none");
+  assert.equal(defaults.clientValidation, "off");
+  for (const lane of [
+    webtransport,
+    webtransport.map((v) => (v === "webtransport" ? "websocket" : v)),
+  ]) {
+    for (const scenario of ["validation-unary", "validation-client-stream"]) {
+      const plain = await parseBenchArguments([...lane, "--scenario", scenario]);
+      assert.equal(plain.scenario, scenario);
+      assert.equal(plain.validation, "none");
+      assert.equal(plain.clientValidation, "off");
+      for (const validation of ["none", "standard", "cel"]) {
+        for (const clientValidation of ["off", "on"]) {
+          const checked = await parseBenchArguments([
+            ...lane,
+            "--scenario",
+            scenario,
+            "--validation",
+            validation,
+            "--client-validation",
+            clientValidation,
+          ]);
+          assert.equal(checked.validation, validation);
+          assert.equal(checked.clientValidation, clientValidation);
+        }
+      }
+    }
+  }
+  // Explicit defaults are accepted with any scenario.
+  const explicit = await parseBenchArguments([
+    ...webtransport,
+    "--validation",
+    "none",
+    "--client-validation",
+    "off",
+  ]);
+  assert.equal(explicit.scenario, "unary");
+
   // The message pins the check each case fails; cases with the same message fail different parts
   // of its condition.
   for (const [bad, message] of [
@@ -993,6 +1259,42 @@ test("the bench command validates its arguments before launching a browser", asy
       [...webtransport, "--scenario", "live-droppable", "--compression", "stream"],
       /^--compression stream runs unary, client-stream, bidi/,
     ],
+    [
+      [...webtransport, "--validation", "strict"],
+      /^--validation must be one of none, standard, cel/,
+    ],
+    [
+      [...webtransport, "--scenario", "validation-unary", "--client-validation", "yes"],
+      /^--client-validation must be one of off, on/,
+    ],
+    [
+      [...webtransport, "--validation", "standard"],
+      /^--validation standard runs validation-unary, validation-client-stream/,
+    ],
+    [
+      [...webtransport, "--scenario", "client-stream", "--validation", "cel"],
+      /^--validation cel runs validation-unary/,
+    ],
+    [
+      [...webtransport, "--scenario", "burst-stream", "--validation", "standard"],
+      /^--validation standard runs validation-unary/,
+    ],
+    [
+      [...webtransport, "--client-validation", "on"],
+      /^--client-validation on runs validation-unary, validation-client-stream/,
+    ],
+    [
+      [...webtransport, "--scenario", "live", "--client-validation", "on"],
+      /^--client-validation on runs validation-unary/,
+    ],
+    [
+      [...webtransport, "--scenario", "validation-unary", "--compression", "stream"],
+      /^--compression stream runs unary, client-stream, bidi/,
+    ],
+    [connect("connect-web", "--scenario", "validation-unary"), /^the connect-web lane runs/],
+    [connect("grpc-web", "--scenario", "validation-client-stream"), /^the grpc-web lane runs/],
+    [connect("json", "--scenario", "validation-unary"), /^the json lane runs/],
+    [connect("json-h3", "--scenario", "validation-client-stream"), /^the json-h3 lane runs/],
     [[...webtransport, "--pause=-1"], /^--pause must be between 0 and 86400 seconds/],
     [[...webtransport, "--pause", "Infinity"], /^--pause must be between 0 and 86400/],
     [[...webtransport, "--pause", "soon"], /^--pause must be between 0 and 86400/],
@@ -1043,6 +1345,10 @@ test("the bench page is browser-only and the interop page leaves connect-web out
   assert.match(bench, /["'`]\/done["'`]/);
   assert.match(bench, /nextHopProtocol/);
   assert.match(bench, /trevrpc\.interop\.v1\.Echo/);
+  // The page holds @trevrpc/protovalidate, for --client-validation, and the ValidationBench schema.
+  assert.match(bench, /validateFunc/);
+  assert.match(bench, /cannot be evaluated for an empty message/);
+  assert.match(bench, /CelBenchRequest/);
   assert.doesNotMatch(bench, /from\s*["']node:|require\(["']node:|process\.binding/);
   assert.doesNotMatch(await readFile(pageBundle, "utf8"), /Connect-Protocol-Version/i);
 });

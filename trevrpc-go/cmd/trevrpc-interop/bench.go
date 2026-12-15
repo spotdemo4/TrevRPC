@@ -22,6 +22,7 @@ import (
 
 	trevrpc "trev.zip/llc/trevrpc/trevrpc-go"
 	"trev.zip/llc/trevrpc/trevrpc-go/cmd/trevrpc-interop/interoppb"
+	"trev.zip/llc/trevrpc/trevrpc-go/protovalidatetrevrpc"
 )
 
 // benchGrace is how long operations that are still running when the measured
@@ -72,6 +73,10 @@ type benchConfig struct {
 	// validation is which ValidationBench request type the validation
 	// scenarios send: none, standard or cel.
 	validation string
+	// clientValidation is --client-validation: on makes the validation
+	// scenarios' clients check every request against its rules before
+	// sending it, off leaves that to the server.
+	clientValidation string
 	// slowUS is --slow-us: the latency in microseconds above which an operation
 	// counts as slow, or 0 to not count.
 	slowUS int
@@ -97,6 +102,7 @@ func (c *benchConfig) register(flags *flag.FlagSet) {
 	flags.StringVar(&c.compression, "compression", "none", "none, dictionary, stream or stream-dictionary")
 	flags.StringVar(&c.dictionary, "dictionary", "", "zstd dictionary file for the dictionary and stream-dictionary compression modes")
 	flags.StringVar(&c.validation, "validation", "none", "rules the validation scenarios' requests carry: none, standard or cel")
+	flags.StringVar(&c.clientValidation, "client-validation", "off", "whether the validation scenarios' clients check each request against the rules of its type before sending it: off or on")
 	flags.IntVar(&c.slowUS, "slow-us", 0, "count the operations, or paced messages, slower than this many microseconds as slow; 0 counts none")
 	flags.IntVar(&c.timelineMS, "timeline-ms", 0, "count the messages delivered in each interval of this many milliseconds of the window; 0 counts none")
 }
@@ -148,6 +154,12 @@ func (c *benchConfig) validate() error {
 	}
 	if c.validation != "none" && !c.validated() {
 		return fmt.Errorf("bench: --validation %s runs the validation scenarios only", c.validation)
+	}
+	if c.clientValidation != "off" && c.clientValidation != "on" {
+		return fmt.Errorf("bench: unknown --client-validation %q", c.clientValidation)
+	}
+	if c.clientValidation == "on" && !c.validated() {
+		return errors.New("bench: --client-validation on runs the validation scenarios only")
 	}
 	switch {
 	case c.size < 0:
@@ -205,6 +217,16 @@ func (c *benchConfig) bulkOptions() ([]trevrpc.CallOption, bool) {
 
 // burst reports whether the scenario sends bursts separated by pauses.
 func (c *benchConfig) burst() bool { return c.scenario == "burst-stream" }
+
+// requestValidator returns the validator the channels check requests with
+// before sending them, or nil when --client-validation is off, so that the
+// calls pay nothing for it.
+func (c *benchConfig) requestValidator() trevrpc.Validator {
+	if c.clientValidation != "on" {
+		return nil
+	}
+	return protovalidatetrevrpc.New(nil)
+}
 
 // validated reports whether the scenario calls ValidationBench.
 func (c *benchConfig) validated() bool {
@@ -296,7 +318,7 @@ type benchClients struct {
 }
 
 // The calls of Echo and CompressedEcho, which have the same messages, and of
-// ValidationBench, whose request types have the same encoding as BenchRequest.
+// ValidationBench, whose request types have the same encoding.
 type (
 	unaryCall[Req trevrpc.ProtoMessage]        func(context.Context, Req, ...trevrpc.CallOption) (*interoppb.EchoResponse, error)
 	openClientStream[Req trevrpc.ProtoMessage] func(context.Context, ...trevrpc.CallOption) (trevrpc.ClientStreamingCall[Req, *interoppb.EchoResponse], error)
@@ -317,25 +339,6 @@ func (c benchClients) clientStream(config benchConfig) openClientStream[*interop
 		return c.compressed.ClientStream
 	}
 	return c.echo.ClientStream
-}
-
-// validationUnary returns the ValidationBench unary call whose request type
-// carries the rules of --validation. Every request type has BenchRequest's
-// encoding, so each call sends a BenchRequest, and only the server's work
-// differs between them.
-func (c benchClients) validationUnary(config benchConfig) unaryCall[*interoppb.BenchRequest] {
-	path := benchValidations[config.validation].unary
-	return func(ctx context.Context, request *interoppb.BenchRequest, options ...trevrpc.CallOption) (*interoppb.EchoResponse, error) {
-		return trevrpc.Unary(ctx, c.channel, path, request, newEchoResponse, options...)
-	}
-}
-
-// validationClientStream is validationUnary for ClientStream.
-func (c benchClients) validationClientStream(config benchConfig) openClientStream[*interoppb.BenchRequest] {
-	path := benchValidations[config.validation].clientStream
-	return func(ctx context.Context, options ...trevrpc.CallOption) (trevrpc.ClientStreamingCall[*interoppb.BenchRequest, *interoppb.EchoResponse], error) {
-		return trevrpc.ClientStreaming[*interoppb.BenchRequest](ctx, c.channel, path, newEchoResponse, options...)
-	}
 }
 
 func newEchoResponse() *interoppb.EchoResponse { return &interoppb.EchoResponse{} }
@@ -390,10 +393,10 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 		return &burstWorkload{open: clients.echo.Bidi, options: config.callOptions(), payload: payload, count: config.messages, pause: time.Duration(config.pause * float64(time.Second))}
 	},
 	"validation-unary": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{operation: &unaryOperation[*interoppb.BenchRequest]{call: clients.validationUnary(config), request: newBenchRequest, options: config.callOptions(), payload: payload}}
+		return operationLoop{operation: benchValidations[config.validation].unaryOperation(clients, config, payload)}
 	},
 	"validation-client-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{operation: &clientStreamOperation[*interoppb.BenchRequest]{open: clients.validationClientStream(config), request: newBenchRequest, options: config.callOptions(), payload: payload, count: config.messages}}
+		return operationLoop{operation: benchValidations[config.validation].clientStreamOperation(clients, config, payload)}
 	},
 	"live": func(clients benchClients, config benchConfig, _ benchPayload) benchWorkload {
 		return &liveWorkload{open: openLive(clients.live.Frames), options: config.callOptions(), request: config.liveRequest(), grace: liveGrace}
@@ -1203,9 +1206,11 @@ type benchResult struct {
 	BulkMsgs    *uint64 `json:"bulk_msgs,omitempty"`
 	Payload     string  `json:"payload"`
 	Compression string  `json:"compression"`
-	// Validation is the rules the requests carried, which only the
-	// validation scenarios have.
-	Validation string `json:"validation,omitempty"`
+	// Validation is the rules the requests carried, and ClientValidation
+	// whether the client checked them, which only the validation scenarios
+	// have.
+	Validation       string `json:"validation,omitempty"`
+	ClientValidation string `json:"client_validation,omitempty"`
 	// Slow counts the measured operations, or paced messages, slower than
 	// --slow-us, and is nil without it.
 	Slow *uint64 `json:"slow,omitempty"`
@@ -1239,6 +1244,7 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 		}
 		dialOptions.Compression = compression
 	}
+	dialOptions.Validator = config.requestValidator()
 	if config.metadataScope == "connection" {
 		dialOptions.ConnectionMetadata = config.padMetadata()
 	}
@@ -1490,39 +1496,40 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 	if config.paced() || config.live() {
 		rate = config.rate
 	}
-	var validation string
+	var validation, clientValidation string
 	if config.validated() {
-		validation = config.validation
+		validation, clientValidation = config.validation, config.clientValidation
 	}
 	var slowCount *uint64
 	if config.slowUS > 0 {
 		slowCount = &slow
 	}
 	return benchResult{
-		Scenario:      config.scenario,
-		Transport:     string(transport),
-		Size:          config.size,
-		MetadataSize:  config.metadata,
-		MetadataScope: config.metadataScope,
-		Connections:   config.connections,
-		Concurrency:   config.concurrency,
-		DurationS:     seconds,
-		Ops:           ops,
-		Msgs:          messages,
-		Lost:          lost,
-		Rate:          rate,
-		PauseS:        pause,
-		BusyS:         busySeconds,
-		Payload:       config.payload,
-		Compression:   config.compression,
-		Validation:    validation,
-		Slow:          slowCount,
-		Timeline:      timeline,
-		Errors:        failures,
-		OpsPerSec:     float64(ops) / seconds,
-		MsgsPerSec:    msgsPerSec,
-		BytesPerSec:   msgsPerSec * float64(config.size),
-		LatencyUS:     latencyPercentiles(latencies),
+		Scenario:         config.scenario,
+		Transport:        string(transport),
+		Size:             config.size,
+		MetadataSize:     config.metadata,
+		MetadataScope:    config.metadataScope,
+		Connections:      config.connections,
+		Concurrency:      config.concurrency,
+		DurationS:        seconds,
+		Ops:              ops,
+		Msgs:             messages,
+		Lost:             lost,
+		Rate:             rate,
+		PauseS:           pause,
+		BusyS:            busySeconds,
+		Payload:          config.payload,
+		Compression:      config.compression,
+		Validation:       validation,
+		ClientValidation: clientValidation,
+		Slow:             slowCount,
+		Timeline:         timeline,
+		Errors:           failures,
+		OpsPerSec:        float64(ops) / seconds,
+		MsgsPerSec:       msgsPerSec,
+		BytesPerSec:      msgsPerSec * float64(config.size),
+		LatencyUS:        latencyPercentiles(latencies),
 	}, nil
 }
 

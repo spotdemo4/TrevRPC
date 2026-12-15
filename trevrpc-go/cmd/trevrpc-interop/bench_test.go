@@ -538,36 +538,44 @@ func (c *scriptedBidi) CloseSend() error {
 func (c *scriptedBidi) Close() error { return c.CloseSend() }
 
 // TestBenchValidationScenariosCallEveryRequestType runs the validation
-// scenarios with each --validation value and checks that the result names it.
+// scenarios with each --validation and --client-validation value and checks
+// that the result names them. The requests keep every rule, so the client's
+// check passes them all.
 func TestBenchValidationScenariosCallEveryRequestType(t *testing.T) {
 	certFile, ports := startBenchServer(t)
 	const size, messages = 100, 5
 	for _, scenario := range []string{"validation-unary", "validation-client-stream"} {
 		for _, validation := range []string{"none", "standard", "cel"} {
-			t.Run(scenario+"/"+validation, func(t *testing.T) {
-				t.Parallel()
-				args := []string{
-					"bench",
-					"--addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.Native)),
-					"--ca", certFile,
-					"--scenario", scenario,
-					"--validation", validation,
-					"--size", strconv.Itoa(size),
-					"--messages", strconv.Itoa(messages),
-					"--concurrency", "2",
-					"--duration", "0.2",
-					"--warmup", "0.05",
-				}
-				stdout := benchLine(t, args...)
-				checkBenchLine(t, stdout, scenario, "quic", size, 0, messages, true, false)
-				var got struct{ Validation string }
-				if err := json.Unmarshal([]byte(stdout), &got); err != nil {
-					t.Fatal(err)
-				}
-				if got.Validation != validation {
-					t.Errorf("validation = %q, want %q", got.Validation, validation)
-				}
-			})
+			for _, clientValidation := range []string{"off", "on"} {
+				t.Run(scenario+"/"+validation+"/client-"+clientValidation, func(t *testing.T) {
+					t.Parallel()
+					args := []string{
+						"bench",
+						"--addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.Native)),
+						"--ca", certFile,
+						"--scenario", scenario,
+						"--validation", validation,
+						"--client-validation", clientValidation,
+						"--size", strconv.Itoa(size),
+						"--messages", strconv.Itoa(messages),
+						"--concurrency", "2",
+						"--duration", "0.2",
+						"--warmup", "0.05",
+					}
+					stdout := benchLine(t, args...)
+					checkBenchLine(t, stdout, scenario, "quic", size, 0, messages, true, false)
+					var got struct {
+						Validation       string
+						ClientValidation string `json:"client_validation"`
+					}
+					if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+						t.Fatal(err)
+					}
+					if got.Validation != validation || got.ClientValidation != clientValidation {
+						t.Errorf("validation, client_validation = %q, %q, want %q, %q", got.Validation, got.ClientValidation, validation, clientValidation)
+					}
+				})
+			}
 		}
 	}
 }
@@ -708,6 +716,9 @@ func checkBenchLine(t *testing.T, output, scenario, transport string, size, meta
 	}
 	if _, has := got["validation"]; has != strings.HasPrefix(scenario, "validation-") {
 		t.Errorf("validation = %v, want it in the validation scenarios only", got["validation"])
+	}
+	if _, has := got["client_validation"]; has != strings.HasPrefix(scenario, "validation-") {
+		t.Errorf("client_validation = %v, want it in the validation scenarios only", got["client_validation"])
 	}
 	if want := ops / 0.2; number("ops_per_sec") != want {
 		t.Errorf("ops_per_sec = %v, want %v", got["ops_per_sec"], want)
@@ -890,6 +901,9 @@ func TestBenchCommandLineErrors(t *testing.T) {
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "validation-unary", "--validation", "bogus"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "unary", "--validation", "cel"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "validation-client-stream", "--compression", "stream"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "validation-unary", "--client-validation", "bogus"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "unary", "--client-validation", "on"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--client-validation", "on"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--payload", "records"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live-droppable", "--compression", "stream"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--compression", "dictionary", "--dictionary", "d"},

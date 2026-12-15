@@ -142,22 +142,30 @@ each cell once per rule set:
 
 - Every request is the same realistic request around a `--size`-byte `message`, which keeps
   every rule; `--payload` fills `message` as it fills `EchoRequest.message`. The three request
-  types have the same encoding, so every client sends a `BenchRequest` on the method of its rule
-  set, and only the server's work differs between them.
+  types have the same encoding, so every client sends the same bytes on the method of its rule
+  set, and only the server's work differs between them: a `BenchRequest`, or with
+  `--client-validation on`, the rule set's own type, which the client checks against its rules.
 - The Go server checks each decoded request with `protovalidatetrevrpc`. The Rust server checks
   the encoded request with `trevrpc-protovalidate`, which decodes it a second time, into a
   dynamic message, to evaluate the rules. The Erlang server checks the encoded request with
   `trevrpc_protovalidate`, which decodes only the fields the rules read.
-- Only the TrevRPC native clients run them, over `quic` and `tcp`, without compression; the
-  baselines have no validation and the browsers' lanes do not run them.
+- Only the TrevRPC clients run them, natively over `quic` and `tcp` and in the browser over
+  `webtransport` and `websocket`, without compression; the baselines and the browsers' fetch
+  lanes have no validation.
 - `--client-validations LIST` (default `off`) also runs each cell with `on`, for the clients that
   check requests themselves, as an application with client-side validation does. Each request is
   then checked twice, by the client before it sends it and by the server, so the difference from
-  `off` is what checking on the client costs. Only the Android client checks them, with
+  `off` is what checking on the client costs. Every TrevRPC client checks them with its runtime's
+  request validation, as an application does: the Go client with `protovalidatetrevrpc` as its
+  `DialOptions.Validator`, the Rust client with `trevrpc-protovalidate`'s request check, the
+  Erlang client with `trevrpc_protovalidate` as its channel's `validator`, the Python client with
+  `trevrpc.protovalidate.RequestValidator`, the browser client with `@trevrpc/protovalidate`, and
+  the Android client with
   [`zip.trev.trevrpc:protovalidate-javalite`](../trevrpc-kotlin/protovalidate-javalite), whose
-  rules `protoc-gen-protovalidate-javalite` compiled with the client; the summary marks its cells
-  `+client` in the `rules` column, as in `cel+client`. The tables leave `on` out for the other
-  clients, which refuse `--client-validation`.
+  rules `protoc-gen-protovalidate-javalite` compiled with the client. The Swift client has no
+  request validation yet (#1102), so the tables leave `on` out for it, and it refuses
+  `--client-validation`. The summary marks those cells `+client` in the `rules` column, as in
+  `cel+client`.
 
 ## Live frames
 
@@ -475,19 +483,19 @@ tethered traffic apart from the phone's own, so note the plan.
 browser with Playwright, runs one cell there, and prints the [client](#client)
 result line. Its lanes, as the `transport` column names them:
 
-| Lane             | Client                         | Server                                  | Scenarios                         |
-| ---------------- | ------------------------------ | --------------------------------------- | --------------------------------- |
-| `webtransport`   | trevrpc-js over WebTransport   | every TrevRPC server                    | the four Echo, burst-stream, live |
-| `websocket`      | trevrpc-js, QMux on WebSocket  | every TrevRPC server                    | the four Echo, burst-stream, live |
-| `connect-web`    | connect-web, HTTP/2            | the baseline's Connect server (connect) | unary, server-stream              |
-| `connect-web-h3` | connect-web, HTTP/3            | the baseline's Connect server (connect) | unary, server-stream              |
-| `grpc-web`       | connect-web's gRPC-Web, HTTP/2 | the baseline's Connect server (connect) | unary, server-stream              |
-| `json`           | `fetch` and JSON, HTTP/2       | the baseline's JSON API (connect)       | unary, server-stream              |
-| `json-h3`        | `fetch` and JSON, HTTP/3       | the baseline's JSON API (connect)       | unary, server-stream              |
+| Lane             | Client                         | Server                                  | Scenarios                                     |
+| ---------------- | ------------------------------ | --------------------------------------- | --------------------------------------------- |
+| `webtransport`   | trevrpc-js over WebTransport   | every TrevRPC server                    | the four Echo, burst-stream, live, validation |
+| `websocket`      | trevrpc-js, QMux on WebSocket  | every TrevRPC server                    | the four Echo, burst-stream, live, validation |
+| `connect-web`    | connect-web, HTTP/2            | the baseline's Connect server (connect) | unary, server-stream                          |
+| `connect-web-h3` | connect-web, HTTP/3            | the baseline's Connect server (connect) | unary, server-stream                          |
+| `grpc-web`       | connect-web's gRPC-Web, HTTP/2 | the baseline's Connect server (connect) | unary, server-stream                          |
+| `json`           | `fetch` and JSON, HTTP/2       | the baseline's JSON API (connect)       | unary, server-stream                          |
+| `json-h3`        | `fetch` and JSON, HTTP/3       | the baseline's JSON API (connect)       | unary, server-stream                          |
 
 - The four Echo scenarios are `unary`, `server-stream`, `client-stream`, and
-  `bidi`; the TrevRPC lanes also run `burst-stream` and the
-  [live](#live-frames) scenarios. connect-web, gRPC-Web and JSON call through `fetch`, which cannot
+  `bidi`; the TrevRPC lanes also run `burst-stream`, the [live](#live-frames) scenarios and the
+  [validation](#validation) scenarios, with or without the client checking the requests. connect-web, gRPC-Web and JSON call through `fetch`, which cannot
   stream a request, so they run `unary` and `server-stream` only.
 - The JSON lanes are how most web apps get data from their server, with no RPC
   framework: the page posts `JSON.stringify` of the request and reads
@@ -570,8 +578,7 @@ for the whole run.
   (see [Android emulator](#android-emulator)). It runs `unary`, `server-stream`,
   `client-stream`, `bidi`, `paced`, `burst-stream`, `validation-unary` and
   `validation-client-stream` over one connection with the `repeat` payload and no compression,
-  refuses other cells with exit status 2, and reports no `wire_B/msg`. It is the only client that
-  takes `--client-validation on`.
+  refuses other cells with exit status 2, and reports no `wire_B/msg`.
 - `--size` (default 64) is the length of `EchoRequest.message` in bytes.
 - `--concurrency` (default 1) is the number of workers, each with exactly one
   call or stream in flight.
@@ -634,8 +641,8 @@ for the whole run.
   non-zero for a value other than `none` with any other scenario.
 - `--client-validation` (default `off`) makes the validation scenarios check each request against
   the rules of its rule set before sending it, as an application with client-side validation
-  does. Only the Android client takes it; `run.py` passes it only with `on`, so the other clients
-  never see it. A client exits non-zero for `on` with any other scenario.
+  does. Every TrevRPC client but Swift's takes it; `run.py` passes it only with `on`, so a client
+  without it runs every other cell. A client exits non-zero for `on` with any other scenario.
 - `--slow-us` (default 0) turns on the `slow` count: with a positive value, the
   result counts how many of the operations the window counts took longer than
   that many microseconds, and for the paced scenarios, how many of the messages
@@ -670,7 +677,7 @@ for the whole run.
 | `paced-bulk`               | `paced`, next to a bulk call on every connection at the default priority                                                       | 1 if echoed in time    |
 | `paced-background`         | `paced-bulk` with the bulk call at urgency 7, incremental                                                                      | 1 if echoed in time    |
 | `burst-stream`             | One burst on a `Bidi` stream that each worker keeps open: send `{message, count: messages}`, read its echoes, then `--pause`   | `messages`             |
-| `validation-unary`         | `unary` on the `ValidationBench` unary method of `--validation`, with a `BenchRequest`                                         | 1                      |
+| `validation-unary`         | `unary` on the `ValidationBench` unary method of `--validation`, with a `BenchRequest` (see [Validation](#validation))         | 1                      |
 | `validation-client-stream` | `client-stream` on the `ValidationBench` client-streaming method of `--validation`, sending `BenchRequest`s                    | `messages`             |
 | `live`                     | `LiveBench.Frames {size, rate}` for the whole run, reading every frame (see [Live frames](#live-frames))                       | frames received        |
 | `live-droppable`           | `live` on `LiveBench.DroppableFrames`                                                                                          | frames received        |

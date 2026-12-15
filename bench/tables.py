@@ -69,8 +69,10 @@ ANDROID_SCENARIOS = (
     "validation-unary",
     "validation-client-stream",
 )
-# The clients that check the validation scenarios' requests themselves with --client-validation on.
-CLIENT_VALIDATION_CLIENTS = ("android",)
+# The clients that check the validation scenarios' requests themselves with --client-validation on:
+# every TrevRPC client but Swift's, which has no request validation yet (#1102), and the browsers'
+# TrevRPC lanes.
+CLIENT_VALIDATION_CLIENTS = ("go", "rust", "erlang", "python", "android", "chromium", "firefox")
 
 
 def refused(cell: Cell) -> bool:
@@ -178,8 +180,10 @@ def live(cell: Cell) -> bool:
 
 
 def validation(cell: Cell) -> bool:
-    """Each runtime's client against its own server over QUIC: what validation costs next to the
-    transport does not depend on it."""
+    """Each runtime's client against its own server over QUIC, and Chromium over WebTransport
+    against the Go server: what validation costs next to the transport does not depend on it."""
+    if cell.client == "chromium":
+        return cell.server == "go" and cell.transport == "webtransport"
     return own_server(cell) and cell.transport == "quic"
 
 

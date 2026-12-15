@@ -49,6 +49,8 @@ bench_test_() ->
                     {timeout, 60, fun() -> connection_metadata(Env) end}},
                 {"the validation scenarios, with each rule set",
                     {timeout, 60, fun() -> validation(Env) end}},
+                {"--client-validation on checks each request before it is sent",
+                    {timeout, 60, fun() -> client_validation(Env) end}},
                 {"what the runtime cannot do is a usage error", fun() -> refusals(Env) end},
                 {"Echo.Bidi answers a request with max(count, 1) echoes of its number",
                     {timeout, 60, fun() -> bidi_counts(Env) end}},
@@ -310,22 +312,109 @@ connection_metadata(#{flags := Flags}) ->
      || Transport <- ["quic", "tcp"]
     ].
 
-%% Every request keeps the rules of its rule set, which the server checks:
-%% none fails.
+%% Every request keeps the rules of its rule set, which the server checks, and
+%% the client too under --client-validation on: none fails. The result echoes
+%% --client-validation for these scenarios only.
 validation(#{flags := Flags}) ->
     [
         begin
             Result = measured(Flags#{
-                "transport" => Transport, "scenario" => Scenario, "validation" => Validation
+                "transport" => Transport,
+                "scenario" => Scenario,
+                "validation" => Validation,
+                "client-validation" => ClientValidation
             }),
             ?assertMatch(#{errors := 0, lost := 0}, Result),
             ?assertEqual(list_to_binary(Validation), maps:get(validation, Result)),
+            ?assertEqual(list_to_binary(ClientValidation), maps:get(client_validation, Result)),
             ?assert(maps:get(ops, Result) > 0)
         end
      || Transport <- ["quic", "tcp"],
         Scenario <- ["validation-unary", "validation-client-stream"],
-        Validation <- ["none", "standard", "cel"]
-    ].
+        Validation <- ["none", "standard", "cel"],
+        ClientValidation <- ["off", "on"]
+    ] ++
+        [
+            %% Off by default, and absent for the other scenarios.
+            begin
+                Default = measured(Flags#{"scenario" => "validation-unary"}),
+                ?assertEqual(<<"off">>, maps:get(client_validation, Default))
+            end,
+            begin
+                Other = measured(Flags#{"scenario" => "unary"}),
+                ?assertNot(is_map_key(client_validation, Other))
+            end
+        ].
+
+%% The channels of --client-validation on check the requests of calls, each
+%% against the rules of the request type of its rule set, before they are
+%% sent: a streamed request that breaks them is not sent and the call goes
+%% on, where channels of off send it, and the server answers it later.
+client_validation(#{flags := Flags}) ->
+    Open = fun(Validation, ClientValidation) ->
+        Config = trevrpc_interop_bench:config(Flags#{
+            "transport" => "quic",
+            "scenario" => "validation-client-stream",
+            "validation" => Validation,
+            "client-validation" => ClientValidation
+        }),
+        {ok, [Channel]} = trevrpc_interop_bench:connect(Config),
+        Channel
+    end,
+    Valid = bench_request(),
+    Invalid = Valid#{quantity := 0},
+    %% CelBenchRequest's CEL rules: the window must end after it starts.
+    Backwards = Valid#{start_ms := 20, end_ms := 10},
+    Streamed = fun(Channel, Stream, Request) ->
+        {ok, Call} = Stream(Channel, #{}),
+        Sent = trevrpc_client:send(Call, Request),
+        trevrpc_client:cancel(Call),
+        Sent
+    end,
+    Bench = trevrpc_interop_v1_validation_bench,
+    [
+        begin
+            On = Open(Validation, "on"),
+            try
+                ?assertMatch(ok, Streamed(On, Stream, Valid)),
+                ?assertMatch({invalid, #{code := invalid_argument}}, Streamed(On, Stream, Bad))
+            after
+                trevrpc_channel:close(On)
+            end,
+            Off = Open(Validation, "off"),
+            try
+                ?assertMatch(ok, Streamed(Off, Stream, Bad))
+            after
+                trevrpc_channel:close(Off)
+            end
+        end
+     || {Validation, Stream, Bad} <- [
+            {"standard", fun Bench:standard_client_stream/2, Invalid},
+            {"cel", fun Bench:cel_client_stream/2, Invalid},
+            {"cel", fun Bench:cel_client_stream/2, Backwards}
+        ]
+    ] ++
+        %% BenchRequest has no rules, whichever the request.
+        begin
+            Plain = Open("none", "on"),
+            try
+                [?assertMatch(ok, Streamed(Plain, fun Bench:client_stream/2, Invalid))]
+            after
+                trevrpc_channel:close(Plain)
+            end
+        end.
+
+bench_request() ->
+    #{
+        request_id => <<"0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20">>,
+        email => <<"alice@example.com">>,
+        region => <<"eu-west-1">>,
+        quantity => 3,
+        tags => [<<"checkout">>],
+        start_ms => 1790000000000,
+        end_ms => 1790000060000,
+        message => <<"x">>
+    }.
 
 refusals(#{flags := Flags}) ->
     Refused = fun(Extra) ->
@@ -333,6 +422,11 @@ refusals(#{flags := Flags}) ->
     end,
     Refused(#{"scenario" => "unary", "validation" => "standard"}),
     Refused(#{"scenario" => "validation-unary", "validation" => "nope"}),
+    %% --client-validation takes off or on, and on runs the validation scenarios
+    %% only.
+    Refused(#{"scenario" => "validation-unary", "client-validation" => "yes"}),
+    Refused(#{"scenario" => "unary", "client-validation" => "on"}),
+    Refused(#{"scenario" => "live", "client-validation" => "on"}),
     Refused(#{"scenario" => "server-stream", "compression" => "stream"}),
     Refused(#{"scenario" => "unary", "compression" => "dictionary"}),
     Refused(#{"scenario" => "nope"}),

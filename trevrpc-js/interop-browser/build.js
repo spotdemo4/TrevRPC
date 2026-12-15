@@ -1,8 +1,9 @@
-// Generates the Echo, UnreliableEcho, DroppableEcho, CompressedEcho, ValidatedEcho and LiveBench services, and the
-// buf.validate messages of ValidatedEcho's violations, from the shared interop protos with
-// protoc-gen-es, for the TrevRPC client and connect-web alike, with the message codecs of
-// protoc-gen-trevrpc-js, which the TrevRPC client uses, and bundles the browser pages
-// that run the interop scenarios and the load benchmark. Output goes to build/interop/.
+// Generates the Echo, UnreliableEcho, DroppableEcho, CompressedEcho, ValidatedEcho, ValidationBench
+// and LiveBench services, and the buf.validate messages of the validation violations and rules,
+// from the shared interop protos with protoc-gen-es, for the TrevRPC client and connect-web alike,
+// with the message codecs of protoc-gen-trevrpc-js, which the TrevRPC client uses, and bundles the
+// browser pages that run the interop scenarios and the load benchmark, the latter with
+// @trevrpc/protovalidate for --client-validation. Output goes to build/interop/.
 import { mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -27,6 +28,7 @@ export async function buildInterop() {
       "unreliable.proto",
       "compressed.proto",
       "validated.proto",
+      "validation_bench.proto",
       "live_bench.proto",
       "buf/validate/validate.proto",
       "trevrpc/options.proto",

@@ -30,6 +30,9 @@ mkUvPackage (finalAttrs: {
   };
   python = python314;
   groups = [ "dev" ];
+  # trevrpc.protovalidate's dependency, for the interop client's bench, which checks requests on
+  # the client with --client-validation on, as an application with the extra does.
+  extras = [ "protovalidate" ];
 
   env = {
     TREVRPC_WIRE_GOLDEN = "${wireGolden}";

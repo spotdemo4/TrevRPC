@@ -75,7 +75,8 @@ let
   # schema options, and the wire and compression tests read the shared golden vectors; all of them
   # live outside this directory, as does the root oxlint config that ours extends. The Effect adapter
   # in effect/ and the protovalidate adapter in protovalidate/ are packages of their own, which
-  # adapter.nix builds, and so are @trevrpc/qmux in qmux/ and @trevrpc/zstd in zstd/. The source of
+  # adapter.nix builds, and so are @trevrpc/qmux in qmux/ and @trevrpc/zstd in zstd/; of the
+  # protovalidate adapter only src/ is kept, which the bench page bundles. The source of
   # protoc-gen-trevrpc-js/ is kept: the build runs it to generate the codecs it tests.
   sourceTree = lib.fileset.toSource {
     root = ../.;
@@ -97,6 +98,11 @@ let
           ./adapter.nix
         ]
       ))
+      # The load benchmark's page bundles the source of @trevrpc/protovalidate, for
+      # --client-validation, and resolves what it imports from here: without the package's own
+      # package.json, @trevrpc/trevrpc-js is this package, and @bufbuild/protovalidate is a dev
+      # dependency.
+      ./protovalidate/src
     ];
   };
 in

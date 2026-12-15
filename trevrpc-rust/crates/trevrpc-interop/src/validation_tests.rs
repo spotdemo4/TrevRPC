@@ -16,7 +16,7 @@ use crate::proto::{
     BenchRequest, DESCRIPTOR_SET, EchoResponse, ValidatedEchoClient, ValidatedRequest,
     validated_echo_paths,
 };
-use crate::validation::bench_request;
+use crate::validation::{Validation, bench_request};
 
 fn validate(
     validator: &Validator,
@@ -78,19 +78,19 @@ fn the_bench_request_keeps_every_rule() {
 
 /// A transport that records what the clients send it, and never answers a streaming call.
 #[derive(Default)]
-struct RecordingTransport {
+pub struct RecordingTransport {
     calls: Mutex<Vec<String>>,
     uploads: Mutex<Vec<BoxStream<Vec<u8>>>>,
 }
 
 impl RecordingTransport {
-    fn calls(&self) -> Vec<String> {
+    pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 
     /// The messages the clients uploaded on their first streaming call, once its request stream
     /// has finished.
-    async fn uploaded(&self) -> Vec<String> {
+    pub async fn uploaded(&self) -> Vec<String> {
         let upload = self.uploads.lock().unwrap().remove(0);
         upload
             .map(|body| {
@@ -99,6 +99,16 @@ impl RecordingTransport {
                     .message
             })
             .collect()
+            .await
+    }
+
+    /// How many messages the clients uploaded on their first streaming call before its request
+    /// stream ended, however it ended.
+    pub async fn uploaded_count(&self) -> usize {
+        let upload = self.uploads.lock().unwrap().remove(0);
+        upload
+            .filter(|body| std::future::ready(body.is_ok()))
+            .count()
             .await
     }
 }
@@ -195,4 +205,43 @@ async fn a_validating_client_rejects_invalid_streamed_messages_without_sending_t
     call.close_send().unwrap();
 
     assert_eq!(transport.uploaded().await, ["a", "b"]);
+}
+
+/// With `--client-validation on`, the check of a rule set is its own request type's, which the
+/// `BenchRequest` the scenarios send is checked against by encoding; a type without rules has none.
+#[test]
+fn the_client_check_is_the_rule_sets_own() {
+    assert!(Validation::None.request_check().is_none());
+    let standard = Validation::Standard.request_check().unwrap();
+    let cel = Validation::Cel.request_check().unwrap();
+
+    let request = bench_request("hello".to_owned());
+    for check in [&standard, &cel] {
+        check.check(&request.encode_to_vec()).unwrap();
+    }
+
+    // The window rule is CEL's alone.
+    let unordered = BenchRequest {
+        end_ms: request.start_ms,
+        ..request.clone()
+    };
+    standard.check(&unordered.encode_to_vec()).unwrap();
+    let status = cel
+        .check(&unordered.encode_to_vec())
+        .expect_err("the window rule is broken")
+        .into_status();
+    assert_eq!(status.code(), Code::InvalidArgument);
+
+    // A standard rule is both types'.
+    let invalid = BenchRequest {
+        email: "alice".to_owned(),
+        ..request
+    };
+    for check in [&standard, &cel] {
+        let status = check
+            .check(&invalid.encode_to_vec())
+            .expect_err("the email rule is broken")
+            .into_status();
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
 }

@@ -1,7 +1,7 @@
 // The browser lanes of the load benchmark (bench/README.md), and the scenarios each runs. The
-// TrevRPC lanes run the Echo scenarios, the burst one and the live ones; connect-web, gRPC-Web and
-// plain JSON reach their server through fetch, which cannot stream a request, so they run the unary
-// and server-streaming ones.
+// TrevRPC lanes run the Echo scenarios, the burst one, the validation ones and the live ones;
+// connect-web, gRPC-Web and plain JSON reach their server through fetch, which cannot stream a
+// request, so they run the unary and server-streaming ones.
 const EchoScenarios = Object.freeze(["unary", "server-stream", "client-stream", "bidi"]);
 /** The live scenarios, which call LiveBench: one call for the whole run (bench/README.md). */
 export const LiveScenarios = Object.freeze(["live", "live-droppable"]);
@@ -10,8 +10,22 @@ export const LiveScenarios = Object.freeze(["live", "live-droppable"]);
  * bursts (bench/README.md).
  */
 export const BurstScenarios = Object.freeze(["burst-stream"]);
+/**
+ * The validation scenarios, which are unary and client-stream calls of ValidationBench
+ * (bench/README.md).
+ */
+export const ValidationScenarios = Object.freeze(["validation-unary", "validation-client-stream"]);
+/** The rule sets of --validation, which pick the ValidationBench methods (bench/README.md). */
+export const ValidationRuleSets = Object.freeze(["none", "standard", "cel"]);
+/** The values of --client-validation. */
+export const ClientValidations = Object.freeze(["off", "on"]);
 /** What the TrevRPC lanes run, without compression. */
-const TrevRpcScenarios = Object.freeze([...EchoScenarios, ...BurstScenarios, ...LiveScenarios]);
+const TrevRpcScenarios = Object.freeze([
+  ...EchoScenarios,
+  ...BurstScenarios,
+  ...ValidationScenarios,
+  ...LiveScenarios,
+]);
 const FetchScenarios = Object.freeze(["unary", "server-stream"]);
 const CompressedScenarios = Object.freeze(["unary", "client-stream", "bidi"]);
 

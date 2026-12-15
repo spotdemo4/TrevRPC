@@ -21,7 +21,7 @@
 //!                            [--payload repeat|records]
 //!                            [--compression none|dictionary|stream|stream-dictionary]
 //!                            [--dictionary <file>] [--min-quic-connections 1]
-//!                            [--validation none|standard|cel]
+//!                            [--validation none|standard|cel] [--client-validation off|on]
 //!                            [--slow-us 0] [--timeline-ms 0]
 //! ```
 //!
@@ -105,6 +105,7 @@ async fn main() -> ExitCode {
                 "dictionary",
                 "min-quic-connections",
                 "validation",
+                "client-validation",
                 "slow-us",
                 "timeline-ms",
             ],

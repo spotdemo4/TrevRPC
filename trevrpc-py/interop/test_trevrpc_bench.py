@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
+import io
+import json
 import unittest
 from types import SimpleNamespace
-from typing import cast, override
+from typing import Any, ClassVar, cast, override
+from unittest import mock
 
+import trevrpc
 import trevrpc_bench
 from gen.interop_pb import EchoRequest, EchoResponse
 from gen.live_bench_pb import Frame, LiveRequest
-from trevrpc import Code, TrevRpcError
+from gen.validation_bench_pb import BenchRequest, CelBenchRequest, StandardBenchRequest
+from trevrpc import Code, MessageValidator, TrevRpcError
+from trevrpc.protovalidate import RequestValidator
 from trevrpc_bench import (
     BenchError,
     Clock,
@@ -106,6 +113,18 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(1, result["lost"])
         self.assertEqual(100.0, result["rate"])
         self.assertNotIn("validation", result)
+        self.assertNotIn("client_validation", result)
+
+    def test_the_validation_scenarios_echo_the_rules_and_the_client_check(self) -> None:
+        workers = [Worker(latencies=[0.001], messages=1)]
+        result = summarize(config(scenario="validation-unary", validation="cel"), "quic", workers)
+        self.assertEqual("cel", result["validation"])
+        self.assertEqual("off", result["client_validation"])
+        result = summarize(
+            config(scenario="validation-client-stream", client_validation="on"), "quic", workers
+        )
+        self.assertEqual("none", result["validation"])
+        self.assertEqual("on", result["client_validation"])
 
     def test_slow_counts_the_latencies_above_the_threshold(self) -> None:
         workers = [Worker(latencies=[0.010, 0.040, 0.041, 0.100], messages=4)]
@@ -1095,6 +1114,21 @@ class CheckTest(unittest.TestCase):
         args = self.parse("--scenario", "unary", "--validation", "cel")
         self.assertIn("validation scenarios only", trevrpc_bench.check(args) or "")
 
+    def test_client_validation_runs_the_validation_scenarios_only(self) -> None:
+        for scenario in ("validation-unary", "validation-client-stream"):
+            for value in ("off", "on"):
+                args = self.parse("--scenario", scenario, "--client-validation", value)
+                self.assertIsNone(trevrpc_bench.check(args))
+        self.assertEqual("off", self.parse("--scenario", "validation-unary").client_validation)
+        args = self.parse("--scenario", "unary", "--client-validation", "off")
+        self.assertIsNone(trevrpc_bench.check(args))
+        args = self.parse("--scenario", "unary", "--client-validation", "on")
+        self.assertIn("validation scenarios only", trevrpc_bench.check(args) or "")
+
+    def test_client_validation_takes_off_or_on(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parse("--scenario", "validation-unary", "--client-validation", "yes")
+
     def test_live_scenarios(self) -> None:
         for scenario in ("live", "live-droppable"):
             self.assertIsNone(trevrpc_bench.check(self.parse("--scenario", scenario)))
@@ -1125,6 +1159,130 @@ class CheckTest(unittest.TestCase):
     def test_more_connections_than_workers(self) -> None:
         args = self.parse("--scenario", "unary", "--connections", "2")
         self.assertIn("--connections", trevrpc_bench.check(args) or "")
+
+
+class ValidationRequestTest(unittest.IsolatedAsyncioTestCase):
+    def test_every_rule_set_sends_its_own_request_type_with_the_same_bytes(self) -> None:
+        types = {"none": BenchRequest, "standard": StandardBenchRequest, "cel": CelBenchRequest}
+        encodings = set()
+        for rules, request_type in types.items():
+            for method in trevrpc_bench.VALIDATION_METHODS[rules]:
+                self.assertIs(request_type, method.request, method.path)
+            request = trevrpc_bench.bench_request(request_type, "hello")
+            self.assertIs(request_type, type(request))
+            encodings.add(request.to_binary())
+        self.assertEqual(1, len(encodings))
+
+    def test_the_requests_of_the_bench_keep_the_rules_of_every_rule_set(self) -> None:
+        checker = MessageValidator(RequestValidator())
+        for request_type in (BenchRequest, StandardBenchRequest, CelBenchRequest):
+            checker.validate(trevrpc_bench.bench_request(request_type, "x" * 1024))
+
+    def test_the_rules_of_each_request_type_are_its_own(self) -> None:
+        checker = MessageValidator(RequestValidator())
+        # No rules: nothing to break.
+        checker.validate(BenchRequest(quantity=0))
+        for request_type in (StandardBenchRequest, CelBenchRequest):
+            broken = trevrpc_bench.bench_request(request_type, "x")
+            broken.quantity = 0
+            with self.assertRaises(TrevRpcError) as caught:
+                checker.validate(broken)
+            self.assertEqual(Code.INVALID_ARGUMENT, caught.exception.code)
+        # Only the CEL rule set compares the window's ends.
+        standard = trevrpc_bench.bench_request(StandardBenchRequest, "x")
+        cel = trevrpc_bench.bench_request(CelBenchRequest, "x")
+        standard.end_ms = cel.end_ms = cel.start_ms
+        checker.validate(standard)
+        with self.assertRaises(TrevRpcError) as caught:
+            checker.validate(cel)
+        self.assertEqual(Code.INVALID_ARGUMENT, caught.exception.code)
+
+    async def test_a_channel_with_the_validator_rejects_a_broken_request_before_sending_it(
+        self,
+    ) -> None:
+        # Nothing listens here, and the channel never connects: the check comes first.
+        channel = trevrpc.Channel("127.0.0.1:1", validator=RequestValidator())
+        try:
+            for rules in ("standard", "cel"):
+                unary = trevrpc_bench.VALIDATION_METHODS[rules][0]
+                request = trevrpc_bench.bench_request(unary.request, "x")
+                request.region = "moon-base-1"
+                with self.assertRaises(TrevRpcError) as caught:
+                    await channel.unary(unary, request)
+                self.assertEqual(Code.INVALID_ARGUMENT, caught.exception.code, rules)
+                self.assertIsNone(channel.transport)
+        finally:
+            await channel.close()
+
+
+class FakeChannel:
+    """A channel that answers the validation scenarios' calls itself, checking each request as the
+    runtime's channel would: with the `validator` option, if there is one."""
+
+    instances: ClassVar[list[FakeChannel]] = []
+
+    def __init__(self, address: str, **options: Any) -> None:
+        self.options = options
+        self.transport = "tcp"
+        self._connection: object = None
+        self.requests: list[type] = []
+        validator = options.get("validator")
+        self.checker = MessageValidator(validator) if validator is not None else None
+        FakeChannel.instances.append(self)
+
+    async def connect(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
+
+    async def unary(self, method: trevrpc.Method[Any, Any], request: Any, **_: Any) -> EchoResponse:
+        await asyncio.sleep(0)
+        assert method.request is type(request)
+        if self.checker is not None:
+            self.checker.validate(request)
+        self.requests.append(type(request))
+        return EchoResponse(message=request.message)
+
+
+class ClientValidationRunTest(unittest.IsolatedAsyncioTestCase):
+    async def bench(self, *argv: str) -> tuple[dict[str, Any], FakeChannel]:
+        parser = argparse.ArgumentParser()
+        trevrpc_bench.add_parser(parser.add_subparsers(dest="command"))
+        common = "bench --addr 127.0.0.1:1 --ca ca.pem --transport tcp --duration 0.05 --warmup 0"
+        args = parser.parse_args([*common.split(), "--scenario", "validation-unary", *argv])
+        FakeChannel.instances.clear()
+        output = io.StringIO()
+        with (
+            mock.patch.object(trevrpc, "Channel", FakeChannel),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(0, await trevrpc_bench.run(args))
+        (channel,) = FakeChannel.instances
+        return json.loads(output.getvalue()), channel
+
+    async def test_off_leaves_the_channel_without_a_validator(self) -> None:
+        for argv in ((), ("--client-validation", "off")):
+            result, channel = await self.bench("--validation", "cel", *argv)
+            self.assertNotIn("validator", channel.options)
+            self.assertEqual("off", result["client_validation"])
+            self.assertEqual("cel", result["validation"])
+            self.assertEqual(0, result["errors"])
+            self.assertEqual({CelBenchRequest}, set(channel.requests))
+
+    async def test_on_checks_the_requests_of_each_rule_set_on_the_channel(self) -> None:
+        for rules, request_type in (
+            ("none", BenchRequest),
+            ("standard", StandardBenchRequest),
+            ("cel", CelBenchRequest),
+        ):
+            result, channel = await self.bench("--validation", rules, "--client-validation", "on")
+            self.assertIsInstance(channel.options["validator"], RequestValidator)
+            self.assertEqual("on", result["client_validation"])
+            self.assertEqual(rules, result["validation"])
+            self.assertEqual(0, result["errors"])
+            self.assertGreater(result["ops"], 0)
+            self.assertEqual({request_type}, set(channel.requests))
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@
                              [--pause SECONDS]
                              [--metadata-size BYTES] [--metadata-scope call|connection]
                              [--payload repeat|records] [--compression MODE] [--dictionary FILE]
-                             [--validation none|standard|cel] [--slow-us MICROSECONDS]
-                             [--timeline-ms MILLISECONDS]
+                             [--validation none|standard|cel] [--client-validation off|on]
+                             [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 
 Every worker is a task on one event loop, and the channels' connections run on it too, so the
 numbers measure one Python thread. It prints one JSON line and exits 0, or prints why it failed as
@@ -29,6 +29,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -39,8 +40,16 @@ from gen.interop_trevrpc import EchoClient
 from gen.live_bench_pb import Frame, LiveRequest
 from gen.live_bench_trevrpc import LiveBenchClient
 from gen.unreliable_trevrpc import UnreliableEchoClient
-from gen.validation_bench_pb import BenchRequest
-from trevrpc import Method, MethodKind, TrevRpcError
+from gen.validation_bench_pb import BenchRequest, CelBenchRequest, StandardBenchRequest
+from gen.validation_bench_trevrpc import (
+    VALIDATION_BENCH_CEL_CLIENT_STREAM,
+    VALIDATION_BENCH_CEL_UNARY,
+    VALIDATION_BENCH_CLIENT_STREAM,
+    VALIDATION_BENCH_STANDARD_CLIENT_STREAM,
+    VALIDATION_BENCH_STANDARD_UNARY,
+    VALIDATION_BENCH_UNARY,
+)
+from trevrpc import TrevRpcError
 
 # The message types the benchmark's dictionary compresses.
 DICTIONARY_MESSAGE_TYPES = ("trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.EchoResponse")
@@ -109,32 +118,23 @@ MAX_METADATA_SIZE = 8 * 1024
 RECEIVED_KEY = "interop-received"
 
 
-def _validation_method(name: str, kind: MethodKind) -> Method[BenchRequest, EchoResponse]:
-    """A ValidationBench method, sent BenchRequests: every request type of the service has
-    BenchRequest's encoding, so only the server's work differs between them."""
-    return Method(f"/trevrpc.interop.v1.ValidationBench/{name}", kind, BenchRequest, EchoResponse)
-
-
-# The ValidationBench methods of each --validation: unary, then client-streaming.
-VALIDATIONS = {
-    "none": ("Unary", "ClientStream"),
-    "standard": ("StandardUnary", "StandardClientStream"),
-    "cel": ("CelUnary", "CelClientStream"),
-}
+# The ValidationBench methods of each --validation: unary, then client-streaming. Each takes its
+# own request type, which has BenchRequest's encoding and the rules of the rule set, so a channel
+# that checks requests checks them against those rules.
 VALIDATION_METHODS = {
-    rules: (
-        _validation_method(unary, MethodKind.UNARY),
-        _validation_method(client_stream, MethodKind.CLIENT_STREAMING),
-    )
-    for rules, (unary, client_stream) in VALIDATIONS.items()
+    "none": (VALIDATION_BENCH_UNARY, VALIDATION_BENCH_CLIENT_STREAM),
+    "standard": (VALIDATION_BENCH_STANDARD_UNARY, VALIDATION_BENCH_STANDARD_CLIENT_STREAM),
+    "cel": (VALIDATION_BENCH_CEL_UNARY, VALIDATION_BENCH_CEL_CLIENT_STREAM),
 }
 
 
-def bench_request(message: str) -> BenchRequest:
-    """The request the validation scenarios send: values that keep every rule of
-    StandardBenchRequest and CelBenchRequest, as the Go and Rust clients send, around the
-    payload."""
-    return BenchRequest(
+def bench_request[R: BenchRequest | StandardBenchRequest | CelBenchRequest](
+    request_type: type[R], message: str
+) -> R:
+    """The request the validation scenarios send, of the rule set's `request_type`: values that
+    keep every rule of StandardBenchRequest and CelBenchRequest, as the Go and Rust clients send,
+    around the payload."""
+    return request_type(
         request_id="0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20",
         email="alice@example.com",
         region="eu-west-1",
@@ -361,6 +361,7 @@ class Config:
     payload: str
     compression: str
     validation: str
+    client_validation: str = "off"
     slow_us: int = 0
     timeline_ms: int = 0
     pause: float = 1.0
@@ -1108,21 +1109,27 @@ def workload(
             method = VALIDATION_METHODS[config.validation][0]
             channel = clients.channel
 
-            async def validated_unary(request: BenchRequest, **call: Any) -> EchoResponse:
+            async def validated_unary(request: Any, **call: Any) -> EchoResponse:
                 return await channel.unary(method, request, **call)
 
-            operation = UnaryOperation(validated_unary, bench_request, options, payload)
+            operation = UnaryOperation(
+                validated_unary, partial(bench_request, method.request), options, payload
+            )
         case "validation-client-stream":
             stream_method = VALIDATION_METHODS[config.validation][1]
             channel = clients.channel
 
             def validated_client_stream(
                 **call: Any,
-            ) -> trevrpc.ClientStreamingCall[BenchRequest, EchoResponse]:
+            ) -> trevrpc.ClientStreamingCall[Any, EchoResponse]:
                 return channel.client_stream(stream_method, **call)
 
             operation = ClientStreamOperation(
-                validated_client_stream, bench_request, options, payload, config.messages
+                validated_client_stream,
+                partial(bench_request, stream_method.request),
+                options,
+                payload,
+                config.messages,
             )
         case "live" | "live-droppable":
             start_live = (
@@ -1194,6 +1201,7 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         result["busy_s"] = busy
     if config.scenario in VALIDATION_SCENARIOS:
         result["validation"] = config.validation
+        result["client_validation"] = config.client_validation
     if config.slow_us > 0:
         threshold = config.slow_us / 1e6
         result["slow"] = len(latencies) - bisect.bisect_right(latencies, threshold)
@@ -1215,6 +1223,7 @@ async def run(args: argparse.Namespace) -> int:
         payload=args.payload,
         compression=args.compression,
         validation=args.validation,
+        client_validation=args.client_validation,
         slow_us=args.slow_us,
         timeline_ms=args.timeline_ms,
         pause=args.pause,
@@ -1233,6 +1242,11 @@ async def run(args: argparse.Namespace) -> int:
         )
     if config.metadata_scope == "connection" and config.metadata_size > 0:
         options["connection_metadata"] = {PAD_KEY: "x" * config.metadata_size}
+    if config.client_validation == "on":
+        # Only here, so that the cells that do not check requests never import protovalidate.
+        from trevrpc.protovalidate import RequestValidator
+
+        options["validator"] = RequestValidator()
 
     channels = [trevrpc.Channel(args.addr, **options) for _ in range(config.connections)]
     try:
@@ -1348,7 +1362,8 @@ def add_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     bench.add_argument("--payload", choices=("repeat", "records"), default="repeat")
     bench.add_argument("--compression", choices=tuple(COMPRESSIONS), default="none")
     bench.add_argument("--dictionary")
-    bench.add_argument("--validation", choices=tuple(VALIDATIONS), default="none")
+    bench.add_argument("--validation", choices=tuple(VALIDATION_METHODS), default="none")
+    bench.add_argument("--client-validation", choices=("off", "on"), default="off")
     bench.add_argument("--slow-us", type=int, default=0)
     bench.add_argument("--timeline-ms", type=int, default=0)
 
@@ -1362,6 +1377,8 @@ def check(args: argparse.Namespace) -> str | None:
         return f"--compression {args.compression} and --dictionary go together"
     if args.validation != "none" and args.scenario not in VALIDATION_SCENARIOS:
         return f"--validation {args.validation} runs the validation scenarios only"
+    if args.client_validation != "off" and args.scenario not in VALIDATION_SCENARIOS:
+        return f"--client-validation {args.client_validation} runs the validation scenarios only"
     if args.scenario in LIVE_SCENARIOS and args.payload != "repeat":
         return f"--payload {args.payload} does not run the {args.scenario} scenario"
     if args.size < 0:

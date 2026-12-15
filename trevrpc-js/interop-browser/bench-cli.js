@@ -6,7 +6,8 @@
 //       [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]
 //       [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]
 //       [--rate N] [--pause S] [--payload repeat|records] [--compression MODE] [--dictionary <file>]
-//       [--slow-us N] [--timeline-ms N]
+//       [--slow-us N] [--timeline-ms N] [--validation none|standard|cel]
+//       [--client-validation off|on]
 //
 // The lanes are webtransport and websocket, the TrevRPC transports (--url is the WebTransport URL
 // and --cert-hash trusts its certificate; --ws-url is the WebSocket URL), and connect-web,
@@ -23,6 +24,12 @@
 // Echo.Bidi stream open and, after each burst of --messages echoes, leaves it idle for --pause
 // seconds (default 1; 0 is allowed).
 //
+// The validation scenarios (validation-unary and validation-client-stream) run over the TrevRPC
+// lanes with no compression, on the ValidationBench methods of the rule set --validation names;
+// --validation other than none goes with them only. --client-validation on makes the page check
+// each request against the rules of its rule set with @trevrpc/protovalidate before it sends it,
+// and goes with them only too.
+//
 // Only the TrevRPC lanes compress: --compression is none, dictionary, stream or
 // stream-dictionary, and the dictionary modes compress Echo messages with the zstd dictionary
 // in --dictionary, as the native clients do.
@@ -30,7 +37,15 @@
 // The page is cross-origin isolated, so its timers resolve to microseconds; servers reached
 // through fetch must answer CORS requests.
 import { parseCertHash, parseOptions, UsageError } from "./arguments.js";
-import { BenchLanes, Compressions, LiveScenarios, Payloads } from "./bench-lanes.js";
+import {
+  BenchLanes,
+  ClientValidations,
+  Compressions,
+  LiveScenarios,
+  Payloads,
+  ValidationRuleSets,
+  ValidationScenarios,
+} from "./bench-lanes.js";
 import {
   Browsers,
   describe,
@@ -46,7 +61,8 @@ export const BenchUsage =
   " [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]" +
   " [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]" +
   " [--rate N] [--pause S] [--payload repeat|records] [--compression MODE] [--dictionary <file>]" +
-  " [--slow-us N] [--timeline-ms N]";
+  " [--slow-us N] [--timeline-ms N] [--validation none|standard|cel]" +
+  " [--client-validation off|on]";
 const BenchBundle = new URL("../build/interop/bench.js", import.meta.url);
 /**
  * How long the page may take to open, and the room on top of the warmup and the window for
@@ -107,6 +123,8 @@ export async function parseBenchArguments(args) {
     dictionary: { type: "string" },
     "slow-us": { type: "string", default: "0" },
     "timeline-ms": { type: "string", default: "0" },
+    validation: { type: "string", default: "none" },
+    "client-validation": { type: "string", default: "off" },
   });
 
   const browser = Browsers[values.browser];
@@ -128,6 +146,24 @@ export async function parseBenchArguments(args) {
   }
   if (LiveScenarios.includes(values.scenario) && values.payload !== "repeat") {
     throw new UsageError(`the ${values.scenario} scenario runs --payload repeat only`);
+  }
+  if (!ValidationRuleSets.includes(values.validation)) {
+    throw new UsageError(`--validation must be one of ${ValidationRuleSets.join(", ")}`);
+  }
+  if (!ClientValidations.includes(values["client-validation"])) {
+    throw new UsageError(`--client-validation must be one of ${ClientValidations.join(", ")}`);
+  }
+  if (!ValidationScenarios.includes(values.scenario)) {
+    if (values.validation !== "none") {
+      throw new UsageError(
+        `--validation ${values.validation} runs ${ValidationScenarios.join(", ")}`,
+      );
+    }
+    if (values["client-validation"] !== "off") {
+      throw new UsageError(
+        `--client-validation ${values["client-validation"]} runs ${ValidationScenarios.join(", ")}`,
+      );
+    }
   }
   const mode = Compressions[values.compression];
   if (mode === undefined) {
@@ -180,6 +216,8 @@ export async function parseBenchArguments(args) {
     compression: values.compression,
     slowUs: integer(values, "slow-us", 0),
     timelineMs: integer(values, "timeline-ms", 0),
+    validation: values.validation,
+    clientValidation: values["client-validation"],
     dictionary: await readDictionary(values.dictionary).catch((error) => {
       throw new UsageError(`--dictionary: ${error.message}`, { cause: error });
     }),

@@ -554,7 +554,10 @@ class MatrixTest(unittest.TestCase):
             [(cell.scenario, cell.validation) for cell in cells],
         )
         self.assertEqual(1, len(matrix.cells("grpc", "grpc", "grpc", None)))
-        self.assertEqual(1, len(matrix.cells("chromium", "go", "webtransport", None)))
+        # The browsers' TrevRPC lanes run them; their fetch lanes have no ValidationBench.
+        for transport in run.TREVRPC_BROWSER_TRANSPORTS:
+            self.assertEqual(3, len(matrix.cells("chromium", "go", transport, None)))
+        self.assertEqual(1, len(matrix.cells("chromium", "connect", "connect-web", None)))
 
     def test_validations_must_be_known(self) -> None:
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -772,8 +775,12 @@ class TableTest(unittest.TestCase):
             {("go", "quic"): 4, ("go", "tcp"): 4, ("rust", "quic"): 4, ("rust", "tcp"): 4},
             self.cells("burst"),
         )  # fmt: skip
-        # Validation runs each native client against its own server over QUIC.
-        self.assertEqual({("go", "quic"): 24, ("rust", "quic"): 24}, self.cells("validation"))
+        # Validation runs each native client against its own server over QUIC, and Chromium over
+        # WebTransport against the Go server, each cell with and without the client's check.
+        self.assertEqual(
+            {("go", "quic"): 48, ("rust", "quic"): 48, ("chromium", "webtransport"): 48},
+            self.cells("validation"),
+        )
         # Live frames run both scenarios at two loads over the three links, for each native client
         # over QUIC against its own server, and for Chromium over WebTransport against both.
         self.assertEqual(
@@ -804,7 +811,7 @@ class TableTest(unittest.TestCase):
 
         # It runs the tables of its own server like the other runtimes.
         self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison"))
-        self.assertEqual({"quic": 24, "tcp": 0}, cells("validation"))
+        self.assertEqual({"quic": 48, "tcp": 0}, cells("validation"))
         self.assertEqual({"quic": 12, "tcp": 12}, cells("metadata"))
         self.assertEqual({"quic": 4, "tcp": 4}, cells("burst"))
         # Priority leaves out paced-bulk over QUIC, which completes nothing on Erlang (#893).
@@ -833,7 +840,9 @@ class TableTest(unittest.TestCase):
                 self.assertEqual({"quic": 12, "tcp": 12}, cells(client, "comparison", "go"))
                 self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "comparison", "rust"))
                 self.assertEqual({"quic": 18, "tcp": 15}, cells(client, "lossy", "go"))
-                self.assertEqual({"quic": 24, "tcp": 0}, cells(client, "validation", "go"))
+                # Swift's client has no request validation yet (#1102), so it runs half.
+                validation = 24 if client == "swift" else 48
+                self.assertEqual({"quic": validation, "tcp": 0}, cells(client, "validation", "go"))
                 self.assertEqual({"quic": 12, "tcp": 0}, cells(client, "live", "go"))
                 self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "live", "rust"))
 
@@ -1156,12 +1165,12 @@ class AndroidClientTest(unittest.TestCase):
         )  # fmt: skip
 
         self.assertFalse(tables.refused(cell))
-        for client in ("go", "rust", "erlang", "python", "swift"):
+        for client in ("go", "rust", "erlang", "python", "chromium", "firefox"):
             with self.subTest(client=client):
-                self.assertTrue(tables.refused(replace(cell, client=client)))
-                self.assertFalse(
-                    tables.refused(replace(cell, client=client, client_validation="off"))
-                )
+                self.assertFalse(tables.refused(replace(cell, client=client)))
+        # Swift has no request validation yet (#1102).
+        self.assertTrue(tables.refused(replace(cell, client="swift")))
+        self.assertFalse(tables.refused(replace(cell, client="swift", client_validation="off")))
 
     def test_tables_run_no_android_cell_with_the_records_payload(self) -> None:
         def cells(table: str) -> dict[str, int]:

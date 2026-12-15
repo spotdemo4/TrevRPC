@@ -10,8 +10,17 @@ import { Echo } from "../build/interop/gen/interop_pb.js";
 import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
 import { LiveBench } from "../build/interop/gen/live_bench_pb.js";
 import { LiveBenchCodecs } from "../build/interop/gen/live_bench_trevrpc.js";
+import { ValidationBench } from "../build/interop/gen/validation_bench_pb.js";
+import { ValidationBenchCodecs } from "../build/interop/gen/validation_bench_trevrpc.js";
+import { createRequestValidator } from "../protovalidate/src/index.js";
 import { createClient } from "../src/index.js";
-import { BenchLanes, BurstScenarios, Compressions, LiveScenarios } from "./bench-lanes.js";
+import {
+  BenchLanes,
+  BurstScenarios,
+  Compressions,
+  LiveScenarios,
+  ValidationScenarios,
+} from "./bench-lanes.js";
 import { interopCompression } from "./compression.js";
 import { createJsonClient } from "./json-client.js";
 import { connectLane } from "./lane.js";
@@ -41,7 +50,9 @@ const PadKey = "bench-pad";
  * frames per second of the live scenarios), pause (the seconds a burst scenario's worker leaves
  * its stream idle between bursts), payload, compression, dictionary (the trained
  * dictionary in base64, for the modes that use it), slowUs and timelineMs (0 leaves the result's
- * slow count and timeline out) }.
+ * slow count and timeline out), validation (the rule set of the validation scenarios, none,
+ * standard or cel) and clientValidation ("on" checks each of their requests against the rules of
+ * the rule set's request type before sending it) }.
  * Resolves with the result line's fields. onError sees the first operation that fails. now is the
  * clock of the window, in milliseconds, and timeOrigin its zero by the wall clock, in milliseconds
  * since the Unix epoch.
@@ -408,6 +419,10 @@ export function summarize(
     ...(timeline !== undefined && { timeline }),
     ...(LiveScenarios.includes(input.scenario) && { rate: input.rate }),
     ...(burst && { pause_s: input.pause, busy_s: busy / 1000 }),
+    ...(ValidationScenarios.includes(input.scenario) && {
+      validation: input.validation,
+      client_validation: input.clientValidation,
+    }),
   };
 }
 
@@ -421,6 +436,47 @@ function padValue(input) {
   return input.metadataSize > 0 ? "x".repeat(input.metadataSize) : undefined;
 }
 
+/** Echo's request around message. */
+const echoRequest = (message) => ({ message });
+
+/**
+ * The unary scenario's operation, made for a worker from its payload: it sends the request that
+ * requestOf makes around the next payload, with call(request), which answers as Echo.Unary does.
+ */
+function unaryOperation(call, requestOf) {
+  return (payload) =>
+    once(async () => {
+      const message = payload.next();
+      expectLength(await call(requestOf(message)), message);
+      return 1;
+    });
+}
+
+/**
+ * The client-stream scenario's operation, made for a worker from its payload and its messages per
+ * call: it opens a call with open(), which answers as Echo.ClientStream does, and sends it count
+ * of the requests that requestOf makes around the payload.
+ */
+function clientStreamOperation(open, requestOf) {
+  return (payload, count) =>
+    once(async (moved) => {
+      const call = await open();
+      try {
+        for (let i = 0; i < count; i++) {
+          await call.send(requestOf(payload.next()));
+          moved();
+        }
+        const response = await call.closeAndRecv();
+        expectCount(response.index, count);
+        return count;
+      } catch (error) {
+        // A request that the client's validator rejects leaves the call open.
+        call.close().catch(() => {});
+        throw error;
+      }
+    });
+}
+
 /**
  * The scenarios' operations on an Echo client, each made for a worker from its payload and its
  * messages per streaming call or burst: `run` calls it and resolves with the messages it carried
@@ -428,12 +484,7 @@ function padValue(input) {
  */
 export function echoOperations(echo, options) {
   return {
-    unary: (payload) =>
-      once(async () => {
-        const message = payload.next();
-        expectLength(await echo.unary({ message }, options), message);
-        return 1;
-      }),
+    unary: unaryOperation((request) => echo.unary(request, options), echoRequest),
     "server-stream": (payload, count) =>
       once(async (moved) => {
         const message = payload.next();
@@ -446,17 +497,7 @@ export function echoOperations(echo, options) {
         }
         return expectCount(received, count);
       }),
-    "client-stream": (payload, count) =>
-      once(async (moved) => {
-        const call = await echo.clientStream(options);
-        for (let i = 0; i < count; i++) {
-          await call.send({ message: payload.next() });
-          moved();
-        }
-        const response = await call.closeAndRecv();
-        expectCount(response.index, count);
-        return count;
-      }),
+    "client-stream": clientStreamOperation(() => echo.clientStream(options), echoRequest),
     bidi: (payload) => {
       const stream = keptBidi(() => echo.bidi(options));
       return {
@@ -513,6 +554,66 @@ export function echoOperations(echo, options) {
 }
 
 /**
+ * The validation scenarios' request around message (bench/README.md): values that keep every rule
+ * of StandardBenchRequest and CelBenchRequest, as the other clients send. The three request types
+ * of ValidationBench have the same fields and encoding, so this init object makes a request of
+ * any of them.
+ */
+export function benchRequest(message) {
+  return {
+    requestId: "0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20",
+    email: "alice@example.com",
+    region: "eu-west-1",
+    quantity: 3,
+    tags: ["checkout", "mobile", "beta"],
+    startMs: 1_790_000_000_000n,
+    endMs: 1_790_000_060_000n,
+    message,
+  };
+}
+
+/** The ValidationBench methods of each rule set, which call with the rule set's request type. */
+const ValidationMethods = Object.freeze({
+  none: { unary: "unary", clientStream: "clientStream" },
+  standard: { unary: "standardUnary", clientStream: "standardClientStream" },
+  cel: { unary: "celUnary", clientStream: "celClientStream" },
+});
+
+/**
+ * A ValidationBench client on transport. With clientValidation "on", it checks each request
+ * against the buf.validate rules of its type, with @trevrpc/protovalidate, before sending it, as an
+ * application with client-side validation does; with "off", it has no validator and costs nothing
+ * extra. createClient compiles the rules of each request type that has some, so the first request
+ * does not.
+ */
+export function validationClient(transport, clientValidation) {
+  return createClient(ValidationBench, transport, {
+    codecs: ValidationBenchCodecs,
+    ...(clientValidation === "on" && { validator: createRequestValidator() }),
+  });
+}
+
+/**
+ * The validation scenarios' operations on a ValidationBench client, made as echoOperations' are,
+ * on the methods of the rule set validation (none, standard or cel): unary and client-stream
+ * calls that answer as Echo.Unary and Echo.ClientStream do, with benchRequest around the payload.
+ * options go to every call.
+ */
+export function validationOperations(client, validation, options) {
+  const methods = ValidationMethods[validation];
+  return {
+    "validation-unary": unaryOperation(
+      (request) => client[methods.unary](request, options),
+      benchRequest,
+    ),
+    "validation-client-stream": clientStreamOperation(
+      () => client[methods.clientStream](options),
+      benchRequest,
+    ),
+  };
+}
+
+/**
  * A TrevRPC channel over the lane's transport, and the scenarios' operations on it. A compression
  * mode gives the channel compression settings, and the stream modes call CompressedEcho, as the
  * native clients do.
@@ -543,7 +644,17 @@ async function trevrpcTarget(input, signal) {
   const live = createClient(LiveBench, channel, { codecs: LiveBenchCodecs });
   const pad = padValue(input);
   const options = { signal, ...(pad && { metadata: { [PadKey]: pad } }) };
-  const operations = echoOperations(echo, options);
+  const operations = {
+    ...echoOperations(echo, options),
+    // Only the validation scenarios need the ValidationBench client, which compiles the rules of
+    // its request types when it is made.
+    ...(ValidationScenarios.includes(input.scenario) &&
+      validationOperations(
+        validationClient(channel, input.clientValidation),
+        input.validation,
+        options,
+      )),
+  };
   // The live scenarios' calls, which each worker keeps for the whole run: Frames on the call's
   // stream, DroppableFrames with its frames droppable.
   const frames = {

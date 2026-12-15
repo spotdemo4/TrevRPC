@@ -431,7 +431,7 @@ fn bench_reports_every_scenario_over_both_transports() {
             assert_close(number(json, "rate"), 1000.0, 1e-9, json);
         } else if json.contains("\"rate\"") {
             panic!("only the paced scenarios report a rate: {json}");
-        } else if json.contains("\"validation\"") {
+        } else if json.contains("\"validation\"") || json.contains("client_validation") {
             panic!("only the validation scenarios report a validation: {json}");
         } else if scenario.starts_with("unreliable") && transport == "quic" {
             // Datagram messages may be lost, but each is either delivered or counted as lost.
@@ -649,6 +649,15 @@ fn bench_rejects_unusable_flags() {
         &["--scenario", "validation-unary", "--validation", "nope"],
         // --validation picks the request type of the validation scenarios only.
         &["--scenario", "unary", "--validation", "cel"],
+        // --client-validation is on or off, and on runs the validation scenarios only.
+        &[
+            "--scenario",
+            "validation-unary",
+            "--client-validation",
+            "yes",
+        ],
+        &["--scenario", "unary", "--client-validation", "on"],
+        &["--scenario", "paced", "--client-validation", "on"],
         // The pause between bursts is a finite number of seconds, not negative, and the bursts
         // run without compression.
         &["--scenario", "burst-stream", "--pause", "-1"],
@@ -697,6 +706,7 @@ fn bench_validation_scenarios_call_every_request_type() {
                 json.contains(&format!("\"validation\":\"{validation}\"")),
                 "{json}"
             );
+            assert!(json.contains("\"client_validation\":\"off\""), "{json}");
             let per_op = if scenario.ends_with("stream") {
                 5.0
             } else {
@@ -708,6 +718,38 @@ fn bench_validation_scenarios_call_every_request_type() {
                 moved_tolerance(scenario, 2.0, per_op),
                 &json,
             );
+        }
+    }
+    server.finish();
+}
+
+/// With `--client-validation on` the client checks every request against the rules of its rule
+/// set before it sends it; the requests keep them, so the server answers all of them, and the
+/// result says so.
+#[test]
+fn bench_validation_scenarios_check_requests_on_the_client() {
+    let server = Server::start("bench-client-validation");
+    for scenario in ["validation-unary", "validation-client-stream"] {
+        for validation in ["none", "standard", "cel"] {
+            let json = bench_json(
+                &server,
+                &[
+                    "--scenario",
+                    scenario,
+                    "--validation",
+                    validation,
+                    "--client-validation",
+                    "on",
+                ],
+            );
+            assert!(
+                json.contains(&format!(
+                    "\"validation\":\"{validation}\",\"client_validation\":\"on\""
+                )),
+                "{json}"
+            );
+            assert_close(number(&json, "errors"), 0.0, 1e-9, &json);
+            assert!(number(&json, "msgs") > 0.0, "{json}");
         }
     }
     server.finish();

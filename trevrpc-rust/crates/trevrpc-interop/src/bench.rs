@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::future::join_all;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use trevrpc::client::{
-    BidirectionalCall, CallOptions, Channel, ClientStreamingCall, StreamingRpcTransport,
-    TransportKind,
+    BidirectionalCall, CallOptions, Channel, ClientStreamingCall, RequestCheck,
+    StreamingRpcTransport, TransportKind,
 };
 use trevrpc::wire::MAX_METADATA_VALUE_LEN;
 use trevrpc::{Error, Metadata, Priority};
@@ -27,7 +27,7 @@ use crate::proto::{
     CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, LiveRequest, UnreliableEchoClient,
 };
 use crate::records::{Records, WORKER_SEED};
-use crate::validation::{Validation, bench_request};
+use crate::validation::{ClientValidation, Validation, bench_request};
 use crate::{BoxError, Flags, connect};
 
 /// The trailing metadata key that counts the requests the server received.
@@ -302,6 +302,8 @@ struct Params {
     compression: CompressionMode,
     /// The rules of the requests of the validation scenarios.
     validation: Validation,
+    /// Whether the validation scenarios check each request against those rules before sending it.
+    client_validation: ClientValidation,
     /// The latency above which a counted operation (or paced message) is slow, with `--slow-us`.
     slow: Option<Duration>,
     /// The width of a bucket of the delivery timeline, with `--timeline-ms`.
@@ -335,14 +337,7 @@ impl Params {
                     .into(),
             );
         }
-        let validation = Validation::parse(flags.get("validation").unwrap_or("none"))?;
-        if validation != Validation::None && !scenario.validated() {
-            return Err(format!(
-                "--validation {} runs the validation scenarios only",
-                validation.name()
-            )
-            .into());
-        }
+        let (validation, client_validation) = validation_flags(flags, scenario)?;
         let size = number(flags, "size", 64)?;
         if scenario.live() && (size > live::MAX_PAYLOAD || u32::try_from(size).is_err()) {
             return Err(format!(
@@ -406,6 +401,7 @@ impl Params {
             payload,
             compression,
             validation,
+            client_validation,
             slow,
             timeline,
         })
@@ -437,6 +433,32 @@ impl Params {
             Metadata::from([(PAD_METADATA_KEY.to_owned(), vec![b'x'; self.metadata_size])])
         }
     }
+}
+
+/// The rule set and the client-side checking of the requests of the validation scenarios, which
+/// no other scenario takes.
+fn validation_flags(
+    flags: &Flags,
+    scenario: Scenario,
+) -> Result<(Validation, ClientValidation), BoxError> {
+    let validation = Validation::parse(flags.get("validation").unwrap_or("none"))?;
+    if validation != Validation::None && !scenario.validated() {
+        return Err(format!(
+            "--validation {} runs the validation scenarios only",
+            validation.name()
+        )
+        .into());
+    }
+    let client_validation =
+        ClientValidation::parse(flags.get("client-validation").unwrap_or("off"))?;
+    if client_validation.is_on() && !scenario.validated() {
+        return Err(format!(
+            "--client-validation {} runs the validation scenarios only",
+            client_validation.name()
+        )
+        .into());
+    }
+    Ok((validation, client_validation))
 }
 
 fn number(flags: &Flags, name: &str, default: usize) -> Result<usize, BoxError> {
@@ -855,6 +877,9 @@ struct Worker<T> {
     /// method path.
     transport: T,
     validation: Validation,
+    /// Checks the requests of the validation scenarios before they are sent, with
+    /// `--client-validation on`.
+    request_check: Option<RequestCheck>,
     client: EchoClient<T>,
     unreliable: UnreliableEchoClient<T>,
     /// The `CompressedEcho` client, which the stream compression modes call instead of `client`.
@@ -885,6 +910,37 @@ impl<T> Worker<T>
 where
     T: StreamingRpcTransport + Clone,
 {
+    /// The worker number `index` of the run `params` describes, on `transport`.
+    fn new(
+        params: &Params,
+        transport: &T,
+        index: usize,
+        request_check: Option<RequestCheck>,
+        timeline: Option<Timeline>,
+        delivered: &Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            transport: transport.clone(),
+            validation: params.validation,
+            request_check,
+            client: EchoClient::new(transport.clone()),
+            unreliable: UnreliableEchoClient::new(transport.clone()),
+            compressed: CompressedEchoClient::new(transport.clone()),
+            streams: params.compression.streams(),
+            scenario: params.scenario,
+            messages_source: Messages::new(params.payload, params.size, index),
+            options: params.call_options(),
+            messages: params.messages,
+            interval: params.interval,
+            pause: params.pause,
+            bidi: None,
+            slow: params.slow,
+            timeline,
+            delivered: Arc::clone(delivered),
+            moments: Moments::new(Arc::clone(delivered)),
+        }
+    }
+
     /// The next request: a new message, with nothing else set.
     fn request(&mut self) -> EchoRequest {
         EchoRequest {
@@ -920,6 +976,7 @@ where
                     self.options.clone(),
                     trevrpc::codec::Prost,
                 )
+                .request_check(self.request_check.clone())
                 .await?;
                 Ok(Outcome::delivered(1))
             }
@@ -980,6 +1037,7 @@ where
             self.options.clone(),
             trevrpc::codec::Prost,
         )
+        .request_check(self.request_check.clone())
         .await?;
         self.send_client_stream(call, |worker| bench_request(worker.messages_source.next()))
             .await
@@ -1673,6 +1731,12 @@ where
             })
         })
         .transpose()?;
+    // The workers share the compiled rules.
+    let request_check = params
+        .client_validation
+        .is_on()
+        .then(|| params.validation.request_check())
+        .flatten();
     let workers: Vec<_> = (0..params.concurrency)
         .zip(transports.iter().cycle())
         .zip(&delivered)
@@ -1699,25 +1763,14 @@ where
                 ));
             }
             tokio::spawn(work(
-                Worker {
-                    transport: transport.clone(),
-                    validation: params.validation,
-                    client: EchoClient::new(transport.clone()),
-                    unreliable: UnreliableEchoClient::new(transport.clone()),
-                    compressed: CompressedEchoClient::new(transport.clone()),
-                    streams: params.compression.streams(),
-                    scenario: params.scenario,
-                    messages_source: Messages::new(params.payload, params.size, index),
-                    options: params.call_options(),
-                    messages: params.messages,
-                    interval: params.interval,
-                    pause: params.pause,
-                    bidi: None,
-                    slow: params.slow,
+                Worker::new(
+                    params,
+                    transport,
+                    index,
+                    request_check.clone(),
                     timeline,
-                    delivered: Arc::clone(delivered),
-                    moments: Moments::new(Arc::clone(delivered)),
-                },
+                    delivered,
+                ),
                 window,
             ))
         })
@@ -1875,6 +1928,8 @@ struct Report {
     compression: CompressionMode,
     /// The rules the requests carried, for the validation scenarios.
     validation: Option<Validation>,
+    /// Whether the requests were checked before they were sent, for the validation scenarios.
+    client_validation: Option<ClientValidation>,
     transport: &'static str,
     size: usize,
     metadata_size: usize,
@@ -1994,6 +2049,10 @@ impl Report {
             payload: params.payload,
             compression: params.compression,
             validation: params.scenario.validated().then_some(params.validation),
+            client_validation: params
+                .scenario
+                .validated()
+                .then_some(params.client_validation),
             transport,
             size: params.size,
             metadata_size: params.metadata_size,
@@ -2075,6 +2134,11 @@ impl Report {
         let validation = self.validation.map_or_else(String::new, |validation| {
             format!(r#","validation":"{}""#, validation.name())
         });
+        let client_validation = self
+            .client_validation
+            .map_or_else(String::new, |client_validation| {
+                format!(r#","client_validation":"{}""#, client_validation.name())
+            });
         let slow = self
             .slow
             .map_or_else(String::new, |slow| format!(r#","slow":{slow}"#));
@@ -2097,7 +2161,7 @@ impl Report {
                 r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
                 r#""bytes_per_sec":{:.1}{}{},"lost":{}{}{},"#,
-                r#""payload":"{}","compression":"{}"{}{}{}{}}}"#,
+                r#""payload":"{}","compression":"{}"{}{}{}{}{}}}"#,
             ),
             self.scenario.name(),
             self.transport,
@@ -2125,6 +2189,7 @@ impl Report {
             self.payload.name(),
             self.compression.name(),
             validation,
+            client_validation,
             slow,
             timeline,
             bulk_msgs,
@@ -2151,12 +2216,16 @@ mod tests {
     use quinn::rustls::RootCertStore;
     use trevrpc::client::ChannelConfig;
 
+    use trevrpc::Code;
+
     use super::{
         BurstRun, BurstStream, Messages, Moments, Outcome, PACED_DEADLINE, Params, Payload, Report,
-        Timeline, Window, WireSample, WorkerResult, burst_work, drain, error_breakdown,
+        Timeline, Window, WireSample, Worker, WorkerResult, burst_work, drain, error_breakdown,
         record_echo,
     };
-    use crate::proto::{EchoRequest, EchoResponse};
+    use crate::proto::{EchoRequest, EchoResponse, validation_bench_paths};
+    use crate::validation::ClientValidation;
+    use crate::validation_tests::RecordingTransport;
     use crate::{BoxError, Flags};
 
     /// A client endpoint whose one connection never drains: it is still trying to reach a socket
@@ -2292,6 +2361,161 @@ mod tests {
         assert!(!record_echo(&mut late, 0, deadline + 1, &delivered));
         assert_eq!(late, Some(PACED_DEADLINE + Duration::from_nanos(1)));
         assert_eq!(delivered.load(Ordering::Relaxed), 2);
+    }
+
+    /// A worker of the validation scenario `scenario` over `transport`, with the flags `flags`
+    /// and the client-side check `--client-validation on` gives it.
+    fn validation_worker(
+        transport: &Arc<RecordingTransport>,
+        scenario: &str,
+        flags: &[(&'static str, &str)],
+    ) -> Worker<Arc<RecordingTransport>> {
+        let mut flags = flags.to_vec();
+        flags.push(("scenario", scenario));
+        let params = params(&flags).unwrap();
+        let request_check = params
+            .client_validation
+            .is_on()
+            .then(|| params.validation.request_check())
+            .flatten();
+        Worker::new(
+            &params,
+            transport,
+            0,
+            request_check,
+            None,
+            &Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    /// The message that breaks the length rule of `StandardBenchRequest` and `CelBenchRequest`.
+    const TOO_LONG: &str = "1048577";
+
+    #[tokio::test]
+    async fn a_checking_client_rejects_a_unary_request_that_breaks_its_rules_without_sending_it() {
+        for (validation, path) in [
+            ("standard", validation_bench_paths::STANDARD_UNARY),
+            ("cel", validation_bench_paths::CEL_UNARY),
+        ] {
+            let transport = Arc::new(RecordingTransport::default());
+            let flags = [
+                ("validation", validation),
+                ("client-validation", "on"),
+                ("size", TOO_LONG),
+                ("payload", "repeat"),
+            ];
+            let mut worker = validation_worker(&transport, "validation-unary", &flags);
+            let status = worker
+                .operation()
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{validation}: the request breaks its rules"))
+                .into_status();
+            assert_eq!(status.code(), Code::InvalidArgument, "{validation}");
+            assert_eq!(transport.calls(), Vec::<String>::new(), "{validation}");
+
+            // The same request without the check is left to the server, as are the requests
+            // that keep their rules.
+            let flags = [("validation", validation), ("size", TOO_LONG)];
+            validation_worker(&transport, "validation-unary", &flags)
+                .operation()
+                .await
+                .unwrap();
+            let flags = [("validation", validation), ("client-validation", "on")];
+            validation_worker(&transport, "validation-unary", &flags)
+                .operation()
+                .await
+                .unwrap();
+            assert_eq!(transport.calls(), [path, path], "{validation}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_checking_client_rejects_a_streamed_request_that_breaks_its_rules_without_sending_it()
+    {
+        let transport = Arc::new(RecordingTransport::default());
+        let flags = [
+            ("validation", "cel"),
+            ("client-validation", "on"),
+            ("size", TOO_LONG),
+        ];
+        let status = validation_worker(&transport, "validation-client-stream", &flags)
+            .operation()
+            .await
+            .expect_err("the first request breaks its rules")
+            .into_status();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            transport.calls(),
+            [validation_bench_paths::CEL_CLIENT_STREAM]
+        );
+        assert_eq!(transport.uploaded_count().await, 0);
+    }
+
+    #[test]
+    fn client_validation_defaults_to_off_and_runs_the_validation_scenarios_only() {
+        let off = params(&[]).unwrap();
+        assert_eq!(off.client_validation, ClientValidation::Off);
+        for scenario in ["validation-unary", "validation-client-stream"] {
+            for (value, want) in [("off", ClientValidation::Off), ("on", ClientValidation::On)] {
+                let params = params(&[("scenario", scenario), ("client-validation", value)]);
+                assert_eq!(
+                    params.unwrap().client_validation,
+                    want,
+                    "{scenario} {value}"
+                );
+            }
+        }
+        assert!(params(&[("client-validation", "off")]).is_ok());
+        for scenario in ["unary", "client-stream", "paced", "live"] {
+            assert!(
+                params(&[("scenario", scenario), ("client-validation", "on")]).is_err(),
+                "{scenario}"
+            );
+        }
+        for value in ["", "ON", "true", "1"] {
+            assert!(
+                params(&[
+                    ("scenario", "validation-unary"),
+                    ("client-validation", value)
+                ])
+                .is_err(),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// Only the validation scenarios echo `client_validation`, next to `validation`.
+    #[test]
+    fn the_report_echoes_client_validation_for_the_validation_scenarios_only() {
+        let report = |flags: &[(&'static str, &str)]| {
+            let results = vec![WorkerResult {
+                latencies: vec![Duration::from_millis(1)],
+                messages: 1,
+                ..WorkerResult::default()
+            }];
+            Report::new(&params(flags).unwrap(), "quic", results, None)
+                .unwrap()
+                .json()
+        };
+        for scenario in ["validation-unary", "validation-client-stream"] {
+            let json = report(&[("scenario", scenario), ("validation", "cel")]);
+            assert!(
+                json.contains(r#","validation":"cel","client_validation":"off""#),
+                "{json}"
+            );
+            let json = report(&[
+                ("scenario", scenario),
+                ("validation", "standard"),
+                ("client-validation", "on"),
+            ]);
+            assert!(
+                json.contains(r#","validation":"standard","client_validation":"on""#),
+                "{json}"
+            );
+        }
+        let json = report(&[]);
+        assert!(!json.contains("validation"), "{json}");
     }
 
     fn params(flags: &[(&'static str, &str)]) -> Result<Params, BoxError> {

@@ -97,13 +97,13 @@ BULK_SCENARIOS = ("paced-bulk", "paced-background")
 # connection, and the servers allow 64 concurrent streams by default.
 BULK_WORKERS = 63
 # The scenarios that call ValidationBench, once per rule set in --validations. Only the TrevRPC
-# native clients run them.
+# clients run them, natively and in the browser.
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
 # The rules of the validation scenarios' request types: none, standard rules, standard and CEL.
 VALIDATIONS = ("none", "standard", "cel")
 # Whether the client checks the validation scenarios' requests against their rules before sending
-# them, as an application with client-side validation does, on top of the server's check. Only the
-# Android client checks them.
+# them, as an application with client-side validation does, on top of the server's check. The
+# clients that do are tables.CLIENT_VALIDATION_CLIENTS.
 CLIENT_VALIDATIONS = ("off", "on")
 # The baseline's transports, each served on the port of the same name. They have no datagram
 # messages, so they skip the unreliable-* scenarios, and no paced, burst or live client.
@@ -121,7 +121,8 @@ BROWSER_TRANSPORTS = (*TREVRPC_BROWSER_TRANSPORTS, *FETCH_TRANSPORTS)
 ECHO_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 BROWSER_SCENARIOS = {
     **dict.fromkeys(
-        TREVRPC_BROWSER_TRANSPORTS, (*ECHO_SCENARIOS, *BURST_SCENARIOS, *LIVE_SCENARIOS)
+        TREVRPC_BROWSER_TRANSPORTS,
+        (*ECHO_SCENARIOS, *BURST_SCENARIOS, *LIVE_SCENARIOS, *VALIDATION_SCENARIOS),
     ),
     **dict.fromkeys(FETCH_TRANSPORTS, ECHO_SCENARIOS[:2]),
 }
@@ -611,7 +612,10 @@ def runs(compression: str, transport: str, scenario: str) -> bool:
         or scenario in (*PACED_SCENARIOS, *BURST_SCENARIOS, *LIVE_SCENARIOS)
     ):
         return False
-    if scenario in VALIDATION_SCENARIOS and transport not in NATIVE_TRANSPORTS:
+    if scenario in VALIDATION_SCENARIOS and transport not in (
+        *NATIVE_TRANSPORTS,
+        *TREVRPC_BROWSER_TRANSPORTS,
+    ):
         return False
     if transport in BROWSER_TRANSPORTS and scenario not in BROWSER_SCENARIOS[transport]:
         return False

@@ -16,7 +16,8 @@ trevrpc-interop-erlang bench  --addr <host:port> --ca <pem> [--server-name local
                               [--duration S]
                               [--warmup S] [--messages N] [--rate N] [--metadata-size N]
                               [--metadata-scope call] [--payload repeat|records]
-                              [--compression MODE] [--dictionary <file>] [--validation none]
+                              [--compression MODE] [--dictionary <file>]
+                              [--validation none|standard|cel] [--client-validation off|on]
                               [--slow-us N] [--timeline-ms N]
 ```
 
@@ -31,7 +32,7 @@ scenarios it supports; the client reports the scenarios it does not
 implement as skipped.
 """.
 
--export([main/0, server_scenarios/0, compression/1, start_server/1]).
+-export([main/0, server_scenarios/0, compression/1, start_server/1, validator/0]).
 
 -define(STREAM_RECEIVED, <<"interop-stream-compressed-received">>).
 -define(PRIORITY_UPDATE, <<"interop-priority-update">>).
@@ -173,10 +174,14 @@ start_server(#{"cert" := Cert, "key" := Key} = Flags) ->
         validator => validator()
     }).
 
-%% The validator of ValidatedEcho's and ValidationBench's request types: only
-%% ValidatedRequest and ValidationBench's StandardBenchRequest and
-%% CelBenchRequest have rules, and the other routes' request types are not
-%% in the descriptor sets.
+-doc """
+The validator of ValidatedEcho's and ValidationBench's request types, which
+the server checks requests with and the bench client checks them with under
+--client-validation on: only ValidatedRequest and ValidationBench's
+StandardBenchRequest and CelBenchRequest have rules, and the other routes'
+request types are not in the descriptor sets.
+""".
+-spec validator() -> trevrpc_validator:validator().
 validator() ->
     {ok, Validator} = trevrpc_protovalidate:new([
         trevrpc_interop_v1_validated_echo:descriptor_set(),

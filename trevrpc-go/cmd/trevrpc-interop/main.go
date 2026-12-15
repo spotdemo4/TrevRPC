@@ -19,6 +19,7 @@
 //	                       [--payload repeat|records]
 //	                       [--compression none|dictionary|stream|stream-dictionary]
 //	                       [--dictionary file]
+//	                       [--validation none|standard|cel] [--client-validation off|on]
 //
 // bench is the load client described in bench/README.md.
 package main
