@@ -18,8 +18,21 @@
   // Renovate sanitizes child environments, so configure this through its
   // explicit child-process environment instead of the workflow environment.
   "customEnvVariables": {
-    "JAVA_TOOL_OPTIONS": "-Dorg.gradle.dependency.verification=lenient"
+    "JAVA_TOOL_OPTIONS": "-Dorg.gradle.dependency.verification=lenient",
+    // gleam authenticates the Hex API requests it makes to resolve and download
+    // packages with this read-only key, so they count against the key's
+    // per-user rate limit instead of the runner's stricter per-IP one
+    "HEXPM_READ_API_KEY": "{{ secrets.HEXPM_READ_API_KEY }}"
   },
+  // and so do Renovate's own lookups of Hex packages, which share that IP
+  "hostRules": [
+    {
+      "hostType": "hex",
+      "matchHost": "https://hex.pm/api/",
+      "authType": "Token-Only",
+      "token": "{{ secrets.HEXPM_READ_API_KEY }}"
+    }
+  ],
 
   // repository
   "extends": ["config:recommended"],
