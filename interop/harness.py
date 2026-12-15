@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, cast
@@ -271,6 +272,42 @@ def failure_summary(failures: list[Failure]) -> str:
         lines.append(f"failed: {failure.name}")
         lines += [f"    {detail}" for detail in failure.details]
     return "\n".join(lines)
+
+
+# --- scenario exemptions ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ScenarioExemption:
+    """A scenario that one runtime may skip, as a server or as a client, without `--may-skip`,
+    because it cannot run it yet. It exempts nothing else: any other skip, and the same skip by
+    another runtime, still fails the run. Runs report every exempt skip, so none passes silently."""
+
+    runtime: str
+    scenario: str
+    reason: str
+
+
+# The scenarios runtimes may skip. Delete an entry once its runtime runs the scenario, and the
+# skip fails again.
+SCENARIO_EXEMPTIONS = (
+    ScenarioExemption(
+        "erlang",
+        "editions",
+        "gpb cannot represent editions files, so the Erlang runtime cannot generate code for "
+        "EditionsEcho: its server leaves the scenario out of its readiness line and its client "
+        "skips it (#1111)",
+    ),
+)
+
+
+def scenario_exemption(runtimes: Iterable[str], scenario: str) -> ScenarioExemption | None:
+    """The exemption that lets one of `runtimes`, the runtimes of a cell or a run, skip SCENARIO."""
+    runtimes = tuple(runtimes)
+    for exemption in SCENARIO_EXEMPTIONS:
+        if exemption.scenario == scenario and exemption.runtime in runtimes:
+            return exemption
+    return None
 
 
 # --- compression -----------------------------------------------------------------------------

@@ -1,0 +1,14 @@
+edition = "2023";
+
+package editions.v2023;
+
+import "google/protobuf/wrappers.proto";
+
+message Note {
+  string text = 1 [features.field_presence = IMPLICIT];
+  Note child = 2 [features.message_encoding = DELIMITED];
+}
+
+service Notes {
+  rpc Put(Note) returns (google.protobuf.StringValue);
+}

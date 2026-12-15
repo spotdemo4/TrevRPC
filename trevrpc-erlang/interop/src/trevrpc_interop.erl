@@ -41,7 +41,12 @@ implement as skipped.
 -define(PRIORITY_WAIT, 5000).
 -define(PRIORITY_POLL, 2).
 
--doc "The scenarios this server passes; clients skip the others.".
+-doc """
+The scenarios this server passes; clients skip the others. Every scenario of
+interop/README.md but `editions`, whose service the runtime cannot serve
+until gpb can represent editions files (see `m:trevrpc_interop_client`).
+`interop/harness.py` allows exactly this skip.
+""".
 -spec server_scenarios() -> [binary()].
 server_scenarios() ->
     [

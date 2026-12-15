@@ -104,6 +104,9 @@ jobs:
       # client, so a cell that times out stops its client with the first signal the runner sends.
       # Only a SIGKILL to simctl, after both, would leave the client running in the simulator,
       # until the next step deletes it.
+      # The servers are named for their runtimes, which interop/harness.py exempts from scenarios
+      # they cannot run yet: Erlang skips editions, which it cannot generate code for, and nothing
+      # else. Every other skip fails the run, as no --may-skip is given.
       - name: Run iOS interop
         env:
           OUTPUT: ${{ runner.temp }}/${{ env.CELL }}

@@ -23,6 +23,8 @@ tests(Env) ->
      || Transport <- ["quic", "tcp"]
     ] ++
         [
+            {"the client skips editions, which the runtime cannot generate, and the server leaves it out",
+                {timeout, 60, fun() -> editions_unsupported(Env) end}},
             {"Echo.ServerStream sends the priority it has after 5 s without the update",
                 {timeout, 60, fun() -> priority_update_bound(Env) end}},
             {"Echo.Bidi answers each request once with the priority it read",
@@ -40,6 +42,22 @@ scenarios(#{flags := Flags}, Transport) ->
     ?assertEqual([], [Line || "fail " ++ _ = Line <- Lines]),
     ?assertEqual(["ok " ++ Name || Name <- ?SCENARIOS], [Line || "ok " ++ _ = Line <- Lines]),
     ?assertEqual(0, Status).
+
+%% The editions scenario is the one skip interop/harness.py allows the Erlang
+%% runtime: its client says why it does not run it, even when asked for it, and
+%% its server lists every other scenario but not that one.
+editions_unsupported(#{flags := Flags}) ->
+    {Status, Output} = captured(fun() ->
+        trevrpc_interop_client:run(Flags#{"scenarios" => "editions"})
+    end),
+    Lines = string:split(string:trim(Output), "\n", all),
+    ?assertEqual([], [Line || "ok " ++ _ = Line <- Lines]),
+    ?assertEqual([], [Line || "fail " ++ _ = Line <- Lines]),
+    ?assertMatch(["skip editions: " ++ _], [Line || "skip editions" ++ _ = Line <- Lines]),
+    ?assertEqual(0, Status),
+    Scenarios = trevrpc_interop:server_scenarios(),
+    ?assertNot(lists:member(<<"editions">>, Scenarios)),
+    ?assert(lists:member(<<"priority-update">>, Scenarios)).
 
 %% Without a PRIORITY_UPDATE the priority never reads the one
 %% interop-priority-update names: the second response comes once the wait

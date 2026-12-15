@@ -1,0 +1,12 @@
+edition = "2026";
+
+// An edition after the last one the plugin supports.
+package errors.edition2026;
+
+message Plain {
+  string a = 1;
+}
+
+service Later {
+  rpc Get(Plain) returns (Plain);
+}

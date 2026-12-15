@@ -1,0 +1,21 @@
+edition = "2023";
+
+package editions.v2023;
+
+// Without java_multiple_files, the types are classes of the file's outer class, which has
+// OuterClass after its name: the message nested in Holder has the file's name, as a type of any
+// depth can.
+option java_package = "example.editions.v2023.nested";
+
+message Holder {
+  message Nested {
+    string text = 1;
+    Holder holder = 2 [features.message_encoding = DELIMITED];
+  }
+
+  Nested value = 1;
+}
+
+service NestedApi {
+  rpc Get(Holder) returns (Holder.Nested);
+}

@@ -2,7 +2,7 @@ syntax = "proto2";
 
 package legacy;
 
-// proto2 messages are left to protobuf-es: closed enums, groups, required fields and defaults.
+// proto2 messages: closed enums, groups, required fields, defaults and strings that aren't validated.
 enum Level {
   LEVEL_LOW = 1;
   LEVEL_HIGH = 2;
@@ -17,6 +17,13 @@ message Legacy {
     optional string name = 6;
   }
   map<string, Legacy> children = 7;
+  oneof pick {
+    string text = 8;
+    group Choice = 9 {
+      optional int32 x = 1;
+    }
+    Level chosen = 10;
+  }
   extensions 100 to 200;
 }
 

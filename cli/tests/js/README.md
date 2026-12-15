@@ -6,6 +6,7 @@ error `trevrpc` prints.
   messages, wrapper and `Struct` fields, names that need escaping, and files of services or enums
   only.
 - `options`: a few messages, on which each option runs.
-- `legacy`: proto2 and editions files, whose messages protobuf-es reads and writes.
+- `legacy`: proto2 and editions files: groups, closed enums, required fields, defaults, and a
+  message with a wrapper field, which protobuf-es reads and writes.
 - `imports/app`: messages of imported files that aren't generated (`imports/vendor`, which its
   `trevrpc.toml` includes).

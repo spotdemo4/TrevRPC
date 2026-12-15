@@ -1,0 +1,29 @@
+// Edition 2023 with java_multiple_files: the types are classes of the package, and the file's
+// message encoding applies to the fields of all of them.
+edition = "2023";
+
+package generator.editions.multiple2023;
+
+option features.message_encoding = DELIMITED;
+option java_multiple_files = true;
+option java_package = "generator.editions.multiple2023";
+
+enum Level {
+  LEVEL_UNSPECIFIED = 0;
+}
+
+message Leaf {
+  int32 value = 1;
+}
+
+message Branch {
+  Leaf leaf = 1;
+  repeated Leaf leaves = 2;
+  map<string, Leaf> by_name = 3;
+  Leaf prefixed = 4 [features.message_encoding = LENGTH_PREFIXED];
+  Level level = 5;
+}
+
+service Multiple2023 {
+  rpc Get(Branch) returns (Leaf);
+}

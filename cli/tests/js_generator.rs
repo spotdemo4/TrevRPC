@@ -87,7 +87,8 @@ const CASES: &[Case] = &[
         "options-map-imports-wkt",
         &["map_imports=google/protobuf/*.proto:@acme/wkt"],
     ),
-    // proto2 and editions files, whose messages protobuf-es reads and writes.
+    // proto2 and editions files: groups, closed enums, required fields, defaults, and a message
+    // with a wrapper field, which protobuf-es reads and writes.
     Case::ok("legacy", "legacy", &[]),
     Case::ok("legacy-target-ts", "legacy", &["target=ts"]),
     // Messages of imported files that aren't generated.

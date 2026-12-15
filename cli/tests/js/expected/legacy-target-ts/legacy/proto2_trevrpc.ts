@@ -2,15 +2,83 @@
 // @generated from file legacy/proto2.proto (package legacy, syntax proto2)
 /* eslint-disable */
 
-import { defineCodec, Reader, readMessage, writeMessage, Writer } from "@trevrpc/trevrpc-js/codec";
-import { HolderSchema, Legacy_ItemSchema, LegacySchema } from "./proto2_pb";
+import { defineCodec, depthError, emptyMessage, foreignError, hasOwn, messagePrototype, Reader, RecursionLimit, requiredError, setMapEntry, Writer } from "@trevrpc/trevrpc-js/codec";
+import { HolderSchema, Legacy_ChoiceSchema, Legacy_ItemSchema, LegacySchema } from "./proto2_pb";
 
-function $readLegacy(r: Reader, end: number, depth: number, into?: any): any {
-  return readMessage(LegacySchema, r, end, depth, into);
+function $known_legacy_Level(v: number): boolean {
+  switch (v) {
+    case 1: case 2:
+      return true;
+    default:
+      return false;
+  }
+}
+
+function $Legacy(this: any) {
+  this.$typeName = "legacy.Legacy";
+  this.packed = new Array();
+  this.children = {};
+  this.pick = { case: undefined };
+}
+$Legacy.prototype = messagePrototype(LegacySchema);
+
+function $readLegacy(r: Reader, end: number, depth: number, into?: any, group?: number): any {
+  if (depth >= RecursionLimit) depthError("legacy.Legacy");
+  const m: any = into ?? new ($Legacy as any)();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 10: m.id = r.lenientString(); break;
+      case 16: m.count = r.int32(); break;
+      case 24: { const v = r.int32(); if ($known_legacy_Level(v)) m.level = v; else r.unknownEnum(m, 3, v); break; }
+      case 32: m.packed.push(r.int32()); break;
+      case 34: r.packedInt32(m.packed); break;
+      case 43: m.item = $readLegacy_Item(r, end, depth + 1, m.item, 44); break;
+      case 58: {
+        const e = r.lenEnd();
+        let k: any = "";
+        let v: any = undefined;
+        while (r.pos < e) {
+          const t = r.tag();
+          if (t === 10) k = r.lenientString();
+          else if (t === 18) v = $readLegacy(r, r.lenEnd(), depth + 1, v);
+          else r.skipTag(t, depth);
+        }
+        r.checkEnd(e);
+        if (v === undefined) v = emptyMessage(LegacySchema);
+        setMapEntry(m.children, k, v);
+        break;
+      }
+      case 66: m.pick = { case: "text", value: r.lenientString() }; break;
+      case 75: m.pick = { case: "choice", value: $readLegacy_Choice(r, end, depth + 1, m.pick.case === "choice" ? m.pick.value : undefined, 76) }; break;
+      case 80: { const v = r.int32(); if ($known_legacy_Level(v)) m.pick = { case: "chosen", value: v }; else r.unknownEnum(m, 10, v); break; }
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
 }
 
 function $writeLegacy(w: Writer, m: any): void {
-  writeMessage(LegacySchema, w, m);
+  if (m.$typeName !== "legacy.Legacy") foreignError("legacy.Legacy", m);
+  if (m.id !== undefined && hasOwn(m, "id")) { w.byte(10); w.string(m.id); } else requiredError("legacy.Legacy.id");
+  if (m.count !== undefined && hasOwn(m, "count")) { w.byte(16); w.int32(m.count); }
+  if (m.level !== undefined && hasOwn(m, "level")) { w.byte(24); w.int32(m.level); }
+  if (m.packed.length > 0) { w.byte(34); w.packedInt32(m.packed); }
+  if (m.item !== undefined) { w.byte(43); $writeLegacy_Item(w, m.item); w.byte(44); }
+  {
+    const o: any = m.children, ks = Object.keys(o);
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      w.byte(58); const s = w.fork(); w.byte(10); w.string(k); w.byte(18); const s2 = w.fork(); $writeLegacy(w, o[k]); w.join(s2); w.join(s);
+    }
+  }
+  if (m.pick.case === "text") { w.byte(66); w.string(m.pick.value); }
+  if (m.pick.case === "choice") { w.byte(75); $writeLegacy_Choice(w, m.pick.value); w.byte(76); }
+  if (m.pick.case === "chosen") { w.byte(80); w.int32(m.pick.value); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
 }
 
 /**
@@ -18,12 +86,31 @@ function $writeLegacy(w: Writer, m: any): void {
  */
 export const LegacyCodec = /* @__PURE__ */ defineCodec(LegacySchema, $readLegacy, $writeLegacy);
 
-function $readLegacy_Item(r: Reader, end: number, depth: number, into?: any): any {
-  return readMessage(Legacy_ItemSchema, r, end, depth, into);
+function $Legacy_Item(this: any) {
+  this.$typeName = "legacy.Legacy.Item";
+}
+$Legacy_Item.prototype = messagePrototype(Legacy_ItemSchema);
+
+function $readLegacy_Item(r: Reader, end: number, depth: number, into?: any, group?: number): any {
+  if (depth >= RecursionLimit) depthError("legacy.Legacy.Item");
+  const m: any = into ?? new ($Legacy_Item as any)();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 50: m.name = r.lenientString(); break;
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
 }
 
 function $writeLegacy_Item(w: Writer, m: any): void {
-  writeMessage(Legacy_ItemSchema, w, m);
+  if (m.$typeName !== "legacy.Legacy.Item") foreignError("legacy.Legacy.Item", m);
+  if (m.name !== undefined && hasOwn(m, "name")) { w.byte(50); w.string(m.name); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
 }
 
 /**
@@ -31,12 +118,63 @@ function $writeLegacy_Item(w: Writer, m: any): void {
  */
 export const Legacy_ItemCodec = /* @__PURE__ */ defineCodec(Legacy_ItemSchema, $readLegacy_Item, $writeLegacy_Item);
 
-function $readHolder(r: Reader, end: number, depth: number, into?: any): any {
-  return readMessage(HolderSchema, r, end, depth, into);
+function $Legacy_Choice(this: any) {
+  this.$typeName = "legacy.Legacy.Choice";
+}
+$Legacy_Choice.prototype = messagePrototype(Legacy_ChoiceSchema);
+
+function $readLegacy_Choice(r: Reader, end: number, depth: number, into?: any, group?: number): any {
+  if (depth >= RecursionLimit) depthError("legacy.Legacy.Choice");
+  const m: any = into ?? new ($Legacy_Choice as any)();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 8: m.x = r.int32(); break;
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
+}
+
+function $writeLegacy_Choice(w: Writer, m: any): void {
+  if (m.$typeName !== "legacy.Legacy.Choice") foreignError("legacy.Legacy.Choice", m);
+  if (m.x !== undefined && hasOwn(m, "x")) { w.byte(8); w.int32(m.x); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
+}
+
+/**
+ * The codec of legacy.Legacy.Choice.
+ */
+export const Legacy_ChoiceCodec = /* @__PURE__ */ defineCodec(Legacy_ChoiceSchema, $readLegacy_Choice, $writeLegacy_Choice);
+
+function $Holder(this: any) {
+  this.$typeName = "legacy.Holder";
+}
+$Holder.prototype = messagePrototype(HolderSchema);
+
+function $readHolder(r: Reader, end: number, depth: number, into?: any, group?: number): any {
+  if (depth >= RecursionLimit) depthError("legacy.Holder");
+  const m: any = into ?? new ($Holder as any)();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 10: m.legacy = $readLegacy(r, r.lenEnd(), depth + 1, m.legacy); break;
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
 }
 
 function $writeHolder(w: Writer, m: any): void {
-  writeMessage(HolderSchema, w, m);
+  if (m.$typeName !== "legacy.Holder") foreignError("legacy.Holder", m);
+  if (m.legacy !== undefined) { w.byte(10); const s = w.fork(); $writeLegacy(w, m.legacy); w.join(s); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
 }
 
 /**

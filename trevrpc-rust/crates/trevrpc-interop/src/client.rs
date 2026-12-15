@@ -11,12 +11,13 @@ use futures_util::future::{BoxFuture, try_join};
 use trevrpc::client::{CallOptions, Channel, TransportKind};
 use trevrpc::{Code, Error, Metadata, Priority};
 
+use crate::proto::editions::EditionsEchoClient;
 use crate::proto::validate::{FieldPathElement, Violations};
 use crate::proto::{
     CompressedEchoClient, DroppableEchoClient, EchoClient, EchoRequest, EchoResponse, PlainMessage,
     RefusingEchoClient, UnreliableEchoClient, ValidatedEchoClient, ValidatedRequest,
 };
-use crate::{BoxError, Flags, connect};
+use crate::{BoxError, Flags, connect, editions};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 /// Backstop for a scenario that hangs despite the per-call deadline.
@@ -31,7 +32,7 @@ type RefusingEcho = RefusingEchoClient<Channel>;
 type ValidatedEcho = ValidatedEchoClient<Channel>;
 
 /// Every scenario, in the order they run.
-const SCENARIOS: [&str; 23] = [
+const SCENARIOS: [&str; 24] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -55,6 +56,7 @@ const SCENARIOS: [&str; 23] = [
     "transport",
     "priority",
     "priority-update",
+    "editions",
 ];
 
 /// The scenarios `--scenarios` selects.
@@ -119,6 +121,8 @@ pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, Bo
     passed &= report("transport", transport(&client, &channel), selected).await;
     passed &= report("priority", priority(&client), selected).await;
     passed &= report("priority-update", priority_update(&client), selected).await;
+    let editions = EditionsEchoClient::new(channel.clone());
+    passed &= report("editions", editions::scenario(&editions), selected).await;
 
     channel.close();
     endpoint.wait_idle().await;
@@ -457,7 +461,7 @@ async fn compressed(client: &Echo) -> Scenario {
     }
 }
 
-fn options() -> CallOptions {
+pub(crate) fn options() -> CallOptions {
     CallOptions::new().with_timeout(DEADLINE)
 }
 
@@ -476,7 +480,7 @@ fn failing(code: Code, message: &str) -> EchoRequest {
     }
 }
 
-fn rpc(error: Error) -> String {
+pub(crate) fn rpc(error: Error) -> String {
     let status = error.into_status();
     format!("rpc failed: {:?} {:?}", status.code(), status.message())
 }

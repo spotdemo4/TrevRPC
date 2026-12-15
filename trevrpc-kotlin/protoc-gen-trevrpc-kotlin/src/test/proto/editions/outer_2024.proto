@@ -1,0 +1,23 @@
+// Edition 2024 with java_outer_classname.
+edition = "2024";
+
+package generator.editions.outer;
+
+import option "google/protobuf/java_features.proto";
+
+option java_outer_classname = "ExplicitOuter";
+option java_package = "generator.editions.outer";
+
+message Beta {
+  option features.(pb.java).nest_in_file_class = YES;
+
+  int32 value = 1;
+}
+
+message Gamma {
+  int32 value = 1;
+}
+
+service Outer {
+  rpc Get(Beta) returns (Gamma);
+}

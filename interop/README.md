@@ -20,8 +20,10 @@ client also has a TCP fallback for networks that block UDP.
 The Erlang runtime serves native QUIC, QMux over TLS, WebTransport, QMux over WebSocket and the
 HTTP mapping over HTTP/3 and HTTP/2, and calls native QUIC and QMux over TLS, as the Go and Rust
 runtimes do. Browsers reach it over every lane, the app lanes' page coming from its HTTP fallback,
-and the Android client over HTTP/3 and HTTP/2. Its server runs every scenario, `validation`
-included, with `trevrpc_protovalidate`.
+and the Android client over HTTP/3 and HTTP/2. Its server runs every scenario but
+`editions`, `validation` included, with `trevrpc_protovalidate`, and its client runs every scenario
+but `editions`: gpb cannot represent editions files, so the Erlang generator refuses
+`editions.proto` (see [Partial runtimes](#partial-runtimes)).
 
 The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario.
@@ -62,13 +64,30 @@ what it does, and what it skips is reported, never counted as passed:
 Only the cells of runtimes named with `--may-skip` (a client, browser or server
 name) may skip; a skipped cell or scenario anywhere else fails the run, so a
 regression in a complete runtime cannot pass as a skip. Neither the packaged matrix nor the
-`safari` and `ios` workflows pass it, as every runtime runs every cell. The Android runner takes a
-`--may-skip` of its own, which lets it skip only the scenarios the server leaves out of its
-readiness line; the `android` workflow passes it to none, as every server lists every scenario.
+`safari`, `ios` and `android` workflows pass it, as every runtime runs every cell. The Android
+runner takes a `--may-skip` of its own, which lets it skip only the scenarios the server leaves
+out of its readiness line.
+
+One exemption holds without `--may-skip`, for as long as it is listed in `SCENARIO_EXEMPTIONS` in
+[`harness.py`](harness.py): the Erlang runtime may skip the `editions` scenario, as a server or as
+a client, because gpb cannot represent editions files, so `protoc-gen-trevrpc-erlang` refuses
+[`editions.proto`](proto/editions.proto) ([#1111](https://trev.zip/llc/TrevRPC/issues/1111)). Its server leaves `editions` out of the scenarios in its
+readiness line, so every client skips it against that server, and its client prints
+`skip editions: <reason>`. The exemption is exactly that: the cells whose client or server is named
+`erlang` may skip `editions` and no other scenario, and every other runtime skipping `editions`, in
+any cell, fails the run. Its skips never count as passed silently: the run's summary marks each
+as `(exempt)` and states the exemption with its reason, and the runner's closing line says so.
+The Android runner applies the same exemption when it is given the server's runtime with
+`--server-runtime erlang`, as the `android` workflow does for every server; without it, or for any
+other runtime, a scenario the server leaves out fails the run. Removing the exemption takes
+deleting its entry in `harness.py`, once the Erlang runtime serves and calls `EditionsEcho`, and
+then putting `editions` back in `server_scenarios` of the Erlang server and replacing its
+client's `unsupported` entry with the scenario.
+
 Every run that skipped
 anything ends with a summary of the skipped cells and of the passing cells that
-skipped scenarios, and says which runtimes those skips were allowed for instead
-of that every cell passed.
+skipped scenarios, and says which runtimes those skips were allowed for, and which exempt skips
+there were, instead of that every cell passed.
 
 ## Cells
 
@@ -193,6 +212,22 @@ its shape: its unary methods (`Unary`, `StandardUnary`, `CelUnary`) as `Validate
 its client-streaming methods (`ClientStream`, `StandardClientStream`, `CelClientStream`) as
 `ValidatedEcho.ClientStream`. No interop scenario calls it.
 
+[`proto/editions.proto`](proto/editions.proto) defines `trevrpc.interop.v1.EditionsEcho`, in an
+edition 2024 file, so that every runtime reads and writes the wire format editions give: a string
+with explicit presence (the editions default), an `int32` with implicit presence, a message field
+and a repeated message field with delimited (group) encoding, a packed and an expanded repeated
+`int32`, and an open and a closed enum. The enums hold only numbers they declare. Open and closed
+enums differ in decoding a number the enum doesn't declare, which a closed enum keeps out of its
+field, as an unknown field, but protobuf-go, whose messages the Go runtime uses, treats every enum
+as open ([Enum Behavior](https://protobuf.dev/programming-guides/enum/#go)), so this is left to
+each runtime's own tests, such as `Closeds` in the JavaScript plugin's `codec_editions.proto`. It is a separate file for the same reason as
+`unreliable.proto`. The Erlang runtime, whose gpb messages cannot represent editions yet, neither
+serves nor calls it (see [Partial runtimes](#partial-runtimes)).
+
+| Method               | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EditionsEcho.Unary` | Respond with what the request held, changed so that a field the server failed to read cannot come back unchanged: `text_present` whether `text` was present; `text` the request's `text`, set only when it was present; `count` the request's `count` plus one; `point` the request's `point` with `x` and `y` swapped, set only when it was present; `packed` the request's `expanded` values and `expanded` its `packed` values; `open_level` and `closed_level` the request's, each set only when present; `points` the request's `points` in reverse order. |
+
 Every method also handles headers: when request metadata key `interop-header`
 is present with value `v`, the server sends response headers
 `{interop-header: v}` before its first response message, and its `OK` status
@@ -253,6 +288,7 @@ killed 5 seconds later.
 | `transport`             | `Unary {message: "t"}` with metadata `interop-transport: "1"`                                                                                                                                                                                                                                                                                                                                                                 | `{message: "t"}` and trailing metadata `{interop-transport: T}`, where `T` is the transport the client reports for the call: the native clients' channel transport (`quic` or `qmux`), the browser channel's (`webtransport` or `websocket`), or the protocol the Android client's call went over (`http3` or `http2`)                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `priority`              | `Unary {message: "p"}` three times with metadata `interop-priority: "1"`: with priority urgency 6, incremental; with urgency 1, not incremental; and with no priority                                                                                                                                                                                                                                                         | `{message: "p"}` each time, with trailing metadata `{interop-priority: "u=6, i"}`, `{interop-priority: "u=1"}` and `{interop-priority: "none"}`: every client's priority reaches every server, over every transport, in the REQUEST                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `priority-update`       | `ServerStream` with priority urgency 6, incremental, priority updates enabled for the call, and metadata `interop-priority-update: "u=1"`; after the first response, change the call's priority to urgency 1, not incremental. Then `Bidi` with the same priority and metadata: send `"a"` and await its answer, change the priority to urgency 1, not incremental, send `"b"` and await its answer, then close the send side | `("u=6, i", 0)`, `("u=1", 1)`, then `OK`; then `("u=6, i", 0)`, `("u=1", 1)`, then `OK`: every client's priority update reaches every server, over every transport, the server-streaming call's with the request FIN held back. The Android client, whose HTTP mapping sends no updates, makes the same calls with `interop-priority-update: "u=6, i"` and no change, and expects `"u=6, i"` in every response                                                                                                                                                                                                                                                                                                                  |
+| `editions`              | `EditionsEcho.Unary {text: "", count: 41, point: {x: -1, y: 2}, packed: [1, 2, 300], expanded: [4, 5, 70000], open_level: OPEN_LEVEL_HIGH, closed_level: CLOSED_LEVEL_HIGH, points: [{x: 1, y: 2}, {x: 3, y: 4}]}`, then `EditionsEcho.Unary {}`                                                                                                                                                                              | `{text_present: true, text: "" (present), count: 42, point: {x: 2, y: -1}, packed: [4, 5, 70000], expanded: [1, 2, 300], open_level: OPEN_LEVEL_HIGH, closed_level: CLOSED_LEVEL_HIGH, points: [{x: 3, y: 4}, {x: 1, y: 2}]}`; then `{text_present: false, count: 1}`, with `text`, `point`, `open_level` and `closed_level` absent and no repeated values. Erlang servers do not list it and the Erlang client skips it                                                                                                                                                                                                                                                                                                        |
 
 Every client runs `compressed-stream`, `refused-stream`, and `compressed-plain`
 and holds compression settings for them, so it stream-compresses, and compresses
@@ -411,7 +447,8 @@ HTTP/2 mapping on its TCP port. Over either, the server holds the interop
 dictionary, which the runner reads from the test APK's golden vectors, and the
 instrumented test compresses with it. A server that lists its scenarios has the
 instrumented test skip the others (`-e scenarios`), each printed as
-`skip <name>: <reason>`. Skips fail the run unless `--may-skip` is given, and
+`skip <name>: <reason>`. Skips fail the run unless `--may-skip` is given, or `--server-runtime` names a runtime
+that [may skip](#partial-runtimes) that scenario, as `erlang` may skip `editions`, and
 even then a skip of a scenario the server lists, or a run in which every
 scenario was skipped, fails.
 

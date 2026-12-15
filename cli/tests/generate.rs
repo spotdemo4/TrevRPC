@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use buffa::Message as _;
@@ -26,8 +27,57 @@ fn repo() -> PathBuf {
         .to_path_buf()
 }
 
+/// The interop protos, in a copy of `interop/proto` without `editions.proto`: the tests give
+/// `trevrpc` this directory, so every file of it goes to every generator, and `prost`, which
+/// `--rust` generates the messages with unless `codec=buffa`, can't read editions files. The
+/// tests of editions have schemas of their own. The copy is made once per run, in the target
+/// directory, where the copies of runs that ended an hour ago are removed.
 fn interop_protos() -> PathBuf {
-    repo().join("interop/proto")
+    static COPY: OnceLock<PathBuf> = OnceLock::new();
+    COPY.get_or_init(|| {
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let path = entry.unwrap().path();
+                let target = to.join(path.file_name().unwrap());
+                if path.is_dir() {
+                    copy(&path, &target);
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name != "editions.proto")
+                {
+                    fs::copy(&path, &target).unwrap();
+                }
+            }
+        }
+
+        let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        fs::create_dir_all(parent).unwrap();
+        for entry in fs::read_dir(parent).unwrap().flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(3600));
+            if old
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("interop-protos-")
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("interop-protos-")
+            .tempdir_in(parent)
+            .unwrap()
+            .keep();
+        copy(&repo().join("interop/proto"), &dir);
+        dir
+    })
+    .clone()
 }
 
 fn trevrpc() -> Command {
@@ -316,6 +366,9 @@ message Event {
   lib.Shared shared = 3;
   local message Hidden {}
 }
+service Events {
+  rpc Get(Event) returns (Event);
+}
 "#,
     )
     .unwrap();
@@ -327,11 +380,10 @@ message Event {
     protos
 }
 
-/// Editions files compile as protoc compiles them, and go only to generators that support their
-/// edition, as protoc checks: buffa does, prost and a generator that declares nothing don't.
+/// Editions files compile as protoc compiles them.
 #[cfg(unix)]
 #[test]
-fn editions_go_to_the_generators_that_support_them() {
+fn editions_compile_as_protoc_compiles_them() {
     let temp = tempfile::tempdir().unwrap();
     let protos = editions_schema(temp.path());
     let descriptors = temp.path().join("trevrpc.binpb");
@@ -345,7 +397,15 @@ fn editions_go_to_the_generators_that_support_them() {
         fs::read(&descriptors).unwrap() == by_protoc,
         "the descriptors differ from protoc's"
     );
+}
 
+/// Editions files go to the generators that support their edition, as protoc checks: buffa and the
+/// Rust services, with the codec of the messages that can read editions.
+#[cfg(unix)]
+#[test]
+fn editions_go_to_the_generators_that_support_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let protos = editions_schema(temp.path());
     let buffa = temp.path().join("buffa");
     run(trevrpc()
         .arg("generate")
@@ -361,18 +421,67 @@ fn editions_go_to_the_generators_that_support_them() {
         messages.keys().collect::<Vec<_>>()
     );
 
-    let refused = |plugin: &str, extra: &[&str]| {
-        let output = trevrpc()
-            .arg("generate")
-            .arg("--plugin")
-            .arg(format!("{plugin}={}", temp.path().join(plugin).display()))
-            .args(extra)
-            .arg(&protos)
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{plugin} took an editions file");
-        String::from_utf8_lossy(&output.stderr).into_owned()
-    };
+    // The Rust services, with the codec of the messages that can read editions.
+    let services = temp.path().join("services");
+    run(trevrpc()
+        .arg("generate")
+        .arg("--plugin")
+        .arg(format!("trevrpc-rust={}", services.display()))
+        .arg("--plugin-opt")
+        .arg("trevrpc-rust:codec=buffa")
+        .arg(&protos));
+    let generated = read_tree(&services);
+    let content = String::from_utf8_lossy(&generated[Path::new("app.trevrpc.rs")]);
+    assert!(content.contains("pub trait Events"), "{content}");
+    assert!(content.contains("::trevrpc::codec::Buffa"), "{content}");
+    // With them both, as `--rust` runs them.
+    let rust = temp.path().join("rust");
+    run(trevrpc()
+        .arg("generate")
+        .arg("--rust")
+        .arg(&rust)
+        .arg("--rust-opt")
+        .arg("codec=buffa")
+        .arg(&protos));
+    let tree = read_tree(&rust);
+    assert_eq!(
+        tree.keys()
+            .map(|path| path.to_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["app.rs", "app.trevrpc.rs", "lib.rs"]
+    );
+    assert_eq!(
+        tree[Path::new("app.trevrpc.rs")],
+        generated[Path::new("app.trevrpc.rs")]
+    );
+}
+
+/// Runs `plugin` on the editions schema `protos`, which must refuse it, and returns its stderr.
+#[cfg(unix)]
+fn refused_editions(temp: &Path, protos: &Path, plugin: &str, extra: &[&str]) -> String {
+    let output = trevrpc()
+        .arg("generate")
+        .arg("--plugin")
+        .arg(format!("{plugin}={}", temp.join(plugin).display()))
+        .args(extra)
+        .arg(protos)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{plugin} took an editions file");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Editions files don't go to generators that don't support their edition, as protoc checks:
+/// prost and a generator that declares nothing or an earlier edition. The services' generator
+/// supports the editions, but refuses them with prost's messages, which can't read them: only
+/// `codec=buffa` generates for them.
+#[cfg(unix)]
+#[test]
+fn editions_are_refused_by_the_generators_that_dont_support_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let protos = editions_schema(temp.path());
+    let refused =
+        |plugin: &str, extra: &[&str]| refused_editions(temp.path(), &protos, plugin, extra);
     let stderr = refused("prost", &[]);
     assert!(
         stderr.contains(
@@ -381,6 +490,17 @@ fn editions_go_to_the_generators_that_support_them() {
         ),
         "{stderr}"
     );
+    // The services' generator is run, as it supports the edition, and refuses the file itself,
+    // with codec=prost, the default, and which says to use buffa's.
+    for extra in [&[][..], &["--plugin-opt", "trevrpc-rust:codec=prost"][..]] {
+        let stderr = refused("trevrpc-rust", extra);
+        assert!(
+            stderr.contains("trevrpc-rust: app.proto: is an editions file, which prost can't read"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("use codec=buffa"), "{stderr}");
+        assert!(!stderr.contains("hasn't been updated"), "{stderr}");
+    }
     let requests = temp.path().join("request.binpb");
     let stub = stub_plugin(
         &temp.path().join("bin"),

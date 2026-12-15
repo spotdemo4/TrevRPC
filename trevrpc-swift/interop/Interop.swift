@@ -408,6 +408,7 @@ let scenarios: [(String, Scenario)] = [
     ("transport", .run(transport)),
     ("priority", .run(priority)),
     ("priority-update", .run(priorityUpdate)),
+    ("editions", .run(editions)),
 ]
 
 let deadline = Duration.seconds(10)

@@ -1,0 +1,39 @@
+edition = "2024";
+
+package editions.v2024;
+
+import "editions.proto";
+import option "trevrpc/options.proto";
+
+// Edition 2024: nested messages are local to the file, symbols can be marked export or local, and
+// the file imports the options it uses with option import.
+message Outer {
+  message Inner {
+    string value = 1;
+  }
+
+  // A delimited field whose message holds a redacted field.
+  Inner inner = 1 [features.message_encoding = DELIMITED];
+  string secret = 2 [debug_redact = true];
+}
+
+export message Shared {
+  string value = 1;
+}
+
+local message Private {
+  string value = 1;
+}
+
+service Latest {
+  rpc Echo(Outer.Inner) returns (editions.v2023.Plain) {
+    option (trevrpc.method) = {compression: COMPRESSION_MESSAGE};
+  }
+  rpc Watch(Outer) returns (stream editions.v2023.Envelope) {
+    option (trevrpc.method) = {
+      compression: COMPRESSION_STREAM
+      priority: {incremental: true}
+    };
+  }
+  rpc Share(Shared) returns (Private);
+}

@@ -35,7 +35,7 @@ struct TrevRPCGenerator: CodeGenerator {
     var supportedFeatures: [Google_Protobuf_Compiler_CodeGeneratorResponse.Feature] {
         [.proto3Optional, .supportsEditions]
     }
-    var supportedEditionRange: ClosedRange<Google_Protobuf_Edition> { .proto2 ... .edition2023 }
+    var supportedEditionRange: ClosedRange<Google_Protobuf_Edition> { .proto2 ... .edition2024 }
     var customOptionExtensions: [any AnyMessageExtension] { [Trevrpc_Extensions_method] }
 
     func generate(

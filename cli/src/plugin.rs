@@ -65,11 +65,18 @@ pub struct Response {
     pub file: Vec<code_generator_response::File>,
 }
 
-/// The services of Rust code, from `protoc-gen-trevrpc-rust`.
+/// The services of Rust code, from `protoc-gen-trevrpc-rust`, with what the generator declares: it
+/// supports the editions up to 2024, and refuses by itself the files whose messages `prost` would
+/// generate (`codec=prost`, the default), which can't read editions, so the check before it runs
+/// can't depend on its options.
 pub const TREVRPC_RUST: Builtin = Builtin {
     name: "trevrpc-rust",
     generate: generate_trevrpc_rust,
-    support: NO_EDITIONS,
+    support: Support {
+        features: protoc_gen_trevrpc_rust::SUPPORTED_FEATURES,
+        minimum_edition: protoc_gen_trevrpc_rust::MINIMUM_EDITION,
+        maximum_edition: protoc_gen_trevrpc_rust::MAXIMUM_EDITION,
+    },
 };
 /// The `prost` messages of Rust code, from `prost-build`, which reads every file as proto2 or
 /// proto3.
@@ -774,6 +781,14 @@ mod tests {
             Some(&b"one two"[..])
         );
         assert!(response_files("x", vec![file(None, "orphan")]).is_err());
+    }
+
+    /// The Rust services' generator declares what its library does, and buffa's declaration is the
+    /// range of libprotoc's editions: both are the editions up to 2024.
+    #[test]
+    fn the_rust_services_support_the_editions_buffa_does() {
+        assert_eq!(TREVRPC_RUST.support, EDITIONS_TO_2024);
+        assert_eq!(TREVRPC_RUST.support, BUFFA.support);
     }
 
     /// Only the Rust generators are built in: every other language's runs as its plugin.

@@ -1,0 +1,79 @@
+// A proto2 file for test/codec.test.js: groups, required fields, defaults, closed enums, packed
+// and expanded fields, extensions, and strings that aren't checked for UTF-8.
+syntax = "proto2";
+
+package codec.v1.proto2;
+
+enum Level {
+  LEVEL_LOW = 1;
+  LEVEL_HIGH = 2;
+  LEVEL_NEGATIVE = -4;
+}
+
+message Person {
+  required string id = 1;
+  optional int32 count = 2 [default = 7];
+  optional Level level = 3 [default = LEVEL_HIGH];
+  repeated int32 packed = 4 [packed = true];
+  repeated int32 expanded = 5;
+  optional group Item = 6 {
+    optional string name = 1;
+    optional group Sub = 2 {
+      optional int32 depth = 1;
+    }
+  }
+  repeated group Row = 7 {
+    required int32 n = 1;
+    repeated string cells = 2;
+  }
+  map<string, Person> children = 8;
+  oneof pick {
+    string text = 9;
+    group Choice = 10 {
+      optional int32 x = 1;
+    }
+    Level chosen = 11;
+  }
+  optional string note = 12;
+  optional int64 big = 13 [default = -9223372036854775808];
+  optional bytes data = 14 [default = "a\000b"];
+  optional bool flag = 15 [default = true];
+  optional double ratio = 16;
+  repeated Level levels = 17;
+  repeated Level packed_levels = 18 [packed = true];
+  optional Person parent = 19;
+  optional float f = 20 [default = 1.5];
+  optional string s = 21 [default = "héllo"];
+  optional fixed64 fx = 22 [default = 5];
+  optional int64 as_string = 23 [
+    jstype = JS_STRING,
+    default = 99
+  ];
+  map<int32, string> notes = 24;
+  repeated string tags = 25;
+  repeated bytes blobs = 26;
+  optional uint32 u32 = 27;
+  optional sint32 s32 = 28;
+  repeated double ds = 29 [packed = true];
+  repeated sint64 s64s = 30 [packed = true];
+  optional group Late = 2000 {
+    optional string name = 1;
+  }
+  extensions 100 to 199;
+}
+
+extend Person {
+  optional string tag = 100;
+  optional int32 weight = 101;
+  repeated int32 scores = 102 [packed = true];
+}
+
+message Holder {
+  extend Person {
+    optional Person nested = 103;
+  }
+
+  optional Person person = 1;
+  repeated Person people = 2;
+  optional Level level = 3;
+}

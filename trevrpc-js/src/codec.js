@@ -8,10 +8,13 @@
 // when a codec fails, encode() and decode() run protobuf-es on the same message, so a failure
 // throws exactly what protobuf-es throws (and protobuf-es's result is returned if it succeeds).
 //
-// Decoding differs in two cases, both of malformed input. A known field with another wire type is
-// kept in `$unknown`, as Go and Rust keep it, where fromBinary() reads it as its declared type
-// anyway. And a codec rejects a nested message whose last field runs past the message's length,
-// which fromBinary() accepts: decode() then returns fromBinary()'s result, after decoding twice.
+// Decoding differs in three cases. Two are of malformed input. A known field with another wire
+// type is kept in `$unknown`, as Go and Rust keep it, where fromBinary() reads it as its declared
+// type anyway. And a codec rejects a nested message whose last field runs past the message's
+// length, which fromBinary() accepts: decode() then returns fromBinary()'s result, after decoding
+// twice. The third is a bug of protobuf-es: when a message has fields it doesn't know besides a
+// number its closed enum doesn't know, fromBinary() loses the number, where a codec keeps both in
+// `$unknown`, in the order they came.
 import { create, fromBinary, mergeFromBinary, protoInt64, toBinary } from "@bufbuild/protobuf";
 
 import { HeadroomMin, allocateWithHeadroom } from "./headroom.js";
@@ -38,7 +41,9 @@ const WriterSize = 64 * 1024;
 const WriterRetainMax = 1024 * 1024;
 
 // Invalid UTF-8 in a proto3 string is an error, as in protobuf-es, and a leading U+FEFF is text.
+// Strings of fields that don't validate UTF-8 (proto2's) take U+FFFD for it instead.
 const utf8Decoder = /* @__PURE__ */ new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const lenientDecoder = /* @__PURE__ */ new TextDecoder("utf-8", { ignoreBOM: true });
 const utf8Encoder = /* @__PURE__ */ new TextEncoder();
 
 /** The zero value of implicit bytes fields, shared like protobuf-es shares it. */
@@ -104,11 +109,20 @@ class Codec {
 /**
  * Reads a message of `schema` with protobuf-es, for message types that have no generated codec:
  * well-known types, types from files that weren't generated, and types whose protobuf-es
- * representation the generator does not write code for.
+ * representation the generator does not write code for. A message of a group, whose end tag is
+ * `group`, is the bytes up to that tag instead of up to `end`.
  */
-export function readMessage(schema, reader, end, depth, into) {
-  const bytes = reader.buf.subarray(reader.pos, end);
-  reader.pos = end;
+export function readMessage(schema, reader, end, depth, into, group) {
+  let bytes;
+  if (group === undefined) {
+    bytes = reader.buf.subarray(reader.pos, end);
+    reader.pos = end;
+  } else {
+    const start = reader.pos;
+    const stop = reader.groupEnd(group >>> 3, RecursionLimit - depth);
+    reader.checkWithin(end);
+    bytes = reader.buf.subarray(start, stop);
+  }
   const options = { recursionLimit: RecursionLimit - depth };
   return into === undefined
     ? fromBinary(schema, bytes, options)
@@ -130,6 +144,28 @@ export function depthError(typeName) {
   throw new Error(
     `cannot decode message ${typeName} from binary: maximum recursion depth of ${RecursionLimit} reached`,
   );
+}
+
+/**
+ * Whether `message` has the own property `name`, which is how a message of a proto2 or editions
+ * file tells a field that was set from one that reads its default from the prototype chain.
+ */
+export function hasOwn(message, name) {
+  return Object.prototype.hasOwnProperty.call(message, name);
+}
+
+/** Throws the error of a required field that a message doesn't have. */
+export function requiredError(field) {
+  throw new Error(`cannot encode field ${field} to binary: required field not set`);
+}
+
+/**
+ * The prototype that create() gives the messages of `schema`: the object that holds the defaults
+ * of the fields of proto2 and editions messages that explicit presence leaves unset, or the plain
+ * Object.prototype for messages without any.
+ */
+export function messagePrototype(schema) {
+  return Object.getPrototypeOf(create(schema));
 }
 
 /** Throws the error of a message of another type in a field. */
@@ -356,6 +392,15 @@ export class Reader {
 
   /** Reads a string; invalid UTF-8 is an error. */
   string() {
+    return this.#text(utf8Decoder);
+  }
+
+  /** Reads a string that takes U+FFFD for invalid UTF-8, as fields that don't validate do. */
+  lenientString() {
+    return this.#text(lenientDecoder);
+  }
+
+  #text(decoder) {
     const end = this.lenEnd();
     const start = this.pos;
     this.pos = end;
@@ -370,7 +415,7 @@ export class Reader {
         return n <= AsciiExactMax ? asciiExact(buf, start, n) : asciiChunks(buf, start, end);
       }
     }
-    return utf8Decoder.decode(this.buf.subarray(start, end));
+    return decoder.decode(this.buf.subarray(start, end));
   }
 
   /** Reads bytes as a view into the buffer, as protobuf-es does. */
@@ -402,19 +447,7 @@ export class Reader {
         break;
       }
       case 3:
-        if (depthLeft <= 0) {
-          throw new Error("maximum recursion depth reached");
-        }
-        for (;;) {
-          const tag = this.checkedTag();
-          if ((tag & 7) === 4) {
-            if (tag >>> 3 !== fieldNo) {
-              throw new Error("invalid end group tag");
-            }
-            break;
-          }
-          this.skip(tag & 7, tag >>> 3, depthLeft - 1);
-        }
+        this.groupEnd(fieldNo, depthLeft);
         break;
       case 5:
         this.pos += 4;
@@ -424,6 +457,27 @@ export class Reader {
     }
     if (this.pos > this.len) {
       throw new RangeError("premature EOF");
+    }
+  }
+
+  /**
+   * Skips the rest of a group of fieldNo, whose start tag was read, up to `depthLeft` levels deep,
+   * and returns where its end tag started.
+   */
+  groupEnd(fieldNo, depthLeft) {
+    if (depthLeft <= 0) {
+      throw new Error("maximum recursion depth reached");
+    }
+    for (;;) {
+      const at = this.pos;
+      const tag = this.checkedTag();
+      if ((tag & 7) === 4) {
+        if (tag >>> 3 !== fieldNo) {
+          throw new Error("invalid end group tag");
+        }
+        return at;
+      }
+      this.skip(tag & 7, tag >>> 3, depthLeft - 1);
     }
   }
 
@@ -443,6 +497,16 @@ export class Reader {
     const start = this.pos;
     this.skip(wireType, no, RecursionLimit - depth - 1);
     (message.$unknown ??= []).push({ no, wireType, data: this.buf.subarray(start, this.pos) });
+  }
+
+  /**
+   * Keeps in `$unknown` the number of a field of a closed enum that the enum doesn't have, as
+   * protobuf-es keeps it: as the varint of an int32.
+   */
+  unknownEnum(message, no, value) {
+    const writer = new Writer(10);
+    writer.int32(value);
+    (message.$unknown ??= []).push({ no, wireType: 0, data: writer.buf.subarray(0, writer.pos) });
   }
 
   /**
@@ -607,9 +671,19 @@ export class Reader {
     this.checkEnd(end);
   }
 
-  /** Throws unless a message or packed field ended exactly where its length said. */
-  checkEnd(end) {
-    if (this.pos !== end) {
+  /**
+   * Throws unless a message or packed field ended exactly where its length said, or a group, which
+   * ends with its end tag instead, found it before the end of the data around it.
+   */
+  checkEnd(end, group) {
+    if (this.pos !== end || group !== undefined) {
+      throw new RangeError("premature EOF");
+    }
+  }
+
+  /** Throws if a group ran past `end`, the end of the message it is in. */
+  checkWithin(end) {
+    if (this.pos > end) {
       throw new RangeError("premature EOF");
     }
   }

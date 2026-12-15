@@ -1,0 +1,19 @@
+// Edition 2024 whose file name ends in _proto, so that its outer class has Proto twice, and
+// another file whose java_outer_classname takes the place of the default.
+edition = "2024";
+
+package generator.editions.named;
+
+import option "google/protobuf/java_features.proto";
+
+option java_package = "generator.editions.named";
+
+message Alpha {
+  option features.(pb.java).nest_in_file_class = YES;
+
+  int32 value = 1;
+}
+
+service Named {
+  rpc Get(Alpha) returns (Alpha);
+}

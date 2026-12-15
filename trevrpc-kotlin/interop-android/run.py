@@ -9,7 +9,9 @@ disabled, as when a network blocks UDP, and the scenarios run over the server's 
 
 A server that supports only some scenarios lists them in its readiness line, as for `run.py`: the
 others are skipped, each reported as `skip <name>: <reason>`. Skips fail the run unless
-`--may-skip` says the server is a runtime that may skip, as `run.py --may-skip` does.
+`--may-skip` says the server is a runtime that may skip, as `run.py --may-skip` does, or
+`--server-runtime` names a runtime that harness.SCENARIO_EXEMPTIONS lets skip that scenario, which
+the report says.
 """
 
 from __future__ import annotations
@@ -36,10 +38,12 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "interop"))
 from harness import (
     Certificate,
     RunnerError,
+    ScenarioExemption,
     Server,
     command_line,
     generate_certificate,
     run_checked,
+    scenario_exemption,
     stop_group,
     write_vectors_dictionary,
 )
@@ -472,8 +476,9 @@ class Outcomes:
     skipped scenario has the reason it was skipped.
 
     Only a scenario the server leaves out of `listed`, the scenarios its readiness line lists, may
-    be skipped, and only with `may_skip`: a server that lists none supports every scenario, so it
-    skips none. A run passes once a scenario passed and every other was skipped that way."""
+    be skipped, and only with `may_skip`, or when `server_runtime` is exempt from the scenario
+    (harness.SCENARIO_EXEMPTIONS): a server that lists none supports every scenario, so it skips
+    none. A run passes once a scenario passed and every other was skipped that way."""
 
     scenarios: dict[str, str | None] = field(default_factory=dict[str, str | None])
     # What the tests reported with status code REPORT, by key.
@@ -483,6 +488,12 @@ class Outcomes:
     started: set[str] = field(default_factory=set[str])
     may_skip: bool = False
     listed: list[str] | None = None
+    # The runtime the server is, such as erlang, for the skips SCENARIO_EXEMPTIONS allows it.
+    server_runtime: str | None = None
+
+    def _exemption(self, name: str) -> ScenarioExemption | None:
+        runtimes = () if self.server_runtime is None else (self.server_runtime,)
+        return scenario_exemption(runtimes, name)
 
     def _allowed_skip(self, name: str) -> bool:
         return name in self.skipped and self.listed is not None and name not in self.listed
@@ -500,7 +511,18 @@ class Outcomes:
         )
 
     def _refused_skips(self) -> bool:
-        return not self.may_skip and any(self._allowed_skip(name) for name in self.skipped)
+        return bool(self._refused())
+
+    def _refused(self) -> list[str]:
+        """The skipped scenarios that need `--may-skip`: the server leaves them out, and no
+        exemption allows its runtime to skip them."""
+        if self.may_skip:
+            return []
+        return [
+            name
+            for name in self.scenarios
+            if name in self.skipped and self._allowed_skip(name) and self._exemption(name) is None
+        ]
 
     def lines(self) -> list[str]:
         lines = [self._line(name, reason) for name, reason in self.scenarios.items()]
@@ -508,13 +530,17 @@ class Outcomes:
         if self.scenarios and all(name in self.skipped for name in self.scenarios):
             lines.append("fail scenarios: every scenario was skipped")
         if self._refused_skips():
-            lines.append(f"fail skips: {len(self.skipped)} scenarios skipped, without --may-skip")
+            lines.append(
+                f"fail skips: {len(self._refused())} scenarios skipped, without --may-skip"
+            )
         return lines
 
     def _line(self, name: str, reason: str | None) -> str:
         if reason is None:
             return f"ok {name}"
         if self._allowed_skip(name):
+            if (exemption := self._exemption(name)) is not None:
+                return f"skip {name}: {reason} (exempt: {exemption.runtime} may skip {name})"
             return f"skip {name}: {reason}"
         if name in self.skipped:
             return f"fail {name}: skipped, but the server supports it ({reason})"
@@ -662,6 +688,7 @@ class Options:
     system_image: str
     transport: str
     may_skip: bool
+    server_runtime: str | None
 
 
 def parse_args(argv: list[str]) -> Options:
@@ -698,6 +725,12 @@ def parse_args(argv: list[str]) -> Options:
         action="store_true",
         help="let the scenarios the server does not list be skipped, for a partial runtime",
     )
+    _ = parser.add_argument(
+        "--server-runtime",
+        metavar="NAME",
+        help="the runtime the server is, such as erlang, which may skip the scenarios "
+        "harness.SCENARIO_EXEMPTIONS names for it, and no others, without --may-skip",
+    )
     args = parser.parse_args(argv)
     return Options(
         server_command=cast(list[str], args.server_command),
@@ -709,6 +742,7 @@ def parse_args(argv: list[str]) -> Options:
         system_image=cast(str, args.system_image),
         transport=cast(str, args.transport),
         may_skip=cast(bool, args.may_skip),
+        server_runtime=cast(str | None, args.server_runtime),
     )
 
 
@@ -761,6 +795,7 @@ def execute(args: Options) -> Outcomes:
             emulator, server.port(args.transport), args.transport, server.scenarios, args.output
         )
         outcomes.may_skip, outcomes.listed = args.may_skip, server.scenarios
+        outcomes.server_runtime = args.server_runtime
         if (problem := server.stop()) is not None:
             outcomes.problems.append(problem)
         return outcomes

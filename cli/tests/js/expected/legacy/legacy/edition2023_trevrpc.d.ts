@@ -5,7 +5,7 @@
 // option features.utf8_validation = NONE;
 /* eslint-disable */
 
-// Editions files are left to protobuf-es too; the preamble shows the features the file sets.
+// Editions files get codecs like proto3 ones; the preamble shows the features the file sets.
 
 import type { MessageCodec } from "@trevrpc/trevrpc-js/codec";
 import type { EnvelopeSchema, PayloadSchema } from "./edition2023_pb";

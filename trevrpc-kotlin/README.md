@@ -40,6 +40,8 @@ protoc \
   greeter.proto
 ```
 
+The plugin reads proto2, proto3 and editions files up to edition 2024, and names the Java classes of each as protoc's Java generator does; see [Editions](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide#editions).
+
 Open a Cronet channel and call the generated client:
 
 ```kotlin

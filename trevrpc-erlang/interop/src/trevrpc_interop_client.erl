@@ -34,6 +34,15 @@ QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>`, `fail <name
 
 -define(SUFFIX, <<"interop-suffix">>).
 
+%% Why the editions scenario is skipped. The Erlang runtime generates its
+%% messages with gpb, which cannot represent editions files, so
+%% protoc-gen-trevrpc-erlang refuses interop/proto/editions.proto. This is the
+%% one skip interop/harness.py allows an Erlang client, and the Erlang server
+%% leaves the scenario out of its readiness line for the same reason.
+-define(EDITIONS_UNSUPPORTED,
+    <<"gpb cannot generate code from editions files, so the Erlang runtime does not implement it (#1111)">>
+).
+
 %% Every scenario of interop/README.md, in order; those this client cannot
 %% run yet name why.
 scenarios() ->
@@ -60,7 +69,8 @@ scenarios() ->
         {<<"validation">>, fun validation/1},
         {<<"transport">>, fun reported_transport/1},
         {<<"priority">>, fun reported_priority/1},
-        {<<"priority-update">>, fun priority_update/1}
+        {<<"priority-update">>, fun priority_update/1},
+        {<<"editions">>, {unsupported, ?EDITIONS_UNSUPPORTED}}
     ].
 
 -doc "Runs the client and returns its exit status.".

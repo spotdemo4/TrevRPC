@@ -4,15 +4,40 @@
 // option features.default_symbol_visibility = EXPORT_ALL;
 /* eslint-disable */
 
-import { defineCodec, Reader, readMessage, writeMessage, Writer } from "@trevrpc/trevrpc-js/codec";
-import { Wrapper_HiddenSchema, WrapperSchema } from "./edition2024_pb";
+import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, Reader, readMessage, RecursionLimit, writeMessage, Writer } from "@trevrpc/trevrpc-js/codec";
+import { LabelledSchema, Wrapper_HiddenSchema, WrapperSchema } from "./edition2024_pb";
+import { EnvelopeCodec } from "./edition2023_trevrpc";
+import { TimestampSchema } from "@bufbuild/protobuf/wkt";
 
-function $readWrapper(r: Reader, end: number, depth: number, into?: any): any {
-  return readMessage(WrapperSchema, r, end, depth, into);
+function $Wrapper(this: any) {
+  this.$typeName = "legacy.v2024.Wrapper";
+}
+$Wrapper.prototype = messagePrototype(WrapperSchema);
+
+function $readWrapper(r: Reader, end: number, depth: number, into?: any, group?: number): any {
+  if (depth >= RecursionLimit) depthError("legacy.v2024.Wrapper");
+  const m: any = into ?? new ($Wrapper as any)();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 10: m.envelope = EnvelopeCodec.read(r, r.lenEnd(), depth + 1, m.envelope); break;
+      case 18: m.hidden = $readWrapper_Hidden(r, r.lenEnd(), depth + 1, m.hidden); break;
+      case 27: m.at = readMessage(TimestampSchema, r, end, depth + 1, m.at, 28); break;
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
 }
 
 function $writeWrapper(w: Writer, m: any): void {
-  writeMessage(WrapperSchema, w, m);
+  if (m.$typeName !== "legacy.v2024.Wrapper") foreignError("legacy.v2024.Wrapper", m);
+  if (m.envelope !== undefined) { w.byte(10); const s = w.fork(); EnvelopeCodec.write(w, m.envelope); w.join(s); }
+  if (m.hidden !== undefined) { w.byte(18); const s = w.fork(); $writeWrapper_Hidden(w, m.hidden); w.join(s); }
+  if (m.at !== undefined) { w.byte(27); writeMessage(TimestampSchema, w, m.at); w.byte(28); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
 }
 
 /**
@@ -20,16 +45,48 @@ function $writeWrapper(w: Writer, m: any): void {
  */
 export const WrapperCodec = /* @__PURE__ */ defineCodec(WrapperSchema, $readWrapper, $writeWrapper);
 
-function $readWrapper_Hidden(r: Reader, end: number, depth: number, into?: any): any {
-  return readMessage(Wrapper_HiddenSchema, r, end, depth, into);
+function $Wrapper_Hidden(this: any) {
+  this.$typeName = "legacy.v2024.Wrapper.Hidden";
+}
+$Wrapper_Hidden.prototype = messagePrototype(Wrapper_HiddenSchema);
+
+function $readWrapper_Hidden(r: Reader, end: number, depth: number, into?: any, group?: number): any {
+  if (depth >= RecursionLimit) depthError("legacy.v2024.Wrapper.Hidden");
+  const m: any = into ?? new ($Wrapper_Hidden as any)();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 8: m.x = r.int32(); break;
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
 }
 
 function $writeWrapper_Hidden(w: Writer, m: any): void {
-  writeMessage(Wrapper_HiddenSchema, w, m);
+  if (m.$typeName !== "legacy.v2024.Wrapper.Hidden") foreignError("legacy.v2024.Wrapper.Hidden", m);
+  if (m.x !== undefined && hasOwn(m, "x")) { w.byte(8); w.int32(m.x); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
 }
 
 /**
  * The codec of legacy.v2024.Wrapper.Hidden.
  */
 export const Wrapper_HiddenCodec = /* @__PURE__ */ defineCodec(Wrapper_HiddenSchema, $readWrapper_Hidden, $writeWrapper_Hidden);
+
+function $readLabelled(r: Reader, end: number, depth: number, into?: any, group?: number): any {
+  return readMessage(LabelledSchema, r, end, depth, into, group);
+}
+
+function $writeLabelled(w: Writer, m: any): void {
+  writeMessage(LabelledSchema, w, m);
+}
+
+/**
+ * The codec of legacy.v2024.Labelled.
+ */
+export const LabelledCodec = /* @__PURE__ */ defineCodec(LabelledSchema, $readLabelled, $writeLabelled);
 

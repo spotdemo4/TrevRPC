@@ -228,8 +228,9 @@ buildNpmPackage (final: {
         const codec = await import("@trevrpc/trevrpc-js/codec");
         assert.deepEqual(Object.keys(codec).sort(), [
           "EmptyBytes", "Int64Zero", "Reader", "RecursionLimit", "Writer", "boolKey", "defineCodec",
-          "depthError", "emptyMessage", "foreignError", "int64Key", "intKey", "readMessage",
-          "setMapEntry", "uint64Key", "writeMessage",
+          "depthError", "emptyMessage", "foreignError", "hasOwn", "int64Key", "intKey",
+          "messagePrototype", "readMessage", "requiredError", "setMapEntry", "uint64Key",
+          "writeMessage",
         ]);
         const zstd = await import("@trevrpc/trevrpc-js/zstd");
         assert.deepEqual(Object.keys(zstd), ["createCompression"]);

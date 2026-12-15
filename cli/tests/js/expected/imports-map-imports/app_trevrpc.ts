@@ -15,7 +15,7 @@ function $App(this: any) {
 }
 $App.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readApp(r: Reader, end: number, depth: number, into?: any): any {
+function $readApp(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("app.App");
   const m: any = into ?? new ($App as any)();
   while (r.pos < end) {
@@ -40,10 +40,11 @@ function $readApp(r: Reader, end: number, depth: number, into?: any): any {
       }
       case 34: m.at = readMessage(TimestampSchema, r, r.lenEnd(), depth + 1, m.at); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

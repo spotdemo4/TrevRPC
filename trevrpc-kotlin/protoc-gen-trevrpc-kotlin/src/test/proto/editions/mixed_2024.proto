@@ -1,0 +1,34 @@
+// Edition 2024 where two types nest in the outer class, which java_multiple_files would have
+// decided for all of them.
+edition = "2024";
+
+package generator.editions.mixed2024;
+
+import option "google/protobuf/java_features.proto";
+
+option java_package = "generator.editions.mixed2024";
+
+enum Shape {
+  option features.(pb.java).nest_in_file_class = YES;
+
+  SHAPE_UNSPECIFIED = 0;
+}
+
+message Loose {
+  int32 value = 1;
+}
+
+message Nested {
+  option features.(pb.java).nest_in_file_class = YES;
+
+  message Inner {
+    int32 value = 1;
+  }
+
+  Inner inner = 1 [features.message_encoding = DELIMITED];
+}
+
+service Mixed {
+  rpc Get(Nested) returns (Loose);
+  rpc Inner(Loose) returns (Nested.Inner);
+}

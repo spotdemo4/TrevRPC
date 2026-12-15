@@ -12,7 +12,7 @@ function $Foo(this: any) {
 }
 $Foo.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readFoo(r: Reader, end: number, depth: number, into?: any): any {
+function $readFoo(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("other.v1.Foo");
   const m: any = into ?? new ($Foo as any)();
   while (r.pos < end) {
@@ -21,10 +21,11 @@ function $readFoo(r: Reader, end: number, depth: number, into?: any): any {
       case 10: m.id = r.string(); break;
       case 16: m.status = r.int32(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

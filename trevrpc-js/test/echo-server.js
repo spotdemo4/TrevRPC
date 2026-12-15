@@ -1,3 +1,5 @@
+import { isFieldSet } from "@bufbuild/protobuf";
+
 import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.js";
 // The Echo service of interop/README.md, served over fake streams. Behavior must match what the
 // Go and Rust interop servers do.
@@ -6,6 +8,11 @@ import {
   PlainMessageSchema,
   RefusingEcho,
 } from "../build/interop/gen/compressed_pb.js";
+import {
+  EditionsEcho,
+  EditionsRequestSchema,
+  EditionsResponseSchema,
+} from "../build/interop/gen/editions_pb.js";
 import { Echo, EchoRequestSchema, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
 import { DroppableEcho, UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
 import { ValidatedEcho, ValidatedRequestSchema } from "../build/interop/gen/validated_pb.js";
@@ -30,6 +37,7 @@ const DroppableEchoService = DroppableEcho.typeName;
 const CompressedEchoService = CompressedEcho.typeName;
 const RefusingEchoService = RefusingEcho.typeName;
 const ValidatedEchoService = ValidatedEcho.typeName;
+const EditionsEchoService = EditionsEcho.typeName;
 /** The server's stream compression; it holds no dictionaries. */
 const compression = await createCompression();
 /** Responses up to this size are sent as datagrams when the call has a flow. */
@@ -220,6 +228,8 @@ async function serve(stream, request, unary, session, transport) {
     await unreliableBidi(stream, request, session);
   } else if (path.service === DroppableEchoService && path.method === "Bidi") {
     await droppableBidi(stream, session);
+  } else if (path.service === EditionsEchoService && path.method === "Unary") {
+    await editionsUnary(stream, done);
   } else if (path.service === ValidatedEchoService && path.method === "Unary") {
     await validatedUnary(stream, done);
   } else if (path.service === ValidatedEchoService && path.method === "ClientStream") {
@@ -289,6 +299,36 @@ async function rejectRequest(stream, broken) {
       ],
     }),
   );
+}
+
+/**
+ * EditionsEcho.Unary: the request's fields changed so that one the server failed to read cannot
+ * come back unchanged, and the explicit ones set only when the request's were.
+ */
+async function editionsUnary(stream, done) {
+  const request = await stream.readMessage(EditionsRequestSchema);
+  const set = (name) => isFieldSet(request, EditionsRequestSchema.field[name]);
+  const response = {
+    textPresent: set("text"),
+    count: request.count + 1,
+    packed: request.expanded,
+    expanded: request.packed,
+    points: request.points.toReversed(),
+  };
+  if (set("text")) {
+    response.text = request.text;
+  }
+  if (set("point")) {
+    response.point = { x: request.point.y, y: request.point.x };
+  }
+  if (set("openLevel")) {
+    response.openLevel = request.openLevel;
+  }
+  if (set("closedLevel")) {
+    response.closedLevel = request.closedLevel;
+  }
+  await stream.writeMessage(EditionsResponseSchema, response);
+  await done();
 }
 
 async function validatedUnary(stream, done) {

@@ -5,7 +5,7 @@
 /* eslint-disable */
 
 import type { MessageCodec } from "@trevrpc/trevrpc-js/codec";
-import type { Wrapper_HiddenSchema, WrapperSchema } from "./edition2024_pb";
+import type { LabelledSchema, Wrapper_HiddenSchema, WrapperSchema } from "./edition2024_pb";
 
 /**
  * The codec of legacy.v2024.Wrapper.
@@ -16,4 +16,9 @@ export declare const WrapperCodec: MessageCodec<typeof WrapperSchema>;
  * The codec of legacy.v2024.Wrapper.Hidden.
  */
 export declare const Wrapper_HiddenCodec: MessageCodec<typeof Wrapper_HiddenSchema>;
+
+/**
+ * The codec of legacy.v2024.Labelled.
+ */
+export declare const LabelledCodec: MessageCodec<typeof LabelledSchema>;
 

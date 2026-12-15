@@ -158,6 +158,7 @@ type scenarioEnv struct {
 	compressed *interoppb.CompressedEchoClient
 	refusing   *interoppb.RefusingEchoClient
 	validated  *interoppb.ValidatedEchoClient
+	editions   *interoppb.EditionsEchoClient
 	// transport is the transport of the connection.
 	transport trevrpc.TransportKind
 	// currentTransport returns the transport of the channel's connection now,
@@ -209,6 +210,7 @@ func runClient(ctx context.Context, config clientConfig, out io.Writer) (bool, e
 		compressed:       interoppb.NewCompressedEchoClient(channel),
 		refusing:         interoppb.NewRefusingEchoClient(channel),
 		validated:        interoppb.NewValidatedEchoClient(channel),
+		editions:         interoppb.NewEditionsEchoClient(channel),
 		transport:        channel.Transport(),
 		currentTransport: channel.Transport,
 		dial: func(ctx context.Context, options trevrpc.DialOptions) (*trevrpc.Channel, error) {
@@ -431,6 +433,7 @@ var scenarios = []scenario{
 	{"transport", runTransport},
 	{"priority", runPriority},
 	{"priority-update", runPriorityUpdate},
+	{"editions", runEditions},
 }
 
 // runPriorityUpdate is the priority-update scenario: a server-streaming call

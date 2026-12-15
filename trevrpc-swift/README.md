@@ -75,7 +75,8 @@ swift-nio-quic requires Swift 6.4 and, on Apple platforms, the 27 releases (iOS 
 
 ## Generating a client
 
-`protoc-gen-swift` generates the messages and `protoc-gen-trevrpc-swift` the clients, next to them.
+`protoc-gen-swift` generates the messages and `protoc-gen-trevrpc-swift` the clients, next to them. Both take proto2,
+proto3 and editions files, up to edition 2024.
 
 ### In a Swift package or Xcode project
 

@@ -34,6 +34,7 @@ mod bench;
 mod buffa_tests;
 mod client;
 mod connect;
+mod editions;
 mod live;
 mod proto;
 mod records;

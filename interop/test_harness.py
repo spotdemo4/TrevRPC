@@ -373,6 +373,22 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("DNS:localhost, IP Address:127.0.0.1, IP Address:10.0.2.2", text)
 
 
+class ScenarioExemptionTest(unittest.TestCase):
+    def test_erlang_is_exempt_from_editions_alone(self) -> None:
+        for runtimes in [("go", "erlang"), ("erlang", "go"), ("erlang",)]:
+            with self.subTest(runtimes=runtimes):
+                exemption = harness.scenario_exemption(runtimes, "editions")
+                assert exemption is not None
+                self.assertEqual(("erlang", "editions"), (exemption.runtime, exemption.scenario))
+        self.assertIsNone(harness.scenario_exemption(["go", "erlang"], "unary"))
+        self.assertIsNone(harness.scenario_exemption(["erlang"], "validation"))
+
+    def test_no_other_runtime_is_exempt_from_editions(self) -> None:
+        for runtimes in [("go", "rust"), ("swift", "python"), ("chromium", "go"), ()]:
+            with self.subTest(runtimes=runtimes):
+                self.assertIsNone(harness.scenario_exemption(runtimes, "editions"))
+
+
 class FailureSummaryTest(unittest.TestCase):
     def test_keeps_what_explains_a_failure_and_drops_passing_scenarios(self) -> None:
         log = "\n".join(

@@ -73,7 +73,7 @@ func runServer(ctx context.Context, config serverConfig, out, log io.Writer) err
 	return listener.Serve(ctx)
 }
 
-// newServer binds a listener for the Echo, UnreliableEcho, DroppableEcho and LiveBench services. Every browser session is
+// newServer binds a listener for the Echo, UnreliableEcho, DroppableEcho, EditionsEcho and LiveBench services. Every browser session is
 // admitted because browsers connect from arbitrary origins. A non-empty webRoot
 // is served through the HTTP fallback on the same ports. The server's
 // diagnostics go to logger.
@@ -94,6 +94,7 @@ func newServer(addr string, tlsConfig *tls.Config, webRoot string, compression *
 	server.SetValidator(protovalidatetrevrpc.New(nil))
 	interoppb.RegisterEchoServer(server, echoServer{})
 	interoppb.RegisterValidatedEchoServer(server, validatedEchoServer{})
+	interoppb.RegisterEditionsEchoServer(server, editionsEchoServer{})
 	interoppb.RegisterValidationBenchServer(server, validationBenchServer{})
 	interoppb.RegisterLiveBenchServer(server, liveBenchServer{})
 	interoppb.RegisterUnreliableEchoServer(server, unreliableEchoServer{})

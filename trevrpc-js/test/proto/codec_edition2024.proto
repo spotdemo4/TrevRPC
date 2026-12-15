@@ -1,0 +1,47 @@
+// An edition 2024 file for test/codec.test.js, with the features set for the whole file.
+edition = "2024";
+
+package codec.v1.e2024;
+
+option features.enum_type = CLOSED;
+option features.repeated_field_encoding = EXPANDED;
+option features.utf8_validation = NONE;
+
+enum Color {
+  COLOR_UNSET = 0;
+  COLOR_RED = 1;
+  COLOR_BLUE = 2;
+}
+
+enum Mode {
+  option features.enum_type = OPEN;
+
+  MODE_UNSPECIFIED = 0;
+  MODE_FAST = 1;
+}
+
+message Config {
+  string name = 1;
+  int32 retries = 2 [features.field_presence = IMPLICIT];
+  Color color = 3;
+  Mode mode = 4 [features.field_presence = IMPLICIT];
+  Config fallback = 5 [features.message_encoding = DELIMITED];
+  repeated Config others = 6 [features.message_encoding = DELIMITED];
+  repeated int32 expanded = 7;
+  repeated int32 packed = 8 [features.repeated_field_encoding = PACKED];
+  repeated Color colors = 9;
+  map<string, Config> by_name = 10;
+  oneof source {
+    string path = 11;
+    Config inline = 12 [features.message_encoding = DELIMITED];
+    Color preset = 13;
+  }
+  string verified = 14 [features.utf8_validation = VERIFY];
+  string lenient = 15;
+  int64 big = 16 [default = 5];
+  Local local = 17;
+  local message Local {
+    int32 x = 1;
+  }
+  string required_name = 18 [features.field_presence = LEGACY_REQUIRED];
+}

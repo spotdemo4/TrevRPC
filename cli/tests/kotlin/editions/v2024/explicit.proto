@@ -1,0 +1,18 @@
+edition = "2024";
+
+package editions.v2024;
+
+import option "google/protobuf/java_features.proto";
+
+option java_outer_classname = "ExplicitOuter";
+option java_package = "example.editions.v2024";
+
+message Boxed {
+  option features.(pb.java).nest_in_file_class = YES;
+
+  string value = 1;
+}
+
+service Explicit {
+  rpc Get(Boxed) returns (Boxed);
+}

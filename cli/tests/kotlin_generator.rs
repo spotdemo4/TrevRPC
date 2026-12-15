@@ -52,6 +52,17 @@ const CASES: &[Case] = &[
     ),
     Case::ok("options", "options", &[]),
     Case::ok("wire-types", "wire_types", &[]),
+    // Editions 2023 and 2024: delimited fields, which travel as groups, and the Java classes
+    // protoc names and nests by other rules than proto2's and proto3's.
+    Case::ok("editions", "editions", &[]),
+    // The plugin declares the editions from proto2 to 2024, and refuses a later one itself, as it
+    // can't tell what its Java classes are named.
+    Case::fails(
+        "error-edition-after-2024",
+        "errors/edition_2026",
+        &[],
+        "uses edition 2026, which trevrpc-kotlin does not support; it supports PROTO2 to 2024",
+    ),
     // Files of one Java package and file name in different directories share an output file under
     // the package's directory, but not beside their protos.
     Case::ok(
@@ -190,10 +201,4 @@ const CASES: &[Case] = &[
 #[ignore = "needs TREVRPC_KOTLIN_PLUGIN, the protoc-gen-trevrpc-kotlin to test"]
 fn protoc_gen_trevrpc_kotlin_writes_the_expected_files_and_errors() {
     KOTLIN.check_expected();
-}
-
-#[test]
-#[ignore = "needs TREVRPC_KOTLIN_PLUGIN, the protoc-gen-trevrpc-kotlin to test"]
-fn trevrpc_refuses_editions_for_protoc_gen_trevrpc_kotlin() {
-    KOTLIN.check_refuses_editions();
 }

@@ -1,0 +1,17 @@
+edition = "2024";
+
+package editions.validated.v1;
+
+import option "buf/validate/validate.proto";
+
+service Checked {
+  rpc Unary(Request) returns (Reply);
+}
+
+message Request {
+  string name = 1 [(buf.validate.field).string.min_len = 3];
+}
+
+message Reply {
+  string name = 1;
+}

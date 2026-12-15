@@ -9,6 +9,12 @@ import { fileURLToPath } from "node:url";
 
 import { errors } from "playwright";
 
+import {
+  ClosedLevel,
+  EditionsRequestSchema,
+  EditionsResponseSchema,
+  OpenLevel,
+} from "../build/interop/gen/editions_pb.js";
 import { EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
 import {
   Browsers,
@@ -176,6 +182,97 @@ test("the priority-update scenario fails when the server never sees the update",
       assert.match(results[0].reason, /server stream: expected \(u=1, 1\), got \(u=6, i, 1\)/);
     },
   ));
+
+test("the editions scenario fails when the server answers with a field missing or changed", async () => {
+  // What a correct server answers the first request with, less what each case takes out.
+  const answer = {
+    textPresent: true,
+    text: "",
+    count: 42,
+    point: { x: 2, y: -1 },
+    packed: [4, 5, 70000],
+    expanded: [1, 2, 300],
+    openLevel: OpenLevel.HIGH,
+    closedLevel: ClosedLevel.HIGH,
+    points: [
+      { x: 3, y: 4 },
+      { x: 1, y: 2 },
+    ],
+  };
+  const cases = [
+    // An empty string read as no string, a group read as unknown, an expanded list read as packed
+    // only, an enum number out of a closed enum, and points in their request order.
+    [{ text: undefined }, /first response: expected .*"text":"".*got .*"text":null/],
+    [{ point: undefined }, /first response: expected .*"point":\[2,-1\].*got .*"point":null/],
+    [{ expanded: [] }, /first response: expected .*"expanded":\[1,2,300\].*got .*"expanded":\[\]/],
+    [
+      { closedLevel: undefined },
+      /first response: expected .*"closedLevel":2.*got .*"closedLevel":null/,
+    ],
+    [
+      { points: answer.points.toReversed() },
+      /first response: expected .*"points":\[\[3,4\],\[1,2\]\].*got .*"points":\[\[1,2\],\[3,4\]\]/,
+    ],
+  ];
+  for (const [change, reason] of cases) {
+    await withWebTransport(
+      async (stream) => {
+        await stream.readRequest();
+        await stream.readMessage(EditionsRequestSchema);
+        await stream.writeMessage(EditionsResponseSchema, Object.assign({}, answer, change));
+        await stream.writeStatus();
+        await stream.finish();
+        await stream.stopSending();
+      },
+      async () => {
+        const results = await runScenarios({ url, scenarios: ["editions"] });
+        assert.equal(results.length, 1);
+        assert.equal(results[0].ok, false, JSON.stringify(change));
+        assert.match(results[0].reason, reason);
+      },
+    );
+  }
+});
+
+test("the editions scenario fails when the server sets what the request left out", () => {
+  let calls = 0;
+  return withWebTransport(
+    async (stream) => {
+      await stream.readRequest();
+      await stream.readMessage(EditionsRequestSchema);
+      // Right for the first request; for the second, which sets nothing, it sets an empty text.
+      const first = calls++ === 0;
+      await stream.writeMessage(
+        EditionsResponseSchema,
+        first
+          ? {
+              textPresent: true,
+              text: "",
+              count: 42,
+              point: { x: 2, y: -1 },
+              packed: [4, 5, 70000],
+              expanded: [1, 2, 300],
+              openLevel: OpenLevel.HIGH,
+              closedLevel: ClosedLevel.HIGH,
+              points: [
+                { x: 3, y: 4 },
+                { x: 1, y: 2 },
+              ],
+            }
+          : { text: "", count: 1 },
+      );
+      await stream.writeStatus();
+      await stream.finish();
+      await stream.stopSending();
+    },
+    async () => {
+      const results = await runScenarios({ url, scenarios: ["editions"] });
+      assert.equal(results.length, 1);
+      assert.equal(results[0].ok, false);
+      assert.match(results[0].reason, /second response: expected .*"text":null.*got .*"text":""/);
+    },
+  );
+});
 
 test("the transport scenario fails when the server saw another transport than the channel", () =>
   withWebTransport(createEchoHandler({ transport: "websocket" }), async () => {

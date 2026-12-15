@@ -11,7 +11,7 @@ function $Item(this: any) {
 }
 $Item.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readItem(r: Reader, end: number, depth: number, into?: any): any {
+function $readItem(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("lib.v1.Item");
   const m: any = into ?? new ($Item as any)();
   while (r.pos < end) {
@@ -19,10 +19,11 @@ function $readItem(r: Reader, end: number, depth: number, into?: any): any {
     switch (tag) {
       case 10: m.name = r.string(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

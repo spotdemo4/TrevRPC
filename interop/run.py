@@ -8,7 +8,8 @@ Servers and native clients are interop executables taking the `server` and `clie
 A runtime that does not implement everything yet takes part in what it does: a cell is skipped
 when its server reports no port for the transport it needs or its client exits 77 for a transport
 it lacks, and clients skip the scenarios their server does not list. Only cells of the
-runtimes named by `--may-skip` may skip; a skip anywhere else fails the run.
+runtimes named by `--may-skip` may skip; a skip anywhere else fails the run, except the scenarios
+that harness.SCENARIO_EXEMPTIONS lets a runtime skip, which every run reports.
 Browsers run through `trevrpc-interop-browser`, by default over every lane: WebTransport, QMux over
 WebSocket, the fallback from a blocked UDP port to WebSocket, and the app lanes, where the server
 itself serves the page through its HTTP fallback, as a web app's server would, and the page calls
@@ -33,10 +34,12 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[1] / "interop"))
 
 from harness import (
+    SCENARIO_EXEMPTIONS,
     Certificate,
     Failure,
     NamedCommand,
     RunnerError,
+    ScenarioExemption,
     Server,
     comma_list,
     failure_details,
@@ -46,6 +49,7 @@ from harness import (
     parse_with_defaults,
     run_checked,
     run_with_deadline,
+    scenario_exemption,
     server_details,
     stop_server,
     write_vectors_dictionary,
@@ -87,10 +91,22 @@ class Skipped:
 
 @dataclass(frozen=True)
 class Passed:
-    """A cell that passed, and how many scenarios its client skipped."""
+    """A cell that passed, and the scenarios its client skipped."""
 
     name: str
-    skipped_scenarios: int
+    # The runtimes of the cell, which decide the skips SCENARIO_EXEMPTIONS allows it.
+    runtimes: tuple[str, ...] = ()
+    skipped_scenarios: tuple[str, ...] = ()
+
+    def exempt(self) -> list[tuple[str, ScenarioExemption]]:
+        """The skipped scenarios that a SCENARIO_EXEMPTIONS entry allows the cell's runtimes."""
+        pairs = ((name, scenario_exemption(self.runtimes, name)) for name in self.skipped_scenarios)
+        return [(name, exemption) for name, exemption in pairs if exemption is not None]
+
+    def unexempt(self) -> list[str]:
+        """The skipped scenarios that no exemption allows, which need `--may-skip`."""
+        exempt = {name for name, _ in self.exempt()}
+        return [name for name in self.skipped_scenarios if name not in exempt]
 
 
 @dataclass
@@ -110,18 +126,45 @@ class Outcomes:
             case Passed():
                 self.passed.append(outcome)
 
+    def has_skips(self) -> bool:
+        return bool(self.skipped) or any(cell.skipped_scenarios for cell in self.passed)
+
+    def exemptions_used(self) -> list[ScenarioExemption]:
+        """The SCENARIO_EXEMPTIONS entries that cells of the run relied on, in their order."""
+        used = {exemption for cell in self.passed for _, exemption in cell.exempt()}
+        return [exemption for exemption in SCENARIO_EXEMPTIONS if exemption in used]
+
     def skip_summary(self) -> str:
         """The skipped cells and scenarios, so a runtime that implements only part of the matrix
-        never looks like it covers all of it."""
-        scenarios = sum(cell.skipped_scenarios for cell in self.passed)
+        never looks like it covers all of it. The skips an exemption allows say so, and the
+        exemptions follow with their reasons."""
+        scenarios = sum(len(cell.skipped_scenarios) for cell in self.passed)
         lines = [f"skipped: {len(self.skipped)} cells, {scenarios} scenarios in passing cells"]
         lines += [f"    {cell.name}: {cell.reason}" for cell in self.skipped]
-        lines += [
-            f"    {cell.name}: {cell.skipped_scenarios} scenarios"
-            for cell in self.passed
-            if cell.skipped_scenarios
-        ]
+        for cell in self.passed:
+            if not cell.skipped_scenarios:
+                continue
+            exempt = {name for name, _ in cell.exempt()}
+            names = [
+                f"{name} (exempt)" if name in exempt else name for name in cell.skipped_scenarios
+            ]
+            lines.append(f"    {cell.name}: {len(names)} scenarios: {', '.join(names)}")
+        if used := self.exemptions_used():
+            lines.append(
+                "exempt skips, which are not failures (SCENARIO_EXEMPTIONS in harness.py):"
+            )
+            lines += [f"    {e.runtime} may skip {e.scenario}: {e.reason}" for e in used]
         return "\n".join(lines)
+
+    def allowed(self, may_skip: list[str]) -> str:
+        """Why a run that skipped something passed, for the line that ends it."""
+        reasons: list[str] = []
+        if self.skipped or any(cell.unexempt() for cell in self.passed):
+            reasons.append(f"the skips above are allowed for {', '.join(may_skip)}")
+        if used := self.exemptions_used():
+            allowed = ", ".join(f"{e.scenario} for {e.runtime}" for e in used)
+            reasons.append(f"the exempt skips are {allowed}")
+        return "; ".join(reasons)
 
 
 def skipped_cell(name: str, runtimes: tuple[str, ...], server: Server, ports: list[str]) -> Cell:
@@ -133,16 +176,18 @@ def unexpected_skip(
     cell: Cell, outcome: Failure | Skipped | Passed, may_skip: list[str]
 ) -> Failure | None:
     """A failure for a skipped cell, or a passing cell that skipped scenarios, when none of its
-    runtimes may skip, so that a regression in a complete runtime cannot pass as a skip."""
+    runtimes may skip, so that a regression in a complete runtime cannot pass as a skip. The
+    scenarios that SCENARIO_EXEMPTIONS lets the cell's runtimes skip are not failures."""
     if any(runtime in may_skip for runtime in cell.runtimes):
         return None
     allowed = f"none of {', '.join(cell.runtimes)} may skip (--may-skip)"
     match outcome:
         case Skipped():
             return Failure(cell.name, [f"skipped, but {allowed}: {outcome.reason}"])
-        case Passed() if outcome.skipped_scenarios:
+        case Passed() if skipped := outcome.unexempt():
             return Failure(
-                cell.name, [f"skipped {outcome.skipped_scenarios} scenarios, but {allowed}"]
+                cell.name,
+                [f"skipped {len(skipped)} scenarios ({', '.join(skipped)}), but {allowed}"],
             )
         case _:
             return None
@@ -270,6 +315,15 @@ def browser_arguments(
     return commands[lane]
 
 
+def skipped_scenarios(log: str) -> tuple[str, ...]:
+    """The scenarios a client's log says it skipped, from its `skip <name>: <reason>` lines."""
+    return tuple(
+        line.removeprefix("skip ").partition(":")[0]
+        for line in log.splitlines()
+        if line.startswith("skip ")
+    )
+
+
 def run_cell(cell: Cell, server: Server, out: Path) -> Failure | Skipped | Passed:
     """Runs one cell, logging to OUT/CELL.log, prints the log, and returns why it failed, if
     it did, with what the server logged meanwhile, or why it was skipped."""
@@ -287,8 +341,7 @@ def run_cell(cell: Cell, server: Server, out: Path) -> Failure | Skipped | Passe
     _ = sys.stdout.write(text)
     _ = sys.stdout.flush()
     if result.returncode == 0:
-        skipped = sum(1 for line in text.splitlines() if line.startswith("skip "))
-        return Passed(cell.name, skipped)
+        return Passed(cell.name, cell.runtimes, skipped_scenarios(text))
     if result.returncode == UNSUPPORTED:
         reason = (text.strip().splitlines() or ["the client does not support this transport"])[-1]
         print(f"skipped: {reason}", flush=True)
@@ -460,14 +513,13 @@ def main(argv: list[str]) -> int:
         except RunnerError as error:
             print(f"trevrpc-interop: {error}", file=sys.stderr)
             return 1
-    if outcomes.skipped or any(cell.skipped_scenarios for cell in outcomes.passed):
+    if outcomes.has_skips():
         print(outcomes.skip_summary(), file=sys.stderr)
     if outcomes.failures:
         print(failure_summary(outcomes.failures), file=sys.stderr)
         return 1
-    if outcomes.skipped or any(cell.skipped_scenarios for cell in outcomes.passed):
-        allowed = ", ".join(args.may_skip)
-        print(f"all interop cells that ran passed; the skips above are allowed for {allowed}")
+    if outcomes.has_skips():
+        print(f"all interop cells that ran passed; {outcomes.allowed(args.may_skip)}")
     else:
         print("all interop cells passed")
     return 0

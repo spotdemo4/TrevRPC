@@ -21,6 +21,7 @@ use trevrpc::server::{
 use trevrpc::tcp::TcpFallback;
 use trevrpc::{BoxStream, Code, Error, RpcKind, Status};
 
+use crate::editions::EditionsEchoService;
 use crate::proto::{
     self, BenchRequest, CelBenchRequest, CompressedEcho, DroppableEcho, Echo, EchoRequest,
     EchoResponse, Frame, LiveBench, LiveRequest, PlainMessage, StandardBenchRequest,
@@ -707,6 +708,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     proto::register_validated_echo(&mut server, ValidatedEchoService);
     proto::register_validation_bench(&mut server, ValidationBenchService);
     proto::register_live_bench(&mut server, LiveBenchService);
+    proto::editions::register_editions_echo(&mut server, EditionsEchoService);
     register_refusing_echo(&mut server);
 
     let tls = trevrpc::crypto::server_config_builder()

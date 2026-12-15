@@ -1,0 +1,20 @@
+// Edition 2023 without java_multiple_files: the types nest in the outer class, which takes
+// OuterClass after its name because a type nested in Holder has it already.
+edition = "2023";
+
+package generator.editions.nested2023;
+
+option java_package = "generator.editions.nested2023";
+
+message Holder {
+  message Nested2023 {
+    string text = 1;
+    Holder holder = 2 [features.message_encoding = DELIMITED];
+  }
+
+  Nested2023 value = 1;
+}
+
+service Nested2023Api {
+  rpc Get(Holder) returns (Holder.Nested2023);
+}

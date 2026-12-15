@@ -2,6 +2,8 @@ edition = "2024";
 
 package legacy.v2024;
 
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
 import "legacy/edition2023.proto";
 
 option features.default_symbol_visibility = EXPORT_ALL;
@@ -13,4 +15,12 @@ message Wrapper {
     int32 x = 1;
   }
   Hidden hidden = 2;
+  // A message type from another file, in a group, which protobuf-es reads.
+  google.protobuf.Timestamp at = 3 [features.message_encoding = DELIMITED];
+}
+
+// A wrapper field, which protobuf-es unboxes, leaves the whole message to it.
+message Labelled {
+  google.protobuf.StringValue label = 1;
+  string plain = 2;
 }

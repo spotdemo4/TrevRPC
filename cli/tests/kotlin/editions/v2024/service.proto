@@ -1,0 +1,40 @@
+edition = "2024";
+
+package editions.v2024;
+
+import "v2023/service.proto";
+import option "google/protobuf/java_features.proto";
+
+option java_package = "example.editions.v2024";
+
+// Edition 2024 has no java_multiple_files: its types are classes of the Java package, unless one
+// asks to nest in the file's outer class, which is named after the file with Proto.
+message Outer {
+  message Inner {
+    string value = 1;
+  }
+
+  Inner inner = 1 [features.message_encoding = DELIMITED];
+  string secret = 2 [debug_redact = true];
+}
+
+message Nested {
+  option features.(pb.java).nest_in_file_class = YES;
+
+  string value = 1;
+}
+
+export message Shared {
+  string value = 1;
+}
+
+local message Private {
+  string value = 1;
+}
+
+service Latest {
+  rpc Echo(Outer.Inner) returns (editions.v2023.Plain);
+  rpc Watch(Outer) returns (stream editions.v2023.Envelope);
+  rpc Share(Shared) returns (Private);
+  rpc Nest(Nested) returns (Nested);
+}

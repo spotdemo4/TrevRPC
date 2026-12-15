@@ -25,6 +25,14 @@ import trevrpc_bench
 from gen.buf.validate.validate_pb import Violations
 from gen.compressed_pb import PlainMessage
 from gen.compressed_trevrpc import CompressedEchoClient, RefusingEchoClient
+from gen.editions_pb import (
+    ClosedLevel,
+    EditionsPoint,
+    EditionsRequest,
+    EditionsResponse,
+    OpenLevel,
+)
+from gen.editions_trevrpc import EditionsEchoClient
 from gen.interop_pb import EchoRequest, EchoResponse
 from gen.interop_trevrpc import EchoClient
 from gen.unreliable_trevrpc import DroppableEchoClient, UnreliableEchoClient
@@ -50,6 +58,7 @@ class Clients:
     unreliable: UnreliableEchoClient
     droppable: DroppableEchoClient
     validated: ValidatedEchoClient
+    editions: EditionsEchoClient
 
 
 class ScenarioError(Exception):
@@ -619,6 +628,61 @@ async def priority_update(clients: Clients) -> None:
         expect(None, await call.recv(), "bidi: end of the responses")
 
 
+def points(response: EditionsResponse) -> list[tuple[int, int]]:
+    return [(point.x, point.y) for point in response.points]
+
+
+async def editions(clients: Clients) -> None:
+    """A call that sets every field of an edition 2024 file's messages, and one that sets none:
+    the server answers with what it decoded, transformed as interop/README.md says, and presence
+    only where the request had it."""
+    request = EditionsRequest(
+        text="",
+        count=41,
+        point=EditionsPoint(x=-1, y=2),
+        packed=[1, 2, 300],
+        expanded=[4, 5, 70000],
+        open_level=OpenLevel.HIGH,
+        closed_level=ClosedLevel.HIGH,
+        points=[EditionsPoint(x=1, y=2), EditionsPoint(x=3, y=4)],
+    )
+    response = await clients.editions.unary(request)
+    expect(True, response.text_present, "full request: text_present")
+    expect((True, ""), (response.has_field("text"), response.text), "full request: text")
+    expect(42, response.count, "full request: count")
+    expect(True, response.has_field("point"), "full request: point present")
+    expect(
+        (2, -1),
+        (response.point.x, response.point.y) if response.point is not None else None,
+        "full request: point",
+    )
+    expect([4, 5, 70000], list(response.packed), "full request: packed")
+    expect([1, 2, 300], list(response.expanded), "full request: expanded")
+    expect(
+        (True, OpenLevel.HIGH),
+        (response.has_field("open_level"), response.open_level),
+        "full request: open_level",
+    )
+    expect(
+        (True, ClosedLevel.HIGH),
+        (response.has_field("closed_level"), response.closed_level),
+        "full request: closed_level",
+    )
+    expect([(3, 4), (1, 2)], points(response), "full request: points")
+
+    response = await clients.editions.unary(EditionsRequest())
+    expect(False, response.text_present, "empty request: text_present")
+    expect(False, response.has_field("text"), "empty request: text present")
+    expect("", response.text, "empty request: text")
+    expect(1, response.count, "empty request: count")
+    expect(False, response.has_field("point"), "empty request: point present")
+    expect([], list(response.packed), "empty request: packed")
+    expect([], list(response.expanded), "empty request: expanded")
+    expect(False, response.has_field("open_level"), "empty request: open_level present")
+    expect(False, response.has_field("closed_level"), "empty request: closed_level present")
+    expect([], points(response), "empty request: points")
+
+
 def on_echo(
     scenario: Callable[[EchoClient], Awaitable[None]],
 ) -> Callable[[Clients], Awaitable[None]]:
@@ -652,6 +716,7 @@ SCENARIOS: dict[str, Scenario] = {
     "transport": transport,
     "priority": priority,
     "priority-update": priority_update,
+    "editions": editions,
 }
 
 DEADLINE = 10.0
@@ -702,6 +767,7 @@ async def run(args: argparse.Namespace) -> int:
             UnreliableEchoClient(channel),
             DroppableEchoClient(channel),
             ValidatedEchoClient(channel),
+            EditionsEchoClient(channel),
         )
         passed = True
         for name, scenario in SCENARIOS.items():

@@ -14,8 +14,9 @@
 use std::path::Path;
 
 use prost::Message;
-use prost_types::FileDescriptorSet;
 use prost_types::compiler::CodeGeneratorResponse;
+
+mod common;
 
 /// Generates `tests/proto/validated.proto` with `validate=true`, from the encoded descriptors
 /// that keep its `buf.validate` options.
@@ -126,14 +127,8 @@ fn routes_without_rules_are_generated_as_without_the_option() {
 #[test]
 fn the_validator_holds_the_files_of_the_validated_types_after_their_imports() {
     let content = generate("validate=true");
-    let start = content.find("from_descriptor_set(b\"").unwrap() + "from_descriptor_set(b\"".len();
-    let end = start + content[start..].find("\")").unwrap();
-    let set = FileDescriptorSet::decode(unescape(&content[start..end]).as_slice()).unwrap();
-    let names: Vec<_> = set
-        .file
-        .iter()
-        .filter_map(|file| file.name.as_deref())
-        .collect();
+    let names = common::validator_files(&content);
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
 
     let position = |name| names.iter().position(|file| *file == name).unwrap();
     assert!(position("google/protobuf/descriptor.proto") < position("buf/validate/validate.proto"));
@@ -148,31 +143,6 @@ fn without_the_option_nothing_is_validated() {
         assert!(!content.contains("trevrpc_protovalidate"), "{parameter}");
         assert!(!content.contains("decode_validated"), "{parameter}");
     }
-}
-
-/// Reverses the generator's byte string escaping: `\xNN`, and line breaks after a backslash.
-fn unescape(literal: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut rest = literal.as_bytes();
-    while let Some((&byte, tail)) = rest.split_first() {
-        rest = tail;
-        if byte != b'\\' {
-            bytes.push(byte);
-            continue;
-        }
-        match rest.split_first() {
-            Some((b'x', tail)) => {
-                let hex = std::str::from_utf8(&tail[..2]).unwrap();
-                bytes.push(u8::from_str_radix(hex, 16).unwrap());
-                rest = &tail[2..];
-            }
-            Some((b'\n', tail)) => {
-                rest = tail.trim_ascii_start();
-            }
-            _ => panic!("unexpected escape"),
-        }
-    }
-    bytes
 }
 
 /// The generated client method `method`, from its signature to the end of its body.

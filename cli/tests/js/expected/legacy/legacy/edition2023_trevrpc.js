@@ -5,17 +5,70 @@
 // option features.utf8_validation = NONE;
 /* eslint-disable */
 
-// Editions files are left to protobuf-es too; the preamble shows the features the file sets.
+// Editions files get codecs like proto3 ones; the preamble shows the features the file sets.
 
-import { defineCodec, readMessage, writeMessage } from "@trevrpc/trevrpc-js/codec";
+import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, RecursionLimit, requiredError } from "@trevrpc/trevrpc-js/codec";
 import { EnvelopeSchema, PayloadSchema } from "./edition2023_pb";
 
-function $readEnvelope(r, end, depth, into) {
-  return readMessage(EnvelopeSchema, r, end, depth, into);
+function $known_legacy_v2023_Level(v) {
+  switch (v) {
+    case 0: case 1:
+      return true;
+    default:
+      return false;
+  }
+}
+
+function $Envelope() {
+  this.$typeName = "legacy.v2023.Envelope";
+  this.values = new Array();
+  this.payloads = new Array();
+  this.body = { case: undefined };
+  this.checked = "";
+}
+$Envelope.prototype = messagePrototype(EnvelopeSchema);
+
+function $readEnvelope(r, end, depth, into, group) {
+  if (depth >= RecursionLimit) depthError("legacy.v2023.Envelope");
+  const m = into ?? new $Envelope();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 11: m.payload = $readPayload(r, end, depth + 1, m.payload, 12); break;
+      case 18: m.note = r.lenientString(); break;
+      case 24: m.values.push(r.int32()); break;
+      case 26: r.packedInt32(m.values); break;
+      case 32: { const v = r.int32(); if ($known_legacy_v2023_Level(v)) m.level = v; else r.unknownEnum(m, 4, v); break; }
+      case 43: m.payloads.push($readPayload(r, end, depth + 1, undefined, 44)); break;
+      case 50: m.id = r.lenientString(); break;
+      case 56: m.retries = r.int32(); break;
+      case 67: m.body = { case: "inline", value: $readPayload(r, end, depth + 1, m.body.case === "inline" ? m.body.value : undefined, 68) }; break;
+      case 74: m.body = { case: "text", value: r.lenientString() }; break;
+      case 80: { const v = r.int32(); if ($known_legacy_v2023_Level(v)) m.body = { case: "kind", value: v }; else r.unknownEnum(m, 10, v); break; }
+      case 90: m.checked = r.string(); break;
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
 }
 
 function $writeEnvelope(w, m) {
-  writeMessage(EnvelopeSchema, w, m);
+  if (m.$typeName !== "legacy.v2023.Envelope") foreignError("legacy.v2023.Envelope", m);
+  if (m.payload !== undefined) { w.byte(11); $writePayload(w, m.payload); w.byte(12); }
+  if (m.note !== undefined && hasOwn(m, "note")) { w.byte(18); w.string(m.note); }
+  for (let i = 0, a = m.values; i < a.length; i++) { w.byte(24); w.int32(a[i]); }
+  if (m.level !== undefined && hasOwn(m, "level")) { w.byte(32); w.int32(m.level); }
+  for (let i = 0, a = m.payloads; i < a.length; i++) { w.byte(43); $writePayload(w, a[i]); w.byte(44); }
+  if (m.id !== undefined && hasOwn(m, "id")) { w.byte(50); w.string(m.id); } else requiredError("legacy.v2023.Envelope.id");
+  if (m.retries !== undefined && hasOwn(m, "retries")) { w.byte(56); w.int32(m.retries); }
+  if (m.body.case === "inline") { w.byte(67); $writePayload(w, m.body.value); w.byte(68); }
+  if (m.body.case === "text") { w.byte(74); w.string(m.body.value); }
+  if (m.body.case === "kind") { w.byte(80); w.int32(m.body.value); }
+  if (m.checked !== "") { w.byte(90); w.string(m.checked); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
 }
 
 /**
@@ -23,12 +76,32 @@ function $writeEnvelope(w, m) {
  */
 export const EnvelopeCodec = /* @__PURE__ */ defineCodec(EnvelopeSchema, $readEnvelope, $writeEnvelope);
 
-function $readPayload(r, end, depth, into) {
-  return readMessage(PayloadSchema, r, end, depth, into);
+function $Payload() {
+  this.$typeName = "legacy.v2023.Payload";
+  this.data = "";
+}
+$Payload.prototype = messagePrototype(PayloadSchema);
+
+function $readPayload(r, end, depth, into, group) {
+  if (depth >= RecursionLimit) depthError("legacy.v2023.Payload");
+  const m = into ?? new $Payload();
+  while (r.pos < end) {
+    const tag = r.tag();
+    switch (tag) {
+      case 10: m.data = r.lenientString(); break;
+      default:
+        if (tag === group) return m;
+        r.unknown(m, tag, depth);
+    }
+  }
+  r.checkEnd(end, group);
+  return m;
 }
 
 function $writePayload(w, m) {
-  writeMessage(PayloadSchema, w, m);
+  if (m.$typeName !== "legacy.v2023.Payload") foreignError("legacy.v2023.Payload", m);
+  if (m.data !== "") { w.byte(10); w.string(m.data); }
+  if (m.$unknown !== undefined) w.unknown(m.$unknown);
 }
 
 /**

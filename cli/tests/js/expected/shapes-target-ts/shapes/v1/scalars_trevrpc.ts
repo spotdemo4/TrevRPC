@@ -33,7 +33,7 @@ function $Scalars(this: any) {
 }
 $Scalars.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readScalars(r: Reader, end: number, depth: number, into?: any): any {
+function $readScalars(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Scalars");
   const m: any = into ?? new ($Scalars as any)();
   while (r.pos < end) {
@@ -59,10 +59,11 @@ function $readScalars(r: Reader, end: number, depth: number, into?: any): any {
       case 168: m.sUint64 = String(r.uint64()); break;
       case 176: m.nSint64 = r.sint64(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -100,7 +101,7 @@ function $Optionals(this: any) {
 }
 $Optionals.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readOptionals(r: Reader, end: number, depth: number, into?: any): any {
+function $readOptionals(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Optionals");
   const m: any = into ?? new ($Optionals as any)();
   while (r.pos < end) {
@@ -124,10 +125,11 @@ function $readOptionals(r: Reader, end: number, depth: number, into?: any): any 
       case 152: m.fEnum = r.int32(); break;
       case 160: m.sInt64 = String(r.int64()); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -181,7 +183,7 @@ function $Repeated(this: any) {
 }
 $Repeated.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readRepeated(r: Reader, end: number, depth: number, into?: any): any {
+function $readRepeated(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Repeated");
   const m: any = into ?? new ($Repeated as any)();
   while (r.pos < end) {
@@ -222,10 +224,11 @@ function $readRepeated(r: Reader, end: number, depth: number, into?: any): any {
       case 169: m.sFixed64.push(String(r.fixed64())); break;
       case 170: r.packedLong(m.sFixed64, r.fixed64, true); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -271,7 +274,7 @@ function $Expanded(this: any) {
 }
 $Expanded.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readExpanded(r: Reader, end: number, depth: number, into?: any): any {
+function $readExpanded(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Expanded");
   const m: any = into ?? new ($Expanded as any)();
   while (r.pos < end) {
@@ -296,10 +299,11 @@ function $readExpanded(r: Reader, end: number, depth: number, into?: any): any {
       case 168: m.sUint64.push(String(r.uint64())); break;
       case 170: r.packedLong(m.sUint64, r.uint64, true); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -346,7 +350,7 @@ function $Maps(this: any) {
 }
 $Maps.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readMaps(r: Reader, end: number, depth: number, into?: any): any {
+function $readMaps(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Maps");
   const m: any = into ?? new ($Maps as any)();
   while (r.pos < end) {
@@ -638,10 +642,11 @@ function $readMaps(r: Reader, end: number, depth: number, into?: any): any {
         break;
       }
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -796,7 +801,7 @@ function $Oneofs(this: any) {
 }
 $Oneofs.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readOneofs(r: Reader, end: number, depth: number, into?: any): any {
+function $readOneofs(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Oneofs");
   const m: any = into ?? new ($Oneofs as any)();
   while (r.pos < end) {
@@ -813,10 +818,11 @@ function $readOneofs(r: Reader, end: number, depth: number, into?: any): any {
       case 72: m.other = { case: "flag", value: r.bool() }; break;
       case 82: m.other = { case: "child", value: $readOneofs(r, r.lenEnd(), depth + 1, m.other.case === "child" ? m.other.value : undefined) }; break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -851,7 +857,7 @@ function $Numbers(this: any) {
 }
 $Numbers.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readNumbers(r: Reader, end: number, depth: number, into?: any): any {
+function $readNumbers(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Numbers");
   const m: any = into ?? new ($Numbers as any)();
   while (r.pos < end) {
@@ -865,10 +871,11 @@ function $readNumbers(r: Reader, end: number, depth: number, into?: any): any {
       case 800000: m.packedLarge.push(r.int32()); break;
       case 800002: r.packedInt32(m.packedLarge); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -893,17 +900,18 @@ function $Empty(this: any) {
 }
 $Empty.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readEmpty(r: Reader, end: number, depth: number, into?: any): any {
+function $readEmpty(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Empty");
   const m: any = into ?? new ($Empty as any)();
   while (r.pos < end) {
     const tag = r.tag();
     switch (tag) {
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

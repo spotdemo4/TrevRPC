@@ -189,8 +189,10 @@ class RunCellTest(unittest.TestCase):
 
     def test_counts_the_scenarios_a_passing_client_skipped(self) -> None:
         script = "echo 'ok unary'; echo 'skip bidi: not in --scenarios'; echo 'skip validation: no'"
-        outcome = self.run_cell(run.Cell("go-to-erlang", ["sh", "-c", script]))
-        self.assertEqual(run.Passed("go-to-erlang", 2), outcome)
+        outcome = self.run_cell(run.Cell("go-to-erlang", ["sh", "-c", script], ("go", "erlang")))
+        self.assertEqual(
+            run.Passed("go-to-erlang", ("go", "erlang"), ("bidi", "validation")), outcome
+        )
 
     def test_a_client_without_the_transport_skips_the_cell(self) -> None:
         script = "echo 'no --transport tcp yet' >&2; exit 77"
@@ -211,11 +213,13 @@ class RunCellTest(unittest.TestCase):
         go_to_erlang = run.Cell("go-to-erlang", [], ("go", "erlang"))
         go_to_rust = run.Cell("go-to-rust", [], ("go", "rust"))
         skipped = run.Skipped("x", "no qmux")
-        scenarios = run.Passed("x", 3)
+        scenarios = run.Passed("x", ("go", "rust"), ("bidi", "unary", "validation"))
 
         self.assertIsNone(run.unexpected_skip(go_to_erlang, skipped, ["erlang"]))
         self.assertIsNone(run.unexpected_skip(go_to_erlang, scenarios, ["erlang"]))
-        self.assertIsNone(run.unexpected_skip(go_to_rust, run.Passed("x", 0), ["erlang"]))
+        self.assertIsNone(
+            run.unexpected_skip(go_to_rust, run.Passed("x", ("go", "rust")), ["erlang"])
+        )
         self.assertEqual(
             run.Failure(
                 "go-to-rust", ["skipped, but none of go, rust may skip (--may-skip): no qmux"]
@@ -224,21 +228,116 @@ class RunCellTest(unittest.TestCase):
         )
         self.assertEqual(
             run.Failure(
-                "go-to-rust", ["skipped 3 scenarios, but none of go, rust may skip (--may-skip)"]
+                "go-to-rust",
+                [
+                    "skipped 3 scenarios (bidi, unary, validation), "
+                    "but none of go, rust may skip (--may-skip)"
+                ],
             ),
             run.unexpected_skip(go_to_rust, scenarios, []),
         )
 
+    def unexpected(self, runtimes: tuple[str, ...], *skipped: str) -> run.Failure | None:
+        """What a passing cell of `runtimes` that skipped `skipped` comes to without --may-skip."""
+        cell = run.Cell("x-to-y", [], runtimes)
+        return run.unexpected_skip(cell, run.Passed("x-to-y", runtimes, skipped), [])
+
+    def test_erlang_may_skip_editions_as_a_server_or_a_client_without_may_skip(self) -> None:
+        for runtimes in [
+            ("go", "erlang"),
+            ("erlang", "go"),
+            ("erlang", "erlang"),
+            ("ios", "erlang"),
+        ]:
+            with self.subTest(runtimes=runtimes):
+                self.assertIsNone(self.unexpected(runtimes, "editions"))
+
+    def test_erlang_may_skip_nothing_but_editions_without_may_skip(self) -> None:
+        for runtimes in [("go", "erlang"), ("erlang", "go")]:
+            with self.subTest(runtimes=runtimes):
+                self.assertEqual(
+                    run.Failure(
+                        "x-to-y",
+                        [
+                            "skipped 1 scenarios (validation), "
+                            f"but none of {', '.join(runtimes)} may skip (--may-skip)"
+                        ],
+                    ),
+                    self.unexpected(runtimes, "editions", "validation"),
+                )
+
+    def test_another_runtime_may_not_skip_editions_without_may_skip(self) -> None:
+        for runtimes in [("go", "rust"), ("swift", "go"), ("chromium", "go"), ("python", "python")]:
+            with self.subTest(runtimes=runtimes):
+                self.assertEqual(
+                    run.Failure(
+                        "x-to-y",
+                        [
+                            "skipped 1 scenarios (editions), "
+                            f"but none of {', '.join(runtimes)} may skip (--may-skip)"
+                        ],
+                    ),
+                    self.unexpected(runtimes, "editions"),
+                )
+
+    def test_a_skipped_cell_is_not_exempt_for_erlang(self) -> None:
+        cell = run.Cell("go-qmux-to-erlang", [], ("go", "erlang"))
+        outcome = run.Skipped("go-qmux-to-erlang", "no qmux")
+
+        self.assertIsNotNone(run.unexpected_skip(cell, outcome, []))
+
     def test_the_summary_lists_skipped_cells_and_scenarios(self) -> None:
         outcomes = run.Outcomes(
-            [], [run.Skipped("go-qmux-to-erlang", "no qmux")], [run.Passed("go-to-erlang", 5)]
+            [],
+            [run.Skipped("go-qmux-to-erlang", "no qmux")],
+            [run.Passed("go-to-rust", ("go", "rust"), ("a", "b", "c", "d", "e"))],
         )
         self.assertEqual(
             "skipped: 1 cells, 5 scenarios in passing cells\n"
             "    go-qmux-to-erlang: no qmux\n"
-            "    go-to-erlang: 5 scenarios",
+            "    go-to-rust: 5 scenarios: a, b, c, d, e",
             outcomes.skip_summary(),
         )
+        self.assertEqual("the skips above are allowed for rust", outcomes.allowed(["rust"]))
+
+    def test_the_summary_reports_exempt_skips_and_why(self) -> None:
+        outcomes = run.Outcomes(
+            [],
+            [],
+            [
+                run.Passed("go-to-erlang", ("go", "erlang"), ("editions",)),
+                run.Passed("erlang-to-go", ("erlang", "go"), ("editions",)),
+                run.Passed("go-to-go", ("go", "go")),
+            ],
+        )
+
+        [exemption] = harness.SCENARIO_EXEMPTIONS
+        self.assertEqual(
+            "skipped: 0 cells, 2 scenarios in passing cells\n"
+            "    go-to-erlang: 1 scenarios: editions (exempt)\n"
+            "    erlang-to-go: 1 scenarios: editions (exempt)\n"
+            "exempt skips, which are not failures (SCENARIO_EXEMPTIONS in harness.py):\n"
+            f"    erlang may skip editions: {exemption.reason}",
+            outcomes.skip_summary(),
+        )
+        self.assertEqual("the exempt skips are editions for erlang", outcomes.allowed([]))
+
+    def test_the_closing_line_names_both_kinds_of_allowed_skips(self) -> None:
+        outcomes = run.Outcomes(
+            [],
+            [run.Skipped("rust-qmux-to-erlang", "no qmux")],
+            [run.Passed("go-to-erlang", ("go", "erlang"), ("editions",))],
+        )
+
+        self.assertEqual(
+            "the skips above are allowed for erlang; the exempt skips are editions for erlang",
+            outcomes.allowed(["erlang"]),
+        )
+
+    def test_skipped_scenarios_are_read_from_the_skip_lines(self) -> None:
+        log = "ok unary\nskip editions: gpb cannot: x\nfail bidi: skip me\nskip priority: no\n"
+
+        self.assertEqual(("editions", "priority"), run.skipped_scenarios(log))
 
 
 def quiet() -> contextlib.redirect_stderr[io.StringIO]:

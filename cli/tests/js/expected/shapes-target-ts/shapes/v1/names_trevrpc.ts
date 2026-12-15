@@ -20,7 +20,7 @@ function $Properties(this: any) {
 }
 $Properties.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readProperties(r: Reader, end: number, depth: number, into?: any): any {
+function $readProperties(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Properties");
   const m: any = into ?? new ($Properties as any)();
   while (r.pos < end) {
@@ -34,10 +34,11 @@ function $readProperties(r: Reader, end: number, depth: number, into?: any): any
       case 50: m.name2X = r.string(); break;
       case 58: m.constructor$ = { case: "first", value: r.string() }; break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -64,7 +65,7 @@ function $OneofProperties(this: any) {
 }
 $OneofProperties.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readOneofProperties(r: Reader, end: number, depth: number, into?: any): any {
+function $readOneofProperties(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.OneofProperties");
   const m: any = into ?? new ($OneofProperties as any)();
   while (r.pos < end) {
@@ -73,10 +74,11 @@ function $readOneofProperties(r: Reader, end: number, depth: number, into?: any)
       case 10: m.valueOf$ = { case: "constructor", value: r.string() }; break;
       case 16: m.valueOf$ = { case: "valueOf", value: r.int32() }; break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -97,7 +99,7 @@ function $Object$(this: any) {
 }
 $Object$.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readObject$(r: Reader, end: number, depth: number, into?: any): any {
+function $readObject$(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Object");
   const m: any = into ?? new ($Object$ as any)();
   while (r.pos < end) {
@@ -105,10 +107,11 @@ function $readObject$(r: Reader, end: number, depth: number, into?: any): any {
     switch (tag) {
       case 10: m.self = $readObject$(r, r.lenEnd(), depth + 1, m.self); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -129,7 +132,7 @@ function $Partial$(this: any) {
 }
 $Partial$.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readPartial$(r: Reader, end: number, depth: number, into?: any): any {
+function $readPartial$(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Partial");
   const m: any = into ?? new ($Partial$ as any)();
   while (r.pos < end) {
@@ -137,10 +140,11 @@ function $readPartial$(r: Reader, end: number, depth: number, into?: any): any {
     switch (tag) {
       case 10: m.x = r.string(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -161,7 +165,7 @@ function $string$(this: any) {
 }
 $string$.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readstring$(r: Reader, end: number, depth: number, into?: any): any {
+function $readstring$(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.string");
   const m: any = into ?? new ($string$ as any)();
   while (r.pos < end) {
@@ -169,10 +173,11 @@ function $readstring$(r: Reader, end: number, depth: number, into?: any): any {
     switch (tag) {
       case 8: m.x = r.int32(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -193,7 +198,7 @@ function $define(this: any) {
 }
 $define.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readdefine(r: Reader, end: number, depth: number, into?: any): any {
+function $readdefine(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.define");
   const m: any = into ?? new ($define as any)();
   while (r.pos < end) {
@@ -201,10 +206,11 @@ function $readdefine(r: Reader, end: number, depth: number, into?: any): any {
     switch (tag) {
       case 8: m.x = r.int32(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -225,7 +231,7 @@ function $Message(this: any) {
 }
 $Message.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readMessage(r: Reader, end: number, depth: number, into?: any): any {
+function $readMessage(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Message");
   const m: any = into ?? new ($Message as any)();
   while (r.pos < end) {
@@ -233,10 +239,11 @@ function $readMessage(r: Reader, end: number, depth: number, into?: any): any {
     switch (tag) {
       case 8: m.x = r.int32(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -257,7 +264,7 @@ function $Foo(this: any) {
 }
 $Foo.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readFoo(r: Reader, end: number, depth: number, into?: any): any {
+function $readFoo(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Foo");
   const m: any = into ?? new ($Foo as any)();
   while (r.pos < end) {
@@ -280,10 +287,11 @@ function $readFoo(r: Reader, end: number, depth: number, into?: any): any {
         break;
       }
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -310,7 +318,7 @@ function $FooSchema(this: any) {
 }
 $FooSchema.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readFooSchema(r: Reader, end: number, depth: number, into?: any): any {
+function $readFooSchema(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.FooSchema");
   const m: any = into ?? new ($FooSchema as any)();
   while (r.pos < end) {
@@ -318,10 +326,11 @@ function $readFooSchema(r: Reader, end: number, depth: number, into?: any): any 
     switch (tag) {
       case 10: m.foo = $readFoo(r, r.lenEnd(), depth + 1, m.foo); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -341,7 +350,7 @@ function $Outer(this: any) {
 }
 $Outer.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readOuter(r: Reader, end: number, depth: number, into?: any): any {
+function $readOuter(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Outer");
   const m: any = into ?? new ($Outer as any)();
   while (r.pos < end) {
@@ -349,10 +358,11 @@ function $readOuter(r: Reader, end: number, depth: number, into?: any): any {
     switch (tag) {
       case 10: m.inner = $readOuter_Inner(r, r.lenEnd(), depth + 1, m.inner); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -373,7 +383,7 @@ function $Outer_Inner(this: any) {
 }
 $Outer_Inner.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readOuter_Inner(r: Reader, end: number, depth: number, into?: any): any {
+function $readOuter_Inner(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Outer.Inner");
   const m: any = into ?? new ($Outer_Inner as any)();
   while (r.pos < end) {
@@ -381,10 +391,11 @@ function $readOuter_Inner(r: Reader, end: number, depth: number, into?: any): an
     switch (tag) {
       case 8: m.x = r.int32(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -404,7 +415,7 @@ function $Outer_Inner$(this: any) {
 }
 $Outer_Inner$.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readOuter_Inner$(r: Reader, end: number, depth: number, into?: any): any {
+function $readOuter_Inner$(r: Reader, end: number, depth: number, into?: any, group?: number): any {
   if (depth >= RecursionLimit) depthError("shapes.v1.Outer_Inner");
   const m: any = into ?? new ($Outer_Inner$ as any)();
   while (r.pos < end) {
@@ -412,10 +423,11 @@ function $readOuter_Inner$(r: Reader, end: number, depth: number, into?: any): a
     switch (tag) {
       case 10: m.inner = $readOuter_Inner(r, r.lenEnd(), depth + 1, m.inner); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

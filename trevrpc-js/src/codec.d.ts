@@ -9,7 +9,10 @@ import type { DescMessage, Message, MessageShape } from "@bufbuild/protobuf";
  * Decoding differs on two kinds of malformed input: a known field with another wire type is kept
  * in `$unknown`, as the Go and Rust runtimes keep it, where `fromBinary` reads it as its declared
  * type anyway; and a nested message whose last field runs past its length makes the codec fall
- * back to `fromBinary`, which accepts it, so such input is decoded twice.
+ * back to `fromBinary`, which accepts it, so such input is decoded twice. It differs on one kind
+ * of valid input too: when a message has fields it doesn't know besides a number its closed enum
+ * doesn't know, `fromBinary` loses the number (a bug of protobuf-es), where the codec keeps both
+ * in `$unknown`.
  *
  * Pass the codecs of a service, such as `GreeterCodecs`, as the `codecs` option of `createClient`,
  * or call `encode` and `decode` directly.
@@ -32,6 +35,7 @@ export interface MessageCodec<Desc extends DescMessage = DescMessage> {
     end: number,
     depth: number,
     into: MessageShape<Desc> | undefined,
+    group?: number,
   ) => MessageShape<Desc>;
   /** Writes a message; for generated code only. */
   readonly write: (writer: Writer, message: MessageShape<Desc>) => void;
@@ -55,6 +59,7 @@ export function readMessage<Desc extends DescMessage>(
   end: number,
   depth: number,
   into: MessageShape<Desc> | undefined,
+  group?: number,
 ): MessageShape<Desc>;
 export function writeMessage<Desc extends DescMessage>(
   schema: Desc,
@@ -62,7 +67,10 @@ export function writeMessage<Desc extends DescMessage>(
   message: MessageShape<Desc>,
 ): void;
 export function emptyMessage<Desc extends DescMessage>(schema: Desc): MessageShape<Desc>;
+export function messagePrototype(schema: DescMessage): object;
+export function hasOwn(message: object, name: string): boolean;
 export function depthError(typeName: string): never;
+export function requiredError(field: string): never;
 export function foreignError(typeName: string, message: unknown): never;
 export function setMapEntry(record: Record<string, unknown>, key: string, value: unknown): void;
 export function intKey(key: string): number | string;
@@ -94,8 +102,10 @@ export class Reader {
   sfixed64(): Long;
   lenEnd(): number;
   string(): string;
+  lenientString(): string;
   bytes(): Uint8Array;
   unknown(message: Message, tag: number, depth: number): void;
+  unknownEnum(message: Message, no: number, value: number): void;
   skipTag(tag: number, depth: number): void;
   packedDouble(a: number[]): void;
   packedFloat(a: number[]): void;
@@ -106,7 +116,7 @@ export class Reader {
   packedSint32(a: number[]): void;
   packedBool(a: boolean[]): void;
   packedLong(a: unknown[], read: (this: Reader) => Long, asString: boolean): void;
-  checkEnd(end: number): void;
+  checkEnd(end: number, group?: number): void;
 }
 
 /**

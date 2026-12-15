@@ -8,10 +8,12 @@
 //   export const GreetRequestCodec = defineCodec(GreetRequestSchema, read, write);  (per message)
 //   export const GreeterCodecs = [GreetRequestCodec, GreetResponseCodec];          (per service)
 //
-// The generated code covers proto3 messages. Messages of other editions, and those with fields
-// that protobuf-es represents specially (wrapper types, which it unboxes, and Struct, which is a
-// JSON object), get a codec that runs protobuf-es, as do fields of message types that weren't
-// generated in the same run, such as the well-known types.
+// The generated code covers the messages of proto2, proto3 and every edition: explicit and implicit
+// presence, required fields, closed enums, delimited (group) encoding, and the defaults that
+// protobuf-es keeps on the prototype chain. Messages with fields that protobuf-es represents
+// specially (wrapper types, which it unboxes, and Struct, which is a JSON object) get a codec that
+// runs protobuf-es, as do fields of message types that weren't generated in the same run, such as
+// the well-known types.
 //
 // The trevrpc-cli-test check runs this plugin through the trevrpc code generator on the protos of
 // cli/tests/js, against cli/tests/js/expected: a change to its output needs those files too.
@@ -26,10 +28,14 @@ const Runtime = "@trevrpc/trevrpc-js/codec";
 const EditionProto3 = 999;
 /** FeatureSet.FieldPresence.IMPLICIT, the presence of proto3 fields without `optional`. */
 const Implicit = 2;
+/** FeatureSet.FieldPresence.LEGACY_REQUIRED, the presence of proto2's `required` fields. */
+const LegacyRequired = 3;
 
 const Varint = 0;
 const Fixed64 = 1;
 const LengthDelimited = 2;
+const StartGroup = 3;
+const EndGroup = 4;
 const Fixed32 = 5;
 
 /**
@@ -112,15 +118,10 @@ function fileMessages(file) {
 }
 
 /**
- * Whether generated code reads and writes `message`. Only proto3 messages qualify: other editions
- * have closed enums, groups, required fields and defaults on the prototype chain. Wrapper fields,
- * which protobuf-es unboxes, and Struct fields, which it represents as JSON objects, are left to
- * protobuf-es too.
+ * Whether generated code reads and writes `message`. Wrapper fields, which protobuf-es unboxes,
+ * and Struct fields, which it represents as JSON objects, are left to protobuf-es.
  */
 function isNative(message) {
-  if (message.file.edition !== EditionProto3) {
-    return false;
-  }
   return message.fields.every((field) => {
     const type = field.message;
     if (type === undefined) {
@@ -152,6 +153,8 @@ class FileGenerator {
     this.target = target;
     this.generated = generated;
     this.ts = target === "ts";
+    // The function that tells whether a number is a value of a closed enum, by enum.
+    this.knownEnums = new Map();
     // The runtime's exports, each imported on first use: this.rt.Reader and the like.
     this.rt = new Proxy(
       {},
@@ -171,6 +174,7 @@ class FileGenerator {
       if (this.target === "dts") {
         this.declareCodec(message);
       } else if (isNative(message)) {
+        this.generateKnownEnums(message);
         this.generateConstructor(message);
         this.generateReader(message);
         this.generateWriter(message);
@@ -228,10 +232,49 @@ class FileGenerator {
     }
   }
 
-  /** The expression that reads a scalar value. */
-  readScalar(type, longAsString) {
+  /**
+   * The expression that reads a scalar value. Strings are read as invalid UTF-8 is an error,
+   * unless `lenient`: a field of a proto2 file, or of an editions file that turns the
+   * `utf8_validation` feature off, takes the replacement character instead.
+   */
+  readScalar(type, longAsString, lenient) {
     const { method, long } = Scalars.get(type);
+    if (type === ScalarType.STRING && lenient) {
+      return "r.lenientString()";
+    }
     return long && longAsString ? `String(r.${method}())` : `r.${method}()`;
+  }
+
+  /**
+   * Prints the function that tells whether a number is a value of the closed enum of a field of
+   * `message`, unless it was printed: a closed enum keeps the values it doesn't know out of its
+   * fields, in `$unknown`.
+   */
+  generateKnownEnums(message) {
+    const { f } = this;
+    for (const field of message.fields) {
+      const desc = field.enum;
+      if (field.fieldKind !== "enum" || desc.open || this.knownEnums.has(desc)) {
+        continue;
+      }
+      const base = `$known_${desc.typeName.replaceAll(/\W/g, "_")}`;
+      const taken = new Set(this.knownEnums.values());
+      let name = base;
+      for (let n = 2; taken.has(name); n++) {
+        name = `${base}_${n}`;
+      }
+      this.knownEnums.set(desc, name);
+      const numbers = [...new Set(desc.values.map((value) => value.number))];
+      f.print("function ", name, "(v", this.type(": number"), ")", this.type(": boolean"), " {");
+      f.print("  switch (v) {");
+      f.print("    ", numbers.map((number) => `case ${number}:`).join(" "));
+      f.print("      return true;");
+      f.print("    default:");
+      f.print("      return false;");
+      f.print("  }");
+      f.print("}");
+      f.print();
+    }
   }
 
   // ------------------------------------------------------------------------------------- decode
@@ -247,6 +290,11 @@ class FileGenerator {
    * generation while the strings and arrays they point to stay young, and every scavenge then has
    * to process those old-to-young pointers. On a 2.6 MB message that spent ~40% of decode time in
    * GC.
+   *
+   * The prototype is the one create() gives messages: plain for proto3, and for proto2 and
+   * editions, where explicit presence is an own property and a field that was never set reads as
+   * its default from the prototype chain, protobuf-es's own object, so that decoded messages and
+   * created ones are alike.
    */
   generateConstructor(message) {
     const { f } = this;
@@ -287,11 +335,18 @@ class FileGenerator {
       f.print("  ", ...assignment);
     }
     f.print("}");
-    f.print(ctor, ".prototype = Object.prototype; // plain objects, as create() makes");
+    if (message.file.edition === EditionProto3) {
+      f.print(ctor, ".prototype = Object.prototype; // plain objects, as create() makes");
+    } else {
+      f.print(ctor, ".prototype = ", this.rt.messagePrototype, "(", f.importSchema(message), ");");
+    }
     f.print();
   }
 
-  /** Opens the function that reads a message: `$read<name>(r, end, depth, into)`. */
+  /**
+   * Opens the function that reads a message: `$read<name>(r, end, depth, into, group)`. A message
+   * of a group (delimited) field reads up to the group's end tag, `group`, instead of up to `end`.
+   */
   printReadHead(name) {
     const { rt } = this;
     this.f.print(
@@ -305,6 +360,8 @@ class FileGenerator {
       this.type(": number"),
       ", into",
       this.type("?: any"),
+      ", group",
+      this.type("?: number"),
       ")",
       this.type(": any"),
       " {",
@@ -356,10 +413,11 @@ class FileGenerator {
       }
     }
     f.print("      default:");
+    f.print("        if (tag === group) return m;");
     f.print("        r.unknown(m, tag, depth);");
     f.print("    }");
     f.print("  }");
-    f.print("  r.checkEnd(end);");
+    f.print("  r.checkEnd(end, group);");
     f.print("  return m;");
     f.print("}");
     f.print();
@@ -375,11 +433,23 @@ class FileGenerator {
         : [`${target} = `, ...value, ";"];
 
     switch (field.fieldKind) {
-      case "enum":
-        return [[`case ${tagValue(no, Varint)}: `, ...assign(["r.int32()"]), " break;"]];
+      case "enum": {
+        if (field.enum.open) {
+          return [[`case ${tagValue(no, Varint)}: `, ...assign(["r.int32()"]), " break;"]];
+        }
+        // A closed enum has no room for a number it doesn't know, which stays an unknown field.
+        const known = this.knownEnums.get(field.enum);
+        return [
+          [
+            `case ${tagValue(no, Varint)}: { const v = r.int32(); if (${known}(v)) `,
+            ...assign(["v"]),
+            ` else r.unknownEnum(m, ${no}, v); break; }`,
+          ],
+        ];
+      }
       case "scalar": {
         const { wire } = Scalars.get(field.scalar);
-        const value = this.readScalar(field.scalar, field.longAsString);
+        const value = this.readScalar(field.scalar, field.longAsString, !field.utf8Validation);
         return [[`case ${tagValue(no, wire)}: `, ...assign([value]), " break;"]];
       }
       case "message": {
@@ -387,8 +457,8 @@ class FileGenerator {
         const into = field.oneof
           ? `m.${field.oneof.localName}.case === "${field.localName}" ? m.${field.oneof.localName}.value : undefined`
           : target;
-        const read = this.call("read", field.message, [`r, r.lenEnd(), depth + 1, ${into}`]);
-        return [[`case ${tagValue(no, LengthDelimited)}: `, ...assign(read), " break;"]];
+        const read = this.readMessageField(field, into);
+        return [[`case ${read.tag}: `, ...assign(read.call), " break;"]];
       }
       case "list":
         return this.decodeListCases(field, target);
@@ -397,17 +467,39 @@ class FileGenerator {
     }
   }
 
+  /**
+   * How a field of a message type is read into `into`: the tag it starts with and the call that
+   * reads it. A message is length-prefixed, up to `r.lenEnd()`, unless the field is delimited, a
+   * group, which ends with its own end tag.
+   */
+  readMessageField(field, into) {
+    const no = field.number;
+    if (field.delimitedEncoding) {
+      return {
+        tag: tagValue(no, StartGroup),
+        call: this.call("read", field.message, [
+          `r, end, depth + 1, ${into}, ${tagValue(no, EndGroup)}`,
+        ]),
+      };
+    }
+    return {
+      tag: tagValue(no, LengthDelimited),
+      call: this.call("read", field.message, [`r, r.lenEnd(), depth + 1, ${into}`]),
+    };
+  }
+
   decodeListCases(field, target) {
     const no = field.number;
     if (field.listKind === "message") {
-      const read = this.call("read", field.message, ["r, r.lenEnd(), depth + 1, undefined"]);
-      return [[`case ${tagValue(no, LengthDelimited)}: ${target}.push(`, ...read, "); break;"]];
+      const read = this.readMessageField(field, "undefined");
+      return [[`case ${read.tag}: ${target}.push(`, ...read.call, "); break;"]];
     }
     const type = field.listKind === "enum" ? ScalarType.INT32 : field.scalar;
     const longAsString = field.listKind === "scalar" && field.longAsString;
     const { wire, packed, long } = Scalars.get(type);
+    const lenient = !field.utf8Validation;
     const one = [
-      `case ${tagValue(no, wire)}: ${target}.push(${this.readScalar(type, longAsString)}); break;`,
+      `case ${tagValue(no, wire)}: ${target}.push(${this.readScalar(type, longAsString, lenient)}); break;`,
     ];
     if (wire === LengthDelimited) {
       return [one];
@@ -423,6 +515,7 @@ class FileGenerator {
     const { rt } = this;
     const no = field.number;
     const key = Scalars.get(field.mapKey);
+    const lenient = !field.utf8Validation;
     // Map keys and values are read as protobuf-es reads them: 64-bit integers never as strings.
     let readValue;
     let zeroValue;
@@ -440,7 +533,7 @@ class FileGenerator {
         valueTag = tagValue(2, Varint);
         break;
       case "scalar":
-        readValue = [this.readScalar(field.scalar, false)];
+        readValue = [this.readScalar(field.scalar, false, lenient)];
         // Bytes values get an instance each, as in protobuf-es.
         zeroValue =
           field.scalar === ScalarType.BYTES
@@ -460,7 +553,9 @@ class FileGenerator {
       ["  let v", this.type(": any"), " = undefined;"],
       ["  while (r.pos < e) {"],
       ["    const t = r.tag();"],
-      [`    if (t === ${tagValue(1, key.wire)}) k = ${this.readScalar(field.mapKey, false)};`],
+      [
+        `    if (t === ${tagValue(1, key.wire)}) k = ${this.readScalar(field.mapKey, false, lenient)};`,
+      ],
       [`    else if (t === ${valueTag}) v = `, ...readValue, ";"],
       ["    else r.skipTag(t, depth);"],
       ["  }"],
@@ -495,6 +590,29 @@ class FileGenerator {
     f.print();
   }
 
+  /**
+   * The condition, as printables, under which a singular field of explicit presence is written. A
+   * message field is set when it is defined. So is a field of proto3, and a field of a oneof
+   * (which isn't a condition at all). In proto2 and editions, where a field that was never set
+   * reads its default from the prototype chain, a scalar or enum is set only when it is an own
+   * property too, as protobuf-es checks.
+   */
+  explicitCondition(field, value) {
+    if (field.fieldKind !== "message" && this.file.edition !== EditionProto3) {
+      return [`${value} !== undefined && `, this.rt.hasOwn, `(m, "${field.localName}")`];
+    }
+    return [`${value} !== undefined`];
+  }
+
+  /** The statement that follows a required field's write, which fails when it was not set. */
+  requiredCheck(field) {
+    if (field.presence !== LegacyRequired) {
+      return [];
+    }
+    const name = JSON.stringify(`${field.parent.typeName}.${field.name}`);
+    return [" else ", this.rt.requiredError, `(${name});`];
+  }
+
   /** The statements that write one field, as lines of printables. */
   encodeField(field) {
     const no = field.number;
@@ -502,31 +620,43 @@ class FileGenerator {
     const value = field.oneof ? `m.${field.oneof.localName}.value` : `m.${field.localName}`;
     const guard = (condition) =>
       field.oneof
-        ? `if (m.${field.oneof.localName}.case === "${field.localName}")`
-        : `if (${condition})`;
+        ? [`if (m.${field.oneof.localName}.case === "${field.localName}")`]
+        : ["if (", ...condition, ")"];
 
     switch (field.fieldKind) {
       case "enum": {
         const condition =
           field.presence === Implicit
-            ? `${value} !== ${field.enum.values[0].number}`
-            : `${value} !== undefined`;
-        return [[`${guard(condition)} { ${writeTag(no, Varint)} w.int32(${value}); }`]];
+            ? [`${value} !== ${field.enum.values[0].number}`]
+            : this.explicitCondition(field, value);
+        return [
+          [
+            ...guard(condition),
+            ` { ${writeTag(no, Varint)} w.int32(${value}); }`,
+            ...this.requiredCheck(field),
+          ],
+        ];
       }
       case "scalar": {
         const { method, wire, isSet } = Scalars.get(field.scalar);
-        const condition = field.presence === Implicit ? isSet(value) : `${value} !== undefined`;
-        return [[`${guard(condition)} { ${writeTag(no, wire)} w.${method}(${value}); }`]];
+        const condition =
+          field.presence === Implicit ? [isSet(value)] : this.explicitCondition(field, value);
+        return [
+          [
+            ...guard(condition),
+            ` { ${writeTag(no, wire)} w.${method}(${value}); }`,
+            ...this.requiredCheck(field),
+          ],
+        ];
       }
       case "message": {
         const write = this.call("write", field.message, [`w, ${value}`]);
-        return [
-          [
-            `${guard(`${value} !== undefined`)} { ${writeTag(no, LengthDelimited)} const s = w.fork(); `,
-            ...write,
-            "; w.join(s); }",
-          ],
-        ];
+        const condition = guard(this.explicitCondition(field, value));
+        // A group has no length prefix: its message is written between its start and end tags.
+        const body = field.delimitedEncoding
+          ? [`${writeTag(no, StartGroup)} `, ...write, `; ${writeTag(no, EndGroup)}`]
+          : [`${writeTag(no, LengthDelimited)} const s = w.fork(); `, ...write, "; w.join(s);"];
+        return [[...condition, " { ", ...body, " }", ...this.requiredCheck(field)]];
       }
       case "list":
         return this.encodeList(field, `m.${field.localName}`);
@@ -539,13 +669,10 @@ class FileGenerator {
     const no = field.number;
     if (field.listKind === "message") {
       const write = this.call("write", field.message, ["w, a[i]"]);
-      return [
-        [
-          `for (let i = 0, a = ${list}; i < a.length; i++) { ${writeTag(no, LengthDelimited)} const s = w.fork(); `,
-          ...write,
-          "; w.join(s); }",
-        ],
-      ];
+      const body = field.delimitedEncoding
+        ? [`${writeTag(no, StartGroup)} `, ...write, `; ${writeTag(no, EndGroup)}`]
+        : [`${writeTag(no, LengthDelimited)} const s = w.fork(); `, ...write, "; w.join(s);"];
+      return [[`for (let i = 0, a = ${list}; i < a.length; i++) { `, ...body, " }"]];
     }
     const type = field.listKind === "enum" ? ScalarType.INT32 : field.scalar;
     const { method, wire, packed, long } = Scalars.get(type);
@@ -622,7 +749,7 @@ class FileGenerator {
     const name = this.name(message);
     const schema = f.importSchema(message);
     this.printReadHead(name);
-    f.print("  return ", rt.readMessage, "(", schema, ", r, end, depth, into);");
+    f.print("  return ", rt.readMessage, "(", schema, ", r, end, depth, into, group);");
     f.print("}");
     f.print();
     this.printWriteHead(name);

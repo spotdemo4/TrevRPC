@@ -1,14 +1,34 @@
-// An editions file: protoc-gen-trevrpc-js leaves its messages to protobuf-es, which handles field
-// presence, defaults, closed enums and the delimited encoding.
+// An editions file for test/codec.test.js: protoc-gen-trevrpc-js generates codecs for its messages
+// like those of any other file, which must read and write what protobuf-es does with explicit
+// presence, defaults, closed enums, required fields, the delimited encoding and fields that don't
+// validate UTF-8. The first message, Legacy, is also a field of codec.proto's Foreign.
 edition = "2023";
 
 package codec.v1.editions;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
 
 enum Closed {
   option features.enum_type = CLOSED;
 
   CLOSED_ZERO = 0;
   CLOSED_ONE = 1;
+}
+
+// A closed enum with a negative value and no zero.
+enum ClosedNegative {
+  option features.enum_type = CLOSED;
+
+  CLOSED_NEGATIVE_ONE = 1;
+  CLOSED_NEGATIVE_MINUS = -7;
+}
+
+// Open, the default of the edition.
+enum Open {
+  OPEN_ZERO = 0;
+  OPEN_ONE = 1;
+  OPEN_NEGATIVE = -3;
 }
 
 message Legacy {
@@ -18,4 +38,179 @@ message Legacy {
   Legacy child = 4 [features.message_encoding = DELIMITED];
   int32 required = 5 [features.field_presence = LEGACY_REQUIRED];
   repeated int32 values = 6;
+}
+
+// Explicit presence, the default of the edition, for every type, and implicit presence.
+message Presence {
+  int32 i32 = 1;
+  uint32 u32 = 2;
+  sint32 s32 = 3;
+  bool b = 4;
+  double d = 5;
+  float f = 6;
+  fixed32 fx32 = 7;
+  sfixed32 sfx32 = 8;
+  string s = 9;
+  bytes by = 10;
+  int64 i64 = 11;
+  uint64 u64 = 12;
+  sint64 s64 = 13;
+  fixed64 fx64 = 14;
+  sfixed64 sfx64 = 15;
+  int64 i64_string = 16 [jstype = JS_STRING];
+  Open open = 17;
+  Closed closed = 18;
+  Presence child = 19;
+  int32 implicit_i32 = 20 [features.field_presence = IMPLICIT];
+  bool implicit_b = 21 [features.field_presence = IMPLICIT];
+  double implicit_d = 22 [features.field_presence = IMPLICIT];
+  string implicit_s = 23 [features.field_presence = IMPLICIT];
+  bytes implicit_by = 24 [features.field_presence = IMPLICIT];
+  int64 implicit_i64 = 25 [features.field_presence = IMPLICIT];
+  uint64 implicit_u64_string = 26 [
+    features.field_presence = IMPLICIT,
+    jstype = JS_STRING
+  ];
+  Open implicit_open = 27 [features.field_presence = IMPLICIT];
+  float implicit_f = 28 [features.field_presence = IMPLICIT];
+  int32 high_field_number = 2000;
+}
+
+// Defaults, which a message that never set the field reads from its prototype chain.
+message Defaults {
+  int32 i32 = 1 [default = -7];
+  int64 i64 = 2 [default = -9007199254740993];
+  uint64 u64 = 3 [default = 18446744073709551615];
+  int64 i64_string = 4 [
+    default = 12,
+    jstype = JS_STRING
+  ];
+  bool b = 5 [default = true];
+  double d = 6 [default = inf];
+  float f = 7 [default = -inf];
+  string s = 8 [default = "x\nyé"];
+  bytes by = 9 [default = "\000\377abc"];
+  Closed closed = 10 [default = CLOSED_ONE];
+  Open open = 11 [default = OPEN_NEGATIVE];
+  double nan = 12 [default = nan];
+  fixed32 fx32 = 13 [default = 4294967295];
+  sint64 s64 = 14 [default = -5];
+  string plain = 15;
+}
+
+// The delimited encoding, which protobuf-es's groups use: singular, repeated and in a oneof, of a
+// message generated here, of one generated in this file that has a field left to protobuf-es, and
+// of a message that isn't.
+message Tree {
+  string name = 1;
+  Tree left = 2 [features.message_encoding = DELIMITED];
+  repeated Tree children = 3 [features.message_encoding = DELIMITED];
+  Tree right = 4;
+  oneof pick {
+    Tree first = 5 [features.message_encoding = DELIMITED];
+    Tree second = 6;
+    string text = 7;
+  }
+  // The values of a map are never delimited.
+  map<string, Tree> named = 8;
+  repeated int32 values = 9;
+  google.protobuf.Timestamp at = 10 [features.message_encoding = DELIMITED];
+  repeated google.protobuf.Timestamp ats = 11 [features.message_encoding = DELIMITED];
+  Wrap wrapped = 12 [features.message_encoding = DELIMITED];
+  repeated Wrap wrappeds = 13 [features.message_encoding = DELIMITED];
+  // A field number with a two-byte tag, and a three-byte one.
+  Tree late = 2000 [features.message_encoding = DELIMITED];
+  Tree later = 300000 [features.message_encoding = DELIMITED];
+}
+
+// protobuf-es unboxes the wrapper, so the whole message is left to it.
+message Wrap {
+  google.protobuf.StringValue name = 1;
+  string plain = 2;
+}
+
+// Packed, the default of the edition, and expanded repeated fields.
+message Encodings {
+  repeated int32 packed = 1;
+  repeated int32 expanded = 2 [features.repeated_field_encoding = EXPANDED];
+  repeated double packed_d = 3;
+  repeated double expanded_d = 4 [features.repeated_field_encoding = EXPANDED];
+  repeated sint64 packed_s64 = 5;
+  repeated sint64 expanded_s64 = 6 [features.repeated_field_encoding = EXPANDED];
+  repeated Closed packed_closed = 7;
+  repeated Closed expanded_closed = 8 [features.repeated_field_encoding = EXPANDED];
+  repeated Open packed_open = 9;
+  repeated Open expanded_open = 10 [features.repeated_field_encoding = EXPANDED];
+  repeated bool packed_b = 11;
+  repeated bool expanded_b = 12 [features.repeated_field_encoding = EXPANDED];
+  repeated string strings = 13;
+  repeated bytes bytes_list = 14;
+  repeated fixed32 packed_fx32 = 15;
+  repeated float expanded_f = 16 [features.repeated_field_encoding = EXPANDED];
+  repeated uint64 packed_u64 = 17;
+  repeated int64 expanded_i64_string = 18 [
+    features.repeated_field_encoding = EXPANDED,
+    jstype = JS_STRING
+  ];
+}
+
+// Same field numbers, different encodings: each must decode the other's.
+message PackedOnly {
+  repeated int32 v = 1;
+  repeated double d = 2;
+  repeated sint64 s = 3;
+  repeated bool b = 4;
+  repeated Closed c = 5;
+}
+
+message ExpandedOnly {
+  repeated int32 v = 1 [features.repeated_field_encoding = EXPANDED];
+  repeated double d = 2 [features.repeated_field_encoding = EXPANDED];
+  repeated sint64 s = 3 [features.repeated_field_encoding = EXPANDED];
+  repeated bool b = 4 [features.repeated_field_encoding = EXPANDED];
+  repeated Closed c = 5 [features.repeated_field_encoding = EXPANDED];
+}
+
+// Closed enums keep the numbers they don't know in $unknown, in singular fields; protobuf-es
+// reads those of lists and maps as they are.
+message Closeds {
+  Closed closed = 1;
+  ClosedNegative negative = 2;
+  repeated Closed list = 3;
+  map<string, Closed> by_name = 4;
+  oneof which {
+    Closed oneof_closed = 5;
+    ClosedNegative oneof_negative = 6;
+    int32 other = 7;
+  }
+  Open open = 8;
+  Closed defaulted = 9 [default = CLOSED_ONE];
+  string after = 10;
+}
+
+// Strings of fields that turn UTF-8 validation off take U+FFFD for invalid UTF-8.
+message Utf8 {
+  string verified = 1;
+  string lenient = 2 [features.utf8_validation = NONE];
+  repeated string lenient_list = 3 [features.utf8_validation = NONE];
+  map<string, string> lenient_map = 4 [features.utf8_validation = NONE];
+  oneof choice {
+    string lenient_oneof = 5 [features.utf8_validation = NONE];
+    string verified_oneof = 6;
+  }
+  repeated string verified_list = 7;
+}
+
+// Required fields of every kind that protobuf-es checks when it writes.
+message Requireds {
+  int32 id = 1 [features.field_presence = LEGACY_REQUIRED];
+  string name = 2 [features.field_presence = LEGACY_REQUIRED];
+  Closed kind = 3 [features.field_presence = LEGACY_REQUIRED];
+  Tree tree = 4 [features.field_presence = LEGACY_REQUIRED];
+  Tree group = 5 [
+    features.field_presence = LEGACY_REQUIRED,
+    features.message_encoding = DELIMITED
+  ];
+  string optional_name = 6;
+  repeated Requireds children = 7;
 }

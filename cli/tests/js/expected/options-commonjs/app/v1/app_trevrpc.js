@@ -20,7 +20,7 @@ function $Request() {
 }
 $Request.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readRequest(r, end, depth, into) {
+function $readRequest(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("app.v1.Request");
   const m = into ?? new $Request();
   while (r.pos < end) {
@@ -61,10 +61,11 @@ function $readRequest(r, end, depth, into) {
         break;
       }
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -102,7 +103,7 @@ function $Response() {
 }
 $Response.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readResponse(r, end, depth, into) {
+function $readResponse(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("app.v1.Response");
   const m = into ?? new $Response();
   while (r.pos < end) {
@@ -110,10 +111,11 @@ function $readResponse(r, end, depth, into) {
     switch (tag) {
       case 10: m.items.push(ItemCodec.read(r, r.lenEnd(), depth + 1, undefined)); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

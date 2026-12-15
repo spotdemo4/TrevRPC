@@ -121,6 +121,48 @@ class ParseInstrumentationTest(unittest.TestCase):
             ["ok unary", "skip unary-error: not in --scenarios", "ok bidi"], outcomes.lines()
         )
 
+    def test_an_exempt_runtime_may_skip_its_scenario_without_may_skip(self) -> None:
+        # The server leaves unary-error out, as the Erlang server leaves editions out.
+        outcomes = run.parse_instrumentation(self.SKIPPED.replace("unary-error", "editions"))
+        outcomes.listed, outcomes.server_runtime = ["unary", "bidi"], "erlang"
+
+        self.assertTrue(outcomes.passed)
+        self.assertEqual(
+            [
+                "ok unary",
+                "skip editions: not in --scenarios (exempt: erlang may skip editions)",
+                "ok bidi",
+            ],
+            outcomes.lines(),
+        )
+
+    def test_an_exemption_covers_only_its_runtime_and_scenario(self) -> None:
+        editions = self.SKIPPED.replace("unary-error", "editions")
+        for text, runtime in [
+            (self.SKIPPED, "erlang"),
+            (editions, "go"),
+            (editions, "rust"),
+            (editions, None),
+        ]:
+            with self.subTest(text=text is editions, runtime=runtime):
+                outcomes = run.parse_instrumentation(text)
+                outcomes.listed, outcomes.server_runtime = ["unary", "bidi"], runtime
+
+                self.assertFalse(outcomes.passed)
+                self.assertIn(
+                    "fail skips: 1 scenarios skipped, without --may-skip", outcomes.lines()
+                )
+
+    def test_an_exemption_does_not_let_a_listed_scenario_be_skipped(self) -> None:
+        outcomes = run.parse_instrumentation(self.SKIPPED.replace("unary-error", "editions"))
+        outcomes.listed, outcomes.server_runtime = ["unary", "editions", "bidi"], "erlang"
+
+        self.assertFalse(outcomes.passed)
+        self.assertIn(
+            "fail editions: skipped, but the server supports it (not in --scenarios)",
+            outcomes.lines(),
+        )
+
     def test_may_skip_does_not_pass_failures(self) -> None:
         outcomes = run.parse_instrumentation(SUCCESS)
         outcomes.may_skip, outcomes.listed = True, ["unary", "bidi"]
@@ -184,6 +226,17 @@ class ParseInstrumentationTest(unittest.TestCase):
         )
 
         self.assertFalse(outcomes.passed)
+
+
+class ArgumentsTest(unittest.TestCase):
+    def test_the_server_runtime_is_optional(self) -> None:
+        required = ["--server-command", "s", "--output", "o", "--work-dir", "w"]
+        required += ["--app-apk", "a", "--test-apk", "t"]
+
+        self.assertIsNone(run.parse_args(required).server_runtime)
+        self.assertEqual(
+            "erlang", run.parse_args([*required, "--server-runtime", "erlang"]).server_runtime
+        )
 
 
 class InstrumentationArgumentsTest(unittest.TestCase):

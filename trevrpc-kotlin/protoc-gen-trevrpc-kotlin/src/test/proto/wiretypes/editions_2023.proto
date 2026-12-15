@@ -1,0 +1,49 @@
+// Every kind of field of an edition 2023 file, whose message fields travel as groups when their
+// message_encoding feature says so, for the tests that compare the wire types the generator
+// computes with protobuf-java's.
+edition = "2023";
+
+package generator.wiretypes.editions2023;
+
+option features.field_presence = IMPLICIT;
+option java_multiple_files = true;
+option java_package = "generator.wiretypes.editions2023";
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+}
+
+enum Closed {
+  option features.enum_type = CLOSED;
+
+  CLOSED_ONE = 1;
+}
+
+message Everything {
+  string text = 1 [features.field_presence = EXPLICIT];
+  Everything length_prefixed = 2;
+  Everything delimited = 3 [features.message_encoding = DELIMITED];
+  repeated Everything lengths = 4;
+  repeated Everything groups = 5 [features.message_encoding = DELIMITED];
+  map<string, Everything> by_name = 6;
+  oneof choice {
+    Everything left = 7 [features.message_encoding = DELIMITED];
+    int32 number = 8;
+  }
+  repeated int32 packed = 9;
+  repeated int32 expanded = 10 [features.repeated_field_encoding = EXPANDED];
+  repeated Kind kinds = 11;
+  repeated Closed closed = 12;
+  repeated double doubles = 13 [features.repeated_field_encoding = EXPANDED];
+  repeated fixed32 fixed32s = 14;
+  repeated string strings = 15;
+  bytes blob = 16;
+  Closed closed_one = 17 [features.field_presence = EXPLICIT];
+  // The lowest field number whose tags are negative Ints, and the highest field number.
+  int32 wraps = 268435456;
+  Everything wrapping_group = 536870911 [features.message_encoding = DELIMITED];
+}
+
+service WireTypes {
+  rpc Echo(Everything) returns (Everything);
+}

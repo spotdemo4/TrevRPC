@@ -3,7 +3,7 @@
 /* eslint-disable */
 
 import type { MessageCodec } from "@trevrpc/trevrpc-js/codec";
-import type { HolderSchema, Legacy_ItemSchema, LegacySchema } from "./proto2_pb";
+import type { HolderSchema, Legacy_ChoiceSchema, Legacy_ItemSchema, LegacySchema } from "./proto2_pb";
 
 /**
  * The codec of legacy.Legacy.
@@ -14,6 +14,11 @@ export declare const LegacyCodec: MessageCodec<typeof LegacySchema>;
  * The codec of legacy.Legacy.Item.
  */
 export declare const Legacy_ItemCodec: MessageCodec<typeof Legacy_ItemSchema>;
+
+/**
+ * The codec of legacy.Legacy.Choice.
+ */
+export declare const Legacy_ChoiceCodec: MessageCodec<typeof Legacy_ChoiceSchema>;
 
 /**
  * The codec of legacy.Holder.

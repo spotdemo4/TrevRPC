@@ -61,7 +61,7 @@ impl Drop for Slot<'_> {
         self.0.freed.notify_one();
     }
 }
-const SCENARIOS: [&str; 23] = [
+const SCENARIOS: [&str; 24] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -85,6 +85,7 @@ const SCENARIOS: [&str; 23] = [
     "transport",
     "priority",
     "priority-update",
+    "editions",
 ];
 
 /// Writes the compression dictionary of the shared golden vectors into `dir`, as `interop/run.py`

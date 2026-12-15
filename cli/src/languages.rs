@@ -177,8 +177,8 @@ pub const LANGUAGES: [Language; 9] = [
         opt_flag: "rust-opt",
         help: "Rust: prost or buffa messages and TrevRPC services, built in",
         opt_help: "Rust option: codec=buffa generates buffa messages instead of prost ones, \
-                   extern_path goes to both generators, and the others, such as runtime_path, \
-                   to the services'",
+                   which editions files need, extern_path goes to both generators, and the \
+                   others, such as runtime_path, to the services'",
         plan: plan_rust,
     },
     Language {

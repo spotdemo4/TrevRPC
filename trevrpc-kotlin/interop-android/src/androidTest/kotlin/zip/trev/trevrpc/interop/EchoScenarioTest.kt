@@ -17,12 +17,18 @@ import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
+import trevrpc.interop.v1.ClosedLevel
 import trevrpc.interop.v1.Compressed.PlainMessage
 import trevrpc.interop.v1.CompressedEchoClient
 import trevrpc.interop.v1.DroppableEchoClient
 import trevrpc.interop.v1.EchoClient
+import trevrpc.interop.v1.EditionsEchoClient
+import trevrpc.interop.v1.EditionsPoint
+import trevrpc.interop.v1.EditionsRequest
+import trevrpc.interop.v1.EditionsResponse
 import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
+import trevrpc.interop.v1.OpenLevel
 import trevrpc.interop.v1.RefusingEchoClient
 import trevrpc.interop.v1.UnreliableEchoClient
 import trevrpc.interop.v1.Validated.ValidatedRequest
@@ -81,6 +87,7 @@ class EchoScenarioTest(
                         { connectionMetadata -> newChannel(connectionMetadata) },
                         channel,
                         DroppableEchoClient(channel, options),
+                        EditionsEchoClient(channel, options),
                     ),
                 )
             }
@@ -186,6 +193,7 @@ private data class Clients(
     /** The shared channel the clients above call through, which tells the protocol of its latest response. */
     val channel: CronetChannel,
     val droppable: DroppableEchoClient,
+    val editions: EditionsEchoClient,
 )
 
 /** The i-th message of the compressed scenarios: like the documents the interop dictionary was trained on. */
@@ -421,6 +429,41 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             expectCounter(response.trailers, "interop-received", (large.size + 2).toString())
             expectCounter(response.trailers, "interop-message-streams-received", "0")
         },
+        // EditionsEcho, an edition 2024 schema, whose wire format the generated Java messages read
+        // and write: presence of a string (present when empty), of messages and of enums, delimited
+        // (group) fields, packed and expanded repeated fields, and a closed enum.
+        "editions" to { clients ->
+            val everything =
+                EditionsRequest
+                    .newBuilder()
+                    .setText("")
+                    .setCount(41)
+                    .setPoint(point(-1, 2))
+                    .addAllPacked(listOf(1, 2, 300))
+                    .addAllExpanded(listOf(4, 5, 70000))
+                    .setOpenLevel(OpenLevel.OPEN_LEVEL_HIGH)
+                    .setClosedLevel(ClosedLevel.CLOSED_LEVEL_HIGH)
+                    .addPoints(point(1, 2))
+                    .addPoints(point(3, 4))
+                    .build()
+            expectEditions(
+                "a request with every field",
+                clients.editions.unary(everything),
+                ExpectedEditions(
+                    textPresent = true,
+                    text = "",
+                    count = 42,
+                    point = point(2, -1),
+                    packed = listOf(4, 5, 70000),
+                    expanded = listOf(1, 2, 300),
+                    openLevel = OpenLevel.OPEN_LEVEL_HIGH,
+                    closedLevel = ClosedLevel.CLOSED_LEVEL_HIGH,
+                    points = listOf(point(3, 4), point(1, 2)),
+                ),
+            )
+            // Nothing set: the fields with presence stay absent, and the repeated ones empty.
+            expectEditions("an empty request", clients.editions.unary(EditionsRequest.getDefaultInstance()), ExpectedEditions(count = 1))
+        },
         "compressed-stream" to { (_, _, client) ->
             // Requests compress optimistically from the third message, without waiting for the answer,
             // and the handler still sends its headers.
@@ -446,6 +489,62 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             }
         },
     )
+
+private fun point(
+    x: Int,
+    y: Int,
+): EditionsPoint =
+    EditionsPoint
+        .newBuilder()
+        .setX(x)
+        .setY(y)
+        .build()
+
+/**
+ * What an `EditionsEcho.Unary` response holds. A field with presence, `text`, `point`, `open_level`
+ * or `closed_level`, is null when the response must leave it absent.
+ */
+private data class ExpectedEditions(
+    val textPresent: Boolean = false,
+    val text: String? = null,
+    val count: Int = 0,
+    val point: EditionsPoint? = null,
+    val packed: List<Int> = emptyList(),
+    val expanded: List<Int> = emptyList(),
+    val openLevel: OpenLevel? = null,
+    val closedLevel: ClosedLevel? = null,
+    val points: List<EditionsPoint> = emptyList(),
+)
+
+/** Checks every field of [response], and the presence of each field that has it, against [expected]. */
+private fun expectEditions(
+    what: String,
+    response: EditionsResponse,
+    expected: ExpectedEditions,
+) {
+    fun <T> field(
+        name: String,
+        want: T,
+        got: T,
+    ) = expect(got == want) { "$what: expected $name ${describe(want)}, got ${describe(got)}" }
+    field("text_present", expected.textPresent, response.textPresent)
+    field("text", expected.text, response.text.takeIf { response.hasText() })
+    field("count", expected.count, response.count)
+    field("point", expected.point, response.point.takeIf { response.hasPoint() })
+    field("packed", expected.packed, response.packedList)
+    field("expanded", expected.expanded, response.expandedList)
+    field("open_level", expected.openLevel, response.openLevel.takeIf { response.hasOpenLevel() })
+    field("closed_level", expected.closedLevel, response.closedLevel.takeIf { response.hasClosedLevel() })
+    field("points", expected.points, response.pointsList)
+}
+
+/** [value] as a failure message shows it: absent when null, and a string in quotes. */
+private fun describe(value: Any?): String =
+    when (value) {
+        null -> "absent"
+        is String -> "\"$value\""
+        else -> value.toString().trim().replace('\n', ' ')
+    }
 
 /** The response headers, trailing metadata and protocol of one call, reported through its options. */
 private class ResponseMetadata {

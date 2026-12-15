@@ -4,7 +4,9 @@ package zip.trev.trevrpc.generator
 
 import com.google.protobuf.ByteString
 import com.google.protobuf.DescriptorProtos.DescriptorProto
+import com.google.protobuf.DescriptorProtos.Edition
 import com.google.protobuf.DescriptorProtos.EnumDescriptorProto
+import com.google.protobuf.DescriptorProtos.FeatureSet
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto
 import com.google.protobuf.DescriptorProtos.FileDescriptorProto
 import com.google.protobuf.DescriptorProtos.MethodDescriptorProto
@@ -65,12 +67,13 @@ internal fun generate(request: CodeGeneratorRequest): CodeGeneratorResponse {
         }
 
     val filesToGenerate = request.fileToGenerateList.toSet()
-    val types = TypeIndex(request.protoFileList)
-    try {
-        validateDeclarations(request, filesToGenerate, types, options)
-    } catch (error: GeneratorException) {
-        return responseBuilder().setError(error.message.orEmpty()).build()
-    }
+    val types =
+        try {
+            request.protoFileList.forEach(::requireSupportedEdition)
+            TypeIndex(request.protoFileList).also { validateDeclarations(request, filesToGenerate, it, options) }
+        } catch (error: GeneratorException) {
+            return responseBuilder().setError(error.message.orEmpty()).build()
+        }
     val response = responseBuilder()
 
     for (file in request.protoFileList) {
@@ -90,10 +93,20 @@ internal fun generate(request: CodeGeneratorRequest): CodeGeneratorResponse {
     return response.build()
 }
 
+/** The editions the plugin supports, which protoc and `trevrpc` check each file against. */
+private val MINIMUM_EDITION = Edition.EDITION_PROTO2
+private val MAXIMUM_EDITION = Edition.EDITION_2024
+
 private fun responseBuilder(): CodeGeneratorResponse.Builder =
     CodeGeneratorResponse
         .newBuilder()
-        .setSupportedFeatures(CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL_VALUE.toLong())
+        .setSupportedFeatures(
+            (
+                CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL_VALUE or
+                    CodeGeneratorResponse.Feature.FEATURE_SUPPORTS_EDITIONS_VALUE
+            ).toLong(),
+        ).setMinimumEdition(MINIMUM_EDITION.number)
+        .setMaximumEdition(MAXIMUM_EDITION.number)
 
 private data class PluginOptions(
     val runtimePackage: String = DEFAULT_RUNTIME_PACKAGE,
@@ -158,18 +171,24 @@ private data class TypeRef(
     val kotlinType: String,
 )
 
+/** A message type with the file that declares it, whose features its fields inherit. */
+private class IndexedMessage(
+    val descriptor: DescriptorProto,
+    val file: FileDescriptorProto,
+)
+
 private class TypeIndex(
     files: List<FileDescriptorProto>,
 ) {
     private val messages = mutableMapOf<String, TypeRef>()
-    private val descriptors = mutableMapOf<String, DescriptorProto>()
+    private val descriptors = mutableMapOf<String, IndexedMessage>()
     private val redacted = mutableMapOf<String, Boolean>()
 
     init {
         for (file in files) {
-            val javaPrefix = javaTypePrefix(file)
             for (message in file.messageTypeList) {
-                indexMessage(file.`package`, emptyList(), emptyList(), javaPrefix, message)
+                // Whether a top-level message is a class of the file's outer class is the message's own feature.
+                indexMessage(file, emptyList(), emptyList(), javaTypePrefix(file, message.options.features), message)
             }
         }
     }
@@ -190,14 +209,16 @@ private class TypeIndex(
 
     /**
      * The tags the fields of [type] may arrive with, sorted as signed Ints: each field's number with
-     * the wire type of its declared type, and also with the length-delimited wire type when the field
-     * is a repeated scalar, which may be packed. Extensions are not listed, so they are not checked.
+     * the wire type of its declared type (a group's, for a message field with the delimited encoding),
+     * and also with the length-delimited wire type when the field is a repeated scalar, which may be
+     * packed, whatever the file's syntax or edition says about packing. Extensions are not listed, so
+     * they are not checked.
      */
     fun wireTags(type: TypeRef): List<Int> {
         val message = checkNotNull(descriptors[type.protoName]) { "missing descriptor for ${type.protoName}" }
-        return message.fieldList
+        return message.descriptor.fieldList
             .flatMap { field ->
-                val wireType = wireType(field)
+                val wireType = if (isDelimited(field, message.file)) WireFormat.WIRETYPE_START_GROUP else wireType(field)
                 val packable = field.label == FieldDescriptorProto.Label.LABEL_REPEATED && wireType in PACKABLE_WIRE_TYPES
                 listOfNotNull(
                     protobufTag(field.number, wireType),
@@ -205,6 +226,26 @@ private class TypeIndex(
                 )
             }.distinct()
             .sorted()
+    }
+
+    /**
+     * Whether [field], declared as a message, travels as a group: its resolved `message_encoding`
+     * feature is `DELIMITED`, which is the field's own, else its file's, as the feature targets only
+     * fields and files, so no message in between sets it. A map field is the exception: its entries
+     * are length-prefixed whatever the feature says, as protoc's Java generator writes them. (A proto2
+     * group has the group type, which [wireType] maps to the group's wire type.)
+     */
+    private fun isDelimited(
+        field: FieldDescriptorProto,
+        file: FileDescriptorProto,
+    ): Boolean {
+        if (field.type != FieldDescriptorProto.Type.TYPE_MESSAGE) return false
+        if (descriptors[field.typeName]?.descriptor?.options?.mapEntry == true) return false
+        val encoding =
+            listOf(field.options.features, file.options.features)
+                .firstOrNull(FeatureSet::hasMessageEncoding)
+                ?.messageEncoding
+        return encoding == FeatureSet.MessageEncoding.DELIMITED
     }
 
     /**
@@ -218,7 +259,7 @@ private class TypeIndex(
         visiting: MutableSet<String>,
     ): Boolean {
         redacted[protoName]?.let { return it }
-        val message = descriptors[protoName] ?: return false
+        val message = descriptors[protoName]?.descriptor ?: return false
         if (!visiting.add(protoName)) return false
         val result =
             message.fieldList.any { field ->
@@ -231,7 +272,7 @@ private class TypeIndex(
     }
 
     private fun indexMessage(
-        protoPackage: String,
+        file: FileDescriptorProto,
         protoParents: List<String>,
         javaParents: List<String>,
         javaPrefix: List<String>,
@@ -239,11 +280,11 @@ private class TypeIndex(
     ) {
         val protoParts = protoParents + message.name
         val javaParts = javaParents + message.name
-        val protoName = fullProtoName(protoPackage, protoParts)
+        val protoName = fullProtoName(file.`package`, protoParts)
         messages[protoName] = TypeRef(protoName, (javaPrefix + javaParts).joinToString(".", transform = ::kotlinIdent))
-        descriptors[protoName] = message
+        descriptors[protoName] = IndexedMessage(message, file)
         for (nested in message.nestedTypeList) {
-            indexMessage(protoPackage, protoParts, javaParts, javaPrefix, nested)
+            indexMessage(file, protoParts, javaParts, javaPrefix, nested)
         }
     }
 }
@@ -258,8 +299,8 @@ internal fun protobufTag(
 private val PACKABLE_WIRE_TYPES = setOf(WireFormat.WIRETYPE_VARINT, WireFormat.WIRETYPE_FIXED64, WireFormat.WIRETYPE_FIXED32)
 
 /**
- * The wire type of [field]'s declared type. The plugin does not accept editions files, so a message
- * field is a group only when its type says so.
+ * The wire type of [field]'s declared type. A message field whose type says nothing else is length
+ * prefixed; one with the delimited encoding is a group, which [TypeIndex.wireTags] takes into account.
  */
 private fun wireType(field: FieldDescriptorProto): Int =
     when (field.type) {
@@ -325,13 +366,12 @@ private fun validateDeclarations(
             "class $packagePrefix${kotlinIdent(outerClass)}",
             "protobuf descriptor for file ${file.name}",
         )
-        if (file.options.javaMultipleFiles) {
-            file.messageTypeList.forEach { message ->
-                reserveJavaType(reservations, packageName, packagePrefix, message, protoSymbol(file, message.name))
-            }
-            file.enumTypeList.forEach { enum ->
-                reserveJavaType(reservations, packageName, packagePrefix, enum, protoSymbol(file, enum.name))
-            }
+        // The top-level types that are classes of the Java package, not of the outer class.
+        file.messageTypeList.filterNot { nestsInFileClass(file, it.options.features) }.forEach { message ->
+            reserveJavaType(reservations, packageName, packagePrefix, message, protoSymbol(file, message.name))
+        }
+        file.enumTypeList.filterNot { nestsInFileClass(file, it.options.features) }.forEach { enum ->
+            reserveJavaType(reservations, packageName, packagePrefix, enum, protoSymbol(file, enum.name))
         }
 
         if (file.name !in filesToGenerate || file.serviceCount == 0) continue
@@ -918,13 +958,100 @@ private fun StringBuilder.documentDelivery(
     setLength(length - 1)
 }
 
-private fun javaTypePrefix(file: FileDescriptorProto): List<String> {
+/**
+ * The edition of [file]: that it declares, or its syntax's for a proto2 or proto3 file. A file of
+ * an edition protobuf-java doesn't know has none, which no edition the plugin supports matches.
+ */
+private fun fileEdition(file: FileDescriptorProto): Edition =
+    when {
+        file.hasEdition() -> file.edition
+        file.syntax == "editions" -> Edition.EDITION_UNKNOWN
+        file.syntax == "proto3" -> Edition.EDITION_PROTO3
+        else -> Edition.EDITION_PROTO2
+    }
+
+/** Whether [file] is of edition 2024 or later, which protoc's Java generator names and nests differently. */
+private fun isEdition2024(file: FileDescriptorProto): Boolean = fileEdition(file).number >= Edition.EDITION_2024.number
+
+/** Rejects a file whose edition the generator doesn't know the Java and wire rules of. */
+private fun requireSupportedEdition(file: FileDescriptorProto) {
+    val edition = fileEdition(file)
+    if (edition.number < MINIMUM_EDITION.number || edition.number > MAXIMUM_EDITION.number) {
+        throw GeneratorException(
+            "protobuf file ${file.name.quote()} uses edition ${edition.name.removePrefix("EDITION_")}, which " +
+                "trevrpc-kotlin does not support; it supports ${MINIMUM_EDITION.name.removePrefix("EDITION_")} to " +
+                MAXIMUM_EDITION.name.removePrefix("EDITION_"),
+        )
+    }
+}
+
+/** The package and outer class of the Java class of a top-level type of [file] whose own features are [features]. */
+private fun javaTypePrefix(
+    file: FileDescriptorProto,
+    features: FeatureSet,
+): List<String> {
     val prefix = javaPackage(file).split('.').filter(String::isNotEmpty)
-    return if (file.options.javaMultipleFiles) prefix else prefix + javaOuterClassName(file)
+    return if (nestsInFileClass(file, features)) prefix + javaOuterClassName(file) else prefix
+}
+
+/** Extension number of `(pb.java)`, protoc's `pb.JavaFeatures`, on `google.protobuf.FeatureSet`. */
+private const val JAVA_FEATURES_FIELD = 1001
+private const val NEST_IN_FILE_CLASS_FIELD = 5
+
+/** `pb.JavaFeatures.NestInFileClass` values; 0 is unknown. */
+private const val NEST_IN_FILE_CLASS_NO = 1L
+private const val NEST_IN_FILE_CLASS_YES = 2L
+
+/** Falls back to the file's `java_multiple_files`; it is the default before edition 2024. */
+private const val NEST_IN_FILE_CLASS_LEGACY = 3L
+
+/**
+ * Whether protoc's Java generator writes a top-level message or enum of [file] with the features
+ * [features] as a class nested in the file's outer class, rather than as a class of the Java package.
+ *
+ * That is the `(pb.java).nest_in_file_class` feature of the type, which only the type's own features
+ * set, as the feature targets messages, enums and services and so no file. It defaults to `LEGACY`
+ * before edition 2024, which is the file's `java_multiple_files` option: by default the types nest.
+ * Edition 2024 removes the option, and the feature defaults to `NO`. `(pb.java)` is read from the
+ * unknown fields of the features, as protobuf-java has no class for it.
+ */
+private fun nestsInFileClass(
+    file: FileDescriptorProto,
+    features: FeatureSet,
+): Boolean {
+    val explicit =
+        features.unknownFields
+            .getField(JAVA_FEATURES_FIELD)
+            .lengthDelimitedList
+            .mapNotNull { encoded ->
+                try {
+                    UnknownFieldSet
+                        .parseFrom(encoded)
+                        .getField(NEST_IN_FILE_CLASS_FIELD)
+                        .varintList
+                        .lastOrNull()
+                } catch (error: InvalidProtocolBufferException) {
+                    throw GeneratorException("protobuf file ${file.name.quote()}: malformed (pb.java) feature: ${error.message}")
+                }
+            }.lastOrNull()
+    return when (explicit ?: if (isEdition2024(file)) NEST_IN_FILE_CLASS_NO else NEST_IN_FILE_CLASS_LEGACY) {
+        NEST_IN_FILE_CLASS_YES -> true
+        NEST_IN_FILE_CLASS_NO -> false
+        else -> !file.options.javaMultipleFiles
+    }
 }
 
 private fun javaPackage(file: FileDescriptorProto): String = if (file.options.hasJavaPackage()) file.options.javaPackage else file.`package`
 
+/**
+ * The name of the outer class of [file], which holds its descriptor and the types that nest in it.
+ * Without `java_outer_classname`, protoc derives it from the file's name: before edition 2024, the
+ * name in camel case, with `OuterClass` after it when a type declared in the file, nested or not, has
+ * that name already; from edition 2024, with `Proto` after the camel case name and no fallback.
+ * protoc picks between the two with the `(pb.java).use_old_outer_classname_default` feature, which
+ * `java_features.proto` introduces and removes in edition 2024, so no file can set it and the
+ * edition alone decides it (protoc 36.2 refuses it in 2023 and 2024 files alike).
+ */
 private fun javaOuterClassName(file: FileDescriptorProto): String {
     if (file.options.hasJavaOuterClassname()) return file.options.javaOuterClassname
     val filename = file.name.substringAfterLast('/')
@@ -935,21 +1062,33 @@ private fun javaOuterClassName(file: FileDescriptorProto): String {
             else -> filename
         }
     var candidate = protocCamelCase(basename)
-    val topLevelNames =
-        buildSet {
-            file.messageTypeList.mapTo(this, DescriptorProto::getName)
-            file.enumTypeList.mapTo(this, EnumDescriptorProto::getName)
-            file.serviceList.mapTo(this, ServiceDescriptorProto::getName)
-        }
-    if (candidate in topLevelNames) candidate += "OuterClass"
-    if (candidate in topLevelNames) {
+    val declaredNames = declaredTypeNames(file)
+    if (isEdition2024(file)) {
+        candidate += "Proto"
+    } else if (candidate in declaredNames) {
+        candidate += "OuterClass"
+    }
+    if (candidate in declaredNames) {
         throw GeneratorException(
             "protobuf file ${file.name.quote()} requires an explicit java_outer_classname because protoc-derived " +
-                "outer class ${candidate.quote()} conflicts with a top-level declaration",
+                "outer class ${candidate.quote()} conflicts with a type or service declared in the file",
         )
     }
     return candidate
 }
+
+/** The names of the messages and enums of [file] at every depth, and of its services: those protoc's Java generator checks the outer class's name against. */
+private fun declaredTypeNames(file: FileDescriptorProto): Set<String> =
+    buildSet {
+        fun addMessage(message: DescriptorProto) {
+            add(message.name)
+            message.enumTypeList.mapTo(this, EnumDescriptorProto::getName)
+            message.nestedTypeList.forEach(::addMessage)
+        }
+        file.messageTypeList.forEach(::addMessage)
+        file.enumTypeList.mapTo(this, EnumDescriptorProto::getName)
+        file.serviceList.mapTo(this, ServiceDescriptorProto::getName)
+    }
 
 private fun protocCamelCase(input: String): String {
     val output = StringBuilder(input.length)

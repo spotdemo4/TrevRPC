@@ -1,16 +1,35 @@
 edition = "2023";
 
-// Editions files are left to protobuf-es too; the preamble shows the features the file sets.
+// Editions files get codecs like proto3 ones; the preamble shows the features the file sets.
 package legacy.v2023;
 
 option features.enum_type = CLOSED;
 option features.field_presence = IMPLICIT;
 option features.utf8_validation = NONE;
 
+// Closed, as the file says: a number it doesn't have stays an unknown field.
+enum Level {
+  LEVEL_UNSPECIFIED = 0;
+  LEVEL_HIGH = 1;
+}
+
 message Envelope {
   Payload payload = 1 [features.message_encoding = DELIMITED];
   string note = 2 [features.field_presence = EXPLICIT];
   repeated int32 values = 3 [features.repeated_field_encoding = EXPANDED];
+  Level level = 4 [features.field_presence = EXPLICIT];
+  repeated Payload payloads = 5 [features.message_encoding = DELIMITED];
+  string id = 6 [features.field_presence = LEGACY_REQUIRED];
+  int32 retries = 7 [
+    default = 3,
+    features.field_presence = EXPLICIT
+  ];
+  oneof body {
+    Payload inline = 8 [features.message_encoding = DELIMITED];
+    string text = 9;
+    Level kind = 10;
+  }
+  string checked = 11 [features.utf8_validation = VERIFY];
 }
 
 message Payload {

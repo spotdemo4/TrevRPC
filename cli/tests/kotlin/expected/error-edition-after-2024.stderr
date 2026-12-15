@@ -1,0 +1,2 @@
+trevrpc: trevrpc-kotlin: protobuf file "service.proto" uses edition 2026, which trevrpc-kotlin does not support; it supports PROTO2 to 2024
+nothing was written

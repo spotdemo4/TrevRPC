@@ -1,3 +1,5 @@
+import { isFieldSet } from "@bufbuild/protobuf";
+
 import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.js";
 // The interop scenarios of interop/README.md, run against a WebTransport Echo server. This module
 // only needs the web platform, so it runs unchanged in a browser bundle and under Node tests.
@@ -6,6 +8,13 @@ import {
   CompressedEchoCodecs,
   RefusingEchoCodecs,
 } from "../build/interop/gen/compressed_trevrpc.js";
+import {
+  ClosedLevel,
+  EditionsEcho,
+  EditionsResponseSchema,
+  OpenLevel,
+} from "../build/interop/gen/editions_pb.js";
+import { EditionsEchoCodecs } from "../build/interop/gen/editions_trevrpc.js";
 import { Echo } from "../build/interop/gen/interop_pb.js";
 import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
 import { DroppableEcho, UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
@@ -72,7 +81,7 @@ function incompressible(n) {
 
 /**
  * Scenarios take the Echo client and a context: `unreliable` is the UnreliableEcho client,
- * `droppable` the DroppableEcho client, `compressed` the CompressedEcho client, `validated` the ValidatedEcho client, `transport` the transport ("webtransport" or
+ * `droppable` the DroppableEcho client, `compressed` the CompressedEcho client, `validated` the ValidatedEcho client, `editions` the EditionsEcho client, `transport` the transport ("webtransport" or
  * "websocket") the channel connected over, and `open(options)` connects another channel to the
  * same server, which the scenario closes.
  */
@@ -571,7 +580,77 @@ const Scenarios = {
     );
     expect((await call.status).code === Code.Ok, "bidi: did not end with OK");
   },
+
+  // The wire format of an edition 2024 file: a string with explicit presence, present and empty in
+  // the first request and absent in the second, delimited messages, packed and expanded lists, and
+  // an open and a closed enum.
+  async editions(_echo, { editions }) {
+    const first = await editions.unary({
+      text: "",
+      count: 41,
+      point: { x: -1, y: 2 },
+      packed: [1, 2, 300],
+      expanded: [4, 5, 70000],
+      openLevel: OpenLevel.HIGH,
+      closedLevel: ClosedLevel.HIGH,
+      points: [
+        { x: 1, y: 2 },
+        { x: 3, y: 4 },
+      ],
+    });
+    expectEditions(first, "first response", {
+      textPresent: true,
+      text: "",
+      count: 42,
+      point: [2, -1],
+      packed: [4, 5, 70000],
+      expanded: [1, 2, 300],
+      openLevel: OpenLevel.HIGH,
+      closedLevel: ClosedLevel.HIGH,
+      points: [
+        [3, 4],
+        [1, 2],
+      ],
+    });
+    // Nothing is set, so the server sets only what it computes.
+    const second = await editions.unary({});
+    expectEditions(second, "second response", {
+      textPresent: false,
+      text: null,
+      count: 1,
+      point: null,
+      packed: [],
+      expanded: [],
+      openLevel: null,
+      closedLevel: null,
+      points: [],
+    });
+  },
 };
+
+/**
+ * Checks every field of an EditionsEcho response, and whether the ones with explicit presence are
+ * set: `want` holds `null` for a field that must be absent.
+ */
+function expectEditions(response, what, want) {
+  const field = EditionsResponseSchema.field;
+  const set = (name) => isFieldSet(response, field[name]);
+  const got = {
+    textPresent: response.textPresent,
+    text: set("text") ? response.text : null,
+    count: response.count,
+    point: set("point") ? [response.point.x, response.point.y] : null,
+    packed: [...response.packed],
+    expanded: [...response.expanded],
+    openLevel: set("openLevel") ? response.openLevel : null,
+    closedLevel: set("closedLevel") ? response.closedLevel : null,
+    points: response.points.map((point) => [point.x, point.y]),
+  };
+  expect(
+    JSON.stringify(got) === JSON.stringify(want),
+    `${what}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`,
+  );
+}
 
 /**
  * Runs an operation that must fail with InvalidArgument and a buf.validate.Violations detail
@@ -742,6 +821,7 @@ export async function runScenarios({
       compressed: client(CompressedEcho, CompressedEchoCodecs),
       refusing: client(RefusingEcho, RefusingEchoCodecs),
       validated: client(ValidatedEcho, ValidatedEchoCodecs),
+      editions: client(EditionsEcho, EditionsEchoCodecs),
       open,
       get transport() {
         return channel.transport;

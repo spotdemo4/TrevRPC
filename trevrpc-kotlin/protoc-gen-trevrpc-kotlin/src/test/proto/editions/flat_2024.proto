@@ -1,0 +1,29 @@
+// Edition 2024 with the defaults: the types are classes of the package, and the outer class is
+// named after the file with Proto after it.
+edition = "2024";
+
+package generator.editions.flat2024;
+
+option java_package = "generator.editions.flat2024";
+
+enum Color {
+  COLOR_UNSPECIFIED = 0;
+}
+
+message Point {
+  int32 x = 1;
+}
+
+message Line {
+  message Meta {
+    string name = 1;
+  }
+
+  Point start = 1 [features.message_encoding = DELIMITED];
+  Meta meta = 2;
+}
+
+service Flat2024 {
+  rpc Get(Line) returns (Point);
+  rpc Meta(Line.Meta) returns (Line);
+}

@@ -39,6 +39,9 @@ jobs:
       # Each run's scratch directory holds an AVD of a few GiB, so it is removed once the run ends.
       # The runs share the job's timeout, so each has its own, and a hung run costs only itself: a
       # run takes a few minutes. SIGINT lets the runner stop its server and emulator on the way out.
+      # --server-runtime names the server's runtime, which interop/harness.py exempts from scenarios
+      # it cannot run yet: Erlang's server leaves editions out of its scenarios, and the test skips
+      # it. Every other skip fails the run, as no --may-skip is given.
       - name: Run Android interop
         env:
           OUTPUT: ${{ runner.temp }}/${{ env.CELL }}
@@ -51,6 +54,7 @@ jobs:
               timeout --signal=INT --kill-after=2m 20m \
                 trevrpc-interop-android \
                 --server-command "trevrpc-interop-$server" \
+                --server-runtime "$server" \
                 --transport "$transport" \
                 --output "$OUTPUT/$server/$transport" \
                 --work-dir "$WORK_DIR" || {

@@ -1,0 +1,25 @@
+edition = "2024";
+
+package editions.lib.v1;
+
+// Exported, so that other files may use it.
+export message Shared {
+  string name = 1;
+}
+
+// Local to this file, and held by an exported message.
+local message Hidden {
+  int32 value = 1;
+}
+
+enum Level {
+  option features.enum_type = CLOSED;
+
+  LEVEL_LOW = 1;
+  LEVEL_HIGH = 2;
+}
+
+export message Holder {
+  Hidden hidden = 1;
+  Level level = 2;
+}

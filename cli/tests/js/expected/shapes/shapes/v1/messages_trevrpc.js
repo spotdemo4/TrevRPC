@@ -17,7 +17,7 @@ function $Tree() {
 }
 $Tree.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readTree(r, end, depth, into) {
+function $readTree(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("shapes.v1.Tree");
   const m = into ?? new $Tree();
   while (r.pos < end) {
@@ -42,10 +42,11 @@ function $readTree(r, end, depth, into) {
       }
       case 34: m.leaves.push($readTree_Node_Leaf(r, r.lenEnd(), depth + 1, undefined)); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -75,7 +76,7 @@ function $Tree_Node() {
 }
 $Tree_Node.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readTree_Node(r, end, depth, into) {
+function $readTree_Node(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("shapes.v1.Tree.Node");
   const m = into ?? new $Tree_Node();
   while (r.pos < end) {
@@ -85,10 +86,11 @@ function $readTree_Node(r, end, depth, into) {
       case 18: m.leaf = $readTree_Node_Leaf(r, r.lenEnd(), depth + 1, m.leaf); break;
       case 26: m.tree = $readTree(r, r.lenEnd(), depth + 1, m.tree); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -111,7 +113,7 @@ function $Tree_Node_Leaf() {
 }
 $Tree_Node_Leaf.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readTree_Node_Leaf(r, end, depth, into) {
+function $readTree_Node_Leaf(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("shapes.v1.Tree.Node.Leaf");
   const m = into ?? new $Tree_Node_Leaf();
   while (r.pos < end) {
@@ -119,10 +121,11 @@ function $readTree_Node_Leaf(r, end, depth, into) {
     switch (tag) {
       case 10: m.label = r.string(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -146,7 +149,7 @@ function $Imported() {
 }
 $Imported.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readImported(r, end, depth, into) {
+function $readImported(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("shapes.v1.Imported");
   const m = into ?? new $Imported();
   while (r.pos < end) {
@@ -173,10 +176,11 @@ function $readImported(r, end, depth, into) {
       case 42: m.scalars = ScalarsCodec.read(r, r.lenEnd(), depth + 1, m.scalars); break;
       case 50: m.choice = { case: "picked", value: FooCodec.read(r, r.lenEnd(), depth + 1, m.choice.case === "picked" ? m.choice.value : undefined) }; break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -212,7 +216,7 @@ function $WellKnown() {
 }
 $WellKnown.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readWellKnown(r, end, depth, into) {
+function $readWellKnown(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("shapes.v1.WellKnown");
   const m = into ?? new $WellKnown();
   while (r.pos < end) {
@@ -255,10 +259,11 @@ function $readWellKnown(r, end, depth, into) {
         break;
       }
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -292,8 +297,8 @@ function $writeWellKnown(w, m) {
  */
 export const WellKnownCodec = /* @__PURE__ */ defineCodec(WellKnownSchema, $readWellKnown, $writeWellKnown);
 
-function $readWrapped(r, end, depth, into) {
-  return readMessage(WrappedSchema, r, end, depth, into);
+function $readWrapped(r, end, depth, into, group) {
+  return readMessage(WrappedSchema, r, end, depth, into, group);
 }
 
 function $writeWrapped(w, m) {
@@ -305,8 +310,8 @@ function $writeWrapped(w, m) {
  */
 export const WrappedCodec = /* @__PURE__ */ defineCodec(WrappedSchema, $readWrapped, $writeWrapped);
 
-function $readStructured(r, end, depth, into) {
-  return readMessage(StructuredSchema, r, end, depth, into);
+function $readStructured(r, end, depth, into, group) {
+  return readMessage(StructuredSchema, r, end, depth, into, group);
 }
 
 function $writeStructured(w, m) {
@@ -318,8 +323,8 @@ function $writeStructured(w, m) {
  */
 export const StructuredCodec = /* @__PURE__ */ defineCodec(StructuredSchema, $readStructured, $writeStructured);
 
-function $readStructList(r, end, depth, into) {
-  return readMessage(StructListSchema, r, end, depth, into);
+function $readStructList(r, end, depth, into, group) {
+  return readMessage(StructListSchema, r, end, depth, into, group);
 }
 
 function $writeStructList(w, m) {
@@ -331,8 +336,8 @@ function $writeStructList(w, m) {
  */
 export const StructListCodec = /* @__PURE__ */ defineCodec(StructListSchema, $readStructList, $writeStructList);
 
-function $readStructMap(r, end, depth, into) {
-  return readMessage(StructMapSchema, r, end, depth, into);
+function $readStructMap(r, end, depth, into, group) {
+  return readMessage(StructMapSchema, r, end, depth, into, group);
 }
 
 function $writeStructMap(w, m) {
@@ -344,8 +349,8 @@ function $writeStructMap(w, m) {
  */
 export const StructMapCodec = /* @__PURE__ */ defineCodec(StructMapSchema, $readStructMap, $writeStructMap);
 
-function $readStructOneof(r, end, depth, into) {
-  return readMessage(StructOneofSchema, r, end, depth, into);
+function $readStructOneof(r, end, depth, into, group) {
+  return readMessage(StructOneofSchema, r, end, depth, into, group);
 }
 
 function $writeStructOneof(w, m) {
@@ -362,7 +367,7 @@ function $HoldsFallbacks() {
 }
 $HoldsFallbacks.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readHoldsFallbacks(r, end, depth, into) {
+function $readHoldsFallbacks(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("shapes.v1.HoldsFallbacks");
   const m = into ?? new $HoldsFallbacks();
   while (r.pos < end) {
@@ -371,10 +376,11 @@ function $readHoldsFallbacks(r, end, depth, into) {
       case 10: m.wrapped = $readWrapped(r, r.lenEnd(), depth + 1, m.wrapped); break;
       case 18: m.structured = $readStructured(r, r.lenEnd(), depth + 1, m.structured); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

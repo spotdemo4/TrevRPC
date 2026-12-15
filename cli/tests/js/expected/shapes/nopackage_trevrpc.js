@@ -16,7 +16,7 @@ function $Bare() {
 }
 $Bare.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readBare(r, end, depth, into) {
+function $readBare(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("Bare");
   const m = into ?? new $Bare();
   while (r.pos < end) {
@@ -39,10 +39,11 @@ function $readBare(r, end, depth, into) {
         break;
       }
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 
@@ -70,7 +71,7 @@ function $Bare_Nested() {
 }
 $Bare_Nested.prototype = Object.prototype; // plain objects, as create() makes
 
-function $readBare_Nested(r, end, depth, into) {
+function $readBare_Nested(r, end, depth, into, group) {
   if (depth >= RecursionLimit) depthError("Bare.Nested");
   const m = into ?? new $Bare_Nested();
   while (r.pos < end) {
@@ -78,10 +79,11 @@ function $readBare_Nested(r, end, depth, into) {
     switch (tag) {
       case 8: m.x = r.int32(); break;
       default:
+        if (tag === group) return m;
         r.unknown(m, tag, depth);
     }
   }
-  r.checkEnd(end);
+  r.checkEnd(end, group);
   return m;
 }
 

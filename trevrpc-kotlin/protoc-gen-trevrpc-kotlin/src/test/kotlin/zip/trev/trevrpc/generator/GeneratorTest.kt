@@ -1276,56 +1276,61 @@ class GeneratedCodeCompilationTest {
 
     /**
      * The tags a generated codec accepts are those protobuf-java's descriptors give for each field:
-     * the wire type of its type, and also the length-delimited one when it is packable.
+     * the wire type of its type, and also the length-delimited one when it is packable. protobuf-java
+     * resolves the features of editions files, so a message field with the delimited encoding is a
+     * group to it, and a map field is never one.
      */
     @Test
     fun `generated wire types match protobuf-java descriptors`(
         @TempDir temp: Path,
     ) {
         val testProtos = testProtoRoot()
-        val descriptorSet = temp.resolve("wire_types.binpb")
-        runCommand(
-            listOf("protoc", "--proto_path=$testProtos", "--descriptor_set_out=$descriptorSet", "wiretypes/wire_types.proto"),
-            testProtos,
-            "schema wiretypes",
-        )
-        val file =
-            DescriptorProtos.FileDescriptorSet
-                .parseFrom(Files.readAllBytes(descriptorSet))
-                .fileList
-                .single()
-        val message = Descriptors.FileDescriptor.buildFrom(file, emptyArray()).findMessageTypeByName("Everything")
-        val expected =
-            message.fields
-                .flatMap { field ->
-                    listOfNotNull(
-                        protobufTag(field.number, field.liteType.wireType),
-                        protobufTag(field.number, WireFormat.WIRETYPE_LENGTH_DELIMITED)
-                            .takeIf { field.isRepeated && field.isPackable },
-                    )
-                }.sorted()
-        check(expected.any { it < 0 } && message.fields.any { it.isPackable }) { "fixture lost its edge cases" }
-
-        val response =
-            generate(
-                CodeGeneratorRequest
-                    .newBuilder()
-                    .addFileToGenerate(file.name)
-                    .addProtoFile(file)
-                    .build(),
+        for (protoFile in listOf("wiretypes/wire_types.proto", "wiretypes/editions_2023.proto", "wiretypes/editions_2024.proto")) {
+            val descriptorSet = temp.resolve("${protoFile.substringAfterLast('/')}.binpb")
+            runCommand(
+                listOf("protoc", "--proto_path=$testProtos", "--descriptor_set_out=$descriptorSet", protoFile),
+                testProtos,
+                "schema $protoFile",
             )
-        assertEquals("", response.error)
-        val tags =
-            response.fileList
-                .single()
-                .content
-                .lines()
-                .single { "wireTypes = " in it }
-                .substringAfter("ProtobufWireTypes(")
-                .substringBefore(")")
-                .split(", ")
-                .map(String::toInt)
-        assertEquals(expected, tags)
+            val file =
+                DescriptorProtos.FileDescriptorSet
+                    .parseFrom(Files.readAllBytes(descriptorSet))
+                    .fileList
+                    .single()
+            val message = Descriptors.FileDescriptor.buildFrom(file, emptyArray()).findMessageTypeByName("Everything")
+            val expected =
+                message.fields
+                    .flatMap { field ->
+                        listOfNotNull(
+                            protobufTag(field.number, field.liteType.wireType),
+                            protobufTag(field.number, WireFormat.WIRETYPE_LENGTH_DELIMITED)
+                                .takeIf { field.isRepeated && field.isPackable },
+                        )
+                    }.sorted()
+            check(expected.any { it < 0 } && message.fields.any { it.isPackable }) { "$protoFile lost its edge cases" }
+            check(message.fields.any { it.liteType == WireFormat.FieldType.GROUP }) { "$protoFile has no group" }
+
+            val response =
+                generate(
+                    CodeGeneratorRequest
+                        .newBuilder()
+                        .addFileToGenerate(file.name)
+                        .addProtoFile(file)
+                        .build(),
+                )
+            assertEquals("", response.error, protoFile)
+            val tags =
+                response.fileList
+                    .single()
+                    .content
+                    .lines()
+                    .single { "wireTypes = " in it }
+                    .substringAfter("ProtobufWireTypes(")
+                    .substringBefore(")")
+                    .split(", ")
+                    .map(String::toInt)
+            assertEquals(expected, tags, protoFile)
+        }
     }
 
     private fun schemas(): List<Schema> {
@@ -1373,7 +1378,27 @@ class GeneratedCodeCompilationTest {
                 extraProtoRoots = listOf(optionsProtoRoot()),
             ),
             // Every kind of field, for the codecs' wire types.
-            Schema("wiretypes", testProtos, listOf("wiretypes/wire_types.proto"), emptyMap()),
+            Schema(
+                "wiretypes",
+                testProtos,
+                listOf("wiretypes/wire_types.proto", "wiretypes/editions_2023.proto", "wiretypes/editions_2024.proto"),
+                emptyMap(),
+            ),
+            // Editions 2023 and 2024, whose Java classes protoc names and nests by other rules than
+            // proto2's and proto3's.
+            Schema(
+                "editions",
+                testProtos,
+                listOf(
+                    "editions/nested_2023.proto",
+                    "editions/multiple_2023.proto",
+                    "editions/flat_2024.proto",
+                    "editions/mixed_2024.proto",
+                    "editions/named_proto.proto",
+                    "editions/outer_2024.proto",
+                ),
+                mapOf("EditionsFixture.kt" to EDITIONS_FIXTURE),
+            ),
         )
     }
 
@@ -1579,6 +1604,66 @@ class GeneratedCodeCompilationTest {
                 val clientCollected: Reply = client.clientStream(requests)
                 val bidi: Flow<Reply> = client.bidi(requests) { copy(onResponseHeaders = {}) }
             }
+            """.trimIndent()
+
+        // One file per package, as the generated clients are: the Java types differ in where protoc
+        // puts them, which is what each fixture names.
+        val EDITIONS_FIXTURE =
+            """
+            @file:Suppress("unused")
+
+            package generator.editions
+
+            import generator.editions.flat2024.Flat2024Client
+            import generator.editions.flat2024.Flat2024Proto
+            import generator.editions.flat2024.Line
+            import generator.editions.flat2024.Point
+            import generator.editions.mixed2024.Loose
+            import generator.editions.mixed2024.Mixed2024Proto
+            import generator.editions.mixed2024.MixedClient
+            import generator.editions.multiple2023.Branch
+            import generator.editions.multiple2023.Leaf
+            import generator.editions.multiple2023.Multiple2023Client
+            import generator.editions.multiple2023.Multiple2023OuterClass
+            import generator.editions.named.NamedClient
+            import generator.editions.named.NamedProtoProto
+            import generator.editions.nested2023.Nested2023ApiClient
+            import generator.editions.nested2023.Nested2023OuterClass
+            import generator.editions.outer.ExplicitOuter
+            import generator.editions.outer.Gamma
+            import generator.editions.outer.OuterClient
+
+            // Edition 2023 without java_multiple_files: nested in the outer class, whose name has
+            // OuterClass after it because a nested type has the file's name.
+            private suspend fun nested2023(client: Nested2023ApiClient, holder: Nested2023OuterClass.Holder): Nested2023OuterClass.Holder.Nested2023 =
+                client.get(holder)
+
+            // Edition 2023 with java_multiple_files: classes of the package, and the outer class has
+            // OuterClass after the name of the service.
+            private suspend fun multiple2023(client: Multiple2023Client, branch: Branch): Leaf {
+                Multiple2023OuterClass.registerAllExtensions(com.google.protobuf.ExtensionRegistryLite.newInstance())
+                return client.get(branch)
+            }
+
+            // Edition 2024: classes of the package, and an outer class named after the file with Proto.
+            private suspend fun flat2024(client: Flat2024Client, line: Line): Point {
+                Flat2024Proto.registerAllExtensions(com.google.protobuf.ExtensionRegistryLite.newInstance())
+                return client.get(line)
+            }
+
+            private suspend fun flat2024Nested(client: Flat2024Client, line: Line): Line = client.meta(line.meta)
+
+            // Edition 2024 with a type that nests in the outer class and one that doesn't.
+            private suspend fun mixed2024(client: MixedClient, nested: Mixed2024Proto.Nested, loose: Loose): Mixed2024Proto.Nested.Inner {
+                client.get(nested)
+                return client.inner(loose)
+            }
+
+            // The outer class of a file whose name ends in _proto has Proto twice.
+            private suspend fun named(client: NamedClient, alpha: NamedProtoProto.Alpha): NamedProtoProto.Alpha = client.get(alpha)
+
+            // java_outer_classname takes the place of the default, and the other types stay classes of the package.
+            private suspend fun outer(client: OuterClient, beta: ExplicitOuter.Beta): Gamma = client.get(beta)
             """.trimIndent()
 
         val NAMING_FIXTURE =

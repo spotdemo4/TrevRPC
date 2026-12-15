@@ -1,0 +1,35 @@
+// The same for edition 2024, whose file sets the message encoding of every message field, and
+// whose fields take it back one by one.
+edition = "2024";
+
+package generator.wiretypes.editions2024;
+
+option features.message_encoding = DELIMITED;
+option java_package = "generator.wiretypes.editions2024";
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+}
+
+message Everything {
+  Everything delimited = 1;
+  Everything length_prefixed = 2 [features.message_encoding = LENGTH_PREFIXED];
+  repeated Everything groups = 3;
+  repeated Everything lengths = 4 [features.message_encoding = LENGTH_PREFIXED];
+  // Entries are length-prefixed whatever the file says.
+  map<string, Everything> by_name = 5;
+  oneof choice {
+    Everything left = 6;
+    int32 number = 7;
+  }
+  repeated int32 packed = 8;
+  repeated int32 expanded = 9 [features.repeated_field_encoding = EXPANDED];
+  repeated Kind kinds = 10;
+  string text = 11;
+  bytes blob = 12;
+  int32 wraps = 268435456;
+}
+
+service WireTypes {
+  rpc Echo(Everything) returns (Everything);
+}

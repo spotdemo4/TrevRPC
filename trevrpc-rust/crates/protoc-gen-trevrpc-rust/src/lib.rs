@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 
 use heck::{ToShoutySnakeCase, ToSnakeCase, ToUpperCamelCase};
 use prost::Message;
-use prost_types::compiler::{CodeGeneratorRequest, CodeGeneratorResponse, code_generator_response};
+use prost_types::compiler::{CodeGeneratorRequest, code_generator_response};
 use prost_types::{
     DescriptorProto, EnumDescriptorProto, FileDescriptorProto, MethodDescriptorProto,
 };
@@ -23,6 +23,23 @@ const METHOD_OPTION_FIELD: u32 = 58247;
 /// `(buf.validate.oneof)` in `google.protobuf.FieldOptions`, `MessageOptions` and `OneofOptions`;
 /// see `buf/validate/validate.proto`.
 const VALIDATE_OPTION_FIELD: u32 = 1159;
+
+/// `CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL`.
+const FEATURE_PROTO3_OPTIONAL: u64 = 1;
+/// `CodeGeneratorResponse.Feature.FEATURE_SUPPORTS_EDITIONS`.
+const FEATURE_SUPPORTS_EDITIONS: u64 = 2;
+
+/// The features every response declares: proto3 optional fields, and editions files from
+/// [`MINIMUM_EDITION`] to [`MAXIMUM_EDITION`]. The declaration does not depend on the options,
+/// which `protoc` does not pass it on: the generator refuses by itself the editions files that
+/// `codec=prost` cannot carry (`check_editions_readable`).
+pub const SUPPORTED_FEATURES: u64 = FEATURE_PROTO3_OPTIONAL | FEATURE_SUPPORTS_EDITIONS;
+/// `google.protobuf.Edition.EDITION_PROTO2`, the least edition the generator declares: with
+/// `codec=buffa` it generates for proto2 and proto3 files and for every edition after.
+pub const MINIMUM_EDITION: i32 = 998;
+/// `google.protobuf.Edition.EDITION_2024`, the greatest edition the generator declares, and the
+/// greatest `buffa` reads.
+pub const MAXIMUM_EDITION: i32 = 1001;
 
 /// `trevrpc.Delivery` values; `DELIVERY_UNSPECIFIED` is 0. A value the generator does not know is
 /// reliable, like any other unknown enum value of the schema.
@@ -111,7 +128,8 @@ struct CompressedDirections {
 /// `nested_type` 3) -> `FieldDescriptorProto` (`type_name` 6, `options` 8), and whether the
 /// `buf.validate` extensions (1159) are set on `FieldOptions`, on `DescriptorProto.options` (7)
 /// and on `OneofDescriptorProto.options` (`DescriptorProto.oneof_decl` 8, `options` 2), and each
-/// file's `dependency` (3).
+/// file's `dependency` (3) and `option_dependency` (15), the files that edition 2024's `import
+/// option` imports for their options only.
 mod mirror {
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct Request {
@@ -131,6 +149,8 @@ mod mirror {
         pub message_type: Vec<MessageType>,
         #[prost(message, repeated, tag = "6")]
         pub service: Vec<Service>,
+        #[prost(string, repeated, tag = "15")]
+        pub option_dependency: Vec<String>,
     }
 
     #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -226,6 +246,37 @@ mod mirror {
         pub file: Vec<Vec<u8>>,
     }
 
+    /// A `CodeGeneratorResponse` with the editions it supports, which `prost_types` lacks.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Response {
+        #[prost(string, optional, tag = "1")]
+        pub error: Option<String>,
+        #[prost(uint64, optional, tag = "2")]
+        pub supported_features: Option<u64>,
+        #[prost(int32, optional, tag = "3")]
+        pub minimum_edition: Option<i32>,
+        #[prost(int32, optional, tag = "4")]
+        pub maximum_edition: Option<i32>,
+        #[prost(message, repeated, tag = "15")]
+        pub file: Vec<super::code_generator_response::File>,
+    }
+
+    impl Response {
+        /// A response that declares what the generator supports, with `error` or the `file`s.
+        pub const fn declaring(
+            error: Option<String>,
+            file: Vec<super::code_generator_response::File>,
+        ) -> Self {
+            Self {
+                error,
+                supported_features: Some(super::SUPPORTED_FEATURES),
+                minimum_edition: Some(super::MINIMUM_EDITION),
+                maximum_edition: Some(super::MAXIMUM_EDITION),
+                file,
+            }
+        }
+    }
+
     /// A `CodeGeneratorRequest` assembled from encoded files.
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct EncodedRequest {
@@ -261,6 +312,7 @@ struct MethodOptionIndex {
 /// One file of a request, encoded as it arrived, so its extension options survive.
 #[derive(Debug, Default)]
 struct EncodedFile {
+    /// The files it imports, those for its options only included.
     dependency: Vec<String>,
     encoded: Vec<u8>,
 }
@@ -290,7 +342,12 @@ impl MethodOptionIndex {
             files.insert(
                 file_name,
                 EncodedFile {
-                    dependency: file.dependency.clone(),
+                    dependency: file
+                        .dependency
+                        .iter()
+                        .chain(&file.option_dependency)
+                        .cloned()
+                        .collect(),
                     encoded,
                 },
             );
@@ -544,10 +601,11 @@ struct PluginOptions {
 /// The protobuf library that generates the messages the services carry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Codec {
-    /// `prost`, through `trevrpc::codec::Prost`.
+    /// `prost`, through `trevrpc::codec::Prost`. It reads proto2 and proto3 files, not editions.
     #[default]
     Prost,
-    /// `buffa`, through `trevrpc::codec::Buffa`, which needs the runtime's `buffa` feature.
+    /// `buffa`, through `trevrpc::codec::Buffa`, which needs the runtime's `buffa` feature. It
+    /// reads editions files up to edition 2024.
     Buffa,
 }
 
@@ -659,7 +717,7 @@ where
 
 #[must_use]
 #[cfg(test)]
-fn generate_plugin_response(request: &CodeGeneratorRequest) -> CodeGeneratorResponse {
+fn generate_plugin_response(request: &CodeGeneratorRequest) -> mirror::Response {
     generate_plugin_response_with(request, &MethodOptionIndex::default())
 }
 
@@ -667,17 +725,14 @@ fn generate_plugin_response(request: &CodeGeneratorRequest) -> CodeGeneratorResp
 fn generate_plugin_response_with(
     request: &CodeGeneratorRequest,
     method_options: &MethodOptionIndex,
-) -> CodeGeneratorResponse {
+) -> mirror::Response {
     let options = match parse_plugin_options(request.parameter.as_deref()) {
         Ok(options) => options,
-        Err(error) => {
-            return CodeGeneratorResponse {
-                error: Some(error),
-                supported_features: Some(proto3_optional_feature()),
-                file: Vec::new(),
-            };
-        }
+        Err(error) => return generator_error(error),
     };
+    if let Err(error) = check_editions_readable(request, options.codec) {
+        return generator_error(error);
+    }
 
     let files_to_generate = request
         .file_to_generate
@@ -711,13 +766,7 @@ fn generate_plugin_response_with(
                 method_options,
             ) {
                 Ok(service) => services.push(service),
-                Err(error) => {
-                    return CodeGeneratorResponse {
-                        error: Some(error),
-                        supported_features: Some(proto3_optional_feature()),
-                        file: Vec::new(),
-                    };
-                }
+                Err(error) => return generator_error(error),
             }
         }
 
@@ -772,23 +821,39 @@ fn generate_plugin_response_with(
         })
         .collect();
 
-    CodeGeneratorResponse {
-        error: None,
-        supported_features: Some(proto3_optional_feature()),
-        file,
-    }
+    mirror::Response::declaring(None, file)
 }
 
-fn proto3_optional_feature() -> u64 {
-    u64::from(i32::from(code_generator_response::Feature::Proto3Optional).unsigned_abs())
+fn generator_error(error: String) -> mirror::Response {
+    mirror::Response::declaring(Some(error), Vec::new())
 }
 
-fn generator_error(error: String) -> CodeGeneratorResponse {
-    CodeGeneratorResponse {
-        error: Some(error),
-        supported_features: Some(proto3_optional_feature()),
-        file: Vec::new(),
+/// Fails when `codec` cannot read a file to generate. The generator reads only names, so it could
+/// generate the services of any file, but the messages they carry come from the codec's library:
+/// `buffa` reads every edition up to [`MAXIMUM_EDITION`], and `prost` (`prost-build`) reads files
+/// only as proto2 or proto3. Failing here names the file and the way out, where the build would
+/// fail later on messages that do not exist.
+fn check_editions_readable(request: &CodeGeneratorRequest, codec: Codec) -> Result<(), String> {
+    if codec != Codec::Prost {
+        return Ok(());
     }
+    let Some(file) = request
+        .proto_file
+        .iter()
+        .filter(|file| {
+            file.name
+                .as_deref()
+                .is_some_and(|name| request.file_to_generate.iter().any(|f| f == name))
+        })
+        .find(|file| file.syntax() == "editions")
+    else {
+        return Ok(());
+    };
+    Err(format!(
+        "{}: is an editions file, which prost can't read, so the services would have no messages \
+         to carry; use codec=buffa, or switch the file back to proto2 or proto3",
+        file.name()
+    ))
 }
 
 fn parse_plugin_options(parameter: Option<&str>) -> Result<PluginOptions, String> {
@@ -2655,6 +2720,97 @@ mod tests {
         assert!(error.contains("input type \".hello.v1.Container.LabelsEntry\""));
         assert!(error.contains("unresolved protobuf message type"));
         assert_eq!(response.file, []);
+    }
+
+    /// `syntax` of an editions file's descriptor, which carries its edition in a field
+    /// `prost_types` lacks.
+    fn editions(mut request: CodeGeneratorRequest) -> CodeGeneratorRequest {
+        for file in &mut request.proto_file {
+            file.syntax = Some("editions".to_owned());
+        }
+        request
+    }
+
+    #[test]
+    fn every_response_declares_proto3_optional_and_the_editions_up_to_2024() {
+        let declared = |response: &super::mirror::Response| {
+            (
+                response.supported_features,
+                response.minimum_edition,
+                response.maximum_edition,
+            )
+        };
+        // EDITION_PROTO2 (998) to EDITION_2024 (1001), with FEATURE_PROTO3_OPTIONAL and
+        // FEATURE_SUPPORTS_EDITIONS.
+        let expected = (Some(3), Some(998), Some(1001));
+
+        assert_eq!(
+            declared(&generate_plugin_response(&hello_request(None))),
+            expected
+        );
+        // Responses that fail declare it too, as the other generators' do.
+        let failed = generate_plugin_response(&hello_request(Some("codec=protobuf".to_owned())));
+        assert!(failed.error.is_some());
+        assert_eq!(declared(&failed), expected);
+        let refused = generate_plugin_response(&editions(hello_request(None)));
+        assert!(refused.error.is_some());
+        assert_eq!(declared(&refused), expected);
+
+        let mut input = Vec::new();
+        hello_request(None)
+            .encode(&mut input)
+            .expect("request should encode");
+        let mut output = Vec::new();
+        super::run_plugin(input.as_slice(), &mut output).expect("plugin should run");
+        let response =
+            super::mirror::Response::decode(output.as_slice()).expect("response should decode");
+        assert_eq!(declared(&response), expected);
+    }
+
+    #[test]
+    fn plugin_generates_buffa_services_for_editions_files() {
+        for parameter in ["codec=buffa", "codec=buffa,views=true"] {
+            let response =
+                generate_plugin_response(&editions(hello_request(Some(parameter.to_owned()))));
+
+            assert_eq!(response.error, None, "{parameter}");
+            assert_eq!(response.file.len(), 1, "{parameter}");
+        }
+    }
+
+    #[test]
+    fn plugin_refuses_editions_files_for_prost() {
+        for parameter in [None, Some("codec=prost".to_owned())] {
+            let response = generate_plugin_response(&editions(hello_request(parameter)));
+
+            assert_eq!(
+                response.error.as_deref(),
+                Some(
+                    "proto/hello.proto: is an editions file, which prost can't read, so the \
+                     services would have no messages to carry; use codec=buffa, or switch the \
+                     file back to proto2 or proto3"
+                )
+            );
+            assert_eq!(response.file, []);
+        }
+    }
+
+    /// Only the files to generate matter: the others are imports, which the messages' generator
+    /// reads, and the services' generator takes names from.
+    #[test]
+    fn plugin_checks_only_the_files_it_generates_for_prost() {
+        let mut request = hello_request(None);
+        request.proto_file.push(FileDescriptorProto {
+            name: Some("proto/shared.proto".to_owned()),
+            package: Some("shared".to_owned()),
+            syntax: Some("editions".to_owned()),
+            ..Default::default()
+        });
+
+        let response = generate_plugin_response(&request);
+
+        assert_eq!(response.error, None);
+        assert_eq!(response.file.len(), 1);
     }
 
     #[test]
