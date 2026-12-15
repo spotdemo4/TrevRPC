@@ -22,6 +22,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
+import trevrpc.interop.v1.ValidationBenchOuterClass.BenchRequest
+import trevrpc.interop.v1.ValidationBenchOuterClass.CelBenchRequest
 import zip.trev.trevrpc.Code
 import zip.trev.trevrpc.Status
 import zip.trev.trevrpc.TrevRpcException
@@ -161,6 +163,18 @@ class BenchConfigTest {
     }
 
     @Test
+    fun parsesTheRulesOfTheValidationScenariosAndWhetherTheClientChecksThem() {
+        val arguments = mapOf("scenario" to "validation-unary", "transport" to "http3", "validation" to "cel", "client-validation" to "on")
+        val config = BenchConfig.parse(arguments::get)
+
+        assertEquals(BenchConfig(scenario = "validation-unary", transport = "http3", validation = "cel", clientValidation = true), config)
+        assertTrue(config.validated)
+        val plain = BenchConfig.parse(mapOf("scenario" to "validation-client-stream", "transport" to "http3")::get)
+        assertEquals("none" to false, plain.validation to plain.clientValidation)
+        assertEquals(false, BenchConfig.parse(arguments.plus("client-validation" to "off")::get).clientValidation)
+    }
+
+    @Test
     fun rejectsInvalidArguments() {
         assertThrows<IllegalArgumentException> { BenchConfig.parse(mapOf("scenario" to "unary")::get) }
         assertThrows<IllegalArgumentException> {
@@ -171,6 +185,17 @@ class BenchConfigTest {
         }
         assertThrows<IllegalArgumentException> {
             BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "http3", "metadata-size" to "8193")::get)
+        }
+        // The rules and the client's check apply to the validation scenarios only.
+        for (extra in listOf("validation" to "cel", "client-validation" to "on")) {
+            assertThrows<IllegalArgumentException>(extra.toString()) {
+                BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "http3", extra)::get)
+            }
+        }
+        for (extra in listOf("validation" to "all", "client-validation" to "yes")) {
+            assertThrows<IllegalArgumentException>(extra.toString()) {
+                BenchConfig.parse(mapOf("scenario" to "validation-unary", "transport" to "http3", extra)::get)
+            }
         }
         for (pause in listOf("-1", "Infinity", "NaN", "soon", "86401", "1e10")) {
             assertThrows<IllegalArgumentException>(pause) {
@@ -316,6 +341,30 @@ class MeasureTest {
         }
 
     @Test
+    fun echoesTheRulesOfAValidationRunAndWhetherTheClientCheckedThem() =
+        runTest {
+            val clock = clock()
+            for ((clientValidation, echoed) in listOf(true to "on", false to "off")) {
+                val config =
+                    BenchConfig(
+                        scenario = "validation-unary",
+                        transport = "http3",
+                        durationSeconds = 0.1,
+                        warmupSeconds = 0.0,
+                        validation = "standard",
+                        clientValidation = clientValidation,
+                    )
+                val measured = measure(config, listOf(OperationLoop(Scripted(listOf(10)), clock)), clock)
+                val json = summarize(config, measured, 0)
+
+                assertTrue(json.endsWith(""","validation":"standard","client_validation":"$echoed"}"""), json)
+            }
+            val unary = BenchConfig(scenario = "unary", transport = "http3", durationSeconds = 0.1, warmupSeconds = 0.0)
+            val json = summarize(unary, measure(unary, listOf(OperationLoop(Scripted(listOf(10)), clock)), clock), 0)
+            assertTrue("validation" !in json, json)
+        }
+
+    @Test
     fun cancelsWorkersAfterTheGracePeriod() =
         runTest {
             val clock = clock()
@@ -359,6 +408,69 @@ class MeasureTest {
 
 class ScenariosTest {
     @Test
+    fun validationScenariosCallTheMethodsOfTheirRuleSetWithItsRequest() =
+        runTest {
+            val clock = clock()
+            val sent = mutableListOf<String>()
+            val request = CelBenchRequest.parseFrom(benchRequest("x".repeat(8)).toByteArray())
+            // Each call takes 1 ms of virtual time, so the window ends.
+            val cel =
+                ValidationCalls(
+                    request,
+                    { it: CelBenchRequest ->
+                        delay(1)
+                        sent += "unary ${it.message.length}"
+                        EchoResponse.newBuilder().setMessage(it.message).build()
+                    },
+                    { requests: Flow<CelBenchRequest> ->
+                        var count = 0
+                        val text = StringBuilder()
+                        requests.collect {
+                            text.append(it.message)
+                            count++
+                        }
+                        delay(1)
+                        sent += "client-stream $count"
+                        EchoResponse
+                            .newBuilder()
+                            .setMessage(text.toString())
+                            .setIndex(count)
+                            .build()
+                    },
+                )
+            val messages = mutableListOf<String>()
+            for (scenario in VALIDATION_SCENARIOS) {
+                val config = BenchConfig(scenario = scenario, transport = "http3", size = 8, messages = 3, validation = "cel")
+                val workload =
+                    workloads(config, FakeEcho(), this, clock) { message ->
+                        messages += message
+                        cel
+                    }.single() as OperationLoop
+                val start = clock.nanoTime()
+                val window = Window(start, start + 5 * MS)
+                val tally = Tally(window)
+                workload.work(tally, window)
+                assertEquals(0, tally.errors, scenario)
+                assertTrue(tally.messages > 0, scenario)
+            }
+
+            assertEquals(listOf("xxxxxxxx", "xxxxxxxx"), messages)
+            assertEquals("unary 8", sent.first())
+            assertTrue("client-stream 3" in sent, sent.toString())
+        }
+
+    @Test
+    fun theValidationRequestKeepsEveryRuleAndEncodesTheSameForEveryRuleSet() {
+        val request = benchRequest("hello")
+
+        assertEquals("0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20", request.requestId)
+        assertEquals(listOf("checkout", "mobile", "beta"), request.tagsList)
+        // Each rule set's type has BenchRequest's fields, so the same request is the same bytes.
+        val celBytes = CelBenchRequest.parseFrom(request.toByteArray()).toByteArray()
+        assertEquals(request, BenchRequest.parseFrom(celBytes))
+    }
+
+    @Test
     fun streamingOperationsCheckTheirResponses() =
         runTest {
             val clock = clock()
@@ -399,7 +511,10 @@ class ScenariosTest {
                             },
                         )
                 }
-            for (operation in listOf(ServerStreamOperation(echo, "x", 3), ClientStreamOperation(echo, "x", 3))) {
+            for (operation in listOf(
+                ServerStreamOperation(echo, "x", 3),
+                ClientStreamOperation(echo::clientStream, echoRequest("x"), "x", 3),
+            )) {
                 val start = clock.nanoTime()
                 val moments = Moments(clock)
                 assertEquals(3, operation.run(moments))

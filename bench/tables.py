@@ -41,6 +41,8 @@ class Cell:
     # The rules of the requests, for the validation scenarios only: none, standard or cel.
     validation: str | None
     netem: str | None
+    # Whether the client checks the requests too, for the validation scenarios only: off or on.
+    client_validation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,13 +59,27 @@ class Table:
 
 # The scenarios the Android client runs (trevrpc-kotlin/interop-android/bench.py): Cronet has no
 # datagrams, so unreliable-paced would be paced again.
-ANDROID_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream")
+ANDROID_SCENARIOS = (
+    "unary",
+    "server-stream",
+    "client-stream",
+    "bidi",
+    "paced",
+    "burst-stream",
+    "validation-unary",
+    "validation-client-stream",
+)
+# The clients that check the validation scenarios' requests themselves with --client-validation on.
+CLIENT_VALIDATION_CLIENTS = ("android",)
 
 
 def refused(cell: Cell) -> bool:
-    """The cells a client refuses, which no table runs: the Android client runs only
+    """The cells a client refuses, which no table runs: only the clients of
+    CLIENT_VALIDATION_CLIENTS check requests themselves, and the Android client runs only
     ANDROID_SCENARIOS, over one connection, with the repeat payload and without compression (see
     README.md)."""
+    if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
+        return True
     if cell.client == "android":
         return (
             cell.scenario not in ANDROID_SCENARIOS
@@ -423,6 +439,7 @@ TABLES: dict[str, Table] = {
             "sizes": [64, 4096],
             "concurrency": [1, 64],
             "validations": ["none", "standard", "cel"],
+            "client_validations": ["off", "on"],
         },
         validation,
     ),

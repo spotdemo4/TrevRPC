@@ -1,7 +1,14 @@
 package zip.trev.trevrpc.interop.bench
 
 /** The scenarios the Android client runs; see bench/README.md. */
-val BENCH_SCENARIOS = listOf("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream")
+val BENCH_SCENARIOS =
+    listOf("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream", "validation-unary", "validation-client-stream")
+
+/** The scenarios that call `ValidationBench`, on the methods of the rule set of `validation`. */
+val VALIDATION_SCENARIOS = listOf("validation-unary", "validation-client-stream")
+
+/** The rule sets of the validation scenarios: no rules, standard rules, and standard and CEL rules. */
+val BENCH_VALIDATIONS = listOf("none", "standard", "cel")
 
 /** The transports, as the result's `transport` names them: Cronet over HTTP/3, or HTTP/2 with QUIC off. */
 val BENCH_TRANSPORTS = listOf("http3", "http2")
@@ -10,7 +17,8 @@ val BENCH_TRANSPORTS = listOf("http3", "http2")
  * One benchmark cell, from the instrumentation arguments the host's `trevrpc-bench-android` passes
  * (`am instrument -e NAME VALUE`), named as the client contract's flags are without their dashes:
  * `scenario`, `transport`, `size`, `concurrency`, `messages`, `rate`, `pause`, `duration`, `warmup`,
- * `metadata-size`, `metadata-scope`, `slow-us` and `timeline-ms`.
+ * `metadata-size`, `metadata-scope`, `slow-us`, `timeline-ms`, `validation` and `client-validation`
+ * (`on` or `off`).
  */
 data class BenchConfig(
     val scenario: String,
@@ -31,6 +39,10 @@ data class BenchConfig(
     val slowMicros: Long = 0,
     /** With a positive value, the result has a timeline of intervals this long. */
     val timelineMillis: Int = 0,
+    /** The rule set of the validation scenarios' requests: `none`, `standard` or `cel`. */
+    val validation: String = "none",
+    /** Whether the validation scenarios check each request against its rules before sending it. */
+    val clientValidation: Boolean = false,
 ) {
     init {
         require(scenario in BENCH_SCENARIOS) { "scenario must be one of ${BENCH_SCENARIOS.joinToString()}, not $scenario" }
@@ -46,6 +58,9 @@ data class BenchConfig(
         require(metadataScope in listOf("call", "connection")) { "metadata-scope must be call or connection" }
         require(slowMicros >= 0) { "slow-us must not be negative" }
         require(timelineMillis >= 0) { "timeline-ms must not be negative" }
+        require(validation in BENCH_VALIDATIONS) { "validation must be one of ${BENCH_VALIDATIONS.joinToString()}, not $validation" }
+        require(validated || validation == "none") { "validation applies to the validation scenarios only" }
+        require(validated || !clientValidation) { "client-validation applies to the validation scenarios only" }
     }
 
     val paced: Boolean
@@ -54,7 +69,19 @@ data class BenchConfig(
     val burst: Boolean
         get() = scenario == "burst-stream"
 
+    /** Whether the scenario calls `ValidationBench`. */
+    val validated: Boolean
+        get() = scenario in VALIDATION_SCENARIOS
+
     companion object {
+        /** `on` or `off` as a Boolean, or null for anything else. */
+        private fun onOff(text: String): Boolean? =
+            when (text) {
+                "on" -> true
+                "off" -> false
+                else -> null
+            }
+
         /** The largest metadata value TrevRPC allows, the most `metadata-size` may be. */
         const val MAX_METADATA_SIZE = 8 * 1024
 
@@ -82,6 +109,8 @@ data class BenchConfig(
                 metadataScope = argument("metadata-scope") ?: defaults.metadataScope,
                 slowMicros = value("slow-us", String::toLongOrNull) ?: defaults.slowMicros,
                 timelineMillis = value("timeline-ms", String::toIntOrNull) ?: defaults.timelineMillis,
+                validation = argument("validation") ?: defaults.validation,
+                clientValidation = value("client-validation", ::onOff) ?: defaults.clientValidation,
             )
         }
     }

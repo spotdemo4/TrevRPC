@@ -8,6 +8,7 @@
                                 [--size BYTES] [--concurrency N] [--duration SECONDS]
                                 [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS]
                                 [--metadata-size BYTES] [--metadata-scope call|connection]
+                                [--validation none|standard|cel] [--client-validation off|on]
                                 [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 
 It follows the client contract of bench/README.md, so `bench/run.py --client android=...` runs it:
@@ -21,11 +22,13 @@ result names them `http3` and `http2`.
 Cronet trusts what the device trusts, which is why `--ca` is accepted but not used: the server
 needs a certificate the device trusts without root, such as one from ACME on a public host, and the
 client connects to `https://<server-name>:<port>`, so `--addr` must name the same host. The client
-runs the scenarios unary, server-stream, client-stream, bidi, paced and burst-stream
-(unreliable-paced would be paced again: Cronet has no datagrams; live and live-droppable measure
-message streams, which it has none of), one connection, the repeat payload and no compression, and
-refuses other cells with exit status 2. It reports no `wire_bytes_per_msg`: Cronet exposes no
-connection byte counts.
+runs the scenarios unary, server-stream, client-stream, bidi, paced, burst-stream,
+validation-unary and validation-client-stream (unreliable-paced would be paced again: Cronet has no
+datagrams; live and live-droppable measure message streams, which it has none of), one connection,
+the repeat payload and no compression, and refuses other cells with exit status 2. It reports no
+`wire_bytes_per_msg`: Cronet exposes no connection byte counts. With `--client-validation on`, the
+validation scenarios check each request against its rules with protovalidate-javalite before
+sending it, as an app with client-side validation does.
 
 `emulator` boots an emulator for bench/run.py --android-emulator, inside the runner's network
 namespace, so that the client runs over the emulated link: it trusts `--ca` (which takes root and
@@ -96,7 +99,20 @@ CONTRACT_SCENARIOS = (
     "live",
     "live-droppable",
 )
-SCENARIOS = ("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream")
+SCENARIOS = (
+    "unary",
+    "server-stream",
+    "client-stream",
+    "bidi",
+    "paced",
+    "burst-stream",
+    "validation-unary",
+    "validation-client-stream",
+)
+# The scenarios that call ValidationBench, with the rule set of --validation.
+VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
+VALIDATIONS = ("none", "standard", "cel")
+CLIENT_VALIDATIONS = ("off", "on")
 # The longest --pause, as the client takes it: a day, far longer than any window.
 MAX_PAUSE = 86400.0
 # Cronet's protocol for each of the contract's transports.
@@ -142,6 +158,8 @@ class Cell:
     metadata_scope: str
     slow_us: int
     timeline_ms: int
+    validation: str = "none"
+    client_validation: str = "off"
 
     def arguments(self) -> list[str]:
         """The `am instrument -e` arguments of BenchTest."""
@@ -162,6 +180,8 @@ class Cell:
             "metadata-scope": self.metadata_scope,
             "slow-us": str(self.slow_us),
             "timeline-ms": str(self.timeline_ms),
+            "validation": self.validation,
+            "client-validation": self.client_validation,
         }
         return [argument for name, value in values.items() for argument in ("-e", name, value)]
 
@@ -186,7 +206,6 @@ def cell(args: argparse.Namespace) -> Cell:
         ("--connections", args.connections, 1),
         ("--payload", args.payload, "repeat"),
         ("--compression", args.compression, "none"),
-        ("--validation", args.validation, "none"),
     ):
         if value != supported:
             raise Refused(f"the Android client runs {flag} {supported} only")
@@ -214,6 +233,10 @@ def cell(args: argparse.Namespace) -> Cell:
         (args.warmup >= 0 and math.isfinite(args.warmup), "--warmup must not be negative"),
         (args.slow_us >= 0, "--slow-us must not be negative"),
         (args.timeline_ms >= 0, "--timeline-ms must not be negative"),
+        (args.scenario in VALIDATION_SCENARIOS or args.validation == "none",
+         "--validation applies to the validation scenarios only"),
+        (args.scenario in VALIDATION_SCENARIOS or args.client_validation == "off",
+         "--client-validation applies to the validation scenarios only"),
     )  # fmt: skip
     for holds, problem in checks:
         if not holds:
@@ -234,6 +257,8 @@ def cell(args: argparse.Namespace) -> Cell:
         metadata_scope=args.metadata_scope,
         slow_us=args.slow_us,
         timeline_ms=args.timeline_ms,
+        validation=args.validation,
+        client_validation=args.client_validation,
     )
 
 
@@ -359,7 +384,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     _ = bench.add_argument("--payload", choices=("repeat", "records"), default="repeat")
     _ = bench.add_argument("--compression", default="none")
     _ = bench.add_argument("--dictionary")
-    _ = bench.add_argument("--validation", default="none")
+    _ = bench.add_argument("--validation", choices=VALIDATIONS, default="none")
+    _ = bench.add_argument("--client-validation", choices=CLIENT_VALIDATIONS, default="off")
     _ = bench.add_argument("--slow-us", type=int, default=0)
     _ = bench.add_argument("--timeline-ms", type=int, default=0)
     return parser.parse_args(argv)

@@ -344,6 +344,7 @@ fun summarize(
         .put("compression", "none")
     if (config.paced) json.put("rate", config.rate)
     if (config.burst) json.put("pause_s", config.pauseSeconds).put("busy_s", busySeconds)
+    if (config.validated) json.put("validation", config.validation).put("client_validation", if (config.clientValidation) "on" else "off")
     if (config.slowMicros > 0) {
         val threshold = config.slowMicros * 1000
         json.put("slow", latencies.size - latencies.upperBound(threshold))

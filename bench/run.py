@@ -8,7 +8,8 @@ grpc-go and connect-go baselines and the browsers' lanes; see README.md.
            [--concurrency LIST] [--connections LIST]
            [--payload repeat|records] [--compressions LIST]
            [--duration SECONDS] [--warmup SECONDS] [--messages N] [--rates LIST]
-           [--pause SECONDS] [--validations LIST] [--repeat N] [--tolerance PERCENT]
+           [--pause SECONDS] [--validations LIST] [--client-validations LIST]
+           [--repeat N] [--tolerance PERCENT]
            [--netem PROFILE...] [--out DIR]
     run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
            --client NAME=CMD... [--table NAME] [the matrix options above, but --netem]
@@ -100,6 +101,10 @@ BULK_WORKERS = 63
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
 # The rules of the validation scenarios' request types: none, standard rules, standard and CEL.
 VALIDATIONS = ("none", "standard", "cel")
+# Whether the client checks the validation scenarios' requests against their rules before sending
+# them, as an application with client-side validation does, on top of the server's check. Only the
+# Android client checks them.
+CLIENT_VALIDATIONS = ("off", "on")
 # The baseline's transports, each served on the port of the same name. They have no datagram
 # messages, so they skip the unreliable-* scenarios, and no paced, burst or live client.
 BASELINE_TRANSPORTS = ("grpc", "connect")
@@ -205,6 +210,8 @@ class Matrix:
     pause: float = 1.0
     # The rules of the validation scenarios' requests, one cell per rule set.
     validations: tuple[str, ...] = ("none",)
+    # Whether the client checks them too, one cell per value of CLIENT_VALIDATIONS.
+    client_validations: tuple[str, ...] = ("off",)
     # Where the metadata goes, one cell per scope: "call" or "connection".
     metadata_scopes: tuple[str, ...] = ("call",)
     # How many channels the workers spread over, one cell per count.
@@ -246,6 +253,9 @@ class Matrix:
             if conns == 1 or (transport in NATIVE_TRANSPORTS and conns <= workers)
             for rate in (self.rates if scenario in RATED_SCENARIOS else (None,))
             for validation in (self.validations if scenario in VALIDATION_SCENARIOS else (None,))
+            for client_validation in (
+                self.client_validations if scenario in VALIDATION_SCENARIOS else (None,)
+            )
             if self.keep(
                 cell := tables.Cell(
                     client=client,
@@ -262,6 +272,7 @@ class Matrix:
                     rate=rate,
                     validation=validation,
                     netem=netem,
+                    client_validation=client_validation,
                 )
             )
         ]
@@ -305,6 +316,8 @@ class Result:
     slow: float | None = None
     # The median time the run took to recover after the link's outages, in milliseconds.
     recovery_ms: float | None = None
+    # Whether the client checked the requests too, for the validation scenarios.
+    client_validation: str | None = None
 
     @property
     def late_percent(self) -> float | None:
@@ -333,7 +346,7 @@ class Result:
             str(self.concurrency),
             str(self.connections),
             "-" if self.rate is None else plain(self.rate),
-            self.validation or "-",
+            rules_column(self.validation, self.client_validation),
             self.transport,
             self.compression,
             self.client,
@@ -350,7 +363,9 @@ class Result:
             "-" if spread is None else hundredths(spread),
         ]
 
-    def sort_key(self) -> tuple[str, int, int, str, int, int, float, int, str, str, str, str]:
+    def sort_key(
+        self,
+    ) -> tuple[str, int, int, str, int, int, float, int, int, str, str, str, str]:
         return (
             self.scenario,
             self.size,
@@ -360,11 +375,22 @@ class Result:
             self.connections,
             0 if self.rate is None else self.rate,
             -1 if self.validation is None else VALIDATIONS.index(self.validation),
+            -1
+            if self.client_validation is None
+            else CLIENT_VALIDATIONS.index(self.client_validation),
             self.transport,
             self.compression,
             self.client,
             self.server,
         )
+
+
+def rules_column(validation: str | None, client_validation: str | None) -> str:
+    """The rule set of a validation run, marked `+client` when the client checked the requests
+    too."""
+    if validation is None:
+        return "-"
+    return f"{validation}+client" if client_validation == "on" else validation
 
 
 def metadata_column(size: int, scope: str) -> str:
@@ -445,6 +471,9 @@ def parse_result(
         connections=int_field(record, "connections", 1),
         rate=None if record.get("rate") is None else number_field(record, "rate"),
         validation=None if record.get("validation") is None else validation_field(record),
+        client_validation=(
+            None if record.get("validation") is None else client_validation_field(record)
+        ),
         errors=number_field(record, "errors"),
         msgs=number_field(record, "msgs"),
         lost=number_field(record, "lost", 0),
@@ -526,6 +555,15 @@ def validation_field(record: dict[str, object]) -> str:
     if validation not in VALIDATIONS:
         raise ValueError(f"unknown 'validation' {validation!r}")
     return validation
+
+
+def client_validation_field(record: dict[str, object]) -> str:
+    """Whether the client checked the requests of a validation run: `off` when the record does
+    not say, as a client without client-side validation leaves it out."""
+    client_validation = text_field(record, "client_validation", "off")
+    if client_validation not in CLIENT_VALIDATIONS:
+        raise ValueError(f"unknown 'client_validation' {client_validation!r}")
+    return client_validation
 
 
 def clean(results: list[Result]) -> list[Result]:
@@ -699,6 +737,10 @@ class Runner:
                 mode += ["--pause", plain(m.pause)]
             if cell.validation is not None:
                 mode += ["--validation", cell.validation]
+            # Passed only when on, so that the clients without client-side validation, which
+            # refuse the flag, run every other cell.
+            if cell.client_validation == "on":
+                mode += ["--client-validation", "on"]
             if cell.metadata_scope != "call":
                 mode += ["--metadata-scope", cell.metadata_scope]
             if cell.connections != 1:
@@ -707,6 +749,8 @@ class Runner:
             suffix = "" if cell.compression == "none" else f"-{cell.compression}"
             rate = "" if cell.rate is None else f"-r{cell.rate}"
             validation = "" if cell.validation is None else f"-{cell.validation}"
+            if cell.client_validation == "on":
+                validation += "-client"
             name = (
                 f"{client}-{transport}-to-{server}-{cell.scenario}{validation}{suffix}-{cell.size}"
                 f"-md{metadata_column(cell.metadata_size, cell.metadata_scope)}"
@@ -1115,6 +1159,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         + ", ".join(VALIDATIONS),
     )
     _ = parser.add_argument(
+        "--client-validations",
+        type=comma_list,
+        default=["off"],
+        metavar="LIST",
+        help="whether the client checks the validation scenarios' requests too, one cell per "
+        + "value, from "
+        + ", ".join(CLIENT_VALIDATIONS)
+        + "; only the Android client runs on",
+    )
+    _ = parser.add_argument(
         "--repeat",
         type=positive_int,
         default=1,
@@ -1181,6 +1235,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error(f"unknown metadata scopes: {', '.join(sorted(unknown))}")
     if unknown := set(args.validations) - set(VALIDATIONS):
         parser.error(f"unknown validations: {', '.join(sorted(unknown))}")
+    if unknown := set(args.client_validations) - set(CLIENT_VALIDATIONS):
+        parser.error(f"unknown client validations: {', '.join(sorted(unknown))}")
     if unknown := set(args.compressions) - set(COMPRESSIONS):
         parser.error(f"unknown compression modes: {', '.join(sorted(unknown))}")
     if args.payload == "repeat" and set(args.compressions) != {"none"}:
@@ -1225,6 +1281,7 @@ def build_matrix(args: argparse.Namespace, dictionary: Path | None = None) -> Ma
         rates=tuple(args.rates),
         pause=args.pause,
         validations=tuple(args.validations),
+        client_validations=tuple(args.client_validations),
         metadata_scopes=tuple(args.metadata_scopes),
         connections=tuple(args.connections),
         repeat=args.repeat,

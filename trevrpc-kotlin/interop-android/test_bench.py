@@ -117,10 +117,27 @@ class CellTest(unittest.TestCase):
         with self.assertRaises(bench.Refused):
             _ = bench.split_address("bench.example.com")
 
+    def test_runs_the_validation_scenarios_and_checks_requests_itself_when_asked(self) -> None:
+        args = bench.parse_args(
+            bench_args(
+                "--scenario", "validation-client-stream", "--validation", "cel",
+                "--client-validation", "on",
+            )
+        )  # fmt: skip
+
+        arguments = bench.cell(args).arguments()
+
+        self.assertEqual("validation-client-stream", arguments[arguments.index("scenario") + 1])
+        self.assertEqual("cel", arguments[arguments.index("validation") + 1])
+        self.assertEqual("on", arguments[arguments.index("client-validation") + 1])
+        plain = bench.cell(bench.parse_args(bench_args("--scenario", "validation-unary")))
+        self.assertEqual(("none", "off"), (plain.validation, plain.client_validation))
+
     def test_refuses_cells_it_does_not_run(self) -> None:
         for extra in (
             ["--scenario", "unreliable-paced"],
-            ["--scenario", "validation-unary", "--validation", "cel"],
+            ["--validation", "cel"],
+            ["--client-validation", "on"],
             ["--scenario", "live", "--rate", "60"],
             ["--scenario", "live-droppable", "--rate", "60"],
             ["--connections", "2", "--concurrency", "2"],

@@ -15,6 +15,10 @@ import kotlinx.coroutines.yield
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
+import trevrpc.interop.v1.ValidationBenchClient
+import trevrpc.interop.v1.ValidationBenchOuterClass.BenchRequest
+import trevrpc.interop.v1.ValidationBenchOuterClass.CelBenchRequest
+import trevrpc.interop.v1.ValidationBenchOuterClass.StandardBenchRequest
 import java.util.concurrent.atomic.AtomicLongArray
 import kotlin.math.roundToLong
 import kotlin.time.Duration.Companion.milliseconds
@@ -51,22 +55,98 @@ fun EchoClient.calls(): EchoCalls {
 }
 
 /**
+ * The `ValidationBench` calls of one rule set: its unary and client-streaming methods, as the
+ * generated `ValidationBenchClient` makes them, and the request they send.
+ */
+class ValidationCalls<Req : Any>(
+    val request: Req,
+    val unary: suspend (Req) -> EchoResponse,
+    val clientStream: suspend (Flow<Req>) -> EchoResponse,
+) {
+    /** The operation of the validation scenario [scenario], whose payload is [message]. */
+    fun operation(
+        scenario: String,
+        message: String,
+        count: Int,
+    ): Operation =
+        when (scenario) {
+            "validation-unary" -> UnaryOperation(unary, request, message)
+            "validation-client-stream" -> ClientStreamOperation(clientStream, request, message, count)
+            else -> throw IllegalArgumentException("$scenario is not a validation scenario")
+        }
+}
+
+/**
+ * The calls of the rule set [validation] (see [BENCH_VALIDATIONS]), sending the validation
+ * scenarios' request around [message]. Each rule set's request type has `BenchRequest`'s encoding,
+ * so every rule set sends the same bytes, as the other clients do; the request has the rule set's
+ * own type, as an app's would, so that a channel that checks requests checks it against its rules.
+ */
+fun ValidationBenchClient.calls(
+    validation: String,
+    message: String,
+): ValidationCalls<*> {
+    val client = this
+    val request = benchRequest(message)
+    return when (validation) {
+        "none" -> {
+            ValidationCalls(request, { client.unary(it) }, { client.clientStream(it) })
+        }
+
+        "standard" -> {
+            ValidationCalls(
+                StandardBenchRequest.parseFrom(request.toByteArray()),
+                { client.standardUnary(it) },
+                { client.standardClientStream(it) },
+            )
+        }
+
+        "cel" -> {
+            ValidationCalls(CelBenchRequest.parseFrom(request.toByteArray()), { client.celUnary(it) }, { client.celClientStream(it) })
+        }
+
+        else -> {
+            throw IllegalArgumentException("unknown validation $validation")
+        }
+    }
+}
+
+/**
+ * The validation scenarios' request: values that keep every rule of `StandardBenchRequest` and
+ * `CelBenchRequest`, as the other clients send, around [message].
+ */
+fun benchRequest(message: String): BenchRequest =
+    BenchRequest
+        .newBuilder()
+        .setRequestId("0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20")
+        .setEmail("alice@example.com")
+        .setRegion("eu-west-1")
+        .setQuantity(3)
+        .addAllTags(listOf("checkout", "mobile", "beta"))
+        .setStartMs(1_790_000_000_000)
+        .setEndMs(1_790_000_060_000)
+        .setMessage(message)
+        .build()
+
+/**
  * One workload per worker for [config]'s scenario. The payload is `size` times the letter x, the
  * same in every request. A bidi, paced or burst-stream worker keeps its stream open across
- * operations, under [scope].
+ * operations, under [scope]. The validation scenarios call what [validation] returns for the
+ * payload.
  */
 fun workloads(
     config: BenchConfig,
     echo: EchoCalls,
     scope: CoroutineScope,
     clock: BenchClock,
+    validation: ((String) -> ValidationCalls<*>)? = null,
 ): List<Workload> {
     val message = "x".repeat(config.size)
     return List(config.concurrency) {
         when {
             config.paced -> PacedWorkload(echo::bidi, message, (1e9 / config.rate).roundToLong(), clock)
             config.burst -> BurstWorkload(echo::bidi, message, config.messages, (config.pauseSeconds * 1e9).roundToLong(), scope, clock)
-            else -> OperationLoop(operation(config, echo, message, scope), clock)
+            else -> OperationLoop(operation(config, echo, message, scope, validation), clock)
         }
     }
 }
@@ -76,16 +156,37 @@ private fun operation(
     echo: EchoCalls,
     message: String,
     scope: CoroutineScope,
+    validation: ((String) -> ValidationCalls<*>)?,
 ): Operation =
     when (config.scenario) {
-        "unary" -> UnaryOperation(echo, message)
-        "server-stream" -> ServerStreamOperation(echo, message, config.messages)
-        "client-stream" -> ClientStreamOperation(echo, message, config.messages)
-        "bidi" -> BidiOperation(echo::bidi, message, scope)
-        else -> throw IllegalArgumentException("no operation for ${config.scenario}")
+        "unary" -> {
+            UnaryOperation(echo::unary, echoRequest(message), message)
+        }
+
+        "server-stream" -> {
+            ServerStreamOperation(echo, message, config.messages)
+        }
+
+        "client-stream" -> {
+            ClientStreamOperation(echo::clientStream, echoRequest(message), message, config.messages)
+        }
+
+        "bidi" -> {
+            BidiOperation(echo::bidi, message, scope)
+        }
+
+        in VALIDATION_SCENARIOS -> {
+            requireNotNull(validation) { "${config.scenario} needs the ValidationBench calls" }(message)
+                .operation(config.scenario, message, config.messages)
+        }
+
+        else -> {
+            throw IllegalArgumentException("no operation for ${config.scenario}")
+        }
     }
 
-private fun request(
+/** `EchoRequest {message, count}`. */
+fun echoRequest(
     message: String,
     count: Int = 0,
 ): EchoRequest =
@@ -104,15 +205,14 @@ private fun expectLength(
     }
 }
 
-/** `Unary {message}`. */
-class UnaryOperation(
-    private val echo: EchoCalls,
+/** A unary call sending [request], whose payload is [message], such as `Unary {message}`. */
+class UnaryOperation<Req>(
+    private val unary: suspend (Req) -> EchoResponse,
+    private val request: Req,
     private val message: String,
 ) : Operation {
-    private val request = request(message)
-
     override suspend fun run(moments: Moments): Int {
-        expectLength(echo.unary(request), message)
+        expectLength(unary(request), message)
         return 1
     }
 }
@@ -123,7 +223,7 @@ class ServerStreamOperation(
     private val message: String,
     private val count: Int,
 ) : Operation {
-    private val request = request(message, count)
+    private val request = echoRequest(message, count)
 
     override suspend fun run(moments: Moments): Int {
         var received = 0
@@ -138,16 +238,15 @@ class ServerStreamOperation(
 }
 
 /**
- * `ClientStream` sending [count] requests, each of which moves when the call has taken it, then
- * reading the response.
+ * A client-streaming call, such as `ClientStream`, sending [request], whose payload is [message],
+ * [count] times, each of which moves when the call has taken it, then reading the response.
  */
-class ClientStreamOperation(
-    private val echo: EchoCalls,
+class ClientStreamOperation<Req>(
+    private val clientStream: suspend (Flow<Req>) -> EchoResponse,
+    private val request: Req,
     private val message: String,
     private val count: Int,
 ) : Operation {
-    private val request = request(message)
-
     override suspend fun run(moments: Moments): Int {
         val requests =
             flow {
@@ -156,7 +255,7 @@ class ClientStreamOperation(
                     moments.moved()
                 }
             }
-        val response = echo.clientStream(requests)
+        val response = clientStream(requests)
         val bytes = count.toLong() * message.length
         if (response.index != count || response.message.length.toLong() != bytes) {
             throw BenchException(
@@ -206,7 +305,7 @@ class BidiOperation(
     private val message: String,
     private val scope: CoroutineScope,
 ) : Operation {
-    private val request = request(message)
+    private val request = echoRequest(message)
     private var call: OpenBidi? = null
 
     override suspend fun run(moments: Moments): Int {
@@ -246,7 +345,7 @@ class BurstWorkload(
     private val scope: CoroutineScope,
     private val clock: BenchClock,
 ) : Workload {
-    private val request = request(message, count)
+    private val request = echoRequest(message, count)
 
     override suspend fun work(
         tally: Tally,
@@ -411,7 +510,7 @@ class PacedWorkload(
             flow {
                 while (run.next < run.total) {
                     clock.sleepUntil(run.base + run.next * intervalNanos)
-                    val request = request(pacedMessage(run.next, payload), count = 1)
+                    val request = echoRequest(pacedMessage(run.next, payload), count = 1)
                     run.sent[run.next] = clock.nanoTime()
                     run.next++
                     // Suspends until the call has taken the request.

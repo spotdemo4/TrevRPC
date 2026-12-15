@@ -166,6 +166,27 @@ class SummaryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = run.parse_result("go", "go", json.dumps({**validated, "validation": "all"}))
 
+    def test_marks_runs_whose_client_checked_the_requests_too(self) -> None:
+        validated = {**RESULT, "scenario": "validation-unary", "validation": "cel"}
+        extras: list[dict[str, str]] = [
+            {"client_validation": "on"},
+            {},
+            {"client_validation": "off"},
+        ]
+        results = [
+            run.parse_result("android", "go", json.dumps({**validated, **extra}))
+            for extra in extras
+        ]
+
+        lines = run.summary(results).splitlines()
+
+        # A client that leaves client_validation out did not check them.
+        self.assertEqual(["on", "off", "off"], [result.client_validation for result in results])
+        self.assertEqual(["cel", "cel", "cel+client"], [line.split()[6] for line in lines[1:]])
+        self.assertIsNone(run.parse_result("go", "go", json.dumps(RESULT)).client_validation)
+        with self.assertRaises(ValueError):
+            _ = run.parse_result("go", "go", json.dumps({**validated, "client_validation": "yes"}))
+
     def test_marks_connection_metadata(self) -> None:
         results = [
             run.parse_result("go", "go", json.dumps({**RESULT, "metadata_size": 1024})),
@@ -538,6 +559,46 @@ class MatrixTest(unittest.TestCase):
     def test_validations_must_be_known(self) -> None:
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             _ = run.parse_args(["--baseline", "b", "--validations", "none,all"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            _ = run.parse_args(["--baseline", "b", "--client-validations", "off,yes"])
+
+    def test_validation_cells_run_once_per_client_validation(self) -> None:
+        matrix = run.Matrix(
+            ["unary", "validation-unary"], [64], [0], [1], 0.2, 0, 10,
+            validations=("none", "cel"), client_validations=("off", "on"),
+        )  # fmt: skip
+
+        cells = matrix.cells("android", "go", "quic", None)
+
+        self.assertEqual(
+            [("unary", None, None),
+             ("validation-unary", "none", "off"), ("validation-unary", "none", "on"),
+             ("validation-unary", "cel", "off"), ("validation-unary", "cel", "on")],
+            [(cell.scenario, cell.validation, cell.client_validation) for cell in cells],
+        )  # fmt: skip
+
+    def test_a_cell_with_client_validation_passes_the_flag_and_others_do_not(self) -> None:
+        matrix = run.Matrix(
+            ["validation-unary"], [64], [0], [1], 1, 0.5, 10,
+            validations=("cel",), client_validations=("off", "on"),
+        )  # fmt: skip
+        runner = run.Runner(matrix, Path("/"))
+        cells: list[tuple[object, ...]] = []
+
+        def run_one(*cell: object) -> None:
+            cells.append(cell)
+
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
+        runner.run_matrix("android", "go", ["android"], "quic", [], None)
+
+        self.assertEqual(
+            ["android-quic-to-go-validation-unary-cel-64-md0-c1",
+             "android-quic-to-go-validation-unary-cel-client-64-md0-c1"],
+            [cell[0] for cell in cells],
+        )  # fmt: skip
+        commands = [cast(list[str], cell[-1]) for cell in cells]
+        self.assertNotIn("--client-validation", commands[0])
+        self.assertEqual(["--client-validation", "on"], commands[1][-2:])
 
     def test_a_validation_cell_passes_its_rules(self) -> None:
         matrix = run.Matrix(
@@ -1064,7 +1125,7 @@ class AndroidClientTest(unittest.TestCase):
 
     def device_scenarios(self) -> tuple[str, ...]:
         config = self.ROOT / "src/main/kotlin/zip/trev/trevrpc/interop/bench/BenchConfig.kt"
-        match = re.search(r"val BENCH_SCENARIOS = listOf\(([^)]*)\)", config.read_text("utf-8"))
+        match = re.search(r"val BENCH_SCENARIOS =\s*listOf\(([^)]*)\)", config.read_text("utf-8"))
         if match is None:
             raise AssertionError("BenchConfig.kt has no BENCH_SCENARIOS")
         return tuple(re.findall(r'"([^"]+)"', match.group(1)))
@@ -1085,6 +1146,22 @@ class AndroidClientTest(unittest.TestCase):
         self.assertTrue(tables.refused(replace(cell, payload="records")))
         self.assertTrue(tables.refused(replace(cell, compression="stream")))
         self.assertTrue(tables.refused(replace(cell, connections=2)))
+
+    def test_tables_check_requests_on_the_client_only_where_the_client_does(self) -> None:
+        cell = tables.Cell(
+            client="android", server="go", transport="quic", scenario="validation-unary",
+            payload="repeat", compression="none", size=64, metadata_size=0, metadata_scope="call",
+            concurrency=1, connections=1, rate=None, validation="cel", netem=None,
+            client_validation="on",
+        )  # fmt: skip
+
+        self.assertFalse(tables.refused(cell))
+        for client in ("go", "rust", "erlang", "python", "swift"):
+            with self.subTest(client=client):
+                self.assertTrue(tables.refused(replace(cell, client=client)))
+                self.assertFalse(
+                    tables.refused(replace(cell, client=client, client_validation="off"))
+                )
 
     def test_tables_run_no_android_cell_with_the_records_payload(self) -> None:
         def cells(table: str) -> dict[str, int]:
@@ -1109,6 +1186,9 @@ class AndroidClientTest(unittest.TestCase):
         self.assertEqual({"quic": 12, "tcp": 12}, cells("comparison"))
         # It runs the burst table, whose HTTP/2 reads #867 sizes, over both protocols.
         self.assertEqual({"quic": 4, "tcp": 4}, cells("burst"))
+        # It runs the validation table over QUIC, each cell with and without checking the
+        # requests itself.
+        self.assertEqual({"quic": 48, "tcp": 0}, cells("validation"))
 
 
 class TailTest(unittest.TestCase):

@@ -10,6 +10,10 @@ import org.chromium.net.CronetEngine
 import org.junit.Test
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.Interop.EchoRequest
+import trevrpc.interop.v1.InteropValidationRules
+import trevrpc.interop.v1.ValidationBenchClient
+import trevrpc.interop.v1.ValidationBenchValidationRules
+import zip.trev.llc.protovalidatejavalite.Validator
 import zip.trev.trevrpc.CallOptions
 import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.Metadata
@@ -25,6 +29,7 @@ import zip.trev.trevrpc.interop.bench.calls
 import zip.trev.trevrpc.interop.bench.measure
 import zip.trev.trevrpc.interop.bench.summarize
 import zip.trev.trevrpc.interop.bench.workloads
+import zip.trev.trevrpc.protovalidate.ProtovalidateValidator
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -41,6 +46,11 @@ import kotlin.time.Duration.Companion.seconds
  * transport asked for, which the call reports as its [HttpProtocol]: Cronet falls back to HTTP/2
  * silently where UDP is blocked. A failure there says `could not connect`, which the runner
  * retries, as for every bench client.
+ *
+ * With `client-validation` on, the channel checks every request against its `buf.validate` rules
+ * with protovalidate-javalite before sending it, as an app with client-side validation does: the
+ * rules of `interop.proto` and `validation_bench.proto`, which protoc-gen-protovalidate-javalite
+ * compiled with the client.
  */
 class BenchTest {
     @Test
@@ -67,15 +77,30 @@ class BenchTest {
                 engine,
                 origin,
                 executor,
-                CronetTransportOptions(connectionMetadata = if (connectionScope) pad else Metadata.EMPTY),
+                CronetTransportOptions(
+                    connectionMetadata = if (connectionScope) pad else Metadata.EMPTY,
+                    validator = if (config.clientValidation) VALIDATOR else null,
+                ),
             )
         val result =
             runCatching {
-                val echo = EchoClient(channel, CallOptions(metadata = if (callScope) pad else Metadata.EMPTY))
+                val options = CallOptions(metadata = if (callScope) pad else Metadata.EMPTY)
+                val echo = EchoClient(channel, options)
+                val validationBench = ValidationBenchClient(channel, options)
                 runBlocking(Dispatchers.Default) {
                     connect(echo, if (http3) HttpProtocol.HTTP3 else HttpProtocol.HTTP2)
                     val clock = SystemBenchClock
-                    val measured = coroutineScope { measure(config, workloads(config, echo.calls(), this, clock), clock) }
+                    val measured =
+                        coroutineScope {
+                            val workloads =
+                                workloads(
+                                    config,
+                                    echo.calls(),
+                                    this,
+                                    clock,
+                                ) { message -> validationBench.calls(config.validation, message) }
+                            measure(config, workloads, clock)
+                        }
                     summarize(config, measured, clock.unixMicros(measured.window.start))
                 }
             }
@@ -123,6 +148,13 @@ class BenchTest {
         const val RESULT_KEY = "trevrpc-bench"
         const val PAD_KEY = "bench-pad"
         val CONNECT_TIMEOUT = 10.seconds
+
+        /** The client-side validator, which plans each request type's rules once, for the whole process. */
+        val VALIDATOR by lazy {
+            ProtovalidateValidator(
+                Validator.fromEncoded(listOf(InteropValidationRules.encoded(), ValidationBenchValidationRules.encoded())),
+            )
+        }
     }
 
     /**

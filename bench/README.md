@@ -23,8 +23,9 @@ bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline CMD] [--brows
              [--scenarios LIST] [--sizes LIST] [--concurrency LIST] [--connections LIST]
              [--metadata-sizes LIST] [--metadata-scopes LIST] [--payload repeat|records]
              [--compressions LIST] [--duration SECONDS] [--warmup SECONDS]
-             [--messages N] [--rates LIST] [--pause SECONDS] [--validations LIST] [--repeat N]
-             [--tolerance PERCENT] [--netem PROFILE...] [--out DIR]
+             [--messages N] [--rates LIST] [--pause SECONDS] [--validations LIST]
+             [--client-validations LIST] [--repeat N] [--tolerance PERCENT] [--netem PROFILE...]
+             [--out DIR]
 bench/run.py ... --client android=CMD --android-emulator
 bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
              --client NAME=CMD... [--table NAME] [matrix options as above, but --netem]
@@ -42,7 +43,7 @@ lane is skipped against a server that does not serve its transport.
 `run.py` starts each server once, then runs every client over every transport
 for every combination of scenario, size, metadata size and scope, and concurrency, and
 runs the paced scenarios (`paced`, `unreliable-paced`, `paced-bulk` and `paced-background`) and the [live](#live-frames) ones once per rate in `--rates` (default 1000), `burst-stream` with the pause of `--pause` (default 1 second), and the
-[validation scenarios](#validation) once per rule set in `--validations` (default `none`). It prints a summary
+[validation scenarios](#validation) once per rule set in `--validations` (default `none`) and per value of `--client-validations` (default `off`). It prints a summary
 table and writes one JSON object per run to `DIR/results.jsonl`; without
 `--out`, `DIR` is a new `trevrpc-bench.*` directory under `$TMPDIR`. A run fails
 when its client exits non-zero or reports errors. A run in which no operation completed and no message moved inside
@@ -149,6 +150,14 @@ each cell once per rule set:
   `trevrpc_protovalidate`, which decodes only the fields the rules read.
 - Only the TrevRPC native clients run them, over `quic` and `tcp`, without compression; the
   baselines have no validation and the browsers' lanes do not run them.
+- `--client-validations LIST` (default `off`) also runs each cell with `on`, for the clients that
+  check requests themselves, as an application with client-side validation does. Each request is
+  then checked twice, by the client before it sends it and by the server, so the difference from
+  `off` is what checking on the client costs. Only the Android client checks them, with
+  [`zip.trev.trevrpc:protovalidate-javalite`](../trevrpc-kotlin/protovalidate-javalite), whose
+  rules `protoc-gen-protovalidate-javalite` compiled with the client; the summary marks its cells
+  `+client` in the `rules` column, as in `cel+client`. The tables leave `on` out for the other
+  clients, which refuse `--client-validation`.
 
 ## Live frames
 
@@ -532,7 +541,8 @@ for the whole run.
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
                [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS] [--metadata-size BYTES]
                [--metadata-scope call|connection] [--payload repeat|records] [--compression MODE] [--dictionary FILE]
-               [--validation none|standard|cel] [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
+               [--validation none|standard|cel] [--client-validation off|on]
+               [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 ```
 
 - `--transport quic` dials native QUIC at `--addr`. `--transport tcp` dials
@@ -558,9 +568,10 @@ for the whole run.
   [Real networks](#real-networks)), where it connects to `--server-name`,
   which must be the host of the address, or on an emulator the runner boots
   (see [Android emulator](#android-emulator)). It runs `unary`, `server-stream`,
-  `client-stream`, `bidi`, `paced` and `burst-stream` over one connection with the `repeat`
-  payload and no compression, refuses other cells with exit status 2, and
-  reports no `wire_B/msg`.
+  `client-stream`, `bidi`, `paced`, `burst-stream`, `validation-unary` and
+  `validation-client-stream` over one connection with the `repeat` payload and no compression,
+  refuses other cells with exit status 2, and reports no `wire_B/msg`. It is the only client that
+  takes `--client-validation on`.
 - `--size` (default 64) is the length of `EchoRequest.message` in bytes.
 - `--concurrency` (default 1) is the number of workers, each with exactly one
   call or stream in flight.
@@ -621,6 +632,10 @@ for the whole run.
 - `--validation` (default `none`) is the rule set of the
   [validation scenarios](#validation): which `ValidationBench` methods they call. A client exits
   non-zero for a value other than `none` with any other scenario.
+- `--client-validation` (default `off`) makes the validation scenarios check each request against
+  the rules of its rule set before sending it, as an application with client-side validation
+  does. Only the Android client takes it; `run.py` passes it only with `on`, so the other clients
+  never see it. A client exits non-zero for `on` with any other scenario.
 - `--slow-us` (default 0) turns on the `slow` count: with a positive value, the
   result counts how many of the operations the window counts took longer than
   that many microseconds, and for the paced scenarios, how many of the messages
@@ -778,6 +793,8 @@ non-zero if it could not connect or measure:
   N-millisecond interval of the window, as `--timeline-ms` describes. Without
   it the field is omitted.
 - `validation` echoes `--validation`, for the validation scenarios only.
+- `client_validation` echoes `--client-validation`, for the validation scenarios only. A client
+  that leaves it out did not check the requests itself.
 - `bulk_msgs` counts the responses the bulk calls received over the whole run,
   warmup included, for `paced-bulk` and `paced-background` only. `run.py`
   fails a result of theirs without any: it measured `paced` alone.
