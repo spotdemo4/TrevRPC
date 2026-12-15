@@ -230,9 +230,10 @@ final class CallCore: Sendable {
             return
         }
         if let deadline {
+            let sleep = channel.options.deadlineSleep
             let timer = Task { [weak self] in
                 do {
-                    try await Task.sleep(until: deadline, clock: .continuous)
+                    try await sleep(deadline)
                 } catch {
                     return
                 }

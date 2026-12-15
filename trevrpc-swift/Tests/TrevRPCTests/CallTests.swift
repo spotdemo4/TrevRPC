@@ -159,10 +159,15 @@ final class Box<Value: Sendable>: Sendable {
         #expect(error.code == .cancelled)
     }
 
-    @Test func theRequestCarriesTheTimeout() async throws {
-        let (channel, connection) = try makeChannel()
+    @Test func theDeadlineResetsAndStopsTheStream() async throws {
+        // The deadline passes once the request is read, rather than on the clock, which a loaded
+        // machine could let pass before the call even wrote it.
+        let deadlines = DeadlineGate()
+        var options = ChannelOptions()
+        options.deadlineSleep = { try await deadlines.sleep(until: $0) }
+        let (channel, connection) = try makeChannel(options)
         let response = Task {
-            try await channel.unary(unaryMethod, text("hi"), options: CallOptions(timeout: .seconds(60)))
+            try await channel.unary(unaryMethod, text("hi"), options: CallOptions(timeout: .milliseconds(50)))
         }
         let stream = await connection.accept()
         let request = try #require(await stream.receiveFrame())
@@ -171,21 +176,8 @@ final class Box<Value: Sendable>: Sendable {
         while let field = try reader.next() {
             if field.number == 4 { timeout = try field.value.integer() }
         }
-        #expect(timeout == 60_000_000_000)
-        response.cancel()
-        _ = try? await response.value
-    }
-
-    @Test func theDeadlineResetsAndStopsTheStream() async throws {
-        let (channel, connection) = try makeChannel()
-        // The deadline runs on the real clock from the call's start, so it outlasts the time the
-        // call takes to open its stream and write its request on a loaded machine; a deadline that
-        // passed first would leave no stream to accept.
-        let response = Task {
-            try await channel.unary(unaryMethod, text("hi"), options: CallOptions(timeout: .seconds(2)))
-        }
-        let stream = await connection.accept()
-        _ = try #require(await stream.receiveFrame())
+        #expect(timeout == 50_000_000)
+        deadlines.pass()
         let error = try await #require(throws: RPCError.self) { try await response.value }
         #expect(error == RPCError(.deadlineExceeded, "deadline exceeded"))
         #expect(await stream.clientStopCode() == 1)

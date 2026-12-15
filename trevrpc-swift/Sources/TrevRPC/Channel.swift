@@ -42,6 +42,11 @@ public struct ChannelOptions: Sendable {
     public var quicCrowdedDialWait: Duration
     /// How long a connection the channel added may go unused before it closes; 30 s by default.
     public var quicConnectionIdleTimeout: Duration
+    /// Waits until a call's deadline on the continuous clock; tests replace it to pass deadlines
+    /// when they choose.
+    var deadlineSleep: @Sendable (ContinuousClock.Instant) async throws -> Void = { deadline in
+        try await Task.sleep(until: deadline, clock: .continuous)
+    }
 
     public init(
         maxFrameSize: Int = defaultMaxFrameSize,

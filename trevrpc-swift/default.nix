@@ -71,6 +71,8 @@ stdenv.mkDerivation (finalAttrs: {
   passthru.testCommands = ''
     flags=()
     concatTo flags swiftpmFlags swiftpmFlagsArray
+    # So that the status is swift test's, not tee's.
+    set -o pipefail
     status=0
     TERM=dumb swift test --disable-sandbox -j "$NIX_BUILD_CORES" "''${flags[@]}" 2>&1 \
       | tee "$TMPDIR/swift-test.log" || status=$?
