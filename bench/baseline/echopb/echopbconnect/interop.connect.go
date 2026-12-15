@@ -7,6 +7,7 @@ package echopbconnect
 import (
 	connect "connectrpc.com/connect/v2"
 	context "context"
+	errors "errors"
 	sync "sync"
 	echopb "trev.zip/llc/trevrpc/bench/baseline/echopb"
 )
@@ -96,16 +97,21 @@ func (s EchoClientStreamClientStream) Send(req *echopb.EchoRequest) error {
 }
 
 // CloseAndReceive closes the request side of the stream and returns the single response message. It
-// reads the stream to completion to release its resources.
-func (s EchoClientStreamClientStream) CloseAndReceive() (*echopb.EchoResponse, error) {
+// closes the stream before returning.
+func (s EchoClientStreamClientStream) CloseAndReceive() (res *echopb.EchoResponse, err error) {
+	defer func() {
+		if closeErr := s.stream.Close(); closeErr != nil && !errors.Is(err, closeErr) {
+			res, err = nil, errors.Join(err, closeErr)
+		}
+	}()
 	if err := s.stream.CloseSend(); err != nil {
 		return nil, err
 	}
-	var res echopb.EchoResponse
-	if err := s.stream.Receive(&res); err != nil {
+	var msg echopb.EchoResponse
+	if err := s.stream.Receive(&msg); err != nil {
 		return nil, err
 	}
-	return &res, nil
+	return &msg, nil
 }
 
 // EchoServerStreamClientStream is the client stream for the Echo's ServerStream RPC.
