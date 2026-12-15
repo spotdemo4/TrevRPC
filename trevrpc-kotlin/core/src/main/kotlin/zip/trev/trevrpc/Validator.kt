@@ -4,7 +4,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Checks the request messages of the calls on a transport before they are encoded; see
- * [RpcTransport.messageValidator]. `zip.trev.trevrpc:protovalidate` implements it with
+ * [RpcTransport.messageValidator]. `zip.trev.trevrpc:protovalidate-javalite`, for protobuf-javalite
+ * messages, and `zip.trev.trevrpc:protovalidate`, for protobuf-java ones, implement it with
  * `buf.validate` rules.
  */
 interface RequestValidator {

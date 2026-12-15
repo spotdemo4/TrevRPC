@@ -18,15 +18,17 @@ MODULE_TARGETS = {
     "transport-cronet": 61,
     "protoc-gen-trevrpc-kotlin": 65,
     "protovalidate": 52,
+    "protovalidate-javalite": 52,
 }
 TARGET_JVM = {
     "core": 8,
     "transport-cronet": 17,
     "protoc-gen-trevrpc-kotlin": 21,
     "protovalidate": 8,
+    "protovalidate-javalite": 8,
 }
 # Modules released at a version of their own, rather than the runtime's.
-OWN_VERSION_MODULES = {"protovalidate"}
+OWN_VERSION_MODULES = {"protovalidate", "protovalidate-javalite"}
 # R8 and ProGuard apply META-INF/proguard/*.pro from a JAR dependency. zstd-jni is optional, so
 # core's rules let an app shrink it without zstd-jni and keep what zstd-jni's native code looks up.
 CORE_SHRINKER_RULES = "META-INF/proguard/trevrpc-core.pro"
@@ -187,7 +189,7 @@ def verify_pom(
     )
 
     rows = dependency_rows(root)
-    if module in {"core", "transport-cronet", "protovalidate"}:
+    if module in {"core", "transport-cronet", "protovalidate", "protovalidate-javalite"}:
         require(
             ("org.jetbrains.kotlin", "kotlin-stdlib", minimum_kotlin_version, "compile", None)
             in rows,
@@ -245,6 +247,38 @@ def verify_pom(
         require(
             "protobuf-java" in description,
             f"protovalidate POM must say it needs protobuf-java: {description!r}",
+        )
+    elif module == "protovalidate-javalite":
+        require(
+            (GROUP, "core", runtime_version, "compile", None) in rows,
+            f"protovalidate-javalite must depend on core {runtime_version} in compile scope",
+        )
+        require(
+            ("com.google.protobuf", "protobuf-javalite", protobuf_version, "compile", None) in rows,
+            "protovalidate-javalite needs protobuf-javalite, whose buf.validate classes it returns,"
+            + " in compile scope",
+        )
+        require(
+            not any(row[1] == "protobuf-java" for row in rows),
+            "protovalidate-javalite must not depend on protobuf-java,"
+            + " which clashes with protobuf-javalite",
+        )
+        require(
+            any(
+                row[:2] == ("zip.trev.llc", "protovalidate-javalite-runtime")
+                and row[3] == "compile"
+                for row in rows
+            ),
+            "protovalidate-javalite's runtime must be compile scope",
+        )
+        require(
+            not any(row[1] == "protovalidate-javalite-protoc-plugin" for row in rows),
+            "protovalidate-javalite must leave the protoc plugin to the application's build",
+        )
+        description = root.findtext("m:description", namespaces=POM_NAMESPACE) or ""
+        require(
+            "protobuf-javalite" in description,
+            f"protovalidate-javalite POM must say it is for protobuf-javalite: {description!r}",
         )
     else:
         require(
@@ -337,13 +371,19 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     _ = parser.add_argument("repository", type=pathlib.Path)
     for option in (
         "version",
-        "protovalidate-version",
         "protobuf-version",
         "kotlin-version",
         "minimum-kotlin-version",
         "gradle-version",
     ):
         _ = parser.add_argument(f"--{option}", required=True)
+    _ = parser.add_argument(
+        "--own-version",
+        action="append",
+        default=[],
+        metavar="MODULE=VERSION",
+        help="the version of a module released at a version of its own",
+    )
     return parser.parse_args(argv)
 
 
@@ -351,7 +391,14 @@ def main() -> None:
     arguments = parse_arguments(sys.argv[1:])
     repository: pathlib.Path = arguments.repository.resolve()
     runtime_version: str = arguments.version
-    protovalidate_version: str = arguments.protovalidate_version
+    own_versions: dict[str, str] = {}
+    for entry in typing.cast(list[str], arguments.own_version):
+        name, _, own_version = entry.partition("=")
+        own_versions[name] = own_version
+    require(
+        set(own_versions) == OWN_VERSION_MODULES,
+        f"--own-version must name {sorted(OWN_VERSION_MODULES)}, got {sorted(own_versions)}",
+    )
     protobuf_version: str = arguments.protobuf_version
     kotlin_version: str = arguments.kotlin_version
     minimum_kotlin_version: str = arguments.minimum_kotlin_version
@@ -370,7 +417,7 @@ def main() -> None:
     )
 
     for module, class_major in MODULE_TARGETS.items():
-        version = protovalidate_version if module in OWN_VERSION_MODULES else runtime_version
+        version = own_versions.get(module, runtime_version)
         base = artifact_path(repository, module, "", version)
         main_jar = pathlib.Path(f"{base}.jar")
         sources_jar = artifact_path(repository, module, "-sources.jar", version)

@@ -27,6 +27,8 @@ import trevrpc.interop.v1.RefusingEchoClient
 import trevrpc.interop.v1.UnreliableEchoClient
 import trevrpc.interop.v1.Validated.ValidatedRequest
 import trevrpc.interop.v1.ValidatedEchoClient
+import trevrpc.interop.v1.ValidatedValidationRules
+import zip.trev.llc.protovalidatejavalite.Validator
 import zip.trev.trevrpc.CallOptions
 import zip.trev.trevrpc.Code
 import zip.trev.trevrpc.Compression
@@ -34,15 +36,18 @@ import zip.trev.trevrpc.Dictionary
 import zip.trev.trevrpc.HttpProtocol
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.Priority
+import zip.trev.trevrpc.RequestValidator
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.TrevRpcException
 import zip.trev.trevrpc.cronet.CronetChannel
 import zip.trev.trevrpc.cronet.CronetRpcChannel
 import zip.trev.trevrpc.cronet.CronetTransportOptions
 import zip.trev.trevrpc.cronet.addTrevRpcQuicHint
+import zip.trev.trevrpc.protovalidate.ProtovalidateValidator
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -72,6 +77,7 @@ class EchoScenarioTest(
                         CompressedEchoClient(channel, options),
                         RefusingEchoClient(channel, options),
                         ValidatedEchoClient(channel, options),
+                        ValidatedEchoClient(validatingChannel, options),
                         { connectionMetadata -> newChannel(connectionMetadata) },
                         channel,
                         DroppableEchoClient(channel, options),
@@ -85,6 +91,9 @@ class EchoScenarioTest(
         private lateinit var engine: CronetEngine
         private lateinit var executor: ExecutorService
         private lateinit var channel: CronetChannel
+
+        /** Checks requests with [checked] before sending them, as an app with protovalidate-javalite does. */
+        private lateinit var validatingChannel: CronetChannel
         private lateinit var origin: String
 
         @JvmStatic
@@ -111,6 +120,8 @@ class EchoScenarioTest(
             engine = builder.build()
             executor = Executors.newFixedThreadPool(2)
             channel = newChannel()
+            validatingChannel =
+                CronetRpcChannel.create(engine, origin, executor, CronetTransportOptions(validator = checked))
         }
 
         /** A channel to the interop server on the shared engine; the caller closes it. */
@@ -126,7 +137,12 @@ class EchoScenarioTest(
         @AfterClass
         fun disconnect() {
             // Close the channel before releasing the engine and executor it borrows.
-            runBlocking { withTimeout(10.seconds) { channel.close() } }
+            runBlocking {
+                withTimeout(10.seconds) {
+                    channel.close()
+                    validatingChannel.close()
+                }
+            }
             engine.shutdown()
             executor.shutdown()
             check(executor.awaitTermination(10, TimeUnit.SECONDS)) { "Cronet callback executor did not terminate" }
@@ -163,6 +179,8 @@ private data class Clients(
     val compressed: CompressedEchoClient,
     val refusing: RefusingEchoClient,
     val validated: ValidatedEchoClient,
+    /** ValidatedEcho on a channel that checks requests on the client, with [checked]. */
+    val checkedValidated: ValidatedEchoClient,
     /** Opens a channel of its own, with the given connection metadata, which the scenario closes. */
     val newChannel: (Metadata) -> RpcChannel,
     /** The shared channel the clients above call through, which tells the protocol of its latest response. */
@@ -205,6 +223,21 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             expectViolation("streamed empty message", "string.min_len", "message") {
                 validated.clientStream(flowOf(validatedRequest("a"), validatedRequest("")))
             }
+
+            // The same calls on a channel that checks requests with protovalidate-javalite: each
+            // request that breaks a rule fails on the client, with the violation the server reports.
+            val checkedValidated = clients.checkedValidated
+            val rejected = checked.rejected.get()
+            expectEcho(checkedValidated.unary(validatedRequest("hello")), "hello", 0)
+            expectViolation("checked empty message", "string.min_len", "message") { checkedValidated.unary(validatedRequest("")) }
+            expectViolation("checked forbidden message", "message.not_forbidden", "") {
+                checkedValidated.unary(validatedRequest("forbidden"))
+            }
+            expectViolation("checked streamed empty message", "string.min_len", "message") {
+                checkedValidated.clientStream(flowOf(validatedRequest("a"), validatedRequest("")))
+            }
+            val checkedHere = checked.rejected.get() - rejected
+            expect(checkedHere == 3) { "expected the client to reject 3 requests, it rejected $checkedHere" }
         },
         // The server names the transport the call arrived over in its trailing metadata: for this
         // client http3 or http2, which is what the call and the channel report too.
@@ -565,6 +598,32 @@ private suspend fun expectStatus(
 }
 
 private fun validatedRequest(message: String): ValidatedRequest = ValidatedRequest.newBuilder().setMessage(message).build()
+
+/**
+ * The validation scenario's client-side check: protovalidate-javalite with the rules of
+ * `validated.proto`, which protoc-gen-protovalidate-javalite compiled with the interop client. It
+ * counts the requests it rejects, so the scenario can tell its rejections from the server's.
+ */
+private val checked = RejectionCounter(ProtovalidateValidator(Validator.fromEncoded(ValidatedValidationRules.encoded())))
+
+/** [validator], counting the requests it rejects in [rejected]. */
+private class RejectionCounter(
+    private val validator: RequestValidator,
+) : RequestValidator {
+    val rejected = AtomicInteger()
+
+    override fun <T : Any> validateFunc(messageClass: Class<T>): ((T) -> Unit)? {
+        val validate = validator.validateFunc(messageClass) ?: return null
+        return { message ->
+            try {
+                validate(message)
+            } catch (error: TrevRpcException) {
+                rejected.incrementAndGet()
+                throw error
+            }
+        }
+    }
+}
 
 /**
  * Runs a call that must fail with `INVALID_ARGUMENT` and a `buf.validate.Violations` detail

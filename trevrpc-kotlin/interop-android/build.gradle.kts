@@ -1,79 +1,11 @@
 import com.android.build.api.artifact.SingleArtifact
 import org.gradle.api.DefaultTask
-import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
-import org.gradle.api.provider.ListProperty
-import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFile
-import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
-import org.gradle.process.ExecOperations
-import javax.inject.Inject
-
-/**
- * Generates the Echo, UnreliableEcho, DroppableEcho, CompressedEcho and ValidatedEcho clients from the shared interop schemas with
- * `protoc` from `PATH`, and the `buf.validate` messages of ValidatedEcho's violations from the copy of
- * `buf/validate/validate.proto` beside them. The schemas are the single source of truth for every runtime, so this module references
- * them instead of keeping copies. The task is not cacheable because its output depends on the
- * `protoc` binary.
- *
- * The Java messages are generated for protobuf-javalite, the runtime Android apps use. Lite code does
- * not refer to the files a schema imports only for their options, so `trevrpc/options.proto`, which
- * `unreliable.proto` and `compressed.proto` import from its own include root, is not compiled.
- */
-abstract class GenerateInteropClient
-    @Inject
-    constructor(
-        private val exec: ExecOperations,
-    ) : DefaultTask() {
-        /** Directory holding `interop.proto`, `unreliable.proto`, `compressed.proto` and `validated.proto`. */
-        @get:InputDirectory
-        @get:PathSensitive(PathSensitivity.RELATIVE)
-        abstract val schemaRoot: DirectoryProperty
-
-        /** Include root holding `trevrpc/options.proto`, which the schemas import. */
-        @get:InputDirectory
-        @get:PathSensitive(PathSensitivity.RELATIVE)
-        abstract val optionsRoot: DirectoryProperty
-
-        /** Schema paths relative to [schemaRoot]. */
-        @get:Input
-        abstract val schemas: ListProperty<String>
-
-        @get:InputDirectory
-        @get:PathSensitive(PathSensitivity.RELATIVE)
-        abstract val generatorInstall: DirectoryProperty
-
-        @get:OutputDirectory
-        abstract val javaOutput: DirectoryProperty
-
-        @get:OutputDirectory
-        abstract val kotlinOutput: DirectoryProperty
-
-        @TaskAction
-        fun generate() {
-            for (output in listOf(javaOutput, kotlinOutput)) {
-                val directory = output.get().asFile
-                directory.deleteRecursively()
-                directory.mkdirs()
-            }
-            val plugin = generatorInstall.get().file("bin/protoc-gen-trevrpc-kotlin").asFile
-            exec.exec {
-                commandLine(
-                    "protoc",
-                    "--proto_path=${schemaRoot.get().asFile}",
-                    "--proto_path=${optionsRoot.get().asFile}",
-                    "--java_out=lite:${javaOutput.get().asFile}",
-                    "--plugin=protoc-gen-trevrpc-kotlin=$plugin",
-                    "--trevrpc-kotlin_out=${kotlinOutput.get().asFile}",
-                    *schemas.get().toTypedArray(),
-                )
-            }
-        }
-    }
+import zip.trev.trevrpc.buildlogic.GenerateProtoSources
 
 /**
  * Checks R8's output for a minified build that includes zstd-jni. zstd-jni's native code finds its
@@ -170,6 +102,8 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // protovalidate-javalite and cel-java use java.time, which Android has from API 26 on.
+        isCoreLibraryDesugaringEnabled = true
     }
 
     // The scenarios run on the debug build. The two minified builds check the shrinker rules core
@@ -195,11 +129,32 @@ android {
     testOptions.unitTests.all { it.useJUnitPlatform() }
 }
 
+// protoc-gen-protovalidate-javalite's executable JAR, which compiles the interop schemas'
+// buf.validate rules for the validation scenario's client-side check, from the release of the
+// runtime that zip.trev.trevrpc:protovalidate-javalite uses.
+val rulesPlugin =
+    configurations.create("validationRulesPlugin") {
+        isCanBeConsumed = false
+        isCanBeResolved = true
+        isTransitive = false
+    }
+
+/**
+ * The Echo, UnreliableEcho, DroppableEcho, CompressedEcho and ValidatedEcho clients, from the shared
+ * interop schemas, which are the single source of truth for every runtime, and the compiled rules of
+ * ValidatedEcho's requests. The messages are generated for protobuf-javalite, the runtime Android
+ * apps use. Lite code does not refer to the files a schema imports only for their options, so
+ * neither `trevrpc/options.proto`, which `unreliable.proto` and `compressed.proto` import from its
+ * own include root, nor `buf/validate/validate.proto`, whose classes protovalidate-javalite's runtime
+ * holds, is compiled.
+ */
 val generateInteropClient =
-    tasks.register<GenerateInteropClient>("generateInteropClient") {
+    tasks.register<GenerateProtoSources>("generateInteropClient") {
         schemaRoot.set(rootProject.layout.projectDirectory.dir("../interop/proto"))
-        optionsRoot.set(rootProject.layout.projectDirectory.dir("../proto"))
-        schemas.set(listOf("interop.proto", "unreliable.proto", "compressed.proto", "validated.proto", "buf/validate/validate.proto"))
+        importRoots.from(rootProject.layout.projectDirectory.dir("../proto"))
+        schemas.set(listOf("interop.proto", "unreliable.proto", "compressed.proto", "validated.proto"))
+        lite.set(true)
+        validationRulesPlugin.from(rulesPlugin)
         generatorInstall.set(project(":protoc-gen-trevrpc-kotlin").layout.buildDirectory.dir("install/protoc-gen-trevrpc-kotlin"))
         javaOutput.set(layout.buildDirectory.dir("generated/interop/java"))
         kotlinOutput.set(layout.buildDirectory.dir("generated/interop/kotlin"))
@@ -207,8 +162,8 @@ val generateInteropClient =
     }
 
 androidComponents.onVariants { variant ->
-    variant.sources.java?.addGeneratedSourceDirectory(generateInteropClient, GenerateInteropClient::javaOutput)
-    variant.sources.kotlin?.addGeneratedSourceDirectory(generateInteropClient, GenerateInteropClient::kotlinOutput)
+    variant.sources.java?.addGeneratedSourceDirectory(generateInteropClient, GenerateProtoSources::getJavaOutput)
+    variant.sources.kotlin?.addGeneratedSourceDirectory(generateInteropClient, GenerateProtoSources::getKotlinOutput)
     if (variant.buildType == "zstd") {
         tasks.register<VerifyZstdShrinking>("verifyZstdShrinking") {
             val mapping = variant.artifacts.get(SingleArtifact.OBFUSCATION_MAPPING_FILE)
@@ -224,11 +179,15 @@ dependencies {
     // The app adds the protobuf runtime its generated messages use; TrevRPC leaves it out.
     implementation(libs.protobuf.javalite)
     implementation(libs.cronet.bundled)
+    coreLibraryDesugaring(libs.desugar.jdk.libs)
     // The scenarios compress with the interop dictionary; Android takes zstd-jni's AAR. The release
     // build leaves it out, as an app that doesn't configure compression does.
     debugImplementation(libs.zstd.jni) { artifact { type = "aar" } }
     "zstdImplementation"(libs.zstd.jni) { artifact { type = "aar" } }
 
+    // The validation scenario checks requests on the client too, as an Android app does.
+    androidTestImplementation(project(":protovalidate-javalite"))
+    add(rulesPlugin.name, variantOf(libs.protovalidate.javalite.protoc.plugin) { classifier("jdk17") })
     androidTestImplementation(libs.android.test.junit)
     androidTestImplementation(libs.android.test.runner)
 

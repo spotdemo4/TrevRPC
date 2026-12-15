@@ -65,7 +65,8 @@ internal const val RESPONSE_READ_AHEAD_CHUNKS = 4
  * metadata, the call's own entries winning; [RpcChannel.setConnectionMetadata] replaces it. Cronet
  * does not say which calls share a connection, so every call carries the whole set.
  * [validator] checks every request message of the channel's calls before it is sent, such as
- * `ProtovalidateValidator()` from `zip.trev.trevrpc:protovalidate` for `buf.validate` rules. A
+ * the `ProtovalidateValidator` of `zip.trev.trevrpc:protovalidate-javalite` or
+ * `zip.trev.trevrpc:protovalidate` for `buf.validate` rules. A
  * request it rejects is not sent: a unary or server-streaming call fails with its error, and `send`
  * of a client-streaming or bidirectional call throws it while the call goes on. It is asked once per
  * request class for the channel's lifetime.

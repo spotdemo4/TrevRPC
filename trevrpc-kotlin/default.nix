@@ -131,9 +131,12 @@ stdenvNoCC.mkDerivation (final: {
       interopAndroid
       interopAndroidApks
       ;
-    # zip.trev.trevrpc:protovalidate, which this build builds and tests, at its own version, for
-    # flake-release to publish from its directory.
+    # zip.trev.trevrpc:protovalidate and zip.trev.trevrpc:protovalidate-javalite, which this build
+    # builds and tests, at their own versions, for flake-release to publish from their directories.
     protovalidate = callPackage ./protovalidate { trevrpc-kotlin = final.finalPackage; };
+    protovalidate-javalite = callPackage ./protovalidate-javalite {
+      trevrpc-kotlin = final.finalPackage;
+    };
   };
 
   src = lib.fileset.toSource {
@@ -189,7 +192,8 @@ stdenvNoCC.mkDerivation (final: {
       :core:test \
       :transport-cronet:test \
       :protoc-gen-trevrpc-kotlin:test \
-      :protovalidate:test
+      :protovalidate:test \
+      :protovalidate-javalite:test
   '';
 
   # The Gradle tests and checks ran with the build; the check phase only runs the Python tests.
@@ -231,6 +235,7 @@ stdenvNoCC.mkDerivation (final: {
     test -f "$out/share/java/core-${final.version}.jar"
     test -f "$out/share/java/transport-cronet-${final.version}.jar"
     test -d "$out/share/maven/zip/trev/trevrpc/protovalidate/${final.passthru.protovalidate.version}"
+    test -d "$out/share/maven/zip/trev/trevrpc/protovalidate-javalite/${final.passthru.protovalidate-javalite.version}"
     test -x "$out/bin/protoc-gen-trevrpc-kotlin"
     runHook postInstallCheck
   '';

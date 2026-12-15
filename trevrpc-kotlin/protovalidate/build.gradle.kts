@@ -1,15 +1,4 @@
-import org.gradle.api.DefaultTask
-import org.gradle.api.file.DirectoryProperty
-import org.gradle.api.provider.ListProperty
-import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
-import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputDirectory
-import org.gradle.api.tasks.OutputDirectory
-import org.gradle.api.tasks.PathSensitive
-import org.gradle.api.tasks.PathSensitivity
-import org.gradle.api.tasks.TaskAction
-import org.gradle.process.ExecOperations
-import javax.inject.Inject
+import zip.trev.trevrpc.buildlogic.GenerateProtoSources
 
 plugins {
     kotlin("jvm")
@@ -17,7 +6,8 @@ plugins {
 
 // Like the other runtimes' protovalidate integrations, this module keeps a version of its own, and
 // flake-release publishes it from this directory, reading its coordinates from this file. Each
-// release depends on the core it was built with.
+// release depends on the core it was built with. The root build script keeps the runtime's release
+// from publishing it.
 group = "zip.trev.trevrpc"
 version = "1.14.1"
 
@@ -52,68 +42,21 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
-/**
- * Generates the Java messages and the Kotlin client of the test schemas with `protoc` from `PATH`
- * and the plugin this build installs, so the tests call a generated client as an application does.
- * `buf/validate/validate.proto` comes from the interop schemas; protovalidate-java ships its Java
- * classes, so it is only on the include path. The task is not cacheable because its output depends
- * on the `protoc` binary.
- */
-abstract class GenerateTestClient
-    @Inject
-    constructor(
-        private val exec: ExecOperations,
-    ) : DefaultTask() {
-        @get:InputDirectory
-        @get:PathSensitive(PathSensitivity.RELATIVE)
-        abstract val schemaRoot: DirectoryProperty
+// The violations API and the tests of what every ProtovalidateValidator does, which
+// zip.trev.trevrpc:protovalidate-javalite compiles too.
+sourceSets.main {
+    kotlin.srcDir(rootProject.layout.projectDirectory.dir("protovalidate-shared/src/main/kotlin"))
+}
 
-        /** Include root holding `buf/validate/validate.proto`, which the schemas import. */
-        @get:InputDirectory
-        @get:PathSensitive(PathSensitivity.RELATIVE)
-        abstract val validateRoot: DirectoryProperty
-
-        /** Schema paths relative to [schemaRoot]. */
-        @get:Input
-        abstract val schemas: ListProperty<String>
-
-        @get:InputDirectory
-        @get:PathSensitive(PathSensitivity.RELATIVE)
-        abstract val generatorInstall: DirectoryProperty
-
-        @get:OutputDirectory
-        abstract val javaOutput: DirectoryProperty
-
-        @get:OutputDirectory
-        abstract val kotlinOutput: DirectoryProperty
-
-        @TaskAction
-        fun generate() {
-            for (output in listOf(javaOutput, kotlinOutput)) {
-                val directory = output.get().asFile
-                directory.deleteRecursively()
-                directory.mkdirs()
-            }
-            val plugin = generatorInstall.get().file("bin/protoc-gen-trevrpc-kotlin").asFile
-            exec.exec {
-                commandLine(
-                    "protoc",
-                    "--proto_path=${schemaRoot.get().asFile}",
-                    "--proto_path=${validateRoot.get().asFile}",
-                    "--java_out=${javaOutput.get().asFile}",
-                    "--plugin=protoc-gen-trevrpc-kotlin=$plugin",
-                    "--trevrpc-kotlin_out=${kotlinOutput.get().asFile}",
-                    *schemas.get().toTypedArray(),
-                )
-            }
-        }
-    }
-
+// The test schemas' Java messages and Kotlin client, so the tests call a generated client as an
+// application does. protovalidate-java ships the Java classes of `buf/validate/validate.proto`, which
+// the interop schemas hold, so it is only on the include path.
 val generateTestClient =
-    tasks.register<GenerateTestClient>("generateTestClient") {
-        schemaRoot.set(layout.projectDirectory.dir("src/test/proto"))
-        validateRoot.set(rootProject.layout.projectDirectory.dir("../interop/proto"))
+    tasks.register<GenerateProtoSources>("generateTestClient") {
+        schemaRoot.set(rootProject.layout.projectDirectory.dir("protovalidate-shared/src/test/proto"))
+        importRoots.from(rootProject.layout.projectDirectory.dir("../interop/proto"))
         schemas.set(listOf("rules.proto"))
+        lite.set(false)
         generatorInstall.set(project(":protoc-gen-trevrpc-kotlin").layout.buildDirectory.dir("install/protoc-gen-trevrpc-kotlin"))
         javaOutput.set(layout.buildDirectory.dir("generated/test/java"))
         kotlinOutput.set(layout.buildDirectory.dir("generated/test/kotlin"))
@@ -121,6 +64,7 @@ val generateTestClient =
     }
 
 sourceSets.test {
+    kotlin.srcDir(rootProject.layout.projectDirectory.dir("protovalidate-shared/src/test/kotlin"))
     java.srcDir(generateTestClient.flatMap { it.javaOutput })
     kotlin.srcDir(generateTestClient.flatMap { it.kotlinOutput })
 }
@@ -133,18 +77,4 @@ tasks.test {
 // obsolete, which says nothing about this module.
 tasks.withType<JavaCompile>().configureEach {
     options.compilerArgs.add("-Xlint:-options")
-}
-
-// A release of the runtime publishes every module from the root directory, which must leave this one
-// out: its version is its own, and publishing it again would collide with the release that has it.
-// Only a build started in this directory publishes it, besides the local staging repository that
-// the Nix package verifies.
-val startedHere = gradle.startParameter.currentDir.canonicalFile == projectDir.canonicalFile
-tasks.withType<PublishToMavenRepository>().configureEach {
-    // A local value, since a lambda that read the script's would capture the script. The task's
-    // repository is set after it is configured, so the spec reads it when the task runs.
-    val here = startedHere
-    onlyIf("protovalidate is published from its own directory") { task ->
-        here || (task as PublishToMavenRepository).repository.name == "staging"
-    }
 }

@@ -2,6 +2,7 @@ import org.gradle.api.artifacts.dsl.LockMode
 import org.gradle.api.publish.PublishingExtension
 import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.api.publish.maven.tasks.PublishToMavenLocal
+import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 import org.gradle.api.tasks.Delete
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.bundling.Zip
@@ -130,7 +131,7 @@ val updateGradleDependencyState =
     }
 
 // Libraries compile at the oldest supported Kotlin so applications on that compiler can consume them.
-listOf("core", "transport-cronet", "protovalidate").forEach { moduleName ->
+listOf("core", "transport-cronet", "protovalidate", "protovalidate-javalite").forEach { moduleName ->
     project(":$moduleName") {
         pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
             extensions.configure<KotlinJvmProjectExtension> {
@@ -159,13 +160,40 @@ val publishableModules =
                 "TrevRPC Kotlin Protobuf Generator" to
                     "JDK 21 protobuf client generator for the TrevRPC Kotlin runtime."
             ),
-        // Released at a version of its own; see protovalidate/build.gradle.kts.
+        // Released at versions of their own; see ownVersionModules.
         "protovalidate" to
             (
                 "TrevRPC Kotlin protovalidate" to
                     "buf.validate request validation for TrevRPC Kotlin clients on protobuf-java, with protovalidate-java."
             ),
+        "protovalidate-javalite" to
+            (
+                "TrevRPC Kotlin protovalidate-javalite" to
+                    "buf.validate request validation for TrevRPC Kotlin clients on protobuf-javalite, with protovalidate-javalite."
+            ),
     )
+
+/**
+ * The modules released at versions of their own, which their build scripts set, rather than the
+ * runtime's. flake-release publishes each from its own directory, reading its coordinates from its
+ * build script. A release of the runtime publishes every module from the root directory, which must
+ * leave these out: publishing one again would collide with the release that has its version. So
+ * only a build started in a module's directory publishes it, besides the local staging repository
+ * that the Nix package verifies.
+ */
+val ownVersionModules = listOf("protovalidate", "protovalidate-javalite")
+
+ownVersionModules.forEach { moduleName ->
+    project(":$moduleName") {
+        val startedHere = gradle.startParameter.currentDir.canonicalFile == projectDir.canonicalFile
+        tasks.withType<PublishToMavenRepository>().configureEach {
+            // The task's repository is set after it is configured, so the spec reads it when the task runs.
+            onlyIf("$moduleName is published from its own directory") { task ->
+                startedHere || (task as PublishToMavenRepository).repository.name == "staging"
+            }
+        }
+    }
+}
 
 publishableModules.forEach { (moduleName, metadata) ->
     project(":$moduleName") {
@@ -317,8 +345,8 @@ gradle.projectsEvaluated {
     stagedPublicationTasks.forEach { taskPath ->
         tasks.getByPath(taskPath).mustRunAfter(cleanStagingRepository)
     }
-    // protovalidate sets its own version in its build script, which runs after this one.
+    // The own-version modules set their versions in their build scripts, which run after this one.
     tasks.named<Exec>("verifyStagedMavenRepository") {
-        args("--protovalidate-version", project(":protovalidate").version.toString())
+        ownVersionModules.forEach { args("--own-version", "$it=${project(":$it").version}") }
     }
 }

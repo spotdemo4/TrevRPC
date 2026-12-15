@@ -27,8 +27,9 @@ include(
     "core",
     "transport-cronet",
     "protoc-gen-trevrpc-kotlin",
-    // Released at a version of its own, from its own directory; see protovalidate/build.gradle.kts.
+    // Released at versions of their own, from their own directories; see the root build script.
     "protovalidate",
+    "protovalidate-javalite",
 )
 
 // The Android interop app needs the Android SDK, so it is opt-in.

@@ -109,6 +109,14 @@
    "jar": "sha256-WvxhDV+Tn9RyBNqCpFl0w4xscs5pcFnBQY7GUHcjauo=",
    "pom": "sha256-CKS05dRr8Ctpy2jNeJRle1TSoA42dpAzEylfnk1H71E="
   },
+  "com/android/tools#desugar_jdk_libs/2.1.5": {
+   "jar": "sha256-2ARL764JV4G5qAvx+qku3DA4LXXUN0dnhMG/mRWYqXY=",
+   "pom": "sha256-LhlYgPFdRUXI1gstLKxSIBzPmNt6Kdsld61YJqkw/Mo="
+  },
+  "com/android/tools#desugar_jdk_libs_configuration/2.1.5": {
+   "jar": "sha256-e8kFGzoewZgGMR3Laqm5un75wiyqb0gQ2lW94oX7d3A=",
+   "pom": "sha256-sgmXNbk5BdbwG1LhNtE2QoDNanLG5+o74nSmxncD8rQ="
+  },
   "com/android/tools#dvlib/32.5.3": {
    "jar": "sha256-/5EKc0m8fyLtJgHuSK0npsW9J7WfgsRhChLQpMRov0U=",
    "pom": "sha256-ZEmJkR15CYBmY0e6qqrBJA0F8dTkMUgQHIrooStgQbA="
@@ -484,6 +492,9 @@
    "module": "sha256-gg6BfobEk6p6/9bLuZHuYJJbbIt0VB90LLIgcPbyBFk=",
    "pom": "sha256-+pTbQAIt38d1r57PsTDM5RW5b3QNr4LyCvhG2VBUE0s="
   },
+  "com/google/guava#guava/33.7.2-android": {
+   "jar": "sha256-uUn+l1oyQhwaJjPAek8VeLRi8vRnZoqgpAI8X/fEqAg="
+  },
   "com/google/guava#guava/33.7.2-jre": {
    "jar": "sha256-tTCUIlf7k1+LLPql+Otb1ZxVX9jo0BuM6YkS4HfqYGw=",
    "module": "sha256-cXC0K9xqnL/XiiFC1t+0I0c1A8WEvtuuhdJDWdylAp8=",
@@ -542,6 +553,10 @@
   },
   "com/google/protobuf#protobuf-parent/4.37.0": {
    "pom": "sha256-WJpLd/cjbR+e3JDZoaMzwZiFxfh6VQZzruPIgp/3H2A="
+  },
+  "com/google/re2j#re2j/1.8": {
+   "jar": "sha256-e1LHIVbdf5izI3pbNcHTT7o4GyEEjIkgiROtgKRd+9c=",
+   "pom": "sha256-32JpkzXNRvxGX0wDuMWB09UHeSIS0ntlrbkjtMJ95Oc="
   },
   "com/google/re2j#re2j/1.9": {
    "jar": "sha256-nsdbnlmX8rzStSL6K+fmRrvIQCZfBoX9yATUd3PKxoE=",
@@ -615,6 +630,10 @@
   "dev/cel#protobuf/0.15.0": {
    "jar": "sha256-3WKRIXaZJxT47XSYkeUkEV7Dr4dD4nPCTENZuQuYFyQ=",
    "pom": "sha256-D87Sm+IKPPH2dXvksTbs7xR3PEln5ACm7WNIaJE+vvM="
+  },
+  "dev/cel#runtime-android/0.15.0": {
+   "jar": "sha256-N08LYQxBN1n57ToFX+DUo6lVcMYlzR+eZDb7naq+H+U=",
+   "pom": "sha256-k8XslmBap/VI9T1L2sHBGoNWH58DOAZj4X8+TawxTeg="
   },
   "dev/cel#runtime/0.15.0": {
    "jar": "sha256-rp0I7KtBpX8iPACO5eaqR6LNWglKobTCnAUfZTarcDU=",
@@ -1350,6 +1369,18 @@
   "org/yaml#snakeyaml/2.7": {
    "jar": "sha256-LhlOukWmfe4ZpOJy9KBLGN6AVOn1mLCUOC9trgsOS14=",
    "pom": "sha256-Wei7/UPjVBwaPibxaMleyP7gB225Gs+k147elVCfJrQ="
+  },
+  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.4": {
+   "module": "sha256-vM5SzUuJc8riGhF7sSMPWLn1YhECttbmBUnCQh33RYA=",
+   "pom": "sha256-lnflv6DwUCNHAOPMluSz7PgDglE7/SQ0G2zruLbX0xg="
+  },
+  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.4/jdk17": {
+   "jar": "sha256-nePxoOiL2kbpn5gQqEiwuBayNMkYESsg5LGIIt8rbS8="
+  },
+  "zip/trev/llc#protovalidate-javalite-runtime/0.1.4": {
+   "jar": "sha256-UhEZpYxfplT5yIuUQ4orOHvZ3X7Iu4zmAPAWtBd3KfQ=",
+   "module": "sha256-OG6mSUqJbgYg8s8bay9n9QBLA/ZmVb8BcRVfKbEknec=",
+   "pom": "sha256-qySrroFGUa9BXq+SF70ze2y+N/VX9x21XxKP3QGDnrU="
   }
  }
 }
