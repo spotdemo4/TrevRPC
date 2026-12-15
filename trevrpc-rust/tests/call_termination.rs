@@ -162,27 +162,56 @@ async fn connect_quic_to(
     Ok((endpoint, QuicTransport::new(connection)))
 }
 
-/// Runs `scenario` against a fresh server over `wire`.
+/// Runs `scenario` against a fresh server over `wire`, failing it if it takes longer than
+/// `TEST_TIMEOUT`.
 async fn run<F, Fut>(wire: Wire, options: ServerOptions, scenario: F) -> TestResult
 where
     F: FnOnce(Arc<dyn StreamingRpcTransport>) -> Fut,
     Fut: Future<Output = TestResult>,
 {
+    run_bounded(wire, options, Some(TEST_TIMEOUT), scenario).await
+}
+
+/// [`run`] without a bound on the whole scenario, for one that bounds each of its own steps,
+/// such as [`hammer`]: the time a scenario of many steps takes grows with the load on the
+/// machine, while a stuck step still fails the test.
+async fn run_stepwise<F, Fut>(wire: Wire, options: ServerOptions, scenario: F) -> TestResult
+where
+    F: FnOnce(Arc<dyn StreamingRpcTransport>) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    run_bounded(wire, options, None, scenario).await
+}
+
+async fn run_bounded<F, Fut>(
+    wire: Wire,
+    options: ServerOptions,
+    bound: Option<Duration>,
+    scenario: F,
+) -> TestResult
+where
+    F: FnOnce(Arc<dyn StreamingRpcTransport>) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    let bounded = |scenario: Fut| async move {
+        match bound {
+            Some(bound) => tokio::time::timeout(bound, scenario)
+                .await
+                .map_err(|_| "scenario timed out")?,
+            None => scenario.await,
+        }
+    };
     let server = spawn_server(options).await?;
     match wire {
         Wire::Quic => {
             let (endpoint, quic) = connect_quic(&server).await?;
-            tokio::time::timeout(TEST_TIMEOUT, scenario(Arc::new(quic.clone())))
-                .await
-                .map_err(|_| "scenario timed out")??;
+            bounded(scenario(Arc::new(quic.clone()))).await?;
             quic.connection().close(0_u32.into(), b"done");
             endpoint.wait_idle().await;
         }
         Wire::Qmux => {
             let qmux = support::connect_qmux(server.tcp, &server.cert).await?;
-            tokio::time::timeout(TEST_TIMEOUT, scenario(Arc::new(qmux.clone())))
-                .await
-                .map_err(|_| "scenario timed out")??;
+            bounded(scenario(Arc::new(qmux.clone()))).await?;
             qmux.close();
         }
     }
@@ -197,23 +226,33 @@ fn name(value: usize) -> greeter::HelloRequest {
 
 /// Runs `SLOT_LIMIT` workers, each making `CALLS_PER_WORKER` calls back to back, so the server
 /// never has more than `SLOT_LIMIT` calls in flight on the connection by the client's account.
+///
+/// Each call must finish within `TEST_TIMEOUT`, rather than the whole run, which takes about
+/// 0.6 s on an idle machine but many times that on a loaded one. A slot given back late, or
+/// never, still fails the run, naming the call that was stuck.
 async fn hammer<F, Fut>(call: F) -> TestResult
 where
     F: Fn(usize) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<(), trevrpc::Error>> + Send + 'static,
 {
     let mut workers = JoinSet::new();
-    for _ in 0..SLOT_LIMIT {
+    for worker in 0..SLOT_LIMIT {
         let call = call.clone();
         workers.spawn(async move {
             for index in 0..CALLS_PER_WORKER {
-                call(index).await?;
+                within!(TEST_TIMEOUT, call(index))
+                    .map_err(|error| format!("worker {worker}, call {index}: {error}"))?
+                    .map_err(|error| {
+                        format!(
+                            "worker {worker}, call {index} within the stream limit failed: {error}"
+                        )
+                    })?;
             }
-            Ok::<_, trevrpc::Error>(())
+            Ok::<_, String>(())
         });
     }
     while let Some(result) = workers.join_next().await {
-        result?.map_err(|error| format!("a call within the stream limit failed: {error}"))?;
+        result??;
     }
     Ok(())
 }
@@ -228,7 +267,7 @@ over_each_wire!(
     multi_thread,
     stream_slot_is_free_before_a_unary_call_completes,
     [quic, qmux],
-    |wire| run(wire, slot_limited_options(), |transport| async move {
+    |wire| run_stepwise(wire, slot_limited_options(), |transport| async move {
         hammer(move |index| {
             let transport = Arc::clone(&transport);
             async move {
@@ -244,7 +283,7 @@ over_each_wire!(
     multi_thread,
     stream_slot_is_free_before_a_server_streaming_call_completes,
     [quic, qmux],
-    |wire| run(wire, slot_limited_options(), |transport| async move {
+    |wire| run_stepwise(wire, slot_limited_options(), |transport| async move {
         hammer(move |index| {
             let transport = Arc::clone(&transport);
             async move {
@@ -271,7 +310,7 @@ over_each_wire!(
     multi_thread,
     request_slot_is_free_before_a_call_completes,
     [quic, qmux],
-    |wire| run(wire, request_limited_options(), |transport| async move {
+    |wire| run_stepwise(wire, request_limited_options(), |transport| async move {
         hammer(move |index| {
             let transport = Arc::clone(&transport);
             async move {
