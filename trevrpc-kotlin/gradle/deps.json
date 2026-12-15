@@ -331,10 +331,10 @@
   }
  },
  "https://repo.maven.apache.org/maven2": {
-  "build/buf#protovalidate/1.3.1": {
-   "jar": "sha256-ZWkaytmoOMt+Vltu31Od9cErE3wH56IMUB1kea4brfo=",
-   "module": "sha256-uJL8WOOkN8gIx1SBIFd2nDUe2to9yW8Kao3U8oLZiok=",
-   "pom": "sha256-QyzyI+xZGKmhkkHnSB2J52pmdi6El+W9gcBoRM0wGv8="
+  "build/buf#protovalidate/1.4.0": {
+   "jar": "sha256-n/7+sP+wS/tX2agHrzjR6SlsnHZlWP+K2oWCSzKxKGM=",
+   "module": "sha256-lrsdsQI91haE8l5FMrlptrccw4vZb9M37uPD+9N6Lc4=",
+   "pom": "sha256-eaM+9Ggupkq0ZWP72h2fC4TIBKvV9ccrmo+b05w+l58="
   },
   "com/fasterxml#oss-parent/68": {
    "pom": "sha256-Jer9ltriQra1pxCPVbLBQBW4KNqlq+I0KJ/W53Shzlc="
@@ -543,9 +543,9 @@
   "com/google/protobuf#protobuf-parent/4.37.0": {
    "pom": "sha256-WJpLd/cjbR+e3JDZoaMzwZiFxfh6VQZzruPIgp/3H2A="
   },
-  "com/google/re2j#re2j/1.8": {
-   "jar": "sha256-e1LHIVbdf5izI3pbNcHTT7o4GyEEjIkgiROtgKRd+9c=",
-   "pom": "sha256-32JpkzXNRvxGX0wDuMWB09UHeSIS0ntlrbkjtMJ95Oc="
+  "com/google/re2j#re2j/1.9": {
+   "jar": "sha256-nsdbnlmX8rzStSL6K+fmRrvIQCZfBoX9yATUd3PKxoE=",
+   "pom": "sha256-aOcJYl+A3SpkdTOhosarjnUrEi6G7n3E6GpXd9MKWUo="
   },
   "com/googlecode/juniversalchardet#juniversalchardet/1.0.3": {
    "jar": "sha256-dXv+kGGTuLZR553CbNZ9a1XQdwos37A4FZFQT3edSnY=",
