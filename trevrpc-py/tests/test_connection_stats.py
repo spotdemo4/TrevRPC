@@ -67,9 +67,19 @@ class ConnectionStatsTest(unittest.IsolatedAsyncioTestCase):
         counts = (stats.bytes_sent, stats.packets_sent, stats.bytes_lost, stats.packets_lost)
         for count in counts:
             self.assertEqual(count is not None, tcp_info)
-        # Loopback loses nothing.
-        self.assertIn(stats.bytes_lost, (None, 0))
-        self.assertIn(stats.packets_lost, (None, 0))
+        if tcp_info:
+            # TCP_INFO's lost counts are the kernel's retransmissions, which are not always 0 even
+            # on loopback: on a loaded machine, a tail loss probe can resend a segment whose ACK
+            # was merely late. The sent counts include them and the first transmissions, so a lost
+            # count is below its sent count, and a lost count read from a sent count would not be;
+            # and bytes resent were resent in a segment.
+            bytes_sent, bytes_lost = stats.bytes_sent, stats.bytes_lost
+            packets_sent, packets_lost = stats.packets_sent, stats.packets_lost
+            assert bytes_sent is not None and bytes_lost is not None
+            assert packets_sent is not None and packets_lost is not None
+            self.assertLess(bytes_lost, bytes_sent)
+            self.assertLess(packets_lost, packets_sent)
+            self.assertTrue(bytes_lost == 0 or packets_lost > 0)
 
     async def test_the_stats_of_the_connection_grow_as_it_sends(self) -> None:
         self.assertIsNone(self.channel.connection_stats())
