@@ -14,9 +14,9 @@ packages = [
   { name = "h2", version = "0.19.1", build_tools = ["rebar3"], requirements = [], otp_app = "h2", source = "hex", outer_checksum = "6ACEBCD21ED871B318C00BABA56AF4A43383E9053AC4446983C9A6EA65886C85" },
   { name = "idna", version = "8.0.0", build_tools = ["rebar3"], requirements = [], otp_app = "idna", source = "hex", outer_checksum = "E0C5CE7846F14515AF66142A55B8097D5F46D10DF9235E781F168BEF5622BCF9" },
   { name = "qmux", version = "1.13.0", build_tools = ["gleam"], requirements = [], source = "local", path = "qmux" },
-  { name = "quic", version = "3.3.2", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "83675BFE6281ABB6F0A68D208B8890EBD072E1D1110E80EFB0794BFDB53B2FAB" },
+  { name = "quic", version = "3.4.0", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "9BDCA05EE269264A85FE7D2E8E155F9AE050243121CC15BF63D7079833A56958" },
   { name = "telemetry", version = "1.4.3", build_tools = ["rebar3"], requirements = [], otp_app = "telemetry", source = "hex", outer_checksum = "17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4" },
-  { name = "webtransport", version = "0.5.14", build_tools = ["rebar3"], requirements = ["h2", "quic"], otp_app = "webtransport", source = "hex", outer_checksum = "EB6AEF7E31CCA4D5F0262DF0D83FA1F5ACF124F7D4E914D48E7F7DF2660F0056" },
+  { name = "webtransport", version = "0.5.15", build_tools = ["rebar3"], requirements = ["h2", "quic"], otp_app = "webtransport", source = "hex", outer_checksum = "DE136961B96793012A16B4BCF2E1835653C17B12A50E9D34C4AF407BD0B3B4EA" },
 ]
 
 [requirements]
@@ -26,6 +26,6 @@ gleam_stdlib = { version = ">= 0.44.0 and < 2.0.0" }
 gleeunit = { version = ">= 1.0.0 and < 2.0.0" }
 h2 = { version = ">= 0.18.0 and < 0.21.0" }
 qmux = { path = "qmux" }
-quic = { version = ">= 3.3.2 and < 3.4.0" }
+quic = { version = ">= 3.3.2 and < 3.5.0" }
 telemetry = { version = ">= 1.3.0 and < 2.0.0" }
 webtransport = { version = ">= 0.5.13 and < 0.6.0" }
