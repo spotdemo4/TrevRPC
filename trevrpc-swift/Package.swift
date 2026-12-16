@@ -41,7 +41,7 @@ let package = Package(
         // libzstd, built from the reference sources with their own SwiftPM manifest.
         .package(url: "https://github.com/meta/zstd", exact: "1.6.0"),
         // protovalidate for TrevRPCProtoValidate; pre-1.0, so within a minor version.
-        .package(url: "https://trev.zip/llc/protovalidate-swift", .upToNextMinor(from: "0.1.0")),
+        .package(url: "https://trev.zip/llc/protovalidate-swift", .upToNextMinor(from: "0.1.1")),
     ],
     targets: [
         .target(

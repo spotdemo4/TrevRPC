@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://trev.zip/llc/protovalidate-swift",
       "state" : {
-        "revision" : "8677d0e1087e323fde3e4077df5cdce9c5c75a82",
-        "version" : "0.1.0"
+        "revision" : "e627ac20f9922b0c2bc83a2b6556bf7869f41c66",
+        "version" : "0.1.1"
       }
     },
     {
