@@ -149,8 +149,8 @@ cachePackages = [
     hash = 'sha256-ygho+GU5kE7vPMx+dZYyNfCaeMjNxj66XmrcVf3afFE='
 
   [mod.'golang.org/x/crypto']
-    version = 'v0.61.0'
-    hash = 'sha256-VVBxzXw1XWn4/DnX40pFzu9nOnY02Kji77yJ8M73PQA='
+    version = 'v0.62.0'
+    hash = 'sha256-77NeNrSgUghzKlElXEpgjG0x0kmFu3jKMzvAUWUJOeo='
 
   [mod.'golang.org/x/exp']
     version = 'v0.0.0-20260820142414-ca536658362e'
