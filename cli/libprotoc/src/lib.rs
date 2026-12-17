@@ -209,6 +209,15 @@ impl Output {
         self.origins.get(name)
     }
 
+    /// The paths of the files a [`Compiler`]'s compilation read from its include directories,
+    /// those of a compilation that failed included, such as for a tool that watches them.
+    pub fn disk_paths(&self) -> impl Iterator<Item = &Path> {
+        self.origins.values().filter_map(|origin| match origin {
+            Origin::Disk(path) => Some(path.as_path()),
+            Origin::Source | Origin::WellKnownType => None,
+        })
+    }
+
     /// The path of the file `name` to show: where it was read from, or else its import name.
     #[must_use]
     pub fn display_path(&self, name: &str) -> String {
@@ -341,6 +350,32 @@ mod tests {
             )]
         );
         assert!(output.into_files().is_err());
+    }
+
+    #[test]
+    fn a_failed_compilation_lists_the_files_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("lib.proto"),
+            "syntax = \"proto3\";\nmessage Lib {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("app.proto"),
+            "syntax = \"proto3\";\nimport \"lib.proto\";\nimport \"google/protobuf/empty.proto\";\nmessage App { Missing m = 1; }\n",
+        )
+        .unwrap();
+        let output = Compiler::new()
+            .include(dir.path())
+            .compile(&["app.proto"])
+            .unwrap();
+        assert!(output.files().is_none());
+        let mut read: Vec<&Path> = output.disk_paths().collect();
+        read.sort();
+        assert_eq!(
+            read,
+            [dir.path().join("app.proto"), dir.path().join("lib.proto")]
+        );
     }
 
     /// Option imports go to generators, as protoc sends them, in protoc's order: each file after

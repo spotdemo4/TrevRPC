@@ -39,6 +39,17 @@ path = "bin/protoc-gen-trevrpc-go"
 
 `trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
 
+## Watching
+
+`trevrpc watch` takes the same options as `trevrpc generate`, generates once, then generates again each time the protos change, until stopped with Ctrl-C:
+
+```sh
+trevrpc watch --go gen --go-opt module=example.com/app/gen proto
+trevrpc watch # with a trevrpc.toml
+```
+
+It watches with the operating system's file events (inotify on Linux, FSEvents on macOS): the input directories and `-I` directories with everything in them, the directories of the input files and of every file they import, and the run's `trevrpc.toml` and `trevrpc.lock`, whose changes load the settings again. A `trevrpc.toml` created after it starts isn't picked up. The files of [deps](#dependencies) aren't watched, as `trevrpc.lock` pins them. Changes that come together, such as an editor's save or a checkout, start one run once they pause for 100 ms, and the generators' own files, other than `.proto` files, start none. A run that fails, such as on a proto that doesn't compile, prints its errors and writes nothing, as `trevrpc generate` does, and the next change runs again. Each run prints how long it took and how many files it changed.
+
 ## Versions
 
 TrevRPC's runtimes and its generators (`protoc-gen-trevrpc-<language>`) release together, at one version, and the code a generator writes is for the runtime of the same version. `version` in `trevrpc.toml`, or `--trevrpc-version`, pins that version:

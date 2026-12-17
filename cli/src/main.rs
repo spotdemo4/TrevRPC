@@ -13,6 +13,7 @@ mod config;
 mod deps;
 mod digest;
 mod embedded;
+mod generate;
 mod git;
 mod gleamtool;
 mod gotool;
@@ -29,6 +30,7 @@ mod settings;
 mod swiftpm;
 mod sync;
 mod version;
+mod watch;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

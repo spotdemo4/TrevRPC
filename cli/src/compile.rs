@@ -9,6 +9,24 @@ use libprotoc::{Compiler, FileSet, Origin};
 
 use crate::embedded;
 
+/// What a compilation saw, besides the schema it compiled, whether or not it did.
+#[derive(Debug, Default)]
+pub struct Trace {
+    /// The paths of the files read from the import roots, for `trevrpc watch` to watch.
+    pub read: BTreeSet<PathBuf>,
+    /// The compiler's errors and warnings, as protoc prints them.
+    pub diagnostics: Vec<String>,
+}
+
+impl Trace {
+    /// Prints the diagnostics to stderr.
+    pub fn print(&self) {
+        for diagnostic in &self.diagnostics {
+            eprintln!("{diagnostic}");
+        }
+    }
+}
+
 /// A compiled schema: the files the inputs name, and every file they import.
 pub struct Schema {
     /// Every file, each after the files it imports.
@@ -27,8 +45,13 @@ impl Schema {
 /// Compiles the protos that `inputs` name: files, and directories whose `.proto` files are all
 /// generated. The directories are import roots, before `includes`, and the protos the binary
 /// carries come after both. Without either, the current directory is the import root, as it is for
-/// protoc. The compiler's errors and warnings are printed as protoc prints them.
-pub fn compile(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Schema, String> {
+/// protoc. The files read and the compiler's diagnostics go to `trace`, whether or not the protos
+/// compile, for the caller to print.
+pub fn compile(
+    inputs: &[PathBuf],
+    includes: &[PathBuf],
+    trace: &mut Trace,
+) -> Result<Schema, String> {
     let mut roots = Vec::new();
     for input in inputs {
         if fs::metadata(input)
@@ -74,13 +97,16 @@ pub fn compile(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Schema, Strin
     }
     let names: Vec<&String> = own.keys().collect();
     let output = compiler.compile(&names)?;
+    trace
+        .read
+        .extend(output.disk_paths().map(Path::to_path_buf));
     for diagnostic in output.diagnostics() {
         let described = output.describe(diagnostic);
-        if diagnostic.file.is_empty() {
-            eprintln!("trevrpc: {described}");
+        trace.diagnostics.push(if diagnostic.file.is_empty() {
+            format!("trevrpc: {described}")
         } else {
-            eprintln!("{described}");
-        }
+            described
+        });
     }
 
     // An earlier root can hold a file of the same name, which the compiler opens instead.
@@ -168,7 +194,7 @@ fn import_name(relative: &Path) -> Option<String> {
 
 /// Every `.proto` file under `dir`, by import name relative to it, in name order. Symbolic links
 /// to files are followed, those to directories are not, so that a cycle can't loop.
-fn find_protos(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+pub fn find_protos(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(current) = pending.pop() {
@@ -219,9 +245,13 @@ mod tests {
             fs::create_dir_all(root).unwrap();
             fs::write(root.join("a.proto"), "syntax = \"proto3\";\n").unwrap();
         }
-        let error = compile(&[second.join("a.proto")], &[first, second])
-            .err()
-            .unwrap();
+        let error = compile(
+            &[second.join("a.proto")],
+            &[first, second],
+            &mut Trace::default(),
+        )
+        .err()
+        .unwrap();
         assert!(error.contains("is shadowed by"), "{error}");
     }
 
@@ -239,7 +269,12 @@ mod tests {
             "syntax = \"proto3\";\nimport \"trevrpc/options.proto\";\nmessage App { mine.Mine m = 1; }\n",
         )
         .unwrap();
-        let schema = compile(&[dir.path().join("app.proto")], &[dir.path().to_path_buf()]).unwrap();
+        let schema = compile(
+            &[dir.path().join("app.proto")],
+            &[dir.path().to_path_buf()],
+            &mut Trace::default(),
+        )
+        .unwrap();
         assert!(schema.files.type_file(".mine.Mine").is_some());
     }
 }

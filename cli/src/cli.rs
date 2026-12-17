@@ -7,16 +7,17 @@ use std::process::ExitCode;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 use crate::buflock;
-use crate::compile::compile;
+use crate::compile::Trace;
 use crate::config;
 use crate::deps;
+use crate::generate::Plan;
 use crate::install;
 use crate::languages::LANGUAGES;
-use crate::output::Output;
-use crate::plugin::{self, Locator};
+use crate::plugin::Locator;
 use crate::settings::{Plugin, Settings, split_options};
 use crate::sync::Report;
 use crate::version::Version;
+use crate::watch;
 
 const GENERATE_ABOUT: &str = "Generate code from protobuf files";
 
@@ -71,59 +72,37 @@ It fails when any is at another version than the one pinned by version in trevrp
 is at, such as a prerelease, and, with a pin, when a generator's version can't be told. Generators \
 that aren't installed, and runtimes that aren't found, are listed but don't fail it.";
 
-fn command() -> Command {
-    let mut generate = Command::new("generate")
-        .visible_alias("gen")
-        .about(GENERATE_ABOUT)
-        .long_about(GENERATE_LONG_ABOUT)
-        .after_help(GENERATE_EXAMPLES)
-        .arg(
-            Arg::new("input")
-                .value_name("INPUT")
-                .num_args(0..)
-                .value_parser(value_parser!(PathBuf))
-                .help(
-                    "Proto files to generate, or directories whose .proto files are all \
-                     generated; a directory is also an import root. They replace the inputs of \
-                     trevrpc.toml",
-                ),
-        )
-        .arg(config_arg())
-        .arg(no_config_arg())
-        .arg(
-            Arg::new("include")
-                .short('I')
-                .long("include")
-                .value_name("DIR")
-                .action(ArgAction::Append)
-                .value_parser(value_parser!(PathBuf))
-                .help("An import root whose files are imported but not generated"),
-        )
-        .arg(
-            Arg::new("descriptor-set-out")
-                .long("descriptor-set-out")
-                .value_name("FILE")
-                .value_parser(value_parser!(PathBuf))
-                .help(
-                    "Also write the files and every file they import as a FileDescriptorSet with \
-                     source info, as protoc's --descriptor_set_out with --include_imports and \
-                     --include_source_info does",
-                ),
-        )
-        .arg(
-            Arg::new("install")
-                .long("install")
-                .action(ArgAction::SetTrue)
-                .help(
-                    "Install the generators that aren't found without asking, with go get -tool \
-                     or go install, the project's npm, pnpm, yarn or bun, uv or pipx, mix or \
-                     gleam, by downloading the Kotlin JAR, or by building the Swift generator \
-                     with swift build. Without it, trevrpc asks first on a terminal, and doesn't \
-                     install otherwise",
-                ),
-        );
-    generate = plugin_args(language_args(generate.arg(trevrpc_version_arg())));
+const WATCH_LONG_ABOUT: &str =
+    "Generate code from protobuf files, then again each time they change.
 
+This generates as trevrpc generate does, with the same options, then watches the protos for \
+changes and generates again after each, until stopped with Ctrl-C. A run that fails, such as on a \
+proto that doesn't compile, prints its errors and writes nothing, and the next change runs again.
+
+The input directories and the includes are watched with everything in them, and the directories \
+of the input files and of every file the inputs import. The trevrpc.toml of the run and its \
+trevrpc.lock are watched too, and their changes load the settings again; a trevrpc.toml made \
+after trevrpc watch starts is not looked for. The files of deps are not watched: trevrpc.lock \
+pins them.";
+
+const WATCH_EXAMPLES: &str = "Examples:
+  trevrpc watch --go gen --go-opt module=example.com/app/gen proto
+  trevrpc watch                    # with a trevrpc.toml";
+
+fn command() -> Command {
+    let generate = generate_args(
+        Command::new("generate")
+            .visible_alias("gen")
+            .about(GENERATE_ABOUT)
+            .long_about(GENERATE_LONG_ABOUT)
+            .after_help(GENERATE_EXAMPLES),
+    );
+    let watch = generate_args(
+        Command::new("watch")
+            .about("Generate code from protobuf files, then again each time they change")
+            .long_about(WATCH_LONG_ABOUT)
+            .after_help(WATCH_EXAMPLES),
+    );
     let validate = plugin_args(language_args(
         Command::new("validate")
             .about("Check that TrevRPC's generators and runtimes are at one version")
@@ -170,8 +149,61 @@ fn command() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(generate)
+        .subcommand(watch)
         .subcommand(validate)
         .subcommand(dep)
+}
+
+/// The arguments of `trevrpc generate`, which `trevrpc watch` takes too.
+fn generate_args(command: Command) -> Command {
+    let command = command
+        .arg(
+            Arg::new("input")
+                .value_name("INPUT")
+                .num_args(0..)
+                .value_parser(value_parser!(PathBuf))
+                .help(
+                    "Proto files to generate, or directories whose .proto files are all \
+                 generated; a directory is also an import root. They replace the inputs of \
+                 trevrpc.toml",
+                ),
+        )
+        .arg(config_arg())
+        .arg(no_config_arg())
+        .arg(
+            Arg::new("include")
+                .short('I')
+                .long("include")
+                .value_name("DIR")
+                .action(ArgAction::Append)
+                .value_parser(value_parser!(PathBuf))
+                .help("An import root whose files are imported but not generated"),
+        )
+        .arg(
+            Arg::new("descriptor-set-out")
+                .long("descriptor-set-out")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .help(
+                    "Also write the files and every file they import as a FileDescriptorSet with \
+                 source info, as protoc's --descriptor_set_out with --include_imports and \
+                 --include_source_info does",
+                ),
+        )
+        .arg(
+            Arg::new("install")
+                .long("install")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "Install the generators that aren't found without asking, with go get -tool \
+                 or go install, the project's npm, pnpm, yarn or bun, uv or pipx, mix or \
+                 gleam, by downloading the Kotlin JAR, or by building the Swift generator \
+                 with swift build. Without it, trevrpc asks first on a terminal, and doesn't \
+                     install otherwise",
+                ),
+        )
+        .arg(trevrpc_version_arg());
+    plugin_args(language_args(command))
 }
 
 fn config_arg() -> Arg {
@@ -277,6 +309,7 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     };
     let result = match matches.subcommand() {
         Some(("generate", matches)) => generate(matches),
+        Some(("watch", matches)) => watch(matches),
         Some(("validate", matches)) => validate(matches),
         Some(("dep", matches)) => match matches.subcommand() {
             Some(("update", matches)) => dep_update(matches),
@@ -294,96 +327,33 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
 }
 
 fn generate(matches: &ArgMatches) -> Result<(), String> {
-    let mut settings = settings(matches)?;
-    if !settings.deps.is_empty() {
-        let lock = settings
-            .lock
-            .as_ref()
-            .ok_or("deps need a trevrpc.toml, beside which trevrpc.lock goes")?;
-        // After the include paths, so a schema's own copy of a file wins, as it does over the
-        // built-in protos.
-        let roots = deps::import_roots(&settings.deps, lock)?;
-        settings.includes.extend(roots);
-    }
-    let locator = Locator::new(settings.generator_paths.clone());
-    let invocations = settings.invocations(&locator)?;
-    if invocations.is_empty() && settings.descriptor_set_out.is_none() {
-        return Err(
-            "nothing to generate: name a language, such as --go DIR, a --plugin NAME=DIR, or \
-             --descriptor-set-out FILE, or give them in trevrpc.toml"
-                .to_owned(),
-        );
-    }
-    if settings.inputs.is_empty() {
-        return Err(
-            "no inputs: give the proto files or directories to generate, or inputs in \
-             trevrpc.toml"
-                .to_owned(),
-        );
-    }
-    let schema = compile(&settings.inputs, &settings.includes)?;
-    let mode = if matches.get_flag("install") {
+    let plan = Plan::new(settings(matches)?)?;
+    // Before installing: protos that don't compile fail before anything is asked.
+    let mut trace = Trace::default();
+    let schema = plan.compile(&mut trace);
+    trace.print();
+    let schema = schema?;
+    plan.prepare(install_mode(matches))?;
+    plan.generate(&schema)?;
+    Ok(())
+}
+
+/// `trevrpc watch`.
+fn watch(matches: &ArgMatches) -> Result<(), String> {
+    watch::watch(
+        &|| settings(matches),
+        config_file(matches).as_deref(),
+        install_mode(matches),
+    )
+}
+
+/// Whether to install the generators that aren't found without asking: `--install`.
+fn install_mode(matches: &ArgMatches) -> install::Mode {
+    if matches.get_flag("install") {
         install::Mode::Always
     } else {
         install::Mode::Ask
-    };
-    install::missing(&invocations, &locator, mode)?;
-    // Before the generators run: the check runs each of TrevRPC's to ask its version, which one
-    // from before --version may take for an empty request.
-    let report = Report::collect(&settings, &invocations, &locator, &current_dir()?)?;
-    for warning in report.warnings() {
-        eprintln!("trevrpc: warning: {warning}");
     }
-
-    // Every generator runs at once: most are processes of their own.
-    let results: Vec<_> = std::thread::scope(|scope| {
-        // Collected, so that every generator is spawned before any is joined.
-        let handles: Vec<_> = invocations
-            .iter()
-            .map(|invocation| scope.spawn(|| plugin::run(invocation, &schema, &locator)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err("a generator panicked".to_owned()))
-            })
-            .collect()
-    });
-
-    let mut output = Output::default();
-    let mut errors = Vec::new();
-    if let Some(path) = &settings.descriptor_set_out {
-        output.add(path, "--descriptor-set-out", schema.files.descriptor_set())?;
-    }
-    for (invocation, result) in invocations.iter().zip(results) {
-        match result {
-            Ok(files) => {
-                // In the order of the generators, as protoc runs them, so that a generator can
-                // insert into the files of those before it.
-                for file in files {
-                    let path = invocation.out.join(&file.path);
-                    let result = match &file.insertion_point {
-                        Some(point) => output.insert(&path, &invocation.name, point, file.content),
-                        None => output.add(&path, &invocation.name, file.content),
-                    };
-                    if let Err(error) = result {
-                        errors.push(error);
-                    }
-                }
-            }
-            Err(error) => errors.push(error),
-        }
-    }
-    if !errors.is_empty() {
-        return Err(format!(
-            "{}\nnothing was written",
-            errors.join("\ntrevrpc: ")
-        ));
-    }
-    output.write()?;
-    Ok(())
 }
 
 /// `trevrpc validate`.

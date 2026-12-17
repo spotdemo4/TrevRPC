@@ -87,7 +87,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::compile::compile;
+    use crate::compile::{Trace, compile};
 
     /// A schema whose `app.proto` uses a message of `shared.proto`, imports `unused.proto` without
     /// using it, and imports `trevrpc/options.proto` only for an option.
@@ -131,7 +131,7 @@ message Reply {
             "syntax = \"proto3\";\npackage lib;\nmessage Unused {}\n",
         )
         .unwrap();
-        let schema = compile(&[app], &[vendor]).unwrap();
+        let schema = compile(&[app], &[vendor], &mut Trace::default()).unwrap();
         (dir, schema)
     }
 
@@ -196,7 +196,12 @@ message App {
 "#,
         )
         .unwrap();
-        let schema = compile(&[dir.path().join("app.proto")], &[dir.path().to_path_buf()]).unwrap();
+        let schema = compile(
+            &[dir.path().join("app.proto")],
+            &[dir.path().to_path_buf()],
+            &mut Trace::default(),
+        )
+        .unwrap();
         let sent: Vec<&str> = schema
             .files
             .closure(&["app.proto"], Imports::WithOptionImports)

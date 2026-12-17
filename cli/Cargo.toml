@@ -75,6 +75,7 @@ ureq = { version = "3.6", default-features = false, features = [
   "rustls-no-provider",
   "rustls-webpki-roots",
 ] }
+notify = "9.0.0"
 
 # The pseudo-terminal that the tests of the install offer, which trevrpc makes only on a terminal,
 # run it on.
