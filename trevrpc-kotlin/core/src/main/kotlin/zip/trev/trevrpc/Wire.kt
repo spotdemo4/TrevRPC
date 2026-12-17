@@ -9,6 +9,14 @@ enum class RpcKind(
     BIDIRECTIONAL_STREAMING(3),
     ;
 
+    /** Whether calls of this kind stream their requests. */
+    internal val streamsRequests: Boolean
+        get() = this == CLIENT_STREAMING || this == BIDIRECTIONAL_STREAMING
+
+    /** Whether calls of this kind stream their responses. */
+    internal val streamsResponses: Boolean
+        get() = this == SERVER_STREAMING || this == BIDIRECTIONAL_STREAMING
+
     companion object {
         fun fromValue(value: Int): RpcKind? = entries.firstOrNull { it.value == value }
     }
@@ -54,6 +62,13 @@ data class RpcRequest(
      * stream. The field exists so the codec round-trips what other runtimes send.
      */
     val messageStreams: Boolean = false,
+    /**
+     * The client takes part in field compression: it decodes FIELD_MESSAGE frames on the response
+     * stream (and ZSTD_FIELD_MESSAGE ones when it also offers stream compression), and would send
+     * them once the server's answer says it decodes them. [Client] sets it on calls to methods that
+     * allow stream compression, whether or not the channel configures zstd.
+     */
+    val fieldCompression: Boolean = false,
     /**
      * Not on the wire: asks the transport to record how each response message arrives, as
      * [ResponseFrame.Message.timing], which [CallOptions.messageTiming] sets on server-streaming
@@ -107,6 +122,8 @@ data class RpcAnswer(
     val connectionMetadataId: UInt = 0u,
     /** The server accepts request message streams on the call. This client never sends any. */
     val messageStreams: Boolean = false,
+    /** The server decodes the call's field-compressed requests. */
+    val fieldCompression: Boolean = false,
 )
 
 /**
@@ -181,12 +198,14 @@ data class RpcStatus(
 sealed interface ResponseFrame {
     /**
      * The server's answer to the call's negotiation: [dictionaries] answers its dictionary query,
-     * and [streamCompression] says the server decodes its stream-compressed requests. It is not
-     * header metadata; [Client] consumes it before the headers.
+     * [streamCompression] says the server decodes its stream-compressed requests, and
+     * [fieldCompression] its field-compressed ones. It is not header metadata; [Client] consumes it
+     * before the headers.
      */
     class Answer(
         val dictionaries: List<DictionaryInfo> = emptyList(),
         val streamCompression: Boolean = false,
+        val fieldCompression: Boolean = false,
     ) : ResponseFrame
 
     /** Response headers. Absent headers are equivalent to empty ones. */
@@ -195,9 +214,11 @@ sealed interface ResponseFrame {
     ) : ResponseFrame
 
     /**
-     * One application message. A message read from a ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame is
-     * still compressed: [body] is the zstd data and [compressed] is set until [Client] decompresses
-     * it. [streamSize] is the declared size of a ZSTD_STREAM_MESSAGE. [timing] is how the message's
+     * One application message. A message read from a ZSTD_MESSAGE, ZSTD_STREAM_MESSAGE,
+     * FIELD_MESSAGE or ZSTD_FIELD_MESSAGE frame is still compressed: [body] is the zstd data or the
+     * field payload, and [compressed] is set until [Client] decompresses it. [streamSize] is the
+     * declared size of a ZSTD_STREAM_MESSAGE, or of the field payload a ZSTD_FIELD_MESSAGE
+     * compresses; [fields] says the message is field-compressed. [timing] is how the message's
      * frame arrived, which a transport sets when [RpcRequest.timeMessages] asked for it.
      */
     class Message internal constructor(
@@ -205,12 +226,13 @@ sealed interface ResponseFrame {
         internal val zstd: ZstdHeader?,
         internal val streamSize: Int? = null,
         val timing: MessageTiming? = null,
+        internal val fields: Boolean = false,
     ) : ResponseFrame {
         /** One raw protobuf-encoded message. */
         constructor(body: ByteArray) : this(body, null)
 
         val compressed: Boolean
-            get() = zstd != null || streamSize != null
+            get() = zstd != null || streamSize != null || fields
     }
 
     /**

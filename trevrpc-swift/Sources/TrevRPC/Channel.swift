@@ -21,8 +21,14 @@ public struct ChannelOptions: Sendable {
     /// The memory, in bytes, that stream compression may hold for the channel's calls: about 350
     /// KiB for a direction it decodes and 585 KiB for one it compresses, and the requests an
     /// optimistic call keeps until the server answers, up to 1 MiB per call. Calls beyond it
-    /// compress per message. 64 MiB by default; a negative value turns stream compression off.
+    /// compress per message. 64 MiB by default; a negative value turns stream compression and field
+    /// compression off.
     public var streamCompressionMemory: Int
+    /// Whether calls to `COMPRESSION_STREAM` methods also offer field compression, which encodes each
+    /// streamed direction's messages field by field against its earlier ones, in the same memory
+    /// budget (up to about 250 KiB for a direction it decodes, and what the state of one it
+    /// compresses holds, usually a few KiB, in steps of 32 KiB). Zstd is not needed. On by default.
+    public var fieldCompression: Bool
     /// The most native QUIC connections the channel spreads its calls over while it works them hard
     /// (see ``Channel``); half the processors online, from one to four, by default. One keeps a
     /// single connection.
@@ -61,6 +67,7 @@ public struct ChannelOptions: Sendable {
         connectionMetadata: Metadata = [:],
         compression: Compression? = nil,
         streamCompressionMemory: Int = defaultStreamCompressionMemory,
+        fieldCompression: Bool = true,
         maxQUICConnections: Int = defaultMaxQUICConnections(),
         minQUICConnections: Int = 1,
         quicConnectionCallRate: Int = defaultQUICConnectionCallRate,
@@ -74,6 +81,7 @@ public struct ChannelOptions: Sendable {
         self.connectionMetadata = connectionMetadata
         self.compression = compression
         self.streamCompressionMemory = streamCompressionMemory
+        self.fieldCompression = fieldCompression
         self.maxQUICConnections = maxQUICConnections
         self.minQUICConnections = minQUICConnections
         self.quicConnectionCallRate = quicConnectionCallRate

@@ -1346,6 +1346,13 @@ class CheckTest(unittest.TestCase):
         args = self.parse("--scenario", "server-stream", "--compression", "stream")
         self.assertIn("does not run the server-stream scenario", trevrpc_bench.check(args) or "")
 
+    def test_stream_zstd_runs_the_scenarios_stream_does(self) -> None:
+        for scenario in ("unary", "client-stream", "bidi"):
+            args = self.parse("--scenario", scenario, "--compression", "stream-zstd")
+            self.assertIsNone(trevrpc_bench.check(args))
+        args = self.parse("--scenario", "server-stream", "--compression", "stream-zstd")
+        self.assertIn("does not run the server-stream scenario", trevrpc_bench.check(args) or "")
+
     def test_dictionary_modes_need_a_dictionary(self) -> None:
         args = self.parse("--scenario", "bidi", "--compression", "dictionary")
         self.assertIn("go together", trevrpc_bench.check(args) or "")

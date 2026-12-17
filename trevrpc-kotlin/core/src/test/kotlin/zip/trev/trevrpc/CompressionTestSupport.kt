@@ -2,7 +2,11 @@ package zip.trev.trevrpc
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.time.Duration.Companion.seconds
 
 /** The codec of the plain strings that most tests send. */
 internal val strings = MessageCodec<String>(String::encodeToByteArray, ByteArray::decodeToString)
@@ -27,6 +31,7 @@ internal fun zstdVectors(): Map<String, ByteArray> =
 internal class ScriptedTransport(
     override val compression: Compression?,
     override val streamCompressionBudget: StreamCompressionBudget? = null,
+    override val maxFrameSize: Int = DEFAULT_MAX_FRAME_SIZE,
 ) : RpcTransport {
     private val frames = Channel<ResponseFrame>(Channel.UNLIMITED)
     val requests = mutableListOf<RpcRequest>()
@@ -93,6 +98,9 @@ internal class MultiStreamTransport(
     ) : RpcClientStream {
         private val frames = Channel<ResponseFrame>(Channel.UNLIMITED)
         private val sentFrames = CopyOnWriteArrayList<Pair<Long, ByteArray>>()
+        private val sentCount = MutableStateFlow(0)
+        private val finishSignal = CompletableDeferred<Unit>()
+        private val closeSignal = CompletableDeferred<Unit>()
 
         @Volatile
         var finished = false
@@ -109,6 +117,17 @@ internal class MultiStreamTransport(
         val sent: List<Pair<Long, ByteArray>>
             get() = sentFrames.toList()
 
+        /** Waits until the client has sent [count] frames on the stream. */
+        suspend fun awaitSent(count: Int) {
+            withTimeout(SIGNAL_TIMEOUT) { sentCount.first { it >= count } }
+        }
+
+        /** Waits until the client has finished sending. */
+        suspend fun awaitFinished() = withTimeout(SIGNAL_TIMEOUT) { finishSignal.await() }
+
+        /** Waits until the client has closed the stream. */
+        suspend fun awaitClosed() = withTimeout(SIGNAL_TIMEOUT) { closeSignal.await() }
+
         /** Queues response frames; the stream ends after a STATUS, as a server's does. */
         fun respond(vararg response: ResponseFrame) =
             response.forEach {
@@ -123,10 +142,12 @@ internal class MultiStreamTransport(
             if (closed) throw TrevRpcException(Status.cancelled("stream is closed"))
             sendFailure?.let { throw it }
             sentFrames += frameType to body.copyOf()
+            sentCount.value = sentFrames.size
         }
 
         override suspend fun finishSend() {
             finished = true
+            finishSignal.complete(Unit)
         }
 
         override suspend fun receive(): ResponseFrame? = frames.receiveCatching().getOrNull()
@@ -134,6 +155,7 @@ internal class MultiStreamTransport(
         override suspend fun close(cause: Throwable?) {
             closed = true
             frames.close()
+            closeSignal.complete(Unit)
         }
     }
 
@@ -149,3 +171,6 @@ internal class MultiStreamTransport(
         }
     }
 }
+
+/** How long a test waits on a stream's signal before it fails rather than hangs. */
+private val SIGNAL_TIMEOUT = 5.seconds

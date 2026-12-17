@@ -9,6 +9,7 @@
   qmuxGolden,
   wireGolden,
   zstdGolden,
+  fieldsGolden,
 }:
 let
   # protoc-gen-trevrpc-py, which this package provides like the other runtimes' packages provide
@@ -38,6 +39,7 @@ trev.libs.mkUvPackage {
     TREVRPC_WIRE_GOLDEN = "${wireGolden}";
     TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
     TREVRPC_ZSTD_GOLDEN = "${zstdGolden}";
+    TREVRPC_FIELDS_GOLDEN = "${fieldsGolden}";
   };
 
   postInstall = ''

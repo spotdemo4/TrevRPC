@@ -23,17 +23,32 @@ from protobuf.wkt.google.protobuf.descriptor_pb import (
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodCompression, MethodKind, TrevRpcError
 from trevrpc import _compression as compression_module
-from trevrpc._compression import DECODER_COST, ENCODER_COST, _redacted
+from trevrpc._compression import (
+    DECODER_COST,
+    ENCODER_COST,
+    FIELD_PROBE_EVERY,
+    FIELD_RESERVATION_STEP,
+    CallCompression,
+    ConnectionCompression,
+    FieldGate,
+    FieldSender,
+    StreamBudget,
+    _redacted,
+)
+from trevrpc._fields import DECODER_MEMORY as FIELD_DECODER_MEMORY
+from trevrpc._fields import FieldDecoder
 from trevrpc._frames import FrameType
 from trevrpc._qmux import QMuxSession
 from trevrpc._stream import Stream
-from trevrpc._wire import RpcPriority, StreamCompression
+from trevrpc._wire import RpcAnswer, RpcPriority, StreamCompression
 from trevrpc._zstd import load_dictionary
 
 from .server import WAIT, TestServer, start_server
+from .test_fields import length_delimited
 from .test_zstd import D1, b
 
 M, Z, S = FrameType.MESSAGE, FrameType.ZSTD_MESSAGE, FrameType.ZSTD_STREAM_MESSAGE
+F, ZF = FrameType.FIELD_MESSAGE, FrameType.ZSTD_FIELD_MESSAGE
 TYPE = "google.protobuf.StringValue"
 
 
@@ -74,10 +89,18 @@ class CompressionTest(unittest.IsolatedAsyncioTestCase):
     client_dictionaries: tuple[trevrpc.Dictionary, ...] = (
         trevrpc.Dictionary(b("dict.d1.dictionary"), (TYPE,)),
     )
+    server_fields = False
+    """Whether the server takes field compression."""
+    server_zstd_fields = False
+    """Whether the server zstd-compresses its field-compressed responses."""
 
     @override
     async def asyncSetUp(self) -> None:
-        self.server = await start_server(dictionaries=self.server_dictionaries)
+        self.server = await start_server(
+            dictionaries=self.server_dictionaries,
+            field_compression=self.server_fields,
+            zstd_fields=self.server_zstd_fields,
+        )
         self.addCleanup(self.server.close)
         self.channel = self.new_channel()
 
@@ -258,7 +281,9 @@ class StreamTest(CompressionTest):
         await self.echo_stream(self.channel, STREAM_BIDI, 6)
         call = self.server.calls[0]
         self.assertEqual(call.stream_compression, StreamCompression.OPTIMISTIC)
-        # From each direction's third message.
+        # From each direction's third message. The call offers field compression, which a server
+        # that has none leaves unanswered.
+        self.assertTrue(call.field_compression)
         self.assertEqual(call.request_frames, [M, M, S, S, S, S])
         self.assertEqual(call.response_frames, [M, M, S, S, S, S])
 
@@ -611,6 +636,597 @@ class BudgetTest(CompressionTest):
         self.assertIsNone(channel.stream_budget)
         await self.echo_stream(channel, STREAM_BIDI, 4)
         self.assertEqual(self.server.calls[0].stream_compression, StreamCompression.NONE)
+
+
+class FieldTest(CompressionTest):
+    """Field compression end to end, against a server that has it."""
+
+    client_dictionaries = ()
+    server_fields = True
+
+    async def test_responses_from_the_first_message_and_requests_once_answered(self) -> None:
+        await self.echo_stream(self.channel, STREAM_BIDI, 8)
+        call = self.server.calls[0]
+        self.assertTrue(call.field_compression)
+        self.assertEqual(call.stream_compression, StreamCompression.OPTIMISTIC)
+        frames = call.request_frames
+        # The first request goes before the server's answer. The third starts the zstd context,
+        # which the gate lets compress the field message; after that zstd compresses while it
+        # saves bytes.
+        self.assertEqual(frames[:3], [M, F, ZF])
+        self.assertLessEqual(set(frames[3:]), {F, ZF})
+        self.assertEqual(call.response_frames, [F] * 8)
+
+    async def test_zstd_compresses_field_messages_where_both_sides_enabled_it(self) -> None:
+        self.server.zstd_fields = True
+        await self.echo_stream(self.channel, STREAM_BIDI, 8)
+        call = self.server.calls[0]
+        self.assertEqual(call.response_frames, [F, F] + [ZF] * 6)
+
+    async def test_a_feed_is_field_compressed_from_its_first_message(self) -> None:
+        async with self.channel.server_stream(STREAM_SERVER, StringValue(value="10")) as stream:
+            values = [r.value async for r in stream]
+        self.assertEqual(values, [str(i) for i in range(10)])
+        call = self.server.calls[0]
+        self.assertTrue(call.field_compression)
+        self.assertEqual(call.request_frames, [M])
+        self.assertEqual(call.response_frames, [F] * 10)
+
+    async def test_an_upload_is_field_compressed_once_answered(self) -> None:
+        learned = asyncio.Event()
+        learn = CallCompression.learn
+
+        def watched(compression: CallCompression, answer: RpcAnswer) -> None:
+            learn(compression, answer)
+            learned.set()
+
+        with mock.patch.object(CallCompression, "learn", watched):
+            call = self.channel.client_stream(STREAM_CLIENT)
+            await call.send(StringValue(value=record(0)))
+            # The ANSWER comes at dispatch; the call learns it before the next request goes.
+            await asyncio.wait_for(learned.wait(), WAIT)
+        for i in range(1, 6):
+            await call.send(StringValue(value=record(i)))
+        response = await call.close_and_recv()
+        self.assertEqual(response.value, "".join(record(i) for i in range(6)))
+        frames = self.server.calls[0].request_frames
+        self.assertEqual(frames[0], M)
+        self.assertEqual(frames[1], F)
+        self.assertLessEqual(set(frames[2:]), {F, ZF})
+
+    async def test_field_compression_can_be_turned_off(self) -> None:
+        channel = self.new_channel(field_compression=False)
+        await self.echo_stream(channel, STREAM_BIDI, 6)
+        call = self.server.calls[0]
+        self.assertFalse(call.field_compression)
+        self.assertEqual(call.request_frames, [M, M, S, S, S, S])
+        self.assertEqual(call.response_frames, [M, M, S, S, S, S])
+
+    async def test_without_zstd_only_field_compression_is_offered(self) -> None:
+        with mock.patch.object(compression_module, "AVAILABLE", False):
+            channel = self.new_channel(compression=trevrpc.Compression())
+        self.assertFalse(channel.compression.available)
+        await self.echo_stream(channel, STREAM_BIDI, 6)
+        call = self.server.calls[0]
+        self.assertEqual(call.stream_compression, StreamCompression.NONE)
+        self.assertTrue(call.field_compression)
+        self.assertEqual(call.request_frames, [M] + [F] * 5)
+        self.assertEqual(call.response_frames, [F] * 6)
+
+    async def test_methods_without_stream_compression_do_not_offer_it(self) -> None:
+        await self.channel.unary(PLAIN_UNARY, StringValue(value=LARGE))
+        async with self.channel.bidi_stream(method("Bidi", MethodKind.BIDI_STREAMING)) as call:
+            await call.send(StringValue(value="a"))
+            await call.recv()
+        for call in self.server.calls:
+            self.assertFalse(call.field_compression)
+            self.assertNotIn(F, call.response_frames)
+
+    async def test_a_refused_call_is_replayed_with_the_offer(self) -> None:
+        await self.client_stream(self.channel, REFUSE, 8)
+        refused, replay = self.server.calls
+        self.assertTrue(refused.refused)
+        self.assertTrue(refused.field_compression)
+        self.assertTrue(replay.field_compression)
+        self.assertEqual(replay.stream_compression, StreamCompression.ENABLED)
+        # The server never answered the replay, so nothing was field-compressed.
+        self.assertEqual(replay.request_frames, [M] * 8)
+
+    async def test_the_budget_is_released(self) -> None:
+        await self.echo_stream(self.channel, STREAM_BIDI, 6)
+        await self.client_stream(self.channel, STREAM_CLIENT, 4)
+        await self.client_stream(self.channel, REFUSE, 4)
+        async with self.channel.server_stream(STREAM_SERVER, StringValue(value="5")) as stream:
+            self.assertEqual(len([r async for r in stream]), 5)
+        budget = self.channel.stream_budget
+        assert budget is not None
+        self.assertEqual(budget.used, 0)
+
+    async def test_without_room_for_the_field_decoder_nothing_is_offered(self) -> None:
+        channel = self.new_channel(
+            stream_compression_memory=DECODER_COST + FIELD_DECODER_MEMORY - 1
+        )
+        await self.echo_stream(channel, STREAM_BIDI, 5)
+        call = self.server.calls[0]
+        self.assertFalse(call.field_compression)
+        self.assertNotIn(F, call.request_frames + call.response_frames)
+        self.assertIn(S, call.response_frames)
+
+    async def test_without_room_for_the_field_sender_the_call_still_decodes(self) -> None:
+        memory = DECODER_COST + FIELD_DECODER_MEMORY + FIELD_RESERVATION_STEP - 1
+        channel = self.new_channel(stream_compression_memory=memory)
+        await self.echo_stream(channel, STREAM_BIDI, 5)
+        call = self.server.calls[0]
+        self.assertTrue(call.field_compression)
+        self.assertNotIn(F, call.request_frames)
+        self.assertEqual(call.response_frames, [F] * 5)
+
+    async def test_a_field_message_the_call_did_not_enable_is_internal(self) -> None:
+        m = method("UnaskedField", MethodKind.SERVER_STREAMING, MethodCompression.MESSAGE)
+        with self.assertRaises(TrevRpcError) as caught:
+            async with self.channel.server_stream(m, StringValue(value="a")) as stream:
+                await asyncio.wait_for(stream.recv(), WAIT)
+        self.assertEqual(caught.exception.code, Code.INTERNAL, caught.exception)
+
+
+class FieldServerlessTest(CompressionTest):
+    """A server without field compression leaves the offer unanswered."""
+
+    client_dictionaries = ()
+
+    async def test_the_call_stream_compresses_with_zstd_alone(self) -> None:
+        await self.echo_stream(self.channel, STREAM_BIDI, 6)
+        call = self.server.calls[0]
+        self.assertTrue(call.field_compression)
+        self.assertEqual(call.request_frames, [M, M, S, S, S, S])
+        self.assertEqual(call.response_frames, [M, M, S, S, S, S])
+
+
+def call_compression(
+    m: Method[StringValue, StringValue],
+    *,
+    memory: int = 64 * 1024 * 1024,
+    fields: bool = True,
+    pessimistic: bool = True,
+    max_frame_size: int = 4 * 1024 * 1024,
+    budget: StreamBudget | None = None,
+) -> CallCompression:
+    """A call's compression of `m`, not optimistic unless asked."""
+    budget = budget or StreamBudget(memory, fields=fields)
+    connection = ConnectionCompression(pessimistic=pessimistic)
+    return CallCompression(
+        trevrpc.Compression(), connection, budget, m, max_frame_size=max_frame_size
+    )
+
+
+ANSWER_FIELDS = RpcAnswer((), False, 0, False, field_compression=True)
+ANSWER_BOTH = RpcAnswer((), True, 0, False, field_compression=True)
+
+
+class OfferTest(unittest.TestCase):
+    """What a call offers, decodes and encodes, with room for it and without."""
+
+    def assert_call(
+        self,
+        call: CallCompression,
+        *,
+        offers: bool,
+        decodes: bool,
+        encodes: bool,
+        zstd_responses: bool = True,
+        zstd_requests: bool = True,
+    ) -> None:
+        self.assertEqual(call.field_compression, offers, "offered")
+        self.assertEqual(call._response_fields, decodes, "decodes")
+        self.assertEqual(call._field_sender is not None, encodes, "encodes")
+        self.assertEqual(call._response_stream, zstd_responses, "zstd responses")
+        self.assertEqual(call._request_stream_allowed, zstd_requests, "zstd requests")
+        call.close()
+
+    def test_a_reliable_bidirectional_call(self) -> None:
+        call = call_compression(STREAM_BIDI)
+        self.assertEqual(call.stream_compression, StreamCompression.ENABLED)
+        self.assert_call(call, offers=True, decodes=True, encodes=True)
+
+    def test_field_compression_off(self) -> None:
+        self.assert_call(
+            call_compression(STREAM_BIDI, fields=False), offers=False, decodes=False, encodes=False
+        )
+
+    def test_droppable_requests_are_not_encoded(self) -> None:
+        m = Method(
+            "/t/Bidi",
+            MethodKind.BIDI_STREAMING,
+            StringValue,
+            StringValue,
+            request_delivery=trevrpc.Delivery.DROPPABLE,
+            compression=MethodCompression.STREAM,
+        )
+        self.assert_call(
+            call_compression(m), offers=True, decodes=True, encodes=False, zstd_requests=False
+        )
+
+    def test_a_call_whose_responses_cannot_be_decoded_offers_nothing(self) -> None:
+        """The server's route may send them field-compressed whatever this side leaves out."""
+        for delivery in (trevrpc.Delivery.DROPPABLE, trevrpc.Delivery.UNRELIABLE):
+            m = Method(
+                "/t/Bidi",
+                MethodKind.BIDI_STREAMING,
+                StringValue,
+                StringValue,
+                response_delivery=delivery,
+                compression=MethodCompression.STREAM,
+            )
+            with self.subTest(delivery=delivery):
+                self.assert_call(
+                    call_compression(m),
+                    offers=False,
+                    decodes=False,
+                    encodes=False,
+                    zstd_responses=False,
+                )
+
+    def test_an_upload_offers_for_its_requests(self) -> None:
+        m = Method(
+            "/t/Upload",
+            MethodKind.CLIENT_STREAMING,
+            StringValue,
+            StringValue,
+            response_delivery=trevrpc.Delivery.DROPPABLE,
+            compression=MethodCompression.STREAM,
+        )
+        for call in (call_compression(STREAM_CLIENT), call_compression(m)):
+            self.assert_call(call, offers=True, decodes=False, encodes=True, zstd_responses=False)
+
+    def test_a_feed_offers_for_its_responses(self) -> None:
+        self.assert_call(
+            call_compression(STREAM_SERVER),
+            offers=True,
+            decodes=True,
+            encodes=False,
+            zstd_requests=False,
+        )
+
+    def test_calls_that_do_not_stream_offer_nothing(self) -> None:
+        for m in (UNARY, PLAIN_UNARY, method("Unary", MethodKind.UNARY, MethodCompression.STREAM)):
+            call = call_compression(m)
+            self.assertEqual(call.stream_compression, StreamCompression.NONE)
+            self.assert_call(
+                call,
+                offers=False,
+                decodes=False,
+                encodes=False,
+                zstd_responses=False,
+                zstd_requests=False,
+            )
+
+    def test_without_room_for_the_zstd_decoder_a_call_offers_nothing(self) -> None:
+        call = call_compression(STREAM_BIDI, memory=DECODER_COST - 1)
+        self.assertEqual(call.stream_compression, StreamCompression.NONE)
+        self.assert_call(
+            call,
+            offers=False,
+            decodes=False,
+            encodes=False,
+            zstd_responses=False,
+            zstd_requests=False,
+        )
+
+    def test_without_room_for_the_field_decoder_it_offers_zstd_alone(self) -> None:
+        self.assert_call(
+            call_compression(STREAM_BIDI, memory=DECODER_COST + FIELD_DECODER_MEMORY - 1),
+            offers=False,
+            decodes=False,
+            encodes=False,
+        )
+
+    def test_without_room_for_the_field_sender_it_still_decodes(self) -> None:
+        memory = DECODER_COST + FIELD_DECODER_MEMORY + FIELD_RESERVATION_STEP - 1
+        self.assert_call(
+            call_compression(STREAM_BIDI, memory=memory), offers=True, decodes=True, encodes=False
+        )
+
+    def test_without_room_for_the_field_sender_of_an_upload_it_offers_nothing(self) -> None:
+        self.assert_call(
+            call_compression(STREAM_CLIENT, memory=FIELD_RESERVATION_STEP - 1),
+            offers=False,
+            decodes=False,
+            encodes=False,
+            zstd_responses=False,
+        )
+
+    def test_without_zstd_the_call_offers_field_compression_alone(self) -> None:
+        with mock.patch.object(compression_module, "AVAILABLE", False):
+            config = trevrpc.Compression()
+        for m, decodes, encodes in (
+            (STREAM_BIDI, True, True),
+            (STREAM_CLIENT, False, True),
+            (STREAM_SERVER, True, False),
+        ):
+            budget = StreamBudget(64 * 1024 * 1024)
+            call = CallCompression(config, ConnectionCompression(), budget, m)
+            with self.subTest(kind=m.kind):
+                self.assertEqual(call.stream_compression, StreamCompression.NONE)
+                self.assertFalse(call.optimistic)
+                self.assert_call(
+                    call,
+                    offers=True,
+                    decodes=decodes,
+                    encodes=encodes,
+                    zstd_responses=False,
+                    zstd_requests=False,
+                )
+                self.assertEqual(budget.used, 0)
+
+    def test_without_zstd_or_field_compression_nothing_is_offered(self) -> None:
+        with mock.patch.object(compression_module, "AVAILABLE", False):
+            config = trevrpc.Compression()
+        budget = StreamBudget(64 * 1024 * 1024, fields=False)
+        call = CallCompression(config, ConnectionCompression(), budget, STREAM_BIDI)
+        self.assertEqual(call.stream_compression, StreamCompression.NONE)
+        self.assert_call(
+            call,
+            offers=False,
+            decodes=False,
+            encodes=False,
+            zstd_responses=False,
+            zstd_requests=False,
+        )
+        self.assertEqual(budget.used, 0)
+
+    def test_the_budget_is_given_back(self) -> None:
+        budget = StreamBudget(64 * 1024 * 1024)
+        calls = [call_compression(m, budget=budget) for m in (STREAM_BIDI, STREAM_CLIENT)]
+        self.assertGreater(budget.used, 0)
+        for call in calls:
+            call.close()
+            call.close()
+        self.assertEqual(budget.used, 0)
+
+    def test_an_answer_enables_what_it_says(self) -> None:
+        call = call_compression(STREAM_BIDI)
+        self.assertFalse(call._fields_enabled or call._requests_enabled)
+        call.learn(ANSWER_FIELDS)
+        self.assertTrue(call._fields_enabled)
+        self.assertFalse(call._requests_enabled)
+        call.learn(ANSWER_BOTH)
+        self.assertTrue(call._requests_enabled)
+        call.close()
+        # A call that has nothing to encode ignores it.
+        call = call_compression(STREAM_SERVER)
+        call.learn(ANSWER_BOTH)
+        self.assertFalse(call._fields_enabled)
+        call.close()
+
+
+class FieldFramesTest(unittest.TestCase):
+    """What a call's request direction sends, decoded by the other end of a call."""
+
+    def exchange(
+        self,
+        sender: CallCompression,
+        receiver: CallCompression,
+        messages: list[bytes],
+        *,
+        answer_at: int = 0,
+        answer: RpcAnswer = ANSWER_BOTH,
+    ) -> list[int]:
+        """The frame types of `messages`, once the `answer_at`th has been sent, each decoded."""
+        from trevrpc._frames import FrameReader
+
+        types: list[int] = []
+        for i, message in enumerate(messages):
+            if i == answer_at:
+                sender.learn(answer)
+            reader = FrameReader()
+            reader.feed(sender.encode(message))
+            frame = reader.next()
+            assert frame is not None
+            types.append(frame[0])
+            self.assertEqual(receiver.decode(*frame, 1 << 20), message, f"message {i}")
+        return types
+
+    def test_per_message_before_the_answer_field_messages_after_it(self) -> None:
+        budget = StreamBudget(64 * 1024 * 1024)
+        sender = call_compression(STREAM_BIDI, budget=budget)
+        receiver = call_compression(STREAM_BIDI, budget=budget)
+        messages = [StringValue(value=record(i)).to_binary() for i in range(8)]
+        types = self.exchange(sender, receiver, messages, answer_at=2)
+        # Two before the answer, whose first message starts the zstd context, which stays on
+        # while it pays.
+        self.assertEqual(types[:3], [M, M, ZF])
+        self.assertLessEqual(set(types[3:]), {F, ZF})
+        # Each end holds the decoders of its responses and a field sender's first step; the
+        # sender's zstd context is the only one that started.
+        ends = DECODER_COST + FIELD_DECODER_MEMORY + FIELD_RESERVATION_STEP
+        self.assertEqual(budget.used, 2 * ends + ENCODER_COST)
+        sender.close()
+        receiver.close()
+        self.assertEqual(budget.used, 0)
+
+    def test_requests_are_never_field_compressed_before_an_answer_that_says_so(self) -> None:
+        for answer in (None, RpcAnswer((), True, 0, False)):
+            with self.subTest(answer=answer):
+                sender = call_compression(STREAM_BIDI, pessimistic=False)
+                self.assertTrue(sender.optimistic)
+                messages = [StringValue(value=record(i)).to_binary() for i in range(6)]
+                frames = [sender.encode(m)[0] for m in messages[:2]]
+                if answer is not None:
+                    sender.learn(answer)
+                frames += [sender.encode(m)[0] for m in messages[2:]]
+                self.assertNotIn(F, frames)
+                self.assertNotIn(ZF, frames)
+                self.assertEqual(frames, [M, M, S, S, S, S])
+                sender.close()
+
+    def test_zstd_is_only_used_where_it_was_negotiated(self) -> None:
+        for answer, allowed in ((ANSWER_FIELDS, {M, F}), (ANSWER_BOTH, {M, F, ZF})):
+            sender = call_compression(STREAM_BIDI)
+            receiver = call_compression(STREAM_BIDI)
+            messages = [StringValue(value=record(i)).to_binary() for i in range(8)]
+            types = self.exchange(sender, receiver, messages, answer=answer)
+            self.assertLessEqual(set(types), allowed)
+            if answer is ANSWER_FIELDS:
+                self.assertEqual(set(types), {F})
+            sender.close()
+            receiver.close()
+
+    def test_a_message_the_encoder_declines_goes_another_way_and_leaves_the_state(self) -> None:
+        sender = call_compression(STREAM_BIDI)
+        receiver = call_compression(STREAM_BIDI)
+        # An unknown field with a varint longer than necessary cannot be reproduced.
+        messages = [
+            StringValue(value=record(0)).to_binary(),
+            b"\x08\x81\x00",
+            StringValue(value=record(1)).to_binary(),
+        ]
+        types = self.exchange(sender, receiver, messages, answer=ANSWER_FIELDS)
+        self.assertEqual(types, [F, M, F])
+        sender.close()
+        receiver.close()
+
+    def test_a_payload_past_the_frame_size_stops_field_compression(self) -> None:
+        sender = call_compression(STREAM_BIDI, max_frame_size=4)
+        receiver = call_compression(STREAM_BIDI)
+        messages = [StringValue(value="x" * (3 + i)).to_binary() for i in range(3)]
+        types = self.exchange(sender, receiver, messages, answer=ANSWER_FIELDS)
+        self.assertEqual(types, [M, M, M])
+        assert sender._field_sender is not None
+        self.assertTrue(sender._field_sender.stopped)
+        sender.close()
+        receiver.close()
+
+    def test_a_refused_call_starts_over(self) -> None:
+        sender = call_compression(STREAM_BIDI, pessimistic=False)
+        sender.learn(ANSWER_FIELDS)
+        sender.keep(b"x")
+        field_sender = sender._field_sender
+        assert field_sender is not None
+        field_sender.encoder.encode(StringValue(value="a").to_binary())
+        sender._field_decoder = FieldDecoder()
+        before = field_sender.encoder
+        self.assertEqual(sender.refused(), [b"x"])
+        self.assertIsNot(field_sender.encoder, before)
+        self.assertEqual(field_sender.encoder.held, 0)
+        self.assertFalse(sender._fields_enabled)
+        self.assertIsNone(sender._field_decoder)
+        self.assertTrue(sender.field_compression)
+        # The replay offers again, and waits for its answer like any call.
+        frame = FieldFramesTest.frame_types(sender, [StringValue(value="b").to_binary()])
+        self.assertEqual(frame, [M])
+        sender.learn(ANSWER_FIELDS)
+        self.assertEqual(FieldFramesTest.frame_types(sender, [b"\x0a\x01c"]), [F])
+        sender.close()
+
+    @staticmethod
+    def frame_types(call: CallCompression, messages: list[bytes]) -> list[int]:
+        return [call.encode(m)[0] for m in messages]
+
+
+class DecodingFieldFramesTest(unittest.TestCase):
+    def test_a_call_that_did_not_enable_field_messages_refuses_them(self) -> None:
+        call = call_compression(STREAM_CLIENT)
+        for frame_type in (F, ZF):
+            with self.subTest(frame_type=frame_type), self.assertRaises(TrevRpcError) as caught:
+                call.decode(frame_type, b"\x00\x00", 1 << 20)
+            self.assertEqual(caught.exception.code, Code.INTERNAL)
+        call.close()
+
+    def test_zstd_field_messages_need_zstd_stream_compression(self) -> None:
+        with mock.patch.object(compression_module, "AVAILABLE", False):
+            config = trevrpc.Compression()
+        call = CallCompression(config, ConnectionCompression(), StreamBudget(1 << 26), STREAM_BIDI)
+        with self.assertRaises(TrevRpcError) as caught:
+            call.decode(ZF, b"\x00\x00", 1 << 20)
+        self.assertEqual(caught.exception.code, Code.INTERNAL)
+        call.close()
+
+    def test_a_message_past_the_limit_is_resource_exhausted(self) -> None:
+        from trevrpc._fields import FieldEncoder
+
+        message = StringValue(value="z" * 100).to_binary()
+        payload = FieldEncoder().encode(message)
+        assert payload is not None
+        call = call_compression(STREAM_BIDI)
+        with self.assertRaises(TrevRpcError) as caught:
+            call.decode(F, payload, len(message) - 1)
+        self.assertEqual(caught.exception.code, Code.RESOURCE_EXHAUSTED)
+        call.close()
+
+    def test_an_invalid_payload_is_internal(self) -> None:
+        call = call_compression(STREAM_BIDI)
+        with self.assertRaises(TrevRpcError) as caught:
+            call.decode(F, b"\x0c", 1 << 20)
+        self.assertEqual(caught.exception.code, Code.INTERNAL)
+        call.close()
+
+
+class FieldSenderTest(unittest.TestCase):
+    def test_the_gate_tries_zstd_again_every_32_messages(self) -> None:
+        gate = FieldGate()
+        self.assertTrue(gate.compress())
+        # Zstd that makes messages larger turns it off, and a probe tries it again.
+        while gate.savings > 0:
+            gate.record(100, 104)
+        skipped = 0
+        while not gate.compress():
+            skipped += 1
+        self.assertEqual(skipped, FIELD_PROBE_EVERY)
+        # Savings turn it on, and it stays on while they last.
+        gate.record(100, 20)
+        for _ in range(10):
+            self.assertTrue(gate.compress())
+            gate.record(100, 20)
+
+    def test_the_gate_decays_by_an_eighth_toward_zero(self) -> None:
+        gate = FieldGate()
+        gate.savings = -9
+        gate.record(10, 10)
+        self.assertEqual(gate.savings, -8)
+        gate.savings = 9
+        gate.record(10, 10)
+        self.assertEqual(gate.savings, 8)
+
+    def test_a_sender_reserves_what_its_state_holds_in_steps(self) -> None:
+        # Sixteen string fields of random values: their tables grow past the first step, which a
+        # budget of 40 KiB has no room to follow with a second.
+        rng = random.Random(9)
+
+        def random_message() -> bytes:
+            return b"".join(length_delimited(field, rng.randbytes(60)) for field in range(1, 17))
+
+        for name, limit, stops in (("cannot grow", 40 << 10, True), ("can grow", 1 << 20, False)):
+            with self.subTest(name):
+                budget = StreamBudget(limit)
+                sender = FieldSender.attach(budget, 4 * 1024 * 1024)
+                assert sender is not None
+                self.assertEqual(budget.used, FIELD_RESERVATION_STEP)
+                results: list[bytes | None] = []
+                for _ in range(200):
+                    results.append(sender.encode(random_message()))
+                    # The reservation covers the state, in whole steps, while the sender runs; it
+                    # does not shrink when the state does.
+                    if not sender.stopped:
+                        self.assertGreaterEqual(budget.used, sender.encoder.held)
+                        self.assertEqual(budget.used % FIELD_RESERVATION_STEP, 0)
+                self.assertIsNotNone(results[0])
+                if stops:
+                    stopped = results.index(None)
+                    self.assertTrue(all(r is None for r in results[stopped:]))
+                    # The message that outgrew the budget still went out; a stopped sender holds
+                    # nothing of the budget.
+                    self.assertTrue(sender.stopped)
+                    self.assertEqual(budget.used, 0)
+                else:
+                    self.assertNotIn(None, results)
+                    self.assertGreater(budget.used, FIELD_RESERVATION_STEP)
+                sender.release()
+                self.assertEqual(budget.used, 0)
+
+    def test_a_sender_needs_room_for_its_first_step(self) -> None:
+        budget = StreamBudget(FIELD_RESERVATION_STEP - 1)
+        self.assertIsNone(FieldSender.attach(budget, 1 << 20))
+        self.assertEqual(budget.used, 0)
 
 
 class MalformedTest(CompressionTest):

@@ -334,8 +334,8 @@ export interface ConnectionMetadataSource {
 }
 
 /**
- * A Channel's stream compression memory budget, from `ConnectOptions.streamCompressionMemory`.
- * See `Transport.streamCompressionBudget`.
+ * A Channel's stream compression memory budget, from `ConnectOptions.streamCompressionMemory` and
+ * `ConnectOptions.fieldCompression`. See `Transport.streamCompressionBudget`.
  */
 export interface StreamCompressionBudget {
   readonly [streamCompressionBudgetBrand]: true;
@@ -369,8 +369,8 @@ export interface Transport {
    */
   readonly connectionMetadata?: ConnectionMetadataSource;
   /**
-   * The memory budget of the stream compression contexts of calls on this transport; a Channel's
-   * own. A transport that wraps a Channel forwards it, or its calls get a default budget of their
+   * The memory budget of the stream compression contexts and field compression state of calls on
+   * this transport; a Channel's own. A transport that wraps a Channel forwards it, or its calls get a default budget of their
    * own.
    */
   readonly streamCompressionBudget?: StreamCompressionBudget;
@@ -926,7 +926,8 @@ export interface ConnectOptions {
    * Compresses messages with the dictionaries these settings hold, from `createCompression()` in
    * `@trevrpc/trevrpc-js/zstd`. Dictionaries are negotiated with the server per session, so a
    * message whose dictionary the server lacks travels uncompressed. Compression settings also
-   * enable stream compression on methods that allow it, even without dictionaries.
+   * enable zstd stream compression on methods that allow it, even without dictionaries. Field
+   * compression, which needs no zstd, is on without them; see `fieldCompression`.
    *
    * A promise of the settings, such as `createCompression()` itself, lets `createChannel()` return
    * right away while the WebAssembly compiles: it settles while the first session is established,
@@ -939,10 +940,20 @@ export interface ConnectOptions {
    */
   compression?: Compression | PromiseLike<Compression>;
   /**
-   * The memory, in bytes, the stream compression contexts of this channel's calls may hold.
-   * Defaults to 64 MiB; 0 turns stream compression off. Calls beyond it compress per message.
+   * The memory, in bytes, the stream compression contexts and the field compression state of this
+   * channel's calls may hold. Defaults to 64 MiB; 0 turns stream compression and field compression
+   * off. Calls beyond it compress per message.
    */
   streamCompressionMemory?: number;
+  /**
+   * Whether calls to methods that allow stream compression (`COMPRESSION_STREAM`) also encode
+   * their messages field by field against the call's earlier messages, as FIELD_MESSAGE frames,
+   * which shrinks small structured messages that zstd barely does. It is on by default, even
+   * without `compression`, since it needs no zstd: with compression settings, the field-encoded
+   * messages may also go through the call's zstd context. Set it to `false` to leave it off. It
+   * shares the `streamCompressionMemory` budget.
+   */
+  fieldCompression?: boolean;
   /**
    * Request metadata for all of the channel's calls, such as a bearer token, which crosses each
    * connection once instead of in every request. A call's own `metadata` wins over an entry with
@@ -1025,7 +1036,10 @@ export class Channel implements Transport {
   readonly compression?: Compression;
   /** The connection metadata of the channel's calls, which a wrapping Transport forwards. */
   readonly connectionMetadata: ConnectionMetadataSource;
-  /** The stream compression memory budget of the channel's calls, which a wrapping Transport forwards. */
+  /**
+   * The stream compression and field compression memory budget of the channel's calls, which a
+   * wrapping Transport forwards.
+   */
   readonly streamCompressionBudget: StreamCompressionBudget;
   /** The interceptors from the connect options, which a wrapping Transport forwards. */
   readonly interceptors: readonly CallInterceptor[];

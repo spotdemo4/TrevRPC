@@ -114,7 +114,7 @@ class OptimisticStreamCompressionTest {
                 call.send(messages[4])
                 call.closeSend()
             }
-            eventually { replayed.finished }
+            replayed.awaitFinished()
             val sent = if (closeFirst) messages.take(4) else messages
             // The replay waits for the answer, which has not come, so every message travels on its own.
             assertEquals(List(sent.size) { FrameType.MESSAGE }, replayed.sent.map { it.first })
@@ -158,7 +158,7 @@ class OptimisticStreamCompressionTest {
 
             val replayed = withTimeout(5.seconds) { transport.opened.receive() }
             call.closeSend()
-            eventually { replayed.finished }
+            replayed.awaitFinished()
             // Every message reaches the replayed stream once, the one whose write failed included.
             messages.take(3).zip(replayed.sent).forEach { (message, frame) -> assertArrayEquals(message, frame.second) }
             assertEquals(3, replayed.sent.size)
@@ -228,7 +228,7 @@ class OptimisticStreamCompressionTest {
             val refused = transport.opened.receive()
             call.send(messages[0])
             refused.respond(ResponseFrame.Status(Status.resourceExhausted("no memory"), refusedStreamCompression = true))
-            eventually { refused.closed }
+            refused.awaitClosed()
             call.close()
             val error = assertThrows(TrevRpcException::class.java) { runBlocking { call.send(messages[1]) } }
             assertEquals(Code.CANCELLED, error.status.code)
@@ -251,7 +251,7 @@ class OptimisticStreamCompressionTest {
             messages.take(3).forEach { call.send(it) }
             refused.respond(ResponseFrame.Status(Status.resourceExhausted("no memory"), refusedStreamCompression = true))
             val replayed = withTimeout(5.seconds) { transport.opened.receive() }
-            eventually { replayed.sent.size == 3 }
+            replayed.awaitSent(3)
             replayed.respond(ResponseFrame.Headers(), ResponseFrame.Message(messages[1]), ResponseFrame.Status(Status.ok()))
             assertArrayEquals(messages[1], call.receive())
             assertNull(call.receive())
@@ -359,10 +359,4 @@ class OptimisticStreamCompressionTest {
 
     private fun streamMessage(payload: ByteArray): ResponseFrame.Message =
         WireCodec.decodeResponseFrame(Frame(FrameType.ZSTD_STREAM_MESSAGE, payload)) as ResponseFrame.Message
-
-    private suspend fun eventually(condition: () -> Boolean) {
-        withTimeout(5.seconds) {
-            while (!condition()) delay(5.milliseconds)
-        }
-    }
 }

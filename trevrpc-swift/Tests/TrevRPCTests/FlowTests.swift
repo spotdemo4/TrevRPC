@@ -53,11 +53,14 @@ func acceptMessageStreams(_ stream: FakeStream, _ call: BidiStreamingCall<Text, 
         #expect(flow == 7)
         let frames = datagramFrames(datagram, from: start)?.map { $0.frame.payload }
         #expect(frames == [encoded("a"), encoded("b")])
-        // A length past the end, or a ZSTD_STREAM_MESSAGE, drops it whole.
+        // A length past the end, or a ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE, drops
+        // it whole.
         #expect(datagramFrames(Array(datagram.dropLast()), from: start) == nil)
-        var streamCompressed = encodeDatagram(flow: 7, frame: messageFrame("a"))
-        appendFrame(.zstdStreamMessage, [1], to: &streamCompressed)
-        #expect(datagramFrames(streamCompressed, from: start) == nil)
+        for type in [FrameType.zstdStreamMessage, .fieldMessage, .zstdFieldMessage] {
+            var streamCompressed = encodeDatagram(flow: 7, frame: messageFrame("a"))
+            appendFrame(type, [1], to: &streamCompressed)
+            #expect(datagramFrames(streamCompressed, from: start) == nil, "\(type)")
+        }
         #expect(datagramFlow([0, 0]) == nil)
     }
 
@@ -95,6 +98,12 @@ func acceptMessageStreams(_ stream: FakeStream, _ call: BidiStreamingCall<Text, 
             read(encodeMessageStream(flow: 1, frame: messageFrame("a") + messageFrame("b")))
                 == .invalid("more than one message"))
         #expect(read(encodeMessageStream(flow: 1, frame: encodeFrame(.headers, []))) == .invalid("frame of type 2"))
+        // A message that needs the call's own stream, whose context it carries, fails the call.
+        #expect(
+            read(encodeMessageStream(flow: 1, frame: encodeFrame(.fieldMessage, [0]))) == .invalid("frame of type 10"))
+        #expect(
+            read(encodeMessageStream(flow: 1, frame: encodeFrame(.zstdFieldMessage, [0])))
+                == .invalid("frame of type 11"))
         #expect(
             read(encodeMessageStream(flow: 1, frame: Array(messageFrame("abc").dropLast())))
                 == .invalid("truncated frame"))

@@ -12,6 +12,7 @@
   playwright-driver,
   wireGolden,
   zstdGolden,
+  fieldsGolden,
   interopProto,
   trevrpcProto,
   trevrpc-js-qmux,
@@ -84,6 +85,7 @@ let
       ../.oxlintrc.json
       wireGolden
       zstdGolden
+      fieldsGolden
       interopProto
       trevrpcProto
       (lib.fileset.difference ./. (

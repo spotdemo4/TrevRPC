@@ -24,7 +24,11 @@ Its methods take and return `google.protobuf.StringValue`:
 Compression follows the server side of the protocol: it answers dictionary queries from its own
 dictionaries (which compress `google.protobuf.StringValue`), decodes every compressed request,
 compresses responses as the call accepts, accepts optimistic calls at dispatch, and records each
-message's frame type. Methods for compression:
+message's frame type. Field compression is off, as in a server that has none, until
+`TestServer.field_compression` is set: it then decodes field-compressed requests, which its ANSWER
+says, and field-compresses the responses of the calls that offered it, as ZSTD_FIELD_MESSAGE frames
+from the third message when `TestServer.zstd_fields` is set and the call enabled zstd. Methods for
+compression:
 
 - `/test.Echo/Refuse` is `ClientStream` registered without stream compression: it refuses
   optimistic calls.
@@ -36,7 +40,8 @@ message's frame type. Methods for compression:
 - `/test.Echo/NoAnswer` is `ClientStream` that sends HEADERS first and never answers.
 - `/test.Echo/BadZstd` and `/test.Echo/TooLarge` respond with an invalid ZSTD_MESSAGE, and one
   declaring more than 4 MiB.
-- `/test.Echo/UnaskedStream` sends a ZSTD_STREAM_MESSAGE on a call that did not enable it.
+- `/test.Echo/UnaskedStream` sends a ZSTD_STREAM_MESSAGE on a call that did not enable it, and
+  `/test.Echo/UnaskedField` a FIELD_MESSAGE.
 - `/test.Echo/RefuseLater` is `ClientStream` registered without stream compression. Over QMux, it
   reads nothing of an optimistic call until `TestServer.refuse_now` is set, then refuses it and
   discards its requests.
@@ -106,6 +111,7 @@ from cryptography.x509.oid import NameOID
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import TrevRpcError
 from trevrpc._datagram import datagram_frames
+from trevrpc._fields import FieldDecoder, FieldEncoder
 from trevrpc._frames import FrameReader, FrameType, encode_frame
 from trevrpc._message_stream import (
     MessageStreamReader,
@@ -149,12 +155,19 @@ TOO_LARGE_ZSTD = bytes.fromhex("e0010040000001000000")  # declares 4 MiB + 1 byt
 UNASKED_STREAM = bytes.fromhex(
     "404700300c020072440f15b037070d68b79c3112489a6c69c9831d33539f4c558931077d0238d2d2cdc1870c42bf6dee7d3e659f5ade8c5e850a94f92c24967aa3352983e98d0400"
 )
+UNASKED_FIELD = bytes.fromhex("00010a0001")  # a layout of one string field, then an empty string
 _REFUSE = ("Refuse", "StopRefuse")
 _REFUSE_LATER = ("BoundedEcho", "RefuseLater", "AnswerEarly", "StopEarly")
 _EARLY = ("AnswerEarly", "StopEarly")
 REFUSAL = encode_frame(FrameType.STATUS, _varint_field(1, 8) + _varint_field(4, 1))
 ECHO_UNSENT_LIMIT = 4 * 1024
-_MESSAGE_KINDS = (FrameType.MESSAGE, FrameType.ZSTD_MESSAGE, FrameType.ZSTD_STREAM_MESSAGE)
+_MESSAGE_KINDS = (
+    FrameType.MESSAGE,
+    FrameType.ZSTD_MESSAGE,
+    FrameType.ZSTD_STREAM_MESSAGE,
+    FrameType.FIELD_MESSAGE,
+    FrameType.ZSTD_FIELD_MESSAGE,
+)
 WAIT = 5.0
 """How long a test waits for the server to see something."""
 HANG_GUARD = 60.0
@@ -253,6 +266,8 @@ class ServerCall:
     query: list[tuple[int, bytes]] = field(default_factory=list[tuple[int, bytes]])
     """The REQUEST's dictionary_query, as (ID, fingerprint)."""
     stream_compression: int = 0
+    field_compression: bool = False
+    """The REQUEST's field_compression."""
     request_frames: list[int] = field(default_factory=list[int])
     """The frame type of each request message."""
     response_frames: list[int] = field(default_factory=list[int])
@@ -295,8 +310,14 @@ class ServerCall:
     refusing: bool = False
     """Refuses once enough requests arrived (`BoundedEcho`)."""
     dictionaries: dict[int, LoadedDictionary] = field(default_factory=dict[int, LoadedDictionary])
+    fields: bool = False
+    """Whether the server takes field compression, and the call's responses use it."""
+    zstd_fields: bool = False
+    """Whether the server zstd-compresses field-compressed responses once the call allows it."""
     _inflater: StreamDecompressor | None = None
     _deflater: StreamCompressor | None = None
+    _field_decoder: FieldDecoder | None = None
+    _field_encoder: FieldEncoder | None = None
 
     @property
     def ended_by_client(self) -> bool:
@@ -351,6 +372,10 @@ class ServerCall:
                 call.priority = (priority.urgency, priority.incremental)
             elif number == 11 and isinstance(value, int):
                 call.message_streams = bool(value)
+            elif number == 12 and isinstance(value, int):
+                call.field_compression = bool(value)
+        call.fields = server.field_compression
+        call.zstd_fields = server.zstd_fields
         call.streams_accepted = (
             server.message_streams
             and call.message_streams
@@ -438,6 +463,17 @@ class ServerCall:
             and self.name not in _REFUSE_LATER
         )
 
+    @property
+    def _field_requests(self) -> bool:
+        """Whether the server decodes the call's field-compressed requests."""
+        return (
+            self.fields
+            and self.field_compression
+            and self.kind in (1, 3)
+            and self.name not in _REFUSE
+            and self.name not in _REFUSE_LATER
+        )
+
     def opening(self) -> bytes:
         """What the server sends at dispatch: a refusal, an ANSWER, or nothing."""
         if self.streams_accepted and self.answer_gate is not None and not self.answer_gate.is_set():
@@ -457,6 +493,7 @@ class ServerCall:
         if (
             not self.query
             and not self._stream_requests
+            and not self._field_requests
             and not self.stored_metadata
             and not self.streams_accepted
         ):
@@ -471,6 +508,8 @@ class ServerCall:
             payload += _varint_field(3, self.stored_metadata)
         if self.streams_accepted:
             payload += _varint_field(4, 1)
+        if self._field_requests:
+            payload += _varint_field(5, 1)
         return encode_frame(FrameType.ANSWER, payload)
 
     def resolve_metadata(self, store: dict[int, dict[str, bytes]]) -> bool:
@@ -508,6 +547,18 @@ class ServerCall:
             if self._inflater is None:
                 self._inflater = StreamDecompressor(self._lookup)  # pyrefly: ignore[bad-argument-type]
             payload = self._inflater.decompress(payload, MAX_FRAME)
+        elif frame_type in (FrameType.FIELD_MESSAGE, FrameType.ZSTD_FIELD_MESSAGE):
+            if not self._field_requests:
+                raise CompressionError("invalid", "field compression not enabled")
+            if frame_type == FrameType.ZSTD_FIELD_MESSAGE:
+                if not self._stream_requests:
+                    raise CompressionError("invalid", "stream compression not enabled")
+                if self._inflater is None:
+                    self._inflater = StreamDecompressor(self._lookup)  # pyrefly: ignore[bad-argument-type]
+                payload = self._inflater.decompress(payload, MAX_FRAME)
+            if self._field_decoder is None:
+                self._field_decoder = FieldDecoder()
+            payload = self._field_decoder.decode(payload, MAX_FRAME)
         value = StringValue.from_binary(payload).value
         self.values.append(value)
         return value
@@ -519,7 +570,18 @@ class ServerCall:
         usable = self._confirmed() if self.query else {0: None, **self.dictionaries}
         accepted = [i for i in self.accept if i in usable]
         streams = self.stream_compression != 0 and self.kind in (2, 3)
-        if streams and len(self.response_frames) >= 2:
+        fields = None
+        if self.fields and self.field_compression and self.kind in (2, 3):
+            if self._field_encoder is None:
+                self._field_encoder = FieldEncoder()
+            fields = self._field_encoder.encode(payload)
+        if fields is not None:
+            frame = encode_frame(FrameType.FIELD_MESSAGE, fields)
+            if self.zstd_fields and streams and len(self.response_frames) >= 2:
+                if self._deflater is None:
+                    self._deflater = StreamCompressor(None, 1)
+                frame = encode_frame(FrameType.ZSTD_FIELD_MESSAGE, self._deflater.compress(fields))
+        elif streams and len(self.response_frames) >= 2:
             if self._deflater is None:
                 seed = next((usable[i] for i in accepted if i), None)
                 self._deflater = StreamCompressor(seed, 1)
@@ -645,6 +707,10 @@ async def _handle(
             case "UnaskedStream":
                 await queue.get()
                 frame = encode_frame(FrameType.ZSTD_STREAM_MESSAGE, UNASKED_STREAM)
+                wire.send(frame + _status_frame(), end=True)
+            case "UnaskedField":
+                await queue.get()
+                frame = encode_frame(FrameType.FIELD_MESSAGE, UNASKED_FIELD)
                 wire.send(frame + _status_frame(), end=True)
             case "Unreliable" | "Droppable":
                 await _flowing(server, call, wire, queue, echo=True)
@@ -1238,6 +1304,12 @@ class TestServer:
     malformed_datagrams: bool = False
     datagram_count_extra: int = 0
     refuse_now: asyncio.Event = field(default_factory=asyncio.Event)
+    field_compression: bool = False
+    """Whether the server takes field compression: it decodes field-compressed requests and
+    field-compresses the responses of calls that offer it."""
+    zstd_fields: bool = False
+    """Whether the server zstd-compresses its field-compressed responses, from the third, on calls
+    that enabled stream compression."""
     message_streams: bool = True
     """Whether the server answers the message streams a REQUEST asks for."""
     answer_gate: asyncio.Event | None = None
@@ -1311,14 +1383,22 @@ async def start_server(
     max_uni_streams: int | None = None,
     dictionaries: tuple[LoadedDictionary, ...] = (),
     qmux_stream_window: int = 4 * 1024 * 1024 + 16,
+    field_compression: bool = False,
+    zstd_fields: bool = False,
 ) -> TestServer:
     """Starts the server on loopback ports; `max_streams` lowers how many bidirectional streams
     the client may have open at once (128 by default), `max_uni_streams` how many unidirectional
     streams it may (128 by default), and `qmux_stream_window` how much of a
-    request stream the QMux server receives before it reads."""
+    request stream the QMux server receives before it reads. `field_compression` and `zstd_fields`
+    set the server's options of those names."""
     directory = tempfile.TemporaryDirectory()
     cert, key = _certificate(Path(directory.name))
-    test_server = TestServer(ca=str(cert), dictionaries={d.id: d for d in dictionaries})
+    test_server = TestServer(
+        ca=str(cert),
+        dictionaries={d.id: d for d in dictionaries},
+        field_compression=field_compression,
+        zstd_fields=zstd_fields,
+    )
 
     configuration = QuicConfiguration(
         is_client=False, alpn_protocols=["trevrpc/1"], max_datagram_frame_size=65535

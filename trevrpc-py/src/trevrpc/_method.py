@@ -33,7 +33,7 @@ class Delivery(IntEnum):
     On native QUIC the client sends and accepts the messages of a `DROPPABLE` direction on message
     streams, and those of an `UNRELIABLE` one that do not travel as datagrams; elsewhere, and
     until the server accepts message streams, they go on the call's stream, as `RELIABLE` ones do.
-    Neither is stream-compressed."""
+    Neither is stream-compressed or field-compressed."""
 
     RELIABLE = 0
     DROPPABLE = 1

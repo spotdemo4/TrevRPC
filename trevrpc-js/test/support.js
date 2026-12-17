@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 
 import { deferred } from "../src/async.js";
 import { encodeMessage, parseStreamChunk } from "../src/compression.js";
+import { FieldDecoder, FieldEncoder } from "../src/field-compression.js";
 import {
   FrameReader,
   FrameType,
@@ -551,10 +552,17 @@ export async function readGoldenVectors(file) {
  * stream-compresses responses from the third. `answer: false` leaves requests uncompressed, as a
  * server out of budget or one whose route does not decode them, and then `refuses` says to refuse
  * an optimistic call; `compressResponses: false` leaves responses uncompressed.
+ *
+ * With `fields`, it also does field compression where the REQUEST offers it: it answers with
+ * `fieldCompression`, decodes FIELD_MESSAGE requests (and ZSTD_FIELD_MESSAGE ones when it decodes
+ * stream-compressed requests too), and sends every response field-compressed, through its zstd
+ * context from the third when it stream-compresses responses.
  */
 export class ServerStreams {
   /** How many requests arrived stream-compressed. */
   received = 0;
+  /** How many requests arrived field-compressed. */
+  fieldReceived = 0;
   #compression;
   #offered;
   #optimistic;
@@ -564,8 +572,14 @@ export class ServerStreams {
   #encoder;
   #decoder;
   #inFrame = false;
+  #fieldDecoder;
+  #fieldEncoder;
 
-  constructor(compression, request, { answer = true, compressResponses = true } = {}) {
+  constructor(
+    compression,
+    request,
+    { answer = true, compressResponses = true, fields = false } = {},
+  ) {
     this.#compression = compression;
     this.#offered =
       request.streamCompression === StreamCompression.Enabled ||
@@ -573,6 +587,10 @@ export class ServerStreams {
     this.#optimistic = request.streamCompression === StreamCompression.Optimistic;
     this.#answer = this.#offered && answer;
     this.#compressResponses = this.#offered && compressResponses;
+    if (fields && request.fieldCompression === true) {
+      this.#fieldDecoder = new FieldDecoder();
+      this.#fieldEncoder = new FieldEncoder();
+    }
   }
 
   /** Whether the call is optimistic and not answered, so the server must refuse it. */
@@ -582,7 +600,11 @@ export class ServerStreams {
 
   /** The ANSWER fields of the answer, if any. */
   get answer() {
-    return this.#answer ? { streamCompression: true } : {};
+    const answer = this.#answer ? { streamCompression: true } : {};
+    if (this.#fieldDecoder !== undefined) {
+      answer.fieldCompression = true;
+    }
+    return answer;
   }
 
   /** The message of a request frame `{ type, payload }`. */
@@ -590,9 +612,27 @@ export class ServerStreams {
     if (type === FrameType.Message) {
       return payload;
     }
+    if (type === FrameType.FieldMessage || type === FrameType.ZstdFieldMessage) {
+      if (
+        this.#fieldDecoder === undefined ||
+        (type === FrameType.ZstdFieldMessage && !this.#answer)
+      ) {
+        throw new Error(`unexpected request frame of type ${type}`);
+      }
+      this.fieldReceived += 1;
+      return this.#fieldDecoder.decode(
+        type === FrameType.ZstdFieldMessage ? this.#inflate(payload) : payload,
+        1 << 24,
+      );
+    }
     if (type !== FrameType.ZstdStreamMessage || !this.#answer) {
       throw new Error(`unexpected request frame of type ${type}`);
     }
+    return this.#inflate(payload);
+  }
+
+  /** Decompresses the payload of a ZSTD_STREAM_MESSAGE or ZSTD_FIELD_MESSAGE. */
+  #inflate(payload) {
     const size = readVarint(payload, 0);
     const chunk = payload.subarray(size.next);
     const info = parseStreamChunk(chunk, !this.#inFrame, 16);
@@ -613,14 +653,25 @@ export class ServerStreams {
   /** Encodes a response: per message for the first two, then through the call's context. */
   encode(body) {
     this.#sent += 1;
+    const fields = this.#fieldEncoder?.encode(body);
+    if (fields !== undefined) {
+      if (!this.#compressResponses || this.#sent < 3) {
+        return { type: FrameType.FieldMessage, payload: fields, size: body.byteLength };
+      }
+      return this.#compress(fields, FrameType.ZstdFieldMessage, body.byteLength);
+    }
     if (!this.#compressResponses || this.#sent < 3) {
       return encodeMessage(body);
     }
+    return this.#compress(body, FrameType.ZstdStreamMessage, body.byteLength);
+  }
+
+  #compress(body, type, size) {
     this.#encoder ??= this.#compression.streamEncoder(undefined, 16);
     const chunk = this.#encoder.encode(body);
     const payload = new Uint8Array(varintLength(body.byteLength) + chunk.byteLength);
     payload.set(chunk, writeVarint(payload, 0, body.byteLength));
-    return { type: FrameType.ZstdStreamMessage, payload, size: body.byteLength };
+    return { type, payload, size };
   }
 
   close() {

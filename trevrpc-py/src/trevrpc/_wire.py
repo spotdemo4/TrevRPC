@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 
 from ._status import StatusDetail
+from ._varint import encode_uvarint, read_uvarint
 
 
 class WireError(ValueError):
@@ -33,13 +34,7 @@ class StreamCompression(IntEnum):
 # Encoding
 
 
-def _uvarint(value: int) -> bytes:
-    out = bytearray()
-    while value > 0x7F:
-        out.append((value & 0x7F) | 0x80)
-        value >>= 7
-    out.append(value)
-    return bytes(out)
+_uvarint = encode_uvarint
 
 
 def _tag(number: int, wire_type: int) -> bytes:
@@ -126,6 +121,7 @@ class RpcRequest:
     connection_metadata: ConnectionMetadata | None = None
     priority: RpcPriority | None = None
     message_streams: bool = False
+    field_compression: bool = False
 
     def encode(self) -> bytes:
         out = bytearray()
@@ -145,6 +141,7 @@ class RpcRequest:
         if self.priority is not None:
             out += _len_field(10, self.priority.encode())
         out += _varint_field(11, self.message_streams)
+        out += _varint_field(12, self.field_compression)
         return bytes(out)
 
 
@@ -187,22 +184,10 @@ def read_fields(data: bytes) -> Iterator[tuple[int, int, int | bytes]]:
 
 
 def _read_uvarint(data: bytes, pos: int) -> tuple[int, int]:
-    value = 0
-    shift = 0
-    end = len(data)
-    while True:
-        if pos >= end:
-            raise WireError("truncated varint")
-        byte = data[pos]
-        pos += 1
-        value |= (byte & 0x7F) << shift
-        if byte < 0x80:
-            if shift == 63 and byte > 1:
-                raise WireError("varint overflows 64 bits")
-            return value, pos
-        shift += 7
-        if shift > 63:
-            raise WireError("varint is longer than 10 bytes")
+    try:
+        return read_uvarint(data, pos)
+    except ValueError as error:
+        raise WireError(str(error)) from None
 
 
 def _skip_group(data: bytes, pos: int, number: int) -> int:
@@ -323,6 +308,7 @@ class RpcAnswer:
     stream_compression: bool
     connection_metadata: int
     message_streams: bool
+    field_compression: bool = False
 
     @classmethod
     def decode(cls, data: bytes) -> RpcAnswer:
@@ -330,6 +316,7 @@ class RpcAnswer:
         stream_compression = False
         connection_metadata = 0
         message_streams = False
+        field_compression = False
         for number, _, value in read_fields(data):
             if number == 1:
                 info_id = 0
@@ -346,4 +333,12 @@ class RpcAnswer:
                 connection_metadata = _uint32(value)
             elif number == 4:
                 message_streams = _int(value) != 0
-        return cls(tuple(dictionaries), stream_compression, connection_metadata, message_streams)
+            elif number == 5:
+                field_compression = _int(value) != 0
+        return cls(
+            tuple(dictionaries),
+            stream_compression,
+            connection_metadata,
+            message_streams,
+            field_compression,
+        )

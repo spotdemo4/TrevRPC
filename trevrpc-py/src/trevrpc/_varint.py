@@ -1,4 +1,5 @@
-"""QUIC variable-length integers (RFC 9000, section 16), which frame headers use."""
+"""QUIC variable-length integers (RFC 9000, section 16), which frame headers use, and protobuf's
+base-128 varints, which the control messages and field compression use."""
 
 from __future__ import annotations
 
@@ -48,3 +49,40 @@ def decode_varint(data: bytes | bytearray | memoryview, pos: int) -> tuple[int, 
     for i in range(pos + 1, end):
         value = (value << 8) | data[i]
     return value, end
+
+
+def encode_uvarint(value: int) -> bytes:
+    """Encodes `value`, which must not be negative, as a protobuf varint: seven bits at a time,
+    least significant group first."""
+    if value < 0x80:
+        return bytes((value,))
+    if value < 0x4000:
+        return bytes(((value & 0x7F) | 0x80, value >> 7))
+    out = bytearray()
+    while value > 0x7F:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def read_uvarint(data: bytes | bytearray | memoryview, pos: int) -> tuple[int, int]:
+    """Reads the protobuf varint at `pos`, accepting any encoding of up to 10 bytes whose value
+    fits 64 bits. Returns the value and the position after it; raises `ValueError` for one that
+    is truncated, too long or too large."""
+    value = 0
+    shift = 0
+    end = len(data)
+    while True:
+        if pos >= end:
+            raise ValueError("truncated varint")
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            if shift == 63 and byte > 1:
+                raise ValueError("varint overflows 64 bits")
+            return value, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint is longer than 10 bytes")

@@ -1,11 +1,12 @@
 package zip.trev.trevrpc
 
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The streamed directions of a method that may use stream compression: one zstd context per
- * direction of a call, so later messages compress against earlier ones (ZSTD_STREAM_MESSAGE).
+ * direction of a call, so later messages compress against earlier ones (ZSTD_STREAM_MESSAGE), and
+ * field compression, which encodes each message field by field against the direction's earlier
+ * ones (FIELD_MESSAGE and ZSTD_FIELD_MESSAGE; see [StreamCompressionBudget.fieldCompression]).
  * Generated clients pass it for methods whose schema sets `COMPRESSION_STREAM`, leaving out
  * directions that do not stream, that the schema marks unreliable, or whose message type has a field
  * marked `debug_redact`. A direction that does not stream is ignored.
@@ -20,8 +21,8 @@ data class CompressStream(
     /** The directions that [kind] streams. */
     internal fun effective(kind: RpcKind): CompressStream =
         CompressStream(
-            requests = requests && (kind == RpcKind.CLIENT_STREAMING || kind == RpcKind.BIDIRECTIONAL_STREAMING),
-            responses = responses && (kind == RpcKind.SERVER_STREAMING || kind == RpcKind.BIDIRECTIONAL_STREAMING),
+            requests = requests && kind.streamsRequests,
+            responses = responses && kind.streamsResponses,
         )
 
     companion object {
@@ -36,18 +37,25 @@ data class CompressStream(
 const val DEFAULT_STREAM_COMPRESSION_MEMORY: Long = 64L * 1024 * 1024
 
 /**
- * The memory a channel's stream-compressed calls may hold in zstd contexts, in [bytes]; 0 turns
- * stream compression off. A call reserves a decompressing context when it offers stream
- * compression on a method whose responses stream, and a compressing context when it starts
- * compressing requests; a call that cannot reserve one falls back to per-message compression.
- * The requests an optimistic call keeps for its replay count against it too. Reservations end with
- * the call.
+ * The memory a channel's stream-compressed calls may hold in zstd contexts and field compression
+ * state, in [bytes]; 0 turns stream compression and field compression off. A call reserves a
+ * decompressing context when it offers stream compression on a method whose responses stream, and a
+ * compressing context when it starts compressing requests; a call that cannot reserve one falls
+ * back to per-message compression. Field compression reserves the state that decodes a streamed
+ * response direction up front, and the state that encodes a request direction as it grows, in steps
+ * of 32 KiB; a call that cannot reserve the first does not offer it. The requests an optimistic
+ * call keeps for its replay count against the budget too. Reservations end with the call.
+ *
+ * With [fieldCompression] false, calls never offer field compression, whatever the budget: zstd
+ * stream compression is then all a call may use. Field compression needs no zstd, so a channel
+ * without [Compression] still offers it.
  *
  * A channel talks to one origin, so the budget also remembers whether that server takes optimistic
  * calls: calls are optimistic until the server refuses one, and again once it answers one.
  */
 class StreamCompressionBudget(
     val bytes: Long = DEFAULT_STREAM_COMPRESSION_MEMORY,
+    val fieldCompression: Boolean = true,
 ) {
     private val available = AtomicLong(bytes)
 
@@ -62,23 +70,42 @@ class StreamCompressionBudget(
     internal val enabled: Boolean
         get() = bytes > 0
 
-    /** Reserves [cost] bytes, or returns null if the budget does not have them. */
-    internal fun reserve(cost: Long): Reservation? {
+    /** Takes [cost] bytes, or returns false if the budget does not have them. */
+    private fun take(cost: Long): Boolean {
         while (true) {
             val current = available.get()
-            if (current < cost) return null
-            if (available.compareAndSet(current, current - cost)) return Reservation(cost)
+            if (current < cost) return false
+            if (available.compareAndSet(current, current - cost)) return true
         }
     }
 
-    /** Memory set aside for one context; [release] returns it once. */
-    internal inner class Reservation(
-        private val cost: Long,
-    ) {
-        private val released = AtomicBoolean(false)
+    /** Reserves [cost] bytes, or returns null if the budget does not have them. */
+    internal fun reserve(cost: Long): Reservation? = if (take(cost)) Reservation(cost) else null
 
+    /** Memory set aside for one context or one state; [release] returns it once. */
+    internal inner class Reservation(
+        cost: Long,
+    ) {
+        private var held = cost
+        private var released = false
+
+        /** The bytes the reservation holds, [grow]n included. */
+        val size: Long
+            @Synchronized get() = held
+
+        /** Reserves [extra] more bytes, or returns false if the budget does not have them or the reservation was released. */
+        @Synchronized
+        fun grow(extra: Long): Boolean {
+            if (released || !take(extra)) return false
+            held += extra
+            return true
+        }
+
+        @Synchronized
         fun release() {
-            if (released.compareAndSet(false, true)) available.addAndGet(cost)
+            if (released) return
+            released = true
+            available.addAndGet(held)
         }
     }
 }
@@ -128,22 +155,47 @@ private fun streamEncoderCost(level: Int): Long =
 private const val STREAM_COMPRESSION_START = 3
 
 /**
- * The stream compression of one call. Created only when the call offers it: [offer] is the call's
- * `stream_compression`. Responses are decompressed with one context if the response direction is
- * enabled, and requests are compressed with another from their third message once the server's
- * ANSWER accepted them, or from the start of an [optimistic] call, which the server accepts or refuses
- * before reading any of them. The sender and the receiver each use their half; [close] may come
- * from either.
+ * A request message as it goes on the wire: the [payload] of a frame of [type], one of
+ * ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and ZSTD_FIELD_MESSAGE.
+ */
+internal class EncodedRequest(
+    val type: Long,
+    val payload: ByteArray,
+)
+
+/**
+ * The stream compression and field compression of one call. Created only when the call offers
+ * either: [offer] is the call's `stream_compression`, which a channel without zstd ([compression]
+ * null) leaves out, and [fieldOffer] its `field_compression`.
+ *
+ * Responses are decompressed with one zstd context if the response direction is enabled, and decoded
+ * field by field with one [FieldDecoder] if field compression is offered for it. Requests are
+ * compressed with another context from their third message once the server's ANSWER accepted them,
+ * or from the start of an [optimistic] call, which the server accepts or refuses before reading any
+ * of them; they are field-compressed once the ANSWER accepted that, never optimistically, and a
+ * field-compressed message also goes through the zstd context while it runs and pays. The sender and
+ * the receiver each use their half; [close] may come from either.
  */
 internal class CallStreams private constructor(
-    private val compression: Compression,
+    private val compression: Compression?,
     private val budget: StreamCompressionBudget,
     private val directions: CompressStream,
     private val dictionaries: CallCompression?,
     private val decoderReservation: StreamCompressionBudget.Reservation?,
     val optimistic: Boolean,
+    private val fieldSender: FieldSender?,
+    private val fieldDecoder: FieldDecoder?,
+    private val fieldDecoderReservation: StreamCompressionBudget.Reservation?,
 ) {
-    val offer = if (optimistic) StreamCompression.OPTIMISTIC else StreamCompression.ENABLED
+    val offer =
+        when {
+            compression == null -> StreamCompression.NONE
+            optimistic -> StreamCompression.OPTIMISTIC
+            else -> StreamCompression.ENABLED
+        }
+
+    /** Whether the call offers field compression: it decodes the field-compressed responses it may get, and encodes requests once answered. */
+    val fieldOffer = fieldSender != null || fieldDecoder != null
 
     private val lock = Any()
     private var closed = false
@@ -164,38 +216,85 @@ internal class CallStreams private constructor(
     private var failed = false
 
     /**
-     * Records the server's answer from the call's ANSWER: [accepted] enables compressed requests.
-     * An optimistic call already compresses, and the server accepts it with its ANSWER.
+     * Records the server's answer from the call's ANSWER: [accepted] enables compressed requests, and
+     * [fieldsAccepted] field-compressed ones. An optimistic call already compresses, and the server
+     * accepts it with its ANSWER.
      */
-    fun learn(accepted: Boolean) {
-        if (!accepted || !directions.requests) return
+    fun learn(
+        accepted: Boolean,
+        fieldsAccepted: Boolean = false,
+    ) {
+        if (fieldsAccepted) fieldSender?.enabled = true
+        if (!accepted || compression == null || !directions.requests) return
         requestsEnabled = true
         // The server decodes again: later calls to it may be optimistic.
         budget.optimistic = true
     }
 
     /**
-     * The ZSTD_STREAM_MESSAGE payload of a request message, or null if it travels in another
-     * frame: before the third message, before the answer, or when the budget is spent.
+     * The frame of a request message when it is compressed: a FIELD_MESSAGE once the server's answer
+     * accepted field-compressed requests (a ZSTD_FIELD_MESSAGE while the zstd context runs and pays),
+     * a ZSTD_STREAM_MESSAGE once the zstd context runs, or null if it travels in another frame: before
+     * the third message, before the answer, when the budget is spent or when the field encoder
+     * declines the message.
      */
-    fun compressRequest(message: ByteArray): ByteArray? =
+    fun encodeRequest(message: ByteArray): EncodedRequest? =
         synchronized(lock) {
             sent++
             if (closed) return null
-            if (encoder == null && !stopped && sent >= STREAM_COMPRESSION_START && requestsEnabled) start()
+            val sender = fieldSender
+            if (sender != null && sender.active) encodeFields(sender, message)?.let { return it }
+            startEncoderIfDue()
             val encoder = encoder ?: return null
-            val chunk =
-                try {
-                    encoder.compress(message)
-                } catch (error: RuntimeException) {
-                    // The context is unusable, and the server's is now ahead of it.
-                    throw TrevRpcException(Status.internal("stream compression failed"), error)
-                }
-            QuicVarint.encode(message.size.toLong()) + chunk
+            QuicVarint.encode(message.size.toLong()).let { EncodedRequest(FrameType.ZSTD_STREAM_MESSAGE, it + compress(encoder, message)) }
         }
 
+    /**
+     * Encodes a message with field compression, as a ZSTD_FIELD_MESSAGE while the zstd context runs
+     * and pays, else as a FIELD_MESSAGE. It returns null, and changes nothing, when the field encoder
+     * declines the message; the caller then sends it another way.
+     */
+    private fun encodeFields(
+        sender: FieldSender,
+        message: ByteArray,
+    ): EncodedRequest? {
+        val fields = sender.encoder.encode(message) ?: return null
+        if (sender.maxFrame > 0 && fields.size > sender.maxFrame) {
+            // The receiver would refuse the frame, and has not seen the message, so the direction
+            // sends no more field-compressed messages.
+            sender.stop()
+            return null
+        }
+        sender.cover()
+        if (sender.gate.compress()) {
+            startEncoderIfDue()
+            encoder?.let { encoder ->
+                val payload = QuicVarint.encode(fields.size.toLong()) + compress(encoder, fields)
+                sender.gate.record(fields.size, payload.size)
+                return EncodedRequest(FrameType.ZSTD_FIELD_MESSAGE, payload)
+            }
+        }
+        return EncodedRequest(FrameType.FIELD_MESSAGE, fields)
+    }
+
+    private fun compress(
+        encoder: ZstdStreamEncoder,
+        data: ByteArray,
+    ): ByteArray =
+        try {
+            encoder.compress(data)
+        } catch (error: RuntimeException) {
+            // The context is unusable, and the server's is now ahead of it.
+            throw TrevRpcException(Status.internal("stream compression failed"), error)
+        }
+
+    /** Starts the request context if the message being sent is the first it compresses with one. */
+    private fun startEncoderIfDue() {
+        if (compression != null && encoder == null && !stopped && sent >= STREAM_COMPRESSION_START && requestsEnabled) start(compression)
+    }
+
     /** Creates the request context, starting from the request dictionary the server confirmed. */
-    private fun start() {
+    private fun start(compression: Compression) {
         val reservation = budget.reserve(streamEncoderCost(compression.level))
         if (reservation == null) {
             stopped = true
@@ -211,28 +310,59 @@ internal class CallStreams private constructor(
     }
 
     /**
-     * Decompresses a response read from a ZSTD_STREAM_MESSAGE frame. A message above [maxSize] is
-     * `ResourceExhausted`, found before decompressing; every other fault is `Internal`, after which
-     * the direction cannot continue.
+     * Decompresses a response read from a ZSTD_STREAM_MESSAGE frame, or decodes one read from a
+     * FIELD_MESSAGE or ZSTD_FIELD_MESSAGE. A message above [maxSize] is `ResourceExhausted`, found
+     * before decompressing a ZSTD_STREAM_MESSAGE or ZSTD_FIELD_MESSAGE, and as decoding passes it for
+     * a field message; every other fault is `Internal`, after which the direction cannot continue.
      */
     fun inflate(
         message: ResponseFrame.Message,
         maxSize: Int,
     ): ResponseFrame.Message {
-        val size = checkNotNull(message.streamSize)
-        if (size > maxSize) {
+        val size = message.streamSize
+        if (size != null && size > maxSize) {
             throw TrevRpcException(Status.resourceExhausted("response message is $size bytes, maximum is $maxSize"))
         }
         synchronized(lock) {
-            if (!directions.responses || decoderReservation == null || closed || failed) {
-                throw invalidStream("stream-compressed message where stream compression is not enabled")
-            }
+            if (closed || failed) throw invalidStream("stream-compressed message where stream compression is not enabled")
             try {
-                return ResponseFrame.Message(decode(message.body, size), null, null, message.timing)
+                val body =
+                    if (message.fields) {
+                        decodeFields(message, size, maxSize)
+                    } else {
+                        if (!directions.responses || decoderReservation == null) {
+                            throw invalidStream("stream-compressed message where stream compression is not enabled")
+                        }
+                        decode(message.body, checkNotNull(size))
+                    }
+                return ResponseFrame.Message(body, null, null, message.timing)
             } catch (error: TrevRpcException) {
                 failed = true
                 throw error
             }
+        }
+    }
+
+    /**
+     * Decodes the payload of a FIELD_MESSAGE ([size] null), or of a ZSTD_FIELD_MESSAGE, whose chunk
+     * the call's zstd context decompresses to [size] bytes first.
+     */
+    private fun decodeFields(
+        message: ResponseFrame.Message,
+        size: Int?,
+        maxSize: Int,
+    ): ByteArray {
+        if (size != null && (!directions.responses || decoderReservation == null)) {
+            throw invalidStream("stream-compressed message where stream compression is not enabled")
+        }
+        val decoder = fieldDecoder ?: throw invalidStream("field-compressed message where field compression is not enabled")
+        val payload = if (size == null) message.body else decode(message.body, size)
+        try {
+            return decoder.decode(payload, maxSize)
+        } catch (_: FieldTooLargeException) {
+            throw TrevRpcException(Status.resourceExhausted("field-compressed message exceeds maximum $maxSize"))
+        } catch (error: FieldFormatException) {
+            throw invalidStream("invalid FIELD_MESSAGE payload: ${error.message}")
         }
     }
 
@@ -269,28 +399,66 @@ internal class CallStreams private constructor(
         }
         encoderReservation?.release()
         decoderReservation?.release()
+        fieldSender?.release()
+        fieldDecoderReservation?.release()
     }
 
     companion object {
         /**
-         * The stream compression of a call to a method whose [directions] may use it, or null if
-         * the call does not offer it: no direction applies, the budget is off, or a call whose
-         * responses stream cannot reserve their context. It is optimistic when its requests may be
-         * compressed, [optimistic] allows it, and the server has not refused an optimistic call
-         * since it last answered one.
+         * The stream compression and field compression of a call to a method whose [directions] may
+         * use them, or null if the call offers neither: no direction applies, the budget is off, a call
+         * whose responses stream cannot reserve their zstd context, or no zstd ([compression] null) and
+         * no field compression. It is optimistic when its requests may be compressed, [optimistic]
+         * allows it, and the server has not refused an optimistic call since it last answered one.
+         *
+         * Field compression is offered unless the budget turned it off or the call's responses stream
+         * and are not field-compressed, which the client then could not decode; [streamsResponses] says
+         * whether they stream. The field state of the responses is reserved now, since the server may
+         * start sending as soon as it reads the offer, and the first step of the requests'. Without
+         * room for the responses' state the call offers no field compression, in either direction.
+         * [maxFrameSize] is the largest payload the server takes.
          */
         fun open(
-            compression: Compression,
+            compression: Compression?,
             budget: StreamCompressionBudget?,
             directions: CompressStream,
             dictionaries: CallCompression?,
             optimistic: Boolean = true,
+            streamsResponses: Boolean = directions.responses,
+            maxFrameSize: Int = DEFAULT_MAX_FRAME_SIZE,
         ): CallStreams? {
             if (budget == null || !budget.enabled || !directions.any) return null
             val reservation =
-                if (directions.responses) budget.reserve(STREAM_DECODER_COST) ?: return null else null
-            val optimisticCall = optimistic && directions.requests && budget.optimistic
-            return CallStreams(compression, budget, directions, dictionaries, reservation, optimisticCall)
+                if (compression != null && directions.responses) budget.reserve(STREAM_DECODER_COST) ?: return null else null
+            var fields = budget.fieldCompression && (directions.responses || !streamsResponses)
+            var fieldDecoder: FieldDecoder? = null
+            var fieldDecoderReservation: StreamCompressionBudget.Reservation? = null
+            if (fields && directions.responses) {
+                fieldDecoderReservation = budget.reserve(FIELD_DECODER_MEMORY)
+                if (fieldDecoderReservation == null) fields = false else fieldDecoder = FieldDecoder()
+            }
+            var fieldSender: FieldSender? = null
+            if (fields && directions.requests) {
+                val senderReservation = budget.reserve(FIELD_RESERVATION_STEP)
+                if (senderReservation != null) {
+                    fieldSender = FieldSender(senderReservation, maxFrameSize)
+                } else if (fieldDecoder == null) {
+                    fields = false
+                }
+            }
+            if (compression == null && !fields) return null
+            val optimisticCall = compression != null && optimistic && directions.requests && budget.optimistic
+            return CallStreams(
+                compression,
+                budget,
+                directions,
+                dictionaries,
+                reservation,
+                optimisticCall,
+                fieldSender,
+                fieldDecoder,
+                fieldDecoderReservation,
+            )
         }
     }
 }

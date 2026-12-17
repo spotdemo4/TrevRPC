@@ -184,6 +184,8 @@ Cronet hides which calls share a connection, and servers keep nothing over the H
 
 The same settings enable [stream compression](Compression.md#stream-compression) on methods marked `COMPRESSION_STREAM`, even without dictionaries (`Compression(emptyList())`); generated clients pass a `CompressStream` value to the streaming `Client` methods. `CronetTransportOptions.streamCompressionMemory` bounds the memory those contexts hold (64 MiB by default; 0 turns it off). Requests are compressed [optimistically](Protocol-and-Wire-Format.md#optimistic-stream-compression): a call keeps up to 1 MiB of its requests, within that budget, until the server accepts it, and replays itself transparently if the server refuses it; after a refusal, calls to that origin wait for the server's answer until one gets it.
 
+[Field compression](Compression.md#field-compression) needs no zstd-jni: on methods marked `COMPRESSION_STREAM`, a channel encodes streamed messages field by field even without `Compression` settings, and adds zstd behind it when they are set. It shares `streamCompressionMemory`, and `CronetTransportOptions(fieldCompression = false)` turns it off.
+
 They also enable [compression without a dictionary](Compression.md#compression-without-a-dictionary) on methods marked `COMPRESSION_MESSAGE` or `COMPRESSION_STREAM`, even without dictionaries (`Compression(emptyList())` is enough); generated clients pass a `CompressMessages` value, leaving out message types with a field marked `debug_redact` (hand-written calls pass `compressMessages =`). Responses compress from the first call; a streaming request compresses once its own call's answer arrives, and unary and server-streaming requests never do.
 
 ### Request validation

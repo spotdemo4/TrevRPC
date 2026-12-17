@@ -30,6 +30,7 @@ import zip.trev.trevrpc.CallOptions
 import zip.trev.trevrpc.Client
 import zip.trev.trevrpc.Code
 import zip.trev.trevrpc.ConnectionMetadata
+import zip.trev.trevrpc.DEFAULT_MAX_FRAME_SIZE
 import zip.trev.trevrpc.DEFAULT_STREAM_COMPRESSION_MEMORY
 import zip.trev.trevrpc.Frame
 import zip.trev.trevrpc.FrameDecoder
@@ -708,6 +709,70 @@ class Http3RpcTransportTest {
             assertEquals(Code.RESOURCE_EXHAUSTED, (reading.receiveFailure() as TrevRpcException).status.code)
             assertEquals(0L, CronetTransportOptions(streamCompressionMemory = 0).streamCompressionMemory)
             assertThrows(IllegalArgumentException::class.java) { CronetTransportOptions(streamCompressionMemory = -1) }
+        }
+
+    @Test
+    fun `field-compressed messages travel as FIELD_MESSAGE and ZSTD_FIELD_MESSAGE frames and count at their payload size`() =
+        runTest {
+            val fake = FakeFactory()
+            val transport = Http3RpcTransport(fake, coroutineContext = coroutineContext, shutdownContext = coroutineContext)
+            assertTrue(transport.streamCompressionBudget.fieldCompression, "field compression is on by default")
+            assertEquals(DEFAULT_MAX_FRAME_SIZE, transport.maxFrameSize)
+            val stream = openStreaming(transport, fake)
+            // The same bytes, as the payload of a FIELD_MESSAGE and, after its size, of a ZSTD_FIELD_MESSAGE.
+            for (type in listOf(FrameType.FIELD_MESSAGE, FrameType.ZSTD_FIELD_MESSAGE)) {
+                val payload = if (type == FrameType.FIELD_MESSAGE) FIELD_PAYLOAD else STREAM_PAYLOAD
+                val send = async { stream.send(payload, type) }
+                runCurrent()
+                val written = FrameDecoder().feed(fake.onlyWrite().bytes).single()
+                assertEquals(type, written.type)
+                assertArrayEquals(payload, written.payload)
+                fake.completeWrite()
+                send.await()
+            }
+            fake.headers(validHeaders())
+            fake.deliverRead(
+                encodeFrame(FrameType.FIELD_MESSAGE, FIELD_PAYLOAD) +
+                    encodeFrame(FrameType.ZSTD_FIELD_MESSAGE, STREAM_PAYLOAD) +
+                    statusFrame(Status.ok()),
+            )
+            runCurrent()
+            val field = stream.receive() as ResponseFrame.Message
+            assertTrue(field.compressed)
+            assertArrayEquals(FIELD_PAYLOAD, field.body)
+            val zstdField = stream.receive() as ResponseFrame.Message
+            assertTrue(zstdField.compressed)
+            // The body is the chunk after the size of the field payload, still compressed.
+            assertArrayEquals(STREAM_PAYLOAD.copyOfRange(2, STREAM_PAYLOAD.size), zstdField.body)
+
+            // A ZSTD_FIELD_MESSAGE counts at the field payload it declares, here 71 bytes, a FIELD_MESSAGE at its own.
+            val limited = CronetTransportOptions(maxFrameSize = 64)
+            assertEquals(64, Http3RpcTransport(FakeFactory(), limited, coroutineContext, shutdownContext = coroutineContext).maxFrameSize)
+            val smallFake = FakeFactory()
+            val small =
+                openStreaming(Http3RpcTransport(smallFake, limited, coroutineContext, shutdownContext = coroutineContext), smallFake)
+            val error = runCatching { small.send(STREAM_PAYLOAD, FrameType.ZSTD_FIELD_MESSAGE) }.exceptionOrNull()
+            assertEquals(Code.RESOURCE_EXHAUSTED, (error as TrevRpcException).status.code)
+            val tooLong = runCatching { small.send(ByteArray(65), FrameType.FIELD_MESSAGE) }.exceptionOrNull()
+            assertEquals(Code.RESOURCE_EXHAUSTED, (tooLong as TrevRpcException).status.code)
+            val readFake = FakeFactory()
+            val reading =
+                openStreaming(Http3RpcTransport(readFake, limited, coroutineContext, shutdownContext = coroutineContext), readFake)
+            readFake.headers(validHeaders())
+            readFake.deliverRead(encodeFrame(FrameType.ZSTD_FIELD_MESSAGE, STREAM_PAYLOAD))
+            runCurrent()
+            assertEquals(Code.RESOURCE_EXHAUSTED, (reading.receiveFailure() as TrevRpcException).status.code)
+
+            // The option turns field compression off for the channel's budget, which stays on for zstd.
+            val off =
+                Http3RpcTransport(
+                    FakeFactory(),
+                    CronetTransportOptions(fieldCompression = false),
+                    coroutineContext,
+                    shutdownContext = coroutineContext,
+                )
+            assertFalse(off.streamCompressionBudget.fieldCompression)
+            assertEquals(DEFAULT_STREAM_COMPRESSION_MEMORY, off.streamCompressionBudget.bytes)
         }
 
     @Test
@@ -2003,6 +2068,9 @@ private fun decodeRequestFrame(bytes: ByteArray): RpcRequest {
 /** `ok.small` of the compression golden vectors: a 71-byte message compressed into 23 bytes. */
 private val COMPRESSED_PAYLOAD =
     "2101478d0000203238397d047c00cac4a5bd2f4f413605".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+/** A FIELD_MESSAGE payload: field 1 of a message of its direction, as a first message writes it. */
+private val FIELD_PAYLOAD = "000101000a0868656c6c6f776f726c64".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
 /** `stream.plain.1` of the compression golden vectors: a 71-byte message in a 12-byte chunk. */
 private val STREAM_PAYLOAD = "40474c000010317d0100a2a00108".chunked(2).map { it.toInt(16).toByte() }.toByteArray()

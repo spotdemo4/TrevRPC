@@ -116,11 +116,20 @@ interface RpcTransport {
         get() = null
 
     /**
-     * The memory budget of stream compression on this transport, or null for none, which turns it
-     * off. Stream compression also needs [compression].
+     * The memory budget of stream compression and field compression on this transport, or null for
+     * none, which turns both off. Stream compression also needs [compression]; field compression,
+     * which needs no zstd, does not, unless the budget turns it off.
      */
     val streamCompressionBudget: StreamCompressionBudget?
         get() = null
+
+    /**
+     * The largest frame payload the transport sends and takes. A field-compressed message whose
+     * payload is larger could not be sent, so [Client] stops field-compressing the call's requests
+     * instead of letting the receiver's state fall behind the sender's.
+     */
+    val maxFrameSize: Int
+        get() = DEFAULT_MAX_FRAME_SIZE
 
     /**
      * The channel's connection metadata, which [Client] puts in the REQUEST of every call, or null
@@ -160,9 +169,10 @@ interface RpcTransport {
 interface RpcClientStream {
     /**
      * Writes one message frame: [body] is the message of a MESSAGE frame, or the payload of a
-     * ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame when [frameType] says so (see
-     * [encodeMessageFrame]). [Client] sends compressed frames only on a transport that has
-     * [RpcTransport.compression]. [Client] cancels
+     * ZSTD_MESSAGE, ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE frame when [frameType]
+     * says so (see [encodeMessageFrame]). [Client] sends zstd-compressed frames only on a transport
+     * that has [RpcTransport.compression], and field-compressed ones only after the server's ANSWER
+     * said it decodes them. [Client] cancels
      * a send in flight when the response ends the call, so implementations must stay cancellable.
      * A transport that stops accepting writes because the server ended the call should fail with a
      * [TrevRpcException]; [Client] reports the server's status or the response error instead when
@@ -422,7 +432,15 @@ class Client(
         val compression = configured?.call(requestCodec.messageType, codec.messageType, streamsRequest = !finishSend, compressMessages)
         val budget = transport.streamCompressionBudget
         val directions = compressStream.effective(kind)
-        val streams = configured?.let { CallStreams.open(it, budget, directions, compression) }
+        val streams =
+            CallStreams.open(
+                configured,
+                budget,
+                directions,
+                compression,
+                streamsResponses = kind.streamsResponses,
+                maxFrameSize = transport.maxFrameSize,
+            )
         val request = request(path, kind, options, compression, streams, transport.connectionMetadata)
         val deadline = options.timeout?.let { timeSource.markNow() + it }
         val stream =
@@ -436,7 +454,15 @@ class Client(
         val replay =
             if (configured != null && budget != null && streams?.optimistic == true) {
                 OptimisticReplay(transport, request, deadline, responseContext, budget) {
-                    CallStreams.open(configured, budget, directions, compression, optimistic = false)
+                    CallStreams.open(
+                        configured,
+                        budget,
+                        directions,
+                        compression,
+                        optimistic = false,
+                        streamsResponses = kind.streamsResponses,
+                        maxFrameSize = transport.maxFrameSize,
+                    )
                 }
             } else {
                 null
@@ -1183,6 +1209,7 @@ private fun request(
         acceptDictionaries = compression?.accept.orEmpty(),
         dictionaryQuery = compression?.query.orEmpty(),
         streamCompression = streams?.offer ?: StreamCompression.NONE,
+        fieldCompression = streams?.fieldOffer ?: false,
         connectionMetadata = connectionMetadata,
         priority = options.priority?.clamped(),
         timeMessages = options.messageTiming && (kind == RpcKind.SERVER_STREAMING || kind == RpcKind.BIDIRECTIONAL_STREAMING),

@@ -89,6 +89,13 @@ test("a message stream without exactly one message frame is invalid", async () =
       message("a"),
       encodeFrame(FrameType.ZstdStreamMessage, bytes(0)),
     ],
+    FIELD_MESSAGE: [bytes(0, 1), encodeFrame(FrameType.FieldMessage, bytes(0))],
+    ZSTD_FIELD_MESSAGE: [bytes(0, 1), encodeFrame(FrameType.ZstdFieldMessage, bytes(0))],
+    "a FIELD_MESSAGE after the message": [
+      bytes(0, 1),
+      message("a"),
+      encodeFrame(FrameType.FieldMessage, bytes(0)),
+    ],
     "a message and a ZSTD_MESSAGE": [
       bytes(0, 1),
       message("a"),

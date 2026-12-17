@@ -217,7 +217,7 @@ has none on message streams. Datagrams have no priority either.
 Messages travel compressed with zstd where the server agrees, negotiated per connection; see
 [Compression](https://trev.zip/llc/TrevRPC/wiki/Compression). The codec is the standard library's
 `compression.zstd`, so it needs no extra dependency; on a Python built without libzstd, nothing is
-compressed.
+compressed with zstd, and field compression (below) still works.
 
 - **Dictionaries** trained on your messages compress every message of their types:
 
@@ -237,9 +237,17 @@ compressed.
   it, which the caller never sees. Each channel holds at most `stream_compression_memory` bytes
   for it (64 MiB by default; negative turns it off), about 350 KiB per direction it decodes and
   585 KiB per direction it compresses.
+- **Field compression** encodes the messages of those same streamed directions field by field
+  against the direction's earlier messages, so counters, timestamps, prices and repeated strings
+  shrink to a few bytes each, and zstd compresses what is left while that saves bytes. It needs
+  no zstd, so a Python built without libzstd offers it too. It is on by default: responses use it
+  from the first message, and requests once the server's answer says it decodes them. It shares
+  the stream compression memory: about 246 KiB per direction it decodes, and for one it encodes
+  what its state holds, in steps of 32 KiB. `field_compression=False` turns it off for a channel,
+  which leaves zstd alone.
 
 Message types with a field marked `debug_redact` never compress without a dictionary or with
-stream compression.
+stream compression or field compression.
 
 ## Flow control
 

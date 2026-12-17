@@ -12,6 +12,7 @@
   qmuxGolden,
   wireGolden,
   zstdGolden,
+  fieldsGolden,
 }:
 let
   # The products it installs, rather than every target: the TrevRPCGenerator plugin's protoc, which
@@ -127,6 +128,7 @@ trev.libs.mkSwiftPackage (finalAttrs: {
       TREVRPC_WIRE_GOLDEN = "${wireGolden}";
       TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
       TREVRPC_ZSTD_GOLDEN = "${zstdGolden}";
+      TREVRPC_FIELDS_GOLDEN = "${fieldsGolden}";
     };
   };
 

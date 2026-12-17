@@ -379,7 +379,8 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
     @override
     async def asyncSetUp(self) -> None:
         self.channel = FakeChannel()
-        self.channel.stream_budget = StreamBudget(1 << 20)
+        # Room for an optimistic call's decoders, field state and compressing context.
+        self.channel.stream_budget = StreamBudget(2 << 20)
         self.transport = self.channel.transport
 
     async def start(

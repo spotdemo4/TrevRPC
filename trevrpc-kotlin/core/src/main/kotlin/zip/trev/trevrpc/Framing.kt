@@ -15,7 +15,21 @@ object FrameType {
     /** A request-stream frame that changes a running call's priority; this client never sends it. */
     const val PRIORITY_UPDATE: Long = 9
 
-    fun isKnown(type: Long): Boolean = type in MESSAGE..PRIORITY_UPDATE
+    /** A message encoded field by field against the direction's earlier messages (field compression). */
+    const val FIELD_MESSAGE: Long = 10
+
+    /** A FIELD_MESSAGE payload compressed with the direction's zstd context. */
+    const val ZSTD_FIELD_MESSAGE: Long = 11
+
+    fun isKnown(type: Long): Boolean = type in MESSAGE..ZSTD_FIELD_MESSAGE
+
+    /** Whether frames of [type] carry one application message, possibly compressed. */
+    internal fun carriesMessage(type: Long): Boolean =
+        type == MESSAGE ||
+            type == ZSTD_MESSAGE ||
+            type == ZSTD_STREAM_MESSAGE ||
+            type == FIELD_MESSAGE ||
+            type == ZSTD_FIELD_MESSAGE
 }
 
 /**
@@ -42,8 +56,9 @@ fun encodeFrame(
 }
 
 /**
- * Encodes a MESSAGE, ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame. A compressed message counts at the
- * size of the message it carries, so that size is limited by [maxFrameSize] too.
+ * Encodes a MESSAGE, ZSTD_MESSAGE, ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE frame. A
+ * compressed message counts at the size of the message it carries (of the FIELD_MESSAGE payload a
+ * ZSTD_FIELD_MESSAGE carries), so that size is limited by [maxFrameSize] too.
  */
 fun encodeMessageFrame(
     type: Long,
@@ -56,12 +71,12 @@ fun encodeMessageFrame(
             checkFrameSize(header.contentSize, maxFrameSize)
         }
 
-        FrameType.ZSTD_STREAM_MESSAGE -> {
+        FrameType.ZSTD_STREAM_MESSAGE, FrameType.ZSTD_FIELD_MESSAGE -> {
             checkFrameSize(QuicVarint.decode(payload), maxFrameSize)
         }
 
         else -> {
-            require(type == FrameType.MESSAGE) { "frame type $type does not carry a message" }
+            require(type == FrameType.MESSAGE || type == FrameType.FIELD_MESSAGE) { "frame type $type does not carry a message" }
         }
     }
     return encodeFrame(type, payload, maxFrameSize)
@@ -223,7 +238,7 @@ class FrameDecoder(
      * is not timed or the frame carries no message.
      */
     private fun arrival(offset: Int): MessageTiming? {
-        if (!timed || (type != FrameType.MESSAGE && type != FrameType.ZSTD_MESSAGE && type != FrameType.ZSTD_STREAM_MESSAGE)) return null
+        if (!timed || !FrameType.carriesMessage(type)) return null
         val end = chunkStart + offset
         return MessageTiming(
             firstByteAt = firstAt,

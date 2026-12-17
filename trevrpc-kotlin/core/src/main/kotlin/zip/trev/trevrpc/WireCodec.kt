@@ -19,6 +19,7 @@ object WireCodec {
                 connectionMetadata(9, request.connectionMetadata)
                 priority(10, request.priority)
                 bool(11, request.messageStreams)
+                bool(12, request.fieldCompression)
             }.toByteArray()
 
     fun decodeRequest(bytes: ByteArray): RpcRequest {
@@ -34,6 +35,7 @@ object WireCodec {
         var connectionMetadata: ConnectionMetadata? = null
         var priority: Priority? = null
         var messageStreams = false
+        var fieldCompression = false
         while (reader.hasRemaining) {
             val tag = reader.tag()
             when (tag.field) {
@@ -48,6 +50,7 @@ object WireCodec {
                 9 -> connectionMetadata = reader.connectionMetadata(tag)
                 10 -> priority = reader.priority(tag, priority)
                 11 -> messageStreams = reader.bool(tag)
+                12 -> fieldCompression = reader.bool(tag)
                 else -> reader.skip(tag)
             }
         }
@@ -63,6 +66,7 @@ object WireCodec {
             connectionMetadata,
             priority,
             messageStreams,
+            fieldCompression,
         )
     }
 
@@ -94,6 +98,7 @@ object WireCodec {
                 bool(2, answer.streamCompression)
                 uint32(3, answer.connectionMetadataId)
                 bool(4, answer.messageStreams)
+                bool(5, answer.fieldCompression)
             }.toByteArray()
 
     fun decodeAnswer(bytes: ByteArray): RpcAnswer {
@@ -102,6 +107,7 @@ object WireCodec {
         var streamCompression = false
         var connectionMetadataId = 0u
         var messageStreams = false
+        var fieldCompression = false
         while (reader.hasRemaining) {
             val tag = reader.tag()
             when (tag.field) {
@@ -109,10 +115,11 @@ object WireCodec {
                 2 -> streamCompression = reader.bool(tag)
                 3 -> connectionMetadataId = reader.uint32(tag)
                 4 -> messageStreams = reader.bool(tag)
+                5 -> fieldCompression = reader.bool(tag)
                 else -> reader.skip(tag)
             }
         }
-        return RpcAnswer(dictionaries, streamCompression, connectionMetadataId, messageStreams)
+        return RpcAnswer(dictionaries, streamCompression, connectionMetadataId, messageStreams, fieldCompression)
     }
 
     fun encode(status: RpcStatus): ByteArray =
@@ -169,8 +176,9 @@ object WireCodec {
      * Decodes one known frame read from a response stream exactly once. A REQUEST or PRIORITY_UPDATE
      * frame is a known frame the response grammar does not allow, which is an `Internal` protocol
      * error. A ZSTD_MESSAGE is validated but stays compressed; the message it carries is limited by
-     * [maxFrameSize], like the frames of the stream. A ZSTD_STREAM_MESSAGE is checked only for its
-     * declared size here: the rest depends on the call's earlier messages.
+     * [maxFrameSize], like the frames of the stream. A ZSTD_STREAM_MESSAGE and a ZSTD_FIELD_MESSAGE are
+     * checked only for their declared size here, and a FIELD_MESSAGE not at all: the rest depends on
+     * the call's earlier messages.
      */
     fun decodeResponseFrame(
         frame: Frame,
@@ -186,11 +194,19 @@ object WireCodec {
             }
 
             FrameType.ZSTD_STREAM_MESSAGE -> {
-                streamMessage(frame.payload, maxFrameSize, frame.timing)
+                streamMessage(frame.payload, maxFrameSize, frame.timing, "ZSTD_STREAM_MESSAGE", fields = false)
+            }
+
+            FrameType.FIELD_MESSAGE -> {
+                ResponseFrame.Message(frame.payload, null, null, frame.timing, fields = true)
+            }
+
+            FrameType.ZSTD_FIELD_MESSAGE -> {
+                streamMessage(frame.payload, maxFrameSize, frame.timing, "ZSTD_FIELD_MESSAGE", fields = true)
             }
 
             FrameType.ANSWER -> {
-                decodeAnswer(frame.payload).let { ResponseFrame.Answer(it.dictionaries, it.streamCompression) }
+                decodeAnswer(frame.payload).let { ResponseFrame.Answer(it.dictionaries, it.streamCompression, it.fieldCompression) }
             }
 
             FrameType.HEADERS -> {
@@ -216,25 +232,28 @@ object WireCodec {
 }
 
 /**
- * Splits a ZSTD_STREAM_MESSAGE payload into its declared size and its chunk, rejecting a size above
- * [maxFrameSize] before anything is decompressed.
+ * Splits the payload of a frame named [name], a ZSTD_STREAM_MESSAGE or a ZSTD_FIELD_MESSAGE
+ * ([fields]), into its declared size and its chunk, rejecting a size above [maxFrameSize] before
+ * anything is decompressed.
  */
 private fun streamMessage(
     payload: ByteArray,
     maxFrameSize: Int,
     timing: MessageTiming?,
+    name: String,
+    fields: Boolean,
 ): ResponseFrame.Message {
     val size =
         try {
             QuicVarint.decode(payload)
         } catch (error: IllegalArgumentException) {
-            throw TrevRpcException(Status.internal("invalid ZSTD_STREAM_MESSAGE payload"), error)
+            throw TrevRpcException(Status.internal("invalid $name payload"), error)
         }
     if (size > maxFrameSize) {
         throw TrevRpcException(Status.resourceExhausted("compressed message is $size bytes, maximum is $maxFrameSize"))
     }
     val chunk = payload.copyOfRange(QuicVarint.encodedLength(payload[0]), payload.size)
-    return ResponseFrame.Message(chunk, null, size.toInt(), timing)
+    return ResponseFrame.Message(chunk, null, size.toInt(), timing, fields)
 }
 
 private data class Tag(

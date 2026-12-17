@@ -53,6 +53,7 @@ export function createClient(service, transport, options = {}) {
       // The REQUEST fields of every call: the method path and kind.
       requestFields: { method: path, kind: settings.rpcKind },
       streamsRequest: settings.streamsRequest,
+      streamsResponse: settings.streamsResponse,
       datagrams: settings.datagrams,
       messageStreams: settings.messageStreams,
       compressStream: settings.compressStream,
@@ -947,7 +948,9 @@ class BidirectionalStreamingCall {
       }
       case FrameType.Message:
       case FrameType.ZstdMessage:
-      case FrameType.ZstdStreamMessage: {
+      case FrameType.ZstdStreamMessage:
+      case FrameType.FieldMessage:
+      case FrameType.ZstdFieldMessage: {
         const payload = this.#call.receivedMessage(frame);
         // The frame was read just now, and no other read has run since.
         const arrival = this.#arrivals === undefined ? undefined : this.#call.arrival;

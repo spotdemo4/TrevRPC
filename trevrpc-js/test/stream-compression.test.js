@@ -697,8 +697,9 @@ test("requests that do not fit the copy budget or cap wait for the server's deci
   const encoderCost = plain.streamEncoderCost(16);
   for (const [budget, sizes] of [
     // Room for the compressing context, so the call is optimistic, but once it opened, for one
-    // copy only: a client-streaming call reserves no decoding context.
-    [new StreamBudget(encoderCost), [message, message]],
+    // copy only: a client-streaming call reserves no decoding context. Field compression is off,
+    // as it would reserve memory of its own.
+    [new StreamBudget(encoderCost, false), [message, message]],
     // A message above the 1 MiB cap.
     [new StreamBudget(), ["x".repeat(MaxReplayBytes + 1)]],
   ]) {

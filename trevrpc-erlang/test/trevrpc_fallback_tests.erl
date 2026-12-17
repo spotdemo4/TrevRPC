@@ -23,6 +23,10 @@
 -define(MEDIA_TYPE, <<"application/trevrpc">>).
 -define(MAX_FRAME, 1 bsl 22).
 -define(CHUNK, 65536).
+%% Past the 1 MiB that erlang_h2 sends in one write, and that its
+%% non-blocking send_data/4 refuses to buffer, and over several flow-control
+%% windows.
+-define(LARGE, 4 * 1024 * 1024 + 1).
 
 %%% Fixture
 
@@ -164,7 +168,7 @@ fallback(Req) ->
         <<"/head">> ->
             trevrpc_http_request:reply(Req, 200, [{<<"content-length">>, <<"5">>}], <<"hello">>);
         <<"/large">> ->
-            trevrpc_http_request:reply(Req, 200, [], binary:copy(<<"l">>, 1024 * 1024));
+            trevrpc_http_request:reply(Req, 200, [], binary:copy(<<"l">>, ?LARGE));
         <<"/slow">> ->
             %% Streams for longer than the request timeout.
             ok = trevrpc_http_request:stream_reply(Req, 200, []),
@@ -421,7 +425,7 @@ head_test(Env) ->
 large_reply_test(Env) ->
     Client = connect(Env),
     {200, _, Body} = exchange(Client, request(<<"GET">>, <<"/large">>, []), <<>>),
-    ?assertEqual(binary:copy(<<"l">>, 1024 * 1024), Body),
+    ?assertEqual(binary:copy(<<"l">>, ?LARGE), Body),
     close(Client).
 
 %% erlang_h1's own timers would cut off a response to a client that sends

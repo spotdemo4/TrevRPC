@@ -166,12 +166,14 @@ def _negotiate(
         channel.stream_budget,
         method,
         datagrams=flow is not None,
+        max_frame_size=channel.max_frame_size,
     )
     request = replace(
         request,
         accept_dictionaries=compression.accept_dictionaries,
         dictionary_query=compression.dictionary_query,
         stream_compression=compression.stream_compression,
+        field_compression=compression.field_compression,
         datagram_flow=flow.id if flow is not None else 0,
         message_streams=flow is not None and stream.connection.message_streams,
         connection_metadata=metadata.prepare(stream.connection.connection_metadata),
@@ -289,7 +291,13 @@ class _Response:
             raise TrevRpcError(Code.INTERNAL, f"frame of type {frame_type} after STATUS")
         try:
             match frame_type:
-                case FrameType.MESSAGE | FrameType.ZSTD_MESSAGE | FrameType.ZSTD_STREAM_MESSAGE:
+                case (
+                    FrameType.MESSAGE
+                    | FrameType.ZSTD_MESSAGE
+                    | FrameType.ZSTD_STREAM_MESSAGE
+                    | FrameType.FIELD_MESSAGE
+                    | FrameType.ZSTD_FIELD_MESSAGE
+                ):
                     if self._stream_counted:
                         raise TrevRpcError(Code.INTERNAL, "MESSAGE after STREAM_COUNT")
                     if self._counted:

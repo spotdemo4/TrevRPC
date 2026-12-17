@@ -59,8 +59,11 @@ internal const val RESPONSE_READ_AHEAD_CHUNKS = 4
 
 /**
  * Cronet transport options. [compression] enables compressed messages on the channel's calls, and
- * [streamCompressionMemory] bounds the memory stream compression holds on the channel's calls (64
- * MiB by default; 0 turns stream compression off). [connectionMetadata] is request metadata sent
+ * [streamCompressionMemory] bounds the memory stream compression and field compression hold on the
+ * channel's calls (64 MiB by default; 0 turns both off). [fieldCompression] lets calls to methods
+ * that allow stream compression also encode their messages field by field against the call's
+ * earlier ones, which is on by default and needs no zstd, so a channel without [compression]
+ * offers it too; false leaves zstd stream compression alone. [connectionMetadata] is request metadata sent
  * with every call of the channel, such as a bearer token, which the server merges into each call's
  * metadata, the call's own entries winning; [RpcChannel.setConnectionMetadata] replaces it. Cronet
  * does not say which calls share a connection, so every call carries the whole set.
@@ -88,6 +91,7 @@ data class CronetTransportOptions(
     val closeTimeout: Duration = 5.seconds,
     val compression: Compression? = null,
     val streamCompressionMemory: Long = DEFAULT_STREAM_COMPRESSION_MEMORY,
+    val fieldCompression: Boolean = true,
     val connectionMetadata: Metadata = Metadata.EMPTY,
     val validator: RequestValidator? = null,
 ) {
@@ -199,7 +203,10 @@ internal class Http3RpcTransport(
     override val compression: Compression?
         get() = options.compression
 
-    override val streamCompressionBudget = StreamCompressionBudget(options.streamCompressionMemory)
+    override val streamCompressionBudget = StreamCompressionBudget(options.streamCompressionMemory, options.fieldCompression)
+
+    override val maxFrameSize: Int
+        get() = options.maxFrameSize
 
     private val connectionMetadataSource = ConnectionMetadataSource(options.connectionMetadata)
 

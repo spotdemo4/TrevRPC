@@ -63,7 +63,7 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
  * The call settings of `method`, a protobuf-es DescMethod, as calls read them:
  *
  * - `kind`, as calls and interceptors name it, `rpcKind`, its value on the wire, and
- *   `streamsRequest`, whether the request side streams.
+ *   `streamsRequest` and `streamsResponse`, whether the request and the response side stream.
  * - `requestDelivery` and `responseDelivery`, how each direction's messages travel, as a
  *   `Delivery`. The direction of a method that does not stream it is always reliable.
  * - `datagrams`, `{ send, receive }` for a method that marks a direction unreliable, else
@@ -105,6 +105,7 @@ export function methodSettings(method) {
     kind: shape.name,
     rpcKind: shape.rpcKind,
     streamsRequest: shape.streamsRequest,
+    streamsResponse: shape.streamsResponse,
     requestDelivery,
     responseDelivery,
     datagrams:

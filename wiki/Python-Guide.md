@@ -93,23 +93,24 @@ async with trevrpc.Channel("rpc.example.com:443") as channel:
 
 Channel options are keyword arguments of `Channel` and `connect`:
 
-| Option                      | Default          | Purpose                                                                                                                |
-| --------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `server_name`               | the host         | The name the server's certificate must match                                                                           |
-| `ca`, `cadata`              | the system's CAs | A PEM file, or PEM or DER certificates, to trust instead                                                               |
-| `verify`                    | `True`           | Whether to verify the server's certificate at all                                                                      |
-| `max_frame_size`            | 4 MiB            | The largest frame accepted or sent; it also sizes the connection's stream receive windows                              |
-| `connect_timeout`           | 10 s             | How long one connection attempt may take                                                                               |
-| `idle_timeout`              | 30 s             | How long the connection may stay silent before it closes                                                               |
-| `tcp_user_timeout`          | `idle_timeout`   | How long data sent over QMux may stay unacknowledged before the kernel drops the connection; 0 leaves it to the kernel |
-| `transport`                 | `"auto"`         | `"auto"`, `"quic"`, or `"tcp"` (QMux over TLS only); see [Transports](#transports)                                     |
-| `tcp_address`               | the address      | The `host:port` of the server's TCP listener                                                                           |
-| `fallback_delay`            | 0.3 s            | How long QUIC may take before QMux over TLS races it                                                                   |
-| `reprobe_interval`          | 300 s            | How long reconnects keep using QMux over TLS after it won, before QUIC is tried again                                  |
-| `compression`               | none             | `trevrpc.Compression` settings: dictionaries and the zstd level; see [Compressed messages](#compressed-messages)       |
-| `stream_compression_memory` | 64 MiB           | The memory stream compression may hold for the channel's calls; negative turns it off                                  |
-| `connection_metadata`       | none             | Metadata for every call; see [Connection metadata](#connection-metadata)                                               |
-| `validator`                 | none             | Checks every request before it is sent; see [Request validation](#request-validation)                                  |
+| Option                      | Default          | Purpose                                                                                                                    |
+| --------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `server_name`               | the host         | The name the server's certificate must match                                                                               |
+| `ca`, `cadata`              | the system's CAs | A PEM file, or PEM or DER certificates, to trust instead                                                                   |
+| `verify`                    | `True`           | Whether to verify the server's certificate at all                                                                          |
+| `max_frame_size`            | 4 MiB            | The largest frame accepted or sent; it also sizes the connection's stream receive windows                                  |
+| `connect_timeout`           | 10 s             | How long one connection attempt may take                                                                                   |
+| `idle_timeout`              | 30 s             | How long the connection may stay silent before it closes                                                                   |
+| `tcp_user_timeout`          | `idle_timeout`   | How long data sent over QMux may stay unacknowledged before the kernel drops the connection; 0 leaves it to the kernel     |
+| `transport`                 | `"auto"`         | `"auto"`, `"quic"`, or `"tcp"` (QMux over TLS only); see [Transports](#transports)                                         |
+| `tcp_address`               | the address      | The `host:port` of the server's TCP listener                                                                               |
+| `fallback_delay`            | 0.3 s            | How long QUIC may take before QMux over TLS races it                                                                       |
+| `reprobe_interval`          | 300 s            | How long reconnects keep using QMux over TLS after it won, before QUIC is tried again                                      |
+| `compression`               | none             | `trevrpc.Compression` settings: dictionaries and the zstd level; see [Compressed messages](#compressed-messages)           |
+| `stream_compression_memory` | 64 MiB           | The memory stream compression may hold for the channel's calls; negative turns it off                                      |
+| `field_compression`         | `True`           | Whether stream compression also encodes messages field by field; see [Field Compression](Compression.md#field-compression) |
+| `connection_metadata`       | none             | Metadata for every call; see [Connection metadata](#connection-metadata)                                                   |
+| `validator`                 | none             | Checks every request before it is sent; see [Request validation](#request-validation)                                      |
 
 ### Ending a call early
 
@@ -223,7 +224,7 @@ compression = trevrpc.Compression(
 channel = trevrpc.Channel("rpc.example.com:443", compression=compression)
 ```
 
-Compression without a dictionary (methods with `COMPRESSION_MESSAGE`) and stream compression (`COMPRESSION_STREAM`) need no settings. Streaming requests compress optimistically; a call the server refuses is replayed without it, once, which the caller never sees.
+Compression without a dictionary (methods with `COMPRESSION_MESSAGE`) and stream compression (`COMPRESSION_STREAM`) need no settings. Streaming requests compress optimistically; a call the server refuses is replayed without it, once, which the caller never sees. Streaming calls also use [field compression](Compression.md#field-compression), which needs no zstd: a Python built without zstd support offers it alone.
 
 ### Delivery
 

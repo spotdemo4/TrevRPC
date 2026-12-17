@@ -17,7 +17,7 @@ The browser client for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework
 | [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](https://effect.website) clients whose calls are effects and streams |
 | [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against protovalidate rules before sending                   |
 
-The `@trevrpc/trevrpc-js/zstd` entry point provides `createCompression()` for [compressed messages](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#compressed-messages); it loads libzstd as WebAssembly (about 130 KB gzipped) from [`@trevrpc/zstd`](zstd/README.md), so applications without compression never load it.
+The `@trevrpc/trevrpc-js/zstd` entry point provides `createCompression()` for [compressed messages](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#compressed-messages); it loads libzstd as WebAssembly (about 130 KB gzipped) from [`@trevrpc/zstd`](zstd/README.md), so applications without compression never load it. Methods that allow stream compression also get field compression, which encodes each message field by field against the call's earlier ones; it is written in plain JavaScript, so it needs no zstd and is on without compression settings. Pass `fieldCompression: false` to `connect()` or `createChannel()` to turn it off.
 
 The `trevrpc-js` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-js`.
 

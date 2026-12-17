@@ -328,7 +328,7 @@ final class CallCore: Sendable {
         // A call with a flow is never optimistic: its replay would need a flow of its own.
         let compression = CallCompression(
             config: channel.compression, connection: connection.compression, budget: channel.streamBudget,
-            traits: traits, flow: flow != nil)
+            traits: traits, flow: flow != nil, fields: channel.options.fieldCompression, maxFrameSize: maxFrameSize)
         var metadata = CallConnectionMetadata(channel.connectionMetadata)
         var request = self.request
         request.connectionMetadata = metadata.prepare(connection.metadataState)
@@ -339,6 +339,7 @@ final class CallCore: Sendable {
         request.acceptDictionaries = compression.acceptDictionaries
         request.dictionaryQuery = compression.dictionaryQuery
         request.streamCompression = compression.streamCompression
+        request.fieldCompression = compression.fieldCompression
         let attached = state.withLock { [metadata] state -> Bool in
             guard state.end == nil && state.error == nil else { return false }
             state.stream = stream
@@ -530,6 +531,7 @@ final class CallCore: Sendable {
         var request = self.request
         request.priority = opened?.wire
         request.streamCompression = compression.streamCompression
+        request.fieldCompression = compression.fieldCompression
         request.acceptDictionaries = compression.acceptDictionaries
         request.dictionaryQuery = compression.dictionaryQuery
         // The call's set again: a reference only while it is still the channel's current one, since

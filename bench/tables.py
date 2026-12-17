@@ -102,7 +102,7 @@ CLIENT_VALIDATION_CLIENTS = (
 
 # The clients that implement field compression, which the stream-zstd mode turns off: for every
 # other client it would be the stream mode again.
-FIELD_COMPRESSION_CLIENTS = ("go", "rust")
+FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python")
 
 
 def runs(cell: Cell) -> bool:

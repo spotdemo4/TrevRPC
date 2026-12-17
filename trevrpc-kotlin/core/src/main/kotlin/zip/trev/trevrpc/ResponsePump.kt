@@ -249,8 +249,8 @@ internal class CallStream(
     )
 
     /**
-     * Sends one request message: stream-compressed once the call's stream compression has started,
-     * otherwise compressed with a dictionary when the call's negotiation allows it. An optimistic
+     * Sends one request message: field-compressed or stream-compressed once the call's compression has
+     * started, otherwise compressed with a dictionary when the call's negotiation allows it. An optimistic
      * call keeps a copy first, waiting for its first response frame when it has no room.
      */
     suspend fun send(body: ByteArray) {
@@ -320,8 +320,8 @@ internal class CallStream(
         streams: CallStreams?,
         body: ByteArray,
     ) {
-        streams?.compressRequest(body)?.let { payload ->
-            stream.send(payload, FrameType.ZSTD_STREAM_MESSAGE)
+        streams?.encodeRequest(body)?.let { encoded ->
+            stream.send(encoded.payload, encoded.type)
             return
         }
         val compressed = compression?.compressRequest(body)
@@ -374,7 +374,7 @@ internal class CallStream(
             return when (frame) {
                 is ResponseFrame.Answer -> {
                     compression?.learn(frame.dictionaries)
-                    streams?.learn(frame.streamCompression)
+                    streams?.learn(frame.streamCompression, frame.fieldCompression)
                     continue
                 }
 
@@ -384,11 +384,19 @@ internal class CallStream(
                 }
 
                 is ResponseFrame.Message -> {
-                    if (frame.streamSize == null) {
+                    if (frame.streamSize == null && !frame.fields) {
                         inflateResponse(frame, compression, maxMessageSize)
                     } else {
                         streams?.inflate(frame, maxMessageSize)
-                            ?: throw TrevRpcException(Status.internal("stream-compressed message where stream compression is not enabled"))
+                            ?: throw TrevRpcException(
+                                Status.internal(
+                                    if (frame.fields) {
+                                        "field-compressed message where field compression is not enabled"
+                                    } else {
+                                        "stream-compressed message where stream compression is not enabled"
+                                    },
+                                ),
+                            )
                     }
                 }
 

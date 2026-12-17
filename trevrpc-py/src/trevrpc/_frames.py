@@ -20,6 +20,8 @@ class FrameType(IntEnum):
     DATAGRAM_COUNT = 0x07
     STREAM_COUNT = 0x08
     PRIORITY_UPDATE = 0x09
+    FIELD_MESSAGE = 0x0A
+    ZSTD_FIELD_MESSAGE = 0x0B
 
 
 KNOWN_TYPES = frozenset(FrameType)

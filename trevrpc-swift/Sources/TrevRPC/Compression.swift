@@ -8,6 +8,11 @@
 //   context, from its third message, within the channel's memory budget (`StreamBudget`). Requests
 //   are compressed optimistically, before the server's answer, unless the server refused an
 //   optimistic call on the connection and no call has been answered since.
+// - Field compression encodes the messages of those directions field by field against the direction's
+//   earlier messages (`FieldEncoder`, `FieldDecoder`), within the same budget, and needs no zstd
+//   context: ZSTD_FIELD_MESSAGE adds one where it pays. It is offered with the stream compression and
+//   never optimistic: requests are field-compressed once the server's answer says it decodes them.
+//   `ChannelOptions.fieldCompression` turns it off.
 //
 // `CallCompression` makes one call's choices: the REQUEST's negotiation fields, each request
 // message's frame, the decoding of response messages, and the copies an optimistic call keeps.
@@ -27,6 +32,9 @@ let encoderCost = 585 * 1024
 
 /// The budget a decompressing context reserves.
 let decoderCost = 350 * 1024
+
+/// The budget a call reserves for decoding field-compressed messages: what a `FieldDecoder` can hold.
+let fieldDecoderCost = fieldDecoderMemory
 
 /// The most request bytes an optimistic call keeps until the server's answer.
 let maxOptimisticCopies = 1024 * 1024
@@ -92,8 +100,8 @@ public final class Compression: Sendable {
     static let standard = try! Compression()
 }
 
-/// The memory a channel's calls may hold for stream compression: contexts, and the copies of
-/// optimistic calls.
+/// The memory a channel's calls may hold for stream compression: contexts, the state of field
+/// compression, and the copies of optimistic calls.
 final class StreamBudget: Sendable {
     let limit: Int
     private let used = Mutex(0)
@@ -198,6 +206,13 @@ final class CallCompression: Sendable {
         var streamCompression: StreamCompressionMode
         var requestStreamAllowed: Bool
         var requestsEnabled = false
+        /// The request direction's field compression, and whether the server's answer enabled it.
+        var fieldSender: FieldSender?
+        var fieldRequestsEnabled = false
+        /// The response direction's, once its first message came; `fieldDecoderReserved` is whether
+        /// the call holds the budget for it.
+        var fieldDecoder: FieldDecoder?
+        var fieldDecoderReserved = false
         var stopped = false
         var sent = 0
         var encoder: StreamCompressor?
@@ -216,15 +231,20 @@ final class CallCompression: Sendable {
     private let budget: StreamBudget?
     private let plainRequests: Bool
     private let responseStream: Bool
+    /// `RpcRequest.field_compression`: whether the call offers field compression, and decodes the
+    /// field-compressed responses its method streams.
+    let fieldCompression: Bool
     private let requestDictionary: LoadedDictionary?
     private let queried: Bool
     /// `RpcRequest.dictionary_query`.
     let dictionaryQuery: [DictionaryInfo]
     private let state: Mutex<State>
 
+    /// `fields` is whether the channel offers field compression, and `maxFrameSize` the largest
+    /// payload the server may be sent.
     init(
         config: Compression, connection: ConnectionCompression, budget: StreamBudget?, traits: CompressionTraits,
-        flow: Bool = false
+        flow: Bool = false, fields: Bool = true, maxFrameSize: Int = defaultMaxFrameSize
     ) {
         self.config = config
         self.connection = connection
@@ -276,6 +296,23 @@ final class CallCompression: Sendable {
         }
         responseStream = responseStreamAllowed
 
+        // Field compression, along with the stream compression: the offer says the client decodes
+        // field-compressed responses, so a call whose responses stream offers it only with room for
+        // a decoder, which only a direction this side stream-compresses has. Without room for the
+        // decoder the call offers none, in either direction.
+        var offersFields = fields && mode != .none && (responseStreamAllowed || !traits.kind.streamsResponses)
+        var fieldDecoderReserved = false
+        if offersFields, responseStreamAllowed, let budget {
+            fieldDecoderReserved = budget.reserve(fieldDecoderCost)
+            offersFields = fieldDecoderReserved
+        }
+        var fieldSender: FieldSender?
+        if offersFields, requestStreamAllowed, let budget {
+            fieldSender = FieldSender(budget: budget, maxFrame: maxFrameSize)
+            if fieldSender == nil && !responseStreamAllowed { offersFields = false }
+        }
+        fieldCompression = offersFields
+
         // Optimistic: stream-compress requests from the start, when the budget has room for a
         // compressing context and the server has not refused optimism on the connection. A call with
         // a flow is not: its replay would need a flow of its own.
@@ -287,7 +324,8 @@ final class CallCompression: Sendable {
         state = Mutex(
             State(
                 accept: accept, streamCompression: mode, requestStreamAllowed: requestStreamAllowed,
-                requestsEnabled: optimistic, decoderReserved: decoderReserved, settled: !optimistic))
+                requestsEnabled: optimistic, fieldSender: fieldSender, fieldDecoderReserved: fieldDecoderReserved,
+                decoderReserved: decoderReserved, settled: !optimistic))
     }
 
     /// `RpcRequest.accept_dictionaries`, sorted.
@@ -340,15 +378,42 @@ final class CallCompression: Sendable {
 
     private func encode(_ payload: [UInt8], _ state: inout State) -> [UInt8] {
         state.sent += 1
+        if state.fieldRequestsEnabled, !state.closed, let sender = state.fieldSender,
+            let frame = encodeFields(payload, sender, &state)
+        {
+            return frame
+        }
+        startEncoderIfDue(&state)
+        if let encoder = state.encoder {
+            return encodeFrame(.zstdStreamMessage, encoder.compress(payload))
+        }
+        return encodeMessage(payload, shared: connection.shared)
+    }
+
+    /// A request message's field-compressed frame: a ZSTD_FIELD_MESSAGE while the direction's zstd
+    /// context runs and pays, else a FIELD_MESSAGE. `nil`, changing nothing, when the field encoder
+    /// declines the message; the caller then sends it another way.
+    private func encodeFields(_ payload: [UInt8], _ sender: FieldSender, _ state: inout State) -> [UInt8]? {
+        guard let fields = sender.encode(payload) else { return nil }
+        if sender.gate.compress() {
+            startEncoderIfDue(&state)
+            if let encoder = state.encoder {
+                let compressed = encoder.compress(fields)
+                sender.gate.record(plain: fields.count, compressed: compressed.count)
+                return encodeFrame(.zstdFieldMessage, compressed)
+            }
+        }
+        return encodeFrame(.fieldMessage, fields)
+    }
+
+    /// Starts the direction's zstd context if the message just counted is the first it compresses
+    /// with one.
+    private func startEncoderIfDue(_ state: inout State) {
         if state.requestsEnabled && !state.stopped && !state.closed && state.encoder == nil
             && state.sent >= streamStart
         {
             startEncoder(&state)
         }
-        if let encoder = state.encoder {
-            return encodeFrame(.zstdStreamMessage, encoder.compress(payload))
-        }
-        return encodeMessage(payload, shared: connection.shared)
     }
 
     private func encodeMessage(_ payload: [UInt8], shared: AcceptedDictionaries?) -> [UInt8] {
@@ -418,6 +483,10 @@ final class CallCompression: Sendable {
             state.stopped = false
             state.sent = kept.count
             state.decoder = nil
+            // The replay offers field compression again, from empty state in both directions.
+            state.fieldRequestsEnabled = false
+            state.fieldSender?.reset()
+            state.fieldDecoder = nil
             var frames: [UInt8] = []
             for payload in kept {
                 frames.append(contentsOf: encodeMessage(payload, shared: shared))
@@ -437,7 +506,7 @@ final class CallCompression: Sendable {
     // MARK: Responses
 
     /// Takes the call's ANSWER: the connection's shared dictionaries, when the call queried them,
-    /// and whether requests may be stream-compressed.
+    /// and whether requests may be stream-compressed or field-compressed.
     func learn(_ answer: RpcAnswer) {
         var learned: AcceptedDictionaries?
         if queried && connection.shared == nil {
@@ -457,6 +526,10 @@ final class CallCompression: Sendable {
             if let learned {
                 // Dictionaries the answer left out are not shared.
                 state.accept = state.accept.filter { id, _ in id == 0 || learned[id] != nil }
+            }
+            // Field-compressed requests are never optimistic: they start once the answer says so.
+            if answer.fieldCompression && state.fieldSender != nil {
+                state.fieldRequestsEnabled = true
             }
             if answer.streamCompression && state.requestStreamAllowed {
                 state.requestsEnabled = true
@@ -487,12 +560,43 @@ final class CallCompression: Sendable {
                     state.decoder = decoder
                     return try decoder.decompress(frame.payload, accepted: state.accept, maxSize: maxSize)
                 }
+            case .fieldMessage:
+                return try state.withLock { state throws(CompressionError) -> [UInt8] in
+                    try decodeFields(frame.payload, &state, maxSize: maxSize)
+                }
+            case .zstdFieldMessage:
+                guard responseStream else {
+                    throw .invalid("stream-compressed message on a call that did not enable it")
+                }
+                return try state.withLock { state throws(CompressionError) -> [UInt8] in
+                    let decoder = state.decoder ?? StreamDecompressor()
+                    state.decoder = decoder
+                    let fields = try decoder.decompress(frame.payload, accepted: state.accept, maxSize: maxSize)
+                    return try decodeFields(fields, &state, maxSize: maxSize)
+                }
             default:
                 return frame.payload
             }
         } catch {
             throw RPCError(
                 error.kind == .tooLarge ? .resourceExhausted : .internal, "response message: \(error.reason)")
+        }
+    }
+
+    /// Decodes a FIELD_MESSAGE payload of the response direction, which takes them only if the call
+    /// reserved memory for their state when it offered field compression.
+    private func decodeFields(_ payload: [UInt8], _ state: inout State, maxSize: Int) throws(CompressionError)
+        -> [UInt8]
+    {
+        guard state.fieldDecoderReserved else {
+            throw .invalid("field-compressed message on a call that did not enable it")
+        }
+        let decoder = state.fieldDecoder ?? FieldDecoder()
+        state.fieldDecoder = decoder
+        do throws(FieldError) {
+            return try decoder.decode(payload, maxSize: maxSize)
+        } catch {
+            throw CompressionError(kind: error == .tooLarge ? .tooLarge : .invalid, reason: error.reason)
         }
     }
 
@@ -510,6 +614,13 @@ final class CallCompression: Sendable {
                 state.decoderReserved = false
             }
             state.decoder = nil
+            if state.fieldDecoderReserved {
+                budget?.release(fieldDecoderCost)
+                state.fieldDecoderReserved = false
+            }
+            state.fieldDecoder = nil
+            state.fieldSender?.release()
+            state.fieldSender = nil
         }
     }
 

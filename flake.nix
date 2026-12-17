@@ -467,6 +467,7 @@
               inherit
                 wireGolden
                 zstdGolden
+                fieldsGolden
                 interopProto
                 trevrpcProto
                 ;
@@ -483,18 +484,31 @@
               inherit
                 wireGolden
                 zstdGolden
+                fieldsGolden
                 interopHarness
                 interopProto
                 trevrpcProto
                 licenseFile
                 ;
             };
-            trevrpc-py = pkgs.callPackage ./trevrpc-py { inherit wireGolden qmuxGolden zstdGolden; };
+            trevrpc-py = pkgs.callPackage ./trevrpc-py {
+              inherit
+                wireGolden
+                qmuxGolden
+                zstdGolden
+                fieldsGolden
+                ;
+            };
             trevrpc-py-interop = pkgs.callPackage ./trevrpc-py/interop {
               inherit (self.packages.${system}) trevrpc-py;
             };
             trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
-              inherit wireGolden qmuxGolden zstdGolden;
+              inherit
+                wireGolden
+                qmuxGolden
+                zstdGolden
+                fieldsGolden
+                ;
             };
             trevrpc-rust-otel = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-opentelemetry {
               inherit crateSource;

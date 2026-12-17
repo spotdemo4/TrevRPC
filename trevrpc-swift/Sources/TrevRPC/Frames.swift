@@ -12,6 +12,8 @@ enum FrameType: UInt64 {
     case datagramCount = 0x07
     case streamCount = 0x08
     case priorityUpdate = 0x09
+    case fieldMessage = 0x0a
+    case zstdFieldMessage = 0x0b
 }
 
 /// The default limit on a frame's payload, in bytes.

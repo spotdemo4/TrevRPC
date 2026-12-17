@@ -228,7 +228,10 @@ const compression = await createCompression({
 const compressed = await connect("https://example.test/trevrpc", {
   compression,
   streamCompressionMemory: 16 * 1024 * 1024,
+  fieldCompression: true,
 });
+// Field compression is on without compression settings, and an option turns it off.
+await connect("https://example.test/trevrpc", { fieldCompression: false });
 // Settings without dictionaries enable stream compression alone.
 await connect("https://example.test/trevrpc", { compression: await createCompression() });
 compressed.compression satisfies typeof compression | undefined;

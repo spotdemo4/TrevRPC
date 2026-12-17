@@ -21,6 +21,8 @@ export const FrameType = Object.freeze({
   DatagramCount: 7,
   StreamCount: 8,
   PriorityUpdate: 9,
+  FieldMessage: 10,
+  ZstdFieldMessage: 11,
 });
 
 const KnownFrameTypes = new Set(Object.values(FrameType));
@@ -239,8 +241,8 @@ export class FrameReader {
   }
 
   /**
-   * When the last MESSAGE, ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame that readFrame() or
-   * tryReadFrame() returned arrived, undefined if the reader is not timed or none was read yet:
+   * When the last message frame (MESSAGE, ZSTD_MESSAGE, ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or
+   * ZSTD_FIELD_MESSAGE) that readFrame() or tryReadFrame() returned arrived, undefined if the reader is not timed or none was read yet:
    * `{ firstByteAt, lastByteAt, wireSize, laterBytes }`.
    *
    * - `firstByteAt` and `lastByteAt` are the times, from `performance.now()`, when the reads that
@@ -449,7 +451,9 @@ export class FrameReader {
     if (
       type === FrameType.Message ||
       type === FrameType.ZstdMessage ||
-      type === FrameType.ZstdStreamMessage
+      type === FrameType.ZstdStreamMessage ||
+      type === FrameType.FieldMessage ||
+      type === FrameType.ZstdFieldMessage
     ) {
       const end = this.#received - this.#pending.byteLength;
       this.#arrival = {

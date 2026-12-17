@@ -473,11 +473,13 @@ test("a timed frame reader counts a header as it was encoded, and every message 
   const padded = Uint8Array.of(FrameType.Message, 0x40, 0x03, 1, 2, 3);
   const zstd = encodeFrame(FrameType.ZstdMessage, new Uint8Array(5));
   const stream = encodeFrame(FrameType.ZstdStreamMessage, new Uint8Array(5));
+  const field = encodeFrame(FrameType.FieldMessage, new Uint8Array(5));
+  const zstdField = encodeFrame(FrameType.ZstdFieldMessage, new Uint8Array(5));
   const reader = new FrameReader(
-    timedReaderOf(clock, [[7, concatBytes([padded, zstd, stream])]]),
+    timedReaderOf(clock, [[7, concatBytes([padded, zstd, stream, field, zstdField])]]),
     true,
   );
-  for (const frame of [padded, zstd, stream]) {
+  for (const frame of [padded, zstd, stream, field, zstdField]) {
     await reader.readFrame();
     assert.deepEqual(reader.arrival, atOnce(7, frame.byteLength));
   }

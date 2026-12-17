@@ -103,7 +103,10 @@ export class Channel {
     // Checked before dialing, so an invalid option never leaves a session behind.
     this.#dial = sessionDialer(url, options);
     this.#interceptors = interceptorList(options.interceptors, "interceptors");
-    this.#streamCompressionBudget = new StreamBudget(options.streamCompressionMemory);
+    this.#streamCompressionBudget = new StreamBudget(
+      options.streamCompressionMemory,
+      options.fieldCompression,
+    );
     this.#connectionMetadata = new ConnectionMetadataSource(options.connectionMetadata);
     this.#onStateChange = options.onStateChange;
     this.#setCompression(options.compression);

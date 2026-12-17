@@ -322,7 +322,10 @@ Implemented, and checked against every server by the interop matrix:
 - Compression: zstd with dictionaries (`ChannelOptions.compression`), negotiated per connection, compression without
   a dictionary on `COMPRESSION_MESSAGE` methods, and stream compression on `COMPRESSION_STREAM` methods, optimistic
   from the first call, with the replay of a call the server refuses. The codec is libzstd, built from the reference
-  sources through their own SwiftPM manifest, so it is the same on Linux and iOS. See
+  sources through their own SwiftPM manifest, so it is the same on Linux and iOS. Calls to `COMPRESSION_STREAM`
+  methods also offer field compression, which encodes each streamed direction's messages field by field against its
+  earlier ones and needs no zstd; requests use it once the server's answer says it decodes them, and it shares
+  `ChannelOptions.streamCompressionMemory`. `ChannelOptions(fieldCompression: false)` turns it off. See
   [Compression](https://trev.zip/llc/TrevRPC/wiki/Compression#swift).
 - Flow control both ways. A call's sends wait until the server's flow control lets each message through, and a
   stream holds at most the message being written. A call reads ahead at most 32 messages or 1 MiB, and a QUIC stream

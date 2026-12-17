@@ -68,10 +68,19 @@ class DatagramReceiver(Protocol):
         ...
 
 
+_CONTEXT_MESSAGES = (
+    FrameType.ZSTD_STREAM_MESSAGE,
+    FrameType.FIELD_MESSAGE,
+    FrameType.ZSTD_FIELD_MESSAGE,
+)
+"""The frames that decode against the call's earlier messages, which a datagram cannot carry."""
+
+
 def datagram_frames(payload: bytes | memoryview) -> list[tuple[int, bytes, int]] | None:
     """The MESSAGE and ZSTD_MESSAGE frames of a datagram's payload, after its flow ID, as their
     type, payload and size on the wire (header included), or `None` for one to drop whole: frames
-    that do not exactly fill it, or a ZSTD_STREAM_MESSAGE. Other frame types are skipped."""
+    that do not exactly fill it, or a ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE.
+    Other frame types are skipped."""
     frames: list[tuple[int, bytes, int]] = []
     pos = 0
     end = len(payload)
@@ -85,7 +94,7 @@ def datagram_frames(payload: bytes | memoryview) -> list[tuple[int, bytes, int]]
         if decoded is None or decoded[0] > end - decoded[1]:
             return None
         length, pos = decoded
-        if frame_type == FrameType.ZSTD_STREAM_MESSAGE:
+        if frame_type in _CONTEXT_MESSAGES:
             return None
         if frame_type in (FrameType.MESSAGE, FrameType.ZSTD_MESSAGE):
             frames.append((frame_type, bytes(payload[pos : pos + length]), pos + length - start))

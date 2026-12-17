@@ -39,7 +39,7 @@ struct ResponseGrammar {
         }
         do {
             switch frame.type {
-            case .message, .zstdMessage, .zstdStreamMessage:
+            case .message, .zstdMessage, .zstdStreamMessage, .fieldMessage, .zstdFieldMessage:
                 if streamCounted { throw RPCError(.internal, "MESSAGE after STREAM_COUNT") }
                 if counted { throw RPCError(.internal, "MESSAGE after DATAGRAM_COUNT") }
                 if headers == nil { headers = [:] }

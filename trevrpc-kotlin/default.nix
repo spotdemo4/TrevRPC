@@ -17,6 +17,7 @@
   trevrpcProto,
   wireGolden,
   zstdGolden,
+  fieldsGolden,
 }:
 let
   gradleWrapperLines = lib.splitString "\n" (
@@ -145,6 +146,7 @@ stdenvNoCC.mkDerivation (final: {
       licenseFile
       wireGolden
       zstdGolden
+      fieldsGolden
       interopHarness
       interopProto
       trevrpcProto

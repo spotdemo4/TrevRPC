@@ -33,7 +33,8 @@ func datagramFlow(_ datagram: [UInt8]) -> (flow: UInt64, frames: Int)? {
 
 /// The message frames (MESSAGE and ZSTD_MESSAGE) of a datagram's frames, each with its size on the
 /// wire, header included, or `nil` for a datagram to drop whole: frames that do not exactly fill it,
-/// or a ZSTD_STREAM_MESSAGE. Other frame types, known or not, are skipped.
+/// or a ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE. Other frame types, known or not,
+/// are skipped.
 func datagramFrames(_ datagram: [UInt8], from start: Int) -> [(frame: Frame, wireSize: Int)]? {
     var frames: [(frame: Frame, wireSize: Int)] = []
     var offset = start
@@ -44,7 +45,7 @@ func datagramFrames(_ datagram: [UInt8], from start: Int) -> [(frame: Frame, wir
         else { return nil }
         let end = afterLength + Int(length)
         switch FrameType(rawValue: rawType) {
-        case .zstdStreamMessage: return nil
+        case .zstdStreamMessage, .fieldMessage, .zstdFieldMessage: return nil
         case .message, .zstdMessage:
             frames.append(
                 (Frame(type: FrameType(rawValue: rawType)!, payload: Array(datagram[afterLength..<end])), end - offset))

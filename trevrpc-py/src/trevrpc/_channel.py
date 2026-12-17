@@ -109,8 +109,14 @@ class ChannelOptions(TypedDict, total=False):
     stream_compression_memory: int
     """The memory, in bytes, that stream compression may hold for the channel's calls: about 350
     KiB for a direction it decodes and 585 KiB for one it compresses, and the requests an
-    optimistic call keeps until the server answers, up to 1 MiB per call. Calls beyond it compress
-    per message. 64 MiB by default; a negative value turns stream compression off."""
+    optimistic call keeps until the server answers, up to 1 MiB per call; field compression holds
+    about 246 KiB for a direction it decodes and, for one it encodes, what its state holds, in
+    steps of 32 KiB. Calls beyond it compress per message. 64 MiB by default; a negative value
+    turns stream compression and field compression off."""
+    field_compression: bool
+    """Whether calls may also encode the messages of a stream-compressed direction field by field
+    against its earlier messages, which needs no zstd and shares the stream compression memory;
+    `True` by default."""
     validator: Validator
     """Checks every request message before it is sent, such as
     `trevrpc.protovalidate.RequestValidator()` for `buf.validate` rules. A request it rejects is not
@@ -176,7 +182,11 @@ class Channel:
         self._reprobe_interval = options.get("reprobe_interval", DEFAULT_REPROBE_INTERVAL)
         self.compression = options.get("compression") or Compression()
         memory = options.get("stream_compression_memory", 0) or DEFAULT_STREAM_COMPRESSION_MEMORY
-        self.stream_budget = StreamBudget(memory) if memory > 0 else None
+        self.stream_budget = (
+            StreamBudget(memory, fields=options.get("field_compression", True))
+            if memory > 0
+            else None
+        )
         self.connection_metadata = ConnectionMetadataSource(options.get("connection_metadata"))
         validator = options.get("validator")
         self.validator = MessageValidator(validator) if validator is not None else None

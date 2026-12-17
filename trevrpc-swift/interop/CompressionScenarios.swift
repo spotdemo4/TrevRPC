@@ -11,6 +11,7 @@ typealias PlainMessage = Trevrpc_Interop_V1_PlainMessage
 let interopMessageTypes = [EchoRequest.protoMessageName, EchoResponse.protoMessageName]
 
 let streamCompressedReceived = "interop-stream-compressed-received"
+let fieldCompressedReceived = "interop-field-compressed-received"
 let plainCompressedReceived = "interop-plain-compressed-received"
 
 /// The message of the plain.records compression golden vector: a JSON record that compresses
@@ -26,6 +27,9 @@ let compressedStreamMessages = 8
 /// The compressed-stream messages a server receives stream-compressed from an optimistic client:
 /// the third and every later one.
 let optimisticStreamCompressed = compressedStreamMessages - 2
+/// The compressed-stream bidi messages a server that implements field compression receives
+/// field-compressed: every one after the first, which goes before the server's answer.
+let fieldCompressedMessages = compressedStreamMessages - 1
 
 /// Like the documents the interop dictionary was trained on, so it compresses.
 func compressedMessage(_ i: Int) -> String {
@@ -69,9 +73,24 @@ func compressed(_ c: Clients) async throws {
     try expect(nil as EchoResponse?, end, "end of the responses")
 }
 
+/// Checks that a server that reports field-compressed requests, as one that implements field
+/// compression does, received at least `minFields` of them: more than zstd alone, which starts from
+/// the third message, could have compressed. Servers without the report are not checked.
+func expectFieldCompressed(_ trailers: Metadata, atLeast minFields: Int) throws {
+    guard trailers[fieldCompressedReceived] != nil else { return }
+    let received = try metadataCount(trailers, fieldCompressedReceived)
+    guard received >= minFields else {
+        throw ScenarioError(
+            description:
+                "\(fieldCompressedReceived) = \(received): expected at least \(minFields) requests to arrive field-compressed"
+        )
+    }
+}
+
 /// The compressed-stream messages echoed one at a time, with response headers read before the first
-/// echo; the server must have received at least `minCompressed` stream-compressed.
-func compressedBidi(_ c: Clients, minCompressed: Int) async throws {
+/// echo; the server must have received at least `minCompressed` stream-compressed and, if it reports
+/// field-compressed ones, at least `minFields` of those.
+func compressedBidi(_ c: Clients, minCompressed: Int, minFields: Int) async throws {
     let call = CompressedEchoClient(c.channel).bidi(
         options: CallOptions(metadata: Metadata(strings: ["interop-header": "h"])))
     for i in 0..<compressedStreamMessages {
@@ -87,6 +106,7 @@ func compressedBidi(_ c: Clients, minCompressed: Int) async throws {
     let status = try await call.status()
     try expect(Array("h".utf8), status.metadata["interop-trailer"] ?? [], "trailing metadata interop-trailer")
     try expectAtLeast(minCompressed, try metadataCount(status.metadata, streamCompressedReceived))
+    try expectFieldCompressed(status.metadata, atLeast: minFields)
 }
 
 /// The compressed-stream messages sent at once, their concatenation echoed, each received once; with
@@ -111,7 +131,9 @@ func compressedClientStream(
 
 func compressedStream(_ c: Clients) async throws {
     let compressed = CompressedEchoClient(c.channel)
-    try await step("bidi") { try await compressedBidi(c, minCompressed: optimisticStreamCompressed) }
+    try await step("bidi") {
+        try await compressedBidi(c, minCompressed: optimisticStreamCompressed, minFields: fieldCompressedMessages)
+    }
     try await step("client stream") {
         try await compressedClientStream(
             { compressed.clientStream(options: $0) }, minCompressed: optimisticStreamCompressed)
@@ -124,7 +146,7 @@ func refusedStream(_ c: Clients) async throws {
     try await step("refused client stream") {
         try await compressedClientStream({ refusing.clientStream(options: $0) }, minCompressed: 0)
     }
-    try await step("bidi") { try await compressedBidi(c, minCompressed: 1) }
+    try await step("bidi") { try await compressedBidi(c, minCompressed: 1, minFields: 0) }
     try await step("client stream") {
         try await compressedClientStream(
             { compressed.clientStream(options: $0) }, minCompressed: optimisticStreamCompressed)

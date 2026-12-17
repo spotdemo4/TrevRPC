@@ -34,7 +34,10 @@ export const RpcHeaders = Object.freeze({
   encode: (headers) => encodeWith(writeHeaders, headers),
 });
 
-/** The ANSWER payload: `{ dictionaries, streamCompression, connectionMetadata, messageStreams }`. */
+/**
+ * The ANSWER payload: `{ dictionaries, streamCompression, connectionMetadata, messageStreams,
+ * fieldCompression }`.
+ */
 export const RpcAnswer = Object.freeze({
   ...client.RpcAnswer,
   encode: (answer) => encodeWith(writeAnswer, answer),
@@ -70,6 +73,7 @@ function writeAnswer(writer, answer) {
   writeBool(writer, 2, answer.streamCompression);
   writeUint32(writer, 3, answer.connectionMetadata);
   writeBool(writer, 4, answer.messageStreams);
+  writeBool(writer, 5, answer.fieldCompression);
 }
 
 function writeStatus(writer, status) {
@@ -100,6 +104,7 @@ function decodeRequest(reader) {
     connectionMetadata: undefined,
     priority: undefined,
     messageStreams: false,
+    fieldCompression: false,
   };
   while (reader.more()) {
     const tag = reader.tag();
@@ -141,6 +146,9 @@ function decodeRequest(reader) {
         break;
       case 11:
         request.messageStreams = reader.bool(wireType, "message_streams");
+        break;
+      case 12:
+        request.fieldCompression = reader.bool(wireType, "field_compression");
         break;
       default:
         reader.skip(tag);

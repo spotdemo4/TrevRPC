@@ -97,7 +97,7 @@ extension CallCore: FlowOwner {
             }
             return try compression.decode(frame, maxSize: maxFrameSize)
         default:
-            // ZSTD_STREAM_MESSAGE never leaves the call's stream.
+            // ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and ZSTD_FIELD_MESSAGE never leave the call's stream.
             throw RPCError(
                 .internal, "frame of type \(frame.type.rawValue) in a datagram or on a message stream")
         }

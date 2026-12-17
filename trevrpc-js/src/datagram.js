@@ -70,7 +70,8 @@ export function encodeDatagram(flow, messages) {
  * messages are its MESSAGE and ZSTD_MESSAGE frames as `{ type, payload, wireSize }`, where
  * `wireSize` is the size of the frame as it was encoded, header included; every other frame is
  * skipped. A datagram whose frames do not exactly fill it, or that holds a ZSTD_STREAM_MESSAGE,
- * which needs a stream's ordered delivery, decodes to no messages at all.
+ * FIELD_MESSAGE or ZSTD_FIELD_MESSAGE, which need a stream's ordered delivery, decodes to no
+ * messages at all.
  */
 export function decodeDatagram(datagram) {
   const bytes = byteView(datagram);
@@ -91,7 +92,11 @@ export function decodeDatagram(datagram) {
     if (end > bytes.byteLength) {
       return { flow: flow.value, messages: [] };
     }
-    if (type.value === FrameType.ZstdStreamMessage) {
+    if (
+      type.value === FrameType.ZstdStreamMessage ||
+      type.value === FrameType.FieldMessage ||
+      type.value === FrameType.ZstdFieldMessage
+    ) {
       return { flow: flow.value, messages: [] };
     }
     if (type.value === FrameType.Message || type.value === FrameType.ZstdMessage) {

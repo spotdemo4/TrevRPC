@@ -437,8 +437,11 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
         },
         "compressed-stream" to { (_, _, client) ->
             // Requests compress optimistically from the third message, without waiting for the answer,
-            // and the handler still sends its headers.
-            expectStreamCompressed("bidi", compressedBidi(client, headers = true), 6)
+            // and the handler still sends its headers. Field compression is never optimistic: the bidi
+            // call waits for each echo, so every request after the first goes after the server's answer.
+            val trailers = compressedBidi(client, headers = true)
+            expectStreamCompressed("bidi", trailers, 6)
+            expectFieldCompressed("bidi", trailers, compressedMessages.size - 1)
             expectStreamCompressed("client-stream", upload { requests, options -> client.clientStream(requests) { options(this) } }, 6)
         },
         "refused-stream" to { (_, _, client, refusing) ->
@@ -583,7 +586,28 @@ private suspend fun upload(call: suspend (Flow<EchoRequest>, (CallOptions) -> Ca
     return response.trailers
 }
 
-/** Checks that the server received at least [minimum] requests of the call stream-compressed. */
+/**
+ * Checks that a server that reports field-compressed requests, as one that implements field
+ * compression does, received at least [minimum] of the call's requests so: more than zstd alone,
+ * which starts from the third message, could have compressed. Servers without the report are not
+ * checked.
+ */
+private fun expectFieldCompressed(
+    what: String,
+    trailers: Metadata,
+    minimum: Int,
+) {
+    val value = trailers["interop-field-compressed-received"] ?: return
+    val received = value.decodeToString().toIntOrNull()
+    expect(received != null && received >= minimum) {
+        "$what: expected trailing metadata interop-field-compressed-received of at least $minimum, got ${value.decodeToString()}"
+    }
+}
+
+/**
+ * Checks that the server received at least [minimum] requests of the call stream-compressed. The
+ * server counts field-compressed requests too, so this holds whichever of them the call used.
+ */
 private fun expectStreamCompressed(
     what: String,
     trailers: Metadata,

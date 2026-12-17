@@ -12,17 +12,66 @@ struct WireError: Error, CustomStringConvertible {
     }
 }
 
+/// Protobuf varints (unsigned LEB128), apart from a message's fields: field compression reads and
+/// writes them as its payloads' integers.
+enum ProtoVarint {
+    /// The length of the minimal encoding of `value`.
+    @inline(__always)
+    static func size(_ value: UInt64) -> Int {
+        value == 0 ? 1 : (70 - value.leadingZeroBitCount) / 7
+    }
+
+    /// Appends the minimal encoding of `value`.
+    @inline(__always)
+    static func append(_ value: UInt64, to out: inout [UInt8]) {
+        var value = value
+        while value > 0x7F {
+            out.append(UInt8(truncatingIfNeeded: value) | 0x80)
+            value >>= 7
+        }
+        out.append(UInt8(value))
+    }
+
+    /// Reads a varint at `offset` of `bytes`, which must end at or before `end`, and moves `offset`
+    /// past it. Accepts any encoding of up to 10 bytes whose value fits 64 bits; `nil`, leaving
+    /// `offset` alone, for anything else.
+    @inline(__always)
+    static func read(_ bytes: [UInt8], at offset: inout Int, end: Int) -> UInt64? {
+        var value: UInt64 = 0
+        var index = offset
+        var shift: UInt64 = 0
+        while index < end {
+            let byte = bytes[index]
+            index += 1
+            if shift == 63 && byte > 1 { return nil }
+            value |= UInt64(byte & 0x7F) &<< shift
+            if byte < 0x80 {
+                offset = index
+                return value
+            }
+            shift += 7
+            if shift > 63 { return nil }
+        }
+        return nil
+    }
+
+    /// Like ``read(_:at:end:)``, but only for the minimal encoding of its value, which writing it back
+    /// reproduces.
+    @inline(__always)
+    static func readMinimal(_ bytes: [UInt8], at offset: inout Int, end: Int) -> UInt64? {
+        var index = offset
+        guard let value = read(bytes, at: &index, end: end), index - offset == size(value) else { return nil }
+        offset = index
+        return value
+    }
+}
+
 /// Appends protobuf fields.
 struct ProtoWriter {
     var bytes: [UInt8] = []
 
     mutating func uvarint(_ value: UInt64) {
-        var value = value
-        while value > 0x7F {
-            bytes.append(UInt8(truncatingIfNeeded: value) | 0x80)
-            value >>= 7
-        }
-        bytes.append(UInt8(value))
+        ProtoVarint.append(value, to: &bytes)
     }
 
     mutating func tag(_ number: UInt32, _ wireType: UInt8) {

@@ -43,6 +43,13 @@ const CompressedMessages = 3;
 const CompressedStreamMessages = 8;
 /** How many of them an optimistic call stream-compresses: the third and every later one. */
 const OptimisticCompressed = CompressedStreamMessages - 2;
+/**
+ * How many of the `compressed-stream` bidi messages a server that implements field compression
+ * receives field-compressed: every one after the first, which goes before its answer. Field
+ * compression is never optimistic, and more than zstd alone, which starts from the third message,
+ * could have compressed.
+ */
+const FieldCompressed = CompressedStreamMessages - 1;
 
 /**
  * The text of the `compressed-plain` scenario: the 315-byte JSON record of the plain.records
@@ -336,9 +343,11 @@ const Scenarios = {
   },
 
   // The client compresses its requests optimistically, from the third, without waiting for the
-  // server's answer.
+  // server's answer. Field compression starts with the message after the answer.
   async "compressed-stream"(_echo, { compressed }) {
-    expectStreamCompressed(await compressedBidi(compressed), "bidi", OptimisticCompressed);
+    const trailers = await compressedBidi(compressed);
+    expectStreamCompressed(trailers, "bidi", OptimisticCompressed);
+    expectFieldCompressed(trailers, "bidi", FieldCompressed);
     expectStreamCompressed(
       await compressedUpload(compressed),
       "client-stream",
@@ -928,6 +937,23 @@ function expectStreamCompressed(metadata, what, least) {
   expect(
     received >= least,
     `${what}: interop-stream-compressed-received ${received}, want at least ${least}`,
+  );
+}
+
+/**
+ * Checks that a server that reports field-compressed requests, as one that implements field
+ * compression does, received at least `least` of the call's requests field-compressed. Servers
+ * without it report nothing and are not checked.
+ */
+function expectFieldCompressed(metadata, what, least) {
+  const value = metadata?.["interop-field-compressed-received"];
+  if (value === undefined) {
+    return;
+  }
+  const received = Number(new TextDecoder().decode(value));
+  expect(
+    received >= least,
+    `${what}: interop-field-compressed-received ${received}, want at least ${least}`,
   );
 }
 

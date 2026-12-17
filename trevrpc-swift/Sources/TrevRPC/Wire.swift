@@ -93,6 +93,7 @@ struct RpcRequest: Hashable {
     var connectionMetadata: ConnectionMetadataField?
     var priority: RpcPriority?
     var messageStreams = false
+    var fieldCompression = false
 
     func encode() -> [UInt8] {
         var out = ProtoWriter()
@@ -117,6 +118,7 @@ struct RpcRequest: Hashable {
             out.lengthField(10, priority.encode())
         }
         out.boolField(11, messageStreams)
+        out.boolField(12, fieldCompression)
         return out.bytes
     }
 }
@@ -178,6 +180,7 @@ struct RpcAnswer: Hashable {
     var streamCompression = false
     var connectionMetadata: UInt32 = 0
     var messageStreams = false
+    var fieldCompression = false
 
     static func decode(_ data: [UInt8]) throws(WireError) -> RpcAnswer {
         var answer = RpcAnswer()
@@ -198,6 +201,7 @@ struct RpcAnswer: Hashable {
             case 2: answer.streamCompression = try field.value.bool()
             case 3: answer.connectionMetadata = try field.value.uint32()
             case 4: answer.messageStreams = try field.value.bool()
+            case 5: answer.fieldCompression = try field.value.bool()
             default: break
             }
         }

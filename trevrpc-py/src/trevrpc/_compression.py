@@ -8,6 +8,11 @@
   one context, from its third message, within the channel's memory budget (`StreamBudget`).
   Requests are compressed optimistically, before the server's answer, unless the server refused an
   optimistic call on the connection and no call has been answered since.
+- **Field compression** encodes the messages of those directions field by field against the
+  direction's earlier messages (`_fields`), within the same budget, and needs no zstd. Responses
+  are field-compressed from the first message, when the REQUEST offered it; requests never before
+  the server's ANSWER says it decodes them. With zstd stream compression negotiated too, a
+  direction's field-compressed messages are zstd-compressed while that saves bytes.
 
 `CallCompression` makes one call's choices: the REQUEST's negotiation fields, each request
 message's frame, the decoding of response messages, and the copies an optimistic call keeps.
@@ -22,7 +27,9 @@ from typing import Literal
 
 from protobuf import DescMessage, Message
 
-from ._frames import FrameType, encode_frame
+from ._fields import DECODER_MEMORY as FIELD_DECODER_MEMORY
+from ._fields import FieldDecoder, FieldEncoder
+from ._frames import DEFAULT_MAX_FRAME_SIZE, FrameType, encode_frame
 from ._method import Delivery, Method, MethodCompression, MethodKind
 from ._status import Code, TrevRpcError
 from ._wire import DictionaryInfo, RpcAnswer, StreamCompression
@@ -52,6 +59,12 @@ DECODER_COST = 350 * 1024
 
 MAX_OPTIMISTIC_COPIES = 1024 * 1024
 """The most request bytes an optimistic call keeps until the server's answer."""
+
+FIELD_RESERVATION_STEP = 32 * 1024
+"""The steps in which a field sender reserves memory for what its state holds."""
+
+FIELD_PROBE_EVERY = 32
+"""A gated direction tries zstd again after this many messages without it."""
 
 DEFAULT_STREAM_COMPRESSION_MEMORY = 64 * 1024 * 1024
 
@@ -104,14 +117,16 @@ class Compression:
 
 
 class StreamBudget:
-    """The memory a channel's calls may hold for stream compression: contexts and the copies of
-    optimistic calls."""
+    """The memory a channel's calls may hold for stream compression: contexts, field compression
+    state and the copies of optimistic calls."""
 
-    __slots__ = ("limit", "used")
+    __slots__ = ("fields", "limit", "used")
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, fields: bool = True) -> None:
         self.limit = limit
         self.used = 0
+        self.fields = fields
+        """Whether calls within the budget may use field compression as well as zstd."""
 
     def reserve(self, size: int) -> bool:
         if self.used + size > self.limit:
@@ -165,6 +180,104 @@ class _Kept:
     payload: bytes
 
 
+class FieldGate:
+    """Decides whether zstd is worth running on a direction's field-compressed messages: a decaying
+    average of the bytes it saved on the recent messages it compressed, and a probe every so often
+    while it is off. The choice travels as the frame type, so it costs no bytes, and messages sent
+    without zstd never enter its context."""
+
+    __slots__ = ("savings", "skipped")
+
+    def __init__(self) -> None:
+        self.savings = 16
+        """The bytes saved per message, in sixteenths, decaying by an eighth per compressed
+        message."""
+        self.skipped = 0
+
+    def compress(self) -> bool:
+        """Whether the next message should be compressed with zstd."""
+        if self.savings > 0 or self.skipped >= FIELD_PROBE_EVERY:
+            self.skipped = 0
+            return True
+        self.skipped += 1
+        return False
+
+    def record(self, plain: int, compressed: int) -> None:
+        """Counts a message of `plain` bytes that zstd made `compressed` bytes."""
+        # The division truncates toward zero, as the other runtimes' do.
+        decay = self.savings // 8 if self.savings >= 0 else -(-self.savings // 8)
+        self.savings = self.savings - decay + (plain - compressed) * 2
+
+
+class FieldSender:
+    """Field compression of one direction of a call, from its sender's side, within the channel's
+    budget: it reserves memory in steps as the encoder's state grows, up to what it holds, and
+    gives it all back when the direction stops or ends."""
+
+    __slots__ = ("_budget", "encoder", "gate", "max_frame", "reserved", "stopped")
+
+    def __init__(self, budget: StreamBudget, max_frame: int) -> None:
+        self._budget = budget
+        self.encoder = FieldEncoder()
+        self.gate = FieldGate()
+        self.max_frame = max_frame
+        """The largest payload the receiver takes."""
+        self.reserved = FIELD_RESERVATION_STEP
+        """What the sender holds of the budget."""
+        self.stopped = False
+        """Set once the direction sends no more field-compressed messages: a payload came out too
+        large to send, so the encoder's state has a message the receiver never sees, or the budget
+        could not grow to cover what the state holds."""
+
+    @classmethod
+    def attach(cls, budget: StreamBudget, max_frame: int) -> FieldSender | None:
+        """A sender within `budget`, or `None` when the budget has no room for its first step."""
+        if not budget.reserve(FIELD_RESERVATION_STEP):
+            return None
+        return cls(budget, max_frame)
+
+    def encode(self, message: bytes) -> bytes | None:
+        """The FIELD_MESSAGE payload of `message`, or `None` when the direction sends it another
+        way: the direction stopped, the encoder declines the message, or its payload is larger than
+        the receiver takes, which stops the direction."""
+        if self.stopped or self.encoder.broken:
+            return None
+        payload = self.encoder.encode(message)
+        if payload is None:
+            return None
+        if len(payload) > self.max_frame:
+            # The receiver would refuse the frame, and has not seen the message, so the direction
+            # sends no more field-compressed messages.
+            self.stop()
+            return None
+        # Grows the reservation to cover what the encoder's state holds, or stops the direction
+        # when the budget cannot: this message still goes out, and the ones after it in other
+        # frames.
+        while self.reserved < self.encoder.held:
+            if not self._budget.reserve(FIELD_RESERVATION_STEP):
+                self.stop()
+                break
+            self.reserved += FIELD_RESERVATION_STEP
+        return payload
+
+    def stop(self) -> None:
+        """Stops field compression for the rest of the direction, freeing the encoder's state and
+        its reservation."""
+        self.stopped = True
+        self.encoder = FieldEncoder()
+        self.release()
+
+    def reset(self) -> None:
+        """Starts the direction over, for a replayed call that has sent nothing field-compressed."""
+        self.encoder = FieldEncoder()
+        self.gate = FieldGate()
+
+    def release(self) -> None:
+        """Gives back what the sender holds of the budget."""
+        self._budget.release(self.reserved)
+        self.reserved = 0
+
+
 class CallCompression:
     """The compression of one call on one connection."""
 
@@ -177,16 +290,22 @@ class CallCompression:
         "_decoder_reserved",
         "_encoder",
         "_encoder_reserved",
+        "_field_decoder",
+        "_field_decoder_reserved",
+        "_field_sender",
+        "_fields_enabled",
         "_inflater",
         "_plain_requests",
         "_queried",
         "_request_dictionary",
         "_request_stream_allowed",
         "_requests_enabled",
+        "_response_fields",
         "_response_stream",
         "_sent",
         "_stopped",
         "dictionary_query",
+        "field_compression",
         "kept",
         "optimistic",
         "settled",
@@ -201,6 +320,7 @@ class CallCompression:
         method: Method[Message, Message],
         *,
         datagrams: bool = False,
+        max_frame_size: int = DEFAULT_MAX_FRAME_SIZE,
     ) -> None:
         self._config = config
         self._connection = connection
@@ -233,35 +353,68 @@ class CallCompression:
         request_dictionary = config._by_type.get(request_type.type_name) if available else None
         self._request_dictionary = request_dictionary
 
-        # Stream compression, of the directions that stream and are delivered reliably: the
-        # messages of droppable and unreliable directions never use the call's context.
+        # Stream and field compression, of the directions that stream and are delivered reliably:
+        # the messages of droppable and unreliable directions never use the call's contexts.
         kind = method.kind
         request_streams = kind in (MethodKind.CLIENT_STREAMING, MethodKind.BIDI_STREAMING)
         response_streams = kind in (MethodKind.SERVER_STREAMING, MethodKind.BIDI_STREAMING)
-        allowed = available and streams and budget is not None
-        self._request_stream_allowed = (
+        allowed = streams and budget is not None
+        request_direction = (
             allowed
             and request_streams
             and method.request_delivery is Delivery.RELIABLE
             and not _redacted(request_type)
         )
-        response_stream_allowed = (
+        response_direction = (
             allowed
             and response_streams
             and method.response_delivery is Delivery.RELIABLE
             and not _redacted(response_type)
         )
+        # The offer says the call decodes field-compressed responses, so a call whose responses
+        # stream offers field compression only with a decoder that takes them.
+        fields = (
+            budget is not None
+            and budget.fields
+            and (request_direction or response_direction)
+            and (response_direction or not response_streams)
+        )
+        self._request_stream_allowed = available and request_direction
+        response_stream_allowed = available and response_direction
         self._decoder_reserved = False
-        self.stream_compression = StreamCompression.NONE
-        if self._request_stream_allowed or response_stream_allowed:
+        self._field_decoder_reserved = False
+        if response_direction:
             assert budget is not None
             if response_stream_allowed and not budget.reserve(DECODER_COST):
                 # Without room to decode responses, the call offers nothing.
-                self._request_stream_allowed = response_stream_allowed = False
+                decodes = False
             else:
                 self._decoder_reserved = response_stream_allowed
-                self.stream_compression = StreamCompression.ENABLED
+                if fields:
+                    if budget.reserve(FIELD_DECODER_MEMORY):
+                        self._field_decoder_reserved = True
+                    else:
+                        fields = False
+                decodes = self._decoder_reserved or self._field_decoder_reserved
+            if not decodes:
+                request_direction = response_stream_allowed = fields = False
+                self._request_stream_allowed = False
+        self.stream_compression = StreamCompression.NONE
+        if self._request_stream_allowed or response_stream_allowed:
+            self.stream_compression = StreamCompression.ENABLED
         self._response_stream = response_stream_allowed
+        self._response_fields = self._field_decoder_reserved
+        self._field_sender: FieldSender | None = None
+        if fields and request_direction:
+            assert budget is not None
+            self._field_sender = FieldSender.attach(budget, max_frame_size)
+            if self._field_sender is None and not self._response_fields:
+                fields = False
+        self.field_compression = fields
+        """Whether the REQUEST offers field compression."""
+        self._fields_enabled = False
+        """Whether the server's ANSWER enabled field-compressed requests."""
+        self._field_decoder: FieldDecoder | None = None
         self._inflater: StreamDecompressor | None = None
         self._encoder: StreamCompressor | None = None
         self._encoder_reserved = False
@@ -303,6 +456,29 @@ class CallCompression:
         compressed with the shared dictionary of its type or, from 256 bytes, without one where
         that is shared and allowed, when that makes it shorter, and a MESSAGE otherwise."""
         self._sent += 1
+        sender = self._field_sender
+        if sender is not None and self._fields_enabled:
+            fields = sender.encode(payload)
+            if fields is not None:
+                return self._encode_fields(sender, fields)
+        self._start_encoder_if_due()
+        if self._encoder is not None:
+            return encode_frame(FrameType.ZSTD_STREAM_MESSAGE, self._encoder.compress(payload))
+        return self.encode_message(payload)
+
+    def _encode_fields(self, sender: FieldSender, fields: bytes) -> bytes:
+        """A field-compressed request's frame: a ZSTD_FIELD_MESSAGE while the direction's zstd
+        context runs and pays, else a FIELD_MESSAGE."""
+        if sender.gate.compress():
+            self._start_encoder_if_due()
+            if self._encoder is not None:
+                chunk = self._encoder.compress(fields)
+                sender.gate.record(len(fields), len(chunk))
+                return encode_frame(FrameType.ZSTD_FIELD_MESSAGE, chunk)
+        return encode_frame(FrameType.FIELD_MESSAGE, fields)
+
+    def _start_encoder_if_due(self) -> None:
+        """Starts the direction's zstd context at the first message it compresses with it."""
         if (
             self._requests_enabled
             and not self._stopped
@@ -310,9 +486,6 @@ class CallCompression:
             and self._sent >= STREAM_START
         ):
             self._start_encoder()
-        if self._encoder is not None:
-            return encode_frame(FrameType.ZSTD_STREAM_MESSAGE, self._encoder.compress(payload))
-        return self.encode_message(payload)
 
     def encode_message(self, payload: bytes) -> bytes:
         """A request message's frame without the stream context."""
@@ -387,13 +560,18 @@ class CallCompression:
         self._stopped = False
         self._sent = len(kept)
         self._inflater = None
+        # Nothing was field-compressed: the replay offers again, and starts both directions over.
+        if self._field_sender is not None:
+            self._field_sender.reset()
+        self._fields_enabled = False
+        self._field_decoder = None
         return kept
 
     # Responses
 
     def learn(self, answer: RpcAnswer) -> None:
         """Takes the call's ANSWER: the connection's shared dictionaries, when the call queried
-        them, and whether requests may be stream-compressed."""
+        them, and whether requests may be stream-compressed or field-compressed."""
         connection = self._connection
         if self._queried and connection.shared is None:
             config = self._config
@@ -412,6 +590,8 @@ class CallCompression:
         if answer.stream_compression and self._request_stream_allowed:
             self._requests_enabled = True
             connection.pessimistic = False
+        if answer.field_compression and self._field_sender is not None:
+            self._fields_enabled = True
 
     def decode(self, frame_type: int, payload: bytes, max_size: int) -> bytes:
         """A response message's payload, decompressed. Raises `INTERNAL` for one that cannot be
@@ -423,6 +603,8 @@ class CallCompression:
                 if not self._accept:
                     raise CompressionError("invalid", "compressed message on a call accepting none")
                 return decompress_message(payload, self._lookup, max_size)
+            if frame_type in (FrameType.FIELD_MESSAGE, FrameType.ZSTD_FIELD_MESSAGE):
+                return self._decode_fields(frame_type, payload, max_size)
             if not self._response_stream:
                 raise CompressionError(
                     "invalid", "stream-compressed message on a call that did not enable it"
@@ -433,6 +615,26 @@ class CallCompression:
         except CompressionError as error:
             code = Code.RESOURCE_EXHAUSTED if error.kind == "too_large" else Code.INTERNAL
             raise TrevRpcError(code, f"response message: {error.reason}") from None
+
+    def _decode_fields(self, frame_type: int, payload: bytes, max_size: int) -> bytes:
+        """A FIELD_MESSAGE's message, or a ZSTD_FIELD_MESSAGE's: its zstd chunk, as of a
+        ZSTD_STREAM_MESSAGE, holds the field payload."""
+        if not self._response_fields:
+            raise CompressionError(
+                "invalid", "field-compressed message on a call that did not enable it"
+            )
+        if frame_type == FrameType.ZSTD_FIELD_MESSAGE:
+            if not self._response_stream:
+                raise CompressionError(
+                    "invalid", "stream-compressed message on a call that did not enable it"
+                )
+            if self._inflater is None:
+                self._inflater = StreamDecompressor(self._lookup)
+            payload = self._inflater.decompress(payload, max_size)
+        decoder = self._field_decoder
+        if decoder is None:
+            decoder = self._field_decoder = FieldDecoder()
+        return decoder.decode(payload, max_size)
 
     def _lookup(self, dictionary_id: int) -> LoadedDictionary | Literal[False] | None:
         if dictionary_id in self._accept:
@@ -448,7 +650,13 @@ class CallCompression:
         if self._decoder_reserved and self._budget is not None:
             self._budget.release(DECODER_COST)
             self._decoder_reserved = False
+        if self._field_decoder_reserved and self._budget is not None:
+            self._budget.release(FIELD_DECODER_MEMORY)
+            self._field_decoder_reserved = False
+        if self._field_sender is not None:
+            self._field_sender.release()
         self._inflater = None
+        self._field_decoder = None
 
     def _close_encoder(self) -> None:
         if self._encoder_reserved and self._budget is not None:

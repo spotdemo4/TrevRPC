@@ -36,6 +36,7 @@ struct SentRequest: Equatable {
     var accept: [UInt32] = []
     var query: [DictionaryInfo] = []
     var mode: UInt64 = 0
+    var fields = false
     var timeoutNanos: UInt64 = 0
 
     init(accept: [UInt32] = [], query: [DictionaryInfo] = [], mode: UInt64 = 0) {
@@ -76,18 +77,22 @@ struct SentRequest: Equatable {
                 }
                 query.append(info)
             case 8: mode = try field.value.integer()
+            case 12: fields = try field.value.bool()
             default: break
             }
         }
     }
 }
 
-func answer(dictionaries: [DictionaryInfo] = [], streamCompression: Bool = false) -> [UInt8] {
+func answer(
+    dictionaries: [DictionaryInfo] = [], streamCompression: Bool = false, fieldCompression: Bool = false
+) -> [UInt8] {
     var out = ProtoWriter()
     for info in dictionaries {
         out.lengthField(1, info.encode())
     }
     out.boolField(2, streamCompression)
+    out.boolField(5, fieldCompression)
     return out.bytes
 }
 
@@ -108,11 +113,12 @@ func receiveRequest(_ stream: FakeStream) async throws -> SentRequest {
 }
 
 /// Reads request messages to the end of the request stream: each one's frame type and text,
-/// decompressed with `accepted`.
+/// decompressed with `accepted`, and decoded if field-compressed.
 func receiveMessages(_ stream: FakeStream, accepted: AcceptedDictionaries = [0: .plain]) async throws -> [(
     UInt64, String
 )] {
     let decoder = StreamDecompressor()
+    let fields = FieldDecoder()
     var messages: [(UInt64, String)] = []
     while let frame = await stream.receiveFrame() {
         let payload: [UInt8]
@@ -122,6 +128,11 @@ func receiveMessages(_ stream: FakeStream, accepted: AcceptedDictionaries = [0: 
             payload = try decompressMessage(frame.payload, accepted: accepted, maxSize: defaultMaxFrameSize)
         case FrameType.zstdStreamMessage.rawValue:
             payload = try decoder.decompress(frame.payload, accepted: accepted, maxSize: defaultMaxFrameSize)
+        case FrameType.fieldMessage.rawValue:
+            payload = try fields.decode(frame.payload, maxSize: defaultMaxFrameSize)
+        case FrameType.zstdFieldMessage.rawValue:
+            let inner = try decoder.decompress(frame.payload, accepted: accepted, maxSize: defaultMaxFrameSize)
+            payload = try fields.decode(inner, maxSize: defaultMaxFrameSize)
         default:
             Issue.record("unexpected frame type \(frame.type)")
             continue

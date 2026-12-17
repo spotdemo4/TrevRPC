@@ -205,7 +205,10 @@ class ReceiveTest(DatagramTest):
             datagram_frames(message + unknown + message), [(0, b"ab", 4), (0, b"ab", 4)]
         )
         self.assertIsNone(datagram_frames(message[:-1]))
-        self.assertIsNone(datagram_frames(bytes((0x05, 0x00))))
+        # A datagram holding a frame that needs the call's earlier messages is dropped whole.
+        for frame_type in (0x05, 0x0A, 0x0B):
+            self.assertIsNone(datagram_frames(bytes((frame_type, 0x00))), frame_type)
+            self.assertIsNone(datagram_frames(message + bytes((frame_type, 0x00))), frame_type)
         self.assertEqual(datagram_frames(b""), [])
 
 

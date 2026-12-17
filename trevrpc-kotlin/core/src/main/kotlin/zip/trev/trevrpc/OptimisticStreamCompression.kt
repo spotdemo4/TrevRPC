@@ -23,10 +23,14 @@ internal class OptimisticReplay(
 ) {
     val copies = RequestCopies(budget)
 
-    /** The REQUEST of the replayed call: not optimistic, with [streams]' offer and the time left. */
+    /**
+     * The REQUEST of the replayed call: not optimistic, with [streams]' offers, field compression
+     * included, whose state starts over, and the time left.
+     */
     fun replayedRequest(streams: CallStreams?): RpcRequest =
         request.copy(
             streamCompression = streams?.offer ?: StreamCompression.NONE,
+            fieldCompression = streams?.fieldOffer ?: false,
             timeoutNanos = deadline?.let { (-it.elapsedNow()).inWholeNanoseconds.coerceAtLeast(1).toULong() } ?: 0uL,
         )
 }

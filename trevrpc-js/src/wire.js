@@ -38,7 +38,7 @@ const SharedWriterMax = 64 * 1024;
 /**
  * Encodes the REQUEST payload: `{ method, metadata, kind, timeoutNanos, datagramFlow,
  * acceptDictionaries, dictionaryQuery, streamCompression, connectionMetadata, priority,
- * messageStreams }`. 64-bit fields encode from a bigint, a number or a decimal string;
+ * messageStreams, fieldCompression }`. 64-bit fields encode from a bigint, a number or a decimal string;
  * `connectionMetadata` is `{ id, metadata }`, and `priority` `{ urgency, incremental }` with
  * urgency from 0 to 7, each undefined when absent.
  */
@@ -64,7 +64,7 @@ export const RpcHeaders = Object.freeze({
 
 /**
  * Decodes the ANSWER payload: `{ dictionaries, streamCompression, connectionMetadata,
- * messageStreams }`.
+ * messageStreams, fieldCompression }`.
  */
 export const RpcAnswer = Object.freeze({
   name: "RpcAnswer",
@@ -110,6 +110,7 @@ function writeRequest(writer, request) {
     writer.join();
   }
   writeBool(writer, 11, request.messageStreams);
+  writeBool(writer, 12, request.fieldCompression);
 }
 
 function writePriority(writer, priority) {
@@ -137,6 +138,7 @@ function decodeAnswer(reader) {
     streamCompression: false,
     connectionMetadata: 0,
     messageStreams: false,
+    fieldCompression: false,
   };
   while (reader.more()) {
     const tag = reader.tag();
@@ -153,6 +155,9 @@ function decodeAnswer(reader) {
         break;
       case 4:
         answer.messageStreams = reader.bool(wireType, "message_streams");
+        break;
+      case 5:
+        answer.fieldCompression = reader.bool(wireType, "field_compression");
         break;
       default:
         reader.skip(tag);

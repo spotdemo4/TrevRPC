@@ -28,6 +28,7 @@ from trevrpc._wire import (
     RpcPriority,
     RpcRequest,
     RpcStatus,
+    StreamCompression,
     WireError,
     read_fields,
 )
@@ -155,6 +156,44 @@ class GoldenEncodingTest(unittest.TestCase):
 
     def test_grease(self) -> None:
         self.check("grease.two_byte_type", 0x40, bytes.fromhex("000102"))
+
+
+class FieldCompressionFieldsTest(unittest.TestCase):
+    """The field_compression fields of REQUEST (12) and ANSWER (5), pinned by their bytes."""
+
+    REQUEST = bytes.fromhex("0a062f7376632f6d40016001")
+    ANSWER = bytes.fromhex("10012801")
+
+    def test_the_request_field(self) -> None:
+        request = RpcRequest(
+            "/svc/m", stream_compression=StreamCompression.ENABLED, field_compression=True
+        )
+        self.assertEqual(request.encode(), self.REQUEST)
+        self.assertEqual(
+            encode_frame(FrameType.REQUEST, self.REQUEST),
+            bytes((1, len(self.REQUEST))) + self.REQUEST,
+        )
+        # Without the field the REQUEST is what it was.
+        plain = RpcRequest("/svc/m", stream_compression=StreamCompression.ENABLED)
+        self.assertEqual(plain.encode(), self.REQUEST[:-2])
+        self.assertEqual(
+            [(n, v) for n, _, v in read_fields(self.REQUEST)],
+            [(1, b"/svc/m"), (8, 1), (12, 1)],
+        )
+
+    def test_the_answer_field(self) -> None:
+        answer = RpcAnswer.decode(self.ANSWER)
+        self.assertTrue(answer.field_compression)
+        self.assertTrue(answer.stream_compression)
+        self.assertFalse(RpcAnswer.decode(self.ANSWER[:2]).field_compression)
+        self.assertFalse(RpcAnswer.decode(b"").field_compression)
+
+    def test_the_frame_types(self) -> None:
+        self.assertEqual((FrameType.FIELD_MESSAGE, FrameType.ZSTD_FIELD_MESSAGE), (0x0A, 0x0B))
+        reader = FrameReader()
+        reader.feed(encode_frame(FrameType.FIELD_MESSAGE, b"a") + encode_frame(0x0B, b"b"))
+        self.assertEqual(reader.next(), (FrameType.FIELD_MESSAGE, b"a"))
+        self.assertEqual(reader.next(), (FrameType.ZSTD_FIELD_MESSAGE, b"b"))
 
 
 class GoldenDecodingTest(unittest.TestCase):
@@ -408,6 +447,16 @@ class MessageStreamTest(unittest.TestCase):
             decode_message_stream(stream),
             ReceivedMessageStream(3, FrameType.ZSTD_MESSAGE, b"zz", 0),
         )
+
+    def test_a_message_that_needs_the_calls_earlier_ones_makes_the_stream_invalid(self) -> None:
+        for frame_type in (
+            FrameType.ZSTD_STREAM_MESSAGE,
+            FrameType.FIELD_MESSAGE,
+            FrameType.ZSTD_FIELD_MESSAGE,
+        ):
+            stream = encode_message_stream(3, encode_frame(frame_type, b"zz"))
+            with self.subTest(frame_type=frame_type.name):
+                self.assertIsInstance(decode_message_stream(stream), InvalidMessageStream)
 
     def test_a_compressed_message_is_not_charged(self) -> None:
         stream = encode_message_stream(

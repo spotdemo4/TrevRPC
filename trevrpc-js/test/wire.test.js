@@ -494,8 +494,12 @@ test("a datagram whose frames do not exactly fill it decodes to no messages", ()
   assert.deepEqual(messagesOf(1, 0, 1, 0x61, 0x40), []); // truncated type varint
   assert.deepEqual(messagesOf(1, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x10), []); // length beyond 2^53
   assert.deepEqual(messagesOf(1, 6, 1, 0xff, 0, 1, 0x61), ["61"]); // other types are skipped
-  // ZSTD_STREAM_MESSAGE needs a stream's ordered delivery, so it drops the whole datagram.
+  // ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and ZSTD_FIELD_MESSAGE need a stream's ordered delivery, so
+  // each drops the whole datagram.
   assert.deepEqual(messagesOf(1, 0, 1, 0x61, 5, 1, 0x00), []);
+  assert.deepEqual(messagesOf(1, 0, 1, 0x61, 10, 1, 0x00), []);
+  assert.deepEqual(messagesOf(1, 0, 1, 0x61, 11, 1, 0x00), []);
+  assert.deepEqual(messagesOf(1, 10, 1, 0x00, 0, 1, 0x61), []);
 });
 
 test("the frame reader yields the golden known frames from every chunking", async () => {
@@ -530,9 +534,28 @@ test("request frames carry the request message in the same buffer", () => {
   );
 });
 
+test("the field_compression fields of REQUEST (12) and ANSWER (5) have the Go runtime's bytes", () => {
+  const request = { method: "/svc/m", streamCompression: 1, fieldCompression: true };
+  const requestPayload = "0a062f7376632f6d" + "4001" + "6001";
+  assert.equal(hex(encodeWireMessage(RpcRequest, request)), requestPayload);
+  const decoded = decodeWireMessage(RpcRequest, fromHex(requestPayload));
+  assert.equal(decoded.fieldCompression, true);
+  assert.equal(decoded.streamCompression, 1);
+  // Without the field, a REQUEST and an ANSWER are what they were.
+  assert.equal(
+    hex(encodeWireMessage(RpcRequest, { ...request, fieldCompression: false })),
+    "0a062f7376632f6d4001",
+  );
+  const answer = decodeWireMessage(RpcAnswer, fromHex("1001" + "2801"));
+  assert.equal(answer.streamCompression, true);
+  assert.equal(answer.fieldCompression, true);
+  assert.equal(hex(encodeWireMessage(RpcAnswer, answer)), "10012801");
+  assert.equal(decodeWireMessage(RpcAnswer, fromHex("1001")).fieldCompression, false);
+});
+
 test("unknown request fields are ignored when decoding", () => {
-  // Fields 12 (varint) and 16 (bytes), which a later peer may send.
-  const payload = fromHex("0a062f7376632f6d" + "6001" + "820101" + "6d");
+  // Fields 13 (varint) and 16 (bytes), which a later peer may send.
+  const payload = fromHex("0a062f7376632f6d" + "6801" + "820101" + "6d");
   const decoded = decodeWireMessage(RpcRequest, payload);
   assert.equal(decoded.method, "/svc/m");
   assert.equal(hex(encodeWireMessage(RpcRequest, decoded)), "0a062f7376632f6d");
@@ -800,7 +823,7 @@ test("unknown frames are skipped wherever they appear", async () => {
     unknown(0x21), // grease before everything
     encodeMessageFrame(bytes("a")),
     unknown(0x40, 0),
-    unknown(10),
+    unknown(12),
     unknown(2 ** 40), // 8-byte type that still fits a number
     encodeFrame(2n ** 62n - 1n, new Uint8Array(2)), // largest type, a bigint
     encodeMessageFrame(bytes("b")),

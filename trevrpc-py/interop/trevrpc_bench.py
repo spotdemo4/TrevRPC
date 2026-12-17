@@ -76,11 +76,13 @@ SCENARIOS = (
 )
 # The scenarios each compression mode runs; None is every scenario. The stream modes call
 # CompressedEcho, whose streaming methods allow stream compression and whose Unary allows
-# compression without a dictionary.
+# compression without a dictionary. They also field-compress with servers that take it, except
+# stream-zstd, which stream-compresses with zstd alone.
 COMPRESSIONS: dict[str, tuple[str, ...] | None] = {
     "none": None,
     "dictionary": ("unary", "client-stream", "bidi"),
     "stream": ("unary", "client-stream", "bidi"),
+    "stream-zstd": ("unary", "client-stream", "bidi"),
     "stream-dictionary": ("unary", "client-stream", "bidi"),
 }
 PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background")
@@ -406,7 +408,7 @@ class Config:
 
     @property
     def stream_compressed(self) -> bool:
-        return self.compression in ("stream", "stream-dictionary")
+        return self.compression in ("stream", "stream-zstd", "stream-dictionary")
 
     def call_options(self) -> dict[str, Any]:
         """The options every call carries: the bench-pad entry, unless it is connection
@@ -1378,6 +1380,8 @@ async def run(args: argparse.Namespace) -> int:
         options["compression"] = trevrpc.Compression(
             (trevrpc.Dictionary(data, DICTIONARY_MESSAGE_TYPES),)
         )
+    if config.compression == "stream-zstd":
+        options["field_compression"] = False
     if config.metadata_scope == "connection" and config.metadata_size > 0:
         options["connection_metadata"] = {PAD_KEY: "x" * config.metadata_size}
     if config.client_validation == "on":

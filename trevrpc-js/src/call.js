@@ -34,7 +34,12 @@ import {
   statusError,
   statusFromTransportError,
 } from "./status.js";
-import { CallStreams, ReplayCopies, streamBudget } from "./stream-compression.js";
+import {
+  CallStreams,
+  ReplayCopies,
+  mayCompressFields,
+  streamBudget,
+} from "./stream-compression.js";
 import { openWhenAvailable } from "./stream-open.js";
 
 /** Longest delay setTimeout can represent; it fires immediately beyond this. */
@@ -297,12 +302,13 @@ export class Call {
     // metadata, until it ends: a change while its stream opens or before a replay is for later
     // calls.
     const connectionMetadata = transportConnectionMetadata(transport)?.current;
-    // The REQUEST depends on the session that carries the call if it negotiates compression, opens
-    // a flow or carries connection metadata.
+    // The REQUEST depends on the session that carries the call if it negotiates compression
+    // (field compression included), opens a flow or carries connection metadata.
     const perSession =
       rpc.datagrams !== undefined ||
       rpc.messageStreams !== undefined ||
       mayCompress(transport) ||
+      mayCompressFields(transport, rpc) ||
       connectionMetadata !== undefined;
     const header = perSession
       ? null
@@ -378,19 +384,21 @@ export class Call {
       this.#accept = negotiation.accept;
       this.#plainRequests = Boolean(compress?.requests);
       this.#queried = negotiation.queried;
-      if (compressStream?.requests || compressStream?.responses) {
-        const budget = streamBudget(transport);
-        this.#streams = new CallStreams(compression, budget, compressStream, {
-          session: this.#compression,
-          requestType: types.request,
-          accept: negotiation.accept,
-        });
-        const optimistic =
-          !replay && this.#flow === undefined && this.#compression.optimisticStreams;
-        if (this.#streams.offer(request, optimistic)) {
-          this.#copies = new ReplayCopies(budget);
-          this.#optimistic = true;
-        }
+    }
+    const budget = compressStream === undefined ? undefined : streamBudget(transport);
+    if (budget !== undefined && (compression !== undefined || budget.fields)) {
+      this.#streams = new CallStreams(compression, budget, compressStream, {
+        session: this.#compression,
+        requestType: types?.request,
+        accept: this.#accept,
+        streamsResponse: rpc.streamsResponse,
+        maxFrameSize: this.#maxFrameSize,
+      });
+      const optimistic =
+        !replay && this.#flow === undefined && this.#compression?.optimisticStreams === true;
+      if (this.#streams.offer(request, optimistic)) {
+        this.#copies = new ReplayCopies(budget);
+        this.#optimistic = true;
       }
     }
     const set = this.#setup.connectionMetadata;
@@ -424,9 +432,9 @@ export class Call {
   }
 
   /**
-   * The message of a received MESSAGE, ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame,
-   * `{ type, payload }`. A compressed message must use what the call negotiated and fit
-   * `maxFrameSize`; it fails with Internal or ResourceExhausted otherwise.
+   * The message of a received MESSAGE, ZSTD_MESSAGE, ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or
+   * ZSTD_FIELD_MESSAGE frame, `{ type, payload }`. A compressed message must use what the call
+   * negotiated and fit `maxFrameSize`; it fails with Internal or ResourceExhausted otherwise.
    */
   receivedMessage(frame) {
     if (frame.type === FrameType.ZstdStreamMessage) {
@@ -435,14 +443,21 @@ export class Call {
       }
       return this.#streams.receive(frame.payload, this.#maxFrameSize);
     }
+    if (frame.type === FrameType.FieldMessage || frame.type === FrameType.ZstdFieldMessage) {
+      if (this.#streams === undefined) {
+        throw internal("field-compressed message where field compression is not enabled");
+      }
+      return this.#streams.receiveFields(frame.type, frame.payload, this.#maxFrameSize);
+    }
     return receivedMessage(frame, this.#accept, this.#maxFrameSize);
   }
 
   /**
    * Records the server's ANSWER to what the REQUEST asked. It answers a dictionary query whole,
    * and must accept an optimistic call; a `stream_compression` answer also lets the session's
-   * calls be optimistic again after a refusal. A `connection_metadata` answer confirms the set the
-   * REQUEST offered, so the session's calls refer to it from now on.
+   * calls be optimistic again after a refusal. A `field_compression` answer lets the call
+   * field-compress its requests from the next one. A `connection_metadata` answer confirms the set
+   * the REQUEST offered, so the session's calls refer to it from now on.
    */
   learnAnswers(answer) {
     if (this.#copies !== undefined && !answer.streamCompression) {
@@ -454,6 +469,9 @@ export class Call {
     this.#connectionMetadata?.learn(this.#offeredMetadata, answer);
     if (this.#queried) {
       this.#compression.learn(answer.dictionaries);
+    }
+    if (answer.fieldCompression) {
+      this.#streams?.acceptFields();
     }
     if (answer.streamCompression) {
       this.#streams?.accept();

@@ -44,6 +44,7 @@ from trevrpc import Code, ResponseStream, TrevRpcError, before_group
 INTEROP_MESSAGE_TYPES = ("trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.EchoResponse")
 
 STREAM_COMPRESSED_RECEIVED = "interop-stream-compressed-received"
+FIELD_COMPRESSED_RECEIVED = "interop-field-compressed-received"
 PLAIN_COMPRESSED_RECEIVED = "interop-plain-compressed-received"
 
 
@@ -213,6 +214,9 @@ COMPRESSED_STREAM_MESSAGES = 8
 OPTIMISTIC_STREAM_COMPRESSED = COMPRESSED_STREAM_MESSAGES - 2
 """The compressed-stream messages a server receives stream-compressed from an optimistic client:
 the third and every later one."""
+FIELD_COMPRESSED = COMPRESSED_STREAM_MESSAGES - 1
+"""The compressed-stream bidi messages a server that implements field compression receives
+field-compressed: every one after the first, which goes before the server's answer."""
 
 
 def compressed_message(i: int) -> str:
@@ -245,9 +249,10 @@ async def compressed(clients: Clients) -> None:
         expect(None, await call.recv(), "end of the responses")
 
 
-async def compressed_bidi(clients: Clients, min_compressed: int) -> None:
+async def compressed_bidi(clients: Clients, min_compressed: int, min_fields: int) -> None:
     """The compressed-stream messages echoed one at a time, with response headers read before the
-    first echo; the server must have received at least `min_compressed` stream-compressed."""
+    first echo; the server must have received at least `min_compressed` stream-compressed and, if
+    it reports field-compressed ones, at least `min_fields` of those."""
     async with clients.compressed.bidi(metadata={"interop-header": "h"}) as call:
         for i in range(COMPRESSED_STREAM_MESSAGES):
             await call.send(EchoRequest(message=compressed_message(i)))
@@ -267,6 +272,15 @@ async def compressed_bidi(clients: Clients, min_compressed: int) -> None:
             f"{STREAM_COMPRESSED_RECEIVED} = {received}: expected at least {min_compressed} "
             "requests to arrive stream-compressed"
         )
+    # Servers without the report, which have no field compression, are not checked: more than
+    # zstd alone, which starts from the third message, could have compressed.
+    if FIELD_COMPRESSED_RECEIVED in status.metadata:
+        fields = metadata_count(status.metadata, FIELD_COMPRESSED_RECEIVED)
+        if fields < min_fields:
+            raise ScenarioError(
+                f"{FIELD_COMPRESSED_RECEIVED} = {fields}: expected at least {min_fields} "
+                "requests to arrive field-compressed"
+            )
 
 
 async def compressed_client_stream(
@@ -293,9 +307,10 @@ async def compressed_client_stream(
 
 async def compressed_stream(clients: Clients) -> None:
     """Optimistic stream compression: the server receives the third message and every later one
-    stream-compressed, without the client waiting for its answer."""
+    stream-compressed, without the client waiting for its answer, and a server that implements field
+    compression receives every message after the first field-compressed."""
     try:
-        await compressed_bidi(clients, OPTIMISTIC_STREAM_COMPRESSED)
+        await compressed_bidi(clients, OPTIMISTIC_STREAM_COMPRESSED, FIELD_COMPRESSED)
     except ScenarioError as error:
         raise ScenarioError(f"bidi: {error}") from None
     try:
@@ -314,7 +329,7 @@ async def refused_stream(clients: Clients) -> None:
     except ScenarioError as error:
         raise ScenarioError(f"refused client stream: {error}") from None
     try:
-        await compressed_bidi(clients, 1)
+        await compressed_bidi(clients, 1, 0)
     except ScenarioError as error:
         raise ScenarioError(f"bidi: {error}") from None
     try:
