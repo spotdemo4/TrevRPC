@@ -28,6 +28,9 @@ final class Guarded<State>: Sendable {
         return result
     }
 
+    /// How many tasks wait on the state, for tests to tell when a task has reached its wait.
+    var waiterCount: Int { box.withLock { $0.waiters.count } }
+
     /// Reads the state without waking anyone.
     func peek<Result: Sendable>(_ body: (State) -> Result) -> Result {
         box.withLock { body($0.value) }

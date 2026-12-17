@@ -173,6 +173,29 @@ messages `send()` still holds back for a stream. It affects only messages alread
 does not answer them, a request on the call's stream or in a datagram). aioquic has no stream
 priorities, so message streams do not take the call's priority.
 
+To abandon only some of the unfinished messages, tag each message with a `group` (an increasing
+number, such as a group of pictures, from 0 to 2^64 - 1) and a `layer` (0 for the base layer that
+others depend on, up to 255 for messages fewer others depend on), and give `supersede_requests()`
+filters. An untagged message is group 0 and layer 0, and the tags never leave the client:
+
+```python
+await call.send(keyframe, group=2)
+await call.send(delta, group=2, layer=1)
+
+# Before the next keyframe: abandon what is left of the groups below 3.
+call.supersede_requests(trevrpc.before_group(3))
+await call.send(next_keyframe, group=3)
+
+# Under congestion: shed layer 1 and above, in every group.
+call.supersede_requests(trevrpc.from_layer(1))
+```
+
+`before_group(g)` selects the messages whose group is below `g`, and `from_layer(l)` those whose
+layer is `l` or higher (`from_layer(0)` selects every message). A supersede given several filters
+abandons the messages that any of them selects, and one given none abandons everything. Tags are
+ignored by messages that travel as datagrams or on the call's stream, and out-of-range values raise
+`ValueError`.
+
 ## Compression
 
 Messages travel compressed with zstd where the server agrees, negotiated per connection; see

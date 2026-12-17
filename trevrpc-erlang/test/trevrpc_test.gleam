@@ -24,6 +24,7 @@ import trevrpc/connection_stats
 import trevrpc/dev_certificate
 import trevrpc/handler
 import trevrpc/http_request
+import trevrpc/message_options.{BeforeGroup, FromLayer, MessageOptions}
 import trevrpc/message_timing
 import trevrpc/metadata
 import trevrpc/rate_limit
@@ -208,12 +209,28 @@ fn chat(call: Call) -> Result(Nil, status.Status) {
 fn telemetry(call: Call, received: Int) -> Result(Nil, status.Status) {
   case handler.recv(call) {
     Ok(Some(request)) -> {
-      case handler.send(call, HelloReply(message: request.name, index: 0)) {
+      let reply = HelloReply(message: request.name, index: 0)
+      // Each response is of the next group, and of layer 0: the supersede
+      // selects only layers from 1, so it abandons none of them.
+      let options = MessageOptions(group: received, layer: 0)
+      let assert Ok(Nil) = handler.supersede_matching(call, [FromLayer(1)])
+      case handler.send_with(call, reply, options) {
         Ok(Nil) -> telemetry(call, received + 1)
         Error(status) -> Error(status)
       }
     }
     Ok(None) -> {
+      // Options out of range are an error, and abandon nothing.
+      let reply = HelloReply(message: "out of range", index: 0)
+      let assert Error(error) =
+        handler.send_with(call, reply, MessageOptions(group: -1, layer: 0))
+      error.code |> should.equal(status.InvalidArgument)
+      let assert Error(error) =
+        handler.send_with(call, reply, MessageOptions(group: 0, layer: 256))
+      error.code |> should.equal(status.InvalidArgument)
+      let assert Error(error) =
+        handler.supersede_matching(call, [BeforeGroup(-1)])
+      error.code |> should.equal(status.InvalidArgument)
       handler.set_trailers(
         call,
         metadata.from_list([
@@ -855,6 +872,52 @@ pub fn message_streams_test() {
       client.options(),
     )
   let assert Error(error) = client.supersede(counting)
+  error.code |> should.equal(status.FailedPrecondition)
+  client.cancel(counting)
+}
+
+/// A request sent with message options arrives whichever options it has, and
+/// a supersede that does not select it leaves it be, as a supersede that no
+/// filter selects by does: the tags stay with the sender, so the server cannot
+/// tell them apart. Options and filters out of range are errors, and neither
+/// sends nor abandons anything.
+pub fn message_options_test() {
+  use _transport, ch <- both()
+  let assert Ok(call) = greeter_trevrpc.telemetry(ch, client.options())
+  let large = string.join(list.map(range(1, 4000), int.to_string), ",")
+  let assert Ok(Nil) =
+    client.send_with(call, hello(large), MessageOptions(group: 2, layer: 1))
+  // It is of group 2 and layer 1, which neither filter selects.
+  let assert Ok(Nil) =
+    client.supersede_matching(call, [BeforeGroup(2), FromLayer(2)])
+  let assert Error(client.Invalid(error)) =
+    client.send_with(call, hello(large), MessageOptions(group: 0, layer: 256))
+  error.code |> should.equal(status.InvalidArgument)
+  let assert Error(client.Invalid(error)) =
+    client.send_with(call, hello(large), MessageOptions(group: -1, layer: 0))
+  error.code |> should.equal(status.InvalidArgument)
+  let assert Error(error) = client.supersede_matching(call, [FromLayer(-1)])
+  error.code |> should.equal(status.InvalidArgument)
+  // Another message that is too large for a datagram, of a later group.
+  let newer = large <> "!"
+  let assert Ok(Nil) =
+    client.send_with(call, hello(newer), MessageOptions(group: 3, layer: 0))
+  let assert Ok(Nil) = client.close_send(call)
+  let #(replies, trailers) = drain(call, [])
+  // Messages on message streams may arrive in any order.
+  list.map(replies, fn(reply) { reply.message })
+  |> list.sort(string.compare)
+  |> should.equal(list.sort([large, newer], string.compare))
+  int_trailer(trailers, "x-received") |> should.equal(2)
+  // No filter selects every message, and a call that does not stream
+  // requests cannot supersede by tag either.
+  let assert Ok(counting) =
+    greeter_trevrpc.countdown(
+      ch,
+      HelloRequest(..hello("x"), count: 1),
+      client.options(),
+    )
+  let assert Error(error) = client.supersede_matching(counting, [])
   error.code |> should.equal(status.FailedPrecondition)
   client.cancel(counting)
 }

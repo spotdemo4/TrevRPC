@@ -14,6 +14,7 @@ export const ScenarioNames = Object.freeze([
   "server-stream-headers",
   "unreliable",
   "droppable",
+  "droppable-tagged",
   "compressed",
   "compressed-stream",
   "refused-stream",

@@ -2,8 +2,10 @@
 // session faked down to what they touch. The end-to-end behaviour is in message-streams.test.js.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { inspect } from "node:util";
 
 import { FrameType } from "../src/framing.js";
+import { checkMessageOptions, supersedeSelection } from "../src/message-options.js";
 import { MessageStreamIntake, MessageStreamLimit } from "../src/message-stream-intake.js";
 import { MessageStreamSender } from "../src/message-stream-sender.js";
 import { Code, internal, resourceExhausted } from "../src/status.js";
@@ -297,6 +299,146 @@ test("supersede resets the streams still being written, and drops the messages w
   await sender.finish(signal());
   assert.equal(sender.count, 1);
   assert.equal(opened[MessageStreamLimit].closed, true);
+});
+
+/** Sends one message per entry of `tags` ({ group, layer }), each on a stream that stays unfinished. */
+async function sendTagged(sender, tags) {
+  for (const [index, tag] of tags.entries()) {
+    await sender.send(bytes(index), signal(), checkMessageOptions(tag));
+  }
+  await turn();
+}
+
+/** The indexes of the streams in `opened` that were reset, once the resets went through. */
+async function resetOnes(opened) {
+  await turn(5);
+  return opened.flatMap((record, index) => (record.aborts.length === 1 ? [index] : []));
+}
+
+test("supersede by group resets only the streams of the groups below it", async () => {
+  const { sender, opened } = senderWith();
+  await sendTagged(sender, [{ group: 1 }, { group: 2 }, { group: 1, layer: 3 }, { group: 3 }]);
+  assert.equal(opened.length, 4);
+  sender.supersede(supersedeSelection([{ beforeGroup: 2 }]));
+  assert.deepEqual(await resetOnes(opened), [0, 2]);
+  for (const index of [1, 3]) {
+    opened[index].write.resolve();
+  }
+  await sender.finish(signal());
+  assert.equal(sender.count, 2, "the streams that were spared are counted");
+  assert.deepEqual(
+    [1, 3].map((index) => opened[index].closed),
+    [true, true],
+  );
+});
+
+test("supersede by layer resets the streams of the layer and above in every group", async () => {
+  const { sender, opened } = senderWith();
+  await sendTagged(sender, [
+    { group: 1, layer: 0 },
+    { group: 1, layer: 1 },
+    { group: 2, layer: 2 },
+    { group: 2, layer: 0 },
+    {},
+  ]);
+  sender.supersede(supersedeSelection([{ fromLayer: 1 }]));
+  assert.deepEqual(await resetOnes(opened), [1, 2]);
+});
+
+test("supersede by layer 0 selects everything, and without filters too", async () => {
+  for (const filters of [[{ fromLayer: 0 }], []]) {
+    const { sender, opened } = senderWith();
+    await sendTagged(sender, [{ group: 5, layer: 0 }, {}, { group: 1, layer: 255 }]);
+    sender.supersede(supersedeSelection(filters));
+    assert.deepEqual(await resetOnes(opened), [0, 1, 2]);
+  }
+});
+
+test("a supersede with several filters resets what any of them selects", async () => {
+  const { sender, opened } = senderWith();
+  await sendTagged(sender, [
+    { group: 1, layer: 0 },
+    { group: 2, layer: 2 },
+    { group: 2, layer: 0 },
+    { group: 3, layer: 1 },
+  ]);
+  sender.supersede(supersedeSelection([{ beforeGroup: 2 }, { fromLayer: 2 }]));
+  assert.deepEqual(await resetOnes(opened), [0, 1]);
+});
+
+test("a supersede by tag drops only the selected messages that wait for a slot", async () => {
+  const { sender, opened } = senderWith();
+  for (let index = 0; index < MessageStreamLimit; index += 1) {
+    await sender.send(bytes(index), signal(), checkMessageOptions({ group: 1 }));
+  }
+  const old = sender.send(bytes(90), signal(), checkMessageOptions({ group: 1 }));
+  const fresh = sender.send(bytes(91), signal(), checkMessageOptions({ group: 2 }));
+  await turn();
+  assert.equal(await isPending(old), true);
+  sender.supersede(supersedeSelection([{ beforeGroup: 2 }]));
+  await old;
+  assert.equal((await resetOnes(opened)).length, MessageStreamLimit);
+  // The reset streams free their slots, and the spared message gets one; the dropped one gets none.
+  await fresh;
+  await turn();
+  assert.equal(opened.length, MessageStreamLimit + 1);
+  opened[MessageStreamLimit].write.resolve();
+  await sender.finish(signal());
+  assert.equal(sender.count, 1);
+});
+
+test("a supersede by tag leaves a stream alone that is still opening and is not selected", async () => {
+  const { sender, opened, gate } = senderWith();
+  const opening = deferred();
+  gate.opening = opening.promise;
+  await sender.send(bytes(1), signal(), checkMessageOptions({ group: 1 }));
+  await sender.send(bytes(2), signal(), checkMessageOptions({ group: 2 }));
+  await turn();
+  sender.supersede(supersedeSelection([{ beforeGroup: 2 }]));
+  opening.resolve();
+  await turn(5);
+  assert.equal(opened.length, 1, "only the stream of the spared message was made");
+  opened[0].write.resolve();
+  await sender.finish(signal());
+  assert.equal(sender.count, 1);
+});
+
+test("a stream whose FIN is on its way is left alone by a supersede by tag", async () => {
+  const { sender, opened } = senderWith();
+  await sender.send(bytes(1), signal(), checkMessageOptions({ group: 1 }));
+  await turn();
+  opened[0].write.resolve();
+  await turn(5);
+  sender.supersede(supersedeSelection([{ beforeGroup: 2 }]));
+  assert.deepEqual(opened[0].aborts, []);
+  await sender.finish(signal());
+  assert.equal(sender.count, 1);
+});
+
+test("message options and supersede filters are checked", () => {
+  assert.equal(checkMessageOptions(undefined), undefined);
+  assert.equal(checkMessageOptions(null), undefined);
+  assert.equal(checkMessageOptions({}), undefined);
+  assert.equal(checkMessageOptions({ group: 0, layer: 0 }), undefined);
+  assert.deepEqual(checkMessageOptions({ layer: 255 }), { group: 0, layer: 255 });
+  assert.deepEqual(checkMessageOptions({ group: Number.MAX_SAFE_INTEGER }), {
+    group: Number.MAX_SAFE_INTEGER,
+    layer: 0,
+  });
+  for (const bad of [{ group: -1 }, { group: 2 ** 53 }, { layer: 256 }, { layer: -1 }]) {
+    assert.throws(() => checkMessageOptions(bad), RangeError, JSON.stringify(bad));
+  }
+  for (const bad of ["1", 1, { group: 1.5 }, { layer: "1" }, { group: NaN }, { group: 1n }]) {
+    assert.throws(() => checkMessageOptions(bad), TypeError, inspect(bad));
+  }
+  assert.throws(() => supersedeSelection([{ beforeGroup: -1 }]), RangeError);
+  assert.throws(() => supersedeSelection([{ fromLayer: 256 }]), RangeError);
+  assert.throws(() => supersedeSelection([{ fromLayer: 1.5 }]), TypeError);
+  assert.throws(() => supersedeSelection([{}]), TypeError);
+  assert.throws(() => supersedeSelection([{ group: 2 }]), TypeError);
+  assert.throws(() => supersedeSelection([{ beforeGroup: 1, fromLayer: 1 }]), TypeError);
+  assert.throws(() => supersedeSelection([2]), TypeError);
+  assert.throws(() => supersedeSelection([null]), TypeError);
 });
 
 test("supersede between the opening of a stream and its use resets it without a message", async () => {

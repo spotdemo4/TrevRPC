@@ -39,8 +39,10 @@ echo(Call) ->
     request_priority/1,
     set_priority/2,
     supersede/1,
+    supersede/2,
     recv/1,
     send/2,
+    send/3,
     send_headers/2,
     set_trailers/2,
     trailers/1,
@@ -206,10 +208,37 @@ put on message streams, never those it sends afterwards, and does nothing
 where the call has no message streams: on a route whose responses are not
 `droppable` or `unreliable`, when the client did not ask for message
 streams, on transports other than native QUIC, and on WebTransport.
+`supersede/2` abandons only the messages that tags select.
 """.
 -spec supersede(call()) -> ok.
 supersede(Call) ->
-    trevrpc_message_stream_sender:supersede((state(Call))#call_state.message_sender).
+    supersede(Call, []).
+
+-doc """
+`supersede/1` for only the response messages that `Filters` select by the tags
+they were sent with (see `send/3`), such as the messages of the older groups of
+pictures, or the frames that no other frame depends on. A message is abandoned
+if any filter selects it, and the others are written as if nothing happened:
+
+- `{before_group, Group}` selects the messages whose group is below `Group`
+  (an unsigned 64-bit integer): superseding with it right before the first
+  message of a new group, such as a keyframe, abandons what is left of the
+  older groups without touching the messages of the new group that are still
+  being written.
+- `{from_layer, Layer}` (0 to 255) selects the messages whose layer is `Layer`
+  or higher, in every group: it sheds the messages that fewer others depend on
+  and keeps the lower layers, such as the base layer of a video, decodable.
+  `{from_layer, 0}` selects every message.
+
+An empty list of filters selects every message, as `supersede/1` does. Raises
+`badarg` for a filter that is none of these. Like `supersede/1`, it affects
+only the messages `send/2,3` already put on message streams, and messages that
+went in datagrams, or on the call's stream, ignore their tags.
+""".
+-spec supersede(call(), [trevrpc_message_options:filter()]) -> ok.
+supersede(Call, Filters) ->
+    Selected = trevrpc_message_options:filters(Filters),
+    trevrpc_message_stream_sender:supersede(Selected, (state(Call))#call_state.message_sender).
 
 -doc """
 Reads the next request message of a client-streaming or
@@ -288,17 +317,39 @@ encoded with it first, and one it cannot encode returns an `internal`
 status without sending anything; without one, it is the message's bytes.
 """.
 -spec send(call(), term()) -> ok | {error, trevrpc_status:status()}.
-send(#call{kind = Kind, codec = Codec} = Call, Response) when
+send(Call, Response) ->
+    send(Call, Response, #{}).
+
+-doc """
+`send/2` for a response message sent with `Options`, a map of its tags:
+
+- `group` (an unsigned 64-bit integer, 0 if absent) says which independently
+  usable run of messages the message belongs to, such as a group of pictures,
+  which begins with a keyframe that nothing before it is needed to decode.
+  Groups are meant to increase.
+- `layer` (0 to 255, 0 if absent) says how much the other messages depend on
+  the message: 0 for the base, which the others need, and higher for messages
+  fewer others need.
+
+`supersede/2` abandons the unfinished messages by these tags. They stay with
+the sender and are never sent, and matter only to a message that goes on a
+message stream, as `supersede/1` describes. Raises `badarg` for options that
+are not such a map, unknown keys included, before anything is sent.
+""".
+-spec send(call(), term(), trevrpc_message_options:options()) ->
+    ok | {error, trevrpc_status:status()}.
+send(#call{kind = Kind, codec = Codec} = Call, Response, Options) when
     Kind =:= server_streaming; Kind =:= bidirectional_streaming
 ->
+    Tag = trevrpc_message_options:normalize(Options),
     case trevrpc_codec:encode(Codec, Response) of
-        {ok, Message} -> send_message(Call, Message);
+        {ok, Message} -> send_message(Call, Message, Tag);
         error -> {error, trevrpc_status:new(internal, <<"failed to encode response">>)}
     end;
-send(_Call, _Message) ->
+send(_Call, _Message, _Options) ->
     erlang:error(badarg).
 
-send_message(Call, Message) ->
+send_message(Call, Message, Tag) ->
     #call_state{max_frame_size = Max} = State = state(Call),
     case iolist_size(Message) of
         Size when Size > Max ->
@@ -317,7 +368,7 @@ send_message(Call, Message) ->
                     #call_state{datagram_sender = undefined, message_sender = undefined} ->
                         write(Call, Encoded#call_state{messages_sent = true}, Frame);
                     _ ->
-                        send_apart(Call, Encoded, Frame)
+                        send_apart(Call, Encoded, Frame, Tag)
                 end,
             waiting(State),
             Sent
@@ -329,30 +380,30 @@ send_message(Call, Message) ->
 %% datagram, always after the HEADERS (empty if the handler sent none), so
 %% that the client knows the call was accepted. On the stream when the call
 %% has no message streams.
-send_apart(Call, #call_state{headers_sent = false} = State, Frame) ->
+send_apart(Call, #call_state{headers_sent = false} = State, Frame, Tag) ->
     Headers = trevrpc_frame:encode(headers, trevrpc_wire:encode_headers(#{metadata => #{}})),
     case write(Call, State#call_state{headers_sent = true}, Headers) of
-        ok -> send_apart(Call, state(Call), Frame);
+        ok -> send_apart(Call, state(Call), Frame, Tag);
         Error -> Error
     end;
-send_apart(Call, #call_state{datagram_sender = undefined} = State, Frame) ->
-    stream_message(Call, State#call_state{messages_sent = true}, Frame);
-send_apart(Call, #call_state{datagram_sender = Sender} = State, Frame) ->
+send_apart(Call, #call_state{datagram_sender = undefined} = State, Frame, Tag) ->
+    stream_message(Call, State#call_state{messages_sent = true}, Frame, Tag);
+send_apart(Call, #call_state{datagram_sender = Sender} = State, Frame, Tag) ->
     case trevrpc_datagram_sender:send(Frame, Call#call.deadline, Sender) of
         {sent, Next} ->
             put_state(Call, State#call_state{datagram_sender = Next, messages_sent = true});
         {stream, Next} ->
             Sent = State#call_state{datagram_sender = Next, messages_sent = true},
             case trevrpc_message_stream_sender:enabled(State#call_state.message_sender) of
-                true -> stream_message(Call, Sent, Frame);
+                true -> stream_message(Call, Sent, Frame, Tag);
                 false -> write(Call, Sent, Frame)
             end
     end.
 
 %% A response on a message stream of its own, which waits for a free slot
 %% within the call's deadline.
-stream_message(Call, #call_state{message_sender = Sender} = State, Frame) ->
-    case trevrpc_message_stream_sender:send(Frame, Call#call.deadline, Sender) of
+stream_message(Call, #call_state{message_sender = Sender} = State, Frame, Tag) ->
+    case trevrpc_message_stream_sender:send(Frame, Tag, Call#call.deadline, Sender) of
         ok ->
             put_state(Call, State);
         {error, timeout} ->

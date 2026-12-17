@@ -93,14 +93,27 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
         try await core.send(try encode(request, validate))
     }
 
+    /// Sends one request message tagged with `options`, as ``send(_:)`` does: a later
+    /// ``supersedeRequests(_:)`` with filters abandons the message only if one of them selects its
+    /// options. Only the requests that travel on message streams keep their tag; one that goes out
+    /// as a datagram or on the call's stream ignores it.
+    public func send(_ request: Request, options: MessageOptions) async throws(RPCError) {
+        try await core.send(try encode(request, validate), options: options)
+    }
+
     /// Abandons the request messages still being written on message streams, and those waiting for
     /// one, as a call whose earlier requests went stale does before it sends a newer one: their
     /// streams are reset, and the server never sees them. Only the requests of a droppable or
     /// unreliable method travel on message streams, on native QUIC, once the server accepted them;
     /// this does nothing for a request that went out as a datagram or on the call's stream, or after
     /// the request stream ended.
-    public func supersedeRequests() {
-        core.supersedeRequests()
+    ///
+    /// With filters, it abandons only the messages that one of them selects by the options they were
+    /// sent with (see ``send(_:options:)`` and ``SupersedeFilter``), such as the older groups of
+    /// pictures with `.beforeGroup`, or the frames that no other frame needs with `.fromLayer`.
+    /// Without, it abandons every one. Messages sent afterwards are not affected.
+    public func supersedeRequests(_ filters: SupersedeFilter...) {
+        core.supersedeRequests(filters)
     }
 
     /// Ends the request stream and returns the response. A task cancelled once the call finished
@@ -165,14 +178,27 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
         try await core.send(try encode(request, validate))
     }
 
+    /// Sends one request message tagged with `options`, as ``send(_:)`` does: a later
+    /// ``supersedeRequests(_:)`` with filters abandons the message only if one of them selects its
+    /// options. Only the requests that travel on message streams keep their tag; one that goes out
+    /// as a datagram or on the call's stream ignores it.
+    public func send(_ request: Request, options: MessageOptions) async throws(RPCError) {
+        try await core.send(try encode(request, validate), options: options)
+    }
+
     /// Abandons the request messages still being written on message streams, and those waiting for
     /// one, as a call whose earlier requests went stale does before it sends a newer one: their
     /// streams are reset, and the server never sees them. Only the requests of a droppable or
     /// unreliable method travel on message streams, on native QUIC, once the server accepted them;
     /// this does nothing for a request that went out as a datagram or on the call's stream, or after
     /// the request stream ended.
-    public func supersedeRequests() {
-        core.supersedeRequests()
+    ///
+    /// With filters, it abandons only the messages that one of them selects by the options they were
+    /// sent with (see ``send(_:options:)`` and ``SupersedeFilter``), such as the older groups of
+    /// pictures with `.beforeGroup`, or the frames that no other frame needs with `.fromLayer`.
+    /// Without, it abandons every one. Messages sent afterwards are not affected.
+    public func supersedeRequests(_ filters: SupersedeFilter...) {
+        core.supersedeRequests(filters)
     }
 
     /// Ends the request stream while the responses stay readable.

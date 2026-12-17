@@ -634,19 +634,24 @@ class CallFlow {
   }
 
   /**
-   * Sends `message`, an outgoing message `{ type, payload, size }`, on a message stream of its own;
-   * see MessageStreamSender.send(), and encodeOutgoingMessageStream() for what throws.
+   * Sends `message`, an outgoing message `{ type, payload, size }`, on a message stream of its own,
+   * tagged with `options` (see checkMessageOptions()); see MessageStreamSender.send(), and
+   * encodeOutgoingMessageStream() for what throws.
    */
-  sendMessageStream(message, signal) {
+  sendMessageStream(message, signal, options) {
     return this.#sender.send(
       encodeOutgoingMessageStream(this.id, message, this.#maxFrameSize),
       signal,
+      options,
     );
   }
 
-  /** Abandons the request message streams that are still being written; see supersede(). */
-  supersedeMessageStreams() {
-    this.#sender?.supersede();
+  /**
+   * Abandons the request message streams that are still being written and that `selection` selects
+   * (see supersedeSelection()), and the selected messages that have none yet; see supersede().
+   */
+  supersedeMessageStreams(selection) {
+    this.#sender?.supersede(selection);
   }
 
   /**

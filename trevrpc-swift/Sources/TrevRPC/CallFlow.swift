@@ -35,15 +35,15 @@ extension CallCore: FlowOwner {
 
     /// Sends a request's MESSAGE frame as a datagram or on a message stream, where the call's flow
     /// allows; `false` when it goes on the call's stream instead. A message that waits for a
-    /// message stream never falls back to the stream, and is dropped by a supersede that came since
-    /// `epoch`.
-    func sendOnFlow(_ frame: [UInt8], epoch: UInt64) async throws(RPCError) -> Bool {
+    /// message stream never falls back to the stream, and is dropped by a supersede that selected it
+    /// since it began (see `MessageStreamSender.begin(_:)`).
+    func sendOnFlow(_ frame: [UInt8]) async throws(RPCError) -> Bool {
         guard let flow = state.withLock({ $0.flow }) else { return false }
         if await flow.sendDatagram(frame) { return true }
         guard let sender = flow.sender, sender.isEnabled else { return false }
         let priority = request.priority.map { Priority(urgency: $0.urgency, incremental: $0.incremental) }
         let outcome = await withTaskCancellationHandler {
-            await sender.send(frame, priority: priority, epoch: epoch)
+            await sender.send(frame, priority: priority)
         } onCancel: {
             self.cancel()
         }
@@ -54,9 +54,9 @@ extension CallCore: FlowOwner {
     }
 
     /// Abandons the request messages sent on message streams that are still being written, and those
-    /// that wait for one.
-    func supersedeRequests() {
-        flowSender?.supersede()
+    /// that wait for one, when `filters` select them: every one without filters.
+    func supersedeRequests(_ filters: [SupersedeFilter]) {
+        flowSender?.supersede(filters)
     }
 
     /// Ends the call's requests on its flow, once their message streams have gone out: the

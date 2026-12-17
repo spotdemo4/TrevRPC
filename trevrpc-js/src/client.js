@@ -10,6 +10,7 @@ import {
   unmarshalMessage,
 } from "./framing.js";
 import { interceptCall, interceptorList } from "./interceptor.js";
+import { checkMessageOptions } from "./message-options.js";
 import { validateMetadata } from "./metadata.js";
 import { methodSettings } from "./method-options.js";
 import { Code, cancelled, internal, invalidArgument, statusError } from "./status.js";
@@ -349,8 +350,15 @@ class BidirectionalStreamingCall {
    * ended the call otherwise. A message that cannot be encoded, or that the client's validator
    * rejects, fails with InvalidArgument (or the validator's status) and is not sent; the call
    * goes on.
+   *
+   * `options`, `{ group, layer }`, tag the message for supersedeRequests() to select it by, on a
+   * call whose messages travel on message streams (see supersedeRequests()); both are 0 when left
+   * out, and the tag never leaves the client. A group that is not a non-negative safe integer, or a
+   * layer that is not an integer from 0 to 255, fails with TypeError or RangeError, and the
+   * message is not sent.
    */
-  async send(message) {
+  async send(message, options) {
+    const tag = checkMessageOptions(options);
     // Each message goes out in a MESSAGE frame of its own, which can be written in front of it,
     // unless the method sends request messages as datagrams or on message streams, which copy them.
     const body = marshalMessage(
@@ -361,7 +369,7 @@ class BidirectionalStreamingCall {
       !this.#rpc.messageStreams?.send,
     );
     try {
-      await this.#call.sendMessage(body);
+      await this.#call.sendMessage(body, tag);
     } catch (error) {
       throw await this.#explainUploadFailure(error);
     }
@@ -385,9 +393,15 @@ class BidirectionalStreamingCall {
    * datagrams, which cannot be taken back, nor messages that travel on the call's stream (before
    * the server's ANSWER, over QMux, with a server without message streams). It does nothing for a
    * call without request message streams.
+   *
+   * With filters, it abandons only the messages that one of them selects by the options they were
+   * sent with (see send()): `{ beforeGroup: n }` selects those of the groups below n, such as the
+   * older groups of pictures, and `{ fromLayer: n }` those of layer n and above in every group,
+   * such as the frames that no other frame needs. Without, it abandons every one. A filter that is
+   * neither, or a number out of range, throws TypeError or RangeError.
    */
-  supersedeRequests() {
-    this.#call.supersedeRequests();
+  supersedeRequests(...filters) {
+    this.#call.supersedeRequests(filters);
   }
 
   /**
@@ -1076,9 +1090,9 @@ class ClientStreamingCall {
     return this.#call.status;
   }
 
-  /** Sends one request message. */
-  send(message) {
-    return this.#call.send(message);
+  /** Sends one request message, tagged with `options`; see the bidirectional call. */
+  send(message, options) {
+    return this.#call.send(message, options);
   }
 
   /** Sends every message of requests, then closes the request stream; see the bidirectional call. */
@@ -1087,8 +1101,8 @@ class ClientStreamingCall {
   }
 
   /** Abandons the request messages that newer ones made stale; see the bidirectional call. */
-  supersedeRequests() {
-    this.#call.supersedeRequests();
+  supersedeRequests(...filters) {
+    this.#call.supersedeRequests(...filters);
   }
 
   /**

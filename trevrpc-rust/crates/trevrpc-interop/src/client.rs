@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, try_join};
 use trevrpc::client::{CallOptions, Channel, TransportKind};
-use trevrpc::{Code, Error, Metadata, Priority};
+use trevrpc::{Code, Error, MessageOptions, Metadata, Priority, SupersedeFilter};
 
 use crate::proto::editions::EditionsEchoClient;
 use crate::proto::validate::{FieldPathElement, Violations};
@@ -32,7 +32,7 @@ type RefusingEcho = RefusingEchoClient<Channel>;
 type ValidatedEcho = ValidatedEchoClient<Channel>;
 
 /// Every scenario, in the order they run.
-const SCENARIOS: [&str; 24] = [
+const SCENARIOS: [&str; 25] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -47,6 +47,7 @@ const SCENARIOS: [&str; 24] = [
     "server-stream-headers",
     "unreliable",
     "droppable",
+    "droppable-tagged",
     "compressed",
     "compressed-stream",
     "refused-stream",
@@ -194,7 +195,14 @@ fn scenarios<'a>(clients: &Clients<'a>, channel: &'a Channel) -> Vec<Named<'a>> 
             "unreliable",
             Box::pin(unreliable(unreliable_client, channel)),
         ),
-        ("droppable", Box::pin(droppable(droppable_client, channel))),
+        (
+            "droppable",
+            Box::pin(droppable(droppable_client, channel, false)),
+        ),
+        (
+            "droppable-tagged",
+            Box::pin(droppable(droppable_client, channel, true)),
+        ),
         ("compressed", Box::pin(compressed(client))),
         (
             "compressed-stream",
@@ -1091,8 +1099,11 @@ const DROPPABLE_SIZE: usize = 16384;
 /// The responses of the `droppable` scenario of one request: `(message, index)`.
 type DroppableResponse = (String, u32);
 
-/// The `droppable` scenario of `interop/README.md`.
-async fn droppable(client: &DroppableEcho, channel: &Channel) -> Scenario {
+/// The `droppable` scenario of `interop/README.md`, or `droppable-tagged` when `tagged` is set:
+/// then the large requests are of group 1 and layer 1, a key of group 2 follows them, and both
+/// supersedes spare the key.
+#[allow(clippy::too_many_lines)]
+async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> Scenario {
     let (sender, mut responses) = client
         .bidi()
         .options(|_| options())
@@ -1108,9 +1119,16 @@ async fn droppable(client: &DroppableEcho, channel: &Channel) -> Scenario {
             format!("{index:02}{}", text.get(2..).unwrap_or_default())
         })
         .collect();
+    // The key is as large as the requests that are superseded, and is never selected by either
+    // supersede, so it must arrive.
+    let key = format!(
+        "{DROPPABLE_REQUESTS:02}{}",
+        incompressible(DROPPABLE_SIZE).get(2..).unwrap_or_default()
+    );
     let mut unseen: HashSet<DroppableResponse> = large
         .iter()
         .map(|message| (message.clone(), 0))
+        .chain(tagged.then(|| (key.clone(), 0)))
         .chain((0..3).map(|index| ("last".to_owned(), index)))
         .chain([("first".to_owned(), 0)])
         .collect();
@@ -1145,22 +1163,51 @@ async fn droppable(client: &DroppableEcho, channel: &Channel) -> Scenario {
     // Read the responses while the requests are sent, so that neither side waits for the other
     // on a transport with a single stream per call.
     let send = async {
+        if !tagged {
+            for part in &large {
+                let request = EchoRequest {
+                    count: 1,
+                    ..message(part)
+                };
+                sender.send(request).await.map_err(rpc)?;
+            }
+            sender.supersede_requests();
+            sender
+                .send(EchoRequest {
+                    count: 3,
+                    supersede: true,
+                    ..message("last")
+                })
+                .await
+                .map_err(rpc)?;
+            return sender.finish().map_err(rpc);
+        }
+        let stale = MessageOptions::new().with_group(1).with_layer(1);
         for part in &large {
             let request = EchoRequest {
                 count: 1,
+                group: 1,
+                layer: 1,
                 ..message(part)
             };
-            sender.send(request).await.map_err(rpc)?;
+            sender.send_with(request, stale).await.map_err(rpc)?;
         }
-        sender.supersede_requests();
-        sender
-            .send(EchoRequest {
-                count: 3,
-                supersede: true,
-                ..message("last")
-            })
-            .await
-            .map_err(rpc)?;
+        let current = MessageOptions::new().with_group(2);
+        let request = EchoRequest {
+            count: 1,
+            group: 2,
+            ..message(&key)
+        };
+        sender.send_with(request, current).await.map_err(rpc)?;
+        sender.supersede_requests_matching(&[SupersedeFilter::before_group(2)]);
+        let last = EchoRequest {
+            count: 3,
+            group: 2,
+            supersede: true,
+            supersede_from_layer: 1,
+            ..message("last")
+        };
+        sender.send_with(last, current).await.map_err(rpc)?;
         sender.finish().map_err(rpc)
     };
     let receive = async {
@@ -1178,16 +1225,24 @@ async fn droppable(client: &DroppableEcho, channel: &Channel) -> Scenario {
             return Err(format!("the response ({message:?}, {index}) is missing"));
         }
     }
+    // Neither supersede selects the key.
+    if tagged && unseen.contains(&(key.clone(), 0)) {
+        return Err("the key's response, which neither supersede selects, is missing".to_owned());
+    }
 
     let trailers = responses
         .terminal_metadata()
         .ok_or("the stream ended without a terminal status")?;
     let received = counter(trailers, "interop-received")?;
     let streams = counter(trailers, "interop-message-streams-received")?;
-    let total = DROPPABLE_REQUESTS + 2;
+    let total = DROPPABLE_REQUESTS
+        .saturating_add(2)
+        .saturating_add(usize::from(tagged));
+    // The requests that are neither superseded nor the first.
+    let least = total.saturating_sub(DROPPABLE_REQUESTS);
     if channel.transport() == Some(TransportKind::Qmux) {
         // No message streams: everything travels on the call's stream, reliably.
-        let responses = total + 2;
+        let responses = total.saturating_add(2);
         if delivered != responses || received != total || streams != 0 {
             return Err(format!(
                 "over QMux expected {responses} responses, {total} requests received and 0 on \
@@ -1197,9 +1252,9 @@ async fn droppable(client: &DroppableEcho, channel: &Channel) -> Scenario {
         return Ok(());
     }
 
-    if !(2..=total).contains(&received) {
+    if !(least..=total).contains(&received) {
         return Err(format!(
-            "interop-received was {received}, want between 2 and {total}"
+            "interop-received was {received}, want between {least} and {total}"
         ));
     }
     if streams == 0 {

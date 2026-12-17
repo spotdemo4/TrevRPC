@@ -27,6 +27,9 @@ type callState struct {
 	// priority is what the handler and the client change of the priority of
 	// the call's response while it runs.
 	priority responsePriority
+	// messageOptions are what SetMessageOptions tags the response messages
+	// with.
+	messageOptions handlerMessageOptions
 }
 
 // HandlerContext describes the request being handled. Handlers receive it

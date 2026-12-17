@@ -2,6 +2,7 @@
 // methods against a scripted server whose connection has datagrams and unidirectional streams.
 
 import SwiftProtobuf
+import Synchronization
 import Testing
 
 @testable import TrevRPC
@@ -210,6 +211,141 @@ func acceptMessageStreams(_ stream: FakeStream, _ call: BidiStreamingCall<Text, 
         let count = try #require(await stream.receiveFrame())
         #expect(count.type == FrameType.streamCount.rawValue && count.payload == [1])
         #expect(await stream.receiveFrame() == nil)
+    }
+
+    /// Opens a call whose server accepted message streams, and sends a message with each of
+    /// `options` while the streams hold their writes, so that every message is still being written.
+    /// Returns the call, the server's side and the message streams, in the order they were sent.
+    private func sendHeld(_ options: [MessageOptions]) async throws
+        -> (BidiStreamingCall<Text, Text>, FakeStream, FakeFlows, [FakeStream])
+    {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        try await call.send(text("first"))
+        let stream = await connection.accept()
+        #expect(await stream.receiveFrame()?.type == FrameType.request.rawValue)
+        #expect(await stream.receiveFrame()?.payload == encoded("first"))
+        try await acceptMessageStreams(stream, call)
+        flows.holdNewStreams(true)
+        var streams: [FakeStream] = []
+        for (index, options) in options.enumerated() {
+            try await call.send(text("m\(index)"), options: options)
+            streams.append(await flows.acceptStream())
+        }
+        flows.holdNewStreams(false)
+        return (call, stream, flows, streams)
+    }
+
+    /// Which of `streams` the client reset, once the supersede returned.
+    private func reset(_ streams: [FakeStream]) -> [Bool] {
+        streams.map { $0.clientReset != nil }
+    }
+
+    @Test func supersedingBeforeAGroupSparesTheNewerGroupsMessages() async throws {
+        let (call, _, _, streams) = try await sendHeld([
+            MessageOptions(group: 1), MessageOptions(group: 2), MessageOptions(group: 1, layer: 3),
+            MessageOptions(group: 3),
+        ])
+        call.supersedeRequests(.beforeGroup(2))
+        #expect(reset(streams) == [true, false, true, false])
+        #expect(streams[0].clientReset == cancelCode)
+        for stream in streams { stream.releaseWrites() }
+        let kept = [streams[1], streams[3]]
+        #expect(await kept[0].receiveAll() == encodeMessageStream(flow: 1, frame: messageFrame("m1")))
+        #expect(await kept[1].receiveAll() == encodeMessageStream(flow: 1, frame: messageFrame("m3")))
+        await call.closeSend()
+    }
+
+    @Test func supersedingFromALayerSparesTheLowerLayersInEveryGroup() async throws {
+        let (call, _, _, streams) = try await sendHeld([
+            MessageOptions(group: 1), MessageOptions(group: 1, layer: 1), MessageOptions(group: 2, layer: 2),
+            MessageOptions(group: 2, layer: 0), MessageOptions(group: 3, layer: 255),
+        ])
+        call.supersedeRequests(.fromLayer(2))
+        #expect(reset(streams) == [false, false, true, false, true])
+        // Layer 0 selects every message.
+        call.supersedeRequests(.fromLayer(0))
+        #expect(reset(streams) == [true, true, true, true, true])
+    }
+
+    @Test func aSupersedeWithSeveralFiltersAbandonsWhatAnyOfThemSelects() async throws {
+        let (call, _, _, streams) = try await sendHeld([
+            MessageOptions(group: 1, layer: 0), MessageOptions(group: 1, layer: 2), MessageOptions(group: 2, layer: 0),
+            MessageOptions(group: 2, layer: 2),
+        ])
+        call.supersedeRequests(.beforeGroup(2), .fromLayer(2))
+        #expect(reset(streams) == [true, true, false, true])
+    }
+
+    @Test func aSupersedeWithoutFiltersAbandonsEveryMessageWhateverItsOptions() async throws {
+        let (call, _, _, streams) = try await sendHeld([
+            MessageOptions(), MessageOptions(group: 9, layer: 0), MessageOptions(group: 5, layer: 7),
+        ])
+        call.supersedeRequests()
+        #expect(reset(streams) == [true, true, true])
+    }
+
+    @Test func aSupersedeThatSelectsNothingResetsNothingAndLeavesTheStreamsCounted() async throws {
+        let (call, stream, _, streams) = try await sendHeld([
+            MessageOptions(group: 4), MessageOptions(group: 4, layer: 1),
+        ])
+        call.supersedeRequests(.beforeGroup(4), .beforeGroup(0))
+        #expect(reset(streams) == [false, false])
+        for stream in streams { stream.releaseWrites() }
+        for stream in streams { _ = await stream.receiveAll() }
+        await call.closeSend()
+        let count = try #require(await stream.receiveFrame())
+        #expect(count.type == FrameType.streamCount.rawValue && count.payload == [2])
+    }
+
+    @Test func aSupersedeCountsOnlyTheStreamsItLeftWhenTheDirectionEnds() async throws {
+        let (call, stream, _, streams) = try await sendHeld([
+            MessageOptions(group: 1), MessageOptions(group: 2), MessageOptions(group: 1),
+        ])
+        call.supersedeRequests(.beforeGroup(2))
+        for stream in streams { stream.releaseWrites() }
+        _ = await streams[1].receiveAll()
+        await call.closeSend()
+        let count = try #require(await stream.receiveFrame())
+        #expect(count.type == FrameType.streamCount.rawValue && count.payload == [1])
+    }
+
+    /// Sends a message with `options` once the call has the most message streams open, so that it
+    /// waits for a stream, and supersedes with `filters` while it does. Returns how many message
+    /// streams the call opened once its send ended.
+    private func opened(afterSuperseding filters: [SupersedeFilter], _ options: MessageOptions) async throws -> Int {
+        let (call, _, flows, streams) = try await sendHeld(
+            Array(repeating: MessageOptions(group: 1), count: messageStreamLimit))
+        let waiting = Task { try await call.send(text("waits"), options: options) }
+        // Once the send waits for a stream, its message is the one a supersede from now on may drop.
+        let sender = try #require(call.core.flowSender)
+        while sender.waiterCount == 0 { await Task.yield() }
+        switch filters.count {
+        case 0: call.supersedeRequests()
+        case 1: call.supersedeRequests(filters[0])
+        default: call.supersedeRequests(filters[0], filters[1])
+        }
+        for stream in streams { stream.releaseWrites() }
+        try await waiting.value
+        return flows.openedStreams
+    }
+
+    @Test func aMessageWaitingForAStreamIsDroppedOnlyWhenTheSupersedeSelectsIt() async throws {
+        let limit = messageStreamLimit
+        #expect(try await opened(afterSuperseding: [.beforeGroup(2)], MessageOptions(group: 1)) == limit)
+        #expect(try await opened(afterSuperseding: [.beforeGroup(2)], MessageOptions(group: 2)) == limit + 1)
+        #expect(try await opened(afterSuperseding: [.fromLayer(1)], MessageOptions(group: 1, layer: 1)) == limit)
+        #expect(try await opened(afterSuperseding: [.fromLayer(1)], MessageOptions(group: 1, layer: 0)) == limit + 1)
+        #expect(try await opened(afterSuperseding: [], MessageOptions(group: 7, layer: 7)) == limit)
+    }
+
+    @Test func aMessageSentAfterASupersedeIsNotAffectedWhateverItsOptions() async throws {
+        let (call, stream, _, _) = try await sendHeld([MessageOptions(group: 1)])
+        call.supersedeRequests()
+        try await call.send(text("after"), options: MessageOptions(group: 0, layer: 5))
+        await call.closeSend()
+        let count = try #require(await stream.receiveFrame())
+        #expect(count.type == FrameType.streamCount.rawValue && count.payload == [1])
     }
 
     @Test func aMessageThatWaitsForStreamCreditEndsWithTheCall() async throws {

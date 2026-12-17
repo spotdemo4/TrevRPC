@@ -1,8 +1,10 @@
 // The sending side of one call's message streams (see "Sending Message Streams" in the wiki's
 // Protocol and Wire Format): each message of a droppable direction, and each message of an
 // unreliable one that is not a datagram, goes on a unidirectional stream of its own, written and
-// ended in one go. The application can abandon the streams that went stale (supersede()).
+// ended in one go. The application can abandon the streams that went stale (supersede()), all of
+// them or those whose messages a selection of their options picks (see message-options.js).
 import { abortable, deferred } from "./async.js";
+import { everything, selects } from "./message-options.js";
 import { MessageStreamLimit } from "./message-stream-intake.js";
 import { cancelStreamReason } from "./status.js";
 
@@ -21,10 +23,11 @@ export class MessageStreamSender {
   #accepted = false;
   /** Slots taken: streams being opened, written or ended. */
   #used = 0;
-  /** The writers of the streams that supersede() resets: opened, their message not all written. */
-  #active = new Set();
-  /** Counts the calls of supersede(); a message is dropped if it changed while the message waited. */
-  #epoch = 0;
+  /**
+   * The messages that supersede() can still abandon, from send() until the message was written to
+   * its stream: `{ options, writer, dropped }`, where `writer` is the stream's once it is opened.
+   */
+  #unfinished = new Set();
   /** How many streams were ended with FIN and not abandoned, for STREAM_COUNT. */
   #finished = 0;
   /** Set once the requests ended: no message takes a slot after that, but the ones that did go on. */
@@ -63,30 +66,43 @@ export class MessageStreamSender {
    * stream is written and ended in the background, and a message the peer refuses is dropped,
    * which is not an error. Rejects with the abort reason if `signal` aborts while it waits. A
    * message that supersede() dropped while it waited resolves like one that was sent.
+   * `options` are the message's options (see checkMessageOptions()), which supersede() selects
+   * it by; undefined for group 0 and layer 0.
    */
-  async send(bytes, signal) {
-    const epoch = this.#epoch;
-    while (this.#used >= MessageStreamLimit && !this.#closed && epoch === this.#epoch) {
-      await abortable(this.#changed.promise, signal);
+  async send(bytes, signal, options) {
+    const entry = { options, writer: undefined, dropped: false };
+    this.#unfinished.add(entry);
+    try {
+      while (this.#used >= MessageStreamLimit && !this.#closed && !entry.dropped) {
+        await abortable(this.#changed.promise, signal);
+      }
+    } catch (error) {
+      this.#unfinished.delete(entry);
+      throw error;
     }
-    if (this.#closed || epoch !== this.#epoch) {
+    if (this.#closed || entry.dropped) {
+      this.#unfinished.delete(entry);
       return;
     }
     this.#used += 1;
-    void this.#run(bytes, epoch, signal);
+    void this.#run(bytes, entry, signal);
   }
 
   /**
-   * Abandons every stream that is still being written, by resetting it with code 1, and every
-   * message that has no stream yet. A stream that was ended with FIN is never reset, so it
-   * stays in the count. Messages sent after this are not affected.
+   * Abandons the streams that are still being written whose messages `selection` selects (see
+   * supersedeSelection()), by resetting them with code 1, and the selected messages that have no
+   * stream yet. A stream that was ended with FIN is never reset, so it stays in the count, and
+   * neither are the messages that the selection leaves out. Messages sent after this are not
+   * affected. Without a selection, it abandons every message.
    */
-  supersede() {
-    this.#epoch += 1;
-    const writers = [...this.#active];
-    this.#active.clear();
-    for (const writer of writers) {
-      writer.abort(cancelStreamReason("message superseded")).catch(ignore);
+  supersede(selection = everything) {
+    for (const entry of this.#unfinished) {
+      if (!selects(selection, entry.options)) {
+        continue;
+      }
+      entry.dropped = true;
+      this.#unfinished.delete(entry);
+      entry.writer?.abort(cancelStreamReason("message superseded")).catch(ignore);
     }
     this.#notify();
   }
@@ -110,11 +126,11 @@ export class MessageStreamSender {
     this.supersede();
   }
 
-  async #run(bytes, epoch, signal) {
+  async #run(bytes, entry, signal) {
     let writer;
     let counted = false;
     try {
-      const stale = () => this.#ended || epoch !== this.#epoch;
+      const stale = () => this.#ended || entry.dropped;
       const writable = await this.#open(signal, stale);
       if (writable === undefined) {
         return;
@@ -125,12 +141,13 @@ export class MessageStreamSender {
         return;
       }
       writer = writable.getWriter();
-      this.#active.add(writer);
+      entry.writer = writer;
       await writer.write(bytes);
       // From here the stream is ended, and supersede() leaves it alone.
-      if (!this.#active.delete(writer)) {
+      if (entry.dropped) {
         return;
       }
+      this.#unfinished.delete(entry);
       await writer.close();
       counted = true;
     } catch (error) {
@@ -141,10 +158,10 @@ export class MessageStreamSender {
         }
       } else {
         // The peer stopped the stream, or the session is gone: the message is dropped.
-        this.#active.delete(writer);
         writer.abort(cancelStreamReason("message stream failed")).catch(ignore);
       }
     } finally {
+      this.#unfinished.delete(entry);
       this.#used -= 1;
       this.#finished += counted ? 1 : 0;
       this.#notify();

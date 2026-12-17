@@ -11,7 +11,8 @@
 //!   [`StreamSender::seal`] needs to write the direction's `STREAM_COUNT`. A writer task writes
 //!   the messages it queues while the streams not yet acknowledged fit a budget of about two
 //!   congestion windows. [`Supersede`] drops the messages that wait and resets the stream being
-//!   written, and none that was finished.
+//!   written, and none that was finished; given [`SupersedeFilter`]s, only the messages whose
+//!   [`MessageOptions`] they select.
 //! - [`read_stream`] reads one incoming stream: its prefix, then, if the call takes it, its
 //!   message, which goes to the call's [`Inbox`]. [`crate::datagram::Demux`] runs it for every
 //!   stream of its connection, each on a task of its own, so a slow stream holds up no other.
@@ -19,7 +20,7 @@
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
@@ -28,9 +29,10 @@ use futures_util::task::AtomicWaker;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::compression::{Accept, CallDict, inflate};
-use crate::datagram::{Arrivals, MessageCount};
+use crate::datagram::{Arrivals, MessageCount, Packable};
 use crate::framing::{self, MAX_FRAME_HEADER_LEN, frame_type};
 use crate::limits::SharedTally;
+use crate::message_options::{self, CurrentOptions, MessageOptions, SupersedeFilter};
 use crate::message_stream::{self, Invalid, Outcome, Prefix, Reader};
 use crate::message_timing::{Arrived, StreamReads};
 use crate::sync::MutexExt as _;
@@ -504,8 +506,8 @@ struct Queued {
     used: usize,
     /// The stream's length.
     len: u64,
-    /// The direction's epoch when the message was sent: a supersede since then drops it.
-    epoch: u64,
+    /// What the message was sent with: a supersede that selects it drops it.
+    options: MessageOptions,
     /// The priority its stream gets, as it was when the message was sent.
     priority: Option<i32>,
 }
@@ -528,6 +530,11 @@ struct ControlState {
     queue: VecDeque<Queued>,
     /// What the direction's writer task does.
     writer: Writer,
+    /// What the message in the writer's hand was sent with, while it holds one.
+    held: MessageOptions,
+    /// A supersede selected the message in the writer's hand: it drops it, and resets the stream
+    /// it has opened for it.
+    held_abandoned: bool,
     /// The streams that are finished and not yet known to be delivered, with their lengths: they
     /// hold one of the direction's [`MAX_OPEN_STREAMS`] slots, and their bytes count toward the
     /// budget, until the peer has read or stopped them.
@@ -553,8 +560,9 @@ struct ControlState {
 #[derive(Debug)]
 pub(crate) struct Control {
     state: Mutex<ControlState>,
-    /// Counts the times the direction was superseded.
-    epoch: AtomicU64,
+    /// The options of the message that the stream feeding the direction yielded last; see
+    /// [`CurrentOptions`].
+    options: CurrentOptions,
     /// Wakes the senders and the writer when a stream is delivered, the writer moves on, or the
     /// direction is superseded or dropped.
     changed: Notify,
@@ -588,29 +596,27 @@ impl Control {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ControlState::default()),
-            epoch: AtomicU64::new(0),
+            options: CurrentOptions::default(),
             changed: Notify::new(),
         })
     }
 
-    fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+    /// Whether the message in the writer's hand is to be dropped: a supersede selected it, or the
+    /// sender was dropped.
+    fn interrupted_now(&self) -> bool {
+        let state = self.state.lock_unpoisoned();
+        state.held_abandoned || state.aborted
     }
 
-    /// Whether a message sent at `epoch` is to be dropped: the direction was superseded since,
-    /// or its sender dropped.
-    fn interrupted_now(&self, epoch: u64) -> bool {
-        self.epoch() != epoch || self.state.lock_unpoisoned().aborted
-    }
-
-    /// Resolves once a message sent at `epoch` is to be dropped; see [`Self::interrupted_now`].
-    async fn interrupted(&self, epoch: u64) {
+    /// Resolves once the message in the writer's hand is to be dropped; see
+    /// [`Self::interrupted_now`].
+    async fn interrupted(&self) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             // Registered before the state is read, so a change in between wakes it.
             changed.as_mut().enable();
-            if self.interrupted_now(epoch) {
+            if self.interrupted_now() {
                 return;
             }
             changed.await;
@@ -677,8 +683,10 @@ impl Control {
         } else {
             state.queue.pop_front()
         };
-        if next.is_some() {
+        if let Some(next) = &next {
             state.writer = Writer::Holding;
+            state.held = next.options;
+            state.held_abandoned = false;
         } else {
             state.writer = Writer::Stopped;
             state.queue.clear();
@@ -744,11 +752,23 @@ impl Control {
         self.state.lock_unpoisoned().finished
     }
 
-    /// Abandons the messages of the direction that no stream was finished for: the writer drops
-    /// the waiting ones and resets the stream of the one in its hand. A stream that is finished is
-    /// left alone.
-    fn supersede(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+    /// Abandons the messages of the direction that `filters` select, and that no stream was
+    /// finished for: the waiting ones are dropped, and the writer drops the one in its hand and
+    /// resets the stream it has opened for it. A stream that is finished is left alone, and so is
+    /// every message that no filter selects.
+    fn supersede(&self, filters: &[SupersedeFilter]) {
+        let mut state = self.state.lock_unpoisoned();
+        if filters.is_empty() {
+            state.queue.clear();
+        } else {
+            state
+                .queue
+                .retain(|queued| !message_options::selected(filters, queued.options));
+        }
+        if state.writer == Writer::Holding && message_options::selected(filters, state.held) {
+            state.held_abandoned = true;
+        }
+        drop(state);
         self.changed.notify_waiters();
     }
 
@@ -769,7 +789,8 @@ enum Room {
     Sealed,
 }
 
-/// Abandons the message streams of a call's direction that are not finished yet.
+/// Abandons the message streams of a call's direction that are not finished yet, all of them or
+/// those that [`SupersedeFilter`]s select by the [`MessageOptions`] the messages were sent with.
 ///
 /// A message is abandoned if no stream was finished for it when this is called. The writer of
 /// the direction holds a message back while the call's streams that are finished and not yet
@@ -779,8 +800,9 @@ enum Room {
 /// hold up, is reset with the cancelled code. A stream that was finished stays: it is delivered
 /// however long it takes, and it stays in the direction's `STREAM_COUNT`, since the receiver may
 /// have read and counted it already; taking it back could end the receiver's direction before the
-/// newest message. A message sent afterwards is not affected, and always arrives. An abandoned
-/// message is not counted.
+/// newest message. A message sent afterwards is not affected, and always arrives, and neither is
+/// a message that no filter selects, whether it waits, is being written or is finished. An
+/// abandoned message is not counted.
 ///
 /// It does nothing for a direction that does not use message streams, or has ended.
 #[derive(Clone, Debug)]
@@ -791,9 +813,22 @@ impl Supersede {
         Self(Control::new())
     }
 
-    /// Abandons the messages that no stream was finished for yet; see the type's documentation.
-    pub fn supersede(&self) {
-        self.0.supersede();
+    /// Abandons the messages that no stream was finished for yet and that any of `filters`
+    /// selects, or every one if there is none; see the type's documentation.
+    pub fn supersede_matching(&self, filters: &[SupersedeFilter]) {
+        self.0.supersede(filters);
+    }
+
+    /// Makes the messages that the stream feeding the direction yields from now on be sent with
+    /// `options`, until the next call; see [`CurrentOptions`].
+    pub(crate) fn set_message_options(&self, options: MessageOptions) {
+        self.0.options.store(options);
+    }
+
+    /// The options last set with [`Self::set_message_options`].
+    #[cfg(test)]
+    pub(crate) fn message_options(&self) -> MessageOptions {
+        self.0.options.load()
     }
 }
 
@@ -828,6 +863,25 @@ pub(crate) enum Sent {
     Queued,
     /// The call's cancellation fired first.
     Cancelled,
+}
+
+/// A message waiting to be sent, with the options it was sent with.
+#[derive(Clone, Debug)]
+pub(crate) struct Outgoing {
+    pub(crate) body: Bytes,
+    pub(crate) options: MessageOptions,
+}
+
+impl From<Outgoing> for Bytes {
+    fn from(message: Outgoing) -> Self {
+        message.body
+    }
+}
+
+impl Packable for Outgoing {
+    fn bytes(&self) -> &Bytes {
+        &self.body
+    }
 }
 
 /// A stream being written, reset if it is dropped before it is finished.
@@ -935,6 +989,12 @@ impl StreamSender {
         Supersede(Arc::clone(&self.control))
     }
 
+    /// The options that the stream feeding the direction gave the message it yielded last, which
+    /// the caller reads right after the stream yields it; see [`CurrentOptions`].
+    pub(crate) fn current_options(&self) -> MessageOptions {
+        self.control.options.load()
+    }
+
     /// Gives the streams of the messages sent from now on `priority`, as the transport's stream
     /// priority.
     pub(crate) fn set_priority(&mut self, priority: Option<i32>) {
@@ -984,8 +1044,9 @@ impl StreamSender {
         }
     }
 
-    /// Queues `message` for a message stream of its own, frame and FIN together, which the
-    /// direction's writer opens and writes in turn.
+    /// Queues `message`, sent with `options`, for a message stream of its own, frame and FIN
+    /// together, which the direction's writer opens and writes in turn. A supersede drops it, or
+    /// resets its stream, if it selects `options`.
     ///
     /// Waits for room when the direction's [`MAX_OPEN_STREAMS`] slots are taken by messages that
     /// wait, the one being written and streams not yet delivered. The wait ends when `cancelled`
@@ -998,6 +1059,7 @@ impl StreamSender {
     pub(crate) async fn send(
         &mut self,
         message: &Bytes,
+        options: MessageOptions,
         mut cancelled: Pin<&mut impl Future<Output = ()>>,
     ) -> Result<Sent> {
         let [head, payload] = self.frame(message)?;
@@ -1033,7 +1095,7 @@ impl StreamSender {
             chunks: [head, payload],
             used,
             len,
-            epoch: self.control.epoch(),
+            options,
             priority,
         });
         if state.writer == Writer::Stopped {
@@ -1074,7 +1136,7 @@ async fn write_message(control: &Arc<Control>, link: &StreamLink, mut message: Q
         let changed = control.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        if control.interrupted_now(message.epoch) {
+        if control.interrupted_now() {
             return Written::Dropped;
         }
         if control.within_budget(message.len, link.congestion_window()) {
@@ -1085,7 +1147,7 @@ async fn write_message(control: &Arc<Control>, link: &StreamLink, mut message: Q
 
     let mut writing = tokio::select! {
         biased;
-        () = control.interrupted(message.epoch) => return Written::Dropped,
+        () = control.interrupted() => return Written::Dropped,
         opened = link.open_stream(message.priority) => match opened {
             Ok(writing) => writing,
             Err(error) => return Written::Failed(error),
@@ -1097,7 +1159,7 @@ async fn write_message(control: &Arc<Control>, link: &StreamLink, mut message: Q
     let written = tokio::select! {
         biased;
         // Dropping the stream half written resets it.
-        () = control.interrupted(message.epoch) => return Written::Dropped,
+        () = control.interrupted() => return Written::Dropped,
         written = writing.stream().write_all_chunks(chunks) => written,
     };
     match written {
@@ -1509,7 +1571,11 @@ mod tests {
         let mut sender = sender(&client, 300);
         let mut never = std::pin::pin!(std::future::pending::<()>());
         let sent = sender
-            .send(&Bytes::from_static(b"hi"), never.as_mut())
+            .send(
+                &Bytes::from_static(b"hi"),
+                MessageOptions::default(),
+                never.as_mut(),
+            )
             .await
             .expect("a send");
         assert_eq!(sent, Sent::Queued);
@@ -1521,7 +1587,11 @@ mod tests {
         // Nothing is opened after the direction ended.
         assert!(
             sender
-                .send(&Bytes::from_static(b"late"), never.as_mut())
+                .send(
+                    &Bytes::from_static(b"late"),
+                    MessageOptions::default(),
+                    never.as_mut()
+                )
                 .await
                 .is_err()
         );
@@ -1557,7 +1627,10 @@ mod tests {
         let message = Bytes::from(vec![b'z'; 4096]);
         for _ in 0..2 {
             assert_eq!(
-                sender.send(&message, never.as_mut()).await.expect("a send"),
+                sender
+                    .send(&message, MessageOptions::default(), never.as_mut())
+                    .await
+                    .expect("a send"),
                 Sent::Queued
             );
         }
@@ -1598,7 +1671,11 @@ mod tests {
         let mut sender = sender(&client, 5).with_compression(Some(Arc::clone(plain.plain_dict())));
         let mut never = std::pin::pin!(std::future::pending::<()>());
         sender
-            .send(&Bytes::from(vec![b'z'; 4096]), never.as_mut())
+            .send(
+                &Bytes::from(vec![b'z'; 4096]),
+                MessageOptions::default(),
+                never.as_mut(),
+            )
             .await
             .expect("a send");
 
@@ -1636,7 +1713,7 @@ mod tests {
         let mut never = std::pin::pin!(std::future::pending::<()>());
         let message = Bytes::from_static(b"waits");
 
-        let mut send = Box::pin(sender.send(&message, never.as_mut()));
+        let mut send = Box::pin(sender.send(&message, MessageOptions::default(), never.as_mut()));
         assert!(
             poll_once(&mut send).await.is_pending(),
             "a seventeenth stream was opened"
@@ -1653,7 +1730,11 @@ mod tests {
         occupy(&sender, MAX_OPEN_STREAMS);
         let mut cancelled = std::pin::pin!(std::future::ready(()));
         let sent = sender
-            .send(&Bytes::from_static(b"dropped"), cancelled.as_mut())
+            .send(
+                &Bytes::from_static(b"dropped"),
+                MessageOptions::default(),
+                cancelled.as_mut(),
+            )
             .await
             .expect("a send");
         assert_eq!(sent, Sent::Cancelled);
@@ -1682,19 +1763,25 @@ mod tests {
 
         let first = Bytes::from_static(b"first");
         assert_eq!(
-            sender.send(&first, never.as_mut()).await.expect("a send"),
+            sender
+                .send(&first, MessageOptions::default(), never.as_mut())
+                .await
+                .expect("a send"),
             Sent::Queued
         );
         // On this runtime nothing acknowledges the stream yet: it is finished, not delivered.
         sender.control.idle().await;
         assert_eq!(sender.control.state.lock().unwrap().open.len(), 1);
-        supersede.supersede();
+        supersede.supersede_matching(&[]);
         assert_eq!(sender.control.state.lock().unwrap().open.len(), 1);
 
         // The newest message, sent after the supersede, arrives as well, and both are counted.
         let newest = Bytes::from_static(b"newest");
         assert_eq!(
-            sender.send(&newest, never.as_mut()).await.expect("a send"),
+            sender
+                .send(&newest, MessageOptions::default(), never.as_mut())
+                .await
+                .expect("a send"),
             Sent::Queued
         );
         assert_eq!(seal(&sender).await, 2);
@@ -1719,11 +1806,14 @@ mod tests {
         // written once the receiver has seen the stream.
         let big = Bytes::from(vec![9_u8; 4 << 20]);
         assert_eq!(
-            sender.send(&big, never.as_mut()).await.expect("a send"),
+            sender
+                .send(&big, MessageOptions::default(), never.as_mut())
+                .await
+                .expect("a send"),
             Sent::Queued
         );
         let mut recv = server.accept_uni().await.expect("a stream");
-        supersede.supersede();
+        supersede.supersede_matching(&[]);
         assert_eq!(seal(&sender).await, 0);
 
         let read = read_stream_to_end(&mut recv).await;
@@ -1741,7 +1831,10 @@ mod tests {
         let control = Arc::clone(&sender.control);
         let mut never = std::pin::pin!(std::future::pending::<()>());
         let big = Bytes::from(vec![9_u8; 4 << 20]);
-        sender.send(&big, never.as_mut()).await.expect("a send");
+        sender
+            .send(&big, MessageOptions::default(), never.as_mut())
+            .await
+            .expect("a send");
         // The sender is dropped once the receiver has seen its stream, which it cannot finish.
         let mut recv = server.accept_uni().await.expect("a stream");
         drop(sender);
@@ -1781,7 +1874,10 @@ mod tests {
         let mut never = std::pin::pin!(std::future::pending::<()>());
         let message = Bytes::from_static(b"waits");
         assert_eq!(
-            sender.send(&message, never.as_mut()).await.expect("a send"),
+            sender
+                .send(&message, MessageOptions::default(), never.as_mut())
+                .await
+                .expect("a send"),
             Sent::Queued
         );
         sender
@@ -1809,7 +1905,11 @@ mod tests {
         let mut never = std::pin::pin!(std::future::pending::<()>());
         for message in [b"old 1", b"old 2"] {
             sender
-                .send(&Bytes::from_static(message), never.as_mut())
+                .send(
+                    &Bytes::from_static(message),
+                    MessageOptions::default(),
+                    never.as_mut(),
+                )
                 .await
                 .expect("a send");
         }
@@ -1818,11 +1918,14 @@ mod tests {
             .control
             .until(|state| state.writer == Writer::Holding && state.queue.len() == 1)
             .await;
-        supersede.supersede();
+        supersede.supersede_matching(&[]);
         // The newest message, sent after the supersede, waits for the budget in turn, and is the
         // only one that gets a stream.
         let newest = Bytes::from_static(b"newest");
-        sender.send(&newest, never.as_mut()).await.expect("a send");
+        sender
+            .send(&newest, MessageOptions::default(), never.as_mut())
+            .await
+            .expect("a send");
         sender.control.reap(held);
         let mut recv = server.accept_uni().await.expect("a stream");
         let bytes = read_stream_to_end(&mut recv).await.expect("not reset");
@@ -1832,6 +1935,231 @@ mod tests {
             no_stream_arrives(&server).await,
             "an old message got a stream"
         );
+    }
+
+    /// What `sender` sends a message with.
+    fn tagged(group: u64, layer: u8) -> MessageOptions {
+        MessageOptions::new().with_group(group).with_layer(layer)
+    }
+
+    /// Reads the message that the next stream of `server` carries, which must not be reset.
+    async fn next_message(server: &quinn::Connection) -> Vec<u8> {
+        let mut recv = server.accept_uni().await.expect("a stream");
+        let bytes = read_stream_to_end(&mut recv).await.expect("not reset");
+        // The stream's prefix is two bytes, the frame header two more, and the payload follows.
+        bytes.get(4..).expect("a frame").to_vec()
+    }
+
+    /// Sends `messages` with their options, and waits until the writer holds the first back, with
+    /// the rest queued behind it, for a sender whose budget `exhaust_budget` used up.
+    async fn queue_behind_the_budget(
+        sender: &mut StreamSender,
+        messages: &[(&'static [u8], MessageOptions)],
+    ) {
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        for (message, options) in messages {
+            sender
+                .send(&Bytes::from_static(message), *options, never.as_mut())
+                .await
+                .expect("a send");
+        }
+        let waiting = messages.len().saturating_sub(1);
+        sender
+            .control
+            .until(|state| state.writer == Writer::Holding && state.queue.len() == waiting)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_group_supersede_spares_the_messages_of_newer_groups_that_wait() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let held = exhaust_budget(&sender);
+        queue_behind_the_budget(
+            &mut sender,
+            &[
+                (b"old 1", tagged(1, 0)),
+                (b"old 2", tagged(1, 1)),
+                (b"keep 1", tagged(2, 0)),
+                (b"keep 2", tagged(3, 1)),
+            ],
+        )
+        .await;
+
+        // The writer holds "old 1", and the others wait: the two of group 1 are abandoned.
+        supersede.supersede_matching(&[SupersedeFilter::before_group(2)]);
+        sender.control.reap(held);
+        assert_eq!(next_message(&server).await, b"keep 1");
+        assert_eq!(next_message(&server).await, b"keep 2");
+        assert_eq!(seal(&sender).await, 2);
+        assert!(
+            no_stream_arrives(&server).await,
+            "an old message got a stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_layer_supersede_spares_the_lower_layers() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let held = exhaust_budget(&sender);
+        queue_behind_the_budget(
+            &mut sender,
+            &[
+                (b"base 1", tagged(1, 0)),
+                (b"top 1", tagged(1, 2)),
+                (b"mid", tagged(2, 1)),
+                (b"base 2", tagged(2, 0)),
+            ],
+        )
+        .await;
+
+        supersede.supersede_matching(&[SupersedeFilter::from_layer(1)]);
+        sender.control.reap(held);
+        assert_eq!(next_message(&server).await, b"base 1");
+        assert_eq!(next_message(&server).await, b"base 2");
+        assert_eq!(seal(&sender).await, 2);
+        assert!(
+            no_stream_arrives(&server).await,
+            "a shed message got a stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_supersede_with_several_filters_abandons_what_any_of_them_selects() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let held = exhaust_budget(&sender);
+        queue_behind_the_budget(
+            &mut sender,
+            &[
+                (b"kept in hand", tagged(5, 0)),
+                (b"old", tagged(1, 0)),
+                (b"top", tagged(5, 1)),
+                (b"kept", tagged(5, 0)),
+            ],
+        )
+        .await;
+
+        supersede.supersede_matching(&[
+            SupersedeFilter::before_group(2),
+            SupersedeFilter::from_layer(1),
+        ]);
+        sender.control.reap(held);
+        assert_eq!(next_message(&server).await, b"kept in hand");
+        assert_eq!(next_message(&server).await, b"kept");
+        assert_eq!(seal(&sender).await, 2);
+        assert!(
+            no_stream_arrives(&server).await,
+            "an abandoned message got a stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_supersede_without_filters_abandons_every_message_whatever_its_tag() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let held = exhaust_budget(&sender);
+        queue_behind_the_budget(
+            &mut sender,
+            &[
+                (b"a", tagged(0, 0)),
+                (b"b", tagged(9, 200)),
+                (b"c", tagged(u64::MAX, 255)),
+            ],
+        )
+        .await;
+
+        supersede.supersede_matching(&[]);
+        sender.control.reap(held);
+        assert_eq!(seal(&sender).await, 0);
+        assert!(
+            no_stream_arrives(&server).await,
+            "an abandoned message got a stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_supersede_that_does_not_select_the_message_being_written_leaves_its_stream_alone() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut sender = StreamSender::new(StreamLink::native(client.clone(), 1), 1, 8 << 20, None)
+            .expect("a sender");
+        let supersede = sender.supersede_handle();
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        // Larger than the receive window of the stream, which nothing reads: it is still being
+        // written once the receiver has seen the stream.
+        let big = Bytes::from(vec![9_u8; 4 << 20]);
+        sender
+            .send(&big, tagged(3, 1), never.as_mut())
+            .await
+            .expect("a send");
+        let mut recv = server.accept_uni().await.expect("a stream");
+
+        // Neither filter selects group 3 on layer 1 ...
+        supersede.supersede_matching(&[
+            SupersedeFilter::before_group(3),
+            SupersedeFilter::from_layer(2),
+        ]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (writer, abandoned) = {
+            let state = sender.control.state.lock().unwrap();
+            (state.writer, state.held_abandoned)
+        };
+        assert_eq!(writer, Writer::Holding, "the message was dropped");
+        assert!(!abandoned);
+
+        // ... and a filter that does reaches the stream the writer has opened.
+        supersede.supersede_matching(&[SupersedeFilter::from_layer(1)]);
+        assert_eq!(seal(&sender).await, 0);
+        let read = read_stream_to_end(&mut recv).await;
+        assert!(
+            matches!(read, Err(quinn::ReadError::Reset(code)) if code.into_inner() == 1),
+            "{read:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_that_is_sent_after_a_supersede_is_not_affected_whatever_its_tag() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let held = exhaust_budget(&sender);
+        queue_behind_the_budget(
+            &mut sender,
+            &[(b"old", tagged(1, 0)), (b"old too", tagged(1, 1))],
+        )
+        .await;
+
+        supersede.supersede_matching(&[SupersedeFilter::before_group(9)]);
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        sender
+            .send(&Bytes::from_static(b"newest"), tagged(1, 0), never.as_mut())
+            .await
+            .expect("a send");
+        sender.control.reap(held);
+        assert_eq!(next_message(&server).await, b"newest");
+        assert_eq!(seal(&sender).await, 1);
+        assert!(
+            no_stream_arrives(&server).await,
+            "an old message got a stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_options_a_stream_sets_reach_the_sender_that_reads_them() {
+        let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
+        let sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        assert_eq!(sender.current_options(), MessageOptions::default());
+        supersede.set_message_options(tagged(4, 2));
+        assert_eq!(sender.current_options(), tagged(4, 2));
+        assert_eq!(supersede.message_options(), tagged(4, 2));
+        supersede.set_message_options(MessageOptions::default());
+        assert_eq!(sender.current_options(), MessageOptions::default());
     }
 
     #[tokio::test]
@@ -1847,7 +2175,11 @@ mod tests {
         let mut sender = sender(&client, 1);
         let mut never = std::pin::pin!(std::future::pending::<()>());
         sender
-            .send(&Bytes::from_static(b"waits"), never.as_mut())
+            .send(
+                &Bytes::from_static(b"waits"),
+                MessageOptions::default(),
+                never.as_mut(),
+            )
             .await
             .expect("a send");
         sender
@@ -1876,7 +2208,11 @@ mod tests {
         // The send itself only queues the message; the writer finds the connection closed.
         assert_eq!(
             sender
-                .send(&Bytes::from_static(b"lost"), never.as_mut())
+                .send(
+                    &Bytes::from_static(b"lost"),
+                    MessageOptions::default(),
+                    never.as_mut()
+                )
                 .await
                 .expect("a send"),
             Sent::Queued
@@ -1886,7 +2222,11 @@ mod tests {
             .until(|state| state.writer == Writer::Stopped)
             .await;
         let error = sender
-            .send(&Bytes::from_static(b"next"), never.as_mut())
+            .send(
+                &Bytes::from_static(b"next"),
+                MessageOptions::default(),
+                never.as_mut(),
+            )
             .await
             .expect_err("the writer's failure");
         assert!(matches!(error, Error::Transport(_)), "{error:?}");

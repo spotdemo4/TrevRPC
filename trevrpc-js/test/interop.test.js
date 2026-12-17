@@ -302,10 +302,11 @@ test("the unreliable and droppable scenarios need datagrams and message streams 
     // Without unidirectional streams either, the droppable scenario sees no message stream.
     assert.deepEqual(
       failed.map((result) => result.name),
-      ["unreliable", "droppable"],
+      ["unreliable", "droppable", "droppable-tagged"],
     );
     assert.match(failed[0].reason, /the server received no request as a datagram/);
     assert.match(failed[1].reason, /interop-message-streams-received 0, want at least 1/);
+    assert.match(failed[2].reason, /interop-message-streams-received 0, want at least 1/);
   } finally {
     delete globalThis.WebTransport;
   }

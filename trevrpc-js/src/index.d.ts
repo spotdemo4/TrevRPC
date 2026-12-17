@@ -456,6 +456,40 @@ export interface ResponseStream<TResponse> extends AsyncIterable<TResponse> {
   close(reason?: unknown): Promise<void>;
 }
 
+/**
+ * Tags one request message of a droppable or unreliable direction, so that `supersedeRequests()`
+ * can abandon some of the unfinished messages instead of all of them. The tag stays with the
+ * client and is never sent. A message sent without options, or with `{}`, is group 0 and layer 0.
+ * It has no effect on a message that travels as a datagram or on the call's stream.
+ */
+export interface MessageOptions {
+  /**
+   * Which independently usable run of messages the message belongs to, such as a group of
+   * pictures, which begins with a keyframe that nothing before it is needed to decode. Groups are
+   * meant to increase: `{ beforeGroup }` abandons the messages of the groups below one. A
+   * non-negative safe integer, 0 when left out.
+   */
+  group?: number;
+  /**
+   * How much the other messages depend on the message: 0 for the base, which the others need, and
+   * higher for messages fewer others need, such as the frames of a temporal layer that no other
+   * frame refers to. `{ fromLayer }` abandons the messages of a layer and above. An integer from
+   * 0 to 255, 0 when left out.
+   */
+  layer?: number;
+}
+
+/**
+ * Selects which unfinished request messages `supersedeRequests()` abandons, by their
+ * `MessageOptions`: the messages of the groups below `beforeGroup`, or the messages of layer
+ * `fromLayer` and above in every group (`{ fromLayer: 0 }` selects every message). Superseding
+ * with `{ beforeGroup }` right before the first message of a new group, such as a keyframe,
+ * abandons what is left of the older groups without touching the messages of the new group that
+ * are still being written. A supersede given several filters abandons the messages that any of
+ * them selects, and one given none abandons every unfinished message, whatever its tag.
+ */
+export type SupersedeFilter = { beforeGroup: number } | { fromLayer: number };
+
 export interface ClientStreamingCall<TRequest, TResponse> {
   /**
    * Sends one request message; the promise settles when the transport accepted it, which applies
@@ -472,8 +506,12 @@ export interface ClientStreamingCall<TRequest, TResponse> {
    * Pending sends are rejected too when the call is cancelled or its deadline expires. A
    * message that cannot be encoded, or that the client's `validator` rejects, is not sent: the
    * send rejects with InvalidArgument (or the validator's status) and the call goes on.
+   *
+   * `options` tag the message for `supersedeRequests()` to select it by (see `MessageOptions`).
+   * Options that are not valid reject the send with a `TypeError` or a `RangeError`, and the
+   * message is not sent.
    */
-  send(request: TRequest): Promise<void>;
+  send(request: TRequest, options?: MessageOptions): Promise<void>;
   /**
    * Sends every message of `requests`, then closes the request stream. If the server ends the
    * call first, the rest is not sent and the promise resolves; `closeAndRecv()` reports the
@@ -501,8 +539,15 @@ export interface ClientStreamingCall<TRequest, TResponse> {
    * taken back, nor messages that travel on the call's stream (before the server's ANSWER, over
    * QMux, or to a server without message streams). It does nothing for a call without request
    * message streams.
+   *
+   * With filters, it abandons only the messages that one of them selects by the options they were
+   * sent with (see `send()` and `SupersedeFilter`), and leaves the others, which are sent as
+   * before. Without, it abandons every one.
+   *
+   * @throws TypeError for a filter that is neither `{ beforeGroup }` nor `{ fromLayer }`, and
+   * RangeError for a number out of range.
    */
-  supersedeRequests(): void;
+  supersedeRequests(...filters: SupersedeFilter[]): void;
   /**
    * Changes the call's priority while it runs, as `BidirectionalStreamingCall.setPriority()` does,
    * until `closeAndRecv()` closes the request side: the change goes to the server on the request
@@ -578,8 +623,12 @@ export interface BidirectionalStreamingCall<TRequest, TResponse> extends AsyncIt
    * Pending sends are rejected too when the call is cancelled or its deadline expires. A
    * message that cannot be encoded, or that the client's `validator` rejects, is not sent: the
    * send rejects with InvalidArgument (or the validator's status) and the call goes on.
+   *
+   * `options` tag the message for `supersedeRequests()` to select it by (see `MessageOptions`).
+   * Options that are not valid reject the send with a `TypeError` or a `RangeError`, and the
+   * message is not sent.
    */
-  send(request: TRequest): Promise<void>;
+  send(request: TRequest, options?: MessageOptions): Promise<void>;
   /**
    * Sends every message of `requests`, then closes the request stream. If the server ends the
    * call first, the rest is not sent and the promise resolves; `recv()` and `status` report the
@@ -635,8 +684,15 @@ export interface BidirectionalStreamingCall<TRequest, TResponse> extends AsyncIt
    * taken back, nor messages that travel on the call's stream (before the server's ANSWER, over
    * QMux, or to a server without message streams). It does nothing for a call without request
    * message streams.
+   *
+   * With filters, it abandons only the messages that one of them selects by the options they were
+   * sent with (see `send()` and `SupersedeFilter`), and leaves the others, which are sent as
+   * before. Without, it abandons every one.
+   *
+   * @throws TypeError for a filter that is neither `{ beforeGroup }` nor `{ fromLayer }`, and
+   * RangeError for a number out of range.
    */
-  supersedeRequests(): void;
+  supersedeRequests(...filters: SupersedeFilter[]): void;
   /**
    * Changes the call's priority while it runs, with the meaning of the `priority` call option: the
    * client schedules what it still sends of the call by it at once (the call's stream takes the

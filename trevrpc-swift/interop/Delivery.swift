@@ -80,12 +80,25 @@ func unreliable(_ c: Clients) async throws {
 /// timing: every response must be one that was sent, at most once, and "first" and "last", which
 /// nothing supersedes, must be there.
 func droppable(_ c: Clients) async throws {
+    try await droppableScenario(c, tagged: false)
+}
+
+/// `droppable` with message options: the large requests are of group 1 and layer 1, a key of group 2
+/// follows them, and both supersedes, the client's by group and the server's by layer, spare the
+/// key, whose response must arrive.
+func droppableTagged(_ c: Clients) async throws {
+    try await droppableScenario(c, tagged: true)
+}
+
+private func droppableScenario(_ c: Clients, tagged: Bool) async throws {
     // Distinct messages of the full size, so that a repeated response is told from a repeated
     // request.
     let digits = incompressible(droppableLargeSize).dropFirst(2)
-    let larges = (0..<droppableRequests).map { index in (index < 10 ? "0\(index)" : "\(index)") + digits }
-    let requests = 2 + droppableRequests
-    let total = 1 + droppableRequests + 3
+    func large(_ index: Int) -> String { (index < 10 ? "0\(index)" : "\(index)") + digits }
+    let larges = (0..<droppableRequests).map(large)
+    let keyMessage = large(droppableRequests)
+    let requests = tagged ? 3 + droppableRequests : 2 + droppableRequests
+    let total = requests + 2
     var counts: [String: Int] = [:]
     func key(_ message: String, _ index: UInt32) -> String { "\(message)#\(index)" }
     let call = Trevrpc_Interop_V1_DroppableEchoClient(c.channel).bidi()
@@ -98,18 +111,39 @@ func droppable(_ c: Clients) async throws {
     guard try await receive() else {
         throw ScenarioError(description: "the stream ended before the first response")
     }
-    for large in larges {
-        try await call.send(request(large, count: 1))
-    }
-    call.supersedeRequests()
     var last = request("last", count: 3)
     last.supersede = true
-    try await call.send(last)
+    if tagged {
+        let stale = MessageOptions(group: 1, layer: 1)
+        for message in larges {
+            var large = request(message, count: 1)
+            large.group = stale.group
+            large.layer = UInt32(stale.layer)
+            try await call.send(large, options: stale)
+        }
+        let current = MessageOptions(group: 2)
+        var keyRequest = request(keyMessage, count: 1)
+        keyRequest.group = current.group
+        try await call.send(keyRequest, options: current)
+        call.supersedeRequests(.beforeGroup(2))
+        last.group = current.group
+        last.supersedeFromLayer = 1
+        try await call.send(last, options: current)
+    } else {
+        for message in larges {
+            try await call.send(request(message, count: 1))
+        }
+        call.supersedeRequests()
+        try await call.send(last)
+    }
     await call.closeSend()
     while try await receive() {}
     let status = try await call.status()
 
-    let required = [key("first", 0), key("last", 0), key("last", 1), key("last", 2)]
+    // The server sends these after the supersede that could drop the others; neither supersede
+    // selects the key.
+    let required =
+        [key("first", 0), key("last", 0), key("last", 1), key("last", 2)] + (tagged ? [key(keyMessage, 0)] : [])
     let sent = Set(required + larges.map { key($0, 0) })
     for (response, times) in counts where times > 1 || !sent.contains(response) {
         throw ScenarioError(description: "unexpected or repeated response (\(response.prefix(32))) x\(times)")
@@ -125,10 +159,11 @@ func droppable(_ c: Clients) async throws {
         try expect([total, requests, 0], [responses, received, streams], "responses, received, message streams")
         return
     }
-    guard (2...requests).contains(received), streams >= 1 else {
+    let least = requests - droppableRequests
+    guard (least...requests).contains(received), streams >= 1 else {
         throw ScenarioError(
             description:
-                "on QUIC: interop-received = \(received), interop-message-streams-received = \(streams); want 2...\(requests) and at least 1"
+                "on QUIC: interop-received = \(received), interop-message-streams-received = \(streams); want \(least)...\(requests) and at least 1"
         )
     }
 }

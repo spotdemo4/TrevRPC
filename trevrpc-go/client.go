@@ -83,6 +83,10 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// server finished the call successfully without reading every message.
 	// The same applies to blocked Send calls.
 	Send(Req) error
+	// SendWithOptions is Send for a message sent with options, which
+	// SupersedeRequests can select it by; see MessageOptions. Send sends a
+	// message with the zero options.
+	SendWithOptions(Req, MessageOptions) error
 	// CloseAndRecv closes the request stream and returns the unary response.
 	// Response headers and trailing metadata are reported through
 	// CaptureResponseHeaders and CaptureResponseMetadata.
@@ -107,7 +111,11 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// retransmitting what of it is lost, and the server gets it. Streams reset
 	// this way are left out of the STREAM_COUNT that ends the requests. It does
 	// nothing where the call does not use message streams.
-	SupersedeRequests()
+	//
+	// With filters, it abandons only the messages that one of them selects by
+	// the options they were sent with (see SendWithOptions and
+	// SupersedeFilter). Without, it abandons every one.
+	SupersedeRequests(filters ...SupersedeFilter)
 	// Headers returns the response headers. It blocks until the first response
 	// frame (headers, the response, or the final status) arrives and returns
 	// empty metadata if the server sent no headers. It does not consume the
@@ -132,6 +140,10 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// server finished the call successfully without reading every message.
 	// The same applies to blocked Send calls.
 	Send(Req) error
+	// SendWithOptions is Send for a message sent with options, which
+	// SupersedeRequests can select it by; see MessageOptions. Send sends a
+	// message with the zero options.
+	SendWithOptions(Req, MessageOptions) error
 	// Recv receives one response message. It returns io.EOF after the server's
 	// OK status, or after Close; any other end is an error, which every later
 	// Recv call returns again.
@@ -162,7 +174,11 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// retransmitting what of it is lost, and the server gets it. Streams reset
 	// this way are left out of the STREAM_COUNT that ends the requests. It does
 	// nothing where the call does not use message streams.
-	SupersedeRequests()
+	//
+	// With filters, it abandons only the messages that one of them selects by
+	// the options they were sent with (see SendWithOptions and
+	// SupersedeFilter). Without, it abandons every one.
+	SupersedeRequests(filters ...SupersedeFilter)
 	// TerminalStatus returns the server's final status, including its
 	// metadata, once the status frame has been consumed.
 	TerminalStatus() (*Status, bool)
@@ -447,6 +463,10 @@ func (c *clientStreamingCall[Req, Res]) Send(request Req) error {
 	return c.requests.Send(request)
 }
 
+func (c *clientStreamingCall[Req, Res]) SendWithOptions(request Req, options MessageOptions) error {
+	return c.requests.SendWithOptions(request, options)
+}
+
 func (c *clientStreamingCall[Req, Res]) CloseAndRecv() (Res, error) {
 	c.responses.closePriorityUpdates()
 	var zero Res
@@ -457,8 +477,8 @@ func (c *clientStreamingCall[Req, Res]) CloseAndRecv() (Res, error) {
 	return readSingleResponse(c.responses)
 }
 
-func (c *clientStreamingCall[Req, Res]) SupersedeRequests() {
-	c.responses.supersedeRequests()
+func (c *clientStreamingCall[Req, Res]) SupersedeRequests(filters ...SupersedeFilter) {
+	c.responses.supersedeRequests(filters)
 }
 
 func (c *clientStreamingCall[Req, Res]) Close() error {
@@ -484,6 +504,10 @@ func (c *bidirectionalStreamingCall[Req, Res]) Send(request Req) error {
 	return c.requests.Send(request)
 }
 
+func (c *bidirectionalStreamingCall[Req, Res]) SendWithOptions(request Req, options MessageOptions) error {
+	return c.requests.SendWithOptions(request, options)
+}
+
 func (c *bidirectionalStreamingCall[Req, Res]) Recv() (Res, error) {
 	return c.responses.Recv()
 }
@@ -492,8 +516,8 @@ func (c *bidirectionalStreamingCall[Req, Res]) RecvTimed() (Res, MessageTiming, 
 	return c.responses.RecvTimed()
 }
 
-func (c *bidirectionalStreamingCall[Req, Res]) SupersedeRequests() {
-	c.responses.supersedeRequests()
+func (c *bidirectionalStreamingCall[Req, Res]) SupersedeRequests(filters ...SupersedeFilter) {
+	c.responses.supersedeRequests(filters)
 }
 
 func (c *bidirectionalStreamingCall[Req, Res]) CloseSend() error {
@@ -761,9 +785,9 @@ func (s *responseMessageStream[T]) closePriorityUpdates() {
 	}
 }
 
-func (s *responseMessageStream[T]) supersedeRequests() {
+func (s *responseMessageStream[T]) supersedeRequests(filters []SupersedeFilter) {
 	if superseder, ok := s.inner.(requestSuperseder); ok {
-		superseder.supersedeRequests()
+		superseder.supersedeRequests(filters)
 	}
 }
 

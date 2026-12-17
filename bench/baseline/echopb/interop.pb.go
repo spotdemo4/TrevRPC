@@ -32,9 +32,19 @@ type EchoRequest struct {
 	FailMessage string `protobuf:"bytes,4,opt,name=fail_message,json=failMessage,proto3" json:"fail_message,omitempty"`
 	// DroppableEcho.Bidi: supersede the responses still being written before
 	// sending this request's responses.
-	Supersede     bool `protobuf:"varint,5,opt,name=supersede,proto3" json:"supersede,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Supersede bool `protobuf:"varint,5,opt,name=supersede,proto3" json:"supersede,omitempty"`
+	// DroppableEcho.Bidi: send this request's responses with these message
+	// options (group and layer), which a supersede selects them by.
+	Group uint64 `protobuf:"varint,6,opt,name=group,proto3" json:"group,omitempty"`
+	Layer uint32 `protobuf:"varint,7,opt,name=layer,proto3" json:"layer,omitempty"`
+	// DroppableEcho.Bidi, with supersede: when non-zero, supersede only the
+	// responses whose group is below supersede_before_group, or whose layer is
+	// supersede_from_layer or higher (either, when both are set), instead of
+	// every one.
+	SupersedeBeforeGroup uint64 `protobuf:"varint,8,opt,name=supersede_before_group,json=supersedeBeforeGroup,proto3" json:"supersede_before_group,omitempty"`
+	SupersedeFromLayer   uint32 `protobuf:"varint,9,opt,name=supersede_from_layer,json=supersedeFromLayer,proto3" json:"supersede_from_layer,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *EchoRequest) Reset() {
@@ -102,6 +112,34 @@ func (x *EchoRequest) GetSupersede() bool {
 	return false
 }
 
+func (x *EchoRequest) GetGroup() uint64 {
+	if x != nil {
+		return x.Group
+	}
+	return 0
+}
+
+func (x *EchoRequest) GetLayer() uint32 {
+	if x != nil {
+		return x.Layer
+	}
+	return 0
+}
+
+func (x *EchoRequest) GetSupersedeBeforeGroup() uint64 {
+	if x != nil {
+		return x.SupersedeBeforeGroup
+	}
+	return 0
+}
+
+func (x *EchoRequest) GetSupersedeFromLayer() uint32 {
+	if x != nil {
+		return x.SupersedeFromLayer
+	}
+	return 0
+}
+
 type EchoResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Message       string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
@@ -158,13 +196,17 @@ var File_interop_proto protoreflect.FileDescriptor
 
 const file_interop_proto_rawDesc = "" +
 	"\n" +
-	"\rinterop.proto\x12\x12trevrpc.interop.v1\"\x9b\x01\n" +
+	"\rinterop.proto\x12\x12trevrpc.interop.v1\"\xaf\x02\n" +
 	"\vEchoRequest\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n" +
 	"\tfail_code\x18\x03 \x01(\rR\bfailCode\x12!\n" +
 	"\ffail_message\x18\x04 \x01(\tR\vfailMessage\x12\x1c\n" +
-	"\tsupersede\x18\x05 \x01(\bR\tsupersede\">\n" +
+	"\tsupersede\x18\x05 \x01(\bR\tsupersede\x12\x14\n" +
+	"\x05group\x18\x06 \x01(\x04R\x05group\x12\x14\n" +
+	"\x05layer\x18\a \x01(\rR\x05layer\x124\n" +
+	"\x16supersede_before_group\x18\b \x01(\x04R\x14supersedeBeforeGroup\x120\n" +
+	"\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer\">\n" +
 	"\fEchoResponse\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n" +

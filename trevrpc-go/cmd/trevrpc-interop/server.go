@@ -475,14 +475,37 @@ func (s *countingEcho) Recv() (*interoppb.EchoResponse, error) {
 		}
 		s.received++
 		s.current, s.sent = request, 0
+		if !s.supersede {
+			continue
+		}
 		// The runtime has taken every earlier response from this stream, so
 		// the ones still being written are exactly those to supersede.
-		if s.supersede && request.Supersede {
-			if err := trevrpc.SupersedeResponses(s.ctx); err != nil {
+		if request.Supersede {
+			if err := trevrpc.SupersedeResponses(s.ctx, supersedeFilters(request)...); err != nil {
 				return nil, err
 			}
 		}
+		// The runtime takes the responses that follow right as Recv returns
+		// them, so they take these options.
+		options := trevrpc.MessageOptions{Group: request.Group, Layer: uint8(min(request.Layer, 255))}
+		if err := trevrpc.SetMessageOptions(s.ctx, options); err != nil {
+			return nil, err
+		}
 	}
+}
+
+// supersedeFilters returns the filters a superseding DroppableEcho request
+// asks for: none, which supersedes every response, unless it sets
+// supersede_before_group or supersede_from_layer.
+func supersedeFilters(request *interoppb.EchoRequest) []trevrpc.SupersedeFilter {
+	var filters []trevrpc.SupersedeFilter
+	if request.SupersedeBeforeGroup != 0 {
+		filters = append(filters, trevrpc.BeforeGroup(request.SupersedeBeforeGroup))
+	}
+	if request.SupersedeFromLayer != 0 {
+		filters = append(filters, trevrpc.FromLayer(uint8(min(request.SupersedeFromLayer, 255))))
+	}
+	return filters
 }
 
 // setTrailers sets the trailing metadata of a request stream that ended.

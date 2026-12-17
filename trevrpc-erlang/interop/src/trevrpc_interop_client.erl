@@ -61,6 +61,7 @@ scenarios() ->
         {<<"server-stream-headers">>, fun server_stream_headers/1},
         {<<"unreliable">>, fun unreliable/1},
         {<<"droppable">>, fun droppable/1},
+        {<<"droppable-tagged">>, fun droppable_tagged/1},
         {<<"compressed">>, fun compressed/1},
         {<<"compressed-stream">>, fun compressed_stream/1},
         {<<"refused-stream">>, fun refused_stream/1},
@@ -399,31 +400,47 @@ unreliable(Channel) ->
 %% must be there. Over QMux all 24 responses come back; over QUIC the large
 %% requests go on message streams, which the trailing metadata counts.
 droppable(Channel) ->
+    droppable(Channel, plain).
+
+%% The droppable scenario with message options: the large requests are of
+%% group 1 and layer 1, a key of group 2 and layer 0, as large as they are,
+%% follows them, and both supersedes spare it: the client's abandons the
+%% messages before group 2, the server's those of layer 1 and above. So its
+%% request and its response must both arrive.
+droppable_tagged(Channel) ->
+    droppable(Channel, tagged).
+
+droppable(Channel, Mode) ->
     Larges = droppable_messages(),
-    Requests = 2 + ?DROPPABLE_REQUESTS,
-    Responses = 1 + ?DROPPABLE_REQUESTS + 3,
+    Keys =
+        case Mode of
+            tagged -> [droppable_message(?DROPPABLE_REQUESTS)];
+            plain -> []
+        end,
+    Requests = 2 + ?DROPPABLE_REQUESTS + length(Keys),
+    Responses = Requests + 2,
+    %% What the supersedes cannot drop: "first", the key and "last".
+    Least = Requests - ?DROPPABLE_REQUESTS,
     maybe
         {ok, Call} ?= ?DROPPABLE_ECHO:bidi(Channel, opts()),
         ok ?= trevrpc_client:send(Call, #{message => <<"first">>, count => 1}),
         {ok, First} ?= trevrpc_client:recv(Call),
         ok ?= expect_response(First, <<"first">>, 0),
-        ok ?= send_each(Call, Larges),
-        ok ?= trevrpc_client:supersede(Call),
-        ok ?= trevrpc_client:send(Call, #{message => <<"last">>, count => 3, supersede => true}),
+        ok ?= droppable_requests(Call, Mode, Larges, Keys),
         ok ?= trevrpc_client:close_send(Call),
         {ok, Counts, Trailers} ?= droppable_responses(Call, #{{<<"first">>, 0} => 1}),
-        ok ?= droppable_echoes(Counts, Larges),
+        ok ?= droppable_echoes(Counts, Larges, Keys),
         {ok, Received} ?= count(Trailers, <<"interop-received">>),
         {ok, Streams} ?= count(Trailers, <<"interop-message-streams-received">>),
         Echoed = lists:sum(maps:values(Counts)),
         case trevrpc_channel:transport(Channel) of
-            quic when Received < 2; Received > Requests; Streams < 1 ->
+            quic when Received < Least; Received > Requests; Streams < 1 ->
                 {error,
                     iolist_to_binary(
                         io_lib:format(
                             "on QUIC: interop-received = ~b, interop-message-streams-received = ~b; "
-                            "want 2..~b and at least 1",
-                            [Received, Streams, Requests]
+                            "want ~b..~b and at least 1",
+                            [Received, Streams, Least, Requests]
                         )
                     )};
             quic ->
@@ -444,6 +461,43 @@ droppable(Channel) ->
         Error -> describe(Error)
     end.
 
+%% Sends the large requests, supersedes them, and sends "last", which has the
+%% server supersede too. Tagged, the large requests are of group 1 and layer 1,
+%% the key's of group 2, the client supersedes the messages before group 2, and
+%% "last", of group 2, has the server supersede those of layer 1 and above.
+droppable_requests(Call, plain, Larges, []) ->
+    maybe
+        ok ?= send_each(Call, Larges),
+        ok ?= trevrpc_client:supersede(Call),
+        trevrpc_client:send(Call, #{message => <<"last">>, count => 3, supersede => true})
+    end;
+droppable_requests(Call, tagged, Larges, [Key]) ->
+    maybe
+        ok ?= send_tagged(Call, Larges, 1, 1),
+        ok ?= send_tagged(Call, [Key], 2, 0),
+        ok ?= trevrpc_client:supersede(Call, [{before_group, 2}]),
+        trevrpc_client:send(
+            Call,
+            #{
+                message => <<"last">>,
+                count => 3,
+                group => 2,
+                supersede => true,
+                supersede_from_layer => 1
+            },
+            #{group => 2}
+        )
+    end.
+
+send_tagged(_Call, [], _Group, _Layer) ->
+    ok;
+send_tagged(Call, [Message | Rest], Group, Layer) ->
+    Request = #{message => Message, count => 1, group => Group, layer => Layer},
+    case trevrpc_client:send(Call, Request, #{group => Group, layer => Layer}) of
+        ok -> send_tagged(Call, Rest, Group, Layer);
+        Error -> Error
+    end.
+
 %% Reads the responses up to the end of the call, counting how many of each
 %% (message, index) came back.
 droppable_responses(Call, Counts) ->
@@ -462,30 +516,25 @@ droppable_responses(Call, Counts) ->
 %% index as two decimal digits, then base64 digits from the xorshift
 %% generator.
 droppable_messages() ->
+    [droppable_message(Index) || Index <- lists:seq(0, ?DROPPABLE_REQUESTS - 1)].
+
+droppable_message(Index) ->
     <<_:2/binary, Digits/binary>> = incompressible(?DROPPABLE_LARGE),
-    [
-        <<(iolist_to_binary(io_lib:format("~2..0b", [Index])))/binary, Digits/binary>>
-     || Index <- lists:seq(0, ?DROPPABLE_REQUESTS - 1)
-    ].
+    <<(iolist_to_binary(io_lib:format("~2..0b", [Index])))/binary, Digits/binary>>.
 
 %% Every response is one that was sent, with an index below its request's
 %% count, and arrived at most once; those the server sends after the
-%% supersede are there.
-droppable_echoes(Counts, Larges) ->
-    Sent = maps:from_keys(
+%% supersede, and the keys' that neither supersede selects, are there.
+droppable_echoes(Counts, Larges, Keys) ->
+    Spared =
         [{<<"first">>, 0}, {<<"last">>, 0}, {<<"last">>, 1}, {<<"last">>, 2}] ++
-            [{Large, 0} || Large <- Larges],
-        true
-    ),
+            [{Key, 0} || Key <- Keys],
+    Sent = maps:from_keys(Spared ++ [{Large, 0} || Large <- Larges], true),
     Unexpected = [
         {abbreviate(Message), Index, N}
      || {Message, Index} := N <- Counts, N > 1 orelse not is_map_key({Message, Index}, Sent)
     ],
-    Missing = [
-        Key
-     || Key <- [{<<"first">>, 0}, {<<"last">>, 0}, {<<"last">>, 1}, {<<"last">>, 2}],
-        not is_map_key(Key, Counts)
-    ],
+    Missing = [Key || Key <- Spared, not is_map_key(Key, Counts)],
     case {Unexpected, Missing} of
         {[], []} ->
             ok;

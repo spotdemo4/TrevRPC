@@ -5,6 +5,7 @@
 
 import gleam/option.{type Option}
 import trevrpc/connection_stats
+import trevrpc/message_options.{type MessageOptions, type SupersedeFilter}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/schema.{type Priority}
 import trevrpc/status.{type Status}
@@ -23,6 +24,18 @@ pub fn recv(call: Call(request, response)) -> Result(Option(request), Status)
 pub fn send(
   call: Call(request, response),
   response: response,
+) -> Result(Nil, Status)
+
+/// Sends a response as `send` does, tagged with `options`, which
+/// `supersede_matching` can select it by (see `message_options`). The tag
+/// matters only to a response that goes on a message stream. Options out of
+/// range, a group that is not an unsigned 64-bit integer or a layer outside
+/// 0 to 255, are an `InvalidArgument` error, and nothing is sent.
+@external(erlang, "trevrpc_gleam_ffi", "handler_send_with")
+pub fn send_with(
+  call: Call(request, response),
+  response: response,
+  options: MessageOptions,
 ) -> Result(Nil, Status)
 
 /// Sends the response headers at once, before any response.
@@ -85,6 +98,18 @@ pub fn message_streams_received(call: Call(request, response)) -> Int
 /// QUIC, and on WebTransport.
 @external(erlang, "trevrpc_gleam_ffi", "handler_supersede")
 pub fn supersede(call: Call(request, response)) -> Nil
+
+/// Abandons, as `supersede` does, only the responses that a filter selects by
+/// the options they were sent with (see `send_with`), such as the responses of
+/// the older groups of pictures with `BeforeGroup`, or the frames that no other
+/// frame needs with `FromLayer`; the others are written as if nothing
+/// happened. No filter selects every response, as `supersede` does. A filter
+/// out of range is an `InvalidArgument` error, and nothing is abandoned.
+@external(erlang, "trevrpc_gleam_ffi", "handler_supersede_matching")
+pub fn supersede_matching(
+  call: Call(request, response),
+  filters: List(SupersedeFilter),
+) -> Result(Nil, Status)
 
 /// What the call travelled over, such as `transport.Quic` for native QUIC
 /// and `transport.Qmux` for the TCP fallback of a client whose network

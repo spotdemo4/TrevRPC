@@ -209,6 +209,9 @@ type encodedMessage struct {
 	// generation is the call of an optimistic upload the message was encoded
 	// for, zero for any other message; see optimisticUpload.
 	generation uint32
+	// options are what the message was sent with, which a supersede selects
+	// the message streams it abandons by.
+	options MessageOptions
 }
 
 // frameTailSlack is the spare capacity encodeProtoMessage leaves behind a

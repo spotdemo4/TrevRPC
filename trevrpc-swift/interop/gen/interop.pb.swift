@@ -40,6 +40,20 @@ nonisolated struct Trevrpc_Interop_V1_EchoRequest: Sendable {
   /// sending this request's responses.
   var supersede: Bool = false
 
+  /// DroppableEcho.Bidi: send this request's responses with these message
+  /// options (group and layer), which a supersede selects them by.
+  var group: UInt64 = 0
+
+  var layer: UInt32 = 0
+
+  /// DroppableEcho.Bidi, with supersede: when non-zero, supersede only the
+  /// responses whose group is below supersede_before_group, or whose layer is
+  /// supersede_from_layer or higher (either, when both are set), instead of
+  /// every one.
+  var supersedeBeforeGroup: UInt64 = 0
+
+  var supersedeFromLayer: UInt32 = 0
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -65,7 +79,7 @@ fileprivate nonisolated let _protobuf_package = "trevrpc.interop.v1"
 
 nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".EchoRequest"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}count\0\u{3}fail_code\0\u{3}fail_message\0\u{1}supersede\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}count\0\u{3}fail_code\0\u{3}fail_message\0\u{1}supersede\0\u{1}group\0\u{1}layer\0\u{3}supersede_before_group\0\u{3}supersede_from_layer\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -78,6 +92,10 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
       case 3: try { try decoder.decodeSingularUInt32Field(value: &self.failCode) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.failMessage) }()
       case 5: try { try decoder.decodeSingularBoolField(value: &self.supersede) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.group) }()
+      case 7: try { try decoder.decodeSingularUInt32Field(value: &self.layer) }()
+      case 8: try { try decoder.decodeSingularUInt64Field(value: &self.supersedeBeforeGroup) }()
+      case 9: try { try decoder.decodeSingularUInt32Field(value: &self.supersedeFromLayer) }()
       default: break
       }
     }
@@ -99,6 +117,18 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
     if self.supersede != false {
       try visitor.visitSingularBoolField(value: self.supersede, fieldNumber: 5)
     }
+    if self.group != 0 {
+      try visitor.visitSingularUInt64Field(value: self.group, fieldNumber: 6)
+    }
+    if self.layer != 0 {
+      try visitor.visitSingularUInt32Field(value: self.layer, fieldNumber: 7)
+    }
+    if self.supersedeBeforeGroup != 0 {
+      try visitor.visitSingularUInt64Field(value: self.supersedeBeforeGroup, fieldNumber: 8)
+    }
+    if self.supersedeFromLayer != 0 {
+      try visitor.visitSingularUInt32Field(value: self.supersedeFromLayer, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -108,6 +138,10 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
     if lhs.failCode != rhs.failCode {return false}
     if lhs.failMessage != rhs.failMessage {return false}
     if lhs.supersede != rhs.supersede {return false}
+    if lhs.group != rhs.group {return false}
+    if lhs.layer != rhs.layer {return false}
+    if lhs.supersedeBeforeGroup != rhs.supersedeBeforeGroup {return false}
+    if lhs.supersedeFromLayer != rhs.supersedeFromLayer {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

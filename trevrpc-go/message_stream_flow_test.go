@@ -640,7 +640,7 @@ func TestSupersedeResetsTheStreamsBeingWrittenAndLeavesThemOutOfTheCount(t *test
 		t.Fatal(err)
 	}
 	streams := uni.streams()
-	flow.supersedeMessageStreams()
+	flow.supersedeMessageStreams(nil)
 	// The finished streams were handed to QUIC whole and may have been read:
 	// they stay, and stay counted. The ones being written are reset.
 	for i, stream := range streams {
@@ -666,8 +666,8 @@ func TestSupersedeResetsTheStreamsBeingWrittenAndLeavesThemOutOfTheCount(t *test
 
 	// Without message streams it does nothing.
 	var none *datagramFlow
-	none.supersedeMessageStreams()
-	mux.allocate(false, 1024, nil).supersedeMessageStreams()
+	none.supersedeMessageStreams(nil)
+	mux.allocate(false, 1024, nil).supersedeMessageStreams(nil)
 }
 
 func TestAnAbandonedStreamsFinishDoesNotCount(t *testing.T) {
@@ -678,7 +678,7 @@ func TestAnAbandonedStreamsFinishDoesNotCount(t *testing.T) {
 	if err := flow.sendMessageStreams(context.Background(), batchOf("slow")); err != nil {
 		t.Fatal(err)
 	}
-	flow.supersedeMessageStreams()
+	flow.supersedeMessageStreams(nil)
 	if err := flow.finishMessageStreams(context.Background()); err != nil {
 		t.Fatal(err)
 	}

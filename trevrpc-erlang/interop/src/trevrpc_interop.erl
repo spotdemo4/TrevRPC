@@ -64,6 +64,7 @@ server_scenarios() ->
         <<"server-stream-headers">>,
         <<"unreliable">>,
         <<"droppable">>,
+        <<"droppable-tagged">>,
         <<"compressed">>,
         <<"compressed-stream">>,
         <<"refused-stream">>,
@@ -448,13 +449,13 @@ send_copies(Call, Response, Count) ->
 %% all would take the handler hundreds of milliseconds and a heap of tens of
 %% megabytes to build before the first one left.
 send_responses(Call, Message, Count) ->
-    send_responses(Call, Message, 0, Count).
+    send_responses(Call, Message, 0, Count, #{}).
 
-send_responses(_Call, _Message, Index, Count) when Index >= Count ->
+send_responses(_Call, _Message, Index, Count, _Options) when Index >= Count ->
     ok;
-send_responses(Call, Message, Index, Count) ->
-    case trevrpc_call:send(Call, response(Message, Index)) of
-        ok -> send_responses(Call, Message, Index + 1, Count);
+send_responses(Call, Message, Index, Count, Options) ->
+    case trevrpc_call:send(Call, response(Message, Index), Options) of
+        ok -> send_responses(Call, Message, Index + 1, Count, Options);
         Error -> Error
     end.
 
@@ -522,22 +523,27 @@ unreliable(Call, Received) ->
     end.
 
 %% DroppableEcho.Bidi: `count` responses per request as it arrives, after
-%% superseding the responses still being written if the request says so, then
-%% how many requests arrived, and how many of them on message streams. Over
-%% WebTransport the responses stay on the call's stream, which has nothing to
-%% supersede.
+%% superseding the responses still being written if the request says so, those
+%% it selects with supersede_before_group and supersede_from_layer if either is
+%% set and else all of them, each response tagged with the request's group and
+%% layer. Then how many requests arrived, and how many of them on message
+%% streams. Over WebTransport the responses stay on the call's stream, which
+%% has nothing to supersede.
 droppable(Call) ->
     droppable(Call, 0).
 
 droppable(Call, Received) ->
     case trevrpc_call:recv(Call) of
-        {ok, #{message := Message, count := Count, supersede := Supersede}} ->
+        {ok, #{message := Message, count := Count, supersede := Supersede} = Request} ->
             ok =
                 case Supersede of
-                    true -> trevrpc_call:supersede(Call);
+                    true -> trevrpc_call:supersede(Call, supersede_filters(Request));
                     false -> ok
                 end,
-            case send_responses(Call, Message, Count) of
+            Options = #{
+                group => maps:get(group, Request, 0), layer => min(maps:get(layer, Request, 0), 255)
+            },
+            case send_responses(Call, Message, 0, Count, Options) of
                 ok -> droppable(Call, Received + 1);
                 Error -> Error
             end;
@@ -551,6 +557,14 @@ droppable(Call, Received) ->
         {error, Status} ->
             {error, Status}
     end.
+
+%% The filters a superseding DroppableEcho request asks for: none, which
+%% supersedes every response, unless it sets supersede_before_group or
+%% supersede_from_layer.
+supersede_filters(Request) ->
+    Before = maps:get(supersede_before_group, Request, 0),
+    From = maps:get(supersede_from_layer, Request, 0),
+    [{before_group, Before} || Before =/= 0] ++ [{from_layer, min(From, 255)} || From =/= 0].
 
 response(Message, Index) ->
     #{message => Message, index => Index}.

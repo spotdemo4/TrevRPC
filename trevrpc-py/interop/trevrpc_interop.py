@@ -38,7 +38,7 @@ from gen.interop_trevrpc import EchoClient
 from gen.unreliable_trevrpc import DroppableEchoClient, UnreliableEchoClient
 from gen.validated_pb import ValidatedRequest
 from gen.validated_trevrpc import ValidatedEchoClient
-from trevrpc import Code, ResponseStream, TrevRpcError
+from trevrpc import Code, ResponseStream, TrevRpcError, before_group
 
 # The message types the interop dictionary compresses.
 INTEROP_MESSAGE_TYPES = ("trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.EchoResponse")
@@ -424,12 +424,23 @@ async def droppable(clients: Clients) -> None:
     server supersede the large responses it is still writing. Which large messages are dropped
     depends on timing: every response must be one that was sent, at most once, and "first" and
     "last", which nothing supersedes, must be there."""
+    await droppable_scenario(clients, tagged=False)
+
+
+async def droppable_tagged(clients: Clients) -> None:
+    """`droppable` with message options: the large requests are of group 1 and layer 1, a key of
+    group 2 follows them, and both supersedes spare the key, which must arrive. Neither proves
+    that a supersede drops anything, but that one by tag spares what it does not select."""
+    await droppable_scenario(clients, tagged=True)
+
+
+async def droppable_scenario(clients: Clients, *, tagged: bool) -> None:
     # Distinct messages of the full size, so that a repeated response is told from a repeated
     # request.
     digits = incompressible(DROPPABLE_LARGE_SIZE)[2:]
     larges = [f"{i:02d}{digits}" for i in range(DROPPABLE_REQUESTS)]
-    requests = 2 + DROPPABLE_REQUESTS
-    total = 1 + DROPPABLE_REQUESTS + 3
+    key = f"{DROPPABLE_REQUESTS:02d}{digits}"
+    requests = DROPPABLE_REQUESTS + 2 + (1 if tagged else 0)
     counts: dict[tuple[str, int], int] = {}
 
     async with clients.droppable.bidi() as call:
@@ -438,30 +449,47 @@ async def droppable(clients: Clients) -> None:
             response = await call.recv()
             if response is None:
                 return False
-            key = (response.message, response.index)
-            counts[key] = counts.get(key, 0) + 1
+            counts[response.message, response.index] = (
+                counts.get((response.message, response.index), 0) + 1
+            )
             return True
 
         await call.send(EchoRequest(message="first", count=1))
         if not await recv():
             raise ScenarioError("the stream ended before the first response")
-        for large in larges:
-            await call.send(EchoRequest(message=large, count=1))
-        call.supersede_requests()
-        await call.send(EchoRequest(message="last", count=3, supersede=True))
+        if tagged:
+            for large in larges:
+                await call.send(
+                    EchoRequest(message=large, count=1, group=1, layer=1), group=1, layer=1
+                )
+            await call.send(EchoRequest(message=key, count=1, group=2), group=2)
+            call.supersede_requests(before_group(2))
+            last = EchoRequest(
+                message="last", count=3, group=2, supersede=True, supersede_from_layer=1
+            )
+            await call.send(last, group=2)
+        else:
+            for large in larges:
+                await call.send(EchoRequest(message=large, count=1))
+            call.supersede_requests()
+            await call.send(EchoRequest(message="last", count=3, supersede=True))
         await call.close_send()
         while await recv():
             pass
         status = await call.status()
 
-    sent = {("first", 0), ("last", 0), ("last", 1), ("last", 2)} | {(large, 0) for large in larges}
+    # Neither supersede selects the key, which is of group 2 and layer 0, on either side.
+    always = [("first", 0), ("last", 0), ("last", 1), ("last", 2)]
+    if tagged:
+        always.append((key, 0))
+    sent = {*always, *((large, 0) for large in larges)}
     for (message, index), times in counts.items():
         if times > 1 or (message, index) not in sent:
             raise ScenarioError(
                 f"unexpected or repeated response ({message[:32]!r}, {index}) x{times}"
             )
     if missing := [
-        key for key in (("first", 0), ("last", 0), ("last", 1), ("last", 2)) if key not in counts
+        (message[:32], index) for message, index in always if (message, index) not in counts
     ]:
         raise ScenarioError(f"responses missing: {missing}")
     received = metadata_count(status.metadata, "interop-received")
@@ -469,15 +497,16 @@ async def droppable(clients: Clients) -> None:
     responses = sum(counts.values())
     if clients.channel.transport != "quic":
         expect(
-            (total, requests, 0),
+            (requests + 2, requests, 0),
             (responses, received, streams),
             "responses, received, message streams",
         )
         return
-    if not 2 <= received <= requests or streams < 1:
+    least = requests - DROPPABLE_REQUESTS
+    if not least <= received <= requests or streams < 1:
         raise ScenarioError(
             f"on QUIC: interop-received = {received}, interop-message-streams-received = "
-            f"{streams}; want 2..{requests} and at least 1"
+            f"{streams}; want {least}..{requests} and at least 1"
         )
 
 
@@ -707,6 +736,7 @@ SCENARIOS: dict[str, Scenario] = {
     "server-stream-headers": on_echo(server_stream_headers),
     "unreliable": unreliable,
     "droppable": droppable,
+    "droppable-tagged": droppable_tagged,
     "compressed": compressed,
     "compressed-stream": compressed_stream,
     "refused-stream": refused_stream,

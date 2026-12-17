@@ -19,7 +19,7 @@ use trevrpc::server::{
     WebTransportAdmissionRequest,
 };
 use trevrpc::tcp::TcpFallback;
-use trevrpc::{BoxStream, Code, Error, RpcKind, Status};
+use trevrpc::{BoxStream, Code, Error, MessageOptions, RpcKind, Status, SupersedeFilter};
 
 use crate::editions::EditionsEchoService;
 use crate::proto::{
@@ -495,7 +495,9 @@ type ReportReceived = fn(&RequestContext, u64) -> Result<(), Status>;
 /// Sends `count` responses for each request of `UnreliableEcho.Bidi` and `DroppableEcho.Bidi`, in
 /// order, as it arrives, and `report`s the requests received once the request stream has ended.
 /// With `supersede`, a request that sets its `supersede` first supersedes the responses still
-/// being written.
+/// being written, only those that its `supersede_before_group` and `supersede_from_layer` select
+/// when either is set, and sends its responses with the message options of its `group` and
+/// `layer`.
 fn echo_requests(
     context: RequestContext,
     requests: BoxStream<EchoRequest>,
@@ -513,10 +515,26 @@ fn echo_requests(
                     message,
                     count,
                     supersede: superseding,
+                    group,
+                    layer,
+                    supersede_before_group,
+                    supersede_from_layer,
                     ..
                 })) => {
-                    if supersede && superseding {
-                        context.supersede_responses();
+                    if supersede {
+                        if superseding {
+                            context.supersede_responses_matching(&supersede_filters(
+                                supersede_before_group,
+                                supersede_from_layer,
+                            ));
+                        }
+                        // The runtime takes the responses of this request as the stream yields
+                        // them, and this request is the last one the stream took before them.
+                        context.set_message_options(
+                            MessageOptions::new()
+                                .with_group(group)
+                                .with_layer(u8::try_from(layer).unwrap_or(u8::MAX)),
+                        );
                     }
                     let echoes = (0..count).map(move |index| {
                         Ok(EchoResponse {
@@ -544,6 +562,21 @@ fn echo_requests(
     )
     .flatten();
     Box::pin(responses)
+}
+
+/// The filters a superseding `DroppableEcho` request asks for: none, which supersedes every
+/// response, unless it sets `supersede_before_group` or `supersede_from_layer`.
+fn supersede_filters(before_group: u64, from_layer: u32) -> Vec<SupersedeFilter> {
+    let mut filters = Vec::new();
+    if before_group != 0 {
+        filters.push(SupersedeFilter::before_group(before_group));
+    }
+    if from_layer != 0 {
+        filters.push(SupersedeFilter::from_layer(
+            u8::try_from(from_layer).unwrap_or(u8::MAX),
+        ));
+    }
+    filters
 }
 
 struct UnreliableEchoService;

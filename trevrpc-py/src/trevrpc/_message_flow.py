@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 from ._arrival import Arrival, ArrivalLog
 from ._frames import FrameType, encode_frame
+from ._message_options import UNTAGGED, MessageOptions, SupersedeFilter, supersede_selects
 from ._message_stream import (
     IgnoredStream,
     InvalidMessageStream,
@@ -63,6 +64,20 @@ class MessageStreamWriter(Protocol):
         ...
 
 
+class PendingMessage:
+    """A request handed to `send()` that has not gone on a message stream yet, whether it waits
+    for the call's send lock, for a free stream or for the peer's stream credit. It stays with the
+    sender until `send()` is done with it, so that a supersede can mark it dropped."""
+
+    __slots__ = ("dropped", "options")
+
+    def __init__(self, options: MessageOptions) -> None:
+        self.options = options
+        self.dropped = False
+        """Whether a supersede that selects the message came while it was pending: it is not
+        sent."""
+
+
 class MessageStreamSender:
     """The message streams of one call's request direction.
 
@@ -74,6 +89,10 @@ class MessageStreamSender:
 
     The sender is enabled once the server's ANSWER accepted request message streams, and closed
     once the request side ended.
+
+    Each message has `MessageOptions`, which a supersede selects by (see `SupersedeFilter`): the
+    sender keeps them for the messages that are pending and for the streams that are open, and
+    resets or drops only those a supersede selects.
     """
 
     __slots__ = (
@@ -81,8 +100,8 @@ class MessageStreamSender:
         "_connection",
         "_enabled",
         "_open",
+        "_pending",
         "_waiter",
-        "epoch",
         "finished",
     )
 
@@ -90,12 +109,13 @@ class MessageStreamSender:
         self._connection = connection
         self._enabled = False
         self._closed = False
-        self._open: dict[int, None] = {}
-        """The streams whose end has not gone out yet, oldest first, which `supersede` resets."""
+        self._open: dict[int, MessageOptions] = {}
+        """The streams whose end has not gone out yet, oldest first, with their messages' options,
+        which `supersede` resets."""
+        self._pending: set[PendingMessage] = set()
+        """The messages handed to `send()` that are not on a stream yet."""
         self.finished = 0
         """Streams whose end went out: part of what STREAM_COUNT reports."""
-        self.epoch = 0
-        """Counts `supersede` calls: a message waiting for a stream when it changes is dropped."""
         self._waiter: asyncio.Future[None] | None = None
 
     @property
@@ -107,10 +127,22 @@ class MessageStreamSender:
         """The server's ANSWER accepted request message streams."""
         self._enabled = True
 
-    def try_send(self, flow_id: int, frame: bytes) -> bool:
-        """Sends a message frame (MESSAGE or ZSTD_MESSAGE) on a stream of its own; `False` while
-        the call has `MESSAGE_STREAM_LIMIT` streams open or the peer has granted no credit, in
-        which case `wait` then tries again."""
+    def register(self, options: MessageOptions = UNTAGGED) -> PendingMessage:
+        """Takes a request that `send()` was handed, until `release`: a supersede that selects
+        it before it is on a stream marks it dropped."""
+        message = PendingMessage(options)
+        self._pending.add(message)
+        return message
+
+    def release(self, message: PendingMessage) -> None:
+        """`send()` is done with a message `register` took: it is on a stream, dropped, or went
+        another way."""
+        self._pending.discard(message)
+
+    def try_send(self, flow_id: int, frame: bytes, options: MessageOptions = UNTAGGED) -> bool:
+        """Sends a message frame (MESSAGE or ZSTD_MESSAGE), tagged with `options`, on a stream of
+        its own; `False` while the call has `MESSAGE_STREAM_LIMIT` streams open or the peer has
+        granted no credit, in which case `wait` then tries again."""
         if len(self._open) >= MESSAGE_STREAM_LIMIT:
             return False
         stream_id = self._connection.write_message_stream(
@@ -118,12 +150,12 @@ class MessageStreamSender:
         )
         if stream_id is None:
             return False
-        self._open[stream_id] = None
+        self._open[stream_id] = options
         return True
 
     async def wait(self) -> None:
         """Waits until a stream may be free or the peer may have granted credit, or the sender
-        was superseded or closed: the caller checks again."""
+        was superseded or closed: the caller checks again, and whether its message was dropped."""
         waiter = self._waiter = asyncio.get_running_loop().create_future()
         self._connection.wake_on_stream_credit(self._wake)
         try:
@@ -151,18 +183,23 @@ class MessageStreamSender:
             self.finished += 1
             self._wake()
 
-    def supersede(self) -> None:
+    def supersede(self, filters: Sequence[SupersedeFilter] = ()) -> None:
         """Resets the streams whose end has not gone out, and drops the messages that wait for a
-        stream; see `ClientStreamingCall.supersede_requests`. Does nothing without message
+        stream, when `filters` select them: any filter that selects a message does, and no filter
+        selects all; see `ClientStreamingCall.supersede_requests`. Does nothing without message
         streams, and after the request side ended."""
         if not self.enabled:
             return
-        self.epoch += 1
-        self._reset_open()
+        for message in self._pending:
+            if supersede_selects(filters, message.options):
+                message.dropped = True
+        self._reset_open(filters)
         self._wake()
 
-    def _reset_open(self) -> None:
-        for stream_id in tuple(self._open):
+    def _reset_open(self, filters: Sequence[SupersedeFilter] = ()) -> None:
+        for stream_id, options in tuple(self._open.items()):
+            if not supersede_selects(filters, options):
+                continue
             # A stream whose end went out meanwhile reports it through `_sent` instead.
             if self._connection.reset_message_stream(stream_id):
                 del self._open[stream_id]

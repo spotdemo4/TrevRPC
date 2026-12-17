@@ -795,10 +795,9 @@ final class CallCore: Sendable {
 
     // MARK: Requests
 
-    /// Sends one encoded request message, waiting while the transport is not ready for more.
-    func send(_ payload: [UInt8]) async throws(RPCError) {
-        // A supersede from now on drops this message if it waits for a message stream.
-        let epoch = flowSender?.epoch ?? 0
+    /// Sends one encoded request message tagged with `options`, waiting while the transport is not
+    /// ready for more.
+    func send(_ payload: [UInt8], options: MessageOptions = MessageOptions()) async throws(RPCError) {
         let begun = state.withLock { state -> RPCError? in
             if state.uploadEnded {
                 return uploadError(in: state, RPCError(.failedPrecondition, "the request stream is closed"))
@@ -810,6 +809,8 @@ final class CallCore: Sendable {
             return nil
         }
         if let begun { throw begun }
+        // A supersede from now on that selects the message drops it if it waits for a message stream.
+        flowSender?.begin(options)
         defer {
             // A closeSend waiting for this send ends the request stream now.
             let waiters = state.withLock { state in
@@ -850,7 +851,7 @@ final class CallCore: Sendable {
             }
             // A message that goes on the call's flow, in a datagram or on a message stream of its
             // own, leaves the request stream's write slot to the others.
-            if try await sendOnFlow(frame, epoch: epoch) { return }
+            if try await sendOnFlow(frame) { return }
             guard let (target, update) = try await takeWrite(generation: generation, compression) else {
                 // The call was replayed since the message was prepared, which kept it: the replay
                 // carries it.

@@ -14,7 +14,8 @@ use crate::connection_metadata::ConnectionMetadataStore;
 use crate::connection_stats::StatsSource;
 use crate::datagram::{Demux, FlowSender, MergedRequests, MessageCount, ServerFlow};
 use crate::framed::{self, FrameRead, MESSAGE_FRAME_BATCH, RequestFrame, ResponseCodec};
-use crate::message_flow::{Sent, StreamSender};
+use crate::message_flow::{Outgoing, Sent, StreamSender};
+use crate::message_options::MessageOptions;
 use crate::priority::{PriorityUpdates, SharedPriority};
 use crate::request_pump::{
     RequestInputKind, RequestPumpFailure, RequestPumpReader, RequestPumpSettle, UnaryRequestEnd,
@@ -1038,12 +1039,22 @@ async fn handle_streaming_rpc<W, R>(
             )))
         });
         batch.terminal = false;
-        push_response_frame(&mut batch, &mut call.completion, frame);
+        push_response_frame(
+            &mut batch,
+            &mut call.completion,
+            response_flow.as_mut(),
+            frame,
+        );
         // Frames that are ready now go out in the same write; a frame that is not ready never
         // delays the ones before it.
         while !batch.terminal && batch.frames.len() < MESSAGE_FRAME_BATCH {
             match response.next().now_or_never() {
-                Some(Some(frame)) => push_response_frame(&mut batch, &mut call.completion, frame),
+                Some(Some(frame)) => push_response_frame(
+                    &mut batch,
+                    &mut call.completion,
+                    response_flow.as_mut(),
+                    frame,
+                ),
                 Some(None) | None => break,
             }
         }
@@ -1075,6 +1086,9 @@ struct ResponseFlow {
     /// The call's cancellation fired while a message stream waited: the rest of the call's
     /// messages that would go on message streams are dropped.
     cancelled: bool,
+    /// The options that the handler had set when each message of the batch being assembled was
+    /// taken from its stream, oldest first; see [`Self::took`].
+    options: Vec<MessageOptions>,
 }
 
 impl ResponseFlow {
@@ -1084,6 +1098,17 @@ impl ResponseFlow {
             streams,
             headers_flushed: false,
             cancelled: false,
+            options: Vec::new(),
+        }
+    }
+
+    /// Notes the options that the message `frame` has, if it is one that may go on a message
+    /// stream, right after the handler's response stream yielded it: a handler sets them before
+    /// it yields the message they are for, and the stream is polled on this task only, so they
+    /// are the message's. The next [`Self::write`] takes them.
+    fn took(&mut self, frame: &ResponseFrame) {
+        if let (Some(streams), ResponseFrame::Message(_)) = (&self.streams, frame) {
+            self.options.push(streams.current_options());
         }
     }
 
@@ -1123,9 +1148,13 @@ impl ResponseFlow {
         // stay on the stream, after the messages that could not travel as datagrams.
         let mut messages = Vec::with_capacity(frames.len());
         let mut other = Vec::new();
+        let mut options = std::mem::take(&mut self.options).into_iter();
         for frame in frames.drain(..) {
             match frame {
-                ResponseFrame::Message(body) => messages.push(body),
+                ResponseFrame::Message(body) => messages.push(Outgoing {
+                    body,
+                    options: options.next().unwrap_or_default(),
+                }),
                 frame => other.push(frame),
             }
         }
@@ -1147,7 +1176,11 @@ impl ResponseFlow {
             self.send_streams(send, &mut not_datagrams, cancellation)
                 .await?;
         } else {
-            frames_on_stream.extend(not_datagrams.into_iter().map(ResponseFrame::Message));
+            frames_on_stream.extend(
+                not_datagrams
+                    .into_iter()
+                    .map(|message| ResponseFrame::Message(message.body)),
+            );
         }
         if let Some(streams) = &self.streams
             && other.iter().any(ResponseFrame::is_status)
@@ -1175,7 +1208,7 @@ impl ResponseFlow {
     async fn send_streams<W: ResponseWriter>(
         &mut self,
         send: &mut W,
-        messages: &mut Vec<bytes::Bytes>,
+        messages: &mut Vec<Outgoing>,
         cancellation: &CancellationToken,
     ) -> Result<()> {
         let Some(streams) = &mut self.streams else {
@@ -1188,7 +1221,11 @@ impl ResponseFlow {
             if self.cancelled {
                 break;
             }
-            if streams.send(&message, cancelled.as_mut()).await? == Sent::Cancelled {
+            if streams
+                .send(&message.body, message.options, cancelled.as_mut())
+                .await?
+                == Sent::Cancelled
+            {
                 self.cancelled = true;
             }
         }
@@ -1211,9 +1248,13 @@ async fn stream_waits_end<W: ResponseWriter>(send: &mut W, cancellation: &Cancel
 fn push_response_frame(
     batch: &mut ResponseBatch,
     completion: &mut CallCompletion,
+    flow: Option<&mut ResponseFlow>,
     frame: Result<ResponseFrame>,
 ) {
     let frame = completion.frame(frame);
+    if let Some(flow) = flow {
+        flow.took(&frame);
+    }
     batch.terminal = frame.is_status();
     batch.frames.push(frame);
 }
@@ -1782,6 +1823,52 @@ mod tests {
                 [&[0x00, 0x01, 0x00, 0x03][..], b"def"].concat(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_options_a_handler_sets_are_taken_with_each_message_it_yields() {
+        use crate::message_flow::{StreamLink, StreamSender};
+
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let sender = StreamSender::new(
+            StreamLink::native(server.clone(), 1),
+            1,
+            DEFAULT_MAX_FRAME_SIZE,
+            None,
+        )
+        .expect("a sender");
+        let handle = sender.supersede_handle();
+        let mut flow = super::ResponseFlow::new(None, Some(sender));
+        let tagged = crate::MessageOptions::new().with_group(3).with_layer(1);
+
+        flow.took(&reply(b"untagged"));
+        handle.set_message_options(tagged);
+        flow.took(&ResponseFrame::Headers(Metadata::new()));
+        flow.took(&reply(b"tagged"));
+        flow.took(&reply(b"tagged too"));
+        assert_eq!(
+            flow.options,
+            [crate::MessageOptions::default(), tagged, tagged]
+        );
+
+        // The write takes them, so that the next batch starts clean.
+        let mut writer = Recorder {
+            sink: Sink::default(),
+            codec: ResponseCodec::default(),
+        };
+        let mut frames = vec![reply(b"untagged"), reply(b"tagged"), reply(b"tagged too")];
+        flow.write(
+            &mut writer,
+            &mut frames,
+            &crate::server::CancellationToken::new(),
+        )
+        .await
+        .expect("the batch should write");
+        assert_eq!(flow.options.len(), 0);
+        for _ in 0..3 {
+            let mut recv = client.accept_uni().await.expect("a stream");
+            recv.read_to_end(1024).await.expect("the stream ends");
+        }
     }
 
     #[tokio::test]

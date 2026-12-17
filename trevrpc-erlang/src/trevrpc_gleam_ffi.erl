@@ -6,9 +6,12 @@
 
 -export([connect/2, close/1, set_connection_metadata/2]).
 -export([unary/4, server_stream/4, client_stream/3, bidi/3]).
--export([send/2, close_send/1, recv/1, recv_within/2, close_and_recv/1, headers/1, cancel/1]).
+-export([
+    send/2, send_with/3, close_send/1, recv/1, recv_within/2, close_and_recv/1, headers/1, cancel/1
+]).
 -export([recv_timed/1, recv_timed_within/2]).
--export([supersede/1, handler_supersede/1, client_set_priority/2]).
+-export([supersede/1, supersede_matching/2, client_set_priority/2]).
+-export([handler_supersede/1, handler_supersede_matching/2, handler_send_with/3]).
 -export([route/3, start/1, port/1, tcp_port/1, stop/1, interceptor/1]).
 -export([rate_limit_start/1, rate_limit_interceptor/1, rate_limit_stop/1]).
 -export([dev_certificate_start/1, dev_certificate_handler/1, dev_certificate_stop/1]).
@@ -155,8 +158,48 @@ bidi(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Options) ->
 -spec send(trevrpc_client:call(), term()) ->
     {ok, nil} | {error, {ended, status()} | {invalid, status()}}.
 send(Call, Request) ->
+    sent(Call, Request, #{}).
+
+%% trevrpc/message_options.MessageOptions, a record of Gleam's Ints, which
+%% are not bounded as the runtime's group and layer are.
+-type message_options() :: {message_options, integer(), integer()}.
+
+-spec send_with(trevrpc_client:call(), term(), message_options()) ->
+    {ok, nil} | {error, {ended, status()} | {invalid, status()}}.
+send_with(Call, Request, Options) ->
+    case options(Options) of
+        {ok, Checked} -> sent(Call, Request, Checked);
+        error -> {error, {invalid, invalid_options()}}
+    end.
+
+%% The runtime's options for Gleam's, or `error` if they are out of range.
+options({message_options, Group, Layer}) ->
+    Options = #{group => Group, layer => Layer},
+    try trevrpc_message_options:normalize(Options) of
+        _Tag -> {ok, Options}
+    catch
+        error:badarg -> error
+    end.
+
+%% The filters of a supersede, trevrpc/message_options.SupersedeFilter, which
+%% are the runtime's `{before_group, Group}` and `{from_layer, Layer}` as they
+%% are, or `error` if one is out of range.
+filters(Filters) ->
+    try trevrpc_message_options:filters(Filters) of
+        Checked -> {ok, Checked}
+    catch
+        error:badarg -> error
+    end.
+
+invalid_options() ->
+    status(trevrpc_status:new(invalid_argument, <<"message options out of range">>)).
+
+invalid_filters() ->
+    status(trevrpc_status:new(invalid_argument, <<"supersede filter out of range">>)).
+
+sent(Call, Request, Options) ->
     Sent = usable(fun() ->
-        case trevrpc_client:send(Call, Request) of
+        case trevrpc_client:send(Call, Request, Options) of
             ok -> {ok, nil};
             {invalid, Status} -> {error, {invalid, status(Status)}};
             {error, Status} -> {error, {ended, status(Status)}}
@@ -628,6 +671,27 @@ gleam_connection_stats(#{transport := Transport} = Stats) ->
         Get(rtt_variation), Get(congestion_window), Get(bytes_sent), Get(packets_sent),
         Get(bytes_lost), Get(packets_lost)}.
 
+-spec supersede_matching(trevrpc_client:call(), list()) -> result(nil).
+supersede_matching(Call, Filters) ->
+    case filters(Filters) of
+        {ok, Checked} ->
+            usable(fun() ->
+                try trevrpc_client:supersede(Call, Checked) of
+                    ok -> {ok, nil}
+                catch
+                    error:badarg ->
+                        {error,
+                            status(
+                                trevrpc_status:new(
+                                    failed_precondition, <<"call does not stream requests">>
+                                )
+                            )}
+                end
+            end);
+        error ->
+            {error, invalid_filters()}
+    end.
+
 -spec handler_recv(trevrpc_call:call()) -> result(option(term())).
 handler_recv(Call) ->
     case trevrpc_call:recv(Call) of
@@ -638,6 +702,13 @@ handler_recv(Call) ->
 
 -spec handler_send(trevrpc_call:call(), term()) -> result(nil).
 handler_send(Call, Response) -> done(trevrpc_call:send(Call, Response)).
+
+-spec handler_send_with(trevrpc_call:call(), term(), message_options()) -> result(nil).
+handler_send_with(Call, Response, Options) ->
+    case options(Options) of
+        {ok, Checked} -> done(trevrpc_call:send(Call, Response, Checked));
+        error -> {error, invalid_options()}
+    end.
 
 -spec send_headers(trevrpc_call:call(), trevrpc_metadata:metadata()) -> result(nil).
 send_headers(Call, Headers) -> done(trevrpc_call:send_headers(Call, Headers)).
@@ -656,6 +727,16 @@ set_priority(Call, Priority) ->
 handler_supersede(Call) ->
     ok = trevrpc_call:supersede(Call),
     nil.
+
+-spec handler_supersede_matching(trevrpc_call:call(), list()) -> result(nil).
+handler_supersede_matching(Call, Filters) ->
+    case filters(Filters) of
+        {ok, Checked} ->
+            ok = trevrpc_call:supersede(Call, Checked),
+            {ok, nil};
+        error ->
+            {error, invalid_options()}
+    end.
 
 -spec request_priority(trevrpc_call:call()) -> option(priority()).
 request_priority(Call) ->

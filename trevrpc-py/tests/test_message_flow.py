@@ -24,6 +24,7 @@ from trevrpc._message_flow import (
     MessageStreamIntake,
     MessageStreamSender,
 )
+from trevrpc._message_options import MessageOptions, before_group, from_layer
 from trevrpc._message_stream import encode_message_stream, message_stream_flow
 from trevrpc._quic import QuicTransport, _CreditConnection
 from trevrpc._varint import encode_varint
@@ -189,7 +190,6 @@ class SenderTest(unittest.IsolatedAsyncioTestCase):
         self.sender.supersede()
         # Only the two streams whose end had not gone out.
         self.assertEqual(self.writer.resets, [6, 10])
-        self.assertEqual(self.sender.epoch, 1)
         # The sender goes on: later messages are not affected.
         self.assertTrue(self.sender.try_send(FLOW, frame))
         self.assertEqual(self.writer.resets, [6, 10])
@@ -209,9 +209,69 @@ class SenderTest(unittest.IsolatedAsyncioTestCase):
 
     def test_supersede_does_nothing_without_message_streams(self) -> None:
         sender = MessageStreamSender(self.writer)
+        message = sender.register()
         sender.supersede()
-        self.assertEqual(sender.epoch, 0)
+        self.assertFalse(message.dropped)
         self.assertEqual(self.writer.resets, [])
+
+    def tagged(self, *options: MessageOptions) -> list[int]:
+        """Opens a stream for each of `options`, and returns their IDs."""
+        frame = encode_frame(FrameType.MESSAGE, b"x")
+        before = len(self.writer.written)
+        for tag in options:
+            self.assertTrue(self.sender.try_send(FLOW, frame, tag))
+        return [2 + 4 * i for i in range(before, before + len(options))]
+
+    def test_superseding_before_a_group_spares_that_group_and_later_ones(self) -> None:
+        old, new, newer = self.tagged(MessageOptions(1), MessageOptions(2), MessageOptions(3))
+        self.sender.supersede([before_group(2)])
+        self.assertEqual(self.writer.resets, [old])
+        self.assertEqual(self.sender.end(), encode_frame(FrameType.STREAM_COUNT, encode_varint(2)))
+        self.assertNotIn(old, self.writer.unsent)
+        self.assertIn(new, self.writer.unsent)
+        self.assertIn(newer, self.writer.unsent)
+
+    def test_superseding_from_a_layer_spares_the_lower_layers_of_every_group(self) -> None:
+        ids = self.tagged(
+            MessageOptions(1, 0), MessageOptions(1, 1), MessageOptions(2, 0), MessageOptions(2, 2)
+        )
+        self.sender.supersede([from_layer(1)])
+        self.assertEqual(self.writer.resets, [ids[1], ids[3]])
+
+    def test_from_layer_zero_selects_every_message(self) -> None:
+        ids = self.tagged(MessageOptions(1, 0), MessageOptions(2, 3), MessageOptions())
+        self.sender.supersede([from_layer(0)])
+        self.assertEqual(self.writer.resets, ids)
+
+    def test_several_filters_select_the_union(self) -> None:
+        ids = self.tagged(
+            MessageOptions(1, 0),  # before group 2
+            MessageOptions(2, 1),  # from layer 1
+            MessageOptions(2, 0),  # neither
+            MessageOptions(3, 0),  # neither
+        )
+        self.sender.supersede([before_group(2), from_layer(1)])
+        self.assertEqual(self.writer.resets, ids[:2])
+
+    def test_no_filter_selects_every_message_whatever_its_tag(self) -> None:
+        ids = self.tagged(MessageOptions(9, 9), MessageOptions())
+        self.sender.supersede()
+        self.assertEqual(self.writer.resets, ids)
+
+    def test_a_pending_message_is_dropped_only_when_a_filter_selects_it(self) -> None:
+        old = self.sender.register(MessageOptions(1, 0))
+        new = self.sender.register(MessageOptions(2, 0))
+        shed = self.sender.register(MessageOptions(2, 1))
+        self.sender.supersede([before_group(2), from_layer(1)])
+        self.assertEqual((old.dropped, new.dropped, shed.dropped), (True, False, True))
+        # A message that is released is not marked by a later supersede.
+        self.sender.release(new)
+        self.sender.supersede()
+        self.assertFalse(new.dropped)
+
+    def test_a_pending_message_registered_after_a_supersede_is_not_dropped(self) -> None:
+        self.sender.supersede()
+        self.assertFalse(self.sender.register().dropped)
 
     def test_stream_count_counts_the_streams_that_were_not_abandoned(self) -> None:
         frame = encode_frame(FrameType.MESSAGE, b"x")

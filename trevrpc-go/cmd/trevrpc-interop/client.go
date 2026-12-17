@@ -424,6 +424,7 @@ var scenarios = []scenario{
 	}},
 	{"unreliable", runUnreliable},
 	{"droppable", runDroppable},
+	{"droppable-tagged", runDroppableTagged},
 	{"compressed", runCompressed},
 	{"compressed-stream", runCompressedStream},
 	{"refused-stream", runRefusedStream},
@@ -1015,6 +1016,18 @@ type droppableResponse struct {
 
 // runDroppable is the droppable scenario of interop/README.md.
 func runDroppable(ctx context.Context, env *scenarioEnv) error {
+	return droppableScenario(ctx, env, false)
+}
+
+// runDroppableTagged is the droppable-tagged scenario of interop/README.md.
+func runDroppableTagged(ctx context.Context, env *scenarioEnv) error {
+	return droppableScenario(ctx, env, true)
+}
+
+// droppableScenario is the droppable scenario, or droppable-tagged when tagged
+// is set: then the large requests are of group 1 and layer 1, a key of group 2
+// follows them, and both supersedes spare the key.
+func droppableScenario(ctx context.Context, env *scenarioEnv, tagged bool) error {
 	call, err := env.droppable.Bidi(ctx)
 	if err != nil {
 		return err
@@ -1029,6 +1042,10 @@ func runDroppable(ctx context.Context, env *scenarioEnv) error {
 		// told from a repeated request.
 		large[i] = fmt.Sprintf("%02d", i) + incompressible(droppableSize)[2:]
 		pending[droppableResponse{large[i], 0}] = true
+	}
+	key := fmt.Sprintf("%02d", droppableRequests) + incompressible(droppableSize)[2:]
+	if tagged {
+		pending[droppableResponse{key, 0}] = true
 	}
 	for index := range uint32(3) {
 		pending[droppableResponse{"last", index}] = true
@@ -1077,13 +1094,31 @@ func runDroppable(ctx context.Context, env *scenarioEnv) error {
 		}
 	}()
 	sendErr := func() error {
+		if !tagged {
+			for _, message := range large {
+				if err := call.Send(&interoppb.EchoRequest{Message: message, Count: 1}); err != nil {
+					return err
+				}
+			}
+			call.SupersedeRequests()
+			if err := call.Send(&interoppb.EchoRequest{Message: "last", Count: 3, Supersede: true}); err != nil {
+				return err
+			}
+			return call.CloseSend()
+		}
+		stale := trevrpc.MessageOptions{Group: 1, Layer: 1}
 		for _, message := range large {
-			if err := call.Send(&interoppb.EchoRequest{Message: message, Count: 1}); err != nil {
+			if err := call.SendWithOptions(&interoppb.EchoRequest{Message: message, Count: 1, Group: 1, Layer: 1}, stale); err != nil {
 				return err
 			}
 		}
-		call.SupersedeRequests()
-		if err := call.Send(&interoppb.EchoRequest{Message: "last", Count: 3, Supersede: true}); err != nil {
+		current := trevrpc.MessageOptions{Group: 2}
+		if err := call.SendWithOptions(&interoppb.EchoRequest{Message: key, Count: 1, Group: 2}, current); err != nil {
+			return err
+		}
+		call.SupersedeRequests(trevrpc.BeforeGroup(2))
+		last := &interoppb.EchoRequest{Message: "last", Count: 3, Group: 2, Supersede: true, SupersedeFromLayer: 1}
+		if err := call.SendWithOptions(last, current); err != nil {
 			return err
 		}
 		return call.CloseSend()
@@ -1107,6 +1142,10 @@ func runDroppable(ctx context.Context, env *scenarioEnv) error {
 			return fmt.Errorf("the response (%s, %d), which the server sends after the supersede, is missing", key.message, key.index)
 		}
 	}
+	// Neither supersede selects the key.
+	if tagged && !received[droppableResponse{key, 0}] {
+		return errors.New("the key's response, which neither supersede selects, is missing")
+	}
 
 	status, ok := call.TerminalStatus()
 	if !ok {
@@ -1121,14 +1160,18 @@ func runDroppable(ctx context.Context, env *scenarioEnv) error {
 		return err
 	}
 	total := droppableRequests + 2
+	if tagged {
+		total++
+	}
+	least := total - droppableRequests
 	if env.transport != trevrpc.TransportQUIC {
 		if want := total + 2; responses != want || requests != total || streams != 0 {
 			return fmt.Errorf("on %s: %d responses, %s = %d, %s = %d; want %d, %d, 0", env.transport, responses, receivedKey, requests, messageStreamsReceivedKey, streams, want, total)
 		}
 		return nil
 	}
-	if requests < 2 || requests > total || streams < 1 {
-		return fmt.Errorf("on QUIC: %s = %d, %s = %d; want 2..%d and at least 1", receivedKey, requests, messageStreamsReceivedKey, streams, total)
+	if requests < least || requests > total || streams < 1 {
+		return fmt.Errorf("on QUIC: %s = %d, %s = %d; want %d..%d and at least 1", receivedKey, requests, messageStreamsReceivedKey, streams, least, total)
 	}
 	return nil
 }

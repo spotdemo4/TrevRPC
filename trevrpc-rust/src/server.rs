@@ -25,6 +25,7 @@ use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::http_admission::{normalize_origin, parse_origin};
 use crate::limits::{SharedTally, Tally};
 use crate::message_flow::{Failure, Supersede};
+use crate::message_options::{MessageOptions, SupersedeFilter};
 use crate::priority::{PriorityUpdates, SharedPriority};
 use crate::response::ResponseMetadata;
 use crate::wire::{
@@ -705,8 +706,55 @@ impl RequestContext {
     /// reliable responses, a client or transport that has none (`QMux`, HTTP, a peer that predates
     /// them), and contexts made with [`RequestContext::new`].
     pub fn supersede_responses(&self) {
+        self.supersede_responses_matching(&[]);
+    }
+
+    /// Abandons only the response messages that [`Self::supersede_responses`] would and that
+    /// any of `filters` selects by the [`MessageOptions`] they were sent with (see
+    /// [`Self::set_message_options`]), such as the older groups of pictures with
+    /// [`SupersedeFilter::before_group`], or the frames that no other frame needs with
+    /// [`SupersedeFilter::from_layer`]. With no filter it abandons every one, as
+    /// [`Self::supersede_responses`] does.
+    ///
+    /// A message that no filter selects is not affected, whether the runtime has it waiting,
+    /// being written or finished.
+    pub fn supersede_responses_matching(&self, filters: &[SupersedeFilter]) {
         if let Some(supersede) = &self.supersede {
-            supersede.supersede();
+            supersede.supersede_matching(filters);
+        }
+    }
+
+    /// Tags the response messages that the runtime takes from the handler's response stream from
+    /// now on with `options`, until the next call, so that
+    /// [`Self::supersede_responses_matching`] can abandon the unfinished ones by their tag.
+    ///
+    /// The runtime takes a message right when the stream yields it, in the task that polls the
+    /// stream, so a stream that sets the options right before it yields a message tags exactly
+    /// that message:
+    ///
+    /// ```ignore
+    /// async_stream::stream! {
+    ///     while let Some(frame) = frames.recv().await {
+    ///         if frame.keyframe {
+    ///             group += 1;
+    ///             context.supersede_responses_matching(&[SupersedeFilter::before_group(group)]);
+    ///         }
+    ///         context.set_message_options(MessageOptions::new().with_group(group).with_layer(frame.layer));
+    ///         yield Ok(frame);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A stream that is fed from another task, such as one that reads a channel which the
+    /// handler writes to, has no such order, and its messages may take options set for a later
+    /// one.
+    ///
+    /// Tags matter only to the messages that go on message streams, as
+    /// [`Self::supersede_responses`] describes: it does nothing for a call without response
+    /// message streams, and for contexts made with [`RequestContext::new`].
+    pub fn set_message_options(&self, options: MessageOptions) {
+        if let Some(supersede) = &self.supersede {
+            supersede.set_message_options(options);
         }
     }
 

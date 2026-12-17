@@ -1325,6 +1325,19 @@ pub struct FlowSender {
     compress: CallDict,
 }
 
+/// A message that a [`FlowSender`] packs into datagrams: its bytes, and whatever else travels with
+/// it to the stream if it does not go as a datagram, such as the options it was sent with.
+pub(crate) trait Packable {
+    /// The message's bytes.
+    fn bytes(&self) -> &Bytes;
+}
+
+impl Packable for Bytes {
+    fn bytes(&self) -> &Bytes {
+        self
+    }
+}
+
 impl FlowSender {
     /// Makes the sender compress messages with `dict`, once it has one and when that makes them
     /// shorter.
@@ -1347,10 +1360,10 @@ impl FlowSender {
     ///
     /// Returns how many datagrams the transport accepted, which the call announces in its
     /// `DATAGRAM_COUNT`: a datagram that was refused, whose messages go to `on_stream`, is not one.
-    pub async fn send_batch(
+    pub async fn send_batch<M: Packable>(
         &self,
-        batch: &mut Vec<Bytes>,
-        on_stream: &mut Vec<Bytes>,
+        batch: &mut Vec<M>,
+        on_stream: &mut Vec<M>,
         cancelled: impl Future<Output = ()>,
     ) -> u64 {
         let max = self.link.max_size();
@@ -1358,24 +1371,24 @@ impl FlowSender {
         let mut fired = false;
         let mut sent = 0_u64;
         let total = batch.iter().fold(self.header.len(), |total, message| {
-            total.saturating_add(message_frame_len(message.len()))
+            total.saturating_add(message_frame_len(message.bytes().len()))
         });
         let mut datagram = BytesMut::new();
-        let mut packed: Vec<Bytes> = Vec::new();
+        let mut packed: Vec<M> = Vec::new();
         for message in batch.drain(..) {
             // The datagram carries the compressed frame; a message that goes on the stream after
             // all goes uncompressed, and the stream's writer compresses it again.
             let (frame_type, payload) = self
                 .compress
                 .get()
-                .and_then(|dict| dict.compress(&message))
+                .and_then(|dict| dict.compress(message.bytes()))
                 .map_or_else(
-                    || (MESSAGE_FRAME, message.clone()),
+                    || (MESSAGE_FRAME, message.bytes().clone()),
                     |compressed| (ZSTD_MESSAGE_FRAME, compressed),
                 );
             let frame = message_frame_len(payload.len());
             let max = max.filter(|max| {
-                message.len() <= self.max_frame_size
+                message.bytes().len() <= self.max_frame_size
                     && self.header.len().saturating_add(frame) <= *max
             });
             let Some(max) = max else {
@@ -1418,11 +1431,11 @@ impl FlowSender {
 
     /// Sends the datagram holding `packed`; its messages go to `on_stream` if that fails.
     /// Returns how many datagrams the transport accepted, one or none.
-    async fn flush(
+    async fn flush<M>(
         &self,
         datagram: &mut BytesMut,
-        packed: &mut Vec<Bytes>,
-        on_stream: &mut Vec<Bytes>,
+        packed: &mut Vec<M>,
+        on_stream: &mut Vec<M>,
         cancelled: Pin<&mut impl Future<Output = ()>>,
         fired: &mut bool,
     ) -> u64 {

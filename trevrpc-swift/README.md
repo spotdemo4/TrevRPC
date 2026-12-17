@@ -212,6 +212,18 @@ On a client-streaming or bidirectional call whose requests are droppable or unre
 `supersedeRequests()` abandons the requests still being written on message streams, as a sender of live data does
 before a newer one.
 
+A request can carry `MessageOptions`, a `group` (such as a group of pictures, which increases) and a `layer` (0 for the
+base, which the others depend on), that never leave the sender: `send(_:options:)` sends it with them, and
+`supersedeRequests` takes filters that select the requests to abandon by them, so that a newer keyframe abandons only the
+older groups' requests, or a congested sender sheds only its upper layers. A supersede with several filters abandons the
+requests that any of them selects, one without abandons them all, and requests sent after it are never affected.
+
+```swift
+try await call.send(keyframe, options: MessageOptions(group: 2))
+call.supersedeRequests(.beforeGroup(2))       // the requests of groups 0 and 1 still being written
+call.supersedeRequests(.fromLayer(1))         // the requests of layer 1 and above, in every group
+```
+
 `channel.transport` says which transport the current connection uses (`.quic` or `.qmux`), and
 `await channel.connectionStats()` reads its round-trip time, congestion window and loss as a `ConnectionStats`, or
 `nil` without a connection. Durations are `Duration`s, and a field the transport does not know is `nil`.
@@ -321,7 +333,7 @@ Implemented, and checked against every server by the interop matrix:
   `DELIVERY_UNRELIABLE` or `DELIVERY_DROPPABLE`. An unreliable request goes in a datagram when it fits (1100 bytes
   with its flow ID and frame header), and otherwise, like every droppable request, on a message stream of its own
   once the server's ANSWER accepted them, or on the call's stream before that. `supersedeRequests()` resets the
-  message streams still being written, and requests end with the DATAGRAM_COUNT and STREAM_COUNT the server waits
+  message streams still being written, all of them or only those whose request's `MessageOptions` the filters select, and requests end with the DATAGRAM_COUNT and STREAM_COUNT the server waits
   for. The server's datagram messages and message streams join the responses: datagrams are held until HEADERS, at
   most 128 or 64 KiB beyond the read-ahead, a call reads at most 16 message streams at once and a connection holds
   at most 128, and the responses end once the streams their STREAM_COUNT announced arrived and the datagrams their

@@ -25,7 +25,8 @@ pub type Compression {
 /// `Droppable` or `Unreliable` direction is never stream-compressed; its
 /// messages compress one by one. A `Droppable` direction sends every message
 /// on a message stream of its own, which `handler.supersede` and
-/// `client.supersede` can abandon once it is stale, and an `Unreliable` one
+/// `client.supersede` can abandon once it is stale (all of them, or those a
+/// tag selects, see `message_options`), and an `Unreliable` one
 /// sends in datagrams, and on message streams what does not fit one.
 /// Message streams, like datagrams, exist on native QUIC only (and the
 /// server receives them on WebTransport): elsewhere the messages stay in
