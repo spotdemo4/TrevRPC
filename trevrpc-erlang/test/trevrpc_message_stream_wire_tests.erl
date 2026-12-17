@@ -314,6 +314,8 @@ malformed_test(#{server := Server}) ->
         %% A frame no message stream carries.
         trevrpc_message_stream:encode(1, [Frame, trevrpc_frame:encode(headers, <<>>)]),
         trevrpc_message_stream:encode(1, trevrpc_frame:encode(zstd_stream_message, <<"z">>)),
+        trevrpc_message_stream:encode(1, trevrpc_frame:encode(field_message, <<"f">>)),
+        trevrpc_message_stream:encode(1, trevrpc_frame:encode(zstd_field_message, <<"z">>)),
         %% Ends inside a frame.
         trevrpc_message_stream:encode(1, binary:part(iolist_to_binary(Frame), 0, 2))
     ],

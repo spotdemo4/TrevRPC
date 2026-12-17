@@ -61,17 +61,19 @@
     response_dict = none :: non_neg_integer() | none,
     answer = [] :: iodata(),
     %% Request messages that arrived compressed with a dictionary, without
-    %% one, and with the request stream's context.
+    %% one, with the request stream's context (field-compressed ones
+    %% included), and field-compressed.
     dictionary_received = 0 :: non_neg_integer(),
     plain_received = 0 :: non_neg_integer(),
     stream_received = 0 :: non_neg_integer(),
-    %% Stream compression: the request stream's decompressing context when
-    %% the call decodes stream-compressed requests, and the response
-    %% stream's sender when the client decodes stream-compressed responses,
-    %% which reserves its context's memory with `reserve`.
+    field_received = 0 :: non_neg_integer(),
+    %% Stream compression and field compression: the request stream's
+    %% receiver when the call decodes stream-compressed or field-compressed
+    %% requests, and the response stream's sender when the client decodes
+    %% either, which reserves memory with `reserve`.
     stream_decoder :: trevrpc_zstd_stream:decoder() | undefined,
     response_sender :: trevrpc_zstd_stream:sender() | undefined,
-    reserve :: fun(() -> boolean()) | undefined,
+    reserve :: trevrpc_zstd_stream:account() | undefined,
     %% The request side ended: eof, or the status that ended it.
     request_end :: undefined | eof | {error, trevrpc_status:status()},
     %% The bytes of a call's single request message, once read.

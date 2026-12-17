@@ -21,6 +21,10 @@ QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>`, `fail <name
 -define(DROPPABLE_REQUESTS, 20).
 -define(DROPPABLE_LARGE, 16384).
 -define(STREAM_RECEIVED, <<"interop-stream-compressed-received">>).
+-define(FIELD_RECEIVED, <<"interop-field-compressed-received">>).
+%% How many of the bidi messages of compressed-stream a server that implements
+%% field compression receives field-compressed: every one after the first.
+-define(FIELD_COMPRESSED, 7).
 -define(DEADLINE, 10000).
 %% The message of the plain.records compression golden vector: a JSON
 %% record that compresses without a dictionary.
@@ -743,10 +747,14 @@ compressed_plain(Channel) ->
 %% CompressedEcho.Bidi with eight messages, each echo awaited, then
 %% CompressedEcho.ClientStream with the same eight at once. Both are
 %% optimistic from the first call, so the server receives the third request
-%% and every later one stream-compressed.
+%% and every later one stream-compressed. A server that implements field
+%% compression, which reports how many requests arrived field-compressed,
+%% receives every message of the bidi call after the first, which goes before
+%% its answer, so: more than zstd alone, which starts from the third message,
+%% could have compressed.
 compressed_stream(Channel) ->
     maybe
-        ok ?= stream_bidi(Channel, 6),
+        ok ?= stream_bidi(Channel, 6, ?FIELD_COMPRESSED),
         stream_upload(Channel, ?COMPRESSED_ECHO, 6)
     end.
 
@@ -757,14 +765,14 @@ compressed_stream(Channel) ->
 refused_stream(Channel) ->
     maybe
         ok ?= stream_upload(Channel, ?REFUSING_ECHO, none),
-        ok ?= stream_bidi(Channel, 1),
+        ok ?= stream_bidi(Channel, 1, none),
         stream_upload(Channel, ?COMPRESSED_ECHO, 6)
     end.
 
 stream_messages() ->
     [record(Latency) || Latency <- lists:seq(100, 107)].
 
-stream_bidi(Channel, AtLeast) ->
+stream_bidi(Channel, AtLeast, FieldsAtLeast) ->
     Header = #{<<"interop-header">> => <<"h">>},
     Messages = stream_messages(),
     maybe
@@ -778,7 +786,8 @@ stream_bidi(Channel, AtLeast) ->
             expect(
                 <<"h">>, maps:get(<<"interop-trailer">>, Trailers, undefined), "interop-trailer"
             ),
-        stream_received(Trailers, AtLeast)
+        ok ?= stream_received(Trailers, AtLeast),
+        field_received(Trailers, FieldsAtLeast)
     else
         Error -> describe(Error)
     end.
@@ -810,6 +819,28 @@ stream_received(Trailers, AtLeast) ->
                 iolist_to_binary(
                     io_lib:format("~s ~b, want at least ~b", [?STREAM_RECEIVED, Count, AtLeast])
                 )}
+    end.
+
+%% Checks the requests that arrived field-compressed, if the server reports
+%% them: servers that implement field compression do, others send nothing.
+field_received(_Trailers, none) ->
+    ok;
+field_received(Trailers, AtLeast) ->
+    case Trailers of
+        #{?FIELD_RECEIVED := Received} ->
+            case binary_to_integer(Received) of
+                Count when Count >= AtLeast ->
+                    ok;
+                Count ->
+                    {error,
+                        iolist_to_binary(
+                            io_lib:format("~s ~b, want at least ~b", [
+                                ?FIELD_RECEIVED, Count, AtLeast
+                            ])
+                        )}
+            end;
+        #{} ->
+            ok
     end.
 
 record(Latency) ->

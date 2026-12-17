@@ -86,7 +86,7 @@ stream_count_frame_test() ->
     Reader = trevrpc_frame:reader(trevrpc:default_max_frame_size()),
     ?assertMatch(
         {ok, [{stream_count, <<16#40, 64>>}, {message, <<"m">>}], _},
-        trevrpc_frame:feed(<<8, 2, 16#40, 64, 10, 1, 0, 0, 1, "m">>, Reader)
+        trevrpc_frame:feed(<<8, 2, 16#40, 64, 12, 1, 0, 0, 1, "m">>, Reader)
     ).
 
 priority_update_frame_test() ->
@@ -108,7 +108,25 @@ priority_update_frame_test() ->
     Reader = trevrpc_frame:reader(trevrpc:default_max_frame_size()),
     ?assertMatch(
         {ok, [{priority_update, <<8, 1>>}, {message, <<"m">>}], _},
-        trevrpc_frame:feed(<<9, 2, 8, 1, 10, 1, 0, 0, 1, "m">>, Reader)
+        trevrpc_frame:feed(<<9, 2, 8, 1, 12, 1, 0, 0, 1, "m">>, Reader)
+    ).
+
+field_frames_test() ->
+    ?assertEqual(10, trevrpc_frame:type_code(field_message)),
+    ?assertEqual(11, trevrpc_frame:type_code(zstd_field_message)),
+    ?assertEqual(field_message, trevrpc_frame:type_name(10)),
+    ?assertEqual(zstd_field_message, trevrpc_frame:type_name(11)),
+    ?assertEqual(unknown, trevrpc_frame:type_name(12)),
+    ?assertEqual("FIELD_MESSAGE", trevrpc_frame:name(field_message)),
+    ?assertEqual("ZSTD_FIELD_MESSAGE", trevrpc_frame:name(zstd_field_message)),
+    %% The reader yields them, and charges nothing for their payloads: whoever
+    %% decodes them charges the message.
+    Reader = trevrpc_frame:reader(trevrpc:default_max_frame_size(), #{
+        max_bytes => 1, charge_messages => true
+    }),
+    ?assertMatch(
+        {ok, [{field_message, <<"fm">>}, {zstd_field_message, <<"zf">>}], _},
+        trevrpc_frame:feed(<<10, 2, "fm", 11, 2, "zf">>, Reader)
     ).
 
 %% Read as RpcRequest.priority is: an absent urgency is 3, urgencies above 7
@@ -305,8 +323,11 @@ datagram_drops_malformed_test() ->
     %% A truncated frame header, and a length past the end.
     ?assertEqual(error, trevrpc_datagram:decode(<<1, 0, 2, "hi", 16#40>>)),
     ?assertEqual(error, trevrpc_datagram:decode(<<1, 0, 3, "hi">>)),
-    %% ZSTD_STREAM_MESSAGE drops the whole datagram.
-    ?assertEqual(error, trevrpc_datagram:decode(<<1, 0, 2, "hi", 5, 1, 0>>)).
+    %% ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and ZSTD_FIELD_MESSAGE drop the whole
+    %% datagram.
+    ?assertEqual(error, trevrpc_datagram:decode(<<1, 0, 2, "hi", 5, 1, 0>>)),
+    ?assertEqual(error, trevrpc_datagram:decode(<<1, 0, 2, "hi", 10, 1, 0>>)),
+    ?assertEqual(error, trevrpc_datagram:decode(<<1, 0, 2, "hi", 11, 1, 0>>)).
 
 %% Like Go's walkDatagramFrames, datagram frames are not checked against the
 %% frame size limit, so a message as large as a QUIC datagram can carry
@@ -407,6 +428,8 @@ message_stream_invalid_test() ->
             headers,
             status,
             zstd_stream_message,
+            field_message,
+            zstd_field_message,
             answer,
             datagram_count,
             stream_count,
@@ -750,3 +773,18 @@ metadata_normalize_merge_test() ->
             <<"a">> => <<"own">>
         })
     ).
+
+%% REQUEST field 12 and ANSWER field 5 say that a peer takes part in field
+%% compression.
+field_compression_negotiation_test() ->
+    Request = iolist_to_binary(
+        trevrpc_wire:encode_request(#{method => <<"/a/b">>, field_compression => true})
+    ),
+    ?assertEqual(<<16#60, 1>>, binary:part(Request, byte_size(Request), -2)),
+    ?assertMatch({ok, #{field_compression := true}}, trevrpc_wire:decode_request(Request)),
+    Plain = iolist_to_binary(trevrpc_wire:encode_request(#{method => <<"/a/b">>})),
+    ?assertMatch({ok, #{field_compression := false}}, trevrpc_wire:decode_request(Plain)),
+    Answer = iolist_to_binary(trevrpc_wire:encode_answer(#{field_compression => true})),
+    ?assertEqual(<<16#28, 1>>, Answer),
+    ?assertMatch({ok, #{field_compression := true}}, trevrpc_wire:decode_answer(Answer)),
+    ?assertMatch({ok, #{field_compression := false}}, trevrpc_wire:decode_answer(<<>>)).

@@ -413,6 +413,7 @@
               inherit
                 wireGolden
                 zstdGolden
+                fieldsGolden
                 trevrpcProto
                 ;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;

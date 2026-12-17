@@ -370,7 +370,14 @@ cooperates.
     tcp_user_timeout => pos_integer() | infinity,
     graceful_shutdown_timeout => non_neg_integer(),
     compression => trevrpc_zstd:settings(),
+    %% What stream compression contexts and field compression state may hold
+    %% on the whole server, in bytes (256 MiB by default); zero turns both off.
     stream_compression_memory => non_neg_integer(),
+    %% Whether the server takes part in field compression (on by default):
+    %% it decodes field-compressed requests and field-compresses responses
+    %% where its routes allow stream compression and the client asked for it.
+    %% Field compression shares the stream compression memory.
+    field_compression => boolean(),
     http => boolean(),
     http_admission => trevrpc_admission:admission(),
     webtransport => boolean(),
@@ -402,8 +409,10 @@ cooperates.
     %% Index 1: requests running on the whole server.
     requests := counters:counters_ref(),
     compression := trevrpc_zstd:config(),
-    %% What stream compression contexts may hold on the whole server.
+    %% What stream compression contexts and field compression state may hold
+    %% on the whole server, and whether field compression is on.
     stream_budget := trevrpc_zstd_stream:budget() | undefined,
+    field_compression := boolean(),
     %% The options of QMux sessions.
     qmux := qmux:options(),
     %% The HTTP mapping's options, unless HTTP is off.
@@ -527,6 +536,7 @@ init(Opts) ->
         ok ?= check_routes(maps:get(routes, Opts)),
         ok ?= check_browsers(Opts),
         ok ?= check_hooks(Opts),
+        ok ?= check_field_compression(Opts),
         ok ?= check_listeners(Opts),
         ok ?= trevrpc_socket:check_user_timeout(Opts),
         {ok, Validators} ?= validators(Opts),
@@ -602,6 +612,11 @@ check_hooks(Opts) ->
         #{} ->
             ok
     end.
+
+check_field_compression(#{field_compression := Enabled}) when not is_boolean(Enabled) ->
+    {error, {invalid_option, field_compression}};
+check_field_compression(_Opts) ->
+    ok.
 
 check_listeners(Opts) ->
     case Opts of
@@ -969,6 +984,7 @@ config(Opts, Compression, Validators) ->
         stream_budget => trevrpc_zstd_stream:budget(
             maps:get(stream_compression_memory, Opts, ?STREAM_COMPRESSION_MEMORY)
         ),
+        field_compression => maps:get(field_compression, Opts, true),
         server => self(),
         routes => maps:map(
             fun(_Method, Route) -> priority_route(datagram_route(Route)) end,

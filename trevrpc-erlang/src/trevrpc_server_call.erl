@@ -332,6 +332,7 @@ admit(Checked, Stream, Router, Config) ->
         message_streams => maps:get(message_streams, Request, false),
         kind => Kind,
         offer => Offer,
+        fields => maps:get(field_compression, Request) andalso maps:get(field_compression, Config),
         requests => Requests,
         timeout => Timeout,
         telemetry => Meta
@@ -533,10 +534,20 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     ),
     StreamRequests = maps:get(stream_requests, Spec),
     %% A client that offered stream compression decodes stream-compressed
-    %% responses; the route decides whether they are.
+    %% responses, and one that offered field compression decodes
+    %% field-compressed ones; the route decides whether they are.
     StreamResponses =
         maps:get(stream_compression, Request) =/= none andalso Responses =:= stream andalso
             trevrpc_wire:streams_responses(Kind),
+    %% Field-compressed responses need room for the first step of the sender's
+    %% memory, which the sender reserves as its state grows; a server without
+    %% it sends them as it would without field compression.
+    FieldResponses =
+        maps:get(field_compression, Request) andalso maps:get(field_compression, Config) andalso
+            Responses =:= stream andalso trevrpc_wire:streams_responses(Kind) andalso
+            trevrpc_zstd_stream:has_room(
+                maps:get(stream_budget, Config), trevrpc_zstd_stream:field_step()
+            ),
     %% A request that is a single message is bounded by the frame size
     %% alone; a stream of them by the cumulative body limit too.
     Stream1 = trevrpc_stream:charge_messages(trevrpc_wire:streams_requests(Kind), Stream0),
@@ -588,23 +599,19 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
             maps:get(connection_metadata, Spec),
             maps:get(message_streams, Spec)
         ),
-        stream_decoder =
-            case StreamRequests of
-                true -> trevrpc_zstd_stream:decoder(Compression, all);
-                false -> undefined
-            end,
-        response_sender =
-            case StreamResponses of
-                true -> trevrpc_zstd_stream:sender(true);
-                false -> undefined
-            end,
+        stream_decoder = request_decoder(StreamRequests, Compression),
+        response_sender = response_sender(StreamResponses, FieldResponses, MaxFrame),
         datagram_flow = RequestFlow,
         datagram_sender = Sender,
         reads_streams = maps:get(message_streams, Spec),
         message_sender = MessageSender,
         priority = ClientPriority,
-        reserve = fun() ->
-            trevrpc_server_conn:reserve(Router, Id, Ref, trevrpc_zstd_stream:encoder_cost())
+        reserve = fun
+            (reserve, Cost) ->
+                trevrpc_server_conn:reserve(Router, Id, Ref, Cost);
+            (release, Cost) ->
+                ok = trevrpc_server_conn:release(Router, Id, Ref, Cost),
+                true
         end
     }),
     case run_interceptors(maps:get(interceptors, Config), Spec, Router, Id, Ref) of
@@ -691,20 +698,43 @@ flow({Flow, Credit}, Call, Stream0) ->
         end,
     {Reading, RequestFlow, Sender, MessageSender}.
 
+%% The receiver of the request stream, if the call decodes stream-compressed
+%% or field-compressed requests.
+request_decoder(#{zstd := false, fields := false}, _Compression) ->
+    undefined;
+request_decoder(#{zstd := true, fields := false}, Compression) ->
+    trevrpc_zstd_stream:decoder(Compression, all);
+request_decoder(#{zstd := true, fields := true}, Compression) ->
+    trevrpc_zstd_stream:with_fields(trevrpc_zstd_stream:decoder(Compression, all));
+request_decoder(#{zstd := false, fields := true}, _Compression) ->
+    trevrpc_zstd_stream:field_decoder().
+
+%% The sender of the response stream, if the client decodes stream-compressed
+%% or field-compressed responses and the route compresses them: it
+%% field-compresses them as soon as the call starts, since the client's
+%% REQUEST enabled them.
+response_sender(false, false, _MaxFrame) ->
+    undefined;
+response_sender(Zstd, false, _MaxFrame) ->
+    trevrpc_zstd_stream:sender(Zstd);
+response_sender(Zstd, true, MaxFrame) ->
+    trevrpc_zstd_stream:with_fields(trevrpc_zstd_stream:sender(Zstd), MaxFrame, true).
+
 %% The ANSWER the call owes: to a dictionary query, that it decodes
-%% stream-compressed requests, that the connection stored the connection
-%% metadata set the REQUEST offered, and that it accepts request message
-%% streams.
-answer_frame(undefined, false, 0, false) ->
+%% stream-compressed and field-compressed requests, that the connection stored
+%% the connection metadata set the REQUEST offered, and that it accepts
+%% request message streams.
+answer_frame(undefined, #{zstd := false, fields := false}, 0, false) ->
     [];
-answer_frame(Dictionaries, StreamRequests, Confirmed, MessageStreams) ->
+answer_frame(Dictionaries, #{zstd := Zstd, fields := Fields}, Confirmed, MessageStreams) ->
     Answer = #{
         dictionaries =>
             case Dictionaries of
                 undefined -> [];
                 _ -> Dictionaries
             end,
-        stream_compression => StreamRequests,
+        stream_compression => Zstd,
+        field_compression => Fields,
         connection_metadata => Confirmed,
         message_streams => MessageStreams
     },

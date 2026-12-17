@@ -2,8 +2,11 @@
 -moduledoc """
 Stream compression: ZSTD_STREAM_MESSAGE frames, which carry a message
 compressed with the zstd context of its direction of a call, so each
-message compresses against the direction's earlier ones. See the wiki's
-Stream Compression section of Protocol and Wire Format.
+message compresses against the direction's earlier ones, and the field
+compression of a direction (FIELD_MESSAGE and ZSTD_FIELD_MESSAGE frames,
+see `m:trevrpc_fields`), which shares its budget and its negotiation. See
+the wiki's Stream Compression and Field Compression sections of Protocol and
+Wire Format.
 
 A direction's messages, in order, are chunks of a sequence of magicless
 zstd frames with a 64 KiB window. A sender flushes after each message
@@ -12,10 +15,19 @@ with the message that brings it to 60 KiB of messages. A receiver checks a
 chunk's declared size and its frame header and block headers before
 decompressing it, and decompresses no more than the declared size.
 
-Contexts cost memory for as long as the call lasts, so each server and
-channel has a budget (`budget/1`); the process that owns the
+A direction that field-compresses encodes each message field by field
+first, and sends it as a FIELD_MESSAGE, or as a ZSTD_FIELD_MESSAGE, the
+payload compressed with the direction's zstd context, while zstd has been
+saving bytes (a gate tries it again every 32 messages when it has not). A
+message the field encoder declines goes as a ZSTD_STREAM_MESSAGE or a plain
+frame, and leaves the field state alone.
+
+Contexts and field state cost memory for as long as the call lasts, so each
+server and channel has a budget (`budget/1`); the process that owns the
 connection reserves from it for its streams and gives the reservations
-back when they end.
+back when they end. A direction's field encoder reserves what its state holds
+in steps as it grows, and stops field-compressing, giving the memory back,
+when the budget has no room for the next step.
 """.
 
 -ifdef(TEST).
@@ -29,16 +41,31 @@ back when they end.
     release/2,
     encoder_cost/0,
     decoder_cost/0,
+    field_step/0,
+    frame_type/1,
     encoder/3,
     encode/2,
     decoder/2,
+    field_decoder/0,
+    with_fields/1,
+    takes/2,
     decode/3,
+    decode/4,
     sender/1,
+    with_fields/3,
     enable/1,
+    enable_fields/1,
     next/5
 ]).
 
--export_type([budget/0, encoder/0, decoder/0, sender/0]).
+-export_type([budget/0, encoder/0, decoder/0, sender/0, account/0, frame/0]).
+
+%% The steps in which a field sender reserves memory for what its state holds.
+-define(FIELD_STEP, 32768).
+%% The gate starts with zstd saving a little, so the first messages try it,
+%% and tries it again every this many messages while it does not.
+-define(GATE_START, 16).
+-define(GATE_PROBE_EVERY, 32).
 
 %% The bytes a server's or channel's stream compression contexts may still
 %% take.
@@ -52,12 +79,38 @@ back when they end.
     at_frame_start = true :: boolean()
 }).
 
+%% A direction's receiver: the zstd context, if the direction takes
+%% ZSTD_STREAM_MESSAGE and ZSTD_FIELD_MESSAGE frames, and its field state, if
+%% it takes FIELD_MESSAGE ones too.
 -record(decoder, {
-    config :: trevrpc_zstd:config(),
-    accept :: trevrpc_zstd:accept(),
+    config :: trevrpc_zstd:config() | undefined,
+    accept :: trevrpc_zstd:accept() | undefined,
     %% The context of the open frame, created when a frame starts.
     context :: zstd:context() | undefined,
-    at_frame_start = true :: boolean()
+    at_frame_start = true :: boolean(),
+    zstd = true :: boolean(),
+    fields :: trevrpc_fields:state() | undefined
+}).
+
+%% A direction's field compression, from its sender's side. The encoder's
+%% memory is reserved in steps as its state grows, `reserved` being what it
+%% holds so far.
+-record(field_sender, {
+    encoder :: trevrpc_fields_encoder:encoder(),
+    %% The receiver enabled field compression for the direction.
+    enabled :: boolean(),
+    %% The largest payload the receiver takes.
+    max_frame :: pos_integer(),
+    %% The bytes zstd has saved per message, in sixteenths, decaying by an
+    %% eighth per compressed message, and the messages sent since zstd last
+    %% ran.
+    savings = ?GATE_START :: integer(),
+    skipped = 0 :: non_neg_integer(),
+    reserved = 0 :: non_neg_integer(),
+    %% No more field-compressed messages: a payload came out too large to
+    %% send, so the encoder's state has a message the receiver never sees, or
+    %% the budget could not grow to cover what the state holds.
+    stopped = false :: boolean()
 }).
 
 -record(sender, {
@@ -67,12 +120,21 @@ back when they end.
     sent = 0 :: non_neg_integer(),
     %% No context yet, the running context, or off for good: the budget
     %% was spent, or compressing failed.
-    state = waiting :: waiting | {active, #encoder{}} | off
+    state = waiting :: waiting | {active, #encoder{}} | off,
+    fields :: #field_sender{} | undefined
 }).
 
 -opaque encoder() :: #encoder{}.
 -opaque decoder() :: #decoder{}.
 -opaque sender() :: #sender{}.
+
+%% How the sender of a direction pays for what it reserves: `reserve` takes
+%% that many bytes from the budget and says whether it could, `release` gives
+%% them back.
+-type account() :: fun((reserve | release, non_neg_integer()) -> boolean()).
+
+%% The frame a message goes in.
+-type frame() :: stream | field | zstd_field.
 
 %% The window, as a base-2 logarithm, that the protocol fixes at 64 KiB.
 -define(WINDOW_LOG, 16).
@@ -133,6 +195,19 @@ encoder_cost() -> ?ENCODER_COST.
 -doc "What one direction's decompressing context costs.".
 -spec decoder_cost() -> pos_integer().
 decoder_cost() -> ?DECODER_COST.
+
+-doc "The frame type of a frame `next/5` chose.".
+-spec frame_type(frame()) -> zstd_stream_message | field_message | zstd_field_message.
+frame_type(stream) -> zstd_stream_message;
+frame_type(field) -> field_message;
+frame_type(zstd_field) -> zstd_field_message.
+
+-doc """
+The first step of memory a direction's field sender reserves, and the
+steps it grows by.
+""".
+-spec field_step() -> pos_integer().
+field_step() -> ?FIELD_STEP.
 
 %%% Compressing
 
@@ -228,22 +303,57 @@ feed(Context, Data, Acc) ->
 sender(Enabled) ->
     #sender{enabled = Enabled}.
 
+-doc """
+Gives the direction field compression, whose receiver takes payloads of
+up to `MaxFrame` bytes and enabled it already or not yet (`Enabled`). The
+sender reserves memory for it as its state grows.
+""".
+-spec with_fields(sender(), pos_integer(), boolean()) -> sender().
+with_fields(Sender, MaxFrame, Enabled) ->
+    Sender#sender{
+        fields = #field_sender{
+            encoder = trevrpc_fields_encoder:new(), enabled = Enabled, max_frame = MaxFrame
+        }
+    }.
+
 -doc "The receiver enabled the direction.".
 -spec enable(sender()) -> sender().
 enable(Sender) ->
     Sender#sender{enabled = true}.
 
+-doc "The receiver enabled field compression for the direction.".
+-spec enable_fields(sender()) -> sender().
+enable_fields(#sender{fields = undefined} = Sender) ->
+    Sender;
+enable_fields(#sender{fields = Fields} = Sender) ->
+    Sender#sender{fields = Fields#field_sender{enabled = true}}.
+
 -doc """
-Encodes the direction's next message: `{stream, Payload, Sender}`
-once its context runs, `{message, Sender}` when it goes per message. The
-context starts at the third message once the receiver enabled the
-direction, from dictionary `Seed`, if `Reserve` (called once) finds
+Encodes the direction's next message: `{stream, Payload, Sender}` for a
+ZSTD_STREAM_MESSAGE once its context runs, `{field, Payload, Sender}` for a
+FIELD_MESSAGE or `{zstd_field, Payload, Sender}` for a ZSTD_FIELD_MESSAGE
+once the receiver enabled field compression, or `{message, Sender}` when it
+goes per message. The zstd context starts at the third message once the
+receiver enabled the direction, from dictionary `Seed`, if `Account` finds
 room for it in the budget.
 """.
--spec next(sender(), iodata(), trevrpc_zstd:config(), non_neg_integer(), fun(() -> boolean())) ->
-    {stream, iodata(), sender()} | {message, sender()}.
-next(#sender{sent = Sent} = Sender0, Message, Config, Seed, Reserve) ->
-    Sender = start(Sender0#sender{sent = Sent + 1}, Config, Seed, Reserve),
+-spec next(sender(), iodata(), trevrpc_zstd:config(), non_neg_integer(), account()) ->
+    {frame(), iodata(), sender()} | {message, sender()}.
+next(#sender{sent = Sent} = Sender0, Message, Config, Seed, Account) ->
+    Sender = Sender0#sender{sent = Sent + 1},
+    case Sender#sender.fields of
+        #field_sender{enabled = true, stopped = false} = Fields ->
+            case field(Fields, Sender, Message, Config, Seed, Account) of
+                {Kind, Payload, Next} -> {Kind, Payload, Next};
+                {declined, Next} -> zstd(Next, Message, Config, Seed, Account)
+            end;
+        _ ->
+            zstd(Sender, Message, Config, Seed, Account)
+    end.
+
+%% The message as a ZSTD_STREAM_MESSAGE once the context runs, or per message.
+zstd(Sender0, Message, Config, Seed, Account) ->
+    Sender = start(Sender0, Config, Seed, Account),
     case Sender of
         #sender{state = {active, Encoder}} ->
             case encode(Encoder, Message) of
@@ -254,30 +364,155 @@ next(#sender{sent = Sent} = Sender0, Message, Config, Seed, Reserve) ->
             {message, Sender}
     end.
 
-start(#sender{state = waiting, enabled = true, sent = Sent} = Sender, Config, Seed, Reserve) when
+start(#sender{state = waiting, enabled = true, sent = Sent} = Sender, Config, Seed, Account) when
     Sent >= ?FIRST_STREAMED_MESSAGE
 ->
-    case Reserve() of
+    case Account(reserve, ?ENCODER_COST) of
         true ->
             case encoder(Config, Seed, trevrpc_zstd:level(Config)) of
-                {ok, Encoder} -> Sender#sender{state = {active, Encoder}};
-                error -> Sender#sender{state = off}
+                {ok, Encoder} ->
+                    Sender#sender{state = {active, Encoder}};
+                error ->
+                    _ = Account(release, ?ENCODER_COST),
+                    Sender#sender{state = off}
             end;
         false ->
             Sender#sender{state = off}
     end;
-start(Sender, _Config, _Seed, _Reserve) ->
+start(Sender, _Config, _Seed, _Account) ->
     Sender.
+
+%% The message as a FIELD_MESSAGE, or as a ZSTD_FIELD_MESSAGE while the zstd
+%% context runs and pays, if the field encoder takes it; `declined` when it
+%% does not, which changes nothing, or its payload is too large to send, which
+%% stops field compression for the direction.
+field(
+    #field_sender{encoder = Encoder0, max_frame = MaxFrame} = Fields,
+    Sender,
+    Message,
+    Config,
+    Seed,
+    Account
+) ->
+    case trevrpc_fields_encoder:encode(Encoder0, iolist_to_binary(Message)) of
+        {declined, Encoder} ->
+            {declined, Sender#sender{fields = Fields#field_sender{encoder = Encoder}}};
+        {ok, Payload, Encoder} ->
+            Size = iolist_size(Payload),
+            case Size > MaxFrame of
+                true ->
+                    %% The receiver would refuse the frame, and has not seen the
+                    %% message, so the direction sends no more field-compressed
+                    %% messages.
+                    {declined, Sender#sender{fields = stop(Fields, Account)}};
+                false ->
+                    Covered = cover(Fields#field_sender{encoder = Encoder}, Account),
+                    gated(Covered, Sender, Payload, Size, Config, Seed, Account)
+            end
+    end.
+
+%% Sends a payload the field encoder produced, with zstd when the gate says to
+%% try it and the context runs.
+gated(Fields0, Sender0, Payload, Size, Config, Seed, Account) ->
+    {Compress, Fields} = gate(Fields0),
+    Sender1 = Sender0#sender{fields = Fields},
+    case Compress of
+        false ->
+            {field, Payload, Sender1};
+        true ->
+            case start(Sender1, Config, Seed, Account) of
+                #sender{state = {active, Encoder}} = Sender2 ->
+                    case encode(Encoder, Payload) of
+                        {Chunk, Next} ->
+                            Recorded = record(Fields, Size, iolist_size(Chunk)),
+                            {zstd_field, Chunk, Sender2#sender{
+                                state = {active, Next}, fields = Recorded
+                            }};
+                        error ->
+                            {field, Payload, Sender2#sender{state = off}}
+                    end;
+                Sender2 ->
+                    {field, Payload, Sender2}
+            end
+    end.
+
+%% Whether to try zstd on the next field-compressed message: while it has been
+%% saving bytes, and every ?GATE_PROBE_EVERY messages while it has not. The
+%% choice travels as the frame type, so it costs no bytes, and messages sent
+%% without zstd never enter its context.
+gate(#field_sender{savings = Savings, skipped = Skipped} = Fields) ->
+    case Savings > 0 orelse Skipped >= ?GATE_PROBE_EVERY of
+        true -> {true, Fields#field_sender{skipped = 0}};
+        false -> {false, Fields#field_sender{skipped = Skipped + 1}}
+    end.
+
+%% Counts a message of `Plain` bytes that zstd made `Compressed` bytes.
+record(#field_sender{savings = Savings} = Fields, Plain, Compressed) ->
+    Fields#field_sender{savings = Savings - Savings div 8 + (Plain - Compressed) * 2}.
+
+%% Grows the reservation to cover what the encoder's state holds, or stops the
+%% direction when the budget cannot: the message just encoded still goes out,
+%% and the ones after it in other frames.
+cover(#field_sender{encoder = Encoder, reserved = Reserved} = Fields, Account) ->
+    cover(trevrpc_fields_encoder:held(Encoder), Reserved, Fields, Account).
+
+cover(Held, Reserved, Fields, _Account) when Reserved >= Held ->
+    Fields#field_sender{reserved = Reserved};
+cover(Held, Reserved, Fields, Account) ->
+    case Account(reserve, ?FIELD_STEP) of
+        true -> cover(Held, Reserved + ?FIELD_STEP, Fields, Account);
+        false -> stop(Fields#field_sender{reserved = Reserved}, Account)
+    end.
+
+%% Stops field compression for the rest of the direction, freeing the
+%% encoder's state and giving back what it reserved.
+stop(#field_sender{reserved = Reserved} = Fields, Account) ->
+    _ =
+        case Reserved of
+            0 -> ok;
+            _ -> Account(release, Reserved)
+        end,
+    Fields#field_sender{
+        encoder = trevrpc_fields_encoder:new(), reserved = 0, stopped = true
+    }.
 
 %%% Decompressing
 
 -doc """
-A direction's receiver, whose frames may start from the
-dictionaries `Accept` allows.
+A direction's receiver of ZSTD_STREAM_MESSAGE frames, whose frames may
+start from the dictionaries `Accept` allows.
 """.
 -spec decoder(trevrpc_zstd:config(), trevrpc_zstd:accept()) -> decoder().
 decoder(Config, Accept) ->
     #decoder{config = Config, accept = Accept}.
+
+-doc """
+A direction's receiver of FIELD_MESSAGE frames only, which has no zstd
+context.
+""".
+-spec field_decoder() -> decoder().
+field_decoder() ->
+    #decoder{zstd = false, fields = trevrpc_fields:new()}.
+
+-doc """
+Makes a direction's receiver take FIELD_MESSAGE frames too, and
+ZSTD_FIELD_MESSAGE frames if it takes zstd.
+""".
+-spec with_fields(decoder()) -> decoder().
+with_fields(Decoder) ->
+    Decoder#decoder{fields = trevrpc_fields:new()}.
+
+-doc """
+Whether the receiver takes frames of type `Type`: `zstd_stream_message`,
+`field_message` or `zstd_field_message`.
+""".
+-spec takes(zstd_stream_message | field_message | zstd_field_message, decoder()) -> boolean().
+takes(zstd_stream_message, #decoder{zstd = Zstd}) ->
+    Zstd;
+takes(field_message, #decoder{fields = Fields}) ->
+    Fields =/= undefined;
+takes(zstd_field_message, #decoder{zstd = Zstd, fields = Fields}) ->
+    Zstd andalso Fields =/= undefined.
 
 -doc """
 Decompresses the payload of a ZSTD_STREAM_MESSAGE. A message larger
@@ -288,6 +523,20 @@ continue after a rejection.
     {ok, binary(), decoder()}
     | {error, {too_large, non_neg_integer()} | {invalid, binary()}}.
 decode(Decoder, Payload, Max) ->
+    decode(zstd_stream_message, Decoder, Payload, Max).
+
+-doc """
+Decodes the payload of a frame of type `Type`, one the receiver takes (see
+`takes/2`). A message larger than `Max` is rejected, before it is
+decompressed for a ZSTD_STREAM_MESSAGE, and as soon as decoding passes that
+size for the others. The direction cannot continue after a rejection.
+""".
+-spec decode(
+    zstd_stream_message | field_message | zstd_field_message, decoder(), binary(), non_neg_integer()
+) ->
+    {ok, binary(), decoder()}
+    | {error, {too_large, non_neg_integer()} | {invalid, binary()}}.
+decode(zstd_stream_message, Decoder, Payload, Max) ->
     case qmux_varint:decode(Payload) of
         more ->
             invalid();
@@ -300,6 +549,16 @@ decode(Decoder, Payload, Max) ->
                 {empty} -> invalid();
                 {Starts, DictId, Ends} -> inflate(Decoder, Chunk, Size, Starts, DictId, Ends)
             end
+    end;
+decode(field_message, #decoder{fields = Fields} = Decoder, Payload, Max) ->
+    case trevrpc_fields:decode(Fields, Payload, Max) of
+        {ok, Message, Next} -> {ok, Message, Decoder#decoder{fields = Next}};
+        {error, _} = Error -> Error
+    end;
+decode(zstd_field_message, Decoder, Payload, Max) ->
+    case decode(zstd_stream_message, Decoder, Payload, Max) of
+        {ok, FieldPayload, Inflated} -> decode(field_message, Inflated, FieldPayload, Max);
+        {error, _} = Error -> Error
     end.
 
 invalid() ->

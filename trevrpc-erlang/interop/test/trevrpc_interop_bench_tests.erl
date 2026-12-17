@@ -47,7 +47,7 @@ bench_test_() ->
          || Transport <- ["quic", "tcp"], Scenario <- ?SCENARIOS
         ] ++
             [
-                {"records, stream compression, metadata, two channels and two QUIC connections each",
+                {"records, stream compression with and without fields, metadata, two channels and two QUIC connections each",
                     {timeout, 60, fun() -> options(Env) end}},
                 {"metadata as connection metadata",
                     {timeout, 60, fun() -> connection_metadata(Env) end}},
@@ -311,16 +311,17 @@ options(#{flags := Flags}) ->
                 "scenario" => Scenario,
                 "payload" => "records",
                 "size" => "256",
-                "compression" => "stream",
+                "compression" => Compression,
                 "metadata-size" => "64",
                 "connections" => "2",
                 "min-quic-connections" => "2"
             }),
+            Mode = list_to_binary(Compression),
             ?assertMatch(
                 #{
                     errors := 0,
                     payload := <<"records">>,
-                    compression := <<"stream">>,
+                    compression := Mode,
                     metadata_size := 64,
                     connections := 2
                 },
@@ -328,7 +329,11 @@ options(#{flags := Flags}) ->
             ),
             ?assert(maps:get(ops, Result) > 0)
         end
-     || Transport <- ["quic", "tcp"], Scenario <- ["unary", "client-stream", "bidi"]
+     || Transport <- ["quic", "tcp"],
+        Scenario <- ["unary", "client-stream", "bidi"],
+        %% stream-zstd stream-compresses with zstd alone, without field
+        %% compression.
+        Compression <- ["stream", "stream-zstd"]
     ].
 
 connection_metadata(#{flags := Flags}) ->

@@ -4,6 +4,7 @@
   beamMinimal29Packages,
   wireGolden,
   zstdGolden,
+  fieldsGolden,
   trevrpcProto,
   # The qmux package next door (./qmux), a dependency rebar3 takes from _checkouts.
   qmux,
@@ -45,6 +46,7 @@ in
     fileset = lib.fileset.unions [
       wireGolden
       zstdGolden
+      fieldsGolden
       (lib.fileset.difference ./. (
         lib.fileset.unions [
           ./checks.nix

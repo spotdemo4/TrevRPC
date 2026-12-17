@@ -66,7 +66,7 @@
 -include("trevrpc_call.hrl").
 
 -export([start/2, start_qmux/5, start_http/5, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
--export([reserve/4, intercepted/5, unsent/3, read_apart/4, fail/4]).
+-export([reserve/4, release/4, intercepted/5, unsent/3, read_apart/4, fail/4]).
 -export([store_connection_metadata/3, connection_metadata/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -315,23 +315,23 @@ shutdown(Pid) ->
 -doc """
 Admits the call `Ref` on stream `Id`, whose REQUEST passed its
 checks: takes its slot in the server's request limit and its datagram
-flow, reserves the memory to decode stream-compressed requests if the
-call may, and starts its deadline. `{refuse, Status}` ends the call with
-that STATUS, which the call writes; `cancelled` means it was ended
-already.
+flow, reserves the memory to decode stream-compressed and field-compressed
+requests if the call may, and starts its deadline. `{refuse, Status}` ends
+the call with that STATUS, which the call writes; `cancelled` means it was
+ended already.
 
 `Admission` holds the datagram flow the call asks for (0 for none) and
-whether it asks for message streams, its kind and stream compression
-offer, how its route compresses requests, and its timeout; and, for a
-call whose response stream has an idle timeout, `idle`: the timeout. Such
-a call gets the atomics it keeps its activity in (see idle/3), which
-starts busy, as `activity`.
+whether it asks for message streams, its kind, stream compression offer and
+whether it offered field compression and the server takes it, how its route
+compresses requests, and its timeout; and, for a call whose response stream
+has an idle timeout, `idle`: the timeout. Such a call gets the atomics it
+keeps its activity in (see idle/3), which starts busy, as `activity`.
 """.
 -spec admit(pid(), non_neg_integer(), reference(), map()) ->
     {ok, #{
         flow := {pos_integer(), trevrpc_datagram_flows:credit()} | undefined,
         message_streams := boolean(),
-        stream_requests := boolean(),
+        stream_requests := #{zstd := boolean(), fields := boolean()},
         activity := atomics:atomics_ref() | undefined
     }}
     | {refuse, trevrpc_status:status()}
@@ -354,6 +354,14 @@ reserve(Pid, Id, Ref, Cost) ->
     catch
         exit:_ -> false
     end.
+
+-doc """
+Gives back `Cost` bytes of the memory call `Ref` on stream `Id` reserved
+with `reserve/4`, before the call ends.
+""".
+-spec release(pid(), non_neg_integer(), reference(), non_neg_integer()) -> ok.
+release(Pid, Id, Ref, Cost) ->
+    gen_server:cast(Pid, {release, Id, Ref, Cost}).
 
 -doc """
 Asks to end the call on stream `Id` with its own terminal STATUS.
@@ -502,6 +510,17 @@ handle_cast({intercepted, Id, Ref, Finish, Method}, #state{streams = Streams} = 
         #{Id := #entry{ref = Ref, finishes = Finishes} = Entry} ->
             Intercepted = Entry#entry{finishes = [Finish | Finishes], method = Method},
             {noreply, State#state{streams = Streams#{Id := Intercepted}}};
+        _ ->
+            {noreply, State}
+    end;
+handle_cast({release, Id, Ref, Cost}, #state{streams = Streams, config = Config} = State) ->
+    case Streams of
+        #{Id := #entry{ref = Ref, reserved = Reserved} = Entry} ->
+            Given = min(Cost, Reserved),
+            trevrpc_zstd_stream:release(maps:get(stream_budget, Config), Given),
+            {noreply, State#state{
+                streams = Streams#{Id := Entry#entry{reserved = Reserved - Given}}
+            }};
         _ ->
             {noreply, State}
     end;
@@ -1377,7 +1396,9 @@ idle(Id, #entry{idle = {Activity, Timeout}} = Entry, #state{streams = Streams} =
 %% Whether the server takes the call: a slot in its request limit, the
 %% datagram flow the call asks for, and the memory to decode its requests
 %% if it streams them compressed.
-admission(#{flow := Flow, kind := Kind, offer := Offer, requests := Requests}, State) ->
+admission(
+    #{flow := Flow, kind := Kind, offer := Offer, fields := Fields, requests := Requests}, State
+) ->
     #state{config = #{requests := Counter, max_concurrent_requests := Max} = Config} = State,
     case counters:get(Counter, 1) >= Max of
         true ->
@@ -1386,32 +1407,40 @@ admission(#{flow := Flow, kind := Kind, offer := Offer, requests := Requests}, S
             maybe
                 {ok, Taken} ?= flow(Flow, State),
                 {ok, Decode} ?=
-                    stream_requests(Offer, Requests, Kind, maps:get(stream_budget, Config)),
+                    stream_requests(Offer, Fields, Requests, Kind, maps:get(stream_budget, Config)),
                 {ok, Taken, Decode}
             end
     end.
 
-%% Whether the call decodes stream-compressed requests: the client offered
-%% stream compression, the route allows it for requests it streams, and the
-%% budget has room for the decompressing context, which the call holds until
-%% it ends. An optimistic call it cannot decode is refused before any
-%% application code runs, and the client replays it without stream
-%% compression.
-stream_requests(Offer, Requests, Kind, Budget) ->
-    Decode =
-        Offer =/= none andalso Requests =:= stream andalso trevrpc_wire:streams_requests(Kind) andalso
+%% What the call decodes of its requests: stream-compressed ones if the
+%% client offered stream compression, and field-compressed ones if it offered
+%% field compression and the server takes it, both if the route allows
+%% stream compression for requests it streams and the budget has room for the
+%% receiver's memory, which the call holds until it ends. An optimistic call it
+%% cannot decode stream-compressed is refused before any application code
+%% runs, and the client replays it without optimistic stream compression;
+%% field-compressed requests are never optimistic.
+stream_requests(Offer, Fields, Requests, Kind, Budget) ->
+    Takes = Requests =:= stream andalso trevrpc_wire:streams_requests(Kind),
+    Zstd =
+        Takes andalso Offer =/= none andalso
             trevrpc_zstd_stream:reserve(Budget, trevrpc_zstd_stream:decoder_cost()),
-    case {Decode, Offer} of
-        {true, _} ->
-            {ok, true};
+    Field =
+        Takes andalso Fields andalso
+            trevrpc_zstd_stream:reserve(Budget, trevrpc_fields:decoder_memory()),
+    case {Zstd, Offer} of
         {false, optimistic} ->
+            case Field of
+                true -> trevrpc_zstd_stream:release(Budget, trevrpc_fields:decoder_memory());
+                false -> ok
+            end,
             {error, (trevrpc_status:new(
                 resource_exhausted, <<"stream-compressed requests refused">>
             ))#{
                 refused_stream_compression => true
             }};
-        {false, _} ->
-            {ok, false}
+        {_, _} ->
+            {ok, #{zstd => Zstd, fields => Field}}
     end.
 
 %% The call's datagram flow, on native QUIC and WebTransport, which alone
@@ -1470,11 +1499,7 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
         timer = start_timer(Timeout, {deadline, Id}),
         idle = Idle,
         idle_timer = IdleTimer,
-        reserved =
-            case Decode of
-                true -> trevrpc_zstd_stream:decoder_cost();
-                false -> 0
-            end
+        reserved = reserved(Decode)
     },
     trevrpc_telemetry:start(Running#entry.started, Running#entry.call),
     {
@@ -1487,6 +1512,17 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
         }},
         State#state{streams = (State#state.streams)#{Id := Running}, flows = Registered}
     }.
+
+%% The memory the call's receivers reserved.
+reserved(#{zstd := Zstd, fields := Fields}) ->
+    case Zstd of
+        true -> trevrpc_zstd_stream:decoder_cost();
+        false -> 0
+    end +
+        case Fields of
+            true -> trevrpc_fields:decoder_memory();
+            false -> 0
+        end.
 
 %% Writes a terminal STATUS from this process, which must not block, so it
 %% is queued without the send queue's ceiling, or over HTTP/3, which has

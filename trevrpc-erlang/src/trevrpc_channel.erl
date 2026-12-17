@@ -99,7 +99,14 @@ through, never waits on the connection for them.
     %% default.
     tcp_user_timeout => pos_integer() | infinity,
     compression => trevrpc_zstd:settings(),
+    %% What stream compression contexts and field compression state may hold
+    %% for the channel's calls, in bytes (64 MiB by default); zero turns both
+    %% off.
     stream_compression_memory => non_neg_integer(),
+    %% Whether the channel's calls offer field compression (on by default),
+    %% on the methods that allow stream compression. It shares the stream
+    %% compression memory.
+    field_compression => boolean(),
     min_quic_connections => pos_integer(),
     max_quic_connections => pos_integer(),
     %% Calls and bytes per second, per connection, the pool spreads and
@@ -129,9 +136,11 @@ through, never waits on the connection for them.
     %% The dictionaries the connection shares with the server, once a call
     %% learned them from the server's answer.
     shared := [non_neg_integer()] | undefined,
-    %% The channel's stream compression budget, and whether calls on the
-    %% connection compress their requests optimistically.
+    %% The channel's stream compression budget, whether its calls offer
+    %% field compression, and whether calls on the connection compress their
+    %% requests optimistically.
     stream_budget := trevrpc_zstd_stream:budget() | undefined,
+    field_compression := boolean(),
     optimistic := boolean(),
     %% The stream's datagram flow and its credit, when the calling process
     %% asked for one and the connection carries datagrams.
@@ -232,6 +241,7 @@ through, never waits on the connection for them.
     %% calls are optimistic (until its server refuses one, and again once a
     %% call is answered), and what each stream holds from the budget.
     stream_budget :: trevrpc_zstd_stream:budget() | undefined,
+    field_compression = true :: boolean(),
     optimistic = true :: boolean(),
     reserved = #{} :: #{key() => non_neg_integer()},
     status = connecting :: connecting | ready,
@@ -687,6 +697,11 @@ init(Opts) ->
                 ok -> ok;
                 error -> {error, {invalid_option, validator}}
             end,
+        ok ?=
+            case maps:get(field_compression, Opts, true) of
+                Enabled when is_boolean(Enabled) -> ok;
+                _ -> {error, {invalid_option, field_compression}}
+            end,
         {ok, State} = init(Opts, Compression),
         ok = trevrpc_validator:install(Validator),
         {ok, replace_metadata(ConnectionMetadata, State)}
@@ -744,7 +759,8 @@ init(Opts, Compression) ->
         compression = Compression,
         stream_budget = trevrpc_zstd_stream:budget(
             maps:get(stream_compression_memory, Opts, ?STREAM_COMPRESSION_MEMORY)
-        )
+        ),
+        field_compression = maps:get(field_compression, Opts, true)
     },
     {ok, race(State)}.
 
@@ -1817,6 +1833,7 @@ opened(Conn, Id, {Owner, Datagrams, Streaming, Timed}, State0) ->
         compression => State#state.compression,
         shared => State#state.shared,
         stream_budget => State#state.stream_budget,
+        field_compression => State#state.field_compression,
         optimistic => State#state.optimistic,
         pool => {State#state.version, pool(State), {
             State#state.limits, State#state.crowded_dial_wait

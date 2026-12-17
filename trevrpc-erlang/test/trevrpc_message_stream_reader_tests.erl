@@ -126,7 +126,9 @@ a_malformed_stream_fails_test_() ->
             {"no message", []},
             {"two messages", [Frame, Frame]},
             {"a frame that is not a message", [Frame, trevrpc_frame:encode(headers, <<>>)]},
-            {"ZSTD_STREAM_MESSAGE", [trevrpc_frame:encode(zstd_stream_message, <<>>)]}
+            {"ZSTD_STREAM_MESSAGE", [trevrpc_frame:encode(zstd_stream_message, <<>>)]},
+            {"FIELD_MESSAGE", [trevrpc_frame:encode(field_message, <<>>)]},
+            {"ZSTD_FIELD_MESSAGE", [trevrpc_frame:encode(zstd_field_message, <<>>)]}
         ]
     ].
 

@@ -470,16 +470,26 @@ trailers(Call) ->
 
 -doc """
 How many of the request messages read so far arrived compressed
-with a dictionary (`dictionary`), without one (`plain`), and with the
-request stream's context (`stream`).
+with a dictionary (`dictionary`), without one (`plain`), with the request
+stream's context (`stream`: ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and
+ZSTD_FIELD_MESSAGE frames), and field-compressed (`field`: FIELD_MESSAGE and
+ZSTD_FIELD_MESSAGE frames).
 """.
 -spec compressed_received(call()) ->
-    #{dictionary := non_neg_integer(), plain := non_neg_integer(), stream := non_neg_integer()}.
+    #{
+        dictionary := non_neg_integer(),
+        plain := non_neg_integer(),
+        stream := non_neg_integer(),
+        field := non_neg_integer()
+    }.
 compressed_received(Call) ->
     #call_state{
-        dictionary_received = Dictionary, plain_received = Plain, stream_received = Stream
+        dictionary_received = Dictionary,
+        plain_received = Plain,
+        stream_received = Stream,
+        field_received = Field
     } = state(Call),
-    #{dictionary => Dictionary, plain => Plain, stream => Stream}.
+    #{dictionary => Dictionary, plain => Plain, stream => Stream, field => Field}.
 
 -doc """
 How many of the request messages read so far arrived as datagrams:
@@ -514,10 +524,12 @@ write_status(_Reason) -> trevrpc_status:new(cancelled, <<"client stopped reading
 
 %%% Shared with trevrpc_server_call
 
-%% The frame of a response message: a ZSTD_STREAM_MESSAGE once the
-%% response stream's context runs, else a ZSTD_MESSAGE when the call
-%% negotiated a dictionary for its responses and it makes the message
-%% shorter, else a MESSAGE.
+%% The frame of a response message: a FIELD_MESSAGE or ZSTD_FIELD_MESSAGE once
+%% the client enabled field compression for the responses and the field
+%% encoder takes the message, else a ZSTD_STREAM_MESSAGE once the response
+%% stream's context runs, else a ZSTD_MESSAGE when the call negotiated a
+%% dictionary for its responses and it makes the message shorter, else a
+%% MESSAGE.
 -doc false.
 -spec encode_message(#call_state{}, iodata()) -> {iodata(), #call_state{}}.
 encode_message(#call_state{response_sender = undefined} = State, Message) ->
@@ -530,12 +542,13 @@ encode_message(#call_state{response_sender = Sender, compression = Compression} 
             Id -> Id
         end,
     case trevrpc_zstd_stream:next(Sender, Message, Compression, Seed, State#call_state.reserve) of
-        {stream, Payload, Next} ->
-            {trevrpc_frame:encode(zstd_stream_message, Payload), State#call_state{
-                response_sender = Next
-            }};
         {message, Next} ->
-            {per_message(State, Message), State#call_state{response_sender = Next}}
+            {per_message(State, Message), State#call_state{response_sender = Next}};
+        {Kind, Payload, Next} ->
+            {
+                trevrpc_frame:encode(trevrpc_zstd_stream:frame_type(Kind), Payload),
+                State#call_state{response_sender = Next}
+            }
     end.
 
 per_message(#call_state{response_dict = none}, Message) ->
@@ -684,7 +697,9 @@ read(#call_state{stream = Stream, received = Received, max_messages = Max} = Sta
             end;
         {ok, {Type, _}, Next} when
             Type =:= message orelse Type =:= zstd_message orelse
-                (Type =:= zstd_stream_message andalso State#call_state.stream_decoder =/= undefined),
+                ((Type =:= zstd_stream_message orelse Type =:= field_message orelse
+                    Type =:= zstd_field_message) andalso
+                    State#call_state.stream_decoder =/= undefined),
             Received >= Max
         ->
             {{error, {too_many_messages, Max}}, State#call_state{stream = Next}};
@@ -692,10 +707,18 @@ read(#call_state{stream = Stream, received = Received, max_messages = Max} = Sta
             {{ok, Frame}, State#call_state{stream = Next, received = Received + 1}};
         {ok, {zstd_message, Payload}, Next} ->
             inflate(Payload, State#call_state{stream = Next});
-        {ok, {zstd_stream_message, Payload}, Next} when
-            State#call_state.stream_decoder =/= undefined
+        {ok, {Type, Payload}, Next} when
+            Type =:= zstd_stream_message; Type =:= field_message; Type =:= zstd_field_message
         ->
-            inflate_stream(Payload, State#call_state{stream = Next});
+            case State#call_state.stream_decoder of
+                undefined ->
+                    {{error, {unexpected, Type}}, State#call_state{stream = Next}};
+                Decoder ->
+                    case trevrpc_zstd_stream:takes(Type, Decoder) of
+                        true -> inflate_stream(Type, Payload, State#call_state{stream = Next});
+                        false -> {{error, {unexpected, Type}}, State#call_state{stream = Next}}
+                    end
+            end;
         {ok, {Type, _}, Next} ->
             {{error, {unexpected, Type}}, State#call_state{stream = Next}};
         {eof, Next} ->
@@ -768,18 +791,22 @@ inflate(Payload, #call_state{compression = Compression, max_frame_size = Max} = 
             {{error, {invalid, Message}}, State}
     end.
 
-%% A ZSTD_STREAM_MESSAGE of a request stream whose call decodes them.
-inflate_stream(Payload, #call_state{stream_decoder = Decoder, max_frame_size = Max} = State) ->
-    case trevrpc_zstd_stream:decode(Decoder, Payload, Max) of
+%% A ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE of a request
+%% stream whose call decodes them.
+inflate_stream(Type, Payload, #call_state{stream_decoder = Decoder, max_frame_size = Max} = State) ->
+    case trevrpc_zstd_stream:decode(Type, Decoder, Payload, Max) of
         {ok, Message, Next} ->
             case trevrpc_stream:charge_message(byte_size(Message), State#call_state.stream) of
                 {ok, Charged} ->
-                    {{ok, {message, Message}}, State#call_state{
-                        stream = Charged,
-                        stream_decoder = Next,
-                        received = State#call_state.received + 1,
-                        stream_received = State#call_state.stream_received + 1
-                    }};
+                    {
+                        {ok, {message, Message}},
+                        field_received(Type, State#call_state{
+                            stream = Charged,
+                            stream_decoder = Next,
+                            received = State#call_state.received + 1,
+                            stream_received = State#call_state.stream_received + 1
+                        })
+                    };
                 {error, Reason, Failed} ->
                     {{error, Reason}, State#call_state{stream = Failed}}
             end;
@@ -788,6 +815,12 @@ inflate_stream(Payload, #call_state{stream_decoder = Decoder, max_frame_size = M
         {error, {invalid, Message}} ->
             {{error, {invalid, Message}}, State}
     end.
+
+%% Counts a request that arrived field-compressed.
+field_received(zstd_stream_message, State) ->
+    State;
+field_received(_Field, #call_state{field_received = Received} = State) ->
+    State#call_state{field_received = Received + 1}.
 
 count_compressed(0, #call_state{plain_received = Plain} = State) ->
     State#call_state{plain_received = Plain + 1};
@@ -830,6 +863,16 @@ read_status({unexpected, zstd_stream_message}, _State) ->
     trevrpc_status:new(
         invalid_argument,
         <<"request stream carried ZSTD_STREAM_MESSAGE without stream compression">>
+    );
+read_status({unexpected, field_message}, _State) ->
+    trevrpc_status:new(
+        invalid_argument,
+        <<"request stream carried FIELD_MESSAGE without field compression">>
+    );
+read_status({unexpected, zstd_field_message}, _State) ->
+    trevrpc_status:new(
+        invalid_argument,
+        <<"request stream carried ZSTD_FIELD_MESSAGE without stream compression and field compression">>
     );
 read_status({unexpected, Type}, _State) ->
     trevrpc_status:new(

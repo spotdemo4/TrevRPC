@@ -131,11 +131,11 @@ message(I) ->
 
 %% Sends `Messages` through `Sender`, decoding what goes stream-compressed,
 %% and returns how many did.
-round_trip(Sender0, Messages, Reserve) ->
+round_trip(Sender0, Messages, Account) ->
     Config = config(),
     {_, _, Streamed} = lists:foldl(
         fun(Message, {Sender, Decoder, Count}) ->
-            case trevrpc_zstd_stream:next(Sender, Message, Config, 0, Reserve) of
+            case trevrpc_zstd_stream:next(Sender, Message, Config, 0, Account) of
                 {stream, Payload, Next} ->
                     {ok, Message, Decoded} = trevrpc_zstd_stream:decode(
                         Decoder, iolist_to_binary(Payload), ?MAX
@@ -151,12 +151,12 @@ round_trip(Sender0, Messages, Reserve) ->
     Streamed.
 
 senders_start_at_the_third_message_once_enabled_test() ->
-    Yes = fun() -> true end,
+    Yes = fun(_, _) -> true end,
     Messages = [message(I) || I <- lists:seq(1, 10)],
     ?assertEqual(8, round_trip(trevrpc_zstd_stream:sender(true), Messages, Yes)),
     ?assertEqual(0, round_trip(trevrpc_zstd_stream:sender(false), Messages, Yes)),
     %% A spent budget keeps the direction per message.
-    ?assertEqual(0, round_trip(trevrpc_zstd_stream:sender(true), Messages, fun() -> false end)),
+    ?assertEqual(0, round_trip(trevrpc_zstd_stream:sender(true), Messages, fun(_, _) -> false end)),
     %% Enabled late, it starts with the next message.
     Config = config(),
     {message, S1} = trevrpc_zstd_stream:next(
@@ -213,3 +213,203 @@ budgets_reserve_and_release_test() ->
     ok = trevrpc_zstd_stream:release(Budget, 600),
     ?assert(trevrpc_zstd_stream:reserve(Budget, 1000)),
     ?assertNot(trevrpc_zstd_stream:reserve(Budget, 1)).
+
+%%% Field compression
+
+%% Sends `Messages` through `Sender` with `Account`, decoding every frame with
+%% a receiver of everything, and returns the kinds of the frames in order, the
+%% sender, and what `Account` was asked.
+field_round_trip(Sender0, Messages, Account) ->
+    Config = config(),
+    {Kinds, Sender, _} = lists:foldl(
+        fun(Message, {Kinds, Sender, Decoder}) ->
+            case trevrpc_zstd_stream:next(Sender, Message, Config, 0, Account) of
+                {message, Next} ->
+                    {[message | Kinds], Next, Decoder};
+                {Kind, Payload, Next} ->
+                    Type = trevrpc_zstd_stream:frame_type(Kind),
+                    ?assert(trevrpc_zstd_stream:takes(Type, Decoder)),
+                    {ok, Message, Decoded} = trevrpc_zstd_stream:decode(
+                        Type, Decoder, iolist_to_binary(Payload), ?MAX
+                    ),
+                    {[Kind | Kinds], Next, Decoded}
+            end
+        end,
+        {[], Sender0, trevrpc_zstd_stream:with_fields(trevrpc_zstd_stream:decoder(Config, all))},
+        Messages
+    ),
+    {lists:reverse(Kinds), Sender}.
+
+%% An account that takes everything, and tells the test what it was asked.
+account(Reply) ->
+    Self = self(),
+    fun(What, Cost) ->
+        Self ! {account, What, Cost},
+        Reply(What)
+    end.
+
+accounted() ->
+    receive
+        {account, What, Cost} -> [{What, Cost} | accounted()]
+    after 0 -> []
+    end.
+
+fields_sender(Enabled) ->
+    trevrpc_zstd_stream:with_fields(trevrpc_zstd_stream:sender(true), 1 bsl 20, Enabled).
+
+quotes() -> trevrpc_fields_tests:messages(<<"quote">>).
+
+field_senders_take_the_messages_once_enabled_test() ->
+    Yes = account(fun(_) -> true end),
+    Quotes = quotes(),
+    {Kinds, _} = field_round_trip(fields_sender(true), Quotes, Yes),
+    %% Field-compressed from the first message, and with zstd once its context
+    %% starts at the third while it pays.
+    ?assertMatch([field, field | _], Kinds),
+    ?assert(lists:all(fun(Kind) -> Kind =:= field orelse Kind =:= zstd_field end, Kinds)),
+    ?assert(lists:member(zstd_field, Kinds)),
+    %% Not enabled yet, they go as they did before.
+    {Before, _} = field_round_trip(fields_sender(false), Quotes, Yes),
+    ?assertEqual([], [Kind || Kind <- Before, Kind =:= field orelse Kind =:= zstd_field]),
+    ?assertMatch([message, message, stream | _], Before),
+    %% Enabled late, with the next message.
+    Sender = fields_sender(false),
+    {message, S1} = trevrpc_zstd_stream:next(Sender, hd(Quotes), config(), 0, Yes),
+    ?assertMatch(
+        {field, _, _},
+        trevrpc_zstd_stream:next(
+            trevrpc_zstd_stream:enable_fields(S1), lists:nth(2, Quotes), config(), 0, Yes
+        )
+    ),
+    %% A sender without field compression ignores the answer.
+    ?assertMatch(
+        {message, _},
+        trevrpc_zstd_stream:next(
+            trevrpc_zstd_stream:enable_fields(trevrpc_zstd_stream:sender(false)),
+            hd(Quotes),
+            config(),
+            0,
+            Yes
+        )
+    ).
+
+field_senders_send_what_the_field_encoder_declines_another_way_test() ->
+    Yes = account(fun(_) -> true end),
+    Quotes = quotes(),
+    %% JSON is not protobuf, so it goes per message, and the zstd context takes
+    %% it from the third; the field state is left as it was.
+    Mixed = lists:append([[Quote, message(I)] || {I, Quote} <- lists:enumerate(Quotes)]),
+    {Kinds, _} = field_round_trip(fields_sender(true), Mixed, Yes),
+    ?assertEqual(
+        length(Quotes), length([Kind || Kind <- Kinds, Kind =:= field orelse Kind =:= zstd_field])
+    ),
+    ?assertMatch([field, message, zstd_field, stream | _], Kinds).
+
+field_senders_stop_past_the_frame_size_test() ->
+    Yes = account(fun(_) -> true end),
+    Sender = trevrpc_zstd_stream:with_fields(trevrpc_zstd_stream:sender(true), 8, true),
+    %% The payload is larger than the receiver takes, and the encoder has seen
+    %% the message the receiver never will, so no later message is
+    %% field-compressed.
+    {Kinds, _} = field_round_trip(Sender, quotes(), Yes),
+    ?assertEqual([], [Kind || Kind <- Kinds, Kind =:= field orelse Kind =:= zstd_field]).
+
+field_senders_reserve_what_their_state_holds_in_steps_test() ->
+    Step = trevrpc_zstd_stream:field_step(),
+    %% 100 fields of random values, which the sender keeps a view of.
+    rand:seed(exsss, {5, 5, 5}),
+    Wide = fun() ->
+        iolist_to_binary([
+            <<((Field bsl 3) bor 2), 40, (rand:bytes(40))/binary>>
+         || Field <- lists:seq(1, 15)
+        ])
+    end,
+    Messages = [Wide() || _ <- lists:seq(1, 40)],
+    Yes = account(fun(_) -> true end),
+    {Kinds, _} = field_round_trip(fields_sender(true), Messages, Yes),
+    ?assert(lists:all(fun(Kind) -> Kind =/= message end, Kinds)),
+    Reserved = [Cost || {reserve, Cost} <- accounted(), Cost =:= Step],
+    %% A step covers the first message; the tables take more.
+    ?assert(length(Reserved) >= 3),
+    %% A budget with room for one step and the zstd context stops field
+    %% compression when the state outgrows the step, and gives back what the
+    %% direction reserved. The message that crossed still goes out as a field
+    %% message, and the ones after it go another way.
+    Budget = trevrpc_zstd_stream:budget(Step + trevrpc_zstd_stream:encoder_cost()),
+    Spent = fun
+        (reserve, Cost) -> trevrpc_zstd_stream:reserve(Budget, Cost);
+        (release, Cost) -> trevrpc_zstd_stream:release(Budget, Cost) =:= ok
+    end,
+    {Stopped, _} = field_round_trip(fields_sender(true), Messages, Spent),
+    ?assertMatch([field | _], Stopped),
+    Fields = length([Kind || Kind <- Stopped, Kind =:= field orelse Kind =:= zstd_field]),
+    ?assert(Fields > 0 andalso Fields < length(Messages)),
+    %% What it gave back is what it held: the zstd context's cost remains.
+    ?assert(trevrpc_zstd_stream:reserve(Budget, Step)),
+    ?assertNot(trevrpc_zstd_stream:reserve(Budget, 1)).
+
+field_gate_tries_zstd_again_every_32_messages_test() ->
+    Yes = account(fun(_) -> true end),
+    %% Random text zstd cannot shrink: unique values of 40 bytes.
+    rand:seed(exsss, {6, 6, 6}),
+    Messages = [<<10, 40, (rand:bytes(40))/binary>> || _ <- lists:seq(1, 140)],
+    {Kinds, _} = field_round_trip(fields_sender(true), Messages, Yes),
+    Zstd = [I || {I, zstd_field} <- lists:enumerate(Kinds)],
+    %% It tries from the third message, which starts the context, while it
+    %% pays, and then once every 33 messages.
+    ?assertMatch([3 | _], Zstd),
+    Later = [I || I <- Zstd, I > 10],
+    ?assert(length(Later) >= 3),
+    ?assertEqual(
+        [33], lists:usort([B - A || {A, B} <- lists:zip(lists:droplast(Later), tl(Later))])
+    ).
+
+decoders_take_the_frames_of_their_directions_test() ->
+    Zstd = trevrpc_zstd_stream:decoder(config(), all),
+    Fields = trevrpc_zstd_stream:field_decoder(),
+    Both = trevrpc_zstd_stream:with_fields(Zstd),
+    Takes = fun(Decoder) ->
+        [
+            trevrpc_zstd_stream:takes(Type, Decoder)
+         || Type <- [zstd_stream_message, field_message, zstd_field_message]
+        ]
+    end,
+    ?assertEqual([true, false, false], Takes(Zstd)),
+    ?assertEqual([false, true, false], Takes(Fields)),
+    ?assertEqual([true, true, true], Takes(Both)).
+
+receivers_follow_the_golden_field_vectors_test_() ->
+    Vectors = trevrpc_fields_tests:vectors(),
+    [
+        {binary_to_list(Name), fun() ->
+            Sequence = trevrpc_fields_tests:sequence(<<"zfields.", Name/binary>>, Vectors),
+            ?assert(length(Sequence) >= 2),
+            lists:foldl(
+                fun({Payload, Message}, Decoder) ->
+                    {ok, Message, Next} = trevrpc_zstd_stream:decode(
+                        zstd_field_message, Decoder, Payload, ?MAX
+                    ),
+                    Next
+                end,
+                trevrpc_zstd_stream:with_fields(trevrpc_zstd_stream:decoder(config(), all)),
+                Sequence
+            )
+        end}
+     || Name <- [<<"quote">>, <<"metric">>]
+    ].
+
+a_field_message_size_is_checked_before_it_is_decompressed_test() ->
+    [{Payload, _} | _] = trevrpc_fields_tests:sequence(
+        <<"zfields.quote">>, trevrpc_fields_tests:vectors()
+    ),
+    Decoder = trevrpc_zstd_stream:with_fields(trevrpc_zstd_stream:decoder(config(), all)),
+    ?assertMatch(
+        {error, {too_large, _}}, trevrpc_zstd_stream:decode(zstd_field_message, Decoder, Payload, 4)
+    ),
+    %% A payload that does not decode as fields, though it decompresses.
+    {ok, Encoder} = trevrpc_zstd_stream:encoder(config(), 0, 1),
+    {Garbage, _} = trevrpc_zstd_stream:encode(Encoder, <<12, 12, 12>>),
+    ?assertMatch(
+        {error, {invalid, _}},
+        trevrpc_zstd_stream:decode(zstd_field_message, Decoder, iolist_to_binary(Garbage), ?MAX)
+    ).

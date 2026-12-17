@@ -57,10 +57,10 @@ encode_messages(Flow, Messages) ->
 Decodes a datagram payload into its flow ID and messages, in order.
 
 Every other frame type, known or not, is skipped, except
-ZSTD_STREAM_MESSAGE, which needs a stream's ordered delivery. The whole
-datagram is dropped (`error`) when it has no flow ID or flow 0, which no
-call has, when its frames do not exactly fill it, or when it holds a
-ZSTD_STREAM_MESSAGE.
+ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and ZSTD_FIELD_MESSAGE, which need a
+stream's ordered delivery. The whole datagram is dropped (`error`) when it
+has no flow ID or flow 0, which no call has, when its frames do not exactly
+fill it, or when it holds one of those three.
 
 Frames are not checked against the frame size limit, as the Go runtime
 does not check them: a datagram is bounded by the path MTU, far below any
@@ -106,6 +106,8 @@ frames(Bin, Acc) ->
                         message -> frames(Next, [{message, Payload} | Acc]);
                         zstd_message -> frames(Next, [{zstd_message, Payload} | Acc]);
                         zstd_stream_message -> error;
+                        field_message -> error;
+                        zstd_field_message -> error;
                         _ -> frames(Next, Acc)
                     end;
                 _ ->

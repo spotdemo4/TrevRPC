@@ -198,7 +198,8 @@ full(request, Value) ->
         stream_compression => none,
         connection_metadata => undefined,
         priority => undefined,
-        message_streams => false
+        message_streams => false,
+        field_compression => false
     },
     Request = maps:merge(Defaults, Value),
     Request#{
@@ -219,7 +220,8 @@ full(answer, Value) ->
             dictionaries => [],
             stream_compression => false,
             connection_metadata => 0,
-            message_streams => false
+            message_streams => false,
+            field_compression => false
         },
         Value
     ),

@@ -35,6 +35,9 @@ implement as skipped.
 -export([main/0, server_scenarios/0, compression/1, start_server/1, validator/0]).
 
 -define(STREAM_RECEIVED, <<"interop-stream-compressed-received">>).
+%% How many of those requests arrived field-compressed, which a server that
+%% implements field compression reports next to them.
+-define(FIELD_RECEIVED, <<"interop-field-compressed-received">>).
 -define(PRIORITY_UPDATE, <<"interop-priority-update">>).
 %% How long Echo.ServerStream waits for the priority interop-priority-update
 %% names, and how often it reads the priority meanwhile, in milliseconds.
@@ -318,15 +321,19 @@ priority_value(#{urgency := Urgency, incremental := false}) ->
     <<"u=", (integer_to_binary(Urgency))/binary>>.
 
 %% Runs an Echo handler, adding to an OK end's trailing metadata how many
-%% requests arrived stream-compressed.
+%% requests arrived stream-compressed and how many field-compressed.
 counted(Call, Handler) ->
     case Handler(Call) of
         {error, _} = Error ->
             Error;
         Result ->
-            #{stream := Stream} = trevrpc_call:compressed_received(Call),
+            #{stream := Stream, field := Field} = trevrpc_call:compressed_received(Call),
             trevrpc_call:set_trailers(
-                Call, (trevrpc_call:trailers(Call))#{?STREAM_RECEIVED => integer_to_binary(Stream)}
+                Call,
+                (trevrpc_call:trailers(Call))#{
+                    ?STREAM_RECEIVED => integer_to_binary(Stream),
+                    ?FIELD_RECEIVED => integer_to_binary(Field)
+                }
             ),
             Result
     end.

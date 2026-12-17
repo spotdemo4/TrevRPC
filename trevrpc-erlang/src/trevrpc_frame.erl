@@ -19,7 +19,8 @@ them charges it with `charge/2`.
 
 A reader made with `timed` records when the chunks it is fed arrived
 (`feed/3`), and returns each message frame (MESSAGE, ZSTD_MESSAGE and
-ZSTD_STREAM_MESSAGE) with its `t:trevrpc_arrival:arrival/0`: the time of the
+ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and ZSTD_FIELD_MESSAGE) with its
+`t:trevrpc_arrival:arrival/0`: the time of the
 chunk that brought the frame's first byte, that of the chunk that brought its
 last, the frame's size, and how many of its bytes came after the first chunk.
 Other frames carry none. An untimed reader does none of this.
@@ -65,7 +66,9 @@ Other frames carry none. An untimed reader does none of this.
     | answer
     | datagram_count
     | stream_count
-    | priority_update.
+    | priority_update
+    | field_message
+    | zstd_field_message.
 
 %% A message frame of a timed reader has the time it arrived.
 -type frame() :: {type(), binary()} | {type(), binary(), trevrpc_arrival:arrival()}.
@@ -183,7 +186,7 @@ decode_count(Payload) ->
     end.
 
 -doc "The type code of a known frame type.".
--spec type_code(type()) -> 0..9.
+-spec type_code(type()) -> 0..11.
 type_code(message) -> 0;
 type_code(request) -> 1;
 type_code(headers) -> 2;
@@ -193,7 +196,9 @@ type_code(zstd_stream_message) -> 5;
 type_code(answer) -> 6;
 type_code(datagram_count) -> 7;
 type_code(stream_count) -> 8;
-type_code(priority_update) -> 9.
+type_code(priority_update) -> 9;
+type_code(field_message) -> 10;
+type_code(zstd_field_message) -> 11.
 
 -doc """
 The frame type of a type code, or `unknown` for a code the protocol
@@ -210,6 +215,8 @@ type_name(6) -> answer;
 type_name(7) -> datagram_count;
 type_name(8) -> stream_count;
 type_name(9) -> priority_update;
+type_name(10) -> field_message;
+type_name(11) -> zstd_field_message;
 type_name(Code) when is_integer(Code), Code >= 0 -> unknown.
 
 -doc """
@@ -453,7 +460,11 @@ begin_frame(Bin, #reader{timing = #timing{at = At, from = From, to = To} = Timin
 frame(Type, Payload, _Rest, #reader{timing = undefined}) ->
     {Type, Payload};
 frame(Type, Payload, Rest, #reader{timing = Timing}) when
-    Type =:= message; Type =:= zstd_message; Type =:= zstd_stream_message
+    Type =:= message;
+    Type =:= zstd_message;
+    Type =:= zstd_stream_message;
+    Type =:= field_message;
+    Type =:= zstd_field_message
 ->
     #timing{at = At, to = To, start = Start, first_at = FirstAt, first_end = FirstEnd} = Timing,
     End = To - byte_size(Rest),

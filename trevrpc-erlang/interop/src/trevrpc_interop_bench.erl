@@ -300,6 +300,7 @@ validate(#config{scenario = Scenario} = Config) ->
 compression_scenarios("none") -> all;
 compression_scenarios("dictionary") -> ["unary", "client-stream", "bidi"];
 compression_scenarios("stream") -> ["unary", "client-stream", "bidi"];
+compression_scenarios("stream-zstd") -> ["unary", "client-stream", "bidi"];
 compression_scenarios("stream-dictionary") -> ["unary", "client-stream", "bidi"];
 compression_scenarios(_) -> unknown.
 
@@ -307,7 +308,7 @@ uses_dictionary(#config{compression = Mode}) ->
     Mode =:= "dictionary" orelse Mode =:= "stream-dictionary".
 
 stream_compressed(#config{compression = Mode}) ->
-    Mode =:= "stream" orelse Mode =:= "stream-dictionary".
+    Mode =:= "stream" orelse Mode =:= "stream-zstd" orelse Mode =:= "stream-dictionary".
 
 paced(#config{scenario = Scenario}) ->
     lists:member(Scenario, ["paced", "unreliable-paced", "paced-bulk", "paced-background"]).
@@ -423,8 +424,9 @@ usage(Format, Args) ->
 
 %% One channel per --connections, each with its own connection, with the
 %% bench-pad entry as its connection metadata under --metadata-scope
-%% connection, and with the validator that checks the requests of its calls
-%% under --client-validation on.
+%% connection, with the validator that checks the requests of its calls under
+%% --client-validation on, and without field compression under --compression
+%% stream-zstd, which stream-compresses with zstd alone.
 connect(#config{connections = Count, transport = Transport, flags = Flags} = Config) ->
     Pad =
         case Config of
@@ -438,12 +440,17 @@ connect(#config{connections = Count, transport = Transport, flags = Flags} = Con
             true -> Pad#{validator => trevrpc_interop:validator()};
             false -> Pad
         end,
+    Fields =
+        case Config#config.compression of
+            "stream-zstd" -> Metadata#{field_compression => false};
+            _ -> Metadata
+        end,
     %% The bulk call must share its connection with the paced calls.
     Opts =
         case Config#config.scenario of
-            "paced-bulk" -> Metadata#{max_quic_connections => 1};
-            "paced-background" -> Metadata#{max_quic_connections => 1};
-            _ -> Metadata
+            "paced-bulk" -> Fields#{max_quic_connections => 1};
+            "paced-background" -> Fields#{max_quic_connections => 1};
+            _ -> Fields
         end,
     connect(Count, Transport, Flags, Opts, []).
 

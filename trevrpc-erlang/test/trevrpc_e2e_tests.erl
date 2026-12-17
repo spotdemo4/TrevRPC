@@ -23,6 +23,9 @@
 -define(STREAM_CLIENT_STREAM, <<"/test.Streamed/ClientStream">>).
 -define(STREAM_SERVER_STREAM, <<"/test.Streamed/ServerStream">>).
 -define(STREAM_BIDI, <<"/test.Streamed/Bidi">>).
+%% Like STREAM_CLIENT_STREAM, but its handler sends its response headers at
+%% once, which come after the ANSWER on the stream.
+-define(FIELD_UPLOAD, <<"/test.Streamed/FieldUpload">>).
 %% A route that allows stream compression, but whose requests are droppable.
 -define(DROPPABLE_CLIENT_STREAM, <<"/test.Streamed/DroppableClientStream">>).
 %% The response of a request stream the server refused with `invalid_argument`.
@@ -63,6 +66,9 @@ routes() ->
         ?STREAM_BIDI => typed(#{
             kind => bidirectional_streaming, handler => fun counted_bidi/1, compression => stream
         }),
+        ?FIELD_UPLOAD => typed(#{
+            kind => client_streaming, handler => fun field_upload/1, compression => stream
+        }),
         ?DROPPABLE_CLIENT_STREAM => typed(#{
             kind => client_streaming,
             handler => fun counted_client_stream/1,
@@ -94,6 +100,10 @@ counted_client_stream(Call, Acc) ->
             {error, Status}
     end.
 
+field_upload(Call) ->
+    ok = trevrpc_call:send_headers(Call, #{}),
+    counted_client_stream(Call).
+
 counted_bidi(Call) ->
     case trevrpc_call:recv(Call) of
         {ok, Message} ->
@@ -107,12 +117,13 @@ counted_bidi(Call) ->
     end.
 
 count_trailers(Call) ->
-    #{dictionary := Dictionary, plain := Plain, stream := Stream} =
+    #{dictionary := Dictionary, plain := Plain, stream := Stream, field := Field} =
         trevrpc_call:compressed_received(Call),
     trevrpc_call:set_trailers(Call, #{
         <<"x-dictionary">> => integer_to_binary(Dictionary),
         <<"x-plain">> => integer_to_binary(Plain),
-        <<"x-stream">> => integer_to_binary(Stream)
+        <<"x-stream">> => integer_to_binary(Stream),
+        <<"x-field">> => integer_to_binary(Field)
     }).
 
 unary(<<"fail">>, _Call) ->
@@ -1771,6 +1782,400 @@ reconnect_test(#{credentials := Credentials}) ->
         trevrpc_server:stop(Server2),
         trevrpc_channel:close(Channel)
     end.
+
+%%% Field compression
+
+field_compression_test_() ->
+    [{atom_to_list(Transport), field_compression(Transport)} || Transport <- [quic, tcp]].
+
+field_compression(Transport) ->
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(quic),
+            logger:set_primary_config(level, none),
+            Credentials = (trevrpc_test_tls:credentials())#{transport => Transport},
+            #{credentials => Credentials, server => start_server(Credentials, #{})}
+        end,
+        fun(#{server := Server}) ->
+            trevrpc_server:stop(Server),
+            logger:set_primary_config(level, notice)
+        end,
+        fun(Env) ->
+            [
+                {Name, {timeout, 30, fun() -> Test(Env) end}}
+             || {Name, Test} <- [
+                    {"calls field-compress both ways once answered", fun field_bidi_test/1},
+                    {"uploads field-compress once answered", fun field_upload_test/1},
+                    {"servers send field-compressed responses at once", fun field_responses_test/1},
+                    {"servers decode the golden fields", fun golden_fields_test/1},
+                    {"servers answer only what a call offers and a route allows",
+                        fun field_answer_test/1},
+                    {"a field frame needs its negotiation", fun field_frame_negotiation_test/1},
+                    {"the option turns field compression off", fun field_option_test/1},
+                    {"a spent budget keeps field compression off", fun field_budget_test/1},
+                    {"a server without room for a field sender sends no field responses",
+                        fun field_response_room_test/1}
+                ]
+            ]
+        end}.
+
+field_channel(#{credentials := Credentials, server := Server}, Opts) ->
+    {ok, Channel} = trevrpc_channel:start(
+        maps:merge(
+            (ports(Server))#{
+                host => {127, 0, 0, 1},
+                transport => maps:get(transport, Credentials),
+                server_name => "localhost",
+                cacerts => maps:get(cacerts, Credentials)
+            },
+            Opts
+        )
+    ),
+    ok = trevrpc_channel:wait_until_ready(Channel, 30000),
+    Channel.
+
+%% The messages of the golden `fields.quote` sequence: canonical protobuf, which
+%% field compression takes.
+quotes() ->
+    trevrpc_fields_tests:messages(<<"quote">>).
+
+field_bidi_test(Env) ->
+    Channel = field_channel(Env, #{}),
+    {ok, Call} = trevrpc_client:bidi(Channel, ?STREAM_BIDI, stream_opts()),
+    Messages = lists:sublist(quotes(), 8),
+    [
+        begin
+            ok = trevrpc_client:send(Call, Message),
+            ?assertEqual({ok, Message}, trevrpc_client:recv(Call))
+        end
+     || Message <- Messages
+    ],
+    ok = trevrpc_client:close_send(Call),
+    {eof, Trailers} = trevrpc_client:recv(Call),
+    %% Every request after the first, which goes before the answer unless it
+    %% has arrived, arrives field-compressed, and so stream-compressed.
+    Field = binary_to_integer(maps:get(<<"x-field">>, Trailers)),
+    ?assert(Field >= 7),
+    ?assertEqual(integer_to_binary(Field), maps:get(<<"x-stream">>, Trailers)),
+    trevrpc_channel:close(Channel).
+
+field_upload_test(Env) ->
+    Channel = field_channel(Env, #{}),
+    try
+        {ok, Call} = trevrpc_client:client_stream(Channel, ?FIELD_UPLOAD, stream_opts()),
+        Messages = quotes(),
+        %% The first request goes before the answer. The handler's headers
+        %% come after the ANSWER on the response stream, so once the call has
+        %% read them it has taken the answer, and the rest go field-compressed.
+        ok = trevrpc_client:send(Call, hd(Messages)),
+        ?assertEqual({ok, #{}}, trevrpc_client:headers(Call)),
+        [ok = trevrpc_client:send(Call, Message) || Message <- tl(Messages)],
+        ok = trevrpc_client:close_send(Call),
+        ?assertEqual({ok, iolist_to_binary(Messages)}, trevrpc_client:recv(Call)),
+        {eof, Trailers} = trevrpc_client:recv(Call),
+        ?assert(binary_to_integer(maps:get(<<"x-field">>, Trailers)) >= length(Messages) - 1)
+    after
+        trevrpc_channel:close(Channel)
+    end.
+
+%% The field-compressed frames among `Frames`.
+field_frames(Frames) ->
+    [Frame || {Type, _} = Frame <- Frames, lists:member(Type, [field_message, zstd_field_message])].
+
+field_responses_test(Env) ->
+    Channel = field_channel(Env, #{}),
+    Messages = quotes(),
+    Frames = raw_frames(Channel, [
+        request(#{
+            method => ?STREAM_BIDI,
+            kind => bidirectional_streaming,
+            stream_compression => enabled,
+            field_compression => true
+        })
+        | [trevrpc_frame:encode(message, Message) || Message <- Messages]
+    ]),
+    ?assertMatch(
+        [{answer, #{stream_compression := true, field_compression := true}} | _], Frames
+    ),
+    %% Every response is field-compressed from the first, as a FIELD_MESSAGE or
+    %% a ZSTD_FIELD_MESSAGE, and decodes to its request.
+    Responses = [Frame || {Type, _} = Frame <- Frames, Type =/= answer, Type =/= status],
+    ?assertEqual(length(Messages), length(Responses)),
+    ?assertMatch([{field_message, _}, {field_message, _} | _], Responses),
+    Decoder = trevrpc_zstd_stream:with_fields(
+        trevrpc_zstd_stream:decoder(trevrpc_zstd:plain(), all)
+    ),
+    {Decoded, _} = lists:mapfoldl(
+        fun({Type, Payload}, D) ->
+            {ok, Message, Next} = trevrpc_zstd_stream:decode(Type, D, Payload, 1 bsl 20),
+            {Message, Next}
+        end,
+        Decoder,
+        Responses
+    ),
+    ?assertEqual(Messages, Decoded),
+    %% Not offered, they are not field-compressed.
+    Plain = raw_frames(Channel, [
+        request(#{
+            method => ?STREAM_BIDI,
+            kind => bidirectional_streaming,
+            stream_compression => enabled
+        })
+        | [trevrpc_frame:encode(message, Message) || Message <- Messages]
+    ]),
+    ?assertEqual([], field_frames(Plain)),
+    trevrpc_channel:close(Channel).
+
+golden_fields_test(Env) ->
+    Channel = field_channel(Env, #{}),
+    Vectors = trevrpc_fields_tests:vectors(),
+    Fields = [
+        trevrpc_frame:encode(field_message, Payload)
+     || {Payload, _} <- trevrpc_fields_tests:sequence(<<"fields.quote">>, Vectors)
+    ],
+    Upload = request(#{
+        method => ?STREAM_CLIENT_STREAM,
+        kind => client_streaming,
+        stream_compression => enabled,
+        field_compression => true
+    }),
+    Count = integer_to_binary(length(Fields)),
+    ?assertMatch(
+        [
+            {answer, #{stream_compression := true, field_compression := true}},
+            {message, _},
+            {status, #{code := ok, metadata := #{<<"x-field">> := Count, <<"x-stream">> := Count}}}
+        ],
+        raw_frames(Channel, [Upload | Fields])
+    ),
+    %% ZSTD_FIELD_MESSAGE shares the zstd context of ZSTD_STREAM_MESSAGE.
+    Zstd = [
+        trevrpc_frame:encode(zstd_field_message, Payload)
+     || {Payload, _} <- trevrpc_fields_tests:sequence(<<"zfields.quote">>, Vectors)
+    ],
+    ZstdCount = integer_to_binary(length(Zstd)),
+    ?assertMatch(
+        [
+            {answer, _},
+            {message, _},
+            {status, #{
+                code := ok, metadata := #{<<"x-field">> := ZstdCount, <<"x-stream">> := ZstdCount}
+            }}
+        ],
+        raw_frames(Channel, [Upload | Zstd])
+    ),
+    %% A payload the receiver rejects ends the call.
+    ?assertMatch(
+        [{answer, _}, {status, #{code := invalid_argument}}],
+        raw_frames(Channel, [Upload, trevrpc_frame:encode(field_message, <<12>>)])
+    ),
+    trevrpc_channel:close(Channel).
+
+field_answer_test(Env) ->
+    Channel = field_channel(Env, #{}),
+    Answer = fun(Fields) ->
+        case raw_frames(Channel, [request(Fields)]) of
+            [{answer, Answered} | _] -> maps:get(field_compression, Answered);
+            _ -> none
+        end
+    end,
+    Upload = #{
+        method => ?STREAM_CLIENT_STREAM, kind => client_streaming, field_compression => true
+    },
+    %% Fields alone are taken, as they are from a client that offers no zstd.
+    ?assert(Answer(Upload)),
+    %% Not offered, not answered: no ANSWER at all.
+    ?assertEqual(none, Answer(Upload#{field_compression := false})),
+    %% A route whose requests do not stream, or that does not allow stream
+    %% compression, takes none.
+    ?assertEqual(
+        none, Answer(Upload#{method := ?STREAM_SERVER_STREAM, kind := server_streaming})
+    ),
+    ?assertEqual(none, Answer(Upload#{method := ?CLIENT_STREAM})),
+    ?assertEqual(none, Answer(Upload#{method := ?DROPPABLE_CLIENT_STREAM})),
+    trevrpc_channel:close(Channel).
+
+field_frame_negotiation_test(Env) ->
+    Channel = field_channel(Env, #{}),
+    Fields = trevrpc_frame:encode(field_message, <<0, 0, 0>>),
+    ZstdFields = trevrpc_frame:encode(zstd_field_message, <<0, 0>>),
+    Upload = #{method => ?STREAM_CLIENT_STREAM, kind => client_streaming},
+    %% Without field compression, a FIELD_MESSAGE breaks the protocol, with or
+    %% without stream compression.
+    ?assertMatch(
+        [{answer, _}, {status, #{code := invalid_argument}}],
+        raw_frames(Channel, [request(Upload#{stream_compression => enabled}), Fields])
+    ),
+    ?assertMatch(
+        [{status, #{code := invalid_argument}}],
+        raw_frames(Channel, [request(Upload), Fields])
+    ),
+    %% A ZSTD_FIELD_MESSAGE needs both.
+    ?assertMatch(
+        [{answer, _}, {status, #{code := invalid_argument}}],
+        raw_frames(Channel, [
+            request(Upload#{field_compression => true}), ZstdFields
+        ])
+    ),
+    ?assertMatch(
+        [{answer, _}, {status, #{code := invalid_argument}}],
+        raw_frames(Channel, [
+            request(Upload#{stream_compression => enabled}), ZstdFields
+        ])
+    ),
+    trevrpc_channel:close(Channel).
+
+field_option_test(#{credentials := Credentials} = Env) ->
+    %% A server without field compression answers none, and sends none.
+    Off = start_server(Credentials, #{field_compression => false}),
+    try
+        field_option(Env#{server := Off}, Env)
+    after
+        trevrpc_server:stop(Off)
+    end,
+    %% Only a boolean is an option.
+    ?assertEqual(
+        {error, {invalid_option, field_compression}},
+        trevrpc_channel:start(#{
+            host => {127, 0, 0, 1}, port => 1, field_compression => not_a_boolean
+        })
+    ),
+    ?assertEqual(
+        {error, {invalid_option, field_compression}},
+        trevrpc_server:start(#{
+            cert => maps:get(cert, Credentials),
+            key => maps:get(key, Credentials),
+            routes => routes(),
+            field_compression => not_a_boolean
+        })
+    ).
+
+field_option(OffEnv, Env) ->
+    Messages = quotes(),
+    Channel = field_channel(OffEnv, #{}),
+    try
+        Frames = raw_frames(Channel, [
+            request(#{
+                method => ?STREAM_BIDI,
+                kind => bidirectional_streaming,
+                stream_compression => enabled,
+                field_compression => true
+            })
+            | [trevrpc_frame:encode(message, Message) || Message <- lists:sublist(Messages, 6)]
+        ]),
+        ?assertMatch([{answer, #{field_compression := false}} | _], Frames),
+        ?assertEqual([], field_frames(Frames))
+    after
+        trevrpc_channel:close(Channel)
+    end,
+    %% A client call with field compression off offers none, and sends none.
+    {Offers, Result} = traced_field_offers(fun() ->
+        Quiet = field_channel(Env, #{field_compression => false}),
+        try
+            {ok, Call} = trevrpc_client:bidi(Quiet, ?STREAM_BIDI, stream_opts()),
+            [
+                begin
+                    ok = trevrpc_client:send(Call, Message),
+                    {ok, Message} = trevrpc_client:recv(Call)
+                end
+             || Message <- lists:sublist(Messages, 6)
+            ],
+            ok = trevrpc_client:close_send(Call),
+            {eof, Trailers} = trevrpc_client:recv(Call),
+            Trailers
+        after
+            trevrpc_channel:close(Quiet)
+        end
+    end),
+    ?assertEqual([false], Offers),
+    ?assertEqual(<<"0">>, maps:get(<<"x-field">>, Result)),
+    ?assertEqual(<<"4">>, maps:get(<<"x-stream">>, Result)).
+
+%% The `field_compression` offers that the calls of `Fun`, which runs in a
+%% process of its own, made, and its result.
+traced_field_offers(Fun) ->
+    Self = self(),
+    Worker = spawn(fun() ->
+        receive
+            go -> Self ! {done, self(), Fun()}
+        end
+    end),
+    1 = erlang:trace(Worker, true, [call]),
+    _ = erlang:trace_pattern({trevrpc_wire, encode_request, 1}, true, []),
+    Worker ! go,
+    Result =
+        receive
+            {done, Worker, Done} -> Done
+        after 20000 -> erlang:error(timeout)
+        end,
+    _ = erlang:trace_pattern({trevrpc_wire, encode_request, 1}, false, []),
+    Delivered = erlang:trace_delivered(Worker),
+    receive
+        {trace_delivered, Worker, Delivered} -> ok
+    end,
+    {field_offers(Worker), Result}.
+
+field_offers(Pid) ->
+    receive
+        {trace, Pid, call, {trevrpc_wire, encode_request, [#{field_compression := Offer}]}} ->
+            [Offer | field_offers(Pid)]
+    after 0 -> []
+    end.
+
+field_budget_test(#{credentials := Credentials} = Env) ->
+    %% Room for the zstd context of a request stream, not for its field state.
+    Server = start_server(Credentials, #{
+        stream_compression_memory => trevrpc_zstd_stream:decoder_cost()
+    }),
+    Channel = field_channel(Env#{server := Server}, #{}),
+    try
+        ?assertMatch(
+            [{answer, #{stream_compression := true, field_compression := false}} | _],
+            raw_frames(Channel, [
+                request(#{
+                    method => ?STREAM_CLIENT_STREAM,
+                    kind => client_streaming,
+                    stream_compression => enabled,
+                    field_compression => true
+                })
+            ])
+        )
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
+
+%% A server whose budget has room for a call's receivers but not for the first
+%% step of a field sender answers that it decodes field-compressed requests,
+%% and sends its responses as it would without field compression, as the Go
+%% server does when it cannot attach a field sender.
+field_response_room_test(#{credentials := Credentials} = Env) ->
+    Receivers = trevrpc_zstd_stream:decoder_cost() + trevrpc_fields:decoder_memory(),
+    Step = trevrpc_zstd_stream:field_step(),
+    Responses = fun(Memory) ->
+        Server = start_server(Credentials, #{stream_compression_memory => Memory}),
+        Channel = field_channel(Env#{server := Server}, #{}),
+        try
+            Frames = raw_frames(Channel, [
+                request(#{
+                    method => ?STREAM_BIDI,
+                    kind => bidirectional_streaming,
+                    stream_compression => enabled,
+                    field_compression => true
+                })
+                | [trevrpc_frame:encode(message, Message) || Message <- lists:sublist(quotes(), 6)]
+            ]),
+            ?assertMatch([{answer, #{field_compression := true}} | _], Frames),
+            {length(field_frames(Frames)), length([F || {message, _} = F <- Frames])}
+        after
+            trevrpc_channel:close(Channel),
+            trevrpc_server:stop(Server)
+        end
+    end,
+    %% One byte short of a step: every response goes as a plain message.
+    ?assertEqual({0, 6}, Responses(Receivers + Step - 1)),
+    %% With the step, every response is field-compressed.
+    ?assertEqual({6, 0}, Responses(Receivers + Step)).
 
 stream_opts() ->
     (typed_opts())#{compression => stream}.

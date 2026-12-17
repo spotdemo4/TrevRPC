@@ -35,7 +35,8 @@ What a receiver makes of a stream:
   it (QUIC `STOP_SENDING` code 1) and goes on.
 - `invalid`: a protocol error that fails the call: a stream that ends
   without exactly one message frame, ends inside a frame, or holds any
-  other known frame, ZSTD_STREAM_MESSAGE included.
+  other known frame, ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and
+  ZSTD_FIELD_MESSAGE included.
 - `{frame_too_large, Length}`: a frame longer than the frame size
   limit.
 - `{body_too_large, Budget}`: the stream would cost more than the

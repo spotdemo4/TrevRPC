@@ -49,6 +49,12 @@ if the server refuses the call before its handler runs, replays it
 without stream compression on a new stream, transparently. A send that
 would keep more waits for the answer.
 
+Such a call also offers field compression, unless the channel's
+`field_compression` option is `false`: the server may then encode its
+responses field by field against the earlier ones, and the call does the
+same for the requests it sends after the server's answer, which are never
+optimistic. A message that is not canonical protobuf goes another way.
+
 `delivery` (see `t:trevrpc_datagram:directions/0`), which generated
 code passes from the method's schema options, gives a streaming call a
 flow when a direction it streams is `droppable` or `unreliable` and the
@@ -216,9 +222,11 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     accept = [] :: [non_neg_integer()],
     requests = none :: non_neg_integer() | {pending, non_neg_integer()} | none,
     learn :: pos_integer() | undefined,
-    %% Stream compression: what the REQUEST offered, the response stream's
-    %% decompressing context, and the request stream's sender.
+    %% Stream compression: what the REQUEST offered, whether it offered field
+    %% compression, the response stream's receiver, and the request stream's
+    %% sender.
     offer = none :: trevrpc_wire:stream_compression(),
+    fields = false :: boolean(),
     stream_decoder :: trevrpc_zstd_stream:decoder() | undefined,
     request_sender :: trevrpc_zstd_stream:sender() | undefined,
     %% An optimistic call waiting for the server's decision keeps copies of
@@ -549,46 +557,79 @@ check_delivery(Delivery) ->
         error -> {error, trevrpc_status:new(invalid_argument, <<"invalid delivery option">>)}
     end.
 
-request_frame(#cstate{request = Fields, offer = Offer}, Deadline) ->
+request_frame(#cstate{request = Fields, offer = Offer, fields = Offered}, Deadline) ->
     trevrpc_frame:encode(
         request,
         trevrpc_wire:encode_request(Fields#{
-            timeout_nanos => timeout_nanos(Deadline), stream_compression => Offer
+            timeout_nanos => timeout_nanos(Deadline),
+            stream_compression => Offer,
+            field_compression => Offered
         })
     ).
 
 %% Offers stream compression for the directions the call streams and its
-%% options allow, within the channel's budget. An offer says the client
-%% decodes stream-compressed responses, so a call whose responses stream
-%% offers only if it can reserve their decompressing context. A call whose
-%% requests may be stream-compressed is optimistic while the connection's
-%% server accepts that and the budget has room for its compressing context.
+%% options allow, within the channel's budget, and field compression along
+%% with it unless the channel turned it off. An offer says the client decodes
+%% stream-compressed responses, so a call whose responses stream offers only
+%% if it can reserve their receiver's memory; field-compressed responses need
+%% memory too, and without it the call offers no field compression, in either
+%% direction. A call whose requests may be stream-compressed is optimistic
+%% while the connection's server accepts that and the budget has room for its
+%% compressing context. The memory of a sender is reserved as its state grows.
 offer(
     #client_call{kind = Kind, channel = Channel},
     Info,
     #cstate{modes = {Requests, Responses}} = State
 ) ->
-    #{stream_budget := Budget, optimistic := Optimistic, id := Id, ref := Ref} = Info,
+    #{
+        stream_budget := Budget,
+        field_compression := FieldsAllowed,
+        optimistic := Optimistic,
+        id := Id,
+        ref := Ref
+    } = Info,
     StreamRequests =
         Requests =:= stream andalso trevrpc_wire:streams_requests(Kind) andalso
             Budget =/= undefined,
     StreamResponses =
         Responses =:= stream andalso trevrpc_wire:streams_responses(Kind) andalso
             Budget =/= undefined,
-    Decoder =
+    %% The offer says the client decodes field-compressed responses, so a call
+    %% whose responses stream offers it only with a receiver that takes them.
+    Fields0 =
+        FieldsAllowed andalso Budget =/= undefined andalso
+            (StreamResponses orelse not trevrpc_wire:streams_responses(Kind)),
+    {Decoder, Fields1} =
         case StreamResponses of
             true ->
+                Decoding = trevrpc_zstd_stream:decoder(
+                    State#cstate.compression, State#cstate.accept
+                ),
+                Cost = trevrpc_zstd_stream:decoder_cost(),
                 case
-                    trevrpc_channel:reserve(Channel, Id, Ref, trevrpc_zstd_stream:decoder_cost())
+                    Fields0 andalso
+                        trevrpc_channel:reserve(
+                            Channel, Id, Ref, Cost + trevrpc_fields:decoder_memory()
+                        )
                 of
                     true ->
-                        trevrpc_zstd_stream:decoder(State#cstate.compression, State#cstate.accept);
+                        {trevrpc_zstd_stream:with_fields(Decoding), true};
                     false ->
-                        refused
+                        case trevrpc_channel:reserve(Channel, Id, Ref, Cost) of
+                            true -> {Decoding, false};
+                            false -> {refused, false}
+                        end
                 end;
             false ->
-                undefined
+                {undefined, Fields0}
         end,
+    %% Without a receiver, field compression is only for the requests, which
+    %% need room for the first step of their sender.
+    Fields =
+        Fields1 andalso
+            (Decoder =/= undefined orelse
+                (StreamRequests andalso
+                    trevrpc_zstd_stream:has_room(Budget, trevrpc_zstd_stream:field_step()))),
     case Decoder =/= refused andalso (StreamRequests orelse StreamResponses) of
         false ->
             State;
@@ -601,13 +642,21 @@ offer(
                     true -> optimistic;
                     false -> enabled
                 end,
+            Sender = trevrpc_zstd_stream:sender(Offer =:= optimistic),
             State#cstate{
                 offer = Offer,
+                fields = Fields,
                 stream_decoder = Decoder,
                 request_sender =
-                    case StreamRequests of
-                        true -> trevrpc_zstd_stream:sender(Offer =:= optimistic);
-                        false -> undefined
+                    case {StreamRequests, Fields} of
+                        {true, true} ->
+                            trevrpc_zstd_stream:with_fields(
+                                Sender, State#cstate.max_frame_size, false
+                            );
+                        {true, false} ->
+                            Sender;
+                        {false, _} ->
+                            undefined
                     end,
                 deciding = Offer =:= optimistic
             }
@@ -842,9 +891,11 @@ keep(#cstate{deciding = true, kept = Kept, kept_bytes = Bytes} = State, Message)
 keep(State, _Message) ->
     State.
 
-%% The frame of a request message: a ZSTD_STREAM_MESSAGE once the request
-%% stream's context runs, else a ZSTD_MESSAGE when the call's request
-%% dictionary is shared and makes the message shorter, else a MESSAGE.
+%% The frame of a request message: a FIELD_MESSAGE or ZSTD_FIELD_MESSAGE once
+%% the server's ANSWER enabled field compression and the field encoder takes
+%% the message, else a ZSTD_STREAM_MESSAGE once the request stream's context
+%% runs, else a ZSTD_MESSAGE when the call's request dictionary is shared and
+%% makes the message shorter, else a MESSAGE.
 encode_request(_Call, #cstate{request_sender = undefined} = State, Message) ->
     {per_message(State, Message), State};
 encode_request(#client_call{channel = Channel}, #cstate{request_sender = Sender} = State, Message) ->
@@ -852,22 +903,26 @@ encode_request(#client_call{channel = Channel}, #cstate{request_sender = Sender}
     %% The context starts from the requests' dictionary once it is shared.
     Seed =
         case State#cstate.requests of
-            Id when is_integer(Id) -> Id;
+            Dictionary when is_integer(Dictionary) -> Dictionary;
             _ -> 0
         end,
-    Reserve = fun() ->
-        trevrpc_channel:reserve(
-            Channel,
-            trevrpc_stream:id(Stream),
-            trevrpc_stream:ref(Stream),
-            trevrpc_zstd_stream:encoder_cost()
-        )
+    Id = trevrpc_stream:id(Stream),
+    Ref = trevrpc_stream:ref(Stream),
+    Account = fun
+        (reserve, Cost) ->
+            trevrpc_channel:reserve(Channel, Id, Ref, Cost);
+        (release, Cost) ->
+            ok = trevrpc_channel:release(Channel, Id, Ref, Cost),
+            true
     end,
-    case trevrpc_zstd_stream:next(Sender, Message, Compression, Seed, Reserve) of
-        {stream, Payload, Next} ->
-            {trevrpc_frame:encode(zstd_stream_message, Payload), State#cstate{request_sender = Next}};
+    case trevrpc_zstd_stream:next(Sender, Message, Compression, Seed, Account) of
         {message, Next} ->
-            {per_message(State, Message), State#cstate{request_sender = Next}}
+            {per_message(State, Message), State#cstate{request_sender = Next}};
+        {Kind, Payload, Next} ->
+            {
+                trevrpc_frame:encode(trevrpc_zstd_stream:frame_type(Kind), Payload),
+                State#cstate{request_sender = Next}
+            }
     end.
 
 per_message(#cstate{requests = Id, compression = Compression}, Message) when is_integer(Id) ->
@@ -1016,6 +1071,7 @@ replay(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call,
                 answered = false,
                 update = undefined,
                 offer = none,
+                fields = false,
                 stream_decoder = undefined,
                 request_sender = undefined,
                 deciding = false,
@@ -1797,16 +1853,22 @@ frame(Call, {zstd_message, Payload}, State) ->
         {error, {invalid, Message}} ->
             protocol_error(Call, State, Message)
     end;
-frame(Call, {zstd_stream_message, Payload}, #cstate{stream_decoder = Decoder} = State) when
-    Decoder =/= undefined
+frame(Call, {Type, Payload}, #cstate{stream_decoder = Decoder} = State) when
+    Decoder =/= undefined,
+    (Type =:= zstd_stream_message orelse Type =:= field_message orelse Type =:= zstd_field_message)
 ->
-    case trevrpc_zstd_stream:decode(Decoder, Payload, State#cstate.max_frame_size) of
-        {ok, Message, Next} ->
-            message(Call, Message, State#cstate{stream_decoder = Next});
-        {error, {too_large, Size}} ->
-            read_failed(Call, {frame_too_large, Size}, State);
-        {error, {invalid, Message}} ->
-            protocol_error(Call, State, Message)
+    case trevrpc_zstd_stream:takes(Type, Decoder) of
+        true ->
+            case trevrpc_zstd_stream:decode(Type, Decoder, Payload, State#cstate.max_frame_size) of
+                {ok, Message, Next} ->
+                    message(Call, Message, State#cstate{stream_decoder = Next});
+                {error, {too_large, Size}} ->
+                    read_failed(Call, {frame_too_large, Size}, State);
+                {error, {invalid, Message}} ->
+                    protocol_error(Call, State, Message)
+            end;
+        false ->
+            unexpected_frame(Call, Type, State)
     end;
 frame(Call, {status, Payload}, State) ->
     case trevrpc_wire:decode_status(Payload) of
@@ -1832,6 +1894,9 @@ frame(Call, {status, Payload}, State) ->
             protocol_error(Call, State, <<"malformed STATUS">>)
     end;
 frame(Call, {Type, _Payload}, State) ->
+    unexpected_frame(Call, Type, State).
+
+unexpected_frame(Call, Type, State) ->
     protocol_error(
         Call,
         State,
@@ -1880,7 +1945,8 @@ end_held(#cstate{stream = Stream} = State) ->
 %% dictionary only if they include it. `stream_compression` enables the
 %% request stream's context, accepts an optimistic call's requests, and
 %% makes the connection's calls optimistic again; an optimistic call
-%% answered without it broke the protocol.
+%% answered without it broke the protocol. `field_compression` enables the
+%% request stream's field compression.
 answer(Call, Payload, State) ->
     case trevrpc_wire:decode_answer(Payload) of
         {ok, #{stream_compression := false}} when State#cstate.deciding ->
@@ -1888,13 +1954,15 @@ answer(Call, Payload, State) ->
         {ok, #{
             dictionaries := Dictionaries,
             stream_compression := Stream,
+            field_compression := Fields,
             connection_metadata := Confirmed,
             message_streams := Accepted
         }} ->
             confirm_metadata(Call, Confirmed, State),
             accept_streams(Accepted, State),
             Learned = learn(Call, Dictionaries, State),
-            {ok, enable_stream(Call, Stream, Learned#cstate{answered = true})};
+            Enabled = enable_stream(Call, Stream, Learned#cstate{answered = true}),
+            {ok, enable_fields(Fields, Enabled)};
         error ->
             {error, <<"malformed ANSWER">>}
     end.
@@ -1945,6 +2013,11 @@ enable_stream(#client_call{channel = Channel}, true, #cstate{request_sender = Se
     trevrpc_channel:optimism(Channel, State#cstate.generation, true),
     State#cstate{request_sender = trevrpc_zstd_stream:enable(Sender)};
 enable_stream(_Call, true, State) ->
+    State.
+
+enable_fields(true, #cstate{request_sender = Sender} = State) when Sender =/= undefined ->
+    State#cstate{request_sender = trevrpc_zstd_stream:enable_fields(Sender)};
+enable_fields(_Fields, State) ->
     State.
 
 %% No ANSWER can come once another known frame arrived, so a request
