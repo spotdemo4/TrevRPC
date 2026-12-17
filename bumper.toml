@@ -12,8 +12,8 @@ breaking-changes = false
 ignore-directories = ["trevrpc-rust/crates/ring-rind"]
 
 # SwiftPM gives a package no version to build with, so protoc-gen-trevrpc-swift's --version takes
-# its own from this file, in which bumper replaces the old version with the new one when trevrpc-swift
-# releases.
+# its own from this file, in which bumper replaces the old version with the new one when the trevrpc
+# group releases.
 paths = ["trevrpc-swift/Sources/protoc-gen-trevrpc-swift/Version.swift"]
 
 # The runtimes, their code generators, and the packages only used to test them release together at

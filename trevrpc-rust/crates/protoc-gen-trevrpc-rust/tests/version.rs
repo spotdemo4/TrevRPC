@@ -5,6 +5,8 @@
 #![allow(clippy::expect_used)]
 
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 #[test]
 fn version_flag_prints_the_crate_version_without_reading_stdin() {
@@ -17,16 +19,16 @@ fn version_flag_prints_the_crate_version_without_reading_stdin() {
         .spawn()
         .expect("run the plugin");
     let stdin = child.stdin.take();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while child.try_wait().expect("wait for the plugin").is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "--version did not exit"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    // The helper thread blocks until the plugin exits; the timeout is only a backstop.
+    let (exited, exit) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = exited.send(child.wait_with_output());
+    });
+    let output = exit
+        .recv_timeout(Duration::from_secs(30))
+        .expect("--version did not exit")
+        .expect("read the plugin's output");
     drop(stdin);
-    let output = child.wait_with_output().expect("read the plugin's output");
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");

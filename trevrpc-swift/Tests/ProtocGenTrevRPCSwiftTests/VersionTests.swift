@@ -31,15 +31,23 @@ import Testing
         let output = Pipe()
         process.standardInput = input
         process.standardOutput = output
+        // A worker blocks until it exits and resumes the wait; a timeout that terminates it is only
+        // a backstop. On Linux, a terminationHandler, or a cancelled Task.sleep, crashes the test
+        // runner, so both are Dispatch's.
         try process.run()
-        let deadline = ContinuousClock.now + .seconds(60)
-        while process.isRunning, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+        let timeout = DispatchWorkItem { process.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(60), execute: timeout)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                process.waitUntilExit()
+                continuation.resume()
+            }
         }
-        if process.isRunning { process.terminate() }
+        timeout.cancel()
+        let status = process.terminationReason
         try input.fileHandleForWriting.close()
-        process.waitUntilExit()
 
+        #expect(status == .exit, "--version did not exit")
         #expect(process.terminationStatus == 0)
         let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         #expect(printed == TrevRPCGenerator.versionLine + "\n")
