@@ -32,7 +32,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio-ssl", from: "2.38.1"),
         .package(url: "https://github.com/apple/swift-certificates", from: "1.22.0"),
         .package(url: "https://github.com/apple/swift-crypto", from: "5.2.0"),
-        .package(url: "https://github.com/apple/swift-asn1", from: "1.7.6"),
+        .package(url: "https://github.com/apple/swift-asn1", from: "1.8.1"),
         .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.1"),
         .package(url: "https://github.com/apple/swift-nio-quic-helpers", .upToNextMinor(from: "0.1.3")),
         // swift-nio-quic's QUIC implementation, whose connection stats TrevRPCNIOQUIC reads through
