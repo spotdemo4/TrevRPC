@@ -141,6 +141,10 @@ jobs:
         working-directory: trevrpc-js/protoc-gen-trevrpc-js
         run: npm audit --audit-level moderate --omit=dev
 
+      - name: Run npm audit on the website
+        working-directory: web
+        run: npm audit --audit-level moderate --omit=dev
+
   python:
     # zizmor: ignore[excessive-permissions]
     runs-on: ubuntu-26.04

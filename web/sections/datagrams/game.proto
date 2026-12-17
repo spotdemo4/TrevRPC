@@ -1,0 +1,5 @@
+service Game {
+  rpc Track(stream Position) returns (stream Position) {
+    option (trevrpc.method) = {request_delivery: DELIVERY_UNRELIABLE};
+  }
+}

@@ -1,0 +1,53 @@
+@import "tailwindcss";
+@import "./theme.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+body {
+  color: var(--color-foreground);
+  background-color: var(--color-background);
+  /* The animations fill the page's width, and nothing scrolls sideways. */
+  overflow-x: clip;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Highlighted code (lib/code): each token carries both themes' colors and font styles as
+   variables, which the page's theme picks from. A line that wraps goes on 4 characters in, under
+   its own start; an unbroken run of characters wraps anywhere rather than overflow the box. */
+.shiki .line {
+  display: block;
+  padding-left: 4ch;
+  text-indent: -4ch;
+  overflow-wrap: anywhere;
+}
+
+.shiki span {
+  color: var(--shiki-light);
+  font-style: var(--shiki-light-font-style);
+  font-weight: var(--shiki-light-font-weight);
+  text-decoration: var(--shiki-light-text-decoration);
+}
+
+:root.dark .shiki span {
+  color: var(--shiki-dark);
+  font-style: var(--shiki-dark-font-style);
+  font-weight: var(--shiki-dark-font-weight);
+  text-decoration: var(--shiki-dark-text-decoration);
+}

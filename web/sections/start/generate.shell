@@ -1,0 +1,5 @@
+# write a trevrpc.toml from your repository
+trevrpc init
+
+# generate code for every language in it
+trevrpc generate

@@ -1,0 +1,4 @@
+message SignupRequest {
+  string email = 1 [(buf.validate.field).string.email = true];
+  string name = 2 [(buf.validate.field).string.max_len = 64];
+}

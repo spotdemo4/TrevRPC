@@ -76,6 +76,6 @@ excludes = ["cli/tests/py/expected/**"]
 [formatter.oxfmt]
 command = "oxfmt"
 options = ["--write", "--no-error-on-unmatched-pattern"]
-includes = ["*.js", "*.ts", "*.html", "*.json", "*.jsonc", "*.yaml", "*.toml", "*.md"]
+includes = ["*.js", "*.ts", "*.tsx", "*.html", "*.json", "*.jsonc", "*.yaml", "*.toml", "*.md"]
 # Kept as protoc-gen-trevrpc-js generates them, which the CLI's tests compare against.
 excludes = ["cli/tests/js/expected/**"]

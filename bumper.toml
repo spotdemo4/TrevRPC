@@ -12,13 +12,14 @@ breaking-changes = false
 #
 # The benchmark baselines of the other languages (see bench/baseline/README.md) are never published
 # either, and their manifests' versions mean nothing; the Go one, which has no version in its
-# source, is in the group below.
+# source, is in the group below. Nor is the website in web/, which is deployed, not released.
 ignore-directories = [
   "trevrpc-rust/crates/ring-rind",
   "bench/baseline/erlang",
   "bench/baseline/python",
   "bench/baseline/rust",
   "bench/baseline/swift",
+  "web",
 ]
 
 # SwiftPM gives a package no version to build with, so protoc-gen-trevrpc-swift's --version takes

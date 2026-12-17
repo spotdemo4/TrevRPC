@@ -579,6 +579,8 @@
             # The source of the libprotoc crate, which the release publishes to crates.io; trevrpc-cli
             # builds and tests it.
             trevrpc-cli-libprotoc = pkgs.callPackage ./cli/libprotoc { inherit crateSource; };
+            # The website, a static site in web/: the directory a web server serves.
+            trevrpc-web = pkgs.callPackage ./web { };
           };
 
         # nix fmt
@@ -625,6 +627,7 @@
             trevrpc-bench-baseline-python = callChecks ./bench/baseline/python;
             trevrpc-bench-baseline-swift = callChecks ./bench/baseline/swift;
             trevrpc-cli = callChecks ./cli;
+            trevrpc-web = callChecks ./web;
 
             bench = pkgs.callPackage ./bench/check.nix {
               inherit (packages) trevrpc-bench;

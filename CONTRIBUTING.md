@@ -28,6 +28,7 @@ direnv allow
 | `interop/`        | cross-runtime test suite                                                                                                                                                                                                                                                                   |
 | `bench/`          | load benchmarks and the grpc-go and connect-go baselines                                                                                                                                                                                                                                   |
 | `testdata/`       | wire, QMux, and zstd golden vectors shared by the runtimes                                                                                                                                                                                                                                 |
+| `web/`            | the website: a static SolidJS site that animates how TrevRPC works, with figures from the wiki's benchmarks (see its [README](web/README.md))                                                                                                                                              |
 
 ### run
 

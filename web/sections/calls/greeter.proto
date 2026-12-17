@@ -1,0 +1,6 @@
+service Greeter {
+  rpc Say(Hi) returns (Hello);
+  rpc Listen(Hi) returns (stream Hello);
+  rpc Tell(stream Hi) returns (Hello);
+  rpc Chat(stream Hi) returns (stream Hello);
+}

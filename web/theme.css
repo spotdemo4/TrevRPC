@@ -1,0 +1,77 @@
+/* Site color theme. Every color the site uses comes from these tokens, which Tailwind exposes as
+   utilities (bg-surface, text-foreground-muted, ...) and CSS and the animations' canvases as
+   var(--color-*). The neutrals are Catppuccin Latte (light) and Mocha (dark); the yellow of the
+   messages is the site's own.
+
+   vite.config.ts also reads --color-background from both blocks for the pre-paint page colors, so
+   keep it as a plain declaration. */
+
+@theme static {
+  /* Layers, from the page up */
+  --color-background: #eff1f5; /* base */
+  --color-surface: #e6e9ef; /* mantle */
+  --color-sunken: #dce0e8; /* crust */
+
+  /* Text */
+  --color-foreground: #4c4f69; /* text */
+  --color-foreground-muted: #5c5f77; /* subtext1 */
+  --color-foreground-subtle: #6c6f85; /* subtext0 */
+  --color-foreground-faint: #9ca0b0; /* overlay0 */
+
+  /* Neutral fills for hover, selected, and secondary controls */
+  --color-fill-subtle: #ccd0da; /* surface0 */
+  --color-fill: #bcc0cc; /* surface1 */
+
+  /* Borders and dividers */
+  --color-line-subtle: #ccd0da; /* surface0 */
+  --color-line: #bcc0cc; /* surface1 */
+  --color-line-strong: #acb0be; /* surface2 */
+
+  /* Accents: the primary color is the messages' yellow */
+  --color-primary: #f4c430;
+  --color-primary-hover: #e5b41f;
+  --color-primary-foreground: #4c4f69; /* text */
+  --color-ring: #1e66f5; /* blue */
+  --color-link: #1e66f5; /* blue */
+
+  /* Messages in the animations */
+  --color-message: #f4c430;
+  --color-message-edge: #9a7406;
+  --color-message-foreground: #4a3800;
+  --color-message-stale: #9ca0b0; /* overlay0 */
+  --color-lost: #d20f39; /* red */
+  --color-blocked: #fe640b; /* peach */
+}
+
+@layer theme {
+  :root.dark {
+    --color-background: #1e1e2e; /* base */
+    --color-surface: #181825; /* mantle */
+    --color-sunken: #11111b; /* crust */
+
+    --color-foreground: #cdd6f4; /* text */
+    --color-foreground-muted: #bac2de; /* subtext1 */
+    --color-foreground-subtle: #a6adc8; /* subtext0 */
+    --color-foreground-faint: #6c7086; /* overlay0 */
+
+    --color-fill-subtle: #313244; /* surface0 */
+    --color-fill: #45475a; /* surface1 */
+
+    --color-line-subtle: #313244; /* surface0 */
+    --color-line: #45475a; /* surface1 */
+    --color-line-strong: #585b70; /* surface2 */
+
+    --color-primary: #f9d65c;
+    --color-primary-hover: #fbe08a;
+    --color-primary-foreground: #1e1e2e; /* base */
+    --color-ring: #89b4fa; /* blue */
+    --color-link: #89b4fa; /* blue */
+
+    --color-message: #f9d65c;
+    --color-message-edge: #c99a1a;
+    --color-message-foreground: #1e1e2e; /* base */
+    --color-message-stale: #6c7086; /* overlay0 */
+    --color-lost: #f38ba8; /* red */
+    --color-blocked: #fab387; /* peach */
+  }
+}

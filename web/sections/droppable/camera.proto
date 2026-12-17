@@ -1,0 +1,5 @@
+service Camera {
+  rpc Watch(Start) returns (stream Frame) {
+    option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
+  }
+}

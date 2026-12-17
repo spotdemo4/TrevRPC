@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta id="theme-color" name="theme-color" content="%THEME_LIGHT_BACKGROUND%" />
+    <script>
+      let theme = null;
+      try {
+        theme = localStorage.getItem("theme");
+      } catch {
+        // Fall back to the system theme when storage is unavailable.
+      }
+      const dark =
+        theme === "dark" ||
+        (theme === null && window.matchMedia("(prefers-color-scheme: dark)").matches);
+
+      document
+        .querySelector("#theme-color")
+        ?.setAttribute("content", dark ? "%THEME_DARK_BACKGROUND%" : "%THEME_LIGHT_BACKGROUND%");
+      document.documentElement.classList.add(dark ? "dark" : "light");
+    </script>
+    <style>
+      html {
+        background-color: %THEME_LIGHT_BACKGROUND%;
+      }
+      html.dark {
+        background-color: %THEME_DARK_BACKGROUND%;
+      }
+    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="TrevRPC is an RPC framework for protobuf services over QUIC, HTTP/3 and WebTransport, with TCP fallbacks."
+    />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>TrevRPC: protobuf over QUIC</title>
+  </head>
+  <body>
+    <noscript>
+      TrevRPC is an RPC framework for protobuf services over QUIC. This page animates how it works
+      and needs JavaScript; the documentation is at
+      <a href="https://trev.zip/llc/TrevRPC/wiki">trev.zip/llc/TrevRPC/wiki</a>.
+    </noscript>
+    <div id="app"></div>
+    <script src="/index.tsx" type="module"></script>
+  </body>
+</html>
