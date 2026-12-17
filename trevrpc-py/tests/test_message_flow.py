@@ -28,6 +28,7 @@ from trevrpc._message_options import MessageOptions, before_group, from_layer
 from trevrpc._message_stream import encode_message_stream, message_stream_flow
 from trevrpc._quic import QuicTransport, _CreditConnection
 from trevrpc._varint import encode_varint
+from trevrpc._wire import RpcPriority
 
 from .clock import stepped_clock
 
@@ -49,17 +50,27 @@ class FakeWriter:
         self.resets: list[int] = []
         self.wakeups: list[Callable[[], None]] = []
         self.cancelled: list[Callable[[], None]] = []
+        self.priorities: dict[int, RpcPriority | None] = {}
+        """The priority each stream sends by, by its ID."""
         self._next = 2
 
     def write_message_stream(
-        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+        self,
+        data: bytes,
+        on_sent: Callable[[int], None],
+        on_stopped: Callable[[int], None],
+        priority: RpcPriority | None = None,
     ) -> int | None:
         if not self.credit:
             return None
         stream_id, self._next = self._next, self._next + 4
         self.written.append(data)
         self.unsent[stream_id] = (on_sent, on_stopped)
+        self.priorities[stream_id] = priority
         return stream_id
+
+    def prioritize_message_stream(self, stream_id: int, priority: RpcPriority) -> None:
+        self.priorities[stream_id] = priority
 
     def reset_message_stream(self, stream_id: int) -> bool:
         if stream_id not in self.unsent:
@@ -367,6 +378,42 @@ class SenderTest(unittest.IsolatedAsyncioTestCase):
         self.sender.abandon()
         self.assertEqual(self.writer.resets, [2])
         self.assertFalse(self.sender.enabled)
+
+    def test_streams_take_the_calls_priority_or_their_messages_urgency(self) -> None:
+        frame = encode_frame(FrameType.MESSAGE, b"x")
+        sender = MessageStreamSender(self.writer, RpcPriority(5, False))
+        sender.enable()
+        sender.try_send(FLOW, frame)
+        sender.try_send(FLOW, frame, MessageOptions(urgency=1))
+        # Without a call priority there is none to give, unless the message has an urgency of its
+        # own, which it takes as an incremental call's.
+        self.sender.try_send(FLOW, frame)
+        self.sender.try_send(FLOW, frame, MessageOptions(urgency=1))
+        self.assertEqual(
+            list(self.writer.priorities.values()),
+            [RpcPriority(5, False), RpcPriority(1, False), None, RpcPriority(1, True)],
+        )
+
+    def test_a_priority_change_moves_the_open_streams_without_an_urgency_of_their_own(
+        self,
+    ) -> None:
+        frame = encode_frame(FrameType.MESSAGE, b"x")
+        self.sender.try_send(FLOW, frame)
+        self.sender.try_send(FLOW, frame, MessageOptions(urgency=1))
+        self.sender.try_send(FLOW, frame)
+        self.writer.sent(10)
+        self.sender.prioritize(RpcPriority(6, False))
+        self.sender.try_send(FLOW, frame)
+        self.assertEqual(
+            self.writer.priorities,
+            {
+                2: RpcPriority(6, False),
+                6: RpcPriority(1, True),
+                # Its end went out: it is out of the sender's reach.
+                10: None,
+                14: RpcPriority(6, False),
+            },
+        )
 
 
 class FakeControl:
@@ -962,6 +1009,25 @@ class UniStreamWriteTest(unittest.IsolatedAsyncioTestCase):
         buffer.push_uint_var(code)
         buffer.seek(0)
         self.quic._handle_stop_sending_frame(mock.Mock(), 0x05, buffer)
+
+    def test_a_stream_sends_by_its_priority_until_its_end_went_out(self) -> None:
+        stream_id = self.transport.write_message_stream(
+            b"a", self.sent.append, self.stopped.append, RpcPriority(1, False)
+        )
+        assert stream_id is not None
+        self.assertEqual(
+            (self.quic._ranks[stream_id].urgency, self.quic._ranks[stream_id].incremental),
+            (1, False),
+        )
+        self.transport.prioritize_message_stream(stream_id, RpcPriority(5, True))
+        self.assertEqual(self.quic._ranks[stream_id].urgency, 5)
+        sender = self.quic._streams[stream_id].sender
+        sender.highest_offset = sender._buffer_stop
+        self.transport._transmit()
+        self.assertEqual(self.sent, [stream_id])
+        # Out of the sender's reach once its end went out.
+        self.transport.prioritize_message_stream(stream_id, RpcPriority(0, False))
+        self.assertEqual(self.quic._ranks[stream_id].urgency, 5)
 
     def test_streams_open_only_with_the_servers_credit(self) -> None:
         self.assertEqual(

@@ -47,9 +47,8 @@ class Priority:
     time, in the order they started, ahead of the incremental calls, which share what is left in
     turns. A call without a priority ranks as urgency 3, incremental.
 
-    The client schedules its request stream by it over QMux, and sends it to the server, which
-    schedules the response stream by it. Over native QUIC only the server does: aioquic has no
-    stream priorities."""
+    The client schedules its request stream and its message streams by it, and sends it to the
+    server, which schedules the response stream by it."""
 
     urgency: int = 3
     """From 0, most urgent, to 7, least urgent; larger values count as 7."""

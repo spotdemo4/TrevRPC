@@ -90,9 +90,16 @@ class FakeTransport:
         pass
 
     def write_message_stream(
-        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+        self,
+        data: bytes,
+        on_sent: Callable[[int], None],
+        on_stopped: Callable[[int], None],
+        priority: RpcPriority | None = None,
     ) -> int | None:
         return None
+
+    def prioritize_message_stream(self, stream_id: int, priority: RpcPriority) -> None:
+        pass
 
     def reset_message_stream(self, stream_id: int) -> bool:
         return False

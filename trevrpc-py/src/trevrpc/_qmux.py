@@ -34,6 +34,7 @@ from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
 from ._connection_stats import ConnectionStats, tcp_stats
 from ._frames import MAX_FRAME_HEADER_SIZE, client_connection_window
+from ._send_rank import DEFAULT_RANK, URGENCIES, SendRanks
 from ._status import Code, TrevRpcError
 from ._stream import CANCEL_CODE, Stream
 from ._varint import MAX_VARINT, decode_varint, encode_varint, varint_len
@@ -82,9 +83,6 @@ _SEND_LOW_WATER = 64 * 1024
 
 _STREAM_QUANTUM = 16 * 1024
 """How much of an incremental stream a turn sends before the next one of its urgency gets one."""
-
-_DEFAULT_URGENCY = 3
-_URGENCIES = 8
 
 _CLOSE_GRACE = 1.0
 """How long a closing session may take to send its CONNECTION_CLOSE before the connection is
@@ -398,9 +396,8 @@ class _StreamState:
         "fin_sent",
         "final_size",
         "held",
-        "incremental",
-        "order",
         "pending",
+        "rank",
         "read_cancelled",
         "ready",
         "received",
@@ -411,7 +408,6 @@ class _StreamState:
         "send_max",
         "sent",
         "stream",
-        "urgency",
     )
 
     def __init__(self, stream: Stream, send_max: int, recv_max: int) -> None:
@@ -432,11 +428,8 @@ class _StreamState:
         self.fin_received = False
         self.reset_received = False
         self.read_cancelled = False
-        self.urgency = _DEFAULT_URGENCY
-        """The priority the stream sends by: urgency 3, incremental, unless its call has one."""
-        self.incremental = True
-        self.order = 0
-        """Where the stream ranks among the non-incremental streams of its urgency."""
+        self.rank = DEFAULT_RANK
+        """Where the stream sends: urgency 3, incremental, unless its call has a priority."""
 
     @property
     def send_done(self) -> bool:
@@ -462,55 +455,49 @@ class _Turn(IntEnum):
 
 
 class _SendQueue:
-    """The streams that may have something to send, by priority, with the meaning of RFC 9218's
-    urgency and incremental parameters: a more urgent stream always sends first, and at one urgency
-    the streams that are not incremental send one at a time, in the order they were given their
-    priority, ahead of the incremental ones, which take turns of `_STREAM_QUANTUM` bytes. A stream
-    is queued while its `ready` is set; one that ended clears it and is dropped when its turn
-    comes."""
+    """The streams that may have something to send, by their `SendRank`: at one urgency the
+    incremental streams take turns of `_STREAM_QUANTUM` bytes. A stream is queued while its `ready`
+    is set; one that ended clears it and is dropped when its turn comes."""
 
-    __slots__ = ("_order", "sequential", "shared")
+    __slots__ = ("_ranks", "sequential", "shared")
 
     def __init__(self) -> None:
-        self.sequential: list[list[_StreamState]] = [[] for _ in range(_URGENCIES)]
+        self.sequential: list[list[_StreamState]] = [[] for _ in range(URGENCIES)]
         """Per urgency, the non-incremental streams, by order."""
-        self.shared: list[deque[_StreamState]] = [deque() for _ in range(_URGENCIES)]
+        self.shared: list[deque[_StreamState]] = [deque() for _ in range(URGENCIES)]
         """Per urgency, the incremental streams, in turn order."""
-        self._order = 0
+        self._ranks = SendRanks()
 
     def push(self, state: _StreamState) -> None:
         """Queues the stream by its priority, unless it is queued."""
         if state.ready:
             return
         state.ready = True
-        if state.incremental:
-            self.shared[state.urgency].append(state)
+        rank = state.rank
+        if rank.incremental:
+            self.shared[rank.urgency].append(state)
         else:
-            level = self.sequential[state.urgency]
+            level = self.sequential[rank.urgency]
             index = len(level)
-            while index > 0 and level[index - 1].order > state.order:
+            while index > 0 and level[index - 1].rank.order > rank.order:
                 index -= 1
             level.insert(index, state)
 
     def prioritize(self, state: _StreamState, priority: RpcPriority) -> None:
         """Gives a stream that is not queued its call's priority."""
-        state.urgency = min(priority.urgency, _URGENCIES - 1)
-        state.incremental = priority.incremental
-        if not priority.incremental:
-            self._order += 1
-            state.order = self._order
+        state.rank = self._ranks.rank(priority)
 
     def reprioritize(self, state: _StreamState, priority: RpcPriority) -> None:
         """Gives a stream a new priority while its call runs, moving it in the queue if it is
         queued. A stream that is not incremental then goes after those of its urgency that were
         given their priority before."""
         if state.ready:
-            if state.incremental:
-                turns = self.shared[state.urgency]
+            if state.rank.incremental:
+                turns = self.shared[state.rank.urgency]
                 if state in turns:
                     turns.remove(state)
             else:
-                level = self.sequential[state.urgency]
+                level = self.sequential[state.rank.urgency]
                 if state in level:
                     level.remove(state)
             state.ready = False
@@ -521,7 +508,7 @@ class _SendQueue:
 
     def queued(self) -> Iterator[_StreamState]:
         """The streams queued, most urgent first."""
-        for urgency in range(_URGENCIES):
+        for urgency in range(URGENCIES):
             yield from self.sequential[urgency]
             yield from self.shared[urgency]
 
@@ -736,9 +723,16 @@ class QMuxSession:
         pass
 
     def write_message_stream(
-        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+        self,
+        data: bytes,
+        on_sent: Callable[[int], None],
+        on_stopped: Callable[[int], None],
+        priority: RpcPriority | None = None,
     ) -> int | None:
         return None
+
+    def prioritize_message_stream(self, stream_id: int, priority: RpcPriority) -> None:
+        pass
 
     def reset_message_stream(self, stream_id: int) -> bool:
         return False
@@ -1248,7 +1242,7 @@ class QMuxSession:
         time, each as much as it may, then the incremental ones in turns of `_STREAM_QUANTUM`."""
         start = len(out)
         queue = self._queue
-        for urgency in range(_URGENCIES):
+        for urgency in range(URGENCIES):
             if self._append_sequential(out, limit, queue.sequential[urgency]):
                 break
             if self._append_shared(out, limit, queue.shared[urgency]):

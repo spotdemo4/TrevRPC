@@ -1,5 +1,5 @@
 """Call priority: the `priority` call option and method default, the REQUEST field that carries
-them over native QUIC and QMux, the priority a QMux stream sends by, the defaults
+them over native QUIC and QMux, the priority a stream sends by on either, the defaults
 protoc-gen-trevrpc-py generates, and the priority updates of `set_priority()` as the server sees
 them."""
 
@@ -10,9 +10,12 @@ import unittest
 
 import trevrpc
 from protobuf.wkt import StringValue
-from trevrpc import Code, Method, MethodKind, Priority
+from trevrpc import Code, Method, MethodKind, Priority, TrevRpcError
 from trevrpc._frames import FrameType
 from trevrpc._qmux import QMuxSession
+from trevrpc._quic import QuicTransport
+from trevrpc._send_rank import DEFAULT_RANK
+from trevrpc._wire import RpcPriority
 
 from .gen import prioritized_trevrpc
 from .server import WAIT, ServerCall, _status_frame
@@ -21,6 +24,16 @@ from .test_quic import BIDI, CLIENT_STREAM, SERVER_STREAM, UNARY, QuicTest, _met
 SCRIPTED_STREAM = _method("Scripted", MethodKind.SERVER_STREAMING)
 HANG_SERVER_STREAM = _method("Hang", MethodKind.SERVER_STREAMING)
 REQUEST, MESSAGE, PRIORITY_UPDATE = FrameType.REQUEST, FrameType.MESSAGE, FrameType.PRIORITY_UPDATE
+
+
+def _stream_rank(connection: object, stream_id: int) -> tuple[int, bool]:
+    """The urgency and incremental flag a stream of the connection sends by."""
+    if isinstance(connection, QMuxSession):
+        rank = connection._states[stream_id].rank
+    else:
+        assert isinstance(connection, QuicTransport)
+        rank = connection._quic._ranks.get(stream_id, DEFAULT_RANK)
+    return (rank.urgency, rank.incremental)
 
 
 def _with_priority(
@@ -64,24 +77,35 @@ class PriorityTest(QuicTest):
         reply = await call.recv()
         assert reply is not None
         self.assertEqual(reply.value, "x")
-        connection = await self.channel._connected()
-        if isinstance(connection, QMuxSession):
-            # The QMux stream sends by the call's priority; aioquic has none to give.
-            state = connection._states[0]
-            self.assertEqual((state.urgency, state.incremental), (2, False))
+        # The stream sends by the call's priority.
+        self.assertEqual(_stream_rank(await self.channel._connected(), 0), (2, False))
         await call.close_send()
         self.assertIsNone(await asyncio.wait_for(call.recv(), WAIT))
         self.assertEqual(self.server.calls[0].priority, (2, False))
 
 
-class PriorityUpdateTest(QuicTest):
-    async def stream_state(self) -> tuple[int, bool] | None:
-        """The priority the call's QMux stream sends by, `None` over native QUIC."""
+class QuicRankTest(QuicTest):
+    async def test_opening_a_stream_replaces_a_rank_left_under_its_id(self) -> None:
+        # aioquic hands an ID out again until a stream with it exists, so a rank can be left
+        # under the ID the next stream gets.
         connection = await self.channel._connected()
-        if not isinstance(connection, QMuxSession):
-            return None
-        state = connection._states[0]
-        return (state.urgency, state.incremental)
+        assert isinstance(connection, QuicTransport)
+        quic = connection._quic
+        stale = quic._send_ranks.rank(RpcPriority(0, False))
+        quic._ranks[quic.get_next_available_stream_id()] = stale
+        stream = await connection.open_stream(1 << 16)
+        self.assertEqual(_stream_rank(connection, stream.id), (3, True))
+        quic._ranks[quic.get_next_available_stream_id(is_unidirectional=True)] = stale
+        stream_id = connection.write_message_stream(b"", lambda _: None, lambda _: None)
+        assert stream_id is not None
+        self.assertEqual(_stream_rank(connection, stream_id), (3, True))
+        stream.fail(TrevRpcError(Code.CANCELLED, "done"))
+
+
+class PriorityUpdateTest(QuicTest):
+    async def stream_state(self) -> tuple[int, bool]:
+        """The priority the call's stream sends by."""
+        return _stream_rank(await self.channel._connected(), 0)
 
     async def test_a_bidi_call_sends_its_changes_in_order_with_its_requests(self) -> None:
         call = self.channel.bidi_stream(BIDI)
@@ -92,7 +116,7 @@ class PriorityUpdateTest(QuicTest):
         call.set_priority(Priority(5, incremental=True))
         # The latest change wins, and goes out ahead of the request sent after it.
         call.set_priority(Priority(6))
-        self.assertIn(await self.stream_state(), (None, (6, False)))
+        self.assertEqual(await self.stream_state(), (6, False))
         await call.send(s("b"))
         self.assertEqual(await asyncio.wait_for(call.recv(), WAIT), s("b"))
         await call.close_send()
@@ -145,7 +169,7 @@ class PriorityUpdateTest(QuicTest):
         stream = self.channel.server_stream(SCRIPTED_STREAM, s("go"), priority_updates=True)
         self.assertEqual(await asyncio.wait_for(stream.recv(), WAIT), s("first"))
         stream.set_priority(Priority(0, incremental=True))
-        self.assertIn(await self.stream_state(), (None, (0, True)))
+        self.assertEqual(await self.stream_state(), (0, True))
         self.assertEqual(await asyncio.wait_for(stream.recv(), WAIT), s("second"))
         self.assertIsNone(await asyncio.wait_for(stream.recv(), WAIT))
         stream.set_priority(Priority(7))

@@ -612,7 +612,7 @@ class SendQueueTest(unittest.TestCase):
         queue = _SendQueue()
         state = self.state(0)
         queue.prioritize(state, RpcPriority(12, True))
-        self.assertEqual((state.urgency, state.incremental), (7, True))
+        self.assertEqual((state.rank.urgency, state.rank.incremental), (7, True))
 
 
 if __name__ == "__main__":

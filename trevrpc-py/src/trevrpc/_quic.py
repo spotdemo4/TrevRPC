@@ -51,6 +51,7 @@ from ._datagram import MAX_DATAGRAM_FRAME_SIZE, SEND_QUEUE, DatagramReceiver
 from ._frames import MAX_FRAME_HEADER_SIZE
 from ._message_flow import MessageStreamIntake
 from ._message_stream import IgnoredStream, message_stream_flow
+from ._send_rank import DEFAULT_RANK, SendRank, SendRanks
 from ._status import Code, TrevRpcError
 from ._stream import CANCEL_CODE, Stream
 from ._varint import decode_varint
@@ -116,6 +117,14 @@ def _grow_receive_buffer(sock: socket.socket) -> None:
         pass
 
 
+_DEFAULT_KEY = (DEFAULT_RANK.urgency, DEFAULT_RANK.incremental)
+"""The level of the streams without a priority."""
+
+
+def _order(entry: tuple[int, QuicStream]) -> int:
+    return entry[0]
+
+
 class _CreditConnection(QuicConnection):
     """A `QuicConnection` whose stream receive credit follows what the application has read.
 
@@ -129,6 +138,12 @@ class _CreditConnection(QuicConnection):
     that only a stream that released bytes or lost a MAX_STREAM_DATA frame is looked at for
     credit, and only the streams with something to send are walked for data, until the packet is
     full.
+
+    aioquic has no stream priorities either: its walk serves every stream in turn. The streams
+    given a priority (`prioritize`) send by their `SendRank`, as over QMux: a more urgent stream
+    first, and at one urgency the non-incremental ones one at a time, then the incremental ones,
+    which take turns of a frame each, as in aioquic. Streams without a priority rank as urgency 3,
+    incremental, so that without any priorities the order is aioquic's.
 
     This relies on aioquic 1.9's private methods and state (`_write_application` and what it
     calls, `_write_stream_limits`, `_on_max_stream_data_delivery`, `_streams_queue` and the
@@ -151,6 +166,10 @@ class _CreditConnection(QuicConnection):
         (STOP_SENDING), after aioquic reset it."""
         self._stream_window = stream_window
         self._half_window = stream_window // 2
+        self._ranks: dict[int, SendRank] = {}
+        """The ranks of the streams given a priority other than the default, until aioquic
+        discards them."""
+        self._send_ranks = SendRanks()
 
     def hold(self, stream_id: int, size: int) -> None:
         """Counts `size` delivered bytes of a stream as not yet read."""
@@ -186,6 +205,21 @@ class _CreditConnection(QuicConnection):
         call skips as they arrive, which would otherwise stop at its first window."""
         if stream_id in self._streams:
             self._credit_due.add(stream_id)
+
+    def prioritize(self, stream_id: int, priority: RpcPriority | None) -> None:
+        """Sends the stream by `priority` (urgency 3, incremental, for `None`) from the next
+        packet on. A stream that is not incremental goes after those of its urgency given their
+        priority before. Opening a stream sets it even without a priority, since aioquic hands an
+        ID out again until a stream with it exists: whatever rank was left under the ID never
+        carries over to the stream."""
+        if priority is None:
+            self._ranks.pop(stream_id, None)
+            return
+        rank = self._send_ranks.rank(priority)
+        if rank == DEFAULT_RANK:
+            self._ranks.pop(stream_id, None)
+        else:
+            self._ranks[stream_id] = rank
 
     def has_uni_credit(self) -> bool:
         """Whether the server's limit lets this side open another unidirectional stream. aioquic
@@ -291,6 +325,7 @@ class _CreditConnection(QuicConnection):
                     # Let the peer open a new stream for each one that closes (RFC 9000 section
                     # 4.6).
                     self._stream_limit(stream_id).value += 1
+                self._ranks.pop(stream_id, None)
                 discarded.add(stream)
                 continue
             if not (
@@ -306,23 +341,70 @@ class _CreditConnection(QuicConnection):
             self._streams_queue = [stream for stream in queue if stream not in discarded]
         return ready
 
+    def _levels(self, ready: deque[QuicStream]) -> deque[tuple[deque[QuicStream], bool]]:
+        """The streams of `ready` by rank, most urgent first, each level with whether its streams
+        are incremental: per urgency, the non-incremental streams by order, then the incremental
+        ones in `ready`'s order."""
+        ranks = self._ranks
+        if not ranks or not ready:
+            return deque(((ready, True),))
+        # By urgency, and at one urgency the non-incremental streams (False) first.
+        buckets: dict[tuple[int, bool], list[tuple[int, QuicStream]]] = {}
+        for stream in ready:
+            rank = ranks.get(cast("int", stream.stream_id), DEFAULT_RANK)
+            key = (rank.urgency, rank.incremental)
+            bucket: list[tuple[int, QuicStream]] | None = buckets.get(key)
+            if bucket is None:
+                bucket = []
+                buckets[key] = bucket
+            bucket.append((rank.order, stream))
+        if len(buckets) == 1 and _DEFAULT_KEY in buckets:
+            return deque(((ready, True),))
+        levels: deque[tuple[deque[QuicStream], bool]] = deque()
+        for key in sorted(buckets):
+            bucket = buckets[key]
+            incremental = key[1]
+            if not incremental:
+                # Incremental streams all have order 0, and keep `ready`'s order.
+                bucket.sort(key=_order)
+            levels.append((deque(stream for _, stream in bucket), incremental))
+        return levels
+
     def _write_streams(
         self,
         builder: QuicPacketBuilder,
         space: QuicPacketSpace,
-        ready: deque[QuicStream],
+        levels: deque[tuple[deque[QuicStream], bool]],
         served: list[QuicStream],
     ) -> None:
-        """aioquic's walk over the streams for one packet, from the front of `ready`, ending when
-        the packet is full. A stream that writes data moves to the back of `ready`, as in aioquic.
-        One that writes none while the packet has room has nothing it may send until the peer
-        acknowledges or grants more, so it leaves `ready` for the rest of the call. Each frame of
-        new data appends its stream to `served`."""
+        """aioquic's walk over the streams for one packet, level by level from the most urgent
+        (see `_levels`), ending when the packet is full. In an incremental level, a stream that
+        writes data moves to the back, as in aioquic; in another, it keeps the front until it has
+        nothing it may send. A stream that writes no data while the packet has room has nothing it
+        may send until the peer acknowledges or grants more, so it leaves its level for the rest
+        of the call, and a level that has none left gives way to the next. Each frame of new data
+        appends its stream to `served`."""
+        while levels:
+            ready, incremental = levels[0]
+            if self._write_level(builder, space, ready, incremental, served):
+                return
+            levels.popleft()
+
+    def _write_level(
+        self,
+        builder: QuicPacketBuilder,
+        space: QuicPacketSpace,
+        ready: deque[QuicStream],
+        incremental: bool,
+        served: list[QuicStream],
+    ) -> bool:
+        """Writes the streams of one level of `_write_streams`; returns whether the packet is
+        full."""
         # A stream leaves the front of `ready` only once its frames are written: a frame that does
         # not fit ends the whole call with QuicPacketBuilderStop.
         while ready:
             if builder.remaining_flight_space <= _MAX_STREAM_FRAME_OVERHEAD:
-                return
+                return True
             stream = ready[0]
             sender = stream.sender
             if stream.receiver.stop_pending:
@@ -346,13 +428,16 @@ class _CreditConnection(QuicConnection):
                 ),
             )
             self._remote_max_data_used += used
-            ready.popleft()
             if used:
                 # Only new data counts, as in aioquic: a stream that only resends lost data or its
                 # end keeps its place.
                 served.append(stream)
-            if builder.remaining_flight_space != remaining:
+            if builder.remaining_flight_space == remaining:
+                ready.popleft()
+            elif incremental:
+                ready.popleft()
                 ready.append(stream)
+        return False
 
     @override
     def _write_application(
@@ -374,7 +459,7 @@ class _CreditConnection(QuicConnection):
 
         # Building packets gives no stream more to send, so the streams that have something are
         # found once. Discarding finished ones here lets the first packet raise MAX_STREAMS.
-        ready = self._ready_streams()
+        levels = self._levels(self._ready_streams())
         served: list[QuicStream] = []
         try:
             while True:
@@ -428,7 +513,7 @@ class _CreditConnection(QuicConnection):
                     except QuicPacketBuilderStop:
                         break
 
-                self._write_streams(builder, space, ready, served)
+                self._write_streams(builder, space, levels, served)
 
                 if builder.packet_is_empty:
                     break
@@ -749,11 +834,12 @@ class QuicTransport:
         priority: RpcPriority | None = None,
     ) -> Stream:
         """Opens a bidirectional stream; it reaches the peer with its first write. aioquic holds
-        streams past the peer's stream limit until it grants more. It has no stream priorities, so
-        `priority` reaches only the server, in the call's REQUEST."""
+        streams past the peer's stream limit until it grants more. The stream sends by
+        `priority`, its call's, or as urgency 3, incremental, without one."""
         if self.error is not None:
             raise self.error
         stream_id = self._quic.get_next_available_stream_id()
+        self._quic.prioritize(stream_id, priority)
         stream = Stream(self, stream_id, max_frame_size)
         self._streams[stream_id] = stream
         return stream
@@ -787,7 +873,11 @@ class QuicTransport:
         return True
 
     def write_message_stream(
-        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+        self,
+        data: bytes,
+        on_sent: Callable[[int], None],
+        on_stopped: Callable[[int], None],
+        priority: RpcPriority | None = None,
     ) -> int | None:
         if self.error is not None:
             raise self.error
@@ -795,10 +885,15 @@ class QuicTransport:
         if not quic.has_uni_credit():
             return None
         stream_id = quic.get_next_available_stream_id(is_unidirectional=True)
+        quic.prioritize(stream_id, priority)
         quic.send_stream_data(stream_id, data, end_stream=True)
         self._unsent_streams[stream_id] = (on_sent, on_stopped)
         self.transmit_soon()
         return stream_id
+
+    def prioritize_message_stream(self, stream_id: int, priority: RpcPriority) -> None:
+        if stream_id in self._unsent_streams and self.error is None:
+            self._quic.prioritize(stream_id, priority)
 
     def reset_message_stream(self, stream_id: int) -> bool:
         callbacks = self._unsent_streams.pop(stream_id, None)
@@ -1033,7 +1128,10 @@ class QuicTransport:
         return False
 
     def prioritize(self, stream: Stream, priority: RpcPriority) -> None:
-        """aioquic has no stream priorities: a priority update reaches only the server."""
+        if stream.id in self._streams and self.error is None:
+            # The connection was woken when the data was queued; the new place counts from its
+            # next packet.
+            self._quic.prioritize(stream.id, priority)
 
     def release(self, stream: Stream, size: int) -> None:
         self._quic.release(stream.id, size)

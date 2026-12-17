@@ -647,7 +647,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
         flow.id = flow_id
         if connection.message_streams:
             if send_streams:
-                flow.messages = MessageStreamSender(connection)
+                flow.messages = MessageStreamSender(connection, self._priority)
             if responses:
                 flow.streams = MessageStreamIntake(
                     connection,
@@ -1243,6 +1243,9 @@ class _StreamingCall[Req: Message, Resp: Message]:
         stream = self._stream
         if stream is not None:
             stream.prioritize(wire)
+        flow = self._flow
+        if flow is not None and flow.messages is not None:
+            flow.messages.prioritize(wire)
         if self._flush_task is None and self._updates.writable:
             self._flush_task = self._loop.create_task(self._flush())
             self._flush_task.add_done_callback(_retrieve)
@@ -1347,11 +1350,12 @@ class ResponseStream[Resp: Message]:
 
     def set_priority(self, priority: Priority) -> None:
         """Changes the call's priority while it runs, with the meaning of the `priority` call
-        option: over QMux the client sends what it still sends of the call by it at once, and it
-        tells the server with a priority update, which reprioritizes the responses the server has
-        not sent yet. The latest change wins, the server handler's included. Changes made while the
-        request stream waits on flow control go out as one, the latest, once it is free. It never
-        waits on the network. Priority is advisory, and a server may ignore the change.
+        option: the client sends what it still sends of the call by it at once, its message streams
+        included except those of messages with an urgency of their own, and it tells the server
+        with a priority update, which reprioritizes the responses the server has not sent yet. The
+        latest change wins, the server handler's included. Changes made while the request stream
+        waits on flow control go out as one, the latest, once it is free. It never waits on the
+        network. Priority is advisory, and a server may ignore the change.
 
         It needs the `priority_updates` call option, which holds the call's request side open for
         the changes until the response ends; without it, and once the call ended, it does nothing.
@@ -1404,7 +1408,6 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         meaning of a call `Priority`'s; larger counts as 7) gives the message's own stream an
         urgency instead of the call's, which a later `set_priority()` does not change. They matter
         only to a message that goes on a message stream, and raise `ValueError` out of range.
-        aioquic has no stream priorities, so `urgency` is validated but has no effect here.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (`close_and_recv()` returns the response)."""
@@ -1505,7 +1508,6 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         meaning of a call `Priority`'s; larger counts as 7) gives the message's own stream an
         urgency instead of the call's, which a later `set_priority()` does not change. They matter
         only to a message that goes on a message stream, and raise `ValueError` out of range.
-        aioquic has no stream priorities, so `urgency` is validated but has no effect here.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (the responses then end after those the server sent)."""

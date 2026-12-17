@@ -35,8 +35,10 @@ from ._message_stream import (
     ReceivedMessageStream,
     encode_message_stream,
 )
+from ._send_rank import message_priority
 from ._status import Code, TrevRpcError
 from ._varint import encode_varint
+from ._wire import RpcPriority
 
 MESSAGE_STREAM_LIMIT = 16
 """How many message streams a call has open in a direction at once, and how many it reads at once.
@@ -47,12 +49,21 @@ class MessageStreamWriter(Protocol):
     """What a call's sender needs of its connection."""
 
     def write_message_stream(
-        self, data: bytes, on_sent: Callable[[int], None], on_stopped: Callable[[int], None]
+        self,
+        data: bytes,
+        on_sent: Callable[[int], None],
+        on_stopped: Callable[[int], None],
+        priority: RpcPriority | None = None,
     ) -> int | None:
-        """Opens a unidirectional stream and writes `data` and its end on it, and returns its ID;
-        `None` when the peer has granted no stream credit. `on_sent` is called with the ID once
-        the end has gone out in a packet, or `on_stopped` instead if the peer stopped the stream
-        (STOP_SENDING) before: the connection resets it, and its message is dropped."""
+        """Opens a unidirectional stream that sends by `priority` (urgency 3, incremental, for
+        `None`) and writes `data` and its end on it, and returns its ID; `None` when the peer has
+        granted no stream credit. `on_sent` is called with the ID once the end has gone out in a
+        packet, or `on_stopped` instead if the peer stopped the stream (STOP_SENDING) before: the
+        connection resets it, and its message is dropped."""
+        ...
+
+    def prioritize_message_stream(self, stream_id: int, priority: RpcPriority) -> None:
+        """Sends what a stream `write_message_stream` opened still holds by `priority`."""
         ...
 
     def reset_message_stream(self, stream_id: int) -> bool:
@@ -112,12 +123,18 @@ class MessageStreamSender:
         "_group_floor",
         "_open",
         "_pending",
+        "_priority",
         "_waiter",
         "finished",
     )
 
-    def __init__(self, connection: MessageStreamWriter) -> None:
+    def __init__(
+        self, connection: MessageStreamWriter, priority: RpcPriority | None = None
+    ) -> None:
         self._connection = connection
+        self._priority = priority
+        """The call's priority, which the streams of messages without an urgency of their own
+        send by."""
         self._enabled = False
         self._closed = False
         self._group_floor = 0
@@ -155,22 +172,34 @@ class MessageStreamSender:
 
     def try_send(self, flow_id: int, frame: bytes, options: MessageOptions = UNTAGGED) -> bool:
         """Sends a message frame (MESSAGE or ZSTD_MESSAGE), tagged with `options`, on a stream of
-        its own; `False` while the call has `MESSAGE_STREAM_LIMIT` streams open or the peer has
-        granted no credit, in which case `wait` then tries again. A message of a group below the
-        group floor is dropped instead, which reports `True` as if it went out: its stream is
-        never opened and it counts nowhere. The floor is checked on every try, so a message that
-        waited for a stream or credit is dropped when a supersede came meanwhile."""
+        its own, which sends by the call's priority or the message's own urgency (see
+        `message_priority`); `False` while the call has `MESSAGE_STREAM_LIMIT` streams open or the
+        peer has granted no credit, in which case `wait` then tries again. A message of a group
+        below the group floor is dropped instead, which reports `True` as if it went out: its
+        stream is never opened and it counts nowhere. The floor is checked on every try, so a
+        message that waited for a stream or credit is dropped when a supersede came meanwhile."""
         if options.group < self._group_floor:
             return True
         if len(self._open) >= MESSAGE_STREAM_LIMIT:
             return False
         stream_id = self._connection.write_message_stream(
-            encode_message_stream(flow_id, frame), self._sent, self._stopped
+            encode_message_stream(flow_id, frame),
+            self._sent,
+            self._stopped,
+            message_priority(self._priority, options.urgency),
         )
         if stream_id is None:
             return False
         self._open[stream_id] = options
         return True
+
+    def prioritize(self, priority: RpcPriority) -> None:
+        """The call's priority changed: the streams opened from now on send by it, and so does
+        what the open streams of messages without an urgency of their own still hold."""
+        self._priority = priority
+        for stream_id, options in self._open.items():
+            if options.urgency is None:
+                self._connection.prioritize_message_stream(stream_id, priority)
 
     async def wait(self) -> None:
         """Waits until a stream may be free or the peer may have granted credit, or the sender

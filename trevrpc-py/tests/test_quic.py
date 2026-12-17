@@ -27,6 +27,7 @@ from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodKind, TrevRpcError
 from trevrpc._quic import _RECEIVE_BATCH, ALPN, QuicTransport, _CreditConnection, _Pacer
 from trevrpc._stream import Stream
+from trevrpc._wire import RpcPriority
 
 from .server import FLOOD_MESSAGE, HANG_GUARD, WAIT, TestServer, _certificate, start_server
 
@@ -588,6 +589,8 @@ class PacketWalkTest(unittest.TestCase):
         self.now = 0.0
         self.sent = 0
         self.received: dict[int, bytearray] = {}
+        self.arrivals: list[int] = []
+        """The stream of each piece of data the server received, in order."""
         self.ended: set[int] = set()
         self.resets: set[int] = set()
         self.client.connect(_SERVER, now=self.now)
@@ -606,6 +609,8 @@ class PacketWalkTest(unittest.TestCase):
             while (event := self.server.next_event()) is not None:
                 if isinstance(event, events.StreamDataReceived):
                     self.received.setdefault(event.stream_id, bytearray()).extend(event.data)
+                    if event.data:
+                        self.arrivals.append(event.stream_id)
                     if event.end_stream:
                         self.ended.add(event.stream_id)
                 elif isinstance(event, events.StreamReset):
@@ -730,6 +735,56 @@ class PacketWalkTest(unittest.TestCase):
         # B was served longest ago, so it goes first, as in aioquic: starting again from the
         # stream served first would give A every other turn.
         self.assertEqual(transmit(500), [0, 500, 0])
+
+    def send_prioritized(self, priorities: list[RpcPriority | None], size: int) -> list[int]:
+        """Opens a stream for each priority, `None` for none, writes `size` bytes and its end on
+        each, all before anything is sent, and returns the streams' IDs once all arrived."""
+        stream_ids: list[int] = []
+        for priority in priorities:
+            stream_id = self.client.get_next_available_stream_id()
+            if priority is not None:
+                self.client.prioritize(stream_id, priority)
+            self.client.send_stream_data(stream_id, b"x" * size, end_stream=True)
+            stream_ids.append(stream_id)
+        self.exchange(lambda: self.ended == set(stream_ids))
+        return stream_ids
+
+    def span(self, stream_id: int) -> tuple[int, int]:
+        """Where the stream's first and last data are among what the server received."""
+        first = self.arrivals.index(stream_id)
+        return first, len(self.arrivals) - 1 - self.arrivals[::-1].index(stream_id)
+
+    def test_streams_send_by_priority(self) -> None:
+        # Each stream fits the smallest stream window here, so only the order holds any back.
+        background, first, second, urgent = self.send_prioritized(
+            [RpcPriority(6, True), None, None, RpcPriority(3, False)], 2500
+        )
+        # The non-incremental stream of urgency 3 goes whole ahead of the incremental ones, which
+        # take turns, and the less urgent stream goes last.
+        self.assertLess(self.span(urgent)[1], min(self.span(first)[0], self.span(second)[0]))
+        self.assertLess(self.span(first)[0], self.span(second)[0])
+        self.assertLess(self.span(second)[0], self.span(first)[1])
+        self.assertGreater(self.span(background)[0], max(self.span(first)[1], self.span(second)[1]))
+
+    def test_non_incremental_streams_go_one_at_a_time_in_the_order_given_their_priority(
+        self,
+    ) -> None:
+        client = self.client
+        later = client.get_next_available_stream_id()
+        client.send_stream_data(later, b"l" * 2500, end_stream=True)
+        earlier = client.get_next_available_stream_id()
+        client.prioritize(earlier, RpcPriority(2, False))
+        client.send_stream_data(earlier, b"e" * 2500, end_stream=True)
+        # Prioritized after `earlier`, though opened before it.
+        client.prioritize(later, RpcPriority(2, False))
+        self.exchange(lambda: self.ended == {later, earlier})
+        self.assertLess(self.span(earlier)[1], self.span(later)[0])
+
+    def test_a_stream_given_the_default_priority_takes_turns_again(self) -> None:
+        stream_id = self.client.get_next_available_stream_id()
+        self.client.prioritize(stream_id, RpcPriority(0, False))
+        self.client.prioritize(stream_id, RpcPriority(3, True))
+        self.assertEqual(self.client._ranks, {})
 
 
 class SmallWindowPacketWalkTest(PacketWalkTest):

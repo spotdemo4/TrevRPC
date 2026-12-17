@@ -67,10 +67,7 @@ class MessageOptions:
     most urgent, to 7; a larger value is made 7, and a negative or non-integer one raises), such
     as a keyframe or an audio frame that should go ahead of the video frames queued before it.
     `None` takes the call's priority. A message that has one keeps it when the call's priority
-    changes, and takes the call's incremental flag (incremental for a call without a priority).
-
-    aioquic has no stream priorities, so it has no effect on message streams here: the value is
-    validated and carried with the message, and a transport that ranks streams would use it."""
+    changes, and takes the call's incremental flag (incremental for a call without a priority)."""
 
     def __post_init__(self) -> None:
         _check("group", self.group, MAX_GROUP)

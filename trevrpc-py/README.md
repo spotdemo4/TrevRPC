@@ -170,8 +170,8 @@ await call.send(newest)
 It resets the request message streams whose end has not gone out in a packet yet, and drops the
 messages `send()` still holds back for a stream. It affects only messages already handed to
 `send()` (but see `before_group` below), and does nothing where the call has no message streams (QMux over TLS, a server that
-does not answer them, a request on the call's stream or in a datagram). aioquic has no stream
-priorities, so message streams do not take the call's priority, nor a message's own urgency (below).
+does not answer them, a request on the call's stream or in a datagram). Message streams send by the
+call's priority, or by a message's own urgency (below).
 
 To abandon only some of the unfinished messages, tag each message with a `group` (an increasing
 number, such as a group of pictures, from 0 to 2^64 - 1) and a `layer` (0 for the base layer that
@@ -208,9 +208,8 @@ A message can also have an `urgency` of its own, `send(keyframe, urgency=0)`: 0 
 7 like a call `Priority`'s, larger counting as 7, a negative or non-integer one raising
 `ValueError` or `TypeError`. Where the transport ranks streams, its message stream takes that urgency
 with the call's incremental flag instead of the call's priority, and keeps it when `set_priority()`
-changes the call's priority; a message without one follows the call. aioquic has no stream priorities,
-so here the urgency is validated and carried with the message but has no effect, as the call's priority
-has none on message streams. Datagrams have no priority either.
+changes the call's priority; a message without one follows the call, including while its stream is
+still sending. Datagrams have no priority.
 
 ## Compression
 
