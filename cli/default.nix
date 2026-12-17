@@ -1,7 +1,6 @@
 {
   lib,
   stdenv,
-  callPackage,
   trev,
   pkg-config,
   protobuf,

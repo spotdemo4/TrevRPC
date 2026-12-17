@@ -29,7 +29,7 @@ buildNpmPackage (final: {
   sourceRoot = "${final.src.name}/trevrpc-js/protoc-gen-trevrpc-js";
   nodejs = nodejs_26;
 
-  npmConfigHook = importNpmLock.npmConfigHook;
+  inherit (importNpmLock) npmConfigHook;
   npmDeps = importNpmLock {
     npmRoot = ./.;
   };

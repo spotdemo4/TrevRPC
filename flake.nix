@@ -121,6 +121,8 @@
               # nix
               nixd
               nixfmt
+              statix
+              deadnix
 
               # protobuf
               buf
@@ -590,9 +592,13 @@
               filter = file: file.hasExt "nix";
               packages = with pkgs; [
                 nixfmt
+                statix
+                deadnix
               ];
               script = ''
                 nixfmt --check "$file"
+                statix check "$file"
+                deadnix --fail "$file"
               '';
             };
 

@@ -10,7 +10,7 @@
   protocGen,
 }:
 
-mkGleamPackage (finalAttrs: {
+mkGleamPackage {
   pname = "protoc-gen-trevrpc-gleam-fixture";
   inherit (protocGen) version;
 
@@ -44,4 +44,4 @@ mkGleamPackage (finalAttrs: {
   postCheck = ''
     bash compare.sh
   '';
-})
+}

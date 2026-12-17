@@ -92,7 +92,7 @@ buildNpmPackage (final: {
   sourceRoot = "${final.src.name}/${path}";
   nodejs = nodejs_26;
 
-  npmConfigHook = importNpmLock.npmConfigHook;
+  inherit (importNpmLock) npmConfigHook;
   npmDeps = importNpmLock {
     npmRoot = directory;
     package = installedPackage;

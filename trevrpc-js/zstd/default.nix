@@ -100,7 +100,7 @@ stdenvNoCC.mkDerivation (final: {
   passthru = { inherit wasm; };
 
   meta = {
-    description = zstdPackage.description;
+    inherit (zstdPackage) description;
     license = [
       lib.licenses.mit
       lib.licenses.bsd3

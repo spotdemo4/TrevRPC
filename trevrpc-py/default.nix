@@ -16,7 +16,7 @@ let
   # per flake attribute, so the release publishes it from `.#trevrpc-py.protocGen`.
   protocGen = callPackage ./protoc-gen-trevrpc-py { };
 in
-trev.libs.mkUvPackage (finalAttrs: {
+trev.libs.mkUvPackage {
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -70,4 +70,4 @@ trev.libs.mkUvPackage (finalAttrs: {
     homepage = "https://trev.zip/llc/TrevRPC";
     license = lib.licenses.mit;
   };
-})
+}

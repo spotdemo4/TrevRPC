@@ -130,7 +130,7 @@ buildNpmPackage (final: {
   sourceRoot = "${final.src.name}/trevrpc-js";
   nodejs = nodejs_26;
 
-  npmConfigHook = importNpmLock.npmConfigHook;
+  inherit (importNpmLock) npmConfigHook;
   npmDeps = importNpmLock {
     npmRoot = ./.;
     package = installedPackage;
