@@ -2,7 +2,7 @@
 
 [protovalidate](https://github.com/bufbuild/protovalidate) request validation for the [TrevRPC Kotlin client](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-kotlin) on protobuf-javalite, the protobuf runtime Android apps use: requests that break their [`buf.validate`](https://buf.build/bufbuild/protovalidate) rules fail before they are sent. It validates with [protovalidate-javalite](https://trev.zip/llc/protovalidate-javalite), and is a separate module so that `zip.trev.trevrpc:core` itself does not depend on protovalidate or CEL. [`zip.trev.trevrpc:protovalidate`](../protovalidate) is the same API for protobuf-java messages.
 
-> **Versioning:** this module has a version of its own, and releases only when it changes. Each release depends on the `zip.trev.trevrpc:core` release it was built with; an application that asks for a newer core gets it, since Gradle resolves the newest version requested. The TrevRPC runtimes share one version, and runtimes of the same version are compatible with each other; compatibility across different versions isn't guaranteed yet, a milestone for 2.0.
+> **Versioning:** this module has a version of its own. Each release depends on the `zip.trev.trevrpc:core` release it was built with, and every `trevrpc-kotlin` release is followed by one of this module. The TrevRPC runtimes share one version, and runtimes of the same version are compatible with each other; compatibility across different versions isn't guaranteed yet, a milestone for 2.0.
 
 ```kotlin
 implementation("zip.trev.trevrpc:protovalidate-javalite:<version>")

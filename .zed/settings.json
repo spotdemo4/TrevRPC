@@ -113,16 +113,9 @@
     "Swift": {
       "format_on_save": "on",
       "language_servers": ["sourcekit-lsp"],
-      // The dev shell's swift-format, which `nix fmt` runs: sourcekit-lsp only formats with one inside
-      // its toolchain, which nixpkgs' swift lacks. The buffer path picks trevrpc-swift/.swift-format.
-      "formatter": [
-        {
-          "external": {
-            "command": "swift-format",
-            "arguments": ["format", "--assume-filename", "{buffer_path}", "-"]
-          }
-        }
-      ]
+      // sourcekit-lsp formats with the swift-format in the dev shell's toolchain, the one `nix fmt`
+      // runs, and finds trevrpc-swift/.swift-format from the file's path.
+      "formatter": [{ "language_server": { "name": "sourcekit-lsp" } }]
     },
     "Gleam": {
       "format_on_save": "on",

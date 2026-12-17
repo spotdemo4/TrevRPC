@@ -89,14 +89,11 @@
   },
 
   // swiftlang.swift-vscode
+  // sourcekit-lsp formats with the swift-format in the dev shell's toolchain, the one `nix fmt` runs,
+  // and finds trevrpc-swift/.swift-format from the file's path.
   "swift.sourcekit-lsp.serverPath": "sourcekit-lsp",
-
-  // vknabel.vscode-apple-swift-format
-  // Formats with the dev shell's swift-format, which `nix fmt` runs: sourcekit-lsp only formats with
-  // one inside its toolchain, which nixpkgs' swift lacks.
-  "apple-swift-format.configSearchPaths": ["trevrpc-swift/.swift-format"],
   "[swift]": {
-    "editor.defaultFormatter": "vknabel.vscode-apple-swift-format"
+    "editor.defaultFormatter": "swiftlang.swift-vscode"
   },
 
   // gleam.gleam

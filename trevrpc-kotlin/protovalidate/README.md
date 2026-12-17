@@ -4,7 +4,7 @@
 
 > **protobuf-java only:** it validates with [protovalidate-java](https://github.com/bufbuild/protovalidate-java), which reads messages through their descriptors. Only protobuf-java's messages have descriptors, so this module depends on `com.google.protobuf:protobuf-java`, and it can't validate the protobuf-javalite messages Android apps usually generate: the two runtimes hold the same classes and clash on one classpath. For protobuf-javalite, use [`zip.trev.trevrpc:protovalidate-javalite`](../protovalidate-javalite), which has the same API.
 
-> **Versioning:** this module has a version of its own, and releases only when it changes. Each release depends on the `zip.trev.trevrpc:core` release it was built with; an application that asks for a newer core gets it, since Gradle resolves the newest version requested. The TrevRPC runtimes share one version, and runtimes of the same version are compatible with each other; compatibility across different versions isn't guaranteed yet, a milestone for 2.0.
+> **Versioning:** this module has a version of its own. Each release depends on the `zip.trev.trevrpc:core` release it was built with, and every `trevrpc-kotlin` release is followed by one of this module. The TrevRPC runtimes share one version, and runtimes of the same version are compatible with each other; compatibility across different versions isn't guaranteed yet, a milestone for 2.0.
 
 ```kotlin
 implementation("zip.trev.trevrpc:protovalidate:<version>")

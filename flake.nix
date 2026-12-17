@@ -61,8 +61,6 @@
               PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
               # The libzstd module that `npm run build` embeds in @trevrpc/zstd.
               TREVRPC_ZSTD_WASM = "${self.packages.${system}.trevrpc-js-zstd.wasm}/libzstd.wasm";
-              # A Swift toolchain with clangd, without which sourcekit-lsp can't load the package.
-              SOURCEKIT_TOOLCHAIN_PATH = "${pkgs.callPackage ./trevrpc-swift/sourcekit-toolchain.nix { }}";
             };
             packages = with pkgs; [
               # rust
@@ -101,10 +99,9 @@
               pyrefly
               uv
 
-              # swift
-              swift
-              swiftpm
-              swift-format
+              # swift: swift, swiftpm, swift-format, and sourcekit-lsp with the clangd it needs to
+              # load a package
+              swift-toolchain
 
               # erlang / gleam
               beamMinimal29Packages.erlang
