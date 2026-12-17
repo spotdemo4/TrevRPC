@@ -48,11 +48,6 @@
   "gradle": {
     "ignorePaths": []
   },
-  // the only submodule is wiki/, which is bumped by hand alongside the
-  // changes it documents
-  "git-submodules": {
-    "enabled": false
-  },
   // fix PRs for vulnerable dependencies, from osv.dev: direct and indirect go
   // modules, and direct dependencies elsewhere. transitive vulnerabilities
   // are reported by the vulnerable workflow

@@ -1,0 +1,44 @@
+name: wiki
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "wiki/**"
+      - ".forgejo/scripts/publish-wiki.sh"
+      - ".forgejo/workflows/wiki.yaml"
+  workflow_dispatch:
+
+# One publish at a time. Each publishes main as it is when it runs, so a queued
+# run never brings back older pages.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# yaml-language-server-disable is not allowed
+enable-openid-connect: true
+
+jobs:
+  publish:
+    # zizmor: ignore[excessive-permissions]
+    # A manual run from another branch would run that branch's script with doctor's token.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@76bd6132fcafcb50c3b09e5f6df738384350991f # v1.87.0
+        with:
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+          # The script finds the last commit on main it published in main's history.
+          fetch_depth: 0
+          shell: wiki
+
+      # The wiki's pages live in wiki/, and the script pushes them to the project wiki (see the
+      # script for how reruns and edits made on the wiki itself are handled).
+      - name: Publish
+        run: .forgejo/scripts/publish-wiki.sh
+        env:
+          # doctor's token: the bots team can write to every repository's wiki.
+          WIKI_TOKEN: ${{ secrets.DOCTOR_TOKEN }}

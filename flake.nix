@@ -207,6 +207,13 @@
             ];
           };
 
+          # git, which pushes wiki/ to the project wiki, for the wiki workflow
+          wiki = pkgs.mkShellNoCC {
+            packages = with pkgs; [
+              git
+            ];
+          };
+
           update = pkgs.mkShell {
             packages = with pkgs; [
               trev.renovate
