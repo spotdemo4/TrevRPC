@@ -1,6 +1,6 @@
 {
   lib,
-  mkRustPackage,
+  trev,
   protobuf,
   rustfmt,
   clippy,
@@ -52,7 +52,7 @@ let
     ${eachOtherProvider "test" ""}
   '';
 in
-mkRustPackage (final: {
+trev.libs.mkRustPackage (final: {
   pname = "trevrpc-rust";
   version = "1.14.1";
 

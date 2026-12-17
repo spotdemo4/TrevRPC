@@ -1,10 +1,10 @@
 # protoc-gen-trevrpc-py, which generates TrevRPC clients for protobuf-py's messages.
 {
   lib,
-  mkUvPackage,
+  trev,
   python314,
 }:
-mkUvPackage {
+trev.libs.mkUvPackage {
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [

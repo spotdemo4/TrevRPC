@@ -2,7 +2,7 @@
   lib,
   stdenv,
   callPackage,
-  mkRustPackage,
+  trev,
   pkg-config,
   protobuf,
   git,
@@ -38,7 +38,7 @@ let
     else
       protobuf;
 in
-mkRustPackage (final: {
+trev.libs.mkRustPackage (final: {
   pname = "trevrpc-cli";
   version = "0.1.0";
 

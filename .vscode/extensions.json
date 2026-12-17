@@ -1,5 +1,6 @@
 {
   "recommendations": [
+    "mkhl.direnv",
     "rust-lang.rust-analyzer",
     "golang.go",
     "jetbrains.kotlin-server",

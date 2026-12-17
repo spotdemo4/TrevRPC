@@ -5,7 +5,7 @@
 # are.
 {
   lib,
-  mkGoModule,
+  trev,
 }:
 let
   root = ../.;
@@ -44,7 +44,7 @@ let
     ''
     + benchmarks;
 in
-mkGoModule (
+trev.libs.mkGoModule (
   final:
   removeAttrs args [
     "directory"

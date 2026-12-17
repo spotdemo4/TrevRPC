@@ -19,7 +19,7 @@
   lib,
   newScope,
   beamMinimal29Packages,
-  mkGleamPackage,
+  trev,
 }:
 let
   erlangBuildEnv = {
@@ -36,5 +36,5 @@ lib.makeScope newScope (_: {
   beamMinimal29Packages = beamMinimal29Packages.overrideScope (
     _: previous: { buildRebar3 = args: withErlangBuildEnv (previous.buildRebar3 args); }
   );
-  mkGleamPackage = args: withErlangBuildEnv (mkGleamPackage args);
+  mkGleamPackage = args: withErlangBuildEnv (trev.libs.mkGleamPackage args);
 })

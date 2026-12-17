@@ -1,6 +1,6 @@
 # The Python client's checks, which the flake names trevrpc-py-<name>. The package runs the tests.
 {
-  mkUvEnv,
+  trev,
   protobuf,
   pyrefly,
   python314,
@@ -12,12 +12,12 @@ let
   packages = self.packages.${stdenv.hostPlatform.system};
 
   # The locked dependencies of the runtime and of the plugin, for pyrefly and the generators.
-  runtimeEnv = mkUvEnv {
+  runtimeEnv = trev.libs.mkUvEnv {
     src = ./.;
     python = python314;
     groups = [ "dev" ];
   };
-  pluginEnv = mkUvEnv {
+  pluginEnv = trev.libs.mkUvEnv {
     src = ./protoc-gen-trevrpc-py;
     python = python314;
     groups = [ "dev" ];

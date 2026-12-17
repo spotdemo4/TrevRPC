@@ -45,7 +45,7 @@
         devShells = {
           default = pkgs.mkShell {
             shellHook = ''
-              ${pkgs.shellhook.ref}
+              ${pkgs.trev.shellhook.ref}
               for chromium in "$PLAYWRIGHT_BROWSERS_PATH"/chromium-*/chrome-linux*/chrome; do
                 export TREVRPC_BROWSER_CHROMIUM="$chromium"
                 break
@@ -75,12 +75,12 @@
               pkg-config # finds protobuf's libprotoc for the code generator (cli/libprotoc/build.rs)
 
               # go
-              go-latest
+              trev.go-latest
               gopls
               gotools
               golangci-lint
               protobuf
-              benchstat
+              trev.benchstat
 
               # javascript
               nodejs_26
@@ -92,7 +92,7 @@
               jdk25
               gradle_9
               self.packages.${system}.trevrpc-kotlin.androidSdk
-              kotlin-lsp
+              trev.kotlin-lsp
               ktlint
 
               # python
@@ -130,7 +130,7 @@
 
               # util
               treefmt
-              bumper
+              trev.bumper
               gomod2nix.packages.${system}.default
               jq
               openssl
@@ -139,7 +139,7 @@
 
           bump = pkgs.mkShell {
             packages = with pkgs; [
-              bumper
+              trev.bumper
             ];
           };
 
@@ -172,7 +172,7 @@
 
           release = pkgs.mkShell {
             packages = with pkgs; [
-              flake-release
+              trev.flake-release
               # git subtree, which splits trevrpc-swift out for its GitHub mirror, and ssh, which
               # pushes it there
               git
@@ -186,7 +186,7 @@
               # when it verifies trevrpc-protovalidate
               protobuf
               # go
-              go-latest
+              trev.go-latest
               # javascript
               nodejs_26
               # kotlin
@@ -205,12 +205,12 @@
 
           update = pkgs.mkShell {
             packages = with pkgs; [
-              renovate
+              trev.renovate
               # rust
               rustc
               cargo
               # go
-              go-latest
+              trev.go-latest
               gomod2nix.packages.${system}.default
               # javascript
               nodejs_26
@@ -230,7 +230,7 @@
               # rust
               cargo-audit
               # go
-              go-latest
+              trev.go-latest
               govulncheck
               # javascript
               nodejs_26
@@ -239,7 +239,7 @@
               # python
               uv
               # erlang, elixir and gleam: go_over clones its advisory database with git
-              go-over
+              trev.go-over
               git
               # nix
               flake-checker
@@ -250,14 +250,14 @@
         };
 
         # nix run [#...]
-        apps = pkgs.mkApps {
+        apps = pkgs.trev.libs.mkApps {
           # The Go modules' go.sum and gomod2nix.toml files, and the generated code they commit.
           # Renovate runs it after updating Go modules. The generators are tool dependencies pinned
           # in go.mod, so an update can change their output, which each package's
           # TestGeneratedCodeMatchesProto fails on until -update rewrites it.
           update-go-deps = {
             packages = [
-              pkgs.go-latest
+              pkgs.trev.go-latest
               pkgs.protobuf
               gomod2nix.packages.${system}.default
             ];
@@ -532,7 +532,7 @@
           runtimeInputs = with pkgs; [
             rustfmt
             golangci-lint
-            go-latest
+            trev.go-latest
             nixfmt
             oxfmt
             ktlint
@@ -551,10 +551,10 @@
 
             # A directory's checks.nix, whose checks are named after the group: lint in the
             # trevrpc-go group is trevrpc-go-lint.
-            callChecks = path: pkgs.callChecks path { inherit self; };
+            callChecks = path: pkgs.trev.libs.callChecks path { inherit self; };
           in
-          pkgs.mkChecks {
-            trevrpc-erlang = pkgs.callChecks ./trevrpc-erlang {
+          pkgs.trev.libs.mkChecks {
+            trevrpc-erlang = pkgs.trev.libs.callChecks ./trevrpc-erlang {
               inherit self;
               inherit (erlang) beamMinimal29Packages callPackage erlangBuildEnv;
             };
@@ -722,7 +722,7 @@
               root = ./.forgejo;
               files = ./.forgejo/renovate.jsonc;
               packages = with pkgs; [
-                renovate
+                trev.renovate
               ];
               script = ''
                 renovate-config-validator renovate.jsonc

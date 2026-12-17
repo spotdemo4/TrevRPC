@@ -38,22 +38,18 @@
     "**/gradle-wrapper.jar"
   ],
   "lsp": {
+    // The dev shell's oxlint and oxfmt, which nix flake check runs, rather than the oxc extension's
+    // npm oxlint, which has no tsgolint for the type-aware rules .oxlintrc.json enables.
     "oxlint": {
-      "initialization_options": {
-        "settings": {
-          "configPath": null,
-          "run": "onType",
-          "disableNestedConfig": false,
-          "fixKind": "safe_fix"
-        }
+      "binary": {
+        "path": "oxlint",
+        "arguments": ["--lsp"]
       }
     },
     "oxfmt": {
-      "initialization_options": {
-        "settings": {
-          "fmt.configPath": null,
-          "run": "onSave"
-        }
+      "binary": {
+        "path": "oxfmt",
+        "arguments": ["--lsp"]
       }
     },
     "kotlin-lsp": {

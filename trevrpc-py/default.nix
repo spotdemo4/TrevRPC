@@ -3,7 +3,7 @@
 {
   callPackage,
   lib,
-  mkUvPackage,
+  trev,
   protobuf,
   python314,
   qmuxGolden,
@@ -16,7 +16,7 @@ let
   # per flake attribute, so the release publishes it from `.#trevrpc-py.protocGen`.
   protocGen = callPackage ./protoc-gen-trevrpc-py { };
 in
-mkUvPackage (finalAttrs: {
+trev.libs.mkUvPackage (finalAttrs: {
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
