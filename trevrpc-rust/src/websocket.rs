@@ -179,6 +179,7 @@ pub async fn serve_session(
         ),
         request_limit,
         shutdown,
+        None,
     )
     .await;
 }

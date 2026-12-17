@@ -17,8 +17,8 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 
 ## Channels and Retries
 
-- Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)). See [Connection Lifecycle](Connection-Lifecycle.md).
-- 0-RTT is disabled.
+- Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)) or rejected the 0-RTT early data that carried it. See [Connection Lifecycle](Connection-Lifecycle.md).
+- 0-RTT early data is opt-in on Go and Rust native QUIC, for methods with the `early_data` method option; the other runtimes never send it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
 - Kotlin relies on Cronet for connection reuse and recovery, and Cronet decides when to use QUIC or fall back to HTTP/2.
 - The Python channel opens a new connection when a call needs one, not in the background, and has no readiness events.
 

@@ -221,6 +221,9 @@ type callConfig struct {
 	// priorityUpdates lets a server-streaming call change its priority while
 	// it runs; see WithPriorityUpdates.
 	priorityUpdates bool
+	// earlyData says the call may go as 0-RTT early data; see
+	// WithEarlyData.
+	earlyData bool
 }
 
 // CallOption customizes a single RPC call.
@@ -604,6 +607,7 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 		// Only the calls whose responses stream have RecvTimed.
 		timeMessages:    config.timeMessages && (kind == RPCKindServerStreaming || kind == RPCKindBidirectionalStreaming),
 		priorityUpdates: config.priorityUpdates && kind == RPCKindServerStreaming,
+		earlyData:       config.earlyData,
 	}, nil
 }
 

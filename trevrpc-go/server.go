@@ -51,6 +51,9 @@ type route struct {
 	// method is the descriptor of the route's method, nil for a route
 	// registered without one (see RouteMethodDescriptor).
 	method protoreflect.MethodDescriptor
+	// earlyData says the route's calls may run before the handshake of
+	// their connection completes; see RouteEarlyData.
+	earlyData bool
 	// request is the request message type of a route registered with
 	// Register*, and nil for a route registered with a raw handler. Its
 	// bindUnary or bindStreaming builds the handler for a validation function,
@@ -495,7 +498,7 @@ func (s *Server) addUnaryRoute(method string, handler unaryHandler, typed typedR
 	validateRoute(method, handler != nil)
 	config := applyRouteOptions(options)
 	validateRouteMethod(method, RPCKindUnary, config.method)
-	s.routes[method] = route{kind: RPCKindUnary, unary: handler, plainCompression: config.plainCompression, priority: config.priority, method: config.method, request: typed.request, bindUnary: typed.bindUnary}
+	s.routes[method] = route{kind: RPCKindUnary, unary: handler, plainCompression: config.plainCompression, priority: config.priority, method: config.method, earlyData: config.earlyData, request: typed.request, bindUnary: typed.bindUnary}
 }
 
 // routeTypedStreaming registers a streaming route of Register*, whose handler
@@ -514,6 +517,9 @@ func (s *Server) addStreamingRoute(method string, kind RPCKind, handler streamin
 	validateRoute(method, handler != nil)
 	config := applyRouteOptions(options)
 	validateRouteMethod(method, kind, config.method)
+	if config.earlyData && kind.streamsRequests() {
+		panic(fmt.Sprintf("trevrpc: route %q is %s, which cannot take early data", method, kind))
+	}
 	s.routes[method] = route{
 		kind:              kind,
 		streaming:         handler,
@@ -522,6 +528,7 @@ func (s *Server) addStreamingRoute(method string, kind RPCKind, handler streamin
 		plainCompression:  config.plainCompression,
 		priority:          config.priority,
 		method:            config.method,
+		earlyData:         config.earlyData,
 		request:           typed.request,
 		bindStreaming:     typed.bindStreaming,
 	}

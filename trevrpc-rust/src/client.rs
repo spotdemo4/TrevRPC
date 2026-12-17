@@ -84,6 +84,9 @@ pub struct CallOptions {
     /// Whether a server-streaming call holds its request side open for priority updates; see
     /// [`CallOptions::with_priority_updates`].
     priority_updates: bool,
+    /// Whether the call may go as 0-RTT early data, which the call sets from
+    /// [`Call::early_data`].
+    early_data: bool,
 }
 
 /// The full protobuf names of a method's request and response message types.
@@ -130,6 +133,9 @@ pub struct CallInfo {
     /// The priority changes the call's handles make while it runs, which a transport of native
     /// QUIC or `QMux` sends on the request stream, for a call that has such a handle.
     pub(crate) priority_changes: Option<PriorityChanges>,
+    /// Whether a transport of native QUIC may send the call as 0-RTT early data; see
+    /// [`Call::early_data`].
+    pub early_data: bool,
 }
 
 impl CallInfo {
@@ -148,6 +154,7 @@ impl CallInfo {
             supersede: None,
             message_timing: false,
             priority_changes: None,
+            early_data: false,
         }
     }
 
@@ -204,6 +211,7 @@ impl Default for CallOptions {
             priority: None,
             message_timing: false,
             priority_updates: false,
+            early_data: false,
         }
     }
 }
@@ -566,6 +574,7 @@ where
         priority,
         message_timing: _,
         priority_updates: _,
+        early_data,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
@@ -577,7 +586,8 @@ where
         .with_metadata(metadata)
         .with_timeout_nanos(timeout_nanos)
         .with_priority(priority);
-    let info = CallInfo::new(MethodDelivery::RELIABLE, message_types).with_compress(compress);
+    let mut info = CallInfo::new(MethodDelivery::RELIABLE, message_types).with_compress(compress);
+    info.early_data = early_data;
     let response = if let Some(timeout) = timeout {
         tokio::time::timeout(timeout, transport.call_with_info(rpc_request, body, info))
             .await
@@ -1278,6 +1288,7 @@ fn prepare_streaming_request(
         priority,
         message_timing,
         priority_updates,
+        early_data,
     } = options;
     validate_metadata(&metadata).map_err(Error::from)?;
     let timeout_nanos = timeout_nanos(timeout)?;
@@ -1287,6 +1298,7 @@ fn prepare_streaming_request(
         .with_limits(max_response_messages, max_response_stream_body_size);
     // Only a call that streams its responses has a timed receive.
     info.message_timing = message_timing && kind.streams_responses();
+    info.early_data = early_data;
     // Only a server-streaming call holds its request side open for priority updates, and only on
     // request: the others take them while their requests are open.
     if priority_updates && kind == RpcKind::ServerStreaming {

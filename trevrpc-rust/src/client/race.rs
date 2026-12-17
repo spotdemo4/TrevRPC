@@ -12,6 +12,7 @@ use super::resolve::{Route, Target, happy_eyeballs};
 use super::{CallInfo, QmuxTransport, QuicTransport, RpcTransport, StreamingRpcTransport};
 use crate::compression::{CompressionConfig, StreamBudget};
 use crate::connection_metadata::ConnectionMetadataSource;
+use crate::early_data::EarlyHandshake;
 use crate::sync::MutexExt as _;
 use bytes::Bytes;
 
@@ -183,6 +184,9 @@ pub struct Dialer {
     pub(crate) quic_crowded_dial_wait: Duration,
     /// When QUIC last lost a race, or `None` while QUIC is preferred.
     pub(crate) quic_failed_at: Arc<Mutex<Option<Instant>>>,
+    /// Whether QUIC connections that resume a session send early data; see
+    /// [`super::ChannelConfig::with_early_data`].
+    pub(crate) early_data: bool,
 }
 
 impl Dialer {
@@ -323,12 +327,23 @@ impl Dialer {
                 "a QUIC connection was dialed without an address",
             )));
         };
-        let connection = endpoint
+        let connecting = endpoint
             .connect(*addr, &self.server_name)
-            .map_err(Error::transport)?
-            .await
             .map_err(Error::transport)?;
+        // A connection that resumes a session can send early data before its handshake.
+        let (connection, early) = if self.early_data {
+            match connecting.into_0rtt() {
+                Ok((connection, accepted)) => {
+                    let early = EarlyHandshake::new(&connection, accepted);
+                    (connection, Some(early))
+                }
+                Err(connecting) => (connecting.await.map_err(Error::transport)?, None),
+            }
+        } else {
+            (connecting.await.map_err(Error::transport)?, None)
+        };
         Ok(QuicTransport::new(connection)
+            .with_early_handshake(early)
             .with_max_frame_size(self.max_frame_size)
             .with_compression_config(self.compression.clone())
             .with_stream_budget(self.stream_budget.clone())

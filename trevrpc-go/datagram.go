@@ -150,6 +150,7 @@ type routeConfig struct {
 	plainCompression  PlainCompression
 	priority          *callPriority
 	method            protoreflect.MethodDescriptor
+	earlyData         bool
 }
 
 // RouteOption customizes a route registered with Register*.

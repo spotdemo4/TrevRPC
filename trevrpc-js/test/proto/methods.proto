@@ -225,6 +225,18 @@ service Prioritized {
   rpc Unmarked(trevrpc.interop.v1.EchoRequest) returns (trevrpc.interop.v1.EchoResponse);
 }
 
+service ClientStreamingEarlyData {
+  rpc Client(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {early_data: true};
+  }
+}
+
+service BidirectionalEarlyData {
+  rpc Bidi(stream Plain) returns (stream Plain) {
+    option (trevrpc.method) = {early_data: true};
+  }
+}
+
 service UrgencyAboveSeven {
   rpc Unary(Plain) returns (Plain) {
     option (trevrpc.method) = {

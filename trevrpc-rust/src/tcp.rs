@@ -372,6 +372,7 @@ pub(crate) async fn handle_connection(
                 QmuxConnection::new(session, Some(remote_addr), TransportKind::Qmux, Some(stats)),
                 request_limit,
                 shutdown,
+                None,
             )
             .await;
         }

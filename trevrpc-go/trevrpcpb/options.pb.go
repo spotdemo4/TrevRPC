@@ -180,7 +180,25 @@ type MethodOptions struct {
 	Compression Compression `protobuf:"varint,5,opt,name=compression,proto3,enum=trevrpc.Compression" json:"compression,omitempty"`
 	// The method's default priority, which a per-call option overrides. Unset,
 	// calls are scheduled as urgency 3, incremental.
-	Priority      *Priority `protobuf:"bytes,6,opt,name=priority,proto3" json:"priority,omitempty"`
+	Priority *Priority `protobuf:"bytes,6,opt,name=priority,proto3" json:"priority,omitempty"`
+	// Lets the method's calls run from 0-RTT early data, a round trip sooner on
+	// a connection that resumes a session, when both the client and the server
+	// enable early data. Anyone on the path can capture early data and replay
+	// it, so the server may run a call twice, or more, and early data is not
+	// forward secret: whoever later learns the session's keys can read the
+	// request and the connection's metadata. A call that runs from early data
+	// runs before the client proved its address, which a replay can spoof, so
+	// do not key its rate limits or authorization on the client's address. Set
+	// it only on methods that may run again harmlessly, whatever their
+	// idempotency_level says, and whose requests are not secret. The server
+	// decides from its own schema: calls of other methods wait until the
+	// handshake completes, which a replay never does. Only unary and
+	// server-streaming methods can set it.
+	//
+	//   rpc GetUser(GetUserRequest) returns (User) {
+	//     option (trevrpc.method) = {early_data: true};
+	//   }
+	EarlyData     bool `protobuf:"varint,9,opt,name=early_data,json=earlyData,proto3" json:"early_data,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -241,6 +259,13 @@ func (x *MethodOptions) GetPriority() *Priority {
 		return x.Priority
 	}
 	return nil
+}
+
+func (x *MethodOptions) GetEarlyData() bool {
+	if x != nil {
+		return x.EarlyData
+	}
+	return false
 }
 
 // Priority is how a method's calls rank against other calls on the same
@@ -332,12 +357,14 @@ var File_trevrpc_options_proto protoreflect.FileDescriptor
 
 const file_trevrpc_options_proto_rawDesc = "" +
 	"\n" +
-	"\x15trevrpc/options.proto\x12\atrevrpc\x1a google/protobuf/descriptor.proto\"\xd2\x02\n" +
+	"\x15trevrpc/options.proto\x12\atrevrpc\x1a google/protobuf/descriptor.proto\"\xf1\x02\n" +
 	"\rMethodOptions\x12<\n" +
 	"\x10request_delivery\x18\a \x01(\x0e2\x11.trevrpc.DeliveryR\x0frequestDelivery\x12>\n" +
 	"\x11response_delivery\x18\b \x01(\x0e2\x11.trevrpc.DeliveryR\x10responseDelivery\x126\n" +
 	"\vcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\vcompression\x12-\n" +
-	"\bpriority\x18\x06 \x01(\v2\x11.trevrpc.PriorityR\bpriorityJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x13unreliable_requestsR\x14unreliable_responsesR\x0fcompress_streamR\bcompress\"W\n" +
+	"\bpriority\x18\x06 \x01(\v2\x11.trevrpc.PriorityR\bpriority\x12\x1d\n" +
+	"\n" +
+	"early_data\x18\t \x01(\bR\tearlyDataJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x13unreliable_requestsR\x14unreliable_responsesR\x0fcompress_streamR\bcompress\"W\n" +
 	"\bPriority\x12\x1d\n" +
 	"\aurgency\x18\x01 \x01(\rH\x00R\aurgency\x88\x01\x01\x12 \n" +
 	"\vincremental\x18\x02 \x01(\bR\vincrementalB\n" +

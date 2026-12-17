@@ -312,6 +312,12 @@ struct FileGenerator {
                     description:
                         "\(service.fullName).\(method.name): priority urgency \(settings.priority.urgency) is above 7")
             }
+            // The Swift client sends no early data; the option is only checked.
+            if settings.earlyData && method.clientStreaming {
+                throw GeneratorError(
+                    description:
+                        "\(service.fullName).\(method.name): early_data requires a unary or server-streaming method")
+            }
         }
     }
 

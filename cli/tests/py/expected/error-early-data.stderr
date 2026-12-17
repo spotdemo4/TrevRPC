@@ -1,0 +1,3 @@
+trevrpc: trevrpc-py: ValueError: errors.Bad.Upload: early_data requires a unary or server-streaming method
+
+nothing was written

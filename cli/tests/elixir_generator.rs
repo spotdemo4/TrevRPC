@@ -208,6 +208,12 @@ const CASES: &[Case] = &[
         &[],
         "example.errors.PriorityUrgency.Unary: priority urgency 8 is above 7",
     ),
+    Case::fails(
+        "error-early-data",
+        "errors/early_data",
+        &[],
+        "example.errors.EarlyData.Upload: early_data requires a unary or server-streaming method",
+    ),
     // Two methods' function before a method's taken one, and both before any option.
     Case::fails(
         "error-order",

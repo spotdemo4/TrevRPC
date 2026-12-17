@@ -148,6 +148,14 @@ test("createClient rejects an option the method's kind cannot use", () => {
       "methods.v1.UnaryStreamCompression.Unary: COMPRESSION_STREAM requires a streaming method",
     ],
     [methods.UnknownCompression, "methods.v1.UnknownCompression.Client: unknown compression 7"],
+    [
+      methods.ClientStreamingEarlyData,
+      "methods.v1.ClientStreamingEarlyData.Client: early_data requires a unary or server-streaming method",
+    ],
+    [
+      methods.BidirectionalEarlyData,
+      "methods.v1.BidirectionalEarlyData.Bidi: early_data requires a unary or server-streaming method",
+    ],
   ]) {
     assert.throws(
       () =>

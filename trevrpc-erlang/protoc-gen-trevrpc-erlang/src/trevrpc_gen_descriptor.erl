@@ -65,7 +65,8 @@ descriptor_set/2).
     request_delivery := delivery(),
     response_delivery := delivery(),
     compression := non_neg_integer(),
-    priority := priority() | undefined
+    priority := priority() | undefined,
+    early_data := boolean()
 }.
 
 %% A method's `priority` option, its urgency 3 when it sets none. The
@@ -218,8 +219,8 @@ type_name(<<".", Full/binary>>) -> Full;
 type_name(Name) -> Name.
 
 %% trevrpc.MethodOptions: compression 5, priority 6, request_delivery 7,
-%% response_delivery 8. Occurrences of a message merge, so its fields are
-%% read from all of them as one.
+%% response_delivery 8, early_data 9. Occurrences of a message merge, so its
+%% fields are read from all of them as one.
 method_options(Bin) ->
     Fields = fields(Bin),
     #{
@@ -230,7 +231,8 @@ method_options(Bin) ->
             case [Priority || {6, {bytes, Priority}} <- Fields] of
                 [] -> undefined;
                 Priorities -> priority(iolist_to_binary(Priorities))
-            end
+            end,
+        early_data => flag(9, Fields)
     }.
 
 %% trevrpc.Priority: urgency 1 (optional, 3 when unset), incremental 2.

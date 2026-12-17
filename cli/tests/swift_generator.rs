@@ -296,6 +296,12 @@ const CASES: &[Case] = &[
         "errs.S.Bad: priority urgency 8 is above 7",
     ),
     Case::fails(
+        "error-early-data",
+        "errors/early_data",
+        &[],
+        "errs.S.Upload: early_data requires a unary or server-streaming method",
+    ),
+    Case::fails(
         "error-order",
         "errors/order",
         &[],

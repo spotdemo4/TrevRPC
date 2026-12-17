@@ -141,6 +141,7 @@ pub struct ChannelConfig {
     quic_byte_rate: u64,
     quic_crowded_dial_wait: Duration,
     tcp_user_timeout: Option<Duration>,
+    early_data: bool,
 }
 
 impl ChannelConfig {
@@ -167,7 +168,27 @@ impl ChannelConfig {
             quic_byte_rate: DEFAULT_BYTE_RATE,
             quic_crowded_dial_wait: DEFAULT_CROWDED_DIAL_WAIT,
             tcp_user_timeout: Some(crate::tcp::DEFAULT_CLIENT_USER_TIMEOUT),
+            early_data: false,
         }
+    }
+
+    /// Lets QUIC connections that resume a session send calls as 0-RTT early data, a round
+    /// trip before the handshake completes, when the server accepts it
+    /// ([`ServerOptions::with_early_data`](crate::server::ServerOptions::with_early_data)); off by
+    /// default. [`ChannelConfig::quic_config`] then enables early data in the TLS configuration.
+    /// Anyone on the path can replay early data, so only calls marked
+    /// [`Call::early_data`](super::Call::early_data) go early, as generated clients mark the
+    /// methods with the `early_data` method option, and only unary and server-streaming ones
+    /// without datagram messages, message streams or priority updates; the others wait for the
+    /// handshake. A resumed connection counts as ready once it can send early, and a call sent
+    /// early whose server rejects 0-RTT is sent again once the handshake completes: the server
+    /// never saw it.
+    /// Early data is not forward secret, and that includes connection metadata. `QMux` over TLS
+    /// never sends early data.
+    #[must_use]
+    pub const fn with_early_data(mut self, early_data: bool) -> Self {
+        self.early_data = early_data;
+        self
     }
 
     /// Lets messages travel compressed with the dictionaries of `compression`; see
@@ -400,6 +421,7 @@ impl ChannelConfig {
     /// control for: 128 KiB, after which the oldest datagrams are dropped.
     pub fn quic_config(&self, mut tls: quinn::rustls::ClientConfig) -> Result<quinn::ClientConfig> {
         tls.alpn_protocols = vec![crate::ALPN.to_vec()];
+        tls.enable_early_data = self.early_data;
         let crypto =
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(Error::transport)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -503,8 +525,10 @@ pub enum ChannelEvent {
 /// calls made during reconnection fail immediately with `Unavailable`.
 ///
 /// The channel retains one Quinn endpoint for every redial, preserving the rustls TLS
-/// session-resumption cache. It always awaits a complete handshake before becoming ready and never
-/// calls `Connecting::into_0rtt`.
+/// session-resumption cache. It awaits a complete handshake before becoming ready, unless
+/// [`ChannelConfig::with_early_data`] lets a resumed connection send the calls of methods that
+/// take it as 0-RTT early data; a call that went early and that the server rejected, and so
+/// never saw, is sent again on the same connection.
 #[derive(Clone)]
 pub struct Channel {
     inner: Arc<Inner>,
@@ -594,6 +618,7 @@ impl Channel {
             quic_byte_rate: config.quic_byte_rate,
             quic_crowded_dial_wait: config.quic_crowded_dial_wait,
             quic_failed_at: Arc::default(),
+            early_data: config.early_data,
         };
         let transport = dialer.dial().await?;
         let initial_state = ChannelState {

@@ -151,6 +151,12 @@ const CASES: &[Case] = &[
         &[],
         "a.A.Unary: priority urgency 8 is above 7",
     ),
+    Case::fails(
+        "error-early-data",
+        "errors/early_data",
+        &[],
+        "a.A.Upload: early_data requires a unary or server-streaming method",
+    ),
     // Delivery is checked first, then compression, then urgency.
     Case::fails(
         "error-order",

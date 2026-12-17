@@ -8,17 +8,18 @@ use tokio::task::JoinSet;
 
 use crate::connection_metadata::ConnectionMetadataStore;
 use crate::datagram::Demux;
+use crate::early_data::HandshakeGate;
 use crate::framed::{self, FrameRead, ResponseCodec};
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::priority::{PriorityOrder, StreamPriority};
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
-use crate::serve::{drain_streams, log_task_error};
+use crate::serve::{drain_streams, log_task_error, unless_shutting_down};
 use crate::server::Server;
 use crate::server_transport::{
     self, IncomingRequest, Permit, ResponseWriter, open_flow, reject_unreadable,
     resolve_connection_metadata, try_acquire_permit,
 };
-use crate::{Priority, ResponseFrame, Result};
+use crate::{Error, Priority, ResponseFrame, Result, Status};
 
 struct NativeResponseWriter<S> {
     send: S,
@@ -122,12 +123,15 @@ impl<C: MuxConnection> RequestPumpReader for NativePumpReader<C> {
     }
 }
 
-/// Serves one native connection until it closes or the server shuts down.
+/// Serves one native connection until it closes or the server shuts down. `handshake` is the
+/// gate of a QUIC connection that may still carry 0-RTT early data, for which the calls of routes
+/// that do not take early data wait; `None` once the handshake completed.
 pub async fn handle_connection<C: MuxConnection>(
     server: Server,
     connection: C,
     request_limit: Option<Arc<Semaphore>>,
     mut shutdown: watch::Receiver<bool>,
+    mut handshake: Option<HandshakeGate>,
 ) {
     let stream_limit = server
         .options()
@@ -154,6 +158,10 @@ pub async fn handle_connection<C: MuxConnection>(
                 let Some((send, recv)) = accepted else {
                     break;
                 };
+                // Once the handshake completed, no stream needs the gate.
+                if handshake.as_ref().is_some_and(HandshakeGate::is_completed) {
+                    handshake = None;
+                }
 
                 let Some(stream_permit) = try_acquire_permit(stream_limit.as_ref()) else {
                     stream_tasks.spawn(reject_stream(
@@ -175,6 +183,7 @@ pub async fn handle_connection<C: MuxConnection>(
                 stream_tasks.spawn(handle_stream(
                     server,
                     stream_connection,
+                    handshake.clone(),
                     demux.clone(),
                     Arc::clone(&connection_metadata),
                     Arc::clone(&order),
@@ -216,6 +225,7 @@ async fn read_request<C: MuxConnection>(
     server: &Server,
     stream_permit: &mut Permit,
     connection: C,
+    handshake: Option<HandshakeGate>,
     demux: Option<&Demux>,
     connection_metadata: &ConnectionMetadataStore,
     order: &Arc<PriorityOrder>,
@@ -232,16 +242,34 @@ async fn read_request<C: MuxConnection>(
     let transport = connection.transport();
     let stats = connection.connection_stats();
     let mut recv = NativePumpReader::new(recv, connection);
-    let incoming = server_transport::read_initial_request(server, &mut recv.recv, shutdown)
-        .await
-        .and_then(|mut incoming| {
-            incoming.remote_addr = remote_addr;
-            incoming.transport = Some(transport);
-            incoming.stats = stats;
-            resolve_connection_metadata(Some(connection_metadata), &mut incoming)?;
-            open_flow(server, demux, &mut incoming)?;
-            Ok(incoming)
-        });
+    let incoming = server_transport::read_initial_request(server, &mut recv.recv, shutdown).await;
+    // A call that may have arrived as 0-RTT early data, which can be a replay, runs only once the
+    // handshake completes, unless its route takes early data. Before it, the server only read
+    // the request.
+    let incoming = match (incoming, handshake) {
+        (Ok(incoming), Some(mut gate))
+            if !gate.is_completed()
+                && !server.route_early_data(incoming.request.method.as_str()) =>
+        {
+            tracing::debug!(
+                method = incoming.request.method.as_str(),
+                "call held until the handshake completes"
+            );
+            unless_shutting_down(shutdown, gate.completed())
+                .await
+                .unwrap_or_else(|| Err(Error::from(Status::unavailable("server is shutting down"))))
+                .map(|()| incoming)
+        }
+        (incoming, _) => incoming,
+    };
+    let incoming = incoming.and_then(|mut incoming| {
+        incoming.remote_addr = remote_addr;
+        incoming.transport = Some(transport);
+        incoming.stats = stats;
+        resolve_connection_metadata(Some(connection_metadata), &mut incoming)?;
+        open_flow(server, demux, &mut incoming)?;
+        Ok(incoming)
+    });
     match incoming {
         Ok(incoming) => Some((
             NativeResponseWriter::new(send, max_frame_size, Arc::clone(order)),
@@ -268,6 +296,7 @@ async fn read_request<C: MuxConnection>(
 async fn handle_stream<C: MuxConnection>(
     server: Server,
     connection: C,
+    handshake: Option<HandshakeGate>,
     demux: Option<Arc<Demux>>,
     connection_metadata: Arc<ConnectionMetadataStore>,
     order: Arc<PriorityOrder>,
@@ -284,6 +313,7 @@ async fn handle_stream<C: MuxConnection>(
             &server,
             &mut stream_permit,
             connection,
+            handshake,
             demux.as_deref(),
             &connection_metadata,
             &order,
@@ -322,6 +352,7 @@ async fn reject_stream<C: MuxConnection>(
         &server,
         &mut no_permit,
         connection,
+        None,
         None,
         &connection_metadata,
         &order,

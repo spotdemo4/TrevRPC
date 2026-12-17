@@ -230,8 +230,8 @@ func methodOptions(method *protogen.Method) *trevrpcpb.MethodOptions {
 }
 
 // validateMethodOptions rejects a delivery other than DELIVERY_UNSPECIFIED for a
-// direction of a method that does not stream it, stream compression on a unary method, and a
-// compression this generator does not know.
+// direction of a method that does not stream it, stream compression on a unary method, early
+// data on a method whose requests stream, and a compression this generator does not know.
 func validateMethodOptions(service *protogen.Service) error {
 	for _, method := range service.Methods {
 		options := methodOptions(method)
@@ -249,6 +249,9 @@ func validateMethodOptions(service *protogen.Service) error {
 		}
 		if responseDelivery(options) != deliveryReliable && !method.Desc.IsStreamingServer() {
 			return fmt.Errorf("%s: response_delivery requires a server-streaming or bidirectional method", method.Desc.FullName())
+		}
+		if options.GetEarlyData() && method.Desc.IsStreamingClient() {
+			return fmt.Errorf("%s: early_data requires a unary or server-streaming method", method.Desc.FullName())
 		}
 		if urgency := options.GetPriority().GetUrgency(); urgency > maxUrgency {
 			return fmt.Errorf("%s: priority urgency %d is above %d", method.Desc.FullName(), urgency, maxUrgency)
@@ -408,6 +411,9 @@ func (g fileGenerator) schemaCallOptions(method *protogen.Method) []string {
 	if priority := priorityArguments(method); priority != "" {
 		options = append(options, g.runtime("WithPriority")+"("+priority+")")
 	}
+	if methodOptions(method).GetEarlyData() {
+		options = append(options, g.runtime("WithEarlyData")+"()")
+	}
 	return options
 }
 
@@ -428,6 +434,9 @@ func (g fileGenerator) schemaRouteOptions(method *protogen.Method, methods strin
 	}
 	if priority := priorityArguments(method); priority != "" {
 		options = append(options, g.runtime("RoutePriority")+"("+priority+")")
+	}
+	if methodOptions(method).GetEarlyData() {
+		options = append(options, g.runtime("RouteEarlyData")+"()")
 	}
 	return append(options, g.runtime("RouteMethodDescriptor")+"("+methods+".ByName("+quoted(string(method.Desc.Name()))+"))")
 }

@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package errors;
+
+import "trevrpc/options.proto";
+
+message Plain {}
+
+// Early data needs a request that is complete when it is sent.
+service Bad {
+  rpc Upload(stream Plain) returns (Plain) {
+    option (trevrpc.method) = {early_data: true};
+  }
+}

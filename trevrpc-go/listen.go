@@ -31,7 +31,7 @@ type ListenOptions struct {
 	TLSConfig *tls.Config
 	// QUICConfig optionally tunes the QUIC connections. It is cloned. Flow
 	// control windows and stream limits are capped by the Server's limits, and
-	// 0-RTT is always disabled.
+	// 0-RTT is accepted only with EarlyData.
 	QUICConfig *quic.Config
 	// TCPAddr is the address of the TCP listener that serves clients that
 	// cannot use UDP. It defaults to the host of the listen address and the
@@ -82,6 +82,21 @@ type ListenOptions struct {
 	// where the kernel has it, otherwise.
 	TCPUserTimeout        time.Duration
 	DisableTCPUserTimeout bool
+	// EarlyData accepts 0-RTT early data on QUIC connections that resume a
+	// session. Anyone on the path can replay early data, so a native call
+	// that arrives before the handshake completes runs at once only when its
+	// route has RouteEarlyData, as generated registration gives methods
+	// with the early_data method option; every other call waits until
+	// the handshake completes, which a replay never does. HTTP/3 and
+	// WebTransport connections, and connections from TrustedUDPProxies, are
+	// served only once their handshake completes. A call that runs from
+	// early data runs before the client proved its address: a replay can come
+	// from any source address, unless address validation made the client
+	// prove it first, so do not key its rate limits or authorization on
+	// HandlerContext.RemoteAddr. Servers behind a load balancer need to share
+	// their session ticket keys (tls.Config.SetSessionTicketKeys) for clients
+	// to resume.
+	EarlyData bool
 }
 
 // Listener serves a Server on one UDP socket and, unless disabled, one TCP
@@ -101,7 +116,7 @@ type Listener struct {
 
 	udp  *net.UDPConn
 	tr   *quic.Transport
-	quic *quic.Listener
+	quic quicListener
 	h3   *http3.Server        // nil unless HTTP/3 or WebTransport is enabled
 	wt   *webtransport.Server // nil unless WebTransport is enabled
 

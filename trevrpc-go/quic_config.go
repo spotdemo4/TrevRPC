@@ -123,8 +123,9 @@ func cloneQUICConfig(base *quic.Config) *quic.Config {
 
 // hardenQUICConfig applies the settings TrevRPC never lets callers override.
 func hardenQUICConfig(config *quic.Config) *quic.Config {
-	// TrevRPC deliberately does not attempt 0-RTT: unary calls are not
-	// idempotent, and Dial uses quic.DialAddr rather than quic.DialAddrEarly.
+	// 0-RTT is accepted only by listeners with ListenOptions.EarlyData, which
+	// set it again, and sent only by channels with DialOptions.EarlyData,
+	// which dial with quic.DialAddrEarly: replayed calls must not run.
 	config.Allow0RTT = false
 	if config.TokenStore == nil {
 		config.TokenStore = quic.NewLRUTokenStore(defaultTokenOrigins, defaultTokensPerOrigin)

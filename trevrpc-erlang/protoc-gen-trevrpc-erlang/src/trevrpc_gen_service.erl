@@ -113,7 +113,8 @@ method_errors(Service, #{name := Name} = Method) ->
         compression := Compression,
         request_delivery := RequestDelivery,
         response_delivery := ResponseDelivery,
-        priority := Priority
+        priority := Priority,
+        early_data := EarlyData
     } = Method,
     Full = <<Service/binary, ".", Name/binary>>,
     [
@@ -141,6 +142,13 @@ method_errors(Service, #{name := Name} = Method) ->
         [
             trevrpc_gen_errors:format("~ts: priority urgency ~b is above 7", [Full, Urgency])
          || #{urgency := Urgency} <- [Priority], Urgency > 7
+        ] ++
+        %% The Erlang runtime sends and serves no early data; the option is only checked.
+        [
+            trevrpc_gen_errors:format(
+                "~ts: early_data requires a unary or server-streaming method", [Full]
+            )
+         || EarlyData, Requests
         ].
 
 delivery_name(droppable) -> "DELIVERY_DROPPABLE";

@@ -142,8 +142,8 @@ pub struct ServerConnection {
 }
 
 impl ServerConnection {
-    /// Wraps `connection`, which has completed its handshake, and looks up its client among
-    /// `clients`.
+    /// Wraps `connection` and looks up its client among `clients`. A connection behind trusted
+    /// proxies has completed its handshake; another may still carry 0-RTT early data.
     pub fn new(connection: quinn::Connection, clients: Option<Arc<ProxiedClients>>) -> Self {
         let proxied = clients.map(|clients| Arc::new(ProxiedPeer::new(clients, &connection)));
         Self {

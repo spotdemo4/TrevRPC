@@ -727,15 +727,23 @@ type deliveryMethod struct {
 	input string
 	// priority is the method's priority option, nil for none.
 	priority *trevrpcpb.Priority
+	// earlyData is the method's early_data option.
+	earlyData bool
+	// idempotency is the method's idempotency_level, nil for none.
+	idempotency *descriptor.MethodOptions_IdempotencyLevel
 }
 
 func (m deliveryMethod) options(t *testing.T) *descriptor.MethodOptions {
 	t.Helper()
-	if m.requests == 0 && m.responses == 0 && m.compression == trevrpcpb.Compression_COMPRESSION_UNSPECIFIED && m.priority == nil {
+	trevrpcOptions := m.requests != 0 || m.responses != 0 || m.compression != trevrpcpb.Compression_COMPRESSION_UNSPECIFIED || m.priority != nil || m.earlyData
+	if !trevrpcOptions && m.idempotency == nil {
 		return nil
 	}
-	options := &descriptor.MethodOptions{}
-	proto.SetExtension(options, trevrpcpb.E_Method, &trevrpcpb.MethodOptions{RequestDelivery: m.requests, ResponseDelivery: m.responses, Compression: m.compression, Priority: m.priority})
+	options := &descriptor.MethodOptions{IdempotencyLevel: m.idempotency}
+	if !trevrpcOptions {
+		return options
+	}
+	proto.SetExtension(options, trevrpcpb.E_Method, &trevrpcpb.MethodOptions{RequestDelivery: m.requests, ResponseDelivery: m.responses, Compression: m.compression, Priority: m.priority, EarlyData: m.earlyData})
 	return options
 }
 
@@ -828,6 +836,47 @@ func TestGeneratorEmitsPriorityOptions(t *testing.T) {
 	}
 	if got := strings.Count(content, "WithPriority("); got != 3 {
 		t.Errorf("generated %d WithPriority options, want 3", got)
+	}
+}
+
+func TestGeneratorEmitsEarlyDataOptions(t *testing.T) {
+	request := deliveryRequest(t, "example.test/hello/v1;hellov1",
+		deliveryMethod{name: "Get", earlyData: true},
+		deliveryMethod{name: "Watch", serverStreaming: true, earlyData: true},
+		// Only the option opts a method in, whatever its idempotency_level.
+		deliveryMethod{name: "Read", idempotency: descriptor.MethodOptions_NO_SIDE_EFFECTS.Enum()},
+		deliveryMethod{name: "Bare"},
+	)
+	response := generate(request)
+	if response.GetError() != "" {
+		t.Fatalf("generator returned error: %s", response.GetError())
+	}
+	content := response.File[0].GetContent()
+	for _, want := range []string{
+		"c.mergedCallOptions(options, trevrpc_go.WithEarlyData())...)",
+		"implementation.Get, trevrpc_go.RouteEarlyData(), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Get\")))",
+		"implementation.Watch, trevrpc_go.RouteEarlyData(), trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Watch\")))",
+		"implementation.Read, trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Read\")))",
+		"implementation.Bare, trevrpc_go.RouteMethodDescriptor(methods.ByName(\"Bare\")))",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("generated content missing %q:\n%s", want, content)
+		}
+	}
+	if got := strings.Count(content, "WithEarlyData()"); got != 2 {
+		t.Errorf("generated %d WithEarlyData options, want 2", got)
+	}
+}
+
+func TestGeneratorRejectsEarlyDataOnMethodsWhoseRequestsStream(t *testing.T) {
+	for _, method := range []deliveryMethod{
+		{name: "Call", clientStreaming: true, earlyData: true},
+		{name: "Call", clientStreaming: true, serverStreaming: true, earlyData: true},
+	} {
+		response := generate(deliveryRequest(t, "example.test/hello/v1;hellov1", method))
+		if want := "hello.v1.Greeter.Call: early_data requires a unary or server-streaming method"; response.GetError() != want {
+			t.Errorf("error = %q, want %q", response.GetError(), want)
+		}
 	}
 }
 

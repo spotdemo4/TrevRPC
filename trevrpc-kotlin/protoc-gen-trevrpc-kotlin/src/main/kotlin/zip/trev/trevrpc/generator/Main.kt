@@ -31,6 +31,7 @@ private const val COMPRESSION_FIELD = 5
 private const val PRIORITY_FIELD = 6
 private const val REQUEST_DELIVERY_FIELD = 7
 private const val RESPONSE_DELIVERY_FIELD = 8
+private const val EARLY_DATA_FIELD = 9
 
 /** `trevrpc.Priority` fields, and its urgency when it sets none. */
 private const val PRIORITY_URGENCY_FIELD = 1
@@ -712,6 +713,9 @@ private fun describeMethod(
             throw GeneratorException("$serviceName.${descriptor.name}: priority urgency ${priority.urgency} is above $MAX_URGENCY")
         }
     }
+    if (options.earlyData && descriptor.clientStreaming) {
+        throw GeneratorException("$serviceName.${descriptor.name}: early_data requires a unary or server-streaming method")
+    }
     val input = types.resolve(file, descriptor.inputType)
     val output = types.resolve(file, descriptor.outputType)
     // Stream compression leaves out directions that are droppable or unreliable (their messages are
@@ -756,13 +760,15 @@ private enum class Delivery(
 
 /**
  * The `(trevrpc.method)` option of a method: how its streamed directions are delivered, its
- * `trevrpc.Compression` value, and its default priority, if it sets one.
+ * `trevrpc.Compression` value, its default priority, if it sets one, and whether it takes early
+ * data, which the generator only checks: Cronet manages 0-RTT itself.
  */
 private data class TrevRpcMethodOptions(
     val requestDelivery: Delivery = Delivery.RELIABLE,
     val responseDelivery: Delivery = Delivery.RELIABLE,
     val compression: Long = 0,
     val priority: MethodPriority? = null,
+    val earlyData: Boolean = false,
 ) {
     val anyDelivery: Boolean
         get() = requestDelivery != Delivery.RELIABLE || responseDelivery != Delivery.RELIABLE
@@ -803,6 +809,12 @@ private fun readMethodOptions(descriptor: MethodDescriptorProto): TrevRpcMethodO
                     fields.getField(PRIORITY_FIELD).lengthDelimitedList.fold(result.priority) { previous, priority ->
                         readPriority(descriptor, priority, previous)
                     },
+                earlyData =
+                    fields
+                        .getField(EARLY_DATA_FIELD)
+                        .varintList
+                        .lastOrNull()
+                        ?.let { it != 0L } ?: result.earlyData,
             )
     }
     return result

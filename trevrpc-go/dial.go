@@ -19,7 +19,7 @@ type DialOptions struct {
 	TLSConfig *tls.Config
 	// QUICConfig optionally tunes the QUIC connection, for example MaxIdleTimeout
 	// and KeepAlivePeriod. It is cloned. Flow-control windows are capped to the
-	// frame size and 0-RTT is always disabled.
+	// frame size, and 0-RTT is used only with EarlyData.
 	QUICConfig *quic.Config
 	// MaxFrameSize bounds a single frame in bytes. It defaults to DefaultMaxFrameSize.
 	MaxFrameSize int
@@ -86,6 +86,18 @@ type DialOptions struct {
 	// leaves the stream open. With nil, requests are not checked and calls
 	// pay nothing for it. See Validator and Server.SetValidator.
 	Validator Validator
+	// EarlyData lets QUIC connections that resume a session send calls as
+	// 0-RTT early data, a round trip before the handshake completes, when the
+	// server accepts it (ListenOptions.EarlyData). Anyone on the path can
+	// replay early data, so only calls marked WithEarlyData go early, as
+	// generated clients mark the methods with the early_data method option,
+	// and only unary and server-streaming ones without datagram messages,
+	// message streams or priority updates; the others wait for the handshake. A resumed connection counts as ready once it can send early,
+	// and a call sent early whose server rejects 0-RTT is sent again once the
+	// handshake completes: the server never saw it. Early data is not forward
+	// secret, and that includes ConnectionMetadata. QMux over TLS never sends
+	// early data.
+	EarlyData bool
 }
 
 // TransportPolicy selects the transports a Channel connects with.
@@ -107,7 +119,10 @@ const (
 // only to the initial dial; Close controls the Channel afterwards.
 //
 // Each RPC uses exactly one connection generation and is never retried or
-// replayed. Calls fail fast with Unavailable while the channel is reconnecting.
+// replayed, with one exception: with DialOptions.EarlyData, a call sent as
+// 0-RTT early data that the server rejected, and so never saw, is sent again
+// on the same connection once its handshake completes. Calls fail fast with
+// Unavailable while the channel is reconnecting.
 func Dial(ctx context.Context, addr string, options DialOptions) (*Channel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, statusFromContextError(err)
@@ -148,6 +163,7 @@ func Dial(ctx context.Context, addr string, options DialOptions) (*Channel, erro
 		compression:  compression,
 		streams:      streams,
 		metadata:     connectionMetadata,
+		earlyData:    options.EarlyData,
 	}
 	qmuxConnector := &qmuxConnector{
 		addr:         tcpAddr,
@@ -188,10 +204,16 @@ type quicConnector struct {
 	// metadata is the channel's connection metadata, which every connection
 	// offers afresh.
 	metadata *connectionMetadataSource
+	// earlyData dials with 0-RTT; see DialOptions.EarlyData.
+	earlyData bool
 }
 
 func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) {
-	conn, err := quic.DialAddr(ctx, c.addr, c.tls.Clone(), c.quic.Clone())
+	dial := quic.DialAddr
+	if c.earlyData {
+		dial = quic.DialAddrEarly
+	}
+	conn, err := dial(ctx, c.addr, c.tls.Clone(), c.quic.Clone())
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, statusFromContextError(ctx.Err())
@@ -206,7 +228,16 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 	// Each connection, and so each reconnect, has its own flow IDs. A server
 	// without datagrams still takes message streams.
 	client.datagrams = newDatagramMux(conn, 0, false, 0)
-	client.datagrams.noDatagrams = !conn.ConnectionState().SupportsDatagrams.Remote
+	setDatagrams := func() { client.datagrams.noDatagrams = !conn.ConnectionState().SupportsDatagrams.Remote }
+	var early *earlyHandshake
+	if c.earlyData && pendingHandshake(conn) != nil {
+		// The connection resumed a session and holds 0-RTT keys. Calls with
+		// a flow, the only ones that read whether the server takes
+		// datagrams, wait until the handshake settles.
+		early = newEarlyHandshake(conn, setDatagrams)
+	} else {
+		setDatagrams()
+	}
 	return &streamGeneration{
 		kind:   TransportQUIC,
 		client: client,
@@ -221,6 +252,7 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 		done:  conn.Context().Done(),
 		err:   func() error { return context.Cause(conn.Context()) },
 		stats: quicConnStats{conn},
+		early: early,
 	}, nil
 }
 
@@ -235,13 +267,29 @@ type streamGeneration struct {
 	err    func() error
 	// stats reads the stats of the connection, nil without them.
 	stats connectionStatsSource
+	// early is the handshake of a QUIC connection that holds 0-RTT keys, nil
+	// for one that completed its handshake before it became the generation.
+	early *earlyHandshake
 }
 
 func (g *streamGeneration) call(ctx context.Context, request *wireRequest, message ProtoMessage) (frameStream, error) {
+	if g.early != nil && g.early.pending() {
+		if sendsEarly(request) {
+			return g.earlyCall(ctx, request, message)
+		}
+		if err := g.early.wait(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return g.client.call(ctx, request, message)
 }
 
 func (g *streamGeneration) streamingCall(ctx context.Context, request *wireRequest, requests encodedStream) (frameStream, error) {
+	if g.early != nil {
+		if err := g.early.wait(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return g.client.streamingCall(ctx, request, requests)
 }
 

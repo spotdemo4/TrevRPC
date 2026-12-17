@@ -173,6 +173,25 @@ nonisolated struct Trevrpc_MethodOptions: Sendable {
   /// Clears the value of `priority`. Subsequent reads from it will return its default value.
   mutating func clearPriority() {self._priority = nil}
 
+  /// Lets the method's calls run from 0-RTT early data, a round trip sooner on
+  /// a connection that resumes a session, when both the client and the server
+  /// enable early data. Anyone on the path can capture early data and replay
+  /// it, so the server may run a call twice, or more, and early data is not
+  /// forward secret: whoever later learns the session's keys can read the
+  /// request and the connection's metadata. A call that runs from early data
+  /// runs before the client proved its address, which a replay can spoof, so
+  /// do not key its rate limits or authorization on the client's address. Set
+  /// it only on methods that may run again harmlessly, whatever their
+  /// idempotency_level says, and whose requests are not secret. The server
+  /// decides from its own schema: calls of other methods wait until the
+  /// handshake completes, which a replay never does. Only unary and
+  /// server-streaming methods can set it.
+  ///
+  ///   rpc GetUser(GetUserRequest) returns (User) {
+  ///     option (trevrpc.method) = {early_data: true};
+  ///   }
+  var earlyData: Bool = false
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -280,7 +299,7 @@ nonisolated extension Trevrpc_Compression: SwiftProtobuf._ProtoNameProviding {
 
 nonisolated extension Trevrpc_MethodOptions: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".MethodOptions"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{5}compression\0\u{1}priority\0\u{3}request_delivery\0\u{3}response_delivery\0\u{b}unreliable_requests\0\u{b}unreliable_responses\0\u{b}compress_stream\0\u{b}compress\0\u{c}\u{1}\u{1}\u{c}\u{2}\u{1}\u{c}\u{3}\u{1}\u{c}\u{4}\u{1}")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{5}compression\0\u{1}priority\0\u{3}request_delivery\0\u{3}response_delivery\0\u{3}early_data\0\u{b}unreliable_requests\0\u{b}unreliable_responses\0\u{b}compress_stream\0\u{b}compress\0\u{c}\u{1}\u{1}\u{c}\u{2}\u{1}\u{c}\u{3}\u{1}\u{c}\u{4}\u{1}")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -292,6 +311,7 @@ nonisolated extension Trevrpc_MethodOptions: SwiftProtobuf.Message, SwiftProtobu
       case 6: try { try decoder.decodeSingularMessageField(value: &self._priority) }()
       case 7: try { try decoder.decodeSingularEnumField(value: &self.requestDelivery) }()
       case 8: try { try decoder.decodeSingularEnumField(value: &self.responseDelivery) }()
+      case 9: try { try decoder.decodeSingularBoolField(value: &self.earlyData) }()
       default: break
       }
     }
@@ -314,6 +334,9 @@ nonisolated extension Trevrpc_MethodOptions: SwiftProtobuf.Message, SwiftProtobu
     if self.responseDelivery != .unspecified {
       try visitor.visitSingularEnumField(value: self.responseDelivery, fieldNumber: 8)
     }
+    if self.earlyData != false {
+      try visitor.visitSingularBoolField(value: self.earlyData, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -322,6 +345,7 @@ nonisolated extension Trevrpc_MethodOptions: SwiftProtobuf.Message, SwiftProtobu
     if lhs.responseDelivery != rhs.responseDelivery {return false}
     if lhs.compression != rhs.compression {return false}
     if lhs._priority != rhs._priority {return false}
+    if lhs.earlyData != rhs.earlyData {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

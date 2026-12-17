@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
 const maxMessageFrameBatch = 16
@@ -245,6 +247,15 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	}
 	request.peer = streamPeer(stream)
 	request.serveCtx = serveCtx
+	route := runtime.resolveRoute(request)
+	// A call that may have arrived as 0-RTT early data, which can be a
+	// replay, runs only once the handshake completes, unless its method opts
+	// in to early data. Before it, the server only read the request.
+	if err := awaitHandshake(ctx, stream, route); err != nil {
+		status := runtime.failRequest(ctx, startedAt, request, 0, err)
+		writeStatusAndAbort(stream, status, options.MaxFrameSize, slot)
+		return
+	}
 	// The connection's metadata joins the call's before anything reads it.
 	err = streamConnectionMetadata(stream).resolve(request)
 	if err == nil {
@@ -258,7 +269,6 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	// The server accepts every dictionary it holds on request messages, and
 	// messages without a dictionary. Routes are fixed once the server runs,
 	// so the call's own decides whether its responses may go without one.
-	route := runtime.resolveRoute(request)
 	request.compression = runtime.compression.negotiate(request, route.plainCompression.Responses)
 	prioritizeResponse(stream, request, route.priority)
 	inflate := runtime.compression.requestLookup(request)
@@ -867,6 +877,10 @@ func transportStatus(err error) error {
 
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return Unavailable("transport unavailable: " + err.Error())
+	}
+
+	if errors.Is(err, quic.Err0RTTRejected) {
+		return Unavailable(earlyDataRejectedMessage)
 	}
 
 	return Unavailable("transport unavailable: " + err.Error())

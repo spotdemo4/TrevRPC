@@ -50,6 +50,8 @@ pub struct Call<'a, T: ?Sized, S> {
     request_check: Option<RequestCheck>,
     /// The call's priority when the options leave it to the call, from generated code.
     default_priority: Option<Priority>,
+    /// Whether the call may go as 0-RTT early data, from generated code.
+    early_data: bool,
     shape: S,
 }
 
@@ -73,6 +75,7 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
             compress: CompressMessages::NONE,
             request_check: None,
             default_priority: None,
+            early_data: false,
             shape,
         }
     }
@@ -88,6 +91,7 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
             compress: self.compress,
             request_check: self.request_check,
             default_priority: self.default_priority,
+            early_data: self.early_data,
             shape: reshape(self.shape),
         }
     }
@@ -104,6 +108,7 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
         if options.priority.is_none() {
             options.priority = self.default_priority;
         }
+        options.early_data = self.early_data;
         Parts {
             transport: self.transport,
             method: self.method,
@@ -151,6 +156,17 @@ impl<'a, T: ?Sized, S> Call<'a, T, S> {
     /// call's own options override the schema.
     pub const fn default_priority(mut self, priority: Priority) -> Self {
         self.default_priority = Some(priority);
+        self
+    }
+
+    /// Lets a channel with [`ChannelConfig::with_early_data`](super::ChannelConfig::with_early_data)
+    /// send the call as 0-RTT early data, which can be replayed and is not forward secret; see the
+    /// `early_data` method option. Only unary and server-streaming calls go early, and only those
+    /// without datagram messages, message streams or [priority
+    /// updates](CallOptions::with_priority_updates); other calls wait for the handshake. Generated
+    /// clients pass the method's schema option.
+    pub const fn early_data(mut self) -> Self {
+        self.early_data = true;
         self
     }
 

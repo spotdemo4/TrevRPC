@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from protobuf import DescFile
 
 
-_MethodOptionsFields: TypeAlias = Literal["request_delivery", "response_delivery", "compression", "priority"]
+_MethodOptionsFields: TypeAlias = Literal["request_delivery", "response_delivery", "compression", "priority", "early_data"]
 
 class MethodOptions(Message[_MethodOptionsFields]):
     """
@@ -63,9 +63,31 @@ class MethodOptions(Message[_MethodOptionsFields]):
             ```proto
             optional trevrpc.Priority priority = 6;
             ```
+        early_data:
+            Lets the method's calls run from 0-RTT early data, a round trip sooner on
+            a connection that resumes a session, when both the client and the server
+            enable early data. Anyone on the path can capture early data and replay
+            it, so the server may run a call twice, or more, and early data is not
+            forward secret: whoever later learns the session's keys can read the
+            request and the connection's metadata. A call that runs from early data
+            runs before the client proved its address, which a replay can spoof, so
+            do not key its rate limits or authorization on the client's address. Set
+            it only on methods that may run again harmlessly, whatever their
+            idempotency_level says, and whose requests are not secret. The server
+            decides from its own schema: calls of other methods wait until the
+            handshake completes, which a replay never does. Only unary and
+            server-streaming methods can set it.
+
+              rpc GetUser(GetUserRequest) returns (User) {
+                option (trevrpc.method) = {early_data: true};
+              }
+
+            ```proto
+            bool early_data = 9;
+            ```
     """
 
-    __slots__ = ("request_delivery", "response_delivery", "compression", "priority")
+    __slots__ = ("request_delivery", "response_delivery", "compression", "priority", "early_data")
 
     if TYPE_CHECKING:
 
@@ -76,6 +98,7 @@ class MethodOptions(Message[_MethodOptionsFields]):
             response_delivery: Delivery | None = None,
             compression: Compression | None = None,
             priority: Priority | None = None,
+            early_data: bool = False,
         ) -> None:
             pass
 
@@ -83,6 +106,7 @@ class MethodOptions(Message[_MethodOptionsFields]):
         response_delivery: Delivery
         compression: Compression
         priority: Priority | None
+        early_data: bool
 
 _PriorityFields: TypeAlias = Literal["urgency", "incremental"]
 
@@ -242,7 +266,7 @@ extend google.protobuf.MethodOptions { optional trevrpc.MethodOptions method = 5
 
 
 _DESC = file_desc(
-    b'\n\x15trevrpc/options.proto\x12\x07trevrpc\x1a google/protobuf/descriptor.proto"\xd2\x02\n\rMethodOptions\x12<\n\x10request_delivery\x18\x07 \x01(\x0e2\x11.trevrpc.DeliveryR\x0frequestDelivery\x12>\n\x11response_delivery\x18\x08 \x01(\x0e2\x11.trevrpc.DeliveryR\x10responseDelivery\x126\n\x0bcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\x0bcompression\x12-\n\x08priority\x18\x06 \x01(\x0b2\x11.trevrpc.PriorityR\x08priorityJ\x04\x08\x01\x10\x02J\x04\x08\x02\x10\x03J\x04\x08\x03\x10\x04J\x04\x08\x04\x10\x05R\x13unreliable_requestsR\x14unreliable_responsesR\x0fcompress_streamR\x08compress"W\n\x08Priority\x12\x1d\n\x07urgency\x18\x01 \x01(\rH\x00R\x07urgency\x88\x01\x01\x12 \n\x0bincremental\x18\x02 \x01(\x08R\x0bincrementalB\n\n\x08_urgency*U\n\x08Delivery\x12\x18\n\x14DELIVERY_UNSPECIFIED\x10\x00\x12\x16\n\x12DELIVERY_DROPPABLE\x10\x01\x12\x17\n\x13DELIVERY_UNRELIABLE\x10\x02*[\n\x0bCompression\x12\x1b\n\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n\x12COMPRESSION_STREAM\x10\x02:P\n\x06method\x18\x87\xc7\x03 \x01(\x0b2\x16.trevrpc.MethodOptions\x12\x1e.google.protobuf.MethodOptionsR\x06methodB_\n\x18zip.trev.trevrpc.optionsB\x0cOptionsProtoP\x01Z3trev.zip/llc/trevrpc/trevrpc-go/trevrpcpb;trevrpcpbb\x06proto3',
+    b'\n\x15trevrpc/options.proto\x12\x07trevrpc\x1a google/protobuf/descriptor.proto"\xf1\x02\n\rMethodOptions\x12<\n\x10request_delivery\x18\x07 \x01(\x0e2\x11.trevrpc.DeliveryR\x0frequestDelivery\x12>\n\x11response_delivery\x18\x08 \x01(\x0e2\x11.trevrpc.DeliveryR\x10responseDelivery\x126\n\x0bcompression\x18\x05 \x01(\x0e2\x14.trevrpc.CompressionR\x0bcompression\x12-\n\x08priority\x18\x06 \x01(\x0b2\x11.trevrpc.PriorityR\x08priority\x12\x1d\n\nearly_data\x18\t \x01(\x08R\tearlyDataJ\x04\x08\x01\x10\x02J\x04\x08\x02\x10\x03J\x04\x08\x03\x10\x04J\x04\x08\x04\x10\x05R\x13unreliable_requestsR\x14unreliable_responsesR\x0fcompress_streamR\x08compress"W\n\x08Priority\x12\x1d\n\x07urgency\x18\x01 \x01(\rH\x00R\x07urgency\x88\x01\x01\x12 \n\x0bincremental\x18\x02 \x01(\x08R\x0bincrementalB\n\n\x08_urgency*U\n\x08Delivery\x12\x18\n\x14DELIVERY_UNSPECIFIED\x10\x00\x12\x16\n\x12DELIVERY_DROPPABLE\x10\x01\x12\x17\n\x13DELIVERY_UNRELIABLE\x10\x02*[\n\x0bCompression\x12\x1b\n\x17COMPRESSION_UNSPECIFIED\x10\x00\x12\x17\n\x13COMPRESSION_MESSAGE\x10\x01\x12\x16\n\x12COMPRESSION_STREAM\x10\x02:P\n\x06method\x18\x87\xc7\x03 \x01(\x0b2\x16.trevrpc.MethodOptions\x12\x1e.google.protobuf.MethodOptionsR\x06methodB_\n\x18zip.trev.trevrpc.optionsB\x0cOptionsProtoP\x01Z3trev.zip/llc/trevrpc/trevrpc-go/trevrpcpb;trevrpcpbb\x06proto3',
     [
         descriptor_pb.desc(),
     ],

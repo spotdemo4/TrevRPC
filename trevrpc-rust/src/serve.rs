@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinError, JoinSet};
 
+use crate::early_data::HandshakeGate;
 use crate::quic::{
     MAX_CONNECTION_RECEIVE_WINDOW, ServerConnection, connection_receive_window,
     frame_receive_window, negotiated_protocol, saturating_usize_to_u64, varint,
@@ -81,6 +82,12 @@ impl Server {
         if self.options().serves_http() {
             tls.alpn_protocols.push(crate::HTTP3_ALPN.to_vec());
         }
+        // QUIC allows no other limit on early data than none at all.
+        tls.max_early_data_size = if self.options().early_data() {
+            u32::MAX
+        } else {
+            0
+        };
         let crypto =
             quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(Error::transport)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -212,20 +219,40 @@ impl Server {
                     let connection_task = async move {
                         let _shard_guard = shard_guard;
                         let log = ConnectionLog::opened("quic", incoming.remote_address());
+                        let early_data = server.options().early_data();
                         // A handshake abandoned at shutdown closes its connection when dropped.
-                        let Some(Ok(connection)) =
-                            unless_shutting_down(&mut shutdown, incoming).await
+                        let Some(Ok((connection, mut handshake))) =
+                            unless_shutting_down(&mut shutdown, accept(incoming, early_data)).await
                         else {
                             return;
                         };
+                        let protocol = negotiated_protocol(&connection);
+                        // Only native calls run from early data. The client behind a trusted
+                        // proxy is looked up once the handshake completes.
+                        if let Some(gate) = handshake.as_mut()
+                            && (protocol.as_deref() != Some(crate::ALPN) || clients.is_some())
+                        {
+                            if !matches!(
+                                unless_shutting_down(&mut shutdown, gate.completed()).await,
+                                Some(Ok(()))
+                            ) {
+                                return;
+                            }
+                            handshake = None;
+                        }
                         let connection = ServerConnection::new(connection, clients);
                         let _connection_permit = connection_permit;
-                        let protocol = negotiated_protocol(&connection);
                         log.negotiated(connection.client_addr(), protocol.as_deref());
                         match protocol.as_deref() {
                             Some(crate::ALPN) => {
-                                native::handle_connection(server, connection, request_limit, shutdown)
-                                    .await;
+                                native::handle_connection(
+                                    server,
+                                    connection,
+                                    request_limit,
+                                    shutdown,
+                                    handshake,
+                                )
+                                .await;
                             }
                             Some(crate::HTTP3_ALPN) if server.options().serves_http() =>
                             {
@@ -400,6 +427,29 @@ pub async fn drain_tasks(tasks: &mut JoinSet<()>, timeout: Option<Duration>) -> 
         while tasks.join_next().await.is_some() {}
     }
     finished
+}
+
+/// Accepts `incoming`. With `early_data`, the connection is returned as soon as the server has
+/// read the client's `ClientHello`, so that it can serve calls from 0-RTT early data, with the gate
+/// of its handshake; otherwise once the handshake completes.
+async fn accept(
+    incoming: quinn::Incoming,
+    early_data: bool,
+) -> std::result::Result<(quinn::Connection, Option<HandshakeGate>), quinn::ConnectionError> {
+    if !early_data {
+        return incoming.await.map(|connection| (connection, None));
+    }
+    let mut connecting = incoming.accept()?;
+    // The application protocol is known once the whole ClientHello arrived, which may take more
+    // than one packet.
+    connecting.handshake_data().await?;
+    match connecting.into_0rtt() {
+        Ok((connection, handshake)) => {
+            let gate = HandshakeGate::new(&connection, handshake);
+            Ok((connection, Some(gate)))
+        }
+        Err(connecting) => connecting.await.map(|connection| (connection, None)),
+    }
 }
 
 /// Drains a connection's stream tasks, calling `close` to end the connection if they overrun

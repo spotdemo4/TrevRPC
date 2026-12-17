@@ -14,12 +14,13 @@ const MethodOptionField = 58247;
 /** The field number of `priority` in trevrpc.MethodOptions. */
 const PriorityField = 6;
 
-/** The fields of `trevrpc.MethodOptions` this runtime reads, by number; all are enums. */
+/** The fields of `trevrpc.MethodOptions` this runtime reads, by number; all are varints. */
 const OptionFields = Object.freeze({
   __proto__: null,
   5: "compression",
   7: "requestDelivery",
   8: "responseDelivery",
+  9: "earlyData",
 });
 
 /** `trevrpc.Compression` values. */
@@ -81,7 +82,8 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
  *   dictionary, else undefined.
  * - `priority`, `{ urgency, incremental }`, the default priority of its calls, else undefined.
  *
- * An option the method's kind cannot use throws InvalidArgument, as does an urgency above 7.
+ * An option the method's kind cannot use throws InvalidArgument, as do an urgency above 7 and
+ * `early_data` on a method whose requests stream.
  */
 export function methodSettings(method) {
   const shape = Kinds[method.methodKind];
@@ -100,6 +102,10 @@ export function methodSettings(method) {
     throw invalidArgument(
       `${name}: priority urgency ${options.priority.urgency} is above ${MaxUrgency}`,
     );
+  }
+  // Browsers send no 0-RTT early data for WebTransport, so the option is only checked.
+  if (options.earlyData !== 0 && shape.streamsRequest) {
+    throw invalidArgument(`${name}: early_data requires a unary or server-streaming method`);
   }
   return {
     kind: shape.name,
@@ -141,7 +147,13 @@ function deliveryOf(number) {
  * it is set.
  */
 function trevrpcMethodOptions(method, name) {
-  const options = { requestDelivery: 0, responseDelivery: 0, compression: 0, priority: undefined };
+  const options = {
+    requestDelivery: 0,
+    responseDelivery: 0,
+    compression: 0,
+    earlyData: 0,
+    priority: undefined,
+  };
   for (const field of method.proto?.options?.$unknown ?? []) {
     if (field.no !== MethodOptionField) {
       continue;

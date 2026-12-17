@@ -366,6 +366,53 @@ fn the_priority_is_the_default_of_clients_and_servers() {
 }
 
 #[test]
+fn methods_opt_in_to_early_data() {
+    let content = generated(&service(
+        r"
+        rpc Get(Position) returns (Position) {
+            option (trevrpc.method).early_data = true;
+        }
+        rpc Watch(Position) returns (stream Position) {
+            option (trevrpc.method) = { early_data: true priority: { urgency: 1 } };
+        }
+        rpc Read(Position) returns (Position) {
+            option idempotency_level = NO_SIDE_EFFECTS;
+        }
+        rpc Plain(Position) returns (Position);
+        ",
+    ));
+
+    assert!(
+        content
+            .contains(".message_types(\"demo.v1.Position\", \"demo.v1.Position\").early_data()\n"),
+        "{content}"
+    );
+    assert!(
+        content.contains(".default_priority(::trevrpc::Priority::new(1, false)).early_data()\n")
+    );
+    // Only the option opts a method in, whatever its idempotency_level.
+    assert_eq!(content.matches(".early_data()").count(), 2);
+    assert!(content.contains(
+        "RouteOptions::new().with_message_types(\"demo.v1.Position\", \"demo.v1.Position\").with_early_data().with_method_options("
+    ));
+    assert_eq!(content.matches(".with_early_data()").count(), 2);
+}
+
+#[test]
+fn early_data_needs_a_method_whose_requests_do_not_stream() {
+    for rpc in [
+        "rpc Call(stream Position) returns (Position) { option (trevrpc.method).early_data = true; }",
+        "rpc Call(stream Position) returns (stream Position) { option (trevrpc.method).early_data = true; }",
+    ] {
+        let response = generate(&service(rpc));
+        assert_eq!(
+            response.error.as_deref(),
+            Some("demo.v1.Telemetry.Call: early_data requires a unary or server-streaming method")
+        );
+    }
+}
+
+#[test]
 fn an_urgency_above_seven_is_an_error() {
     let response = generate(&service(
         "rpc Call(Position) returns (Position) { option (trevrpc.method).priority.urgency = 8; }",

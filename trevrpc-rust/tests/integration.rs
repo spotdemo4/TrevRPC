@@ -13,6 +13,7 @@ mod channel;
 mod compression;
 mod connection_stats;
 mod datagrams;
+mod early_data;
 mod message_streams;
 mod message_timing;
 mod priority;

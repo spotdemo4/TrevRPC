@@ -98,6 +98,8 @@ struct MethodMarks {
     /// The method's default priority, urgency and incremental, as the schema has it; an absent
     /// urgency is 3.
     priority: Option<(u32, bool)>,
+    /// Whether the method's calls may go as 0-RTT early data (`early_data`).
+    early_data: bool,
 }
 
 /// The urgency of a `trevrpc.Priority` without one.
@@ -233,6 +235,8 @@ mod mirror {
         pub request_delivery: i32,
         #[prost(int32, tag = "8")]
         pub response_delivery: i32,
+        #[prost(bool, tag = "9")]
+        pub early_data: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -386,6 +390,7 @@ impl MethodOptionIndex {
                                         priority.incremental,
                                     )
                                 }),
+                                early_data: options.early_data,
                             },
                         );
                     }
@@ -1400,6 +1405,11 @@ fn descriptor_method(
             "{full_name}: COMPRESSION_STREAM requires a streaming method"
         ));
     }
+    if marks.early_data && client_streaming {
+        return Err(format!(
+            "{full_name}: early_data requires a unary or server-streaming method"
+        ));
+    }
     if let Some((urgency, _)) = marks.priority
         && urgency > MAX_URGENCY
     {
@@ -1879,8 +1889,13 @@ fn generate_client_method(
     } else {
         String::new()
     };
+    let early_data = if method.delivery.early_data {
+        ".early_data()"
+    } else {
+        ""
+    };
     let marks = format!(
-        ".message_types({:?}, {:?}){marks}{compress_stream}{compress}{priority}{request_check}",
+        ".message_types({:?}, {:?}){marks}{compress_stream}{compress}{priority}{early_data}{request_check}",
         method.input_proto_type, method.output_proto_type
     );
     let (shape, constructor, request_param, request_arg) =
@@ -1969,6 +1984,9 @@ fn generate_registration_method(
     }
     if let Some(priority) = priority_expr(runtime_path, method) {
         options.push_str(&format!(".with_priority({priority})"));
+    }
+    if method.delivery.early_data {
+        options.push_str(".with_early_data()");
     }
     options.push_str(&format!(
         ".with_method_options({})",

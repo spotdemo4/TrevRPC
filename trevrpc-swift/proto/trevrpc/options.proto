@@ -30,6 +30,24 @@ message MethodOptions {
   // The method's default priority, which a per-call option overrides. Unset,
   // calls are scheduled as urgency 3, incremental.
   Priority priority = 6;
+  // Lets the method's calls run from 0-RTT early data, a round trip sooner on
+  // a connection that resumes a session, when both the client and the server
+  // enable early data. Anyone on the path can capture early data and replay
+  // it, so the server may run a call twice, or more, and early data is not
+  // forward secret: whoever later learns the session's keys can read the
+  // request and the connection's metadata. A call that runs from early data
+  // runs before the client proved its address, which a replay can spoof, so
+  // do not key its rate limits or authorization on the client's address. Set
+  // it only on methods that may run again harmlessly, whatever their
+  // idempotency_level says, and whose requests are not secret. The server
+  // decides from its own schema: calls of other methods wait until the
+  // handshake completes, which a replay never does. Only unary and
+  // server-streaming methods can set it.
+  //
+  //   rpc GetUser(GetUserRequest) returns (User) {
+  //     option (trevrpc.method) = {early_data: true};
+  //   }
+  bool early_data = 9;
 
   reserved 1, 2, 3, 4;
   reserved "unreliable_requests", "unreliable_responses", "compress_stream", "compress";

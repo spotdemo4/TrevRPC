@@ -34,7 +34,14 @@ func (l *Listener) listenQUIC(addr string, options ListenOptions) (connSource, e
 		conn, l.udpClients = proxied, proxied.clients
 	}
 	tr := &quic.Transport{Conn: conn, VerifySourceAddress: addressValidator(l.runtime.options)}
-	ql, err := tr.Listen(tlsConfig, serverQUICConfig(options.QUICConfig, l.runtime.options))
+	quicConfig := serverQUICConfig(options.QUICConfig, l.runtime.options)
+	var ql quicListener
+	if options.EarlyData {
+		quicConfig.Allow0RTT = true
+		ql, err = tr.ListenEarly(tlsConfig, quicConfig)
+	} else {
+		ql, err = tr.Listen(tlsConfig, quicConfig)
+	}
 	if err != nil {
 		_ = udp.Close()
 		return connSource{}, Unavailable("listen: " + err.Error())
@@ -64,10 +71,25 @@ func (l *Listener) listenQUIC(addr string, options ListenOptions) (connSource, e
 	}, nil
 }
 
-// serveQUICConn dispatches one established QUIC connection on its negotiated
-// ALPN.
+// quicListener accepts QUIC connections: a quic.Listener, or a
+// quic.EarlyListener, whose connections may not have completed their
+// handshake.
+type quicListener interface {
+	Accept(context.Context) (*quic.Conn, error)
+	Close() error
+}
+
+// serveQUICConn dispatches one QUIC connection on its negotiated ALPN. Native
+// connections may still be in their handshake, so that calls without side
+// effects run from 0-RTT early data; the others are served once it completed.
 func (l *Listener) serveQUICConn(conn *quic.Conn) {
-	switch conn.ConnectionState().TLS.NegotiatedProtocol {
+	protocol := conn.ConnectionState().TLS.NegotiatedProtocol
+	if (protocol != ALPN || l.udpClients != nil) && !waitForHandshake(conn) {
+		// The client address of a trusted UDP proxy is looked up once the
+		// handshake completes.
+		return
+	}
+	switch protocol {
 	case ALPN:
 		l.serveNative(conn)
 	case http3.NextProtoH3:
@@ -82,6 +104,7 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 	datagrams := l.newDatagramMux(conn, 0)
 	defer datagrams.close()
 	connectionMetadata := new(connectionMetadataStore)
+	handshake := pendingHandshake(conn)
 	l.serveStreams(l.ctx, streamAcceptor{
 		accept: func(ctx context.Context) (rpcStream, context.Context, error) {
 			stream, err := conn.AcceptStream(ctx)
@@ -97,6 +120,9 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 			draining.connectionMetadata = connectionMetadata
 			draining.peer = peer.callPeer(TransportQUIC)
 			draining.priorityStream = stream
+			if handshake != nil {
+				draining.handshake = pendingHandshake(conn)
+			}
 			return draining, stream.Context(), nil
 		},
 		close:               func(message string) { _ = conn.CloseWithError(0, message) },

@@ -29,6 +29,7 @@ mod datagram;
 mod delivery;
 #[cfg(feature = "dev-certificate")]
 mod dev_certificate;
+mod early_data;
 pub mod error;
 pub mod fallback;
 mod framed;

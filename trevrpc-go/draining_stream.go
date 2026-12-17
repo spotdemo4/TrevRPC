@@ -49,6 +49,9 @@ type drainingStream struct {
 	// priorityStream is the transport stream, nil on a transport without
 	// stream priorities.
 	priorityStream rfc9218Stream
+	// handshake is closed once the handshake of the stream's connection
+	// completes, nil when it had when the stream was accepted.
+	handshake <-chan struct{}
 	// shutdown ends a running drain early.
 	shutdown     context.Context
 	drainTimeout time.Duration
@@ -227,3 +230,5 @@ func (s *drainingStream) drain() {
 	}
 	s.stopReading()
 }
+
+func (s *drainingStream) trevrpcHandshake() <-chan struct{} { return s.handshake }

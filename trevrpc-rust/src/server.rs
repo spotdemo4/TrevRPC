@@ -77,6 +77,7 @@ pub struct RouteOptions {
     compress: CompressMessages,
     method_options: Option<&'static [u8]>,
     priority: Option<Priority>,
+    early_data: bool,
 }
 
 impl RouteOptions {
@@ -91,7 +92,26 @@ impl RouteOptions {
             compress: CompressMessages::NONE,
             method_options: None,
             priority: None,
+            early_data: false,
         }
+    }
+
+    /// Lets a server with [`ServerOptions::with_early_data`] run the route's calls as they arrive
+    /// in 0-RTT early data, where a replay can run them again, from any source address; see the
+    /// `early_data` method option. Calls of every other route wait until the handshake of their
+    /// connection completes. Only unary and server-streaming routes can take it: registering a
+    /// client-streaming or bidirectional one with it panics. Generated code passes the method's
+    /// schema option.
+    #[must_use]
+    pub const fn with_early_data(mut self) -> Self {
+        self.early_data = true;
+        self
+    }
+
+    /// Returns whether the route's calls may run from 0-RTT early data.
+    #[must_use]
+    pub const fn early_data(&self) -> bool {
+        self.early_data
     }
 
     /// Gives the route's responses `priority` on calls whose request carries none; see
@@ -1063,6 +1083,7 @@ pub struct ServerOptions {
     field_compression: bool,
     connection_threads: usize,
     address_validation: AddressValidation,
+    early_data: bool,
 }
 
 /// When the QUIC endpoint asks a client to prove its address with a Retry packet before the
@@ -1114,6 +1135,7 @@ impl Default for ServerOptions {
             field_compression: true,
             connection_threads: 0,
             address_validation: AddressValidation::Off,
+            early_data: false,
         }
     }
 }
@@ -1192,6 +1214,34 @@ impl ServerOptions {
     #[must_use]
     pub const fn max_concurrent_requests(&self) -> Option<usize> {
         self.requests
+    }
+
+    /// Returns whether the QUIC endpoint accepts 0-RTT early data; see
+    /// [`ServerOptions::with_early_data`].
+    #[must_use]
+    pub const fn early_data(&self) -> bool {
+        self.early_data
+    }
+
+    /// Accepts 0-RTT early data on QUIC connections that resume a session; off by default.
+    /// [`Server::quic_config`] then sets the TLS configuration's `max_early_data_size`. Anyone on
+    /// the path can replay early data, so a native call that arrives before the handshake
+    /// completes runs at once only when its route has [`RouteOptions::with_early_data`], as
+    /// generated code gives methods with the `early_data` method option; every other call
+    /// waits until the handshake completes, which a replay never does. HTTP/3 and `WebTransport`
+    /// connections, and connections behind trusted UDP load balancers, are served only once their
+    /// handshake completes. A call that runs from early data runs before the client proved its
+    /// address: a replay can come from any source address, unless address validation made the
+    /// client prove it first, so do not key its rate limits or authorization on
+    /// [`RequestContext::remote_addr`]. rustls accepts early data only from the sessions it stores
+    /// (`ServerConfig::session_storage`, in memory by default), never with a `ticketer`, and takes
+    /// each session out of the store when a client resumes it, so a replayed flight is not
+    /// resumed. Servers behind a load balancer need a shared session store for clients to resume
+    /// on another server.
+    #[must_use]
+    pub const fn with_early_data(mut self, early_data: bool) -> Self {
+        self.early_data = early_data;
+        self
     }
 
     /// Returns how long shutdown waits for the tasks of the calls it cancelled, and for
@@ -2158,7 +2208,9 @@ impl Server {
     ///
     /// # Panics
     ///
-    /// Panics when `path` is not of the form `/<service>/<method>`.
+    /// Panics when `path` is not of the form `/<service>/<method>`, and when `options` let a
+    /// client-streaming or bidirectional route take early data
+    /// ([`RouteOptions::with_early_data`]).
     pub fn route_streaming_with_options<F, Fut>(
         &mut self,
         path: impl Into<String>,
@@ -2231,6 +2283,17 @@ impl Server {
         }
     }
 
+    /// Whether calls to `path` may run before the handshake of their connection completes: the
+    /// route takes early data. False when there is no such route.
+    pub(crate) fn route_early_data(&self, path: &str) -> bool {
+        match self.inner.routes.get(path) {
+            Some(Route::Unary { options, .. } | Route::Streaming { options, .. }) => {
+                options.early_data()
+            }
+            None => false,
+        }
+    }
+
     /// The directions of the route at `path` that may be compressed without a dictionary, or none
     /// when there is no such route.
     pub(crate) fn route_compress(&self, path: &str) -> CompressMessages {
@@ -2266,6 +2329,12 @@ impl Server {
     fn insert_route(&mut self, path: String, route: Route) {
         if let Err(status) = validate_method_path(&path) {
             panic!("cannot register route: {}", status.message());
+        }
+        if let Route::Streaming { kind, options, .. } = &route
+            && options.early_data()
+            && kind.streams_requests()
+        {
+            panic!("cannot register route {path}: a {kind:?} route cannot take early data");
         }
         Arc::make_mut(&mut self.state_mut().routes).insert(path, route);
     }

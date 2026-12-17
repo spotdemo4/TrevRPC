@@ -137,7 +137,24 @@ Go, Rust, Erlang, Python, and JavaScript channels race a primary transport (QUIC
 
 ## TLS Resumption and 0-RTT
 
-0-RTT application data is disabled everywhere TrevRPC controls QUIC setup: unary calls are not idempotent. A missing, expired, or rejected resumption ticket falls back to a full handshake without changing RPC semantics. Resumption only speeds up a later handshake; it never recovers or moves an RPC. The Go client keeps separate TLS session caches for QUIC and QMux over TLS. Browsers and Cronet manage their own TLS state, which TrevRPC does not rely on.
+A missing, expired, or rejected resumption ticket falls back to a full handshake without changing RPC semantics. Resumption only speeds up a later handshake; it never recovers or moves an RPC. The Go client keeps separate TLS session caches for QUIC and QMux over TLS. Browsers and Cronet manage their own TLS state, which TrevRPC does not rely on.
+
+0-RTT early data is off by default. Go and Rust can turn it on for native QUIC, on both ends: `ListenOptions.EarlyData` and `DialOptions.EarlyData` in Go, `ServerOptions::with_early_data` and `ChannelConfig::with_early_data` in Rust. Then a client that resumes a session sends some calls before the handshake completes, one round trip sooner. Anyone on the path can capture early data and replay it, and it is not forward secret, so only the methods the schema opts in go early:
+
+```proto
+rpc GetUser(GetUserRequest) returns (User) {
+  option (trevrpc.method) = {early_data: true};
+}
+```
+
+Set it only on methods that may run again harmlessly and whose requests are not secret. `idempotency_level` plays no part: a method without side effects can still be one to keep out of early data, because its request is sensitive, because it is expensive to run, or because quotas, billing or audit logs count every call; and a method with side effects can be safe to replay, such as a write the server deduplicates by a request ID. Only unary and server-streaming methods can set it; the code generators reject it on the others.
+
+- **The server decides, from its own schema.** A call that arrives before the handshake completes runs at once only when its method sets `early_data`. Every other call, and every call to an unknown method, waits until the handshake completes, which a replayed flight never does: the attacker does not hold the keys. So a client with an older or newer schema, or one that lies, can never get any other method run from early data. HTTP/3, WebTransport, and connections from trusted UDP proxies are served only once their handshake completes.
+- **The client sends early only what may go early.** On a resumed connection the channel is ready before the handshake completes. Go and Rust send unary and server-streaming calls of methods that set `early_data` early, when they have no datagram messages, message streams or priority updates, which a call sent again after a rejection could not carry over. Every other call waits for the handshake.
+- **A rejection is the one time a call is sent twice.** When the server rejects 0-RTT, it never sees the calls sent early, and the client sends them again on the same connection once the handshake completes.
+- **Replays.** A replayed call of a method that sets `early_data` can run again. rustls accepts early data only from sessions it stores, never from session tickets it encrypts, and takes each session out of its store when a client resumes it, so a Rust server never resumes a replayed flight; quic-go keeps no such record. Clients resume on another server behind a load balancer only when the servers share a session store (Rust) or session ticket keys (Go).
+- **Security.** Early data is not forward secret: whoever later learns the session's keys can read it, connection metadata such as a bearer token included. A call that runs from early data runs before the client proved its address, and a replay can come from any source address unless [address validation](Operations-Limits-and-Security.md#client-addresses) made the client prove it first, so do not key the rate limits or authorization of `early_data` methods on the client's address.
+- It helps only resumed connections: reconnects, and new channels to a server whose session the client still holds. QMux over TLS, Erlang, Python, Swift, JavaScript and Kotlin never send early data; see [#1171](https://trev.zip/llc/TrevRPC/issues/1171).
 
 ## Path Migration
 
