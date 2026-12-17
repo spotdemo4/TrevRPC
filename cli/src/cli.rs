@@ -35,9 +35,9 @@ pins in trevrpc.lock. The command line adds to it, and its inputs, output direct
 paths replace the file's: a --plugin that names a plugin of the file sends it to its directory.
 
 With a TrevRPC version pinned, by version in trevrpc.toml or --trevrpc-version, TrevRPC's own \
-generators are installed and found at it, a generator found at another version is installed at it \
-as a missing one is, and a pin other than the version of the built-in Rust generator builds that \
-version of it with cargo install. Generators and runtimes at another version than the pinned one, \
+generators are installed and found at it, a generator found at another version, or at one that \
+can't be told, is installed at it as a missing one is, and a pin other than the version of the \
+built-in Rust generator builds that version of it with cargo install. Generators and runtimes at another version than the pinned one, \
 or without a pin, than each other, are warned of: trevrpc validate lists them.
 
 Generators that are not built in are found by --plugin-path, then as tools that the go.mod of the \
@@ -67,8 +67,9 @@ package-lock.json, uv.lock or .venv, a Gradle lockfile, version catalog or build
 Package.resolved, and Gleam's manifest.toml, mix.lock or rebar.lock.
 
 It fails when any is at another version than the one pinned by version in trevrpc.toml or \
---trevrpc-version, or, without a pin, than most of them. Generators that aren't installed, and \
-runtimes that aren't found, are listed but don't fail it.";
+--trevrpc-version, or, without a pin, than most of them, when a runtime is at a version no release \
+is at, such as a prerelease, and, with a pin, when a generator's version can't be told. Generators \
+that aren't installed, and runtimes that aren't found, are listed but don't fail it.";
 
 fn command() -> Command {
     let mut generate = Command::new("generate")
@@ -401,10 +402,8 @@ fn validate(matches: &ArgMatches) -> Result<(), String> {
     print!("{}", report.render());
     match report.out_of_sync().len() {
         0 => Ok(()),
-        1 => Err("1 generator or runtime is at another version".to_owned()),
-        count => Err(format!(
-            "{count} generators and runtimes are at another version"
-        )),
+        1 => Err("1 generator or runtime is out of sync".to_owned()),
+        count => Err(format!("{count} generators and runtimes are out of sync")),
     }
 }
 

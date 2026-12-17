@@ -3,6 +3,7 @@
 //! nearest in the output directory or above it, or else in the current directory or above it,
 //! within its repository (see [`project::nearest`]).
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -32,10 +33,29 @@ pub enum Runtime {
     Hex(&'static str),
 }
 
+/// A version that a lockfile or manifest names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Locked {
+    /// A release's.
+    Release(Version),
+    /// Another, as written, such as a prerelease, `1.15.0-rc.1`, or a Go pseudo-version, which no
+    /// release is at.
+    Other(String),
+}
+
+impl fmt::Display for Locked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Release(version) => version.fmt(f),
+            Self::Other(version) => f.write_str(version),
+        }
+    }
+}
+
 /// A version of a runtime that a project depends on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
-    pub version: Version,
+    pub version: Locked,
     /// The file that says so.
     pub file: PathBuf,
 }
@@ -68,7 +88,7 @@ impl Runtime {
     fn find_from(self, dir: &Path) -> Vec<Found> {
         // Each reader, by the file that it reads, in the order they are tried: a lockfile first,
         // which holds the version that builds, then a manifest.
-        type Reader = fn(&str, &Path) -> Vec<Version>;
+        type Reader = fn(&str, &Path) -> Vec<Locked>;
         let readers: &[(&str, Reader)] = match self {
             Self::Go(_) => &[("go.mod", go_mod)],
             Self::Cargo(_) => &[("Cargo.lock", cargo_lock)],
@@ -112,13 +132,17 @@ impl Runtime {
     }
 }
 
-/// The versions in `versions` that are releases', in order, without repeats.
-fn releases<'a>(versions: impl IntoIterator<Item = &'a str>) -> Vec<Version> {
-    let mut releases: Vec<Version> = Vec::new();
-    for version in versions {
-        if let Ok(version) = Version::parse(version.trim())
-            && !releases.contains(&version)
-        {
+/// The versions `versions` name, in order, without repeats: releases', and the others as written,
+/// so that a project on a prerelease shows, rather than seeming not to depend on the runtime.
+fn releases<'a>(versions: impl IntoIterator<Item = &'a str>) -> Vec<Locked> {
+    let mut releases: Vec<Locked> = Vec::new();
+    for version in versions.into_iter().map(str::trim) {
+        if version.is_empty() {
+            continue;
+        }
+        let version = Version::parse(version)
+            .map_or_else(|_| Locked::Other(version.to_owned()), Locked::Release);
+        if !releases.contains(&version) {
             releases.push(version);
         }
     }
@@ -130,7 +154,7 @@ fn read(path: &Path) -> Option<String> {
 }
 
 /// The version that `go.mod` requires of the module.
-fn go_mod(module: &str, path: &Path) -> Vec<Version> {
+fn go_mod(module: &str, path: &Path) -> Vec<Locked> {
     path.parent()
         .and_then(|dir| gotool::required(dir, module))
         .map(|version| releases([version.as_str()]))
@@ -139,7 +163,7 @@ fn go_mod(module: &str, path: &Path) -> Vec<Version> {
 
 /// The `version` of each `[[package]]` named `name` of a TOML lockfile, as `Cargo.lock`, `uv.lock`
 /// and Gleam's `manifest.toml` write them.
-fn toml_packages(name: &str, path: &Path) -> Vec<Version> {
+fn toml_packages(name: &str, path: &Path) -> Vec<Locked> {
     let Some(table) = read(path).and_then(|source| source.parse::<toml::Table>().ok()) else {
         return Vec::new();
     };
@@ -156,15 +180,15 @@ fn toml_packages(name: &str, path: &Path) -> Vec<Version> {
     )
 }
 
-fn cargo_lock(name: &str, path: &Path) -> Vec<Version> {
+fn cargo_lock(name: &str, path: &Path) -> Vec<Locked> {
     toml_packages(name, path)
 }
 
-fn uv_lock(name: &str, path: &Path) -> Vec<Version> {
+fn uv_lock(name: &str, path: &Path) -> Vec<Locked> {
     toml_packages(&normalize_python(name), path)
 }
 
-fn gleam_manifest(name: &str, path: &Path) -> Vec<Version> {
+fn gleam_manifest(name: &str, path: &Path) -> Vec<Locked> {
     toml_packages(name, path)
 }
 
@@ -185,7 +209,7 @@ fn normalize_python(name: &str) -> String {
 }
 
 /// The version of the package installed in `node_modules`.
-fn node_modules(name: &str, path: &Path) -> Vec<Version> {
+fn node_modules(name: &str, path: &Path) -> Vec<Locked> {
     package_json_version(&path.join(name).join("package.json"))
         .map(|version| releases([version.as_str()]))
         .unwrap_or_default()
@@ -198,7 +222,7 @@ pub fn package_json_version(path: &Path) -> Option<String> {
 }
 
 /// The version `package-lock.json` locks of the package at the top of `node_modules`.
-fn package_lock(name: &str, path: &Path) -> Vec<Version> {
+fn package_lock(name: &str, path: &Path) -> Vec<Locked> {
     let Some(json) =
         read(path).and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
     else {
@@ -213,7 +237,7 @@ fn package_lock(name: &str, path: &Path) -> Vec<Version> {
 }
 
 /// The version of the distribution installed in the virtual environment at `path`.
-fn venv(name: &str, path: &Path) -> Vec<Version> {
+fn venv(name: &str, path: &Path) -> Vec<Locked> {
     releases(python_dist_versions(path, name).iter().map(String::as_str))
 }
 
@@ -260,7 +284,7 @@ pub fn python_dist_versions(venv: &Path, name: &str) -> Vec<String> {
 }
 
 /// The version a Gradle lockfile locks: `group:artifact:version=configurations`.
-fn gradle_lockfile(name: &str, path: &Path) -> Vec<Version> {
+fn gradle_lockfile(name: &str, path: &Path) -> Vec<Locked> {
     let Some(source) = read(path) else {
         return Vec::new();
     };
@@ -275,7 +299,7 @@ fn gradle_lockfile(name: &str, path: &Path) -> Vec<Version> {
 
 /// The version a Gradle version catalog gives the library `group:artifact`, as `module`, or `group`
 /// and `name`, or a `group:artifact:version` string, with `version` or `version.ref`.
-fn version_catalog(name: &str, path: &Path) -> Vec<Version> {
+fn version_catalog(name: &str, path: &Path) -> Vec<Locked> {
     let Some(catalog) = read(path).and_then(|source| source.parse::<toml::Table>().ok()) else {
         return Vec::new();
     };
@@ -334,7 +358,7 @@ fn version_catalog(name: &str, path: &Path) -> Vec<Version> {
 }
 
 /// The version in a `group:artifact:version` string of a Gradle build script.
-fn gradle_build(name: &str, path: &Path) -> Vec<Version> {
+fn gradle_build(name: &str, path: &Path) -> Vec<Locked> {
     let Some(source) = read(path) else {
         return Vec::new();
     };
@@ -344,7 +368,9 @@ fn gradle_build(name: &str, path: &Path) -> Vec<Version> {
         .filter_map(|(start, _)| {
             let rest = source.get(start.checked_add(prefix.len())?..)?;
             let end = rest
-                .find(|character: char| !(character.is_ascii_alphanumeric() || character == '.'))
+                .find(|character: char| {
+                    !(character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+'))
+                })
                 .unwrap_or(rest.len());
             rest.get(..end)
         })
@@ -353,7 +379,7 @@ fn gradle_build(name: &str, path: &Path) -> Vec<Version> {
 }
 
 /// The version `Package.resolved` pins the package with identity `name` at.
-fn package_resolved(name: &str, path: &Path) -> Vec<Version> {
+fn package_resolved(name: &str, path: &Path) -> Vec<Locked> {
     let Some(json) =
         read(path).and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
     else {
@@ -379,7 +405,7 @@ fn package_resolved(name: &str, path: &Path) -> Vec<Version> {
 }
 
 /// The version `mix.lock` locks: `"name": {:hex, :name, "version", ...}`.
-fn mix_lock(name: &str, path: &Path) -> Vec<Version> {
+fn mix_lock(name: &str, path: &Path) -> Vec<Locked> {
     let Some(source) = read(path) else {
         return Vec::new();
     };
@@ -393,7 +419,7 @@ fn mix_lock(name: &str, path: &Path) -> Vec<Version> {
 }
 
 /// The version `rebar.lock` locks: `{<<"name">>,{pkg,<<"name">>,<<"version">>},level}`.
-fn rebar_lock(name: &str, path: &Path) -> Vec<Version> {
+fn rebar_lock(name: &str, path: &Path) -> Vec<Locked> {
     let Some(source) = read(path) else {
         return Vec::new();
     };
@@ -616,6 +642,45 @@ mod tests {
                 "src"
             ),
             one("1.13.0", "rebar.lock")
+        );
+    }
+
+    /// A prerelease or a Go pseudo-version, which no release is at, is kept as written.
+    #[test]
+    fn versions_that_arent_releases_are_kept_as_written() {
+        let go = Runtime::Go("trev.zip/llc/trevrpc/trevrpc-go");
+        assert_eq!(
+            found(
+                go,
+                &[(
+                    "go.mod",
+                    "module x\n\nrequire trev.zip/llc/trevrpc/trevrpc-go v1.14.2-0.20261201000000-abcdef123456\n"
+                )],
+                "gen"
+            ),
+            one("v1.14.2-0.20261201000000-abcdef123456", "go.mod")
+        );
+        let kotlin = Runtime::Maven {
+            group: "zip.trev.trevrpc",
+            artifact: "core",
+        };
+        assert_eq!(
+            found(
+                kotlin,
+                &[(
+                    "build.gradle.kts",
+                    "implementation(\"zip.trev.trevrpc:core:1.15.0-rc.1\")\n"
+                )],
+                "gen"
+            ),
+            one("1.15.0-rc.1", "build.gradle.kts")
+        );
+        assert_eq!(
+            releases(["1.14.1", "v1.14.1", "1.15.0-rc.1", " ", "1.15.0-rc.1"]),
+            [
+                Locked::Release(Version::parse("1.14.1").unwrap()),
+                Locked::Other("1.15.0-rc.1".to_owned())
+            ]
         );
     }
 

@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use prost::Message;
 use prost_types::compiler::code_generator_response;
@@ -435,25 +436,49 @@ fn cached_version(executable: &Executable) -> Option<Version> {
         .find_map(|name| Version::parse(name).ok())
 }
 
+/// How long a generator may take to print its version: long enough for `gleam run` or `go tool` to
+/// build it the first time, but bounded, so that one that stalls, as on a download, leaves its
+/// version unknown rather than holding up the run.
+const VERSION_TIMEOUT: Duration = Duration::from_mins(2);
+
 /// The version the generator `protoc-gen-<name>` prints with `--version`, as `TrevRPC`'s do since
 /// they first took it. One from before prints none: it answers an empty request, as its standard
 /// input is empty, or fails.
 fn asked_version(name: &str, executable: &Executable) -> Option<Version> {
+    asked_version_within(name, executable, VERSION_TIMEOUT)
+}
+
+/// [`asked_version`], from a generator that prints it within `timeout`, which is killed otherwise.
+fn asked_version_within(name: &str, executable: &Executable, timeout: Duration) -> Option<Version> {
     let mut command = Command::new(&executable.program);
     command.args(&executable.args).arg("--version");
     if let Some(dir) = &executable.dir {
         command.current_dir(dir);
     }
-    let output = command
+    let mut child = command
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let mut stdout = child.stdout.take()?;
+    // Read on a thread of its own, which the end of the output, when the generator exits, wakes;
+    // the timeout is only a backstop.
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = sender.send(stdout.read_to_end(&mut output).map(|_| output));
+    });
+    let Ok(Ok(output)) = receiver.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    if !child.wait().ok()?.success() {
         return None;
     }
     version::from_version_output(
-        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output),
         &format!("protoc-gen-{name}"),
     )
 }
@@ -958,6 +983,25 @@ mod tests {
         assert_eq!(asked("cat > /dev/null; printf '\\020\\001'"), None);
         assert_eq!(asked("exit 1"), None);
         assert_eq!(asked("echo protoc-gen-trevrpc-x 1.2.3; exit 1"), None);
+    }
+
+    /// A generator that doesn't print its version in time is killed, and its version is unknown.
+    #[cfg(unix)]
+    #[test]
+    fn a_generator_that_stalls_has_no_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("protoc-gen-trevrpc-x");
+        script(&path, "#!/bin/sh\nexec sleep 600\n");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            asked_version_within(
+                "trevrpc-x",
+                &Executable::at(path),
+                Duration::from_millis(200)
+            ),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     /// Without `--version`, an npm package's version is its `package.json`'s, and a Python

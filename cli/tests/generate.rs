@@ -1090,6 +1090,45 @@ fn a_pinned_version_installs_trevrpcs_generators_at_it() {
     );
 }
 
+/// Only `TrevRPC`'s generators are asked their version: another, such as protoc-gen-es, runs only to
+/// generate, with a pin or without.
+#[cfg(unix)]
+#[test]
+fn other_generators_are_not_asked_their_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    copy_interop_protos(&repo.join("proto"));
+    let bin = temp.path().join("bin");
+    link_tools(&bin, &["cat"]);
+    let runs = temp.path().join("runs");
+    write_executable(
+        &bin.join("protoc-gen-es"),
+        &format!(
+            "#!/bin/sh\necho \"es $*\" >> \"{}\"\ncat > /dev/null\nprintf '\\020\\001'\n",
+            runs.display()
+        ),
+    );
+    // With --install, which asks the versions of the generators found.
+    for args in [&[][..], &["--trevrpc-version", "1.14.1"]] {
+        let output = trevrpc()
+            .current_dir(&repo)
+            .env("PATH", &bin)
+            .args(["generate", "--install", "--js", "gen"])
+            .args(args)
+            .arg("proto")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // Each run once, without arguments.
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "es \nes \n");
+}
+
 /// `trevrpc validate` of the Go, JavaScript and Python of [`Installs`], with `args`.
 #[cfg(unix)]
 fn validate(installs: &Installs, args: &[&str]) -> Output {
@@ -1159,7 +1198,7 @@ fn validate_checks_generators_and_runtimes_against_one_version() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "trevrpc: 1 generator or runtime is at another version\n"
+        "trevrpc: 1 generator or runtime is out of sync\n"
     );
 }
 
@@ -1345,7 +1384,8 @@ impl Beam {
                 "gleam",
                 format!(
                     "#!/bin/sh\necho \"$PWD gleam $*\" >> \"{log}\"\ncase $1 in\n\
-                     add) printf '\\n[dev-dependencies]\\n%s = \">= 1.0.0 and < 2.0.0\"\\n' \"$3\" >> gleam.toml ;;\n\
+                     add) package=${{3%@*}}; case $(cat gleam.toml) in *\"$package =\"*) ;; *)\n\
+                     printf '\\n[dev-dependencies]\\n%s = \">= 1.0.0 and < 2.0.0\"\\n' \"$package\" >> gleam.toml ;; esac ;;\n\
                      run) eval \"response=\\${{$#}}\"; [ \"$response\" = --version ] && exit 0\n\
                      exec \"{generator_path}\" > \"$response\" ;;\nesac\n"
                 ),
@@ -1438,6 +1478,74 @@ fn install_installs_the_erlang_familys_generators_with_mix_and_gleam() {
         "{last}"
     );
     assert_eq!(beam.runs().lines().count(), 7);
+}
+
+/// With a pin, generators whose version can't be told, as the Erlang family's from before
+/// `--version`, are installed at it, and `trevrpc validate` fails on them.
+#[cfg(unix)]
+#[test]
+fn a_pin_reinstalls_generators_whose_version_cant_be_told() {
+    let beam = Beam::new();
+    let output = beam.generate(&["--install"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let installed = beam.runs().lines().count();
+    let output = beam.generate(&["--trevrpc-version", "1.15.0", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let repo = beam.repo();
+    let repo = repo.display();
+    assert!(
+        stderr.contains(
+            "trevrpc: installing protoc-gen-trevrpc-erlang 1.15.0, in place of one whose version \
+             can't be told, with `mix escript.install hex protoc_gen_trevrpc_erlang 1.15.0 --force`"
+        ),
+        "{stderr}"
+    );
+    let runs = beam.runs();
+    let reinstalls: Vec<&str> = runs
+        .lines()
+        .skip(installed)
+        .filter(|run| !run.contains(" gleam run "))
+        .collect();
+    assert_eq!(
+        reinstalls,
+        [
+            format!("{repo} mix escript.install hex protoc_gen_trevrpc_erlang 1.15.0 --force"),
+            format!("{repo} gleam add --dev protoc_gen_trevrpc_gleam@1.15.0"),
+            format!("{repo} mix escript.install hex protoc_gen_trevrpc_elixir 1.15.0 --force"),
+        ]
+    );
+    // Still unknown, as these fakes print no version: validate fails on them with the pin, and
+    // lists them without it.
+    let validate = |args: &[&str]| {
+        trevrpc()
+            .current_dir(beam.repo())
+            .env("PATH", &beam.bin)
+            .env("MIX_HOME", beam.mix_home())
+            .args(["validate", "--erlang", "gen/erl", "--elixir", "gen/ex"])
+            .args(["--gleam", "src/gen"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = validate(&["--trevrpc-version", "1.15.0"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(stdout.contains("unknown, expected 1.15.0"), "{stdout}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "trevrpc: 3 generators and runtimes are out of sync\n"
+    );
+    let output = validate(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[cfg(unix)]

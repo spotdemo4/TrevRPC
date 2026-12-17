@@ -438,8 +438,21 @@ fn strings(args: &[&str]) -> Vec<String> {
 enum Reason {
     /// It wasn't found.
     Missing,
-    /// It was found at another version than the pinned one.
-    Version { found: Version, pinned: Version },
+    /// It was found at another version than the pinned one, or at one that can't be told.
+    Version {
+        found: Option<Version>,
+        pinned: Version,
+    },
+}
+
+impl Reason {
+    /// What was found, after "protoc-gen-<name>".
+    fn found(found: Option<&Version>) -> String {
+        found.map_or_else(
+            || "'s version can't be told".to_owned(),
+            |found| format!(" is {found}"),
+        )
+    }
 }
 
 /// Installs the generators of `invocations` that `locator` doesn't find, or, for `TrevRPC`'s with a
@@ -465,20 +478,25 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
             continue;
         }
         let version = invocation.version.as_ref();
-        let reason = match locator.generator(name, &invocation.out, Some(install), version)? {
-            None => Reason::Missing,
-            Some(executable) => match (
-                version,
-                locator.version_of(name, &executable, Some(install)),
-            ) {
-                (Some(pinned), Some(found)) if found != *pinned => Reason::Version {
-                    found,
-                    pinned: pinned.clone(),
-                },
-                // Any version, without a pin, or the pinned one, or one whose version is unknown,
-                // which the check of the versions warns of.
-                _ => continue,
-            },
+        let reason = match (
+            locator.generator(name, &invocation.out, Some(install), version)?,
+            version,
+        ) {
+            (None, _) => Reason::Missing,
+            // Without a pin, any version will do, and the generator, which may not be one of
+            // TrevRPC's, isn't asked for it.
+            (Some(_), None) => continue,
+            // With one, a generator at another version, or at one that can't be told, is installed
+            // at it.
+            (Some(executable), Some(pinned)) => {
+                match locator.version_of(name, &executable, Some(install)) {
+                    Some(found) if found == *pinned => continue,
+                    found => Reason::Version {
+                        found,
+                        pinned: pinned.clone(),
+                    },
+                }
+            }
         };
         let action = match Action::new(install, version, &invocation.out, &current, locator) {
             Ok(Some(action)) => action,
@@ -491,8 +509,9 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
             let question = match &reason {
                 Reason::Missing => format!("protoc-gen-{name} was not found. Install it {action}?"),
                 Reason::Version { found, pinned } => format!(
-                    "protoc-gen-{name} is {found}, but TrevRPC {pinned} is pinned. Install \
-                     {pinned} {action}?"
+                    "protoc-gen-{name}{}, but TrevRPC {pinned} is pinned. Install {pinned} \
+                     {action}?",
+                    Reason::found(found.as_ref())
                 ),
             };
             if !confirm(&question, &mut io::stdin().lock(), &mut io::stderr())? {
@@ -501,9 +520,16 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
         } else {
             match &reason {
                 Reason::Missing => eprintln!("trevrpc: installing protoc-gen-{name} {action}"),
-                Reason::Version { found, pinned } => eprintln!(
-                    "trevrpc: installing protoc-gen-{name} {pinned}, in place of {found}, {action}"
-                ),
+                Reason::Version { found, pinned } => {
+                    let found = found.as_ref().map_or_else(
+                        || "one whose version can't be told".to_owned(),
+                        Version::to_string,
+                    );
+                    eprintln!(
+                        "trevrpc: installing protoc-gen-{name} {pinned}, in place of {found}, \
+                         {action}"
+                    );
+                }
             }
         }
         action
@@ -518,6 +544,8 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
                  {name}=PATH"
             ));
         };
+        // One whose version can't be told, as a release from before --version that its package's
+        // metadata doesn't name, is taken for the one installed.
         if let Some(pinned) = version
             && let Some(found) = locator.version_of(name, &executable, Some(install))
             && found != *pinned

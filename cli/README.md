@@ -44,7 +44,7 @@ path = "bin/protoc-gen-trevrpc-go"
 TrevRPC's runtimes and its generators (`protoc-gen-trevrpc-<language>`) release together, at one version, and the code a generator writes is for the runtime of the same version. `version` in `trevrpc.toml`, or `--trevrpc-version`, pins that version:
 
 - TrevRPC's generators are installed at it (see [Installing generators](#installing-generators)), and the Kotlin JAR and Swift build of that version are the ones that run from the cache;
-- a TrevRPC generator found at another version is installed at the pinned one, as a missing one is: on a terminal after asking, with `--install` without asking, and otherwise not, with a warning;
+- a TrevRPC generator found at another version, or at one that can't be told, is installed at the pinned one, as a missing one is: on a terminal after asking, with `--install` without asking, and otherwise not, with a warning;
 - the Rust services' generator is built into `trevrpc`, at the version of the trevrpc-rust it is built with. A pin of another version builds that version of the `protoc-gen-trevrpc-rust` crate with `cargo install --locked` into the cache (`cargo/protoc-gen-trevrpc-rust/<version>`), where it runs from, as other installs do; the messages, from prost or buffa, are still built in.
 
 The other generators, such as `protoc-gen-go` and `protoc-gen-es`, release with their own protobuf runtimes, at versions of their own, and aren't pinned.
@@ -58,7 +58,7 @@ TrevRPC 1.14.1, as pinned
   go    trev.zip/llc/trevrpc/trevrpc-go  1.14.0    expected 1.14.1  /app/go.mod
   rust  protoc-gen-trevrpc-rust          1.14.1    ok  built in
   rust  trevrpc                          1.14.1    ok  /app/Cargo.lock
-trevrpc: 1 generator or runtime is at another version
+trevrpc: 1 generator or runtime is out of sync
 ```
 
 A generator's version is the one its `--version` prints, or for a release from before it took `--version`, the one its package's metadata gives: the version `go.mod` requires of a Go tool's module, the `package.json` of an npm package, the `.dist-info` of a Python package in its virtual environment, the Gleam project's `manifest.toml`, or the cache's directory of a JAR or a build. Mix's escripts from before `--version` have none, and are listed as unknown.
@@ -75,7 +75,9 @@ A runtime's version comes from the lockfile, or else the manifest, of the projec
 | Swift                 | `trevrpc-swift`                   | `Package.resolved`                                                           |
 | Erlang, Gleam, Elixir | `trevrpc`                         | Gleam's `manifest.toml`, or else `mix.lock`, `rebar.lock`                    |
 
-Generators that aren't installed, and runtimes that aren't found, are listed, but don't fail it. `trevrpc generate` makes the same check before it runs the generators, and warns of each one at another version, and with a pin, of each generator whose version it can't tell.
+It also fails when a runtime is at a version no release is at, such as a prerelease (`1.15.0-rc.1`) or a Go pseudo-version, which it shows as written, and, with a pin, when a generator's version can't be told. Generators that aren't installed, and runtimes that aren't found, are listed, but don't fail it. `trevrpc generate` makes the same check before it runs the generators, and warns of each one out of sync.
+
+A pin of a release from before `--version` reinstalls Mix's escripts on each run with `--install`, as their version can't be told: pin a later release.
 
 ## Dependencies
 

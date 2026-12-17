@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::languages::LANGUAGES;
 use crate::plugin::{Invocation, Locator, Runner};
+use crate::runtime::Locked;
 use crate::settings::Settings;
 use crate::version::Version;
 
@@ -16,8 +17,11 @@ use crate::version::Version;
 pub enum State {
     /// At a version, as `from` says: a path, or "built in".
     At { version: Version, from: String },
+    /// At a version that no release is at, as written, as `from` says: a runtime locked at a
+    /// prerelease or a Go pseudo-version. It is never in sync.
+    Other { version: String, from: String },
     /// Found, as `from` says, at a version that can't be told, as of a generator from before
-    /// `--version` that its package's metadata doesn't name either.
+    /// `--version` that its package's metadata doesn't name either. With a pin, it isn't in sync.
     Unknown { from: String },
     /// Not found: a generator not installed, or a project that doesn't depend on the runtime.
     Missing,
@@ -110,9 +114,10 @@ impl Report {
                 });
             }
             for found in found {
-                let state = State::At {
-                    version: found.version,
-                    from: found.file.display().to_string(),
+                let from = found.file.display().to_string();
+                let state = match found.version {
+                    Locked::Release(version) => State::At { version, from },
+                    Locked::Other(version) => State::Other { version, from },
                 };
                 // The Erlang family's languages share their runtime: one project's is one entry.
                 if !entries
@@ -151,22 +156,19 @@ impl Report {
             .map(|(_, version)| (*version).clone())
     }
 
-    /// The entries at another version than [`Self::expected`].
+    /// The entries out of sync: those at another version than [`Self::expected`], those at a
+    /// version no release is at, and, with a pin, those whose version can't be told.
     pub fn out_of_sync(&self) -> Vec<&Entry> {
-        let Some(expected) = self.expected() else {
-            return Vec::new();
-        };
+        let expected = self.expected();
         self.entries
             .iter()
-            .filter(|entry| entry.version().is_some_and(|version| *version != expected))
+            .filter(|entry| match &entry.state {
+                State::At { version, .. } => expected.as_ref().is_some_and(|e| version != e),
+                State::Other { .. } => true,
+                State::Unknown { .. } => self.pinned.is_some(),
+                State::Missing => false,
+            })
             .collect()
-    }
-
-    /// The generators whose version can't be told, when a version is pinned.
-    fn unknown(&self) -> impl Iterator<Item = &Entry> {
-        self.entries
-            .iter()
-            .filter(|entry| self.pinned.is_some() && matches!(entry.state, State::Unknown { .. }))
     }
 
     /// What `expected` is, for messages.
@@ -178,32 +180,39 @@ impl Report {
         }
     }
 
-    /// The warnings of `trevrpc generate`: one for each entry out of sync, and, with a pin, for
-    /// each generator whose version can't be told.
+    /// The warnings of `trevrpc generate`: one for each entry out of sync.
     pub fn warnings(&self) -> Vec<String> {
-        let mut warnings = Vec::new();
-        if let Some(expected) = self.expected() {
-            for entry in self.out_of_sync() {
-                if let State::At { version, from } = &entry.state {
-                    warnings.push(format!(
-                        "{} ({from}) is {version}, but {}; run `trevrpc validate` for every \
+        let expected = self.expected();
+        let but = |expected: &Option<Version>| {
+            expected
+                .as_ref()
+                .map(|expected| format!(", but {}", self.expectation(expected)))
+                .unwrap_or_default()
+        };
+        self.out_of_sync()
+            .into_iter()
+            .filter_map(|entry| {
+                let component = &entry.component;
+                match &entry.state {
+                    State::At { version, from } => Some(format!(
+                        "{component} ({from}) is {version}{}; run `trevrpc validate` for every \
                          version",
-                        entry.component,
-                        self.expectation(&expected)
-                    ));
+                        but(&expected)
+                    )),
+                    State::Other { version, from } => Some(format!(
+                        "{component} ({from}) is {version}, which no release is at{}; run \
+                         `trevrpc validate` for every version",
+                        but(&expected)
+                    )),
+                    State::Unknown { from } => Some(format!(
+                        "can't tell the version of {component} ({from}){}: run again with \
+                         --install to install it at that version",
+                        but(&expected)
+                    )),
+                    State::Missing => None,
                 }
-            }
-        }
-        for entry in self.unknown() {
-            if let State::Unknown { from } = &entry.state {
-                warnings.push(format!(
-                    "can't tell the version of {} ({from}), which predates --version: reinstall \
-                     it at the pinned version",
-                    entry.component
-                ));
-            }
-        }
-        warnings
+            })
+            .collect()
     }
 
     /// The report of `trevrpc validate`: a line for each generator and runtime.
@@ -231,7 +240,20 @@ impl Report {
                     };
                     (version.to_string(), from.as_str(), verdict)
                 }
-                State::Unknown { from } => ("?".to_owned(), from.as_str(), "unknown".to_owned()),
+                State::Other { version, from } => {
+                    let verdict = expected.as_ref().map_or_else(
+                        || "not a release".to_owned(),
+                        |expected| format!("expected {expected}"),
+                    );
+                    (version.clone(), from.as_str(), verdict)
+                }
+                State::Unknown { from } => {
+                    let verdict = self.pinned.as_ref().map_or_else(
+                        || "unknown".to_owned(),
+                        |pinned| format!("unknown, expected {pinned}"),
+                    );
+                    ("?".to_owned(), from.as_str(), verdict)
+                }
                 State::Missing => ("-".to_owned(), "", "not found".to_owned()),
             };
             let from = if from.is_empty() {
@@ -329,7 +351,11 @@ mod tests {
         );
         assert_eq!(
             components(&report.out_of_sync()),
-            ["go-runtime", "protoc-gen-trevrpc-rust"]
+            [
+                "go-runtime",
+                "protoc-gen-trevrpc-rust",
+                "protoc-gen-trevrpc-erlang"
+            ]
         );
         assert_eq!(
             report.warnings(),
@@ -338,8 +364,8 @@ mod tests {
                  validate` for every version",
                 "protoc-gen-trevrpc-rust (/protoc-gen-trevrpc-rust) is 1.14.0, but TrevRPC 1.14.1 \
                  is pinned; run `trevrpc validate` for every version",
-                "can't tell the version of protoc-gen-trevrpc-erlang (/escript), which predates \
-                 --version: reinstall it at the pinned version",
+                "can't tell the version of protoc-gen-trevrpc-erlang (/escript), but TrevRPC \
+                 1.14.1 is pinned: run again with --install to install it at that version",
             ]
         );
         assert_eq!(
@@ -348,7 +374,7 @@ mod tests {
              go      protoc-gen-trevrpc-go      1.14.1    ok  /protoc-gen-trevrpc-go\n  \
              go      go-runtime                 1.14.0    expected 1.14.1  /go-runtime\n  \
              rust    protoc-gen-trevrpc-rust    1.14.0    expected 1.14.1  /protoc-gen-trevrpc-rust\n  \
-             erlang  protoc-gen-trevrpc-erlang  ?         unknown  /escript\n  \
+             erlang  protoc-gen-trevrpc-erlang  ?         unknown, expected 1.14.1  /escript\n  \
              erlang  trevrpc                    -         not found\n"
         );
     }
@@ -376,8 +402,51 @@ mod tests {
         assert_eq!(self::report(None, Vec::new()).expected(), None);
     }
 
+    /// A version no release is at, such as a prerelease, is out of sync, with a pin or without.
     #[test]
-    fn unknown_versions_warn_only_with_a_pin() {
+    fn versions_that_arent_releases_are_out_of_sync() {
+        let prerelease = Entry {
+            language: "kotlin",
+            component: "zip.trev.trevrpc:core".to_owned(),
+            state: State::Other {
+                version: "1.15.0-rc.1".to_owned(),
+                from: "/build.gradle.kts".to_owned(),
+            },
+        };
+        let report = report(
+            None,
+            vec![
+                at("kotlin", "protoc-gen-trevrpc-kotlin", "1.14.1"),
+                prerelease.clone(),
+            ],
+        );
+        assert_eq!(components(&report.out_of_sync()), ["zip.trev.trevrpc:core"]);
+        assert_eq!(
+            report.warnings(),
+            [
+                "zip.trev.trevrpc:core (/build.gradle.kts) is 1.15.0-rc.1, which no release is \
+                 at, but most are at 1.14.1; run `trevrpc validate` for every version"
+            ]
+        );
+        assert!(
+            report
+                .render()
+                .contains("1.15.0-rc.1  expected 1.14.1  /build.gradle.kts\n"),
+            "{}",
+            report.render()
+        );
+        // Alone, it has nothing to be compared with, but still isn't a release.
+        let report = self::report(None, vec![prerelease]);
+        assert_eq!(report.out_of_sync().len(), 1);
+        assert!(
+            report
+                .render()
+                .contains("1.15.0-rc.1  not a release  /build.gradle.kts\n")
+        );
+    }
+
+    #[test]
+    fn unknown_versions_are_out_of_sync_only_with_a_pin() {
         let unknown = Entry {
             language: "elixir",
             component: "protoc-gen-trevrpc-elixir".to_owned(),
@@ -385,10 +454,11 @@ mod tests {
                 from: "/x".to_owned(),
             },
         };
-        assert_eq!(
-            report(None, vec![unknown.clone()]).warnings(),
-            Vec::<String>::new()
-        );
-        assert_eq!(report(Some("1.0.0"), vec![unknown]).warnings().len(), 1);
+        let unpinned = report(None, vec![unknown.clone()]);
+        assert_eq!(unpinned.out_of_sync().len(), 0);
+        assert_eq!(unpinned.warnings(), Vec::<String>::new());
+        let pinned = report(Some("1.0.0"), vec![unknown]);
+        assert_eq!(pinned.out_of_sync().len(), 1);
+        assert_eq!(pinned.warnings().len(), 1);
     }
 }
