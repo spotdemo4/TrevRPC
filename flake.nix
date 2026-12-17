@@ -398,6 +398,7 @@
             crateSource = pkgs.callPackage ./nix/crate-source.nix { inherit licenseFile; };
           in
           {
+            # go
             trevrpc-go = pkgs.callPackage ./trevrpc-go {
               inherit
                 wireGolden
@@ -406,9 +407,46 @@
                 trevrpcProto
                 ;
             };
-            trevrpc-go-qmux = pkgs.callPackage ./trevrpc-go/qmux { inherit qmuxGolden; };
+            trevrpc-go-qmux = pkgs.callPackage ./trevrpc-go/qmux {
+              inherit qmuxGolden;
+            };
             trevrpc-go-otel = pkgs.callPackage ./trevrpc-go/oteltrevrpc { };
-            trevrpc-erlang-qmux = erlang.callPackage ./trevrpc-erlang/qmux { inherit qmuxGolden; };
+            trevrpc-go-protovalidate = pkgs.callPackage ./trevrpc-go/protovalidatetrevrpc { };
+            # The Go interop and load benchmark executable, a module of its own so that the
+            # TrevRPC module does not depend on protovalidate.
+            trevrpc-go-interop = pkgs.callPackage ./trevrpc-go/cmd/trevrpc-interop {
+              inherit
+                zstdGolden
+                interopProto
+                trevrpcProto
+                ;
+            };
+
+            # rust
+            trevrpc-rust = pkgs.callPackage ./trevrpc-rust {
+              inherit
+                wireGolden
+                qmuxGolden
+                zstdGolden
+                fieldsGolden
+                interopProto
+                trevrpcProto
+                licenseFile
+                ;
+            };
+            trevrpc-rust-otel = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-opentelemetry {
+              inherit crateSource;
+            };
+            trevrpc-rust-protovalidate = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-protovalidate {
+              inherit crateSource;
+            };
+            # The source of the protoc-gen-trevrpc-rust crate, which the release publishes to
+            # crates.io; the trevrpc-rust package builds the executable.
+            trevrpc-rust-protoc-gen = pkgs.callPackage ./trevrpc-rust/crates/protoc-gen-trevrpc-rust {
+              inherit crateSource;
+            };
+
+            # erlang
             trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {
               inherit
                 wireGolden
@@ -418,6 +456,9 @@
                 ;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
+            trevrpc-erlang-qmux = erlang.callPackage ./trevrpc-erlang/qmux {
+              inherit qmuxGolden;
+            };
             trevrpc-erlang-otel = erlang.callPackage ./trevrpc-erlang/opentelemetry { };
             trevrpc-erlang-autocert = erlang.callPackage ./trevrpc-erlang/autocert { };
             trevrpc-erlang-protovalidate = erlang.callPackage ./trevrpc-erlang/protovalidate {
@@ -425,7 +466,10 @@
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
             trevrpc-erlang-interop = erlang.callPackage ./trevrpc-erlang/interop {
-              inherit (self.packages.${system}) trevrpc-erlang trevrpc-erlang-protovalidate;
+              inherit (self.packages.${system})
+                trevrpc-erlang
+                trevrpc-erlang-protovalidate
+                ;
               qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
             # The sources of the protoc plugins' Hex packages, which the release publishes: the
@@ -452,19 +496,13 @@
               dependencies = [ ./trevrpc-erlang/protoc-gen-trevrpc-erlang ];
               description = "protoc plugin generating Elixir code for TrevRPC services";
             };
-            trevrpc-go-protovalidate = pkgs.callPackage ./trevrpc-go/protovalidatetrevrpc { };
-            # The Go interop and load benchmark executable, a module of its own so that the
-            # TrevRPC module does not depend on protovalidate.
-            trevrpc-go-interop = pkgs.callPackage ./trevrpc-go/cmd/trevrpc-interop {
-              inherit
-                zstdGolden
-                interopProto
-                trevrpcProto
-                ;
-            };
-            trevrpc-js-qmux = pkgs.callPackage ./trevrpc-js/qmux { inherit qmuxGolden; };
-            trevrpc-js-zstd = pkgs.callPackage ./trevrpc-js/zstd { inherit zstdGolden; };
+
+            # javascript
             trevrpc-js = pkgs.callPackage ./trevrpc-js {
+              inherit (self.packages.${system})
+                trevrpc-js-qmux
+                trevrpc-js-zstd
+                ;
               inherit
                 wireGolden
                 zstdGolden
@@ -472,7 +510,12 @@
                 interopProto
                 trevrpcProto
                 ;
-              inherit (self.packages.${system}) trevrpc-js-qmux trevrpc-js-zstd;
+            };
+            trevrpc-js-qmux = pkgs.callPackage ./trevrpc-js/qmux {
+              inherit qmuxGolden;
+            };
+            trevrpc-js-zstd = pkgs.callPackage ./trevrpc-js/zstd {
+              inherit zstdGolden;
             };
             trevrpc-js-effect = pkgs.callPackage ./trevrpc-js/effect {
               inherit (self.packages.${system}) trevrpc-js;
@@ -481,17 +524,21 @@
               inherit (self.packages.${system}) trevrpc-js;
               inherit interopProto;
             };
+
+            # kotlin / android
             trevrpc-kotlin = pkgs.callPackage ./trevrpc-kotlin {
               inherit
                 wireGolden
                 zstdGolden
                 fieldsGolden
-                interopHarness
                 interopProto
+                interopHarness
                 trevrpcProto
                 licenseFile
                 ;
             };
+
+            # python
             trevrpc-py = pkgs.callPackage ./trevrpc-py {
               inherit
                 wireGolden
@@ -503,6 +550,8 @@
             trevrpc-py-interop = pkgs.callPackage ./trevrpc-py/interop {
               inherit (self.packages.${system}) trevrpc-py;
             };
+
+            # swift
             trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
               inherit
                 wireGolden
@@ -511,28 +560,24 @@
                 fieldsGolden
                 ;
             };
-            trevrpc-rust-otel = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-opentelemetry {
-              inherit crateSource;
-            };
-            trevrpc-rust-protovalidate = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-protovalidate {
-              inherit crateSource;
-            };
-            # The source of the protoc-gen-trevrpc-rust crate, which the release publishes to
-            # crates.io; the trevrpc-rust package builds the executable.
-            trevrpc-rust-protoc-gen = pkgs.callPackage ./trevrpc-rust/crates/protoc-gen-trevrpc-rust {
-              inherit crateSource;
-            };
-            trevrpc-rust = pkgs.callPackage ./trevrpc-rust {
+
+            # code generator
+            # nix run .#trevrpc-cli -- generate ...: the code generator; see cli/README.md. Its static
+            # executable is trevrpc-cli.x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl).
+            trevrpc-cli = pkgs.callPackage ./cli {
               inherit
-                wireGolden
-                qmuxGolden
-                zstdGolden
-                fieldsGolden
                 interopProto
                 trevrpcProto
                 licenseFile
                 ;
             };
+            # The source of the libprotoc crate, which the release publishes to crates.io; trevrpc-cli
+            # builds and tests it.
+            trevrpc-cli-libprotoc = pkgs.callPackage ./cli/libprotoc {
+              inherit crateSource;
+            };
+
+            # interop
             # nix run .#trevrpc-interop: the interop matrix; see interop/README.md.
             trevrpc-interop = pkgs.callPackage ./interop {
               inherit (self.packages.${system})
@@ -544,6 +589,8 @@
                 trevrpc-swift
                 ;
             };
+
+            # bench
             # nix run .#trevrpc-bench: the load benchmarks; see bench/README.md.
             trevrpc-bench = pkgs.callPackage ./bench {
               inherit (self.packages.${system})
@@ -562,8 +609,12 @@
             trevrpc-bench-micro = pkgs.callPackage ./bench/micro.nix { };
             # Each runtime's stock gRPC and Connect libraries, which the load benchmarks compare
             # TrevRPC with; see bench/baseline/README.md.
-            trevrpc-bench-baseline-go = pkgs.callPackage ./bench/baseline/go { inherit interopProto; };
-            trevrpc-bench-baseline-rust = pkgs.callPackage ./bench/baseline/rust { inherit interopProto; };
+            trevrpc-bench-baseline-go = pkgs.callPackage ./bench/baseline/go {
+              inherit interopProto;
+            };
+            trevrpc-bench-baseline-rust = pkgs.callPackage ./bench/baseline/rust {
+              inherit interopProto;
+            };
             trevrpc-bench-baseline-erlang = erlang.callPackage ./bench/baseline/erlang {
               inherit interopProto;
             };
@@ -573,12 +624,8 @@
             trevrpc-bench-baseline-swift = pkgs.callPackage ./bench/baseline/swift {
               inherit interopProto;
             };
-            # nix run .#trevrpc-cli -- generate ...: the code generator; see cli/README.md. Its static
-            # executable is trevrpc-cli.x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl).
-            trevrpc-cli = pkgs.callPackage ./cli { inherit licenseFile trevrpcProto interopProto; };
-            # The source of the libprotoc crate, which the release publishes to crates.io; trevrpc-cli
-            # builds and tests it.
-            trevrpc-cli-libprotoc = pkgs.callPackage ./cli/libprotoc { inherit crateSource; };
+
+            # web
             # nix run .#trevrpc-web: the website, a static site in web/, with the server that serves
             # it; its files alone are trevrpc-web.site.
             trevrpc-web = pkgs.callPackage ./web { };
