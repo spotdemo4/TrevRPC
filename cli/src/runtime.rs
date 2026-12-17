@@ -194,7 +194,7 @@ fn gleam_manifest(name: &str, path: &Path) -> Vec<Locked> {
 
 /// A Python distribution's name as `uv.lock` writes it: lowercase, with runs of `-`, `_` and `.`
 /// as `-`.
-fn normalize_python(name: &str) -> String {
+pub fn normalize_python(name: &str) -> String {
     let mut normalized = String::with_capacity(name.len());
     for character in name.chars() {
         if matches!(character, '-' | '_' | '.') {

@@ -39,6 +39,21 @@ path = "bin/protoc-gen-trevrpc-go"
 
 `trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
 
+### trevrpc init
+
+`trevrpc init` writes a `trevrpc.toml` for the current directory (or `DIR`), from what it holds, with a comment on each setting that says where it comes from. It doesn't replace a `trevrpc.toml` that is there without `--force`, and `--print` prints the file rather than writing it. In a Git repository, it reads the files Git lists, whatever their directories are called: those Git tracks, and the untracked ones that `.gitignore` doesn't ignore, so a repository that doesn't ignore `node_modules` or `build` has the protos under them read. Outside a repository, or when Git can't list the files, which it warns of, it walks the directory, passing over hidden directories and the languages' build and dependency directories by name (`node_modules`, `target`, `_build`, `build`, `dist`, `deps` and the like).
+
+```sh
+trevrpc init
+trevrpc init --print services/api
+```
+
+- **Inputs.** The modules of `buf.yaml` (v1beta1, v1 or v2) or the directories of `buf.work.yaml`. Without buf, the directories of the `.proto` files from which their paths spell their packages, as buf lays them out (`proto` for `proto/acme/weather/v1/weather.proto` of package `acme.weather.v1`), or else their own directories; a directory inside another is merged into it. Those under `vendor`, `third_party` or `external` are `includes`, and copies of the files `trevrpc` carries alone are left out.
+- **Deps.** The `deps` of `buf.yaml`, but `buf.build/trevrpc/trevrpc` and `buf.build/bufbuild/protovalidate`, whose files `trevrpc` carries.
+- **Languages.** Those whose TrevRPC generators `buf.gen.yaml` runs, whose TrevRPC generators wrote code that is there (by the header each writes), or whose projects depend on the language's TrevRPC runtime, by their manifests: `go.mod`, `Cargo.toml`, `package.json`, `pyproject.toml`, `build.gradle(.kts)`, `Package.swift`, `rebar.config`, `gleam.toml` and `mix.exs`. When there are none of those, every language with a project, or with code its messages' generator wrote, is generated.
+- **Output directories and options.** A language's plugins in the `buf.gen*.yaml` files beside `buf.yaml`, or in the directory, give its `out` and options. An option goes in the language's `opt` when the language gives it to the same generators buf did, and in `[generators.<name>]` otherwise; options that `protoc-gen-prost` takes and the built-in prost doesn't are left out, with a comment. Plugins of no language become `[[plugin]]` tables, and a remote plugin runs as its local executable, such as `protoc-gen-go-grpc` for `buf.build/grpc/go`. Managed mode's `go_package_prefix` becomes an `M` option for each proto without a `go_package`, with the import path and package name buf would give it; its other file options have no counterpart. Without buf, a language generates into the directory its generators already wrote code into, the one with the most files generated from the inputs, or else where its project keeps sources: `gen` beside `go.mod` or `pyproject.toml`, `src/gen` beside `Cargo.toml` or `package.json` (with `target=ts` beside a `tsconfig.json`), `src/main/java` beside a Gradle build, `Sources/<target>/gen` in a Swift package, `src/generated` and `lib/generated` in Erlang and Elixir projects, and `src` in a Gleam project. A language generates into one directory: the comments name the other projects of the language. Rust gets `codec=buffa` when an input is an editions file.
+- **Version.** The release the runtimes are locked at, when they agree; with none locked yet, the version of the built-in Rust generator; and none when they disagree, with a comment listing them.
+
 ## Watching
 
 `trevrpc watch` takes the same options as `trevrpc generate`, generates once, then generates again each time the protos change, until stopped with Ctrl-C:

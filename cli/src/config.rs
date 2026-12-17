@@ -103,7 +103,7 @@ pub fn load(path: &Path) -> Result<Settings, String> {
 }
 
 /// The settings of a file whose relative paths are relative to `dir`.
-fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
+pub fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
     let table: toml::Table = source
         .parse()
         .map_err(|error: toml::de::Error| error.to_string())?;

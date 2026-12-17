@@ -176,6 +176,11 @@ pub struct Language {
     pub opt_help: &'static str,
     /// The `TrevRPC` runtime the generated code runs on.
     pub runtime: Runtime,
+    /// Every generator that the language can run, whichever its options pick.
+    pub generators: &'static [Plugin],
+    /// The options that make the language run a generator it doesn't run by default, by the
+    /// generator's name: `codecs` for `trevrpc-js`, `codec=buffa` for `buffa`.
+    pub enabling: &'static [(&'static str, &'static str)],
     plan: fn(&[String]) -> Result<Plan, String>,
 }
 
@@ -196,6 +201,8 @@ pub const LANGUAGES: [Language; 9] = [
                    M<file> go to both generators, runtime_import, file_suffix and service_prefix \
                    to protoc-gen-trevrpc-go, and the others to protoc-gen-go",
         runtime: Runtime::Go("trev.zip/llc/trevrpc/trevrpc-go"),
+        generators: &[GO, TREVRPC_GO],
+        enabling: &[],
         plan: |options| Ok(plan_go(options)),
     },
     Language {
@@ -207,6 +214,8 @@ pub const LANGUAGES: [Language; 9] = [
                    which editions files need, extern_path goes to both generators, and the \
                    others, such as runtime_path, to the services'",
         runtime: Runtime::Cargo("trevrpc"),
+        generators: &[PROST, BUFFA, TREVRPC_RUST],
+        enabling: &[("buffa", "codec=buffa")],
         plan: plan_rust,
     },
     Language {
@@ -218,6 +227,8 @@ pub const LANGUAGES: [Language; 9] = [
                    json_types, valid_types and erasable_syntax, which go to protoc-gen-es; codecs \
                    also generates TrevRPC's message codecs with protoc-gen-trevrpc-js",
         runtime: Runtime::Npm("@trevrpc/trevrpc-js"),
+        generators: &[ES, TREVRPC_JS],
+        enabling: &[("trevrpc-js", "codecs")],
         plan: plan_js,
     },
     Language {
@@ -233,6 +244,8 @@ pub const LANGUAGES: [Language; 9] = [
             group: "zip.trev.trevrpc",
             artifact: "core",
         },
+        generators: &[JAVA, TREVRPC_KOTLIN],
+        enabling: &[],
         plan: |options| Ok(plan_kotlin(options)),
     },
     Language {
@@ -243,6 +256,8 @@ pub const LANGUAGES: [Language; 9] = [
         opt_help: "Python option: no_fmt_off, escape_module_with_hash and map_imports go to both \
                    generators, and the others to protoc-gen-py",
         runtime: Runtime::Python("trevrpc"),
+        generators: &[PY, TREVRPC_PY],
+        enabling: &[],
         plan: |options| Ok(plan_python(options)),
     },
     Language {
@@ -254,6 +269,8 @@ pub const LANGUAGES: [Language; 9] = [
                    generators, EmptyFiles to protoc-gen-trevrpc-swift, and the others to \
                    protoc-gen-swift",
         runtime: Runtime::Swift("trevrpc-swift"),
+        generators: &[SWIFT, TREVRPC_SWIFT],
+        enabling: &[],
         plan: |options| Ok(plan_swift(options)),
     },
     Language {
@@ -263,6 +280,8 @@ pub const LANGUAGES: [Language; 9] = [
         help: "Erlang: gpb's messages and services with protoc-gen-trevrpc-erlang",
         opt_help: "Erlang option, such as msg_format=records",
         runtime: Runtime::Hex("trevrpc"),
+        generators: &[TREVRPC_ERLANG],
+        enabling: &[],
         plan: |options| Ok(plan_erlang(options)),
     },
     Language {
@@ -272,6 +291,8 @@ pub const LANGUAGES: [Language; 9] = [
         help: "Gleam: types, shims, services and gpb's modules with protoc-gen-trevrpc-gleam",
         opt_help: "Gleam option, which protoc-gen-trevrpc-gleam takes none of",
         runtime: Runtime::Hex("trevrpc"),
+        generators: &[TREVRPC_GLEAM],
+        enabling: &[],
         plan: |options| Ok(plan_gleam(options)),
     },
     Language {
@@ -281,6 +302,8 @@ pub const LANGUAGES: [Language; 9] = [
         help: "Elixir: gpb's messages and services with protoc-gen-trevrpc-elixir",
         opt_help: "Elixir option, such as module_prefix=MyApp.Rpc",
         runtime: Runtime::Hex("trevrpc"),
+        generators: &[TREVRPC_ELIXIR],
+        enabling: &[],
         plan: |options| Ok(plan_elixir(options)),
     },
 ];
@@ -661,6 +684,38 @@ mod tests {
                 )
             ]
         );
+    }
+
+    /// Every generator a plan runs is one of the language's, and each enabling option runs its
+    /// generator.
+    #[test]
+    fn generators_list_every_generator_a_plan_runs() {
+        for language in &LANGUAGES {
+            let names: Vec<&str> = language
+                .generators
+                .iter()
+                .map(|plugin| plugin.name)
+                .collect();
+            let mut variants = vec![Vec::new()];
+            for (generator, option) in language.enabling {
+                let plan = language.plan(&strings(&[option])).unwrap();
+                assert!(
+                    plan.iter().any(|(plugin, _)| plugin.name == *generator),
+                    "{option} runs {generator}"
+                );
+                variants.push(strings(&[option]));
+            }
+            for options in variants {
+                for (plugin, _) in language.plan(&options).unwrap() {
+                    assert!(
+                        names.contains(&plugin.name),
+                        "{} lists {}",
+                        language.name,
+                        plugin.name
+                    );
+                }
+            }
+        }
     }
 
     /// Each plugin of the Erlang family writes gpb's messages and the services, with every option.

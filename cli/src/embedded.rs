@@ -14,3 +14,10 @@ pub const FILES: [(&str, &str); 2] = [
         include_str!("../../interop/proto/buf/validate/validate.proto"),
     ),
 ];
+
+/// The buf Schema Registry modules whose files are the carried ones, which a schema needn't depend
+/// on.
+pub const MODULES: [&str; 2] = [
+    "buf.build/trevrpc/trevrpc",
+    "buf.build/bufbuild/protovalidate",
+];

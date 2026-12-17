@@ -191,6 +191,30 @@ impl Git {
         }
     }
 
+    /// The files of the work tree that `dir` is in, under `dir` and relative to it: those git
+    /// tracks and the untracked ones it doesn't ignore, so that what `.gitignore` leaves out, such
+    /// as build output and dependencies, isn't listed. Files that are gone from the work tree, and
+    /// submodules, are listed too, and a file with unmerged changes once for each stage: the
+    /// caller checks what it reads, and removes repeats.
+    pub fn work_tree_files(&self, dir: &Path) -> Result<Vec<PathBuf>, String> {
+        let listing = self.run(
+            Some(dir),
+            &[
+                "ls-files".into(),
+                "-z".into(),
+                "--cached".into(),
+                "--others".into(),
+                "--exclude-standard".into(),
+            ],
+        )?;
+        Ok(listing
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .map(PathBuf::from)
+            .collect())
+    }
+
     /// The commit that `reference` names in the repository at `url`: a full SHA as it is, else a
     /// tag, peeled to its commit, before a branch of that name, as git prefers them.
     pub fn resolve(&self, url: &str, reference: &str) -> Result<String, String> {

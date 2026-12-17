@@ -53,6 +53,9 @@ pub struct Builtin {
     /// What its responses declare. The files it would generate are checked against it before it
     /// runs, as protoc checks them after a plugin's response.
     pub support: Support,
+    /// The keys of the options it takes, when it takes only some: the messages' generators take
+    /// fewer than the executables of the same name, `protoc-gen-prost` and `protoc-gen-buffa`.
+    pub options: Option<&'static [&'static str]>,
 }
 
 /// A `CodeGeneratorResponse`, with the editions it supports, which `prost_types` lacks.
@@ -82,6 +85,7 @@ pub const TREVRPC_RUST: Builtin = Builtin {
         minimum_edition: protoc_gen_trevrpc_rust::MINIMUM_EDITION,
         maximum_edition: protoc_gen_trevrpc_rust::MAXIMUM_EDITION,
     },
+    options: None,
 };
 /// The `prost` messages of Rust code, from `prost-build`, which reads every file as proto2 or
 /// proto3.
@@ -89,6 +93,7 @@ pub const PROST: Builtin = Builtin {
     name: "prost",
     generate: generate_prost,
     support: NO_EDITIONS,
+    options: Some(&["extern_path"]),
 };
 /// The `buffa` messages of Rust code, from `buffa-codegen`, with the editions
 /// `protoc-gen-buffa` declares.
@@ -96,6 +101,7 @@ pub const BUFFA: Builtin = Builtin {
     name: "buffa",
     generate: generate_buffa,
     support: EDITIONS_TO_2024,
+    options: Some(&["extern_path"]),
 };
 
 const BUILTINS: [Builtin; 3] = [TREVRPC_RUST, PROST, BUFFA];

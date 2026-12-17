@@ -18,6 +18,7 @@ mod git;
 mod gleamtool;
 mod gotool;
 mod http;
+mod init;
 mod install;
 mod jar;
 mod languages;

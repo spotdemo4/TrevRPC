@@ -11,6 +11,7 @@ use crate::compile::Trace;
 use crate::config;
 use crate::deps;
 use crate::generate::Plan;
+use crate::init;
 use crate::install;
 use crate::languages::LANGUAGES;
 use crate::plugin::Locator;
@@ -85,6 +86,31 @@ trevrpc.lock are watched too, and their changes load the settings again; a trevr
 after trevrpc watch starts is not looked for. The files of deps are not watched: trevrpc.lock \
 pins them.";
 
+const INIT_LONG_ABOUT: &str = "Write a trevrpc.toml for a directory, from what it holds.
+
+It describes the directory, the current one unless DIR is given, and writes trevrpc.toml there, \
+with a comment on each setting that says where it comes from. In a git repository, the files are \
+those git lists: tracked, and untracked but not ignored. Outside one, or when git can't list them, \
+which it warns of, the directory is walked, passing over hidden directories and the languages' \
+build and dependency directories.
+
+A buf setup is moved over: the modules of buf.yaml or buf.work.yaml are the inputs and their deps \
+the deps, and the plugins of the buf.gen.yaml files beside it, or in DIR, give the languages, \
+their output directories and their options; the plugins of no language are kept as [[plugin]] \
+tables. Without buf, the inputs are the directories of the .proto files from which their paths \
+spell their packages, and those under vendor or third_party are includes.
+
+The languages are those whose TrevRPC generators buf.gen.yaml runs, whose TrevRPC generators \
+wrote code that is there, or whose projects depend on their TrevRPC runtime, by their manifests: \
+go.mod, Cargo.toml, package.json, pyproject.toml, build.gradle(.kts), Package.swift, \
+rebar.config, gleam.toml and mix.exs. When there are none, every language with a project, or with \
+code its messages' generator wrote, is. Each generates into the directory of the code already \
+generated, or else where its project keeps sources, such as gen beside go.mod or src/gen beside \
+Cargo.toml.
+
+The version pinned is the one the runtimes are locked at, when they agree, and with no runtime \
+locked yet, the version of the built-in Rust generator.";
+
 const WATCH_EXAMPLES: &str = "Examples:
   trevrpc watch --go gen --go-opt module=example.com/app/gen proto
   trevrpc watch                    # with a trevrpc.toml";
@@ -111,6 +137,28 @@ fn command() -> Command {
             .arg(no_config_arg())
             .arg(trevrpc_version_arg()),
     ));
+
+    let init = Command::new("init")
+        .about("Write a trevrpc.toml from what the directory holds")
+        .long_about(INIT_LONG_ABOUT)
+        .arg(
+            Arg::new("dir")
+                .value_name("DIR")
+                .value_parser(value_parser!(PathBuf))
+                .help("The directory to describe and write trevrpc.toml in, the current one by default"),
+        )
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Replace the trevrpc.toml that is there"),
+        )
+        .arg(
+            Arg::new("print")
+                .long("print")
+                .action(ArgAction::SetTrue)
+                .help("Print the trevrpc.toml rather than writing it"),
+        );
 
     let dep = Command::new("dep")
         .about("Manage trevrpc.toml's deps: buf Schema Registry modules and git repositories")
@@ -148,6 +196,7 @@ fn command() -> Command {
         .about("TrevRPC's code generator: protobuf to TrevRPC services and messages")
         .subcommand_required(true)
         .arg_required_else_help(true)
+        .subcommand(init)
         .subcommand(generate)
         .subcommand(watch)
         .subcommand(validate)
@@ -308,6 +357,7 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         }
     };
     let result = match matches.subcommand() {
+        Some(("init", matches)) => init(matches),
         Some(("generate", matches)) => generate(matches),
         Some(("watch", matches)) => watch(matches),
         Some(("validate", matches)) => validate(matches),
@@ -324,6 +374,15 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `trevrpc init`.
+fn init(matches: &ArgMatches) -> Result<(), String> {
+    let dir = match matches.get_one::<PathBuf>("dir") {
+        Some(dir) => dir.clone(),
+        None => current_dir()?,
+    };
+    init::run(&dir, matches.get_flag("force"), matches.get_flag("print"))
 }
 
 fn generate(matches: &ArgMatches) -> Result<(), String> {
