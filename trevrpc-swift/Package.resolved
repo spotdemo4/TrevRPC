@@ -42,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-certificates",
       "state" : {
-        "revision" : "64101f4859486cba9480e325a1faeac9343a1300",
-        "version" : "1.22.0"
+        "revision" : "8f1751fe3222a5936798a69ad53b07c398bcb6be",
+        "version" : "1.23.0"
       }
     },
     {
