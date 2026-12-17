@@ -274,11 +274,12 @@ class _CreditConnection(QuicConnection):
 
     def _ready_streams(self) -> deque[QuicStream]:
         """Discards the finished streams, as aioquic does on its walk, and returns the ones with
-        something to send, in aioquic's service order. `_streams_queue` keeps every other stream
-        in front of them, in its order."""
+        something to send, in aioquic's service order. `_streams_queue` keeps the rest of its
+        order."""
         ready: deque[QuicStream] = deque()
-        idle: list[QuicStream] = []
-        for stream in self._streams_queue:
+        discarded: set[QuicStream] = set()
+        queue = self._streams_queue
+        for stream in queue:
             sender = stream.sender
             receiver = stream.receiver
             # `stream.is_finished`, without the property calls.
@@ -290,14 +291,19 @@ class _CreditConnection(QuicConnection):
                     # Let the peer open a new stream for each one that closes (RFC 9000 section
                     # 4.6).
                     self._stream_limit(stream_id).value += 1
+                discarded.add(stream)
                 continue
-            if stream.is_blocked or (
-                sender.buffer_is_empty and not sender.reset_pending and not receiver.stop_pending
+            if not (
+                stream.is_blocked
+                or (
+                    sender.buffer_is_empty
+                    and not sender.reset_pending
+                    and not receiver.stop_pending
+                )
             ):
-                idle.append(stream)
-            else:
                 ready.append(stream)
-        self._streams_queue = idle
+        if discarded:
+            self._streams_queue = [stream for stream in queue if stream not in discarded]
         return ready
 
     def _write_streams(
@@ -305,12 +311,13 @@ class _CreditConnection(QuicConnection):
         builder: QuicPacketBuilder,
         space: QuicPacketSpace,
         ready: deque[QuicStream],
-        waiting: list[QuicStream],
+        served: list[QuicStream],
     ) -> None:
         """aioquic's walk over the streams for one packet, from the front of `ready`, ending when
         the packet is full. A stream that writes data moves to the back of `ready`, as in aioquic.
         One that writes none while the packet has room has nothing it may send until the peer
-        acknowledges or grants more, so it moves to `waiting` for the rest of the call."""
+        acknowledges or grants more, so it leaves `ready` for the rest of the call. Each frame of
+        new data appends its stream to `served`."""
         # A stream leaves the front of `ready` only once its frames are written: a frame that does
         # not fit ends the whole call with QuicPacketBuilderStop.
         while ready:
@@ -324,12 +331,12 @@ class _CreditConnection(QuicConnection):
                 # RESET_STREAM or RESET_STREAM_AT
                 self._write_reset_stream_frame(builder=builder, stream=stream)
             if sender.buffer_is_empty:
-                waiting.append(ready.popleft())
+                ready.popleft()
                 continue
             remaining = builder.remaining_flight_space
             # STREAM, which after a RESET_STREAM_AT only carries data up to the reliable size.
             # The reset may be waiting for the credit this data makes the peer grant.
-            self._remote_max_data_used += self._write_stream_frame(
+            used = self._write_stream_frame(
                 builder=builder,
                 space=space,
                 stream=stream,
@@ -338,10 +345,13 @@ class _CreditConnection(QuicConnection):
                     stream.max_stream_data_remote,
                 ),
             )
+            self._remote_max_data_used += used
             ready.popleft()
-            if builder.remaining_flight_space == remaining:
-                waiting.append(stream)
-            else:
+            if used:
+                # Only new data counts, as in aioquic: a stream that only resends lost data or its
+                # end keeps its place.
+                served.append(stream)
+            if builder.remaining_flight_space != remaining:
                 ready.append(stream)
 
     @override
@@ -365,7 +375,7 @@ class _CreditConnection(QuicConnection):
         # Building packets gives no stream more to send, so the streams that have something are
         # found once. Discarding finished ones here lets the first packet raise MAX_STREAMS.
         ready = self._ready_streams()
-        waiting: list[QuicStream] = []
+        served: list[QuicStream] = []
         try:
             while True:
                 # apply pacing, except if we have ACKs to send
@@ -418,16 +428,22 @@ class _CreditConnection(QuicConnection):
                     except QuicPacketBuilderStop:
                         break
 
-                self._write_streams(builder, space, ready, waiting)
+                self._write_streams(builder, space, ready, served)
 
                 if builder.packet_is_empty:
                     break
                 pacer.update_after_send(now=now)
         finally:
-            # Behind the streams with nothing to send: the ones that had something, those still
-            # holding data last, in the order they would be served next.
-            self._streams_queue.extend(waiting)
-            self._streams_queue.extend(ready)
+            # The order aioquic's walk over every stream gives: the streams that sent no new data
+            # keep their places, including one held back by flow control, and the ones that did
+            # follow them, in the order they were last served. Most calls on a receiving client
+            # send none.
+            if served:
+                # The streams served, the most recently served first, once each.
+                latest = dict.fromkeys(reversed(served))
+                queue = [stream for stream in self._streams_queue if stream not in latest]
+                queue.extend(reversed(latest))
+                self._streams_queue = queue
 
     def _write_control_frames(
         self,

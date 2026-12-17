@@ -678,6 +678,59 @@ class PacketWalkTest(unittest.TestCase):
         self.exchange(lambda: idle[2] in self.resets)
         self.assertEqual(self.resets, {idle[2]})
 
+    def test_a_stream_held_back_by_connection_credit_keeps_its_turn(self) -> None:
+        # A has data queued and no connection credit left, and B is idle, as when every call
+        # uploading at once used up the server's window and another call starts sending.
+        a, b = self.open_idle_streams(2)
+        client = self.client
+        stream_a, stream_b = client._streams[a], client._streams[b]
+        client._remote_max_data = client._remote_max_data_used
+        client.send_stream_data(a, b"a" * 10_000)
+        client.datagrams_to_send(now=self.now)
+        sent: list[tuple[int, int]] = []
+        for _ in range(6):
+            # A transmit that can send no stream data, like one with only an ACK, then one with
+            # 500 bytes of new connection credit, after B is given 500 bytes too. Nothing goes to
+            # the server: the test grants the credit itself.
+            client.datagrams_to_send(now=self.now)
+            client.send_stream_data(b, b"b" * 500)
+            client._remote_max_data += 500
+            before = stream_a.sender.highest_offset, stream_b.sender.highest_offset
+            client.datagrams_to_send(now=self.now)
+            sent.append(
+                (
+                    stream_a.sender.highest_offset - before[0],
+                    stream_b.sender.highest_offset - before[1],
+                )
+            )
+        # aioquic's order: A keeps its place in front of B while it can send nothing, so the two
+        # take turns. Putting A behind the idle B instead gave B the credit every time.
+        self.assertEqual(sent, [(500, 0), (0, 500)] * 3)
+
+    def test_the_next_transmit_starts_after_the_stream_served_last(self) -> None:
+        stream_ids = self.open_idle_streams(3)
+        client = self.client
+        streams = [client._streams[i] for i in stream_ids]
+        client._remote_max_data = client._remote_max_data_used
+        for stream_id in stream_ids:
+            client.send_stream_data(stream_id, b"x" * 10_000)
+
+        def transmit(credit: int) -> list[int]:
+            client._remote_max_data += credit
+            before = [stream.sender.highest_offset for stream in streams]
+            client.datagrams_to_send(now=self.now)
+            return [s.sender.highest_offset - b for s, b in zip(streams, before, strict=True)]
+
+        # A full packet for each of A, B and C in turn, and the rest for A again.
+        first = transmit(4000)
+        self.assertEqual(sum(first), 4000)
+        self.assertGreater(first[0], first[1])
+        self.assertGreater(first[1], 0)
+        self.assertGreater(first[2], 0)
+        # B was served longest ago, so it goes first, as in aioquic: starting again from the
+        # stream served first would give A every other turn.
+        self.assertEqual(transmit(500), [0, 500, 0])
+
 
 class SmallWindowPacketWalkTest(PacketWalkTest):
     """The same, with a server whose stream windows hold streams back mid-packet."""
