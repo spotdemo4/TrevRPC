@@ -743,8 +743,9 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
 
 /// A Git repository whose protos the Go, JavaScript and Python generators generate into its Go
 /// module, npm package and uv project, with `go`, `npm` and `uv` in `bin` that record how they
-/// were run in `installs` and install generators that answer with nothing, and `cat`, `mkdir` and
-/// `chmod`, which they run, as all of `PATH`, so that no other generator is found.
+/// were run in `installs` and install generators that answer with nothing, and `--version` with
+/// the version they were installed at, and `cat`, `mkdir` and `chmod`, which they run, as all of
+/// `PATH`, so that no other generator is found.
 #[cfg(unix)]
 struct Installs {
     _temp: tempfile::TempDir,
@@ -777,30 +778,41 @@ impl Installs {
         write_executable(&generator, NOTHING_GENERATOR);
         let log = temp.path().join("installs");
         let (generator, log) = (generator.display(), log.display());
+        // Writes the generator NAME, at VERSION, to PATH: it answers `--version` as TrevRPC's
+        // generators do, and anything else as the generator does.
+        let install = format!(
+            "install() {{ printf '#!/bin/sh\\n[ \"$1\" = --version ] && echo \"%s %s\" && exit 0\\n\
+             exec \"{generator}\"\\n' \"$1\" \"$2\" > \"$3\"; chmod +x \"$3\"; }}\n"
+        );
         // Each records how it was run, then installs: `go get -tool PACKAGE@VERSION` pins it, and
-        // `go tool PACKAGE` runs it.
+        // `go tool PACKAGE` runs it; npm takes `PACKAGE[@VERSION]`, uv `PACKAGE[==VERSION]`.
         let tools = [
             (
                 "go",
                 format!(
-                    "#!/bin/sh\ncase $1 in\n\
-                     get) echo \"$PWD go $*\" >> \"{log}\"; echo \"tool ${{3%@*}}\" >> go.mod ;;\n\
-                     tool) exec \"{generator}\" ;;\nesac\n"
+                    "#!/bin/sh\n{install}case $1 in\n\
+                     get) echo \"$PWD go $*\" >> \"{log}\"; echo \"tool ${{3%@*}}\" >> go.mod\n\
+                     path=${{3%@*}}; version=${{3##*@}}; mkdir -p .tools\n\
+                     install \"${{path##*/}}\" \"${{version#v}}\" \".tools/${{path##*/}}\" ;;\n\
+                     tool) name=${{2##*/}}; shift 2; exec \"$PWD/.tools/$name\" \"$@\" ;;\nesac\n"
                 ),
             ),
             (
                 "npm",
                 format!(
-                    "#!/bin/sh\necho \"$PWD npm $*\" >> \"{log}\"\nmkdir -p node_modules/.bin\n\
-                     cat \"{generator}\" > \"node_modules/.bin/${{3##*/}}\"\n\
-                     chmod +x \"node_modules/.bin/${{3##*/}}\"\n"
+                    "#!/bin/sh\n{install}echo \"$PWD npm $*\" >> \"{log}\"\nmkdir -p node_modules/.bin\n\
+                     spec=${{3##*/}}; name=${{spec%@*}}; version=\n\
+                     case $spec in *@*) version=${{spec##*@}} ;; esac\n\
+                     install \"$name\" \"$version\" \"node_modules/.bin/$name\"\n"
                 ),
             ),
             (
                 "uv",
                 format!(
-                    "#!/bin/sh\necho \"$PWD uv $*\" >> \"{log}\"\nmkdir -p .venv/bin\n\
-                     cat \"{generator}\" > \".venv/bin/$3\"\nchmod +x \".venv/bin/$3\"\n"
+                    "#!/bin/sh\n{install}echo \"$PWD uv $*\" >> \"{log}\"\nmkdir -p .venv/bin\n\
+                     name=${{3%%==*}}; version=\n\
+                     case $3 in *==*) version=${{3##*==}} ;; esac\n\
+                     install \"$name\" \"$version\" \".venv/bin/$name\"\n"
                 ),
             ),
         ];
@@ -1010,11 +1022,329 @@ fn a_failed_install_at_the_required_version_names_it() {
     );
 }
 
+/// With a `TrevRPC` version pinned, `TrevRPC`'s generators are installed at it, and the others as their
+/// package managers choose.
+#[cfg(unix)]
+#[test]
+fn a_pinned_version_installs_trevrpcs_generators_at_it() {
+    let installs = Installs::new();
+    let output = installs.generate(&["--trevrpc-version", "1.15.0", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let repo = installs.repo.display();
+    assert_eq!(
+        installs.log(),
+        format!(
+            "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
+             {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.15.0\n\
+             {repo} npm install --save-dev @bufbuild/protoc-gen-es\n\
+             {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js@1.15.0\n\
+             {repo} uv add --dev protoc-gen-py\n\
+             {repo} uv add --dev protoc-gen-trevrpc-py==1.15.0\n"
+        )
+    );
+    // The Go runtime that go.mod requires isn't at it.
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: warning: trev.zip/llc/trevrpc/trevrpc-go ({repo}/go.mod) is 1.14.1, but \
+             TrevRPC 1.15.0 is pinned; run `trevrpc validate` for every version\n"
+        )),
+        "{stderr}"
+    );
+
+    // Pinned to another version, those found at the one before are installed at it.
+    let output = installs.generate(&["--trevrpc-version", "1.16.0", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-js 1.16.0, in place of 1.15.0, with `npm \
+             install --save-dev @trevrpc/protoc-gen-trevrpc-js@1.16.0` in {repo}\n"
+        )),
+        "{stderr}"
+    );
+    let log = installs.log();
+    let reinstalled: Vec<&str> = log.lines().skip(6).collect();
+    assert_eq!(
+        reinstalled,
+        [
+            format!(
+                "{repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.16.0"
+            ),
+            format!("{repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js@1.16.0"),
+            format!("{repo} uv add --dev protoc-gen-trevrpc-py==1.16.0"),
+        ]
+    );
+
+    // Without --install or a terminal, they run as they are, with a warning.
+    let output = installs.generate(&["--trevrpc-version", "1.17.0"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(installs.log().lines().count(), 9);
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: warning: protoc-gen-trevrpc-py ({repo}/.venv/bin/protoc-gen-trevrpc-py) is \
+             1.16.0, but TrevRPC 1.17.0 is pinned"
+        )),
+        "{stderr}"
+    );
+}
+
+/// Only `TrevRPC`'s generators are asked their version: another, such as protoc-gen-es, runs only to
+/// generate, with a pin or without.
+#[cfg(unix)]
+#[test]
+fn other_generators_are_not_asked_their_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    copy_interop_protos(&repo.join("proto"));
+    let bin = temp.path().join("bin");
+    link_tools(&bin, &["cat"]);
+    let runs = temp.path().join("runs");
+    write_executable(
+        &bin.join("protoc-gen-es"),
+        &format!(
+            "#!/bin/sh\necho \"es $*\" >> \"{}\"\ncat > /dev/null\nprintf '\\020\\001'\n",
+            runs.display()
+        ),
+    );
+    // With --install, which asks the versions of the generators found.
+    for args in [&[][..], &["--trevrpc-version", "1.14.1"]] {
+        let output = trevrpc()
+            .current_dir(&repo)
+            .env("PATH", &bin)
+            .args(["generate", "--install", "--js", "gen"])
+            .args(args)
+            .arg("proto")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // Each run once, without arguments.
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "es \nes \n");
+}
+
+/// `trevrpc validate` of the Go, JavaScript and Python of [`Installs`], with `args`.
+#[cfg(unix)]
+fn validate(installs: &Installs, args: &[&str]) -> Output {
+    trevrpc()
+        .current_dir(&installs.repo)
+        .env("PATH", &installs.bin)
+        .args([
+            "validate", "--go", "gen/go", "--js", "gen/js", "--js-opt", "codecs",
+        ])
+        .args(["--python", "gen/py"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// `trevrpc validate` lists the versions of `TrevRPC`'s generators and runtimes, and fails when one
+/// is at another than the pinned one, or without a pin, than most.
+#[cfg(unix)]
+#[test]
+fn validate_checks_generators_and_runtimes_against_one_version() {
+    let installs = Installs::new();
+    let output = installs.generate(&["--trevrpc-version", "1.14.1", "--install"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let repo = installs.repo.display();
+    let output = validate(&installs, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout,
+        format!(
+            "TrevRPC 1.14.1, as most are at (pin a version with `version` in trevrpc.toml)\n  \
+             go      protoc-gen-trevrpc-go            1.14.1    ok  go tool in {repo}\n  \
+             go      trev.zip/llc/trevrpc/trevrpc-go  1.14.1    ok  {repo}/go.mod\n  \
+             js      protoc-gen-trevrpc-js            1.14.1    ok  {repo}/node_modules/.bin/protoc-gen-trevrpc-js\n  \
+             js      @trevrpc/trevrpc-js              -         not found\n  \
+             python  protoc-gen-trevrpc-py            1.14.1    ok  {repo}/.venv/bin/protoc-gen-trevrpc-py\n  \
+             python  trevrpc                          -         not found\n"
+        )
+    );
+
+    // A runtime locked at another version fails it.
+    fs::write(
+        installs.repo.join("package-lock.json"),
+        r#"{"packages":{"node_modules/@trevrpc/trevrpc-js":{"version":"1.13.0"}}}"#,
+    )
+    .unwrap();
+    let output = validate(&installs, &["--trevrpc-version", "1.14.1"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(
+        stdout.starts_with("TrevRPC 1.14.1, as pinned\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "@trevrpc/trevrpc-js              1.13.0    expected 1.14.1  {repo}/package-lock.json\n"
+        )),
+        "{stdout}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "trevrpc: 1 generator or runtime is out of sync\n"
+    );
+}
+
+/// The version of the Rust services' generator built into the binary: trevrpc-rust's.
+fn builtin_version() -> String {
+    let manifest =
+        fs::read_to_string(repo().join("trevrpc-rust/crates/protoc-gen-trevrpc-rust/Cargo.toml"))
+            .unwrap();
+    manifest
+        .parse::<toml::Table>()
+        .unwrap()
+        .get("package")
+        .and_then(|package| package.get("version"))
+        .and_then(toml::Value::as_str)
+        .unwrap()
+        .to_owned()
+}
+
+/// Writes a cargo to `cargo` that records how it was run in `log` and installs, into --root, a
+/// generator that answers --version with 0.0.1, and a request with `rust.txt`, holding `from
+/// cargo`, and its support for proto3 optional fields.
+#[cfg(unix)]
+fn fake_cargo(cargo: &Path, log: &Path) {
+    write_executable(
+        cargo,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nwhile [ \"$1\" != --root ]; do shift; done\n\
+             mkdir -p \"$2/bin\"\n\
+             printf '#!/bin/sh\\n[ \"$1\" = --version ] && echo \"protoc-gen-trevrpc-rust 0.0.1\" && exit 0\\n\
+             cat > /dev/null\\nprintf %s\\n' \"'\\\\020\\\\001\\\\172\\\\026\\\\012\\\\010rust.txt\\\\172\\\\012from cargo'\" \\\n\
+             > \"$2/bin/protoc-gen-trevrpc-rust\"\nchmod +x \"$2/bin/protoc-gen-trevrpc-rust\"\n",
+            log.display()
+        ),
+    );
+}
+
+/// A version pinned in trevrpc.toml other than the built-in Rust services' generator's is built
+/// from its crate with cargo install into the cache, and runs from there; the built-in one's runs
+/// built in.
+#[cfg(unix)]
+#[test]
+fn a_pinned_rust_generator_is_built_with_cargo_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    copy_interop_protos(&repo.join("proto"));
+    let config = |version: &str| {
+        fs::write(
+            repo.join("trevrpc.toml"),
+            format!("version = \"{version}\"\ninputs = [\"proto\"]\n\n[rust]\nout = \"gen\"\n"),
+        )
+        .unwrap();
+    };
+    config("0.0.1");
+    let bin = temp.path().join("bin");
+    link_tools(&bin, &["cat", "mkdir", "chmod"]);
+    let log = temp.path().join("cargo");
+    let cache = temp.path().join("cache");
+    fake_cargo(&bin.join("cargo"), &log);
+    let generate = |args: &[&str]| {
+        trevrpc()
+            .current_dir(&repo)
+            .env("PATH", &bin)
+            .env("TREVRPC_CACHE_DIR", &cache)
+            .arg("generate")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = generate(&["--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let dir = cache.join("cargo/protoc-gen-trevrpc-rust");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-rust by building release 0.0.1 of the \
+             protoc-gen-trevrpc-rust crate with `cargo install` into {}\n",
+            dir.display()
+        )),
+        "{stderr}"
+    );
+    let args = fs::read_to_string(&log).unwrap();
+    assert!(
+        args.starts_with(&format!(
+            "install --locked --quiet --version =0.0.1 --root {}/.trevrpc-",
+            dir.display()
+        )) && args.ends_with(" protoc-gen-trevrpc-rust\n"),
+        "{args}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("gen/rust.txt")).unwrap(),
+        "from cargo"
+    );
+    // prost's messages are still built in.
+    assert!(
+        fs::read_dir(repo.join("gen"))
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() != "rust.txt")
+    );
+
+    // Built, it runs from the cache the next time, without cargo, and validate finds its version.
+    fs::remove_file(bin.join("cargo")).unwrap();
+    fs::remove_file(repo.join("gen/rust.txt")).unwrap();
+    let output = generate(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(repo.join("gen/rust.txt").is_file());
+    let output = trevrpc()
+        .current_dir(&repo)
+        .env("PATH", &bin)
+        .env("TREVRPC_CACHE_DIR", &cache)
+        .arg("validate")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "rust  protoc-gen-trevrpc-rust  0.0.1     ok  {}/0.0.1/bin/protoc-gen-trevrpc-rust",
+            dir.display()
+        )),
+        "{stdout}"
+    );
+
+    // Pinned to its own version, the built-in one runs.
+    let builtin = builtin_version();
+    config(&builtin);
+    fs::remove_file(repo.join("gen/rust.txt")).unwrap();
+    let output = generate(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!repo.join("gen/rust.txt").exists());
+}
+
 /// A Git repository with a Gleam project, whose files the Erlang family's generators generate,
 /// with `mix` and `gleam` in `bin` that record how they were run in `runs`, and `cat`, `mkdir`
 /// and `chmod`, which they run, as all of `PATH`: `mix escript.install` installs a generator that
 /// answers with nothing into `MIX_HOME`'s escripts, `gleam add --dev` adds the package to
-/// gleam.toml, and `gleam run` runs that generator.
+/// gleam.toml, and `gleam run` runs that generator, which, as one from before `--version`, prints
+/// nothing for it.
 #[cfg(unix)]
 struct Beam {
     temp: tempfile::TempDir,
@@ -1054,8 +1384,10 @@ impl Beam {
                 "gleam",
                 format!(
                     "#!/bin/sh\necho \"$PWD gleam $*\" >> \"{log}\"\ncase $1 in\n\
-                     add) printf '\\n[dev-dependencies]\\n%s = \">= 1.0.0 and < 2.0.0\"\\n' \"$3\" >> gleam.toml ;;\n\
-                     run) eval \"response=\\${{$#}}\"; exec \"{generator_path}\" > \"$response\" ;;\nesac\n"
+                     add) package=${{3%@*}}; case $(cat gleam.toml) in *\"$package =\"*) ;; *)\n\
+                     printf '\\n[dev-dependencies]\\n%s = \">= 1.0.0 and < 2.0.0\"\\n' \"$package\" >> gleam.toml ;; esac ;;\n\
+                     run) eval \"response=\\${{$#}}\"; [ \"$response\" = --version ] && exit 0\n\
+                     exec \"{generator_path}\" > \"$response\" ;;\nesac\n"
                 ),
             ),
         ];
@@ -1102,7 +1434,7 @@ fn install_installs_the_erlang_familys_generators_with_mix_and_gleam() {
     let repo = beam.repo();
     let repo = repo.display();
     // mix escript.install installs the escripts for the user, and gleam add --dev adds the Gleam
-    // generator to the project, where gleam run runs it.
+    // generator to the project, where gleam run runs it, first for its version.
     // The response file's path follows gleam run's arguments.
     let runs = beam.runs();
     assert!(runs.ends_with("/response.binpb\n"), "{runs}");
@@ -1112,9 +1444,11 @@ fn install_installs_the_erlang_familys_generators_with_mix_and_gleam() {
             "{repo} mix escript.install hex protoc_gen_trevrpc_erlang --force\n\
              {repo} gleam add --dev protoc_gen_trevrpc_gleam\n\
              {repo} mix escript.install hex protoc_gen_trevrpc_elixir --force\n\
+             {repo} gleam run --target erlang --no-print-progress -m protoc_gen_trevrpc_gleam/run -- --version\n\
              {repo} gleam run --target erlang --no-print-progress -m protoc_gen_trevrpc_gleam/run --"
         )
     );
+    assert!(!beam.repo().join("--version").exists());
     assert!(
         stderr.contains(&format!(
             "trevrpc: installing protoc-gen-trevrpc-gleam with `gleam add --dev \
@@ -1143,7 +1477,75 @@ fn install_installs_the_erlang_familys_generators_with_mix_and_gleam() {
         )),
         "{last}"
     );
-    assert_eq!(beam.runs().lines().count(), 5);
+    assert_eq!(beam.runs().lines().count(), 7);
+}
+
+/// With a pin, generators whose version can't be told, as the Erlang family's from before
+/// `--version`, are installed at it, and `trevrpc validate` fails on them.
+#[cfg(unix)]
+#[test]
+fn a_pin_reinstalls_generators_whose_version_cant_be_told() {
+    let beam = Beam::new();
+    let output = beam.generate(&["--install"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let installed = beam.runs().lines().count();
+    let output = beam.generate(&["--trevrpc-version", "1.15.0", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let repo = beam.repo();
+    let repo = repo.display();
+    assert!(
+        stderr.contains(
+            "trevrpc: installing protoc-gen-trevrpc-erlang 1.15.0, in place of one whose version \
+             can't be told, with `mix escript.install hex protoc_gen_trevrpc_erlang 1.15.0 --force`"
+        ),
+        "{stderr}"
+    );
+    let runs = beam.runs();
+    let reinstalls: Vec<&str> = runs
+        .lines()
+        .skip(installed)
+        .filter(|run| !run.contains(" gleam run "))
+        .collect();
+    assert_eq!(
+        reinstalls,
+        [
+            format!("{repo} mix escript.install hex protoc_gen_trevrpc_erlang 1.15.0 --force"),
+            format!("{repo} gleam add --dev protoc_gen_trevrpc_gleam@1.15.0"),
+            format!("{repo} mix escript.install hex protoc_gen_trevrpc_elixir 1.15.0 --force"),
+        ]
+    );
+    // Still unknown, as these fakes print no version: validate fails on them with the pin, and
+    // lists them without it.
+    let validate = |args: &[&str]| {
+        trevrpc()
+            .current_dir(beam.repo())
+            .env("PATH", &beam.bin)
+            .env("MIX_HOME", beam.mix_home())
+            .args(["validate", "--erlang", "gen/erl", "--elixir", "gen/ex"])
+            .args(["--gleam", "src/gen"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = validate(&["--trevrpc-version", "1.15.0"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(stdout.contains("unknown, expected 1.15.0"), "{stdout}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "trevrpc: 3 generators and runtimes are out of sync\n"
+    );
+    let output = validate(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[cfg(unix)]
@@ -1429,6 +1831,58 @@ fn install_builds_the_swift_generator_from_its_newest_release() {
     assert!(swift.repo().join("gen/swift.txt").is_file());
 }
 
+/// A pinned version builds its own release tag, and only its build runs.
+#[cfg(unix)]
+#[test]
+fn a_pinned_swift_generator_is_built_from_its_release_tag() {
+    let swift = Swift::new(true);
+    let output = swift.generate(&["--trevrpc-version", "1.2.0", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-swift by building it with `swift build` from \
+             release 1.2.0 of {}",
+            Swift::REPOSITORY
+        )),
+        "{stderr}"
+    );
+    let runs = fs::read_to_string(&swift.runs).unwrap();
+    assert!(
+        runs.contains(&format!(" --branch v1.2.0 {} ", Swift::REPOSITORY)),
+        "{runs}"
+    );
+    let dir = swift.cache.join("swift/protoc-gen-trevrpc-swift");
+    let versions: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(versions, ["1.2.0"]);
+
+    // Another pin doesn't run it, and says which release to build.
+    let output = swift.generate(&["--trevrpc-version", "1.10.0"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: protoc-gen-trevrpc-swift was not found; run again with --install to build \
+             it with `swift build` from release 1.10.0 of {}",
+            Swift::REPOSITORY
+        )),
+        "{stderr}"
+    );
+    // A release without a tag can't be built.
+    let output = swift.generate(&["--trevrpc-version", "1.3.0", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "{} has no release tag v1.3.0 or 1.3.0",
+            Swift::REPOSITORY
+        )),
+        "{stderr}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn install_of_the_swift_generator_needs_git_and_swift() {
@@ -1581,6 +2035,45 @@ fn install_downloads_the_kotlin_generator_and_runs_it_with_java() {
         ),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A pinned version is downloaded without the version metadata, and only its JAR runs.
+#[cfg(unix)]
+#[test]
+fn a_pinned_kotlin_generator_is_downloaded_at_its_version() {
+    use std::sync::atomic::Ordering;
+
+    let kotlin = Kotlin::new(true);
+    let repository = maven::start(None);
+    let output = kotlin.generate(
+        &repository,
+        &["--trevrpc-version", maven::RELEASE, "--install"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-trevrpc-kotlin by downloading release {} of \
+             zip.trev.trevrpc:protoc-gen-trevrpc-kotlin (jdk21 JAR)",
+            maven::RELEASE
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(kotlin.jar()).unwrap(), maven::JAR);
+    // The JAR and its checksum.
+    assert_eq!(repository.requests.load(Ordering::SeqCst), 2);
+
+    // Pinned to another, the cached JAR doesn't run.
+    let output = kotlin.generate(&repository, &["--trevrpc-version", "1.0.0"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "download the zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:1.0.0:jdk21 JAR from Maven \
+             Central"
+        ),
+        "{stderr}"
     );
 }
 

@@ -4,6 +4,8 @@ use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::version::Version;
+
 /// The cache: `TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory.
 pub fn root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("TREVRPC_CACHE_DIR").filter(|dir| !dir.is_empty()) {
@@ -48,6 +50,19 @@ pub fn version_key(version: &str) -> Option<Vec<u64>> {
                 .flatten()
         })
         .collect()
+}
+
+/// What `accept` makes of the directory of `version` in `dir`, when one is pinned, or else of the
+/// newest that it accepts (see [`newest`]).
+pub fn release<T>(
+    dir: &Path,
+    version: Option<&Version>,
+    mut accept: impl FnMut(&Path, &str) -> Option<T>,
+) -> Option<T> {
+    match version {
+        Some(version) => accept(&dir.join(version.as_str()), version.as_str()),
+        None => newest(dir, accept),
+    }
 }
 
 /// What `accept` makes of the newest of the releases' directories in `dir`, each named by its

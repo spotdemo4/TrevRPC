@@ -15,6 +15,8 @@ use crate::languages::LANGUAGES;
 use crate::output::Output;
 use crate::plugin::{self, Locator};
 use crate::settings::{Plugin, Settings, split_options};
+use crate::sync::Report;
+use crate::version::Version;
 
 const GENERATE_ABOUT: &str = "Generate code from protobuf files";
 
@@ -32,6 +34,12 @@ trevrpc dep update \
 pins in trevrpc.lock. The command line adds to it, and its inputs, output directories and generator \
 paths replace the file's: a --plugin that names a plugin of the file sends it to its directory.
 
+With a TrevRPC version pinned, by version in trevrpc.toml or --trevrpc-version, TrevRPC's own \
+generators are installed and found at it, a generator found at another version, or at one that \
+can't be told, is installed at it as a missing one is, and a pin other than the version of the \
+built-in Rust generator builds that version of it with cargo install. Generators and runtimes at another version than the pinned one, \
+or without a pin, than each other, are warned of: trevrpc validate lists them.
+
 Generators that are not built in are found by --plugin-path, then as tools that the go.mod of the \
 output's module pins, which run with go tool, then in node_modules/.bin and \
 .venv/bin of the current directory or a directory above it up to the root of its Git repository, \
@@ -47,6 +55,21 @@ const GENERATE_EXAMPLES: &str = "Examples:
   trevrpc generate --rust src/gen --js web/src/gen --js-opt target=ts proto
   trevrpc generate -I vendor --python gen proto/greeter.proto
   trevrpc generate                 # with a trevrpc.toml";
+
+const VALIDATE_LONG_ABOUT: &str = "Check that TrevRPC's generators and runtimes are at one version.
+
+TrevRPC's runtimes and its generators release together, at one version. For each language that \
+trevrpc generate would generate, with the same trevrpc.toml and options, this finds the version of \
+TrevRPC's generator that it would run, as its --version prints it, or else as its package's \
+metadata gives it, and the version of the TrevRPC runtime that the project the code is generated \
+into depends on, from its lockfile, or else its manifest: go.mod, Cargo.lock, node_modules or \
+package-lock.json, uv.lock or .venv, a Gradle lockfile, version catalog or build script, \
+Package.resolved, and Gleam's manifest.toml, mix.lock or rebar.lock.
+
+It fails when any is at another version than the one pinned by version in trevrpc.toml or \
+--trevrpc-version, or, without a pin, than most of them, when a runtime is at a version no release \
+is at, such as a prerelease, and, with a pin, when a generator's version can't be told. Generators \
+that aren't installed, and runtimes that aren't found, are listed but don't fail it.";
 
 fn command() -> Command {
     let mut generate = Command::new("generate")
@@ -65,20 +88,8 @@ fn command() -> Command {
                      trevrpc.toml",
                 ),
         )
-        .arg(
-            Arg::new("config")
-                .long("config")
-                .value_name("FILE")
-                .value_parser(value_parser!(PathBuf))
-                .conflicts_with("no-config")
-                .help("The trevrpc.toml to read, instead of the project's"),
-        )
-        .arg(
-            Arg::new("no-config")
-                .long("no-config")
-                .action(ArgAction::SetTrue)
-                .help("Ignore the project's trevrpc.toml"),
-        )
+        .arg(config_arg())
+        .arg(no_config_arg())
         .arg(
             Arg::new("include")
                 .short('I')
@@ -111,7 +122,16 @@ fn command() -> Command {
                      install otherwise",
                 ),
         );
-    generate = plugin_args(language_args(generate));
+    generate = plugin_args(language_args(generate.arg(trevrpc_version_arg())));
+
+    let validate = plugin_args(language_args(
+        Command::new("validate")
+            .about("Check that TrevRPC's generators and runtimes are at one version")
+            .long_about(VALIDATE_LONG_ABOUT)
+            .arg(config_arg())
+            .arg(no_config_arg())
+            .arg(trevrpc_version_arg()),
+    ));
 
     let dep = Command::new("dep")
         .about("Manage trevrpc.toml's deps: buf Schema Registry modules and git repositories")
@@ -150,7 +170,35 @@ fn command() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(generate)
+        .subcommand(validate)
         .subcommand(dep)
+}
+
+fn config_arg() -> Arg {
+    Arg::new("config")
+        .long("config")
+        .value_name("FILE")
+        .value_parser(value_parser!(PathBuf))
+        .conflicts_with("no-config")
+        .help("The trevrpc.toml to read, instead of the project's")
+}
+
+fn no_config_arg() -> Arg {
+    Arg::new("no-config")
+        .long("no-config")
+        .action(ArgAction::SetTrue)
+        .help("Ignore the project's trevrpc.toml")
+}
+
+/// `--trevrpc-version`: `version` of `trevrpc.toml`.
+fn trevrpc_version_arg() -> Arg {
+    Arg::new("trevrpc-version")
+        .long("trevrpc-version")
+        .value_name("VERSION")
+        .help(
+            "The TrevRPC version to install and find TrevRPC's generators at, and to check them \
+             and the runtimes against, instead of version in trevrpc.toml",
+        )
 }
 
 /// `--<language>` and `--<language>-opt` for each language.
@@ -229,6 +277,7 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     };
     let result = match matches.subcommand() {
         Some(("generate", matches)) => generate(matches),
+        Some(("validate", matches)) => validate(matches),
         Some(("dep", matches)) => match matches.subcommand() {
             Some(("update", matches)) => dep_update(matches),
             _ => Err("unknown command".to_owned()),
@@ -279,6 +328,12 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
         install::Mode::Ask
     };
     install::missing(&invocations, &locator, mode)?;
+    // Before the generators run: the check runs each of TrevRPC's to ask its version, which one
+    // from before --version may take for an empty request.
+    let report = Report::collect(&settings, &invocations, &locator, &current_dir()?)?;
+    for warning in report.warnings() {
+        eprintln!("trevrpc: warning: {warning}");
+    }
 
     // Every generator runs at once: most are processes of their own.
     let results: Vec<_> = std::thread::scope(|scope| {
@@ -329,6 +384,32 @@ fn generate(matches: &ArgMatches) -> Result<(), String> {
     }
     output.write()?;
     Ok(())
+}
+
+/// `trevrpc validate`.
+fn validate(matches: &ArgMatches) -> Result<(), String> {
+    let settings = settings(matches)?;
+    let locator = Locator::new(settings.generator_paths.clone());
+    let invocations = settings.invocations(&locator)?;
+    if settings.languages.is_empty() {
+        return Err(
+            "nothing to validate: name a language, such as --go DIR, or give them in \
+             trevrpc.toml"
+                .to_owned(),
+        );
+    }
+    let report = Report::collect(&settings, &invocations, &locator, &current_dir()?)?;
+    print!("{}", report.render());
+    match report.out_of_sync().len() {
+        0 => Ok(()),
+        1 => Err("1 generator or runtime is out of sync".to_owned()),
+        count => Err(format!("{count} generators and runtimes are out of sync")),
+    }
+}
+
+fn current_dir() -> Result<PathBuf, String> {
+    std::env::current_dir()
+        .map_err(|error| format!("failed to read the current directory: {error}"))
 }
 
 /// `trevrpc dep update`.
@@ -390,28 +471,37 @@ fn settings(matches: &ArgMatches) -> Result<Settings, String> {
         Some(path) => config::load(&path)?,
         None => Settings::default(),
     };
+    // trevrpc validate takes the options of the generators, but not the inputs.
     let values = |id: &str| -> Vec<String> {
         matches
-            .get_many::<String>(id)
+            .try_get_many::<String>(id)
+            .ok()
+            .flatten()
             .unwrap_or_default()
             .cloned()
             .collect()
     };
     let paths = |id: &str| -> Vec<PathBuf> {
         matches
-            .get_many::<PathBuf>(id)
+            .try_get_many::<PathBuf>(id)
+            .ok()
+            .flatten()
             .unwrap_or_default()
             .cloned()
             .collect()
     };
+    if let Some(version) = values("trevrpc-version").first() {
+        settings.version =
+            Some(Version::parse(version).map_err(|error| format!("--trevrpc-version: {error}"))?);
+    }
 
     let inputs = paths("input");
     if !inputs.is_empty() {
         settings.inputs = inputs;
     }
     settings.includes.extend(paths("include"));
-    if let Some(path) = matches.get_one::<PathBuf>("descriptor-set-out") {
-        settings.descriptor_set_out = Some(path.clone());
+    if let Some(path) = paths("descriptor-set-out").pop() {
+        settings.descriptor_set_out = Some(path);
     }
     for language in &LANGUAGES {
         let out = matches.get_one::<PathBuf>(language.name);

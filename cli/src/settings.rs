@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::languages::LANGUAGES;
 use crate::plugin::{self, Invocation, Locator, Runner};
 use crate::scope::Scope;
+use crate::version::Version;
 
 /// What a run generates.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -32,6 +33,9 @@ pub struct Settings {
     pub deps: Vec<Dep>,
     /// The lock file of `deps`, beside `trevrpc.toml`.
     pub lock: Option<PathBuf>,
+    /// The `TrevRPC` version that `TrevRPC`'s generators are installed and found at, and that `trevrpc
+    /// validate` checks them and the runtimes against.
+    pub version: Option<Version>,
 }
 
 /// A dependency of `deps`.
@@ -117,9 +121,17 @@ impl Settings {
             };
             let plan = language.plan(&settings.options)?;
             // A path for a built-in generator, or a go.mod that pins it, swaps it for that
-            // executable.
+            // executable, as does a pinned version of TrevRPC's built-in generator other than its
+            // own, which is built from its crate.
             let runner = |plugin: &crate::languages::Plugin| {
-                if locator.replaces(plugin.name, out) {
+                let pinned_elsewhere = plugin.trevrpc
+                    && self
+                        .version
+                        .as_ref()
+                        .is_some_and(|version| *version != Version::builtin());
+                if locator.replaces(plugin.name, out)
+                    || (matches!(plugin.runner, Runner::Builtin(_)) && pinned_elsewhere)
+                {
                     Runner::External
                 } else {
                     plugin.runner
@@ -131,6 +143,9 @@ impl Settings {
                     runner: runner(plugin),
                     scope: plugin.scope,
                     install: plugin.install,
+                    language: Some(language.name),
+                    trevrpc: plugin.trevrpc,
+                    version: self.version.clone().filter(|_| plugin.trevrpc),
                     options: options.clone(),
                     out: out.clone(),
                 });
@@ -153,6 +168,9 @@ impl Settings {
                 runner,
                 scope: Scope::Own,
                 install: None,
+                language: None,
+                trevrpc: false,
+                version: None,
                 options: extra.options.clone(),
                 out: extra.out.clone(),
             });
@@ -231,6 +249,58 @@ mod tests {
             panic!("the settings were accepted");
         };
         assert!(error.contains("trevrpc-go"), "{error}");
+    }
+
+    /// `TrevRPC`'s generators get the pinned version, and the Rust services' generator, built in,
+    /// runs from its crate when another version is pinned.
+    #[test]
+    fn a_pinned_version_goes_to_trevrpcs_generators() {
+        let runs = |version: &str| {
+            let settings = Settings {
+                languages: ["go", "rust"]
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            name,
+                            Language {
+                                out: Some(PathBuf::from("gen")),
+                                options: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+                version: Some(Version::parse(version).unwrap()),
+                ..Settings::default()
+            };
+            settings
+                .invocations(&Locator::new(BTreeMap::new()))
+                .unwrap()
+                .into_iter()
+                .map(|invocation| {
+                    (
+                        invocation.name,
+                        matches!(invocation.runner, Runner::External),
+                        invocation.version.map(|version| version.to_string()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let pinned = |name: &str, external: bool, version: Option<&str>| {
+            (name.to_owned(), external, version.map(str::to_owned))
+        };
+        assert_eq!(
+            runs("0.1.0"),
+            [
+                pinned("go", true, None),
+                pinned("trevrpc-go", true, Some("0.1.0")),
+                pinned("prost", false, None),
+                pinned("trevrpc-rust", true, Some("0.1.0")),
+            ]
+        );
+        assert_eq!(
+            runs(crate::version::BUILTIN)[3],
+            pinned("trevrpc-rust", false, Some(crate::version::BUILTIN))
+        );
     }
 
     fn strings(options: &[&str]) -> Vec<String> {

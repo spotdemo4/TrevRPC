@@ -24,6 +24,10 @@ const METHOD_OPTION_FIELD: u32 = 58247;
 /// see `buf/validate/validate.proto`.
 const VALIDATE_OPTION_FIELD: u32 = 1159;
 
+/// The generator's version, the `TrevRPC` release it belongs to, which `trevrpc` compares with the
+/// version a `trevrpc.toml` pins.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// `CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL`.
 const FEATURE_PROTO3_OPTIONAL: u64 = 1;
 /// `CodeGeneratorResponse.Feature.FEATURE_SUPPORTS_EDITIONS`.

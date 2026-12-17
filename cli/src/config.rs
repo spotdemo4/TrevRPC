@@ -2,6 +2,9 @@
 //! languages, or that want `trevrpc generate` alone to regenerate everything.
 //!
 //! ```toml
+//! # The `TrevRPC` release that `TrevRPC`'s generators are installed and found at, and that `trevrpc
+//! # validate` checks them and the runtimes against.
+//! version = "1.14.1"
 //! inputs = ["proto"]
 //! includes = ["vendor"]
 //!
@@ -38,12 +41,14 @@ use crate::git;
 use crate::languages::LANGUAGES;
 use crate::project;
 use crate::settings::{Dep, GitDep, Language, Plugin, Settings, split_options};
+use crate::version::Version;
 
 /// The name of the file, which `trevrpc generate` finds in the current directory or above it.
 pub const FILE_NAME: &str = "trevrpc.toml";
 
 /// The keys of the file besides the languages'.
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
+    "version",
     "inputs",
     "includes",
     "descriptor_set_out",
@@ -111,6 +116,11 @@ fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
     let mut language_keys = BTreeMap::new();
     for (key, value) in table {
         match key.as_str() {
+            "version" => {
+                let version = field::<String>(&key, value)?;
+                settings.version =
+                    Some(Version::parse(&version).map_err(|error| format!("version: {error}"))?);
+            }
             "inputs" => {
                 settings.inputs = field::<Vec<PathBuf>>(&key, value)?
                     .into_iter()
@@ -220,6 +230,7 @@ mod tests {
     fn a_file_holds_every_setting_of_the_command_line() {
         let settings = parse(
             r#"
+version = "1.14.1"
 inputs = ["proto"]
 includes = ["vendor", "/abs/include"]
 descriptor_set_out = "gen/schema.binpb"
@@ -299,6 +310,7 @@ path = "bin/protoc-gen-trevrpc-go"
                     }),
                 ],
                 lock: Some(path("/project/trevrpc.lock")),
+                version: Some(Version::parse("1.14.1").unwrap()),
             }
         );
     }
@@ -318,7 +330,9 @@ path = "bin/protoc-gen-trevrpc-go"
                 .contains("deps[1]: invalid path")
         );
         assert!(error("deps = [1]").contains("deps[0]: expected a buf Schema Registry module"));
-        assert!(error("inptus = [\"proto\"]").contains("unknown key \"inptus\": expected inputs"));
+        assert!(error("inptus = [\"proto\"]").contains("unknown key \"inptus\": expected version"));
+        assert!(error("version = \"latest\"").contains("version: invalid version \"latest\""));
+        assert!(error("version = 1").contains("version: "));
         assert!(error("[go]\nout = 1").contains("go: "));
         assert!(error("[go]\nouts = \"gen\"").contains("go: "));
         // Tables come in key order, so [py] comes first.
