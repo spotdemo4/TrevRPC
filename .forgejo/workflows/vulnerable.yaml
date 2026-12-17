@@ -182,3 +182,19 @@ jobs:
       - name: Run cargo audit on the code generator
         working-directory: cli
         run: cargo-audit audit
+
+  swift:
+    # zizmor: ignore[excessive-permissions]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@76bd6132fcafcb50c3b09e5f6df738384350991f # v1.87.0
+        with:
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+          shell: vulnerable
+
+      # Package.resolved pins every package the Swift package graph resolves,
+      # which OSV-Scanner matches against advisories for their repository URLs.
+      - name: Run OSV-Scanner
+        run: osv-scanner scan source -L trevrpc-swift/Package.resolved

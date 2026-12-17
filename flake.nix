@@ -234,7 +234,7 @@
               govulncheck
               # javascript
               nodejs_26
-              # kotlin
+              # kotlin and swift
               osv-scanner
               # python
               uv
