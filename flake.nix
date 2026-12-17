@@ -185,8 +185,10 @@
               rustc
               cargo
               # protoc, for the build script of prost-protovalidate-types, which cargo publish runs
-              # when it verifies trevrpc-protovalidate
+              # when it verifies trevrpc-protovalidate, and libprotoc, which libprotoc's build script
+              # finds with pkg-config when it verifies that crate
               protobuf
+              pkg-config
               # go
               trev.go-latest
               # javascript
@@ -375,6 +377,8 @@
             interopHarness = ./interop/harness.py;
             trevrpcProto = ./proto;
             licenseFile = ./LICENSE;
+            # The sources of the crates the rust release job publishes (see nix/crate-source.nix).
+            crateSource = pkgs.callPackage ./nix/crate-source.nix { inherit licenseFile; };
           in
           {
             trevrpc-go = pkgs.callPackage ./trevrpc-go {
@@ -475,15 +479,15 @@
               inherit wireGolden qmuxGolden zstdGolden;
             };
             trevrpc-rust-otel = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-opentelemetry {
-              inherit licenseFile;
+              inherit crateSource;
             };
             trevrpc-rust-protovalidate = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-protovalidate {
-              inherit licenseFile;
+              inherit crateSource;
             };
             # The source of the protoc-gen-trevrpc-rust crate, which the release publishes to
             # crates.io; the trevrpc-rust package builds the executable.
             trevrpc-rust-protoc-gen = pkgs.callPackage ./trevrpc-rust/crates/protoc-gen-trevrpc-rust {
-              inherit licenseFile;
+              inherit crateSource;
             };
             trevrpc-rust = pkgs.callPackage ./trevrpc-rust {
               inherit
@@ -523,6 +527,9 @@
             # nix run .#trevrpc-cli -- generate ...: the code generator; see cli/README.md. Its static
             # executable is trevrpc-cli.x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl).
             trevrpc-cli = pkgs.callPackage ./cli { inherit licenseFile trevrpcProto interopProto; };
+            # The source of the libprotoc crate, which the release publishes to crates.io; trevrpc-cli
+            # builds and tests it.
+            trevrpc-cli-libprotoc = pkgs.callPackage ./cli/libprotoc { inherit crateSource; };
           };
 
         # nix fmt

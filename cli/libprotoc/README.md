@@ -1,6 +1,10 @@
 # libprotoc
 
-`libprotoc` compiles protobuf schemas in-process with libprotoc, the library protoc is built on, so that a Rust program gets exactly what protoc would produce, editions included, without running protoc. `trevrpc`, the code generator beside it, compiles with it.
+`libprotoc` compiles protobuf schemas in-process with libprotoc, the library protoc is built on, so that a Rust program gets exactly what protoc would produce, editions included, without running protoc. `trevrpc`, the code generator of [TrevRPC](https://trev.zip/llc/TrevRPC), compiles with it. It is not a Google project: it links the libprotoc of the protobuf you build it with.
+
+```sh
+cargo add libprotoc
+```
 
 ```rust
 let output = libprotoc::Compiler::new()
@@ -21,6 +25,8 @@ std::fs::write("schema.binpb", files.descriptor_set())?;
 
 ## Building
 
-It needs protobuf 36 or later, found with pkg-config (`protobuf.pc`), with its headers, libprotoc and a C++20 compiler. Static targets link libprotoc, libprotobuf and Abseil statically. The repository's Nix builds and dev shell have them. The crate isn't published: crates.io users would need protobuf built from source.
+It needs protobuf 36 or later, found with pkg-config (`protobuf.pc`), with its headers, libprotoc and a C++20 compiler. Static targets link libprotoc, libprotobuf and Abseil statically. The `protobuf` packages of Nix, Homebrew and Arch Linux have them. Debian, Ubuntu, Fedora and Alpine ship an older protobuf, so build it from source there and point `PKG_CONFIG_PATH` at its `lib/pkgconfig`. The well-known types the crate carries are those of the protobuf it builds with. TrevRPC's Nix builds and dev shell have all of it.
 
-The crate is MIT; programs built with it contain libprotoc and libprotobuf (BSD-3-Clause) and Abseil (Apache-2.0).
+## License
+
+The crate is MIT, except `src/compile.cc`'s port of protoc's checks, which is BSD-3-Clause, as libprotoc and libprotobuf are (see `THIRD-PARTY-LICENSES`). Programs built with it also contain libprotoc and libprotobuf, and Abseil (Apache-2.0).

@@ -138,7 +138,7 @@ curl -fsSL "https://trev.zip/llc/TrevRPC/releases/download/cli%2Fv$version/trevr
 "./trevrpc-cli_${version}_linux_amd64/bin/trevrpc" --version
 ```
 
-There are no macOS or Windows executables yet. The crate isn't on crates.io either: it builds against the system's libprotoc. Build it from a checkout, or with Nix:
+There are no macOS or Windows executables yet. The `trevrpc-cli` crate isn't on crates.io either: it builds against the system's libprotoc. Build it from a checkout, or with Nix:
 
 ```sh
 nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli                            # result/bin/trevrpc
@@ -221,7 +221,7 @@ Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the bi
 
 ## Compared with protoc
 
-libprotoc compiles the files as protoc does, through the [`libprotoc` crate](libprotoc) beside the binary, which sets up the compiler and makes the checks after parsing as protoc's command line does. The binary sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. TrevRPC's own plugins are tested through the binary on the protos of `tests/<language>`, with each set of options `tests/<language>_generator.rs` lists, against the files and errors of `tests/<language>/expected` (see [CONTRIBUTING](../CONTRIBUTING.md#check)). Errors and warnings are printed as protoc prints them, with the path each file was read from.
+libprotoc compiles the files as protoc does, through the [`libprotoc` crate](libprotoc) beside the binary, also on [crates.io](https://crates.io/crates/libprotoc), which sets up the compiler and makes the checks after parsing as protoc's command line does. The binary sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. TrevRPC's own plugins are tested through the binary on the protos of `tests/<language>`, with each set of options `tests/<language>_generator.rs` lists, against the files and errors of `tests/<language>/expected` (see [CONTRIBUTING](../CONTRIBUTING.md#check)). Errors and warnings are printed as protoc prints them, with the path each file was read from.
 
 Editions files go only to the generators that declare their edition, as protoc checks: of the built-in generators, buffa and `protoc-gen-trevrpc-rust` do (up to 2024), and prost doesn't. `protoc-gen-trevrpc-rust` supports the editions as the messages it carries do: with `codec=prost`, the default, it refuses an editions file itself, saying to use `codec=buffa`, which `--rust-opt codec=buffa` passes to it and chooses buffa for the messages. protoc-gen-go's header gives libprotoc's version, as it gives protoc's.
 

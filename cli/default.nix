@@ -49,12 +49,7 @@ trev.libs.mkRustPackage (final: {
       # the interop protos, which the tests generate.
       trevrpcProto
       interopProto
-      # The Rust services generator, and the workspace manifest whose lints it inherits.
-      ../trevrpc-rust/Cargo.toml
-      (lib.fileset.difference ../trevrpc-rust/crates/protoc-gen-trevrpc-rust (
-        lib.fileset.fileFilter (file: file.hasExt "nix") ../trevrpc-rust/crates/protoc-gen-trevrpc-rust
-      ))
-      (lib.fileset.difference ./. (lib.fileset.fileFilter (file: file.hasExt "nix") ./.))
+      (import ./workspace.nix { inherit lib; })
     ];
   };
   sourceRoot = "${final.src.name}/cli";

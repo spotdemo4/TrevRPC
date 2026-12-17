@@ -210,6 +210,8 @@ jobs:
           fetch_depth: 0
           shell: release
 
+      # libprotoc, the protobuf compiler of the cli's trevrpc, keeps its own version and depends on
+      # none of the others. cargo publish builds it against the release shell's protobuf.
       - name: Release to Forgejo and crates.io
         run: flake-release
         env:
@@ -223,6 +225,7 @@ jobs:
             packages.x86_64-linux.trevrpc-rust-otel
             packages.x86_64-linux.trevrpc-rust-protovalidate
             packages.x86_64-linux.trevrpc-rust-protoc-gen
+            packages.x86_64-linux.trevrpc-cli-libprotoc
 
   swift:
     # zizmor: ignore[excessive-permissions]
@@ -275,8 +278,9 @@ jobs:
       # The static executables, as trevrpc-cli_<version>_linux_<arch>.tar.xz on the cli/v<version>
       # release, which keeps its own version. They link libprotoc, libprotobuf and Abseil
       # statically, so they run on any Linux. The Windows and macOS cross builds fail in nixpkgs
-      # (Abseil under mingw, the Darwin cross linker), so there are none for those yet. The crate
-      # isn't published (see cli/Cargo.toml), so no registry token is passed.
+      # (Abseil under mingw, the Darwin cross linker), so there are none for those yet.
+      # trevrpc-cli isn't published (see cli/Cargo.toml), so no registry token is passed; the rust
+      # job publishes the libprotoc crate.
       - name: Release to Forgejo
         run: flake-release
         env:

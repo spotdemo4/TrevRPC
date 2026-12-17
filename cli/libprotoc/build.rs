@@ -1,6 +1,7 @@
 //! Builds `src/compile.cc` against the protobuf that pkg-config finds, links it with libprotoc,
 //! libprotobuf and Abseil (statically for static targets), and lists the well-known types of that
-//! protobuf, which the crate carries (see `src/well_known_types.rs`).
+//! protobuf, which the crate carries (see `src/well_known_types.rs`). On docs.rs, which has no
+//! protobuf 36, it does neither.
 
 use std::env;
 use std::fmt::Write as _;
@@ -20,6 +21,12 @@ fn main() {
 
 fn run() -> Result<(), String> {
     println!("cargo:rerun-if-changed=src/compile.cc");
+    // docs.rs documents the crate without the protobuf it needs. Documenting it compiles no C++ and
+    // links nothing, so the build only has to write an empty list of well-known types.
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    if env::var_os("DOCS_RS").is_some() {
+        return write_well_known_types(&[]);
+    }
     let statik = env::var("CARGO_CFG_TARGET_FEATURE")
         .is_ok_and(|features| features.split(',').any(|feature| feature == "crt-static"));
     let protobuf = pkg_config::Config::new()
@@ -81,12 +88,12 @@ fn run() -> Result<(), String> {
         println!("cargo:rustc-link-lib={stdlib}");
     }
 
-    write_well_known_types(&protobuf.include_paths)
+    write_well_known_types(&find_well_known_types(&protobuf.include_paths)?)
 }
 
-/// Writes `$OUT_DIR/well_known_types.rs`: every `google/protobuf/**/*.proto` of the protobuf that
-/// libprotoc comes from, by import name, in name order.
-fn write_well_known_types(include_paths: &[PathBuf]) -> Result<(), String> {
+/// Every `google/protobuf/**/*.proto` of the protobuf that libprotoc comes from, by import name, in
+/// name order.
+fn find_well_known_types(include_paths: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, String> {
     let root = include_paths
         .iter()
         .find(|path| path.join("google/protobuf/descriptor.proto").is_file())
@@ -104,12 +111,16 @@ fn write_well_known_types(include_paths: &[PathBuf]) -> Result<(), String> {
     let mut files = Vec::new();
     find_protos(root, &root.join("google/protobuf"), &mut files)?;
     files.sort();
+    Ok(files)
+}
 
+/// Writes `$OUT_DIR/well_known_types.rs`, which carries `files`, by import name.
+fn write_well_known_types(files: &[(String, PathBuf)]) -> Result<(), String> {
     let mut source = String::from(
         "/// The well-known types of the protobuf libprotoc is built with, by import name.\n\
          pub const WELL_KNOWN_TYPES: &[(&str, &str)] = &[\n",
     );
-    for (name, path) in &files {
+    for (name, path) in files {
         let path =
             fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
         writeln!(

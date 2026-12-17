@@ -5,7 +5,7 @@
 //
 // The checks after parsing are protoc's own, from
 // src/google/protobuf/compiler/command_line_interface.cc of protobuf, which leaves them out of its
-// library:
+// library. Its license is in THIRD-PARTY-LICENSES:
 //
 //   Protocol Buffers - Google's data interchange format
 //   Copyright 2008 Google Inc.  All rights reserved.

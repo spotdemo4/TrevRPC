@@ -68,6 +68,25 @@ in
       '') plugins;
   };
 
+  # The libprotoc crate as the rust release job publishes it, which a failure would leave half
+  # released: the files cargo packages, licenses included, and the documentation that docs.rs, which
+  # has no protobuf 36, builds without it (see libprotoc/build.rs).
+  release = {
+    src = package;
+    # No $file in it, which would make mkCheck run it once per source file.
+    script = ''
+      packaged=$(cargo package --offline --allow-dirty --list -p libprotoc)
+      for expected in LICENSE THIRD-PARTY-LICENSES build.rs src/compile.cc; do
+        if ! grep -qx "$expected" <<<"$packaged"; then
+          echo "the libprotoc crate leaves out $expected:" >&2
+          echo "$packaged" >&2
+          exit 1
+        fi
+      done
+      PKG_CONFIG=false DOCS_RS=1 cargo doc --offline --no-deps -p libprotoc
+    '';
+  };
+
   lint = {
     src = package;
     packages = [
