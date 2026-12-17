@@ -27,7 +27,9 @@ routes() ->
             kind => client_streaming, handler => fun hold/1, delivery => #{requests => droppable}
         },
         %% Does what its requests say: "send:<n>" sends response <n>, of 5000
-        %% bytes, "supersede" abandons the responses being written.
+        %% bytes, "tagged:<n>:<group>:<layer>" sends it with those message
+        %% options, "supersede" abandons the responses being written, and
+        %% "supersede:<group>" those of the groups below <group>.
         ?PUSH => #{
             kind => bidirectional_streaming,
             handler => fun push/1,
@@ -42,8 +44,19 @@ push(Call) ->
             Message = <<(binary_to_integer(N)):32, (binary:copy(<<"p">>, 5000))/binary>>,
             ok = trevrpc_call:send(Call, Message),
             push(Call);
+        {ok, <<"tagged:", Rest/binary>>} ->
+            [N, Group, Layer] = [
+                binary_to_integer(Part)
+             || Part <- binary:split(Rest, <<":">>, [global])
+            ],
+            Message = <<N:32, (binary:copy(<<"p">>, 5000))/binary>>,
+            ok = trevrpc_call:send(Call, Message, #{group => Group, layer => Layer}),
+            push(Call);
         {ok, <<"supersede">>} ->
             ok = trevrpc_call:supersede(Call),
+            push(Call);
+        {ok, <<"supersede:", Group/binary>>} ->
+            ok = trevrpc_call:supersede(Call, [{before_group, binary_to_integer(Group)}]),
             push(Call);
         eof ->
             ok;
@@ -229,6 +242,8 @@ server_test_() ->
                 {"reset streams leave room for the streams behind them",
                     fun resets_leave_room_test/1},
                 {"responses the handler supersedes are abandoned", fun supersede_responses_test/1},
+                {"responses the handler supersedes by tag are abandoned, and others not",
+                    fun supersede_responses_by_tag_test/1},
                 {"unknown frames in a stream are skipped", fun unknown_frames_test/1}
             ]
         ]
@@ -506,6 +521,39 @@ supersede_responses_test(#{server := Server}) ->
         ok = finish(Conn, Id, 0),
         %% The responses end with the count of the streams that were finished.
         ?assertMatch([{headers, _}, {stream_count, <<4>>}, {status, _}], frames(Conn, Id))
+    after
+        trevrpc_test_message_streams:stop_credit_requests(Asked)
+    end.
+
+%% As supersede_responses_test, but the handler tags the responses that wait
+%% for credit and supersedes by group: those of groups below 2 are never sent,
+%% and the one of group 2, sent before the supersede, still goes.
+supersede_responses_by_tag_test(#{server := Server}) ->
+    Conn = connect(Server, #{max_streams_uni => 3, max_stream_data_uni => 1000}),
+    ok = trevrpc_transport:hold_streams({quic, Conn}),
+    Asked = trevrpc_test_message_streams:trace_credit_requests(),
+    try
+        Id = open_call(Conn, ?PUSH, bidirectional_streaming, 1, true),
+        ?assert(answer(Conn, Id)),
+        [command(Conn, Id, <<"send:", (integer_to_binary(N))/binary>>) || N <- lists:seq(1, 3)],
+        command(Conn, Id, <<"tagged:4:1:0">>),
+        command(Conn, Id, <<"tagged:5:2:0">>),
+        command(Conn, Id, <<"tagged:6:1:1">>),
+        %% The fourth stream cannot open: its response and those after wait.
+        trevrpc_test_message_streams:await_credit_request(),
+        command(Conn, Id, <<"supersede:2">>),
+        %% After it, a response of group 2 goes, and one of group 1, or an
+        %% untagged one, is dropped, as the group floor says.
+        command(Conn, Id, <<"tagged:7:2:0">>),
+        command(Conn, Id, <<"tagged:8:1:0">>),
+        command(Conn, Id, <<"send:9">>),
+        Received = trevrpc_test_message_streams:read_streams(Conn, 5, ?MAX_FRAME),
+        ?assertEqual(
+            [1, 2, 3, 5, 7],
+            lists:sort([N || {ok, 1, {message, <<N:32, _/binary>>}, _} <- Received])
+        ),
+        ok = finish(Conn, Id, 0),
+        ?assertMatch([{headers, _}, {stream_count, <<5>>}, {status, _}], frames(Conn, Id))
     after
         trevrpc_test_message_streams:stop_credit_requests(Asked)
     end.

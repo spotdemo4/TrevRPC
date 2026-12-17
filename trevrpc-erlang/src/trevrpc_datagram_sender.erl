@@ -56,7 +56,7 @@
 -module(trevrpc_datagram_sender).
 -moduledoc false.
 
--export([new/2, new/3, send/3, finish/2]).
+-export([new/2, new/3, send/3, send/4, finish/2]).
 
 -export_type([sender/0]).
 
@@ -147,17 +147,30 @@ new(Stream, Flow, Fallback) ->
 Sends `Frame`, a MESSAGE or ZSTD_MESSAGE frame, in a datagram.
 `stream` means it does not fit one on its own, and belongs on the
 stream. With the queue full, waits for it to drain until `Deadline`, the
-call's, and drops `Frame` if it does not.
+call's, and drops `Frame` if it does not. The message has the default tag
+(see `send/4`).
 """.
 -spec send(iodata(), trevrpc_stream:deadline(), sender()) -> {sent | stream, sender()}.
 send(Frame, Deadline, Sender) ->
+    send(Frame, trevrpc_message_options:default(), Deadline, Sender).
+
+-doc """
+`send/3` for a message with the tag `Tag` (see `m:trevrpc_message_options`).
+A datagram ignores the tag, but a frame whose datagram fails goes on to the
+message stream sender with it, as a frame that does not fit a datagram does
+when the caller writes it, so that a supersede that has dropped the message's
+group drops it there too.
+""".
+-spec send(iodata(), trevrpc_message_options:tag(), trevrpc_stream:deadline(), sender()) ->
+    {sent | stream, sender()}.
+send(Frame, Tag, Deadline, Sender) ->
     Size = iolist_size(Frame),
     case fits(Size, Sender) of
         {false, Sized} ->
             {stream, Sized};
         {true, Sized} ->
             case room(Size, Deadline, Sized) of
-                ok -> {sent, hand_over(Frame, Size, Deadline, Sized)};
+                ok -> {sent, hand_over(Frame, Tag, Size, Deadline, Sized)};
                 timeout -> {sent, Sized}
             end
     end.
@@ -251,18 +264,18 @@ drain(Deadline, #sender{atomics = Atomics, pid = Pid}) ->
             end
     end.
 
-%% Hands `Frame` to the process, starting one if none runs.
-hand_over(Frame, Size, Deadline, #sender{atomics = Atomics, pid = Pid} = Sender) ->
+%% Hands `Frame`, with its `Tag`, to the process, starting one if none runs.
+hand_over(Frame, Tag, Size, Deadline, #sender{atomics = Atomics, pid = Pid} = Sender) ->
     case atomics:add_get(Atomics, ?QUEUED, 1) of
         Queued when Queued > 0 ->
             atomics:add(Atomics, ?QUEUED_BYTES, Size),
-            Pid ! {?MODULE, frame, Frame},
+            Pid ! {?MODULE, frame, Frame, Tag},
             Sender;
         _Closed ->
             atomics:put(Atomics, ?QUEUED, 1),
             atomics:put(Atomics, ?QUEUED_BYTES, Size),
             Started = start(Deadline, Sender),
-            Started ! {?MODULE, frame, Frame},
+            Started ! {?MODULE, frame, Frame, Tag},
             Sender#sender{pid = Started}
     end.
 
@@ -286,8 +299,8 @@ start(Deadline, #sender{stream = Stream, transport = Transport, prefix = Prefix}
 
 loop(#proc{atomics = Atomics, idle = Idle, caller = Caller} = Proc) ->
     receive
-        {?MODULE, frame, Frame} ->
-            loop(batch(collect([Frame], 1), Proc));
+        {?MODULE, frame, Frame, Tag} ->
+            loop(batch(collect([{Frame, Tag}], 1), Proc));
         {?MODULE, flush, Alias} ->
             Alias ! {Alias, flushed},
             loop(Proc);
@@ -305,12 +318,12 @@ loop(#proc{atomics = Atomics, idle = Idle, caller = Caller} = Proc) ->
         end
     end.
 
-%% The frames already queued, in order.
+%% The frames already queued, in order, each with its message's tag.
 collect(Acc, ?MAX_QUEUED) ->
     lists:reverse(Acc);
 collect(Acc, Count) ->
     receive
-        {?MODULE, frame, Frame} -> collect([Frame | Acc], Count + 1)
+        {?MODULE, frame, Frame, Tag} -> collect([{Frame, Tag} | Acc], Count + 1)
     after 0 ->
         lists:reverse(Acc)
     end.
@@ -318,7 +331,7 @@ collect(Acc, Count) ->
 %% Sends a batch of frames and takes it off the queue.
 batch(Frames, #proc{atomics = Atomics} = Proc) ->
     Next = pack(Frames, false, refresh(Proc)),
-    atomics:sub(Atomics, ?QUEUED_BYTES, lists:sum([iolist_size(Frame) || Frame <- Frames])),
+    atomics:sub(Atomics, ?QUEUED_BYTES, lists:sum([iolist_size(Frame) || {Frame, _Tag} <- Frames])),
     atomics:sub(Atomics, ?QUEUED, length(Frames)),
     Next.
 
@@ -333,8 +346,8 @@ resize(#proc{transport = Transport, atomics = Atomics} = Proc) ->
     atomics:put(Atomics, ?MAX_SIZE, trevrpc_transport:datagram_max_size(Transport)),
     Proc#proc{checked = erlang:monotonic_time(millisecond)}.
 
-%% Sends `Frames` in as few datagrams as fit, writing on the stream those
-%% of a datagram whose send failed. A send refused for its size, as when
+%% Sends `Frames`, each with its tag, in as few datagrams as fit, writing on
+%% the stream those of a datagram whose send failed. A send refused for its size, as when
 %% path MTU discovery fell back, asks the connection for the largest
 %% datagram, and packs that datagram's frames again, once.
 pack([], _Retried, Proc) ->
@@ -346,7 +359,11 @@ pack(Frames, Retried, #proc{prefix = Prefix, atomics = Atomics} = Proc) ->
             stream([Frame], Proc),
             pack(Rest, false, Proc);
         {Datagram, Rest} ->
-            case trevrpc_transport:send_datagram(Proc#proc.transport, [Prefix | Datagram]) of
+            case
+                trevrpc_transport:send_datagram(
+                    Proc#proc.transport, [Prefix | [Frame || {Frame, _Tag} <- Datagram]]
+                )
+            of
                 ok ->
                     atomics:add(Atomics, ?SENT, 1),
                     pack(Rest, false, Proc);
@@ -362,15 +379,15 @@ pack(Frames, Retried, #proc{prefix = Prefix, atomics = Atomics} = Proc) ->
     end.
 
 %% The frames from the front of `Frames` that fit `Room` bytes together.
-fill([Frame | Rest] = Frames, Room, Acc) ->
+fill([{Frame, _Tag} = Item | Rest] = Frames, Room, Acc) ->
     case iolist_size(Frame) of
-        Size when Size =< Room -> fill(Rest, Room - Size, [Frame | Acc]);
+        Size when Size =< Room -> fill(Rest, Room - Size, [Item | Acc]);
         _ -> {lists:reverse(Acc), Frames}
     end;
 fill([], _Room, Acc) ->
     {lists:reverse(Acc), []}.
 
-%% Writes `Frames` on the stream, waiting for a full send queue within the
+%% Writes `Frames`, with their tags, on the stream, waiting for a full send queue within the
 %% call's deadline as the call's own writes do, unless the deadline has
 %% passed. The write returns once the connection took it, so it is on the
 %% stream before the end the caller writes after `finish/2`. A stream that
@@ -390,10 +407,17 @@ stream(Frames, #proc{
                     %% messages behind that fit a datagram; the message stream
                     %% sender drops those it has no room for, as a datagram
                     %% that is lost.
-                    _ = [trevrpc_message_stream_sender:offer(Frame, Fallback) || Frame <- Frames],
+                    _ = [
+                        trevrpc_message_stream_sender:offer(Frame, Tag, Fallback)
+                     || {Frame, Tag} <- Frames
+                    ],
                     ok;
                 false ->
-                    case trevrpc_stream:send(Stream, Frames, false, Deadline, Caller) of
+                    case
+                        trevrpc_stream:send(
+                            Stream, [Frame || {Frame, _Tag} <- Frames], false, Deadline, Caller
+                        )
+                    of
                         {error, abandoned, _} -> exit(normal);
                         _ -> ok
                     end

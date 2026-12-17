@@ -399,6 +399,7 @@ let scenarios: [(String, Scenario)] = [
     ("server-stream-headers", .run(serverStreamHeaders)),
     ("unreliable", .run(unreliable)),
     ("droppable", .run(droppable)),
+    ("droppable-tagged", .run(droppableTagged)),
     ("compressed", .run(compressed)),
     ("compressed-stream", .run(compressedStream)),
     ("refused-stream", .run(refusedStream)),

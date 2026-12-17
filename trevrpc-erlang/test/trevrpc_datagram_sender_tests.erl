@@ -297,6 +297,50 @@ failed_send_takes_message_streams_test() ->
     ),
     nothing_else().
 
+%% The frames of a datagram that failed keep their messages' tags on the
+%% message streams, so a supersede by group that came before drops those of the
+%% older groups, as it does the messages sent on streams, and the others go on.
+failed_send_keeps_the_tags_on_message_streams_test() ->
+    Conn = conn(1200),
+    Stream = trevrpc_stream:new(
+        {quic, Conn}, ?STREAM, make_ref(), self(), trevrpc_frame:reader(65536)
+    ),
+    Streams = trevrpc_message_stream_sender:new(Stream, ?FLOW, #{
+        deadline => infinity, enabled => true, credit => trevrpc_datagram_flows:credit()
+    }),
+    Sender0 = trevrpc_datagram_sender:new(Stream, ?FLOW, Streams),
+    ok = trevrpc_message_stream_sender:supersede([{before_group, 2}], Streams),
+    %% All three queue behind a datagram the connection holds and fail together.
+    {Held, _} = send_held(Conn, <<"lead">>, Sender0),
+    Tagged = fun(Message, Group, Acc) ->
+        {sent, Next} = trevrpc_datagram_sender:send(frame(Message), {Group, 0}, infinity, Acc),
+        Next
+    end,
+    Next = lists:foldl(
+        fun({Message, Group}, Acc) -> Tagged(Message, Group, Acc) end,
+        Held,
+        [{<<"old">>, 1}, {<<"new">>, 2}]
+    ),
+    set(Conn, #{held => false, script => [ok, {error, congestion_limited}]}),
+    ?assertEqual({[<<"lead">>], ok}, next_datagram()),
+    ?assertEqual({[<<"old">>, <<"new">>], {error, congestion_limited}}, next_datagram()),
+    Prefix = <<0, ?FLOW>>,
+    receive
+        {message_stream, 3, <<Prefix:2/binary, Frame/binary>>} ->
+            ?assertEqual(iolist_to_binary(frame(<<"new">>)), Frame)
+    after 5000 -> erlang:error(no_message_stream)
+    end,
+    ?assertEqual(count(1), finish(Next)),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Streams))
+    ),
+    receive
+        {message_stream, Id, _} -> erlang:error({unexpected_message_stream, Id})
+    after 0 -> ok
+    end,
+    nothing_else().
+
 %% A stream write that finds the send queue full asks the router to say
 %% when it drained, and writes again then.
 full_send_queue_test() ->

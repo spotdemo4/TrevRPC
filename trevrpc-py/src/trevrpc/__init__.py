@@ -24,6 +24,7 @@ from ._channel import Channel, ChannelOptions, Transport, TransportPolicy, conne
 from ._compression import Compression, Dictionary
 from ._connection_stats import ConnectionStats
 from ._frames import DEFAULT_MAX_FRAME_SIZE
+from ._message_options import MessageOptions, SupersedeFilter, before_group, from_layer
 from ._metadata import Metadata, MetadataInput
 from ._method import Delivery, Method, MethodCompression, MethodKind, Priority
 from ._qmux import QMUX_ALPN
@@ -45,6 +46,7 @@ __all__ = [
     "ConnectionStats",
     "Delivery",
     "Dictionary",
+    "MessageOptions",
     "MessageTiming",
     "MessageValidator",
     "Metadata",
@@ -56,10 +58,13 @@ __all__ = [
     "ResponseStream",
     "Status",
     "StatusDetail",
+    "SupersedeFilter",
     "Transport",
     "TransportPolicy",
     "TrevRpcError",
     "ValidateFunc",
     "Validator",
+    "before_group",
     "connect",
+    "from_layer",
 ]

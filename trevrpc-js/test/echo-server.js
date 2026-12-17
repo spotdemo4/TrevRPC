@@ -227,7 +227,7 @@ async function serve(stream, request, unary, session, transport) {
   } else if (path.service === UnreliableEchoService && path.method === "Bidi") {
     await unreliableBidi(stream, request, session);
   } else if (path.service === DroppableEchoService && path.method === "Bidi") {
-    await droppableBidi(stream, session);
+    await droppableBidi(stream, request, session);
   } else if (path.service === EditionsEchoService && path.method === "Unary") {
     await editionsUnary(stream, done);
   } else if (path.service === ValidatedEchoService && path.method === "Unary") {
@@ -616,9 +616,10 @@ async function unreliableBidi(stream, request, session) {
  * responses is still being written when a request asks to supersede them, so that has nothing to
  * drop, and the responses all go on the call's stream, as the Erlang server's do over WebTransport.
  * A message stream the client reset is dropped, and the request ends once every one it ended was
- * read, which is what its STREAM_COUNT announces.
+ * read, which is what its STREAM_COUNT announces. A session carries the message streams of every
+ * call on it, so the call reads only those of its own flow.
  */
-async function droppableBidi(stream, session) {
+async function droppableBidi(stream, request, session) {
   const counts = { received: 0, streams: 0 };
   let work = Promise.resolve();
   const handle = (message, onMessageStream) => {
@@ -640,7 +641,7 @@ async function droppableBidi(stream, session) {
           return;
         }
         const result = await readMessageStream(readerOf([record.bytes]));
-        if (result.kind === "message") {
+        if (result.kind === "message" && result.flow === Number(request.datagramFlow)) {
           handle(unmarshalMessage(EchoRequestSchema, result.frame.payload), true);
         }
       }),

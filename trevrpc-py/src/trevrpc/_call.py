@@ -18,7 +18,8 @@ from ._compression import CallCompression, Compression, StreamBudget
 from ._connection_metadata import CallConnectionMetadata, ConnectionMetadataSource
 from ._datagram import HELD_BYTES, HELD_MESSAGES, DatagramFlow
 from ._frames import FrameType, encode_frame
-from ._message_flow import MessageStreamIntake, MessageStreamSender
+from ._message_flow import MessageStreamIntake, MessageStreamSender, PendingMessage
+from ._message_options import UNTAGGED, MessageOptions, SupersedeFilter, message_options
 from ._metadata import Metadata, MetadataInput, normalize_metadata, validate_metadata
 from ._method import Delivery, Method, MethodKind, Priority
 from ._priority_update import PriorityUpdates
@@ -1066,10 +1067,24 @@ class _StreamingCall[Req: Message, Resp: Message]:
 
     # Requests
 
-    async def send(self, request: Req) -> None:
-        """Sends one request message, waiting while the transport is not ready for more."""
+    async def send(self, request: Req, options: MessageOptions = UNTAGGED) -> None:
+        """Sends one request message, waiting while the transport is not ready for more. `options`
+        tag it for `supersede_requests`, and matter only if it goes on a message stream."""
         flow = self._flow
-        epoch = flow.messages.epoch if flow is not None and flow.messages is not None else 0
+        messages = flow.messages if flow is not None else None
+        if messages is None:
+            await self._send(request, options, None)
+            return
+        # From here on a supersede can drop the message, also while it waits for the send lock.
+        pending = messages.register(options)
+        try:
+            await self._send(request, options, pending)
+        finally:
+            messages.release(pending)
+
+    async def _send(
+        self, request: Req, options: MessageOptions, pending: PendingMessage | None
+    ) -> None:
         async with self._send_lock:
             if self._upload_ended:
                 raise self._upload_error(
@@ -1095,7 +1110,10 @@ class _StreamingCall[Req: Message, Resp: Message]:
                         return
                     messages = flow.messages
                     if messages is not None and messages.enabled:
-                        await self._send_message_stream(messages, flow.id, frame, epoch)
+                        # A call that had no flow when `send()` began has nothing to supersede
+                        # this message yet, and its flow has no pending messages to mark.
+                        pending = pending or PendingMessage(options)
+                        await self._send_message_stream(messages, flow.id, frame, pending)
                         return
                 try:
                     async with self._write_lock:
@@ -1120,27 +1138,28 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 return
 
     async def _send_message_stream(
-        self, messages: MessageStreamSender, flow_id: int, frame: bytes, epoch: int
+        self, messages: MessageStreamSender, flow_id: int, frame: bytes, pending: PendingMessage
     ) -> None:
         """Sends a request on a message stream of its own, waiting while the call has as many
         open as it may or the server has granted no stream credit; never falls back to the call's
-        stream. The wait ends with the call, and a `supersede_requests` that comes meanwhile drops
-        the message."""
+        stream. The wait ends with the call, and a `supersede_requests` that selects the message
+        meanwhile drops it, as does a `before_group` that raised the group floor past it before
+        (`try_send` checks it on every try)."""
         while True:
             if self._end is not None or self._error is not None:
                 raise self._upload_error(_cancelled())
-            if messages.epoch != epoch:
+            if pending.dropped:
                 return
-            if messages.try_send(flow_id, frame):
+            if messages.try_send(flow_id, frame, pending.options):
                 return
             await messages.wait()
 
-    def supersede_requests(self) -> None:
-        """Abandons the request messages sent on message streams that are still being written; see
-        `ClientStreamingCall.supersede_requests`."""
+    def supersede_requests(self, filters: tuple[SupersedeFilter, ...] = ()) -> None:
+        """Abandons the request messages sent on message streams that are still being written,
+        those `filters` select; see `ClientStreamingCall.supersede_requests`."""
         flow = self._flow
         if flow is not None and flow.messages is not None:
-            flow.messages.supersede()
+            flow.messages.supersede(filters)
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
         """Sends every message of `requests`, then closes the request stream. If the server ended
@@ -1365,18 +1384,23 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
     def __del__(self) -> None:
         _cancel_dropped(getattr(self, "_call", None))
 
-    async def send(self, request: Req) -> None:
+    async def send(self, request: Req, *, group: int = 0, layer: int = 0) -> None:
         """Sends one request message, waiting while the transport is not ready for more.
+
+        `group` and `layer` tag the message for `supersede_requests`, which can then abandon it
+        by its tag while it is unfinished, or, with `before_group`, once its group is below one
+        that was superseded; see `MessageOptions`. They matter only to a message that goes on a
+        message stream, and raise `ValueError` out of range.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (`close_and_recv()` returns the response)."""
-        await self._call.send(request)
+        await self._call.send(request, message_options(group, layer))
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
         """Sends every message of `requests`, then closes the request stream."""
         await self._call.send_all(requests)
 
-    def supersede_requests(self) -> None:
+    def supersede_requests(self, *filters: SupersedeFilter) -> None:
         """Abandons the request messages that the runtime is still sending on message streams,
         because newer ones make them worthless, such as a fresh snapshot of state or a newer video
         frame. Call it before sending the newer message.
@@ -1388,11 +1412,26 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         so the server never waits for them. A stream whose end has gone out is never reset: the
         server may have read it, and QUIC keeps retransmitting what of it is lost.
 
-        It affects only messages already handed to `send()`: later ones are sent as usual. It
-        does nothing where the call has no message streams: on a method whose requests are
+        With no filter it abandons every such message. Given `before_group(g)` and `from_layer(l)`
+        filters, which select the messages sent with a `group` below `g` and with a `layer` of
+        `l` or higher, it abandons only the messages that any of them selects, and the others go
+        on: `before_group(g)` right before a new group's first message drops what is left of
+        the older groups, and `from_layer(l)` sheds the messages fewer others depend on. A
+        message is tagged by the `group` and `layer` arguments of `send()`, and an untagged one
+        is group 0 and layer 0. Tags stay with the sender: the server only sees the streams that
+        were reset.
+
+        It affects the messages already handed to `send()`, and later ones are sent as usual,
+        except that `before_group(g)` lasts: every message of a group below `g` that the runtime
+        takes for a message stream afterwards is dropped too, and its `send()` succeeds as if it
+        went out. A later `before_group` of a lower group does not lower that, and `from_layer`
+        and a supersede without filters do not set it. A call that supersedes by group should
+        therefore tag every message: an untagged one is group 0, which any `before_group` above 0
+        drops. It does nothing where the call has no message streams: on a method whose requests are
         neither `DROPPABLE` nor `UNRELIABLE`, over QMux, or before the server's ANSWER accepted
-        them, and for a request that travels as a datagram or on the call's stream."""
-        self._call.supersede_requests()
+        them, and for a request that travels as a datagram or on the call's stream, which ignore
+        their tags."""
+        self._call.supersede_requests(filters)
 
     async def close_and_recv(self) -> Resp:
         """Closes the request stream and returns the response."""
@@ -1441,18 +1480,23 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         super().__init__(call)
         self._bidi = call
 
-    async def send(self, request: Req) -> None:
+    async def send(self, request: Req, *, group: int = 0, layer: int = 0) -> None:
         """Sends one request message, waiting while the transport is not ready for more.
+
+        `group` and `layer` tag the message for `supersede_requests`, which can then abandon it
+        by its tag while it is unfinished, or, with `before_group`, once its group is below one
+        that was superseded; see `MessageOptions`. They matter only to a message that goes on a
+        message stream, and raise `ValueError` out of range.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (the responses then end after those the server sent)."""
-        await self._bidi.send(request)
+        await self._bidi.send(request, message_options(group, layer))
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
         """Sends every message of `requests`, then closes the request stream."""
         await self._bidi.send_all(requests)
 
-    def supersede_requests(self) -> None:
+    def supersede_requests(self, *filters: SupersedeFilter) -> None:
         """Abandons the request messages that the runtime is still sending on message streams,
         because newer ones make them worthless, such as a fresh snapshot of state or a newer video
         frame. Call it before sending the newer message.
@@ -1464,11 +1508,26 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         so the server never waits for them. A stream whose end has gone out is never reset: the
         server may have read it, and QUIC keeps retransmitting what of it is lost.
 
-        It affects only messages already handed to `send()`: later ones are sent as usual. It
-        does nothing where the call has no message streams: on a method whose requests are
+        With no filter it abandons every such message. Given `before_group(g)` and `from_layer(l)`
+        filters, which select the messages sent with a `group` below `g` and with a `layer` of
+        `l` or higher, it abandons only the messages that any of them selects, and the others go
+        on: `before_group(g)` right before a new group's first message drops what is left of
+        the older groups, and `from_layer(l)` sheds the messages fewer others depend on. A
+        message is tagged by the `group` and `layer` arguments of `send()`, and an untagged one
+        is group 0 and layer 0. Tags stay with the sender: the server only sees the streams that
+        were reset.
+
+        It affects the messages already handed to `send()`, and later ones are sent as usual,
+        except that `before_group(g)` lasts: every message of a group below `g` that the runtime
+        takes for a message stream afterwards is dropped too, and its `send()` succeeds as if it
+        went out. A later `before_group` of a lower group does not lower that, and `from_layer`
+        and a supersede without filters do not set it. A call that supersedes by group should
+        therefore tag every message: an untagged one is group 0, which any `before_group` above 0
+        drops. It does nothing where the call has no message streams: on a method whose requests are
         neither `DROPPABLE` nor `UNRELIABLE`, over QMux, or before the server's ANSWER accepted
-        them, and for a request that travels as a datagram or on the call's stream."""
-        self._bidi.supersede_requests()
+        them, and for a request that travels as a datagram or on the call's stream, which ignore
+        their tags."""
+        self._bidi.supersede_requests(filters)
 
     @override
     def set_priority(self, priority: Priority) -> None:

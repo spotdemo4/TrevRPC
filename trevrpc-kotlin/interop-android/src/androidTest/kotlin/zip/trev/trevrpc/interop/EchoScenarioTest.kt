@@ -394,41 +394,12 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             // no way to supersede its requests (there is no supersede API), so the step is left out;
             // the `last` request still asks the server to supersede its responses, which does nothing
             // to a call whose responses are all on the stream.
-            //
-            // The large messages are distinct (the index as two digits, padded with 'x'), so that every response can be matched to its request.
-            val large = (0 until 20).map { "%02d".format(it).padEnd(16384, 'x') }
-            val counts = mapOf("first" to 1, "last" to 3) + large.associateWith { 1 }
-            val requests = Channel<EchoRequest>(Channel.UNLIMITED)
-            requests.send(request("first", count = 1))
-            val response = ResponseMetadata()
-            val received = mutableListOf<EchoResponse>()
-            clients.droppable.bidi(requests.consumeAsFlow()) { response.capture(this) }.collect { echo ->
-                received += echo
-                // The large requests go out without waiting for their echoes, once the first one came back.
-                if (received.size == 1) {
-                    for (message in large) requests.send(request(message, count = 1))
-                    requests.send(request("last", count = 3, supersede = true))
-                    requests.close()
-                }
-            }
-            val seen = mutableSetOf<Pair<String, Int>>()
-            for (echo in received) {
-                val count = counts[echo.message]
-                expect(
-                    count != null && echo.index < count,
-                ) { "received a response that was never requested: ${echo.message.take(16)} ${echo.index}" }
-                expect(seen.add(echo.message to echo.index)) { "received the response ${echo.message.take(16)} ${echo.index} twice" }
-            }
-            for ((message, index) in listOf("first" to 0, "last" to 0, "last" to 1, "last" to 2)) {
-                expect((message to index) in seen) { "the response ($message, $index) is missing" }
-            }
-            // A reliable transport: every request arrives, every response comes back, and none of
-            // them on a message stream.
-            val total = counts.values.sum()
-            expect(received.size == total) { "expected $total responses, got ${received.size}" }
-            expectCounter(response.trailers, "interop-received", (large.size + 2).toString())
-            expectCounter(response.trailers, "interop-message-streams-received", "0")
+            droppable(clients, tagged = false)
         },
+        // droppable with message options: this client has none to send its requests with, which a
+        // transport without message streams would ignore anyway, so it sends the requests' fields
+        // alone, and the server's tagged supersede, like droppable's, finds nothing to abandon.
+        "droppable-tagged" to { clients -> droppable(clients, tagged = true) },
         // EditionsEcho, an edition 2024 schema, whose wire format the generated Java messages read
         // and write: presence of a string (present when empty), of messages and of enums, delimited
         // (group) fields, packed and expanded repeated fields, and a closed enum.
@@ -645,12 +616,73 @@ private fun expectMetadata(
     expect(actual == Metadata.of(key to "h".encodeToByteArray())) { "expected $what {$key: h}, got $actual" }
 }
 
+/**
+ * The droppable scenario, or droppable-tagged when [tagged] is set: then the large requests are of
+ * group 1 and layer 1, a key of group 2 and a `late` request of group 1 follow them, and the `last`
+ * request supersedes layer 1 only.
+ * The large messages are distinct (the index as two digits, padded with 'x'), so that every response
+ * can be matched to its request.
+ */
+private suspend fun droppable(
+    clients: Clients,
+    tagged: Boolean,
+) {
+    val large = (0 until 20).map { "%02d".format(it).padEnd(16384, 'x') }
+    val key = "20".padEnd(16384, 'x')
+    // Cronet has no message streams, so the `late` request, of a group superseded before it, arrives too.
+    val counts = mapOf("first" to 1, "last" to 3) + large.associateWith { 1 } + (if (tagged) mapOf(key to 1, "late" to 1) else emptyMap())
+    val requests = Channel<EchoRequest>(Channel.UNLIMITED)
+    requests.send(request("first", count = 1))
+    val response = ResponseMetadata()
+    val received = mutableListOf<EchoResponse>()
+    clients.droppable.bidi(requests.consumeAsFlow()) { response.capture(this) }.collect { echo ->
+        received += echo
+        // The large requests go out without waiting for their echoes, once the first one came back.
+        if (received.size == 1) {
+            if (tagged) {
+                for (message in large) requests.send(request(message, count = 1, group = 1, layer = 1))
+                requests.send(request(key, count = 1, group = 2))
+                requests.send(request("late", count = 1, group = 1, layer = 1))
+                requests.send(request("last", count = 3, supersede = true, group = 2, supersedeFromLayer = 1))
+            } else {
+                for (message in large) requests.send(request(message, count = 1))
+                requests.send(request("last", count = 3, supersede = true))
+            }
+            requests.close()
+        }
+    }
+    val seen = mutableSetOf<Pair<String, Int>>()
+    for (echo in received) {
+        val count = counts[echo.message]
+        expect(
+            count != null && echo.index < count,
+        ) { "received a response that was never requested: ${echo.message.take(16)} ${echo.index}" }
+        expect(seen.add(echo.message to echo.index)) { "received the response ${echo.message.take(16)} ${echo.index} twice" }
+    }
+    for ((message, index) in listOf("first" to 0, "last" to 0, "last" to 1, "last" to 2)) {
+        expect((message to index) in seen) { "the response ($message, $index) is missing" }
+    }
+    if (tagged) {
+        expect((key to 0) in seen) { "the key's response is missing" }
+        expect(("late" to 0) in seen) { "the late request's response is missing on a transport without message streams" }
+    }
+    // A reliable transport: every request arrives, every response comes back, and none of
+    // them on a message stream.
+    val total = counts.values.sum()
+    expect(received.size == total) { "expected $total responses, got ${received.size}" }
+    expectCounter(response.trailers, "interop-received", (counts.size).toString())
+    expectCounter(response.trailers, "interop-message-streams-received", "0")
+}
+
 private fun request(
     message: String,
     count: Int = 0,
     failCode: Int = 0,
     failMessage: String = "",
     supersede: Boolean = false,
+    group: Long = 0,
+    layer: Int = 0,
+    supersedeFromLayer: Int = 0,
 ): EchoRequest =
     EchoRequest
         .newBuilder()
@@ -659,6 +691,9 @@ private fun request(
         .setFailCode(failCode)
         .setFailMessage(failMessage)
         .setSupersede(supersede)
+        .setGroup(group)
+        .setLayer(layer)
+        .setSupersedeFromLayer(supersedeFromLayer)
         .build()
 
 private fun expect(

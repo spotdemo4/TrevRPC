@@ -12,6 +12,7 @@ use crate::codec::{Decode, Encode, EncodeError, Prost};
 use crate::datagram::ResponseLimits;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::message_flow::Supersede;
+use crate::message_options::{MessageOptions, SupersedeFilter};
 use crate::priority::PriorityChanges;
 use crate::queue;
 use crate::response_state::{
@@ -732,8 +733,17 @@ enum RequestControl {
     Cancel,
 }
 
+/// An encoded request message in the sender's queue, with the options it was sent with.
+struct Queued {
+    body: Vec<u8>,
+    options: MessageOptions,
+}
+
 struct RequestMessageStream {
-    receiver: queue::Receiver<Vec<u8>>,
+    receiver: queue::Receiver<Queued>,
+    /// Where the options of each message go as the stream yields it, for the writer to read right
+    /// after.
+    state: Arc<RequestSenderState>,
     control: mpsc::UnboundedReceiver<RequestControl>,
     cancelled: bool,
 }
@@ -756,7 +766,16 @@ impl Stream for RequestMessageStream {
         if self.cancelled {
             return Poll::Ready(None);
         }
-        self.receiver.poll_recv(cx).map(|item| item.map(Ok))
+        self.receiver.poll_recv(cx).map(|item| {
+            item.map(|queued| {
+                // The writer polls this stream itself and reads the options of the message it
+                // yields before it polls again; a call without message streams has no handle.
+                if let Some(supersede) = self.state.supersede.get() {
+                    supersede.set_message_options(queued.options);
+                }
+                Ok(queued.body)
+            })
+        })
     }
 }
 
@@ -773,14 +792,15 @@ fn request_channel<T, C>(
     let (sender, receiver) = queue::channel(queue::MESSAGES);
     let (control, control_rx) = mpsc::unbounded_channel();
     let (call_end, call_end_watch) = call_end::channel(deadline);
+    let state = Arc::new(RequestSenderState {
+        sender: Mutex::new(Some(sender)),
+        call_end: call_end_watch,
+        request_check,
+        supersede: OnceLock::new(),
+    });
     (
         RequestSender {
-            state: Arc::new(RequestSenderState {
-                sender: Mutex::new(Some(sender)),
-                call_end: call_end_watch,
-                request_check,
-                supersede: OnceLock::new(),
-            }),
+            state: Arc::clone(&state),
             control,
             priority: None,
             finished: false,
@@ -789,6 +809,7 @@ fn request_channel<T, C>(
         },
         Box::pin(RequestMessageStream {
             receiver,
+            state,
             control: control_rx,
             cancelled: false,
         }),
@@ -797,7 +818,7 @@ fn request_channel<T, C>(
 }
 
 struct RequestSenderState {
-    sender: Mutex<Option<queue::Sender<Vec<u8>>>>,
+    sender: Mutex<Option<queue::Sender<Queued>>>,
     call_end: call_end::EndWatch,
     /// Rejects the messages that break the rules of the request type before they are queued.
     request_check: Option<RequestCheck>,
@@ -839,7 +860,22 @@ where
         &self,
         request: T,
     ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-        send_message(&self.state, &self.codec, request)
+        send_message(&self.state, &self.codec, request, MessageOptions::default())
+    }
+
+    /// Sends one request message like [`Self::send`], tagged with `options`, which
+    /// [`Self::supersede_requests_matching`] can select it by. The tag stays with the sender and is
+    /// never sent; it matters only to a message that goes on a message stream, which is to say a
+    /// call whose requests are droppable (or unreliable and too large for a datagram), over a
+    /// connection and a server that accept message streams. A message that was sent after a
+    /// [`SupersedeFilter::before_group`] above its group is dropped, and the send succeeds; tag
+    /// every message of a call that supersedes by group.
+    pub fn send_with(
+        &self,
+        request: T,
+        options: MessageOptions,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        send_message(&self.state, &self.codec, request, options)
     }
 }
 
@@ -860,13 +896,37 @@ impl<T, C> RequestSender<T, C> {
     /// already: the server never ends the requests before the newest message.
     ///
     /// A message still queued in the call, which the writer has not taken yet, is not affected,
-    /// and neither is a message sent after this call. Neither are messages that travel on the
-    /// call's stream (before the server's ANSWER, or where it accepts no message streams) and
+    /// and neither is a message sent after this call, except for what
+    /// [`SupersedeFilter::before_group`] does through [`Self::supersede_requests_matching`].
+    /// Neither are messages that travel on the call's stream (before the server's ANSWER, or where it accepts no message streams) and
     /// datagrams, which cannot be taken back. It does nothing for a call without request message
     /// streams.
     pub fn supersede_requests(&self) {
+        self.supersede_requests_matching(&[]);
+    }
+
+    /// Abandons only the request messages that [`Self::supersede_requests`] would and that any of
+    /// `filters` selects by the [`MessageOptions`] they were sent with (see
+    /// [`Self::send_with`]), such as the older groups of pictures with
+    /// [`SupersedeFilter::before_group`], or the frames that no other frame needs with
+    /// [`SupersedeFilter::from_layer`]. With no filter it abandons every one, as
+    /// [`Self::supersede_requests`] does.
+    ///
+    /// A message that no filter selects is not affected, whether the call's writer has it
+    /// waiting, being written or finished, and neither is a message sent after this call, with
+    /// one exception: [`SupersedeFilter::before_group`] lasts. The call keeps the highest group
+    /// it was given, and drops every message of a lower group that its writer takes for a
+    /// message stream afterwards, with no stream and no count, and its send succeeds as if it
+    /// went out. That reaches the messages of the older groups that were already queued in the
+    /// call, or in the writer's batch, ahead of the supersede, and those sent after it. A call
+    /// that supersedes by group should therefore tag every message (see [`Self::send_with`]): an
+    /// untagged one is group 0, which any `before_group` above 0 drops. A supersede with
+    /// [`SupersedeFilter::from_layer`], or with no filter, sets no such floor. Where the call
+    /// has no message streams, which is until the server's ANSWER accepts them, nothing is
+    /// abandoned and no floor is set.
+    pub fn supersede_requests_matching(&self, filters: &[SupersedeFilter]) {
         if let Some(supersede) = self.state.supersede.get() {
-            supersede.supersede();
+            supersede.supersede_matching(filters);
         }
     }
 
@@ -900,7 +960,7 @@ enum Attempt {
     /// The upload stopped taking messages; the response says why.
     Stopped,
     /// The queue is full; the message is handed back with a sender to wait on.
-    Full(Vec<u8>, queue::Sender<Vec<u8>>),
+    Full(Queued, queue::Sender<Queued>),
 }
 
 impl RequestSenderState {
@@ -908,7 +968,7 @@ impl RequestSenderState {
         clippy::significant_drop_tightening,
         reason = "the sender is borrowed from the lock for the whole attempt, which saves a clone per send"
     )]
-    fn try_send(&self, body: Vec<u8>) -> Attempt {
+    fn try_send(&self, queued: Queued) -> Attempt {
         let guard = self.sender.lock_unpoisoned();
         let Some(sender) = guard.as_ref() else {
             return Attempt::Ended(Error::from(Status::cancelled("request stream is closed")));
@@ -916,10 +976,10 @@ impl RequestSenderState {
         if let Some(error) = self.call_end.error_if_ended() {
             return Attempt::Ended(error);
         }
-        let size = body.len();
-        match sender.try_send(body, size) {
+        let size = queued.body.len();
+        match sender.try_send(queued, size) {
             Ok(()) => Attempt::Queued,
-            Err(queue::TrySendError::Full(body)) => Attempt::Full(body, sender.clone()),
+            Err(queue::TrySendError::Full(queued)) => Attempt::Full(queued, sender.clone()),
             Err(queue::TrySendError::Closed(_)) => Attempt::Stopped,
         }
     }
@@ -932,19 +992,24 @@ fn send_message<T, C: Encode<T>>(
     state: &Arc<RequestSenderState>,
     codec: &C,
     request: T,
+    options: MessageOptions,
 ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
     let body = codec.encode(&request);
     drop(request);
     let state = Arc::clone(state);
-    async move { send_encoded(state, body?).await }
+    async move { send_encoded(state, body?, options).await }
 }
 
-async fn send_encoded(state: Arc<RequestSenderState>, body: Vec<u8>) -> Result<()> {
+async fn send_encoded(
+    state: Arc<RequestSenderState>,
+    body: Vec<u8>,
+    options: MessageOptions,
+) -> Result<()> {
     // A message the check rejects is not sent, and the call goes on.
     if let Some(check) = &state.request_check {
         check.check(&body)?;
     }
-    let (body, sender) = match state.try_send(body) {
+    let (queued, sender) = match state.try_send(Queued { body, options }) {
         Attempt::Queued => return Ok(()),
         Attempt::Ended(error) => return Err(error),
         Attempt::Stopped => {
@@ -958,11 +1023,11 @@ async fn send_encoded(state: Arc<RequestSenderState>, body: Vec<u8>) -> Result<(
     // Waiting for room, the response side reads on to find a STATUS even if nobody reads it.
     let mut call_end = state.call_end.clone();
     let _waiting = call_end.waiting_send();
-    let size = body.len();
+    let size = queued.body.len();
     tokio::select! {
         biased;
         error = call_end.ended() => Err(error),
-        sent = sender.send(body, size) => if sent.is_ok() {
+        sent = sender.send(queued, size) => if sent.is_ok() {
             Ok(())
         } else {
             // The upload stopped: the call has ended, and the response says how.
@@ -1006,7 +1071,16 @@ where
         &self,
         request: Req,
     ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-        send_message(&self.sender.state, &self.sender.codec, request)
+        self.sender.send(request)
+    }
+
+    /// Sends one request message tagged with `options`; see [`RequestSender::send_with`].
+    pub fn send_with(
+        &self,
+        request: Req,
+        options: MessageOptions,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        self.sender.send_with(request, options)
     }
 
     pub fn close_send(&mut self) -> Result<()> {
@@ -1018,6 +1092,12 @@ where
     /// [`RequestSender::supersede_requests`].
     pub fn supersede_requests(&self) {
         self.sender.supersede_requests();
+    }
+
+    /// Abandons the request messages that no message stream was finished for yet and that
+    /// `filters` select; see [`RequestSender::supersede_requests_matching`].
+    pub fn supersede_requests_matching(&self, filters: &[SupersedeFilter]) {
+        self.sender.supersede_requests_matching(filters);
     }
 
     /// Changes the call's priority while it runs; see [`ResponseStream::set_priority`]. The
@@ -1074,7 +1154,16 @@ where
         &self,
         request: Req,
     ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-        send_message(&self.sender.state, &self.sender.codec, request)
+        self.sender.send(request)
+    }
+
+    /// Sends one request message tagged with `options`; see [`RequestSender::send_with`].
+    pub fn send_with(
+        &self,
+        request: Req,
+        options: MessageOptions,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        self.sender.send_with(request, options)
     }
 
     pub async fn recv(&mut self) -> Result<Option<Res>> {
@@ -1097,6 +1186,12 @@ where
     /// [`RequestSender::supersede_requests`].
     pub fn supersede_requests(&self) {
         self.sender.supersede_requests();
+    }
+
+    /// Abandons the request messages that no message stream was finished for yet and that
+    /// `filters` select; see [`RequestSender::supersede_requests_matching`].
+    pub fn supersede_requests_matching(&self, filters: &[SupersedeFilter]) {
+        self.sender.supersede_requests_matching(filters);
     }
 
     /// Changes the call's priority while it runs; see [`ResponseStream::set_priority`]. The
@@ -1894,6 +1989,43 @@ mod tests {
             Some(prost::Message::encode_to_vec(&message))
         );
         assert!(requests.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_options_a_message_was_sent_with_are_set_as_the_request_stream_yields_it() {
+        let (sender, mut requests, _end) = request_channel::<TestMessage, _>(Prost, None, None);
+        let supersede = sender
+            .state
+            .supersede
+            .get_or_init(crate::message_flow::Supersede::new)
+            .clone();
+        let tagged = crate::MessageOptions::new().with_group(7).with_layer(2);
+        sender
+            .send_with(TestMessage::default(), tagged)
+            .await
+            .expect("a send");
+        sender.send(TestMessage::default()).await.expect("a send");
+
+        // Queued, the options wait with their message.
+        assert_eq!(
+            supersede.message_options(),
+            crate::MessageOptions::default()
+        );
+        requests
+            .next()
+            .await
+            .expect("a message")
+            .expect("not failed");
+        assert_eq!(supersede.message_options(), tagged);
+        requests
+            .next()
+            .await
+            .expect("a message")
+            .expect("not failed");
+        assert_eq!(
+            supersede.message_options(),
+            crate::MessageOptions::default()
+        );
     }
 
     #[tokio::test]

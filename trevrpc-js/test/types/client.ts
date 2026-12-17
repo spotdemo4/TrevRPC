@@ -16,10 +16,12 @@ import {
   type ClientStreamingCall,
   type Compression,
   type ConnectionStats,
+  type MessageOptions,
   type MessageTiming,
   type RequestValidator,
   type ResponseStream,
   type StreamStatus,
+  type SupersedeFilter,
   type TimedMessage,
   type Transport,
 } from "@trevrpc/trevrpc-js";
@@ -170,7 +172,9 @@ const upload = await echo.clientStream();
 upload satisfies ClientStreamingCall<{ message?: string }, EchoResponse>;
 await upload.send({ message: "a" });
 await upload.sendAll([{ message: "b" }]);
+await upload.send({ message: "c" }, { group: 2, layer: 1 });
 upload.supersedeRequests() satisfies void;
+upload.supersedeRequests({ beforeGroup: 2 }, { fromLayer: 1 }) satisfies void;
 upload.setPriority({ urgency: 6 }) satisfies void;
 (await upload.closeAndRecv()) satisfies EchoResponse;
 (await upload.status) satisfies StreamStatus;
@@ -186,7 +190,18 @@ await bidi.sendAll(
 (await bidi.recv()) satisfies EchoResponse | undefined;
 (await bidi.recvTimed()) satisfies TimedMessage<EchoResponse> | undefined;
 (await bidi.headers)["x"] satisfies Uint8Array;
+const tag: MessageOptions = { group: 3 };
+const filters: SupersedeFilter[] = [{ beforeGroup: 3 }, { fromLayer: 1 }];
+await bidi.send({ message: "a" }, tag);
+await bidi.send({ message: "a" }, {});
 bidi.supersedeRequests() satisfies void;
+bidi.supersedeRequests(...filters) satisfies void;
+// @ts-expect-error A filter is a beforeGroup or a fromLayer, by a number.
+bidi.supersedeRequests({ beforeGroup: "2" });
+// @ts-expect-error A filter names what it selects by.
+bidi.supersedeRequests({ group: 2 });
+// @ts-expect-error The options are group and layer, numbers.
+await bidi.send({ message: "a" }, { group: "2" });
 bidi.setPriority({ urgency: 0, incremental: false }) satisfies void;
 await bidi.closeSend();
 

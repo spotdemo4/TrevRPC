@@ -22,6 +22,16 @@ message EchoRequest {
   // DroppableEcho.Bidi: supersede the responses still being written before
   // sending this request's responses.
   bool supersede = 5;
+  // DroppableEcho.Bidi: send this request's responses with these message
+  // options (group and layer), which a supersede selects them by.
+  uint64 group = 6;
+  uint32 layer = 7;
+  // DroppableEcho.Bidi, with supersede: when non-zero, supersede only the
+  // responses whose group is below supersede_before_group, or whose layer is
+  // supersede_from_layer or higher (either, when both are set), instead of
+  // every one.
+  uint64 supersede_before_group = 8;
+  uint32 supersede_from_layer = 9;
 }
 
 message EchoResponse {

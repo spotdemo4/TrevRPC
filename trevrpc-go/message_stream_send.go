@@ -63,6 +63,14 @@ type messageStreamSender struct {
 	// (see uniSendStream.tryWrite), so the streams that wait behind the
 	// congestion window are still here.
 	active [messageStreamLimit]uniSendStream
+	// options are the options of the message of each stream in active, which
+	// supersede selects the streams it resets by.
+	options [messageStreamLimit]MessageOptions
+	// groupFloor is the highest group a supersede has abandoned the groups
+	// below: a message of a lower group that the sender takes afterwards is
+	// dropped too, so the messages read ahead of it, or queued in a batch or
+	// by the application, do not go out after the supersede.
+	groupFloor uint64
 	// finished counts the streams that were finished with FIN and not
 	// abandoned: what STREAM_COUNT announces.
 	finished uint64
@@ -147,16 +155,28 @@ func (s *messageStreamSender) send(ctx context.Context, batch []encodedMessage) 
 func (s *messageStreamSender) sendOne(ctx context.Context, message encodedMessage) error {
 	// A direction that ended has taken every slot, so this checks first.
 	s.mu.Lock()
-	closed := s.closed
+	closed, dropped := s.closed, message.options.Group < s.groupFloor
 	s.mu.Unlock()
 	if closed {
 		return Cancelled("the direction ended")
+	}
+	if dropped {
+		// Its group was superseded before the sender took it.
+		return nil
 	}
 	var slot int
 	select {
 	case slot = <-s.free:
 	case <-ctx.Done():
 		return statusFromContextError(ctx.Err())
+	}
+	// A supersede may have come while it waited for the slot.
+	s.mu.Lock()
+	dropped = message.options.Group < s.groupFloor
+	s.mu.Unlock()
+	if dropped {
+		s.free <- slot
+		return nil
 	}
 	stream, err := s.flow.mux.uni.openUniStream(ctx)
 	if err != nil {
@@ -170,8 +190,18 @@ func (s *messageStreamSender) sendOne(ctx context.Context, message encodedMessag
 		stream.setPriority(priority)
 	}
 	s.mu.Lock()
-	s.active[slot] = stream
+	// Or while it waited for stream credit: the stream is reset at once.
+	dropped = message.options.Group < s.groupFloor
+	if !dropped {
+		s.active[slot] = stream
+		s.options[slot] = message.options
+	}
 	s.mu.Unlock()
+	if dropped {
+		stream.abandon()
+		s.finish(slot, false)
+		return nil
+	}
 
 	buf := appendMessageStream((*s.scratch)[:0], s.flow.id, message)
 	if stream.tryWrite(buf) {
@@ -242,16 +272,19 @@ func (s *messageStreamSender) finish(slot int, counted bool) {
 	s.free <- slot
 }
 
-// supersede abandons every stream of the direction that is still being
-// written: they are reset with code 1, and do not count toward STREAM_COUNT.
-// Streams whose whole message was handed to QUIC are not reset (see active),
-// and messages sent after it are not affected.
-func (s *messageStreamSender) supersede() {
+// supersede abandons the streams of the direction that are still being
+// written and whose messages filters select (see SupersedeFilter): they are
+// reset with code 1, and do not count toward STREAM_COUNT. Streams whose whole
+// message was handed to QUIC are not reset (see active). Messages the sender
+// takes after it are not affected, except that a BeforeGroup filter also
+// drops those of the groups below its group (see groupFloor).
+func (s *messageStreamSender) supersede(filters []SupersedeFilter) {
 	var streams [messageStreamLimit]uniSendStream
 	n := 0
 	s.mu.Lock()
+	s.groupFloor = max(s.groupFloor, supersedeGroupFloor(filters))
 	for i, stream := range s.active {
-		if stream != nil {
+		if stream != nil && supersedeMatches(filters, s.options[i]) {
 			streams[n] = stream
 			n++
 			s.active[i] = nil
@@ -322,10 +355,11 @@ func (f *datagramFlow) appendStreamCount(dst []byte) []byte {
 }
 
 // supersedeMessageStreams abandons the unfinished message streams of the call's
-// sending direction. It is safe on a flow that sends none.
-func (f *datagramFlow) supersedeMessageStreams() {
+// sending direction whose messages filters select. It is safe on a flow that
+// sends none.
+func (f *datagramFlow) supersedeMessageStreams(filters []SupersedeFilter) {
 	if f != nil && f.out != nil {
-		f.out.supersede()
+		f.out.supersede(filters)
 	}
 }
 
@@ -337,12 +371,19 @@ func (f *datagramFlow) supersedeMessageStreams() {
 // the older ones worthless, such as a fresh snapshot of state or a newer video
 // frame, before sending it.
 //
+// With filters, it abandons only the messages that one of them selects by the
+// options they were sent with (see SetMessageOptions and SupersedeFilter), such
+// as the older groups of pictures with BeforeGroup, or the frames that no
+// other frame needs with FromLayer. Without, it abandons every one. BeforeGroup
+// also drops the messages of the older groups that the runtime takes later,
+// which reaches the ones read ahead of the supersede; see BeforeGroup.
+//
 // It affects only the messages the runtime has already taken from the
 // handler's response stream and put on message streams, which is to say the
 // responses of a method whose response delivery is DeliveryDroppable or
 // DeliveryUnreliable, on a call whose client takes message streams. Messages
 // that are still queued in the handler's own stream, or that the handler returns
-// afterwards, are sent as usual, and so are messages that travel as datagrams
+// afterwards, are sent as usual (unless a BeforeGroup filter selects them), and so are messages that travel as datagrams
 // or on the call's stream. quic-go does not report when the peer acknowledged a
 // stream, so a message is not reset once QUIC has sent all of it but at most its
 // last packet, or queued the whole of a message that fits in one: QUIC keeps
@@ -351,13 +392,13 @@ func (f *datagramFlow) supersedeMessageStreams() {
 //
 // It does nothing where the call does not use message streams, and ErrNoHandlerContext
 // is returned for a context that is not a handler's.
-func SupersedeResponses(ctx context.Context) error {
+func SupersedeResponses(ctx context.Context, filters ...SupersedeFilter) error {
 	state, ok := ctx.Value(handlerContextKey{}).(*callState)
 	if !ok {
 		return ErrNoHandlerContext
 	}
 	if state.request != nil {
-		state.request.flow.supersedeMessageStreams()
+		state.request.flow.supersedeMessageStreams(filters)
 	}
 	return nil
 }
@@ -365,5 +406,5 @@ func SupersedeResponses(ctx context.Context) error {
 // requestSuperseder is implemented by the response streams of client calls
 // that can abandon their request message streams.
 type requestSuperseder interface {
-	supersedeRequests()
+	supersedeRequests(filters []SupersedeFilter)
 }

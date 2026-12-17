@@ -322,6 +322,61 @@ func TestSupersedeRequestsAbandonsMessagesAndTheCallStillCompletes(t *testing.T)
 	}
 }
 
+func TestSupersedingOlderGroupsKeepsTheNewGroupsMessagesThatWereSentBeforeIt(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := startTestListenerWith(t, pki, nil, registerMessageStreamService)
+	channel := dialNative(t, pki, listener)
+
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	call, err := BidirectionalStreaming[*testMessage, *testMessage](ctx, channel, droppableChatPath, newTestMessage, bothDroppable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = call.Close() }()
+	if err := call.Send(&testMessage{Value: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := call.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	// Large messages of group 1, so that some are still being written, then
+	// the first message of group 2, which the supersede must leave alone
+	// however far along it is.
+	stale := strings.Repeat("x", 64<<10)
+	for range 10 {
+		if err := call.SendWithOptions(&testMessage{Value: stale}, MessageOptions{Group: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := call.SendWithOptions(&testMessage{Value: "key"}, MessageOptions{Group: 2}); err != nil {
+		t.Fatal(err)
+	}
+	call.SupersedeRequests(BeforeGroup(2))
+	if err := call.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	sawKey := false
+	for {
+		reply, err := call.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if reply.Value == "KEY" {
+			sawKey = true
+		}
+	}
+	if status, ok := call.TerminalStatus(); !ok || !status.IsOK() {
+		t.Fatalf("terminal status = %v, %v", status, ok)
+	}
+	if !sawKey {
+		t.Fatal("the message of the newer group, sent before the supersede, never arrived")
+	}
+}
+
 // chat2 is chat for the method at path.
 func chat2(t *testing.T, transport Transport, path string, messages []string, options ...CallOption) Metadata {
 	t.Helper()

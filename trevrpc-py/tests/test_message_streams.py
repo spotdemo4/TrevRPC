@@ -502,6 +502,27 @@ class SendTest(MessageStreamTest):
         # The large response went the same way.
         self.assertEqual((server_call.datagrams_sent, server_call.streams_sent), (1, 1))
 
+    async def test_a_message_too_large_for_a_datagram_keeps_its_tag_on_the_stream(self) -> None:
+        async with self.channel.bidi_stream(UNRELIABLE) as call:
+            await asyncio.wait_for(call.headers(), WAIT)
+            call.supersede_requests(trevrpc.before_group(2))
+            # Of an older group: dropped when it falls back to a message stream, and `send()`
+            # still succeeds. The small ones are datagrams, which tags do not affect.
+            await call.send(StringValue(value=LARGE), group=1)
+            await call.send(StringValue(value="small"), group=1)
+            response = await asyncio.wait_for(call.recv(), WAIT)
+            assert response is not None
+            self.assertEqual(response.value, "small")
+            await call.send(StringValue(value=LARGE + "!"), group=2)
+            response = await asyncio.wait_for(call.recv(), WAIT)
+            assert response is not None
+            self.assertEqual(response.value, LARGE + "!")
+            await call.close_send()
+            self.assertIsNone(await asyncio.wait_for(call.recv(), WAIT))
+        server_call = self.server.calls[0]
+        self.assertEqual((server_call.datagram_requests, server_call.stream_requests), (1, 1))
+        self.assertEqual((server_call.client_count, server_call.client_stream_count), (1, 1))
+
     async def test_a_message_sent_in_a_datagram_is_not_a_message_stream(self) -> None:
         async with self.channel.bidi_stream(UNRELIABLE) as call:
             await asyncio.wait_for(call.headers(), WAIT)
@@ -728,6 +749,146 @@ class SupersedeTest(MessageStreamTest):
             await asyncio.wait_for(call.send(StringValue(value="newest")), WAIT)
         reply = await call.close_and_recv()
         self.assertEqual(reply.value, "newest")
+
+    async def sent_values(
+        self, call: trevrpc.ClientStreamingCall[StringValue, StringValue]
+    ) -> list[str]:
+        """The requests the server read, once the call is closed, in no particular order."""
+        reply = await asyncio.wait_for(call.close_and_recv(), WAIT)
+        return sorted(reply.value.split(","))
+
+    async def test_superseding_before_a_group_keeps_the_messages_of_newer_groups(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="old1"), group=1)
+            await call.send(StringValue(value="old2"), group=1)
+            await call.send(StringValue(value="key"), group=2)
+            call.supersede_requests(trevrpc.before_group(2))
+            await call.send(StringValue(value="next"), group=2)
+        self.assertEqual(await self.sent_values(call), ["key", "next"])
+        server_call = self.server.calls[0]
+        self.assertEqual((server_call.stream_requests, server_call.client_stream_count), (2, 2))
+        await self.server.changed.wait_until(lambda: len(self.server.reset_streams) == 2)
+        self.assertEqual(self.server.reset_streams, {2: 1, 6: 1})
+
+    async def test_superseding_from_a_layer_keeps_the_lower_layers(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="base1"), group=1)
+            await call.send(StringValue(value="shed1"), group=1, layer=1)
+            await call.send(StringValue(value="base2"), group=2)
+            await call.send(StringValue(value="shed2"), group=2, layer=2)
+            call.supersede_requests(trevrpc.from_layer(1))
+        self.assertEqual(await self.sent_values(call), ["base1", "base2"])
+        server_call = self.server.calls[0]
+        self.assertEqual((server_call.stream_requests, server_call.client_stream_count), (2, 2))
+        await self.server.changed.wait_until(lambda: len(self.server.reset_streams) == 2)
+        self.assertEqual(self.server.reset_streams, {6: 1, 14: 1})
+
+    async def test_several_filters_abandon_what_any_of_them_selects(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="older"), group=1)
+            await call.send(StringValue(value="shed"), group=3, layer=1)
+            await call.send(StringValue(value="kept"), group=3)
+            call.supersede_requests(trevrpc.before_group(2), trevrpc.from_layer(1))
+        self.assertEqual(await self.sent_values(call), ["kept"])
+        self.assertEqual(self.server.calls[0].client_stream_count, 1)
+
+    async def test_without_a_filter_it_abandons_every_message_whatever_its_tag(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="a"), group=7, layer=3)
+            await call.send(StringValue(value="b"))
+            call.supersede_requests()
+            await call.send(StringValue(value="newest"), group=1)
+        self.assertEqual(await self.sent_values(call), ["newest"])
+        self.assertEqual(self.server.calls[0].client_stream_count, 1)
+
+    async def test_a_filter_that_selects_nothing_abandons_nothing(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="a"), group=2)
+            await call.send(StringValue(value="b"), group=3, layer=1)
+            call.supersede_requests(trevrpc.before_group(2), trevrpc.from_layer(2))
+        self.assertEqual(await self.sent_values(call), ["a", "b"])
+        self.assertEqual(self.server.reset_streams, {})
+
+    async def test_it_drops_only_the_waiting_messages_a_filter_selects(self) -> None:
+        call = await self.sink()
+        with entered(MessageStreamSender, "wait") as waiting, stalled(self.connection()):
+            for i in range(MESSAGE_STREAM_LIMIT):
+                await call.send(StringValue(value=str(i)), group=2)
+            # The 17th holds the send lock, waiting for a stream, and the 18th queues behind it.
+            held = asyncio.create_task(call.send(StringValue(value="held"), group=1))
+            queued = asyncio.create_task(call.send(StringValue(value="queued"), group=2))
+            await asyncio.wait_for(waiting.wait(), WAIT)
+            call.supersede_requests(trevrpc.before_group(2))
+            # The older message is dropped: its `send()` returns while every stream is still open.
+            await asyncio.wait_for(held, WAIT)
+            self.assertFalse(queued.done())
+        await asyncio.wait_for(queued, WAIT)
+        values = await self.sent_values(call)
+        self.assertEqual(values, sorted([*map(str, range(MESSAGE_STREAM_LIMIT)), "queued"]))
+
+    async def test_it_drops_a_message_queued_for_the_send_lock_by_its_tag(self) -> None:
+        call = await self.sink()
+        with entered(MessageStreamSender, "wait") as waiting, stalled(self.connection()):
+            for i in range(MESSAGE_STREAM_LIMIT):
+                await call.send(StringValue(value=str(i)), group=2)
+            held = asyncio.create_task(call.send(StringValue(value="held"), group=2))
+            queued = asyncio.create_task(call.send(StringValue(value="queued"), group=1))
+            await asyncio.wait_for(waiting.wait(), WAIT)
+            call.supersede_requests(trevrpc.before_group(2))
+            # The queued message is dropped once it gets the lock; the held one is not selected.
+            self.assertFalse(held.done())
+        await asyncio.wait_for(asyncio.gather(held, queued), WAIT)
+        values = await self.sent_values(call)
+        self.assertEqual(values, sorted([*map(str, range(MESSAGE_STREAM_LIMIT)), "held"]))
+
+    async def test_before_group_also_drops_the_older_groups_sent_after_it(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="old"), group=1)
+            call.supersede_requests(trevrpc.before_group(5))
+            # Below the floor: `send()` succeeds, and nothing goes out.
+            await call.send(StringValue(value="late"), group=1)
+            await call.send(StringValue(value="untagged"))
+            await call.send(StringValue(value="newer"), group=5)
+        self.assertEqual(await self.sent_values(call), ["newer"])
+        self.assertEqual(self.server.calls[0].client_stream_count, 1)
+
+    async def test_a_supersede_without_before_group_does_not_affect_later_messages(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="old"), group=1)
+            call.supersede_requests(trevrpc.from_layer(1))
+            await call.send(StringValue(value="late"), group=1)
+        self.assertEqual(await self.sent_values(call), ["late", "old"])
+
+    async def test_the_bidirectional_call_takes_tags_and_filters(self) -> None:
+        async with self.channel.bidi_stream(DROPPABLE) as call:
+            await asyncio.wait_for(call.headers(), WAIT)
+            with stalled(self.connection()):
+                await call.send(StringValue(value="old"), group=1)
+                await call.send(StringValue(value="key"), group=2)
+                call.supersede_requests(trevrpc.before_group(2))
+            await call.close_send()
+            self.assertEqual(await asyncio.wait_for(self.collect(call), WAIT), ["key"])
+        server_call = self.server.calls[0]
+        self.assertEqual((server_call.stream_requests, server_call.client_stream_count), (1, 1))
+
+    async def test_a_tag_out_of_range_is_refused_before_anything_is_sent(self) -> None:
+        call = await self.sink()
+        for options in ({"group": -1}, {"group": 2**64}, {"layer": 256}, {"layer": -1}):
+            with self.assertRaises(ValueError):
+                await call.send(StringValue(value="x"), **options)
+        with self.assertRaises(ValueError):
+            trevrpc.before_group(-1)
+        with self.assertRaises(ValueError):
+            trevrpc.from_layer(256)
+        await call.send(StringValue(value="ok"), group=2**64 - 1, layer=255)
+        self.assertEqual(await self.sent_values(call), ["ok"])
 
     async def test_it_does_nothing_before_the_answer(self) -> None:
         gate = asyncio.Event()

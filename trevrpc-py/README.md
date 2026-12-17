@@ -169,9 +169,40 @@ await call.send(newest)
 
 It resets the request message streams whose end has not gone out in a packet yet, and drops the
 messages `send()` still holds back for a stream. It affects only messages already handed to
-`send()`, and does nothing where the call has no message streams (QMux over TLS, a server that
+`send()` (but see `before_group` below), and does nothing where the call has no message streams (QMux over TLS, a server that
 does not answer them, a request on the call's stream or in a datagram). aioquic has no stream
 priorities, so message streams do not take the call's priority.
+
+To abandon only some of the unfinished messages, tag each message with a `group` (an increasing
+number, such as a group of pictures, from 0 to 2^64 - 1) and a `layer` (0 for the base layer that
+others depend on, up to 255 for messages fewer others depend on), and give `supersede_requests()`
+filters. An untagged message is group 0 and layer 0, and the tags never leave the client:
+
+```python
+await call.send(keyframe, group=2)
+await call.send(delta, group=2, layer=1)
+
+# Before the next keyframe: abandon what is left of the groups below 3.
+call.supersede_requests(trevrpc.before_group(3))
+await call.send(next_keyframe, group=3)
+
+# Under congestion: shed layer 1 and above, in every group.
+call.supersede_requests(trevrpc.from_layer(1))
+```
+
+`before_group(g)` selects the messages whose group is below `g`, and `from_layer(l)` those whose
+layer is `l` or higher (`from_layer(0)` selects every message). A supersede given several filters
+abandons the messages that any of them selects, and one given none abandons everything.
+
+`before_group(g)` also lasts: the client keeps dropping every message of a group below `g` that it
+takes for a message stream afterwards, so a message sent after the supersede, or one your own code
+held back, does not go out either, and its `send()` succeeds as if it had (a superseded message is
+not an error). The highest `g` given so far counts, a lower one does not lower it, and `from_layer`
+and a supersede without filters do not set it. A call that supersedes by group should therefore tag
+every message: an untagged one is group 0, which any `before_group` above 0 drops.
+
+Tags are ignored by messages that travel as datagrams or on the call's stream, and out-of-range values raise
+`ValueError`.
 
 ## Compression
 

@@ -19,6 +19,7 @@ import {
   encodeRequestFrame,
   encodeStreamCountFrame,
 } from "./framing.js";
+import { selects, supersedeSelection } from "./message-options.js";
 import { normalizeMetadata, validateMetadata } from "./metadata.js";
 import { checkPriority, sendOrder } from "./priority.js";
 import {
@@ -207,10 +208,14 @@ export class Call {
   #queried = false;
   /** The call's stream compression, or undefined if its method or transport has none. */
   #streams;
-  /** Request messages of a call that queues them, for the flush loop, in order. */
+  /**
+   * Request messages of a call that queues them, for the flush loop, in order: `{ message,
+   * options, resolve, reject, dropped }`, where `options` are the message's options (see
+   * checkMessageOptions()) and `dropped` is set when supersedeRequests() overtook the message.
+   */
   #unsent = [];
-  /** How often supersedeRequests() ran, to tell the messages it overtook, which it drops. */
-  #supersedes = 0;
+  /** The messages the flush loop took from #unsent and has not finished with, in order. */
+  #batch = [];
   /** Settles when the flush loop has sent everything queued so far. */
   #sendTail = Promise.resolve();
   #flushing = false;
@@ -589,9 +594,10 @@ export class Call {
    * message stream of its own, once the server accepted them, and on the call's stream before that
    * and without them. Of a call that sends message streams, the promise settles once the message
    * has a stream to open, which waits while the call has as many as it may, and for the session's
-   * stream credit.
+   * stream credit. `options` are the message's options, which supersedeRequests() selects it by
+   * (see checkMessageOptions()); a message on the call's stream, or in a datagram, ignores them.
    */
-  sendMessage(body) {
+  sendMessage(body, options) {
     if (this.#uploadEnded !== undefined) {
       return Promise.reject(this.#uploadEnded);
     }
@@ -610,7 +616,7 @@ export class Call {
       }
       return this.#upload(
         new Promise((resolve, reject) => {
-          this.#unsent.push({ message, resolve, reject, superseded: this.#supersedes });
+          this.#unsent.push({ message, options, resolve, reject, dropped: false });
           if (!this.#flushing) {
             this.#flushing = true;
             // Messages sent in the same turn are packed together; nothing waits for a timer.
@@ -629,37 +635,43 @@ export class Call {
    * while a datagram waits for send-buffer space join the next one.
    */
   async #flush() {
-    let inFlight = [];
     try {
       while (this.#unsent.length > 0) {
         if (this.#uploadEnded !== undefined) {
           throw this.#uploadEnded;
         }
-        inFlight = this.#takeBatch();
+        this.#batch = this.#takeBatch();
         if (
-          inFlight.length === 0 ||
-          !(await this.#flow.send(inFlight.map(messageOf), this.signal))
+          this.#batch.length === 0 ||
+          !(await this.#flow.send(this.#batch.map(messageOf), this.signal))
         ) {
           // Not a datagram: a head message that never fits, a datagram that failed to send, or a
           // direction without datagrams.
-          inFlight = inFlight.length > 0 ? inFlight : [this.#unsent.shift()];
-          for (const { message, superseded } of inFlight) {
+          if (this.#batch.length === 0) {
+            this.#batch = [this.#unsent.shift()];
+          }
+          for (const { message, options, dropped } of this.#batch) {
             if (!this.#flow.sendsStreams) {
               await this.#writeStream(encodeOutgoingFrame(message, this.#maxFrameSize));
-            } else if (superseded === this.#supersedes) {
-              await this.#flow.sendMessageStream(message, this.signal);
+            } else if (!dropped) {
+              await this.#flow.sendMessageStream(message, this.signal, options);
             }
             // A message that supersedeRequests() overtook while it was in a datagram that failed,
             // or behind another message waiting for its stream, has no stream, and is dropped.
+            // The `dropped` of the messages after this one can change while it waits, so each is
+            // read when its turn comes.
           }
         }
-        for (const item of inFlight) {
+        const sent = this.#batch;
+        this.#batch = [];
+        for (const item of sent) {
           item.resolve();
         }
-        inFlight = [];
       }
     } catch (error) {
-      for (const item of [...inFlight, ...this.#unsent.splice(0)]) {
+      const failed = [...this.#batch, ...this.#unsent.splice(0)];
+      this.#batch = [];
+      for (const item of failed) {
         item.reject(error);
       }
     } finally {
@@ -820,30 +832,41 @@ export class Call {
   }
 
   /**
-   * Abandons the call's request messages that the runtime holds but did not send yet: the message
-   * streams that are still being written are reset with code 1, and the messages that wait for a
-   * slot among the call's streams or for stream credit, which have no stream yet, are dropped.
-   * Streams that were ended with FIN are left alone, and stay counted. Messages sent afterwards
-   * are not affected, nor are datagrams, which cannot be taken back, and messages that travel on
-   * the call's stream. It does nothing for a call that has no message streams (yet).
+   * Abandons the call's request messages that the runtime holds but did not send yet and that
+   * `filters` select (see supersedeSelection(); none select every message): the message streams
+   * that are still being written are reset with code 1, and the messages that wait for a slot
+   * among the call's streams or for stream credit, which have no stream yet, are dropped. Streams
+   * that were ended with FIN are left alone, and stay counted, and so are the messages the filters
+   * do not select. Messages sent afterwards are not affected, except that a `beforeGroup` filter
+   * lasts: every message of a lower group that the call takes for a message stream afterwards is
+   * dropped too (sending it succeeds), which reaches the messages the application or the flush
+   * loop had not handed over yet; the floor only rises (see MessageStreamSender.supersede()).
+   * Datagrams cannot be taken back, and neither are messages that travel on the call's stream. It
+   * does nothing for a call that has no message streams (yet). Throws for a filter that is not
+   * one, even then.
    */
-  supersedeRequests() {
+  supersedeRequests(filters) {
+    const selection = supersedeSelection(filters);
     const flow = this.#flow;
     if (flow === undefined || !flow.sendsStreams) {
       return;
     }
-    this.#supersedes += 1;
     // Queued messages that would go on a message stream have no stream yet.
     const kept = [];
     for (const item of this.#unsent) {
-      if (this.#fitsDatagram(item.message)) {
-        kept.push(item);
-      } else {
+      if (selects(selection, item.options) && !this.#fitsDatagram(item.message)) {
+        item.dropped = true;
         item.resolve();
+      } else {
+        kept.push(item);
       }
     }
     this.#unsent = kept;
-    flow.supersedeMessageStreams();
+    // Messages the flush loop took already may still fall back to message streams, in turn.
+    for (const item of this.#batch) {
+      item.dropped ||= selects(selection, item.options);
+    }
+    flow.supersedeMessageStreams(selection);
   }
 
   /** Whether `message` alone goes in a datagram, if the call has any. */

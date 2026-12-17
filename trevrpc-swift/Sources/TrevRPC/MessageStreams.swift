@@ -23,15 +23,31 @@ final class MessageStreamSender: Sendable {
         /// The task opening the stream, until it opened.
         var opening: Task<any ClientStream, any Error>?
         var stream: (any ClientStream)?
+        /// What the message was sent with, which a supersede selects it by.
+        var options: MessageOptions
         /// Superseded or closed: the stream is reset, unless the stack already took its end.
         var abandoned = false
+    }
+
+    /// The message a send is about to put on a stream, or is waiting to: sends do not overlap, so
+    /// there is at most one.
+    private struct Pending {
+        var options: MessageOptions
+        /// A supersede that selected the message came since it was sent: it is dropped instead of
+        /// taking a stream.
+        var superseded = false
     }
 
     private struct State {
         var enabled = false
         var closed = false
-        /// Counts supersedes: a message sent before one, still waiting for a stream, is dropped.
-        var epoch: UInt64 = 0
+        /// The latest message sent: one that a supersede selects while it still waits for a stream
+        /// is dropped. It stays after the message left the sender, where it has no effect.
+        var pending = Pending(options: MessageOptions())
+        /// The highest group a supersede abandoned the groups below, which only goes up: a message of
+        /// a lower group that a send hands over afterwards is dropped too, so a message that the
+        /// application held back, or that waits for a stream, does not go out after the supersede.
+        var groupFloor: UInt64 = 0
         var open: [UInt64: Open] = [:]
         var nextToken: UInt64 = 0
         /// Streams whose end the stack took: what STREAM_COUNT reports.
@@ -55,21 +71,30 @@ final class MessageStreamSender: Sendable {
         self.flow = flow
     }
 
+    /// How many sends wait for a stream, for tests.
+    var waiterCount: Int { state.waiterCount }
+
     /// Whether the call may send its messages on message streams now.
     var isEnabled: Bool { state.peek { $0.enabled && !$0.closed } }
 
-    /// Counts supersedes; a send takes it when it starts.
-    var epoch: UInt64 { state.peek { $0.epoch } }
+    /// A message is sent with `options`: a supersede from now on that selects it drops it if it
+    /// waits for a message stream, and one before its group has dropped it already. Sends do not
+    /// overlap, so this replaces the previous message.
+    func begin(_ options: MessageOptions) {
+        state.withLock { $0.pending = Pending(options: options) }
+    }
 
     /// The server's ANSWER accepted request message streams.
     func enable() {
         state.withLock { $0.enabled = true }
     }
 
-    /// Sends a message frame on a stream of its own, of the call's `priority`: waits while the call
-    /// has `messageStreamLimit` streams open, then for the server's stream credit. A message sent
-    /// before a supersede that came since `epoch` is dropped instead.
-    func send(_ frame: [UInt8], priority: Priority?, epoch: UInt64) async -> Outcome {
+    /// Sends the message frame of the latest ``begin(_:)`` on a stream of its own, of the call's
+    /// `priority`: waits while the call has `messageStreamLimit` streams open, then for the server's
+    /// stream credit. A message that a supersede selected since it began, or whose group is below
+    /// one a supersede with ``SupersedeFilter/beforeGroup(_:)`` abandoned, is dropped instead, and
+    /// is not counted.
+    func send(_ frame: [UInt8], priority: Priority?) async -> Outcome {
         enum Slot {
             case token(UInt64)
             case superseded
@@ -77,11 +102,11 @@ final class MessageStreamSender: Sendable {
         }
         let slot = await state.wait { state -> Slot? in
             if state.closed { return .closed }
-            if state.epoch != epoch { return .superseded }
+            if state.pending.superseded || state.pending.options.group < state.groupFloor { return .superseded }
             guard state.open.count < messageStreamLimit else { return nil }
             let token = state.nextToken
             state.nextToken += 1
-            state.open[token] = Open()
+            state.open[token] = Open(options: state.pending.options)
             return .token(token)
         }
         let token: UInt64
@@ -145,15 +170,21 @@ final class MessageStreamSender: Sendable {
         }
     }
 
-    /// Resets the streams the stack has not taken the end of, and drops the messages that wait for
-    /// a stream. Does nothing without message streams, and after the request side ended.
-    func supersede() {
+    /// Resets the streams the stack has not taken the end of, and drops the message that waits for
+    /// a stream, when `filters` select their messages (see ``SupersedeFilter``): every one without
+    /// filters. Does nothing without message streams, and after the request side ended.
+    ///
+    /// A ``SupersedeFilter/beforeGroup(_:)`` filter lasts: the sender also drops the messages of the
+    /// groups below its group that are sent afterwards, whatever else the supersede selects. The
+    /// other filters, and a supersede without, do not.
+    func supersede(_ filters: [SupersedeFilter]) {
         guard
             let (streams, openings) = state.withLock({
                 state -> ([any ClientStream], [Task<any ClientStream, any Error>])? in
                 guard state.enabled && !state.closed else { return nil }
-                state.epoch += 1
-                return Self.abandonAll(&state)
+                state.groupFloor = max(state.groupFloor, SupersedeFilter.groupFloor(filters))
+                if SupersedeFilter.select(filters, state.pending.options) { state.pending.superseded = true }
+                return Self.abandon(&state) { SupersedeFilter.select(filters, $0) }
             })
         else { return }
         reset(streams, openings)
@@ -170,15 +201,18 @@ final class MessageStreamSender: Sendable {
     func abandon() {
         let (streams, openings) = state.withLock { state in
             state.closed = true
-            return Self.abandonAll(&state)
+            return Self.abandon(&state) { _ in true }
         }
         reset(streams, openings)
     }
 
-    private static func abandonAll(_ state: inout State) -> ([any ClientStream], [Task<any ClientStream, any Error>]) {
+    /// Marks the open streams whose message `selects` abandoned, and returns what to reset.
+    private static func abandon(_ state: inout State, _ selects: (MessageOptions) -> Bool) -> (
+        [any ClientStream], [Task<any ClientStream, any Error>]
+    ) {
         var streams: [any ClientStream] = []
         var openings: [Task<any ClientStream, any Error>] = []
-        for token in state.open.keys {
+        for (token, open) in state.open where selects(open.options) {
             state.open[token]?.abandoned = true
             if let stream = state.open[token]?.stream { streams.append(stream) }
             if let opening = state.open[token]?.opening { openings.append(opening) }

@@ -60,7 +60,8 @@ once the server's ANSWER accepted message streams: until then they go on
 the call's stream, as they do on a connection that has none. The server's
 response datagrams and message streams are accepted whichever directions
 are set. Such messages can be lost or reordered, never duplicated; those
-of message streams are lost only if `supersede/1` abandoned them.
+of message streams are lost only if `supersede/1,2` abandoned them, all
+of them or those a tag selects (see `send/3`).
 Such a call is never optimistic. Neither a call nor a server
 stream-compresses a `droppable` or `unreliable` direction: it offers and
 answers stream compression only for the others, and its messages are
@@ -129,6 +130,7 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     client_stream/3,
     bidi/3,
     send/2,
+    send/3,
     close_send/1,
     close_and_recv/1,
     recv/1,
@@ -137,6 +139,7 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     recv_timed/2,
     headers/1,
     supersede/1,
+    supersede/2,
     set_priority/2,
     cancel/1
 ]).
@@ -687,9 +690,32 @@ the codec cannot encode abandons the call with an `internal` status.
 """.
 -spec send(call(), term()) ->
     ok | {invalid, trevrpc_status:status()} | {error, trevrpc_status:status()}.
-send(#client_call{kind = Kind, codec = Codec, check = Check} = Call, Request) when
+send(Call, Request) ->
+    send(Call, Request, #{}).
+
+-doc """
+`send/2` for a request message sent with `Options`, a map of its tags:
+
+- `group` (an unsigned 64-bit integer, 0 if absent) says which independently
+  usable run of messages the message belongs to, such as a group of pictures,
+  which begins with a keyframe that nothing before it is needed to decode.
+  Groups are meant to increase.
+- `layer` (0 to 255, 0 if absent) says how much the other messages depend on
+  the message: 0 for the base, which the others need, and higher for messages
+  fewer others need.
+
+`supersede/2` abandons the unfinished messages by these tags. They stay with
+the sender and are never sent, and matter only to a message that goes on a
+message stream, as `supersede/1` describes; a message that travels in a
+datagram or on the call's stream ignores them. Raises `badarg` for options
+that are not such a map, unknown keys included, before anything is sent.
+""".
+-spec send(call(), term(), trevrpc_message_options:options()) ->
+    ok | {invalid, trevrpc_status:status()} | {error, trevrpc_status:status()}.
+send(#client_call{kind = Kind, codec = Codec, check = Check} = Call, Request, Options) when
     Kind =:= client_streaming; Kind =:= bidirectional_streaming
 ->
+    Tag = trevrpc_message_options:normalize(Options),
     case state(Call) of
         #cstate{send_closed = true} ->
             erlang:error(send_closed);
@@ -697,7 +723,7 @@ send(#client_call{kind = Kind, codec = Codec, check = Check} = Call, Request) wh
             case trevrpc_codec:encode(Codec, Request) of
                 {ok, Message} ->
                     case checked(Check, Request, Message) of
-                        {ok, Checked} -> send_message(Call, State, Checked);
+                        {ok, Checked} -> send_message(Call, State, Checked, Tag);
                         {error, Status} -> {invalid, Status}
                     end;
                 error ->
@@ -706,10 +732,10 @@ send(#client_call{kind = Kind, codec = Codec, check = Check} = Call, Request) wh
         #cstate{terminal = Terminal} ->
             {error, terminal_status(Terminal)}
     end;
-send(_Call, _Message) ->
+send(_Call, _Message, _Options) ->
     erlang:error(badarg).
 
-send_message(Call, State, Message) ->
+send_message(Call, State, Message, Tag) ->
     case before_send(Call, State, iolist_size(Message)) of
         {ok, #cstate{datagram_sender = undefined, message_sender = Streams} = Ready} ->
             {Frame, Encoded} = encode_request(Call, Ready, Message),
@@ -717,7 +743,7 @@ send_message(Call, State, Message) ->
                 true ->
                     %% On a message stream of its own, once the server's
                     %% ANSWER accepted them.
-                    stream_request(Call, Encoded, Frame);
+                    stream_request(Call, Encoded, Frame, Tag);
                 false ->
                     put_state(Call, keep(Encoded, Message)),
                     write(Call, Frame, false)
@@ -727,13 +753,15 @@ send_message(Call, State, Message) ->
             %% failed, on a message stream, and else on the stream.
             {Frame, Encoded} = encode_request(Call, Ready, Message),
             Deadline = Call#client_call.deadline,
-            case trevrpc_datagram_sender:send(Frame, Deadline, Sender) of
+            case trevrpc_datagram_sender:send(Frame, Tag, Deadline, Sender) of
                 {sent, Next} ->
                     put_state(Call, Encoded#cstate{datagram_sender = Next});
                 {stream, Next} ->
                     case trevrpc_message_stream_sender:enabled(Streams) of
                         true ->
-                            stream_request(Call, Encoded#cstate{datagram_sender = Next}, Frame);
+                            stream_request(
+                                Call, Encoded#cstate{datagram_sender = Next}, Frame, Tag
+                            );
                         false ->
                             put_state(Call, Encoded#cstate{datagram_sender = Next}),
                             write(Call, Frame, false)
@@ -745,9 +773,9 @@ send_message(Call, State, Message) ->
 
 %% A request message on a message stream of its own, which waits for a free
 %% slot within the call's deadline.
-stream_request(Call, #cstate{message_sender = Sender} = State, Frame) ->
+stream_request(Call, #cstate{message_sender = Sender} = State, Frame, Tag) ->
     put_state(Call, State),
-    case trevrpc_message_stream_sender:send(Frame, Call#client_call.deadline, Sender) of
+    case trevrpc_message_stream_sender:send(Frame, Tag, Call#client_call.deadline, Sender) of
         ok ->
             ok;
         {error, timeout} ->
@@ -1273,18 +1301,56 @@ requests `send/2` handed over while the connection had no room for
 another stream, or no stream credit; a stream the connection took, its FIN
 included, is not reset, even before the server acknowledged it, so its
 message still arrives. It affects only the requests already put on message
-streams, never those sent afterwards, and does nothing where the call has
+streams, never those sent afterwards (but see `{before_group, Group}` in
+`supersede/2`), and does nothing where the call has
 no message streams: when its `delivery` does not make the requests
 `droppable` or `unreliable`, before the server's ANSWER accepted them, on
 connections other than native QUIC, and on servers without them. Raises
-`badarg` on a call that does not stream requests.
+`badarg` on a call that does not stream requests. `supersede/2` abandons
+only the requests that tags select.
 """.
 -spec supersede(call()) -> ok.
-supersede(#client_call{kind = Kind} = Call) when
+supersede(Call) ->
+    supersede(Call, []).
+
+-doc """
+`supersede/1` for only the request messages that `Filters` select by the tags
+they were sent with (see `send/3`), such as the messages of the older groups of
+pictures, or the frames that no other frame depends on. A message is abandoned
+if any filter selects it, and the others are written as if nothing happened:
+
+- `{before_group, Group}` selects the messages whose group is below `Group`
+  (an unsigned 64-bit integer): superseding with it right before the first
+  message of a new group, such as a keyframe, abandons what is left of the
+  older groups without touching the messages of the new group that are still
+  being written. Unlike the other filters, it lasts: the sender also drops
+  every message of a group below `Group` that it takes for a message stream
+  afterwards, so the messages of older groups that were not handed to it yet
+  when the call superseded, such as those a datagram that failed was to carry or that the application
+  holds in a buffer of its own,
+  do not go out after it either, and neither do those sent later. The send
+  of a dropped message succeeds, as one that went out. Requests that went in
+  a datagram, or on the call's stream, are never dropped. A call that supersedes
+  by group should therefore tag every message: an untagged one is group 0,
+  which any `before_group` above 0 drops.
+- `{from_layer, Layer}` (0 to 255) selects the messages whose layer is `Layer`
+  or higher, in every group: it sheds the messages that fewer others depend on
+  and keeps the lower layers, such as the base layer of a video, decodable.
+  `{from_layer, 0}` selects every message.
+
+An empty list of filters selects every message, as `supersede/1` does. Raises
+`badarg` for a filter that is none of these, and on a call that does not stream
+requests. Like `supersede/1`, it affects only the requests already put on
+message streams, except that `before_group` also drops the requests of the
+older groups that the call takes afterwards, as above.
+""".
+-spec supersede(call(), [trevrpc_message_options:filter()]) -> ok.
+supersede(#client_call{kind = Kind} = Call, Filters) when
     Kind =:= client_streaming; Kind =:= bidirectional_streaming
 ->
-    trevrpc_message_stream_sender:supersede((state(Call))#cstate.message_sender);
-supersede(_Call) ->
+    Selected = trevrpc_message_options:filters(Filters),
+    trevrpc_message_stream_sender:supersede(Selected, (state(Call))#cstate.message_sender);
+supersede(_Call, _Filters) ->
     erlang:error(badarg).
 
 -doc """

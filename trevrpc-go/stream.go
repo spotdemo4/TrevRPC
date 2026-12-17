@@ -73,7 +73,7 @@ type contextCancelReadStream interface {
 // messagePipe is a sendable message stream.
 type messagePipe[T any] struct {
 	ctx       context.Context
-	messages  chan T
+	messages  chan pipedMessage[T]
 	done      chan struct{}
 	closeOnce sync.Once
 	errMu     sync.Mutex
@@ -91,7 +91,7 @@ func newMessagePipe[T any](ctx context.Context) *messagePipe[T] {
 		ctx = context.Background()
 	}
 
-	return &messagePipe[T]{ctx: ctx, messages: make(chan T), done: make(chan struct{})}
+	return &messagePipe[T]{ctx: ctx, messages: make(chan pipedMessage[T]), done: make(chan struct{})}
 }
 
 // newBufferedMessagePipe is newMessagePipe with room for buffer messages, so
@@ -100,7 +100,7 @@ func newMessagePipe[T any](ctx context.Context) *messagePipe[T] {
 // is closed without an error are still yielded.
 func newBufferedMessagePipe[T any](ctx context.Context, buffer int) *messagePipe[T] {
 	pipe := newMessagePipe[T](ctx)
-	pipe.messages = make(chan T, buffer)
+	pipe.messages = make(chan pipedMessage[T], buffer)
 	return pipe
 }
 
@@ -111,18 +111,36 @@ type readyReceiver[T any] interface {
 	recvReady() (T, bool, error)
 }
 
+// pipedMessage is a message in a messagePipe, with the options it was sent
+// with.
+type pipedMessage[T any] struct {
+	message T
+	options MessageOptions
+}
+
 func (s *messagePipe[T]) recvReady() (T, bool, error) {
+	message, _, ok, err := s.recvReadyWithOptions()
+	return message, ok, err
+}
+
+// recvReadyWithOptions implements optionsReceiver.
+func (s *messagePipe[T]) recvReadyWithOptions() (T, MessageOptions, bool, error) {
 	select {
-	case message := <-s.messages:
-		return message, true, nil
+	case piped := <-s.messages:
+		return piped.message, piped.options, true, nil
 	default:
 		var zero T
-		return zero, false, nil
+		return zero, MessageOptions{}, false, nil
 	}
 }
 
 // Send adds one message to the stream.
 func (s *messagePipe[T]) Send(message T) error {
+	return s.SendWithOptions(message, MessageOptions{})
+}
+
+// SendWithOptions adds one message to the stream, sent with options.
+func (s *messagePipe[T]) SendWithOptions(message T, options MessageOptions) error {
 	if err := s.uploadError(); err != nil {
 		return err
 	}
@@ -138,7 +156,7 @@ func (s *messagePipe[T]) Send(message T) error {
 	}
 
 	select {
-	case s.messages <- message:
+	case s.messages <- pipedMessage[T]{message: message, options: options}:
 		return nil
 	case <-s.done:
 		return s.closedError()
@@ -148,23 +166,28 @@ func (s *messagePipe[T]) Send(message T) error {
 }
 
 func (s *messagePipe[T]) Recv() (T, error) {
+	message, _, err := s.recvWithOptions()
+	return message, err
+}
+
+// recvWithOptions implements optionsReceiver.
+func (s *messagePipe[T]) recvWithOptions() (T, MessageOptions, error) {
+	var zero T
 	select {
-	case message := <-s.messages:
-		return message, nil
+	case piped := <-s.messages:
+		return piped.message, piped.options, nil
 	case <-s.done:
-		var zero T
 		if err := s.closeError(); err != nil {
-			return zero, err
+			return zero, MessageOptions{}, err
 		}
 		select {
-		case message := <-s.messages:
-			return message, nil
+		case piped := <-s.messages:
+			return piped.message, piped.options, nil
 		default:
 		}
-		return zero, io.EOF
+		return zero, MessageOptions{}, io.EOF
 	case <-s.ctx.Done():
-		var zero T
-		return zero, statusFromContextError(s.ctx.Err())
+		return zero, MessageOptions{}, statusFromContextError(s.ctx.Err())
 	}
 }
 
@@ -355,12 +378,29 @@ type encodeStream[T ProtoMessage] struct {
 	// upload, when set, encodes the messages of an optimistic call instead;
 	// see optimisticUpload.
 	upload *optimisticUpload
+	// tagged is inner when it yields its messages with their options, which
+	// the requests of a client call do.
+	tagged optionsReceiver[T]
+	// handlerOptions, when set, are the options that the handler whose
+	// responses these are set with SetMessageOptions.
+	handlerOptions *handlerMessageOptions
+}
+
+// optionsReceiver is implemented by the streams whose messages carry their own
+// MessageOptions, such as the request pipe of a client call.
+type optionsReceiver[T any] interface {
+	// recvWithOptions is Recv that also returns the message's options.
+	recvWithOptions() (T, MessageOptions, error)
+	// recvReadyWithOptions is recvReady that also returns the message's
+	// options.
+	recvReadyWithOptions() (T, MessageOptions, bool, error)
 }
 
 // newEncodeStream wraps a protobuf message stream and yields messages encoded
 // as MESSAGE frames.
 func newEncodeStream[T ProtoMessage](inner MessageStream[T]) encodedStream {
-	return &encodeStream[T]{inner: inner}
+	tagged, _ := inner.(optionsReceiver[T])
+	return &encodeStream[T]{inner: inner, tagged: tagged}
 }
 
 // newCompressedEncodeStream is newEncodeStream whose messages compressor may
@@ -373,7 +413,12 @@ func newCompressedEncodeStream[T ProtoMessage](inner MessageStream[T], compresso
 // messages of the handler whose context is ctx, compressed as the call
 // negotiated.
 func newResponseEncodeStream[T ProtoMessage](ctx contextValuer, inner MessageStream[T]) encodedStream {
-	return &encodeStream[T]{inner: inner, compressor: responseCompressorFromContext(ctx), stream: responseStreamsFromContext(ctx).responseCompressor()}
+	return &encodeStream[T]{
+		inner:          inner,
+		compressor:     responseCompressorFromContext(ctx),
+		stream:         responseStreamsFromContext(ctx).responseCompressor(),
+		handlerOptions: handlerMessageOptionsFromContext(ctx),
+	}
 }
 
 // setCompressors implements compressorSetter.
@@ -415,15 +460,38 @@ func (s *encodeStream[T]) trevrpcContextCancelsRecv() bool {
 }
 
 func (s *encodeStream[T]) Recv() (encodedMessage, error) {
+	if s.tagged != nil {
+		message, options, err := s.tagged.recvWithOptions()
+		if err != nil {
+			return encodedMessage{}, err
+		}
+		return s.encodeWithOptions(message, options)
+	}
 	message, err := s.inner.Recv()
 	if err != nil {
 		return encodedMessage{}, err
 	}
+	// The handler sets the options before its stream yields the message, and
+	// the stream is read on this goroutine, so they are the message's.
+	return s.encodeWithOptions(message, s.handlerOptions.load())
+}
 
-	return s.encode(message)
+// encodeWithOptions encodes message, which was sent with options.
+func (s *encodeStream[T]) encodeWithOptions(message T, options MessageOptions) (encodedMessage, error) {
+	encoded, err := s.encode(message)
+	encoded.options = options
+	return encoded, err
 }
 
 func (s *encodeStream[T]) recvReady() (encodedMessage, bool, error) {
+	if s.tagged != nil {
+		message, options, ok, err := s.tagged.recvReadyWithOptions()
+		if !ok || err != nil {
+			return encodedMessage{}, false, err
+		}
+		encoded, err := s.encodeWithOptions(message, options)
+		return encoded, err == nil, err
+	}
 	ready, ok := s.inner.(readyReceiver[T])
 	if !ok {
 		return encodedMessage{}, false, nil
@@ -432,7 +500,7 @@ func (s *encodeStream[T]) recvReady() (encodedMessage, bool, error) {
 	if !ok || err != nil {
 		return encodedMessage{}, false, err
 	}
-	encoded, err := s.encode(message)
+	encoded, err := s.encodeWithOptions(message, s.handlerOptions.load())
 	return encoded, err == nil, err
 }
 

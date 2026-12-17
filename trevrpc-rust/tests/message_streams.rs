@@ -13,7 +13,9 @@ use trevrpc::client::{CallOptions, ChannelConfig, QuicTransport};
 use trevrpc::codec::Prost;
 use trevrpc::framing::frame_type;
 use trevrpc::server::{RouteOptions, Server, ServerOptions};
-use trevrpc::{Metadata, MethodDelivery, RpcKind, RpcRequest, Status};
+use trevrpc::{
+    MessageOptions, Metadata, MethodDelivery, RpcKind, RpcRequest, Status, SupersedeFilter,
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -32,6 +34,11 @@ const PUSH: &str = "/ms.Echo/Push";
 /// Sends a response that fills a receive window, then, when the test says so, supersedes it and
 /// sends a last one.
 const PUSH_AND_SUPERSEDE: &str = "/ms.Echo/PushAndSupersede";
+/// Sends a response of group 3 and layer 1 that fills a receive window, then, when the test says
+/// so, supersedes the groups below 2, which does not select it, and sends a message of group 4.
+const PUSH_AND_SUPERSEDE_OLD_GROUPS: &str = "/ms.Echo/PushAndSupersedeOldGroups";
+/// Like [`PUSH_AND_SUPERSEDE_OLD_GROUPS`], but supersedes layer 1 and above, which selects it.
+const PUSH_AND_SUPERSEDE_LAYER: &str = "/ms.Echo/PushAndSupersedeLayer";
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct Blob {
@@ -187,6 +194,65 @@ fn register_routes(server: &mut Server, signals: &Signals) {
                                     supersede.notified().await;
                                     context.supersede_responses();
                                     Some((Ok(b"final".to_vec()), 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }));
+                Ok(responses)
+            }
+        },
+    );
+    route_tagged_supersede(
+        server,
+        PUSH_AND_SUPERSEDE_OLD_GROUPS,
+        signals,
+        &OLDER_THAN_GROUP_2,
+    );
+    route_tagged_supersede(server, PUSH_AND_SUPERSEDE_LAYER, signals, &FROM_LAYER_1);
+}
+
+const OLDER_THAN_GROUP_2: [SupersedeFilter; 1] = [SupersedeFilter::before_group(2)];
+const FROM_LAYER_1: [SupersedeFilter; 1] = [SupersedeFilter::from_layer(1)];
+
+/// A route whose handler tags a response that fills a receive window with group 3 and layer 1, and
+/// then, when the test says so, supersedes the unfinished responses that `filters` select and
+/// sends a small one of group 4.
+fn route_tagged_supersede(
+    server: &mut Server,
+    path: &str,
+    signals: &Signals,
+    filters: &'static [SupersedeFilter],
+) {
+    let supersede = Arc::clone(&signals.supersede);
+    server.route_streaming_with_options(
+        path,
+        RpcKind::BidirectionalStreaming,
+        RouteOptions::new().with_delivery(MethodDelivery::DROPPABLE),
+        move |context, _body, requests| {
+            let supersede = Arc::clone(&supersede);
+            async move {
+                drop(requests);
+                let responses: trevrpc::stream::BoxStream<Vec<u8>> =
+                    Box::pin(futures_util::stream::unfold(0_u8, move |step| {
+                        let supersede = Arc::clone(&supersede);
+                        let context = context.clone();
+                        async move {
+                            // The options are set right before the stream yields the message
+                            // they are for.
+                            match step {
+                                0 => {
+                                    context.set_message_options(
+                                        MessageOptions::new().with_group(3).with_layer(1),
+                                    );
+                                    Some((Ok(vec![1_u8; 200 * 1024]), 1))
+                                }
+                                1 => {
+                                    supersede.notified().await;
+                                    context.supersede_responses_matching(filters);
+                                    context
+                                        .set_message_options(MessageOptions::new().with_group(4));
+                                    Some((Ok(b"mid".to_vec()), 2))
                                 }
                                 _ => None,
                             }
@@ -951,6 +1017,129 @@ async fn superseding_responses_resets_the_unfinished_streams_and_leaves_them_out
     ensure_eq!(call.stream_count, Some(1));
 
     wire.close().await?;
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A handler that supersedes by group abandons the unfinished responses of older groups only: the
+/// one that its filter does not select, which is being written, is still delivered whole, and so
+/// is the newer one.
+#[tokio::test]
+async fn a_handler_superseding_older_groups_leaves_the_response_of_a_newer_group_to_finish()
+-> TestResult {
+    let signals = Signals::default();
+    let server = spawn_server_with(server_options(), &signals).await?;
+    let (endpoint, connection) = connect_quic_with_window(&server, 16 * 1024).await?;
+    let wire = Wire::Quic(endpoint, connection);
+    let (mut send, mut recv) = wire.open_bi().await?;
+    support::write_request(
+        &mut send,
+        &droppable_request(PUSH_AND_SUPERSEDE_OLD_GROUPS, 1),
+    )
+    .await?;
+    send.finish().await?;
+
+    // The big response of group 3 is half written once it has arrived: the handler supersedes
+    // the groups below 2 then, which leaves it alone.
+    let mut big = within!(TEST_TIMEOUT, wire.accept_uni())??;
+    signals.supersede.notify_one();
+    // The writer takes the messages in order, so the newer one waits for the big one to finish.
+    let bytes = within!(TEST_TIMEOUT, read_all(&mut big))??;
+    ensure!(bytes.len() > 200 * 1024, "{}", bytes.len());
+    let mut mid = within!(TEST_TIMEOUT, wire.accept_uni())??;
+    let bytes = within!(TEST_TIMEOUT, read_all(&mut mid))??;
+    ensure_eq!(message_of(&bytes, 1)?, b"mid".to_vec());
+
+    let call = read_call_stream(&mut recv).await?;
+    ensure_eq!(
+        call.status.code(),
+        trevrpc::Code::Ok,
+        "{}",
+        call.status.message()
+    );
+    ensure_eq!(call.stream_count, Some(2));
+
+    wire.close().await?;
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A handler that supersedes by layer abandons the unfinished response that was tagged with that
+/// layer, and not the newer one of layer 0.
+#[tokio::test]
+async fn a_handler_superseding_a_layer_resets_the_unfinished_responses_that_were_tagged_with_it()
+-> TestResult {
+    let signals = Signals::default();
+    let server = spawn_server_with(server_options(), &signals).await?;
+    let (endpoint, connection) = connect_quic_with_window(&server, 16 * 1024).await?;
+    let wire = Wire::Quic(endpoint, connection);
+    let (mut send, mut recv) = wire.open_bi().await?;
+    support::write_request(&mut send, &droppable_request(PUSH_AND_SUPERSEDE_LAYER, 1)).await?;
+    send.finish().await?;
+
+    let mut big = within!(TEST_TIMEOUT, wire.accept_uni())??;
+    signals.supersede.notify_one();
+    let mut mid = within!(TEST_TIMEOUT, wire.accept_uni())??;
+    let reset = within!(TEST_TIMEOUT, read_all(&mut big))?;
+    let error = reset.err().ok_or("the big response was delivered")?;
+    ensure!(error.to_string().contains('1'), "{error}");
+    let bytes = within!(TEST_TIMEOUT, read_all(&mut mid))??;
+    ensure_eq!(message_of(&bytes, 1)?, b"mid".to_vec());
+
+    let call = read_call_stream(&mut recv).await?;
+    ensure_eq!(
+        call.status.code(),
+        trevrpc::Code::Ok,
+        "{}",
+        call.status.message()
+    );
+    ensure_eq!(call.stream_count, Some(1));
+
+    wire.close().await?;
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// The messages that no filter selects of a client's superseding are never abandoned: here the
+/// base layer messages, whatever the layer 1 ones around them go through.
+#[tokio::test]
+async fn a_client_superseding_a_layer_keeps_every_message_of_the_lower_layers() -> TestResult {
+    let server = spawn_server(server_options()).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
+    let transport = QuicTransport::new(connection.clone());
+    let options = CallOptions::new().with_delivery(MethodDelivery::DROPPABLE);
+    let mut call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
+        &transport, LIVE, options, Prost,
+    )
+    .await?;
+    // The headers come after the answer, which the client has then read.
+    call.send(blob(b"first")).await?;
+    within!(TEST_TIMEOUT, call.headers())??;
+
+    let rounds = 25_usize;
+    for round in 0..rounds {
+        let key = format!("key {round}").into_bytes();
+        call.send_with(
+            blob(&vec![round_marker(round); 60 * 1024]),
+            MessageOptions::new().with_group(1).with_layer(1),
+        )
+        .await?;
+        call.send_with(blob(&key), MessageOptions::new().with_group(1))
+            .await?;
+        call.supersede_requests_matching(&[SupersedeFilter::from_layer(1)]);
+    }
+    call.close_send()?;
+
+    let mut echoed = Vec::new();
+    while let Some(reply) = within!(TEST_TIMEOUT, call.recv())?? {
+        echoed.push(reply.data);
+    }
+    for round in 0..rounds {
+        let key = format!("key {round}").into_bytes();
+        ensure!(echoed.contains(&key), "key {round} never arrived");
+    }
+    // At most the big messages that no supersede reached arrive besides.
+    ensure!(echoed.len() <= 1 + 2 * rounds, "{}", echoed.len());
+
+    connection.close(0_u32.into(), b"done");
+    endpoint.wait_idle().await;
     server.stop(TEST_TIMEOUT).await
 }
 

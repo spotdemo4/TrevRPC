@@ -16,6 +16,7 @@ import {
   marshalMessage,
   unmarshalMessage,
 } from "../src/framing.js";
+import { MessageStreamLimit } from "../src/message-stream-intake.js";
 import { MessageStreamStopCode, encodeOutgoingMessageStream } from "../src/message-stream.js";
 import { Code } from "../src/status.js";
 import {
@@ -515,6 +516,293 @@ test("supersedeRequests is a method of client streaming calls too", async () => 
   call.supersedeRequests();
   flowControl.resolve();
   await call.send({ text: "fresh" });
+  const response = await call.closeAndRecv();
+  assert.equal(response.text, "done");
+  assert.deepEqual(await texts(uni.opened.filter((record) => record.closed)), ["fresh"]);
+  assert.equal(countOf((await ended.promise).at(-1)), 1);
+});
+
+// Supersede by tag.
+
+/**
+ * Sends `messages`, `[text, options]` each, on a call whose message streams stay unfinished, runs
+ * `supersede(call)`, lets the writes through and ends the requests. Resolves with the texts of the
+ * streams that were ended, in order, and the STREAM_COUNT the server got.
+ */
+async function supersededBy(messages, supersede) {
+  const uni = fakeUnidirectionalStreams();
+  const flowControl = deferred();
+  uni.writeGate = flowControl.promise;
+  const { call, frames } = await bidiCall({ uni });
+  await call.headers;
+  for (const [text, options] of messages) {
+    await call.send({ text }, options);
+  }
+  await turn();
+  assert.equal(uni.opened.length, messages.length);
+  supersede(call);
+  await turn(5);
+  flowControl.resolve();
+  await call.closeSend();
+  const received = await frames;
+  const sent = uni.opened.filter((record) => record.closed);
+  assert.ok(
+    uni.opened.filter((record) => !record.closed).every((record) => hasStopCode(record.aborted)),
+    "the streams that were not ended were reset with the message stream code",
+  );
+  return {
+    texts: await texts(sent),
+    count: received.length === 0 ? undefined : countOf(received[0]),
+  };
+}
+
+test("supersedeRequests by group abandons the older groups and spares the new one", async () => {
+  const { texts, count } = await supersededBy(
+    [
+      ["old", { group: 1 }],
+      ["older-layer", { group: 1, layer: 2 }],
+      ["key", { group: 2 }],
+      ["delta", { group: 2, layer: 1 }],
+      ["untagged", undefined],
+    ],
+    (call) => call.supersedeRequests({ beforeGroup: 2 }),
+  );
+  assert.deepEqual(texts, ["key", "delta"]);
+  assert.equal(count, 2);
+});
+
+test("a supersede by group also drops the older groups' messages sent after it, and the floor never goes down", async () => {
+  const uni = fakeUnidirectionalStreams();
+  const { call, frames } = await bidiCall({ uni });
+  await call.headers;
+  await call.send({ text: "old" }, { group: 1 });
+  call.supersedeRequests({ beforeGroup: 3 });
+  // A lower beforeGroup, a layer filter and a supersede without filters keep the floor at 3.
+  call.supersedeRequests({ beforeGroup: 1 });
+  call.supersedeRequests({ fromLayer: 1 });
+  call.supersedeRequests();
+  // Sending a dropped message is not an error; the untagged one is group 0.
+  await call.send({ text: "late" }, { group: 2, layer: 1 });
+  await call.send({ text: "untagged" });
+  await call.send({ text: "key" }, { group: 3 });
+  await call.send({ text: "next" }, { group: 4 });
+  await turn(5);
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(await texts(uni.opened.filter((record) => record.closed)), ["key", "next"]);
+  assert.equal(uni.opened.length, 3, "only the first message got a stream, and was reset");
+  assert.equal(countOf(received[0]), 2);
+});
+
+test("a supersede by layer or without filters does not set the group floor of a call", async () => {
+  const uni = fakeUnidirectionalStreams();
+  const { call, frames } = await bidiCall({ uni });
+  await call.headers;
+  call.supersedeRequests({ fromLayer: 5 });
+  call.supersedeRequests();
+  await call.send({ text: "a" }, { group: 1 });
+  await call.send({ text: "b" });
+  await turn(5);
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(await texts(uni.opened.filter((record) => record.closed)), ["a", "b"]);
+  assert.equal(countOf(received[0]), 2);
+});
+
+test("a message the flush loop took before a supersede by group, and one sent after it, are dropped", async () => {
+  const datagrams = fakeDatagrams({ maxDatagramSize: 40 });
+  const held = deferred();
+  datagrams.gate = held.promise;
+  const { call, uni, frames } = await bidiCall({ service: Unreliable, datagrams });
+  await call.headers;
+  // The message fits a datagram, whose write waits, so the flush loop holds it; when the write
+  // fails, it goes on a stream with the tag it was sent with.
+  const taken = call.send({ text: "taken" }, { group: 1 });
+  await turn(5);
+  call.supersedeRequests({ beforeGroup: 2 });
+  datagrams.failWrites = true;
+  held.resolve();
+  await taken;
+  datagrams.failWrites = false;
+  await call.send({ text: "late" }, { group: 1 });
+  await call.send({ text: "current" }, { group: 2 });
+  await call.closeSend();
+  await frames;
+  assert.deepEqual(await texts(uni.opened), ["current"]);
+});
+
+test("a message whose datagram failed keeps its tag on the stream, and is dropped below the floor", async () => {
+  const datagrams = fakeDatagrams({ maxDatagramSize: 40 });
+  const held = deferred();
+  datagrams.gate = held.promise;
+  const { call, uni, frames } = await bidiCall({ service: Unreliable, datagrams });
+  await call.headers;
+  // Both are in the datagram that fails, and go on streams with their tags. The supersede spares
+  // the key, of group 2 and layer 0, and drops the delta by its layer; the floor is 2, so a later
+  // message of group 1 is dropped too.
+  const first = call.send({ text: "key" }, { group: 2 });
+  const second = call.send({ text: "delta" }, { group: 2, layer: 1 });
+  await turn(5);
+  call.supersedeRequests({ beforeGroup: 2 }, { fromLayer: 1 });
+  datagrams.failWrites = true;
+  held.resolve();
+  await Promise.all([first, second]);
+  datagrams.failWrites = false;
+  await call.send({ text: "old" }, { group: 1 });
+  await call.closeSend();
+  await frames;
+  assert.deepEqual(await texts(uni.opened), ["key"]);
+});
+
+test("supersedeRequests by layer sheds the layer and above in every group, and keeps the base", async () => {
+  const { texts, count } = await supersededBy(
+    [
+      ["base1", { group: 1 }],
+      ["delta1", { group: 1, layer: 1 }],
+      ["base2", { group: 2 }],
+      ["delta2", { group: 2, layer: 3 }],
+    ],
+    (call) => call.supersedeRequests({ fromLayer: 1 }),
+  );
+  assert.deepEqual(texts, ["base1", "base2"]);
+  assert.equal(count, 2);
+});
+
+test("supersedeRequests with several filters abandons what any of them selects", async () => {
+  const { texts, count } = await supersededBy(
+    [
+      ["a", { group: 1 }],
+      ["b", { group: 2, layer: 2 }],
+      ["c", { group: 2 }],
+      ["d", { group: 3, layer: 1 }],
+    ],
+    (call) => call.supersedeRequests({ beforeGroup: 2 }, { fromLayer: 2 }),
+  );
+  assert.deepEqual(texts, ["c", "d"]);
+  assert.equal(count, 2);
+});
+
+test("supersedeRequests without filters abandons every message, tagged or not", async () => {
+  const { texts, count } = await supersededBy(
+    [
+      ["a", { group: 9, layer: 4 }],
+      ["b", undefined],
+    ],
+    (call) => call.supersedeRequests(),
+  );
+  assert.deepEqual(texts, []);
+  assert.equal(count, undefined);
+});
+
+test("supersedeRequests({ fromLayer: 0 }) selects every message", async () => {
+  const { texts } = await supersededBy(
+    [
+      ["a", { group: 9 }],
+      ["b", { group: 1, layer: 255 }],
+    ],
+    (call) => call.supersedeRequests({ fromLayer: 0 }),
+  );
+  assert.deepEqual(texts, []);
+});
+
+test("a supersede by tag drops only the selected messages that wait for a slot", async () => {
+  const uni = fakeUnidirectionalStreams();
+  const flowControl = deferred();
+  uni.writeGate = flowControl.promise;
+  const { call, frames } = await bidiCall({ uni });
+  await call.headers;
+  const total = MessageStreamLimit + 2;
+  const sends = [];
+  for (let index = 0; index < total; index += 1) {
+    // The last message is of the new group; the others are of the old one.
+    const group = index === total - 1 ? 2 : 1;
+    sends.push(call.send({ text: `m${index}` }, { group }));
+  }
+  await turn(5);
+  assert.equal(uni.opened.length, MessageStreamLimit, "the call has as many streams as it may");
+  call.supersedeRequests({ beforeGroup: 2 });
+  await turn(5);
+  flowControl.resolve();
+  await Promise.all(sends);
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(await texts(uni.opened.filter((record) => record.closed)), [`m${total - 1}`]);
+  assert.equal(countOf(received[0]), 1);
+});
+
+test("a message a supersede by tag did not select still goes on a stream after its datagram failed", async () => {
+  const datagrams = fakeDatagrams({ maxDatagramSize: 40 });
+  const held = deferred();
+  datagrams.gate = held.promise;
+  const { call, uni, frames } = await bidiCall({ service: Unreliable, datagrams });
+  await call.headers;
+  const spared = call.send({ text: "base" }, { group: 1 });
+  const shed = call.send({ text: "delta" }, { group: 1, layer: 1 });
+  await turn(5);
+  call.supersedeRequests({ fromLayer: 1 });
+  datagrams.failWrites = true;
+  held.resolve();
+  await Promise.all([spared, shed]);
+  datagrams.failWrites = false;
+  await call.closeSend();
+  await frames;
+  assert.deepEqual(await texts(uni.opened), ["base"]);
+});
+
+test("message options and supersede filters are checked, and an invalid send is not sent", async () => {
+  const { call, uni, frames } = await bidiCall();
+  await call.headers;
+  await assert.rejects(call.send({ text: "x" }, { group: -1 }), RangeError);
+  await assert.rejects(call.send({ text: "x" }, { group: 1.5 }), TypeError);
+  await assert.rejects(call.send({ text: "x" }, { layer: 256 }), RangeError);
+  await assert.rejects(call.send({ text: "x" }, "layer"), TypeError);
+  assert.throws(() => call.supersedeRequests({ beforeGroup: -1 }), RangeError);
+  assert.throws(() => call.supersedeRequests({ fromLayer: 256 }), RangeError);
+  assert.throws(() => call.supersedeRequests({ group: 1 }), TypeError);
+  // The call goes on.
+  await call.send({ text: "ok" }, { group: 1, layer: 255 });
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(await texts(uni.opened), ["ok"]);
+  assert.equal(countOf(received[0]), 1);
+});
+
+test("a call without message streams validates filters and ignores options", async () => {
+  const { call, uni, frames } = await bidiCall({ accept: false });
+  await call.headers;
+  await call.send({ text: "on the stream" }, { group: 3, layer: 1 });
+  call.supersedeRequests({ beforeGroup: 9 });
+  assert.throws(() => call.supersedeRequests({ fromLayer: -1 }), RangeError);
+  await call.closeSend();
+  const received = await frames;
+  assert.equal(uni.opened.length, 0);
+  assert.deepEqual(frameTypes(received), [FrameType.Message]);
+});
+
+test("client streaming calls send with options and supersede by tag too", async () => {
+  const uni = fakeUnidirectionalStreams();
+  const flowControl = deferred();
+  uni.writeGate = flowControl.promise;
+  const ended = deferred();
+  const transport = sessionWith(
+    { uni },
+    serving(
+      [],
+      answering(async (stream) => {
+        ended.resolve(await readRequestFrames(stream));
+        await stream.writeMessage(PlainSchema, { text: "done" });
+        await finishWith(stream);
+      }),
+    ),
+  );
+  const call = await createClient(Droppable, transport).client();
+  await turn(5);
+  await call.send({ text: "stale" }, { group: 1 });
+  await call.send({ text: "fresh" }, { group: 2 });
+  await turn();
+  call.supersedeRequests({ beforeGroup: 2 });
+  await turn(5);
+  flowControl.resolve();
   const response = await call.closeAndRecv();
   assert.equal(response.text, "done");
   assert.deepEqual(await texts(uni.opened.filter((record) => record.closed)), ["fresh"]);

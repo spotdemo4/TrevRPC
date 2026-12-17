@@ -261,10 +261,10 @@ drain(Call, Acc) ->
     end.
 
 %% Counts the messages the senders of message streams are given, in any
-%% process.
+%% process: send/4, which send/3 and the calls' tagged and untagged sends take.
 count_sends() ->
     {module, _} = code:ensure_loaded(trevrpc_message_stream_sender),
-    Send = {trevrpc_message_stream_sender, send, 3},
+    Send = {trevrpc_message_stream_sender, send, 4},
     1 = erlang:trace_pattern(Send, true, [local, call_count]),
     Send.
 

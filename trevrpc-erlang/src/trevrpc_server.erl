@@ -285,7 +285,7 @@ cooperates.
 %% not fit a datagram, if the client's REQUEST asked for message streams, and
 %% else on the call's stream. `droppable` responses all go on message streams
 %% so, where the client asks for them, which a handler may abandon once they
-%% are stale with `trevrpc_call:supersede/1`. Message streams are
+%% are stale with `trevrpc_call:supersede/1,2`. Message streams are
 %% opened on native QUIC only: on WebTransport the responses stay on the
 %% call's stream. Request datagrams and request message streams are
 %% accepted on every call with a flow, so `requests` only turns the route's

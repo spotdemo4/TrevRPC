@@ -304,100 +304,14 @@ const Scenarios = {
 
   // Droppable requests and responses, superseded on both sides: which messages are dropped depends
   // on timing, so only what holds whatever is dropped is checked (see interop/README.md).
-  async droppable(_echo, { droppable, transport }) {
-    const call = await droppable.bidi();
-    // Twenty distinct messages that zstd cannot shrink: the index as two decimal digits, then the
-    // generator's digits, as in the Go client.
-    const filler = incompressible(DroppableLargeSize).slice(2);
-    const large = Array.from(
-      { length: DroppableLargeRequests },
-      (_, index) => String(index).padStart(2, "0") + filler,
-    );
-    const counts = new Map([["first", 1], ["last", 3], ...large.map((message) => [message, 1])]);
+  async droppable(_echo, context) {
+    await droppableScenario(context, false);
+  },
 
-    // Responses are read while the requests go out, so the server never waits for the client.
-    const received = [];
-    let gotFirst;
-    const firstResponse = new Promise((resolve) => (gotFirst = resolve));
-    const reading = (async () => {
-      for await (const response of call) {
-        received.push(response);
-        if (response.message === "first") {
-          gotFirst();
-        }
-      }
-    })();
-    // A failed send is reported through the responses too; do not leave that rejection unhandled.
-    reading.catch(() => {});
-    await call.send({ message: "first", count: 1 });
-    // The server's ANSWER accepted message streams before its first response, so the requests
-    // below go on message streams on a transport that has them. A stream that ends first fails
-    // below.
-    await Promise.race([firstResponse, reading.catch(() => {})]);
-
-    // Not waited for one by one: the call has at most 16 streams open, so some are still being
-    // written, or wait for a stream, when they are superseded. Which ones are dropped depends on
-    // timing. A turn of the event loop lets the first of them start, which only makes it likelier
-    // that some are being written when the supersede comes: the checks below hold either way.
-    const sends = large.map((message) => call.send({ message, count: 1 }));
-    for (const send of sends) {
-      send.catch(() => {});
-    }
-    await new Promise((resolve) => setTimeout(resolve));
-    call.supersedeRequests();
-    await call.send({ message: "last", count: 3, supersede: true });
-    await Promise.all(sends);
-    await call.closeSend();
-    await reading;
-    const status = await call.status;
-    expect(status.code === Code.Ok, "stream did not end with OK");
-
-    const seen = new Map();
-    for (const { message, index } of received) {
-      const count = counts.get(message);
-      expect(
-        count !== undefined && index < count,
-        `received a response that was never requested: ${summary(message, index)}`,
-      );
-      const indexes = seen.get(message) ?? new Set();
-      seen.set(message, indexes);
-      expect(!indexes.has(index), `received the response ${summary(message, index)} twice`);
-      indexes.add(index);
-    }
-    // The server sends these after the supersede that could drop what it sent before.
-    for (const [message, index] of [
-      ["first", 0],
-      ["last", 0],
-      ["last", 1],
-      ["last", 2],
-    ]) {
-      expect(seen.get(message)?.has(index), `the response ${summary(message, index)} is missing`);
-    }
-
-    const metadata = numericMetadata(status.metadata, [
-      "interop-received",
-      "interop-message-streams-received",
-    ]);
-    const handled = metadata["interop-received"];
-    const streams = metadata["interop-message-streams-received"];
-    // The requests the server can receive: first, the large ones and last.
-    const requests = large.length + 2;
-    if (transport === "webtransport") {
-      expect(
-        handled >= 2 && handled <= requests,
-        `interop-received ${handled}, want 2 to ${requests}`,
-      );
-      expect(streams >= 1, `interop-message-streams-received ${streams}, want at least 1`);
-    } else {
-      // Everything stays on the call's stream: every request arrives, and every response with it.
-      const responses = requests + 2;
-      expect(
-        received.length === responses,
-        `received ${received.length} responses, want ${responses}`,
-      );
-      expect(handled === requests, `interop-received ${handled}, want ${requests}`);
-      expect(streams === 0, `interop-message-streams-received ${streams}, want 0`);
-    }
+  // The same with message options: the large requests are of group 1 and layer 1, a key of group 2
+  // follows them, and both supersedes spare the key.
+  async "droppable-tagged"(_echo, context) {
+    await droppableScenario(context, true);
   },
 
   // With the dictionary on both sides these travel as ZSTD_MESSAGE frames; without, as MESSAGE.
@@ -844,6 +758,156 @@ export async function runScenarios({
 for (const name of ScenarioNames) {
   if (typeof Scenarios[name] !== "function") {
     throw new Error(`missing interop scenario ${name}`);
+  }
+}
+
+/**
+ * The `droppable` scenario, or `droppable-tagged` when `tagged` is set (see interop/README.md): the
+ * large requests are then sent with group 1 and layer 1, a key follows them with group 2, and both
+ * supersedes, the client's by group and the server's by layer, spare the key. A `late` request of
+ * group 1, sent after the client's supersede, is dropped by it where it would go on a message
+ * stream, and arrives where everything stays on the call's stream.
+ */
+async function droppableScenario({ droppable, transport }, tagged) {
+  const call = await droppable.bidi();
+
+  // Twenty distinct messages that zstd cannot shrink: the index as two decimal digits, then the
+  // generator's digits, as in the Go client.
+  const filler = incompressible(DroppableLargeSize).slice(2);
+  const large = Array.from(
+    { length: DroppableLargeRequests },
+    (_, index) => String(index).padStart(2, "0") + filler,
+  );
+  // The key, of the next index, is of group 2 and layer 0, which neither supersede selects.
+  const key = String(DroppableLargeRequests) + filler;
+  const counts = new Map([["first", 1], ["last", 3], ...large.map((message) => [message, 1])]);
+  if (tagged) {
+    counts.set(key, 1);
+    // Only on a transport without message streams, which the checks below tell.
+    counts.set("late", 1);
+  }
+
+  // Responses are read while the requests go out, so the server never waits for the client.
+  const received = [];
+  let gotFirst;
+  const firstResponse = new Promise((resolve) => (gotFirst = resolve));
+  const reading = (async () => {
+    for await (const response of call) {
+      received.push(response);
+      if (response.message === "first") {
+        gotFirst();
+      }
+    }
+  })();
+  // A failed send is reported through the responses too; do not leave that rejection unhandled.
+  reading.catch(() => {});
+  await call.send({ message: "first", count: 1 });
+  // The server's ANSWER accepted message streams before its first response, so the requests
+  // below go on message streams on a transport that has them. A stream that ends first fails
+  // below.
+  await Promise.race([firstResponse, reading.catch(() => {})]);
+
+  // Not waited for one by one: the call has at most 16 streams open, so some are still being
+  // written, or wait for a stream, when they are superseded. Which ones are dropped depends on
+  // timing. A turn of the event loop lets the first of them start, which only makes it likelier
+  // that some are being written when the supersede comes: the checks below hold either way.
+  const stale = { group: 1, layer: 1 };
+  const current = { group: 2 };
+  const sends = tagged
+    ? large.map((message) => call.send({ message, count: 1, group: 1, layer: 1 }, stale))
+    : large.map((message) => call.send({ message, count: 1 }));
+  if (tagged) {
+    sends.push(call.send({ message: key, count: 1, group: 2 }, current));
+  }
+  for (const send of sends) {
+    send.catch(() => {});
+  }
+  await new Promise((resolve) => setTimeout(resolve));
+  if (tagged) {
+    call.supersedeRequests({ beforeGroup: 2 });
+    // Sent after the supersede, but of a group below 2: the client drops it where it would go on a
+    // message stream.
+    sends.push(call.send({ message: "late", count: 1, group: 1, layer: 1 }, stale));
+    sends.at(-1).catch(() => {});
+    await call.send(
+      { message: "last", count: 3, group: 2, supersede: true, supersedeFromLayer: 1 },
+      current,
+    );
+  } else {
+    call.supersedeRequests();
+    await call.send({ message: "last", count: 3, supersede: true });
+  }
+  await Promise.all(sends);
+  await call.closeSend();
+  await reading;
+  const status = await call.status;
+  expect(status.code === Code.Ok, "stream did not end with OK");
+
+  const seen = new Map();
+  for (const { message, index } of received) {
+    const count = counts.get(message);
+    expect(
+      count !== undefined && index < count,
+      `received a response that was never requested: ${summary(message, index)}`,
+    );
+    const indexes = seen.get(message) ?? new Set();
+    seen.set(message, indexes);
+    expect(!indexes.has(index), `received the response ${summary(message, index)} twice`);
+    indexes.add(index);
+  }
+  // The server sends these after the supersede that could drop what it sent before.
+  for (const [message, index] of [
+    ["first", 0],
+    ["last", 0],
+    ["last", 1],
+    ["last", 2],
+  ]) {
+    expect(seen.get(message)?.has(index), `the response ${summary(message, index)} is missing`);
+  }
+  // Neither supersede selects the key.
+  if (tagged) {
+    expect(
+      seen.get(key)?.has(0),
+      "the key's response, which neither supersede selects, is missing",
+    );
+  }
+
+  const metadata = numericMetadata(status.metadata, [
+    "interop-received",
+    "interop-message-streams-received",
+  ]);
+  const handled = metadata["interop-received"];
+  const streams = metadata["interop-message-streams-received"];
+  // The requests the server can receive: first, the large ones, the key and the late one if any,
+  // and last. The ones it must receive are the first, the key and the last.
+  const requests = large.length + 2 + (tagged ? 2 : 0);
+  const least = 2 + (tagged ? 1 : 0);
+  if (transport === "webtransport") {
+    expect(streams >= 1, `interop-message-streams-received ${streams}, want at least 1`);
+    // The late request never leaves the client.
+    const most = requests - (tagged ? 1 : 0);
+    expect(
+      handled >= least && handled <= most,
+      `interop-received ${handled}, want ${least} to ${most}`,
+    );
+    if (tagged) {
+      expect(
+        !seen.get("late")?.has(0),
+        "the late request's response arrived: it is of a group superseded before it was sent",
+      );
+    }
+  } else {
+    // Everything stays on the call's stream: every request arrives, and every response with it.
+    const responses = requests + 2;
+    if (tagged) {
+      expect(seen.get("late")?.has(0), "the late request's response is missing");
+    }
+    expect(
+      received.length === responses,
+      `received ${received.length} responses, want ${responses}`,
+    );
+    expect(handled === requests, `interop-received ${handled}, want ${requests}`);
+    expect(streams === 0, `interop-message-streams-received ${streams}, want 0`);
   }
 }
 

@@ -12,11 +12,12 @@ use crate::compression::{
     Accept, ClientCompression, Dict, Inflater, MessageEncoder, StreamEnable, inflate,
 };
 use crate::connection_metadata::OfferedSet;
+use crate::datagram::Packable;
 use crate::datagram::{Announced, FlowSender};
 use crate::framing::{
     self, MAX_FRAME_HEADER_LEN, ResponseFrame, decode_payload, frame_type, is_known_frame_type,
 };
-use crate::message_flow::{Accepted, StreamSender};
+use crate::message_flow::{Accepted, Outgoing, StreamSender};
 use crate::message_timing::ReadTimes;
 use crate::priority::RequestPriority;
 use crate::response_state::require_end;
@@ -410,33 +411,36 @@ pub async fn write_unary_request<W: FrameWrite>(
     write_request(send, request, vec![message], max_frame_size, &mut encoder).await
 }
 
-/// Writes `messages` as message frames with one write, draining them, encoded by `encoder`.
-async fn write_message_frames<W: FrameWrite>(
+/// Writes `messages` as message frames with one write, draining them, encoded by `encoder`. Only
+/// the bytes of a message are written, whatever else it carries.
+async fn write_message_frames<W: FrameWrite, M: Packable + Into<Bytes>>(
     send: &mut W,
-    messages: &mut Vec<Bytes>,
+    messages: &mut Vec<M>,
     max_frame_size: usize,
     encoder: &mut MessageEncoder,
 ) -> Result<()> {
     let scratch = messages.iter().fold(0_usize, |total, message| {
-        total.saturating_add(FrameChunks::scratch_len(message.len()))
+        total.saturating_add(FrameChunks::scratch_len(message.bytes().len()))
     });
     let mut chunks = FrameChunks::with_capacity(max_frame_size, scratch);
     for message in messages.drain(..) {
-        chunks.message(message, encoder)?;
+        chunks.message(message.into(), encoder)?;
     }
     chunks.write(send).await
 }
 
-/// Moves the request messages that are ready right now into `batch`.
+/// Moves the request messages that are ready right now into `batch`, each made from its encoded
+/// body by `wrap` right after the stream yielded it.
 ///
 /// Returns whether the request stream has ended.
-fn take_ready_messages(
+fn take_ready_messages<M>(
     request_body: &mut BoxStream<Vec<u8>>,
-    batch: &mut Vec<Bytes>,
+    batch: &mut Vec<M>,
+    mut wrap: impl FnMut(Vec<u8>) -> M,
 ) -> Result<bool> {
     while batch.len() < MESSAGE_FRAME_BATCH {
         match request_body.next().now_or_never() {
-            Some(Some(Ok(body))) => batch.push(Bytes::from(body)),
+            Some(Some(Ok(body))) => batch.push(wrap(body)),
             Some(Some(Err(error))) => return Err(error),
             Some(None) => return Ok(true),
             None => return Ok(false),
@@ -520,7 +524,7 @@ pub async fn write_request_stream<W: FrameWrite>(
     mut priority: Option<&mut RequestPriority>,
 ) -> Result<()> {
     let mut batch = Vec::with_capacity(MESSAGE_FRAME_BATCH);
-    let mut done = take_ready_messages(request_body, &mut batch)?;
+    let mut done = take_ready_messages(request_body, &mut batch, Bytes::from)?;
     let update = take_priority_change(send, priority.as_deref_mut(), None);
     write_request_updated(
         send,
@@ -543,7 +547,7 @@ pub async fn write_request_stream<W: FrameWrite>(
             }
             Next::End => break,
         }
-        done = take_ready_messages(request_body, &mut batch)?;
+        done = take_ready_messages(request_body, &mut batch, Bytes::from)?;
         write_message_frames(send, &mut batch, max_frame_size, encoder).await?;
     }
     // A change made while the writer took the last messages goes out after them.
@@ -561,6 +565,21 @@ pub struct RequestFlow {
     pub(crate) streams: Option<StreamSender>,
     /// Set when the call's ANSWER accepts request message streams.
     pub(crate) accepted: Accepted,
+}
+
+impl RequestFlow {
+    /// The request message whose encoded body the request stream yielded just now, with the
+    /// options it was sent with.
+    fn outgoing(&self, body: Vec<u8>) -> Outgoing {
+        Outgoing {
+            body: Bytes::from(body),
+            options: self
+                .streams
+                .as_ref()
+                .map(StreamSender::current_options)
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// Writes a call's request half like [`write_request_stream`], sending each request message as a
@@ -590,15 +609,17 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
     let update = take_priority_change(send, priority.as_deref_mut(), Some(&mut *flow));
     write_request_updated(send, request, update, Vec::new(), max_frame_size, encoder).await?;
 
-    let mut batch = Vec::with_capacity(MESSAGE_FRAME_BATCH);
+    let mut batch: Vec<Outgoing> = Vec::with_capacity(MESSAGE_FRAME_BATCH);
     let mut not_datagrams = Vec::new();
     let mut datagrams_sent = 0_u64;
     // The upload is dropped to cancel the call, which also ends a send that waits.
     let mut never = std::pin::pin!(std::future::pending::<()>());
     let mut done = false;
     while !done {
+        // The request stream sets the options of each message as it yields it, and they are read
+        // right after, here, before the stream is polled again.
         match next_request(request_body, priority.as_deref()).await? {
-            Next::Message(body) => batch.push(Bytes::from(body)),
+            Next::Message(body) => batch.push(flow.outgoing(body)),
             Next::PriorityChanged => {
                 if let Some(update) =
                     take_priority_change(send, priority.as_deref_mut(), Some(&mut *flow))
@@ -609,7 +630,7 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
             }
             Next::End => break,
         }
-        done = take_ready_messages(request_body, &mut batch)?;
+        done = take_ready_messages(request_body, &mut batch, |body| flow.outgoing(body))?;
         match &flow.datagrams {
             Some(datagrams) => {
                 datagrams_sent = datagrams_sent.saturating_add(
@@ -624,7 +645,9 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
             && let Some(streams) = &mut flow.streams
         {
             for message in std::mem::take(&mut not_datagrams) {
-                streams.send(&message, never.as_mut()).await?;
+                streams
+                    .send(&message.body, message.options, never.as_mut())
+                    .await?;
             }
         } else if !not_datagrams.is_empty() {
             write_message_frames(send, &mut not_datagrams, max_frame_size, encoder).await?;
@@ -2739,6 +2762,92 @@ mod tests {
                 frame_type::REQUEST,
                 frame_type::MESSAGE,
                 frame_type::MESSAGE
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_supersede_by_group_reaches_the_requests_the_writer_had_already_taken() {
+        use crate::BoxStream;
+        use crate::message_flow::{Accepted, StreamLink, StreamSender};
+        use crate::message_options::SupersedeFilter;
+        use futures_util::StreamExt as _;
+
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let streams = StreamSender::new(
+            StreamLink::native(client.clone(), 1),
+            4,
+            DEFAULT_MAX_FRAME_SIZE,
+            None,
+        )
+        .expect("a sender");
+        let handle = streams.supersede_handle();
+        let accepted = Accepted::default();
+        accepted.set();
+        let mut flow = RequestFlow {
+            datagrams: None,
+            streams: Some(streams),
+            accepted,
+        };
+        // The application's stream: the writer takes all four messages in one batch, and the
+        // third is the first of group 2, which supersedes the groups before it as it is taken.
+        // The first two are in the batch by then, and the fourth is of the older group again.
+        let tag = |group: u64| crate::MessageOptions::new().with_group(group);
+        let messages = [(1, 1_u8), (1, 2), (2, 3), (1, 4), (2, 5)];
+        let supersede = handle.clone();
+        let mut body: BoxStream<Vec<u8>> = Box::pin(futures_util::stream::iter(messages).map(
+            move |(group, number)| {
+                if number == 3 {
+                    supersede.supersede_matching(&[SupersedeFilter::before_group(2)]);
+                }
+                supersede.set_message_options(tag(group));
+                Ok(vec![number; 4])
+            },
+        ));
+        let mut sink = Sink::default();
+        write_request_stream_flow(
+            &mut sink,
+            &RpcRequest::new("/s/m"),
+            &mut body,
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut flow,
+            &mut MessageEncoder::default(),
+            None,
+        )
+        .await
+        .expect("the request should write");
+
+        // Only the messages of group 2 got a stream, and only they are announced.
+        let mut recv = Script::new(sink.0.concat());
+        let mut frames = Vec::new();
+        while let Some(header) =
+            next_known_header(&mut recv, DEFAULT_MAX_FRAME_SIZE, &mut |_| Ok(()))
+                .await
+                .expect("the wire should parse")
+        {
+            let payload = super::read_payload(&mut recv, header.payload_len)
+                .await
+                .unwrap();
+            frames.push((header.frame_type, payload.to_vec()));
+        }
+        assert_eq!(
+            frames,
+            [
+                (frame_type::REQUEST, frames[0].1.clone()),
+                (frame_type::STREAM_COUNT, vec![2])
+            ]
+        );
+        let mut arrived = Vec::new();
+        for _ in 0..2 {
+            let mut recv = server.accept_uni().await.expect("a stream");
+            arrived.push(recv.read_to_end(1024).await.expect("the stream ends"));
+        }
+        arrived.sort();
+        assert_eq!(
+            arrived,
+            [
+                [0x00, 0x04, 0x00, 0x04, 3, 3, 3, 3],
+                [0x00, 0x04, 0x00, 0x04, 5, 5, 5, 5]
             ]
         );
     }

@@ -621,8 +621,8 @@ func (s *transportResponseStream) endHeldRequest(afterStatus bool) {
 }
 
 // supersedeRequests implements requestSuperseder.
-func (s *transportResponseStream) supersedeRequests() {
-	s.flow.supersedeMessageStreams()
+func (s *transportResponseStream) supersedeRequests(filters []SupersedeFilter) {
+	s.flow.supersedeMessageStreams(filters)
 }
 
 // startPump makes the stream a pumped one, for a call whose response is read

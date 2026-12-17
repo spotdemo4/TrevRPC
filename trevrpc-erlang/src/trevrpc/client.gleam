@@ -6,6 +6,7 @@
 
 import gleam/option.{type Option, None}
 import trevrpc/channel.{type Channel}
+import trevrpc/message_options.{type MessageOptions, type SupersedeFilter}
 import trevrpc/message_timing.{type MessageTiming}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/schema.{type Method, type Priority}
@@ -130,6 +131,19 @@ pub fn send(
   request: request,
 ) -> Result(Nil, SendError)
 
+/// Sends a request as `send` does, tagged with `options`, which
+/// `supersede_matching` can select it by (see `message_options`). The tag
+/// matters only to a request that goes on a message stream. Options out of
+/// range, a group that is not an unsigned 64-bit integer or a layer outside
+/// 0 to 255, are an `Invalid` error with an `InvalidArgument` status, and
+/// nothing is sent.
+@external(erlang, "trevrpc_gleam_ffi", "send_with")
+pub fn send_with(
+  call: Call(request, response),
+  request: request,
+  options: MessageOptions,
+) -> Result(Nil, SendError)
+
 /// Ends the requests.
 @external(erlang, "trevrpc_gleam_ffi", "close_send")
 pub fn close_send(call: Call(request, response)) -> Result(Nil, Status)
@@ -190,6 +204,20 @@ pub fn headers(call: Call(request, response)) -> Result(Metadata, Status)
 /// finished, returns an error.
 @external(erlang, "trevrpc_gleam_ffi", "supersede")
 pub fn supersede(call: Call(request, response)) -> Result(Nil, Status)
+
+/// Abandons, as `supersede` does, only the requests that a filter selects by
+/// the options they were sent with (see `send_with`), such as the requests of
+/// the older groups of pictures with `BeforeGroup`, or the frames that no
+/// other frame needs with `FromLayer`; the others are written as if nothing
+/// happened. No filter selects every request, as `supersede` does. A filter
+/// out of range is an `InvalidArgument` error, and nothing is abandoned.
+/// `BeforeGroup` also drops the requests of the older groups that are sent after
+/// it, so tag every message of such a call: an untagged one is group 0.
+@external(erlang, "trevrpc_gleam_ffi", "supersede_matching")
+pub fn supersede_matching(
+  call: Call(request, response),
+  filters: List(SupersedeFilter),
+) -> Result(Nil, Status)
 
 /// Changes the priority of the running call, which `Options.priority` or
 /// the method's default set when it started; see `schema.Priority`. The

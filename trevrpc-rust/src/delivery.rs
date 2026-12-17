@@ -21,8 +21,11 @@ pub enum Delivery {
     Reliable,
     /// Each message travels on a unidirectional stream of its own, a message stream: reliable
     /// alone, but independent of the others, and the sender can abandon it once it has gone
-    /// stale (see `supersede_requests` and `supersede_responses`). Messages can be dropped or
-    /// reordered, but are never duplicated or corrupted.
+    /// stale (see `supersede_requests` and `supersede_responses`, and their `_matching`
+    /// variants, which abandon only the messages whose [`crate::MessageOptions`] a filter
+    /// selects; [`crate::SupersedeFilter::before_group`] also drops the messages of the older
+    /// groups sent afterwards). Messages can be dropped or reordered, but are never duplicated or
+    /// corrupted.
     ///
     /// A direction is never stream-compressed (see [`crate::CompressStream`]): a
     /// stream-compression context needs ordered delivery. Its messages may still be compressed
