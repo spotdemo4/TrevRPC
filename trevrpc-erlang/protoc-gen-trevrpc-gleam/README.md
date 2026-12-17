@@ -20,4 +20,4 @@ gleam run --target erlang --no-print-progress -m protoc_gen_trevrpc_gleam/run --
 cat "$response"
 ```
 
-The plugin and the runtime share one version: generate with the version of `trevrpc` you depend on. The generated code is described in the [Erlang guide](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#generated-gleam-code).
+The plugin and the runtime share one version: generate with the version of `trevrpc` you depend on. `gleam run -m protoc_gen_trevrpc_gleam/run -- --version` prints it, as `protoc-gen-trevrpc-gleam <version>`, after what rebar3 prints while it builds; the `--` keeps `gleam run` from taking `--version` for its own. The generated code is described in the [Erlang guide](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#generated-gleam-code).

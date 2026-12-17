@@ -633,3 +633,11 @@ request(Protos, Parameter) ->
 
 response(Request) ->
     trevrpc_gen_test:response(protoc_gen_trevrpc_erlang:generate(Request)).
+
+%%% --version
+
+%% The name the plugin runs by and its application's version.
+version_test() ->
+    trevrpc_gen_test:version(
+        protoc_gen_trevrpc_erlang, "protoc-gen-trevrpc-erlang", filename:dirname(?FILE)
+    ).

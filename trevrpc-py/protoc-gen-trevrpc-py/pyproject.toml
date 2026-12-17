@@ -33,8 +33,12 @@ Changelog = "https://trev.zip/llc/TrevRPC/releases"
 protoc-gen-trevrpc-py = "protoc_gen_trevrpc_py:main"
 
 [dependency-groups]
-# protoc-gen-py generates the messages next to the clients, and src/protoc_gen_trevrpc_py/_options_pb.py.
-dev = ["protoc-gen-py>=0.7,<0.8"]
+# protoc-gen-py generates the messages next to the clients, and src/protoc_gen_trevrpc_py/_options_pb.py;
+# pytest runs the tests.
+dev = ["protoc-gen-py>=0.7,<0.8", "pytest>=9"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["uv_build>=0.11,<0.14"]

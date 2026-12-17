@@ -15,4 +15,4 @@ protoc --plugin=protoc-gen-trevrpc-erlang=$HOME/.mix/escripts/protoc-gen-trevrpc
     -I proto -I path/to/TrevRPC/proto --trevrpc-erlang_out=src/generated example/greeter/v1/greeter.proto
 ```
 
-The plugin and the runtime share one version: generate with the version of `trevrpc` you depend on, which `mix escript.install hex protoc_gen_trevrpc_erlang <version>` installs. Mix builds the escript without a lock, with the newest gpb its requirement allows. The generated code is described in the [Erlang guide](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#generated-code). The escript carries gpb, which is LGPL-2.1-or-later.
+The plugin and the runtime share one version: generate with the version of `trevrpc` you depend on, which `mix escript.install hex protoc_gen_trevrpc_erlang <version>` installs, and which `protoc-gen-trevrpc-erlang --version` prints, as `protoc-gen-trevrpc-erlang <version>`. Mix builds the escript without a lock, with the newest gpb its requirement allows. The generated code is described in the [Erlang guide](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#generated-code). The escript carries gpb, which is LGPL-2.1-or-later.

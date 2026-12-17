@@ -85,10 +85,11 @@ stdenv.mkDerivation (final: {
     runHook postInstall
   '';
 
-  # protoc runs the installed plugin.
+  # protoc runs the installed plugin, which also prints its version.
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
+    test "$($out/bin/protoc-gen-trevrpc-gleam --version < /dev/null)" = "protoc-gen-trevrpc-gleam ${final.version}"
     out_dir=$(mktemp -d)
     protoc --plugin=protoc-gen-trevrpc-gleam=$out/bin/protoc-gen-trevrpc-gleam \
       -I test/gleam/proto --trevrpc-gleam_out=$out_dir fixture/v1/shapes.proto

@@ -32,6 +32,13 @@ callPackage ./module.nix { } rec {
 
   subPackages = [ "cmd/protoc-gen-trevrpc-go" ];
 
+  # A build from source carries no module version, so the plugin's --version
+  # takes this one, which bumper keeps current.
+  ldflags = [ "-X main.version=${version}" ];
+  postInstallCheck = ''
+    test "$("$out/bin/protoc-gen-trevrpc-go" --version < /dev/null)" = 'protoc-gen-trevrpc-go ${version}'
+  '';
+
   # The bindings tests regenerate code from the option protos, and the ACME
   # test gets a certificate from Pebble.
   nativeCheckInputs = [

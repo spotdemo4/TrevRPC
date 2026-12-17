@@ -7,7 +7,7 @@ protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir share: a
 error, on standard output.
 """.
 
--export([main/1, main_to/2, generate/2, options/3]).
+-export([main/1, main_to/2, version/1, print_version/1, generate/2, options/3]).
 
 -export_type([generator/0]).
 
@@ -49,6 +49,38 @@ read(Acc) ->
         {ok, Data} -> read(<<Acc/binary, Data/binary>>);
         eof -> Acc
     end.
+
+-doc """
+The line a plugin answers `--version` with, which the trevrpc CLI reads
+to check the plugin against the version a project pins: the name it
+runs by, `App` with hyphens for underscores, and the `vsn` of the
+application `App`, which bumper keeps current in its `.app.src` (and
+Gleam takes from its `gleam.toml`), or `(devel)` if it has none.
+""".
+-spec version(atom()) -> binary().
+version(App) ->
+    Vsn =
+        case application:load(App) of
+            Loaded when Loaded =:= ok; Loaded =:= {error, {already_loaded, App}} ->
+                case application:get_key(App, vsn) of
+                    {ok, V} -> V;
+                    undefined -> "(devel)"
+                end;
+            {error, _} ->
+                "(devel)"
+        end,
+    Name = string:replace(atom_to_list(App), "_", "-", all),
+    iolist_to_binary([Name, $\s, Vsn, $\n]).
+
+-doc """
+Answers `--version` for the plugin of the application `App`: writes
+`version/1` to standard output, without reading standard input, and
+halts.
+""".
+-spec print_version(atom()) -> no_return().
+print_version(App) ->
+    ok = io:put_chars(standard_io, version(App)),
+    halt(0).
 
 -doc """
 The `CodeGeneratorResponse` to a `CodeGeneratorRequest`. Failures go

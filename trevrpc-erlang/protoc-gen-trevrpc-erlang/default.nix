@@ -71,10 +71,11 @@ stdenv.mkDerivation (final: {
   '';
 
   # protoc runs the installed plugin, and refuses it an editions file, as the plugin does not
-  # declare editions support.
+  # declare editions support. The plugin also prints its version.
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
+    test "$($out/bin/protoc-gen-trevrpc-erlang --version < /dev/null)" = "protoc-gen-trevrpc-erlang ${final.version}"
     out_dir=$(mktemp -d)
     protoc --plugin=protoc-gen-trevrpc-erlang=$out/bin/protoc-gen-trevrpc-erlang \
       -I test/proto -I ../../proto --trevrpc-erlang_out=$out_dir methods.proto

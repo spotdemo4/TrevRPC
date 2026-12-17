@@ -149,7 +149,8 @@ Both plugins take `Visibility=Public` (or `Package`; `Internal` by default), and
 `protoc-gen-swift` does, for messages in other modules and so that each client lands beside its messages.
 `EmptyFiles=true` gives a proto without services a `.trevrpc.swift` file too, with no code, for build systems that name
 their outputs before they run. To build `protoc-gen-trevrpc-swift` by hand, run `swift build -c release --product
-protoc-gen-trevrpc-swift` in a checkout of the mirror. The Nix package (`nix shell .#trevrpc-swift`) provides both
+protoc-gen-trevrpc-swift` in a checkout of the mirror. `protoc-gen-trevrpc-swift --version` prints its release, as
+`protoc-gen-trevrpc-swift <version>`. The Nix package (`nix shell .#trevrpc-swift`) provides both
 plugins, the `protoc-gen-swift` built from the swift-protobuf the runtime uses.
 
 ## Calling a service

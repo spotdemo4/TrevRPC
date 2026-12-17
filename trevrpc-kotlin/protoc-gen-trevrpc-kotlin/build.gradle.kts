@@ -27,8 +27,16 @@ application {
     applicationName = "protoc-gen-trevrpc-kotlin"
 }
 
+// Both JARs name the release, which bumper keeps current in the root build script, for --version.
+val versionAttributes =
+    mapOf(
+        "Implementation-Title" to application.applicationName,
+        "Implementation-Version" to project.version.toString(),
+    )
+
 tasks.jar {
     manifest.attributes["Main-Class"] = application.mainClass.get()
+    manifest.attributes(versionAttributes)
 }
 
 // protobuf-javalite for the tests that compile generated code against it instead of protobuf-java.
@@ -59,6 +67,7 @@ val executableJar =
         archiveClassifier.set("jdk21")
         duplicatesStrategy = DuplicatesStrategy.EXCLUDE
         manifest.attributes["Main-Class"] = application.mainClass.get()
+        manifest.attributes(versionAttributes)
         exclude("META-INF/*.DSA", "META-INF/*.RSA", "META-INF/*.SF")
         inputs.property("protobufVersion", protobufVersion)
         inputs.property("kotlinVersion", kotlinVersion)
@@ -94,6 +103,7 @@ extensions.configure<PublishingExtension> {
 
 tasks.test {
     dependsOn(tasks.installDist)
+    dependsOn(executableJar)
     useJUnitPlatform()
     val protobufLiteFiles: FileCollection = protobufLite
     inputs.files(protobufLiteFiles).withPropertyName("protobufLite").withNormalizer(ClasspathNormalizer::class)
@@ -119,6 +129,15 @@ tasks.test {
             .get()
             .asFile,
     )
+    systemProperty(
+        "trevrpc.kotlin.jar",
+        executableJar
+            .get()
+            .archiveFile
+            .get()
+            .asFile,
+    )
+    systemProperty("trevrpc.version", project.version.toString())
     // Generated code must compile on the oldest Kotlin the libraries support.
     systemProperty(
         "trevrpc.kotlin.minimum",

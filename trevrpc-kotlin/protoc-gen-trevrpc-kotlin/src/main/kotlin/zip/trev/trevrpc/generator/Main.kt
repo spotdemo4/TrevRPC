@@ -42,14 +42,29 @@ private const val MAX_URGENCY = 7L
 private const val COMPRESSION_MESSAGE = 1L
 private const val COMPRESSION_STREAM = 2L
 
-public fun main() {
+private const val PLUGIN_NAME = "protoc-gen-trevrpc-kotlin"
+
+public fun main(args: Array<String>) {
+    // The trevrpc CLI runs `--version` to check the plugin against the version a project pins.
+    if (args.firstOrNull() == "--version") {
+        println("$PLUGIN_NAME ${pluginVersion()}")
+        return
+    }
     try {
         runPlugin(System.`in`, System.out)
     } catch (error: Throwable) {
-        System.err.println("protoc-gen-trevrpc-kotlin: ${error.message ?: error.javaClass.name}")
+        System.err.println("$PLUGIN_NAME: ${error.message ?: error.javaClass.name}")
         exitProcess(1)
     }
 }
+
+/**
+ * The release the plugin was built from: the `Implementation-Version` of its JAR's manifest, or
+ * `(devel)` when it runs from classes outside one.
+ */
+internal fun pluginVersion(): String = PluginVersion::class.java.`package`?.implementationVersion ?: "(devel)"
+
+private object PluginVersion
 
 internal fun runPlugin(
     input: InputStream,

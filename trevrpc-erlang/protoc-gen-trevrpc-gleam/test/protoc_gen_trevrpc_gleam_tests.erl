@@ -305,3 +305,11 @@ generate(Protos, Parameter) ->
     ],
     Request = trevrpc_gen_test:request(Protos, Parameter, Dirs),
     trevrpc_gen_test:response(protoc_gen_trevrpc_gleam:generate(Request)).
+
+%%% --version
+
+%% The name the plugin runs by and its application's version.
+version_test() ->
+    trevrpc_gen_test:version(
+        protoc_gen_trevrpc_gleam, "protoc-gen-trevrpc-gleam", filename:dirname(?FILE)
+    ).

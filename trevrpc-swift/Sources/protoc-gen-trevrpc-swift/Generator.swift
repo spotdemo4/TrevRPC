@@ -31,6 +31,21 @@ struct GeneratorError: Error, CustomStringConvertible {
 
 @main
 struct TrevRPCGenerator: CodeGenerator {
+    /// The line `--version` prints, which the trevrpc CLI reads to check the plugin against the
+    /// version a project pins.
+    static let versionLine = "protoc-gen-trevrpc-swift \(trevRPCVersion)"
+
+    /// Runs the plugin. `--version` is answered here, with the name protoc runs the plugin by
+    /// rather than the name of the executable, which SwiftProtobufPluginLibrary prints.
+    static func main() {
+        if CommandLine.arguments.dropFirst().first == "--version" {
+            print(versionLine)
+            return
+        }
+        Self().main(nil)
+    }
+
+    var version: String? { trevRPCVersion }
     var projectURL: String? { "https://trev.zip/llc/TrevRPC" }
     var supportedFeatures: [Google_Protobuf_Compiler_CodeGeneratorResponse.Feature] {
         [.proto3Optional, .supportsEditions]
