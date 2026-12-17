@@ -29,6 +29,19 @@ struct GeneratorError: Error, CustomStringConvertible {
     var description: String
 }
 
+/// Describes `error` as protoc reports it, without the source location in swift-protobuf that a
+/// `SwiftProtobufError` names, which moves with every change to swift-protobuf: its description
+/// is `<code> (at SourceLocation(…)): <message>`, and the message itself isn't public.
+func describe(_ error: any Error) -> String {
+    let text = String(describing: error)
+    guard let error = error as? SwiftProtobufError else { return text }
+    let code = String(describing: error.code)
+    let prefix = "\(code) (at SourceLocation("
+    let location = text.dropFirst(prefix.count)
+    guard text.hasPrefix(prefix), let end = location.firstRange(of: ")): ") else { return text }
+    return "\(code): \(location[end.upperBound...])"
+}
+
 @main
 struct TrevRPCGenerator: CodeGenerator {
     /// The line `--version` prints, which the trevrpc CLI reads to check the plugin against the
@@ -73,7 +86,11 @@ struct TrevRPCGenerator: CodeGenerator {
                 default: throw GeneratorError(description: "unknown Visibility \(value)")
                 }
             case "ProtoPathModuleMappings":
-                mappings = try ProtoFileToModuleMappings(path: value)
+                do {
+                    mappings = try ProtoFileToModuleMappings(path: value)
+                } catch {
+                    throw GeneratorError(description: describe(error))
+                }
             case "FileNaming":
                 guard let value = FileNaming(value) else {
                     throw GeneratorError(description: "unknown FileNaming \(value)")
