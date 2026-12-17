@@ -75,29 +75,11 @@ jobs:
             --triple "$(uname -m)-apple-ios-simulator" --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
             --target TrevRPCGeneratorTests
 
-      # A new iPhone on the newest iOS runtime, booted once for every cell. A runtime that Xcode
-      # ships for one device, such as iOS-27-2-iPhone19-4, has the version of the plain runtime
-      # but offers that device alone, so only the plain runtimes are considered. simctl takes one
-      # device per name at a time, so the loop deletes every one left.
+      # A new iPhone on the newest iOS runtime, booted once for every cell.
       - name: Boot a simulator
         run: |
-          while xcrun simctl shutdown "$SIMULATOR" 2>/dev/null; xcrun simctl delete "$SIMULATOR" 2>/dev/null; do :; done
-          choice=$(xcrun simctl list -j runtimes ios available | jq -r '
-            [.runtimes[] | select(.identifier | test("^com\\.apple\\.CoreSimulator\\.SimRuntime\\.iOS-[0-9]+-[0-9]+$"))]
-            | max_by(.version | split(".") | map(tonumber)) // empty
-            | [.identifier, (first(.supportedDeviceTypes[] | select(.productFamily == "iPhone")) // empty).identifier]
-            | @tsv')
-          read -r runtime device <<< "$choice" || true
-          if [ -z "$runtime" ] || [ -z "$device" ]; then
-            echo "no iOS simulator runtime with an iPhone is available" >&2
-            xcrun simctl list runtimes >&2
-            exit 1
-          fi
-          echo "$device on $runtime"
-          udid=$(xcrun simctl create "$SIMULATOR" "$device" "$runtime")
+          udid=$(.forgejo/scripts/ios-simulator.sh boot "$SIMULATOR")
           echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
-          xcrun simctl boot "$udid"
-          xcrun simctl bootstatus "$udid" -b
 
       # simctl spawn runs the client inside the simulator, which shares the host's network and
       # files, with its arguments, output and exit status. It forwards SIGQUIT and SIGTERM to the
@@ -120,8 +102,7 @@ jobs:
 
       - name: Delete the simulator
         if: ${{ always() }}
-        run: |
-          while xcrun simctl shutdown "$SIMULATOR" 2>/dev/null; xcrun simctl delete "$SIMULATOR" 2>/dev/null; do :; done
+        run: .forgejo/scripts/ios-simulator.sh delete "$SIMULATOR"
 
       - name: Upload failure diagnostics
         if: ${{ failure() }}
