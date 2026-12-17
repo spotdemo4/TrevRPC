@@ -291,6 +291,35 @@ jobs:
             packages.x86_64-linux.trevrpc-cli.x86_64-unknown-linux-musl
             packages.x86_64-linux.trevrpc-cli.aarch64-unknown-linux-musl
 
+  web:
+    # zizmor: ignore[excessive-permissions]
+    name: trevrpc-web
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@76bd6132fcafcb50c3b09e5f6df738384350991f # v1.87.0
+        with:
+          token: ${{ secrets.DOCTOR_TOKEN }}
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+          fetch_depth: 0
+          shell: release
+
+      # The website's container image, which serves it on port 8080 (see web/README.md), on the
+      # web/v<version> release, which keeps its own version. flake-release pushes each architecture's
+      # image to the Forgejo container registry as trev.zip/llc/trevrpc/web:<version>-<arch>, then
+      # the combined manifest as <version> and latest. Both images are static musl builds, which
+      # leave glibc out of them; the site's files are built once, on the runner, for both.
+      - name: Release to the Forgejo container registry
+        run: flake-release
+        env:
+          GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          DELETE_OLD_RELEASE_ARTIFACTS: 2
+          PACKAGES: |
+            images.x86_64-linux.trevrpc-web.x86_64-unknown-linux-musl
+            images.x86_64-linux.trevrpc-web.aarch64-unknown-linux-musl
+
   buf:
     # zizmor: ignore[excessive-permissions]
     name: buf.build/trevrpc/trevrpc

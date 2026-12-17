@@ -429,6 +429,8 @@ https://trev.zip/llc/TrevRPC/releases
 [`trevrpc`](cli), which generates every language's code without protoc or buf, has static Linux executables on its
 `cli/v*` releases.
 
+the [website](web) is a container image on its `web/v*` releases: `docker run -p 8080:8080 trev.zip/llc/trevrpc/web`.
+
 ## documentation
 
 the [wiki](https://trev.zip/llc/TrevRPC/wiki) has the full documentation:

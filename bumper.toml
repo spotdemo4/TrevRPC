@@ -12,14 +12,13 @@ breaking-changes = false
 #
 # The benchmark baselines of the other languages (see bench/baseline/README.md) are never published
 # either, and their manifests' versions mean nothing; the Go one, which has no version in its
-# source, is in the group below. Nor is the website in web/, which is deployed, not released.
+# source, is in the group below.
 ignore-directories = [
   "trevrpc-rust/crates/ring-rind",
   "bench/baseline/erlang",
   "bench/baseline/python",
   "bench/baseline/rust",
   "bench/baseline/swift",
-  "web",
 ]
 
 # SwiftPM gives a package no version to build with, so protoc-gen-trevrpc-swift's --version takes
@@ -31,10 +30,11 @@ paths = ["trevrpc-swift/Sources/protoc-gen-trevrpc-swift/Version.swift"]
 # one version. The root is a member so that the unscoped tag, which triggers the release workflow
 # and labels the Buf module, always carries that version.
 #
-# Every other package, the QMux implementations and the OpenTelemetry, protovalidate and Effect
-# integrations, keeps its own version. Those inside a runtime's directory still release that
-# runtime, and with it the group, with a patch; those that depend on a runtime release with a patch
-# when it does. flake-release releases them all from the unscoped tag, each to its own tag.
+# Every other package, the QMux implementations, the OpenTelemetry, protovalidate and Effect
+# integrations, and the website (web/), keeps its own version. Those inside a runtime's directory
+# still release that runtime, and with it the group, with a patch; those that depend on a runtime
+# release with a patch when it does, and the website releases the root, which contains it, the same
+# way. flake-release releases them all from the unscoped tag, each to its own tag.
 [groups.trevrpc]
 packages = [
   ".",

@@ -579,9 +579,18 @@
             # The source of the libprotoc crate, which the release publishes to crates.io; trevrpc-cli
             # builds and tests it.
             trevrpc-cli-libprotoc = pkgs.callPackage ./cli/libprotoc { inherit crateSource; };
-            # The website, a static site in web/: the directory a web server serves.
+            # nix run .#trevrpc-web: the website, a static site in web/, with the server that serves
+            # it; its files alone are trevrpc-web.site.
             trevrpc-web = pkgs.callPackage ./web { };
           };
+
+        # nix build .#images.<system>.trevrpc-web: the website's container image (see web/README.md).
+        images = {
+          trevrpc-web = pkgs.trev.libs.mkImage {
+            src = self.packages.${system}.trevrpc-web;
+            config.ExposedPorts."${toString self.packages.${system}.trevrpc-web.port}/tcp" = { };
+          };
+        };
 
         # nix fmt
         formatter = pkgs.treefmt.withConfig {

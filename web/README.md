@@ -109,9 +109,30 @@ The site is served at http://localhost:3000 with hot reloading.
 | `npm run serve` | preview the build                           |
 | `npm test`      | run the [Vitest](https://vitest.dev/) tests |
 
-`nix build .#trevrpc-web` builds the site, after running the tests, into a directory any static web
-server can serve. Formatting and linting use [oxfmt](https://oxc.rs/docs/guide/usage/formatter) and
+`nix build .#trevrpc-web.site` builds the site, after running the tests, into a directory any static
+web server can serve, with a gzip, Brotli and zstd copy next to each file that isn't an image, video
+or font, which are compressed already (`compressed` in [`site.nix`](site.nix)). Formatting and
+linting use [oxfmt](https://oxc.rs/docs/guide/usage/formatter) and
 [oxlint](https://oxc.rs/docs/guide/usage/linter); both run in `nix flake check`.
+
+## serving
+
+`nix run .#trevrpc-web` serves the built site with
+[static-web-server](https://static-web-server.net/) at http://localhost:8080. It sends each browser
+the compressed copy it accepts, answers `/health` with 200 for health checks, and tells browsers to
+check the page on every visit but keep the scripts and styles, whose names change with their
+contents, for good ([`static-web-server.toml`](static-web-server.toml)). Its
+[environment variables and flags](https://static-web-server.net/configuration/environment-variables/)
+override any of that, such as `SERVER_PORT` for the port.
+
+The same server is the container image, which each release of the website, tagged `web/v<version>`
+and versioned on its own, pushes for amd64 and arm64:
+
+```sh
+docker run -p 8080:8080 trev.zip/llc/trevrpc/web
+```
+
+`nix build .#images.x86_64-linux.trevrpc-web` builds the image for `docker load`.
 
 ### layout
 

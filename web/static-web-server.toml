@@ -1,0 +1,15 @@
+# The website's server settings beyond those default.nix sets (see
+# https://static-web-server.net/configuration/config-file/).
+
+[advanced]
+
+# Each build names its scripts and styles after their contents, so a page from an older build asks
+# for files the server no longer has. The page is checked on every visit, and the files it names,
+# which never change, are kept for good.
+[[advanced.headers]]
+source = "{/,**/*.html}"
+headers = { Cache-Control = "no-cache" }
+
+[[advanced.headers]]
+source = "/assets/**"
+headers = { Cache-Control = "public, max-age=31536000, immutable" }
