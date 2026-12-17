@@ -82,7 +82,13 @@ mkGleamPackage (finalAttrs: {
     status=0
     gleam run --target erlang --no-print-progress -m protoc_gen_trevrpc_gleam/run -- a b < /dev/null 2> stderr || status=$?
     test "$status" = 2
-    grep -q "usage: gleam run -m protoc_gen_trevrpc_gleam/run \[RESPONSE\]" stderr
+    grep -q "usage: gleam run -m protoc_gen_trevrpc_gleam/run \[--version | RESPONSE\]" stderr
+
+    # --version prints the name and version, as trevrpc runs it, after what Gleam prints while it
+    # builds. Gleam takes an option before `--` for one of its own.
+    gleam run --target erlang --no-print-progress -m protoc_gen_trevrpc_gleam/run -- --version \
+      < /dev/null > version
+    test "$(tail -n 1 version)" = "protoc-gen-trevrpc-gleam ${version}"
 
     runHook postInstallCheck
   '';

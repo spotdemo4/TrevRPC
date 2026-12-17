@@ -62,6 +62,13 @@ func (o pluginOptions) validate() error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		if err := writeVersion(os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "protoc-gen-trevrpc-go: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "protoc-gen-trevrpc-go: %v\n", err)
 		os.Exit(1)

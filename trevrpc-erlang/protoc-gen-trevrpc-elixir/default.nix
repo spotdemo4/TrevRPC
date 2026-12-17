@@ -84,10 +84,11 @@ stdenv.mkDerivation (final: {
     runHook postInstall
   '';
 
-  # protoc runs the installed plugin.
+  # protoc runs the installed plugin, which also prints its version.
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
+    test "$($out/bin/protoc-gen-trevrpc-elixir --version < /dev/null)" = "protoc-gen-trevrpc-elixir ${final.version}"
     out_dir=$(mktemp -d)
     protoc --plugin=protoc-gen-trevrpc-elixir=$out/bin/protoc-gen-trevrpc-elixir \
       -I ../protoc-gen-trevrpc-erlang/test/proto -I ../../proto \

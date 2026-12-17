@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import re
+import sys
 from typing import TYPE_CHECKING
 
 from protobuf.plugin import (
@@ -237,8 +238,10 @@ def _print_docstring(f: File, desc: DescService | DescMethod, fallback: str | No
 
 def main() -> None:
     """Runs the plugin."""
-    run(
-        "protoc-gen-trevrpc-py",
-        importlib.metadata.version("protoc-gen-trevrpc-py"),
-        _generate,
-    )
+    version = importlib.metadata.version("protoc-gen-trevrpc-py")
+    # The trevrpc CLI runs `--version` to check the plugin against the version a project pins.
+    # protobuf-py answers it too, but with a `v` before the version.
+    if sys.argv[1:2] == ["--version"]:
+        print(f"protoc-gen-trevrpc-py {version}")
+        return
+    run("protoc-gen-trevrpc-py", version, _generate)

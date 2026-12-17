@@ -13,9 +13,12 @@ trev.libs.mkUvPackage {
       ./pyproject.toml
       ./uv.lock
       ./src
+      ./tests
     ];
   };
   python = python314;
+  # pytest, which the build runs on the tests.
+  groups = [ "dev" ];
 
   meta = {
     description = "Generates TrevRPC clients for protobuf-py messages";

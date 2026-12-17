@@ -102,7 +102,8 @@ stdenv.mkDerivation (finalAttrs: {
     runHook postInstall
   '';
 
-  # The plugins run from the package and generate a client, and the interop client starts.
+  # The plugins run from the package and generate a client, the plugin prints its version, and the
+  # interop client starts.
   doInstallCheck = true;
   nativeInstallCheckInputs = [ protobuf ];
   installCheckPhase = ''
@@ -129,6 +130,8 @@ stdenv.mkDerivation (finalAttrs: {
     ! grep -q 'responseRedacted' "$TMPDIR/generated/echo.trevrpc.swift"
     test -s "$TMPDIR/generated/echo.pb.swift"
     $out/bin/trevrpc-interop-swift client --help >/dev/null
+    # The version Version.swift names, which bumper keeps current, is this package's.
+    test "$("$out/bin/protoc-gen-trevrpc-swift" --version < /dev/null)" = "protoc-gen-trevrpc-swift ${finalAttrs.version}"
     runHook postInstallCheck
   '';
 

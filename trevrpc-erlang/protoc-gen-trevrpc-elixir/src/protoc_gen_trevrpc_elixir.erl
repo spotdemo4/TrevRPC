@@ -22,9 +22,12 @@ Parameters, as `--trevrpc-elixir_opt=name=value,...`:
 
 -doc """
 Runs the plugin: reads a `CodeGeneratorRequest` from standard input
-and writes the `CodeGeneratorResponse`.
+and writes the `CodeGeneratorResponse`. With `--version`, it prints
+its name and version instead (see `trevrpc_gen_plugin:version/1`).
 """.
 -spec main([string()]) -> no_return().
+main(["--version" | _]) ->
+    trevrpc_gen_plugin:print_version(protoc_gen_trevrpc_elixir);
 main(_Args) ->
     trevrpc_gen_plugin:main(fun files/1).
 

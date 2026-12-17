@@ -19,7 +19,7 @@ The Go runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework lik
 | [`…/trevrpc-go/oteltrevrpc`](https://pkg.go.dev/trev.zip/llc/trevrpc/trevrpc-go/oteltrevrpc)                             | `go get trev.zip/llc/trevrpc/trevrpc-go/oteltrevrpc`                          | [OpenTelemetry](https://trev.zip/llc/TrevRPC/wiki/Go-Guide#opentelemetry) metrics and tracing       |
 | [`…/trevrpc-go/protovalidatetrevrpc`](https://pkg.go.dev/trev.zip/llc/trevrpc/trevrpc-go/protovalidatetrevrpc)           | `go get trev.zip/llc/trevrpc/trevrpc-go/protovalidatetrevrpc`                 | [protovalidate](https://trev.zip/llc/TrevRPC/wiki/Go-Guide#request-validation) request validation   |
 
-The `trevrpc-go` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-go`.
+The `trevrpc-go` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-go`. `protoc-gen-trevrpc-go --version` prints the release it was built from, as `protoc-gen-trevrpc-go <version>`, or, for a build from a checkout outside Nix, a Go pseudo-version or `(devel)`.
 
 ## Example
 

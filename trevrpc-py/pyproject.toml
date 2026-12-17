@@ -48,7 +48,13 @@ build-backend = "uv_build"
 testpaths = ["tests"]
 
 [tool.pyrefly]
-project-includes = ["src", "tests", "interop", "protoc-gen-trevrpc-py/src"]
+project-includes = [
+  "src",
+  "tests",
+  "interop",
+  "protoc-gen-trevrpc-py/src",
+  "protoc-gen-trevrpc-py/tests",
+]
 # protobuf-py's generated messages are not checked strictly; the clients next to them are.
 project-excludes = ["**/*_pb.py"]
 # The tests import trevrpc and themselves as the `tests` package; the interop client imports

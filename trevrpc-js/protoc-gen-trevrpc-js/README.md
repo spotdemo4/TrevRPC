@@ -5,6 +5,7 @@ A `protoc` plugin that generates a codec for each message, for the TrevRPC brows
 > **Compatibility:** the plugin shares its version with `@trevrpc/trevrpc-js` and the other TrevRPC runtimes:
 > generated codecs need the `@trevrpc/trevrpc-js` of the plugin's version or later. Compatibility
 > across different versions isn't guaranteed yet; that's a milestone for 2.0.
+> `protoc-gen-trevrpc-js --version` prints the plugin's version, as `protoc-gen-trevrpc-js <version>`.
 
 ```sh
 npm install @trevrpc/trevrpc-js @bufbuild/protobuf

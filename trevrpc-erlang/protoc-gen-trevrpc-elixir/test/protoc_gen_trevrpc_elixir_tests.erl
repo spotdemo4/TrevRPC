@@ -240,3 +240,11 @@ generate(Protos, Parameter) ->
     ],
     Request = trevrpc_gen_test:request(Protos, Parameter, Dirs),
     trevrpc_gen_test:response(protoc_gen_trevrpc_elixir:generate(Request)).
+
+%%% --version
+
+%% The name the plugin runs by and its application's version.
+version_test() ->
+    trevrpc_gen_test:version(
+        protoc_gen_trevrpc_elixir, "protoc-gen-trevrpc-elixir", filename:dirname(?FILE)
+    ).

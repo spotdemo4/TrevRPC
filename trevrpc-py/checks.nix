@@ -24,8 +24,8 @@ let
   };
 in
 {
-  # Strict pyrefly over the runtime, its tests, the interop client and the plugin, with the locked
-  # dependencies. The interop bindings are checked as the generated code users import.
+  # Strict pyrefly over the runtime, its tests, the interop client and the plugin and its tests, with
+  # the locked dependencies. The interop bindings are checked as the generated code users import.
   typecheck = {
     root = ./.;
     files = [
@@ -34,6 +34,7 @@ in
       ./tests
       ./interop
       ./protoc-gen-trevrpc-py/src
+      ./protoc-gen-trevrpc-py/tests
     ];
     packages = [ pyrefly ];
     script = ''

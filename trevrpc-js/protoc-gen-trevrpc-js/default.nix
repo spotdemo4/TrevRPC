@@ -45,6 +45,8 @@ buildNpmPackage (final: {
   checkPhase = ''
     runHook preCheck
 
+    npm test
+
     # It generates a codec file per proto file, in each target.
     for target in js+dts ts; do
       generated="$TMPDIR/generated-$target"
@@ -77,6 +79,7 @@ buildNpmPackage (final: {
     protoc --plugin=protoc-gen-trevrpc-js="$out/bin/protoc-gen-trevrpc-js" \
       --trevrpc-js_out="$TMPDIR/installed" --proto_path=../../interop/proto interop.proto
     test -s "$TMPDIR/installed/interop_trevrpc.js"
+    test "$("$out/bin/protoc-gen-trevrpc-js" --version < /dev/null)" = "protoc-gen-trevrpc-js ${final.version}"
     runHook postInstallCheck
   '';
 

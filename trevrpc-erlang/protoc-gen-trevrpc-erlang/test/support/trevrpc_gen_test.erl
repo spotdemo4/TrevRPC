@@ -8,7 +8,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([generating/1, options_dir/1, request/3, response/1, fields/1, scratch/0]).
+-export([
+    generating/1, options_dir/1, request/3, response/1, fields/1, scratch/0, version/3
+]).
 
 %% How long a test that generates code may take, in seconds.
 -define(GENERATING_TIMEOUT, 60).
@@ -70,6 +72,19 @@ response(Response) ->
                 {15, {bytes, Content}} <- fields(File)
             ]}
     end.
+
+%% Checks the line the plugin of the application `App` answers
+%% `--version` with: `Name`, and the version in the application resource
+%% file in the package whose tests are in `TestDir`, which bumper keeps
+%% current.
+version(App, Name, TestDir) ->
+    AppSrc = filename:join([TestDir, "..", "src", atom_to_list(App) ++ ".app.src"]),
+    {ok, [{application, App, Properties}]} = file:consult(AppSrc),
+    Line = trevrpc_gen_plugin:version(App),
+    ?assertMatch({match, _}, re:run(Line, "^protoc-gen-trevrpc-\\S+ \\S+\n$")),
+    ?assertEqual(
+        unicode:characters_to_binary([Name, " ", proplists:get_value(vsn, Properties), "\n"]), Line
+    ).
 
 %% A new directory for a test's files.
 scratch() ->

@@ -16,9 +16,12 @@ It takes no parameters.
 
 -doc """
 Runs the plugin: reads a `CodeGeneratorRequest` from standard input
-and writes the `CodeGeneratorResponse`.
+and writes the `CodeGeneratorResponse`. With `--version`, it prints
+its name and version instead (see `trevrpc_gen_plugin:version/1`).
 """.
 -spec main([string()]) -> no_return().
+main(["--version" | _]) ->
+    trevrpc_gen_plugin:print_version(protoc_gen_trevrpc_gleam);
 main(_Args) ->
     trevrpc_gen_plugin:main(fun files/1).
 
@@ -27,18 +30,23 @@ Runs the plugin from `gleam run -m protoc_gen_trevrpc_gleam/run`: with
 a path after the module, it writes the response to that file, as
 `trevrpc generate` asks, since `gleam run` passes on to standard output
 what rebar3 prints while it builds the plugin's dependencies; without
-one, to standard output, as `main/1` does.
+one, to standard output, as `main/1` does. With `--version`, it prints
+its name and version, as `main/1` does.
 """.
 -spec run() -> no_return().
 run() ->
     case init:get_plain_arguments() of
+        ["--version"] ->
+            main(["--version"]);
         [Path] ->
             trevrpc_gen_plugin:main_to(fun files/1, Path);
         [] ->
             main([]);
         _ ->
             io:format(
-                standard_error, "usage: gleam run -m protoc_gen_trevrpc_gleam/run [RESPONSE]~n", []
+                standard_error,
+                "usage: gleam run -m protoc_gen_trevrpc_gleam/run [--version | RESPONSE]~n",
+                []
             ),
             halt(2)
     end.
