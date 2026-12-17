@@ -1370,17 +1370,17 @@
    "jar": "sha256-LhlOukWmfe4ZpOJy9KBLGN6AVOn1mLCUOC9trgsOS14=",
    "pom": "sha256-Wei7/UPjVBwaPibxaMleyP7gB225Gs+k147elVCfJrQ="
   },
-  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.4": {
-   "module": "sha256-vM5SzUuJc8riGhF7sSMPWLn1YhECttbmBUnCQh33RYA=",
-   "pom": "sha256-lnflv6DwUCNHAOPMluSz7PgDglE7/SQ0G2zruLbX0xg="
+  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.5": {
+   "module": "sha256-gSrTd6JVwRX9R6KkuxghbN7mzWLbFf48DsFhKyy6XIE=",
+   "pom": "sha256-7FOaqJNBz9ZpljRPCR6FRy+fnQN1vz6rK1RvY3QCvqg="
   },
-  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.4/jdk17": {
-   "jar": "sha256-nePxoOiL2kbpn5gQqEiwuBayNMkYESsg5LGIIt8rbS8="
+  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.5/jdk17": {
+   "jar": "sha256-8Gd+RVlQ6Fs2qxZAHdcN2WV5oLLYshR3e83WicLYXQo="
   },
-  "zip/trev/llc#protovalidate-javalite-runtime/0.1.4": {
+  "zip/trev/llc#protovalidate-javalite-runtime/0.1.5": {
    "jar": "sha256-UhEZpYxfplT5yIuUQ4orOHvZ3X7Iu4zmAPAWtBd3KfQ=",
-   "module": "sha256-OG6mSUqJbgYg8s8bay9n9QBLA/ZmVb8BcRVfKbEknec=",
-   "pom": "sha256-qySrroFGUa9BXq+SF70ze2y+N/VX9x21XxKP3QGDnrU="
+   "module": "sha256-13YctSy4AnXNLboPad/BAo1ZPzImq+Y0G2MC5Wrf9JI=",
+   "pom": "sha256-Nx5FY1sEYNSFmmA8gaiJKB4bpGTdfAA5CCijPwTD1yA="
   }
  }
 }
