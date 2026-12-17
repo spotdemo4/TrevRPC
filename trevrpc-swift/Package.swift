@@ -26,7 +26,7 @@ let package = Package(
         .plugin(name: "TrevRPCGenerator", targets: ["TrevRPCGenerator"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-protobuf", from: "1.43.0"),
+        .package(url: "https://github.com/apple/swift-protobuf", from: "1.44.0"),
         .package(url: "https://github.com/apple/swift-nio", from: "2.106.1"),
         .package(url: "https://github.com/apple/swift-log", from: "1.18.0"),
         .package(url: "https://github.com/apple/swift-nio-ssl", from: "2.39.1"),

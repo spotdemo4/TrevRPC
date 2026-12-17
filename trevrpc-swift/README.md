@@ -83,12 +83,13 @@ proto3 and editions files, up to edition 2024.
 The `TrevRPCGenerator` build plugin generates the messages and clients of a target's `.proto` files as part of each
 build, with protoc, `protoc-gen-swift` and `protoc-gen-trevrpc-swift` that SwiftPM builds from source (protoc and
 `protoc-gen-swift` from swift-protobuf), so there is nothing to install. The target depends on swift-protobuf, which
-the generated messages import:
+the generated messages import. Any 1.x requirement does: trevrpc-swift requires the swift-protobuf release it needs,
+and SwiftPM resolves the two to one version:
 
 ```swift
 dependencies: [
     .package(url: "https://github.com/trev-zip/trevrpc-swift.git", from: "1.14.1"),
-    .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.43.0"),
+    .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.0.0"),
 ],
 targets: [
     .target(
