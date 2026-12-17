@@ -24,6 +24,7 @@ use crate::gotool;
 use crate::install::{Install, Package};
 use crate::jar;
 use crate::output::{GeneratedFile, relative_path};
+use crate::process;
 use crate::project;
 use crate::runtime;
 use crate::scope::{self, Scope};
@@ -461,12 +462,11 @@ fn asked_version_within(name: &str, executable: &Executable, timeout: Duration) 
     if let Some(dir) = &executable.dir {
         command.current_dir(dir);
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = process::spawn(&mut command).ok()?;
     let mut stdout = child.stdout.take()?;
     // Read on a thread of its own, which the end of the output, when the generator exits, wakes;
     // the timeout is only a backstop.
@@ -686,15 +686,15 @@ fn run_process(executable: &Executable, input: Option<Vec<u8>>) -> Result<Vec<u8
     } else {
         Stdio::piped()
     };
-    let mut child = command
+    command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(stdout)
-        .stderr(Stdio::inherit())
-        .spawn()
+        .stderr(Stdio::inherit());
+    let mut child = process::spawn(&mut command)
         .map_err(|error| format!("failed to run {}: {error}", program.display()))?;
     // Written from another thread, so that a generator that writes before it has read everything
     // can't deadlock.

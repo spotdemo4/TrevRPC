@@ -16,6 +16,7 @@ use crate::gleamtool;
 use crate::gotool;
 use crate::jar::{self, Jar};
 use crate::plugin::{Invocation, Locator, Runner};
+use crate::process;
 use crate::project;
 use crate::swiftpm;
 use crate::version::Version;
@@ -330,10 +331,9 @@ impl Installer {
         if let Some(dir) = &self.dir {
             command.current_dir(dir);
         }
-        let status = command
-            .stdin(Stdio::null())
-            .stdout(io::stderr())
-            .status()
+        command.stdin(Stdio::null()).stdout(io::stderr());
+        let status = process::spawn(&mut command)
+            .and_then(|mut child| child.wait())
             .map_err(|error| format!("{self} failed to run: {error}"))?;
         if status.success() {
             Ok(())

@@ -24,6 +24,7 @@ mod jar;
 mod languages;
 mod output;
 mod plugin;
+mod process;
 mod project;
 mod runtime;
 mod scope;

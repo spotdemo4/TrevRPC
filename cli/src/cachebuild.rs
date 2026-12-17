@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+use crate::process;
+
 /// The prefix of the directories builds run in, beside the versions.
 pub const BUILD_PREFIX: &str = ".trevrpc-";
 /// How old a build's directory is when it is taken for one left by a build that was interrupted:
@@ -91,10 +93,9 @@ pub fn executable(name: &str) -> String {
 
 /// Runs `command`, with its output on stderr, as trevrpc's own.
 pub fn run(command: &mut Command, program: &Path) -> Result<(), String> {
-    let status = command
-        .stdin(Stdio::null())
-        .stdout(io::stderr())
-        .status()
+    command.stdin(Stdio::null()).stdout(io::stderr());
+    let status = process::spawn(command)
+        .and_then(|mut child| child.wait())
         .map_err(|error| format!("{} failed to run: {error}", name(program)))?;
     if status.success() {
         Ok(())
@@ -105,10 +106,12 @@ pub fn run(command: &mut Command, program: &Path) -> Result<(), String> {
 
 /// Runs `command`, with its errors on stderr, and returns its output.
 pub fn output(command: &mut Command, program: &Path) -> Result<String, String> {
-    let output = command
+    command
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let output = process::spawn(command)
+        .and_then(std::process::Child::wait_with_output)
         .map_err(|error| format!("{} failed to run: {error}", name(program)))?;
     if output.status.success() {
         String::from_utf8(output.stdout)

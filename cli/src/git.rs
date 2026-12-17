@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::output::relative_path;
+use crate::process;
 
 /// The transports git may use, unless `GIT_ALLOW_PROTOCOL` says otherwise.
 const ALLOWED_PROTOCOLS: &str = "file:git:http:https:ssh";
@@ -161,13 +162,13 @@ impl Git {
         if let Some(dir) = dir {
             command.arg("-C").arg(dir);
         }
-        let mut child = command
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("failed to run git: {error}"))?;
+            .stderr(Stdio::piped());
+        let mut child =
+            process::spawn(&mut command).map_err(|error| format!("failed to run git: {error}"))?;
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
         let Some(status) = wait_until(&mut child, Instant::now().checked_add(self.timeout)) else {
@@ -375,16 +376,16 @@ impl Git {
             input
         });
         let count = input.lines().count();
-        let mut child = self
-            .command()
+        let mut command = self.command();
+        command
             .arg("-C")
             .arg(repo)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|error| format!("failed to run git: {error}"))?;
+            .stderr(Stdio::inherit());
+        let mut child =
+            process::spawn(&mut command).map_err(|error| format!("failed to run git: {error}"))?;
         let stdin = child.stdin.take();
         // Written from another thread, so that a large output can't deadlock it.
         let writer = std::thread::spawn(move || match stdin {
