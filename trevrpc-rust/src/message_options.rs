@@ -1,35 +1,43 @@
-//! Tags for the messages of a droppable or unreliable direction, and the filters that a supersede
-//! selects them by.
+//! Options for the messages of a droppable or unreliable direction: the tags that a supersede
+//! selects them by, and an urgency of their own.
 //!
-//! The tags stay with the sender: nothing of them is sent, and the receiver sees only the message
-//! streams that a supersede resets, as it always has.
+//! The options stay with the sender: nothing of them is sent, and the receiver sees only the
+//! message streams that a supersede resets, as it always has.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::Priority;
 use crate::sync::MutexExt as _;
 
-/// Tags one message of a droppable or unreliable direction, so that a supersede can abandon some
-/// of the unfinished messages instead of all of them; see [`SupersedeFilter`]. The tag stays with
-/// the sender and is never sent. The default, which every message has unless it is given
-/// another, is group 0 and layer 0.
+/// The options of one message of a droppable or unreliable direction: a tag, its group and layer,
+/// by which a supersede can abandon some of the unfinished messages instead of all of them (see
+/// [`SupersedeFilter`]), and an urgency of its own. They stay with the sender and are never sent.
+/// The default, which every message has unless it is given another, is group 0 and layer 0, with
+/// the call's priority.
 ///
 /// Set it with `send_with` on the call or the sender of a client call, and with
 /// [`RequestContext::set_message_options`](crate::server::RequestContext::set_message_options)
-/// in a handler. Tags matter only to the messages that go on message streams: a message that
-/// travels as a datagram, or on the call's stream, ignores its tag.
+/// in a handler. Options matter only to the messages that go on message streams: a message that
+/// travels as a datagram, or on the call's stream, ignores them. The urgency matters only on
+/// transports that schedule streams by priority.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct MessageOptions {
     group: u64,
     layer: u8,
+    urgency: Option<u8>,
 }
 
 impl MessageOptions {
-    /// The default options: group 0, layer 0.
+    /// The default options: group 0, layer 0, the call's priority.
     #[must_use]
     pub const fn new() -> Self {
-        Self { group: 0, layer: 0 }
+        Self {
+            group: 0,
+            layer: 0,
+            urgency: None,
+        }
     }
 
     /// Says which independently usable run of messages the message belongs to, such as a group
@@ -52,6 +60,27 @@ impl MessageOptions {
         self
     }
 
+    /// Gives the message's stream an urgency of its own instead of the call's, with the meaning of
+    /// [`Priority::new`]'s: from 0, most urgent, to 7, and larger values count as 7. Use it for a
+    /// message that should go ahead of what the call queued before it, such as a keyframe or an
+    /// audio frame.
+    ///
+    /// The stream keeps the call's incremental flag (incremental for a call without a priority),
+    /// so the messages of one urgency still take turns, or go one at a time, as the call's would.
+    /// It keeps the urgency when the call's priority changes, by
+    /// [`set_priority`](crate::client::RequestSender::set_priority) or
+    /// [`RequestContext::set_priority`](crate::server::RequestContext::set_priority): only the
+    /// messages without one follow the call. Without this the message takes the call's priority.
+    #[must_use]
+    pub const fn with_urgency(mut self, urgency: u8) -> Self {
+        self.urgency = Some(if urgency > Priority::MAX_URGENCY {
+            Priority::MAX_URGENCY
+        } else {
+            urgency
+        });
+        self
+    }
+
     /// The group of the message.
     #[must_use]
     pub const fn group(&self) -> u64 {
@@ -62,6 +91,12 @@ impl MessageOptions {
     #[must_use]
     pub const fn layer(&self) -> u8 {
         self.layer
+    }
+
+    /// The urgency of the message's own, and `None` for a message that takes the call's priority.
+    #[must_use]
+    pub const fn urgency(&self) -> Option<u8> {
+        self.urgency
     }
 }
 
@@ -237,6 +272,23 @@ mod tests {
             ]),
             7
         );
+    }
+
+    #[test]
+    fn an_urgency_is_kept_clamped_and_absent_by_default() {
+        assert_eq!(MessageOptions::default().urgency(), None);
+        assert_eq!(MessageOptions::new().urgency(), None);
+        for (given, kept) in [(0, 0), (3, 3), (7, 7), (8, 7), (255, 7)] {
+            assert_eq!(
+                MessageOptions::new().with_urgency(given).urgency(),
+                Some(kept)
+            );
+        }
+        // It is no tag: no filter looks at it.
+        let urgent = MessageOptions::new().with_urgency(0);
+        assert!(selected(&[SupersedeFilter::before_group(1)], urgent));
+        assert!(!selected(&[SupersedeFilter::before_group(0)], urgent));
+        assert_ne!(urgent, MessageOptions::default());
     }
 
     #[test]

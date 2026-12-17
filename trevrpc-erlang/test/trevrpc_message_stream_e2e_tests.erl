@@ -138,6 +138,7 @@ tests(Transport) ->
          || {Name, Test} <- [
                 {"droppable responses on message streams", fun server_droppable_test/1},
                 {"droppable requests, after the ANSWER", fun client_droppable_test/1},
+                {"messages with an urgency of their own", fun urgency_test/1},
                 {"requests before the ANSWER stay on the stream", fun before_answer_test/1},
                 {"large unreliable messages on message streams", fun unreliable_large_test/1}
             ]
@@ -190,6 +191,29 @@ client_droppable_test(#{transport := Transport} = Env) ->
         end,
         maps:get(<<"x-message-streams">>, Trailers)
     ).
+
+%% Messages with an urgency of their own, in range or above it, arrive like
+%% the others, and one out of range raises before anything is sent. The
+%% streams' priorities are the sender's tests'.
+urgency_test(Env) ->
+    {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{
+        delivery => ?DROPPABLE, priority => #{urgency => 5}
+    }),
+    ok = trevrpc_client:send(Call, <<"first">>),
+    ?assertEqual({ok, <<"first">>}, trevrpc_client:recv(Call)),
+    ok = trevrpc_client:send(Call, <<"own">>, #{urgency => 0}),
+    ok = trevrpc_client:send(Call, <<"above">>, #{group => 1, urgency => 9}),
+    ?assertError(badarg, trevrpc_client:send(Call, <<"bad">>, #{urgency => -1})),
+    ?assertError(badarg, trevrpc_client:send(Call, <<"bad">>, #{urgency => 1.5})),
+    ok = trevrpc_client:set_priority(Call, #{urgency => 2}),
+    ok = trevrpc_client:send(Call, <<"after">>, #{urgency => 1}),
+    ok = trevrpc_client:send(Call, <<"plain">>),
+    ok = trevrpc_client:close_send(Call),
+    {Responses, Trailers} = drain(Call, []),
+    ?assertEqual(
+        lists:sort([<<"own">>, <<"above">>, <<"after">>, <<"plain">>]), lists:sort(Responses)
+    ),
+    ?assertEqual(<<"5">>, maps:get(<<"x-received">>, Trailers)).
 
 %% The server's ANSWER, which waits for its interceptor here, comes after the
 %% requests the client sent meanwhile, which therefore travel on the call's

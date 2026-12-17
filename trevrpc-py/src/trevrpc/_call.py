@@ -1069,7 +1069,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
 
     async def send(self, request: Req, options: MessageOptions = UNTAGGED) -> None:
         """Sends one request message, waiting while the transport is not ready for more. `options`
-        tag it for `supersede_requests`, and matter only if it goes on a message stream."""
+        tag it for `supersede_requests` and may give it an urgency of its own, and matter only if
+        it goes on a message stream."""
         flow = self._flow
         messages = flow.messages if flow is not None else None
         if messages is None:
@@ -1384,17 +1385,22 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
     def __del__(self) -> None:
         _cancel_dropped(getattr(self, "_call", None))
 
-    async def send(self, request: Req, *, group: int = 0, layer: int = 0) -> None:
+    async def send(
+        self, request: Req, *, group: int = 0, layer: int = 0, urgency: int | None = None
+    ) -> None:
         """Sends one request message, waiting while the transport is not ready for more.
 
         `group` and `layer` tag the message for `supersede_requests`, which can then abandon it
         by its tag while it is unfinished, or, with `before_group`, once its group is below one
-        that was superseded; see `MessageOptions`. They matter only to a message that goes on a
-        message stream, and raise `ValueError` out of range.
+        that was superseded; see `MessageOptions`. `urgency` (0, the most urgent, to 7, with the
+        meaning of a call `Priority`'s; larger counts as 7) gives the message's own stream an
+        urgency instead of the call's, which a later `set_priority()` does not change. They matter
+        only to a message that goes on a message stream, and raise `ValueError` out of range.
+        aioquic has no stream priorities, so `urgency` is validated but has no effect here.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (`close_and_recv()` returns the response)."""
-        await self._call.send(request, message_options(group, layer))
+        await self._call.send(request, message_options(group, layer, urgency))
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
         """Sends every message of `requests`, then closes the request stream."""
@@ -1480,17 +1486,22 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         super().__init__(call)
         self._bidi = call
 
-    async def send(self, request: Req, *, group: int = 0, layer: int = 0) -> None:
+    async def send(
+        self, request: Req, *, group: int = 0, layer: int = 0, urgency: int | None = None
+    ) -> None:
         """Sends one request message, waiting while the transport is not ready for more.
 
         `group` and `layer` tag the message for `supersede_requests`, which can then abandon it
         by its tag while it is unfinished, or, with `before_group`, once its group is below one
-        that was superseded; see `MessageOptions`. They matter only to a message that goes on a
-        message stream, and raise `ValueError` out of range.
+        that was superseded; see `MessageOptions`. `urgency` (0, the most urgent, to 7, with the
+        meaning of a call `Priority`'s; larger counts as 7) gives the message's own stream an
+        urgency instead of the call's, which a later `set_priority()` does not change. They matter
+        only to a message that goes on a message stream, and raise `ValueError` out of range.
+        aioquic has no stream priorities, so `urgency` is validated but has no effect here.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (the responses then end after those the server sent)."""
-        await self._bidi.send(request, message_options(group, layer))
+        await self._bidi.send(request, message_options(group, layer, urgency))
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
         """Sends every message of `requests`, then closes the request stream."""

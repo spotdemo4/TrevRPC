@@ -313,7 +313,9 @@ failed_send_keeps_the_tags_on_message_streams_test() ->
     %% All three queue behind a datagram the connection holds and fail together.
     {Held, _} = send_held(Conn, <<"lead">>, Sender0),
     Tagged = fun(Message, Group, Acc) ->
-        {sent, Next} = trevrpc_datagram_sender:send(frame(Message), {Group, 0}, infinity, Acc),
+        {sent, Next} = trevrpc_datagram_sender:send(
+            frame(Message), {Group, 0, undefined}, infinity, Acc
+        ),
         Next
     end,
     Next = lists:foldl(

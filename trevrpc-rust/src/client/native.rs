@@ -18,7 +18,7 @@ use crate::datagram::{ClientFlow, Demux, MergedResponses};
 use crate::framed::{self, FrameRead as _, RequestFlow, ResponseReading};
 use crate::message_flow::Accepted;
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
-use crate::priority::{PriorityOrder, RequestPriority};
+use crate::priority::{PriorityOrder, RequestPriority, StreamPriority};
 use crate::response_state::UnaryResponse;
 use crate::{BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest};
 
@@ -284,7 +284,8 @@ impl<C: MuxConnection> NativeTransport<C> {
             recv.record_arrivals();
         }
         let max_frame_size = self.max_frame_size;
-        let (requests, responses, accepted) = split_flow(flow, &call.requests, priority);
+        let stream_priority = StreamPriority::new(priority, Arc::clone(&self.order));
+        let (requests, responses, accepted) = split_flow(flow, &call.requests, stream_priority);
         let encoder = MessageEncoder::new(call.requests.clone()).with_stream(stream.requests);
         let changes = info
             .priority_changes
@@ -419,12 +420,12 @@ impl<C: MuxConnection> StreamingRpcTransport for NativeTransport<C> {
 /// What a call does with its flow: how it sends its requests that do not go on the call's stream,
 /// what it receives of its responses beside the call's stream, and whether the server's ANSWER
 /// accepted request message streams. The requests are compressed with `dict`, and their message
-/// streams take `priority`.
+/// streams take their priorities from `priority`.
 #[allow(clippy::type_complexity)]
 fn split_flow(
     flow: Option<ClientFlow>,
     dict: &CallDict,
-    priority: Option<i32>,
+    priority: StreamPriority,
 ) -> (
     Option<RequestFlow>,
     Option<(
@@ -447,7 +448,7 @@ fn split_flow(
         return (None, None, None);
     };
     if let Some(streams) = &mut request_streams {
-        streams.set_priority(priority);
+        streams.set_priority(Some(priority));
     }
     let request_flow = RequestFlow {
         datagrams: requests.map(|sender| sender.with_compression(dict.clone())),

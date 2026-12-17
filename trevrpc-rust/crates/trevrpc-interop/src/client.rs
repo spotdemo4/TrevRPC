@@ -1100,8 +1100,8 @@ const DROPPABLE_SIZE: usize = 16384;
 type DroppableResponse = (String, u32);
 
 /// The `droppable` scenario of `interop/README.md`, or `droppable-tagged` when `tagged` is set:
-/// then the large requests are of group 1 and layer 1, a key of group 2 follows them, and both
-/// supersedes spare the key. A `late` request of group 1, sent after the client superseded the
+/// then the large requests are of group 1 and layer 1, a key of group 2 and urgency 0 follows
+/// them, and both supersedes spare the key. A `late` request of group 1, sent after the client superseded the
 /// groups before 2, never reaches a message stream: the client drops it.
 #[allow(clippy::too_many_lines)]
 async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> Scenario {
@@ -1196,12 +1196,18 @@ async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> S
             sender.send_with(request, stale).await.map_err(rpc)?;
         }
         let current = MessageOptions::new().with_group(2);
+        // The key goes ahead of the call's other messages, with an urgency of its own, and asks
+        // the server to send its response the same way.
         let request = EchoRequest {
             count: 1,
             group: 2,
+            urgency: Some(0),
             ..message(&key)
         };
-        sender.send_with(request, current).await.map_err(rpc)?;
+        sender
+            .send_with(request, current.with_urgency(0))
+            .await
+            .map_err(rpc)?;
         sender.supersede_requests_matching(&[SupersedeFilter::before_group(2)]);
         // Sent after the supersede, but of a group below 2: the client drops it where it would go
         // on a message stream.

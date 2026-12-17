@@ -49,9 +49,10 @@ pub trait BodySink: Send + 'static {
     /// Gives the stream `priority`, for the data written after it.
     fn set_priority(&mut self, _priority: crate::Priority) {}
 
-    /// The transport priority the stream was last given, which the message streams of a
-    /// `WebTransport` session's call take too. `None` where the transport has none.
-    fn stream_priority(&self) -> Option<i32> {
+    /// What the message streams of a `WebTransport` session's call take their priorities from:
+    /// the transport priority the stream was last given, and the mapping that gave it. `None`
+    /// where the transport has none.
+    fn stream_priority(&self) -> Option<crate::priority::StreamPriority> {
         None
     }
 }
@@ -132,7 +133,7 @@ impl<S: BodySink> ResponseWriter for BodyWriter<S> {
         self.sink.set_priority(priority);
     }
 
-    fn stream_priority(&self) -> Option<i32> {
+    fn stream_priority(&self) -> Option<crate::priority::StreamPriority> {
         self.sink.stream_priority()
     }
 }

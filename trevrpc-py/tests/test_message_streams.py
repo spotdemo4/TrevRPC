@@ -890,6 +890,21 @@ class SupersedeTest(MessageStreamTest):
         await call.send(StringValue(value="ok"), group=2**64 - 1, layer=255)
         self.assertEqual(await self.sent_values(call), ["ok"])
 
+    async def test_an_urgency_is_validated_and_the_message_still_goes_on_its_stream(self) -> None:
+        call = await self.sink()
+        for urgency in (-1, -100):
+            with self.assertRaises(ValueError):
+                await call.send(StringValue(value="x"), urgency=urgency)
+        for bad in (1.5, "1", True):
+            with self.assertRaises(TypeError):
+                await call.send(StringValue(value="x"), urgency=bad)  # pyrefly: ignore[bad-argument-type]
+        # Accepted, and without effect on aioquic: 0 to 7, larger counts as 7, group and layer
+        # still select what a supersede abandons.
+        for urgency in (0, 3, 7, 200):
+            await call.send(StringValue(value=str(urgency)), urgency=urgency)
+        await call.send(StringValue(value="tagged"), group=2, layer=1, urgency=0)
+        self.assertEqual(await self.sent_values(call), ["0", "200", "3", "7", "tagged"])
+
     async def test_it_does_nothing_before_the_answer(self) -> None:
         gate = asyncio.Event()
         self.server.answer_gate = gate

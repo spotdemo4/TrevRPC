@@ -32,6 +32,9 @@ message EchoRequest {
   // every one.
   uint64 supersede_before_group = 8;
   uint32 supersede_from_layer = 9;
+  // DroppableEcho.Bidi: when set, send this request's responses with this
+  // urgency of their own (message options), instead of the call's priority.
+  optional uint32 urgency = 10;
 }
 
 message EchoResponse {

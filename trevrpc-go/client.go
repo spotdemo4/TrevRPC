@@ -83,9 +83,10 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// server finished the call successfully without reading every message.
 	// The same applies to blocked Send calls.
 	Send(Req) error
-	// SendWithOptions is Send for a message sent with options, which
-	// SupersedeRequests can select it by; see MessageOptions. Send sends a
-	// message with the zero options.
+	// SendWithOptions is Send for a message sent with options: a tag, which
+	// SupersedeRequests can select it by, and a priority of its own for its
+	// message stream; see MessageOptions. Send sends a message with the zero
+	// options.
 	SendWithOptions(Req, MessageOptions) error
 	// CloseAndRecv closes the request stream and returns the unary response.
 	// Response headers and trailing metadata are reported through
@@ -141,9 +142,10 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	// server finished the call successfully without reading every message.
 	// The same applies to blocked Send calls.
 	Send(Req) error
-	// SendWithOptions is Send for a message sent with options, which
-	// SupersedeRequests can select it by; see MessageOptions. Send sends a
-	// message with the zero options.
+	// SendWithOptions is Send for a message sent with options: a tag, which
+	// SupersedeRequests can select it by, and a priority of its own for its
+	// message stream; see MessageOptions. Send sends a message with the zero
+	// options.
 	SendWithOptions(Req, MessageOptions) error
 	// Recv receives one response message. It returns io.EOF after the server's
 	// OK status, or after Close; any other end is an error, which every later

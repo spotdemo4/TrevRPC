@@ -735,9 +735,10 @@ impl RequestContext {
         }
     }
 
-    /// Tags the response messages that the runtime takes from the handler's response stream from
-    /// now on with `options`, until the next call, so that
-    /// [`Self::supersede_responses_matching`] can abandon the unfinished ones by their tag.
+    /// Gives the response messages that the runtime takes from the handler's response stream from
+    /// now on `options`, until the next call: a tag, so that
+    /// [`Self::supersede_responses_matching`] can abandon the unfinished ones by it, and an
+    /// urgency of their own for their message streams, if `options` has one.
     ///
     /// The runtime takes a message right when the stream yields it, in the task that polls the
     /// stream, so a stream that sets the options right before it yields a message tags exactly
@@ -760,9 +761,13 @@ impl RequestContext {
     /// handler writes to, has no such order, and its messages may take options set for a later
     /// one.
     ///
-    /// Tags matter only to the messages that go on message streams, as
+    /// Options matter only to the messages that go on message streams, as
     /// [`Self::supersede_responses`] describes: it does nothing for a call without response
-    /// message streams, and for contexts made with [`RequestContext::new`].
+    /// message streams, and for contexts made with [`RequestContext::new`]. A message with an
+    /// urgency of its own (see [`MessageOptions::with_urgency`]) goes on a stream of that urgency
+    /// with the response's incremental flag, and keeps it when the response's priority changes,
+    /// by [`Self::set_priority`] or the client's; only the messages without one follow the
+    /// response. It has an effect only on transports that schedule streams by priority.
     pub fn set_message_options(&self, options: MessageOptions) {
         if let Some(supersede) = &self.supersede {
             supersede.set_message_options(options);

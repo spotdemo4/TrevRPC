@@ -174,7 +174,8 @@ class FlowEndpoint {
    *   streams if the session has them, delivered to the sink that connect() takes.
    * - `send` says the call's requests are droppable or unreliable: its flow sends message streams,
    *   once accept() says the server takes them, if the session has them. Each opens with the
-   *   options `sendOptions()` returns as it opens, such as the call's current `sendOrder`.
+   *   options `sendOptions(urgency)` returns as it opens, such as the call's current `sendOrder`;
+   *   `urgency` is the message's own urgency, undefined for a message that takes the call's.
    * - `inflate` maps each received `{ type, payload }` message to its payload, decompressed, and
    *   throws if it is invalid. `maxFrameSize` is the call's limit, and `fail(error)` fails the call.
    * - `timed` says the call hands out when its messages arrived: the flow then stamps the datagrams
@@ -201,7 +202,8 @@ class FlowEndpoint {
       sender:
         useStreams && send
           ? new MessageStreamSender({
-              open: (signal, stale) => this.openUnidirectional(sendOptions?.(), signal, stale),
+              open: (signal, stale, urgency) =>
+                this.openUnidirectional(sendOptions?.(urgency), signal, stale),
               fail,
             })
           : undefined,

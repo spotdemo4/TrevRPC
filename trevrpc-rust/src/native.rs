@@ -10,7 +10,7 @@ use crate::connection_metadata::ConnectionMetadataStore;
 use crate::datagram::Demux;
 use crate::framed::{self, FrameRead, ResponseCodec};
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
-use crate::priority::PriorityOrder;
+use crate::priority::{PriorityOrder, StreamPriority};
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
 use crate::serve::{drain_streams, log_task_error};
 use crate::server::Server;
@@ -74,8 +74,10 @@ impl<S: MuxSendStream> ResponseWriter for NativeResponseWriter<S> {
         self.send.set_priority(order);
     }
 
-    fn stream_priority(&self) -> Option<i32> {
-        self.priority
+    fn stream_priority(&self) -> Option<StreamPriority> {
+        // Also while the response has none, which a message with an urgency of its own ranks
+        // against as an incremental call.
+        Some(StreamPriority::new(self.priority, Arc::clone(&self.order)))
     }
 }
 
@@ -356,6 +358,15 @@ mod tests {
         assert!(writer.prioritizes());
         assert_eq!(writer.send.stream.priority().ok(), Some(0));
 
+        // Without a priority of its own, the response still gives its message streams a
+        // mapping, for the messages that have an urgency of their own.
+        let streams = writer.stream_priority().expect("a stream priority");
+        assert_eq!(streams.of_message(None), None);
+        assert_eq!(
+            streams.of_message(Some(2)),
+            Some(PriorityOrder::default().order(Priority::new(2, true)))
+        );
+
         let expected = PriorityOrder::default();
         for priority in [
             Priority::new(6, true),
@@ -363,9 +374,12 @@ mod tests {
             Priority::new(5, false),
         ] {
             writer.set_priority(priority);
+            let order = expected.order(priority);
+            let streams = writer.stream_priority().expect("a stream priority");
+            assert_eq!(streams.of_message(None), Some(order));
             assert_eq!(
                 writer.send.stream.priority().ok(),
-                Some(expected.order(priority)),
+                Some(order),
                 "{priority:?}"
             );
         }

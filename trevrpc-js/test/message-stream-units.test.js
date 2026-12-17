@@ -202,7 +202,7 @@ function senderWith() {
   const failures = [];
   const gate = { opening: /** @type {Promise<unknown> | undefined} */ (undefined) };
   const sender = new MessageStreamSender({
-    open: async (_signal, stale) => {
+    open: async (_signal, stale, urgency) => {
       if (gate.opening !== undefined) {
         await gate.opening;
       }
@@ -210,7 +210,7 @@ function senderWith() {
         return undefined;
       }
       const write = deferred();
-      const record = { chunks: [], closed: false, aborts: [], write };
+      const record = { chunks: [], closed: false, aborts: [], write, urgency };
       opened.push(record);
       return new WritableStream({
         async write(chunk, controller) {
@@ -500,6 +500,43 @@ test("a message whose stream is opening when a supersede raises the floor past i
   assert.equal(opened.length, 0);
   await sender.finish(signal());
   assert.equal(sender.count, 0);
+});
+
+test("the sender opens each stream with the urgency of its message, if it has one", async () => {
+  const { sender, opened } = senderWith();
+  await sender.send(bytes(1), signal(), checkMessageOptions({ urgency: 2 }));
+  await sender.send(bytes(2), signal(), checkMessageOptions({ group: 1 }));
+  await sender.send(bytes(3), signal(), undefined);
+  await sender.send(bytes(4), signal(), checkMessageOptions({ urgency: 0 }));
+  await turn();
+  for (const record of opened) {
+    record.write.resolve();
+  }
+  await sender.finish(signal());
+  assert.deepEqual(
+    opened.map((record) => record.urgency),
+    [2, undefined, undefined, 0],
+  );
+});
+
+test("an urgency is a message option of its own: an integer, 7 at most, and no tag by itself", () => {
+  assert.deepEqual(checkMessageOptions({ urgency: 0 }), { group: 0, layer: 0, urgency: 0 });
+  assert.deepEqual(checkMessageOptions({ group: 2, urgency: 5 }), {
+    group: 2,
+    layer: 0,
+    urgency: 5,
+  });
+  // Larger urgencies count as 7, as a call priority's do.
+  assert.deepEqual(checkMessageOptions({ urgency: 8 }), { group: 0, layer: 0, urgency: 7 });
+  assert.deepEqual(checkMessageOptions({ urgency: 2 ** 40 }), { group: 0, layer: 0, urgency: 7 });
+  // Left out, or undefined or null, it is the call's priority.
+  assert.equal(checkMessageOptions({ urgency: undefined }), undefined);
+  assert.equal(checkMessageOptions({ urgency: null }), undefined);
+  assert.deepEqual(checkMessageOptions({ layer: 1, urgency: undefined }), { group: 0, layer: 1 });
+  assert.throws(() => checkMessageOptions({ urgency: -1 }), RangeError);
+  for (const bad of [1.5, "1", NaN, Infinity, 1n, true]) {
+    assert.throws(() => checkMessageOptions({ urgency: bad }), TypeError, inspect(bad));
+  }
 });
 
 test("message options and supersede filters are checked", () => {

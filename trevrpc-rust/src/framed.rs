@@ -457,10 +457,11 @@ pub(crate) fn take_priority_change<W: FrameWrite>(
     priority: Option<&mut RequestPriority>,
     flow: Option<&mut RequestFlow>,
 ) -> Option<Priority> {
-    let (priority, order) = priority?.take()?;
+    let request_priority = priority?;
+    let (priority, order) = request_priority.take()?;
     send.set_stream_priority(order);
     if let Some(streams) = flow.and_then(|flow| flow.streams.as_mut()) {
-        streams.set_priority(Some(order));
+        streams.set_priority(Some(request_priority.stream_priority(order)));
     }
     Some(priority)
 }

@@ -428,6 +428,96 @@ func acceptMessageStreams(_ stream: FakeStream, _ call: BidiStreamingCall<Text, 
         #expect(flows.openedStreams == 1)
     }
 
+    /// Opens a call of the droppable method with `priority`, whose server accepted message streams.
+    private func answeredCall(priority: Priority?) async throws -> (BidiStreamingCall<Text, Text>, FakeFlows) {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod, options: CallOptions(priority: priority))
+        try await call.send(text("first"))
+        let stream = await connection.accept()
+        try await acceptMessageStreams(stream, call)
+        return (call, flows)
+    }
+
+    @Test func aMessageStreamTakesItsMessagesUrgencyWithTheCallsIncrementalFlag() async throws {
+        let (call, flows) = try await answeredCall(priority: Priority(urgency: 5, incremental: false))
+        try await call.send(text("a"), options: MessageOptions(urgency: 1))
+        try await call.send(text("b"), options: MessageOptions(urgency: 0))
+        // An urgency above 7 counts as 7, as a call's does.
+        try await call.send(text("c"), options: MessageOptions(urgency: 200))
+        // Without one the stream takes the call's priority, whatever the message's other options.
+        try await call.send(text("d"), options: MessageOptions(group: 1, layer: 1))
+        try await call.send(text("e"))
+        #expect(
+            flows.openedPriorities == [
+                Priority(urgency: 1), Priority(urgency: 0), Priority(urgency: 7), Priority(urgency: 5),
+                Priority(urgency: 5),
+            ])
+    }
+
+    @Test func theIncrementalFlagOfAMessageStreamIsTheCallsAndAnUnprioritizedCallRanksIncremental() async throws {
+        let (incrementalCall, incrementalFlows) = try await answeredCall(
+            priority: Priority(urgency: 6, incremental: true))
+        try await incrementalCall.send(text("a"), options: MessageOptions(urgency: 2))
+        #expect(incrementalFlows.openedPriorities == [Priority(urgency: 2, incremental: true)])
+
+        let (call, flows) = try await answeredCall(priority: nil)
+        try await call.send(text("a"), options: MessageOptions(urgency: 2))
+        try await call.send(text("b"))
+        #expect(flows.openedPriorities == [Priority(urgency: 2, incremental: true), nil])
+    }
+
+    @Test func aChangeOfTheCallsPriorityMovesTheMessagesWithoutAnUrgencyOfTheirOwnOnly() async throws {
+        let (call, flows) = try await answeredCall(priority: Priority(urgency: 5, incremental: false))
+        try await call.send(text("a"), options: MessageOptions(urgency: 2))
+        try await call.send(text("b"))
+        call.setPriority(Priority(urgency: 6, incremental: true))
+        try await call.send(text("c"), options: MessageOptions(urgency: 2))
+        try await call.send(text("d"))
+        #expect(
+            flows.openedPriorities == [
+                Priority(urgency: 2), Priority(urgency: 5), Priority(urgency: 2, incremental: true),
+                Priority(urgency: 6, incremental: true),
+            ])
+    }
+
+    @Test func aMessageWaitingForAFreeStreamTakesTheCallsPriorityOfWhenItGetsOne() async throws {
+        for urgency in [nil, 2] as [UInt8?] {
+            let (channel, connection, flows) = try makeFlowChannel()
+            let call = channel.bidiStream(droppableMethod, options: CallOptions(priority: Priority(urgency: 5)))
+            try await call.send(text("first"))
+            try await acceptMessageStreams(await connection.accept(), call)
+            flows.holdNewStreams(true)
+            for index in 0..<messageStreamLimit { try await call.send(text("m\(index)")) }
+            let waiting = Task { try await call.send(text("waits"), options: MessageOptions(urgency: urgency)) }
+            let sender = try #require(call.core.flowSender)
+            while sender.waiterCount == 0 { await Task.yield() }
+            call.setPriority(Priority(urgency: 6, incremental: true))
+            flows.holdNewStreams(false)
+            for _ in 0..<messageStreamLimit { await flows.acceptStream().releaseWrites() }
+            try await waiting.value
+            let last = try #require(flows.openedPriorities.last)
+            #expect(
+                last
+                    == (urgency.map { Priority(urgency: UInt32($0), incremental: true) }
+                        ?? Priority(urgency: 6, incremental: true)))
+        }
+    }
+
+    @Test func aMessageWithAnUrgencyOfItsOwnIsAcceptedWhereItHasNoMessageStream() async throws {
+        // A datagram, and the call's stream, ignore it as they ignore the tag.
+        let (channel, _, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(unreliableMethod)
+        try await call.send(text("a"), options: MessageOptions(urgency: 0))
+        #expect(await flows.datagrams(count: 1).count == 1)
+        let (plain, plainConnection) = try makeChannel()
+        let onStream = plain.bidiStream(droppableMethod)
+        try await onStream.send(text("b"), options: MessageOptions(urgency: 3))
+        let stream = await plainConnection.accept()
+        _ = await stream.receiveFrame()
+        let message = try #require(await stream.receiveFrame())
+        #expect(message.type == FrameType.message.rawValue && message.payload == encoded("b"))
+    }
+
     @Test func aMessageThatWaitsForStreamCreditEndsWithTheCall() async throws {
         let (channel, connection, flows) = try makeFlowChannel()
         let call = channel.bidiStream(droppableMethod)

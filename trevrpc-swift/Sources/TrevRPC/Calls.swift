@@ -95,8 +95,9 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
 
     /// Sends one request message tagged with `options`, as ``send(_:)`` does: a later
     /// ``supersedeRequests(_:)`` with filters abandons the message only if one of them selects its
-    /// options. Only the requests that travel on message streams keep their tag; one that goes out
-    /// as a datagram or on the call's stream ignores it.
+    /// options. Only the requests that travel on message streams keep their tag and take its
+    /// ``MessageOptions/urgency``, if any, as their stream's own, instead of the call's; one that
+    /// goes out as a datagram or on the call's stream ignores both.
     public func send(_ request: Request, options: MessageOptions) async throws(RPCError) {
         try await core.send(try encode(request, validate), options: options)
     }
@@ -182,8 +183,9 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
 
     /// Sends one request message tagged with `options`, as ``send(_:)`` does: a later
     /// ``supersedeRequests(_:)`` with filters abandons the message only if one of them selects its
-    /// options. Only the requests that travel on message streams keep their tag; one that goes out
-    /// as a datagram or on the call's stream ignores it.
+    /// options. Only the requests that travel on message streams keep their tag and take its
+    /// ``MessageOptions/urgency``, if any, as their stream's own, instead of the call's; one that
+    /// goes out as a datagram or on the call's stream ignores both.
     public func send(_ request: Request, options: MessageOptions) async throws(RPCError) {
         try await core.send(try encode(request, validate), options: options)
     }

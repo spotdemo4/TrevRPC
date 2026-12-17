@@ -133,10 +133,11 @@ pub fn send(
 
 /// Sends a request as `send` does, tagged with `options`, which
 /// `supersede_matching` can select it by (see `message_options`). The tag
-/// matters only to a request that goes on a message stream. Options out of
-/// range, a group that is not an unsigned 64-bit integer or a layer outside
-/// 0 to 255, are an `Invalid` error with an `InvalidArgument` status, and
-/// nothing is sent.
+/// matters only to a request that goes on a message stream, where the
+/// options' `urgency` also gives its stream an urgency of its own. Options out
+/// of range, a group that is not an unsigned 64-bit integer, a layer outside
+/// 0 to 255 or a negative urgency, are an `Invalid` error with an
+/// `InvalidArgument` status, and nothing is sent.
 @external(erlang, "trevrpc_gleam_ffi", "send_with")
 pub fn send_with(
   call: Call(request, response),

@@ -1,7 +1,7 @@
-"""Tags for the messages of a droppable or unreliable direction, and the filters that select them.
+"""Options for the messages of a droppable or unreliable direction, and the filters selecting them.
 
-A tag (`MessageOptions`) stays with the sender and is never sent: the receiver only sees the
-streams a supersede resets, as it does without tags. A supersede given filters
+The options (`MessageOptions`) stay with the sender and are never sent: the receiver only sees the
+streams a supersede resets, as it does without them. A supersede given filters
 (`SupersedeFilter`) abandons the unfinished messages that any of them selects instead of all of
 them.
 """
@@ -18,6 +18,9 @@ MAX_GROUP = 2**64 - 1
 MAX_LAYER = 255
 """The highest layer: layers are unsigned bytes, like the other runtimes'."""
 
+MAX_URGENCY = 7
+"""The least urgent urgency, RFC 9218's: 0 is the most urgent. Larger ones count as this."""
+
 
 def _check(name: str, value: int, maximum: int) -> None:
     if not isinstance(value, int) or isinstance(value, bool):
@@ -26,14 +29,26 @@ def _check(name: str, value: int, maximum: int) -> None:
         raise ValueError(f"{name} must be in 0..{maximum}, not {value}")
 
 
+def _urgency(value: object) -> int:
+    """A message's urgency as the stream takes it: the rules of a call `Priority`'s urgency, a
+    non-negative integer that is made 7 when larger. Raises `TypeError` for a value that is not an
+    int, and `ValueError` for a negative one."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"urgency must be an int, not {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"urgency must be in 0..{MAX_URGENCY}, not {value}")
+    return min(value, MAX_URGENCY)
+
+
 @dataclass(frozen=True, slots=True)
 class MessageOptions:
-    """Tags one message of a droppable or unreliable direction, so that a supersede can abandon
-    some of the unfinished messages instead of all of them; see `SupersedeFilter`. The tag stays
-    with the sender and is never sent. A message that has none is group 0 and layer 0.
+    """The options of one message of a droppable or unreliable direction: a tag, its group and
+    layer, by which a supersede can abandon some of the unfinished messages instead of all of
+    them (see `SupersedeFilter`), and an urgency of its own. They stay with the sender and are
+    never sent. A message that has none is group 0 and layer 0, with the call's priority.
 
-    Set it with the `group` and `layer` arguments of a call's `send()`. The type is a dataclass so
-    that more per-message options can join it without changing how a message is sent.
+    Set them with the `group`, `layer` and `urgency` arguments of a call's `send()`. The type is a
+    dataclass so that more per-message options can join it without changing how a message is sent.
     """
 
     group: int = 0
@@ -47,21 +62,34 @@ class MessageOptions:
     and higher for messages fewer others need, such as the frames of a temporal layer that no
     other frame refers to. `from_layer` abandons the messages of a layer and above. 0 to 255."""
 
+    urgency: int | None = None
+    """The urgency of the message's own stream, with the meaning of a call `Priority`'s (0, the
+    most urgent, to 7; a larger value is made 7, and a negative or non-integer one raises), such
+    as a keyframe or an audio frame that should go ahead of the video frames queued before it.
+    `None` takes the call's priority. A message that has one keeps it when the call's priority
+    changes, and takes the call's incremental flag (incremental for a call without a priority).
+
+    aioquic has no stream priorities, so it has no effect on message streams here: the value is
+    validated and carried with the message, and a transport that ranks streams would use it."""
+
     def __post_init__(self) -> None:
         _check("group", self.group, MAX_GROUP)
         _check("layer", self.layer, MAX_LAYER)
+        if self.urgency is not None:
+            object.__setattr__(self, "urgency", _urgency(self.urgency))
 
 
 UNTAGGED = MessageOptions()
 """The options of a message that was given none, shared so that sending one allocates nothing."""
 
 
-def message_options(group: int = 0, layer: int = 0) -> MessageOptions:
-    """The options for a `send()` given `group` and `layer`, which raises `ValueError` for ones out
-    of range. An untagged message gets the shared `UNTAGGED`, so it costs no more than before."""
-    if group == 0 and layer == 0 and type(group) is int and type(layer) is int:
+def message_options(group: int = 0, layer: int = 0, urgency: int | None = None) -> MessageOptions:
+    """The options for a `send()` given `group`, `layer` and `urgency`, which raises `ValueError`
+    for ones out of range. A message without options gets the shared `UNTAGGED`, so it costs no
+    more than before."""
+    if group == 0 and layer == 0 and urgency is None and type(group) is int and type(layer) is int:
         return UNTAGGED
-    return MessageOptions(group, layer)
+    return MessageOptions(group, layer, urgency)
 
 
 @dataclass(frozen=True, slots=True)

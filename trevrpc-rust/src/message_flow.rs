@@ -35,6 +35,7 @@ use crate::limits::SharedTally;
 use crate::message_options::{self, CurrentOptions, MessageOptions, SupersedeFilter};
 use crate::message_stream::{self, Invalid, Outcome, Prefix, Reader};
 use crate::message_timing::{Arrived, StreamReads};
+use crate::priority::StreamPriority;
 use crate::sync::MutexExt as _;
 use crate::{Error, MessageTiming, Result, Status, queue, varint};
 
@@ -553,9 +554,9 @@ struct ControlState {
     /// The streams finished with FIN. Superseding never takes one back: a stream that was
     /// finished may already be read, and counted, by the receiver.
     finished: u64,
-    /// The priority that the messages sent from now on give their streams, mapped as the call's
-    /// stream is.
-    priority: Option<i32>,
+    /// What the messages sent from now on take their streams' priorities from: the call's stream
+    /// priority, which a message without an urgency of its own takes as it is.
+    priority: Option<StreamPriority>,
     /// The direction has ended: no message is taken any more.
     sealed: bool,
     /// The sender was dropped before the direction ended: the writer drops what it has.
@@ -1034,9 +1035,10 @@ impl StreamSender {
         self.control.options.load()
     }
 
-    /// Gives the streams of the messages sent from now on `priority`, as the transport's stream
-    /// priority.
-    pub(crate) fn set_priority(&mut self, priority: Option<i32>) {
+    /// Gives the streams of the messages sent from now on the call's `priority`, as the
+    /// transport's stream priority, except those of messages with an urgency of their own, which
+    /// keep it; see [`StreamPriority`]. Messages already queued keep the priority they have.
+    pub(crate) fn set_priority(&mut self, priority: Option<StreamPriority>) {
         self.control.state.lock_unpoisoned().priority = priority;
     }
 
@@ -1143,7 +1145,10 @@ impl StreamSender {
         if options.group() < state.group_floor {
             return Ok(Sent::Superseded);
         }
-        let priority = state.priority;
+        let priority = state
+            .priority
+            .as_ref()
+            .and_then(|priority| priority.of_message(options.urgency()));
         state.queue.push_back(Queued {
             chunks: [head, payload],
             used,
@@ -1755,6 +1760,80 @@ mod tests {
                 Some(priority.unwrap_or(0))
             );
         }
+    }
+
+    /// The priorities of the messages that wait in `sender`, oldest first.
+    fn queued_priorities(sender: &StreamSender) -> Vec<Option<i32>> {
+        let state = sender.control.state.lock().unwrap();
+        state.queue.iter().map(|message| message.priority).collect()
+    }
+
+    #[tokio::test]
+    async fn a_message_takes_its_own_urgency_and_a_call_change_moves_only_the_others() {
+        use crate::Priority;
+        use crate::priority::PriorityOrder;
+
+        let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let order = Arc::new(PriorityOrder::default());
+        let fresh = PriorityOrder::default();
+        let call = |priority: Option<Priority>| {
+            Some(StreamPriority::new(
+                priority.map(|priority| order.order(priority)),
+                Arc::clone(&order),
+            ))
+        };
+        let own = |urgency: u8| MessageOptions::new().with_urgency(urgency);
+        let held = exhaust_budget(&sender);
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        let mut send = async |sender: &mut StreamSender, options: MessageOptions| {
+            sender
+                .send(&Bytes::from_static(b"m"), options, never.as_mut())
+                .await
+                .expect("a send");
+        };
+
+        // The writer holds this one back, so the rest wait in the queue.
+        send(&mut sender, MessageOptions::default()).await;
+        sender
+            .control
+            .until(|state| state.writer == Writer::Holding)
+            .await;
+
+        // A call without a priority: the message's urgency, incremental; none without.
+        sender.set_priority(call(None));
+        send(&mut sender, own(1)).await;
+        send(&mut sender, MessageOptions::default()).await;
+
+        // An incremental call at urgency 5: the message's urgency, and urgencies above 7 are 7.
+        sender.set_priority(call(Some(Priority::new(5, true))));
+        send(&mut sender, own(2)).await;
+        send(&mut sender, own(200)).await;
+        send(&mut sender, MessageOptions::default()).await;
+
+        // The call becomes non-incremental at urgency 6: the messages after the change follow it
+        // or keep their urgency, and the queued ones are as they were.
+        sender.set_priority(call(Some(Priority::new(6, false))));
+        send(&mut sender, own(0)).await;
+        send(&mut sender, MessageOptions::default()).await;
+
+        let queued = queued_priorities(&sender);
+        let at = |urgency: u8| Some(fresh.order(Priority::new(urgency, true)));
+        assert_eq!(queued.len(), 7);
+        assert_eq!(queued[0], at(1));
+        assert_eq!(queued[1], None);
+        assert_eq!(queued[2], at(2));
+        assert_eq!(queued[3], at(7));
+        assert_eq!(queued[4], at(5));
+        // A non-incremental call's message is one of its urgency's band, above the incremental
+        // streams, and the message without an urgency is one of the call's band.
+        let urgent = queued[5].expect("a priority");
+        assert!(urgent > fresh.order(Priority::new(0, true)));
+        assert!(!PriorityOrder::is_incremental(urgent));
+        let follows = queued[6].expect("a priority");
+        assert!(follows > fresh.order(Priority::new(6, true)));
+        assert!(follows < fresh.order(Priority::new(5, true)));
+        sender.control.reap(held);
     }
 
     #[tokio::test]

@@ -6,11 +6,12 @@ import (
 	"sync/atomic"
 )
 
-// MessageOptions tags one message of a droppable or unreliable direction, so
-// that a supersede can abandon some of the unfinished messages instead of all
-// of them; see SupersedeFilter. The tag stays with the sender and is never
-// sent. The zero value, which every message has unless it is given another, is
-// group 0 and layer 0.
+// MessageOptions are the options of one message of a droppable or unreliable
+// direction: a tag, its group and layer, by which a supersede can abandon some
+// of the unfinished messages instead of all of them (see SupersedeFilter), and
+// a priority of its own. They stay with the sender and are never sent. The zero
+// value, which every message has unless it is given another, is group 0 and
+// layer 0, with the call's priority.
 //
 // Set it with the SendWithOptions method of client calls, and with
 // SetMessageOptions in a handler.
@@ -25,6 +26,40 @@ type MessageOptions struct {
 	// such as the frames of a temporal layer that no other frame refers to.
 	// FromLayer abandons the messages of a layer and above.
 	Layer uint8
+	// Priority, when made with MessageUrgency, gives the message's stream an
+	// urgency of its own instead of the call's, such as a keyframe or an audio
+	// frame that should go ahead of the video frames the call queued before it.
+	// The zero value takes the call's priority.
+	Priority MessagePriority
+}
+
+// MessagePriority is the priority of one message's stream; see
+// MessageOptions.Priority. Make one with MessageUrgency.
+type MessagePriority struct {
+	urgency uint8
+	set     bool
+}
+
+// MessageUrgency returns the priority of a message whose stream takes urgency,
+// with the meaning of WithPriority's (0, most urgent, to 7; larger values
+// count as 7), instead of the call's urgency. The stream keeps the call's
+// incremental flag (incremental for a call without a priority), so the
+// messages of one urgency still take turns or go one at a time as the call's
+// would. It keeps that urgency when the call's priority changes while the
+// message waits, by SetPriority or SetResponsePriority: only the messages
+// without one follow the call.
+//
+// It matters only to the messages that go on message streams, on transports
+// that schedule streams by priority: native QUIC, not WebTransport, whose Go
+// implementation has none. Datagrams have no priority.
+func MessageUrgency(urgency uint8) MessagePriority {
+	return MessagePriority{urgency: min(urgency, maxUrgency), set: true}
+}
+
+// Urgency returns the message's own urgency, and false for a message that
+// takes the call's priority.
+func (p MessagePriority) Urgency() (uint8, bool) {
+	return p.urgency, p.set
 }
 
 // SupersedeFilter selects which unfinished messages a supersede abandons, by
@@ -131,8 +166,9 @@ func (h *handlerMessageOptions) load() MessageOptions {
 // SetMessageOptions tags the response messages of the call that ctx, a
 // handler's context, belongs to: every message that the runtime takes from the
 // handler's response stream from now on gets options, until the next call.
-// SupersedeResponses can then abandon the unfinished ones by their tag; see
-// SupersedeFilter.
+// SupersedeResponses can then abandon the unfinished ones by their tag (see
+// SupersedeFilter), and a message whose options have a priority of its own
+// (see MessageUrgency) goes on a stream of that urgency.
 //
 // The runtime takes a message right when the stream yields it, in the
 // goroutine that reads the stream, so a stream made with StreamFromSeq that

@@ -172,7 +172,7 @@ const upload = await echo.clientStream();
 upload satisfies ClientStreamingCall<{ message?: string }, EchoResponse>;
 await upload.send({ message: "a" });
 await upload.sendAll([{ message: "b" }]);
-await upload.send({ message: "c" }, { group: 2, layer: 1 });
+await upload.send({ message: "c" }, { group: 2, layer: 1, urgency: 0 });
 upload.supersedeRequests() satisfies void;
 upload.supersedeRequests({ beforeGroup: 2 }, { fromLayer: 1 }) satisfies void;
 upload.setPriority({ urgency: 6 }) satisfies void;
@@ -200,8 +200,11 @@ bidi.supersedeRequests(...filters) satisfies void;
 bidi.supersedeRequests({ beforeGroup: "2" });
 // @ts-expect-error A filter names what it selects by.
 bidi.supersedeRequests({ group: 2 });
-// @ts-expect-error The options are group and layer, numbers.
+await bidi.send({ message: "a" }, { urgency: 7 });
+// @ts-expect-error The options are group, layer and urgency, numbers.
 await bidi.send({ message: "a" }, { group: "2" });
+// @ts-expect-error The urgency is a number.
+await bidi.send({ message: "a" }, { urgency: "0" });
 bidi.setPriority({ urgency: 0, incremental: false }) satisfies void;
 await bidi.closeSend();
 

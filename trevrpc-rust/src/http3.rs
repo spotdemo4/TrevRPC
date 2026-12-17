@@ -25,7 +25,7 @@ use crate::http_admission::{
 };
 use crate::message_flow::{Incoming, StreamLink};
 use crate::misdirected::HostCheck;
-use crate::priority::PriorityOrder;
+use crate::priority::{PriorityOrder, StreamPriority};
 use crate::quic::{ServerConnection, SessionDatagrams, server_name};
 use crate::request_pump::{RequestTransportEvent, poll_peer_reset};
 use crate::rpc_body::{
@@ -736,8 +736,11 @@ impl BodySink for WebTransportSink {
         h3::quic::SendStream::set_priority(&mut self.0, self.1.order(priority));
     }
 
-    fn stream_priority(&self) -> Option<i32> {
-        h3::quic::SendStream::priority(&self.0)
+    fn stream_priority(&self) -> Option<StreamPriority> {
+        Some(StreamPriority::new(
+            h3::quic::SendStream::priority(&self.0),
+            Arc::clone(&self.1),
+        ))
     }
 }
 

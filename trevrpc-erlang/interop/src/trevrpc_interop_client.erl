@@ -403,8 +403,8 @@ droppable(Channel) ->
     droppable(Channel, plain).
 
 %% The droppable scenario with message options: the large requests are of
-%% group 1 and layer 1, a key of group 2 and layer 0, as large as they are,
-%% follows them, and both supersedes spare it: the client's abandons the
+%% group 1 and layer 1, a key of group 2, layer 0 and urgency 0, as large as
+%% they are, follows them, and both supersedes spare it: the client's abandons the
 %% messages before group 2, the server's those of layer 1 and above. So its
 %% request and its response must both arrive. A "late" request of group 1 and
 %% layer 1, sent after the client's supersede, checks that it lasts: the client
@@ -482,7 +482,9 @@ droppable_requests(Call, plain, Larges, []) ->
 droppable_requests(Call, tagged, Larges, [Key]) ->
     maybe
         ok ?= send_tagged(Call, Larges, 1, 1),
-        ok ?= send_tagged(Call, [Key], 2, 0),
+        %% The key goes ahead of the call's other messages, with an urgency of
+        %% its own, and asks the server to send its response the same way.
+        ok ?= send_tagged(Call, [Key], 2, 0, 0),
         ok ?= trevrpc_client:supersede(Call, [{before_group, 2}]),
         %% Sent after the supersede, but of a group below 2: the client drops
         %% it where it would go on a message stream.
@@ -500,12 +502,22 @@ droppable_requests(Call, tagged, Larges, [Key]) ->
         )
     end.
 
-send_tagged(_Call, [], _Group, _Layer) ->
+send_tagged(Call, Messages, Group, Layer) ->
+    send_tagged(Call, Messages, Group, Layer, undefined).
+
+%% Sends `Messages`, each of `Group` and `Layer`, and with `Urgency` as its own
+%% urgency, both in its options and in the request, unless it is `undefined`.
+send_tagged(_Call, [], _Group, _Layer, _Urgency) ->
     ok;
-send_tagged(Call, [Message | Rest], Group, Layer) ->
-    Request = #{message => Message, count => 1, group => Group, layer => Layer},
-    case trevrpc_client:send(Call, Request, #{group => Group, layer => Layer}) of
-        ok -> send_tagged(Call, Rest, Group, Layer);
+send_tagged(Call, [Message | Rest], Group, Layer, Urgency) ->
+    Own =
+        case Urgency of
+            undefined -> #{};
+            _ -> #{urgency => Urgency}
+        end,
+    Request = maps:merge(#{message => Message, count => 1, group => Group, layer => Layer}, Own),
+    case trevrpc_client:send(Call, Request, maps:merge(#{group => Group, layer => Layer}, Own)) of
+        ok -> send_tagged(Call, Rest, Group, Layer, Urgency);
         Error -> Error
     end.
 

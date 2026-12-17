@@ -212,7 +212,8 @@ fn telemetry(call: Call, received: Int) -> Result(Nil, status.Status) {
       let reply = HelloReply(message: request.name, index: 0)
       // Each response is of the next group, and of layer 0: the supersede
       // selects only layers from 1, so it abandons none of them.
-      let options = MessageOptions(group: received, layer: 0)
+      let options =
+        MessageOptions(..message_options.default, group: received, layer: 0)
       let assert Ok(Nil) = handler.supersede_matching(call, [FromLayer(1)])
       case handler.send_with(call, reply, options) {
         Ok(Nil) -> telemetry(call, received + 1)
@@ -223,10 +224,25 @@ fn telemetry(call: Call, received: Int) -> Result(Nil, status.Status) {
       // Options out of range are an error, and abandon nothing.
       let reply = HelloReply(message: "out of range", index: 0)
       let assert Error(error) =
-        handler.send_with(call, reply, MessageOptions(group: -1, layer: 0))
+        handler.send_with(
+          call,
+          reply,
+          MessageOptions(..message_options.default, group: -1, layer: 0),
+        )
       error.code |> should.equal(status.InvalidArgument)
       let assert Error(error) =
-        handler.send_with(call, reply, MessageOptions(group: 0, layer: 256))
+        handler.send_with(
+          call,
+          reply,
+          MessageOptions(..message_options.default, group: 0, layer: 256),
+        )
+      error.code |> should.equal(status.InvalidArgument)
+      let assert Error(error) =
+        handler.send_with(
+          call,
+          reply,
+          MessageOptions(..message_options.default, urgency: Some(-1)),
+        )
       error.code |> should.equal(status.InvalidArgument)
       let assert Error(error) =
         handler.supersede_matching(call, [BeforeGroup(-1)])
@@ -886,29 +902,66 @@ pub fn message_options_test() {
   let assert Ok(call) = greeter_trevrpc.telemetry(ch, client.options())
   let large = string.join(list.map(range(1, 4000), int.to_string), ",")
   let assert Ok(Nil) =
-    client.send_with(call, hello(large), MessageOptions(group: 2, layer: 1))
+    client.send_with(
+      call,
+      hello(large),
+      MessageOptions(..message_options.default, group: 2, layer: 1),
+    )
   // It is of group 2 and layer 1, which neither filter selects.
   let assert Ok(Nil) =
     client.supersede_matching(call, [BeforeGroup(2), FromLayer(2)])
   let assert Error(client.Invalid(error)) =
-    client.send_with(call, hello(large), MessageOptions(group: 0, layer: 256))
+    client.send_with(
+      call,
+      hello(large),
+      MessageOptions(..message_options.default, group: 0, layer: 256),
+    )
   error.code |> should.equal(status.InvalidArgument)
   let assert Error(client.Invalid(error)) =
-    client.send_with(call, hello(large), MessageOptions(group: -1, layer: 0))
+    client.send_with(
+      call,
+      hello(large),
+      MessageOptions(..message_options.default, group: -1, layer: 0),
+    )
+  error.code |> should.equal(status.InvalidArgument)
+  let assert Error(client.Invalid(error)) =
+    client.send_with(
+      call,
+      hello(large),
+      MessageOptions(..message_options.default, urgency: Some(-1)),
+    )
   error.code |> should.equal(status.InvalidArgument)
   let assert Error(error) = client.supersede_matching(call, [FromLayer(-1)])
   error.code |> should.equal(status.InvalidArgument)
+  // A message with an urgency of its own, in and above range, goes out like
+  // any other, and a supersede that does not select it leaves it be.
+  let assert Ok(Nil) =
+    client.send_with(
+      call,
+      hello(large),
+      MessageOptions(..message_options.default, group: 2, urgency: Some(0)),
+    )
+  let assert Ok(Nil) =
+    client.send_with(
+      call,
+      hello(large),
+      MessageOptions(..message_options.default, group: 2, urgency: Some(9)),
+    )
   // Another message that is too large for a datagram, of a later group.
   let newer = large <> "!"
   let assert Ok(Nil) =
-    client.send_with(call, hello(newer), MessageOptions(group: 3, layer: 0))
+    client.send_with(
+      call,
+      hello(newer),
+      MessageOptions(..message_options.default, group: 3, layer: 0),
+    )
   let assert Ok(Nil) = client.close_send(call)
   let #(replies, trailers) = drain(call, [])
   // Messages on message streams may arrive in any order.
   list.map(replies, fn(reply) { reply.message })
   |> list.sort(string.compare)
-  |> should.equal(list.sort([large, newer], string.compare))
-  int_trailer(trailers, "x-received") |> should.equal(2)
+  |> should.equal(list.sort([large, large, large, newer], string.compare))
+  int_trailer(trailers, "x-received") |> should.equal(4)
   // No filter selects every message, and a call that does not stream
   // requests cannot supersede by tag either.
   let assert Ok(counting) =

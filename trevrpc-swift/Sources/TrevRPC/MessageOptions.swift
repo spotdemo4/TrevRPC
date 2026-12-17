@@ -1,10 +1,11 @@
 // The tags of the messages a call sends on message streams, and the filters a supersede selects
 // them by. See Message Streams in the protocol specification.
 
-/// Tags one request message of a droppable or unreliable direction, so that a supersede can abandon
-/// some of the unfinished messages instead of all of them; see ``SupersedeFilter``. The tag stays
-/// with the sender and is never sent. The default value, which every message has unless it is sent
-/// with others, is group 0 and layer 0.
+/// The options of one request message of a droppable or unreliable direction: a tag, its group and
+/// layer, by which a supersede can abandon some of the unfinished messages instead of all of them
+/// (see ``SupersedeFilter``), and a priority of its own. They stay with the sender and are never
+/// sent. The default value, which every message has unless it is sent with others, is group 0 and
+/// layer 0, with the call's priority.
 ///
 /// Send a message with options with `send(_:options:)` on a client-streaming or bidirectional call.
 public struct MessageOptions: Sendable, Hashable {
@@ -18,10 +19,40 @@ public struct MessageOptions: Sendable, Hashable {
     /// no other frame refers to. ``SupersedeFilter/fromLayer(_:)`` abandons the messages of a layer
     /// and above.
     public var layer: UInt8
+    /// Gives the message's stream an urgency of its own instead of the call's, from 0, most urgent,
+    /// to 7, least urgent, with the meaning of ``Priority/urgency``: larger values count as 7. Use
+    /// it for a message that should go ahead of the ones the call queued before it, such as a
+    /// keyframe or an audio frame among video frames. The stream keeps the call's incremental flag
+    /// (incremental for a call without a priority, as RFC 9218 ranks it), so the messages of one
+    /// urgency still take turns or go one at a time as the call's would. Nil, the default, takes the
+    /// call's priority.
+    ///
+    /// The call's priority is read when the message's stream opens, so a ``ServerStreamingCall/setPriority(_:)``
+    /// made while the message waits moves the messages without an urgency of their own, and never
+    /// one with it.
+    ///
+    /// It matters only to a message that goes on a message stream, on a transport that schedules
+    /// streams by priority. No Swift transport does: swift-nio-quic has no stream priorities, and
+    /// QMux, which schedules its streams, carries no message streams. The option is accepted and
+    /// checked there, and the stream's priority reaches `FlowTransport.openUnidirectionalStream(priority:)`
+    /// for a transport that can use it, but it has no effect today, as ``CallOptions/priority`` has
+    /// none on native QUIC. Datagrams have no priority.
+    public var urgency: UInt8?
 
-    public init(group: UInt64 = 0, layer: UInt8 = 0) {
+    public init(group: UInt64 = 0, layer: UInt8 = 0, urgency: UInt8? = nil) {
         self.group = group
         self.layer = layer
+        self.urgency = urgency
+    }
+
+    /// The priority of the stream of a message sent with these options, for a call whose priority is
+    /// `call`: the call's, unless the message has an urgency of its own, which it takes with the
+    /// call's incremental flag. Nil for a message that takes the call's priority on a call without
+    /// one.
+    func streamPriority(call: Priority?) -> Priority? {
+        guard let urgency else { return call }
+        // A call without a priority ranks as incremental.
+        return Priority(urgency: UInt32(min(urgency, 7)), incremental: call?.incremental ?? true)
     }
 }
 

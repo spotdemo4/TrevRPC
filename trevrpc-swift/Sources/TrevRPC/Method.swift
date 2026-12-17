@@ -32,7 +32,8 @@ public enum MethodCompression: Sendable, Hashable {
 /// The client sends it to the server, which schedules the response stream by it, and a streaming
 /// call can change it while it runs (see ``ServerStreamingCall/setPriority(_:)``). Over QMux the
 /// client schedules its own request stream by it too; swift-nio-quic has no stream priorities, so
-/// over native QUIC it does not.
+/// over native QUIC it does not. A request message sent on a message stream can take an urgency of
+/// its own with ``MessageOptions/urgency``.
 public struct Priority: Sendable, Hashable {
     /// From 0, most urgent, to 7, least urgent; larger values count as 7.
     public var urgency: UInt32

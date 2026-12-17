@@ -465,7 +465,10 @@ async def droppable_scenario(clients: Clients, *, tagged: bool) -> None:
                 await call.send(
                     EchoRequest(message=large, count=1, group=1, layer=1), group=1, layer=1
                 )
-            await call.send(EchoRequest(message=key, count=1, group=2), group=2)
+            # The key has an urgency of its own, and asks the server to answer with one.
+            await call.send(
+                EchoRequest(message=key, count=1, group=2, urgency=0), group=2, urgency=0
+            )
             call.supersede_requests(before_group(2))
             # Of a group the client just superseded, so it drops it where it has message streams.
             await call.send(

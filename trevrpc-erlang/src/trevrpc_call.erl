@@ -340,11 +340,23 @@ send(Call, Response) ->
 - `layer` (0 to 255, 0 if absent) says how much the other messages depend on
   the message: 0 for the base, which the others need, and higher for messages
   fewer others need.
+- `urgency` (0, most urgent, to 7; larger integers count as 7, as they do in a
+  call's priority) gives the message's stream an urgency of its own instead of
+  the call's, such as a keyframe or an audio frame that should go ahead of the
+  video frames queued before it. The stream keeps the call's `incremental`
+  flag (a call without a priority ranks as incremental), and keeps the urgency
+  when the call's priority changes, by `set_priority/2` or the client's
+  updates: only the messages without one follow the call. Absent, the message
+  takes the call's priority. It matters only to a message that goes on a
+  message stream, over a transport that schedules streams by priority
+  (native QUIC, HTTP/3 and QMux; erlang_quic orders streams by urgency alone,
+  so it ignores the flag).
 
-`supersede/2` abandons the unfinished messages by these tags. They stay with
-the sender and are never sent, and matter only to a message that goes on a
-message stream, as `supersede/1` describes. Raises `badarg` for options that
-are not such a map, unknown keys included, before anything is sent.
+`supersede/2` abandons the unfinished messages by the group and the layer.
+The options stay with the sender and are never sent, and matter only to a
+message that goes on a message stream, as `supersede/1` describes. Raises
+`badarg` for options that are not such a map, unknown keys included, or whose
+`urgency` is not a non-negative integer, before anything is sent.
 """.
 -spec send(call(), term(), trevrpc_message_options:options()) ->
     ok | {error, trevrpc_status:status()}.

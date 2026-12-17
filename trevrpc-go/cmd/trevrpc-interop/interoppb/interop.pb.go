@@ -43,8 +43,11 @@ type EchoRequest struct {
 	// every one.
 	SupersedeBeforeGroup uint64 `protobuf:"varint,8,opt,name=supersede_before_group,json=supersedeBeforeGroup,proto3" json:"supersede_before_group,omitempty"`
 	SupersedeFromLayer   uint32 `protobuf:"varint,9,opt,name=supersede_from_layer,json=supersedeFromLayer,proto3" json:"supersede_from_layer,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// DroppableEcho.Bidi: when set, send this request's responses with this
+	// urgency of their own (message options), instead of the call's priority.
+	Urgency       *uint32 `protobuf:"varint,10,opt,name=urgency,proto3,oneof" json:"urgency,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EchoRequest) Reset() {
@@ -140,6 +143,13 @@ func (x *EchoRequest) GetSupersedeFromLayer() uint32 {
 	return 0
 }
 
+func (x *EchoRequest) GetUrgency() uint32 {
+	if x != nil && x.Urgency != nil {
+		return *x.Urgency
+	}
+	return 0
+}
+
 type EchoResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Message       string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
@@ -196,7 +206,7 @@ var File_interop_proto protoreflect.FileDescriptor
 
 const file_interop_proto_rawDesc = "" +
 	"\n" +
-	"\rinterop.proto\x12\x12trevrpc.interop.v1\"\xaf\x02\n" +
+	"\rinterop.proto\x12\x12trevrpc.interop.v1\"\xda\x02\n" +
 	"\vEchoRequest\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n" +
@@ -206,7 +216,11 @@ const file_interop_proto_rawDesc = "" +
 	"\x05group\x18\x06 \x01(\x04R\x05group\x12\x14\n" +
 	"\x05layer\x18\a \x01(\rR\x05layer\x124\n" +
 	"\x16supersede_before_group\x18\b \x01(\x04R\x14supersedeBeforeGroup\x120\n" +
-	"\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer\">\n" +
+	"\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer\x12\x1d\n" +
+	"\aurgency\x18\n" +
+	" \x01(\rH\x00R\aurgency\x88\x01\x01B\n" +
+	"\n" +
+	"\b_urgency\">\n" +
 	"\fEchoResponse\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n" +
@@ -254,6 +268,7 @@ func file_interop_proto_init() {
 	if File_interop_proto != nil {
 		return
 	}
+	file_interop_proto_msgTypes[0].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

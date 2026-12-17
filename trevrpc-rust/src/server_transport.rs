@@ -16,7 +16,7 @@ use crate::datagram::{Demux, FlowSender, MergedRequests, MessageCount, ServerFlo
 use crate::framed::{self, FrameRead, MESSAGE_FRAME_BATCH, RequestFrame, ResponseCodec};
 use crate::message_flow::{Outgoing, Sent, StreamSender};
 use crate::message_options::MessageOptions;
-use crate::priority::{PriorityUpdates, SharedPriority};
+use crate::priority::{PriorityUpdates, SharedPriority, StreamPriority};
 use crate::request_pump::{
     RequestInputKind, RequestPumpFailure, RequestPumpReader, RequestPumpSettle, UnaryRequestEnd,
     start_request_pump,
@@ -60,9 +60,10 @@ pub trait ResponseWriter: Send + 'static {
     /// Gives the response stream `priority`, for the data written after it.
     fn set_priority(&mut self, _priority: Priority) {}
 
-    /// The transport priority the response stream was last given, which the message streams of
-    /// the response take too. `None` where the transport has no stream priorities.
-    fn stream_priority(&self) -> Option<i32> {
+    /// What the message streams of the response take their priorities from: the transport
+    /// priority the response stream was last given, and the mapping that gave it. `None` where
+    /// the transport has no stream priorities.
+    fn stream_priority(&self) -> Option<StreamPriority> {
         None
     }
 }

@@ -351,11 +351,16 @@ class BidirectionalStreamingCall {
    * rejects, fails with InvalidArgument (or the validator's status) and is not sent; the call
    * goes on.
    *
-   * `options`, `{ group, layer }`, tag the message for supersedeRequests() to select it by, on a
-   * call whose messages travel on message streams (see supersedeRequests()); both are 0 when left
-   * out, and the tag never leaves the client. A group that is not a non-negative safe integer, or a
-   * layer that is not an integer from 0 to 255, fails with TypeError or RangeError, and the
-   * message is not sent.
+   * `options`, `{ group, layer, urgency }`, tag the message for supersedeRequests() to select it
+   * by, on a call whose messages travel on message streams (see supersedeRequests()); group and
+   * layer are 0 when left out. `urgency`, from 0, most urgent, to 7 (larger integers count as 7),
+   * gives the message's own stream that urgency in place of the call's, with the call's
+   * incremental flag (incremental for a call without a priority), and keeps it when setPriority()
+   * changes the call's priority; left out, the stream takes the call's priority. It matters only
+   * on transports that schedule streams by `sendOrder`, and not to datagrams. The options never
+   * leave the client. A group that is not a non-negative safe integer, a layer that is not an
+   * integer from 0 to 255, or an urgency that is not a non-negative integer fails with TypeError or
+   * RangeError, and the message is not sent.
    */
   async send(message, options) {
     const tag = checkMessageOptions(options);

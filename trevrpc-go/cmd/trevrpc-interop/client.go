@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
+	"google.golang.org/protobuf/proto"
 	trevrpc "trev.zip/llc/trevrpc/trevrpc-go"
 	"trev.zip/llc/trevrpc/trevrpc-go/cmd/trevrpc-interop/interoppb"
 )
@@ -1115,7 +1116,10 @@ func droppableScenario(ctx context.Context, env *scenarioEnv, tagged bool) error
 			}
 		}
 		current := trevrpc.MessageOptions{Group: 2}
-		if err := call.SendWithOptions(&interoppb.EchoRequest{Message: key, Count: 1, Group: 2}, current); err != nil {
+		// The key goes ahead of the call's other messages, with an urgency of
+		// its own, and asks the server to send its response the same way.
+		keyOptions := trevrpc.MessageOptions{Group: 2, Priority: trevrpc.MessageUrgency(0)}
+		if err := call.SendWithOptions(&interoppb.EchoRequest{Message: key, Count: 1, Group: 2, Urgency: proto.Uint32(0)}, keyOptions); err != nil {
 			return err
 		}
 		call.SupersedeRequests(trevrpc.BeforeGroup(2))

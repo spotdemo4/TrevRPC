@@ -488,6 +488,9 @@ func (s *countingEcho) Recv() (*interoppb.EchoResponse, error) {
 		// The runtime takes the responses that follow right as Recv returns
 		// them, so they take these options.
 		options := trevrpc.MessageOptions{Group: request.Group, Layer: uint8(min(request.Layer, 255))}
+		if request.Urgency != nil {
+			options.Priority = trevrpc.MessageUrgency(uint8(min(request.GetUrgency(), 255)))
+		}
 		if err := trevrpc.SetMessageOptions(s.ctx, options); err != nil {
 			return nil, err
 		}

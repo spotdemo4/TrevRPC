@@ -18,7 +18,10 @@ import { cancelStreamReason } from "./status.js";
  * stream waits for the session's stream credit; both waits end with the call's signal.
  */
 export class MessageStreamSender {
-  /** `open(signal, stale)` opens a stream: see FlowEndpoint.openUnidirectional(). */
+  /**
+   * `open(signal, stale, urgency)` opens a stream: see FlowEndpoint.openUnidirectional(). `urgency`
+   * is the message's own, or undefined for one that takes the call's priority.
+   */
   #open;
   /** `fail(error)` fails the call, for a stream that cannot be opened. */
   #fail;
@@ -75,7 +78,8 @@ export class MessageStreamSender {
    * message that supersede() dropped while it waited resolves like one that was sent, and so does
    * one of a group below the floor of an earlier supersede(), which is dropped without taking a
    * slot or opening a stream. `options` are the message's options (see checkMessageOptions()),
-   * which supersede() selects it by; undefined for group 0 and layer 0.
+   * which supersede() selects it by and whose urgency, if any, its stream opens with; undefined
+   * for group 0, layer 0 and the call's priority.
    */
   async send(bytes, signal, options) {
     if (this.#below(options)) {
@@ -149,7 +153,7 @@ export class MessageStreamSender {
     let counted = false;
     try {
       const stale = () => this.#ended || entry.dropped;
-      const writable = await this.#open(signal, stale);
+      const writable = await this.#open(signal, stale, entry.options?.urgency);
       if (writable === undefined) {
         return;
       }

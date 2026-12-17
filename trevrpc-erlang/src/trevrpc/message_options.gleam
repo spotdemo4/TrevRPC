@@ -1,13 +1,16 @@
-//// The tags of the messages of a `schema.Droppable` or `schema.Unreliable`
+//// The options of the messages of a `schema.Droppable` or `schema.Unreliable`
 //// direction, and the filters that `client.supersede_matching` and
-//// `handler.supersede_matching` select them by. A tag stays with the sender
-//// and is never sent, and only matters to a message that goes on a message
-//// stream.
+//// `handler.supersede_matching` select them by. The options stay with the
+//// sender and are never sent, and only matter to a message that goes on a
+//// message stream.
 
-/// Tags one message, so that a supersede can abandon some of the unfinished
-/// messages instead of all of them; see `SupersedeFilter`. Send a message
+import gleam/option.{type Option, None}
+
+/// The options of one message: a tag, its group and layer, so that a
+/// supersede can abandon some of the unfinished messages instead of all of
+/// them (see `SupersedeFilter`), and an urgency of its own. Send a message
 /// with them with `client.send_with` or `handler.send_with`; every other
-/// message has group 0 and layer 0.
+/// message has group 0 and layer 0, and the call's priority.
 pub type MessageOptions {
   MessageOptions(
     /// Which independently usable run of messages the message belongs to,
@@ -22,11 +25,24 @@ pub type MessageOptions {
     /// frame refers to. `FromLayer` abandons the messages of a layer and
     /// above.
     layer: Int,
+    /// An urgency of its own for the message's stream, from 0, the most
+    /// urgent, to 7 (larger values count as 7, as in a call's `Priority`),
+    /// instead of the call's, such as a keyframe or an audio frame that
+    /// should go ahead of the video frames the call queued before it. The
+    /// stream keeps the call's incremental flag (incremental for a call
+    /// without a priority), and keeps this urgency when the call's priority
+    /// changes: only the messages without one follow the call. `None` takes
+    /// the call's priority. A negative urgency is out of range, which
+    /// `client.send_with` and `handler.send_with` reject. It matters only to
+    /// a message that goes on a message stream, over a transport that
+    /// schedules streams by priority.
+    urgency: Option(Int),
   )
 }
 
-/// The options of a message sent without any: group 0 and layer 0.
-pub const default = MessageOptions(group: 0, layer: 0)
+/// The options of a message sent without any: group 0, layer 0, and the
+/// call's priority.
+pub const default = MessageOptions(group: 0, layer: 0, urgency: None)
 
 /// Selects which unfinished messages a supersede abandons, by their
 /// `MessageOptions`. A supersede given several filters abandons the messages

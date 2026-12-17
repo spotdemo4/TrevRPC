@@ -581,7 +581,9 @@ a_message_waiting_for_a_slot_is_dropped_when_the_floor_rises_test() ->
     %% The 17th, of group 1, finds the 16 slots taken.
     Alias = alias(),
     Pid = pid(Sender),
-    Pid ! {trevrpc_message_stream_sender, send, Alias, iolist_to_binary(frame(<<"late">>)), {1, 0}},
+    Pid !
+        {trevrpc_message_stream_sender, send, Alias, iolist_to_binary(frame(<<"late">>)),
+            {1, 0, undefined}},
     ok = supersede([{before_group, 3}], Sender),
     receive
         {Alias, Reply} -> ?assertEqual(ok, Reply)
@@ -630,7 +632,9 @@ offered_messages_keep_their_tags_test() ->
     set(Conn, #{writes => [{error, send_queue_full}]}),
     {Sender, Ref} = sender(Conn),
     [
-        ok = trevrpc_message_stream_sender:offer(frame(integer_to_binary(N)), {1, 0}, Sender)
+        ok = trevrpc_message_stream_sender:offer(
+            frame(integer_to_binary(N)), {1, 0, undefined}, Sender
+        )
      || N <- lists:seq(1, 20)
     ],
     ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
@@ -644,7 +648,9 @@ offered_messages_keep_their_tags_test() ->
     %% Group 2 abandons them, the waiting ones included.
     {Dropped, _} = sender(conn_full()),
     [
-        ok = trevrpc_message_stream_sender:offer(frame(integer_to_binary(N)), {1, 0}, Dropped)
+        ok = trevrpc_message_stream_sender:offer(
+            frame(integer_to_binary(N)), {1, 0, undefined}, Dropped
+        )
      || N <- lists:seq(1, 20)
     ],
     ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
@@ -657,9 +663,9 @@ offered_messages_keep_their_tags_test() ->
 offered_messages_below_the_floor_are_dropped_test() ->
     {Sender, _Ref} = sender(conn()),
     ok = supersede([{before_group, 2}], Sender),
-    ok = trevrpc_message_stream_sender:offer(frame(<<"old">>), {1, 0}, Sender),
+    ok = trevrpc_message_stream_sender:offer(frame(<<"old">>), {1, 0, undefined}, Sender),
     ok = trevrpc_message_stream_sender:offer(frame(<<"untagged">>), Sender),
-    ok = trevrpc_message_stream_sender:offer(frame(<<"new">>), {2, 0}, Sender),
+    ok = trevrpc_message_stream_sender:offer(frame(<<"new">>), {2, 0, undefined}, Sender),
     ?assertMatch({2, [<<"new">>], ok}, next_write()),
     ?assertEqual(
         iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
@@ -816,6 +822,108 @@ streams_take_the_calls_priority_test() ->
     ),
     ?assertEqual({priority, 2, 6, false}, receive_priority()),
     trevrpc_message_stream_sender:stop(Sender).
+
+%% A message with an urgency of its own takes it, with the call's incremental
+%% flag (incremental for a call without a priority), and a message without one
+%% takes the call's.
+a_message_takes_its_own_urgency_test_() ->
+    [
+        {"the call's incremental flag", fun() ->
+            Call = #{urgency => 5, incremental => false},
+            ?assertEqual([{2, 0, false}, {6, 5, false}], priorities(Call, [0, undefined]))
+        end},
+        {"an incremental call", fun() ->
+            Call = #{urgency => 5, incremental => true},
+            ?assertEqual([{2, 7, true}, {6, 5, true}], priorities(Call, [7, undefined]))
+        end},
+        {"a call without a priority ranks as incremental", fun() ->
+            ?assertEqual([{2, 2, true}], priorities(undefined, [2, undefined]))
+        end},
+        {"larger urgencies count as 7", fun() ->
+            Call = #{urgency => 1, incremental => false},
+            ?assertEqual([{2, 7, false}], priorities(Call, [9]))
+        end}
+    ].
+
+%% The priorities set on the streams of messages with these urgencies (or
+%% `undefined`, for the call's), in order, as {stream, urgency, incremental}.
+priorities(Call, Urgencies) ->
+    Conn = conn(),
+    {Sender, _Ref} = sender(Conn, maps:from_list([{priority, Call} || Call =/= undefined])),
+    _ = [
+        ok = send_urgent(integer_to_binary(N), Urgency, Sender)
+     || {N, Urgency} <- lists:enumerate(Urgencies)
+    ],
+    Count = length([
+        Urgency
+     || Urgency <- Urgencies, Urgency =/= undefined orelse Call =/= undefined
+    ]),
+    Priorities = [receive_priority() || _ <- lists:seq(1, Count)],
+    trevrpc_message_stream_sender:stop(Sender),
+    [{Id, Urgency, Incremental} || {priority, Id, Urgency, Incremental} <- Priorities].
+
+%% Sends `Message` with an urgency of its own, or none for `undefined`.
+send_urgent(Message, Urgency, Sender) ->
+    Options =
+        case Urgency of
+            undefined -> #{};
+            _ -> #{urgency => Urgency}
+        end,
+    Tag = trevrpc_message_options:normalize(Options),
+    trevrpc_message_stream_sender:send(frame(Message), Tag, infinity, Sender).
+
+%% A change of the call's priority reaches the streams that wait without an
+%% urgency of their own, whether they are open or not, and leaves the others
+%% be.
+a_priority_change_leaves_a_messages_own_urgency_test() ->
+    Conn = conn(),
+    %% The writes wait for the send queue, so the streams stay open and the
+    %% sender holds their messages, the later ones in slots without a stream.
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, _Ref} = sender(Conn, #{priority => #{urgency => 3, incremental => false}}),
+    ok = send_urgent(<<"own">>, 0, Sender),
+    ok = send_urgent(<<"call">>, undefined, Sender),
+    ?assertEqual({priority, 2, 0, false}, receive_priority()),
+    ?assertEqual({priority, 6, 3, false}, receive_priority()),
+    ?assertMatch({2, [<<"own">>], {error, send_queue_full}}, next_write()),
+    %% Both streams are open: the change moves the one without an urgency.
+    ok = trevrpc_message_stream_sender:set_priority(
+        #{urgency => 6, incremental => true}, Sender
+    ),
+    ?assertEqual({priority, 6, 6, true}, receive_priority()),
+    %% Streams opened after the change: the message without an urgency takes
+    %% the new priority, the one with its own keeps it, with the new flag.
+    ok = send_urgent(<<"later own">>, 1, Sender),
+    ok = send_urgent(<<"later call">>, undefined, Sender),
+    ?assertEqual({priority, 10, 1, true}, receive_priority()),
+    ?assertEqual({priority, 14, 6, true}, receive_priority()),
+    nothing_prioritized(),
+    trevrpc_message_stream_sender:stop(Sender).
+
+%% A message that waits for credit, with an urgency of its own, keeps it
+%% through a change of the call's priority and takes the new flag.
+a_waiting_message_keeps_its_urgency_test() ->
+    Conn = conn(),
+    set(Conn, #{opens => [{error, stream_limit}]}),
+    {Sender, Ref} = sender(Conn, #{priority => #{urgency => 3, incremental => false}}),
+    Pid = pid(Sender),
+    ok = send_urgent(<<"own">>, 0, Sender),
+    receive
+        {trevrpc_await_uni_credit, Pid, Ref, _Credit, _Epoch} -> ok
+    after 5000 -> erlang:error(no_credit_request)
+    end,
+    ok = trevrpc_message_stream_sender:set_priority(
+        #{urgency => 6, incremental => true}, Sender
+    ),
+    Pid ! {trevrpc_stream, Ref, uni_credit},
+    ?assertEqual({priority, 2, 0, true}, receive_priority()),
+    trevrpc_message_stream_sender:stop(Sender).
+
+nothing_prioritized() ->
+    receive
+        {priority, _, _, _} = Priority -> erlang:error({unexpected_priority, Priority})
+    after 0 -> ok
+    end.
 
 receive_priority() ->
     receive

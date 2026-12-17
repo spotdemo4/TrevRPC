@@ -641,7 +641,9 @@ private suspend fun droppable(
         if (received.size == 1) {
             if (tagged) {
                 for (message in large) requests.send(request(message, count = 1, group = 1, layer = 1))
-                requests.send(request(key, count = 1, group = 2))
+                // The key asks for its response with an urgency of its own, which the Cronet transport,
+                // without message streams, has nowhere to apply.
+                requests.send(request(key, count = 1, group = 2, urgency = 0))
                 requests.send(request("late", count = 1, group = 1, layer = 1))
                 requests.send(request("last", count = 3, supersede = true, group = 2, supersedeFromLayer = 1))
             } else {
@@ -683,9 +685,11 @@ private fun request(
     group: Long = 0,
     layer: Int = 0,
     supersedeFromLayer: Int = 0,
+    urgency: Int? = null,
 ): EchoRequest =
     EchoRequest
         .newBuilder()
+        .apply { if (urgency != null) setUrgency(urgency) }
         .setMessage(message)
         .setCount(count)
         .setFailCode(failCode)

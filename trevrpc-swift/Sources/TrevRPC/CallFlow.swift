@@ -41,9 +41,8 @@ extension CallCore: FlowOwner {
         guard let flow = state.withLock({ $0.flow }) else { return false }
         if await flow.sendDatagram(frame) { return true }
         guard let sender = flow.sender, sender.isEnabled else { return false }
-        let priority = request.priority.map { Priority(urgency: $0.urgency, incremental: $0.incremental) }
         let outcome = await withTaskCancellationHandler {
-            await sender.send(frame, priority: priority)
+            await sender.send(frame) { self.state.withLock { $0.priority } }
         } onCancel: {
             self.cancel()
         }

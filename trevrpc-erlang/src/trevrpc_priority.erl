@@ -18,6 +18,11 @@ stream's urgency to its data as the data is queued, so over native QUIC,
 HTTP/3 and WebTransport the calls of one urgency share the connection in
 the order their data was queued, incremental or not, and data queued
 before a change keeps its urgency. QMux sessions honour both parameters.
+
+A message of a droppable or unreliable direction can have an urgency of
+its own (the `urgency` option of `trevrpc_client:send/3` and
+`trevrpc_call:send/3`), which its message stream takes with the call's
+incremental flag. A change of the call's priority leaves such a stream alone.
 """.
 
 -export([new/1]).

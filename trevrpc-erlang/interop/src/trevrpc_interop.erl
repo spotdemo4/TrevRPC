@@ -526,8 +526,8 @@ unreliable(Call, Received) ->
 %% superseding the responses still being written if the request says so, those
 %% it selects with supersede_before_group and supersede_from_layer if either is
 %% set and else all of them, each response tagged with the request's group and
-%% layer. Then how many requests arrived, and how many of them on message
-%% streams. Over WebTransport the responses stay on the call's stream, which
+%% layer, and with the request's urgency as their own if it sets one. Then how
+%% many requests arrived, and how many of them on message streams. Over WebTransport the responses stay on the call's stream, which
 %% has nothing to supersede.
 droppable(Call) ->
     droppable(Call, 0).
@@ -540,9 +540,13 @@ droppable(Call, Received) ->
                     true -> trevrpc_call:supersede(Call, supersede_filters(Request));
                     false -> ok
                 end,
-            Options = #{
-                group => maps:get(group, Request, 0), layer => min(maps:get(layer, Request, 0), 255)
-            },
+            Options = maps:merge(
+                #{
+                    group => maps:get(group, Request, 0),
+                    layer => min(maps:get(layer, Request, 0), 255)
+                },
+                maps:with([urgency], Request)
+            ),
             case send_responses(Call, Message, 0, Count, Options) of
                 ok -> droppable(Call, Received + 1);
                 Error -> Error

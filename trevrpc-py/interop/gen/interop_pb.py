@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from protobuf import DescFile
 
 
-_EchoRequestFields: TypeAlias = Literal["message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer"]
+_EchoRequestFields: TypeAlias = Literal["message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer", "urgency"]
 
 class EchoRequest(Message[_EchoRequestFields]):
     """
@@ -79,9 +79,16 @@ class EchoRequest(Message[_EchoRequestFields]):
             ```proto
             uint32 supersede_from_layer = 9;
             ```
+        urgency:
+            DroppableEcho.Bidi: when set, send this request's responses with this
+            urgency of their own (message options), instead of the call's priority.
+
+            ```proto
+            optional uint32 urgency = 10;
+            ```
     """
 
-    __slots__ = ("message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer")
+    __slots__ = ("message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer", "urgency")
 
     if TYPE_CHECKING:
 
@@ -97,6 +104,7 @@ class EchoRequest(Message[_EchoRequestFields]):
             layer: int = 0,
             supersede_before_group: int = 0,
             supersede_from_layer: int = 0,
+            urgency: int | None = None,
         ) -> None:
             pass
 
@@ -109,6 +117,7 @@ class EchoRequest(Message[_EchoRequestFields]):
         layer: int
         supersede_before_group: int
         supersede_from_layer: int
+        urgency: int
 
 _EchoResponseFields: TypeAlias = Literal["message", "index"]
 
@@ -146,7 +155,7 @@ class EchoResponse(Message[_EchoResponseFields]):
 
 
 _DESC = file_desc(
-    b'\n\rinterop.proto\x12\x12trevrpc.interop.v1"\xaf\x02\n\x0bEchoRequest\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n\tfail_code\x18\x03 \x01(\rR\x08failCode\x12!\n\x0cfail_message\x18\x04 \x01(\tR\x0bfailMessage\x12\x1c\n\tsupersede\x18\x05 \x01(\x08R\tsupersede\x12\x14\n\x05group\x18\x06 \x01(\x04R\x05group\x12\x14\n\x05layer\x18\x07 \x01(\rR\x05layer\x124\n\x16supersede_before_group\x18\x08 \x01(\x04R\x14supersedeBeforeGroup\x120\n\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer">\n\x0cEchoResponse\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n\x04Echo\x12J\n\x05Unary\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\x12S\n\x0cClientStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x01\x12S\n\x0cServerStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse0\x01\x12M\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x010\x01b\x06proto3',
+    b'\n\rinterop.proto\x12\x12trevrpc.interop.v1"\xda\x02\n\x0bEchoRequest\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n\tfail_code\x18\x03 \x01(\rR\x08failCode\x12!\n\x0cfail_message\x18\x04 \x01(\tR\x0bfailMessage\x12\x1c\n\tsupersede\x18\x05 \x01(\x08R\tsupersede\x12\x14\n\x05group\x18\x06 \x01(\x04R\x05group\x12\x14\n\x05layer\x18\x07 \x01(\rR\x05layer\x124\n\x16supersede_before_group\x18\x08 \x01(\x04R\x14supersedeBeforeGroup\x120\n\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer\x12\x1d\n\x07urgency\x18\n \x01(\rH\x00R\x07urgency\x88\x01\x01B\n\n\x08_urgency">\n\x0cEchoResponse\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n\x04Echo\x12J\n\x05Unary\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\x12S\n\x0cClientStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x01\x12S\n\x0cServerStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse0\x01\x12M\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x010\x01b\x06proto3',
     [],
     {
         "EchoRequest": EchoRequest,

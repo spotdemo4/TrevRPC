@@ -457,10 +457,12 @@ export interface ResponseStream<TResponse> extends AsyncIterable<TResponse> {
 }
 
 /**
- * Tags one request message of a droppable or unreliable direction, so that `supersedeRequests()`
- * can abandon some of the unfinished messages instead of all of them. The tag stays with the
- * client and is never sent. A message sent without options, or with `{}`, is group 0 and layer 0.
- * It has no effect on a message that travels as a datagram or on the call's stream.
+ * Options of one request message of a droppable or unreliable direction: a tag, its group and
+ * layer, so that `supersedeRequests()` can abandon some of the unfinished messages instead of all
+ * of them, and an urgency of its own for its message stream. The options stay with the client and
+ * are never sent. A message sent without options, or with `{}`, is group 0 and layer 0 with the
+ * call's priority. They have no effect on a message that travels as a datagram or on the call's
+ * stream.
  */
 export interface MessageOptions {
   /**
@@ -477,6 +479,18 @@ export interface MessageOptions {
    * 0 to 255, 0 when left out.
    */
   layer?: number;
+  /**
+   * The urgency of the message's own stream, from 0, the most urgent, to 7 (larger integers count
+   * as 7), in place of the call's, such as for a keyframe or an audio frame that should go ahead of
+   * the video frames the call queued before it. The stream keeps the call's incremental flag (a
+   * call without a priority ranks as incremental), so messages of one urgency still take turns or
+   * go one at a time as the call's would. It keeps its urgency when the call's priority changes
+   * with `setPriority()`: only the messages without one follow the call. `undefined`, the
+   * default, takes the call's priority. It matters only to messages on message streams, on
+   * transports that schedule streams by `sendOrder`; datagrams have no priority. A value that is
+   * not an integer, or is negative, throws TypeError or RangeError, and the message is not sent.
+   */
+  urgency?: number;
 }
 
 /**
@@ -516,8 +530,8 @@ export interface ClientStreamingCall<TRequest, TResponse> {
    * message that cannot be encoded, or that the client's `validator` rejects, is not sent: the
    * send rejects with InvalidArgument (or the validator's status) and the call goes on.
    *
-   * `options` tag the message for `supersedeRequests()` to select it by (see `MessageOptions`).
-   * Options that are not valid reject the send with a `TypeError` or a `RangeError`, and the
+   * `options` tag the message for `supersedeRequests()` to select it by and may give its message
+   * stream an urgency of its own (see `MessageOptions`). Options that are not valid reject the send with a `TypeError` or a `RangeError`, and the
    * message is not sent.
    */
   send(request: TRequest, options?: MessageOptions): Promise<void>;
@@ -635,8 +649,8 @@ export interface BidirectionalStreamingCall<TRequest, TResponse> extends AsyncIt
    * message that cannot be encoded, or that the client's `validator` rejects, is not sent: the
    * send rejects with InvalidArgument (or the validator's status) and the call goes on.
    *
-   * `options` tag the message for `supersedeRequests()` to select it by (see `MessageOptions`).
-   * Options that are not valid reject the send with a `TypeError` or a `RangeError`, and the
+   * `options` tag the message for `supersedeRequests()` to select it by and may give its message
+   * stream an urgency of its own (see `MessageOptions`). Options that are not valid reject the send with a `TypeError` or a `RangeError`, and the
    * message is not sent.
    */
   send(request: TRequest, options?: MessageOptions): Promise<void>;

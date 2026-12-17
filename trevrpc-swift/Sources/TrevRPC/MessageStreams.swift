@@ -89,14 +89,15 @@ final class MessageStreamSender: Sendable {
         state.withLock { $0.enabled = true }
     }
 
-    /// Sends the message frame of the latest ``begin(_:)`` on a stream of its own, of the call's
-    /// `priority`: waits while the call has `messageStreamLimit` streams open, then for the server's
-    /// stream credit. A message that a supersede selected since it began, or whose group is below
+    /// Sends the message frame of the latest ``begin(_:)`` on a stream of its own, of the priority
+    /// the message's options and the call's `priority`, read once a stream is free, give it (see
+    /// ``MessageOptions/urgency``): waits while the call has `messageStreamLimit` streams open, then
+    /// for the server's stream credit. A message that a supersede selected since it began, or whose group is below
     /// one a supersede with ``SupersedeFilter/beforeGroup(_:)`` abandoned, is dropped instead, and
     /// is not counted.
-    func send(_ frame: [UInt8], priority: Priority?) async -> Outcome {
+    func send(_ frame: [UInt8], callPriority: @Sendable () -> Priority?) async -> Outcome {
         enum Slot {
-            case token(UInt64)
+            case token(UInt64, MessageOptions)
             case superseded
             case closed
         }
@@ -107,15 +108,19 @@ final class MessageStreamSender: Sendable {
             let token = state.nextToken
             state.nextToken += 1
             state.open[token] = Open(options: state.pending.options)
-            return .token(token)
+            return .token(token, state.pending.options)
         }
         let token: UInt64
+        let options: MessageOptions
         switch slot {
-        case .token(let value): token = value
+        case .token(let value, let sent): (token, options) = (value, sent)
         case .superseded: return .sent
         case .closed: return .failed(RPCError(.cancelled, "the request stream is closed"))
         }
         let transport = self.transport
+        // The call's priority as of now: a change made while the message waited applies to it, unless
+        // the message has an urgency of its own.
+        let priority = options.streamPriority(call: callPriority())
         let opening = Task { try await transport.openUnidirectionalStream(priority: priority) }
         let abandoned = state.withLock { state -> Bool in
             guard let open = state.open[token], !open.abandoned else { return true }

@@ -87,7 +87,8 @@ func droppable(_ c: Clients) async throws {
 /// follows them, and both supersedes, the client's by group and the server's by layer, spare the
 /// key, whose response must arrive. A request of group 1 sent after the client's supersede is
 /// dropped by the client on native QUIC, where it would go on a message stream, and arrives on a
-/// reliable transport.
+/// reliable transport. The key and the server's response to it go with an urgency of their own, which
+/// exercises per-message priority; the scenario cannot check what it does to the order of arrival.
 func droppableTagged(_ c: Clients) async throws {
     try await droppableScenario(c, tagged: true)
 }
@@ -124,9 +125,11 @@ private func droppableScenario(_ c: Clients, tagged: Bool) async throws {
             try await call.send(large, options: stale)
         }
         let current = MessageOptions(group: 2)
+        let keyOptions = MessageOptions(group: 2, urgency: 0)
         var keyRequest = request(keyMessage, count: 1)
-        keyRequest.group = current.group
-        try await call.send(keyRequest, options: current)
+        keyRequest.group = keyOptions.group
+        keyRequest.urgency = UInt32(keyOptions.urgency!)
+        try await call.send(keyRequest, options: keyOptions)
         call.supersedeRequests(.beforeGroup(2))
         // Sent after the supersede, but of a group below 2: the client drops it where it would go
         // on a message stream.

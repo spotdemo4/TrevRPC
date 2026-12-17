@@ -299,6 +299,127 @@ test("a priority change goes on the call's stream ahead of STREAM_COUNT, and mes
   assert.deepEqual(uni.opened[1].options, { sendOrder: -2 * 2 ** 24 });
 });
 
+const Band = 2 ** 24;
+
+/** The urgency band and the incremental flag of a send order, from priority.js's mapping. */
+const rankOf = (options) => ({
+  urgency: 3 - Math.floor(options.sendOrder / Band),
+  incremental: options.sendOrder % Band === 0,
+});
+
+/** The options each opened stream was opened with, by the text it carries. */
+async function optionsByText(uni) {
+  return new Map(
+    await Promise.all(
+      uni.opened.map(async (record) => [(await sentBy(record)).text, record.options]),
+    ),
+  );
+}
+
+test("a message's own urgency is its stream's, with the call's incremental flag", async () => {
+  const { call, uni, frames } = await bidiCall({
+    call: { priority: { urgency: 1, incremental: true } },
+  });
+  await call.headers;
+  await call.send({ text: "own" }, { urgency: 4 });
+  await call.send({ text: "tagged" }, { group: 2, urgency: 0 });
+  await call.send({ text: "none" });
+  await call.send({ text: "plain" }, { group: 2 });
+  await call.send({ text: "above" }, { urgency: 9 });
+  await call.closeSend();
+  await frames;
+  const options = await optionsByText(uni);
+  assert.deepEqual(rankOf(options.get("own")), { urgency: 4, incremental: true });
+  assert.deepEqual(rankOf(options.get("tagged")), { urgency: 0, incremental: true });
+  assert.deepEqual(rankOf(options.get("above")), { urgency: 7, incremental: true });
+  // Without one the stream takes the call's priority, exactly as it does without options.
+  assert.deepEqual(options.get("none"), { sendOrder: 2 * Band });
+  assert.deepEqual(options.get("plain"), { sendOrder: 2 * Band });
+});
+
+test("a message's urgency with a non-incremental call keeps the call's flag and its order", async () => {
+  const { call, uni, frames } = await bidiCall({
+    call: { priority: { urgency: 5, incremental: false } },
+  });
+  await call.headers;
+  await call.send({ text: "first" }, { urgency: 0 });
+  await call.send({ text: "second" }, { urgency: 0 });
+  await call.closeSend();
+  await frames;
+  const options = await optionsByText(uni);
+  for (const text of ["first", "second"]) {
+    const { sendOrder } = options.get(text);
+    assert.equal(Math.floor(sendOrder / Band), 3, `${text} is in urgency 0's band`);
+    assert.notEqual(sendOrder % Band, 0, `${text} is not incremental`);
+  }
+  // Non-incremental streams go one at a time, in the order they started.
+  assert.ok(options.get("first").sendOrder > options.get("second").sendOrder);
+});
+
+test("a call without a priority ranks its messages' urgencies as incremental", async () => {
+  const { call, uni, frames } = await bidiCall();
+  await call.headers;
+  await call.send({ text: "own" }, { urgency: 2 });
+  await call.send({ text: "none" });
+  await call.closeSend();
+  await frames;
+  const options = await optionsByText(uni);
+  assert.deepEqual(options.get("own"), { sendOrder: Band });
+  assert.equal(options.get("none"), undefined);
+});
+
+test("a priority change moves the messages without an urgency of their own, and not the others", async () => {
+  const uni = fakeUnidirectionalStreams();
+  const credit = deferred();
+  const { call, frames } = await bidiCall({
+    uni,
+    call: { priority: { urgency: 1, incremental: true } },
+  });
+  await call.headers;
+  // The call's streams are all taken, and held back, so the last two messages wait for a slot.
+  uni.gate = credit.promise;
+  for (let i = 0; i < MessageStreamLimit; i += 1) {
+    await call.send({ text: `held ${i}` }, i % 2 === 0 ? { urgency: 4 } : undefined);
+  }
+  const queued = [call.send({ text: "own" }, { urgency: 2 }), call.send({ text: "call's" })];
+  await turn();
+  assert.equal(uni.attempts, MessageStreamLimit, "the last two wait for a slot");
+  call.setPriority({ urgency: 6, incremental: false });
+  credit.resolve();
+  await Promise.all(queued);
+  await call.closeSend();
+  await frames;
+
+  const options = await optionsByText(uni);
+  // The streams that opened before the change keep what they had.
+  for (let i = 0; i < MessageStreamLimit; i += 1) {
+    const expected = i % 2 === 0 ? { sendOrder: -Band } : { sendOrder: 2 * Band };
+    assert.deepEqual(options.get(`held ${i}`), expected, `held ${i}`);
+  }
+  // A message with an urgency of its own keeps it while it waits, and takes the call's incremental
+  // flag as its stream opens; one without follows the call.
+  const own = options.get("own").sendOrder;
+  assert.equal(Math.floor(own / Band), 3 - 2);
+  assert.notEqual(own % Band, 0);
+  const followed = options.get("call's").sendOrder;
+  assert.equal(Math.floor(followed / Band), 3 - 6);
+  assert.notEqual(followed % Band, 0);
+});
+
+test("message options are checked, and a message on the call's stream accepts them too", async () => {
+  const { call, uni, frames } = await bidiCall({ accept: false });
+  await call.headers;
+  await assert.rejects(call.send({ text: "a" }, { urgency: -1 }), RangeError);
+  await assert.rejects(call.send({ text: "a" }, { urgency: 1.5 }), TypeError);
+  await assert.rejects(call.send({ text: "a" }, { urgency: "1" }), TypeError);
+  await call.send({ text: "b" }, { urgency: 0 });
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(frameTypes(received), [FrameType.Message]);
+  assert.equal(unmarshalMessage(PlainSchema, received[0][1]).text, "b");
+  assert.equal(uni.opened.length, 0);
+});
+
 test("a message larger than the call's limit fails its send and leaves the call going", async () => {
   const { call, uni, frames } = await bidiCall({ call: { maxFrameSize: 64 } });
   await call.headers;

@@ -161,8 +161,9 @@ send(Call, Request) ->
     sent(Call, Request, #{}).
 
 %% trevrpc/message_options.MessageOptions, a record of Gleam's Ints, which
-%% are not bounded as the runtime's group and layer are.
--type message_options() :: {message_options, integer(), integer()}.
+%% are not bounded as the runtime's group, layer and urgency are.
+-type message_options() ::
+    {message_options, integer(), integer(), option(integer())}.
 
 -spec send_with(trevrpc_client:call(), term(), message_options()) ->
     {ok, nil} | {error, {ended, status()} | {invalid, status()}}.
@@ -173,8 +174,14 @@ send_with(Call, Request, Options) ->
     end.
 
 %% The runtime's options for Gleam's, or `error` if they are out of range.
-options({message_options, Group, Layer}) ->
-    Options = #{group => Group, layer => Layer},
+options({message_options, Group, Layer, Urgency}) ->
+    Options = maps:merge(
+        #{group => Group, layer => Layer},
+        case Urgency of
+            none -> #{};
+            {some, Own} -> #{urgency => Own}
+        end
+    ),
     try trevrpc_message_options:normalize(Options) of
         _Tag -> {ok, Options}
     catch

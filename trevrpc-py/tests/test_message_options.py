@@ -36,6 +36,32 @@ class MessageOptionsTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 MessageOptions(group, layer)  # pyrefly: ignore[bad-argument-type]
 
+    def test_a_message_takes_the_calls_priority_unless_it_has_an_urgency(self) -> None:
+        self.assertIsNone(MessageOptions().urgency)
+        self.assertIsNone(message_options(2, 1).urgency)
+        self.assertEqual(message_options(urgency=0), MessageOptions(urgency=0))
+        self.assertIsNot(message_options(urgency=0), UNTAGGED)
+        self.assertEqual(MessageOptions(1, 2, 3), MessageOptions(group=1, layer=2, urgency=3))
+
+    def test_an_urgency_follows_the_rules_of_a_call_priority(self) -> None:
+        for urgency in range(8):
+            self.assertEqual(MessageOptions(urgency=urgency).urgency, urgency)
+        for urgency in (8, 200, 2**64):
+            self.assertEqual(MessageOptions(urgency=urgency).urgency, 7)
+            self.assertEqual(message_options(urgency=urgency).urgency, 7)
+
+    def test_an_urgency_out_of_range_raises_value_error(self) -> None:
+        for urgency in (-1, -8):
+            with self.assertRaises(ValueError):
+                MessageOptions(urgency=urgency)
+            with self.assertRaises(ValueError):
+                message_options(urgency=urgency)
+
+    def test_an_urgency_that_is_not_an_integer_raises_type_error(self) -> None:
+        for urgency in (1.0, "1", True):
+            with self.assertRaises(TypeError):
+                MessageOptions(urgency=urgency)  # pyrefly: ignore[bad-argument-type]
+
     def test_filters_are_validated(self) -> None:
         with self.assertRaises(ValueError):
             trevrpc.before_group(2**64)

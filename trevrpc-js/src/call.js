@@ -354,8 +354,9 @@ export class Call {
         send: Boolean(messageStreams?.send),
         inflate: (frame) => this.receivedMessage(frame),
         maxFrameSize: this.#maxFrameSize,
-        // Message streams open with the priority the call has when they open.
-        sendOptions: () => this.#setup.streamOptions,
+        // Message streams open with the priority the call has when they open, or the urgency of
+        // their own message.
+        sendOptions: (urgency) => this.#messageStreamOptions(urgency),
         fail: (error) => this.fail(error),
         timed: this.#timed,
       });
@@ -595,7 +596,8 @@ export class Call {
    * and without them. Of a call that sends message streams, the promise settles once the message
    * has a stream to open, which waits while the call has as many as it may, and for the session's
    * stream credit. `options` are the message's options, which supersedeRequests() selects it by
-   * (see checkMessageOptions()); a message on the call's stream, or in a datagram, ignores them.
+   * (see checkMessageOptions()) and whose urgency, if any, its message stream takes in place of the
+   * call's; a message on the call's stream, or in a datagram, ignores them.
    */
   sendMessage(body, options) {
     if (this.#uploadEnded !== undefined) {
@@ -1007,6 +1009,20 @@ export class Call {
     this.#writable.sendOrder = streamOptions.sendOrder;
     this.#pendingPriority = checked;
     this.#flushPriority();
+  }
+
+  /**
+   * The options a message stream opens with: the call's current ones for a message without an
+   * urgency of its own, else the `sendOrder` of that urgency with the call's incremental flag,
+   * which is set if the call has no priority, as it ranks as incremental. A later change of the
+   * call's priority does not touch it, as it takes only the streams that open afterwards.
+   */
+  #messageStreamOptions(urgency) {
+    if (urgency === undefined) {
+      return this.#setup.streamOptions;
+    }
+    const incremental = this.#setup.request.priority?.incremental ?? true;
+    return { sendOrder: sendOrder(this.#setup.transport, { urgency, incremental }) };
   }
 
   /** Writes the pending priority change unless the request stream is busy; see setPriority(). */

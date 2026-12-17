@@ -16,6 +16,8 @@ final class FakeFlows: FlowTransport {
         /// Whether the client's new streams hold their writes, as streams out of flow control do.
         var holdWrites = false
         var streams: [FakeStream] = []
+        /// The priority each of `streams` was opened with.
+        var priorities: [Priority?] = []
         /// Opens that wait for credit.
         var waitingOpens = 0
         var accepted = 0
@@ -76,6 +78,7 @@ final class FakeFlows: FlowTransport {
                 let stream = FakeStream()
                 if state.holdWrites { stream.holdWrites() }
                 state.streams.append(stream)
+                state.priorities.append(priority)
                 return .success(stream)
             }
         } onCancel: {
@@ -131,6 +134,9 @@ final class FakeFlows: FlowTransport {
 
     /// How many unidirectional streams the client opened.
     var openedStreams: Int { state.withLock { $0.streams.count } }
+
+    /// The priority the client opened each of its unidirectional streams with, in the order it opened them.
+    var openedPriorities: [Priority?] { state.withLock { $0.priorities } }
 
     /// Sends the client a datagram.
     func sendToClient(_ datagram: [UInt8]) {

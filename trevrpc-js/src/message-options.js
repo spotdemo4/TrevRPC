@@ -1,7 +1,9 @@
 // Message options and supersede filters (see "Message Streams" in the wiki's Protocol and Wire
 // Format): a sender tags each message of a droppable or unreliable direction with a group and a
-// layer, so that a supersede can abandon some of the unfinished messages instead of all of them.
-// The tag stays with the sender and is never sent.
+// layer, so that a supersede can abandon some of the unfinished messages instead of all of them,
+// and may give it an urgency of its own for its message stream. The options stay with the sender
+// and are never sent.
+import { MaxUrgency } from "./priority.js";
 
 /** The highest layer: it is a byte. */
 export const MaxLayer = 255;
@@ -10,11 +12,15 @@ export const MaxLayer = 255;
 export const everything = Object.freeze({ beforeGroup: 0, fromLayer: 0 });
 
 /**
- * The message options `options` describes, `{ group, layer }`, with each a non-negative integer
- * (a safe one for the group, at most 255 for the layer) and 0 when left out; undefined for the
- * untagged message, which is what group 0 and layer 0 are, so that such a send allocates nothing.
- * `undefined` and `null` mean no options. Throws TypeError for what is not an options object or
- * has a field that is not an integer, and RangeError for a field out of range.
+ * The message options `options` describes, `{ group, layer }` and, with an urgency, `{ group, layer, urgency }`, with `group` and `layer`
+ * non-negative integers (a safe one for the group, at most 255 for the layer) and 0 when left out,
+ * and `urgency`, when given, an integer from 0, most urgent, to 7 (larger values count as 7, as a
+ * call priority's urgency does) that the message's own stream takes in place of the call's, else
+ * undefined. Undefined for the plain message, which is group 0 and layer 0 with the call's
+ * priority, so that such a send allocates nothing. `undefined` and `null` mean no options, and
+ * so does an `urgency` of either. Throws TypeError for what is not an options object or has a
+ * field that is not an integer, and RangeError for a field out of range, a negative urgency
+ * included.
  */
 export function checkMessageOptions(options) {
   if (options == null) {
@@ -23,10 +29,19 @@ export function checkMessageOptions(options) {
   if (typeof options !== "object") {
     throw new TypeError("message options must be an object like { group, layer }");
   }
-  const { group = 0, layer = 0 } = options;
+  const { group = 0, layer = 0, urgency } = options;
   checkInteger("message options group", group, Number.MAX_SAFE_INTEGER);
   checkInteger("message options layer", layer, MaxLayer);
-  return group === 0 && layer === 0 ? undefined : { group, layer };
+  if (urgency == null) {
+    return group === 0 && layer === 0 ? undefined : { group, layer };
+  }
+  if (typeof urgency !== "number" || !Number.isInteger(urgency)) {
+    throw new TypeError("message options urgency must be an integer");
+  }
+  if (urgency < 0) {
+    throw new RangeError("message options urgency must be at least 0");
+  }
+  return { group, layer, urgency: Math.min(urgency, MaxUrgency) };
 }
 
 /**

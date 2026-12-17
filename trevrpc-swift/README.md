@@ -223,8 +223,15 @@ therefore tag every request, since an untagged one is group 0, which any `.befor
 `.beforeGroup` later does not lower it, and `.fromLayer` and a supersede without filters do not set it. Requests that go
 out as datagrams or on the call's stream are not affected.
 
+`MessageOptions` also takes an `urgency` (0, most urgent, to 7) for the request's own message stream, instead of the
+call's: the stream keeps the call's incremental flag (incremental for a call without a priority), and a change of the
+call's priority with `setPriority` moves only the requests without an urgency of their own. Larger values count as 7. It
+matters only on a transport that schedules streams by priority, and none that carries message streams does here:
+swift-nio-quic has no stream priorities, and QMux carries every message on the call's stream, so the option is accepted
+and has no effect, as the call's priority has none on native QUIC.
+
 ```swift
-try await call.send(keyframe, options: MessageOptions(group: 2))
+try await call.send(keyframe, options: MessageOptions(group: 2, urgency: 0))
 call.supersedeRequests(.beforeGroup(2))       // the requests of groups 0 and 1, being written or sent later
 call.supersedeRequests(.fromLayer(1))         // the requests of layer 1 and above, in every group
 ```

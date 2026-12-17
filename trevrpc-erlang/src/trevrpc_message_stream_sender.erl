@@ -14,7 +14,10 @@
 %% and drops the messages that have not got a stream yet. A message keeps the
 %% tag it was sent with (`m:trevrpc_message_options`, never sent to the peer)
 %% while it has a slot, and `supersede/2` abandons only the messages whose tag
-%% its filters select, leaving the others in their slots, in their order.
+%% its filters select, leaving the others in their slots, in their order. The
+%% tag also has the message's urgency, if it has one of its own: its stream
+%% then takes that urgency, with the call's incremental flag, instead of the
+%% call's priority, and a change of the call's priority leaves it alone.
 %%
 %% A `{before_group, Group}` filter lasts: the sender keeps the highest group
 %% it was given, its group floor, and drops every message of a lower group it
@@ -289,7 +292,9 @@ supersede(Filters, #sender{pid = Pid}) ->
 
 -doc """
 Gives the streams the call's priority, those opened from now on and
-those that wait for the send queue.
+those that wait for the send queue, except the streams of messages that have
+an urgency of their own (see `m:trevrpc_message_options`): those keep it,
+whether the stream is open or not yet.
 """.
 -spec set_priority(trevrpc_priority:priority(), sender() | undefined) -> ok.
 set_priority(_Priority, undefined) ->
@@ -518,7 +523,7 @@ open(#slot{} = Slot, #proc{transport = Transport, credit = Credit} = Proc) ->
     Epoch = trevrpc_datagram_flows:uni_epoch(Credit),
     case trevrpc_transport:open_uni_stream(Transport) of
         {ok, Id} ->
-            case Proc#proc.priority of
+            case stream_priority(Slot#slot.tag, Proc#proc.priority) of
                 undefined -> ok;
                 Priority -> ok = trevrpc_transport:set_priority(Transport, Id, Priority)
             end,
@@ -528,6 +533,16 @@ open(#slot{} = Slot, #proc{transport = Transport, credit = Credit} = Proc) ->
         {error, _} ->
             failed
     end.
+
+%% The priority of a message's stream: the call's, or, for a message with an
+%% urgency of its own, that urgency with the call's incremental flag, which is
+%% set for a call without a priority, as RFC 9218 has it.
+stream_priority({_Group, _Layer, undefined}, Call) ->
+    Call;
+stream_priority({_Group, _Layer, Urgency}, undefined) ->
+    #{urgency => Urgency, incremental => true};
+stream_priority({_Group, _Layer, Urgency}, #{incremental := Incremental}) ->
+    #{urgency => Urgency, incremental => Incremental}.
 
 ask_credit(_Epoch, #proc{credit_asked = true}) ->
     true;
@@ -574,7 +589,7 @@ superseded(Filters, #proc{slots = Slots, transport = Transport, waiting = Waitin
      || #slot{id = Id} <- Abandoned, Id =/= undefined
     ],
     Remaining = queue:filter(
-        fun({Alias, _Frame, {Group, _Layer} = Tag}) ->
+        fun({Alias, _Frame, {Group, _Layer, _Urgency} = Tag}) ->
             case Alias =:= none of
                 true ->
                     not Selected(Tag);
@@ -598,7 +613,7 @@ superseded(Filters, #proc{slots = Slots, transport = Transport, waiting = Waitin
 prioritize(#proc{priority = Priority, slots = Slots, transport = Transport} = Proc) ->
     _ = [
         trevrpc_transport:set_priority(Transport, Id, Priority)
-     || #slot{id = Id} <- Slots, Id =/= undefined
+     || #slot{id = Id, tag = {_Group, _Layer, undefined}} <- Slots, Id =/= undefined
     ],
     Proc.
 

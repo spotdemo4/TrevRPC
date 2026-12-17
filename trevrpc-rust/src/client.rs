@@ -863,11 +863,13 @@ where
         send_message(&self.state, &self.codec, request, MessageOptions::default())
     }
 
-    /// Sends one request message like [`Self::send`], tagged with `options`, which
-    /// [`Self::supersede_requests_matching`] can select it by. The tag stays with the sender and is
-    /// never sent; it matters only to a message that goes on a message stream, which is to say a
-    /// call whose requests are droppable (or unreliable and too large for a datagram), over a
-    /// connection and a server that accept message streams. A message that was sent after a
+    /// Sends one request message like [`Self::send`], with `options`: a tag, which
+    /// [`Self::supersede_requests_matching`] can select it by, and an urgency of its own for its
+    /// message stream (see [`MessageOptions::with_urgency`]). The options stay with the sender and
+    /// are never sent; they matter only to a message that goes on a message stream, which is to
+    /// say a call whose requests are droppable (or unreliable and too large for a datagram), over
+    /// a connection and a server that accept message streams, and the urgency only on a transport
+    /// that schedules streams by priority. A message that was sent after a
     /// [`SupersedeFilter::before_group`] above its group is dropped, and the send succeeds; tag
     /// every message of a call that supersedes by group.
     pub fn send_with(

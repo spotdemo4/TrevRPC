@@ -126,6 +126,42 @@ impl PriorityOrder {
         // n < SPAN, so the call takes from 1 to SPAN above its band's bottom.
         band.wrapping_add(i32::try_from(SPAN.wrapping_sub(n)).unwrap_or(1))
     }
+
+    /// Whether `order`, a transport priority this mapping gave a call, is an incremental one: it
+    /// is at the bottom of its band, where incremental calls share.
+    pub(crate) const fn is_incremental(order: i32) -> bool {
+        order.rem_euclid(BAND) == 0
+    }
+}
+
+/// What the message streams of a call take their transport priority from: the transport priority
+/// of the call's own stream, `None` for a call without one, and the mapping of the connection
+/// that gave it.
+///
+/// A message without an urgency of its own takes the call's transport priority, as the call's
+/// stream has it. One with an urgency takes that urgency with the call's incremental flag, an
+/// incremental call when the call has no priority, mapped by the connection's [`PriorityOrder`]:
+/// a non-incremental message goes after the earlier non-incremental streams of its urgency.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamPriority {
+    call: Option<i32>,
+    order: Arc<PriorityOrder>,
+}
+
+impl StreamPriority {
+    pub(crate) const fn new(call: Option<i32>, order: Arc<PriorityOrder>) -> Self {
+        Self { call, order }
+    }
+
+    /// The transport priority of the stream of a message whose own urgency is `urgency`, and
+    /// `None` for a stream left at the transport's default.
+    pub(crate) fn of_message(&self, urgency: Option<u8>) -> Option<i32> {
+        let Some(urgency) = urgency else {
+            return self.call;
+        };
+        let incremental = self.call.is_none_or(PriorityOrder::is_incremental);
+        Some(self.order.order(Priority::new(urgency, incremental)))
+    }
 }
 
 /// A priority shared by the tasks of a call. The priority of a call's response is one, shared by
@@ -251,6 +287,12 @@ impl RequestPriority {
         }
     }
 
+    /// What the call's request message streams take their priorities from once the call's stream
+    /// has the transport priority `order`.
+    pub(crate) fn stream_priority(&self, order: i32) -> StreamPriority {
+        StreamPriority::new(Some(order), Arc::clone(&self.order))
+    }
+
     /// The latest change not sent yet, which the caller is about to send, with the transport
     /// priority it maps to.
     pub(crate) fn take(&mut self) -> Option<(Priority, i32)> {
@@ -287,6 +329,72 @@ fn decode(encoded: u8) -> Option<Priority> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream_priority(call: Option<Priority>, order: &Arc<PriorityOrder>) -> StreamPriority {
+        StreamPriority::new(
+            call.map(|priority| order.order(priority)),
+            Arc::clone(order),
+        )
+    }
+
+    #[test]
+    fn a_message_without_an_urgency_takes_the_calls_stream_priority() {
+        let order = Arc::new(PriorityOrder::default());
+        assert_eq!(stream_priority(None, &order).of_message(None), None);
+        for call in [Priority::new(1, true), Priority::new(6, false)] {
+            let given = order.order(call);
+            let streams = StreamPriority::new(Some(given), Arc::clone(&order));
+            assert_eq!(streams.of_message(None), Some(given));
+        }
+    }
+
+    #[test]
+    fn a_message_with_an_urgency_takes_it_with_the_calls_incremental_flag() {
+        let order = Arc::new(PriorityOrder::default());
+        let fresh = PriorityOrder::default();
+        // A call without a priority ranks as incremental.
+        assert_eq!(
+            stream_priority(None, &order).of_message(Some(1)),
+            Some(fresh.order(Priority::new(1, true)))
+        );
+        // An incremental call's message shares the bottom of its urgency's band.
+        let incremental = stream_priority(Some(Priority::new(5, true)), &order);
+        assert_eq!(
+            incremental.of_message(Some(2)),
+            Some(fresh.order(Priority::new(2, true)))
+        );
+        // A non-incremental call's message goes one at a time in its urgency's band, after the
+        // streams of that urgency that came before it, and urgency 0 beats every urgency of the
+        // call's above it.
+        let serial = stream_priority(Some(Priority::new(5, false)), &order);
+        let first = serial.of_message(Some(2)).expect("a priority");
+        let second = serial.of_message(Some(2)).expect("a priority");
+        assert!(second < first, "{second} is not after {first}");
+        assert!(!PriorityOrder::is_incremental(first));
+        assert!(first > fresh.order(Priority::new(2, true)));
+        let keyframe = serial.of_message(Some(0)).expect("a priority");
+        assert!(keyframe > serial.call.expect("a call priority"));
+        // An urgency above 7 counts as 7.
+        assert_eq!(
+            incremental.of_message(Some(200)),
+            Some(fresh.order(Priority::new(7, true)))
+        );
+    }
+
+    #[test]
+    fn only_the_bottom_of_a_band_is_incremental() {
+        let order = PriorityOrder::default();
+        for urgency in 0..=Priority::MAX_URGENCY {
+            assert!(PriorityOrder::is_incremental(
+                order.order(Priority::new(urgency, true))
+            ));
+            for _ in 0..3 {
+                assert!(!PriorityOrder::is_incremental(
+                    order.order(Priority::new(urgency, false))
+                ));
+            }
+        }
+    }
 
     #[test]
     fn a_response_priority_reports_each_change_once() {

@@ -233,3 +233,69 @@ func TestAMessageWaitingForAStreamIsDroppedWhenASupersedeRaisesTheFloorPastIt(t 
 		t.Fatalf("%d streams opened, want %d: the late message has none", got, messageStreamLimit)
 	}
 }
+
+func TestAMessageStreamTakesItsMessagesUrgencyWithTheCallsIncrementalFlag(t *testing.T) {
+	uni := newFakeUniStreams()
+	mux := meshWithStreams(t, false, uni)
+	flow := sendingFlow(t, mux, true)
+
+	send := func(options ...MessageOptions) {
+		t.Helper()
+		bodies := make([]string, len(options))
+		for i := range bodies {
+			bodies[i] = "frame"
+		}
+		if err := flow.sendMessageStreams(context.Background(), taggedBatchOf(options, bodies...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	priorityOf := func(i int) []callPriority {
+		t.Helper()
+		stream := uni.streams()[i]
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		return append([]callPriority(nil), stream.priorities...)
+	}
+
+	// A call without a priority: the message's urgency, incremental as an
+	// unprioritized call ranks; a message without one gets none.
+	send(MessageOptions{Priority: MessageUrgency(1)}, MessageOptions{})
+	if got, want := priorityOf(0), []callPriority{{Urgency: 1, Incremental: true}}; !slices.Equal(got, want) {
+		t.Fatalf("stream 0 priority = %v, want %v", got, want)
+	}
+	if got := priorityOf(1); len(got) != 0 {
+		t.Fatalf("stream 1 priority = %v, want none", got)
+	}
+
+	// A non-incremental call at urgency 5: the message keeps its urgency and
+	// takes the call's flag; an urgency above 7 counts as 7; a message without
+	// one takes the call's.
+	flow.setPriority(callPriority{Urgency: 5, Incremental: false})
+	send(MessageOptions{Priority: MessageUrgency(2)}, MessageOptions{Priority: MessageUrgency(200)}, MessageOptions{})
+	for i, want := range []callPriority{{Urgency: 2}, {Urgency: 7}, {Urgency: 5}} {
+		if got := priorityOf(2 + i); !slices.Equal(got, []callPriority{want}) {
+			t.Fatalf("stream %d priority = %v, want %v", 2+i, got, want)
+		}
+	}
+
+	// The call's priority changes: only the messages without an urgency of
+	// their own follow it.
+	flow.setPriority(callPriority{Urgency: 6, Incremental: true})
+	send(MessageOptions{Priority: MessageUrgency(2)}, MessageOptions{})
+	for i, want := range []callPriority{{Urgency: 2, Incremental: true}, {Urgency: 6, Incremental: true}} {
+		if got := priorityOf(5 + i); !slices.Equal(got, []callPriority{want}) {
+			t.Fatalf("stream %d priority = %v, want %v", 5+i, got, want)
+		}
+	}
+}
+
+func TestMessageUrgencyClampsAndTheZeroValueTakesTheCalls(t *testing.T) {
+	if _, set := (MessagePriority{}).Urgency(); set {
+		t.Fatal("the zero MessagePriority has an urgency of its own")
+	}
+	for _, test := range []struct{ in, want uint8 }{{0, 0}, {7, 7}, {8, 7}, {255, 7}} {
+		if got, set := MessageUrgency(test.in).Urgency(); !set || got != test.want {
+			t.Fatalf("MessageUrgency(%d).Urgency() = %d, %v; want %d, true", test.in, got, set, test.want)
+		}
+	}
+}

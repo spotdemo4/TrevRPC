@@ -115,8 +115,9 @@ func (f *datagramFlow) acceptMessageStreams() {
 	}
 }
 
-// setPriority records the call's priority, which its message streams take. It
-// is safe to call from any goroutine.
+// setPriority records the call's priority, which its message streams opened
+// from now on take, except those whose message has an urgency of its own (see
+// messagePriority). It is safe to call from any goroutine.
 func (f *datagramFlow) setPriority(priority callPriority) {
 	if f == nil {
 		return
@@ -126,6 +127,20 @@ func (f *datagramFlow) setPriority(priority callPriority) {
 		value |= 1
 	}
 	f.priority.Store(value)
+}
+
+// messagePriority returns the priority of the stream of a message whose own
+// priority is own: the call's, unless the message has an urgency of its own,
+// which it then takes with the call's incremental flag. ok is false for a
+// message that takes the call's priority on a call without one.
+func (f *datagramFlow) messagePriority(own MessagePriority) (priority callPriority, ok bool) {
+	call, ok := f.callPriority()
+	urgency, set := own.Urgency()
+	if !set {
+		return call, ok
+	}
+	// A call without a priority ranks as incremental.
+	return callPriority{Urgency: urgency, Incremental: !ok || call.Incremental}, true
 }
 
 // callPriority returns the priority set with setPriority, and false for none.
@@ -186,7 +201,7 @@ func (s *messageStreamSender) sendOne(ctx context.Context, message encodedMessag
 		}
 		return err
 	}
-	if priority, ok := s.flow.callPriority(); ok {
+	if priority, ok := s.flow.messagePriority(message.options.Priority); ok {
 		stream.setPriority(priority)
 	}
 	s.mu.Lock()

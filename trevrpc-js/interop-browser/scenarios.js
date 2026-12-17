@@ -778,7 +778,8 @@ async function droppableScenario({ droppable, transport }, tagged) {
     { length: DroppableLargeRequests },
     (_, index) => String(index).padStart(2, "0") + filler,
   );
-  // The key, of the next index, is of group 2 and layer 0, which neither supersede selects.
+  // The key, of the next index, is of group 2 and layer 0, which neither supersede selects. It goes
+  // with an urgency of its own, and asks the server to send its response the same way.
   const key = String(DroppableLargeRequests) + filler;
   const counts = new Map([["first", 1], ["last", 3], ...large.map((message) => [message, 1])]);
   if (tagged) {
@@ -813,11 +814,12 @@ async function droppableScenario({ droppable, transport }, tagged) {
   // that some are being written when the supersede comes: the checks below hold either way.
   const stale = { group: 1, layer: 1 };
   const current = { group: 2 };
+  const keyOptions = { group: 2, layer: 0, urgency: 0 };
   const sends = tagged
     ? large.map((message) => call.send({ message, count: 1, group: 1, layer: 1 }, stale))
     : large.map((message) => call.send({ message, count: 1 }));
   if (tagged) {
-    sends.push(call.send({ message: key, count: 1, group: 2 }, current));
+    sends.push(call.send({ message: key, count: 1, group: 2, urgency: 0 }, keyOptions));
   }
   for (const send of sends) {
     send.catch(() => {});

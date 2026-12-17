@@ -54,9 +54,22 @@ nonisolated struct Trevrpc_Interop_V1_EchoRequest: Sendable {
 
   var supersedeFromLayer: UInt32 = 0
 
+  /// DroppableEcho.Bidi: when set, send this request's responses with this
+  /// urgency of their own (message options), instead of the call's priority.
+  var urgency: UInt32 {
+    get {_urgency ?? 0}
+    set {_urgency = newValue}
+  }
+  /// Returns true if `urgency` has been explicitly set.
+  var hasUrgency: Bool {self._urgency != nil}
+  /// Clears the value of `urgency`. Subsequent reads from it will return its default value.
+  mutating func clearUrgency() {self._urgency = nil}
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
+
+  fileprivate var _urgency: UInt32? = nil
 }
 
 nonisolated struct Trevrpc_Interop_V1_EchoResponse: Sendable {
@@ -79,7 +92,7 @@ fileprivate nonisolated let _protobuf_package = "trevrpc.interop.v1"
 
 nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".EchoRequest"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}count\0\u{3}fail_code\0\u{3}fail_message\0\u{1}supersede\0\u{1}group\0\u{1}layer\0\u{3}supersede_before_group\0\u{3}supersede_from_layer\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}count\0\u{3}fail_code\0\u{3}fail_message\0\u{1}supersede\0\u{1}group\0\u{1}layer\0\u{3}supersede_before_group\0\u{3}supersede_from_layer\0\u{1}urgency\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -96,12 +109,17 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
       case 7: try { try decoder.decodeSingularUInt32Field(value: &self.layer) }()
       case 8: try { try decoder.decodeSingularUInt64Field(value: &self.supersedeBeforeGroup) }()
       case 9: try { try decoder.decodeSingularUInt32Field(value: &self.supersedeFromLayer) }()
+      case 10: try { try decoder.decodeSingularUInt32Field(value: &self._urgency) }()
       default: break
       }
     }
   }
 
   func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.message.isEmpty {
       try visitor.visitSingularStringField(value: self.message, fieldNumber: 1)
     }
@@ -129,6 +147,9 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
     if self.supersedeFromLayer != 0 {
       try visitor.visitSingularUInt32Field(value: self.supersedeFromLayer, fieldNumber: 9)
     }
+    try { if let v = self._urgency {
+      try visitor.visitSingularUInt32Field(value: v, fieldNumber: 10)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -142,6 +163,7 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
     if lhs.layer != rhs.layer {return false}
     if lhs.supersedeBeforeGroup != rhs.supersedeBeforeGroup {return false}
     if lhs.supersedeFromLayer != rhs.supersedeFromLayer {return false}
+    if lhs._urgency != rhs._urgency {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

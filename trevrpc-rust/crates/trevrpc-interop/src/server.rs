@@ -497,7 +497,7 @@ type ReportReceived = fn(&RequestContext, u64) -> Result<(), Status>;
 /// With `supersede`, a request that sets its `supersede` first supersedes the responses still
 /// being written, only those that its `supersede_before_group` and `supersede_from_layer` select
 /// when either is set, and sends its responses with the message options of its `group` and
-/// `layer`.
+/// `layer`, and with `urgency` as their own urgency when it is set.
 fn echo_requests(
     context: RequestContext,
     requests: BoxStream<EchoRequest>,
@@ -519,6 +519,7 @@ fn echo_requests(
                     layer,
                     supersede_before_group,
                     supersede_from_layer,
+                    urgency,
                     ..
                 })) => {
                     if supersede {
@@ -530,11 +531,15 @@ fn echo_requests(
                         }
                         // The runtime takes the responses of this request as the stream yields
                         // them, and this request is the last one the stream took before them.
-                        context.set_message_options(
-                            MessageOptions::new()
-                                .with_group(group)
-                                .with_layer(u8::try_from(layer).unwrap_or(u8::MAX)),
-                        );
+                        let options = MessageOptions::new()
+                            .with_group(group)
+                            .with_layer(u8::try_from(layer).unwrap_or(u8::MAX));
+                        context.set_message_options(match urgency {
+                            Some(urgency) => {
+                                options.with_urgency(u8::try_from(urgency).unwrap_or(u8::MAX))
+                            }
+                            None => options,
+                        });
                     }
                     let echoes = (0..count).map(move |index| {
                         Ok(EchoResponse {
