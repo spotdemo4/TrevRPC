@@ -19,7 +19,7 @@ callPackage ../../trevrpc-go/module.nix { } {
   subPackages = [ "." ];
 
   # The echopb drift test regenerates code from interop.proto.
-  nativeCheckInputs = [ protobuf ];
+  testInputs = [ protobuf ];
   vet32Bit = false;
   usage = "server|bench";
 

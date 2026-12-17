@@ -41,7 +41,7 @@ callPackage ./module.nix { } rec {
 
   # The bindings tests regenerate code from the option protos, and the ACME
   # test gets a certificate from Pebble.
-  nativeCheckInputs = [
+  testInputs = [
     protobuf
     pebble
   ];

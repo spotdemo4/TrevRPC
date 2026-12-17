@@ -40,6 +40,15 @@ let
     cargo doc -p trevrpc --no-deps --offline
   '';
 
+  # What the tests need on PATH, which the trevrpc-rust-test check lists itself, as a check built
+  # from a package that doesn't run its tests doesn't get the package's nativeCheckInputs: the
+  # generator tests format its output to compare against the checked-in bindings, and the ACME test
+  # gets a certificate from Pebble.
+  testInputs = [
+    rustfmt
+    pebble
+  ];
+
   # The tests, which the trevrpc-rust-test check runs, so that the interop and bench checks start
   # once the package has built the executables instead of after the tests.
   testCommands = ''
@@ -83,12 +92,6 @@ trev.libs.mkRustPackage (final: {
   doCheck = false;
   # The tests and benchmarks bind loopback UDP sockets and run the interop executable against itself.
   __darwinAllowLocalNetworking = true;
-  # The test check's: the generator tests format its output to compare against the checked-in
-  # bindings, and the ACME test gets a certificate from Pebble.
-  nativeCheckInputs = [
-    rustfmt
-    pebble
-  ];
 
   # The dependencies of the tests, and of Clippy and rustdoc, which run in the trevrpc-rust-lint
   # check. doCheck, as this derivation takes the package's otherwise.
@@ -120,7 +123,7 @@ trev.libs.mkRustPackage (final: {
     runHook postInstall
   '';
 
-  passthru = { inherit lintCommands testCommands; };
+  passthru = { inherit lintCommands testCommands testInputs; };
 
   doInstallCheck = true;
   nativeInstallCheckInputs = [ gnugrep ];

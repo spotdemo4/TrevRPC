@@ -20,6 +20,9 @@ in
   tests ? ''
     go test ./...
   '',
+  # What the tests need on PATH. The test check lists them itself: a check built from a package
+  # that doesn't run its own tests doesn't get the package's nativeCheckInputs.
+  testInputs ? [ ],
   vet32Bit ? true,
   # Run after the vet.
   benchmarks ? "",
@@ -50,6 +53,7 @@ trev.libs.mkGoModule (
     "directory"
     "fileset"
     "tests"
+    "testInputs"
     "vet32Bit"
     "benchmarks"
     "usage"
@@ -71,7 +75,7 @@ trev.libs.mkGoModule (
       buildTestDeps = true;
     };
     passthru = {
-      inherit testScript;
+      inherit testInputs testScript;
     }
     // args.passthru or { };
 

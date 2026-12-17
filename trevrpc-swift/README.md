@@ -374,8 +374,8 @@ Building for iOS needs Xcode, and so a Mac; the Linux build covers the runtime, 
 as the client command, which passes its arguments, output and exit status through and shares the Mac's network and
 files.
 
-The Nix package builds from the dependencies `Package.resolved` pins, each fetched by the commit it pins
-(`swiftpm-deps.nix`), so `Package.resolved` is the only lock file and there is no hash to update with it. Renovate
+The Nix package builds from the dependencies `Package.resolved` pins, each fetched by the commit it pins (trevpkgs'
+`mkSwiftPackage`), so `Package.resolved` is the only lock file and there is no hash to update with it. Renovate
 updates `Package.swift` and the updated packages' pins, then runs `nix run .#update-swift-deps`, which resolves the
 package again; its weekly lock file maintenance runs `nix run .#update-swift-deps -- --update`, which moves every pin
 to the newest version `Package.swift` allows. Run it from the repository root after changing a dependency by hand.

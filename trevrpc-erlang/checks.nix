@@ -19,6 +19,7 @@ let
   # such as the interop matrix, doesn't wait for them.
   test = package: {
     src = package;
+    packages = package.testInputs or [ ];
     script = package.testScript;
   };
 in

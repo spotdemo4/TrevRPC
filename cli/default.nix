@@ -66,12 +66,6 @@ trev.libs.mkRustPackage (final: {
 
   # The trevrpc-cli-test check runs testCommands.
   doCheck = false;
-  # The tests run protoc, the binary under its plugin names, and git, which serves the git
-  # dependencies' repositories.
-  nativeCheckInputs = [
-    protobuf
-    git
-  ];
   # The dependency tests serve a buf Schema Registry on a loopback socket.
   __darwinAllowLocalNetworking = true;
 
@@ -94,6 +88,13 @@ trev.libs.mkRustPackage (final: {
   };
 
   passthru = {
+    # The tests run protoc, the binary under its plugin names, and git, which serves the git
+    # dependencies' repositories. The trevrpc-cli-test check lists them itself, as a check built
+    # from a package that doesn't run its tests doesn't get the package's nativeCheckInputs.
+    testInputs = [
+      protobuf
+      git
+    ];
     inherit lintCommands testCommands;
   };
 

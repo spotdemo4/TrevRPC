@@ -9,10 +9,11 @@ let
   packages = self.packages.${stdenv.hostPlatform.system};
 in
 {
-  # The tests, on the package's source and vendored dependencies. A check of its own, so that the
-  # package's release binaries are built without the testability the tests need.
+  # The tests, on the package's source and dependency artifacts. A check of its own, so that what
+  # needs only the executables doesn't wait for them.
   test = {
     src = packages.trevrpc-swift;
+    env = packages.trevrpc-swift.testEnv;
     script = packages.trevrpc-swift.testCommands;
   };
 

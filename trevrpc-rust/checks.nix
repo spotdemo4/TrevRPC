@@ -13,6 +13,7 @@ in
   # that what needs only the executables doesn't wait for them.
   test = {
     src = package;
+    packages = package.testInputs;
     script = package.testCommands;
   };
 

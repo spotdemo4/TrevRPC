@@ -63,9 +63,7 @@ in
   # The direct dependencies; the rest come with them.
   beamDeps = [ trevrpc-erlang ] ++ lock.direct;
 
-  # The trevrpc-erlang-protovalidate-test check runs the tests, which write the descriptor sets of
-  # test/proto with protoc.
-  nativeCheckInputs = [ protobuf ];
+  # The trevrpc-erlang-protovalidate-test check runs the tests.
   doCheck = false;
 
   meta = {
@@ -80,6 +78,10 @@ in
     previous: {
       passthru = previous.passthru // {
         inherit (checks) testScript;
+        # The tests write the descriptor sets of test/proto with protoc. The test check lists it
+        # itself, as a check built from a package that doesn't run its tests doesn't get the
+        # package's nativeCheckInputs.
+        testInputs = [ protobuf ];
         gleam = callPackage ./gleam.nix { inherit (previous) version; };
       };
     }

@@ -20,6 +20,7 @@ in
   # ../../trevrpc-go/module.nix).
   test = {
     src = package;
+    packages = package.testInputs;
     script = package.testScript;
   };
 }

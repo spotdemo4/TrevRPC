@@ -61,6 +61,7 @@ in
   # The tests, then each plugin on its corpus (tests/<test>.rs and tests/support/generators.rs).
   test = {
     src = package;
+    packages = package.testInputs;
     script =
       package.testCommands
       + lib.concatMapStrings (plugin: ''

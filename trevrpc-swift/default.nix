@@ -1,19 +1,62 @@
 # The Swift client: the TrevRPC library, its native QUIC transport over swift-nio-quic, the protoc
-# plugin, the TrevRPCGenerator build plugin that runs it, and the interop client, built for release as an app would build them. The trevrpc-swift-test
-# check runs the tests, which check the runtime against the wire, QMux and zstd golden vectors and a
-# scripted transport; the interop matrix checks it against every server.
+# plugin, the TrevRPCGenerator build plugin that runs it, and the interop client, built for release
+# as an app would build them. The trevrpc-swift-test check runs the tests, which check the runtime
+# against the wire, QMux and zstd golden vectors and a scripted transport; the interop matrix checks
+# it against every server.
 {
   lib,
-  stdenv,
-  callPackage,
+  trev,
   protobuf,
-  swift,
-  swiftpm,
   qmuxGolden,
   wireGolden,
   zstdGolden,
 }:
-stdenv.mkDerivation (finalAttrs: {
+let
+  # The products it installs, rather than every target: the TrevRPCGenerator plugin's protoc, which
+  # swift-protobuf builds from source, is only for the plugin's own test target. protoc-gen-swift
+  # comes from the swift-protobuf the runtime is built against, so that generated messages always
+  # match the runtime's SwiftProtobuf. With the SwiftPM hook's flags, which find the toolchain's
+  # modules, as its build phase passes them. The dependency artifacts build the same products, so
+  # that the package finds them all built.
+  buildPhase = ''
+    runHook preBuild
+    flags=()
+    concatTo flags swiftpmFlags swiftpmFlagsArray
+    for product in protoc-gen-trevrpc-swift protoc-gen-swift trevrpc-interop-swift; do
+      TERM=dumb swift build --disable-sandbox -c release -j "$NIX_BUILD_CORES" "''${flags[@]}" \
+        --product "$product"
+    done
+    runHook postBuild
+  '';
+
+  # The tests, which the trevrpc-swift-test check runs, so that the interop matrix starts once the
+  # package has built the executables instead of after the tests. A debug build in a scratch path of
+  # their own, as mkSwiftPackage's check phase uses: they reach the runtime's internals, which a
+  # release build allows only with -enable-testing, which costs the release binaries a few percent of
+  # their speed, and a debug build keeps the runtime's assertions. Nix shows only the last 1000 lines
+  # of a failed build, and the targets that run first fall outside them, so a failed run ends with
+  # its failed tests and their issues again.
+  testCommands = ''
+    flags=()
+    concatTo flags swiftpmFlags swiftpmFlagsArray
+    mkdir -p .build-test
+    if [ ! -e .build-test/workspace-state.json ]; then
+      cp .build/workspace-state.json .build-test/
+    fi
+    # So that the status is swift test's, not tee's.
+    set -o pipefail
+    status=0
+    TERM=dumb swift test --disable-sandbox --scratch-path .build-test -j "$NIX_BUILD_CORES" \
+      "''${flags[@]}" 2>&1 | tee "$TMPDIR/swift-test.log" || status=$?
+    if [ "$status" != 0 ]; then
+      echo "swift test exited with $status. Its failures:"
+      awk '/^✘/ { issue = 1; print; next } issue && /^↳/ { print; next } { issue = 0 }' \
+        "$TMPDIR/swift-test.log"
+      exit "$status"
+    fi
+  '';
+in
+trev.libs.mkSwiftPackage (finalAttrs: {
   pname = "trevrpc-swift";
   version = "1.14.1";
 
@@ -34,63 +77,43 @@ stdenv.mkDerivation (finalAttrs: {
       ./proto
     ];
   };
+  # Read as the package is evaluated: mkSwiftPackage fetches each dependency by the commit it pins,
+  # so there is no hash to update with them.
+  resolved = ./Package.resolved;
 
-  nativeBuildInputs = [
-    swift
-    swiftpm
-  ];
+  inherit buildPhase;
 
-  # Each fetched by the commit Package.resolved pins, so there is no hash to update with them.
-  swiftpmDeps = callPackage ./swiftpm-deps.nix { } {
-    name = "${finalAttrs.pname}-${finalAttrs.version}";
-    resolved = ./Package.resolved;
+  # The trevrpc-swift-test check runs testCommands.
+  doCheck = false;
+
+  # The dependencies of the executables and of the tests, built against stubs of the package's own
+  # targets, so that a change to its sources rebuilds only those. doCheck, as this derivation takes
+  # the package's otherwise.
+  swiftpmArtifactsArgs = {
+    inherit buildPhase;
+    doCheck = true;
+    checkPhase = ''
+      runHook preCheck
+      ${testCommands}
+      runHook postCheck
+    '';
   };
 
-  # The products it installs, rather than every target: the TrevRPCGenerator plugin's protoc, which
-  # swift-protobuf builds from source, is only for the plugin's own test target. protoc-gen-swift
-  # comes from the swift-protobuf the runtime is built against, so that generated messages always
-  # match the runtime's SwiftProtobuf. With the SwiftPM hook's flags, which find the toolchain's
-  # modules, as its build phase passes them.
-  buildPhase = ''
-    runHook preBuild
-    flags=()
-    concatTo flags swiftpmFlags swiftpmFlagsArray
-    for product in protoc-gen-trevrpc-swift protoc-gen-swift trevrpc-interop-swift; do
-      TERM=dumb swift build --disable-sandbox -c release -j "$NIX_BUILD_CORES" "''${flags[@]}" \
-        --product "$product"
-    done
-    runHook postBuild
-  '';
-
-  # The trevrpc-swift-test check runs the tests, in a debug build of their own: they reach the
-  # runtime's internals, which a release build allows only with -enable-testing, and that costs the
-  # release binaries a few percent of their speed.
-  doCheck = false;
-  # Nix shows only the last 1000 lines of a failed build, and the targets that run first fall
-  # outside them, so a failed run ends with its failed tests and their issues again.
-  passthru.testCommands = ''
-    flags=()
-    concatTo flags swiftpmFlags swiftpmFlagsArray
-    # So that the status is swift test's, not tee's.
-    set -o pipefail
-    status=0
-    TERM=dumb swift test --disable-sandbox -j "$NIX_BUILD_CORES" "''${flags[@]}" 2>&1 \
-      | tee "$TMPDIR/swift-test.log" || status=$?
-    if [ "$status" != 0 ]; then
-      echo "swift test exited with $status. Its failures:"
-      awk '/^✘/ { issue = 1; print; next } issue && /^↳/ { print; next } { issue = 0 }' \
-        "$TMPDIR/swift-test.log"
-      exit "$status"
-    fi
-  '';
-  # The test check's.
   env = {
-    TREVRPC_WIRE_GOLDEN = "${wireGolden}";
-    TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
-    TREVRPC_ZSTD_GOLDEN = "${zstdGolden}";
     # swift-testing captures a backtrace for every thrown error, and with this toolchain on Linux
     # unwinding through Task.sleep crashes the test runner.
     SWT_SWIFT_ERROR_BACKTRACING_ENABLED = "0";
+  };
+
+  passthru = {
+    inherit testCommands;
+    # The test check's, rather than the package's, so that the dependency artifacts don't change
+    # with the golden vectors.
+    testEnv = {
+      TREVRPC_WIRE_GOLDEN = "${wireGolden}";
+      TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
+      TREVRPC_ZSTD_GOLDEN = "${zstdGolden}";
+    };
   };
 
   installPhase = ''

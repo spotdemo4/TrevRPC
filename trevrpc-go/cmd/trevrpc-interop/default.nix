@@ -23,7 +23,7 @@ callPackage ../../module.nix { } {
   ];
 
   # The bindings test regenerates code from the interop and option protos.
-  nativeCheckInputs = [ protobuf ];
+  testInputs = [ protobuf ];
   usage = "server|client";
 
   meta = {
