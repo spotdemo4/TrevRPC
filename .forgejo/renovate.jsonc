@@ -173,6 +173,13 @@
       "addLabels": ["swift"]
     },
 
+    // the swift manager's value is the whole version clause, such as `from: "1.44.0"`, which the
+    // default title prints as it is: name the version instead
+    {
+      "matchManagers": ["swift"],
+      "commitMessageExtra": "to {{#if isMajor}}{{{prettyNewMajor}}}{{else}}{{{prettyNewVersion}}}{{/if}}"
+    },
+
     // sync playwright from nix to npm
     {
       "matchManagers": ["npm"],
