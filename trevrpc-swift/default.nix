@@ -5,7 +5,9 @@
 # it against every server.
 {
   lib,
+  stdenv,
   trev,
+  apple-sdk_27,
   protobuf,
   qmuxGolden,
   wireGolden,
@@ -39,6 +41,14 @@ let
   testCommands = ''
     flags=()
     concatTo flags swiftpmFlags swiftpmFlagsArray
+  ''
+  # A debug build signs its products ad hoc with the entitlement that lets a debugger attach, and
+  # nixpkgs' codesign can't sign the resource bundles that have no executable. XCTest comes with
+  # Xcode, and the tests use swift-testing.
+  + lib.optionalString stdenv.hostPlatform.isDarwin ''
+    flags+=(--disable-get-task-allow-entitlement --disable-xctest)
+  ''
+  + ''
     mkdir -p .build-test
     if [ ! -e .build-test/workspace-state.json ]; then
       cp .build/workspace-state.json .build-test/
@@ -82,6 +92,10 @@ trev.libs.mkSwiftPackage (finalAttrs: {
   resolved = ./Package.resolved;
 
   inherit buildPhase;
+
+  # swift-nio-quic's APIs are available from the 27 releases of Apple's platforms, which nixpkgs'
+  # default SDK predates.
+  buildInputs = lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_27 ];
 
   # The trevrpc-swift-test check runs testCommands.
   doCheck = false;
@@ -163,8 +177,5 @@ trev.libs.mkSwiftPackage (finalAttrs: {
     description = "A client and code generator for TrevRPC, a protobuf RPC framework over QUIC";
     homepage = "https://trev.zip/llc/TrevRPC";
     license = lib.licenses.mit;
-    # swift-nio-quic needs the 27 releases of Apple's platforms, newer than the SDK nixpkgs builds
-    # with, so the package builds on Linux; Apple platforms build it with Xcode.
-    platforms = lib.platforms.linux;
   };
 })

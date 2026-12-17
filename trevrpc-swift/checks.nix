@@ -1,6 +1,5 @@
 # The Swift client's checks, which the flake names trevrpc-swift-<name>. The package runs the tests.
 {
-  lib,
   protobuf,
   self,
   stdenv,
@@ -45,6 +44,5 @@ in
         "$TMPDIR/options/trevrpc/options.pb.swift"
       diff -ru proto/trevrpc trevrpc-swift/proto/trevrpc
     '';
-    meta.platforms = lib.platforms.linux;
   };
 }

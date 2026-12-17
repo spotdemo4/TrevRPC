@@ -48,14 +48,12 @@ let
       variable = "TREVRPC_JS_PLUGIN";
       executable = lib.getExe packages.trevrpc-js.protocGen;
     }
-  ]
-  # protoc-gen-trevrpc-swift, whose package builds on Linux only, and the flake leaves out
-  # elsewhere.
-  ++ lib.optional (packages ? trevrpc-swift) {
-    test = "swift_generator";
-    variable = "TREVRPC_SWIFT_PLUGIN";
-    executable = "${packages.trevrpc-swift}/bin/protoc-gen-trevrpc-swift";
-  };
+    {
+      test = "swift_generator";
+      variable = "TREVRPC_SWIFT_PLUGIN";
+      executable = "${packages.trevrpc-swift}/bin/protoc-gen-trevrpc-swift";
+    }
+  ];
 in
 {
   # The tests, then each plugin on its corpus (tests/<test>.rs and tests/support/generators.rs).

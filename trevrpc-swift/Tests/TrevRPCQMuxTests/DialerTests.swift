@@ -217,11 +217,13 @@ struct DialerTests {
         #expect(socketOptionValue(.microseconds(100), perSecond: 1000) == 1)
         #expect(socketOptionValue(.milliseconds(1500), perSecond: 1) == 2)
         // Capped, however long.
-        #expect(socketOptionValue(.seconds(3_000_000), perSecond: 1000) == Int(CInt.max))
-        #expect(socketOptionValue(.seconds(Int64(CInt.max)), perSecond: 1) == Int(CInt.max))
+        #expect(socketOptionValue(.seconds(3_000_000), perSecond: 1000) == SocketOptionValue(CInt.max))
+        #expect(socketOptionValue(.seconds(Int64(CInt.max)), perSecond: 1) == SocketOptionValue(CInt.max))
         for perSecond: Int64 in [1, 1000] {
-            #expect(socketOptionValue(.seconds(Int64.max / 1000), perSecond: perSecond) == Int(CInt.max))
-            #expect(socketOptionValue(.seconds(Int64.max) + .nanoseconds(1), perSecond: perSecond) == Int(CInt.max))
+            #expect(socketOptionValue(.seconds(Int64.max / 1000), perSecond: perSecond) == SocketOptionValue(CInt.max))
+            #expect(
+                socketOptionValue(.seconds(Int64.max) + .nanoseconds(1), perSecond: perSecond)
+                    == SocketOptionValue(CInt.max))
         }
     }
 

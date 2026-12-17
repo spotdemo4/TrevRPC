@@ -373,11 +373,6 @@
             interopHarness = ./interop/harness.py;
             trevrpcProto = ./proto;
             licenseFile = ./LICENSE;
-            # Linux only, so the interop matrix takes it from here rather than from the packages,
-            # which leave it out elsewhere.
-            trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
-              inherit wireGolden qmuxGolden zstdGolden;
-            };
           in
           {
             trevrpc-go = pkgs.callPackage ./trevrpc-go {
@@ -474,7 +469,9 @@
             trevrpc-py-interop = pkgs.callPackage ./trevrpc-py/interop {
               inherit (self.packages.${system}) trevrpc-py;
             };
-            inherit trevrpc-swift;
+            trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
+              inherit wireGolden qmuxGolden zstdGolden;
+            };
             trevrpc-rust-otel = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-opentelemetry {
               inherit licenseFile;
             };
@@ -504,8 +501,8 @@
                 trevrpc-js
                 trevrpc-py-interop
                 trevrpc-rust
+                trevrpc-swift
                 ;
-              inherit trevrpc-swift;
             };
             # nix run .#trevrpc-bench: the load benchmarks; see bench/README.md.
             trevrpc-bench = pkgs.callPackage ./bench {
@@ -515,8 +512,8 @@
                 trevrpc-js
                 trevrpc-py-interop
                 trevrpc-rust
+                trevrpc-swift
                 ;
-              inherit trevrpc-swift;
             };
             # nix run .#trevrpc-bench-micro: the Go and Rust microbenchmarks, from the checkout.
             trevrpc-bench-micro = pkgs.callPackage ./bench/micro.nix { };

@@ -201,7 +201,7 @@ plugin=$(nix build --no-link --print-out-paths .#trevrpc-py.protocGen)/bin/proto
 (cd cli && TREVRPC_PY_PLUGIN=$plugin TREVRPC_BLESS=1 cargo test -p trevrpc-cli --test py_generator -- --ignored)
 ```
 
-The other plugins are `.#trevrpc-go`, `.#trevrpc-js.protocGen`, `.#trevrpc-kotlin`, `.#trevrpc-swift` (on Linux),
+The other plugins are `.#trevrpc-go`, `.#trevrpc-js.protocGen`, `.#trevrpc-kotlin`, `.#trevrpc-swift`,
 `.#trevrpc-erlang.protocGen`, `.#trevrpc-erlang.protocGenGleam` and `.#trevrpc-erlang.protocGenElixir`, with
 `TREVRPC_GO_PLUGIN`, `TREVRPC_JS_PLUGIN`, `TREVRPC_KOTLIN_PLUGIN`, `TREVRPC_SWIFT_PLUGIN`, `TREVRPC_ERLANG_PLUGIN`,
 `TREVRPC_GLEAM_PLUGIN` and `TREVRPC_ELIXIR_PLUGIN`.

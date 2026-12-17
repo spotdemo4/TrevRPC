@@ -6,6 +6,9 @@ import Testing
 
 @testable import protoc_gen_trevrpc_swift
 
+/// A class in the test bundle, to find the bundle by.
+private final class BundleMarker {}
+
 @Suite struct VersionTests {
     @Test func theLineIsTheNameAndVersion() throws {
         let line = TrevRPCGenerator.versionLine
@@ -16,8 +19,14 @@ import Testing
     }
 
     @Test func theExecutablePrintsItWithoutReadingStandardInput() async throws {
-        // The test bundle sits in the products directory, next to the plugin it depends on.
-        var products = Bundle.main.bundleURL
+        // The test bundle sits in the products directory, next to the plugin it depends on. On
+        // Apple's platforms the main bundle is the SwiftPM helper that loads the test bundle, which
+        // the bundle of a class defined here is.
+        #if canImport(Darwin)
+            var products = Bundle(for: BundleMarker.self).bundleURL
+        #else
+            var products = Bundle.main.bundleURL
+        #endif
         if products.pathExtension == "xctest" { products.deleteLastPathComponent() }
         let executable = products.appendingPathComponent("protoc-gen-trevrpc-swift")
         try #require(FileManager.default.isExecutableFile(atPath: executable.path))

@@ -32,7 +32,7 @@ bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-tri
 ```
 
 The packaged `trevrpc-bench` runs the packaged Go and Rust servers and clients,
-the Python client (`trevrpc-interop-python`, which has no server), the baselines, and on Linux the Swift client (`trevrpc-interop-swift`, which has no server either) and Chromium's lanes, unless the command line names any
+the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the baselines, and on Linux Chromium's lanes, unless the command line names any
 `--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. The baseline runs its gRPC client
 against its gRPC server and its Connect client against its Connect server.
 The Erlang interop executable (the `trevrpc-erlang-interop` package's
@@ -563,11 +563,11 @@ for the whole run.
   Python, so its cells measure what one Python thread carries. Its QUIC
   connections count their UDP payload bytes for `wire_B/msg`; over QMux it
   reports none, like the other QMux clients.
-- The Swift client, `trevrpc-interop-swift bench` from `trevrpc-swift` (Linux only, as the
-  package is), runs every worker as a task on Swift's global concurrent executor, and its
-  connections on swift-nio's event loops, over native QUIC with swift-nio-quic and QMux with
-  swift-nio-ssl. It runs every scenario and compression mode, and reports no `wire_B/msg`: its
-  connection stats count no bytes received.
+- The Swift client, `trevrpc-interop-swift bench` from `trevrpc-swift`, runs every
+  worker as a task on Swift's global concurrent executor, and its connections on
+  swift-nio's event loops, over native QUIC with swift-nio-quic and QMux with
+  swift-nio-ssl. It runs every scenario and compression mode, and reports no
+  `wire_B/msg`: its connection stats count no bytes received.
 - The Android client, `trevrpc-bench-android` from `trevrpc-kotlin`, runs the
   cell on a phone or emulator that adb reaches, over Cronet: `--transport quic`
   is HTTP/3 and `tcp` HTTP/2 with QUIC off. It needs a server whose

@@ -300,13 +300,14 @@ private func limitUnsent(_ channel: any NIOCore.Channel) {
 /// A positive `timeout` in units of which a second holds `perSecond` (at most 1000), rounded up so
 /// that a timeout shorter than a unit still sets one, and capped at the largest value the socket
 /// option holds. Seconds past that cap are capped before they are converted, so that no duration
-/// overflows the arithmetic.
-func socketOptionValue(_ timeout: Duration, perSecond: Int64) -> Int {
+/// overflows the arithmetic. In NIO's socket option value type, which is Int on Linux and CInt on
+/// Apple's platforms.
+func socketOptionValue(_ timeout: Duration, perSecond: Int64) -> SocketOptionValue {
     let (seconds, attoseconds) = timeout.components
-    guard seconds < Int64(CInt.max) else { return Int(CInt.max) }
+    guard seconds < Int64(CInt.max) else { return SocketOptionValue(CInt.max) }
     let attosecondsPerUnit = 1_000_000_000_000_000_000 / perSecond
     let total = seconds * perSecond + (attoseconds + attosecondsPerUnit - 1) / attosecondsPerUnit
-    return Int(CInt(clamping: total))
+    return SocketOptionValue(CInt(clamping: total))
 }
 
 /// Has the kernel drop the connection once data sent on it stays unacknowledged for `timeout`,

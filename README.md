@@ -419,7 +419,7 @@ nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-js
 nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-kotlin
 nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-erlang   # protoc-gen-trevrpc-erlang, -gleam and -elixir
 nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-py
-nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-swift   # Linux; protoc-gen-trevrpc-swift and protoc-gen-swift
+nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-swift   # protoc-gen-trevrpc-swift and protoc-gen-swift
 ```
 
 ### download

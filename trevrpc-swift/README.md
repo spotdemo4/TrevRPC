@@ -368,7 +368,8 @@ GitHub mirror, which holds this directory alone.
 Set `SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0` for the tests: swift-testing captures a backtrace for every thrown error,
 and with this toolchain on Linux, unwinding through `Task.sleep` crashes the test runner.
 
-Building for iOS needs Xcode, and so a Mac; the Linux build covers the runtime, the plugin and the interop client. The
+Building for iOS needs Xcode, and so a Mac. The Nix package builds the plugins and the interop client, and its check runs
+the tests, on Linux and on macOS, where it builds against nixpkgs' macOS 27 SDK. The
 `ios` workflow (`.forgejo/workflows/ios.yaml`) shows how to run the interop client in the iOS Simulator from the
 `interop` dev shell: `swift build --triple arm64-apple-ios-simulator` with the simulator SDK, and `xcrun simctl spawn`
 as the client command, which passes its arguments, output and exit status through and shares the Mac's network and

@@ -55,7 +55,8 @@ private final class RecordingOwner: FlowOwner {
 
 @Suite(.timeLimit(.minutes(1)))
 struct FlowOrderTests {
-    @Test func aDatagramArrivingWhileTheHeldOnesAreDeliveredComesAfterThem() async throws {
+    // Synchronous, as it blocks on semaphores, which Apple's platforms don't allow in async code.
+    @Test func aDatagramArrivingWhileTheHeldOnesAreDeliveredComesAfterThem() throws {
         let owner = RecordingOwner()
         let table = FlowTable(FakeFlows())
         let flow = try #require(

@@ -14,9 +14,9 @@ callPackage ./runner.nix {
   script = "interop/run.py";
   # trevrpc-interop-browser drives the browsers.
   runtimeInputs = [ trevrpc-js ];
-  # Every server and native client, and the browsers playwright-driver ships, which is only on
-  # Linux, as the Swift client is. Safari needs its CA trusted through sudo, so it runs only when
-  # asked for. Every client runs every scenario, so a skip fails the run.
+  # Every server and native client, and on Linux the browsers playwright-driver ships. Safari needs
+  # its CA trusted through sudo, so it runs only when asked for. Every client runs every scenario,
+  # so a skip fails the run.
   defaults = {
     server = [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
@@ -28,8 +28,6 @@ callPackage ./runner.nix {
       "rust=${lib.getExe' trevrpc-rust "trevrpc-interop-rust"}"
       "erlang=${lib.getExe trevrpc-erlang-interop}"
       "python=${lib.getExe trevrpc-py-interop}"
-    ]
-    ++ lib.optionals (lib.meta.availableOn stdenv.hostPlatform trevrpc-swift) [
       "swift=${lib.getExe' trevrpc-swift "trevrpc-interop-swift"}"
     ];
     browser = lib.optionals stdenv.hostPlatform.isLinux [
