@@ -426,6 +426,15 @@ func TestOptimisticCallsReplayRefusals(t *testing.T) {
 		})
 		t.Run(name+"/stop and resume", func(t *testing.T) {
 			client.reset()
+			// The requests are zstd's alone. Field compression is never
+			// optimistic, but once an ANSWER enables it, it takes the next
+			// request, whatever streamCompressionStart: the requests counted
+			// would depend on when the ANSWER arrived. It has its own tests.
+			// The subtests run one at a time, and no call is open now.
+			budget := client.client.streams
+			fields := budget.fields
+			budget.fields = false
+			defer func() { budget.fields = fields }()
 			if _, err := uploadSamples(t.Context(), t, channel, "PlainUpload", nil); err != nil {
 				t.Fatal(err)
 			}
