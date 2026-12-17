@@ -153,6 +153,12 @@ pub struct RpcRequest {
     /// response message streams.
     #[prost(bool, tag = "11")]
     pub message_streams: bool,
+    /// Set by a client that implements field compression, on calls to methods that allow stream
+    /// compression: it decodes `FIELD_MESSAGE` frames on the response stream, and
+    /// `ZSTD_FIELD_MESSAGE` frames when it also offers [`StreamCompression`], and would send them
+    /// once answered.
+    #[prost(bool, tag = "12")]
+    pub field_compression: bool,
 }
 
 /// A request's priority as it travels, with the meaning of RFC 9218's urgency and incremental
@@ -219,6 +225,7 @@ impl RpcRequest {
             connection_metadata: None,
             priority: None,
             message_streams: false,
+            field_compression: false,
         }
     }
 
@@ -347,6 +354,10 @@ pub struct RpcAnswer {
     /// message streams. Sent by a server that implements them, when the method's requests stream.
     #[prost(bool, tag = "4")]
     pub message_streams: bool,
+    /// The server decodes the call's field-compressed requests: `FIELD_MESSAGE` frames, and
+    /// `ZSTD_FIELD_MESSAGE` frames when it also answers `stream_compression`.
+    #[prost(bool, tag = "5")]
+    pub field_compression: bool,
 }
 
 /// The STATUS frame payload: the terminal status and trailing metadata.

@@ -591,7 +591,7 @@ func TestClientReportsMalformedResponseFramesAsInternal(t *testing.T) {
 	streamer := newStreamCompressor(newStreamBudget(0, defaultClientStreamCompressionMemory, nil), nil)
 	defer streamer.close()
 	streamer.start(sample)
-	streamed, err := streamer.encodeStream(sample)
+	streamed, err := streamer.compressStream(marshalled, frameTypeZstdStreamMessage, len(marshalled))
 	if err != nil {
 		t.Fatal(err)
 	}

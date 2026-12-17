@@ -99,7 +99,7 @@ func (c *benchConfig) register(flags *flag.FlagSet) {
 	flags.Float64Var(&c.duration, "duration", 5, "measured seconds")
 	flags.Float64Var(&c.warmup, "warmup", 1, "seconds run before measuring")
 	flags.StringVar(&c.payload, "payload", "repeat", "EchoRequest.message: repeat (x repeated) or records (a new log-records message per request)")
-	flags.StringVar(&c.compression, "compression", "none", "none, dictionary, stream or stream-dictionary")
+	flags.StringVar(&c.compression, "compression", "none", "none, dictionary, stream, stream-zstd or stream-dictionary")
 	flags.StringVar(&c.dictionary, "dictionary", "", "zstd dictionary file for the dictionary and stream-dictionary compression modes")
 	flags.StringVar(&c.validation, "validation", "none", "rules the validation scenarios' requests carry: none, standard or cel")
 	flags.StringVar(&c.clientValidation, "client-validation", "off", "whether the validation scenarios' clients check each request against the rules of its type before sending it: off or on")
@@ -114,6 +114,7 @@ var benchCompressions = map[string][]string{
 	"none":              nil, // every scenario
 	"dictionary":        {"unary", "client-stream", "bidi"},
 	"stream":            {"unary", "client-stream", "bidi"},
+	"stream-zstd":       {"unary", "client-stream", "bidi"},
 	"stream-dictionary": {"unary", "client-stream", "bidi"},
 }
 
@@ -124,7 +125,7 @@ func (c *benchConfig) usesDictionary() bool {
 
 // streamCompressed reports whether the compression mode calls CompressedEcho.
 func (c *benchConfig) streamCompressed() bool {
-	return c.compression == "stream" || c.compression == "stream-dictionary"
+	return c.compression == "stream" || c.compression == "stream-zstd" || c.compression == "stream-dictionary"
 }
 
 func (c *benchConfig) validate() error {
@@ -1232,7 +1233,8 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 	// Only the QUIC client exposes byte counters; QMux dials its own TLS
 	// connection, which the client cannot observe.
 	var wire *wireCounter
-	var dialOptions trevrpc.DialOptions
+	// stream-zstd stream-compresses with zstd alone, without field compression.
+	dialOptions := trevrpc.DialOptions{DisableFieldCompression: config.compression == "stream-zstd"}
 	if config.transport == "quic" {
 		wire = new(wireCounter)
 		dialOptions.QUICConfig = wire.quicConfig()

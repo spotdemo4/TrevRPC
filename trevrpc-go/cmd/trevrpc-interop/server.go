@@ -543,13 +543,18 @@ func (droppableEchoServer) Bidi(ctx context.Context, requests trevrpc.MessageStr
 // methods of CompressedEcho.
 const streamCompressedReceivedKey = "interop-stream-compressed-received"
 
+// fieldCompressedReceivedKey is the trailing metadata key next to
+// streamCompressedReceivedKey that a server that implements field compression
+// sets: how many of those requests arrived field-compressed.
+const fieldCompressedReceivedKey = "interop-field-compressed-received"
+
 // plainCompressedReceivedKey is the trailing metadata key of
 // CompressedEcho.Plain.
 const plainCompressedReceivedKey = "interop-plain-compressed-received"
 
 // compressedEchoServer implements CompressedEcho in interop/README.md: Echo's
 // Bidi and ClientStream, headers included, reporting how many requests arrived
-// stream-compressed, and Plain, reporting whether its request arrived
+// stream-compressed and field-compressed, and Plain, reporting whether its request arrived
 // compressed without a dictionary.
 type compressedEchoServer struct{}
 
@@ -587,8 +592,9 @@ func (compressedEchoServer) Bidi(ctx context.Context, requests trevrpc.MessageSt
 	return &compressedEcho{ctx: ctx, responses: responses}, nil
 }
 
-// compressedEcho is an Echo.Bidi response stream that sets the count of
-// stream-compressed requests in its trailing metadata when the requests end.
+// compressedEcho is an Echo.Bidi response stream that sets the counts of
+// stream-compressed and field-compressed requests in its trailing metadata when
+// the requests end.
 type compressedEcho struct {
 	ctx       context.Context
 	responses trevrpc.MessageStream[*interoppb.EchoResponse]
@@ -606,12 +612,16 @@ func (s *compressedEcho) Recv() (*interoppb.EchoResponse, error) {
 
 func (s *compressedEcho) Close() error { return s.responses.Close() }
 
-// setStreamCompressedReceived sets the count of the call's requests that
-// arrived stream-compressed in its trailing metadata.
+// setStreamCompressedReceived sets the counts of the call's requests that
+// arrived stream-compressed, and of those that arrived field-compressed, in its
+// trailing metadata.
 func setStreamCompressedReceived(ctx context.Context) error {
-	var received int64
+	var received, fields int64
 	if info, ok := trevrpc.HandlerContextFromContext(ctx); ok {
-		received = info.StreamCompressedRequests()
+		received, fields = info.StreamCompressedRequests(), info.FieldCompressedRequests()
 	}
-	return trevrpc.SetResponseMetadata(ctx, streamCompressedReceivedKey, []byte(strconv.FormatInt(received, 10)))
+	if err := trevrpc.SetResponseMetadata(ctx, streamCompressedReceivedKey, []byte(strconv.FormatInt(received, 10))); err != nil {
+		return err
+	}
+	return trevrpc.SetResponseMetadata(ctx, fieldCompressedReceivedKey, []byte(strconv.FormatInt(fields, 10)))
 }

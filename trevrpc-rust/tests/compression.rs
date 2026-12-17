@@ -29,6 +29,7 @@ const STREAM: &str = "/test.Compressed/Stream";
 /// `STREAM` with droppable delivery in both directions, which the schema would never stream-compress.
 const DROPPABLE_STREAM: &str = "/test.Compressed/DroppableStream";
 const STREAM_COMPRESSED_KEY: &str = "stream-compressed";
+const FIELD_COMPRESSED_KEY: &str = "field-compressed";
 /// A client-streaming route that allows stream compression, answers with the concatenation of
 /// its requests, and reports, in its trailing metadata, how many arrived stream-compressed.
 const UPLOAD: &str = "/test.Compressed/Upload";
@@ -167,6 +168,10 @@ async fn concatenate(
         STREAM_COMPRESSED_KEY,
         context.stream_compressed_requests_received().to_string(),
     )?;
+    context.set_response_metadata(
+        FIELD_COMPRESSED_KEY,
+        context.field_compressed_requests_received().to_string(),
+    )?;
     let response = prost::Message::encode_to_vec(&Echo { value });
     Ok(trevrpc::stream::from_iter([response]))
 }
@@ -180,6 +185,10 @@ fn echo_and_count(
         context.set_response_metadata(
             STREAM_COMPRESSED_KEY,
             context.stream_compressed_requests_received().to_string(),
+        )?;
+        context.set_response_metadata(
+            FIELD_COMPRESSED_KEY,
+            context.field_compressed_requests_received().to_string(),
         )
     })
     .filter_map(|reported| async move {
@@ -284,6 +293,25 @@ async fn quic_connection(
     endpoint.set_default_client_config(config);
     let connection = endpoint.connect(addr, "localhost")?.await?;
     Ok((endpoint, connection))
+}
+
+/// The entry `name` of `testdata/fields-golden-vectors.txt`.
+fn field_vector(name: &str) -> TestResult<Vec<u8>> {
+    let line = include_str!("../../testdata/fields-golden-vectors.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} = ")))
+        .ok_or_else(|| format!("no vector {name}"))?;
+    line.as_bytes()
+        .chunks(2)
+        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .collect()
+}
+
+/// The payloads of the field vector sequence `prefix`, in order.
+fn field_payloads(prefix: &str) -> Vec<Vec<u8>> {
+    (0..)
+        .map_while(|i| field_vector(&format!("{prefix}.{i}.payload")).ok())
+        .collect()
 }
 
 /// A frame as it crossed the wire.
@@ -397,8 +425,19 @@ async fn compressed_channel(
     server: &Serving,
     policy: TransportPolicy,
 ) -> TestResult<(quinn::Endpoint, trevrpc::client::Channel)> {
+    compressed_channel_with(server, policy, true).await
+}
+
+/// A channel like [`compressed_channel`]'s, which uses field compression only with `fields`, so
+/// that stream compression goes with zstd alone, as clients without field compression do.
+async fn compressed_channel_with(
+    server: &Serving,
+    policy: TransportPolicy,
+    fields: bool,
+) -> TestResult<(quinn::Endpoint, trevrpc::client::Channel)> {
     let config = ChannelConfig::new()
         .with_compression(compression()?)
+        .with_field_compression(fields)
         .with_tcp_fallback(support::client_tls(&server.cert, &[])?)
         .with_tcp_addr(server.tcp)
         .with_transport_policy(policy);
@@ -847,7 +886,7 @@ async fn stream_compressed_calls_work_over_quic_and_qmux() -> TestResult {
     for compression in [Compression::new(), compression()?] {
         let (server, _) = spawn_server(compression.clone()).await?;
         for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
-            let (_endpoint, channel) = compressed_channel(&server, policy).await?;
+            let (_endpoint, channel) = compressed_channel_with(&server, policy, false).await?;
             let chat = trevrpc::client::bidirectional_streaming::<_, Echo, Echo, _>(
                 &channel,
                 STREAM,
@@ -956,7 +995,7 @@ async fn the_server_answers_before_reading_a_request_message() -> TestResult {
 async fn client_streaming_uploads_are_stream_compressed_from_the_third_message() -> TestResult {
     let (server, _) = spawn_server(Compression::new()).await?;
     for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
-        let (_endpoint, channel) = compressed_channel(&server, policy).await?;
+        let (_endpoint, channel) = compressed_channel_with(&server, policy, false).await?;
         // Calls are optimistic, so a burst compresses without waiting for the server's answer.
         let upload = trevrpc::client::client_streaming::<_, Echo, Echo, _>(
             &channel,
@@ -1189,7 +1228,7 @@ async fn refused_calls_are_replayed_over_quic_and_qmux() -> TestResult {
     let (server, counts) = spawn_server(Compression::new()).await?;
     let expected: String = (0..8).map(|i| sample(i).value).collect();
     for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
-        let (_endpoint, channel) = compressed_channel(&server, policy).await?;
+        let (_endpoint, channel) = compressed_channel_with(&server, policy, false).await?;
         let upload = || {
             trevrpc::client::client_streaming::<_, Echo, Echo, _>(
                 &channel,
@@ -1247,7 +1286,7 @@ async fn refused_calls_are_replayed_over_quic_and_qmux() -> TestResult {
 async fn a_replayed_call_keeps_recording_message_timing() -> TestResult {
     let (server, counts) = spawn_server(Compression::new()).await?;
     for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
-        let (_endpoint, channel) = compressed_channel(&server, policy).await?;
+        let (_endpoint, channel) = compressed_channel_with(&server, policy, false).await?;
         // An answered call makes the connection's calls optimistic.
         ensure_eq!(ping_pong(&channel, STREAM).await?.as_slice(), b"4");
 
@@ -1739,5 +1778,142 @@ async fn messages_without_a_dictionary_travel_compressed_on_methods_that_allow_i
     }
 
     drop(connection);
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn field_compressed_calls_work_over_quic_and_qmux() -> TestResult {
+    let (server, _) = spawn_server(Compression::new()).await?;
+    for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
+        let (_endpoint, channel) = compressed_channel(&server, policy).await?;
+        // Field compression starts with the message after the server's answer, the second.
+        ensure_eq!(
+            ping_pong(&channel, STREAM).await?.as_slice(),
+            b"5",
+            "{policy:?}"
+        );
+    }
+    // Either side without field compression stream-compresses with zstd alone, from the third
+    // message.
+    let (zstd_server, _) =
+        spawn_server_with(ServerOptions::new().with_field_compression(false)).await?;
+    for (server, fields) in [(&zstd_server, true), (&server, false)] {
+        let (_endpoint, channel) =
+            compressed_channel_with(server, TransportPolicy::QuicOnly, fields).await?;
+        ensure_eq!(ping_pong(&channel, STREAM).await?.as_slice(), b"4");
+    }
+    zstd_server.stop(TEST_TIMEOUT).await?;
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn the_server_decodes_field_compressed_requests_and_compresses_responses() -> TestResult {
+    let (server, _) = spawn_server(Compression::new()).await?;
+    let (_endpoint, connection) = quic_connection(server.udp, &server.cert).await?;
+    let payloads = field_payloads("fields.metric");
+    ensure!(payloads.len() >= 10);
+    let mut requests = Vec::new();
+    for payload in &payloads {
+        push_frame(&mut requests, frame_type::FIELD_MESSAGE, payload)?;
+    }
+    let mut request = stream_request(true);
+    request.field_compression = true;
+    let frames = raw_stream_call(&connection, &request, &requests).await?;
+    // The ANSWER takes both, and every echo travels field-compressed.
+    let first = frames.first().ok_or("no frames")?;
+    ensure_eq!(first.frame_type, frame_type::ANSWER);
+    let answer: RpcAnswer = decode_payload(&first.payload)?;
+    ensure!(
+        answer.stream_compression && answer.field_compression,
+        "{answer:?}"
+    );
+    let echoes = types(&frames)
+        .into_iter()
+        .filter(|&t| t != frame_type::ANSWER && t != frame_type::STATUS)
+        .collect::<Vec<_>>();
+    ensure_eq!(echoes.len(), payloads.len());
+    ensure!(
+        echoes
+            .iter()
+            .all(|&t| t == frame_type::FIELD_MESSAGE || t == frame_type::ZSTD_FIELD_MESSAGE),
+        "{echoes:?}"
+    );
+    let status = trevrpc::Status::from(decode_payload::<RpcStatus>(
+        &frames.last().ok_or("no frames")?.payload,
+    )?);
+    ensure_eq!(status.code(), trevrpc::Code::Ok);
+    ensure_eq!(
+        status
+            .metadata()
+            .get(STREAM_COMPRESSED_KEY)
+            .map(Vec::as_slice),
+        Some(payloads.len().to_string().as_bytes())
+    );
+
+    // Without the offer the server rejects field-compressed requests.
+    let frames = raw_stream_call(&connection, &stream_request(true), &requests).await?;
+    let status = trevrpc::Status::from(decode_payload::<RpcStatus>(
+        &frames.last().ok_or("no frames")?.payload,
+    )?);
+    ensure_eq!(status.code(), trevrpc::Code::InvalidArgument);
+
+    // An invalid payload fails the call.
+    let mut bad = Vec::new();
+    for payload in field_payloads("bad.missing_value") {
+        push_frame(&mut bad, frame_type::FIELD_MESSAGE, &payload)?;
+    }
+    let frames = raw_stream_call(&connection, &request, &bad).await?;
+    let status = trevrpc::Status::from(decode_payload::<RpcStatus>(
+        &frames.last().ok_or("no frames")?.payload,
+    )?);
+    ensure_eq!(status.code(), trevrpc::Code::InvalidArgument);
+    drop(connection);
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A server with room for a direction's field decoder, about 250 KiB, but not for its zstd
+/// context, about 350 KiB, refuses an optimistic call it cannot stream-decode, and answers the
+/// replay with field compression alone, which the replayed call then uses.
+#[tokio::test]
+async fn a_call_refused_for_zstd_is_replayed_with_field_compression() -> TestResult {
+    let (server, counts) =
+        spawn_server_with(ServerOptions::new().with_stream_compression_memory(300 << 10)).await?;
+    for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
+        let (_endpoint, channel) = compressed_channel(&server, policy).await?;
+        let chat = trevrpc::client::bidirectional_streaming::<_, Echo, Echo, _>(
+            &channel,
+            STREAM,
+            trevrpc::client::CallOptions::new(),
+            trevrpc::codec::Prost,
+        )
+        .message_types(MESSAGE_TYPE, MESSAGE_TYPE)
+        .compress_stream(CompressStream::BOTH)
+        .await?;
+        let (sender, mut replies) = chat.split();
+        // Each echo comes after the replay's ANSWER, which enables field-compressed requests, so
+        // every message after the first travels field-compressed.
+        for i in 0..6 {
+            sender.send(sample(i)).await?;
+            let reply = within!(TEST_TIMEOUT, replies.next())?.ok_or("stream ended")??;
+            ensure_eq!(reply, sample(i), "{policy:?}");
+        }
+        sender.finish()?;
+        ensure!(replies.next().await.is_none());
+        let metadata = replies.terminal_metadata().ok_or("no trailing metadata")?;
+        let fields: u64 = std::str::from_utf8(
+            metadata
+                .get(FIELD_COMPRESSED_KEY)
+                .ok_or("no field-compressed count")?,
+        )?
+        .parse()?;
+        // Every message after the first echo travels field-compressed; the first does too when
+        // the replay is answered before it is sent.
+        ensure!(
+            (5..=6).contains(&fields),
+            "{policy:?}: {fields} requests arrived field-compressed"
+        );
+    }
+    // Each call was authorized twice: refused, then replayed.
+    ensure_eq!(counts.authorized.load(Ordering::SeqCst), 4);
     server.stop(TEST_TIMEOUT).await
 }

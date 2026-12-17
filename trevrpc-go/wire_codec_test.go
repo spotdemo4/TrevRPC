@@ -108,7 +108,7 @@ func TestWireCodecMatchesProtobuf(t *testing.T) {
 			return appendHeadersFrame(dst, headers.Metadata, DefaultMaxFrameSize)
 		}, headers, len(headers.Metadata) > 1)
 
-		answer := &wireAnswer{StreamCompression: rng.IntN(2) == 0, MessageStreams: rng.IntN(2) == 0, ConnectionMetadata: rng.Uint32() >> rng.UintN(33)}
+		answer := &wireAnswer{StreamCompression: rng.IntN(2) == 0, MessageStreams: rng.IntN(2) == 0, FieldCompression: rng.IntN(2) == 0, ConnectionMetadata: rng.Uint32() >> rng.UintN(33)}
 		if rng.IntN(3) == 0 {
 			answer.Dictionaries = randomDictionaryInfos(rng)
 		}
@@ -168,7 +168,7 @@ func wireRequestEqual(a, b *wireRequest) bool {
 		a.DatagramFlow == b.DatagramFlow && metadataEqual(a.Metadata, b.Metadata) &&
 		slices.Equal(a.AcceptDictionaries, b.AcceptDictionaries) && dictionaryInfosEqual(a.DictionaryQuery, b.DictionaryQuery) &&
 		a.StreamCompression == b.StreamCompression && connectionMetadataEqual(a.ConnectionMetadata, b.ConnectionMetadata) &&
-		reflect.DeepEqual(a.Priority, b.Priority) && a.MessageStreams == b.MessageStreams
+		reflect.DeepEqual(a.Priority, b.Priority) && a.MessageStreams == b.MessageStreams && a.FieldCompression == b.FieldCompression
 }
 
 func dictionaryInfosEqual(a, b []*dictionaryInfo) bool {
@@ -191,6 +191,7 @@ func addRandomDictionaries(rng *rand.Rand, request *wireRequest) {
 		request.Priority = randomPriority(rng)
 	}
 	request.MessageStreams = rng.IntN(2) == 0
+	request.FieldCompression = rng.IntN(2) == 0
 }
 
 // randomPriority returns an RpcPriority with each field sometimes absent, and
@@ -230,5 +231,57 @@ func TestAppendFramesRejectInvalidUTF8(t *testing.T) {
 	}
 	if frame, err := appendRequestFrame(prefix, newWireRequest("/svc/\xff"), DefaultMaxFrameSize); err == nil || !bytes.Equal(frame, prefix) {
 		t.Fatalf("request frame = %x, err = %v", frame, err)
+	}
+}
+
+// TestFieldCompressionNegotiationFields pins the bytes of the field_compression
+// fields of REQUEST (tag 12) and ANSWER (tag 5): the direct codec and the
+// protobuf runtime agree on them, and each decodes what the other wrote.
+func TestFieldCompressionNegotiationFields(t *testing.T) {
+	request := &wireRequest{Method: "/svc/m", StreamCompression: streamCompressionEnabled, FieldCompression: true}
+	wantRequest := []byte{0x0a, 0x06, '/', 's', 'v', 'c', '/', 'm', 0x40, 0x01, 0x60, 0x01}
+	answer := &wireAnswer{StreamCompression: true, FieldCompression: true}
+	wantAnswer := []byte{0x10, 0x01, 0x28, 0x01}
+
+	if got := mustMarshal(t, request); !bytes.Equal(got, wantRequest) {
+		t.Fatalf("reflected REQUEST payload = %x, want %x", got, wantRequest)
+	}
+	if got := mustMarshal(t, answer); !bytes.Equal(got, wantAnswer) {
+		t.Fatalf("reflected ANSWER payload = %x, want %x", got, wantAnswer)
+	}
+	frame, err := appendRequestFrame(nil, request, DefaultMaxFrameSize)
+	if want := append([]byte{byte(frameTypeRequest), byte(len(wantRequest))}, wantRequest...); err != nil || !bytes.Equal(frame, want) {
+		t.Fatalf("REQUEST frame = %x, %v; want %x", frame, err, want)
+	}
+	frame, err = appendAnswerFrame(nil, answer, DefaultMaxFrameSize)
+	if want := append([]byte{byte(frameTypeAnswer), byte(len(wantAnswer))}, wantAnswer...); err != nil || !bytes.Equal(frame, want) {
+		t.Fatalf("ANSWER frame = %x, %v; want %x", frame, err, want)
+	}
+
+	var fast, reflected wireRequest
+	if !fast.decodeFast(wantRequest) || decodePayload(wantRequest, &reflected) != nil {
+		t.Fatal("a REQUEST with field_compression did not decode")
+	}
+	for _, decoded := range []*wireRequest{&fast, &reflected} {
+		if !decoded.FieldCompression || decoded.StreamCompression != streamCompressionEnabled || decoded.Method != "/svc/m" {
+			t.Fatalf("decoded REQUEST %+v", decoded)
+		}
+	}
+	var fastAnswer, reflectedAnswer wireAnswer
+	if !fastAnswer.decodeFast(wantAnswer) || decodePayload(wantAnswer, &reflectedAnswer) != nil {
+		t.Fatal("an ANSWER with field_compression did not decode")
+	}
+	for _, decoded := range []wireAnswer{fastAnswer, reflectedAnswer} {
+		if !decoded.FieldCompression || !decoded.StreamCompression {
+			t.Fatalf("decoded ANSWER %+v", decoded)
+		}
+	}
+
+	// Without the field the REQUEST and ANSWER are what they were.
+	if got := mustMarshal(t, &wireRequest{Method: "/svc/m", StreamCompression: streamCompressionEnabled}); !bytes.Equal(got, wantRequest[:len(wantRequest)-2]) {
+		t.Fatalf("REQUEST payload without field_compression = %x", got)
+	}
+	if got := mustMarshal(t, &wireAnswer{StreamCompression: true}); !bytes.Equal(got, wantAnswer[:2]) {
+		t.Fatalf("ANSWER payload without field_compression = %x", got)
 	}
 }

@@ -81,10 +81,25 @@ const (
 	// request stream. A server's reader takes it in itself (see
 	// frameReader.priorityUpdate).
 	frameTypePriorityUpdate frameType = 9
+	// frameTypeFieldMessage carries a message encoded field by field against
+	// the earlier messages of its direction of the call (see fieldDecoder).
+	// Readers turn it into a MESSAGE frame.
+	frameTypeFieldMessage frameType = 10
+	// frameTypeZstdFieldMessage carries a FIELD_MESSAGE payload compressed with
+	// the zstd context of its direction of the call, as a ZSTD_STREAM_MESSAGE
+	// payload. Readers turn it into a MESSAGE frame.
+	frameTypeZstdFieldMessage frameType = 11
 )
 
 // known reports whether t is a frame type this runtime interprets.
-func (t frameType) known() bool { return t <= frameTypePriorityUpdate }
+func (t frameType) known() bool { return t <= frameTypeZstdFieldMessage }
+
+// streamCompressed reports whether t is a frame type that carries a message
+// of a direction that enabled stream compression: one decoded against the
+// earlier messages of the direction, which needs the order of a stream.
+func (t frameType) streamCompressed() bool {
+	return t == frameTypeZstdStreamMessage || t == frameTypeFieldMessage || t == frameTypeZstdFieldMessage
+}
 
 func (t frameType) String() string {
 	switch t {
@@ -108,6 +123,10 @@ func (t frameType) String() string {
 		return "STREAM_COUNT"
 	case frameTypePriorityUpdate:
 		return "PRIORITY_UPDATE"
+	case frameTypeFieldMessage:
+		return "FIELD_MESSAGE"
+	case frameTypeZstdFieldMessage:
+		return "ZSTD_FIELD_MESSAGE"
 	default:
 		return fmt.Sprintf("unknown frame type %#x", uint64(t))
 	}
@@ -427,9 +446,9 @@ type frameReader struct {
 	// inflate holds the dictionaries the reader accepts on ZSTD_MESSAGE
 	// frames, which it hands on as MESSAGE frames; nil accepts none.
 	inflate dictionaryLookup
-	// stream decompresses the ZSTD_STREAM_MESSAGE frames of a direction that
-	// enabled stream compression, which the reader hands on as MESSAGE
-	// frames; nil rejects them.
+	// stream decompresses the ZSTD_STREAM_MESSAGE, FIELD_MESSAGE and
+	// ZSTD_FIELD_MESSAGE frames of a direction that enabled them, which the
+	// reader hands on as MESSAGE frames; nil rejects them.
 	stream *streamInflater
 	// readAhead lets the reader take bytes beyond the frame it is reading from
 	// the stream. Until it is set the reader takes exactly what it needs,
@@ -474,9 +493,8 @@ func (fr *frameReader) recordArrivals() {
 	fr.r = fr.arrivals
 }
 
-// lastArrival returns the arrival of the last MESSAGE, ZSTD_MESSAGE or
-// ZSTD_STREAM_MESSAGE frame the reader read, the zero arrival if it records
-// none.
+// lastArrival returns the arrival of the last message frame (of any type) the
+// reader read, the zero arrival if it records none.
 func (fr *frameReader) lastArrival() arrival { return fr.arrived }
 
 // markArrival records the arrival of the message frame the reader just read.
@@ -526,12 +544,12 @@ func (fr *frameReader) next() (frame, error) {
 			continue
 		}
 
-		if typ == frameTypeZstdMessage || typ == frameTypeZstdStreamMessage {
+		if typ == frameTypeZstdMessage || typ.streamCompressed() {
 			var message frame
 			if typ == frameTypeZstdMessage {
 				message, err = fr.readCompressed(size)
 			} else {
-				message, err = fr.readStreamCompressed(size)
+				message, err = fr.readStreamCompressed(typ, size)
 			}
 			if err != nil {
 				return frame{}, err
@@ -644,10 +662,10 @@ func (fr *frameReader) readCompressed(size int) (frame, error) {
 	return frame{typ: frameTypeMessage, payload: message}, nil
 }
 
-// readStreamCompressed reads the payload of a ZSTD_STREAM_MESSAGE frame and
-// returns the message it decompresses to as a MESSAGE frame, checked and
-// charged like readCompressed's.
-func (fr *frameReader) readStreamCompressed(size int) (frame, error) {
+// readStreamCompressed reads the payload of a ZSTD_STREAM_MESSAGE,
+// FIELD_MESSAGE or ZSTD_FIELD_MESSAGE frame and returns the message it decodes
+// to as a MESSAGE frame, checked and charged like readCompressed's.
+func (fr *frameReader) readStreamCompressed(typ frameType, size int) (frame, error) {
 	if fr.stream == nil {
 		return frame{}, &frameDecodeError{Err: errUnenabledStreamCompression}
 	}
@@ -655,7 +673,7 @@ func (fr *frameReader) readStreamCompressed(size int) (frame, error) {
 	if err != nil {
 		return frame{}, err
 	}
-	message, err := fr.stream.inflate(payload, fr.maxFrameSize, func(n int) error {
+	message, err := fr.stream.inflate(typ, payload, fr.maxFrameSize, func(n int) error {
 		if fr.chargeMessages {
 			return fr.charge(n)
 		}

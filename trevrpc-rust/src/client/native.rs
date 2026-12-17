@@ -64,7 +64,7 @@ impl<C: MuxConnection> NativeTransport<C> {
             datagrams: Arc::new(OnceLock::new()),
             compression: ClientCompression::new(CompressionConfig::plain_only()),
             level: CompressionConfig::level(None),
-            stream_budget: StreamBudget::new(DEFAULT_CLIENT_MEMORY),
+            stream_budget: StreamBudget::new(DEFAULT_CLIENT_MEMORY, true),
             optimism: Arc::new(Optimism::default()),
             connection_metadata: None,
             order: Arc::new(PriorityOrder::default()),
@@ -243,7 +243,7 @@ impl<C: MuxConnection> NativeTransport<C> {
             .compress_stream
             .effective(request.rpc_kind())
             .without_unreliable_or_droppable(info.delivery);
-        let stream = offer_stream(
+        let mut stream = offer_stream(
             &mut request,
             directions,
             self.stream_budget.as_ref(),
@@ -286,7 +286,7 @@ impl<C: MuxConnection> NativeTransport<C> {
         let max_frame_size = self.max_frame_size;
         let stream_priority = StreamPriority::new(priority, Arc::clone(&self.order));
         let (requests, responses, accepted) = split_flow(flow, &call.requests, stream_priority);
-        let encoder = MessageEncoder::new(call.requests.clone()).with_stream(stream.requests);
+        let encoder = stream.encoder(call.requests.clone());
         let changes = info
             .priority_changes
             .map(|changes| RequestPriority::new(changes, Arc::clone(&self.order)));
@@ -316,6 +316,7 @@ impl<C: MuxConnection> NativeTransport<C> {
                 learn: call.learn,
                 stream: stream.responses,
                 enable_requests: stream.enable_requests,
+                enable_fields: stream.enable_fields,
                 replay,
                 refused: None,
                 optimism: directions.requests.then(|| Arc::clone(&self.optimism)),

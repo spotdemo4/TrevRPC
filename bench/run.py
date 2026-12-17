@@ -156,6 +156,7 @@ COMPRESSIONS = {
     "zstd": BASELINE_TRANSPORTS,
     "dictionary": (*NATIVE_TRANSPORTS, *TREVRPC_BROWSER_TRANSPORTS),
     "stream": (*NATIVE_TRANSPORTS, *TREVRPC_BROWSER_TRANSPORTS),
+    "stream-zstd": NATIVE_TRANSPORTS,
     "stream-dictionary": (*NATIVE_TRANSPORTS, *TREVRPC_BROWSER_TRANSPORTS),
 }
 # The modes that compress with the trained dictionary.

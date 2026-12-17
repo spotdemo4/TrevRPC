@@ -389,6 +389,7 @@
             wireGolden = ./testdata/wire-golden-vectors.txt;
             qmuxGolden = ./testdata/qmux-golden-vectors.txt;
             zstdGolden = ./testdata/zstd-golden-vectors.txt;
+            fieldsGolden = ./testdata/fields-golden-vectors.txt;
             interopProto = ./interop/proto;
             interopHarness = ./interop/harness.py;
             trevrpcProto = ./proto;
@@ -401,6 +402,7 @@
               inherit
                 wireGolden
                 zstdGolden
+                fieldsGolden
                 trevrpcProto
                 ;
             };
@@ -510,6 +512,7 @@
                 wireGolden
                 qmuxGolden
                 zstdGolden
+                fieldsGolden
                 interopProto
                 trevrpcProto
                 licenseFile

@@ -18,6 +18,7 @@ use bytes::Bytes;
 use zstd_safe::zstd_sys::ZSTD_EndDirective;
 use zstd_safe::{CCtx, CParameter, DCtx, DParameter, FrameFormat, InBuffer, OutBuffer};
 
+use super::fields::{self, FieldDecoder, FieldEncoder, FieldError};
 use super::{Accept, CallDict, CompressionConfig, Dict, Rejected, zstd_error};
 use crate::datagram::MessageCount;
 use crate::sync::MutexExt;
@@ -118,14 +119,18 @@ pub const DEFAULT_CLIENT_MEMORY: usize = 64 << 20;
 #[derive(Debug)]
 pub struct StreamBudget {
     available: AtomicUsize,
+    /// Whether calls within the budget may use field compression as well as zstd.
+    fields: bool,
 }
 
 impl StreamBudget {
-    /// A budget of `bytes`, or `None` for zero, which disables stream compression.
-    pub fn new(bytes: usize) -> Option<Arc<Self>> {
+    /// A budget of `bytes`, or `None` for zero, which disables stream compression; `fields`
+    /// says whether calls may use field compression too.
+    pub fn new(bytes: usize, fields: bool) -> Option<Arc<Self>> {
         (bytes > 0).then(|| {
             Arc::new(Self {
                 available: AtomicUsize::new(bytes),
+                fields,
             })
         })
     }
@@ -157,6 +162,20 @@ impl Reservation {
         debug_assert!(Arc::ptr_eq(&self.budget, &other.budget));
         self.cost = self.cost.saturating_add(other.cost);
         std::mem::forget(other);
+    }
+
+    /// How many bytes the reservation holds.
+    pub const fn cost(&self) -> usize {
+        self.cost
+    }
+
+    /// Reserves `step` more bytes from the same budget, or returns `false` when it has less left.
+    pub fn grow(&mut self, step: usize) -> bool {
+        let Some(more) = self.budget.reserve(step) else {
+            return false;
+        };
+        self.absorb(more);
+        true
     }
 }
 
@@ -414,6 +433,150 @@ impl StreamSender {
     }
 }
 
+/// Whether zstd is worth running on a direction's field-compressed messages: a decaying average
+/// of the bytes it saved on the recent messages it compressed, and a probe every so often while
+/// it is off. The choice travels as the frame type, so it costs no bytes, and messages sent
+/// without zstd never enter its context.
+#[derive(Debug)]
+struct Gate {
+    /// Bytes saved per message, in sixteenths, decaying by an eighth per compressed message.
+    savings: i64,
+    skipped: u32,
+}
+
+/// A gated direction tries zstd again after this many messages without it.
+const PROBE_EVERY: u32 = 32;
+
+impl Gate {
+    const fn new() -> Self {
+        Self {
+            savings: 16,
+            skipped: 0,
+        }
+    }
+
+    const fn compress(&mut self) -> bool {
+        if self.savings > 0 || self.skipped >= PROBE_EVERY {
+            self.skipped = 0;
+            true
+        } else {
+            self.skipped = self.skipped.saturating_add(1);
+            false
+        }
+    }
+
+    fn record(&mut self, plain: usize, compressed: usize) {
+        let plain = i64::try_from(plain).unwrap_or(i64::MAX);
+        let compressed = i64::try_from(compressed).unwrap_or(i64::MAX);
+        self.savings = self
+            .savings
+            .saturating_sub(self.savings / 8)
+            .saturating_add(plain.saturating_sub(compressed).saturating_mul(2));
+    }
+}
+
+/// Field compression of one direction of a call, from its sender's side.
+pub struct FieldSender {
+    enable: Arc<StreamEnable>,
+    /// Set once the direction sends no more field-compressed messages: a payload came out too
+    /// large to send, so the encoder's state has a message the receiver never sees, or the budget
+    /// could not grow to cover what the state holds.
+    stopped: bool,
+    encoder: FieldEncoder,
+    gate: Gate,
+    scratch: Vec<u8>,
+    /// What the encoder's state holds, reserved in steps as it grows; given back when the
+    /// direction stops.
+    reservation: Option<Reservation>,
+}
+
+/// The steps in which a field sender reserves memory for what its state holds.
+const FIELD_RESERVATION_STEP: usize = 32 << 10;
+
+impl std::fmt::Debug for FieldSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldSender").finish_non_exhaustive()
+    }
+}
+
+impl FieldSender {
+    /// A sender within `budget`, which the receiver enables through `enable`, or `None` when the
+    /// budget has no room for one.
+    pub fn new(enable: Arc<StreamEnable>, budget: &Arc<StreamBudget>) -> Option<Self> {
+        let reservation = budget.reserve(FIELD_RESERVATION_STEP)?;
+        Some(Self {
+            enable,
+            stopped: false,
+            encoder: FieldEncoder::new(),
+            gate: Gate::new(),
+            scratch: Vec::new(),
+            reservation: Some(reservation),
+        })
+    }
+
+    /// Stops field compression for the rest of the direction, freeing the encoder's state and
+    /// its reservation.
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.encoder = FieldEncoder::new();
+        self.reservation = None;
+    }
+
+    /// Grows the reservation to cover what the encoder's state holds, or stops the direction
+    /// when the budget cannot: the message just encoded still goes out, and the ones after it
+    /// in other frames.
+    fn cover(&mut self) {
+        let held = self.encoder.held();
+        let covered = self.reservation.as_mut().is_some_and(|reservation| {
+            while reservation.cost() < held {
+                if !reservation.grow(FIELD_RESERVATION_STEP) {
+                    return false;
+                }
+            }
+            true
+        });
+        if !covered {
+            self.stop();
+        }
+    }
+
+    /// The frame of `body`: a `ZSTD_FIELD_MESSAGE` when the direction's zstd context runs and
+    /// pays, else a `FIELD_MESSAGE`, or `None` when the direction is not enabled, the encoder
+    /// declines the message, or its payload would be larger than `max_payload`.
+    fn encode(
+        &mut self,
+        body: &[u8],
+        stream: Option<&mut StreamSender>,
+        seed: Option<&Dict>,
+        max_payload: usize,
+    ) -> Option<(u64, Bytes)> {
+        use crate::framing::frame_type;
+        if self.stopped || !self.enable.is_enabled() {
+            return None;
+        }
+        self.scratch.clear();
+        if !self.encoder.encode(body, &mut self.scratch) {
+            return None;
+        }
+        if self.scratch.len() > max_payload {
+            self.stop();
+            return None;
+        }
+        self.cover();
+        if let Some(stream) = stream
+            && self.gate.compress()
+            && let Some(payload) = stream.encode(&self.scratch, seed)
+        {
+            self.gate.record(self.scratch.len(), payload.len());
+            return Some((frame_type::ZSTD_FIELD_MESSAGE, payload));
+        }
+        Some((
+            frame_type::FIELD_MESSAGE,
+            Bytes::copy_from_slice(&self.scratch),
+        ))
+    }
+}
+
 /// How one direction of a call encodes its outgoing messages: per message with a dictionary, or
 /// with the direction's stream compression context.
 #[derive(Debug, Default)]
@@ -422,6 +585,7 @@ pub struct MessageEncoder {
     /// compression context.
     dict: CallDict,
     stream: Option<StreamSender>,
+    fields: Option<FieldSender>,
 }
 
 impl MessageEncoder {
@@ -430,7 +594,15 @@ impl MessageEncoder {
         Self {
             dict: dict.into(),
             stream: None,
+            fields: None,
         }
+    }
+
+    /// Lets the direction use field compression, when `fields` is set.
+    #[must_use]
+    pub fn with_fields(mut self, fields: Option<FieldSender>) -> Self {
+        self.fields = fields;
+        self
     }
 
     /// Lets the direction use stream compression, when `stream` is set.
@@ -440,15 +612,22 @@ impl MessageEncoder {
         self
     }
 
-    /// Encodes one outgoing message as its frame type and payload: a `ZSTD_STREAM_MESSAGE` once the
-    /// direction's context runs, else a `ZSTD_MESSAGE` when the dictionary makes it shorter, else a
-    /// MESSAGE.
-    pub fn encode(&mut self, body: Bytes) -> (u64, Bytes) {
+    /// Encodes one outgoing message as its frame type and payload: a `FIELD_MESSAGE` or
+    /// `ZSTD_FIELD_MESSAGE` while the direction's field compression is enabled, else a
+    /// `ZSTD_STREAM_MESSAGE` once the direction's context runs, else a `ZSTD_MESSAGE` when the
+    /// dictionary makes it shorter, else a MESSAGE. A field-compressed payload is never larger
+    /// than `max_payload`.
+    pub fn encode(&mut self, body: Bytes, max_payload: usize) -> (u64, Bytes) {
         use crate::framing::frame_type;
         let dict = self.dict.get();
         // The stream context starts from the dictionary, if the direction has one; compression
         // without a dictionary starts it from nothing.
         let seed = dict.as_deref().filter(|dict| !dict.is_plain());
+        if let Some(fields) = self.fields.as_mut()
+            && let Some(frame) = fields.encode(&body, self.stream.as_mut(), seed, max_payload)
+        {
+            return frame;
+        }
         if let Some(payload) = self
             .stream
             .as_mut()
@@ -559,12 +738,19 @@ fn parse_frame_header(chunk: &[u8]) -> Option<(usize, u32)> {
 pub struct Inflater {
     /// The dictionaries a frame may start from.
     accept: Accept,
+    /// Whether the direction takes `ZSTD_STREAM_MESSAGE` and `ZSTD_FIELD_MESSAGE` frames.
+    zstd: bool,
     /// The context of the open frame, created when a frame starts.
     context: Option<DCtx<'static>>,
     at_frame_start: bool,
-    /// Counts the messages decoded, for a server's handler context.
+    /// The direction's field compression state, when the receiver enabled it.
+    fields: Option<FieldDecoder>,
+    /// Counts the messages decoded, and those of them that were field-compressed, for a
+    /// server's handler context.
     count: MessageCount,
+    field_count: MessageCount,
     _reservation: Option<Reservation>,
+    _field_reservation: Option<Reservation>,
 }
 
 impl std::fmt::Debug for Inflater {
@@ -580,10 +766,102 @@ impl Inflater {
     pub fn new(accept: Accept) -> Self {
         Self {
             accept,
+            zstd: true,
             context: None,
             at_frame_start: true,
+            fields: None,
             count: MessageCount::default(),
+            field_count: MessageCount::default(),
             _reservation: None,
+            _field_reservation: None,
+        }
+    }
+
+    /// A receiver of field-compressed messages only, holding `reservation`.
+    pub fn fields_only(reservation: Reservation) -> Self {
+        Self {
+            zstd: false,
+            ..Self::new(Accept::None).with_fields(reservation)
+        }
+    }
+
+    /// Also decodes field-compressed messages, holding `reservation` for their state.
+    #[must_use]
+    pub fn with_fields(self, reservation: Reservation) -> Self {
+        Self {
+            fields: Some(FieldDecoder::new()),
+            _field_reservation: Some(reservation),
+            ..self
+        }
+    }
+
+    /// Decodes the payload of a `ZSTD_STREAM_MESSAGE`, `FIELD_MESSAGE` or `ZSTD_FIELD_MESSAGE`,
+    /// as `frame_type` says.
+    pub fn decode_frame(
+        &mut self,
+        frame_type: u64,
+        payload: &[u8],
+        max_size: usize,
+    ) -> std::result::Result<Bytes, Rejected> {
+        use crate::framing::frame_type;
+        match frame_type {
+            frame_type::FIELD_MESSAGE => self.decode_fields(payload, max_size),
+            frame_type::ZSTD_FIELD_MESSAGE => self.decode_zstd_fields(payload, max_size),
+            _ => self.decode(payload, max_size),
+        }
+    }
+
+    /// Decodes the payload of a `FIELD_MESSAGE`.
+    ///
+    /// A message larger than `max_size` is rejected as soon as decoding passes that size. After a
+    /// rejection the direction cannot continue.
+    pub fn decode_fields(
+        &mut self,
+        payload: &[u8],
+        max_size: usize,
+    ) -> std::result::Result<Bytes, Rejected> {
+        let message = self.fields_message(payload, max_size)?;
+        self.count.add();
+        self.field_count.add();
+        Ok(message)
+    }
+
+    /// Decodes the payload of a `ZSTD_FIELD_MESSAGE`: the zstd chunk, then the field-compressed
+    /// message it holds.
+    pub fn decode_zstd_fields(
+        &mut self,
+        payload: &[u8],
+        max_size: usize,
+    ) -> std::result::Result<Bytes, Rejected> {
+        if self.fields.is_none() {
+            return Err(not_field_compressed());
+        }
+        let inner = self.inflate_chunk(payload, max_size)?;
+        let message = self.fields_message(&inner, max_size)?;
+        self.count.add();
+        self.field_count.add();
+        Ok(message)
+    }
+
+    fn fields_message(
+        &mut self,
+        payload: &[u8],
+        max_size: usize,
+    ) -> std::result::Result<Bytes, Rejected> {
+        let fields = self.fields.as_mut().ok_or_else(not_field_compressed)?;
+        let mut message = Vec::with_capacity(payload.len().saturating_mul(2).min(max_size));
+        match fields.decode(payload, max_size, &mut message) {
+            Ok(()) => Ok(Bytes::from(message)),
+            Err(error) => {
+                self.fields = None;
+                Err(match error {
+                    FieldError::TooLarge => Rejected::TooLarge {
+                        len: message.len(),
+                        max: max_size,
+                    },
+                    FieldError::Invalid(reason) => Rejected::Invalid(reason.to_owned()),
+                })
+            }
         }
     }
 
@@ -603,6 +881,13 @@ impl Inflater {
         self
     }
 
+    /// Counts the decoded messages that were field-compressed in `count`.
+    #[must_use]
+    pub fn with_field_count(mut self, count: MessageCount) -> Self {
+        self.field_count = count;
+        self
+    }
+
     /// Decompresses the payload of a `ZSTD_STREAM_MESSAGE`.
     ///
     /// A message larger than `max_size` is rejected before it is decompressed. After a rejection
@@ -612,6 +897,23 @@ impl Inflater {
         payload: &[u8],
         max_size: usize,
     ) -> std::result::Result<Bytes, Rejected> {
+        let message = self.inflate_chunk(payload, max_size)?;
+        self.count.add();
+        Ok(message)
+    }
+
+    /// Decompresses a chunk of the direction's zstd frames: the payload of a
+    /// `ZSTD_STREAM_MESSAGE` or `ZSTD_FIELD_MESSAGE`.
+    fn inflate_chunk(
+        &mut self,
+        payload: &[u8],
+        max_size: usize,
+    ) -> std::result::Result<Bytes, Rejected> {
+        if !self.zstd {
+            return Err(Rejected::Invalid(
+                "stream-compressed message where stream compression is not enabled".to_owned(),
+            ));
+        }
         let invalid = || Rejected::Invalid("invalid ZSTD_STREAM_MESSAGE payload".to_owned());
         let (size, size_len) = varint::decode(payload).ok_or_else(invalid)?;
         let len = usize::try_from(size).unwrap_or(usize::MAX);
@@ -622,7 +924,6 @@ impl Inflater {
         let parsed = parse_stream_chunk(chunk, self.at_frame_start).ok_or_else(invalid)?;
         if chunk.is_empty() {
             return if len == 0 {
-                self.count.add();
                 Ok(Bytes::new())
             } else {
                 Err(invalid())
@@ -654,7 +955,6 @@ impl Inflater {
             ));
         }
         self.at_frame_start = parsed.ends_frame;
-        self.count.add();
         Ok(Bytes::from(message))
     }
 
@@ -684,24 +984,38 @@ impl Inflater {
 // Negotiation
 // ---------------------------------------------------------------------------------------------
 
+/// The rejection of a field-compressed message in a direction whose receiver did not enable
+/// field compression.
+fn not_field_compressed() -> Rejected {
+    Rejected::Invalid("field-compressed message where field compression is not enabled".to_owned())
+}
+
 /// What stream compression negotiation decided for one server call.
 #[derive(Debug, Default)]
 pub struct ServerStream {
     /// The server enabled stream-compressed requests, which the call's ANSWER says.
     pub answer: bool,
-    /// The decompressing state of the request messages, when enabled.
+    /// The server enabled field-compressed requests, which the call's ANSWER says.
+    pub answer_fields: bool,
+    /// The decompressing state of the request messages, when either is enabled.
     pub requests: Option<Inflater>,
     /// The compressing state of the response messages, when the client enabled them.
     pub responses: Option<StreamSender>,
-    /// Counts the request messages that arrive stream-compressed.
+    /// The field compression state of the response messages, when the client enabled it.
+    pub response_fields: Option<FieldSender>,
+    /// Counts the request messages that arrive stream- or field-compressed.
     pub count: MessageCount,
+    /// Counts the request messages that arrive field-compressed.
+    pub field_count: MessageCount,
 }
 
-/// Answers the request's stream compression offer for the directions of the route that may use
-/// it, within `budget`. A request that does not offer gets nothing: its client cannot use it.
+/// Answers the request's stream and field compression offers for the directions of the route
+/// that may use them, within `budget`. A request that offers neither gets nothing: its client
+/// cannot use them.
 ///
 /// An optimistic request may stream-compress its requests from the start; if the server cannot
-/// decode them, it refuses the call (see [`refuses_optimistic`]).
+/// decode them, it refuses the call (see [`refuses_optimistic`]). Field-compressed requests are
+/// never optimistic.
 pub fn negotiate_stream(
     request: &crate::RpcRequest,
     directions: CompressStream,
@@ -709,28 +1023,55 @@ pub fn negotiate_stream(
     config: Option<&Arc<CompressionConfig>>,
 ) -> ServerStream {
     let mut stream = ServerStream::default();
-    let Some(budget) =
-        budget.filter(|_| request.stream_compression() != wire::StreamCompression::None)
-    else {
+    let Some(budget) = budget else {
         return stream;
     };
-    if directions.responses {
-        stream.responses = Some(StreamSender::new(
-            StreamEnable::enabled(),
-            Arc::clone(budget),
-            CompressionConfig::level(config),
-        ));
+    let zstd = request.stream_compression() != wire::StreamCompression::None;
+    let fields = request.field_compression && budget.fields;
+    if !zstd && !fields {
+        return stream;
     }
-    if directions.requests
-        && let Some(reservation) = budget.reserve(server_decoder_cost(config))
-    {
-        stream.count = MessageCount::new();
-        stream.requests = Some(
-            Inflater::new(Accept::server(config))
-                .with_reservation(reservation)
-                .with_count(stream.count.clone()),
-        );
-        stream.answer = true;
+    if directions.responses {
+        if zstd {
+            stream.responses = Some(StreamSender::new(
+                StreamEnable::enabled(),
+                Arc::clone(budget),
+                CompressionConfig::level(config),
+            ));
+        }
+        if fields {
+            stream.response_fields = FieldSender::new(StreamEnable::enabled(), budget);
+        }
+    }
+    if directions.requests {
+        let zstd = zstd
+            .then(|| budget.reserve(server_decoder_cost(config)))
+            .flatten();
+        let fields = fields
+            .then(|| budget.reserve(fields::DECODER_MEMORY))
+            .flatten();
+        stream.answer = zstd.is_some();
+        stream.answer_fields = fields.is_some();
+        let requests = match (zstd, fields) {
+            (Some(zstd), fields) => {
+                let inflater = Inflater::new(Accept::server(config)).with_reservation(zstd);
+                Some(match fields {
+                    Some(fields) => inflater.with_fields(fields),
+                    None => inflater,
+                })
+            }
+            (None, Some(fields)) => Some(Inflater::fields_only(fields)),
+            (None, None) => None,
+        };
+        if let Some(requests) = requests {
+            stream.count = MessageCount::new();
+            stream.field_count = MessageCount::new();
+            stream.requests = Some(
+                requests
+                    .with_count(stream.count.clone())
+                    .with_field_count(stream.field_count.clone()),
+            );
+        }
     }
     stream
 }
@@ -738,7 +1079,7 @@ pub fn negotiate_stream(
 /// Whether the server refuses `request`: it is optimistic, but negotiation did not enable its
 /// stream-compressed requests (`stream`), so the server cannot decode what the client sends.
 pub fn refuses_optimistic(request: &crate::RpcRequest, stream: &ServerStream) -> bool {
-    request.stream_compression() == wire::StreamCompression::Optimistic && stream.requests.is_none()
+    request.stream_compression() == wire::StreamCompression::Optimistic && !stream.answer
 }
 
 /// What stream compression negotiation decided for one client call.
@@ -748,19 +1089,34 @@ pub struct ClientStream {
     pub responses: Option<Inflater>,
     /// The compressing state of the request messages, enabled by the server's answer.
     pub requests: Option<StreamSender>,
-    /// What the server's answer enables.
+    /// The field compression state of the request messages, enabled by the server's answer.
+    pub request_fields: Option<FieldSender>,
+    /// What the server's answer enables: stream-compressed requests.
     pub enable_requests: Option<Arc<StreamEnable>>,
+    /// What the server's answer enables: field-compressed requests.
+    pub enable_fields: Option<Arc<StreamEnable>>,
     /// The request is optimistic: its requests are enabled from the start, and the server
     /// accepts or refuses the call at dispatch.
     pub optimistic: bool,
 }
 
-/// Offers stream compression on `request` for the directions of the method that may use it,
-/// within `budget`. Responses are decoded with the dictionaries `accept` holds.
+impl ClientStream {
+    /// The encoder of the call's request messages, which compresses per message with `dict` and
+    /// takes the request directions' stream and field compression state.
+    pub fn encoder(&mut self, dict: impl Into<CallDict>) -> MessageEncoder {
+        MessageEncoder::new(dict)
+            .with_stream(self.requests.take())
+            .with_fields(self.request_fields.take())
+    }
+}
+
+/// Offers stream and field compression on `request` for the directions of the method that may
+/// use them, within `budget`. Responses are decoded with the dictionaries `accept` holds.
 ///
-/// An offer says the client decodes stream-compressed responses, so a call whose responses stream
-/// offers only if it can reserve their decompressing context. With `optimistic`, a call whose
-/// requests may be stream-compressed compresses them without waiting for the answer.
+/// An offer says the client decodes compressed responses, so a call whose responses stream offers
+/// only what it can reserve the decoding state of. With `optimistic`, a call whose requests may
+/// be stream-compressed compresses them without waiting for the answer; field-compressed requests
+/// always wait for it.
 pub fn offer_stream(
     request: &mut crate::RpcRequest,
     directions: CompressStream,
@@ -773,6 +1129,11 @@ pub fn offer_stream(
     let Some(budget) = budget.filter(|_| directions.any()) else {
         return stream;
     };
+    // The offer says the client decodes field-compressed responses, so a call whose responses
+    // stream offers only with a response decoder that takes them: not when its responses are
+    // not stream-compressed on this side, whatever the server's route says.
+    let mut fields =
+        budget.fields && (directions.responses || !request.rpc_kind().streams_responses());
     if directions.responses {
         // A response frame starts from the call's dictionary, never from compression without one.
         let dict = match accept {
@@ -782,7 +1143,16 @@ pub fn offer_stream(
         let Some(reservation) = budget.reserve(decoder_cost(dict)) else {
             return stream;
         };
-        stream.responses = Some(Inflater::new(accept.clone()).with_reservation(reservation));
+        let mut inflater = Inflater::new(accept.clone()).with_reservation(reservation);
+        if let Some(reservation) = fields
+            .then(|| budget.reserve(fields::DECODER_MEMORY))
+            .flatten()
+        {
+            inflater = inflater.with_fields(reservation);
+        } else {
+            fields = false;
+        }
+        stream.responses = Some(inflater);
     }
     let mut offer = wire::StreamCompression::Enabled;
     if directions.requests {
@@ -801,10 +1171,23 @@ pub fn offer_stream(
             level,
         ));
         stream.enable_requests = Some(enable);
+        if fields {
+            let enable = Arc::new(StreamEnable::default());
+            stream.request_fields = FieldSender::new(Arc::clone(&enable), budget);
+            if stream.request_fields.is_some() {
+                stream.enable_fields = Some(enable);
+            } else if !directions.responses {
+                fields = false;
+            }
+        }
     }
     request.set_stream_compression(offer);
+    request.field_compression = fields;
     stream
 }
+
+#[cfg(test)]
+mod field_vectors;
 
 #[cfg(test)]
 mod tests {
@@ -906,7 +1289,7 @@ mod tests {
             ("seeded", Some(dict.as_ref())),
             ("empty", None),
         ] {
-            let budget = StreamBudget::new(usize::MAX).unwrap();
+            let budget = StreamBudget::new(usize::MAX, false).unwrap();
             let mut encoder = StreamEncoder {
                 context: StreamEncoder::context(1, dict).unwrap(),
                 in_frame: 0,
@@ -986,7 +1369,7 @@ mod tests {
 
     #[test]
     fn senders_start_at_the_third_message_once_enabled_and_receivers_follow() {
-        let budget = StreamBudget::new(64 << 20).unwrap();
+        let budget = StreamBudget::new(64 << 20, false).unwrap();
         let enable = Arc::new(StreamEnable::default());
         let mut encoder = MessageEncoder::new(None).with_stream(Some(StreamSender::new(
             Arc::clone(&enable),
@@ -999,7 +1382,7 @@ mod tests {
             if i == 3 {
                 enable.enable(true);
             }
-            let (frame_type, payload) = encoder.encode(message(i));
+            let (frame_type, payload) = encoder.encode(message(i), usize::MAX);
             if frame_type == frame_type::ZSTD_STREAM_MESSAGE {
                 assert_eq!(receiver.decode(&payload, 1 << 20).unwrap(), message(i));
             }
@@ -1018,14 +1401,14 @@ mod tests {
     fn compression_without_a_dictionary_covers_the_messages_before_the_stream_context() {
         let plain = CompressionConfig::plain_only();
         let dict = Arc::clone(plain.dict(0).unwrap());
-        let budget = StreamBudget::new(64 << 20).unwrap();
+        let budget = StreamBudget::new(64 << 20, false).unwrap();
         let mut encoder = MessageEncoder::new(Some(Arc::clone(&dict)))
             .with_stream(Some(StreamSender::new(StreamEnable::enabled(), budget, 1)));
         let mut receiver = Inflater::new(Accept::One(dict));
         let long = |i: usize| Bytes::from(message(i).repeat(5));
         let mut types = Vec::new();
         for i in 0..4 {
-            let (frame_type, payload) = encoder.encode(long(i));
+            let (frame_type, payload) = encoder.encode(long(i), usize::MAX);
             if frame_type == frame_type::ZSTD_STREAM_MESSAGE {
                 // The context starts from nothing, not from a "dictionary" with ID 0.
                 let chunk = &payload[varint::decode(&payload).unwrap().1..];
@@ -1038,19 +1421,22 @@ mod tests {
         assert_eq!(types, [4, 4, 5, 5].map(|frame_type: u64| frame_type));
         // Short messages stay MESSAGE frames before the context starts.
         let mut short = MessageEncoder::new(Some(Arc::clone(plain.dict(0).unwrap())));
-        assert_eq!(short.encode(message(0)).0, frame_type::MESSAGE);
+        assert_eq!(short.encode(message(0), usize::MAX).0, frame_type::MESSAGE);
     }
 
     #[test]
     fn a_spent_budget_keeps_the_direction_per_message() {
-        let budget = StreamBudget::new(1).unwrap();
+        let budget = StreamBudget::new(1, false).unwrap();
         let mut encoder = MessageEncoder::new(None).with_stream(Some(StreamSender::new(
             StreamEnable::enabled(),
             budget,
             1,
         )));
         for i in 0..5 {
-            assert_eq!(encoder.encode(message(i)).0, frame_type::MESSAGE);
+            assert_eq!(
+                encoder.encode(message(i), usize::MAX).0,
+                frame_type::MESSAGE
+            );
         }
     }
 
@@ -1074,7 +1460,7 @@ mod tests {
 
     #[test]
     fn an_empty_message_is_an_empty_chunk_even_before_the_frame_header() {
-        let budget = StreamBudget::new(64 << 20).unwrap();
+        let budget = StreamBudget::new(64 << 20, false).unwrap();
         let mut encoder = StreamEncoder {
             context: StreamEncoder::context(1, None).unwrap(),
             in_frame: 0,
@@ -1093,7 +1479,7 @@ mod tests {
         let config = config();
         let dict = config.dict(1).unwrap();
         for dict in [None, Some(dict.as_ref())] {
-            let budget = StreamBudget::new(usize::MAX).unwrap();
+            let budget = StreamBudget::new(usize::MAX, false).unwrap();
             let mut encoder = StreamEncoder {
                 context: StreamEncoder::context(1, dict).unwrap(),
                 in_frame: 0,
@@ -1136,17 +1522,17 @@ mod tests {
 
     #[test]
     fn reservations_return_their_memory() {
-        let budget = StreamBudget::new(10).unwrap();
+        let budget = StreamBudget::new(10, false).unwrap();
         let first = budget.reserve(6).unwrap();
         assert!(budget.reserve(6).is_none());
         drop(first);
         assert!(budget.reserve(10).is_some());
-        assert!(StreamBudget::new(0).is_none());
+        assert!(StreamBudget::new(0, false).is_none());
     }
 
     #[test]
     fn servers_answer_only_offers_for_the_directions_the_route_allows() {
-        let budget = StreamBudget::new(64 << 20);
+        let budget = StreamBudget::new(64 << 20, false);
         let mut offer = RpcRequest::new("/svc/m");
         offer.set_stream_compression(Offer::Enabled);
 
@@ -1168,14 +1554,14 @@ mod tests {
         let disabled = negotiate_stream(&offer, CompressStream::BOTH, None, None);
         assert!(!disabled.answer && disabled.responses.is_none());
 
-        let spent = StreamBudget::new(1);
+        let spent = StreamBudget::new(1, false);
         let spent = negotiate_stream(&offer, CompressStream::BOTH, spent.as_ref(), None);
         assert!(!spent.answer, "no room for the request context");
     }
 
     #[test]
     fn servers_refuse_optimistic_requests_they_cannot_decode() {
-        let budget = StreamBudget::new(64 << 20);
+        let budget = StreamBudget::new(64 << 20, false);
         let mut optimistic = RpcRequest::new("/svc/m");
         optimistic.set_stream_compression(Offer::Optimistic);
         let accepted = negotiate_stream(&optimistic, CompressStream::BOTH, budget.as_ref(), None);
@@ -1202,7 +1588,7 @@ mod tests {
 
     #[test]
     fn optimistic_clients_enable_their_requests_from_the_start() {
-        let budget = StreamBudget::new(64 << 20);
+        let budget = StreamBudget::new(64 << 20, false);
         let mut request = RpcRequest::new("/svc/m");
         let stream = offer_stream(
             &mut request,
@@ -1215,7 +1601,9 @@ mod tests {
         assert!(stream.optimistic);
         assert_eq!(request.stream_compression(), Offer::Optimistic);
         let mut encoder = MessageEncoder::new(None).with_stream(stream.requests);
-        let types: Vec<u64> = (0..4).map(|i| encoder.encode(message(i)).0).collect();
+        let types: Vec<u64> = (0..4)
+            .map(|i| encoder.encode(message(i), usize::MAX).0)
+            .collect();
         assert_eq!(types, [0, 0, 5, 5]);
 
         // Only a call whose requests may be stream-compressed is optimistic.
@@ -1234,7 +1622,7 @@ mod tests {
 
     #[test]
     fn clients_offer_only_what_they_can_decode() {
-        let budget = StreamBudget::new(64 << 20);
+        let budget = StreamBudget::new(64 << 20, false);
         let mut request = RpcRequest::new("/svc/m");
         let stream = offer_stream(
             &mut request,
@@ -1260,7 +1648,7 @@ mod tests {
         assert!(request.stream_compression() == Offer::Enabled && stream.responses.is_none());
 
         // Without room for the response context there is no offer at all.
-        let spent = StreamBudget::new(1);
+        let spent = StreamBudget::new(1, false);
         let mut request = RpcRequest::new("/svc/m");
         let stream = offer_stream(
             &mut request,

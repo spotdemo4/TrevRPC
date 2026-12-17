@@ -5,6 +5,7 @@
   pebble,
   wireGolden,
   zstdGolden,
+  fieldsGolden,
   trevrpcProto,
 }:
 callPackage ./module.nix { } rec {
@@ -13,12 +14,13 @@ callPackage ./module.nix { } rec {
 
   directory = ./.;
   # The module itself, including the QMux module its go.mod replaces with
-  # ./qmux, plus the shared files its tests read: the wire and compression
-  # golden vectors, and the TrevRPC option protos the generated bindings must
-  # match.
+  # ./qmux, plus the shared files its tests read: the wire, compression and
+  # field compression golden vectors, and the TrevRPC option protos the
+  # generated bindings must match.
   fileset = lib.fileset.unions [
     wireGolden
     zstdGolden
+    fieldsGolden
     trevrpcProto
     (lib.fileset.difference ./. (
       # separate modules, with their own packages

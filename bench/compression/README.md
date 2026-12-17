@@ -7,6 +7,9 @@ dictionaries across the reference libzstd (native, and compiled to wasm for brow
 `CompressionStream`. Only these results and the upstream issues it produced are kept; the
 throwaway benchmark code is not.
 
+[`fieldcodec`](fieldcodec/README.md) records the later spike behind field compression, and keeps
+its harness.
+
 ## Method
 
 - A seeded generator produced six synthetic protobuf message families (below), each with a

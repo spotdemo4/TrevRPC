@@ -102,6 +102,11 @@ type wireRequest struct {
 	// MessageStreams says the client takes part in message streams on the
 	// call's flow (field 11).
 	MessageStreams bool `protobuf:"varint,11,opt,name=message_streams,json=messageStreams,proto3" json:"message_streams,omitempty"`
+	// FieldCompression says the client implements field compression: it
+	// decodes FIELD_MESSAGE frames on the response stream, and
+	// ZSTD_FIELD_MESSAGE frames when it also offers stream compression, and
+	// would send them once answered (field 12).
+	FieldCompression bool `protobuf:"varint,12,opt,name=field_compression,json=fieldCompression,proto3" json:"field_compression,omitempty"`
 
 	// The fields below are not on the wire.
 	//
@@ -157,8 +162,8 @@ type wireRequest struct {
 
 // answer returns the call's ANSWER, and whether it has one: the answer to the
 // dictionary query, the connection metadata set the call offered and the
-// server stored, whether the server decodes stream-compressed requests, and
-// whether it accepts request message streams.
+// server stored, whether the server decodes stream-compressed and
+// field-compressed requests, and whether it accepts request message streams.
 func (m *wireRequest) answer() (wireAnswer, bool) {
 	var answer wireAnswer
 	answered := false
@@ -170,6 +175,9 @@ func (m *wireRequest) answer() (wireAnswer, bool) {
 	}
 	if m.streams.decodesRequests() {
 		answer.StreamCompression, answered = true, true
+	}
+	if m.streams.decodesFieldRequests() {
+		answer.FieldCompression, answered = true, true
 	}
 	if m.flow.receivesMessageStreams() {
 		answer.MessageStreams, answered = true, true
@@ -290,6 +298,10 @@ type wireAnswer struct {
 	// MessageStreams says the server accepts the call's request message
 	// streams (field 4).
 	MessageStreams bool `protobuf:"varint,4,opt,name=message_streams,json=messageStreams,proto3" json:"message_streams,omitempty"`
+	// FieldCompression says the server decodes the call's field-compressed
+	// requests: FIELD_MESSAGE frames, and ZSTD_FIELD_MESSAGE frames when it
+	// also answers StreamCompression (field 5).
+	FieldCompression bool `protobuf:"varint,5,opt,name=field_compression,json=fieldCompression,proto3" json:"field_compression,omitempty"`
 }
 
 // Reset clears the answer for protobuf compatibility.

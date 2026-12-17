@@ -22,6 +22,7 @@ use crate::sync::MutexExt;
 use crate::wire::DictionaryInfo;
 use crate::{Error, Result, RpcRequest, Status};
 
+mod fields;
 mod stream;
 
 pub use stream::CompressStream;

@@ -747,6 +747,11 @@ const compressedMessages = 3
 // streams.
 const compressedStreamMessages = 8
 
+// fieldCompressed is how many of the compressed-stream bidi messages a server
+// that implements field compression receives field-compressed: every one after
+// the first, which goes before the server's answer.
+const fieldCompressed = compressedStreamMessages - 1
+
 // optimisticStreamCompressed is how many of the compressed-stream messages a
 // server receives stream-compressed when the client compresses them
 // optimistically: the third and every later one.
@@ -758,7 +763,7 @@ const optimisticStreamCompressed = compressedStreamMessages - 2
 // waiting for the server's answer, and the server reports how many requests
 // arrived stream-compressed.
 func runCompressedStream(ctx context.Context, env *scenarioEnv) error {
-	if err := runCompressedBidi(ctx, env, optimisticStreamCompressed); err != nil {
+	if err := runCompressedBidi(ctx, env, optimisticStreamCompressed, fieldCompressed); err != nil {
 		return fmt.Errorf("bidi: %w", err)
 	}
 	if err := runCompressedClientStream(ctx, env.compressed.ClientStream, optimisticStreamCompressed); err != nil {
@@ -776,7 +781,7 @@ func runRefusedStream(ctx context.Context, env *scenarioEnv) error {
 	if err := runCompressedClientStream(ctx, env.refusing.ClientStream, 0); err != nil {
 		return fmt.Errorf("refused client stream: %w", err)
 	}
-	if err := runCompressedBidi(ctx, env, 1); err != nil {
+	if err := runCompressedBidi(ctx, env, 1, 0); err != nil {
 		return fmt.Errorf("bidi: %w", err)
 	}
 	if err := runCompressedClientStream(ctx, env.compressed.ClientStream, optimisticStreamCompressed); err != nil {
@@ -787,9 +792,10 @@ func runRefusedStream(ctx context.Context, env *scenarioEnv) error {
 
 // runCompressedBidi echoes the compressed-stream messages one at a time, with
 // response headers read before the first echo, and expects the server to have
-// received at least minCompressed of them stream-compressed. Stream
-// compression leaves response headers to the handler, as on any method.
-func runCompressedBidi(ctx context.Context, env *scenarioEnv, minCompressed int) error {
+// received at least minCompressed of them stream-compressed and, if it reports
+// field-compressed ones, at least minFields of those. Stream compression leaves
+// response headers to the handler, as on any method.
+func runCompressedBidi(ctx context.Context, env *scenarioEnv, minCompressed, minFields int) error {
 	stream, err := env.compressed.Bidi(ctx, trevrpc.WithMetadata(headerKey, []byte("h")))
 	if err != nil {
 		return err
@@ -829,7 +835,10 @@ func runCompressedBidi(ctx context.Context, env *scenarioEnv, minCompressed int)
 	if value := string(status.Metadata[trailerKey]); value != "h" {
 		return fmt.Errorf("trailing metadata %s = %q, want %q", trailerKey, value, "h")
 	}
-	return expectStreamCompressed(status.Metadata, minCompressed)
+	if err := expectStreamCompressed(status.Metadata, minCompressed); err != nil {
+		return err
+	}
+	return expectFieldCompressed(status.Metadata, minFields)
 }
 
 // runCompressedClientStream sends the compressed-stream messages at once on
@@ -876,6 +885,24 @@ func expectStreamCompressed(trailers trevrpc.Metadata, minCompressed int) error 
 	}
 	if compressed < minCompressed {
 		return fmt.Errorf("%s = %d: expected at least %d requests to arrive stream-compressed", streamCompressedReceivedKey, compressed, minCompressed)
+	}
+	return nil
+}
+
+// expectFieldCompressed checks that a server that reports field-compressed
+// requests, as one that implements field compression does, received at least
+// minFields of them: more than zstd alone, which starts from the third message,
+// could have compressed. Servers without the report are not checked.
+func expectFieldCompressed(trailers trevrpc.Metadata, minFields int) error {
+	if _, ok := trailers[fieldCompressedReceivedKey]; !ok {
+		return nil
+	}
+	fields, err := metadataCount(trailers, fieldCompressedReceivedKey)
+	if err != nil {
+		return err
+	}
+	if fields < minFields {
+		return fmt.Errorf("%s = %d: expected at least %d requests to arrive field-compressed", fieldCompressedReceivedKey, fields, minFields)
 	}
 	return nil
 }

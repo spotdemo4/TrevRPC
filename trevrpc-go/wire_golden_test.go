@@ -81,7 +81,7 @@ func priorityEqual(a, b *wireRequest) bool {
 
 // answerEqual reports whether two ANSWER payloads hold the same answers.
 func answerEqual(a, b wireAnswer) bool {
-	return a.StreamCompression == b.StreamCompression && a.MessageStreams == b.MessageStreams && a.ConnectionMetadata == b.ConnectionMetadata &&
+	return a.StreamCompression == b.StreamCompression && a.MessageStreams == b.MessageStreams && a.FieldCompression == b.FieldCompression && a.ConnectionMetadata == b.ConnectionMetadata &&
 		slices.EqualFunc(a.Dictionaries, b.Dictionaries, func(x, y *dictionaryInfo) bool {
 			return x.ID == y.ID && bytes.Equal(x.Fingerprint, y.Fingerprint)
 		})

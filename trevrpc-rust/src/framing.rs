@@ -43,12 +43,18 @@ pub mod frame_type {
     /// A new priority for the call, as an `RpcPriority`, which a client sends on its request
     /// stream while the call runs. See [`crate::Priority`].
     pub const PRIORITY_UPDATE: u64 = 9;
+    /// A message encoded field by field against its direction's earlier messages; see
+    /// [`crate::CompressStream`]. Readers hand it on as a message.
+    pub const FIELD_MESSAGE: u64 = 10;
+    /// A `FIELD_MESSAGE` payload compressed with the zstd context of its direction, as a
+    /// `ZSTD_STREAM_MESSAGE` payload. Readers hand it on as a message.
+    pub const ZSTD_FIELD_MESSAGE: u64 = 11;
 }
 
 /// Returns whether `frame_type` is defined by wire version 1.
 #[must_use]
 pub const fn is_known_frame_type(frame_type: u64) -> bool {
-    frame_type <= frame_type::PRIORITY_UPDATE
+    frame_type <= frame_type::ZSTD_FIELD_MESSAGE
 }
 
 /// A frame of a response stream, the currency between the transports and the call layer.
@@ -278,10 +284,10 @@ mod tests {
 
     #[test]
     fn known_frame_types_are_exactly_the_defined_ones() {
-        for known in 0..=9 {
+        for known in 0..=11 {
             assert!(is_known_frame_type(known));
         }
-        for unknown in [10, 0x21, 0x40, 0x5f, u64::MAX] {
+        for unknown in [12, 0x21, 0x40, 0x5f, u64::MAX] {
             assert!(!is_known_frame_type(unknown));
         }
         // The grease types 0x1f * N + 0x21 are all unknown.

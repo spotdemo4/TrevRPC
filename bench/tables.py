@@ -100,6 +100,10 @@ CLIENT_VALIDATION_CLIENTS = (
     "firefox",
 )
 
+# The clients that implement field compression, which the stream-zstd mode turns off: for every
+# other client it would be the stream mode again.
+FIELD_COMPRESSION_CLIENTS = ("go", "rust")
+
 
 def runs(cell: Cell) -> bool:
     """Whether a client runs a cell, as it does every cell it does not refuse."""
@@ -109,15 +113,17 @@ def runs(cell: Cell) -> bool:
 def refused(cell: Cell) -> bool:
     """The cells a client refuses, which no table runs: only the clients of
     CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
-    BASELINE_CLIENTS, each compressing only with its modes, and the Android client runs only
-    ANDROID_SCENARIOS, over one connection, with the repeat payload and without compression (see
-    README.md)."""
+    BASELINE_CLIENTS, each compressing only with its modes, only the clients of
+    FIELD_COMPRESSION_CLIENTS run stream-zstd, and the Android client runs only ANDROID_SCENARIOS,
+    over one connection, with the repeat payload and without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
         return True
     if baseline(cell.client) is not None and (
         cell.client not in BASELINE_CLIENTS
         or (cell.compression != "none" and cell.compression not in BASELINE_CLIENTS[cell.client])
     ):
+        return True
+    if cell.compression == "stream-zstd" and cell.client not in FIELD_COMPRESSION_CLIENTS:
         return True
     if cell.client == "android":
         return (

@@ -52,20 +52,22 @@ length  QUIC variable-length integer: payload length in bytes
 payload length bytes
 ```
 
-| Type          | Name                | Payload                                                                                                  |
-| ------------- | ------------------- | -------------------------------------------------------------------------------------------------------- |
-| `0x00`        | MESSAGE             | Raw protobuf-encoded application message                                                                 |
-| `0x01`        | REQUEST             | Protobuf `RpcRequest`                                                                                    |
-| `0x02`        | HEADERS             | Protobuf `RpcHeaders`                                                                                    |
-| `0x03`        | STATUS              | Protobuf `RpcStatus`                                                                                     |
-| `0x04`        | ZSTD_MESSAGE        | A message compressed with zstd and a dictionary; see [Compressed Messages](#compressed-messages)         |
-| `0x05`        | ZSTD_STREAM_MESSAGE | A message compressed with the call's zstd context; see [Stream Compression](#stream-compression)         |
-| `0x06`        | ANSWER              | Protobuf `RpcAnswer`                                                                                     |
-| `0x07`        | DATAGRAM_COUNT      | QUIC variable-length integer: datagrams sent in the direction; see [Datagram Count](#datagram-count)     |
-| `0x08`        | STREAM_COUNT        | QUIC variable-length integer: message streams opened in the direction; see [Stream Count](#stream-count) |
-| `0x09`        | PRIORITY_UPDATE     | Protobuf `RpcPriority`: the call's new priority; see [Priority Updates](#priority-updates)               |
-| `0x1f*N+0x21` | grease              | Reserved, never assigned; always ignored                                                                 |
-| any other     | unknown             | Reserved for extensions; skipped                                                                         |
+| Type          | Name                | Payload                                                                                                       |
+| ------------- | ------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `0x00`        | MESSAGE             | Raw protobuf-encoded application message                                                                      |
+| `0x01`        | REQUEST             | Protobuf `RpcRequest`                                                                                         |
+| `0x02`        | HEADERS             | Protobuf `RpcHeaders`                                                                                         |
+| `0x03`        | STATUS              | Protobuf `RpcStatus`                                                                                          |
+| `0x04`        | ZSTD_MESSAGE        | A message compressed with zstd and a dictionary; see [Compressed Messages](#compressed-messages)              |
+| `0x05`        | ZSTD_STREAM_MESSAGE | A message compressed with the call's zstd context; see [Stream Compression](#stream-compression)              |
+| `0x06`        | ANSWER              | Protobuf `RpcAnswer`                                                                                          |
+| `0x07`        | DATAGRAM_COUNT      | QUIC variable-length integer: datagrams sent in the direction; see [Datagram Count](#datagram-count)          |
+| `0x08`        | STREAM_COUNT        | QUIC variable-length integer: message streams opened in the direction; see [Stream Count](#stream-count)      |
+| `0x09`        | PRIORITY_UPDATE     | Protobuf `RpcPriority`: the call's new priority; see [Priority Updates](#priority-updates)                    |
+| `0x0a`        | FIELD_MESSAGE       | A message encoded field by field against the call's earlier ones; see [Field Compression](#field-compression) |
+| `0x0b`        | ZSTD_FIELD_MESSAGE  | A FIELD_MESSAGE payload compressed with the call's zstd context; see [Field Compression](#field-compression)  |
+| `0x1f*N+0x21` | grease              | Reserved, never assigned; always ignored                                                                      |
+| any other     | unknown             | Reserved for extensions; skipped                                                                              |
 
 Senders encode both integers minimally. Receivers accept any valid encoding of either integer.
 
@@ -121,6 +123,7 @@ WebTransport uses the protocol negotiation of [draft-ietf-webtrans-http3](https:
 | `9`  | `connection_metadata` | `ConnectionMetadata`      | An offer of, or a reference to, the connection's metadata set; see [Connection Metadata](#connection-metadata) |
 | `10` | `priority`            | `RpcPriority`             | How the client ranks the call against its other calls; see [Priority](#priority)                               |
 | `11` | `message_streams`     | `bool`                    | The client takes part in message streams on this call's flow; see [Message Streams](#message-streams)          |
+| `12` | `field_compression`   | `bool`                    | Whether the client takes part in field compression; see [Field Compression](#field-compression)                |
 
 RPC kinds:
 
@@ -163,8 +166,9 @@ Unknown `StreamCompression` values are rejected with `InvalidArgument`.
 | `2` | `stream_compression`  | `bool`                    | The server decodes stream-compressed requests on this call; see [Stream Compression](#stream-compression)                                |
 | `3` | `connection_metadata` | `uint32`                  | The ID of the connection metadata set the request offered and the server stored, or `0`; see [Connection Metadata](#connection-metadata) |
 | `4` | `message_streams`     | `bool`                    | The server accepts request message streams on this call; see [Message Streams](#message-streams)                                         |
+| `5` | `field_compression`   | `bool`                    | The server decodes field-compressed requests on this call; see [Field Compression](#field-compression)                                   |
 
-A server sends ANSWER when it has something to answer: the REQUEST carries a `dictionary_query` (the answer may list no dictionaries), the server stored the REQUEST's connection metadata offer, it decodes the call's stream-compressed requests, or it accepts the call's request message streams. It sends ANSWER before any HEADERS, response message, datagram message or message stream, and on methods whose requests it may stream-compress or take on message streams, at dispatch (see [Stream Negotiation](#stream-negotiation) and [Message Stream Negotiation](#message-stream-negotiation)). A call that ends in a lone STATUS may go unanswered.
+A server sends ANSWER when it has something to answer: the REQUEST carries a `dictionary_query` (the answer may list no dictionaries), the server stored the REQUEST's connection metadata offer, it decodes the call's stream- or field-compressed requests, or it accepts the call's request message streams. It sends ANSWER before any HEADERS, response message, datagram message or message stream, and on methods whose requests it may stream-compress or take on message streams, at dispatch (see [Stream Negotiation](#stream-negotiation) and [Message Stream Negotiation](#message-stream-negotiation)). A call that ends in a lone STATUS may go unanswered.
 
 `DictionaryInfo` identifies a [dictionary](#dictionaries):
 
@@ -530,7 +534,90 @@ chunk  the zstd data that decompresses to the message
 Compression can leak information through sizes: an attacker who can put chosen data into a compression context and observe compressed sizes can test guesses about a secret in the same context, one byte at a time (the CRIME and BREACH attacks). Metadata, where authorization tokens live, is never compressed, and a context never spans two calls, so different callers never share one. What remains is a single stream that carries attacker-influenced data together with a secret.
 
 - Stream compression is off unless the method's schema sets `COMPRESSION_STREAM`, so the schema author decides which streams it suits.
-- Runtimes never send messages whose type contains a field marked `debug_redact` (directly or in a nested message) as ZSTD_STREAM_MESSAGE.
+- Runtimes never send messages whose type contains a field marked `debug_redact` (directly or in a nested message) as ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE. Field compression reveals more than zstd does: a reference to a stored value says the field repeats one sent before, so the same guard applies to it.
+
+### Field Compression
+
+Each direction of a call may also encode its messages field by field against the direction's earlier messages. A FIELD_MESSAGE carries one message as its fields' values, each encoded by what the same field held before: an integer as a delta from its previous value, a price as a delta of decimal integers, a repeated string or nested message as a reference to a value sent before. Small structured messages that zstd barely shrinks, such as telemetry, quotes or positions, typically shrink two to three times, for a fraction of zstd's CPU, and the state is small: the limits below bound what a receiver holds to about 250 KiB per direction, and it usually holds a few KiB.
+
+A ZSTD_FIELD_MESSAGE is a FIELD_MESSAGE payload compressed with the direction's zstd context, for messages whose text still compresses after the field encoding. A direction's FIELD_MESSAGE and ZSTD_FIELD_MESSAGE frames share one field state, in order, and its ZSTD_FIELD_MESSAGE and ZSTD_STREAM_MESSAGE frames share one zstd context, in order. Neither frame ever travels in a datagram or on a message stream: a receiver drops a datagram that holds one, and fails a message stream that holds one, as for ZSTD_STREAM_MESSAGE.
+
+The format needs no schema. A message's layout, sent once and referred to after that, says which fields it has and what kind each is, and the receiver numbers fields and nested message types in the order layouts introduce them. The sender decides how each field is encoded and announces every change, so receivers keep no statistics: what they must do is fixed below, and how a sender chooses is up to it.
+
+#### Field Negotiation
+
+| Field                          | Sent                                                          | Meaning                                                                                                                                                                 |
+| ------------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RpcRequest.field_compression` | By a client that implements field compression                 | The client decodes FIELD_MESSAGE frames on the response stream, and ZSTD_FIELD_MESSAGE frames when it also sets `stream_compression`, and would send them once answered |
+| `RpcAnswer.field_compression`  | In answer, by a server that decodes field-compressed requests | The client may send FIELD_MESSAGE frames on the request stream, and ZSTD_FIELD_MESSAGE frames when the ANSWER also sets `stream_compression`                            |
+
+1. A client that implements field compression sets `field_compression` on its calls to methods that allow stream compression. If the method's responses stream, the server may then send FIELD_MESSAGE responses from the first, and ZSTD_FIELD_MESSAGE responses when the REQUEST also offers stream compression.
+2. A server answers only a REQUEST that carries `field_compression`. If the method's requests stream and the server decodes field-compressed requests on this call, it answers with `field_compression` set in ANSWER, at dispatch as for [stream compression](#stream-negotiation).
+3. Field-compressed requests are never optimistic: a client sends them only after an ANSWER with `field_compression` set, since a server that predates field compression would skip the unknown frames. Requests sent before it travel as on any other call, optimistic stream compression included.
+4. A peer never sends a FIELD_MESSAGE or ZSTD_FIELD_MESSAGE in a direction the other side did not enable on that call.
+5. Runtimes use field compression only on the directions they would stream-compress: methods whose schema sets [`COMPRESSION_STREAM`](Getting-Started.md#schema-options), reliable directions, and message types without a field marked `debug_redact` (see [Guards](#stream-compression-guards)).
+
+#### FIELD_MESSAGE Payload
+
+Integers in a payload are protobuf varints (unsigned LEB128), which receivers accept in any encoding of at most 10 bytes whose value fits 64 bits. `zigzag` maps a 64-bit two's complement integer `n` to `(n << 1) ^ (n >> 63)`; arithmetic on values wraps at 64 bits.
+
+```text
+message(t, top) = reference [layout] [announcements] field*
+```
+
+- **Reference.** In the direction's message (`top`), the reference's lowest bit says whether announcements follow, and the rest, shifted right by one, is the layout reference `r`; in a nested message the whole varint is `r`. `r = 0` means a new layout of type `t` follows. Otherwise the message has layout `r - 1` of the [layout table](#field-state), which must be of type `t`.
+- **Layout.** A count, at most 128, then each field's tag (field number and wire type, as protobuf writes it) in order, repeated fields once per value. The field number is at least 1 and the wire type is 0 (varint), 1 (64-bit), 5 (32-bit) or 2 (length-delimited); a tag of wire type 2 is followed by one byte: 0 for a string, bytes or packed field, 1 for a nested message. Reading a layout introduces its fields' slots and types, then adds it to the layout table.
+- **Announcements.** A count, then each announcement's slot number and one byte, the slot's new encoding. They apply in order, after the layout and before the fields. An announcement that names no slot, or an encoding the slot's kind lacks, is invalid.
+- **Fields.** Each field of the layout in order: the receiver writes the field's tag, then its value as the field's slot decodes it below, so the message comes out exactly as protobuf wrote it.
+
+The message ends with its last field; a FIELD_MESSAGE payload holds exactly one message and nothing after it.
+
+#### Field State
+
+A direction's state starts empty with its first FIELD_MESSAGE or ZSTD_FIELD_MESSAGE, and is the same on both sides:
+
+- **Types.** Type 0 is the direction's message. A slot of kind message introduces the next type number for its nested messages. At most 64 types.
+- **Slots.** A layout entry's slot is the slot of the same type, tag and kind, or else a new one, numbered next. At most 256 slots. A slot has a kind, from its wire type and kind byte (varint, 64-bit, 32-bit, bytes or message), an encoding, and values.
+- **Layout table.** The 32 most recent layouts, each with its type. A new layout takes the next position, wrapping around to replace the oldest.
+- **Storing.** A new bytes or message slot starts in the stored encoding if fewer than 16 slots store, and in the literal one otherwise. Announcing that a 17th slot stores is invalid.
+- **Value tables.** A storing slot keeps its recent values, oldest first, at most 128 values and 4096 bytes. Storing a value first drops the oldest values until both limits leave room for it. A reference names a value by its age: 0 is the newest.
+
+| Kind    | Encodings (announced byte)                                                  | Initial |
+| ------- | --------------------------------------------------------------------------- | ------- |
+| varint  | 0 raw, 1 delta, 2 delta of deltas, 3 zigzag delta, 4 zigzag delta of deltas | raw     |
+| 64-bit  | 0 raw, 1 XOR, `2 + e` decimal with exponent `e`, 0 to 9                     | raw     |
+| 32-bit  | as 64-bit                                                                   | raw     |
+| bytes   | 0 literal, 1 stored                                                         | above   |
+| message | 0 literal, 1 stored                                                         | above   |
+
+An announcement that changes a slot's encoding resets its decimal integer to 0 (64-bit and 32-bit) and empties its value table (bytes and message). An announcement of the encoding the slot already has changes nothing.
+
+#### Field Values
+
+Each slot remembers its previous value `p`, starting at 0, and for varints the previous delta `d` and zigzag delta `z`, starting at 0.
+
+- **Varint.** A varint `c`. Raw: the value is `c`. Delta: `p + unzigzag(c)`. Delta of deltas: `p + d + unzigzag(c)`. Zigzag delta and zigzag delta of deltas: as delta and delta of deltas on `unzigzag` of the values, with `z`, then zigzagged back, for `sint32` and `sint64` fields. After each value `v`, `d = v - p`, `z = unzigzag(v) - unzigzag(p)` and `p = v`, whatever the encoding. The receiver writes `v` as a minimal varint.
+- **64-bit and 32-bit.** Raw: the value's 8 or 4 bytes, little-endian. XOR: a control byte, whose high nibble is the count of leading zero bytes and low nibble the count of trailing zero bytes of `x`, then the remaining bytes of `x`, big-endian; the value is `p ^ x`. A control byte of `0x80` (`0x40` for 32-bit) means `x = 0`; leading and trailing counts that leave no byte otherwise, or exceed the width, are invalid. Decimal with exponent `e`: a varint `c`. `c = 1` is followed by the raw value. An even `c` gives the slot's decimal integer `n = n + unzigzag(c >> 1)`, and the value is `n` converted to a binary64, divided by `10^e` in binary64 and, for 32-bit, converted to binary32, every step rounding to the nearest, ties to even. An odd `c` other than 1 is invalid. The receiver writes the value's bytes, little-endian.
+- **Bytes.** Literal: a length and that many bytes. Stored: a varint `c`; an odd `c` is followed by `c >> 1` bytes, which the slot stores if there are at most 64; an even `c` is the value of age `c >> 1`. The receiver writes the length as a minimal varint, then the bytes.
+- **Message.** Literal: the nested message, `message(type, false)`. Stored: a varint `c`; `c = 0` is followed by the nested message, which the slot stores if it decodes to at most 128 bytes; any other `c` is the value of age `c - 1`. The receiver writes the nested message's length as a minimal varint, then its bytes.
+
+A reference to a value or layout that does not exist is invalid. Messages nest at most 32 deep below the direction's message.
+
+#### ZSTD_FIELD_MESSAGE Payload
+
+The payload of a [ZSTD_STREAM_MESSAGE](#zstd_stream_message-payload), whose chunk decompresses to a FIELD_MESSAGE payload, which then decodes as above. `size` is the size of that FIELD_MESSAGE payload.
+
+#### Sending Field-Compressed Messages
+
+- A sender may send any message of an enabled direction as a FIELD_MESSAGE or ZSTD_FIELD_MESSAGE, or as one of the other frames, which leave the field state as it is. A message that is not exactly as protobuf writes it, with minimal varints and no groups, cannot be reproduced field by field and goes in another frame.
+- How a sender chooses its encodings, when it stores, and when it adds zstd is its own decision; it must only stay within the limits above, which it knows as well as the receiver does.
+- The runtimes classify length-delimited fields from their values: text is a string, a value that parses as a message is a nested message, and anything else is bytes. They choose a slot's encoding from what each would have cost its recent values, stop storing a slot after 32 misses in a row and start again when its recent values would have hit, and send ZSTD_FIELD_MESSAGE while zstd has been saving bytes, trying again every 32 messages when it has not.
+
+#### Receiving Field-Compressed Messages
+
+- A receiver decodes FIELD_MESSAGE and ZSTD_FIELD_MESSAGE frames in order, as they arrive. Decoded sizes count toward the same limits as MESSAGE payloads.
+- Its output is limited to the max frame size: a message that would be larger is rejected as `ResourceExhausted` as soon as decoding passes that size, so a small payload cannot expand without bound.
+- It rejects a payload that breaks any rule above with `InvalidArgument` on a request stream and `Internal` on a response stream, as for stream compression, and a frame in a direction that was not enabled the same way. The state cannot continue after a failure, so a rejected payload always ends the call.
 
 ## Metadata
 
@@ -667,7 +754,7 @@ Unknown frames are skipped and unknown protobuf fields are ignored, so purely ad
 2. A server that accepts it says so in a new `RpcAnswer` field, which makes it send ANSWER. Clients that predate it never asked, so never see one.
 3. A peer uses the feature only after the other side announced or accepted it.
 
-[Datagram messages](#datagram-messages), [compressed messages](#compressed-messages), [stream compression](#stream-compression) and [connection metadata](#connection-metadata) are part of wire version 1, which every receiver implements. [Message streams](#message-streams) are negotiated per call, so a runtime may implement them later than the rest.
+[Datagram messages](#datagram-messages), [compressed messages](#compressed-messages), [stream compression](#stream-compression) and [connection metadata](#connection-metadata) are part of wire version 1, which every receiver implements. [Message streams](#message-streams) and [field compression](#field-compression) are negotiated per call, so a runtime may implement them later than the rest.
 
 ## Golden Vectors
 
@@ -683,6 +770,8 @@ name.frames  = known frames read from name.stream, as type:payload, comma separa
 ```
 
 Compression entries (`zstd-golden-vectors.txt`) hold a dictionary and its fingerprint, the negotiation fields of REQUEST and ANSWER, ZSTD_MESSAGE payloads with the messages they decode to, sequences of ZSTD_STREAM_MESSAGE payloads with theirs, and payloads a conforming receiver must reject. They lock decoding only: encoders may produce different, equally valid frames, so senders are not checked against fixed compressed bytes.
+
+Field compression entries (`fields-golden-vectors.txt`) hold sequences of FIELD_MESSAGE payloads, each one direction of a call, with the messages they decode to; sequences of ZSTD_FIELD_MESSAGE payloads with theirs; and directions whose last payload a conforming receiver must reject. Like the compression entries, they lock decoding only.
 
 DATAGRAM_COUNT entries (`datagram_count.*`) are frames like the others, and the streams `stream.datagram_count_request` and `stream.datagram_count_response` place one where the grammar allows it, with a non-minimal count in the latter. Receivers yield DATAGRAM_COUNT in `name.frames` as `7:` and its payload, whether or not they surface it to their callers. STREAM_COUNT entries (`stream_count.*`, `stream.stream_count_*`) are the same, as `8:`. PRIORITY_UPDATE entries (`priority_update.*`) are frames like the others, and the streams `stream.priority_update_*` place them on a server-streaming and a bidirectional request stream, as `9:`.
 

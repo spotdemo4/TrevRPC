@@ -393,6 +393,22 @@ async fn concatenate_messages<M>(
 
 const STREAM_COMPRESSED_RECEIVED_METADATA_KEY: &str = "interop-stream-compressed-received";
 const PLAIN_COMPRESSED_RECEIVED_METADATA_KEY: &str = "interop-plain-compressed-received";
+/// How many of a call's requests arrived field-compressed, which servers that implement field
+/// compression report next to the stream-compressed count.
+const FIELD_COMPRESSED_RECEIVED_METADATA_KEY: &str = "interop-field-compressed-received";
+
+/// Sets the trailing metadata that counts the requests that arrived stream- and
+/// field-compressed.
+fn report_compressed(context: &RequestContext) -> Result<(), Status> {
+    context.set_response_metadata(
+        STREAM_COMPRESSED_RECEIVED_METADATA_KEY,
+        context.stream_compressed_requests_received().to_string(),
+    )?;
+    context.set_response_metadata(
+        FIELD_COMPRESSED_RECEIVED_METADATA_KEY,
+        context.field_compressed_requests_received().to_string(),
+    )
+}
 
 struct CompressedEchoService;
 
@@ -406,15 +422,10 @@ impl CompressedEcho for CompressedEchoService {
         requests: BoxStream<EchoRequest>,
     ) -> Result<BoxStream<EchoResponse>, Status> {
         answer_header(&context)?;
-        let report = futures_util::stream::once(async move {
-            context.set_response_metadata(
-                STREAM_COMPRESSED_RECEIVED_METADATA_KEY,
-                context.stream_compressed_requests_received().to_string(),
-            )
-        })
-        .filter_map(|reported| async move {
-            reported.err().map(|status| Err(Error::from(status)))
-        });
+        let report = futures_util::stream::once(async move { report_compressed(&context) })
+            .filter_map(
+                |reported| async move { reported.err().map(|status| Err(Error::from(status))) },
+            );
         Ok(Box::pin(echo_each(requests).chain(report)))
     }
 
@@ -427,10 +438,7 @@ impl CompressedEcho for CompressedEchoService {
     ) -> Result<EchoResponse, Status> {
         let response = concatenate(requests).await?;
         answer_header(&context)?;
-        context.set_response_metadata(
-            STREAM_COMPRESSED_RECEIVED_METADATA_KEY,
-            context.stream_compressed_requests_received().to_string(),
-        )?;
+        report_compressed(&context)?;
         Ok(response)
     }
 

@@ -203,8 +203,11 @@ enum CompressionMode {
     None,
     /// Each message on its own, with the `--dictionary` dictionary.
     Dictionary,
-    /// Each streamed direction with one context, through `CompressedEcho`.
+    /// Each streamed direction with one context, through `CompressedEcho`, and field compression
+    /// with servers that take it.
     Stream,
+    /// Stream compression with zstd alone: field compression off.
+    StreamZstd,
     /// Stream compression starting from the `--dictionary` dictionary.
     StreamDictionary,
 }
@@ -215,9 +218,11 @@ impl CompressionMode {
             "none" => Ok(Self::None),
             "dictionary" => Ok(Self::Dictionary),
             "stream" => Ok(Self::Stream),
+            "stream-zstd" => Ok(Self::StreamZstd),
             "stream-dictionary" => Ok(Self::StreamDictionary),
             other => Err(format!(
-                "unknown --compression {other:?}, want none, dictionary, stream or stream-dictionary"
+                "unknown --compression {other:?}, want none, dictionary, stream, stream-zstd or \
+                 stream-dictionary"
             )
             .into()),
         }
@@ -228,6 +233,7 @@ impl CompressionMode {
             Self::None => "none",
             Self::Dictionary => "dictionary",
             Self::Stream => "stream",
+            Self::StreamZstd => "stream-zstd",
             Self::StreamDictionary => "stream-dictionary",
         }
     }
@@ -239,7 +245,10 @@ impl CompressionMode {
     /// Whether the calls go to `CompressedEcho`, whose streaming methods allow stream compression
     /// and whose `Unary` allows compression without a dictionary.
     const fn streams(self) -> bool {
-        matches!(self, Self::Stream | Self::StreamDictionary)
+        matches!(
+            self,
+            Self::Stream | Self::StreamZstd | Self::StreamDictionary
+        )
     }
 
     /// Whether the mode runs `scenario`: no mode runs `server-stream`, whose responses repeat one
@@ -247,10 +256,12 @@ impl CompressionMode {
     const fn runs(self, scenario: Scenario) -> bool {
         match self {
             Self::None => true,
-            Self::Dictionary | Self::Stream | Self::StreamDictionary => matches!(
-                scenario,
-                Scenario::Unary | Scenario::ClientStream | Scenario::Bidi
-            ),
+            Self::Dictionary | Self::Stream | Self::StreamZstd | Self::StreamDictionary => {
+                matches!(
+                    scenario,
+                    Scenario::Unary | Scenario::ClientStream | Scenario::Bidi
+                )
+            }
         }
     }
 }
@@ -513,7 +524,9 @@ impl Link {
         for _ in 0..params.connections {
             channels.push(
                 connect::channel_with(flags, |config| {
-                    let config = config.with_connection_metadata(params.connection_metadata());
+                    let config = config
+                        .with_connection_metadata(params.connection_metadata())
+                        .with_field_compression(params.compression != CompressionMode::StreamZstd);
                     // The bulk call must share its connection with the paced calls.
                     if params.scenario.bulk() {
                         config.with_max_quic_connections(1)

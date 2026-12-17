@@ -230,8 +230,8 @@ func parseDatagram(datagram []byte) (flow uint64, frames []byte, ok bool) {
 // order, and skips the frames of every other type, known or not. Type and
 // length varints need not be minimal. It reports false when the frames do not
 // exactly fill their space, a truncated frame or a length past the end, or
-// when they hold a ZSTD_STREAM_MESSAGE, which needs the order of a stream; the
-// datagram is then dropped whole. fn may have been called for the frames
+// when they hold a ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE,
+// which need the order of a stream; the datagram is then dropped whole. fn may have been called for the frames
 // before the fault, so callers that must not deliver any message first walk
 // with a nil fn.
 func walkDatagramFrames(frames []byte, fn func(typ frameType, payload []byte, size int)) bool {
@@ -246,7 +246,7 @@ func walkDatagramFrames(frames []byte, fn func(typ frameType, payload []byte, si
 			return false
 		}
 		frames = frames[lengthLen:]
-		if length > uint64(len(frames)) || frameType(typ) == frameTypeZstdStreamMessage {
+		if length > uint64(len(frames)) || frameType(typ).streamCompressed() {
 			return false
 		}
 		if t := frameType(typ); (t == frameTypeMessage || t == frameTypeZstdMessage) && fn != nil {

@@ -247,7 +247,7 @@ impl FrameChunks {
         // A message is checked against the frame size limit uncompressed, which limits the
         // message the receiver decompresses.
         framing::validate_payload_len(body.len(), self.max_frame_size)?;
-        let (frame_type, body) = encoder.encode(body);
+        let (frame_type, body) = encoder.encode(body, self.max_frame_size);
         framing::put_frame_header(
             &mut self.scratch,
             frame_type,
@@ -805,6 +805,9 @@ pub struct ResponseReading {
     /// The request direction to enable when the call's ANSWER accepts stream-compressed
     /// requests.
     pub(crate) enable_requests: Option<Arc<StreamEnable>>,
+    /// The request direction to enable when the call's ANSWER accepts field-compressed
+    /// requests.
+    pub(crate) enable_fields: Option<Arc<StreamEnable>>,
     /// The requests of an optimistic call, until its ANSWER or STATUS decide it.
     pub(crate) replay: Option<Replay>,
     /// Set when the server refused the optimistic call, which the client then replays.
@@ -893,6 +896,9 @@ impl ResponseReading {
         if let Some(requests) = self.enable_requests.take() {
             requests.enable(answer.stream_compression);
         }
+        if let Some(fields) = self.enable_fields.take() {
+            fields.enable(answer.field_compression);
+        }
         if answer.message_streams
             && let Some(accepted) = &self.accepted
         {
@@ -945,11 +951,13 @@ pub fn decode_response_frame(
         frame_type::ZSTD_MESSAGE => inflate(&reading.accept, &payload, max_frame_size)
             .map(ResponseFrame::Message)
             .map_err(|rejected| rejected.into_error(Status::internal)),
-        frame_type::ZSTD_STREAM_MESSAGE => reading
+        frame_type::ZSTD_STREAM_MESSAGE
+        | frame_type::FIELD_MESSAGE
+        | frame_type::ZSTD_FIELD_MESSAGE => reading
             .stream
             .as_mut()
             .ok_or_else(|| Error::from(Status::internal(NOT_STREAM_COMPRESSED)))?
-            .decode(&payload, max_frame_size)
+            .decode_frame(frame_type, &payload, max_frame_size)
             .map(ResponseFrame::Message)
             .map_err(|rejected| rejected.into_error(Status::internal)),
         frame_type::HEADERS => decode_payload::<RpcHeaders>(&payload)
@@ -1024,7 +1032,11 @@ pub async fn read_response_frame<R: FrameRead>(
 const fn is_message_frame(frame_type: u64) -> bool {
     matches!(
         frame_type,
-        frame_type::MESSAGE | frame_type::ZSTD_MESSAGE | frame_type::ZSTD_STREAM_MESSAGE
+        frame_type::MESSAGE
+            | frame_type::ZSTD_MESSAGE
+            | frame_type::ZSTD_STREAM_MESSAGE
+            | frame_type::FIELD_MESSAGE
+            | frame_type::ZSTD_FIELD_MESSAGE
     )
 }
 
@@ -1043,7 +1055,8 @@ const fn bad_count_len(header: &FrameHeader) -> bool {
     ) && header.payload_len > varint::MAX_LEN
 }
 
-/// A `ZSTD_STREAM_MESSAGE` in a direction whose receiver did not enable stream compression.
+/// A `ZSTD_STREAM_MESSAGE`, `FIELD_MESSAGE` or `ZSTD_FIELD_MESSAGE` in a direction whose
+/// receiver enabled neither stream nor field compression.
 const NOT_STREAM_COMPRESSED: &str =
     "stream-compressed message where stream compression is not enabled";
 
@@ -1136,13 +1149,15 @@ where
                 .map_err(|rejected| rejected.into_error(Status::invalid_argument))?;
             Ok(RequestFrame::Message(message))
         }
-        frame_type::ZSTD_STREAM_MESSAGE => {
+        frame_type::ZSTD_STREAM_MESSAGE
+        | frame_type::FIELD_MESSAGE
+        | frame_type::ZSTD_FIELD_MESSAGE => {
             let Some(stream) = stream else {
                 return Err(Error::from(Status::invalid_argument(NOT_STREAM_COMPRESSED)));
             };
             let payload = read_payload(recv, header.payload_len).await?;
             let message = stream
-                .decode(&payload, max_frame_size)
+                .decode_frame(header.frame_type, &payload, max_frame_size)
                 .map_err(|rejected| rejected.into_error(Status::invalid_argument))?;
             Ok(RequestFrame::Message(message))
         }

@@ -18,5 +18,7 @@
 // [RoutePlainCompression] (see [PlainCompression]), and on long streams with
 // one context per direction of a call, which a method allows in its schema or
 // with [WithStreamCompression] and [RouteStreamCompression]; see
-// [StreamCompression].
+// [StreamCompression]. Those long streams also encode messages field by field
+// against the direction's earlier ones, which [DialOptions] and
+// [ServerOptions] can turn off with DisableFieldCompression.
 package trevrpc

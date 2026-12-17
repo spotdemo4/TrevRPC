@@ -84,7 +84,8 @@ func endedBeforeFlow(err error) error {
 // Unknown frames are skipped and a ZSTD_MESSAGE is decompressed as everywhere
 // else. A stream that ends without exactly one message frame, or inside a
 // frame, or that holds any other known frame (ZSTD_STREAM_MESSAGE,
-// DATAGRAM_COUNT and STREAM_COUNT included), is a protocol error, reported as a
+// FIELD_MESSAGE, ZSTD_FIELD_MESSAGE, DATAGRAM_COUNT and STREAM_COUNT
+// included), is a protocol error, reported as a
 // frameDecodeError, which the caller maps to a status by the direction of the
 // stream. A frame whose declared length exceeds the frame size is a
 // FrameTooLargeError before any of its payload is read, and a second message

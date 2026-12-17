@@ -26,6 +26,10 @@ const streamTestMessages = 6
 // saw: how many of its requests arrived stream-compressed.
 var streamCompressedRequests atomic.Int64
 
+// fieldCompressedRequests records the same call's requests that arrived
+// field-compressed.
+var fieldCompressedRequests atomic.Int64
+
 func registerStreamCompressionService(server *Server) {
 	both := RouteStreamCompression(StreamCompression{Requests: true, Responses: true})
 	RegisterBidirectionalStreaming(server, testPath("StreamChat"), newStringValue, func(ctx context.Context, requests MessageStream[*wrapperspb.StringValue]) (MessageStream[*wrapperspb.StringValue], error) {
@@ -53,6 +57,7 @@ func joinUpload(ctx context.Context, requests MessageStream[*wrapperspb.StringVa
 	}
 	info, _ := HandlerContextFromContext(ctx)
 	streamCompressedRequests.Store(info.StreamCompressedRequests())
+	fieldCompressedRequests.Store(info.FieldCompressedRequests())
 	return wrapperspb.String(joined.String()), nil
 }
 
@@ -68,6 +73,7 @@ func (s *countingRequests) Recv() (*wrapperspb.StringValue, error) {
 	if errors.Is(err, io.EOF) {
 		info, _ := HandlerContextFromContext(s.ctx)
 		streamCompressedRequests.Store(info.StreamCompressedRequests())
+		fieldCompressedRequests.Store(info.FieldCompressedRequests())
 	}
 	return message, err
 }
@@ -379,6 +385,8 @@ func TestStreamCompressionOverEveryTransport(t *testing.T) {
 				client = dialed.(*streamClient)
 				budget = newStreamBudget(0, defaultClientStreamCompressionMemory, nil)
 			}
+			// The frames are zstd's alone; field compression has its own tests.
+			budget.fields = false
 			mu, log := streamClientFor(client, budget)
 			exerciseStreamCalls(t, dialed)
 			checkStreamFrames(t, mu, log)
@@ -393,7 +401,7 @@ func TestStreamCompressionOverEveryTransport(t *testing.T) {
 func TestStreamCompressionStartsFromDictionaries(t *testing.T) {
 	pki := newTestPKI(t)
 	listener := startTestListenerWith(t, pki, func(options *ServerOptions) { options.Compression = testCompression(t) }, registerStreamCompressionService)
-	channel, err := testDial(t.Context(), listener.Addr().String(), DialOptions{TLSConfig: pki.client, Compression: testCompression(t), Transport: TransportQUICOnly})
+	channel, err := testDial(t.Context(), listener.Addr().String(), DialOptions{TLSConfig: pki.client, Compression: testCompression(t), Transport: TransportQUICOnly, DisableFieldCompression: true})
 	if err != nil {
 		t.Fatal(err)
 	}

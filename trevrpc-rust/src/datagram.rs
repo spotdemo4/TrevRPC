@@ -339,8 +339,9 @@ struct Decoded {
 /// Returns `None` when the datagram does not start with a flow ID or the flow is zero (which
 /// means no flow): it belongs to no flow. Otherwise its flow is known, and its messages are
 /// `None`, dropping the datagram whole, when its frames do not exactly fill it, when a message
-/// is larger than `max_frame_size`, or when it holds a `ZSTD_STREAM_MESSAGE`, which needs the
-/// ordered delivery of a stream. Other frames that are not messages are skipped.
+/// is larger than `max_frame_size`, or when it holds a `ZSTD_STREAM_MESSAGE`, `FIELD_MESSAGE` or
+/// `ZSTD_FIELD_MESSAGE`, which need the ordered delivery of a stream. Other frames that are not
+/// messages are skipped.
 fn decode(datagram: Bytes, max_frame_size: usize) -> Option<Decoded> {
     let (flow, flow_len) = varint::decode(&datagram)?;
     if flow == 0 {
@@ -355,7 +356,12 @@ fn decode(datagram: Bytes, max_frame_size: usize) -> Option<Decoded> {
             });
         };
         if (frame_type == MESSAGE_FRAME && end.saturating_sub(start) > max_frame_size)
-            || frame_type == crate::framing::frame_type::ZSTD_STREAM_MESSAGE
+            || matches!(
+                frame_type,
+                crate::framing::frame_type::ZSTD_STREAM_MESSAGE
+                    | crate::framing::frame_type::FIELD_MESSAGE
+                    | crate::framing::frame_type::ZSTD_FIELD_MESSAGE
+            )
         {
             return Some(Decoded {
                 flow,
@@ -2040,9 +2046,14 @@ mod tests {
         // A message over the maximum frame size drops the whole datagram, even after good ones.
         assert!(messages_of(&[0x01, 0x00, 0x01, b'x', 0x00, 0x03, 1, 2, 3], 2).is_none());
         assert!(messages_of(&[0x01, 0x00, 0x03, 1, 2, 3], 3).is_some());
-        // A ZSTD_STREAM_MESSAGE needs a stream's order, so it drops the datagram, good messages
-        // and all.
-        assert!(messages_of(&[0x01, 0x00, 0x01, b'x', 0x05, 0x01, 0x00], MAX_FRAME).is_none());
+        // A ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE needs a stream's order, so
+        // it drops the datagram, good messages and all.
+        for frame_type in [0x05, 0x0a, 0x0b] {
+            assert!(
+                messages_of(&[0x01, 0x00, 0x01, b'x', frame_type, 0x01, 0x00], MAX_FRAME).is_none(),
+                "frame type {frame_type}"
+            );
+        }
     }
 
     #[test]

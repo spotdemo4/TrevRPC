@@ -275,12 +275,26 @@ func ownedMetadata(metadata Metadata) Metadata {
 }
 
 // StreamCompressedRequests returns how many of the request messages of this
-// call have arrived stream-compressed so far (see StreamCompression), which is
-// zero when the call did not enable it. It is meant for observing stream
-// compression.
+// call have arrived stream-compressed so far (see StreamCompression): as
+// ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE frames, all three
+// counted. It is zero when the call did not enable either. It is meant for
+// observing stream compression; FieldCompressedRequests counts the field-
+// compressed ones alone.
 func (c HandlerContext) StreamCompressedRequests() int64 {
 	if inflater := c.streams.requestInflater(); inflater != nil {
 		return inflater.received.Load()
+	}
+	return 0
+}
+
+// FieldCompressedRequests returns how many of the request messages of this
+// call have arrived field-compressed so far (see StreamCompression): as
+// FIELD_MESSAGE or ZSTD_FIELD_MESSAGE frames, which StreamCompressedRequests
+// counts too. It is zero when the call did not enable field compression. It is
+// meant for observing field compression.
+func (c HandlerContext) FieldCompressedRequests() int64 {
+	if inflater := c.streams.requestInflater(); inflater != nil {
+		return inflater.fieldReceived.Load()
 	}
 	return 0
 }

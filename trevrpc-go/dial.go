@@ -58,6 +58,16 @@ type DialOptions struct {
 	// compressed per message. Zero means 64 MiB, and a negative value turns
 	// stream compression off.
 	StreamCompressionMemory int64
+	// DisableFieldCompression keeps the channel's calls that stream-compress
+	// from also encoding their messages field by field against the call's
+	// earlier ones (FIELD_MESSAGE frames), which servers that take it
+	// otherwise get: they stream-compress with zstd alone, as clients that
+	// predate field compression do. Field compression holds about 250 KiB for
+	// a direction the client decodes, within StreamCompressionMemory. One it
+	// encodes holds what its state holds, usually a few KiB, reserved in steps
+	// of 32 KiB; a direction the budget cannot grow stops field compression and
+	// frees its state.
+	DisableFieldCompression bool
 	// ConnectionMetadata is request metadata for every call of the channel,
 	// such as a bearer token, which each connection carries once instead of
 	// in every call: calls send it until the server confirms it stored it for
@@ -121,7 +131,7 @@ func Dial(ctx context.Context, addr string, options DialOptions) (*Channel, erro
 		return nil, err
 	}
 	// The budget is the channel's, shared by its connections.
-	streams := newStreamBudget(options.StreamCompressionMemory, defaultClientStreamCompressionMemory, compression)
+	streams := newStreamBudget(options.StreamCompressionMemory, defaultClientStreamCompressionMemory, compression).withFields(!options.DisableFieldCompression)
 	connectionMetadata, err := newConnectionMetadataSource(options.ConnectionMetadata)
 	if err != nil {
 		return nil, err

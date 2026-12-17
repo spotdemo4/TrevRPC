@@ -242,7 +242,7 @@ mod tests {
     }
 
     fn budget(bytes: usize) -> Arc<StreamBudget> {
-        StreamBudget::new(bytes).expect("budget")
+        StreamBudget::new(bytes, false).expect("budget")
     }
 
     async fn collect(stream: BoxStream<Vec<u8>>) -> Vec<Vec<u8>> {

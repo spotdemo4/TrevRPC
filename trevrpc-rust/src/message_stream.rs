@@ -715,8 +715,9 @@ mod tests {
             decode(&[0x00, 0x01, 0x00, 0x00, 0x04, 0x00], max, None),
             invalid(1, Invalid::SecondMessage)
         );
-        // Other known frames, each rejected before its payload.
-        for known in [1, 2, 3, 5, 6, 7, 8] {
+        // Other known frames, each rejected before its payload; the field-compressed ones (10 and
+        // 11) need a stream's order as ZSTD_STREAM_MESSAGE (5) does.
+        for known in [1, 2, 3, 5, 6, 7, 8, 9, 10, 11] {
             assert_eq!(
                 decode(&[0x00, 0x01, known, 0x00], max, None),
                 invalid(1, Invalid::KnownFrame(u64::from(known))),

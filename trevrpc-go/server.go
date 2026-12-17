@@ -147,6 +147,14 @@ type Server struct {
 // StreamCompression): about 350 KiB for a direction the server decodes and
 // 585 KiB for one it compresses. Calls beyond it are compressed per message.
 // Zero means 256 MiB, and a negative value turns stream compression off.
+// Calls that stream-compress also encode their messages field by field
+// against the call's earlier ones (FIELD_MESSAGE frames) with clients that
+// offer it, which costs about 250 KiB for a direction the server decodes; one
+// it encodes holds what its state holds, usually a few KiB, reserved in steps
+// of 32 KiB, and a direction the budget cannot grow stops field compression and
+// frees its state. DisableFieldCompression turns that off:
+// the server stream-compresses with zstd alone, as servers that predate field
+// compression do. Zero and false, the defaults, leave it on.
 //
 // AddressValidationRate makes the QUIC socket ask a client to prove its
 // address with a Retry packet before the server keeps any state for its
@@ -197,6 +205,7 @@ type ServerOptions struct {
 	DevelopmentCertificate            *DevelopmentCertificate
 	Compression                       *Compression
 	StreamCompressionMemory           int64
+	DisableFieldCompression           bool
 	AddressValidationRate             int
 	ValidateAllAddresses              bool
 	DisableMisdirectedRequestCheck    bool
@@ -431,7 +440,7 @@ func (s *Server) SetOptions(options ServerOptions) {
 	s.requireMutableLocked()
 	s.options = canonicalServerOptions(options)
 	s.compression, s.compressionErr = newCompressionConfig(options.Compression)
-	s.streams = newStreamBudget(options.StreamCompressionMemory, defaultServerStreamCompressionMemory, s.compression)
+	s.streams = newStreamBudget(options.StreamCompressionMemory, defaultServerStreamCompressionMemory, s.compression).withFields(!options.DisableFieldCompression)
 }
 
 // Options returns the canonical server options snapshot.

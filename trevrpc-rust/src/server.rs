@@ -243,8 +243,10 @@ pub(crate) struct CallInfo {
     /// The `STREAM_COUNT` the request stream ended with, for a call that takes request message
     /// streams.
     pub(crate) stream_count: Announced,
-    /// The request messages that arrived stream-compressed.
+    /// The request messages that arrived stream- or field-compressed.
     pub(crate) stream_compressed: MessageCount,
+    /// The request messages that arrived field-compressed.
+    pub(crate) field_compressed: MessageCount,
     /// The request messages that arrived compressed without a dictionary.
     pub(crate) plain_compressed: MessageCount,
     /// The client's address, `None` for a call that did not arrive over a connection.
@@ -376,8 +378,10 @@ pub struct RequestContext {
     message_streams: MessageCount,
     /// The `STREAM_COUNT` the request stream ended with.
     stream_count: Announced,
-    /// Counts the request messages that arrived stream-compressed.
+    /// Counts the request messages that arrived stream- or field-compressed.
     stream_compressed: MessageCount,
+    /// Counts the request messages that arrived field-compressed.
+    field_compressed: MessageCount,
     /// Counts the request messages that arrived compressed without a dictionary.
     plain_compressed: MessageCount,
     remote_addr: Option<SocketAddr>,
@@ -444,6 +448,7 @@ impl RequestContext {
             message_streams: info.message_streams,
             stream_count: info.stream_count,
             stream_compressed: info.stream_compressed,
+            field_compressed: info.field_compressed,
             plain_compressed: info.plain_compressed,
             remote_addr: info.remote_addr,
             transport: info.transport,
@@ -820,11 +825,19 @@ impl RequestContext {
         self.stream_count.recorded().await
     }
 
-    /// Returns how many of the call's request messages have arrived stream-compressed
-    /// (`ZSTD_STREAM_MESSAGE`) so far; see [`CompressStream`].
+    /// Returns how many of the call's request messages have arrived stream-compressed so far:
+    /// `ZSTD_STREAM_MESSAGE`, `FIELD_MESSAGE` and `ZSTD_FIELD_MESSAGE` frames; see
+    /// [`CompressStream`].
     #[must_use]
     pub fn stream_compressed_requests_received(&self) -> u64 {
         self.stream_compressed.get()
+    }
+
+    /// Returns how many of the call's request messages have arrived field-compressed
+    /// (`FIELD_MESSAGE` and `ZSTD_FIELD_MESSAGE` frames) so far; see [`CompressStream`].
+    #[must_use]
+    pub fn field_compressed_requests_received(&self) -> u64 {
+        self.field_compressed.get()
     }
 
     /// Returns how many of the call's request messages have arrived compressed without a
@@ -1021,6 +1034,7 @@ enum TcpUserTimeout {
 /// The connection idle timeout (30 s by default) closes a connection whose peer stopped answering
 /// and sends keep-alives at half of it, so quiet streams on a live connection are not affected.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Options: each flag is a setting of its own.
 pub struct ServerOptions {
     frame_size: usize,
     connections: Option<usize>,
@@ -1046,6 +1060,7 @@ pub struct ServerOptions {
     development_certificate: Option<DevelopmentCertificate>,
     compression: Compression,
     stream_compression_memory: usize,
+    field_compression: bool,
     connection_threads: usize,
     address_validation: AddressValidation,
 }
@@ -1096,6 +1111,7 @@ impl Default for ServerOptions {
             development_certificate: None,
             compression: Compression::new(),
             stream_compression_memory: DEFAULT_SERVER_MEMORY,
+            field_compression: true,
             connection_threads: 0,
             address_validation: AddressValidation::Off,
         }
@@ -1136,6 +1152,22 @@ impl ServerOptions {
     #[must_use]
     pub const fn stream_compression_memory(&self) -> usize {
         self.stream_compression_memory
+    }
+
+    /// Sets whether stream compression ([`CompressStream`]) may also encode messages field by
+    /// field against the call's earlier ones (`FIELD_MESSAGE`), for clients that offer it. On
+    /// by default; off, the server stream-compresses with zstd alone, as servers without field
+    /// compression do.
+    #[must_use]
+    pub const fn with_field_compression(mut self, enabled: bool) -> Self {
+        self.field_compression = enabled;
+        self
+    }
+
+    /// Returns whether stream compression may also encode messages field by field.
+    #[must_use]
+    pub const fn field_compression(&self) -> bool {
+        self.field_compression
     }
 
     /// Returns the maximum `TrevRPC` frame size in bytes.
@@ -1921,7 +1953,7 @@ impl Default for ServerState {
             interceptors: Arc::new([]),
             metrics: Arc::new(NoopMetrics),
             compression: Ok(None),
-            stream_budget: StreamBudget::new(DEFAULT_SERVER_MEMORY),
+            stream_budget: StreamBudget::new(DEFAULT_SERVER_MEMORY, true),
         }
     }
 }
@@ -1956,7 +1988,10 @@ impl Server {
         state.compression = CompressionConfig::new(options.compression())
             .map(Some)
             .map_err(Error::into_status);
-        state.stream_budget = StreamBudget::new(options.stream_compression_memory());
+        state.stream_budget = StreamBudget::new(
+            options.stream_compression_memory(),
+            options.field_compression(),
+        );
         state.options = options;
         self
     }

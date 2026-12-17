@@ -364,6 +364,7 @@ where
         let message_streams = flow.as_ref().is_some_and(|flow| flow.answers_streams);
         let answer = (compression.answer.is_some()
             || stream.answer
+            || stream.answer_fields
             || connection_metadata != 0
             || message_streams)
             .then(|| RpcAnswer {
@@ -371,10 +372,12 @@ where
                 stream_compression: stream.answer,
                 connection_metadata,
                 message_streams,
+                field_compression: stream.answer_fields,
             });
         *send.codec() = ResponseCodec {
             encoder: MessageEncoder::new(compression.responses.clone())
-                .with_stream(stream.responses.take()),
+                .with_stream(stream.responses.take())
+                .with_fields(stream.response_fields.take()),
             answer,
             datagrams: 0,
             streams: 0,
@@ -986,6 +989,7 @@ async fn handle_streaming_rpc<W, R>(
                 message_streams: stream_messages,
                 stream_count,
                 stream_compressed: stream.count,
+                field_compressed: stream.field_count,
                 plain_compressed,
                 remote_addr,
                 transport,

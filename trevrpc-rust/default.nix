@@ -10,6 +10,7 @@
   wireGolden,
   qmuxGolden,
   zstdGolden,
+  fieldsGolden,
   interopProto,
   trevrpcProto,
 }:
@@ -74,6 +75,7 @@ trev.libs.mkRustPackage (final: {
       wireGolden
       qmuxGolden
       zstdGolden
+      fieldsGolden
       # The workspace without the Nix files, which neither cargo nor the release needs, so that
       # they don't rebuild the workspace or end up in the published crate.
       (lib.fileset.difference ./. (lib.fileset.fileFilter (file: file.hasExt "nix") ./.))

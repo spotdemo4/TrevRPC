@@ -316,6 +316,7 @@ const OPTIMISTIC_STREAM_COMPRESSED: usize = 6;
 async fn compressed_stream(client: &CompressedEcho) -> Scenario {
     let trailers = compressed_bidi(client, true).await?;
     expect_stream_compressed(&trailers, OPTIMISTIC_STREAM_COMPRESSED)?;
+    expect_field_compressed(&trailers)?;
     if trailers.get("interop-trailer").map(Vec::as_slice) != Some(&b"h"[..]) {
         return Err(format!(
             "expected trailing metadata interop-trailer: h, got {trailers:?}"
@@ -422,6 +423,27 @@ fn expect_stream_compressed(trailers: &Metadata, least: usize) -> Scenario {
     if received < least {
         return Err(format!(
             "{received} requests arrived stream-compressed, want at least {least}"
+        ));
+    }
+    Ok(())
+}
+
+/// How many of the bidirectional `compressed-stream` messages a server that implements field
+/// compression receives field-compressed: every one after the first, which goes before the
+/// server's answer.
+const FIELD_COMPRESSED: usize = 7;
+
+/// Checks that a server that reports field-compressed requests, as one that implements field
+/// compression does, received the messages after its answer so: more than zstd alone, which
+/// starts from the third message, could have compressed. Servers without it report nothing.
+fn expect_field_compressed(trailers: &Metadata) -> Scenario {
+    if trailers.get("interop-field-compressed-received").is_none() {
+        return Ok(());
+    }
+    let received = counter(trailers, "interop-field-compressed-received")?;
+    if received < FIELD_COMPRESSED {
+        return Err(format!(
+            "{received} requests arrived field-compressed, want at least {FIELD_COMPRESSED}"
         ));
     }
     Ok(())

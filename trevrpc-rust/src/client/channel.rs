@@ -132,6 +132,7 @@ pub struct ChannelConfig {
     connect_timeout: Option<Duration>,
     compression: Compression,
     stream_compression_memory: usize,
+    field_compression: bool,
     connection_metadata: Metadata,
     max_quic_connections: usize,
     min_quic_connections: usize,
@@ -157,6 +158,7 @@ impl ChannelConfig {
             connect_timeout: None,
             compression: Compression::new(),
             stream_compression_memory: DEFAULT_CLIENT_MEMORY,
+            field_compression: true,
             connection_metadata: Metadata::new(),
             max_quic_connections: default_max_connections(),
             min_quic_connections: 1,
@@ -200,6 +202,22 @@ impl ChannelConfig {
     #[must_use]
     pub const fn stream_compression_memory(&self) -> usize {
         self.stream_compression_memory
+    }
+
+    /// Sets whether stream compression ([`crate::CompressStream`]) may also encode messages
+    /// field by field against the call's earlier ones (`FIELD_MESSAGE`), with servers that take
+    /// it. On by default; off, the channel stream-compresses with zstd alone, as clients without
+    /// field compression do.
+    #[must_use]
+    pub const fn with_field_compression(mut self, enabled: bool) -> Self {
+        self.field_compression = enabled;
+        self
+    }
+
+    /// Returns whether stream compression may also encode messages field by field.
+    #[must_use]
+    pub const fn field_compression(&self) -> bool {
+        self.field_compression
     }
 
     /// Sets the most QUIC connections the channel spreads its calls over, which keeps calls on many
@@ -554,7 +572,10 @@ impl Channel {
             route: Arc::new(Mutex::new(route)),
             server_name,
             compression: Some(CompressionConfig::new(&config.compression)?),
-            stream_budget: StreamBudget::new(config.stream_compression_memory),
+            stream_budget: StreamBudget::new(
+                config.stream_compression_memory,
+                config.field_compression,
+            ),
             connection_metadata: ConnectionMetadataSource::new(config.connection_metadata.clone())?,
             max_frame_size: config.max_frame_size,
             policy: config.policy,

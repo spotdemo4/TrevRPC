@@ -1,0 +1,23 @@
+[package]
+name = "fieldcodec"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Prototype: schema-aware, stream-stateful field encoding of protobuf messages ahead of zstd"
+
+# Not a member of any workspace.
+[workspace]
+
+[dependencies]
+prost = "0.14.4"
+# Configured as trevrpc-rust configures it: no legacy decoders, "experimental" for magicless frames.
+zstd-safe = { version = "8.4", default-features = false, features = ["std", "experimental"] }
+
+[features]
+# Keeps the decoder's helpers out of line, so perf attributes time to each.
+profile = []
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = 1

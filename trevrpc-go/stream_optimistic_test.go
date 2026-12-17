@@ -474,6 +474,12 @@ func TestOptimisticCallsReplayRefusals(t *testing.T) {
 				if request.DatagramFlow == 0 || request.StreamCompression != streamCompressionEnabled {
 					t.Fatalf("REQUEST flow %d, offer %+v; want a flow and an offer without optimism", request.DatagramFlow, request.StreamCompression)
 				}
+				// It does not decode the unreliable responses, so it offers no
+				// field compression, whose responses a server may start with
+				// the first.
+				if request.FieldCompression {
+					t.Fatal("REQUEST offers field compression for responses the client does not decode")
+				}
 			})
 		}
 		t.Run(name+"/cancelled during the replay", func(t *testing.T) {
