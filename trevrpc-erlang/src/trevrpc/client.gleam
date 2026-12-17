@@ -211,6 +211,8 @@ pub fn supersede(call: Call(request, response)) -> Result(Nil, Status)
 /// other frame needs with `FromLayer`; the others are written as if nothing
 /// happened. No filter selects every request, as `supersede` does. A filter
 /// out of range is an `InvalidArgument` error, and nothing is abandoned.
+/// `BeforeGroup` also drops the requests of the older groups that are sent after
+/// it, so tag every message of such a call: an untagged one is group 0.
 @external(erlang, "trevrpc_gleam_ffi", "supersede_matching")
 pub fn supersede_matching(
   call: Call(request, response),

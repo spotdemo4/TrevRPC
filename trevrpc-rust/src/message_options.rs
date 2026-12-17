@@ -83,6 +83,15 @@ impl SupersedeFilter {
     /// first message of a new group, such as a keyframe, abandons what is left of the older
     /// groups without touching the messages of `group`, or of later groups, that are still being
     /// written.
+    ///
+    /// Unlike the other filter, it lasts: the sender also drops every message of a group below
+    /// `group` that it takes for a message stream afterwards, so the messages of older groups
+    /// that the runtime has taken from the application ahead of the supersede, or that wait in a
+    /// batch or in a buffer of the application's, do not go out after it either. A dropped
+    /// message gets no stream and is not counted, and the send that handed it over succeeds as
+    /// if it went out. A call that supersedes by group should therefore tag every message: an
+    /// untagged one is group 0, which any `before_group` above 0 drops. The sender keeps the
+    /// highest group it was given, so a later supersede with a lower one lowers nothing.
     #[must_use]
     pub const fn before_group(group: u64) -> Self {
         Self(Kind::BeforeGroup(group))
@@ -109,6 +118,20 @@ impl SupersedeFilter {
 /// selects it does, and no filter selects every message.
 pub(crate) fn selected(filters: &[SupersedeFilter], options: MessageOptions) -> bool {
     filters.is_empty() || filters.iter().any(|filter| filter.selects(options))
+}
+
+/// The highest group that `filters` abandon every message below, which the sender keeps
+/// abandoning the messages below of: the largest [`SupersedeFilter::before_group`] among them, or
+/// 0, which is below no group, if there is none.
+pub(crate) fn group_floor(filters: &[SupersedeFilter]) -> u64 {
+    filters
+        .iter()
+        .filter_map(|filter| match filter.0 {
+            Kind::BeforeGroup(group) => Some(group),
+            Kind::FromLayer(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// The options that the next message taken from a stream is sent with, set by whoever feeds the
@@ -198,6 +221,22 @@ mod tests {
         assert!(selected(&filters, options(1, 0)));
         assert!(selected(&filters, options(5, 1)));
         assert!(!selected(&filters, options(2, 0)));
+    }
+
+    #[test]
+    fn the_group_floor_is_the_highest_before_group_and_nothing_else_sets_it() {
+        assert_eq!(group_floor(&[]), 0);
+        assert_eq!(group_floor(&[SupersedeFilter::from_layer(1)]), 0);
+        assert_eq!(group_floor(&[SupersedeFilter::before_group(3)]), 3);
+        assert_eq!(
+            group_floor(&[
+                SupersedeFilter::before_group(3),
+                SupersedeFilter::from_layer(0),
+                SupersedeFilter::before_group(7),
+                SupersedeFilter::before_group(5),
+            ]),
+            7
+        );
     }
 
     #[test]

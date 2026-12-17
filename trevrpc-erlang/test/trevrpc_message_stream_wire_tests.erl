@@ -542,7 +542,11 @@ supersede_responses_by_tag_test(#{server := Server}) ->
         %% The fourth stream cannot open: its response and those after wait.
         trevrpc_test_message_streams:await_credit_request(),
         command(Conn, Id, <<"supersede:2">>),
-        command(Conn, Id, <<"send:7">>),
+        %% After it, a response of group 2 goes, and one of group 1, or an
+        %% untagged one, is dropped, as the group floor says.
+        command(Conn, Id, <<"tagged:7:2:0">>),
+        command(Conn, Id, <<"tagged:8:1:0">>),
+        command(Conn, Id, <<"send:9">>),
         Received = trevrpc_test_message_streams:read_streams(Conn, 5, ?MAX_FRAME),
         ?assertEqual(
             [1, 2, 3, 5, 7],

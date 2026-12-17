@@ -1,6 +1,7 @@
 package trevrpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -169,5 +170,66 @@ func TestSetMessageOptionsTagsTheResponsesTheHandlerYieldsAfterIt(t *testing.T) 
 	}
 	if err := SetMessageOptions(context.Background(), MessageOptions{}); !errors.Is(err, ErrNoHandlerContext) {
 		t.Fatalf("SetMessageOptions outside a handler = %v, want ErrNoHandlerContext", err)
+	}
+}
+
+func TestASupersedeOfOlderGroupsAlsoDropsTheirMessagesTakenAfterIt(t *testing.T) {
+	uni := newFakeUniStreams()
+	mux := meshWithStreams(t, false, uni)
+	flow := sendingFlow(t, mux, true)
+	flow.supersedeMessageStreams([]SupersedeFilter{BeforeGroup(3)})
+	// A lower BeforeGroup, and the other filters, leave the floor where it is.
+	flow.supersedeMessageStreams([]SupersedeFilter{BeforeGroup(1)})
+	flow.supersedeMessageStreams([]SupersedeFilter{FromLayer(0)})
+	flow.supersedeMessageStreams(nil)
+	// Messages of the older groups that the runtime takes only now, such as
+	// those it read ahead of the supersede, and untagged ones, are dropped
+	// without a stream; those of group 3 and later go out.
+	options := []MessageOptions{{Group: 2}, {}, {Group: 3}, {Group: 2, Layer: 1}, {Group: 4}}
+	if err := flow.sendMessageStreams(context.Background(), taggedBatchOf(options, "2", "untagged", "3", "2 again", "4")); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(uni.streams()); got != 2 {
+		t.Fatalf("%d streams opened, want 2: groups 3 and 4", got)
+	}
+	if err := flow.finishMessageStreams(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := flow.appendStreamCount(nil); !bytes.Equal(got, appendStreamCountFrame(nil, 2)) {
+		t.Fatalf("count = %x, want STREAM_COUNT 2", got)
+	}
+}
+
+func TestAMessageWaitingForAStreamIsDroppedWhenASupersedeRaisesTheFloorPastIt(t *testing.T) {
+	uni := newFakeUniStreams()
+	uni.tryOK, uni.gated = false, true
+	mux := meshWithStreams(t, false, uni)
+	flow := sendingFlow(t, mux, true)
+	// Group 2 takes every slot, and stays being written.
+	full := make([]MessageOptions, messageStreamLimit)
+	for i := range full {
+		full[i] = MessageOptions{Group: 2}
+	}
+	bodies := make([]string, messageStreamLimit)
+	for i := range bodies {
+		bodies[i] = "held"
+	}
+	if err := flow.sendMessageStreams(context.Background(), taggedBatchOf(full, bodies...)); err != nil {
+		t.Fatal(err)
+	}
+	// A message of group 1 is sent while group 2 holds every slot, and group 2
+	// is superseded: whether the message was still waiting for a slot or not
+	// taken yet, it is now below the floor and is dropped.
+	sent := make(chan error, 1)
+	go func() {
+		sent <- flow.sendMessageStreams(context.Background(), taggedBatchOf([]MessageOptions{{Group: 1}}, "late"))
+	}()
+	// Abandoning the group 2 streams frees their slots.
+	flow.supersedeMessageStreams([]SupersedeFilter{BeforeGroup(3)})
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	if got := len(uni.streams()); got != messageStreamLimit {
+		t.Fatalf("%d streams opened, want %d: the late message has none", got, messageStreamLimit)
 	}
 }

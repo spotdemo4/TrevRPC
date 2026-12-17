@@ -1101,7 +1101,8 @@ type DroppableResponse = (String, u32);
 
 /// The `droppable` scenario of `interop/README.md`, or `droppable-tagged` when `tagged` is set:
 /// then the large requests are of group 1 and layer 1, a key of group 2 follows them, and both
-/// supersedes spare the key.
+/// supersedes spare the key. A `late` request of group 1, sent after the client superseded the
+/// groups before 2, never reaches a message stream: the client drops it.
 #[allow(clippy::too_many_lines)]
 async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> Scenario {
     let (sender, mut responses) = client
@@ -1129,6 +1130,8 @@ async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> S
         .iter()
         .map(|message| (message.clone(), 0))
         .chain(tagged.then(|| (key.clone(), 0)))
+        // Only on a transport without message streams, which is checked below.
+        .chain(tagged.then(|| ("late".to_owned(), 0)))
         .chain((0..3).map(|index| ("last".to_owned(), index)))
         .chain([("first".to_owned(), 0)])
         .collect();
@@ -1200,6 +1203,15 @@ async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> S
         };
         sender.send_with(request, current).await.map_err(rpc)?;
         sender.supersede_requests_matching(&[SupersedeFilter::before_group(2)]);
+        // Sent after the supersede, but of a group below 2: the client drops it where it would go
+        // on a message stream.
+        let late = EchoRequest {
+            count: 1,
+            group: 1,
+            layer: 1,
+            ..message("late")
+        };
+        sender.send_with(late, stale).await.map_err(rpc)?;
         let last = EchoRequest {
             count: 3,
             group: 2,
@@ -1235,12 +1247,21 @@ async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> S
         .ok_or("the stream ended without a terminal status")?;
     let received = counter(trailers, "interop-received")?;
     let streams = counter(trailers, "interop-message-streams-received")?;
+    // The key and the late request count too where they arrive.
     let total = DROPPABLE_REQUESTS
         .saturating_add(2)
-        .saturating_add(usize::from(tagged));
-    // The requests that are neither superseded nor the first.
-    let least = total.saturating_sub(DROPPABLE_REQUESTS);
-    if channel.transport() == Some(TransportKind::Qmux) {
+        .saturating_add(if tagged { 2 } else { 0 });
+    let reliable = channel.transport() == Some(TransportKind::Qmux);
+    if tagged {
+        let late = !unseen.contains(&("late".to_owned(), 0));
+        if late != reliable {
+            return Err(format!(
+                "the late request's response arrived = {late}, want {reliable}: it is of a group \
+                 superseded before it was sent"
+            ));
+        }
+    }
+    if reliable {
         // No message streams: everything travels on the call's stream, reliably.
         let responses = total.saturating_add(2);
         if delivered != responses || received != total || streams != 0 {
@@ -1252,6 +1273,14 @@ async fn droppable(client: &DroppableEcho, channel: &Channel, tagged: bool) -> S
         return Ok(());
     }
 
+    // The server received at least `first`, `last` and, tagged, the key; and the late request
+    // never leaves the client.
+    let least = if tagged { 3 } else { 2 };
+    let total = if tagged {
+        total.saturating_sub(1)
+    } else {
+        total
+    };
     if !(least..=total).contains(&received) {
         return Err(format!(
             "interop-received was {received}, want between {least} and {total}"

@@ -85,7 +85,9 @@ func droppable(_ c: Clients) async throws {
 
 /// `droppable` with message options: the large requests are of group 1 and layer 1, a key of group 2
 /// follows them, and both supersedes, the client's by group and the server's by layer, spare the
-/// key, whose response must arrive.
+/// key, whose response must arrive. A request of group 1 sent after the client's supersede is
+/// dropped by the client on native QUIC, where it would go on a message stream, and arrives on a
+/// reliable transport.
 func droppableTagged(_ c: Clients) async throws {
     try await droppableScenario(c, tagged: true)
 }
@@ -97,7 +99,7 @@ private func droppableScenario(_ c: Clients, tagged: Bool) async throws {
     func large(_ index: Int) -> String { (index < 10 ? "0\(index)" : "\(index)") + digits }
     let larges = (0..<droppableRequests).map(large)
     let keyMessage = large(droppableRequests)
-    let requests = tagged ? 3 + droppableRequests : 2 + droppableRequests
+    let requests = tagged ? 4 + droppableRequests : 2 + droppableRequests
     let total = requests + 2
     var counts: [String: Int] = [:]
     func key(_ message: String, _ index: UInt32) -> String { "\(message)#\(index)" }
@@ -126,6 +128,12 @@ private func droppableScenario(_ c: Clients, tagged: Bool) async throws {
         keyRequest.group = current.group
         try await call.send(keyRequest, options: current)
         call.supersedeRequests(.beforeGroup(2))
+        // Sent after the supersede, but of a group below 2: the client drops it where it would go
+        // on a message stream.
+        var late = request("late", count: 1)
+        late.group = stale.group
+        late.layer = UInt32(stale.layer)
+        try await call.send(late, options: stale)
         last.group = current.group
         last.supersedeFromLayer = 1
         try await call.send(last, options: current)
@@ -144,7 +152,8 @@ private func droppableScenario(_ c: Clients, tagged: Bool) async throws {
     // selects the key.
     let required =
         [key("first", 0), key("last", 0), key("last", 1), key("last", 2)] + (tagged ? [key(keyMessage, 0)] : [])
-    let sent = Set(required + larges.map { key($0, 0) })
+    let lateKey = key("late", 0)
+    let sent = Set(required + larges.map { key($0, 0) } + (tagged ? [lateKey] : []))
     for (response, times) in counts where times > 1 || !sent.contains(response) {
         throw ScenarioError(description: "unexpected or repeated response (\(response.prefix(32))) x\(times)")
     }
@@ -155,15 +164,27 @@ private func droppableScenario(_ c: Clients, tagged: Bool) async throws {
     let received = try metadataCount(status.metadata, "interop-received")
     let streams = try metadataCount(status.metadata, "interop-message-streams-received")
     let responses = counts.values.reduce(0, +)
+    if tagged {
+        let late = counts[lateKey] != nil
+        let reliable = c.channel.transport != .quic
+        guard late == reliable else {
+            throw ScenarioError(
+                description:
+                    "on \(c.channel.transport): the late request's response arrived = \(late), want \(reliable): it is of a group superseded before it was sent"
+            )
+        }
+    }
     guard c.channel.transport == .quic else {
         try expect([total, requests, 0], [responses, received, streams], "responses, received, message streams")
         return
     }
-    let least = requests - droppableRequests
-    guard (least...requests).contains(received), streams >= 1 else {
+    // The late request never leaves the client.
+    let most = tagged ? requests - 1 : requests
+    let least = most - droppableRequests
+    guard (least...most).contains(received), streams >= 1 else {
         throw ScenarioError(
             description:
-                "on QUIC: interop-received = \(received), interop-message-streams-received = \(streams); want \(least)...\(requests) and at least 1"
+                "on QUIC: interop-received = \(received), interop-message-streams-received = \(streams); want \(least)...\(most) and at least 1"
         )
     }
 }

@@ -273,6 +273,71 @@ class SenderTest(unittest.IsolatedAsyncioTestCase):
         self.sender.supersede()
         self.assertFalse(self.sender.register().dropped)
 
+    def test_a_message_of_an_older_group_taken_after_before_group_is_dropped(self) -> None:
+        self.sender.supersede([before_group(3)])
+        frame = encode_frame(FrameType.MESSAGE, b"x")
+        # Reported as sent, but no stream is opened and nothing counts.
+        for tag in (MessageOptions(2), MessageOptions(2, 1), MessageOptions()):
+            self.assertTrue(self.sender.try_send(FLOW, frame, tag))
+        self.assertEqual(self.writer.written, [])
+        self.assertEqual(self.sender.end(), b"")
+
+    def test_groups_at_or_above_the_floor_go_out(self) -> None:
+        self.sender.supersede([before_group(3)])
+        self.tagged(MessageOptions(3), MessageOptions(4, 2), MessageOptions(2**64 - 1))
+        self.assertEqual(len(self.writer.written), 3)
+        self.assertEqual(self.sender.end(), encode_frame(FrameType.STREAM_COUNT, encode_varint(3)))
+
+    def test_a_lower_before_group_does_not_lower_the_floor(self) -> None:
+        self.sender.supersede([before_group(3)])
+        self.sender.supersede([before_group(1)])
+        self.sender.supersede([before_group(2), from_layer(5)])
+        frame = encode_frame(FrameType.MESSAGE, b"x")
+        self.assertTrue(self.sender.try_send(FLOW, frame, MessageOptions(2)))
+        self.assertEqual(self.writer.written, [])
+
+    def test_the_other_supersedes_set_no_floor(self) -> None:
+        self.sender.supersede()
+        self.sender.supersede([from_layer(1)])
+        self.sender.supersede([before_group(0)])
+        self.tagged(MessageOptions(), MessageOptions(0, 3), MessageOptions(1))
+        self.assertEqual(len(self.writer.written), 3)
+
+    def test_the_floor_is_not_set_where_the_sender_is_disabled(self) -> None:
+        sender = MessageStreamSender(self.writer)
+        sender.supersede([before_group(9)])
+        sender.enable()
+        self.assertTrue(sender.try_send(FLOW, encode_frame(FrameType.MESSAGE, b"x")))
+        self.assertEqual(len(self.writer.written), 1)
+
+    def test_a_message_waiting_for_a_stream_is_dropped_when_the_floor_rises_past_it(self) -> None:
+        frame = encode_frame(FrameType.MESSAGE, b"x")
+        for _ in range(MESSAGE_STREAM_LIMIT):
+            self.assertTrue(self.sender.try_send(FLOW, frame, MessageOptions(2)))
+        waiting = MessageOptions(1)
+        self.assertFalse(self.sender.try_send(FLOW, frame, waiting))
+        # The supersede resets nothing of group 2 and frees no slot: the message is dropped by
+        # the floor alone, where it would otherwise go on waiting.
+        self.sender.supersede([before_group(2)])
+        self.assertEqual(self.writer.resets, [])
+        self.assertTrue(self.sender.try_send(FLOW, frame, waiting))
+        self.assertEqual(len(self.writer.written), MESSAGE_STREAM_LIMIT)
+
+    def test_a_message_waiting_for_credit_is_dropped_when_the_floor_rises_past_it(self) -> None:
+        frame = encode_frame(FrameType.MESSAGE, b"x")
+        self.writer.credit = False
+        self.assertFalse(self.sender.try_send(FLOW, frame, MessageOptions(1)))
+        self.sender.supersede([before_group(2)])
+        # Credit has still not come, yet the message is gone.
+        self.assertTrue(self.sender.try_send(FLOW, frame, MessageOptions(1)))
+        self.assertEqual(self.writer.written, [])
+        self.assertFalse(self.sender.try_send(FLOW, frame, MessageOptions(2)))
+
+    def test_a_pending_message_below_the_floor_is_dropped_as_before(self) -> None:
+        old = self.sender.register(MessageOptions(1))
+        self.sender.supersede([before_group(2)])
+        self.assertTrue(old.dropped)
+
     def test_stream_count_counts_the_streams_that_were_not_abandoned(self) -> None:
         frame = encode_frame(FrameType.MESSAGE, b"x")
         for _ in range(4):

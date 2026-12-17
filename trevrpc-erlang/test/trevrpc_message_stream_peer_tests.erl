@@ -336,7 +336,8 @@ supersede_requests_test() ->
 %% As supersede_requests_test, but the requests that wait for credit are sent
 %% with message options and the call supersedes by group: those of groups below
 %% 2 are never sent, the one of group 2, sent before the supersede, still goes,
-%% and so does a request with options that comes after it, even of group 1.
+%% and so does a request of group 2 that comes after it, while one of group 1
+%% that comes after it is dropped too, its send succeeding.
 supersede_requests_by_tag_test() ->
     with_peer(#{max_streams_uni => 3, max_stream_data_uni => 1000}, fun(Channel, Conn) ->
         Asked = trevrpc_test_message_streams:trace_credit_requests(),
@@ -354,7 +355,8 @@ supersede_requests_by_tag_test() ->
             ok = trevrpc_client:send(Call, Message(6), #{group => 1, layer => 1}),
             trevrpc_test_message_streams:await_credit_request(),
             ok = trevrpc_client:supersede(Call, [{before_group, 2}]),
-            ok = trevrpc_client:send(Call, Message(7), #{group => 1}),
+            ok = trevrpc_client:send(Call, Message(7), #{group => 2}),
+            ok = trevrpc_client:send(Call, Message(8), #{group => 1}),
             %% The test reads the streams, which returns their credit.
             Received = trevrpc_test_message_streams:read_streams(Conn, 5, ?MAX_FRAME),
             ok = trevrpc_client:close_send(Call),

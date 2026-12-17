@@ -618,7 +618,8 @@ private fun expectMetadata(
 
 /**
  * The droppable scenario, or droppable-tagged when [tagged] is set: then the large requests are of
- * group 1 and layer 1, a key of group 2 follows them, and the `last` request supersedes layer 1 only.
+ * group 1 and layer 1, a key of group 2 and a `late` request of group 1 follow them, and the `last`
+ * request supersedes layer 1 only.
  * The large messages are distinct (the index as two digits, padded with 'x'), so that every response
  * can be matched to its request.
  */
@@ -628,7 +629,8 @@ private suspend fun droppable(
 ) {
     val large = (0 until 20).map { "%02d".format(it).padEnd(16384, 'x') }
     val key = "20".padEnd(16384, 'x')
-    val counts = mapOf("first" to 1, "last" to 3) + large.associateWith { 1 } + (if (tagged) mapOf(key to 1) else emptyMap())
+    // Cronet has no message streams, so the `late` request, of a group superseded before it, arrives too.
+    val counts = mapOf("first" to 1, "last" to 3) + large.associateWith { 1 } + (if (tagged) mapOf(key to 1, "late" to 1) else emptyMap())
     val requests = Channel<EchoRequest>(Channel.UNLIMITED)
     requests.send(request("first", count = 1))
     val response = ResponseMetadata()
@@ -640,6 +642,7 @@ private suspend fun droppable(
             if (tagged) {
                 for (message in large) requests.send(request(message, count = 1, group = 1, layer = 1))
                 requests.send(request(key, count = 1, group = 2))
+                requests.send(request("late", count = 1, group = 1, layer = 1))
                 requests.send(request("last", count = 3, supersede = true, group = 2, supersedeFromLayer = 1))
             } else {
                 for (message in large) requests.send(request(message, count = 1))
@@ -659,7 +662,10 @@ private suspend fun droppable(
     for ((message, index) in listOf("first" to 0, "last" to 0, "last" to 1, "last" to 2)) {
         expect((message to index) in seen) { "the response ($message, $index) is missing" }
     }
-    if (tagged) expect((key to 0) in seen) { "the key's response is missing" }
+    if (tagged) {
+        expect((key to 0) in seen) { "the key's response is missing" }
+        expect(("late" to 0) in seen) { "the late request's response is missing on a transport without message streams" }
+    }
     // A reliable transport: every request arrives, every response comes back, and none of
     // them on a message stream.
     val total = counts.values.sum()

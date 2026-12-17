@@ -38,6 +38,15 @@ pub type SupersedeFilter {
   /// keyframe, abandons what is left of the older groups without touching
   /// the messages of that group, or of later groups, that are still being
   /// written.
+  ///
+  /// Unlike the other filters, it lasts: the sender also drops every message
+  /// of a group below the given one that it takes for a message stream
+  /// afterwards, so the messages of older groups that the runtime had not
+  /// handed to it yet when the call superseded, or that the application
+  /// sends later, do not go out after it either. The send of a dropped
+  /// message succeeds, as one that went out. A call that supersedes by group
+  /// should therefore tag every message: an untagged one is group 0, which
+  /// any `BeforeGroup` above 0 drops.
   BeforeGroup(Int)
   /// Selects the messages whose layer is the given one or higher, in every
   /// group. Superseding with it sheds the messages that fewer others depend

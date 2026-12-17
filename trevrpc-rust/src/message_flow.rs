@@ -535,6 +535,14 @@ struct ControlState {
     /// A supersede selected the message in the writer's hand: it drops it, and resets the stream
     /// it has opened for it.
     held_abandoned: bool,
+    /// The highest group that a supersede abandoned every message below: a message of a lower
+    /// group is dropped when the sender takes it, so that the messages that the call had taken
+    /// from the application ahead of the supersede, or that it sends after it, do not go out.
+    /// It never goes down.
+    group_floor: u64,
+    /// Set for a client call's sender, which has no message streams until the server's ANSWER
+    /// accepts them: until then a supersede does not set the floor, as it abandons nothing.
+    gate: Option<Accepted>,
     /// The streams that are finished and not yet known to be delivered, with their lengths: they
     /// hold one of the direction's [`MAX_OPEN_STREAMS`] slots, and their bytes count toward the
     /// budget, until the peer has read or stopped them.
@@ -752,12 +760,21 @@ impl Control {
         self.state.lock_unpoisoned().finished
     }
 
+    /// Whether a message sent with `options` is dropped because its group was superseded.
+    fn below_floor(&self, options: MessageOptions) -> bool {
+        options.group() < self.state.lock_unpoisoned().group_floor
+    }
+
     /// Abandons the messages of the direction that `filters` select, and that no stream was
     /// finished for: the waiting ones are dropped, and the writer drops the one in its hand and
     /// resets the stream it has opened for it. A stream that is finished is left alone, and so is
-    /// every message that no filter selects.
+    /// every message that no filter selects. A [`SupersedeFilter::before_group`] also raises the
+    /// group floor, below which every message taken from now on is dropped.
     fn supersede(&self, filters: &[SupersedeFilter]) {
         let mut state = self.state.lock_unpoisoned();
+        if state.gate.as_ref().is_none_or(Accepted::get) {
+            state.group_floor = state.group_floor.max(message_options::group_floor(filters));
+        }
         if filters.is_empty() {
             state.queue.clear();
         } else {
@@ -803,6 +820,16 @@ enum Room {
 /// newest message. A message sent afterwards is not affected, and always arrives, and neither is
 /// a message that no filter selects, whether it waits, is being written or is finished. An
 /// abandoned message is not counted.
+///
+/// A [`SupersedeFilter::before_group`] lasts, though: the direction keeps the highest group it was
+/// given, and drops every message of a lower group that it takes afterwards, with no stream and
+/// no count, and the send succeeds as if it went out. That reaches the messages of the older groups
+/// that the call had taken from the application before the supersede and has not handed to the
+/// sender yet, such as a batch of the response stream that was ready, or the requests that wait in
+/// front of the writer of a client call, and those that wait for room, for the budget or for
+/// stream credit. A call that supersedes by group should tag every message: an untagged one is
+/// group 0, which any `before_group` above 0 drops. [`SupersedeFilter::from_layer`], and a
+/// supersede with no filter, do not set it.
 ///
 /// It does nothing for a direction that does not use message streams, or has ended.
 #[derive(Clone, Debug)]
@@ -861,6 +888,9 @@ pub(crate) enum Sent {
     /// The message waits for the direction's writer, which puts it on a stream of its own unless
     /// a supersede drops it first.
     Queued,
+    /// The message's group was superseded before the sender took it: it is dropped, with no
+    /// stream and no count, as if it went out.
+    Superseded,
     /// The call's cancellation fired first.
     Cancelled,
 }
@@ -984,6 +1014,15 @@ impl StreamSender {
         self
     }
 
+    /// Makes a supersede set the group floor only once `accepted` is set, which is when the
+    /// server's ANSWER accepts the call's message streams; before, the call's messages go on its
+    /// stream and a supersede abandons none.
+    #[must_use]
+    pub(crate) fn gated_by(self, accepted: &Accepted) -> Self {
+        self.control.state.lock_unpoisoned().gate = Some(accepted.clone());
+        self
+    }
+
     /// The handle that supersedes this sender's streams.
     pub(crate) fn supersede_handle(&self) -> Supersede {
         Supersede(Arc::clone(&self.control))
@@ -1046,7 +1085,9 @@ impl StreamSender {
 
     /// Queues `message`, sent with `options`, for a message stream of its own, frame and FIN
     /// together, which the direction's writer opens and writes in turn. A supersede drops it, or
-    /// resets its stream, if it selects `options`.
+    /// resets its stream, if it selects `options`. A message of a group below the direction's
+    /// group floor, which a [`SupersedeFilter::before_group`] raised, is dropped at once, or when
+    /// the wait for room ends, and the result is [`Sent::Superseded`].
     ///
     /// Waits for room when the direction's [`MAX_OPEN_STREAMS`] slots are taken by messages that
     /// wait, the one being written and streams not yet delivered. The wait ends when `cancelled`
@@ -1062,6 +1103,10 @@ impl StreamSender {
         options: MessageOptions,
         mut cancelled: Pin<&mut impl Future<Output = ()>>,
     ) -> Result<Sent> {
+        // Its group was superseded before the sender took it: nothing is encoded for it.
+        if self.control.below_floor(options) {
+            return Ok(Sent::Superseded);
+        }
         let [head, payload] = self.frame(message)?;
         let used = if payload.is_empty() { 1 } else { 2 };
         let len = u64::try_from(head.len().saturating_add(payload.len())).unwrap_or(u64::MAX);
@@ -1071,6 +1116,10 @@ impl StreamSender {
             let changed = self.control.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            // A supersede while it waits drops it too.
+            if self.control.below_floor(options) {
+                return Ok(Sent::Superseded);
+            }
             match self.control.room() {
                 Room::Free => break,
                 Room::Sealed => return Err(sealed()),
@@ -1089,6 +1138,10 @@ impl StreamSender {
         }
         if let Some(failure) = &state.failure {
             return Err(failure.clone());
+        }
+        // A supersede may have come while the send waited for room.
+        if options.group() < state.group_floor {
+            return Ok(Sent::Superseded);
         }
         let priority = state.priority;
         state.queue.push_back(Queued {
@@ -2104,13 +2157,14 @@ mod tests {
             SupersedeFilter::before_group(3),
             SupersedeFilter::from_layer(2),
         ]);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The supersede decides under the lock before it returns: no wait is needed to see that
+        // it left the message alone.
         let (writer, abandoned) = {
             let state = sender.control.state.lock().unwrap();
             (state.writer, state.held_abandoned)
         };
         assert_eq!(writer, Writer::Holding, "the message was dropped");
-        assert!(!abandoned);
+        assert!(!abandoned, "the supersede selected the message");
 
         // ... and a filter that does reaches the stream the writer has opened.
         supersede.supersede_matching(&[SupersedeFilter::from_layer(1)]);
@@ -2123,7 +2177,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_that_is_sent_after_a_supersede_is_not_affected_whatever_its_tag() {
+    async fn a_message_that_is_sent_after_a_supersede_is_not_affected_unless_its_group_is_below_the_floor()
+     {
         let (_client, _server, client, server) = crate::test_io::quic_pair().await;
         let mut sender = sender(&client, 1);
         let supersede = sender.supersede_handle();
@@ -2134,18 +2189,211 @@ mod tests {
         )
         .await;
 
-        supersede.supersede_matching(&[SupersedeFilter::before_group(9)]);
+        // A supersede of a layer, and one without filters, set no floor: whatever the tag, what
+        // is sent after them goes out.
+        supersede.supersede_matching(&[SupersedeFilter::from_layer(0)]);
+        supersede.supersede_matching(&[]);
         let mut never = std::pin::pin!(std::future::pending::<()>());
-        sender
-            .send(&Bytes::from_static(b"newest"), tagged(1, 0), never.as_mut())
+        for (message, options) in [
+            (&b"untagged"[..], MessageOptions::default()),
+            (b"newest", tagged(1, 0)),
+        ] {
+            assert_eq!(
+                sender
+                    .send(&Bytes::copy_from_slice(message), options, never.as_mut())
+                    .await
+                    .expect("a send"),
+                Sent::Queued
+            );
+        }
+        sender.control.reap(held);
+        assert_eq!(next_message(&server).await, b"untagged");
+        assert_eq!(next_message(&server).await, b"newest");
+        assert_eq!(seal(&sender).await, 2);
+    }
+
+    /// A sender whose supersede handle has raised the group floor to 3, and the streams that
+    /// `server` accepts of it.
+    async fn sender_with_floor_3() -> (StreamSender, Supersede, quinn::Connection) {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        supersede.supersede_matching(&[SupersedeFilter::before_group(3)]);
+        (sender, supersede, server)
+    }
+
+    #[tokio::test]
+    async fn a_message_of_an_older_group_taken_after_a_group_supersede_is_dropped_and_not_counted()
+    {
+        let (mut sender, supersede, server) = sender_with_floor_3().await;
+        // A lower group, a layer and no filter at all leave the floor where it is.
+        supersede.supersede_matching(&[SupersedeFilter::before_group(1)]);
+        supersede.supersede_matching(&[SupersedeFilter::from_layer(0)]);
+        supersede.supersede_matching(&[]);
+        assert_eq!(sender.control.state.lock().unwrap().group_floor, 3);
+
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        for (message, options, expected) in [
+            (&b"older"[..], tagged(2, 0), Sent::Superseded),
+            (b"older top", tagged(1, 2), Sent::Superseded),
+            // An untagged message is group 0.
+            (b"untagged", MessageOptions::default(), Sent::Superseded),
+            (b"keyframe", tagged(3, 0), Sent::Queued),
+            (b"newer", tagged(4, 1), Sent::Queued),
+        ] {
+            let sent = sender
+                .send(&Bytes::copy_from_slice(message), options, never.as_mut())
+                .await
+                .expect("a send");
+            assert_eq!(sent, expected, "{}", String::from_utf8_lossy(message));
+        }
+        // Only the two of group 3 and later got a stream, and only they are counted.
+        assert_eq!(seal(&sender).await, 2);
+        assert_eq!(next_message(&server).await, b"keyframe");
+        assert_eq!(next_message(&server).await, b"newer");
+    }
+
+    #[tokio::test]
+    async fn a_higher_group_supersede_raises_the_floor() {
+        let (mut sender, supersede, _server) = sender_with_floor_3().await;
+        supersede.supersede_matching(&[SupersedeFilter::before_group(5)]);
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        let sent = sender
+            .send(&Bytes::from_static(b"four"), tagged(4, 0), never.as_mut())
             .await
             .expect("a send");
-        sender.control.reap(held);
-        assert_eq!(next_message(&server).await, b"newest");
+        assert_eq!(sent, Sent::Superseded);
+        assert_eq!(seal(&sender).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_supersede_of_a_layer_or_without_filters_sets_no_floor() {
+        let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        supersede.supersede_matching(&[SupersedeFilter::from_layer(1)]);
+        supersede.supersede_matching(&[]);
+        supersede.supersede_matching(&[SupersedeFilter::before_group(0)]);
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        let sent = sender
+            .send(
+                &Bytes::from_static(b"untagged"),
+                MessageOptions::default(),
+                never.as_mut(),
+            )
+            .await
+            .expect("a send");
+        assert_eq!(sent, Sent::Queued);
         assert_eq!(seal(&sender).await, 1);
-        assert!(
-            no_stream_arrives(&server).await,
-            "an old message got a stream"
+    }
+
+    #[tokio::test]
+    async fn a_send_that_waits_for_room_is_dropped_when_a_supersede_raises_the_floor_past_it() {
+        let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        occupy(&sender, MAX_OPEN_STREAMS);
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        let message = Bytes::from_static(b"waits");
+
+        let mut send = Box::pin(sender.send(&message, tagged(1, 0), never.as_mut()));
+        assert!(poll_once(&mut send).await.is_pending());
+        // No room is made: the supersede alone ends the wait.
+        supersede.supersede_matching(&[SupersedeFilter::before_group(2)]);
+        assert_eq!(send.await.expect("a send"), Sent::Superseded);
+        // Only the streams that `occupy` made are counted.
+        assert_eq!(
+            seal(&sender).await,
+            u64::try_from(MAX_OPEN_STREAMS).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_that_wait_for_the_budget_are_dropped_when_the_floor_rises_past_them() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let held = exhaust_budget(&sender);
+        queue_behind_the_budget(
+            &mut sender,
+            &[
+                (b"held", tagged(1, 0)),
+                (b"queued", tagged(1, 1)),
+                (b"keep", tagged(2, 0)),
+            ],
+        )
+        .await;
+        supersede.supersede_matching(&[SupersedeFilter::before_group(2)]);
+        // One that is taken while the writer still holds the first is dropped as well.
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        assert_eq!(
+            sender
+                .send(&Bytes::from_static(b"late"), tagged(1, 0), never.as_mut())
+                .await
+                .expect("a send"),
+            Sent::Superseded
+        );
+        sender.control.reap(held);
+        assert_eq!(next_message(&server).await, b"keep");
+        assert_eq!(seal(&sender).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_waits_for_stream_credit_is_dropped_when_the_floor_rises_past_it() {
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        // Use up the peer's stream credit with streams that nothing reads.
+        let mut taken = Vec::new();
+        while let Some(opened) = client.open_uni().now_or_never() {
+            taken.push(opened.expect("a stream"));
+            assert!(taken.len() < 10_000, "the peer grants unlimited credit");
+        }
+        let mut sender = sender(&client, 1);
+        let supersede = sender.supersede_handle();
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        sender
+            .send(&Bytes::from_static(b"waits"), tagged(1, 0), never.as_mut())
+            .await
+            .expect("a send");
+        sender
+            .control
+            .until(|state| state.writer == Writer::Holding)
+            .await;
+
+        supersede.supersede_matching(&[SupersedeFilter::before_group(2)]);
+        // The writer ends its wait for credit and drops the message.
+        sender
+            .control
+            .until(|state| state.writer != Writer::Holding)
+            .await;
+        assert_eq!(seal(&sender).await, 0);
+        drop(taken);
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_client_sender_sets_no_floor_until_the_answer_accepts_message_streams() {
+        let (_client, _server, client, _server_connection) = crate::test_io::quic_pair().await;
+        let accepted = Accepted::default();
+        let mut sender = sender(&client, 1).gated_by(&accepted);
+        let supersede = sender.supersede_handle();
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+
+        supersede.supersede_matching(&[SupersedeFilter::before_group(3)]);
+        assert_eq!(
+            sender
+                .send(&Bytes::from_static(b"early"), tagged(1, 0), never.as_mut())
+                .await
+                .expect("a send"),
+            Sent::Queued
+        );
+        accepted.set();
+        supersede.supersede_matching(&[SupersedeFilter::before_group(3)]);
+        assert_eq!(
+            sender
+                .send(&Bytes::from_static(b"late"), tagged(1, 0), never.as_mut())
+                .await
+                .expect("a send"),
+            Sent::Superseded
         );
     }
 

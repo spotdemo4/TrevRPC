@@ -2766,6 +2766,92 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_supersede_by_group_reaches_the_requests_the_writer_had_already_taken() {
+        use crate::BoxStream;
+        use crate::message_flow::{Accepted, StreamLink, StreamSender};
+        use crate::message_options::SupersedeFilter;
+        use futures_util::StreamExt as _;
+
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let streams = StreamSender::new(
+            StreamLink::native(client.clone(), 1),
+            4,
+            DEFAULT_MAX_FRAME_SIZE,
+            None,
+        )
+        .expect("a sender");
+        let handle = streams.supersede_handle();
+        let accepted = Accepted::default();
+        accepted.set();
+        let mut flow = RequestFlow {
+            datagrams: None,
+            streams: Some(streams),
+            accepted,
+        };
+        // The application's stream: the writer takes all four messages in one batch, and the
+        // third is the first of group 2, which supersedes the groups before it as it is taken.
+        // The first two are in the batch by then, and the fourth is of the older group again.
+        let tag = |group: u64| crate::MessageOptions::new().with_group(group);
+        let messages = [(1, 1_u8), (1, 2), (2, 3), (1, 4), (2, 5)];
+        let supersede = handle.clone();
+        let mut body: BoxStream<Vec<u8>> = Box::pin(futures_util::stream::iter(messages).map(
+            move |(group, number)| {
+                if number == 3 {
+                    supersede.supersede_matching(&[SupersedeFilter::before_group(2)]);
+                }
+                supersede.set_message_options(tag(group));
+                Ok(vec![number; 4])
+            },
+        ));
+        let mut sink = Sink::default();
+        write_request_stream_flow(
+            &mut sink,
+            &RpcRequest::new("/s/m"),
+            &mut body,
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut flow,
+            &mut MessageEncoder::default(),
+            None,
+        )
+        .await
+        .expect("the request should write");
+
+        // Only the messages of group 2 got a stream, and only they are announced.
+        let mut recv = Script::new(sink.0.concat());
+        let mut frames = Vec::new();
+        while let Some(header) =
+            next_known_header(&mut recv, DEFAULT_MAX_FRAME_SIZE, &mut |_| Ok(()))
+                .await
+                .expect("the wire should parse")
+        {
+            let payload = super::read_payload(&mut recv, header.payload_len)
+                .await
+                .unwrap();
+            frames.push((header.frame_type, payload.to_vec()));
+        }
+        assert_eq!(
+            frames,
+            [
+                (frame_type::REQUEST, frames[0].1.clone()),
+                (frame_type::STREAM_COUNT, vec![2])
+            ]
+        );
+        let mut arrived = Vec::new();
+        for _ in 0..2 {
+            let mut recv = server.accept_uni().await.expect("a stream");
+            arrived.push(recv.read_to_end(1024).await.expect("the stream ends"));
+        }
+        arrived.sort();
+        assert_eq!(
+            arrived,
+            [
+                [0x00, 0x04, 0x00, 0x04, 3, 3, 3, 3],
+                [0x00, 0x04, 0x00, 0x04, 5, 5, 5, 5]
+            ]
+        );
+    }
+
     /// What a [`Recorder`] saw, in order.
     #[derive(Debug, PartialEq, Eq)]
     enum Written {

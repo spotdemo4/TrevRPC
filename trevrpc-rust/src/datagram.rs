@@ -863,9 +863,11 @@ impl Demux {
                 .timed(timed),
             )
         });
+        let accepted = Accepted::default();
         let request_streams =
             if streams && kind.streams_requests() && !delivery.requests.is_reliable() {
                 self.stream_sender(flow, supersede)
+                    .map(|streams| streams.gated_by(&accepted))
             } else {
                 None
             };
@@ -886,7 +888,7 @@ impl Demux {
             message_streams: streams,
             requests: delivery.requests.is_unreliable().then_some(sender),
             request_streams,
-            accepted: Accepted::default(),
+            accepted,
             responses,
             expected,
             guard: FlowGuard {

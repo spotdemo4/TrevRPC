@@ -83,7 +83,13 @@ class SupersedeFilter:
 def before_group(group: int) -> SupersedeFilter:
     """Selects the messages whose group is below `group`. Superseding with it right before the
     first message of a new group, such as a keyframe, abandons what is left of the older groups
-    without touching the messages of `group`, or of later groups, that are still being written."""
+    without touching the messages of `group`, or of later groups, that are still being written.
+
+    Unlike `from_layer`, it lasts: the sender also drops every message of a group below `group`
+    that it takes for a message stream afterwards, such as one sent after the supersede or one
+    that the application held back in a buffer of its own, and the `send()` that handed it over
+    succeeds as if it went out. A call that supersedes by group should therefore tag every
+    message: an untagged one is group 0, which any `before_group` above 0 drops."""
     _check("group", group, MAX_GROUP)
     return SupersedeFilter("before_group", group)
 
@@ -94,6 +100,12 @@ def from_layer(layer: int) -> SupersedeFilter:
     layer of a video, decodable. `from_layer(0)` selects every message."""
     _check("layer", layer, MAX_LAYER)
     return SupersedeFilter("from_layer", layer)
+
+
+def supersede_group_floor(filters: Sequence[SupersedeFilter]) -> int:
+    """The highest group below which `filters` abandon every message, which the sender keeps
+    abandoning messages below (see `before_group`), or 0 for filters without a `before_group`."""
+    return max((f.value for f in filters if f.kind == "before_group"), default=0)
 
 
 def supersede_selects(filters: Sequence[SupersedeFilter], options: MessageOptions) -> bool:

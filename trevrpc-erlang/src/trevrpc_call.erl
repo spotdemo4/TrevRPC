@@ -204,7 +204,8 @@ the messages the call sent while the connection had no room for another
 stream, or no stream credit; a stream the connection took, its FIN
 included, is not reset, even before the client acknowledged it, so its
 message still arrives. It affects only the messages `send/2` already
-put on message streams, never those it sends afterwards, and does nothing
+put on message streams, never those it sends afterwards (but see
+`{before_group, Group}` in `supersede/2`), and does nothing
 where the call has no message streams: on a route whose responses are not
 `droppable` or `unreliable`, when the client did not ask for message
 streams, on transports other than native QUIC, and on WebTransport.
@@ -224,7 +225,14 @@ if any filter selects it, and the others are written as if nothing happened:
   (an unsigned 64-bit integer): superseding with it right before the first
   message of a new group, such as a keyframe, abandons what is left of the
   older groups without touching the messages of the new group that are still
-  being written.
+  being written. Unlike the other filters, it lasts: the sender also drops
+  every message of a group below `Group` that it takes for a message stream
+  afterwards, so the messages of older groups that were not handed to it yet
+  when the call superseded, such as those a datagram that failed was to carry,
+  do not go out after it either, and neither do those sent later. The send
+  of a dropped message succeeds, as one that went out. A call that supersedes
+  by group should therefore tag every message: an untagged one is group 0,
+  which any `before_group` above 0 drops.
 - `{from_layer, Layer}` (0 to 255) selects the messages whose layer is `Layer`
   or higher, in every group: it sheds the messages that fewer others depend on
   and keeps the lower layers, such as the base layer of a video, decodable.
@@ -232,8 +240,10 @@ if any filter selects it, and the others are written as if nothing happened:
 
 An empty list of filters selects every message, as `supersede/1` does. Raises
 `badarg` for a filter that is none of these. Like `supersede/1`, it affects
-only the messages `send/2,3` already put on message streams, and messages that
-went in datagrams, or on the call's stream, ignore their tags.
+only the messages `send/2,3` already put on message streams, except that
+`before_group` also drops the messages of the older groups sent afterwards, as
+above; messages that went in datagrams, or on the call's stream, ignore their
+tags and are never dropped.
 """.
 -spec supersede(call(), [trevrpc_message_options:filter()]) -> ok.
 supersede(Call, Filters) ->
@@ -389,7 +399,7 @@ send_apart(Call, #call_state{headers_sent = false} = State, Frame, Tag) ->
 send_apart(Call, #call_state{datagram_sender = undefined} = State, Frame, Tag) ->
     stream_message(Call, State#call_state{messages_sent = true}, Frame, Tag);
 send_apart(Call, #call_state{datagram_sender = Sender} = State, Frame, Tag) ->
-    case trevrpc_datagram_sender:send(Frame, Call#call.deadline, Sender) of
+    case trevrpc_datagram_sender:send(Frame, Tag, Call#call.deadline, Sender) of
         {sent, Next} ->
             put_state(Call, State#call_state{datagram_sender = Next, messages_sent = true});
         {stream, Next} ->

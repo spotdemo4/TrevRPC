@@ -14,8 +14,18 @@
 %% and drops the messages that have not got a stream yet. A message keeps the
 %% tag it was sent with (`m:trevrpc_message_options`, never sent to the peer)
 %% while it has a slot, and `supersede/2` abandons only the messages whose tag
-%% its filters select, leaving the others in their slots, in their order. A
-%% stream the
+%% its filters select, leaving the others in their slots, in their order.
+%%
+%% A `{before_group, Group}` filter lasts: the sender keeps the highest group
+%% it was given, its group floor, and drops every message of a lower group it
+%% takes afterwards, without a stream, a count, or an error for the send that
+%% handed it over: it succeeds as if the message had gone out. That reaches
+%% the messages the caller took from the application but had not handed over
+%% yet when it superseded, such as those the datagram sender still holds, and
+%% those the application sends later. The other filters, and a supersede
+%% without any, abandon what the sender holds and leave the floor where it is.
+%% A message that waits for a slot is dropped when the floor rises past it.
+%% A stream the
 %% connection took, FIN included, is never reset, even before the peer
 %% acknowledged it, since the receiver may have read it already, and it
 %% counts towards the STREAM_COUNT that `finish/2` returns. So the count
@@ -51,6 +61,7 @@
     send/3,
     send/4,
     offer/2,
+    offer/3,
     supersede/1,
     supersede/2,
     set_priority/2,
@@ -106,6 +117,9 @@
     deadline :: trevrpc_stream:deadline(),
     priority :: trevrpc_priority:priority() | undefined,
     owner :: reference() | undefined,
+    %% The highest group a supersede abandoned the groups below: a message of
+    %% a lower group is dropped when the sender takes it.
+    group_floor = 0 :: non_neg_integer(),
     %% The messages that have a slot, oldest first.
     slots = [] :: [#slot{}],
     %% Callers waiting for a slot, oldest first, each with the alias that
@@ -227,17 +241,28 @@ is dropped, as a datagram that is lost: the datagram sender offers the
 frames of its datagrams that failed, whose messages the application sent as
 unreliable ones, so that messages that fit a datagram are not held back
 behind messages for the streams. Go and Rust make the caller wait instead. The
-message takes the default tag (see `send/4`): it was sent as a datagram, which
-ignores its tag, and goes on a stream only because the datagram failed.
+message takes the default tag (see `offer/3` for one that has its own).
 """.
 -spec offer(iodata(), sender()) -> ok.
-offer(Frame, #sender{pid = Pid}) ->
-    Pid ! {?MODULE, offer, iolist_to_binary(Frame)},
+offer(Frame, Sender) ->
+    offer(Frame, trevrpc_message_options:default(), Sender).
+
+-doc """
+`offer/2` for a message with the tag `Tag` (see `send/4`): the message was sent
+as a datagram, which ignores its tag, and goes on a stream only because the
+datagram failed, so it keeps the tag it was sent with, and a supersede that
+selects it, or dropped its group, abandons it as it does a message sent on a
+stream.
+""".
+-spec offer(iodata(), trevrpc_message_options:tag(), sender()) -> ok.
+offer(Frame, Tag, #sender{pid = Pid}) ->
+    Pid ! {?MODULE, offer, iolist_to_binary(Frame), Tag},
     ok.
 
 -doc """
 Abandons every stream the sender is still writing, and drops the
-messages that have no stream yet. A message sent after it is not affected.
+messages that have no stream yet. A message sent after it is not affected,
+and neither is the group floor.
 """.
 -spec supersede(sender() | undefined) -> ok.
 supersede(Sender) ->
@@ -247,6 +272,13 @@ supersede(Sender) ->
 `supersede/1` for the messages that `Filters` select by their tags (see
 `m:trevrpc_message_options`): a message is abandoned if any filter selects it,
 and the others go on as if nothing happened. No filter selects every message.
+
+A `{before_group, Group}` filter also raises the sender's group floor to
+`Group`, if that is higher than it is: a message of a lower group that the
+sender takes afterwards is dropped, though the send that handed it over
+succeeds (see the module's description). A message sent after the supersede
+should therefore carry its group; an untagged one is group 0, which any
+`before_group` above 0 drops. The other filters leave the floor alone.
 """.
 -spec supersede(trevrpc_message_options:selector(), sender() | undefined) -> ok.
 supersede(_Filters, undefined) ->
@@ -334,8 +366,8 @@ loop(#proc{ref = Ref, owner = Owner} = Proc) ->
     receive
         {?MODULE, send, Alias, Frame, Tag} ->
             loop(taken(Alias, Frame, Tag, Proc));
-        {?MODULE, offer, Frame} ->
-            loop(offered(Frame, Proc));
+        {?MODULE, offer, Frame, Tag} ->
+            loop(offered(Frame, Tag, Proc));
         {?MODULE, cancel, Alias} ->
             loop(Proc#proc{
                 waiting = queue:filter(fun({A, _, _}) -> A =/= Alias end, Proc#proc.waiting)
@@ -365,9 +397,15 @@ loop(#proc{ref = Ref, owner = Owner} = Proc) ->
             loop(Proc)
     end.
 
-%% A message from a caller takes a slot, or waits for one.
+%% A message from a caller takes a slot, or waits for one. One of a group
+%% below the floor is dropped, and its send succeeds.
 taken(Alias, _Frame, _Tag, #proc{closed = true} = Proc) ->
     Alias ! {Alias, {error, closed}},
+    Proc;
+taken(Alias, _Frame, Tag, #proc{group_floor = Floor} = Proc) when
+    element(1, Tag) < Floor
+->
+    Alias ! {Alias, ok},
     Proc;
 taken(Alias, Frame, Tag, #proc{slots = Slots} = Proc) when length(Slots) < ?SLOTS ->
     Alias ! {Alias, ok},
@@ -380,16 +418,18 @@ new_slot(Frame, Tag, #proc{prefix = Prefix}) ->
 
 %% A frame offered without waiting takes a slot, or a place in the queue of
 %% those that wait while it has room, and is dropped otherwise.
-offered(_Frame, #proc{closed = true} = Proc) ->
+offered(_Frame, _Tag, #proc{closed = true} = Proc) ->
     Proc;
-offered(Frame, #proc{slots = Slots} = Proc) when length(Slots) < ?SLOTS ->
-    advance(Proc#proc{slots = Slots ++ [new_slot(Frame, trevrpc_message_options:default(), Proc)]});
-offered(Frame, #proc{waiting = Waiting, offers = Offers, offer_bytes = Bytes} = Proc) ->
+offered(_Frame, Tag, #proc{group_floor = Floor} = Proc) when element(1, Tag) < Floor ->
+    Proc;
+offered(Frame, Tag, #proc{slots = Slots} = Proc) when length(Slots) < ?SLOTS ->
+    advance(Proc#proc{slots = Slots ++ [new_slot(Frame, Tag, Proc)]});
+offered(Frame, Tag, #proc{waiting = Waiting, offers = Offers, offer_bytes = Bytes} = Proc) ->
     Size = byte_size(Frame),
     case Offers < ?OFFERS andalso (Offers =:= 0 orelse Bytes + Size =< ?OFFER_BYTES) of
         true ->
             Proc#proc{
-                waiting = queue:in({none, Frame, trevrpc_message_options:default()}, Waiting),
+                waiting = queue:in({none, Frame, Tag}, Waiting),
                 offers = Offers + 1,
                 offer_bytes = Bytes + Size
             };
@@ -518,8 +558,15 @@ finishing(Alias, #proc{finishing = Finishing} = Proc) ->
 %% and the messages that did not get one are dropped, those in the slots and
 %% the frames offered without waiting that wait for a slot. The others keep
 %% their places. A caller of send/4 that waits for a slot, which cannot be the
-%% owner that superseded, keeps its place: its send has not returned yet.
-superseded(Filters, #proc{slots = Slots, transport = Transport, waiting = Waiting} = Proc) ->
+%% owner that superseded, keeps its place, its send not having returned yet,
+%% unless the supersede raised the group floor past its message, which is
+%% dropped and its send succeeds. The floor is raised by the filters' highest
+%% `before_group`, and by no other.
+superseded(Filters, #proc{slots = Slots, transport = Transport, waiting = Waiting} = Proc0) ->
+    Proc = Proc0#proc{
+        group_floor = max(Proc0#proc.group_floor, trevrpc_message_options:group_floor(Filters))
+    },
+    Floor = Proc#proc.group_floor,
     Selected = fun(Tag) -> trevrpc_message_options:matches(Filters, Tag) end,
     {Abandoned, Kept} = lists:partition(fun(#slot{tag = Tag}) -> Selected(Tag) end, Slots),
     _ = [
@@ -527,7 +574,18 @@ superseded(Filters, #proc{slots = Slots, transport = Transport, waiting = Waitin
      || #slot{id = Id} <- Abandoned, Id =/= undefined
     ],
     Remaining = queue:filter(
-        fun({Alias, _Frame, Tag}) -> Alias =/= none orelse not Selected(Tag) end, Waiting
+        fun({Alias, _Frame, {Group, _Layer} = Tag}) ->
+            case Alias =:= none of
+                true ->
+                    not Selected(Tag);
+                false when Group < Floor ->
+                    reply(Alias, ok),
+                    false;
+                false ->
+                    true
+            end
+        end,
+        Waiting
     ),
     Offered = [Frame || {none, Frame, _Tag} <- queue:to_list(Remaining)],
     Proc#proc{

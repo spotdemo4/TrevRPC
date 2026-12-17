@@ -399,6 +399,13 @@ class BidirectionalStreamingCall {
    * older groups of pictures, and `{ fromLayer: n }` those of layer n and above in every group,
    * such as the frames that no other frame needs. Without, it abandons every one. A filter that is
    * neither, or a number out of range, throws TypeError or RangeError.
+   *
+   * `{ beforeGroup: n }` lasts, unlike the other filters: the call also drops each message of a
+   * group below n that it takes for a message stream afterwards (sending it still succeeds), so
+   * the messages that were queued, or that the application had not sent yet, do not go out after
+   * the supersede either. The highest n of the call's supersedes counts; a supersede without
+   * filters, or with `{ fromLayer }`, leaves it alone. A call that supersedes by group should
+   * therefore tag every message: an untagged one is group 0, which any `beforeGroup` above 0 drops.
    */
   supersedeRequests(...filters) {
     this.#call.supersedeRequests(filters);

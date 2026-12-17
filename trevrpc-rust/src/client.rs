@@ -867,7 +867,9 @@ where
     /// [`Self::supersede_requests_matching`] can select it by. The tag stays with the sender and is
     /// never sent; it matters only to a message that goes on a message stream, which is to say a
     /// call whose requests are droppable (or unreliable and too large for a datagram), over a
-    /// connection and a server that accept message streams.
+    /// connection and a server that accept message streams. A message that was sent after a
+    /// [`SupersedeFilter::before_group`] above its group is dropped, and the send succeeds; tag
+    /// every message of a call that supersedes by group.
     pub fn send_with(
         &self,
         request: T,
@@ -894,8 +896,9 @@ impl<T, C> RequestSender<T, C> {
     /// already: the server never ends the requests before the newest message.
     ///
     /// A message still queued in the call, which the writer has not taken yet, is not affected,
-    /// and neither is a message sent after this call. Neither are messages that travel on the
-    /// call's stream (before the server's ANSWER, or where it accepts no message streams) and
+    /// and neither is a message sent after this call, except for what
+    /// [`SupersedeFilter::before_group`] does through [`Self::supersede_requests_matching`].
+    /// Neither are messages that travel on the call's stream (before the server's ANSWER, or where it accepts no message streams) and
     /// datagrams, which cannot be taken back. It does nothing for a call without request message
     /// streams.
     pub fn supersede_requests(&self) {
@@ -910,7 +913,17 @@ impl<T, C> RequestSender<T, C> {
     /// [`Self::supersede_requests`] does.
     ///
     /// A message that no filter selects is not affected, whether the call's writer has it
-    /// waiting, being written or finished, and neither is a message sent after this call.
+    /// waiting, being written or finished, and neither is a message sent after this call, with
+    /// one exception: [`SupersedeFilter::before_group`] lasts. The call keeps the highest group
+    /// it was given, and drops every message of a lower group that its writer takes for a
+    /// message stream afterwards, with no stream and no count, and its send succeeds as if it
+    /// went out. That reaches the messages of the older groups that were already queued in the
+    /// call, or in the writer's batch, ahead of the supersede, and those sent after it. A call
+    /// that supersedes by group should therefore tag every message (see [`Self::send_with`]): an
+    /// untagged one is group 0, which any `before_group` above 0 drops. A supersede with
+    /// [`SupersedeFilter::from_layer`], or with no filter, sets no such floor. Where the call
+    /// has no message streams, which is until the server's ANSWER accepts them, nothing is
+    /// abandoned and no floor is set.
     pub fn supersede_requests_matching(&self, filters: &[SupersedeFilter]) {
         if let Some(supersede) = self.state.supersede.get() {
             supersede.supersede_matching(filters);

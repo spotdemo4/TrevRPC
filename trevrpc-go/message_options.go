@@ -47,6 +47,13 @@ const (
 // with it right before the first message of a new group, such as a keyframe,
 // abandons what is left of the older groups without touching the messages of
 // group, or of later groups, that are still being written.
+//
+// Unlike the other filters, it lasts: the sender also drops every message of a
+// group below group that it takes for a message stream afterwards, so the
+// messages of older groups that the runtime has read ahead of the supersede, or
+// that wait in a batch or in a buffer of the application's, do not go out after
+// it either. A call that supersedes by group should therefore tag every
+// message: an untagged one is group 0, which any BeforeGroup above 0 drops.
 func BeforeGroup(group uint64) SupersedeFilter {
 	return SupersedeFilter{value: group, kind: filterBeforeGroup}
 }
@@ -79,6 +86,18 @@ func supersedeMatches(filters []SupersedeFilter, options MessageOptions) bool {
 		}
 	}
 	return false
+}
+
+// supersedeGroupFloor returns the highest group below which filters abandon
+// every message, which the sender keeps abandoning messages below, or 0.
+func supersedeGroupFloor(filters []SupersedeFilter) uint64 {
+	var floor uint64
+	for _, filter := range filters {
+		if filter.kind == filterBeforeGroup {
+			floor = max(floor, filter.value)
+		}
+	}
+	return floor
 }
 
 // handlerMessageOptions holds the MessageOptions a handler set with

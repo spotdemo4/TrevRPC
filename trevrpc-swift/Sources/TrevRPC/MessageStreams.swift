@@ -44,6 +44,10 @@ final class MessageStreamSender: Sendable {
         /// The latest message sent: one that a supersede selects while it still waits for a stream
         /// is dropped. It stays after the message left the sender, where it has no effect.
         var pending = Pending(options: MessageOptions())
+        /// The highest group a supersede abandoned the groups below, which only goes up: a message of
+        /// a lower group that a send hands over afterwards is dropped too, so a message that the
+        /// application held back, or that waits for a stream, does not go out after the supersede.
+        var groupFloor: UInt64 = 0
         var open: [UInt64: Open] = [:]
         var nextToken: UInt64 = 0
         /// Streams whose end the stack took: what STREAM_COUNT reports.
@@ -74,7 +78,8 @@ final class MessageStreamSender: Sendable {
     var isEnabled: Bool { state.peek { $0.enabled && !$0.closed } }
 
     /// A message is sent with `options`: a supersede from now on that selects it drops it if it
-    /// waits for a message stream. Sends do not overlap, so this replaces the previous message.
+    /// waits for a message stream, and one before its group has dropped it already. Sends do not
+    /// overlap, so this replaces the previous message.
     func begin(_ options: MessageOptions) {
         state.withLock { $0.pending = Pending(options: options) }
     }
@@ -86,7 +91,9 @@ final class MessageStreamSender: Sendable {
 
     /// Sends the message frame of the latest ``begin(_:)`` on a stream of its own, of the call's
     /// `priority`: waits while the call has `messageStreamLimit` streams open, then for the server's
-    /// stream credit. A message that a supersede selected since it began is dropped instead.
+    /// stream credit. A message that a supersede selected since it began, or whose group is below
+    /// one a supersede with ``SupersedeFilter/beforeGroup(_:)`` abandoned, is dropped instead, and
+    /// is not counted.
     func send(_ frame: [UInt8], priority: Priority?) async -> Outcome {
         enum Slot {
             case token(UInt64)
@@ -95,7 +102,7 @@ final class MessageStreamSender: Sendable {
         }
         let slot = await state.wait { state -> Slot? in
             if state.closed { return .closed }
-            if state.pending.superseded { return .superseded }
+            if state.pending.superseded || state.pending.options.group < state.groupFloor { return .superseded }
             guard state.open.count < messageStreamLimit else { return nil }
             let token = state.nextToken
             state.nextToken += 1
@@ -166,11 +173,16 @@ final class MessageStreamSender: Sendable {
     /// Resets the streams the stack has not taken the end of, and drops the message that waits for
     /// a stream, when `filters` select their messages (see ``SupersedeFilter``): every one without
     /// filters. Does nothing without message streams, and after the request side ended.
+    ///
+    /// A ``SupersedeFilter/beforeGroup(_:)`` filter lasts: the sender also drops the messages of the
+    /// groups below its group that are sent afterwards, whatever else the supersede selects. The
+    /// other filters, and a supersede without, do not.
     func supersede(_ filters: [SupersedeFilter]) {
         guard
             let (streams, openings) = state.withLock({
                 state -> ([any ClientStream], [Task<any ClientStream, any Error>])? in
                 guard state.enabled && !state.closed else { return nil }
+                state.groupFloor = max(state.groupFloor, SupersedeFilter.groupFloor(filters))
                 if SupersedeFilter.select(filters, state.pending.options) { state.pending.superseded = true }
                 return Self.abandon(&state) { SupersedeFilter.select(filters, $0) }
             })

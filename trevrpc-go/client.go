@@ -114,7 +114,8 @@ type ClientStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	//
 	// With filters, it abandons only the messages that one of them selects by
 	// the options they were sent with (see SendWithOptions and
-	// SupersedeFilter). Without, it abandons every one.
+	// SupersedeFilter). Without, it abandons every one. BeforeGroup also drops
+	// the messages of the older groups sent afterwards; see BeforeGroup.
 	SupersedeRequests(filters ...SupersedeFilter)
 	// Headers returns the response headers. It blocks until the first response
 	// frame (headers, the response, or the final status) arrives and returns
@@ -177,7 +178,8 @@ type BidirectionalStreamingCall[Req ProtoMessage, Res ProtoMessage] interface {
 	//
 	// With filters, it abandons only the messages that one of them selects by
 	// the options they were sent with (see SendWithOptions and
-	// SupersedeFilter). Without, it abandons every one.
+	// SupersedeFilter). Without, it abandons every one. BeforeGroup also drops
+	// the messages of the older groups sent afterwards; see BeforeGroup.
 	SupersedeRequests(filters ...SupersedeFilter)
 	// TerminalStatus returns the server's final status, including its
 	// metadata, once the status frame has been consumed.

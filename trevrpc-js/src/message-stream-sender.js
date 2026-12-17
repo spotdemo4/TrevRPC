@@ -2,7 +2,9 @@
 // Protocol and Wire Format): each message of a droppable direction, and each message of an
 // unreliable one that is not a datagram, goes on a unidirectional stream of its own, written and
 // ended in one go. The application can abandon the streams that went stale (supersede()), all of
-// them or those whose messages a selection of their options picks (see message-options.js).
+// them or those whose messages a selection of their options picks (see message-options.js). A
+// supersede by group also lasts: the sender drops each message of an older group that it takes
+// afterwards.
 import { abortable, deferred } from "./async.js";
 import { everything, selects } from "./message-options.js";
 import { MessageStreamLimit } from "./message-stream-intake.js";
@@ -34,6 +36,11 @@ export class MessageStreamSender {
   #closed = false;
   /** Set once the call ended: no stream is opened after that. */
   #ended = false;
+  /**
+   * The highest `beforeGroup` of any supersede so far: a message of a group below it is dropped
+   * when the sender takes it, however late. It never goes down.
+   */
+  #groupFloor = 0;
   /** Settles when a slot is free or supersede() ran. */
   #changed = deferred();
 
@@ -65,11 +72,17 @@ export class MessageStreamSender {
    * own. Resolves once the message has its slot, which is when its stream starts to open: the
    * stream is written and ended in the background, and a message the peer refuses is dropped,
    * which is not an error. Rejects with the abort reason if `signal` aborts while it waits. A
-   * message that supersede() dropped while it waited resolves like one that was sent.
-   * `options` are the message's options (see checkMessageOptions()), which supersede() selects
-   * it by; undefined for group 0 and layer 0.
+   * message that supersede() dropped while it waited resolves like one that was sent, and so does
+   * one of a group below the floor of an earlier supersede(), which is dropped without taking a
+   * slot or opening a stream. `options` are the message's options (see checkMessageOptions()),
+   * which supersede() selects it by; undefined for group 0 and layer 0.
    */
   async send(bytes, signal, options) {
+    if (this.#below(options)) {
+      return;
+    }
+    // From here supersede() reaches the message through #unfinished until it is written, so a
+    // supersede that raises the floor while it waits for a slot, or for the stream, drops it.
     const entry = { options, writer: undefined, dropped: false };
     this.#unfinished.add(entry);
     try {
@@ -93,9 +106,14 @@ export class MessageStreamSender {
    * supersedeSelection()), by resetting them with code 1, and the selected messages that have no
    * stream yet. A stream that was ended with FIN is never reset, so it stays in the count, and
    * neither are the messages that the selection leaves out. Messages sent after this are not
-   * affected. Without a selection, it abandons every message.
+   * affected, except that the selection's `beforeGroup` stays as a floor: a message of a lower
+   * group that the sender takes afterwards is dropped too, so that those the application or the
+   * call had not handed over yet do not go out after the supersede. The floor only rises, and
+   * a selection without `beforeGroup` (a layer one, or every message) leaves it alone. Without a
+   * selection, it abandons every message.
    */
   supersede(selection = everything) {
+    this.#groupFloor = Math.max(this.#groupFloor, selection.beforeGroup);
     for (const entry of this.#unfinished) {
       if (!selects(selection, entry.options)) {
         continue;
@@ -166,6 +184,11 @@ export class MessageStreamSender {
       this.#finished += counted ? 1 : 0;
       this.#notify();
     }
+  }
+
+  /** Whether the message sent with `options` is of a group a supersede abandoned. */
+  #below(options) {
+    return (options?.group ?? 0) < this.#groupFloor;
   }
 
   #notify() {

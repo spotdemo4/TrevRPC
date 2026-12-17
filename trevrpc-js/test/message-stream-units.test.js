@@ -415,6 +415,93 @@ test("a stream whose FIN is on its way is left alone by a supersede by tag", asy
   assert.equal(sender.count, 1);
 });
 
+test("a supersede by group drops the messages of the older groups the sender takes after it", async () => {
+  const { sender, opened } = senderWith();
+  sender.supersede(supersedeSelection([{ beforeGroup: 3 }]));
+  // A lower beforeGroup, a layer filter and a supersede without filters leave the floor at 3.
+  sender.supersede(supersedeSelection([{ beforeGroup: 1 }]));
+  sender.supersede(supersedeSelection([{ fromLayer: 0 }]));
+  sender.supersede(supersedeSelection([]));
+  sender.supersede();
+  const tags = [{ group: 2 }, undefined, { group: 3 }, { group: 2, layer: 1 }, { group: 4 }];
+  for (const [index, tag] of tags.entries()) {
+    // Dropping a message is not an error: the send resolves like one that was sent.
+    await sender.send(bytes(index), signal(), checkMessageOptions(tag));
+  }
+  await turn(5);
+  assert.equal(opened.length, 2, "only groups 3 and 4 got a stream");
+  assert.deepEqual(
+    opened.map((record) => record.aborts.length),
+    [0, 0],
+  );
+  for (const record of opened) {
+    record.write.resolve();
+  }
+  await sender.finish(signal());
+  assert.equal(sender.count, 2);
+});
+
+test("a supersede by layer, or without filters, does not set the group floor", async () => {
+  for (const filters of [[{ fromLayer: 1 }], [{ fromLayer: 0 }], []]) {
+    const { sender, opened } = senderWith();
+    sender.supersede(supersedeSelection(filters));
+    await sender.send(bytes(1), signal(), checkMessageOptions({ group: 1 }));
+    await sender.send(bytes(2), signal());
+    await turn(5);
+    assert.equal(opened.length, 2, JSON.stringify(filters));
+    for (const record of opened) {
+      record.write.resolve();
+    }
+    await sender.finish(signal());
+    assert.equal(sender.count, 2);
+  }
+});
+
+test("a message dropped for its group takes no slot", async () => {
+  const { sender, opened } = senderWith();
+  sender.supersede(supersedeSelection([{ beforeGroup: 2 }]));
+  for (let index = 0; index < MessageStreamLimit; index += 1) {
+    await sender.send(bytes(index), signal(), checkMessageOptions({ group: 2 }));
+  }
+  // The slots are all taken, but a message of an older group does not wait for one.
+  await sender.send(bytes(90), signal(), checkMessageOptions({ group: 1 }));
+  await turn(5);
+  assert.equal(opened.length, MessageStreamLimit);
+});
+
+test("a message waiting for a slot is dropped when a supersede raises the floor past it", async () => {
+  const { sender, opened } = senderWith();
+  for (let index = 0; index < MessageStreamLimit; index += 1) {
+    await sender.send(bytes(index), signal(), checkMessageOptions({ group: 2 }));
+  }
+  const waiting = sender.send(bytes(90), signal(), checkMessageOptions({ group: 3 }));
+  await turn();
+  assert.equal(await isPending(waiting), true);
+  // Group 2 is abandoned, which frees its slots, but the waiting message is of group 3, and the
+  // floor rises to 4 first, so it must not get a stream.
+  sender.supersede(supersedeSelection([{ beforeGroup: 4 }]));
+  await waiting;
+  await turn(5);
+  assert.equal(opened.length, MessageStreamLimit, "the waiting message got no stream");
+  assert.equal((await resetOnes(opened)).length, MessageStreamLimit);
+  await sender.finish(signal());
+  assert.equal(sender.count, 0);
+});
+
+test("a message whose stream is opening when a supersede raises the floor past it makes none", async () => {
+  const { sender, opened, gate } = senderWith();
+  const opening = deferred();
+  gate.opening = opening.promise;
+  await sender.send(bytes(1), signal(), checkMessageOptions({ group: 1 }));
+  await turn();
+  sender.supersede(supersedeSelection([{ beforeGroup: 2 }]));
+  opening.resolve();
+  await turn(5);
+  assert.equal(opened.length, 0);
+  await sender.finish(signal());
+  assert.equal(sender.count, 0);
+});
+
 test("message options and supersede filters are checked", () => {
   assert.equal(checkMessageOptions(undefined), undefined);
   assert.equal(checkMessageOptions(null), undefined);

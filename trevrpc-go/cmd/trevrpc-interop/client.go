@@ -1046,6 +1046,8 @@ func droppableScenario(ctx context.Context, env *scenarioEnv, tagged bool) error
 	key := fmt.Sprintf("%02d", droppableRequests) + incompressible(droppableSize)[2:]
 	if tagged {
 		pending[droppableResponse{key, 0}] = true
+		// Only on a transport without message streams, which checks below.
+		pending[droppableResponse{"late", 0}] = true
 	}
 	for index := range uint32(3) {
 		pending[droppableResponse{"last", index}] = true
@@ -1117,6 +1119,11 @@ func droppableScenario(ctx context.Context, env *scenarioEnv, tagged bool) error
 			return err
 		}
 		call.SupersedeRequests(trevrpc.BeforeGroup(2))
+		// Sent after the supersede, but of a group below 2: the client drops it
+		// where it would go on a message stream.
+		if err := call.SendWithOptions(&interoppb.EchoRequest{Message: "late", Count: 1, Group: 1, Layer: 1}, stale); err != nil {
+			return err
+		}
 		last := &interoppb.EchoRequest{Message: "last", Count: 3, Group: 2, Supersede: true, SupersedeFromLayer: 1}
 		if err := call.SendWithOptions(last, current); err != nil {
 			return err
@@ -1160,15 +1167,25 @@ func droppableScenario(ctx context.Context, env *scenarioEnv, tagged bool) error
 		return err
 	}
 	total := droppableRequests + 2
+	least := 2
 	if tagged {
-		total++
+		// The key, and the late request where it arrives.
+		total += 2
+		least++
+		late := received[droppableResponse{"late", 0}]
+		if reliable := env.transport != trevrpc.TransportQUIC; late != reliable {
+			return fmt.Errorf("on %s: the late request's response arrived = %v, want %v: it is of a group superseded before it was sent", env.transport, late, reliable)
+		}
 	}
-	least := total - droppableRequests
 	if env.transport != trevrpc.TransportQUIC {
 		if want := total + 2; responses != want || requests != total || streams != 0 {
 			return fmt.Errorf("on %s: %d responses, %s = %d, %s = %d; want %d, %d, 0", env.transport, responses, receivedKey, requests, messageStreamsReceivedKey, streams, want, total)
 		}
 		return nil
+	}
+	if tagged {
+		// The late request never leaves the client.
+		total--
 	}
 	if requests < least || requests > total || streams < 1 {
 		return fmt.Errorf("on QUIC: %s = %d, %s = %d; want %d..%d and at least 1", receivedKey, requests, messageStreamsReceivedKey, streams, least, total)

@@ -837,9 +837,13 @@ export class Call {
    * that are still being written are reset with code 1, and the messages that wait for a slot
    * among the call's streams or for stream credit, which have no stream yet, are dropped. Streams
    * that were ended with FIN are left alone, and stay counted, and so are the messages the filters
-   * do not select. Messages sent afterwards are not affected, nor are datagrams, which cannot be
-   * taken back, and messages that travel on the call's stream. It does nothing for a call that
-   * has no message streams (yet). Throws for a filter that is not one, even then.
+   * do not select. Messages sent afterwards are not affected, except that a `beforeGroup` filter
+   * lasts: every message of a lower group that the call takes for a message stream afterwards is
+   * dropped too (sending it succeeds), which reaches the messages the application or the flush
+   * loop had not handed over yet; the floor only rises (see MessageStreamSender.supersede()).
+   * Datagrams cannot be taken back, and neither are messages that travel on the call's stream. It
+   * does nothing for a call that has no message streams (yet). Throws for a filter that is not
+   * one, even then.
    */
   supersedeRequests(filters) {
     const selection = supersedeSelection(filters);

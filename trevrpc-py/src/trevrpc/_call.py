@@ -1143,7 +1143,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
         """Sends a request on a message stream of its own, waiting while the call has as many
         open as it may or the server has granted no stream credit; never falls back to the call's
         stream. The wait ends with the call, and a `supersede_requests` that selects the message
-        meanwhile drops it."""
+        meanwhile drops it, as does a `before_group` that raised the group floor past it before
+        (`try_send` checks it on every try)."""
         while True:
             if self._end is not None or self._error is not None:
                 raise self._upload_error(_cancelled())
@@ -1387,8 +1388,9 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         """Sends one request message, waiting while the transport is not ready for more.
 
         `group` and `layer` tag the message for `supersede_requests`, which can then abandon it
-        by its tag while it is unfinished; see `MessageOptions`. They matter only to a message
-        that goes on a message stream, and raise `ValueError` out of range.
+        by its tag while it is unfinished, or, with `before_group`, once its group is below one
+        that was superseded; see `MessageOptions`. They matter only to a message that goes on a
+        message stream, and raise `ValueError` out of range.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (`close_and_recv()` returns the response)."""
@@ -1419,8 +1421,13 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         is group 0 and layer 0. Tags stay with the sender: the server only sees the streams that
         were reset.
 
-        It affects only messages already handed to `send()`: later ones are sent as usual. It
-        does nothing where the call has no message streams: on a method whose requests are
+        It affects the messages already handed to `send()`, and later ones are sent as usual,
+        except that `before_group(g)` lasts: every message of a group below `g` that the runtime
+        takes for a message stream afterwards is dropped too, and its `send()` succeeds as if it
+        went out. A later `before_group` of a lower group does not lower that, and `from_layer`
+        and a supersede without filters do not set it. A call that supersedes by group should
+        therefore tag every message: an untagged one is group 0, which any `before_group` above 0
+        drops. It does nothing where the call has no message streams: on a method whose requests are
         neither `DROPPABLE` nor `UNRELIABLE`, over QMux, or before the server's ANSWER accepted
         them, and for a request that travels as a datagram or on the call's stream, which ignore
         their tags."""
@@ -1477,8 +1484,9 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         """Sends one request message, waiting while the transport is not ready for more.
 
         `group` and `layer` tag the message for `supersede_requests`, which can then abandon it
-        by its tag while it is unfinished; see `MessageOptions`. They matter only to a message
-        that goes on a message stream, and raise `ValueError` out of range.
+        by its tag while it is unfinished, or, with `before_group`, once its group is below one
+        that was superseded; see `MessageOptions`. They matter only to a message that goes on a
+        message stream, and raise `ValueError` out of range.
 
         Raises as soon as the server ended the call: with its error if the status is not OK, and
         with `CANCELLED` if it is (the responses then end after those the server sent)."""
@@ -1509,8 +1517,13 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         is group 0 and layer 0. Tags stay with the sender: the server only sees the streams that
         were reset.
 
-        It affects only messages already handed to `send()`: later ones are sent as usual. It
-        does nothing where the call has no message streams: on a method whose requests are
+        It affects the messages already handed to `send()`, and later ones are sent as usual,
+        except that `before_group(g)` lasts: every message of a group below `g` that the runtime
+        takes for a message stream afterwards is dropped too, and its `send()` succeeds as if it
+        went out. A later `before_group` of a lower group does not lower that, and `from_layer`
+        and a supersede without filters do not set it. A call that supersedes by group should
+        therefore tag every message: an untagged one is group 0, which any `before_group` above 0
+        drops. It does nothing where the call has no message streams: on a method whose requests are
         neither `DROPPABLE` nor `UNRELIABLE`, over QMux, or before the server's ANSWER accepted
         them, and for a request that travels as a datagram or on the call's stream, which ignore
         their tags."""

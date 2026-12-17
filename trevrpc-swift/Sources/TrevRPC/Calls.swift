@@ -111,7 +111,9 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
     /// With filters, it abandons only the messages that one of them selects by the options they were
     /// sent with (see ``send(_:options:)`` and ``SupersedeFilter``), such as the older groups of
     /// pictures with `.beforeGroup`, or the frames that no other frame needs with `.fromLayer`.
-    /// Without, it abandons every one. Messages sent afterwards are not affected.
+    /// Without, it abandons every one. Messages sent afterwards are not affected, except that
+    /// `.beforeGroup` also drops the messages of the older groups sent afterwards (see
+    /// ``SupersedeFilter/beforeGroup(_:)``): tag every message of a call that supersedes by group.
     public func supersedeRequests(_ filters: SupersedeFilter...) {
         core.supersedeRequests(filters)
     }
@@ -196,7 +198,9 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
     /// With filters, it abandons only the messages that one of them selects by the options they were
     /// sent with (see ``send(_:options:)`` and ``SupersedeFilter``), such as the older groups of
     /// pictures with `.beforeGroup`, or the frames that no other frame needs with `.fromLayer`.
-    /// Without, it abandons every one. Messages sent afterwards are not affected.
+    /// Without, it abandons every one. Messages sent afterwards are not affected, except that
+    /// `.beforeGroup` also drops the messages of the older groups sent afterwards (see
+    /// ``SupersedeFilter/beforeGroup(_:)``): tag every message of a call that supersedes by group.
     public func supersedeRequests(_ filters: SupersedeFilter...) {
         core.supersedeRequests(filters)
     }

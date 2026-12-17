@@ -406,7 +406,10 @@ droppable(Channel) ->
 %% group 1 and layer 1, a key of group 2 and layer 0, as large as they are,
 %% follows them, and both supersedes spare it: the client's abandons the
 %% messages before group 2, the server's those of layer 1 and above. So its
-%% request and its response must both arrive.
+%% request and its response must both arrive. A "late" request of group 1 and
+%% layer 1, sent after the client's supersede, checks that it lasts: the client
+%% drops it where it would go on a message stream, so on QUIC its response
+%% never arrives, and over QMux it does.
 droppable_tagged(Channel) ->
     droppable(Channel, tagged).
 
@@ -417,10 +420,14 @@ droppable(Channel, Mode) ->
             tagged -> [droppable_message(?DROPPABLE_REQUESTS)];
             plain -> []
         end,
-    Requests = 2 + ?DROPPABLE_REQUESTS + length(Keys),
+    %% The key, and "late" where the call is tagged.
+    Extra = length(Keys) * 2,
+    Requests = 2 + ?DROPPABLE_REQUESTS + Extra,
     Responses = Requests + 2,
     %% What the supersedes cannot drop: "first", the key and "last".
-    Least = Requests - ?DROPPABLE_REQUESTS,
+    Least = 2 + length(Keys),
+    %% On QUIC the client drops "late" itself, and the server never gets it.
+    Most = Requests - length(Keys),
     maybe
         {ok, Call} ?= ?DROPPABLE_ECHO:bidi(Channel, opts()),
         ok ?= trevrpc_client:send(Call, #{message => <<"first">>, count => 1}),
@@ -430,17 +437,18 @@ droppable(Channel, Mode) ->
         ok ?= trevrpc_client:close_send(Call),
         {ok, Counts, Trailers} ?= droppable_responses(Call, #{{<<"first">>, 0} => 1}),
         ok ?= droppable_echoes(Counts, Larges, Keys),
+        ok ?= droppable_late(Counts, Keys, trevrpc_channel:transport(Channel)),
         {ok, Received} ?= count(Trailers, <<"interop-received">>),
         {ok, Streams} ?= count(Trailers, <<"interop-message-streams-received">>),
         Echoed = lists:sum(maps:values(Counts)),
         case trevrpc_channel:transport(Channel) of
-            quic when Received < Least; Received > Requests; Streams < 1 ->
+            quic when Received < Least; Received > Most; Streams < 1 ->
                 {error,
                     iolist_to_binary(
                         io_lib:format(
                             "on QUIC: interop-received = ~b, interop-message-streams-received = ~b; "
                             "want ~b..~b and at least 1",
-                            [Received, Streams, Least, Requests]
+                            [Received, Streams, Least, Most]
                         )
                     )};
             quic ->
@@ -476,6 +484,9 @@ droppable_requests(Call, tagged, Larges, [Key]) ->
         ok ?= send_tagged(Call, Larges, 1, 1),
         ok ?= send_tagged(Call, [Key], 2, 0),
         ok ?= trevrpc_client:supersede(Call, [{before_group, 2}]),
+        %% Sent after the supersede, but of a group below 2: the client drops
+        %% it where it would go on a message stream.
+        ok ?= send_tagged(Call, [<<"late">>], 1, 1),
         trevrpc_client:send(
             Call,
             #{
@@ -529,7 +540,8 @@ droppable_echoes(Counts, Larges, Keys) ->
     Spared =
         [{<<"first">>, 0}, {<<"last">>, 0}, {<<"last">>, 1}, {<<"last">>, 2}] ++
             [{Key, 0} || Key <- Keys],
-    Sent = maps:from_keys(Spared ++ [{Large, 0} || Large <- Larges], true),
+    Late = [{<<"late">>, 0} || Keys =/= []],
+    Sent = maps:from_keys(Spared ++ Late ++ [{Large, 0} || Large <- Larges], true),
     Unexpected = [
         {abbreviate(Message), Index, N}
      || {Message, Index} := N <- Counts, N > 1 orelse not is_map_key({Message, Index}, Sent)
@@ -546,6 +558,27 @@ droppable_echoes(Counts, Larges, Keys) ->
                     io_lib:format("unexpected or repeated responses (message, index, times): ~0p", [
                         Unexpected
                     ])
+                )}
+    end.
+
+%% "late" was sent after the client superseded its group: its response is
+%% there over QMux, which has no message streams to drop it from, and not on
+%% QUIC.
+droppable_late(_Counts, [], _Transport) ->
+    ok;
+droppable_late(Counts, [_Key], Transport) ->
+    Arrived = is_map_key({<<"late">>, 0}, Counts),
+    case Arrived =:= (Transport =/= quic) of
+        true ->
+            ok;
+        false ->
+            {error,
+                iolist_to_binary(
+                    io_lib:format(
+                        "on ~p: the late request's response arrived = ~p, want ~p: "
+                        "it is of a group superseded before it was sent",
+                        [Transport, Arrived, Transport =/= quic]
+                    )
                 )}
     end.
 

@@ -764,7 +764,9 @@ for (const name of ScenarioNames) {
 /**
  * The `droppable` scenario, or `droppable-tagged` when `tagged` is set (see interop/README.md): the
  * large requests are then sent with group 1 and layer 1, a key follows them with group 2, and both
- * supersedes, the client's by group and the server's by layer, spare the key.
+ * supersedes, the client's by group and the server's by layer, spare the key. A `late` request of
+ * group 1, sent after the client's supersede, is dropped by it where it would go on a message
+ * stream, and arrives where everything stays on the call's stream.
  */
 async function droppableScenario({ droppable, transport }, tagged) {
   const call = await droppable.bidi();
@@ -781,6 +783,8 @@ async function droppableScenario({ droppable, transport }, tagged) {
   const counts = new Map([["first", 1], ["last", 3], ...large.map((message) => [message, 1])]);
   if (tagged) {
     counts.set(key, 1);
+    // Only on a transport without message streams, which the checks below tell.
+    counts.set("late", 1);
   }
 
   // Responses are read while the requests go out, so the server never waits for the client.
@@ -821,6 +825,10 @@ async function droppableScenario({ droppable, transport }, tagged) {
   await new Promise((resolve) => setTimeout(resolve));
   if (tagged) {
     call.supersedeRequests({ beforeGroup: 2 });
+    // Sent after the supersede, but of a group below 2: the client drops it where it would go on a
+    // message stream.
+    sends.push(call.send({ message: "late", count: 1, group: 1, layer: 1 }, stale));
+    sends.at(-1).catch(() => {});
     await call.send(
       { message: "last", count: 3, group: 2, supersede: true, supersedeFromLayer: 1 },
       current,
@@ -870,19 +878,30 @@ async function droppableScenario({ droppable, transport }, tagged) {
   ]);
   const handled = metadata["interop-received"];
   const streams = metadata["interop-message-streams-received"];
-  // The requests the server can receive: first, the large ones, the key if any, and last. The
-  // ones it must receive are the first, the key and the last.
-  const requests = large.length + 2 + (tagged ? 1 : 0);
-  const least = requests - large.length;
+  // The requests the server can receive: first, the large ones, the key and the late one if any,
+  // and last. The ones it must receive are the first, the key and the last.
+  const requests = large.length + 2 + (tagged ? 2 : 0);
+  const least = 2 + (tagged ? 1 : 0);
   if (transport === "webtransport") {
-    expect(
-      handled >= least && handled <= requests,
-      `interop-received ${handled}, want ${least} to ${requests}`,
-    );
     expect(streams >= 1, `interop-message-streams-received ${streams}, want at least 1`);
+    // The late request never leaves the client.
+    const most = requests - (tagged ? 1 : 0);
+    expect(
+      handled >= least && handled <= most,
+      `interop-received ${handled}, want ${least} to ${most}`,
+    );
+    if (tagged) {
+      expect(
+        !seen.get("late")?.has(0),
+        "the late request's response arrived: it is of a group superseded before it was sent",
+      );
+    }
   } else {
     // Everything stays on the call's stream: every request arrives, and every response with it.
     const responses = requests + 2;
+    if (tagged) {
+      expect(seen.get("late")?.has(0), "the late request's response is missing");
+    }
     expect(
       received.length === responses,
       `received ${received.length} responses, want ${responses}`,

@@ -20,7 +20,13 @@ from typing import Protocol
 
 from ._arrival import Arrival, ArrivalLog
 from ._frames import FrameType, encode_frame
-from ._message_options import UNTAGGED, MessageOptions, SupersedeFilter, supersede_selects
+from ._message_options import (
+    UNTAGGED,
+    MessageOptions,
+    SupersedeFilter,
+    supersede_group_floor,
+    supersede_selects,
+)
 from ._message_stream import (
     IgnoredStream,
     InvalidMessageStream,
@@ -92,13 +98,18 @@ class MessageStreamSender:
 
     Each message has `MessageOptions`, which a supersede selects by (see `SupersedeFilter`): the
     sender keeps them for the messages that are pending and for the streams that are open, and
-    resets or drops only those a supersede selects.
+    resets or drops only those a supersede selects. A `before_group` filter also leaves a lasting
+    group floor, the highest `g` any has been given: every message the sender takes afterwards
+    whose group is below it is dropped, without a stream and without counting, and `try_send`
+    reports it as sent. That reaches the messages the application held back, or that went on
+    waiting in `send()`, when the supersede came.
     """
 
     __slots__ = (
         "_closed",
         "_connection",
         "_enabled",
+        "_group_floor",
         "_open",
         "_pending",
         "_waiter",
@@ -109,6 +120,9 @@ class MessageStreamSender:
         self._connection = connection
         self._enabled = False
         self._closed = False
+        self._group_floor = 0
+        """The highest group a supersede abandoned the groups below: messages of a lower group are
+        dropped as the sender takes them. Never goes down."""
         self._open: dict[int, MessageOptions] = {}
         """The streams whose end has not gone out yet, oldest first, with their messages' options,
         which `supersede` resets."""
@@ -142,7 +156,12 @@ class MessageStreamSender:
     def try_send(self, flow_id: int, frame: bytes, options: MessageOptions = UNTAGGED) -> bool:
         """Sends a message frame (MESSAGE or ZSTD_MESSAGE), tagged with `options`, on a stream of
         its own; `False` while the call has `MESSAGE_STREAM_LIMIT` streams open or the peer has
-        granted no credit, in which case `wait` then tries again."""
+        granted no credit, in which case `wait` then tries again. A message of a group below the
+        group floor is dropped instead, which reports `True` as if it went out: its stream is
+        never opened and it counts nowhere. The floor is checked on every try, so a message that
+        waited for a stream or credit is dropped when a supersede came meanwhile."""
+        if options.group < self._group_floor:
+            return True
         if len(self._open) >= MESSAGE_STREAM_LIMIT:
             return False
         stream_id = self._connection.write_message_stream(
@@ -186,10 +205,12 @@ class MessageStreamSender:
     def supersede(self, filters: Sequence[SupersedeFilter] = ()) -> None:
         """Resets the streams whose end has not gone out, and drops the messages that wait for a
         stream, when `filters` select them: any filter that selects a message does, and no filter
-        selects all; see `ClientStreamingCall.supersede_requests`. Does nothing without message
-        streams, and after the request side ended."""
+        selects all; see `ClientStreamingCall.supersede_requests`. A `before_group` filter also
+        raises the group floor, which only ever goes up; other filters leave it. Does nothing
+        without message streams, and after the request side ended."""
         if not self.enabled:
             return
+        self._group_floor = max(self._group_floor, supersede_group_floor(filters))
         for message in self._pending:
             if supersede_selects(filters, message.options):
                 message.dropped = True

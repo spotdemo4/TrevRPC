@@ -571,6 +571,89 @@ test("supersedeRequests by group abandons the older groups and spares the new on
   assert.equal(count, 2);
 });
 
+test("a supersede by group also drops the older groups' messages sent after it, and the floor never goes down", async () => {
+  const uni = fakeUnidirectionalStreams();
+  const { call, frames } = await bidiCall({ uni });
+  await call.headers;
+  await call.send({ text: "old" }, { group: 1 });
+  call.supersedeRequests({ beforeGroup: 3 });
+  // A lower beforeGroup, a layer filter and a supersede without filters keep the floor at 3.
+  call.supersedeRequests({ beforeGroup: 1 });
+  call.supersedeRequests({ fromLayer: 1 });
+  call.supersedeRequests();
+  // Sending a dropped message is not an error; the untagged one is group 0.
+  await call.send({ text: "late" }, { group: 2, layer: 1 });
+  await call.send({ text: "untagged" });
+  await call.send({ text: "key" }, { group: 3 });
+  await call.send({ text: "next" }, { group: 4 });
+  await turn(5);
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(await texts(uni.opened.filter((record) => record.closed)), ["key", "next"]);
+  assert.equal(uni.opened.length, 3, "only the first message got a stream, and was reset");
+  assert.equal(countOf(received[0]), 2);
+});
+
+test("a supersede by layer or without filters does not set the group floor of a call", async () => {
+  const uni = fakeUnidirectionalStreams();
+  const { call, frames } = await bidiCall({ uni });
+  await call.headers;
+  call.supersedeRequests({ fromLayer: 5 });
+  call.supersedeRequests();
+  await call.send({ text: "a" }, { group: 1 });
+  await call.send({ text: "b" });
+  await turn(5);
+  await call.closeSend();
+  const received = await frames;
+  assert.deepEqual(await texts(uni.opened.filter((record) => record.closed)), ["a", "b"]);
+  assert.equal(countOf(received[0]), 2);
+});
+
+test("a message the flush loop took before a supersede by group, and one sent after it, are dropped", async () => {
+  const datagrams = fakeDatagrams({ maxDatagramSize: 40 });
+  const held = deferred();
+  datagrams.gate = held.promise;
+  const { call, uni, frames } = await bidiCall({ service: Unreliable, datagrams });
+  await call.headers;
+  // The message fits a datagram, whose write waits, so the flush loop holds it; when the write
+  // fails, it goes on a stream with the tag it was sent with.
+  const taken = call.send({ text: "taken" }, { group: 1 });
+  await turn(5);
+  call.supersedeRequests({ beforeGroup: 2 });
+  datagrams.failWrites = true;
+  held.resolve();
+  await taken;
+  datagrams.failWrites = false;
+  await call.send({ text: "late" }, { group: 1 });
+  await call.send({ text: "current" }, { group: 2 });
+  await call.closeSend();
+  await frames;
+  assert.deepEqual(await texts(uni.opened), ["current"]);
+});
+
+test("a message whose datagram failed keeps its tag on the stream, and is dropped below the floor", async () => {
+  const datagrams = fakeDatagrams({ maxDatagramSize: 40 });
+  const held = deferred();
+  datagrams.gate = held.promise;
+  const { call, uni, frames } = await bidiCall({ service: Unreliable, datagrams });
+  await call.headers;
+  // Both are in the datagram that fails, and go on streams with their tags. The supersede spares
+  // the key, of group 2 and layer 0, and drops the delta by its layer; the floor is 2, so a later
+  // message of group 1 is dropped too.
+  const first = call.send({ text: "key" }, { group: 2 });
+  const second = call.send({ text: "delta" }, { group: 2, layer: 1 });
+  await turn(5);
+  call.supersedeRequests({ beforeGroup: 2 }, { fromLayer: 1 });
+  datagrams.failWrites = true;
+  held.resolve();
+  await Promise.all([first, second]);
+  datagrams.failWrites = false;
+  await call.send({ text: "old" }, { group: 1 });
+  await call.closeSend();
+  await frames;
+  assert.deepEqual(await texts(uni.opened), ["key"]);
+});
+
 test("supersedeRequests by layer sheds the layer and above in every group, and keeps the base", async () => {
   const { texts, count } = await supersededBy(
     [

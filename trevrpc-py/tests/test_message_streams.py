@@ -502,6 +502,27 @@ class SendTest(MessageStreamTest):
         # The large response went the same way.
         self.assertEqual((server_call.datagrams_sent, server_call.streams_sent), (1, 1))
 
+    async def test_a_message_too_large_for_a_datagram_keeps_its_tag_on_the_stream(self) -> None:
+        async with self.channel.bidi_stream(UNRELIABLE) as call:
+            await asyncio.wait_for(call.headers(), WAIT)
+            call.supersede_requests(trevrpc.before_group(2))
+            # Of an older group: dropped when it falls back to a message stream, and `send()`
+            # still succeeds. The small ones are datagrams, which tags do not affect.
+            await call.send(StringValue(value=LARGE), group=1)
+            await call.send(StringValue(value="small"), group=1)
+            response = await asyncio.wait_for(call.recv(), WAIT)
+            assert response is not None
+            self.assertEqual(response.value, "small")
+            await call.send(StringValue(value=LARGE + "!"), group=2)
+            response = await asyncio.wait_for(call.recv(), WAIT)
+            assert response is not None
+            self.assertEqual(response.value, LARGE + "!")
+            await call.close_send()
+            self.assertIsNone(await asyncio.wait_for(call.recv(), WAIT))
+        server_call = self.server.calls[0]
+        self.assertEqual((server_call.datagram_requests, server_call.stream_requests), (1, 1))
+        self.assertEqual((server_call.client_count, server_call.client_stream_count), (1, 1))
+
     async def test_a_message_sent_in_a_datagram_is_not_a_message_stream(self) -> None:
         async with self.channel.bidi_stream(UNRELIABLE) as call:
             await asyncio.wait_for(call.headers(), WAIT)
@@ -825,13 +846,25 @@ class SupersedeTest(MessageStreamTest):
         values = await self.sent_values(call)
         self.assertEqual(values, sorted([*map(str, range(MESSAGE_STREAM_LIMIT)), "held"]))
 
-    async def test_tags_do_not_affect_messages_sent_after_the_supersede(self) -> None:
+    async def test_before_group_also_drops_the_older_groups_sent_after_it(self) -> None:
         call = await self.sink()
         with stalled(self.connection()):
             await call.send(StringValue(value="old"), group=1)
             call.supersede_requests(trevrpc.before_group(5))
+            # Below the floor: `send()` succeeds, and nothing goes out.
             await call.send(StringValue(value="late"), group=1)
-        self.assertEqual(await self.sent_values(call), ["late"])
+            await call.send(StringValue(value="untagged"))
+            await call.send(StringValue(value="newer"), group=5)
+        self.assertEqual(await self.sent_values(call), ["newer"])
+        self.assertEqual(self.server.calls[0].client_stream_count, 1)
+
+    async def test_a_supersede_without_before_group_does_not_affect_later_messages(self) -> None:
+        call = await self.sink()
+        with stalled(self.connection()):
+            await call.send(StringValue(value="old"), group=1)
+            call.supersede_requests(trevrpc.from_layer(1))
+            await call.send(StringValue(value="late"), group=1)
+        self.assertEqual(await self.sent_values(call), ["late", "old"])
 
     async def test_the_bidirectional_call_takes_tags_and_filters(self) -> None:
         async with self.channel.bidi_stream(DROPPABLE) as call:

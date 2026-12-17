@@ -702,8 +702,9 @@ impl RequestContext {
     ///
     /// Messages still in the handler's own stream, which the runtime has not taken yet, are not
     /// affected, and neither is any message the handler returns after this call, nor datagrams,
-    /// which cannot be taken back. It does nothing for a call without response message streams:
-    /// reliable responses, a client or transport that has none (`QMux`, HTTP, a peer that predates
+    /// which cannot be taken back; but see [`Self::supersede_responses_matching`] for what
+    /// [`SupersedeFilter::before_group`] does to the messages. It does nothing for a call without
+    /// response message streams: reliable responses, a client or transport that has none (`QMux`, HTTP, a peer that predates
     /// them), and contexts made with [`RequestContext::new`].
     pub fn supersede_responses(&self) {
         self.supersede_responses_matching(&[]);
@@ -718,6 +719,16 @@ impl RequestContext {
     ///
     /// A message that no filter selects is not affected, whether the runtime has it waiting,
     /// being written or finished.
+    ///
+    /// [`SupersedeFilter::before_group`] lasts, unlike the other filter: the call keeps the
+    /// highest group it was given, and drops every message of a lower group that the runtime
+    /// takes for a message stream afterwards, with no stream and no count, as if it went out. That
+    /// reaches the messages of the older groups that the runtime had already taken from the
+    /// handler's response stream into the batch it was writing, which can be up to 32 frames, and
+    /// those the handler returns after the supersede. A call that supersedes by group should
+    /// therefore tag every message (see [`Self::set_message_options`]): an untagged one is group
+    /// 0, which any `before_group` above 0 drops. A supersede with
+    /// [`SupersedeFilter::from_layer`], or with no filter, sets no such floor.
     pub fn supersede_responses_matching(&self, filters: &[SupersedeFilter]) {
         if let Some(supersede) = &self.supersede {
             supersede.supersede_matching(filters);

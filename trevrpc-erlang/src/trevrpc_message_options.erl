@@ -12,7 +12,7 @@
 -module(trevrpc_message_options).
 -moduledoc false.
 
--export([default/0, normalize/1, filters/1, matches/2]).
+-export([default/0, normalize/1, filters/1, matches/2, group_floor/1]).
 
 -export_type([options/0, filter/0, tag/0, selector/0]).
 
@@ -83,3 +83,14 @@ matches(Filters, {Group, Layer}) ->
         end,
         Filters
     ).
+
+-doc """
+The group floor `Filters` set: the highest group of their `before_group`
+filters, or 0 without one. The sender drops every message of a lower group
+that it takes from then on, besides the unfinished ones the filters select
+(see `m:trevrpc_message_stream_sender`); `from_layer` filters, and a supersede
+without filters, set none.
+""".
+-spec group_floor(selector()) -> non_neg_integer().
+group_floor(Filters) ->
+    lists:max([0 | [Group || {before_group, Group} <- Filters]]).

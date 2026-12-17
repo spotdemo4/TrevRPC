@@ -463,12 +463,14 @@ supersede_by_no_filter_abandons_everything_test() ->
     drain_tagged(Sender, []).
 
 %% A filter that selects nothing abandons nothing, and a supersede by tag
-%% leaves the messages sent after it alone, tagged as the ones it selected.
+%% leaves the messages sent after it alone, tagged as the ones it selected,
+%% unless they are below the group floor (here group 2, so a group 1 message
+%% would be dropped).
 supersede_by_tag_spares_what_it_does_not_select_test() ->
     Sender = tagged_waiting([{2, 0}, {2, 1}, {3, 0}, {3, 1}]),
     ok = supersede([{before_group, 2}, {from_layer, 2}], element(1, Sender)),
     nothing_else(),
-    ok = send(<<"5">>, 1, 2, element(1, Sender)),
+    ok = send(<<"5">>, 2, 2, element(1, Sender)),
     drain_tagged(Sender, [{2, <<"1">>}, {6, <<"2">>}, {10, <<"3">>}, {14, <<"4">>}, {18, <<"5">>}]).
 
 %% The messages that wait for credit have no stream to reset: a supersede by
@@ -525,6 +527,150 @@ supersede_by_tag_treats_offered_messages_as_untagged_test() ->
     ok = supersede([{before_group, 1}], Dropped),
     ?assertEqual([{2 + 4 * N, ?CANCELLED} || N <- lists:seq(0, 15)], resets(16)),
     ?assertEqual([], trevrpc_message_stream_sender:finish(infinity, Dropped)).
+
+%%% The group floor
+
+%% A before_group supersede also drops the older groups' messages that the
+%% sender takes afterwards, without a stream or a count, and their sends
+%% succeed; the groups at or above the floor, and only those, go out. A lower
+%% before_group, a from_layer and a supersede without filters leave it where
+%% it is.
+supersede_before_a_group_drops_the_older_messages_taken_afterwards_test() ->
+    {Sender, _Ref} = sender(conn()),
+    ok = supersede([{before_group, 3}], Sender),
+    ok = supersede([{before_group, 1}], Sender),
+    ok = supersede([{from_layer, 0}], Sender),
+    ok = supersede([], Sender),
+    ok = send(<<"2">>, 2, 0, Sender),
+    %% An untagged message is group 0.
+    ok = send(<<"untagged">>, Sender),
+    ok = send(<<"3">>, 3, 0, Sender),
+    ok = send(<<"2 again">>, 2, 1, Sender),
+    ok = send(<<"4">>, 4, 0, Sender),
+    ?assertMatch({2, [<<"3">>], ok}, next_write()),
+    ?assertMatch({6, [<<"4">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(2)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A from_layer supersede and one without filters do not set the floor, so an
+%% untagged message goes out after them.
+supersedes_by_layer_or_without_filters_set_no_floor_test() ->
+    {Sender, _Ref} = sender(conn()),
+    ok = supersede([{from_layer, 1}], Sender),
+    ok = supersede([], Sender),
+    ok = send(<<"untagged">>, Sender),
+    ?assertMatch({2, [<<"untagged">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A message that waits for a slot is dropped when a supersede raises the floor
+%% past it, and its send succeeds. The test sends it and supersedes from the
+%% one process, so that the sender gets them in that order.
+a_message_waiting_for_a_slot_is_dropped_when_the_floor_rises_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    [ok = send(integer_to_binary(N), 2, 0, Sender) || N <- lists:seq(1, 16)],
+    ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
+    %% The 17th, of group 1, finds the 16 slots taken.
+    Alias = alias(),
+    Pid = pid(Sender),
+    Pid ! {trevrpc_message_stream_sender, send, Alias, iolist_to_binary(frame(<<"late">>)), {1, 0}},
+    ok = supersede([{before_group, 3}], Sender),
+    receive
+        {Alias, Reply} -> ?assertEqual(ok, Reply)
+    after 5000 -> erlang:error(no_reply)
+    end,
+    ?assertEqual([{2 + 4 * N, ?CANCELLED} || N <- lists:seq(0, 15)], resets(16)),
+    %% It was dropped, not opened: the next stream is the 17th.
+    ok = send(<<"newest">>, 3, 0, Sender),
+    Pid ! {trevrpc_stream, Ref, send_ready},
+    ?assertMatch({66, [<<"newest">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A message that waits for stream credit has no stream: the supersede that
+%% raises the floor past it drops it, the same message sent again is dropped
+%% too, and a message of the floor's group opens once the credit comes.
+a_message_waiting_for_credit_is_dropped_when_the_floor_rises_test() ->
+    Conn = conn(),
+    set(Conn, #{opens => [{error, stream_limit}]}),
+    {Sender, Ref} = sender(Conn),
+    ok = send(<<"stale">>, 1, 0, Sender),
+    ok = send(<<"current">>, 2, 0, Sender),
+    Pid = pid(Sender),
+    receive
+        {trevrpc_await_uni_credit, Pid, Ref, _Credit, _Epoch} -> ok
+    after 5000 -> erlang:error(no_credit_request)
+    end,
+    ok = supersede([{before_group, 2}], Sender),
+    ok = send(<<"stale again">>, 1, 1, Sender),
+    Pid ! {trevrpc_stream, Ref, uni_credit},
+    ?assertMatch({2, [<<"current">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A frame offered without waiting keeps the tag it is offered with, the
+%% message's, so a supersede selects it by that and not as an untagged one: a
+%% group 1 message is not before group 1, and goes on.
+offered_messages_keep_their_tags_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    [
+        ok = trevrpc_message_stream_sender:offer(frame(integer_to_binary(N)), {1, 0}, Sender)
+     || N <- lists:seq(1, 20)
+    ],
+    ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
+    ok = supersede([{before_group, 1}], Sender),
+    nothing_else(),
+    pid(Sender) ! {trevrpc_stream, Ref, send_ready},
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(20)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    %% Group 2 abandons them, the waiting ones included.
+    {Dropped, _} = sender(conn_full()),
+    [
+        ok = trevrpc_message_stream_sender:offer(frame(integer_to_binary(N)), {1, 0}, Dropped)
+     || N <- lists:seq(1, 20)
+    ],
+    ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
+    ok = supersede([{before_group, 2}], Dropped),
+    ?assertEqual([{2 + 4 * N, ?CANCELLED} || N <- lists:seq(0, 15)], resets(16)),
+    ?assertEqual([], trevrpc_message_stream_sender:finish(infinity, Dropped)).
+
+%% The offered frames of an older group than the floor are dropped as they
+%% are taken, and those of its group go out.
+offered_messages_below_the_floor_are_dropped_test() ->
+    {Sender, _Ref} = sender(conn()),
+    ok = supersede([{before_group, 2}], Sender),
+    ok = trevrpc_message_stream_sender:offer(frame(<<"old">>), {1, 0}, Sender),
+    ok = trevrpc_message_stream_sender:offer(frame(<<"untagged">>), Sender),
+    ok = trevrpc_message_stream_sender:offer(frame(<<"new">>), {2, 0}, Sender),
+    ?assertMatch({2, [<<"new">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+conn_full() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    Conn.
 
 %% The messages that wait for credit have no stream to reset: supersede drops
 %% them, and they are never opened.

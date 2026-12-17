@@ -348,6 +348,86 @@ func acceptMessageStreams(_ stream: FakeStream, _ call: BidiStreamingCall<Text, 
         #expect(count.type == FrameType.streamCount.rawValue && count.payload == [1])
     }
 
+    @Test func aSupersedeBeforeAGroupAlsoDropsTheOlderGroupsMessagesSentAfterIt() async throws {
+        let (call, stream, flows, _) = try await sendHeld([])
+        call.supersedeRequests(.beforeGroup(3))
+        // A lower group later, the other filters and a supersede without filters leave the floor.
+        call.supersedeRequests(.beforeGroup(1))
+        call.supersedeRequests(.fromLayer(0))
+        call.supersedeRequests()
+        // The older groups' messages, and an untagged one, are dropped without a stream and their
+        // sends succeed; those of group 3 and later go out.
+        let sent = [
+            MessageOptions(group: 2), MessageOptions(), MessageOptions(group: 3), MessageOptions(group: 2, layer: 1),
+            MessageOptions(group: 4),
+        ]
+        for (index, options) in sent.enumerated() { try await call.send(text("m\(index)"), options: options) }
+        #expect(flows.openedStreams == 2)
+        #expect(await flows.acceptStream().receiveAll() == encodeMessageStream(flow: 1, frame: messageFrame("m2")))
+        #expect(await flows.acceptStream().receiveAll() == encodeMessageStream(flow: 1, frame: messageFrame("m4")))
+        await call.closeSend()
+        let count = try #require(await stream.receiveFrame())
+        #expect(count.type == FrameType.streamCount.rawValue && count.payload == [2])
+    }
+
+    @Test func aSupersedeWithoutAGroupFilterSetsNoFloor() async throws {
+        let (call, _, flows, _) = try await sendHeld([])
+        call.supersedeRequests(.fromLayer(1))
+        call.supersedeRequests()
+        try await call.send(text("untagged"))
+        try await call.send(text("old"), options: MessageOptions(group: 0, layer: 3))
+        #expect(flows.openedStreams == 2)
+    }
+
+    @Test func aMessageTheStackRefusedAsADatagramKeepsItsTagOnTheMessageStream() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        flows.refuseDatagrams()
+        let call = channel.bidiStream(unreliableMethod)
+        try await call.send(text("first"))
+        let stream = await connection.accept()
+        try await acceptMessageStreams(stream, call)
+        call.supersedeRequests(.beforeGroup(2))
+        try await call.send(text("old"), options: MessageOptions(group: 1))
+        #expect(flows.openedStreams == 0)
+        try await call.send(text("new"), options: MessageOptions(group: 2))
+        #expect(flows.openedStreams == 1)
+    }
+
+    @Test func aMessageOfAnOlderGroupDoesNotWaitForAFreeStreamAfterTheSupersede() async throws {
+        let (call, _, flows, streams) = try await sendHeld(
+            Array(repeating: MessageOptions(group: 5), count: messageStreamLimit))
+        call.supersedeRequests(.beforeGroup(3))
+        // Every slot is taken by streams the supersede spared, yet this send returns at once.
+        try await call.send(text("old"), options: MessageOptions(group: 1))
+        #expect(flows.openedStreams == messageStreamLimit)
+        #expect(reset(streams) == Array(repeating: false, count: messageStreamLimit))
+        // A message of a group that is not below the floor waits for a slot.
+        let waiting = Task { try await call.send(text("current"), options: MessageOptions(group: 3)) }
+        let sender = try #require(call.core.flowSender)
+        while sender.waiterCount == 0 { await Task.yield() }
+        for stream in streams { stream.releaseWrites() }
+        try await waiting.value
+        #expect(flows.openedStreams == messageStreamLimit + 1)
+    }
+
+    @Test func aMessageWaitingForStreamCreditIsDroppedWhenASupersedeRaisesTheFloorPastIt() async throws {
+        let (channel, connection, flows) = try makeFlowChannel()
+        let call = channel.bidiStream(droppableMethod)
+        try await call.send(text("first"))
+        let stream = await connection.accept()
+        try await acceptMessageStreams(stream, call)
+        flows.setCredit(0)
+        let waiting = Task { try await call.send(text("old"), options: MessageOptions(group: 1)) }
+        while flows.streamWaiters == 0 { await Task.yield() }
+        call.supersedeRequests(.beforeGroup(2))
+        try await waiting.value
+        #expect(flows.openedStreams == 0)
+        // Credit that comes afterwards is not spent on it.
+        flows.setCredit(1)
+        try await call.send(text("new"), options: MessageOptions(group: 2))
+        #expect(flows.openedStreams == 1)
+    }
+
     @Test func aMessageThatWaitsForStreamCreditEndsWithTheCall() async throws {
         let (channel, connection, flows) = try makeFlowChannel()
         let call = channel.bidiStream(droppableMethod)

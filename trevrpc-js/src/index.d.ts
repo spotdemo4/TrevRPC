@@ -487,6 +487,15 @@ export interface MessageOptions {
  * abandons what is left of the older groups without touching the messages of the new group that
  * are still being written. A supersede given several filters abandons the messages that any of
  * them selects, and one given none abandons every unfinished message, whatever its tag.
+ *
+ * Unlike the other filters, `{ beforeGroup }` lasts: the call also drops every message of a
+ * group below it that it takes for a message stream afterwards, so the messages of older groups
+ * that were queued or that the application had not sent yet do not go out after the supersede
+ * either. Sending such a message still succeeds, as if it went out: a superseded message is not
+ * an error. The call keeps the highest `beforeGroup` it was given, which never goes down; a
+ * supersede without filters, or with `{ fromLayer }`, does not change it. A call that supersedes
+ * by group should therefore tag every message: an untagged one is group 0, which any
+ * `beforeGroup` above 0 drops. Datagrams and messages on the call's stream are not affected.
  */
 export type SupersedeFilter = { beforeGroup: number } | { fromLayer: number };
 
@@ -535,14 +544,16 @@ export interface ClientStreamingCall<TRequest, TResponse> {
    * call has as many open as it may (16) or the session has no credit, is dropped. A message whose
    * stream was ended is never reset, even before the server has read it: it arrives, however long
    * it takes, and stays counted, so the server never ends the requests before the newest message.
-   * Messages sent after this call are not affected, and neither are datagrams, which cannot be
-   * taken back, nor messages that travel on the call's stream (before the server's ANSWER, over
-   * QMux, or to a server without message streams). It does nothing for a call without request
-   * message streams.
+   * Messages sent after this call are not affected, except by `{ beforeGroup }` (see below), and
+   * neither are datagrams, which cannot be taken back, nor messages that travel on the call's
+   * stream (before the server's ANSWER, over QMux, or to a server without message streams). It
+   * does nothing for a call without request message streams.
    *
    * With filters, it abandons only the messages that one of them selects by the options they were
    * sent with (see `send()` and `SupersedeFilter`), and leaves the others, which are sent as
-   * before. Without, it abandons every one.
+   * before. Without, it abandons every one. `{ beforeGroup }` also drops the messages of the
+   * older groups that the call takes for a message stream afterwards, as `SupersedeFilter`
+   * describes.
    *
    * @throws TypeError for a filter that is neither `{ beforeGroup }` nor `{ fromLayer }`, and
    * RangeError for a number out of range.
@@ -680,14 +691,16 @@ export interface BidirectionalStreamingCall<TRequest, TResponse> extends AsyncIt
    * call has as many open as it may (16) or the session has no credit, is dropped. A message whose
    * stream was ended is never reset, even before the server has read it: it arrives, however long
    * it takes, and stays counted, so the server never ends the requests before the newest message.
-   * Messages sent after this call are not affected, and neither are datagrams, which cannot be
-   * taken back, nor messages that travel on the call's stream (before the server's ANSWER, over
-   * QMux, or to a server without message streams). It does nothing for a call without request
-   * message streams.
+   * Messages sent after this call are not affected, except by `{ beforeGroup }` (see below), and
+   * neither are datagrams, which cannot be taken back, nor messages that travel on the call's
+   * stream (before the server's ANSWER, over QMux, or to a server without message streams). It
+   * does nothing for a call without request message streams.
    *
    * With filters, it abandons only the messages that one of them selects by the options they were
    * sent with (see `send()` and `SupersedeFilter`), and leaves the others, which are sent as
-   * before. Without, it abandons every one.
+   * before. Without, it abandons every one. `{ beforeGroup }` also drops the messages of the
+   * older groups that the call takes for a message stream afterwards, as `SupersedeFilter`
+   * describes.
    *
    * @throws TypeError for a filter that is neither `{ beforeGroup }` nor `{ fromLayer }`, and
    * RangeError for a number out of range.

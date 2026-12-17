@@ -32,11 +32,28 @@ public enum SupersedeFilter: Sendable, Hashable {
     /// Selects the messages whose group is below the given one. Superseding with it right before the
     /// first message of a new group, such as a keyframe, abandons what is left of the older groups
     /// without touching the messages of that group, or of later groups, that are still being written.
+    ///
+    /// Unlike the other filters, it lasts: the call also drops every message of a group below the
+    /// given one that it sends on a message stream afterwards, so a message of an older group that
+    /// the application held back, in a buffer or a queue of its own, does not go out after the
+    /// supersede either. A send of such a message succeeds as if it went out, since a superseded
+    /// message is not an error. A call that supersedes by group should therefore tag every message:
+    /// an untagged one is group 0, which any `.beforeGroup` above 0 drops. A lower `.beforeGroup`
+    /// later does not lower what an earlier one set. Messages that go out as datagrams, or on the
+    /// call's stream, are not affected.
     case beforeGroup(UInt64)
     /// Selects the messages whose layer is the given one or higher, in every group. Superseding with
     /// it sheds the messages that fewer others depend on and keeps the lower layers, such as the base
     /// layer of a video, decodable. `.fromLayer(0)` selects every message.
     case fromLayer(UInt8)
+
+    /// The highest group below which `filters` abandon every message, and the sender keeps dropping
+    /// messages below: that of its ``beforeGroup(_:)`` filters, or 0.
+    static func groupFloor(_ filters: [SupersedeFilter]) -> UInt64 {
+        filters.reduce(0) { floor, filter in
+            if case .beforeGroup(let group) = filter { max(floor, group) } else { floor }
+        }
+    }
 
     /// Whether a supersede with `filters` abandons a message sent with `options`: any filter that
     /// selects it does, and no filter selects every message.

@@ -1872,6 +1872,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_that_was_taken_before_a_supersede_by_group_drops_the_older_groups() {
+        use crate::message_flow::{StreamLink, StreamSender};
+        use crate::message_options::SupersedeFilter;
+
+        let (_client, _server, client, server) = crate::test_io::quic_pair().await;
+        let sender = StreamSender::new(
+            StreamLink::native(server.clone(), 1),
+            1,
+            DEFAULT_MAX_FRAME_SIZE,
+            None,
+        )
+        .expect("a sender");
+        let handle = sender.supersede_handle();
+        let mut flow = super::ResponseFlow::new(None, Some(sender));
+        let tag = |group: u64| crate::MessageOptions::new().with_group(group);
+
+        // The loop took four responses from the handler's stream into one batch. The handler
+        // superseded the groups before 2 as it yielded the third, the first of group 2, and the
+        // fourth is of the older group once more.
+        let mut frames = Vec::new();
+        for (group, body) in [(1, &b"one"[..]), (1, b"two"), (2, b"key"), (1, b"late")] {
+            handle.set_message_options(tag(group));
+            if body == b"key" {
+                handle.supersede_matching(&[SupersedeFilter::before_group(2)]);
+            }
+            let frame = reply(body);
+            flow.took(&frame);
+            frames.push(frame);
+        }
+        frames.push(ok());
+        let mut writer = Recorder {
+            sink: Sink::default(),
+            codec: ResponseCodec::default(),
+        };
+        flow.write(
+            &mut writer,
+            &mut frames,
+            &crate::server::CancellationToken::new(),
+        )
+        .await
+        .expect("the batch should write");
+
+        // One stream, and the count says so.
+        let mut recv = client.accept_uni().await.expect("a stream");
+        let bytes = recv.read_to_end(1024).await.expect("the stream ends");
+        assert_eq!(bytes, [&[0x00, 0x01, 0x00, 0x03][..], b"key"].concat());
+        assert_eq!(
+            written_frames(&writer.sink).await,
+            [
+                vec![(frame_type::HEADERS, None)],
+                vec![
+                    (frame_type::STREAM_COUNT, Some(1)),
+                    (frame_type::STATUS, None)
+                ]
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_response_that_sent_no_message_stream_announces_none() {
         let (writes, arrived) = write_droppable_response(vec![vec![ok()]]).await;
         assert_eq!(writes, [vec![(frame_type::STATUS, None)]]);
