@@ -9,7 +9,7 @@ import TrevRPC
 let benchScenarios = [
     "unary", "server-stream", "client-stream", "bidi", "unreliable-server-stream", "unreliable-client-stream", "paced",
     "unreliable-paced", "paced-bulk", "paced-background", "burst-stream", "validation-unary",
-    "validation-client-stream", "live", "live-droppable",
+    "validation-client-stream", "live", "live-droppable", "live-video", "live-video-layers", "live-video-urgent",
 ]
 /// The scenarios each compression mode runs; `nil` is every scenario. The stream modes call
 /// CompressedEcho, whose streaming methods allow stream compression and whose Unary allows
@@ -24,7 +24,15 @@ let pacedScenarios = ["paced", "unreliable-paced", "paced-bulk", "paced-backgrou
 /// The scenarios that run a bulk call on every channel next to the paced workers.
 let bulkScenarios = ["paced-bulk", "paced-background"]
 let validationScenarios = ["validation-unary", "validation-client-stream"]
-let liveScenarios = ["live", "live-droppable"]
+let liveScenarios = ["live", "live-droppable", "live-video", "live-video-layers", "live-video-urgent"]
+/// The live scenarios whose frames are video-shaped, on DroppableFrames: groups of pictures with a
+/// keyframe each, whose frames count once they can be decoded.
+let videoScenarios = ["live-video", "live-video-layers", "live-video-urgent"]
+/// How many times as large as a delta frame (`--size`) a keyframe of the video scenarios is.
+let liveKeyframeScale = 4
+/// The largest frame a LiveBench server sends, and the most `--rate` it takes.
+let liveMaxSize = 4 * 1024 * 1024
+let liveMaxRate = 1_000_000.0
 /// The ValidationBench methods of each `--validation`: unary, then client-streaming.
 let benchValidations: [String: (unary: String, clientStream: String)] = [
     "none": ("Unary", "ClientStream"),
@@ -75,6 +83,7 @@ struct BenchConfig: Sendable {
     var maxQUICConnections: Int?
 
     var live: Bool { liveScenarios.contains(scenario) }
+    var video: Bool { videoScenarios.contains(scenario) }
     var burst: Bool { scenario == "burst-stream" }
     var paced: Bool { pacedScenarios.contains(scenario) }
     var bulk: Bool { bulkScenarios.contains(scenario) }
@@ -168,6 +177,13 @@ struct BenchConfig: Sendable {
         }
         if live && payload != "repeat" { return "--payload \(payload) does not run the \(scenario) scenario" }
         if size < 0 { return "--size must not be negative" }
+        if video && size > liveMaxSize / liveKeyframeScale {
+            return
+                "--size must be at most \(liveMaxSize / liveKeyframeScale) for the \(scenario) scenario, whose keyframes are \(liveKeyframeScale) times as large"
+        }
+        if video && rate > liveMaxRate {
+            return "--rate must be at most \(Int(liveMaxRate)) for the \(scenario) scenario"
+        }
         if !(0...maxMetadataSize).contains(metadataSize) {
             return "--metadata-size must be between 0 and \(maxMetadataSize)"
         }
@@ -194,6 +210,36 @@ struct BenchConfig: Sendable {
             options.minQUICConnections = 1
             options.maxQUICConnections = 1
         }
+    }
+}
+
+extension BenchConfig {
+    /// The frames of a group of pictures of the video scenarios at `rate`: a keyframe a second, at
+    /// least one.
+    var liveGOP: UInt32 { UInt32(max(rate.rounded(), 1)) }
+
+    /// The request of the live scenarios' calls. The video scenarios ask for a keyframe a second,
+    /// `liveKeyframeScale` times as large as a delta frame: live-video supersedes only the groups
+    /// before each keyframe, live-video-layers sheds layer 1 before each delta frame too, and
+    /// live-video-urgent also sends keyframes at urgency 0.
+    var liveRequest: LiveRequest {
+        var request = LiveRequest()
+        request.size = UInt32(size)
+        request.rate = rate
+        guard video else { return request }
+        request.gop = liveGOP
+        request.keyframeSize = UInt32(size * liveKeyframeScale)
+        if scenario != "live-video" { request.shed = .layers }
+        if scenario == "live-video-urgent" { request.keyframeUrgency = 0 }
+        return request
+    }
+
+    /// The mean payload of the scenario's messages: `--size`, but for the video scenarios, whose
+    /// keyframes are larger, the mean over a group of pictures.
+    var meanFrameSize: Double {
+        guard video else { return Double(size) }
+        let gop = Double(liveGOP)
+        return Double(size) * (gop - 1 + Double(liveKeyframeScale)) / gop
     }
 }
 
@@ -408,6 +454,11 @@ struct WorkerResult: Sendable {
     var busy = 0.0
     /// The worker's own timeline, with `--timeline-ms`, which the result adds up over the workers.
     var timeline: Timeline?
+    /// Seconds after it was due that each keyframe due inside the window arrived, for the video
+    /// scenarios, or for one that never arrived, until the end of its call (see `keyframeLatencies`).
+    var keyframes: [Double] = []
+    /// How many of the keyframes never arrived.
+    var keyframesLost = 0
 
     /// Counts the messages that moved at `times` inside the window [start, end).
     mutating func count(_ times: [Double], _ start: Double, _ end: Double) {
@@ -468,24 +519,103 @@ func stalenessSamples(_ arrivals: [(arrived: Int64, due: Int64)], _ start: Int64
     return samples
 }
 
-/// The frames of `call` due inside the window [start, end) that never arrived. Frame `i` was due
-/// `i / rate` seconds after the server started the call, which any frame that arrived gives away
-/// (the call's own start, if none did); a call that ended early is held to the frames due before
-/// it ended.
-func framesLost(_ call: LiveCall, rate: Double, _ start: Int64, _ end: Int64) -> Int {
-    let origin: Double
-    if let first = call.arrivals.first {
-        origin = Double(first.due) - Double(first.index) * 1e6 / rate
+/// The payload length of frame `index` of a call that made `request`.
+func liveFrameSize(_ request: LiveRequest, _ index: UInt64) -> Int {
+    if request.gop != 0 && request.keyframeSize != 0 && index % UInt64(request.gop) == 0 {
+        return Int(request.keyframeSize)
+    }
+    return Int(request.size)
+}
+
+/// The arrivals of `call`'s video-shaped frames, in groups of pictures of `gop` frames (see
+/// LiveRequest.gop), that can be decoded, in the order they could be, each at the time it could be:
+/// when it and every frame it depends on had arrived. A keyframe depends on nothing, a layer 0
+/// delta frame on the layer 0 frames before it in its group, back to the keyframe, and a layer 1
+/// one on those up to the layer 0 frame right before it.
+func decodable(_ call: LiveCall, gop: UInt32) -> [Arrival] {
+    var arrived: [UInt64: Int64] = [:]
+    for arrival in call.arrivals { arrived[arrival.index] = arrival.arrived }
+    var frames: [(order: Int, arrival: Arrival)] = []
+    for (order, var arrival) in call.arrivals.enumerated() {
+        let first = arrival.index - arrival.index % UInt64(gop)
+        var ready = arrival.arrived
+        var possible = true
+        // The layer 0 frames it depends on: every even position before its own.
+        for index in stride(from: first, to: arrival.index, by: 2) {
+            guard let at = arrived[index] else {
+                possible = false
+                break
+            }
+            ready = max(ready, at)
+        }
+        if possible {
+            arrival.arrived = ready
+            frames.append((order, arrival))
+        }
+    }
+    // Ties keep the order the frames arrived in.
+    frames.sort { ($0.arrival.arrived, $0.order) < ($1.arrival.arrived, $1.order) }
+    return frames.map(\.arrival)
+}
+
+/// Microseconds after the start of a call that frame `index` of it is due, at `rate` frames a
+/// second.
+func liveOffset(_ index: UInt64, rate: Double) -> Int64 {
+    Int64((Double(index) * 1e6 / rate).rounded())
+}
+
+/// The start of `call` in microseconds since the Unix epoch, and the indices [first, after) of its
+/// frames due inside the window [start, end). Frame `i` was due `i / rate` seconds after the server
+/// started the call, which any frame that arrived gives away (the call's own start, if none did); a
+/// call that ended early is held to the frames due before it ended.
+func liveDueRange(_ call: LiveCall, rate: Double, _ start: Int64, _ end: Int64) -> (
+    origin: Int64, first: UInt64, after: UInt64
+) {
+    let origin: Int64
+    if let frame = call.arrivals.first {
+        origin = frame.due - liveOffset(frame.index, rate: rate)
     } else {
-        origin = Double(call.began)
+        origin = call.began
     }
     let last = call.ended.map { min(end, $0) } ?? end
-    let firstDue = max(((Double(start) - origin) * rate / 1e6).rounded(.up), 0)
-    let afterLast = ((Double(last) - origin) * rate / 1e6).rounded(.up)
-    guard afterLast > firstDue else { return 0 }
-    let (low, high) = (UInt64(firstDue), UInt64(afterLast))
-    let received = Set(call.arrivals.lazy.map(\.index).filter { low <= $0 && $0 < high })
-    return Int(high - low) - received.count
+    let first = max(((Double(start - origin)) * rate / 1e6).rounded(.up), 0)
+    let after = max(((Double(last - origin)) * rate / 1e6).rounded(.up), first)
+    return (origin, UInt64(first), UInt64(after))
+}
+
+/// How long after it was due each keyframe of groups of `gop` frames due inside the window [start,
+/// end) arrived, in microseconds, from `call`'s decodable arrivals, and how many of those keyframes
+/// never arrived. A keyframe that never arrived counts until the end of its call, a lower bound:
+/// when the call ended, or `cutoff` for a call that was still running then. Its frames are due as
+/// `liveDueRange` says.
+func keyframeLatencies(
+    _ call: LiveCall, gop: UInt32, rate: Double, _ start: Int64, _ end: Int64, cutoff: Int64
+) -> (latencies: [Int64], lost: Int) {
+    let (origin, first, after) = liveDueRange(call, rate: rate, start, end)
+    var arrived: [UInt64: Int64] = [:]
+    for arrival in call.arrivals where arrival.index % UInt64(gop) == 0 { arrived[arrival.index] = arrival.arrived }
+    let ended = call.ended ?? cutoff
+    var latencies: [Int64] = []
+    var lost = 0
+    for index in stride(from: (first + UInt64(gop) - 1) / UInt64(gop) * UInt64(gop), to: after, by: Int(gop)) {
+        let due = origin + liveOffset(index, rate: rate)
+        if let at = arrived[index] {
+            latencies.append(at - due)
+        } else {
+            latencies.append(ended - due)
+            lost += 1
+        }
+    }
+    return (latencies, lost)
+}
+
+/// The frames of `call` due inside the window [start, end) that never arrived, with the frames due
+/// as `liveDueRange` says.
+func framesLost(_ call: LiveCall, rate: Double, _ start: Int64, _ end: Int64) -> Int {
+    let (_, first, after) = liveDueRange(call, rate: rate, start, end)
+    guard after > first else { return 0 }
+    let received = Set(call.arrivals.lazy.map(\.index).filter { first <= $0 && $0 < after })
+    return Int(after - first) - received.count
 }
 
 /// What a worker's live calls measured in the window.
@@ -494,16 +624,39 @@ struct LiveMeasure: Equatable {
     /// When each frame that arrived inside the window did.
     var arrived: [Int64]
     var lost: Int
+    /// How long after it was due each keyframe due inside the window arrived, for video-shaped
+    /// frames, or for one that never arrived, until the end of its call (see `keyframeLatencies`).
+    var keyframes: [Int64] = []
+    /// How many of those keyframes never arrived.
+    var keyframesLost = 0
 }
 
 /// The staleness samples, the arrivals and the lost frames of one worker's calls over the window
-/// [start, end). Staleness follows the newest frame across the worker's calls.
-func measureLive(_ calls: [LiveCall], rate: Double, _ start: Int64, _ end: Int64) -> LiveMeasure {
+/// [start, end). Staleness follows the newest frame across the worker's calls. With a `gop`, the
+/// frames are video-shaped and count when they can be decoded, which also gives the keyframes'
+/// latencies; a call still running when the window ended was cancelled `grace` microseconds after
+/// it.
+func measureLive(
+    _ calls: [LiveCall], rate: Double, gop: UInt32 = 0, _ start: Int64, _ end: Int64,
+    grace: Int64 = Int64(liveDrain * 1e6)
+) -> LiveMeasure {
+    var calls = calls
+    var keyframes: [Int64] = []
+    var keyframesLost = 0
+    if gop != 0 {
+        for i in calls.indices {
+            calls[i].arrivals = decodable(calls[i], gop: gop)
+            let measured = keyframeLatencies(calls[i], gop: gop, rate: rate, start, end, cutoff: end + grace)
+            keyframes += measured.latencies
+            keyframesLost += measured.lost
+        }
+    }
     let arrivals = calls.flatMap { $0.arrivals.map { (arrived: $0.arrived, due: $0.due) } }
     return LiveMeasure(
         samples: stalenessSamples(arrivals, start, end),
         arrived: arrivals.map(\.arrived).filter { start <= $0 && $0 < end }.sorted(),
-        lost: calls.reduce(0) { $0 + framesLost($1, rate: rate, start, end) })
+        lost: calls.reduce(0) { $0 + framesLost($1, rate: rate, start, end) }, keyframes: keyframes,
+        keyframesLost: keyframesLost)
 }
 
 // MARK: The result line
@@ -554,6 +707,7 @@ func summarize(_ config: BenchConfig, transport: String, _ workers: [WorkerResul
     String, JSON
 )] {
     let latencies = workers.flatMap(\.latencies).sorted()
+    let keyframes = workers.flatMap(\.keyframes).sorted()
     let errors = workers.reduce(0) { $0 + $1.errors }
     let messages = workers.reduce(0) { $0 + $1.messages }
     if latencies.isEmpty && messages == 0 {
@@ -585,7 +739,7 @@ func summarize(_ config: BenchConfig, transport: String, _ workers: [WorkerResul
         ("errors", .int(errors)),
         ("ops_per_sec", .double(Double(ops) / config.duration)),
         ("msgs_per_sec", .double(msgsPerSec)),
-        ("bytes_per_sec", .double(msgsPerSec * Double(config.size))),
+        ("bytes_per_sec", .double(msgsPerSec * config.meanFrameSize)),
         ("lost", .int(workers.reduce(0) { $0 + $1.lost })),
         ("payload", .string(config.payload)),
         ("compression", .string(config.compression)),
@@ -599,6 +753,22 @@ func summarize(_ config: BenchConfig, transport: String, _ workers: [WorkerResul
                     ("p90", .double(percentileMicros(latencies, 0.90))),
                     ("p99", .double(percentileMicros(latencies, 0.99))),
                     ("p999", .double(percentileMicros(latencies, 0.999))),
+                ])
+            ))
+    }
+    if config.video {
+        result.append(("keyframes", .int(keyframes.count)))
+        result.append(("keyframes_lost", .int(workers.reduce(0) { $0 + $1.keyframesLost })))
+    }
+    if config.video && !keyframes.isEmpty {
+        result.append(
+            (
+                "keyframe_us",
+                .object([
+                    ("p50", .double(percentileMicros(keyframes, 0.50))),
+                    ("p90", .double(percentileMicros(keyframes, 0.90))),
+                    ("p99", .double(percentileMicros(keyframes, 0.99))),
+                    ("p999", .double(percentileMicros(keyframes, 0.999))),
                 ])
             ))
     }

@@ -163,7 +163,13 @@ class CellTest(unittest.TestCase):
         self.assertIn("does not run the unreliable-paced scenario", stderr.getvalue())
 
     def test_main_refuses_the_live_scenarios_by_name_with_status_2(self) -> None:
-        for scenario in ("live", "live-droppable"):
+        for scenario in (
+            "live",
+            "live-droppable",
+            "live-video",
+            "live-video-layers",
+            "live-video-urgent",
+        ):
             stderr = io.StringIO()
             with self.subTest(scenario=scenario), contextlib.redirect_stderr(stderr):
                 status = bench.main(bench_args("--scenario", scenario, "--rate", "60"))

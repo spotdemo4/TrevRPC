@@ -328,6 +328,204 @@ func liveCall(_ origin: Int64, _ indices: [UInt64], rate: Double = 100, ended: I
     }
 }
 
+/// A call whose frames `arrivals` (index, arrived, due) arrived in the order given.
+func videoCall(_ arrivals: [(UInt64, Int64, Int64)]) -> LiveCall {
+    var call = LiveCall(began: 0)
+    call.arrivals = arrivals.map { Arrival(arrived: $0.1, due: $0.2, index: $0.0) }
+    return call
+}
+
+@Suite struct VideoFramesTests {
+    let ms: Int64 = 1000
+
+    /// Groups of four frames: keyframes at 0 and 4, layer 0 deltas at 2 and 6, layer 1 deltas at 1,
+    /// 3, 5 and 7.
+    @Test func aFrameCountsOnceEveryFrameItDependsOnArrived() {
+        // Frame 2 arrives before the keyframe it depends on: decodable when the keyframe arrives at
+        // 5 ms, and frame 3, which depends on 2, too.
+        let call = videoCall([
+            (3, 4 * ms, 3 * ms), (2, 4 * ms, 2 * ms), (0, 5 * ms, 0), (1, 6 * ms, 1 * ms),
+            // Frame 4, a keyframe, never arrives: neither 6 nor 7 counts, and nor does 5.
+            (5, 7 * ms, 5 * ms), (6, 8 * ms, 6 * ms), (7, 9 * ms, 7 * ms),
+        ])
+        let got = decodable(call, gop: 4).map { [Int64($0.index), $0.arrived] }
+        #expect(got == [[3, 5 * ms], [2, 5 * ms], [0, 5 * ms], [1, 6 * ms]])
+    }
+
+    @Test func aLayer1FrameDoesNotHoldBackTheFramesAfterIt() {
+        // Frame 1, of layer 1, never arrives; 2 and 3 do not depend on it.
+        let call = videoCall([(0, 1 * ms, 0), (2, 3 * ms, 2 * ms), (3, 4 * ms, 3 * ms)])
+        #expect(decodable(call, gop: 4).map(\.index) == [0, 2, 3])
+    }
+
+    @Test func aLostLayer0FrameHoldsBackTheRestOfItsGroupOnly() {
+        // Frame 2 never arrives: 3 depends on it, but the next group's keyframe does not.
+        let call = videoCall([
+            (0, 1 * ms, 0), (1, 2 * ms, 1 * ms), (3, 4 * ms, 3 * ms), (4, 5 * ms, 4 * ms), (5, 6 * ms, 5 * ms),
+        ])
+        #expect(decodable(call, gop: 4).map(\.index) == [0, 1, 4, 5])
+    }
+
+    @Test func withGroupsOfOneEveryFrameStandsOnItsOwn() {
+        let call = videoCall([(2, 1 * ms, 0), (0, 2 * ms, 0), (5, 3 * ms, 0)])
+        #expect(decodable(call, gop: 1).map(\.index) == [2, 0, 5])
+    }
+
+    /// Groups of three frames at 100 frames a second in a window of 100 ms, as in
+    /// `FramesLostTests`. The first call's frames 2 to 6 are due in the window while it ran: keyframe
+    /// 3 arrived 10 ms after it was due, and keyframe 6 never did, so it counts until the call failed
+    /// at 45 ms, 5 ms after it was due. Its keyframe 12 arrived but was due after the window. The
+    /// second call's frames 0 to 4 are due in the window: keyframe 0 arrived 5 ms after it was due,
+    /// and keyframe 3, due at 80 ms, never did, so it counts until the cutoff at 130 ms. The third
+    /// call started after the window.
+    @Test func keyframesCountTheKeyframesDueInTheWindowArrivedOrNot() {
+        func call(_ began: Int64, ended: Int64?, _ indices: [UInt64], arrived: Int64) -> LiveCall {
+            var call = LiveCall(began: began, ended: ended)
+            for index in indices {
+                let due = began + Int64(index) * 10 * ms
+                call.arrivals.append(Arrival(arrived: due + arrived, due: due, index: index))
+            }
+            return call
+        }
+        let calls = [
+            call(-20 * ms, ended: 45 * ms, [1, 3, 4, 5, 12], arrived: 10 * ms),
+            call(50 * ms, ended: nil, [0, 1, 2], arrived: 5 * ms),
+            call(150 * ms, ended: nil, [0], arrived: 1 * ms),
+        ]
+        var latencies: [Int64] = []
+        var lost = 0
+        for call in calls {
+            let measured = keyframeLatencies(call, gop: 3, rate: 100, 0, 100 * ms, cutoff: 130 * ms)
+            latencies += measured.latencies
+            lost += measured.lost
+        }
+        #expect(latencies == [10 * ms, 5 * ms, 5 * ms, 50 * ms])
+        #expect(lost == 2)
+    }
+
+    @Test func measureLiveCountsDecodableFramesAndLosesTheRest() {
+        // 100 frames a second in groups of four, from 0; the window is the first 50 ms: frames 0 to
+        // 4 are due in it. Frame 1 arrives, 2 and its dependent 3 do not, and 4 does.
+        let call = videoCall([(0, 1 * ms, 0), (1, 11 * ms, 10 * ms), (4, 41 * ms, 40 * ms)])
+        let measured = measureLive([call], rate: 100, gop: 4, 0, 50 * ms)
+        #expect(measured.arrived == [1 * ms, 11 * ms, 41 * ms])
+        #expect(measured.lost == 2)
+        #expect(measured.keyframes == [1 * ms, 1 * ms])
+        #expect(measured.keyframesLost == 0)
+        // Without groups, the same frames are the call's, and no keyframe is reported.
+        #expect(measureLive([call], rate: 100, 0, 50 * ms).keyframes.isEmpty)
+    }
+
+    @Test func aFrameWhoseDependencyNeverArrivedIsLost() {
+        // Frame 2 never arrives, so 3 does not count, though it arrived.
+        let call = videoCall([(0, 1 * ms, 0), (3, 31 * ms, 30 * ms)])
+        let measured = measureLive([call], rate: 100, gop: 4, 0, 40 * ms)
+        #expect(measured.arrived == [1 * ms])
+        #expect(measured.lost == 3)
+    }
+}
+
+@Suite struct VideoConfigTests {
+    @Test func theScenariosAskForAKeyframeASecondFourTimesAsLarge() {
+        for (scenario, shed, urgent) in [
+            ("live-video", Trevrpc_Interop_V1_LiveShed.keyframes, false),
+            ("live-video-layers", .layers, false),
+            ("live-video-urgent", .layers, true),
+        ] {
+            let config = benchConfig {
+                $0.scenario = scenario
+                $0.size = 16384
+                $0.rate = 60
+            }
+            let request = config.liveRequest
+            #expect(request.size == 16384)
+            #expect(request.rate == 60)
+            #expect(request.gop == 60)
+            #expect(request.keyframeSize == 65536)
+            #expect(request.shed == shed)
+            #expect(request.hasKeyframeUrgency == urgent)
+            #expect(request.keyframeUrgency == 0)
+            #expect(config.meanFrameSize == 16384.0 * 63 / 60)
+        }
+    }
+
+    @Test func theOtherLiveScenariosHaveFramesOfTheirOwn() {
+        for scenario in ["live", "live-droppable"] {
+            let config = benchConfig {
+                $0.scenario = scenario
+                $0.size = 16384
+                $0.rate = 60
+            }
+            let request = config.liveRequest
+            #expect(request.gop == 0)
+            #expect(request.keyframeSize == 0)
+            #expect(request.shed == .keyframes)
+            #expect(!request.hasKeyframeUrgency)
+            #expect(config.meanFrameSize == 16384)
+            #expect(!config.video)
+            #expect(config.live)
+        }
+    }
+
+    @Test func aGroupHasAtLeastOneFrameAndRoundsTheRate() {
+        #expect(benchConfig { $0.rate = 0.5 }.liveGOP == 1)
+        #expect(benchConfig { $0.rate = 2.5 }.liveGOP == 3)
+        #expect(benchConfig { $0.rate = 59.4 }.liveGOP == 59)
+    }
+
+    @Test func aKeyframeMustFitTheFrameLimit() throws {
+        func problem(_ size: Int, _ rate: Double = 60) -> String? {
+            benchConfig {
+                $0.scenario = "live-video"
+                $0.size = size
+                $0.rate = rate
+            }.problem
+        }
+        #expect(problem(1024 * 1024) == nil)
+        #expect(
+            problem(1024 * 1024 + 1)?.hasPrefix("--size must be at most 1048576 for the live-video scenario") == true)
+        #expect(problem(1000, 1_000_001) != nil)
+        #expect(
+            benchConfig {
+                $0.scenario = "live-droppable"
+                $0.size = 4 * 1024 * 1024
+            }.problem == nil)
+    }
+
+    @Test func theResultReportsKeyframeLatencyAndTheMeanFrameSize() throws {
+        let workers = [WorkerResult(latencies: [0.001], messages: 60, keyframes: [0.002, 0.004], keyframesLost: 1)]
+        let config = benchConfig {
+            $0.scenario = "live-video"
+            $0.size = 1000
+            $0.rate = 20
+        }
+        let result = try summarize(config, transport: "quic", workers)
+        #expect(field(result, "keyframe_us")?["p50"] == .double(2000))
+        #expect(field(result, "keyframe_us")?["p99"] == .double(4000))
+        #expect(field(result, "keyframes") == .int(2))
+        #expect(field(result, "keyframes_lost") == .int(1))
+        // A group of 20 frames, one of them four times as large.
+        #expect(field(result, "bytes_per_sec") == .double(60 * 1000 * 23 / 20))
+        let none = try summarize(config, transport: "quic", [WorkerResult(latencies: [0.001], messages: 60)])
+        #expect(field(none, "keyframe_us") == nil)
+        #expect(field(none, "keyframes") == .int(0))
+        #expect(field(none, "keyframes_lost") == .int(0))
+        let plain = try summarize(
+            benchConfig { $0.scenario = "live-droppable" }, transport: "quic",
+            [WorkerResult(latencies: [0.001], messages: 1, keyframes: [1])])
+        #expect(field(plain, "keyframe_us") == nil)
+        #expect(field(plain, "keyframes") == nil)
+        #expect(field(plain, "keyframes_lost") == nil)
+    }
+
+    @Test func videoScenariosTakeNoPayloadOrCompression() {
+        let base = ["--addr", "a:1", "--ca", "ca.pem", "--transport", "quic", "--scenario", "live-video-urgent"]
+        #expect(throws: BenchError.self) { try BenchConfig.parse(base + ["--payload", "records"]) }
+        #expect(throws: BenchError.self) { try BenchConfig.parse(base + ["--compression", "stream"]) }
+        #expect((try? BenchConfig.parse(base + ["--size", "16384", "--rate", "60"])) != nil)
+    }
+}
+
 @Suite struct ConfigTests {
     func problem(_ arguments: [String]) -> String? {
         let base = ["--addr", "127.0.0.1:1", "--ca", "ca.pem", "--transport", "quic", "--scenario", "unary"]

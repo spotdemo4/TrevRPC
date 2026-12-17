@@ -57,10 +57,38 @@ class ParseResultTest(unittest.TestCase):
 
     def test_a_live_result_is_a_valid_result_without_wire_bytes(self) -> None:
         for scenario in run.LIVE_SCENARIOS:
-            result = run.parse_result("go", "go", json.dumps({**LIVE, "scenario": scenario}))
+            record = {**LIVE, "scenario": scenario}
+            if scenario in run.VIDEO_SCENARIOS:
+                record.update(KEYFRAMES)
+            result = run.parse_result("go", "go", json.dumps(record))
 
             self.assertEqual((scenario, 60.0, 10.0), (result.scenario, result.rate, result.lost))
             self.assertEqual((35000, 240000), (result.p50_us, result.p99_us))
+            video = scenario in run.VIDEO_SCENARIOS
+            self.assertEqual(52000 if video else None, result.keyframe_p99_us)
+            self.assertEqual(20.0 if video else None, result.keyframe_lost_percent)
+
+    def test_a_video_result_needs_its_keyframe_latencies_once_a_frame_counted(self) -> None:
+        for scenario in run.VIDEO_SCENARIOS:
+            for missing in [*KEYFRAMES, "all"]:
+                record = {**LIVE, **KEYFRAMES, "scenario": scenario}
+                for key in KEYFRAMES if missing == "all" else [missing]:
+                    del record[key]
+                with (
+                    self.subTest(scenario=scenario, missing=missing),
+                    self.assertRaises(ValueError),
+                ):
+                    _ = run.parse_result("go", "go", json.dumps(record))
+            # More keyframes lost than were due is no valid count.
+            record = {**LIVE, **KEYFRAMES, "scenario": scenario, "keyframes_lost": 6}
+            with self.subTest(scenario=scenario, lost=6), self.assertRaises(ValueError):
+                _ = run.parse_result("go", "go", json.dumps(record))
+            # A window in which no frame counted has none to report.
+            empty = {**LIVE, "scenario": scenario, "ops": 0, "msgs": 0, "ops_per_sec": 0}
+            empty["msgs_per_sec"] = empty["bytes_per_sec"] = 0
+            result = run.parse_result("go", "go", json.dumps(empty))
+            self.assertIsNone(result.keyframe_p99_us)
+            self.assertIsNone(result.keyframe_lost_percent)
             self.assertIsNone(result.wire_bytes_per_msg)
 
     def test_a_bulk_scenario_needs_the_bulk_calls_responses(self) -> None:
@@ -103,6 +131,13 @@ LIVE = {
     # The staleness of the newest frame, in microseconds.
     "latency_us": {"p50": 35000, "p90": 90000, "p99": 240000, "p999": 410000},
 }
+# How long after it was due a keyframe of a video scenario arrived, in microseconds, and how
+# many keyframes were due in the window and never arrived.
+KEYFRAMES = {
+    "keyframe_us": {"p50": 21000, "p90": 30000, "p99": 52000, "p999": 52000},
+    "keyframes": 5,
+    "keyframes_lost": 1,
+}
 
 
 class SummaryTest(unittest.TestCase):
@@ -112,10 +147,18 @@ class SummaryTest(unittest.TestCase):
         row = run.summary([result]).splitlines()[1].split()
 
         self.assertEqual(["live-droppable", "102400", "0", "1", "1", "60"], row[:6])
-        # ops/s, msgs/s, MB/s, p50us, p99us, wire_B/msg, lost%, late%
-        self.assertEqual(["14", "14", "1.48", "35000", "240000", "-", "3.33", "-"], row[11:19])
+        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, lost%, late%
+        self.assertEqual(
+            ["14", "14", "1.48", "35000", "240000", "-", "-", "-", "3.33", "-"], row[11:21]
+        )
         self.assertIsNone(result.wire_bytes_per_msg)
         self.assertIsNone(result.late_percent)
+
+    def test_a_video_row_shows_the_keyframe_latency_and_the_keyframes_lost(self) -> None:
+        record = {**LIVE, **KEYFRAMES, "scenario": "live-video-urgent"}
+        row = run.summary([run.parse_result("go", "go", json.dumps(record))]).splitlines()[1]
+        # p50us, p99us, key_p99us, key_lost%
+        self.assertEqual(["35000", "240000", "52000", "20"], row.split()[14:18])
 
     def test_formats_and_sorts_rows(self) -> None:
         results = [
@@ -134,10 +177,13 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(
             ["bidi", "64", "0", "4", "1", "-", "-", "quic", "none", "go", "go"], bidi[:11]
         )
-        # ops/s, msgs/s, MB/s, p50us, p99us, wire_B/msg, lost%, late%, recov_ms, spread%
-        self.assertEqual(["1234", "1234", "12.34", "10", "30", "-", "0", "-", "-", "-"], bidi[11:])
+        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, lost%, late%,
+        # recov_ms, spread%
+        self.assertEqual(
+            ["1234", "1234", "12.34", "10", "30", "-", "-", "-", "0", "-", "-", "-"], bidi[11:]
+        )
         self.assertEqual(["unary", "rust", "go"], [unary[0], unary[9], unary[10]])
-        self.assertEqual(["80", "33.33", "-", "-", "-"], unary[16:])
+        self.assertEqual(["80", "33.33", "-", "-", "-"], unary[18:])
 
     def test_shows_the_rate_of_paced_runs_in_rate_order(self) -> None:
         paced = {**RESULT, "scenario": "unreliable-paced"}
@@ -792,6 +838,12 @@ class TableTest(unittest.TestCase):
             {("go", "quic"): 12, ("rust", "quic"): 12, ("chromium", "webtransport"): 24},
             self.cells("live"),
         )  # fmt: skip
+        # Video frames run the three video scenarios at one load over the three links, on the
+        # live table's cells.
+        self.assertEqual(
+            {("go", "quic"): 9, ("rust", "quic"): 9, ("chromium", "webtransport"): 18},
+            self.cells("video"),
+        )  # fmt: skip
         # Connection metadata runs with metadata, on TrevRPC only.
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 12, ("rust", "quic"): 12, ("rust", "tcp"): 12,
@@ -894,6 +946,7 @@ class TableTest(unittest.TestCase):
         # Priority leaves out paced-bulk over QUIC, which completes nothing on Erlang (#893).
         self.assertEqual({"quic": 4, "tcp": 6}, cells("priority"))
         self.assertEqual({"quic": 12, "tcp": 0}, cells("live"))
+        self.assertEqual({"quic": 9, "tcp": 0}, cells("video"))
 
     def test_tables_run_the_python_and_swift_clients_against_the_go_server(self) -> None:
         def cells(client: str, table: str, server: str) -> dict[str, int]:
@@ -920,6 +973,7 @@ class TableTest(unittest.TestCase):
                 self.assertEqual({"quic": 48, "tcp": 0}, cells(client, "validation", "go"))
                 self.assertEqual({"quic": 12, "tcp": 0}, cells(client, "live", "go"))
                 self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "live", "rust"))
+                self.assertEqual({"quic": 9, "tcp": 0}, cells(client, "video", "go"))
 
     def test_the_live_table_runs_two_loads_not_their_cross_product_over_three_links(self) -> None:
         args = run.parse_args(["--table", "live", "--baseline", "go=b"])
@@ -936,6 +990,17 @@ class TableTest(unittest.TestCase):
              ("live-droppable", 16384, 60), ("live-droppable", 102400, 10)],
             sorted((cell.scenario, cell.size, cell.rate) for cell in cells),
         )  # fmt: skip
+
+    def test_the_video_table_runs_one_load_of_the_three_video_scenarios(self) -> None:
+        args = run.parse_args(["--table", "video", "--baseline", "go=b"])
+
+        self.assertEqual(list(run.VIDEO_SCENARIOS), args.scenarios)
+        self.assertEqual(["delay 10ms", *tables.GILBERT_ELLIOTT], args.netem)
+        cells = run.build_matrix(args).cells("go", "go", "quic", None)
+        self.assertEqual(
+            [(scenario, 16384, 60) for scenario in run.VIDEO_SCENARIOS],
+            sorted((cell.scenario, cell.size, cell.rate) for cell in cells),
+        )
 
     def test_explicit_flags_override_the_table(self) -> None:
         args = run.parse_args(

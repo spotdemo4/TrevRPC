@@ -24,7 +24,8 @@ use trevrpc::{Error, Metadata, Priority};
 
 use crate::live::{self, WallWindow};
 use crate::proto::{
-    CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, LiveRequest, UnreliableEchoClient,
+    CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, LiveRequest, LiveShed,
+    UnreliableEchoClient,
 };
 use crate::records::{Records, WORKER_SEED};
 use crate::validation::{ClientValidation, Validation, bench_request};
@@ -90,6 +91,13 @@ enum Scenario {
     Live,
     /// `Live` on `LiveBench.DroppableFrames`.
     LiveDroppable,
+    /// `LiveDroppable` with video-shaped frames: groups of pictures, superseding only the groups
+    /// before a keyframe.
+    LiveVideo,
+    /// `LiveVideo`, also shedding layer 1 before every delta frame.
+    LiveVideoLayers,
+    /// `LiveVideoLayers`, with the keyframes at urgency 0.
+    LiveVideoUrgent,
 }
 
 impl Scenario {
@@ -110,6 +118,9 @@ impl Scenario {
             "validation-client-stream" => Ok(Self::ValidationClientStream),
             "live" => Ok(Self::Live),
             "live-droppable" => Ok(Self::LiveDroppable),
+            "live-video" => Ok(Self::LiveVideo),
+            "live-video-layers" => Ok(Self::LiveVideoLayers),
+            "live-video-urgent" => Ok(Self::LiveVideoUrgent),
             other => Err(format!("unknown --scenario {other:?}").into()),
         }
     }
@@ -131,6 +142,9 @@ impl Scenario {
             Self::ValidationClientStream => "validation-client-stream",
             Self::Live => "live",
             Self::LiveDroppable => "live-droppable",
+            Self::LiveVideo => "live-video",
+            Self::LiveVideoLayers => "live-video-layers",
+            Self::LiveVideoUrgent => "live-video-urgent",
         }
     }
 
@@ -162,7 +176,35 @@ impl Scenario {
 
     /// Whether the scenario keeps one call of `LiveBench` per worker and measures staleness.
     const fn live(self) -> bool {
-        matches!(self, Self::Live | Self::LiveDroppable)
+        matches!(self, Self::Live | Self::LiveDroppable) || self.video()
+    }
+
+    /// Whether the scenario is one of the live ones whose frames are video-shaped.
+    const fn video(self) -> bool {
+        matches!(
+            self,
+            Self::LiveVideo | Self::LiveVideoLayers | Self::LiveVideoUrgent
+        )
+    }
+
+    /// Fails when `size` is a video scenario's and its keyframes, `live::KEYFRAME_SCALE` times as
+    /// large, are above the limit of a frame.
+    fn check_keyframe_size(self, size: usize) -> Result<(), BoxError> {
+        if self.video() && size.saturating_mul(live::KEYFRAME_SCALE) > live::MAX_PAYLOAD {
+            return Err(format!(
+                "--size {size} is above {} for --scenario {}, whose keyframes are {} times as large",
+                live::MAX_PAYLOAD.checked_div(live::KEYFRAME_SCALE).unwrap_or(0),
+                self.name(),
+                live::KEYFRAME_SCALE
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Whether the scenario calls `LiveBench.DroppableFrames` rather than `Frames`.
+    const fn droppable(self) -> bool {
+        matches!(self, Self::LiveDroppable) || self.video()
     }
 
     /// Whether the scenario calls `ValidationBench`.
@@ -357,6 +399,7 @@ impl Params {
             )
             .into());
         }
+        scenario.check_keyframe_size(size)?;
         let metadata_size = number(flags, "metadata-size", 0)?;
         if metadata_size > MAX_METADATA_VALUE_LEN {
             return Err(format!(
@@ -434,6 +477,45 @@ impl Params {
         } else {
             options.with_metadata(PAD_METADATA_KEY, vec![b'x'; self.metadata_size])
         }
+    }
+
+    /// The request of the live scenarios' calls. The video scenarios ask for a keyframe a second,
+    /// `live::KEYFRAME_SCALE` times as large as a delta frame: `live-video` supersedes only the
+    /// groups before each keyframe, `live-video-layers` sheds layer 1 before each delta frame
+    /// too, and `live-video-urgent` also sends keyframes at urgency 0.
+    fn live_request(&self) -> LiveRequest {
+        let request = LiveRequest {
+            size: u32::try_from(self.size).unwrap_or(u32::MAX),
+            rate: self.rate,
+            ..LiveRequest::default()
+        };
+        if !self.scenario.video() {
+            return request;
+        }
+        LiveRequest {
+            gop: live::video_gop(self.rate),
+            keyframe_size: u32::try_from(self.size.saturating_mul(live::KEYFRAME_SCALE))
+                .unwrap_or(u32::MAX),
+            shed: if self.scenario == Scenario::LiveVideo {
+                LiveShed::Keyframes
+            } else {
+                LiveShed::Layers
+            }
+            .into(),
+            keyframe_urgency: (self.scenario == Scenario::LiveVideoUrgent).then_some(0),
+            ..request
+        }
+    }
+
+    /// The mean payload of the scenario's messages: `--size`, but for the video scenarios, whose
+    /// keyframes are larger, the mean over a group of pictures.
+    fn mean_frame_size(&self) -> f64 {
+        let size = count(u64::try_from(self.size).unwrap_or(u64::MAX));
+        if !self.scenario.video() {
+            return size;
+        }
+        let gop = f64::from(live::video_gop(self.rate));
+        size * (gop - 1.0 + count(u64::try_from(live::KEYFRAME_SCALE).unwrap_or(1))) / gop
     }
 
     /// The channel's connection metadata: the `bench-pad` entry when it is connection metadata.
@@ -708,6 +790,11 @@ fn unix_micros(at: SystemTime) -> Result<u64, BoxError> {
 #[derive(Default)]
 struct WorkerResult {
     latencies: Vec<Duration>,
+    /// For the video scenarios, how long after it was due each keyframe due inside the window
+    /// arrived, counting one that never arrived at the end of its call, a lower bound.
+    keyframes: Vec<Duration>,
+    /// For the video scenarios, how many of those keyframes never arrived.
+    keyframes_lost: u64,
     /// How many of the counted operations, or paced messages delivered in time, took longer than
     /// `--slow-us`.
     slow: u64,
@@ -1000,7 +1087,10 @@ where
             | Scenario::PacedBackground
             | Scenario::BurstStream
             | Scenario::Live
-            | Scenario::LiveDroppable => Err(Error::from(trevrpc::Status::internal(
+            | Scenario::LiveDroppable
+            | Scenario::LiveVideo
+            | Scenario::LiveVideoLayers
+            | Scenario::LiveVideoUrgent => Err(Error::from(trevrpc::Status::internal(
                 "the paced, burst and live scenarios run on a schedule, not in operations",
             ))),
         }
@@ -1345,8 +1435,11 @@ struct LiveRun {
 /// Makes one call of `LiveBench` for the whole run and reads its frames until the window ends, then
 /// cancels it. Afterwards it turns the arrivals into the staleness of the newest frame at every
 /// millisecond of the window (the worker's `latencies`), the frames that arrived inside the window
-/// (`messages`) and the frames due inside it that never did (`lost`). A call that fails counts an
-/// error, and a new one replaces it.
+/// (`messages`) and the frames due inside it that never did (`lost`). For video-shaped frames
+/// (`gop`), a frame counts at the time it could be decoded, and a keyframe's latency is how long
+/// after it was due it arrived, or for one that never did until its call ended
+/// (`keyframes`, `keyframes_lost`). A call that fails counts an error, and a new one
+/// replaces it.
 async fn live_work<T>(transport: T, run: LiveRun, window: Window) -> WorkerResult
 where
     T: StreamingRpcTransport + Clone,
@@ -1359,7 +1452,7 @@ where
         timeline,
         wall_window,
     } = run;
-    let rate = request.rate;
+    let (rate, gop) = (request.rate, request.gop);
     let recording = live::record(
         transport,
         droppable,
@@ -1369,7 +1462,21 @@ where
         window.end,
     )
     .await;
-    let analysis = live::analyze(&recording.calls, wall_window, rate, slow);
+    let calls = if gop == 0 {
+        recording.calls
+    } else {
+        recording
+            .calls
+            .iter()
+            .map(|call| live::decodable(call, gop))
+            .collect()
+    };
+    let (keyframes, keyframes_lost) = if gop == 0 {
+        (Vec::new(), 0)
+    } else {
+        live::keyframes(&calls, gop, wall_window, live::cutoff_us(wall_window), rate)
+    };
+    let analysis = live::analyze(&calls, wall_window, rate, slow);
     let mut timeline = timeline;
     if let Some(timeline) = timeline.as_mut() {
         for &arrived in &analysis.arrived {
@@ -1380,6 +1487,8 @@ where
     }
     WorkerResult {
         latencies: analysis.staleness,
+        keyframes,
+        keyframes_lost,
         slow: analysis.slow,
         timeline,
         messages: count_of(analysis.arrived.len()),
@@ -1762,11 +1871,8 @@ where
                 return tokio::spawn(live_work(
                     transport.clone(),
                     LiveRun {
-                        droppable: params.scenario == Scenario::LiveDroppable,
-                        request: LiveRequest {
-                            size: u32::try_from(params.size).unwrap_or(u32::MAX),
-                            rate: params.rate,
-                        },
+                        droppable: params.scenario.droppable(),
+                        request: params.live_request(),
                         options: params.call_options(),
                         slow: params.slow,
                         timeline,
@@ -1957,6 +2063,14 @@ struct Report {
     errors: u64,
     /// Sorted ascending.
     latencies: Vec<Duration>,
+    /// For the video scenarios, sorted ascending: how long after it was due each keyframe due
+    /// inside the window arrived, counting one that never arrived at the end of its call, a lower
+    /// bound.
+    keyframes: Vec<Duration>,
+    /// For the video scenarios, how many of those keyframes never arrived.
+    keyframes_lost: u64,
+    /// The mean payload of a message in bytes, which `bytes_per_sec` counts.
+    mean_frame_size: f64,
     /// The wire bytes and the messages to divide them by.
     wire: Option<(u64, u64)>,
     /// The operations or paced messages slower than `--slow-us`, if it is set.
@@ -2036,6 +2150,7 @@ impl Report {
         let operations = results.iter().fold(0_u64, |total, result| {
             total.saturating_add(result.operations)
         });
+        let (keyframes, keyframes_lost) = sorted_keyframes(params.scenario, &results);
         let mut latencies: Vec<Duration> = results
             .into_iter()
             .flat_map(|result| result.latencies)
@@ -2078,6 +2193,9 @@ impl Report {
             lost,
             errors,
             latencies,
+            keyframes,
+            keyframes_lost,
+            mean_frame_size: params.mean_frame_size(),
             wire,
             slow,
             timeline,
@@ -2086,18 +2204,15 @@ impl Report {
         })
     }
 
-    /// The nearest-rank percentile `permille / 1000` of the latencies, in microseconds.
-    fn percentile(&self, permille: usize) -> f64 {
-        let rank = self
-            .latencies
-            .len()
-            .saturating_mul(permille)
-            .div_ceil(1000)
-            .saturating_sub(1);
-        self.latencies
-            .get(rank)
-            .or_else(|| self.latencies.last())
-            .map_or(0.0, |latency| latency.as_secs_f64() * 1e6)
+    /// The `{"p50":..,"p90":..,"p99":..,"p999":..}` of `sorted` latencies, in microseconds.
+    fn percentiles(sorted: &[Duration]) -> String {
+        format!(
+            r#"{{"p50":{:.1},"p90":{:.1},"p99":{:.1},"p999":{:.1}}}"#,
+            percentile(sorted, 500),
+            percentile(sorted, 900),
+            percentile(sorted, 990),
+            percentile(sorted, 999),
+        )
     }
 
     /// The messages per second: over the window, except for `burst-stream`, which counts only the
@@ -2122,12 +2237,20 @@ impl Report {
         let latency = if self.latencies.is_empty() {
             String::new()
         } else {
+            format!(r#","latency_us":{}"#, Self::percentiles(&self.latencies))
+        };
+        // Only the video scenarios have keyframes, and a window may hold none: it reports the
+        // count, 0, without their latencies.
+        let keyframe = if !self.scenario.video() {
+            String::new()
+        } else if self.keyframes.is_empty() {
+            format!(r#","keyframes":0,"keyframes_lost":{}"#, self.keyframes_lost)
+        } else {
             format!(
-                r#","latency_us":{{"p50":{:.1},"p90":{:.1},"p99":{:.1},"p999":{:.1}}}"#,
-                self.percentile(500),
-                self.percentile(900),
-                self.percentile(990),
-                self.percentile(999),
+                r#","keyframe_us":{},"keyframes":{},"keyframes_lost":{}"#,
+                Self::percentiles(&self.keyframes),
+                self.keyframes.len(),
+                self.keyframes_lost
             )
         };
         let msgs_per_sec = self.msgs_per_sec();
@@ -2173,7 +2296,7 @@ impl Report {
                 r#"{{"scenario":"{}","transport":"{}","size":{},"metadata_size":{},"metadata_scope":"{}","#,
                 r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
-                r#""bytes_per_sec":{:.1}{}{},"lost":{}{}{},"#,
+                r#""bytes_per_sec":{:.1}{}{}{},"lost":{}{}{},"#,
                 r#""payload":"{}","compression":"{}"{}{}{}{}{}}}"#,
             ),
             self.scenario.name(),
@@ -2193,8 +2316,9 @@ impl Report {
             self.errors,
             count(self.ops) / self.duration,
             msgs_per_sec,
-            msgs_per_sec * count(u64::try_from(self.size).unwrap_or(u64::MAX)),
+            msgs_per_sec * self.mean_frame_size,
             latency,
+            keyframe,
             wire,
             self.lost,
             rate,
@@ -2208,6 +2332,33 @@ impl Report {
             bulk_msgs,
         )
     }
+}
+
+/// The keyframe latencies of every worker of a video `scenario`, sorted ascending, and how many of
+/// those keyframes never arrived, and none of either for any other.
+fn sorted_keyframes(scenario: Scenario, results: &[WorkerResult]) -> (Vec<Duration>, u64) {
+    let results = results.iter().filter(|_| scenario.video());
+    let lost = results.clone().fold(0_u64, |total, result| {
+        total.saturating_add(result.keyframes_lost)
+    });
+    let mut keyframes: Vec<Duration> = results
+        .flat_map(|result| result.keyframes.iter().copied())
+        .collect();
+    keyframes.sort_unstable();
+    (keyframes, lost)
+}
+
+/// The nearest-rank percentile `permille / 1000` of `sorted` latencies, in microseconds.
+fn percentile(sorted: &[Duration], permille: usize) -> f64 {
+    let rank = sorted
+        .len()
+        .saturating_mul(permille)
+        .div_ceil(1000)
+        .saturating_sub(1);
+    sorted
+        .get(rank)
+        .or_else(|| sorted.last())
+        .map_or(0.0, |latency| latency.as_secs_f64() * 1e6)
 }
 
 /// A count as a float for rates; precision loss above 2^53 is irrelevant here.
@@ -2236,7 +2387,8 @@ mod tests {
         Timeline, Window, WireSample, Worker, WorkerResult, burst_work, drain, error_breakdown,
         record_echo,
     };
-    use crate::proto::{EchoRequest, EchoResponse, validation_bench_paths};
+    use crate::live;
+    use crate::proto::{EchoRequest, EchoResponse, LiveRequest, LiveShed, validation_bench_paths};
     use crate::validation::ClientValidation;
     use crate::validation_tests::RecordingTransport;
     use crate::{BoxError, Flags};
@@ -2540,6 +2692,119 @@ mod tests {
             .entry("scenario")
             .or_insert_with(|| "unary".to_owned());
         Params::parse(&Flags(flags))
+    }
+
+    #[test]
+    fn the_video_scenarios_ask_for_a_keyframe_a_second_four_times_as_large() {
+        for (scenario, shed, urgent) in [
+            ("live-video", LiveShed::Keyframes, false),
+            ("live-video-layers", LiveShed::Layers, false),
+            ("live-video-urgent", LiveShed::Layers, true),
+        ] {
+            let params =
+                params(&[("scenario", scenario), ("size", "16384"), ("rate", "60")]).unwrap();
+            assert!(
+                params.scenario.video() && params.scenario.live() && params.scenario.droppable()
+            );
+            let request = params.live_request();
+            assert_eq!(
+                (request.size, request.gop, request.keyframe_size),
+                (16_384, 60, 65_536),
+                "{scenario}"
+            );
+            assert_eq!(request.shed(), shed, "{scenario}");
+            assert_eq!(request.keyframe_urgency, urgent.then_some(0), "{scenario}");
+            // A group of 60 frames, one of them four times as large.
+            assert!((params.mean_frame_size() - 16_384.0 * 63.0 / 60.0).abs() < 1e-9);
+        }
+        for scenario in ["live", "live-droppable"] {
+            let params =
+                params(&[("scenario", scenario), ("size", "16384"), ("rate", "60")]).unwrap();
+            assert_eq!(
+                params.live_request(),
+                LiveRequest {
+                    size: 16_384,
+                    rate: 60.0,
+                    ..LiveRequest::default()
+                },
+                "{scenario}: independent frames"
+            );
+            assert!((params.mean_frame_size() - 16_384.0).abs() < 1e-9);
+        }
+        assert_eq!(live::video_gop(0.5), 1);
+        let slow = params(&[("scenario", "live-video"), ("size", "100"), ("rate", "0.5")]).unwrap();
+        assert_eq!(slow.live_request().gop, 1);
+    }
+
+    #[test]
+    fn the_video_scenarios_keep_their_keyframes_within_the_frame_limit() {
+        let limit = live::MAX_PAYLOAD / live::KEYFRAME_SCALE;
+        for scenario in ["live-video", "live-video-layers", "live-video-urgent"] {
+            let size = limit.to_string();
+            assert!(params(&[("scenario", scenario), ("size", &size)]).is_ok());
+            let size = (limit + 1).to_string();
+            assert!(params(&[("scenario", scenario), ("size", &size)]).is_err());
+            assert!(params(&[("scenario", scenario), ("payload", "records")]).is_err());
+            assert!(params(&[("scenario", scenario), ("compression", "stream")]).is_err());
+        }
+        // The other live scenarios take a frame of the limit.
+        let size = live::MAX_PAYLOAD.to_string();
+        assert!(params(&[("scenario", "live-droppable"), ("size", &size)]).is_ok());
+    }
+
+    /// Only the video scenarios report `keyframe_us`, when they have a keyframe, and the
+    /// `keyframes` due and how many were `keyframes_lost`, and their `bytes_per_sec` counts the
+    /// mean frame of a group of pictures.
+    #[test]
+    fn the_report_has_keyframe_latencies_for_the_video_scenarios_only() {
+        let report = |scenario: &'static str| {
+            let results = vec![WorkerResult {
+                latencies: vec![Duration::from_millis(1)],
+                keyframes: [4, 2, 8].map(Duration::from_millis).to_vec(),
+                keyframes_lost: 1,
+                messages: 20,
+                ..WorkerResult::default()
+            }];
+            Report::new(
+                &params(&[
+                    ("scenario", scenario),
+                    ("size", "1000"),
+                    ("rate", "20"),
+                    ("duration", "1"),
+                ])
+                .unwrap(),
+                "quic",
+                results,
+                None,
+            )
+            .unwrap()
+            .json()
+        };
+        let json = report("live-video-layers");
+        assert!(
+            json.contains(
+                r#","keyframe_us":{"p50":4000.0,"p90":8000.0,"p99":8000.0,"p999":8000.0},"keyframes":3,"keyframes_lost":1"#
+            ),
+            "{json}"
+        );
+        // 20 messages a second, 23 frames' worth of bytes in each group of 20.
+        assert!(json.contains(r#""bytes_per_sec":23000.0"#), "{json}");
+        let json = report("live-droppable");
+        assert!(!json.contains("keyframe"), "{json}");
+        assert!(json.contains(r#""bytes_per_sec":20000.0"#), "{json}");
+        // A video window without a keyframe reports none, and no keyframe lost.
+        let results = vec![WorkerResult {
+            latencies: vec![Duration::from_millis(1)],
+            messages: 1,
+            ..WorkerResult::default()
+        }];
+        let params = params(&[("scenario", "live-video")]).unwrap();
+        let json = Report::new(&params, "quic", results, None).unwrap().json();
+        assert!(!json.contains("keyframe_us"), "{json}");
+        assert!(
+            json.contains(r#","keyframes":0,"keyframes_lost":0"#),
+            "{json}"
+        );
     }
 
     /// A timeline of a window of `duration_ms` from `start`, in buckets of `bucket_ms`.

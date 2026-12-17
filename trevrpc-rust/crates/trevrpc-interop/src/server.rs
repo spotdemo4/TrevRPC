@@ -656,27 +656,19 @@ fn report_message_streams_received(context: &RequestContext, received: u64) -> R
 }
 
 /// `LiveBench`: frames of `size` bytes at `rate` per second until the client cancels the call,
-/// whose schedule and stamps are `live`'s.
+/// whose schedule and stamps are `live`'s. With `gop`, they are shaped like video: groups of
+/// pictures that begin with a keyframe of `keyframe_size` bytes.
 struct LiveBenchService;
 
-/// The stream of a `LiveBench` call: its schedule starts now, and `before_send` runs right
-/// before each frame goes out.
+/// The stream of a `LiveBench` call: its schedule starts now, and `before_send` runs with each
+/// frame's shape right before the frame goes out.
 fn live_frames(
     request: &LiveRequest,
-    before_send: impl Fn() + Send + 'static,
+    before_send: impl Fn(live::Shape) + Send + 'static,
 ) -> Result<BoxStream<Frame>, Status> {
-    let size = usize::try_from(request.size)
-        .ok()
-        .filter(|&size| size <= live::MAX_PAYLOAD)
-        .ok_or_else(|| {
-            Status::invalid_argument(format!(
-                "size {} exceeds the {}-byte limit",
-                request.size,
-                live::MAX_PAYLOAD
-            ))
-        })?;
+    let layout = live::Layout::checked(request)?;
     let schedule = live::Schedule::start(request.rate)?;
-    Ok(live::frames(schedule, size, before_send))
+    Ok(live::frames(schedule, layout, before_send))
 }
 
 #[trevrpc::async_trait]
@@ -688,17 +680,25 @@ impl LiveBench for LiveBenchService {
         _context: RequestContext,
         request: LiveRequest,
     ) -> Result<BoxStream<Frame>, Status> {
-        live_frames(&request, || {})
+        live_frames(&request, |_| {})
     }
 
     /// Every frame on a message stream of its own, after superseding the frames still being
-    /// written.
+    /// written as `live::droppable_plan` says, which also tags the frame.
     async fn droppable_frames(
         &self,
         context: RequestContext,
         request: LiveRequest,
     ) -> Result<BoxStream<Frame>, Status> {
-        live_frames(&request, move || context.supersede_responses())
+        live_frames(&request, move |shape| {
+            let plan = live::droppable_plan(&request, shape);
+            if plan.supersede {
+                context.supersede_responses_matching(&plan.filters);
+            }
+            if let Some(options) = plan.options {
+                context.set_message_options(options);
+            }
+        })
     }
 }
 

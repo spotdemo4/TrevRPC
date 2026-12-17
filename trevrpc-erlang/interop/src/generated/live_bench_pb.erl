@@ -18,6 +18,7 @@
 -export([find_msg_def/1, fetch_msg_def/1]).
 -export([find_enum_def/1, fetch_enum_def/1]).
 -export([enum_symbol_by_value/2, enum_value_by_symbol/2]).
+-export(['enum_symbol_by_value_trevrpc.interop.v1.LiveShed'/1, 'enum_value_by_symbol_trevrpc.interop.v1.LiveShed'/1]).
 -export([get_service_names/0]).
 -export([get_service_def/1]).
 -export([get_rpc_names/1]).
@@ -49,13 +50,17 @@
 
 
 %% enumerated types
-
--export_type([]).
+-type 'trevrpc.interop.v1.LiveShed'() :: 'LIVE_SHED_KEYFRAMES' | 'LIVE_SHED_LAYERS'.
+-export_type(['trevrpc.interop.v1.LiveShed'/0]).
 
 %% message types
 -type 'trevrpc.interop.v1.LiveRequest'() ::
       #{size                    => non_neg_integer(), % = 1, optional, 32 bits
-        rate                    => float() | integer() | infinity | '-infinity' | nan % = 2, optional
+        rate                    => float() | integer() | infinity | '-infinity' | nan, % = 2, optional
+        gop                     => non_neg_integer(), % = 3, optional, 32 bits
+        shed                    => 'LIVE_SHED_KEYFRAMES' | 'LIVE_SHED_LAYERS' | integer(), % = 4, optional, enum trevrpc.interop.v1.LiveShed
+        keyframe_size           => non_neg_integer(), % = 5, optional, 32 bits
+        keyframe_urgency        => non_neg_integer() % = 6, optional, 32 bits
        }.
 
 -type 'trevrpc.interop.v1.Frame'() ::
@@ -105,15 +110,49 @@ encode_msg(Msg, MsgName, Opts) ->
                  end;
              _ -> Bin
          end,
+    B2 = case M of
+             #{rate := F2} ->
+                 begin
+                     TrF2 = id(F2, TrUserData),
+                     if TrF2 =:= +0.0; TrF2 =:= 0 -> B1;
+                        true -> e_type_double(TrF2, <<B1/binary, 17>>, TrUserData)
+                     end
+                 end;
+             _ -> B1
+         end,
+    B3 = case M of
+             #{gop := F3} ->
+                 begin
+                     TrF3 = id(F3, TrUserData),
+                     if TrF3 =:= 0 -> B2;
+                        true -> e_varint(TrF3, <<B2/binary, 24>>, TrUserData)
+                     end
+                 end;
+             _ -> B2
+         end,
+    B4 = case M of
+             #{shed := F4} ->
+                 begin
+                     TrF4 = id(F4, TrUserData),
+                     if TrF4 =:= 'LIVE_SHED_KEYFRAMES'; TrF4 =:= 0 -> B3;
+                        true -> 'e_enum_trevrpc.interop.v1.LiveShed'(TrF4, <<B3/binary, 32>>, TrUserData)
+                     end
+                 end;
+             _ -> B3
+         end,
+    B5 = case M of
+             #{keyframe_size := F5} ->
+                 begin
+                     TrF5 = id(F5, TrUserData),
+                     if TrF5 =:= 0 -> B4;
+                        true -> e_varint(TrF5, <<B4/binary, 40>>, TrUserData)
+                     end
+                 end;
+             _ -> B4
+         end,
     case M of
-        #{rate := F2} ->
-            begin
-                TrF2 = id(F2, TrUserData),
-                if TrF2 =:= +0.0; TrF2 =:= 0 -> B1;
-                   true -> e_type_double(TrF2, <<B1/binary, 17>>, TrUserData)
-                end
-            end;
-        _ -> B1
+        #{keyframe_urgency := F6} -> begin TrF6 = id(F6, TrUserData), e_varint(TrF6, <<B5/binary, 48>>, TrUserData) end;
+        _ -> B5
     end.
 
 'encode_msg_trevrpc.interop.v1.Frame'(Msg, TrUserData) -> 'encode_msg_trevrpc.interop.v1.Frame'(Msg, <<>>, TrUserData).
@@ -151,6 +190,10 @@ encode_msg(Msg, MsgName, Opts) ->
             end;
         _ -> B2
     end.
+
+'e_enum_trevrpc.interop.v1.LiveShed'('LIVE_SHED_KEYFRAMES', Bin, _TrUserData) -> <<Bin/binary, 0>>;
+'e_enum_trevrpc.interop.v1.LiveShed'('LIVE_SHED_LAYERS', Bin, _TrUserData) -> <<Bin/binary, 1>>;
+'e_enum_trevrpc.interop.v1.LiveShed'(V, Bin, _TrUserData) -> e_varint(V, Bin).
 
 -compile({nowarn_unused_function,e_type_sint/3}).
 e_type_sint(Value, Bin, _TrUserData) when Value >= 0 -> e_varint(Value * 2, Bin);
@@ -270,56 +313,107 @@ decode_msg_2_doit('trevrpc.interop.v1.Frame', Bin, TrUserData) -> id('decode_msg
 
 
 
-'decode_msg_trevrpc.interop.v1.LiveRequest'(Bin, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Bin, 0, 0, 0, id(0, TrUserData), id(0.0, TrUserData), TrUserData).
+'decode_msg_trevrpc.interop.v1.LiveRequest'(Bin, TrUserData) ->
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Bin, 0, 0, 0, id(0, TrUserData), id(0.0, TrUserData), id(0, TrUserData), id('LIVE_SHED_KEYFRAMES', TrUserData), id(0, TrUserData), id('$undef', TrUserData), TrUserData).
 
-'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<8, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'd_field_trevrpc.interop.v1.LiveRequest_size'(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
-'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<17, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'd_field_trevrpc.interop.v1.LiveRequest_rate'(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
-'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{size => F@_1, rate => F@_2};
-'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Other, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(Other, Z1, Z2, F, F@_1, F@_2, TrUserData).
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<8, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'd_field_trevrpc.interop.v1.LiveRequest_size'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<17, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'd_field_trevrpc.interop.v1.LiveRequest_rate'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'd_field_trevrpc.interop.v1.LiveRequest_gop'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'd_field_trevrpc.interop.v1.LiveRequest_shed'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
+    'd_field_trevrpc.interop.v1.LiveRequest_keyframe_size'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<48, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
+    'd_field_trevrpc.interop.v1.LiveRequest_keyframe_urgency'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _) ->
+    S1 = #{size => F@_1, rate => F@_2, gop => F@_3, shed => F@_4, keyframe_size => F@_5},
+    if F@_6 == '$undef' -> S1;
+       true -> S1#{keyframe_urgency => F@_6}
+    end;
+'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData).
 
-'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 32 - 7 -> 'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
-'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, TrUserData) ->
+'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) when N < 32 - 7 ->
+    'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        8 -> 'd_field_trevrpc.interop.v1.LiveRequest_size'(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
-        17 -> 'd_field_trevrpc.interop.v1.LiveRequest_rate'(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        8 -> 'd_field_trevrpc.interop.v1.LiveRequest_size'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+        17 -> 'd_field_trevrpc.interop.v1.LiveRequest_rate'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+        24 -> 'd_field_trevrpc.interop.v1.LiveRequest_gop'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+        32 -> 'd_field_trevrpc.interop.v1.LiveRequest_shed'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+        40 -> 'd_field_trevrpc.interop.v1.LiveRequest_keyframe_size'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+        48 -> 'd_field_trevrpc.interop.v1.LiveRequest_keyframe_urgency'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> 'skip_varint_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                1 -> 'skip_64_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                2 -> 'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                3 -> 'skip_group_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                5 -> 'skip_32_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData)
+                0 -> 'skip_varint_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+                1 -> 'skip_64_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+                2 -> 'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+                3 -> 'skip_group_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+                5 -> 'skip_32_trevrpc.interop.v1.LiveRequest'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData)
             end
     end;
-'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{size => F@_1, rate => F@_2}.
+'dg_read_field_def_trevrpc.interop.v1.LiveRequest'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _) ->
+    S1 = #{size => F@_1, rate => F@_2, gop => F@_3, shed => F@_4, keyframe_size => F@_5},
+    if F@_6 == '$undef' -> S1;
+       true -> S1#{keyframe_urgency => F@_6}
+    end.
 
-'d_field_trevrpc.interop.v1.LiveRequest_size'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> 'd_field_trevrpc.interop.v1.LiveRequest_size'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
-'d_field_trevrpc.interop.v1.LiveRequest_size'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, TrUserData) ->
+'d_field_trevrpc.interop.v1.LiveRequest_size'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.LiveRequest_size'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_size'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(RestF, 0, 0, F, NewFValue, F@_2, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData).
 
-'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<0:48, 240, 127, Rest/binary>>, Z1, Z2, F, F@_1, _, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id(infinity, TrUserData), TrUserData);
-'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<0:48, 240, 255, Rest/binary>>, Z1, Z2, F, F@_1, _, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id('-infinity', TrUserData), TrUserData);
-'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<_:48, 15:4, _:4, _:1, 127:7, Rest/binary>>, Z1, Z2, F, F@_1, _, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id(nan, TrUserData), TrUserData);
-'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<Value:64/little-float, Rest/binary>>, Z1, Z2, F, F@_1, _, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id(Value, TrUserData), TrUserData).
+'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<0:48, 240, 127, Rest/binary>>, Z1, Z2, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id(infinity, TrUserData), F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<0:48, 240, 255, Rest/binary>>, Z1, Z2, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id('-infinity', TrUserData), F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<_:48, 15:4, _:4, _:1, 127:7, Rest/binary>>, Z1, Z2, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id(nan, TrUserData), F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_rate'(<<Value:64/little-float, Rest/binary>>, Z1, Z2, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, id(Value, TrUserData), F@_3, F@_4, F@_5, F@_6, TrUserData).
 
-'skip_varint_trevrpc.interop.v1.LiveRequest'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'skip_varint_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
-'skip_varint_trevrpc.interop.v1.LiveRequest'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+'d_field_trevrpc.interop.v1.LiveRequest_gop'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.LiveRequest_gop'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_gop'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, TrUserData).
 
-'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> 'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
-'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) ->
+'d_field_trevrpc.interop.v1.LiveRequest_shed'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.LiveRequest_shed'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_shed'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, TrUserData) ->
+    {NewFValue, RestF} = {id('d_enum_trevrpc.interop.v1.LiveShed'(begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end), TrUserData), Rest},
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, TrUserData).
+
+'d_field_trevrpc.interop.v1.LiveRequest_keyframe_size'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.LiveRequest_keyframe_size'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_keyframe_size'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, TrUserData).
+
+'d_field_trevrpc.interop.v1.LiveRequest_keyframe_urgency'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) when N < 57 ->
+    'd_field_trevrpc.interop.v1.LiveRequest_keyframe_urgency'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'d_field_trevrpc.interop.v1.LiveRequest_keyframe_urgency'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, _, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, NewFValue, TrUserData).
+
+'skip_varint_trevrpc.interop.v1.LiveRequest'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'skip_varint_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'skip_varint_trevrpc.interop.v1.LiveRequest'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData).
+
+'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) when N < 57 ->
+    'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData);
+'skip_length_delimited_trevrpc.interop.v1.LiveRequest'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest2, 0, 0, F, F@_1, F@_2, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData).
 
-'skip_group_trevrpc.interop.v1.LiveRequest'(Bin, _, Z2, FNum, F@_1, F@_2, TrUserData) ->
+'skip_group_trevrpc.interop.v1.LiveRequest'(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, 0, Z2, FNum, F@_1, F@_2, TrUserData).
+    'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData).
 
-'skip_32_trevrpc.interop.v1.LiveRequest'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+'skip_32_trevrpc.interop.v1.LiveRequest'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData).
 
-'skip_64_trevrpc.interop.v1.LiveRequest'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+'skip_64_trevrpc.interop.v1.LiveRequest'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.LiveRequest'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, TrUserData).
 
 'decode_msg_trevrpc.interop.v1.Frame'(Bin, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.Frame'(Bin, 0, 0, 0, id(0, TrUserData), id(0, TrUserData), id(<<>>, TrUserData), TrUserData).
 
@@ -378,6 +472,10 @@ decode_msg_2_doit('trevrpc.interop.v1.Frame', Bin, TrUserData) -> id('decode_msg
 'skip_32_trevrpc.interop.v1.Frame'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.Frame'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
 
 'skip_64_trevrpc.interop.v1.Frame'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'dfp_read_field_def_trevrpc.interop.v1.Frame'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+
+'d_enum_trevrpc.interop.v1.LiveShed'(0) -> 'LIVE_SHED_KEYFRAMES';
+'d_enum_trevrpc.interop.v1.LiveShed'(1) -> 'LIVE_SHED_LAYERS';
+'d_enum_trevrpc.interop.v1.LiveShed'(V) -> V.
 
 read_group(Bin, FieldNum) ->
     {NumBytes, EndTagLen} = read_gr_b(Bin, 0, 0, 0, 0, FieldNum),
@@ -465,21 +563,74 @@ merge_msgs(Prev, New, MsgName, Opts) ->
              {#{size := PFsize}, _} -> S1#{size => PFsize};
              _ -> S1
          end,
+    S3 = case {PMsg, NMsg} of
+             {#{rate := PFrate}, #{rate := NFrate}} ->
+                 NFrate@E = id(NFrate, TrUserData),
+                 case NFrate@E =:= +0.0 orelse NFrate@E =:= 0 of
+                     false -> S2#{rate => NFrate};
+                     true -> S2#{rate => PFrate}
+                 end;
+             {_, #{rate := NFrate}} ->
+                 NFrate@E = id(NFrate, TrUserData),
+                 case NFrate@E =:= +0.0 orelse NFrate@E =:= 0 of
+                     false -> S2#{rate => NFrate};
+                     true -> S2
+                 end;
+             {#{rate := PFrate}, _} -> S2#{rate => PFrate};
+             _ -> S2
+         end,
+    S4 = case {PMsg, NMsg} of
+             {#{gop := PFgop}, #{gop := NFgop}} ->
+                 NFgop@E = id(NFgop, TrUserData),
+                 case NFgop@E =:= 0 of
+                     false -> S3#{gop => NFgop};
+                     true -> S3#{gop => PFgop}
+                 end;
+             {_, #{gop := NFgop}} ->
+                 NFgop@E = id(NFgop, TrUserData),
+                 case NFgop@E =:= 0 of
+                     false -> S3#{gop => NFgop};
+                     true -> S3
+                 end;
+             {#{gop := PFgop}, _} -> S3#{gop => PFgop};
+             _ -> S3
+         end,
+    S5 = case {PMsg, NMsg} of
+             {#{shed := PFshed}, #{shed := NFshed}} ->
+                 NFshed@E = id(NFshed, TrUserData),
+                 case NFshed@E =:= 'LIVE_SHED_KEYFRAMES' orelse NFshed@E =:= 0 of
+                     false -> S4#{shed => NFshed};
+                     true -> S4#{shed => PFshed}
+                 end;
+             {_, #{shed := NFshed}} ->
+                 NFshed@E = id(NFshed, TrUserData),
+                 case NFshed@E =:= 'LIVE_SHED_KEYFRAMES' orelse NFshed@E =:= 0 of
+                     false -> S4#{shed => NFshed};
+                     true -> S4
+                 end;
+             {#{shed := PFshed}, _} -> S4#{shed => PFshed};
+             _ -> S4
+         end,
+    S6 = case {PMsg, NMsg} of
+             {#{keyframe_size := PFkeyframe_size}, #{keyframe_size := NFkeyframe_size}} ->
+                 NFkeyframe_size@E = id(NFkeyframe_size, TrUserData),
+                 case NFkeyframe_size@E =:= 0 of
+                     false -> S5#{keyframe_size => NFkeyframe_size};
+                     true -> S5#{keyframe_size => PFkeyframe_size}
+                 end;
+             {_, #{keyframe_size := NFkeyframe_size}} ->
+                 NFkeyframe_size@E = id(NFkeyframe_size, TrUserData),
+                 case NFkeyframe_size@E =:= 0 of
+                     false -> S5#{keyframe_size => NFkeyframe_size};
+                     true -> S5
+                 end;
+             {#{keyframe_size := PFkeyframe_size}, _} -> S5#{keyframe_size => PFkeyframe_size};
+             _ -> S5
+         end,
     case {PMsg, NMsg} of
-        {#{rate := PFrate}, #{rate := NFrate}} ->
-            NFrate@E = id(NFrate, TrUserData),
-            case NFrate@E =:= +0.0 orelse NFrate@E =:= 0 of
-                false -> S2#{rate => NFrate};
-                true -> S2#{rate => PFrate}
-            end;
-        {_, #{rate := NFrate}} ->
-            NFrate@E = id(NFrate, TrUserData),
-            case NFrate@E =:= +0.0 orelse NFrate@E =:= 0 of
-                false -> S2#{rate => NFrate};
-                true -> S2
-            end;
-        {#{rate := PFrate}, _} -> S2#{rate => PFrate};
-        _ -> S2
+        {_, #{keyframe_urgency := NFkeyframe_urgency}} -> S6#{keyframe_urgency => NFkeyframe_urgency};
+        {#{keyframe_urgency := PFkeyframe_urgency}, _} -> S6#{keyframe_urgency => PFkeyframe_urgency};
+        _ -> S6
     end.
 
 -compile({nowarn_unused_function,'merge_msg_trevrpc.interop.v1.Frame'/3}).
@@ -557,8 +708,28 @@ verify_msg(Msg, MsgName, Opts) ->
         #{rate := F2} -> v_type_double(F2, [rate | Path], TrUserData);
         _ -> ok
     end,
+    case M of
+        #{gop := F3} -> v_type_uint32(F3, [gop | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{shed := F4} -> 'v_enum_trevrpc.interop.v1.LiveShed'(F4, [shed | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{keyframe_size := F5} -> v_type_uint32(F5, [keyframe_size | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{keyframe_urgency := F6} -> v_type_uint32(F6, [keyframe_urgency | Path], TrUserData);
+        _ -> ok
+    end,
     lists:foreach(fun (size) -> ok;
                       (rate) -> ok;
+                      (gop) -> ok;
+                      (shed) -> ok;
+                      (keyframe_size) -> ok;
+                      (keyframe_urgency) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
@@ -590,6 +761,13 @@ verify_msg(Msg, MsgName, Opts) ->
     ok;
 'v_msg_trevrpc.interop.v1.Frame'(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), 'trevrpc.interop.v1.Frame'}, M, Path);
 'v_msg_trevrpc.interop.v1.Frame'(X, Path, _TrUserData) -> mk_type_error({expected_msg, 'trevrpc.interop.v1.Frame'}, X, Path).
+
+-compile({nowarn_unused_function,'v_enum_trevrpc.interop.v1.LiveShed'/3}).
+-dialyzer({nowarn_function,'v_enum_trevrpc.interop.v1.LiveShed'/3}).
+'v_enum_trevrpc.interop.v1.LiveShed'('LIVE_SHED_KEYFRAMES', _Path, _TrUserData) -> ok;
+'v_enum_trevrpc.interop.v1.LiveShed'('LIVE_SHED_LAYERS', _Path, _TrUserData) -> ok;
+'v_enum_trevrpc.interop.v1.LiveShed'(V, _Path, _TrUserData) when -2147483648 =< V, V =< 2147483647, is_integer(V) -> ok;
+'v_enum_trevrpc.interop.v1.LiveShed'(X, Path, _TrUserData) -> mk_type_error({invalid_enum, 'trevrpc.interop.v1.LiveShed'}, X, Path).
 
 -compile({nowarn_unused_function,v_type_int64/3}).
 -dialyzer({nowarn_function,v_type_int64/3}).
@@ -662,12 +840,18 @@ cons(Elem, Acc, _TrUserData) -> [Elem | Acc].
 
 
 get_msg_defs() ->
-    [{{msg, 'trevrpc.interop.v1.LiveRequest'},
-      [#{name => size, fnum => 1, rnum => 2, type => uint32, occurrence => optional, opts => [{json_name, [115, 105, 122, 101]}]}, #{name => rate, fnum => 2, rnum => 3, type => double, occurrence => optional, opts => [{json_name, [114, 97, 116, 101]}]}]},
+    [{{enum, 'trevrpc.interop.v1.LiveShed'}, [{'LIVE_SHED_KEYFRAMES', 0, []}, {'LIVE_SHED_LAYERS', 1, []}]},
+     {{msg, 'trevrpc.interop.v1.LiveRequest'},
+      [#{name => size, fnum => 1, rnum => 2, type => uint32, occurrence => defaulty, opts => [{json_name, [115, 105, 122, 101]}]},
+       #{name => rate, fnum => 2, rnum => 3, type => double, occurrence => defaulty, opts => [{json_name, [114, 97, 116, 101]}]},
+       #{name => gop, fnum => 3, rnum => 4, type => uint32, occurrence => defaulty, opts => [{json_name, [103, 111, 112]}]},
+       #{name => shed, fnum => 4, rnum => 5, type => {enum, 'trevrpc.interop.v1.LiveShed'}, occurrence => defaulty, opts => [{json_name, [115, 104, 101, 100]}]},
+       #{name => keyframe_size, fnum => 5, rnum => 6, type => uint32, occurrence => defaulty, opts => [{json_name, [107, 101, 121, 102, 114, 97, 109, 101, 83, 105, 122, 101]}]},
+       #{name => keyframe_urgency, fnum => 6, rnum => 7, type => uint32, occurrence => optional, opts => [{json_name, [107, 101, 121, 102, 114, 97, 109, 101, 85, 114, 103, 101, 110, 99, 121]}]}]},
      {{msg, 'trevrpc.interop.v1.Frame'},
-      [#{name => index, fnum => 1, rnum => 2, type => uint64, occurrence => optional, opts => [{json_name, [105, 110, 100, 101, 120]}]},
-       #{name => due_unix_us, fnum => 2, rnum => 3, type => int64, occurrence => optional, opts => [{json_name, [100, 117, 101, 85, 110, 105, 120, 85, 115]}]},
-       #{name => payload, fnum => 3, rnum => 4, type => bytes, occurrence => optional, opts => [{json_name, [112, 97, 121, 108, 111, 97, 100]}]}]}].
+      [#{name => index, fnum => 1, rnum => 2, type => uint64, occurrence => defaulty, opts => [{json_name, [105, 110, 100, 101, 120]}]},
+       #{name => due_unix_us, fnum => 2, rnum => 3, type => int64, occurrence => defaulty, opts => [{json_name, [100, 117, 101, 85, 110, 105, 120, 85, 115]}]},
+       #{name => payload, fnum => 3, rnum => 4, type => bytes, occurrence => defaulty, opts => [{json_name, [112, 97, 121, 108, 111, 97, 100]}]}]}].
 
 
 get_msg_names() -> ['trevrpc.interop.v1.LiveRequest', 'trevrpc.interop.v1.Frame'].
@@ -679,7 +863,7 @@ get_group_names() -> [].
 get_msg_or_group_names() -> ['trevrpc.interop.v1.LiveRequest', 'trevrpc.interop.v1.Frame'].
 
 
-get_enum_names() -> [].
+get_enum_names() -> ['trevrpc.interop.v1.LiveShed'].
 
 
 fetch_msg_def(MsgName) ->
@@ -689,29 +873,43 @@ fetch_msg_def(MsgName) ->
     end.
 
 
--spec fetch_enum_def(_) -> no_return().
-fetch_enum_def(EnumName) -> erlang:error({no_such_enum, EnumName}).
+fetch_enum_def(EnumName) ->
+    case find_enum_def(EnumName) of
+        Es when is_list(Es) -> Es;
+        error -> erlang:error({no_such_enum, EnumName})
+    end.
 
 
 find_msg_def('trevrpc.interop.v1.LiveRequest') ->
-    [#{name => size, fnum => 1, rnum => 2, type => uint32, occurrence => optional, opts => [{json_name, [115, 105, 122, 101]}]}, #{name => rate, fnum => 2, rnum => 3, type => double, occurrence => optional, opts => [{json_name, [114, 97, 116, 101]}]}];
+    [#{name => size, fnum => 1, rnum => 2, type => uint32, occurrence => defaulty, opts => [{json_name, [115, 105, 122, 101]}]},
+     #{name => rate, fnum => 2, rnum => 3, type => double, occurrence => defaulty, opts => [{json_name, [114, 97, 116, 101]}]},
+     #{name => gop, fnum => 3, rnum => 4, type => uint32, occurrence => defaulty, opts => [{json_name, [103, 111, 112]}]},
+     #{name => shed, fnum => 4, rnum => 5, type => {enum, 'trevrpc.interop.v1.LiveShed'}, occurrence => defaulty, opts => [{json_name, [115, 104, 101, 100]}]},
+     #{name => keyframe_size, fnum => 5, rnum => 6, type => uint32, occurrence => defaulty, opts => [{json_name, [107, 101, 121, 102, 114, 97, 109, 101, 83, 105, 122, 101]}]},
+     #{name => keyframe_urgency, fnum => 6, rnum => 7, type => uint32, occurrence => optional, opts => [{json_name, [107, 101, 121, 102, 114, 97, 109, 101, 85, 114, 103, 101, 110, 99, 121]}]}];
 find_msg_def('trevrpc.interop.v1.Frame') ->
-    [#{name => index, fnum => 1, rnum => 2, type => uint64, occurrence => optional, opts => [{json_name, [105, 110, 100, 101, 120]}]},
-     #{name => due_unix_us, fnum => 2, rnum => 3, type => int64, occurrence => optional, opts => [{json_name, [100, 117, 101, 85, 110, 105, 120, 85, 115]}]},
-     #{name => payload, fnum => 3, rnum => 4, type => bytes, occurrence => optional, opts => [{json_name, [112, 97, 121, 108, 111, 97, 100]}]}];
+    [#{name => index, fnum => 1, rnum => 2, type => uint64, occurrence => defaulty, opts => [{json_name, [105, 110, 100, 101, 120]}]},
+     #{name => due_unix_us, fnum => 2, rnum => 3, type => int64, occurrence => defaulty, opts => [{json_name, [100, 117, 101, 85, 110, 105, 120, 85, 115]}]},
+     #{name => payload, fnum => 3, rnum => 4, type => bytes, occurrence => defaulty, opts => [{json_name, [112, 97, 121, 108, 111, 97, 100]}]}];
 find_msg_def(_) -> error.
 
 
+find_enum_def('trevrpc.interop.v1.LiveShed') -> [{'LIVE_SHED_KEYFRAMES', 0, []}, {'LIVE_SHED_LAYERS', 1, []}];
 find_enum_def(_) -> error.
 
 
--spec enum_symbol_by_value(_, _) -> no_return().
-enum_symbol_by_value(E, V) -> erlang:error({no_enum_defs, E, V}).
+enum_symbol_by_value('trevrpc.interop.v1.LiveShed', Value) -> 'enum_symbol_by_value_trevrpc.interop.v1.LiveShed'(Value).
 
 
--spec enum_value_by_symbol(_, _) -> no_return().
-enum_value_by_symbol(E, V) -> erlang:error({no_enum_defs, E, V}).
+enum_value_by_symbol('trevrpc.interop.v1.LiveShed', Sym) -> 'enum_value_by_symbol_trevrpc.interop.v1.LiveShed'(Sym).
 
+
+'enum_symbol_by_value_trevrpc.interop.v1.LiveShed'(0) -> 'LIVE_SHED_KEYFRAMES';
+'enum_symbol_by_value_trevrpc.interop.v1.LiveShed'(1) -> 'LIVE_SHED_LAYERS'.
+
+
+'enum_value_by_symbol_trevrpc.interop.v1.LiveShed'('LIVE_SHED_KEYFRAMES') -> 0;
+'enum_value_by_symbol_trevrpc.interop.v1.LiveShed'('LIVE_SHED_LAYERS') -> 1.
 
 
 get_service_names() -> ['trevrpc.interop.v1.LiveBench'].
@@ -782,11 +980,11 @@ msg_name_to_fqbin('trevrpc.interop.v1.Frame') -> <<"trevrpc.interop.v1.Frame">>;
 msg_name_to_fqbin(E) -> error({gpb_error, {badmsg, E}}).
 
 
--spec fqbin_to_enum_name(_) -> no_return().
+fqbin_to_enum_name(<<"trevrpc.interop.v1.LiveShed">>) -> 'trevrpc.interop.v1.LiveShed';
 fqbin_to_enum_name(E) -> error({gpb_error, {badenum, E}}).
 
 
--spec enum_name_to_fqbin(_) -> no_return().
+enum_name_to_fqbin('trevrpc.interop.v1.LiveShed') -> <<"trevrpc.interop.v1.LiveShed">>;
 enum_name_to_fqbin(E) -> error({gpb_error, {badenum, E}}).
 
 
@@ -846,7 +1044,7 @@ get_proto_by_service_name_as_fqbin(<<"trevrpc.interop.v1.LiveBench">>) -> "live_
 get_proto_by_service_name_as_fqbin(E) -> error({gpb_error, {badservice, E}}).
 
 
--spec get_proto_by_enum_name_as_fqbin(_) -> no_return().
+get_proto_by_enum_name_as_fqbin(<<"trevrpc.interop.v1.LiveShed">>) -> "live_bench";
 get_proto_by_enum_name_as_fqbin(E) -> error({gpb_error, {badenum, E}}).
 
 

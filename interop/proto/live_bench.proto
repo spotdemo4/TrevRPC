@@ -13,7 +13,8 @@ service LiveBench {
   // Every frame on the call's stream, in order.
   rpc Frames(LiveRequest) returns (stream Frame);
   // Every frame on a message stream of its own; the server supersedes the
-  // frames still being written before it sends each one.
+  // frames still being written before it sends each one, or, for
+  // video-shaped frames (LiveRequest.gop), as LiveRequest.shed says.
   rpc DroppableFrames(LiveRequest) returns (stream Frame) {
     option (trevrpc.method) = {response_delivery: DELIVERY_DROPPABLE};
   }
@@ -25,6 +26,33 @@ message LiveRequest {
   // Frames per second, from 0.001 to 1,000,000. A server refuses a rate
   // outside that range, or a size above 4 MiB, with INVALID_ARGUMENT.
   double rate = 2;
+  // Non-zero: video-shaped frames in groups of pictures of gop frames. Frame i
+  // is of group i / gop, the first frame of each group is a keyframe, and the
+  // others are delta frames of layer 1 at an odd position in the group, which
+  // nothing depends on, and of layer 0 at an even one, which depends on the
+  // layer 0 frames before it in the group. Zero: every frame stands on its
+  // own, and shed, keyframe_size and keyframe_urgency are ignored.
+  uint32 gop = 3;
+  // How DroppableFrames abandons the frames still being written, when gop is
+  // set: see LiveShed. Frames ignores it.
+  LiveShed shed = 4;
+  // The length of a keyframe's payload in bytes when gop is set, or 0 for
+  // size. A server refuses one above 4 MiB with INVALID_ARGUMENT.
+  uint32 keyframe_size = 5;
+  // When gop is set and this is too, DroppableFrames sends keyframes with this
+  // urgency of their own (message options) instead of the call's priority.
+  optional uint32 keyframe_urgency = 6;
+}
+
+// How DroppableFrames abandons frames when LiveRequest.gop is set. Every frame
+// is sent with its group and layer as message options either way.
+enum LiveShed {
+  // Supersede the groups before a keyframe's right before sending it, and
+  // nothing else: what a sender can do without layers.
+  LIVE_SHED_KEYFRAMES = 0;
+  // As LIVE_SHED_KEYFRAMES, and supersede layer 1 and above right before
+  // every delta frame, so the frames nothing depends on give way.
+  LIVE_SHED_LAYERS = 1;
 }
 
 message Frame {

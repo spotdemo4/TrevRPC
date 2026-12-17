@@ -24,7 +24,7 @@ needs a certificate the device trusts without root, such as one from ACME on a p
 client connects to `https://<server-name>:<port>`, so `--addr` must name the same host. The client
 runs the scenarios unary, server-stream, client-stream, bidi, paced, burst-stream,
 validation-unary and validation-client-stream (unreliable-paced would be paced again: Cronet has no
-datagrams; live and live-droppable measure message streams, which it has none of), one connection,
+datagrams; the live scenarios measure message streams, which it has none of), one connection,
 the repeat payload and no compression, and refuses other cells with exit status 2. It reports no
 `wire_bytes_per_msg`: Cronet exposes no connection byte counts. With `--client-validation on`, the
 validation scenarios check each request against its rules with protovalidate-javalite before
@@ -98,6 +98,9 @@ CONTRACT_SCENARIOS = (
     "validation-client-stream",
     "live",
     "live-droppable",
+    "live-video",
+    "live-video-layers",
+    "live-video-urgent",
 )
 SCENARIOS = (
     "unary",

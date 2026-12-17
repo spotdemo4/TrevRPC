@@ -592,10 +592,12 @@ struct LiveWorkload: BenchWorkload {
             }
         }
         // Also when the run cancels a call that outlives the grace period: what arrived counts.
-        let measured = measureLive(calls, rate: rate, startMicros, endMicros)
+        let measured = measureLive(calls, rate: rate, gop: request.gop, startMicros, endMicros)
         result.latencies.append(contentsOf: measured.samples.lazy.map { Double($0) / 1e6 })
         result.messages += measured.arrived.count
         result.lost += measured.lost
+        result.keyframes.append(contentsOf: measured.keyframes.lazy.map { Double($0) / 1e6 })
+        result.keyframesLost += measured.keyframesLost
         for arrived in measured.arrived {
             result.timeline?.add(start + Double(arrived - startMicros) / 1e6)
         }
@@ -611,17 +613,19 @@ struct LiveWorkload: BenchWorkload {
     private func call(_ call: inout LiveCall, end: Double) async -> (any Error)? {
         let stream = start(request)
         defer { stream.cancel() }
-        let (clock, wall, size) = (clock, wall, Int(request.size))
+        let (clock, wall, request) = (clock, wall, request)
         return await withTaskGroup(of: Outcome.self) { group in
             group.addTask {
                 var arrivals: [Arrival] = []
                 do {
                     while let frame = try await stream.receive() {
                         let arrived = wall()
+                        let size = liveFrameSize(request, frame.index)
                         guard frame.payload.count == size else {
                             return .received(
                                 arrivals,
-                                BenchError(description: "frame has \(frame.payload.count) bytes, want \(size)"))
+                                BenchError(
+                                    description: "frame \(frame.index) has \(frame.payload.count) bytes, want \(size)"))
                         }
                         arrivals.append(Arrival(arrived: arrived, due: frame.dueUnixUs, index: frame.index))
                     }
@@ -831,16 +835,13 @@ func workload(
             clock: clock)
     case "validation-unary", "validation-client-stream":
         operation = validationOperation(config, clients.channel, options: options, payload: payload)
-    case "live", "live-droppable":
+    case "live", "live-droppable", "live-video", "live-video-layers", "live-video-urgent":
         let live = clients.live
-        let droppable = config.scenario == "live-droppable"
-        var request = LiveRequest()
-        request.size = UInt32(config.size)
-        request.rate = config.rate
+        let droppable = config.scenario != "live"
         return LiveWorkload(
             start: {
                 droppable ? live.droppableFrames($0, options: options) : live.frames($0, options: options)
-            }, request: request, rate: config.rate, clock: clock)
+            }, request: config.liveRequest, rate: config.rate, clock: clock)
     default:
         preconditionFailure("unknown scenario \(config.scenario)")
     }

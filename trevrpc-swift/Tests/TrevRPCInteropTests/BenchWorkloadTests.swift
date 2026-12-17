@@ -282,13 +282,16 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
 
     /// Runs a live worker over `calls` until the second call took what it was given, then cancels
     /// it, as the run does after the grace period.
-    func run(_ calls: Calls<FakeResponses<Frame>>, start: Double = 100, end: Double = 101) async -> WorkerResult {
+    func run(
+        _ calls: Calls<FakeResponses<Frame>>, request: LiveRequest? = nil, start: Double = 100, end: Double = 101
+    ) async -> WorkerResult {
         let fake = FakeClock(start: 100, blockAbove: 0.01)
-        var request = LiveRequest()
-        request.size = UInt32(size)
-        request.rate = 100
+        var plain = LiveRequest()
+        plain.size = UInt32(size)
+        plain.rate = 100
+        let request = request ?? plain
         let workload = LiveWorkload(
-            start: { _ in calls.next() }, request: request, rate: 100, clock: fake.clock,
+            start: { _ in calls.next() }, request: request, rate: request.rate, clock: fake.clock,
             wall: { Int64((fake.now * 1e6).rounded()) })
         let task = Task {
             var result = WorkerResult()
@@ -342,6 +345,71 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
             return call
         }
         let result = await run(calls)
+        #expect(result.errors == 1)
+        #expect(result.messages == 1)
+    }
+
+    /// A video call of groups of 4 frames, 4-byte delta frames and 16-byte keyframes, at 100 frames
+    /// a second.
+    var videoRequest: LiveRequest {
+        var request = LiveRequest()
+        request.size = UInt32(size)
+        request.rate = 100
+        request.gop = 4
+        request.keyframeSize = 16
+        return request
+    }
+
+    @Test func videoFramesCountOnceTheyCanBeDecodedAndKeyframesReportTheirLatency() async {
+        // The frames due at 99.90 s, 99.91 s and so on, in groups of four, of which 5 and 7 never
+        // arrive, all received at 100.00 s, when the call fails. Every frame that did can be
+        // decoded: 6 depends on the keyframe 4 only.
+        let calls = Calls { number in
+            let call = FakeResponses<Frame>()
+            if number == 0 {
+                for index: UInt64 in [0, 1, 2, 3, 4, 6] {
+                    let key = index % 4 == 0
+                    call.inbox.push(
+                        .message(frame(index, due: 99_900_000 + Int64(index) * 10_000, size: key ? 16 : 4)))
+                }
+                call.inbox.push(.failure(RPCError(.unavailable, "connection lost")))
+            }
+            return call
+        }
+        let result = await run(calls, request: videoRequest, start: 99.9, end: 100.9)
+        #expect(result.errors == 1)
+        #expect(result.messages == 6)
+        // The keyframes 0 and 4 arrived, 100 ms and 60 ms after they were due. The keyframe 8, due
+        // at 99.98 s before the call failed, did not, and counts until then, 20 ms.
+        #expect(result.keyframes.count == 3)
+        #expect(result.keyframes.map { ($0 * 1000).rounded() } == [100, 60, 20])
+        #expect(result.keyframesLost == 1)
+    }
+
+    @Test func aKeyframeOfTheDeltaFramesSizeFailsTheCall() async {
+        let calls = Calls { number in
+            let call = FakeResponses<Frame>()
+            if number == 0 {
+                call.inbox.push(.message(frame(0, due: 100_000_000, size: size)))
+            }
+            return call
+        }
+        let result = await run(calls, request: videoRequest)
+        #expect(result.errors == 1)
+        #expect(result.messages == 0)
+        #expect(calls.all[0].inbox.isCancelled)
+    }
+
+    @Test func aDeltaFrameOfTheKeyframesSizeFailsTheCall() async {
+        let calls = Calls { number in
+            let call = FakeResponses<Frame>()
+            if number == 0 {
+                call.inbox.push(.message(frame(0, due: 100_000_000, size: 16)))
+                call.inbox.push(.message(frame(1, due: 100_010_000, size: 16)))
+            }
+            return call
+        }
+        let result = await run(calls, request: videoRequest)
         #expect(result.errors == 1)
         #expect(result.messages == 1)
     }

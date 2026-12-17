@@ -63,6 +63,7 @@ class LiveBenchClient:
     def droppable_frames(self, request: LiveRequest, /, **options: Unpack[CallOptions]) -> ResponseStream[Frame]:
         """
         Every frame on a message stream of its own; the server supersedes the
-        frames still being written before it sends each one.
+        frames still being written before it sends each one, or, for
+        video-shaped frames (LiveRequest.gop), as LiveRequest.shed says.
         """
         return self.channel.server_stream(LIVE_BENCH_DROPPABLE_FRAMES, request, **options)

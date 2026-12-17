@@ -20,11 +20,12 @@ import {
   Compressions,
   LiveScenarios,
   ValidationScenarios,
+  VideoScenarios,
 } from "./bench-lanes.js";
 import { interopCompression } from "./compression.js";
 import { createJsonClient } from "./json-client.js";
 import { connectLane } from "./lane.js";
-import { measureCalls } from "./live.js";
+import { liveFrameSize, liveRequest, meanFrameSize, measureCalls } from "./live.js";
 import { newPayload } from "./records.js";
 
 const ConnectTimeoutMs = 10_000;
@@ -82,14 +83,17 @@ export async function runBench(
       timelineMs: input.timelineMs,
       onError,
     };
-    const measured = LiveScenarios.includes(input.scenario)
+    const request = LiveScenarios.includes(input.scenario) ? liveRequest(input) : undefined;
+    const measured = request
       ? await measureLive({
           ...common,
           workers: Array.from({ length: input.concurrency }, () =>
-            target.frames(input.scenario, { size: input.size, rate: input.rate }),
+            target.frames(input.scenario, request),
           ),
           size: input.size,
           rate: input.rate,
+          gop: request.gop,
+          keyframeSize: request.keyframeSize,
         })
       : await measure({
           ...common,
@@ -274,14 +278,24 @@ function setTimer(callback, delayMs) {
  * must stop, or fail, once the signal aborts. timer(callback, delayMs) runs callback after the delay and returns
  * a function that cancels it. The wall clock is timeOrigin plus now(), in milliseconds.
  *
+ * With gop, the calls' frames are video-shaped (bench/README.md, "Video frames"): the first frame
+ * of each group of pictures of gop frames has keyframeSize bytes, and every frame counts once it
+ * can be decoded, when it and the frames it depends on have arrived.
+ *
  * Resolves with measure's fields, in the live scenarios' terms: latencies are the staleness
  * samples in microseconds, messages and ops the frames that arrived inside the window, and lost
- * the frames due inside it that never arrived.
+ * the frames due inside it that never arrived. With gop, they are of the frames that could be
+ * decoded, and the result also has keyframes, how long after it was due each keyframe due inside
+ * the window arrived, in microseconds, and keyframesLost, how many of them never arrived. A
+ * keyframe that never arrived counts at the end of its call, a lower bound: the call's own end,
+ * or the end of the drain for the call the window's end cancelled.
  */
 export async function measureLive({
   workers,
   size,
   rate,
+  gop = 0,
+  keyframeSize = 0,
   start,
   end,
   now,
@@ -308,8 +322,9 @@ export async function measureLive({
         try {
           for await (const frame of await open(stop.signal)) {
             const arrived = wallUs();
-            if (frame.payload.length !== size) {
-              throw new Error(`frame has ${frame.payload.length} bytes, want ${size}`);
+            const want = liveFrameSize({ size, gop, keyframeSize }, Number(frame.index));
+            if (frame.payload.length !== want) {
+              throw new Error(`frame has ${frame.payload.length} bytes, want ${want}`);
             }
             call.arrivals.push([arrived, Number(frame.dueUnixUs), Number(frame.index)]);
           }
@@ -339,15 +354,21 @@ export async function measureLive({
 
   const samples = [];
   const arrived = [];
+  const keyframes = [];
+  let keyframesLost = 0;
   let lost = 0;
   for (const worker of calls) {
-    const measured = measureCalls(worker, rate, startUs, endUs);
+    const measured = measureCalls(worker, rate, startUs, endUs, gop, endUs + LiveDrainMs * 1000);
     for (const sample of measured.samples) {
       samples.push(sample);
     }
     for (const at of measured.arrived) {
       arrived.push(at);
     }
+    for (const latency of measured.keyframes ?? []) {
+      keyframes.push(latency);
+    }
+    keyframesLost += measured.keyframesLost ?? 0;
     lost += measured.lost;
   }
   const buckets =
@@ -362,6 +383,7 @@ export async function measureLive({
     ops: arrived.length,
     errors,
     lost,
+    ...(gop > 0 && { keyframes, keyframesLost }),
     ...(slowUs > 0 && { slow: samples.filter((sample) => sample > slowUs).length }),
     ...(timelineMs > 0 && {
       timeline: { start_unix_us: startUs, bucket_ms: timelineMs, msgs: timeline },
@@ -372,11 +394,25 @@ export async function measureLive({
 /**
  * The result line of what measure found, with input's description of the run. A burst scenario's
  * messages per second are those of the time in bursts: the messages over each worker's mean busy
- * time, a worker's rate within its bursts times the workers.
+ * time, a worker's rate within its bursts times the workers. A video scenario's result also has
+ * keyframe_us, the percentiles of keyframes, the microseconds from when each was due to when it
+ * arrived, or to the end of its call if it never did, if there are any; and keyframes and
+ * keyframes_lost, how many keyframes were due in the window and how many of them never arrived.
  */
 export function summarize(
   input,
-  { latencies, messages, errors, slow, timeline, ops = latencies.length, busy = 0, lost = 0 },
+  {
+    latencies,
+    messages,
+    errors,
+    slow,
+    timeline,
+    ops = latencies.length,
+    busy = 0,
+    lost = 0,
+    keyframes = [],
+    keyframesLost = 0,
+  },
 ) {
   if (latencies.length === 0 && messages === 0) {
     throw new Error(
@@ -402,15 +438,14 @@ export function summarize(
     errors,
     ops_per_sec: ops / seconds,
     msgs_per_sec: msgsPerSec,
-    bytes_per_sec: msgsPerSec * input.size,
+    bytes_per_sec: msgsPerSec * meanFrameSize(input),
     // Left out when no operation finished inside the window, only messages moved there.
-    ...(sorted.length > 0 && {
-      latency_us: {
-        p50: percentile(sorted, 0.5),
-        p90: percentile(sorted, 0.9),
-        p99: percentile(sorted, 0.99),
-        p999: percentile(sorted, 0.999),
-      },
+    ...(sorted.length > 0 && { latency_us: percentiles(sorted) }),
+    ...(VideoScenarios.includes(input.scenario) &&
+      keyframes.length > 0 && { keyframe_us: percentiles(Float64Array.from(keyframes).sort()) }),
+    ...(VideoScenarios.includes(input.scenario) && {
+      keyframes: keyframes.length,
+      keyframes_lost: keyframesLost,
     }),
     lost,
     payload: input.payload,
@@ -423,6 +458,16 @@ export function summarize(
       validation: input.validation,
       client_validation: input.clientValidation,
     }),
+  };
+}
+
+/** The p50, p90, p99 and p999 of sorted values. */
+function percentiles(sorted) {
+  return {
+    p50: percentile(sorted, 0.5),
+    p90: percentile(sorted, 0.9),
+    p99: percentile(sorted, 0.99),
+    p999: percentile(sorted, 0.999),
   };
 }
 
@@ -656,10 +701,11 @@ async function trevrpcTarget(input, signal) {
       )),
   };
   // The live scenarios' calls, which each worker keeps for the whole run: Frames on the call's
-  // stream, DroppableFrames with its frames droppable.
+  // stream, DroppableFrames, with the video scenarios' frames, with its frames droppable.
   const frames = {
     live: live.frames,
     "live-droppable": live.droppableFrames,
+    ...Object.fromEntries(VideoScenarios.map((scenario) => [scenario, live.droppableFrames])),
   };
   return {
     operation: (scenario, payload, count) => operations[scenario](payload, count),

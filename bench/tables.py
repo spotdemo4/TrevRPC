@@ -257,6 +257,16 @@ def live(cell: Cell) -> bool:
     return own_server(cell) and cell.transport == "quic"
 
 
+# The load of the video table: 16 KiB delta frames at 60 a second, with the scenarios' 64 KiB
+# keyframe a second, about what one connection carries on these links, as in LIVE_LOADS.
+VIDEO_LOAD = (16384, 60)
+
+
+def video(cell: Cell) -> bool:
+    """Video-shaped live frames at VIDEO_LOAD, on the same cells as the live table."""
+    return (cell.size, cell.rate) == VIDEO_LOAD and live(cell)
+
+
 def validation(cell: Cell) -> bool:
     """Each runtime's client against its own server over QUIC, and Chromium over WebTransport
     against the Go server: what validation costs next to the transport does not depend on it."""
@@ -547,6 +557,20 @@ TABLES: dict[str, Table] = {
             "netem": ["delay 10ms", *GILBERT_ELLIOTT],
         },
         live,
+    ),
+    "video": Table(
+        "Video frames on a lossy link",
+        {
+            # Groups of pictures under loss: superseding older groups before each keyframe, also
+            # shedding the frames nothing depends on, and also sending keyframes ahead.
+            "scenarios": ["live-video", "live-video-layers", "live-video-urgent"],
+            "sizes": [VIDEO_LOAD[0]],
+            "concurrency": [1],
+            "rates": [VIDEO_LOAD[1]],
+            **IMPAIRED_WINDOW,
+            "netem": ["delay 10ms", *GILBERT_ELLIOTT],
+        },
+        video,
     ),
     "datagrams": Table(
         "Datagram messages",

@@ -15,10 +15,14 @@
 // HTTP/3, and json and json-h3, which call the baseline's JSON API at --url with plain fetch. The
 // HTTP/3 lanes need --cert to trust the certificate for HTTP/3.
 //
-// The live scenarios (live and live-droppable) run over the TrevRPC lanes with --payload repeat
-// and no compression: each worker makes one call for the whole run, and --rate is the frames per
-// second the server sends on it. They measure staleness by the wall clock, which is the page's
-// performance.timeOrigin plus performance.now(), so the server must run on this machine.
+// The live scenarios (live, live-droppable, live-video, live-video-layers and live-video-urgent)
+// run over the TrevRPC lanes with --payload repeat and no compression: each worker makes one call
+// for the whole run, and --rate is the frames per second the server sends on it. They measure
+// staleness by the wall clock, which is the page's performance.timeOrigin plus performance.now(),
+// so the server must run on this machine. The video scenarios send a keyframe of four times
+// --size (so --size is at most 1 MiB) a second, a group of pictures being --rate rounded frames,
+// and count a frame once it and the frames it depends on have arrived; their result also has
+// keyframe_us (bench/README.md, "Video frames").
 //
 // The burst-stream scenario runs over the TrevRPC lanes with no compression: each worker keeps one
 // Echo.Bidi stream open and, after each burst of --messages echoes, leaves it idle for --pause
@@ -41,10 +45,13 @@ import {
   BenchLanes,
   ClientValidations,
   Compressions,
+  KeyframeScale,
+  LiveMaxSize,
   LiveScenarios,
   Payloads,
   ValidationRuleSets,
   ValidationScenarios,
+  VideoScenarios,
 } from "./bench-lanes.js";
 import {
   Browsers,
@@ -147,6 +154,13 @@ export async function parseBenchArguments(args) {
   if (LiveScenarios.includes(values.scenario) && values.payload !== "repeat") {
     throw new UsageError(`the ${values.scenario} scenario runs --payload repeat only`);
   }
+  const size = integer(values, "size", 0);
+  if (VideoScenarios.includes(values.scenario) && size * KeyframeScale > LiveMaxSize) {
+    throw new UsageError(
+      `--size must be at most ${LiveMaxSize / KeyframeScale} for the ${values.scenario} scenario, ` +
+        `whose keyframes are ${KeyframeScale} times as large`,
+    );
+  }
   if (!ValidationRuleSets.includes(values.validation)) {
     throw new UsageError(`--validation must be one of ${ValidationRuleSets.join(", ")}`);
   }
@@ -204,7 +218,7 @@ export async function parseBenchArguments(args) {
     webSocketUrl: values["ws-url"],
     certHash,
     scenario: values.scenario,
-    size: integer(values, "size", 0),
+    size,
     metadataSize: integer(values, "metadata-size", 0),
     concurrency: integer(values, "concurrency", 1),
     messages: integer(values, "messages", 1),

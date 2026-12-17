@@ -43,7 +43,7 @@ func newTestLiveFrames(ctx context.Context, rate float64, size uint32, supersede
 		return nil
 	}
 	if supersede {
-		frames.supersede = func() error {
+		frames.beforeFrame = func(liveShape) error {
 			*events = append(*events, "supersede")
 			return nil
 		}
@@ -424,6 +424,241 @@ func TestBenchLiveScenariosReportStalenessOverBothTransports(t *testing.T) {
 				}
 				if _, has := fields["wire_bytes_per_msg"]; has {
 					t.Errorf("wire_bytes_per_msg = %v, want none", fields["wire_bytes_per_msg"])
+				}
+			})
+		}
+	}
+}
+
+func TestVideoFramesAreGroupedWithKeyframesFirstAndOddPositionsOnLayer1(t *testing.T) {
+	for _, test := range []struct {
+		index uint64
+		gop   uint32
+		want  liveShape
+	}{
+		{0, 0, liveShape{}},
+		{7, 0, liveShape{}},
+		{0, 4, liveShape{group: 0, layer: 0, keyframe: true}},
+		{1, 4, liveShape{group: 0, layer: 1}},
+		{2, 4, liveShape{group: 0, layer: 0}},
+		{3, 4, liveShape{group: 0, layer: 1}},
+		{4, 4, liveShape{group: 1, layer: 0, keyframe: true}},
+		{9, 4, liveShape{group: 2, layer: 1}},
+		{5, 1, liveShape{group: 5, layer: 0, keyframe: true}},
+	} {
+		if got := liveShapeOf(test.index, test.gop); got != test.want {
+			t.Errorf("liveShapeOf(%d, %d) = %+v, want %+v", test.index, test.gop, got, test.want)
+		}
+	}
+}
+
+func TestVideoKeyframesTakeTheirOwnSize(t *testing.T) {
+	frames, err := newLiveFrames(t.Context(), &interoppb.LiveRequest{Size: 3, Rate: 1e6, Gop: 2, KeyframeSize: 8}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{8, 3, 8, 3} {
+		frame, err := frames.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(frame.Payload) != want {
+			t.Fatalf("frame %d has %d bytes, want %d", i, len(frame.Payload), want)
+		}
+	}
+	// Without a gop, keyframe_size is ignored.
+	frames, err = newLiveFrames(t.Context(), &interoppb.LiveRequest{Size: 3, Rate: 1e6, KeyframeSize: 8}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := frames.Recv(); err != nil || len(frame.Payload) != 3 {
+		t.Fatalf("frame 0 = %d bytes, %v; want 3", len(frame.GetPayload()), err)
+	}
+	if _, err := newLiveFrames(t.Context(), &interoppb.LiveRequest{Size: 3, Rate: 1, Gop: 2, KeyframeSize: liveMaxSize + 1}, nil); err == nil {
+		t.Fatal("a keyframe size above the frame limit was accepted")
+	}
+}
+
+func TestDroppableFramesSupersedeAndTagAsTheShedModeSays(t *testing.T) {
+	urgency := uint32(0)
+	key, delta := liveShape{group: 3, keyframe: true}, liveShape{group: 3, layer: 1}
+	type want struct {
+		supersede bool
+		filters   []trevrpc.SupersedeFilter
+		options   trevrpc.MessageOptions
+	}
+	for _, test := range []struct {
+		name    string
+		request *interoppb.LiveRequest
+		shape   liveShape
+		want    want
+	}{
+		{"independent frames", &interoppb.LiveRequest{}, liveShape{}, want{supersede: true}},
+		{"keyframe", &interoppb.LiveRequest{Gop: 4}, key, want{true, []trevrpc.SupersedeFilter{trevrpc.BeforeGroup(3)}, trevrpc.MessageOptions{Group: 3}}},
+		{"delta, keyframes only", &interoppb.LiveRequest{Gop: 4}, delta, want{options: trevrpc.MessageOptions{Group: 3, Layer: 1}}},
+		{"delta, layers", &interoppb.LiveRequest{Gop: 4, Shed: interoppb.LiveShed_LIVE_SHED_LAYERS}, delta, want{true, []trevrpc.SupersedeFilter{trevrpc.FromLayer(1)}, trevrpc.MessageOptions{Group: 3, Layer: 1}}},
+		{"urgent keyframe", &interoppb.LiveRequest{Gop: 4, Shed: interoppb.LiveShed_LIVE_SHED_LAYERS, KeyframeUrgency: &urgency}, key, want{true, []trevrpc.SupersedeFilter{trevrpc.BeforeGroup(3)}, trevrpc.MessageOptions{Group: 3, Priority: trevrpc.MessageUrgency(0)}}},
+		{"urgent delta", &interoppb.LiveRequest{Gop: 4, KeyframeUrgency: &urgency}, delta, want{options: trevrpc.MessageOptions{Group: 3, Layer: 1}}},
+	} {
+		got := liveDroppablePlan(test.request, test.shape)
+		if got.supersede != test.want.supersede || !slices.Equal(got.filters, test.want.filters) || got.options != test.want.options {
+			t.Errorf("%s: plan = %+v, want %+v", test.name, got, test.want)
+		}
+	}
+}
+
+// TestVideoFramesCountOnceEveryFrameTheyDependOnArrived works through a call
+// whose groups have four frames: keyframes at 0 and 4, layer 0 deltas at 2
+// and 6, layer 1 deltas at 1, 3, 5 and 7.
+func TestVideoFramesCountOnceEveryFrameTheyDependOnArrived(t *testing.T) {
+	ms := time.Millisecond
+	arrivals := []liveArrival{
+		// Frame 2 arrives before the keyframe it depends on: decodable when
+		// the keyframe arrives at 5 ms, and frame 3, which depends on 2, too.
+		liveArrivalAt(0, 3, 3*ms, 4*ms),
+		liveArrivalAt(0, 2, 2*ms, 4*ms),
+		liveArrivalAt(0, 0, 0, 5*ms),
+		liveArrivalAt(0, 1, 1*ms, 6*ms),
+		// Frame 6 depends on 4, which never arrives: neither 6 nor 7 counts,
+		// and nor does 5. A frame of another call with the same index has its
+		// own group.
+		liveArrivalAt(0, 5, 5*ms, 7*ms),
+		liveArrivalAt(0, 6, 6*ms, 8*ms),
+		liveArrivalAt(0, 7, 7*ms, 9*ms),
+		liveArrivalAt(1, 4, 4*ms, 10*ms),
+		liveArrivalAt(1, 5, 5*ms, 11*ms),
+	}
+
+	got := liveDecodable(arrivals, 4)
+
+	type frame struct {
+		call  int
+		index uint64
+		at    time.Duration
+	}
+	want := []frame{{0, 3, 5 * ms}, {0, 2, 5 * ms}, {0, 0, 5 * ms}, {0, 1, 6 * ms}, {1, 4, 10 * ms}, {1, 5, 11 * ms}}
+	if len(got) != len(want) {
+		t.Fatalf("decodable = %+v, want %d frames", got, len(want))
+	}
+	for i, arrival := range got {
+		if g := (frame{arrival.call, arrival.index, time.Duration(arrival.at - liveEpoch.UnixNano())}); g != want[i] {
+			t.Errorf("decodable[%d] = %+v, want %+v", i, g, want[i])
+		}
+	}
+	// Without a group, every frame stands on its own.
+	if got := liveDecodable(arrivals, 1); len(got) != len(arrivals) {
+		t.Errorf("decodable with groups of 1 = %d frames, want %d", len(got), len(arrivals))
+	}
+}
+
+// TestVideoKeyframesCountTheKeyframesDueInTheWindowArrivedOrNot works out by
+// hand the keyframes of groups of three frames at 100 frames per second in a
+// window of 100 ms, as in TestLiveLostCountsTheFramesDueInTheWindowThatHadNotArrived.
+// The first call's frames 2 to 6 are due in the window while it ran: keyframe 3
+// arrived 10 ms after it was due, and keyframe 6 never did, so it counts until
+// the call failed at 45 ms, 5 ms after it was due. Its keyframe 12 arrived but
+// was due after the window. The second call's frames 0 to 4 are due in the
+// window: keyframe 0 arrived 5 ms after it was due, and keyframe 3, due at
+// 80 ms, never did, so it counts until the cutoff at 130 ms. The third call
+// started after the window.
+func TestVideoKeyframesCountTheKeyframesDueInTheWindowArrivedOrNot(t *testing.T) {
+	ms := time.Millisecond
+	first := func(index uint64) liveArrival {
+		return liveArrivalAt(0, index, time.Duration(index)*10*ms-20*ms, time.Duration(index)*10*ms-10*ms)
+	}
+	second := func(index uint64) liveArrival {
+		return liveArrivalAt(1, index, time.Duration(index)*10*ms+50*ms, time.Duration(index)*10*ms+55*ms)
+	}
+	arrivals := []liveArrival{
+		first(1), first(3), first(4), first(5), first(12),
+		second(0), second(1), second(2),
+		liveArrivalAt(2, 0, 150*ms, 151*ms),
+	}
+	calls := []liveCall{liveCallAt(-20*ms, 45*ms), liveCallAt(50*ms, 0), liveCallAt(150*ms, 0)}
+
+	latencies, lost := liveKeyframes(arrivals, calls, 3, liveEpoch, liveEpoch.Add(100*ms), liveEpoch.Add(130*ms), 100)
+
+	if want := []time.Duration{10 * ms, 5 * ms, 5 * ms, 50 * ms}; !slices.Equal(latencies, want) {
+		t.Errorf("keyframe latencies = %v, want %v", latencies, want)
+	}
+	if lost != 2 {
+		t.Errorf("keyframes lost = %d, want 2", lost)
+	}
+}
+
+func TestVideoScenariosAskForAKeyframeASecondFourTimesAsLarge(t *testing.T) {
+	for _, test := range []struct {
+		scenario string
+		shed     interoppb.LiveShed
+		urgent   bool
+	}{
+		{"live-video", interoppb.LiveShed_LIVE_SHED_KEYFRAMES, false},
+		{"live-video-layers", interoppb.LiveShed_LIVE_SHED_LAYERS, false},
+		{"live-video-urgent", interoppb.LiveShed_LIVE_SHED_LAYERS, true},
+	} {
+		config := benchConfig{scenario: test.scenario, size: 16384, rate: 60}
+		request := config.liveRequest()
+		if request.Gop != 60 || request.KeyframeSize != 65536 || request.Shed != test.shed || (request.KeyframeUrgency != nil) != test.urgent || request.GetKeyframeUrgency() != 0 {
+			t.Errorf("%s: request = %v", test.scenario, request)
+		}
+		if got, want := config.meanFrameSize(), 16384.0*63/60; got != want {
+			t.Errorf("%s: mean frame size = %v, want %v", test.scenario, got, want)
+		}
+	}
+	if request := (&benchConfig{scenario: "live-droppable", size: 16384, rate: 60}).liveRequest(); request.Gop != 0 || request.KeyframeSize != 0 {
+		t.Errorf("live-droppable: request = %v, want independent frames", request)
+	}
+	if gop := liveVideoGOP(0.5); gop != 1 {
+		t.Errorf("liveVideoGOP(0.5) = %d, want 1", gop)
+	}
+}
+
+func TestBenchVideoScenariosReportKeyframeLatency(t *testing.T) {
+	certFile, ports := startBenchServer(t)
+	// A keyframe a second at 20 frames per second: the window of a second
+	// after a warmup of 0.1 s holds the keyframe due at 1 s.
+	const size, rate, duration = 1000, 20, 1.0
+	for _, transport := range []string{"quic", "tcp"} {
+		for _, scenario := range []string{"live-video", "live-video-layers", "live-video-urgent"} {
+			t.Run(transport+"/"+scenario, func(t *testing.T) {
+				t.Parallel()
+				stdout := benchLine(t,
+					"bench",
+					"--addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.Native)),
+					"--tcp-addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.QMux)),
+					"--ca", certFile,
+					"--transport", transport,
+					"--scenario", scenario,
+					"--size", strconv.Itoa(size),
+					"--rate", strconv.Itoa(rate),
+					"--duration", strconv.FormatFloat(duration, 'f', -1, 64),
+					"--warmup", "0.1",
+				)
+				var got struct {
+					Msgs        float64       `json:"msgs"`
+					Errors      float64       `json:"errors"`
+					MsgsPerSec  float64       `json:"msgs_per_sec"`
+					BytesPerSec float64       `json:"bytes_per_sec"`
+					Latency     *benchLatency `json:"latency_us"`
+					Keyframe    *benchLatency `json:"keyframe_us"`
+					Keyframes   *uint64       `json:"keyframes"`
+					Lost        *uint64       `json:"keyframes_lost"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+					t.Fatalf("stdout %q is not JSON: %v", stdout, err)
+				}
+				if got.Errors != 0 || got.Msgs < 10 || got.Msgs > 25 {
+					t.Errorf("errors, msgs = %v, %v, want 0 and about 20", got.Errors, got.Msgs)
+				}
+				// A group of 20 frames, one of them four times as large.
+				if want := got.MsgsPerSec * size * 23 / 20; math.Abs(got.BytesPerSec-want) > 1e-6 {
+					t.Errorf("bytes_per_sec = %v, want %v", got.BytesPerSec, want)
+				}
+				if got.Latency == nil || got.Keyframe == nil || !(got.Keyframe.P50 > 0) || got.Keyframe.P999 < got.Keyframe.P50 {
+					t.Errorf("latency_us, keyframe_us = %+v, %+v, want both", got.Latency, got.Keyframe)
+				}
+				if got.Keyframes == nil || *got.Keyframes != 1 || got.Lost == nil || *got.Lost != 0 {
+					t.Errorf("keyframes, keyframes_lost = %v, %v, want 1 and 0", got.Keyframes, got.Lost)
 				}
 			})
 		}

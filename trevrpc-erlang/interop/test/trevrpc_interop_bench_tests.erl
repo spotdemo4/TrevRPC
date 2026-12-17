@@ -20,8 +20,12 @@
     "paced-background",
     "burst-stream",
     "live",
-    "live-droppable"
+    "live-droppable",
+    "live-video",
+    "live-video-layers",
+    "live-video-urgent"
 ]).
+-define(VIDEO_SCENARIOS, ["live-video", "live-video-layers", "live-video-urgent"]).
 -define(CONCURRENCY, 2).
 -define(RATE, 200).
 -define(DURATION, 0.5).
@@ -54,6 +58,8 @@ bench_test_() ->
                 {"what the runtime cannot do is a usage error", fun() -> refusals(Env) end},
                 {"Echo.Bidi answers a request with max(count, 1) echoes of its number",
                     {timeout, 60, fun() -> bidi_counts(Env) end}},
+                {"the video scenarios report the latency of the keyframes in the window",
+                    {timeout, 60, fun() -> video_keyframes(Env) end}},
                 {"the slow count and the timeline are absent unless asked for",
                     {timeout, 60, fun() -> extras_off(Env) end}},
                 {"slow counts the operations and messages over the limit",
@@ -267,6 +273,36 @@ live(#{ops := Ops, msgs := Messages, lost := Lost} = Result) ->
     ?assertEqual(float(?RATE), maps:get(rate, Result)),
     ?assertNot(is_map_key(wire_bytes_per_msg, Result)).
 
+%% A keyframe a second at 20 frames per second: the window of a second after a
+%% warmup of 0.1 s holds the keyframe due at 1 s.
+video_keyframes(#{flags := Flags}) ->
+    Size = 1000,
+    [
+        begin
+            Result = measured(Flags#{
+                "transport" => Transport,
+                "scenario" => Scenario,
+                "concurrency" => "1",
+                "size" => integer_to_list(Size),
+                "rate" => "20",
+                "duration" => "1",
+                "warmup" => "0.1"
+            }),
+            #{msgs := Messages, errors := Errors, msgs_per_sec := PerSec} = Result,
+            ?assertEqual(0, Errors),
+            ?assert(Messages >= 10 andalso Messages =< 25),
+            %% A group of 20 frames, one of them four times as large.
+            ?assert(abs(maps:get(bytes_per_sec, Result) - PerSec * Size * 23 / 20) < 1.0e-6),
+            #{keyframe_us := Keyframe, latency_us := Latency} = Result,
+            %% The one keyframe due in the window arrived.
+            ?assertMatch(#{keyframes := 1, keyframes_lost := 0}, Result),
+            ?assert(maps:get(p50, Keyframe) > 0),
+            ?assert(maps:get(p999, Keyframe) >= maps:get(p50, Keyframe)),
+            ?assert(maps:get(p50, Latency) > 0)
+        end
+     || Transport <- ["quic", "tcp"], Scenario <- ?VIDEO_SCENARIOS
+    ].
+
 options(#{flags := Flags}) ->
     [
         begin
@@ -443,7 +479,14 @@ refusals(#{flags := Flags}) ->
     %% and their frames are at most 4 MiB.
     Refused(#{"scenario" => "live", "payload" => "records"}),
     Refused(#{"scenario" => "live-droppable", "compression" => "stream"}),
-    Refused(#{"scenario" => "live", "size" => "4194305"}).
+    Refused(#{"scenario" => "live", "size" => "4194305"}),
+    %% The keyframes of the video scenarios are four times as large.
+    Refused(#{"scenario" => "live-video", "size" => "1048577"}),
+    Refused(#{"scenario" => "live-video-urgent", "payload" => "records"}),
+    Refused(#{"scenario" => "live-video-layers", "compression" => "stream"}),
+    %% The largest size they take is not refused as a usage error.
+    _ = trevrpc_interop_bench:config(#{"scenario" => "live-video", "size" => "1048576"}),
+    ok.
 
 %% Echo.Bidi and CompressedEcho.Bidi send max(count, 1) echoes of a request,
 %% each numbered by the request, however many came before.
@@ -937,6 +980,118 @@ live_tally_test() ->
     %% The timeline counts the frames of each 100 ms bucket: 6 in the first
     %% (100 to 150 ms) and 3 in the second.
     ?assertEqual(#{0 => 6, 1 => 3}, Tally#tally.timeline).
+
+%% A video scenario's worker counts the frames that could be decoded, at the
+%% time they could be, over the window [100, 300) ms, at 10 frames a second: a
+%% group is 10 frames of 100 ms. The call started at -900 ms, so frame i is due
+%% at 100 (i - 10) ms, and the keyframe of its second group, frame 10, at 100 ms.
+video_live_tally_test() ->
+    Window = (window(100, 300))#window{start_unix_us = 5100000, bucket_ns = 100 * ?MS},
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "live-video", "rate" => "10", "duration" => "0.2"
+    }),
+    Ms = 1000,
+    Base = 5000000 - 900 * Ms,
+    Frame = fun(Index, ArrivedMs) ->
+        {5000000 + ArrivedMs * Ms, Index, Base + 100 * Index * Ms}
+    end,
+    %% Frames 8 and 9 of the first group arrive, but not their keyframe, so
+    %% they never count. Frame 11 arrives at 120 ms, before the keyframe it
+    %% depends on, which arrives 30 ms late, and they count together.
+    Call = #{
+        started_us => Base,
+        ended_us => undefined,
+        arrivals => [Frame(8, 110), Frame(9, 112), Frame(11, 120), Frame(10, 130)]
+    },
+    Tally = trevrpc_interop_bench:live_tally(Config, Window, [Call], #tally{}),
+    ?assertEqual(2, Tally#tally.messages),
+    %% Frames 10 and 11 were due in the window, and both counted.
+    ?assertEqual(0, Tally#tally.lost),
+    ?assertEqual(#{0 => 2}, Tally#tally.timeline),
+    %% The keyframe due in the window arrived 30 ms after it was due.
+    ?assertEqual([30 * ?MS], Tally#tally.keyframes),
+    ?assertEqual(0, Tally#tally.keyframes_lost),
+    %% One staleness sample every ms from 130 ms, when the first frame could be
+    %% decoded, to the end of the window; the frames that never counted do not
+    %% give one from their arrival at 110 ms.
+    ?assertEqual(170, length(Tally#tally.latencies)),
+    %% Frames that stand on their own have no keyframe latency.
+    Plain = trevrpc_interop_bench:config(#{
+        "scenario" => "live-droppable", "rate" => "10", "duration" => "0.2"
+    }),
+    ?assertEqual(
+        [],
+        (trevrpc_interop_bench:live_tally(Plain, Window, [Call], #tally{}))#tally.keyframes
+    ).
+
+%% The request of each live scenario.
+live_requests_ask_for_a_keyframe_a_second_four_times_as_large_test() ->
+    Request = fun(Scenario) ->
+        trevrpc_interop_bench:live_request(
+            trevrpc_interop_bench:config(#{
+                "scenario" => Scenario, "size" => "16384", "rate" => "60"
+            })
+        )
+    end,
+    Video = #{size => 16384, rate => 60.0, gop => 60, keyframe_size => 65536},
+    ?assertEqual(Video#{shed => 'LIVE_SHED_KEYFRAMES'}, Request("live-video")),
+    ?assertEqual(Video#{shed => 'LIVE_SHED_LAYERS'}, Request("live-video-layers")),
+    ?assertEqual(
+        Video#{shed => 'LIVE_SHED_LAYERS', keyframe_urgency => 0}, Request("live-video-urgent")
+    ),
+    %% The others have frames that stand on their own.
+    ?assertEqual(#{size => 16384, rate => 60.0}, Request("live-droppable")),
+    ?assertEqual(#{size => 16384, rate => 60.0}, Request("live")),
+    %% A group is at least one frame, and a second of them otherwise.
+    ?assertMatch(
+        #{gop := 1},
+        trevrpc_interop_bench:live_request(
+            trevrpc_interop_bench:config(#{"scenario" => "live-video", "rate" => "0.5"})
+        )
+    ),
+    ?assertMatch(
+        #{gop := 3},
+        trevrpc_interop_bench:live_request(
+            trevrpc_interop_bench:config(#{"scenario" => "live-video", "rate" => "2.5"})
+        )
+    ).
+
+%% A video result adds the percentiles of its keyframes' latencies, and counts
+%% the mean frame of a group in its bytes.
+video_summary_test() ->
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "live-video-layers",
+        "rate" => "60",
+        "size" => "16384",
+        "duration" => "1"
+    }),
+    Tally = #tally{
+        latencies = [1000, 2000, 3000],
+        keyframes = [4000, 1000, 9000],
+        keyframes_lost = 1,
+        messages = 60
+    },
+    {ok, Result} = trevrpc_interop_bench:summarize(Config, window(0, 1000), quic, [Tally]),
+    ?assertMatch(#{keyframe_us := #{p50 := 4.0, p999 := 9.0}}, Result),
+    ?assertMatch(#{keyframes := 3, keyframes_lost := 1}, Result),
+    ?assertMatch(#{latency_us := #{p50 := 2.0}, ops := 60, rate := 60.0}, Result),
+    ?assertEqual(60.0 * 16384 * 63 / 60, maps:get(bytes_per_sec, Result)),
+    %% No keyframe was due in the window: the percentiles are absent and the
+    %% counts zero.
+    {ok, NoKeyframe} = trevrpc_interop_bench:summarize(Config, window(0, 1000), quic, [
+        Tally#tally{keyframes = [], keyframes_lost = 0}
+    ]),
+    ?assertNot(is_map_key(keyframe_us, NoKeyframe)),
+    ?assertMatch(#{keyframes := 0, keyframes_lost := 0}, NoKeyframe),
+    %% The other live scenarios never have it, and count --size.
+    Plain = trevrpc_interop_bench:config(#{
+        "scenario" => "live-droppable", "rate" => "60", "size" => "16384", "duration" => "1"
+    }),
+    {ok, Other} = trevrpc_interop_bench:summarize(Plain, window(0, 1000), quic, [Tally]),
+    ?assertNot(is_map_key(keyframe_us, Other)),
+    ?assertNot(is_map_key(keyframes, Other)),
+    ?assertNot(is_map_key(keyframes_lost, Other)),
+    ?assertEqual(60.0 * 16384, maps:get(bytes_per_sec, Other)).
 
 %% A live result reports the frames that arrived as its operations, even
 %% though its samples are staleness, and echoes the rate.

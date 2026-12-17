@@ -222,6 +222,44 @@ native clients over `quic` against their own server and Chromium over `webtransp
 `delay 10ms` and the `lossy` table's two burst-loss profiles; see the wiki's Benchmarks page
 for what they show.
 
+### Video frames
+
+`live-video`, `live-video-layers` and `live-video-urgent` are `live-droppable` with frames shaped
+like live video, where most frames depend on others. They call `DroppableFrames` with
+`LiveRequest {size, rate, gop, keyframe_size, shed, keyframe_urgency}`: a group of pictures a
+second (`gop` is `--rate` rounded, at least 1), whose first frame is a keyframe of four times
+`--size` (`keyframe_size`), the others delta frames of `--size`. A delta frame at an odd position
+in its group is of layer 1, which nothing depends on, and one at an even position of layer 0, which
+depends on the layer 0 frames before it in the group, back to the keyframe; a layer 1 frame
+depends on those up to the layer 0 frame right before it. The server sends each frame with its
+group and layer as [message options](../wiki/Protocol-and-Wire-Format.md#sending-message-streams),
+and supersedes as the scenario says:
+
+- `live-video` (`LIVE_SHED_KEYFRAMES`): only the groups before a keyframe, right before sending it,
+  as a sender without layers can.
+- `live-video-layers` (`LIVE_SHED_LAYERS`): that, and layer 1 and above right before every delta
+  frame, so the frames nothing depends on give way.
+- `live-video-urgent`: `live-video-layers` with `keyframe_urgency: 0`, so that keyframes go on
+  message streams of urgency 0, ahead of the delta frames the call still has queued, where the
+  sender schedules streams by priority.
+
+The client counts a frame only once it can be decoded: when it and every frame it depends on have
+arrived, at the latest of their arrivals. Staleness (`latency_us`) is the age of the newest frame
+that could be decoded, `ops` and `msgs` count the frames that could be decoded inside the window,
+and `lost` every frame due inside the window that could not be decoded by the end of the call,
+whether it, or a frame it depends on, was superseded, reset or still queued. They also report
+`keyframe_us`, the percentiles of how long after it was due each keyframe due inside the window
+arrived, which `run.py` shows as `key_p99us`. A keyframe that never arrived counts there at the
+end of its call less its due time, a lower bound: when the call failed, or when the client
+cancelled it 500 ms after the window (see above). `keyframes` counts the keyframes due inside the
+window and `keyframes_lost` those of them that never arrived, which `run.py` shows as
+`key_lost%`, and `bytes_per_sec` counts the mean frame of a group. A window needs to hold a
+keyframe: a result whose window counted frames but holds no keyframe is refused.
+
+The `video` table runs the three with one worker at 16 KiB frames and 60 a second, so 64 KiB
+keyframes, on the cells and links of the `live` table; see the wiki's Benchmarks page for what
+they show.
+
 ## Network emulation
 
 Loopback has no loss and almost no latency, so on its own it cannot show what
@@ -549,7 +587,7 @@ for the whole run.
 ```text
 <binary> bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
                [--server-name localhost] --transport quic|tcp|grpc|connect
-               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|burst-stream|validation-unary|validation-client-stream|live|live-droppable
+               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|burst-stream|validation-unary|validation-client-stream|live|live-droppable|live-video|live-video-layers|live-video-urgent
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
                [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS] [--metadata-size BYTES]
                [--metadata-scope call|connection] [--payload repeat|records] [--compression MODE] [--dictionary FILE]
@@ -685,6 +723,9 @@ for the whole run.
 | `validation-client-stream` | `client-stream` on the `ValidationBench` client-streaming method of `--validation`, sending `BenchRequest`s                    | `messages`             |
 | `live`                     | `LiveBench.Frames {size, rate}` for the whole run, reading every frame (see [Live frames](#live-frames))                       | frames received        |
 | `live-droppable`           | `live` on `LiveBench.DroppableFrames`                                                                                          | frames received        |
+| `live-video`               | `live-droppable` with video-shaped frames (see [Video frames](#video-frames))                                                  | decodable frames       |
+| `live-video-layers`        | `live-video`, shedding layer 1 before delta frames                                                                             | decodable frames       |
+| `live-video-urgent`        | `live-video-layers`, keyframes at urgency 0                                                                                    | decodable frames       |
 
 `paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust, Erlang and Swift channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show. It leaves out Erlang's `paced-bulk` over QUIC, where no paced echo arrives in the window next to a bulk call of the same urgency ([#893](https://trev.zip/llc/TrevRPC/issues/893)).
 
@@ -765,7 +806,13 @@ non-zero if it could not connect or measure:
   messages echoed in time for the paced scenarios, echoes for `burst-stream`.
 - `msgs_per_sec` is `msgs` over the window, except for `burst-stream`, which
   counts only the time in bursts (see `busy_s`).
-- `bytes_per_sec` is `msgs_per_sec × size`.
+- `bytes_per_sec` is `msgs_per_sec × size`, with the video scenarios' mean
+  frame size (see [Video frames](#video-frames)).
+- `keyframe_us`, for the video scenarios only, holds percentiles of how long
+  after it was due each keyframe due inside the window arrived, in
+  microseconds, counting one that never arrived at the end of its call.
+  `keyframes` and `keyframes_lost` count the keyframes due inside the window
+  and those of them that never arrived.
 - `latency_us` holds percentiles of whole-operation latency in microseconds,
   of the operations that finished inside the window; for the paced scenarios, of
   each delivered message's round trip; for `burst-stream`, of each echo of the

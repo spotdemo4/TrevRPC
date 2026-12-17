@@ -12,7 +12,16 @@ UDP payload the other clients count.
 -export([run/1, bench/1, flags/0]).
 
 -ifdef(TEST).
--export([config/1, connect/1, loop/5, burst_loop/7, paced_tally/5, summarize/4, live_tally/4]).
+-export([
+    config/1,
+    connect/1,
+    loop/5,
+    burst_loop/7,
+    paced_tally/5,
+    summarize/4,
+    live_tally/4,
+    live_request/1
+]).
 -export([connected_transport/2, watch/3, unwatch/1, failure/1, failures/1, failure_report/1]).
 -endif.
 
@@ -25,6 +34,9 @@ UDP payload the other clients count.
 -define(LIVE_BENCH, trevrpc_interop_v1_live_bench).
 %% The most a frame's payload may hold, as the server allows.
 -define(MAX_FRAME_PAYLOAD, 4194304).
+%% How many times as large as a delta frame (--size) a keyframe of the video
+%% scenarios is.
+-define(KEYFRAME_SCALE, 4).
 %% How long past the end of the window a live call stays open, so that the
 %% frames due at the end of the window can still arrive, in nanoseconds.
 -define(LIVE_GRACE, 500000000).
@@ -68,7 +80,10 @@ UDP payload the other clients count.
     "validation-unary",
     "validation-client-stream",
     "live",
-    "live-droppable"
+    "live-droppable",
+    "live-video",
+    "live-video-layers",
+    "live-video-urgent"
 ]).
 
 -record(config, {
@@ -243,6 +258,13 @@ validate(#config{scenario = Scenario} = Config) ->
             "--size must be at most 4194304 for the live scenarios"
         },
         {
+            not video(Config) orelse Config#config.size * ?KEYFRAME_SCALE =< ?MAX_FRAME_PAYLOAD,
+            io_lib:format(
+                "--size must be at most ~b for the ~s scenario, whose keyframes are ~b times as large",
+                [?MAX_FRAME_PAYLOAD div ?KEYFRAME_SCALE, Scenario, ?KEYFRAME_SCALE]
+            )
+        },
+        {
             Config#config.metadata >= 0 andalso Config#config.metadata =< ?MAX_METADATA_SIZE,
             "--metadata-size must be between 0 and 8192"
         },
@@ -305,8 +327,58 @@ bulk_options(#config{}, _Window) ->
 burst(#config{scenario = Scenario}) ->
     Scenario =:= "burst-stream".
 
-live(#config{scenario = Scenario}) ->
-    Scenario =:= "live" orelse Scenario =:= "live-droppable".
+live(#config{scenario = Scenario} = Config) ->
+    Scenario =:= "live" orelse Scenario =:= "live-droppable" orelse video(Config).
+
+%% Whether the scenario is one of the live ones whose frames are video-shaped:
+%% live-video, live-video-layers and live-video-urgent.
+video(#config{scenario = "live-video" ++ _}) -> true;
+video(#config{}) -> false.
+
+%% The frames of a group of pictures of the video scenarios at `Rate` frames a
+%% second: a keyframe a second, at least one.
+video_gop(Rate) ->
+    max(round(Rate), 1).
+
+%% The mean payload of the scenario's messages: --size, but for the video
+%% scenarios, whose keyframes are larger, the mean over a group of pictures.
+mean_frame_size(#config{size = Size, rate = Rate} = Config) ->
+    case video(Config) of
+        true ->
+            Gop = video_gop(Rate),
+            Size * (Gop - 1 + ?KEYFRAME_SCALE) / Gop;
+        false ->
+            Size
+    end.
+
+-doc """
+The request of the live scenarios' calls. The video scenarios ask for a
+keyframe a second, `?KEYFRAME_SCALE` times as large as a delta frame:
+live-video supersedes only the groups before each keyframe, live-video-layers
+sheds layer 1 before each delta frame too, and live-video-urgent also sends
+keyframes at urgency 0.
+""".
+-spec live_request(#config{}) -> map().
+live_request(#config{size = Size, rate = Rate, scenario = Scenario} = Config) ->
+    Request = #{size => Size, rate => Rate},
+    case video(Config) of
+        false ->
+            Request;
+        true ->
+            Video = Request#{
+                gop => video_gop(Rate),
+                keyframe_size => Size * ?KEYFRAME_SCALE,
+                shed =>
+                    case Scenario of
+                        "live-video" -> 'LIVE_SHED_KEYFRAMES';
+                        _ -> 'LIVE_SHED_LAYERS'
+                    end
+            },
+            case Scenario of
+                "live-video-urgent" -> Video#{keyframe_urgency => 0};
+                _ -> Video
+            end
+    end.
 
 validated(#config{scenario = Scenario}) ->
     Scenario =:= "validation-unary" orelse Scenario =:= "validation-client-stream".
@@ -1456,13 +1528,13 @@ paced_sequence(Echo) ->
 %% the window (the worker's latencies), the frames that arrived inside the
 %% window (its messages) and the frames due inside it that never did (its
 %% lost); see trevrpc_interop_live:analyze/4.
-live(#config{size = Size, rate = Rate} = Config, Channel, Window) ->
+live(#config{} = Config, Channel, Window) ->
     Open =
         case Config#config.scenario of
             "live" -> fun ?LIVE_BENCH:frames/3;
-            "live-droppable" -> fun ?LIVE_BENCH:droppable_frames/3
+            _ -> fun ?LIVE_BENCH:droppable_frames/3
         end,
-    Request = #{size => Size, rate => Rate},
+    Request = live_request(Config),
     {Calls, Failed} = live_calls(
         Open, Channel, Request, options(Config, Window), Window, [], #tally{}
     ),
@@ -1476,8 +1548,7 @@ live_calls(Open, Channel, Request, Options, #window{'end' = End} = Window, Calls
             StartedUs = erlang:system_time(microsecond),
             case Open(Channel, Request, Options) of
                 {ok, Call} ->
-                    #{size := Size} = Request,
-                    case live_receive(Call, Size, End + ?LIVE_GRACE, []) of
+                    case live_receive(Call, Request, End + ?LIVE_GRACE, []) of
                         {stopped, Arrivals} ->
                             trevrpc_client:cancel(Call),
                             Ended = #{
@@ -1525,19 +1596,20 @@ live_failed(Open, Channel, Request, Options, Window, Calls, Failed, Reason) ->
 
 %% Reads the frames of `Call` until the monotonic time `End`, noting when each
 %% arrived by the wall clock, newest first, or until the call fails.
-live_receive(Call, Size, End, Arrivals) ->
+live_receive(Call, Request, End, Arrivals) ->
     case End - erlang:monotonic_time(nanosecond) of
         Left when Left > 0 ->
             %% Rounded up, so that the worker waits instead of spinning
             %% through the last fraction of a millisecond.
             case trevrpc_client:recv(Call, (Left + 999999) div 1000000) of
                 timeout ->
-                    live_receive(Call, Size, End, Arrivals);
+                    live_receive(Call, Request, End, Arrivals);
                 {ok, #{index := Index, due_unix_us := Due, payload := Payload}} ->
                     At = erlang:system_time(microsecond),
+                    Size = trevrpc_interop_live:frame_size(Request, Index),
                     case Payload of
                         <<_:Size/binary>> ->
-                            live_receive(Call, Size, End, [{At, Index, Due} | Arrivals]);
+                            live_receive(Call, Request, End, [{At, Index, Due} | Arrivals]);
                         _ ->
                             Reason = iolist_to_binary(
                                 io_lib:format("frame ~b carries ~b bytes, want ~b", [
@@ -1554,18 +1626,43 @@ live_receive(Call, Size, End, Arrivals) ->
     end.
 
 %% A live worker's tally: `Failed`, which counts its failed calls, with the
-%% staleness samples (in nanoseconds), frames and losses of `Calls`.
+%% staleness samples (in nanoseconds), frames and losses of `Calls`. The frames
+%% of a video scenario count once they can be decodable, at the time they could
+%% be, and the tally has the latencies of the keyframes due inside the window,
+%% and how many of them never arrived (see trevrpc_interop_live:keyframes/5).
 live_tally(Config, #window{start = Start, 'end' = End} = Window, Calls, Failed) ->
     StartUs = Window#window.start_unix_us,
+    Span = {StartUs, StartUs + (End - Start) div 1000},
+    {Counted, Keyframes, KeyframesLost} =
+        case video(Config) of
+            true ->
+                Gop = video_gop(Config#config.rate),
+                Decodable = [
+                    Call#{arrivals := trevrpc_interop_live:decodable(maps:get(arrivals, Call), Gop)}
+                 || Call <- Calls
+                ],
+                %% The call the worker cancelled had until the grace period after
+                %% the window to deliver its frames.
+                {_, CutoffUs} = Span,
+                {Latencies, Missing} = trevrpc_interop_live:keyframes(
+                    Decodable,
+                    Gop,
+                    Span,
+                    CutoffUs + ?LIVE_GRACE div 1000,
+                    Config#config.rate
+                ),
+                {Decodable, [Us * 1000 || Us <- Latencies], Missing};
+            false ->
+                {Calls, [], 0}
+        end,
     Analysis = trevrpc_interop_live:analyze(
-        Calls,
-        {StartUs, StartUs + (End - Start) div 1000},
-        Config#config.rate,
-        Config#config.slow_us
+        Counted, Span, Config#config.rate, Config#config.slow_us
     ),
     #{staleness := Staleness, slow := Slow, arrived := Arrived, lost := Lost} = Analysis,
     Tally = Failed#tally{
         latencies = [Age * 1000 || Age <- Staleness],
+        keyframes = Keyframes,
+        keyframes_lost = KeyframesLost,
         messages = length(Arrived),
         lost = Lost,
         slow = Slow
@@ -1628,7 +1725,7 @@ summarize(Config, Window, Transport, Tallies) ->
                 lost => Lost,
                 ops_per_sec => Ops / Seconds,
                 msgs_per_sec => MsgsPerSec,
-                bytes_per_sec => MsgsPerSec * Config#config.size,
+                bytes_per_sec => MsgsPerSec * mean_frame_size(Config),
                 payload => atom_to_binary(Config#config.payload),
                 compression => list_to_binary(Config#config.compression)
             },
@@ -1649,10 +1746,43 @@ summarize(Config, Window, Transport, Tallies) ->
                             }
                         }
                 end,
+            %% Only the video scenarios have keyframes: those due in the
+            %% window, including the ones that never arrived, which count
+            %% until the end of their call.
+            Keyframes =
+                case video(Config) of
+                    true -> lists:sort(lists:append([T#tally.keyframes || T <- Tallies]));
+                    false -> []
+                end,
+            Timed =
+                case Keyframes of
+                    [] ->
+                        Result;
+                    _ ->
+                        Frames = list_to_tuple(Keyframes),
+                        Result#{
+                            keyframe_us => #{
+                                p50 => percentile_us(Frames, 0.50),
+                                p90 => percentile_us(Frames, 0.90),
+                                p99 => percentile_us(Frames, 0.99),
+                                p999 => percentile_us(Frames, 0.999)
+                            }
+                        }
+                end,
+            Keyed =
+                case video(Config) of
+                    true ->
+                        Timed#{
+                            keyframes => length(Keyframes),
+                            keyframes_lost => lists:sum([T#tally.keyframes_lost || T <- Tallies])
+                        };
+                    false ->
+                        Timed
+                end,
             Paced =
                 case paced(Config) orelse live(Config) of
-                    true -> Result#{rate => Config#config.rate};
-                    false -> Result
+                    true -> Keyed#{rate => Config#config.rate};
+                    false -> Keyed
                 end,
             Bursts =
                 case burst(Config) of

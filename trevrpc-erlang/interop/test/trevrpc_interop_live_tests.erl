@@ -40,14 +40,18 @@ run(Request, Clock, Count) ->
     Events = make_ref(),
     put(Events, []),
     Note = fun(Event) -> put(Events, [Event | get(Events)]) end,
-    Send = fun(Frame) ->
+    Send = fun(Frame, _Options) ->
         Note({frame, Frame}),
         case length([frame || {frame, _} <- get(Events)]) of
             Count -> {error, trevrpc_status:new(cancelled, <<"gone">>)};
             _ -> ok
         end
     end,
-    Result = trevrpc_interop_live:serve(Request, Send, fun() -> Note(before) end, Clock),
+    Before = fun(_Shape) ->
+        Note(before),
+        #{}
+    end,
+    Result = trevrpc_interop_live:serve(Request, Send, Before, Clock),
     {Result, lists:reverse(get(Events))}.
 
 frames_come_out_when_they_are_due_test() ->
@@ -72,7 +76,7 @@ a_stream_behind_its_schedule_sends_the_frames_it_owes_at_once_test() ->
     #{at := At, now := Now, sleeps := Sleeps} = Clock = clock(0, 0),
     Events = make_ref(),
     put(Events, []),
-    Send = fun(#{index := Index}) ->
+    Send = fun(#{index := Index}, _Options) ->
         put(Events, [{Index, Now()} | get(Events)]),
         case Index of
             0 -> At(250 * 1000000);
@@ -84,7 +88,7 @@ a_stream_behind_its_schedule_sends_the_frames_it_owes_at_once_test() ->
         end
     end,
     {error, _} = trevrpc_interop_live:serve(
-        #{size => 1, rate => 10.0}, Send, fun() -> ok end, Clock
+        #{size => 1, rate => 10.0}, Send, fun(_Shape) -> #{} end, Clock
     ),
     %% Frames 1 and 2 were due at 100 and 200 ms: sent at once at 250 ms, then
     %% frame 3 at 300 ms, which the clock waited 50 ms for, and frame 4 at 400.
@@ -110,8 +114,8 @@ before_runs_before_every_frame_test() ->
 
 a_request_that_is_not_servable_is_refused_test() ->
     Clock = clock(0, 0),
-    Send = fun(_) -> error(sent) end,
-    Before = fun() -> error(before) end,
+    Send = fun(_, _) -> error(sent) end,
+    Before = fun(_) -> error(before) end,
     lists:foreach(
         fun(Request) ->
             ?assertMatch(
@@ -127,7 +131,8 @@ a_request_that_is_not_servable_is_refused_test() ->
             #{size => 1, rate => 9.99e-4},
             #{size => 1, rate => 1.000001e6},
             #{size => 1, rate => 1.0e300},
-            #{size => 4194305, rate => 10.0}
+            #{size => 4194305, rate => 10.0},
+            #{size => 1, rate => 10.0, gop => 2, keyframe_size => 4194305}
         ]
     ).
 
@@ -138,6 +143,194 @@ the_bounds_of_the_rate_are_servable_test() ->
             ?assertMatch({error, #{code := cancelled}}, Result)
         end,
         [1.0e-3, 1.0e6]
+    ).
+
+%%% Video frames
+
+video_frames_are_grouped_with_keyframes_first_and_odd_positions_on_layer_1_test() ->
+    Key = fun(Group) -> #{group => Group, layer => 0, keyframe => true} end,
+    Delta = fun(Group, Layer) -> #{group => Group, layer => Layer, keyframe => false} end,
+    Alone = #{group => 0, layer => 0, keyframe => false},
+    lists:foreach(
+        fun({Index, Gop, Want}) ->
+            ?assertEqual(Want, trevrpc_interop_live:shape(Index, Gop), {Index, Gop})
+        end,
+        [
+            {0, 0, Alone},
+            {7, 0, Alone},
+            {0, 4, Key(0)},
+            {1, 4, Delta(0, 1)},
+            {2, 4, Delta(0, 0)},
+            {3, 4, Delta(0, 1)},
+            {4, 4, Key(1)},
+            {9, 4, Delta(2, 1)},
+            {5, 1, Key(5)}
+        ]
+    ).
+
+video_keyframes_take_their_own_size_test() ->
+    Sizes = fun(Request, Count) ->
+        {{error, _}, Events} = run(Request#{rate => 1.0e6}, clock(0, 0), Count),
+        [byte_size(Payload) || {frame, #{payload := Payload}} <- Events]
+    end,
+    ?assertEqual([8, 3, 8, 3], Sizes(#{size => 3, gop => 2, keyframe_size => 8}, 4)),
+    %% Without a gop, keyframe_size is ignored, and without a keyframe size
+    %% the keyframes are the size of the rest.
+    ?assertEqual([3, 3], Sizes(#{size => 3, keyframe_size => 8}, 2)),
+    ?assertEqual([3, 3, 3], Sizes(#{size => 3, gop => 2}, 3)).
+
+video_frames_are_sized_as_the_request_says_test() ->
+    Request = #{size => 3, gop => 2, keyframe_size => 8},
+    ?assertEqual(
+        [8, 3, 8, 3],
+        [trevrpc_interop_live:frame_size(Request, Index) || Index <- lists:seq(0, 3)]
+    ),
+    ?assertEqual(3, trevrpc_interop_live:frame_size(#{size => 3, keyframe_size => 8}, 0)),
+    ?assertEqual(3, trevrpc_interop_live:frame_size(#{size => 3, gop => 2}, 0)).
+
+%% serve/4 sends each frame with the options Before returns for its shape.
+frames_are_sent_with_the_options_for_their_shape_test() ->
+    Events = make_ref(),
+    put(Events, []),
+    Send = fun(#{index := Index}, Options) ->
+        put(Events, [{Index, Options} | get(Events)]),
+        case Index of
+            2 -> {error, trevrpc_status:new(cancelled, <<"gone">>)};
+            _ -> ok
+        end
+    end,
+    Before = fun(#{group := Group, keyframe := Keyframe}) ->
+        #{group => Group, urgency => Keyframe}
+    end,
+    {error, _} = trevrpc_interop_live:serve(
+        #{size => 1, rate => 1.0e6, gop => 2}, Send, Before, clock(0, 0)
+    ),
+    ?assertEqual(
+        [
+            {0, #{group => 0, urgency => true}},
+            {1, #{group => 0, urgency => false}},
+            {2, #{group => 1, urgency => true}}
+        ],
+        lists:reverse(get(Events))
+    ).
+
+droppable_frames_supersede_and_tag_as_the_shed_mode_says_test() ->
+    Key = #{group => 3, layer => 0, keyframe => true},
+    Delta = #{group => 3, layer => 1, keyframe => false},
+    Layers = #{gop => 4, shed => 'LIVE_SHED_LAYERS'},
+    lists:foreach(
+        fun({Name, Request, Shape, Want}) ->
+            ?assertEqual(Want, trevrpc_interop_live:droppable_plan(Request, Shape), Name)
+        end,
+        [
+            {"independent frames", #{}, #{group => 0, layer => 0, keyframe => false}, #{
+                supersede => {true, []}, options => #{}
+            }},
+            {"keyframe", #{gop => 4, shed => 'LIVE_SHED_KEYFRAMES'}, Key, #{
+                supersede => {true, [{before_group, 3}]}, options => #{group => 3, layer => 0}
+            }},
+            {"delta, keyframes only", #{gop => 4, shed => 'LIVE_SHED_KEYFRAMES'}, Delta, #{
+                supersede => false, options => #{group => 3, layer => 1}
+            }},
+            {"delta, layers", Layers, Delta, #{
+                supersede => {true, [{from_layer, 1}]}, options => #{group => 3, layer => 1}
+            }},
+            {"urgent keyframe", Layers#{keyframe_urgency => 0}, Key, #{
+                supersede => {true, [{before_group, 3}]},
+                options => #{group => 3, layer => 0, urgency => 0}
+            }},
+            {"urgent delta", #{gop => 4, keyframe_urgency => 0}, Delta, #{
+                supersede => false, options => #{group => 3, layer => 1}
+            }}
+        ]
+    ).
+
+%% The plans' options and filters are ones trevrpc_call takes.
+video_plans_are_accepted_by_message_options_test() ->
+    lists:foreach(
+        fun(Index) ->
+            Request = #{gop => 3, shed => 'LIVE_SHED_LAYERS', keyframe_urgency => 0},
+            #{supersede := Supersede, options := Options} =
+                trevrpc_interop_live:droppable_plan(Request, trevrpc_interop_live:shape(Index, 3)),
+            _ = trevrpc_message_options:normalize(Options),
+            case Supersede of
+                {true, Filters} -> _ = trevrpc_message_options:filters(Filters);
+                false -> ok
+            end
+        end,
+        lists:seq(0, 8)
+    ).
+
+%% Arrivals {at ms, index, due ms}, as the client notes them, in ms.
+arrivals(List) ->
+    [{At * ?MS, Index, Due * ?MS} || {At, Index, Due} <- List].
+
+%% A call whose groups have four frames: keyframes at 0 and 4, layer 0 deltas
+%% at 2 and 6, layer 1 deltas at 1, 3, 5 and 7.
+video_frames_count_once_every_frame_they_depend_on_arrived_test() ->
+    Arrivals = arrivals([
+        %% Frame 2 arrives before the keyframe it depends on: decodable when
+        %% the keyframe arrives at 5 ms, and frame 3, which depends on 2, too.
+        {4, 3, 3},
+        {4, 2, 2},
+        {5, 0, 0},
+        {6, 1, 1},
+        %% Frame 6 depends on 4, which never arrives: neither 6 nor 7 counts,
+        %% and nor does 5.
+        {7, 5, 5},
+        {8, 6, 6},
+        {9, 7, 7}
+    ]),
+    Decodable = trevrpc_interop_live:decodable(Arrivals, 4),
+    ?assertEqual([{3, 5}, {2, 5}, {0, 5}, {1, 6}], [{I, At div ?MS} || {At, I, _} <- Decodable]),
+    %% Each keeps its own due time.
+    ?assertEqual([3, 2, 0, 1], [Due div ?MS || {_, _, Due} <- Decodable]),
+    %% Another call has groups of its own, and the same indices.
+    Other = arrivals([{10, 4, 4}, {11, 5, 5}]),
+    ?assertEqual(
+        [{4, 10}, {5, 11}],
+        [{I, At div ?MS} || {At, I, _} <- trevrpc_interop_live:decodable(Other, 4)]
+    ),
+    %% Without a group, every frame stands on its own.
+    ?assertEqual(length(Arrivals), length(trevrpc_interop_live:decodable(Arrivals, 1))).
+
+%% A layer 0 delta frame waits for the layer 0 frames before it, but not for the
+%% layer 1 frames between them, which nothing depends on.
+layer_1_frames_are_not_waited_for_test() ->
+    Arrivals = arrivals([{1, 0, 0}, {2, 2, 2}, {3, 4, 4}]),
+    ?assertEqual(
+        [{0, 1}, {2, 2}, {4, 3}],
+        [{I, At div ?MS} || {At, I, _} <- trevrpc_interop_live:decodable(Arrivals, 5)]
+    ),
+    %% A layer 1 frame waits for the layer 0 frame right before it.
+    Late = arrivals([{1, 0, 0}, {2, 3, 3}, {9, 2, 2}]),
+    ?assertEqual(
+        [{0, 1}, {3, 9}, {2, 9}],
+        [{I, At div ?MS} || {At, I, _} <- trevrpc_interop_live:decodable(Late, 5)]
+    ).
+
+%% Works out by hand the keyframes of groups of three frames at 100 frames per
+%% second in a window of 100 ms. The first call's frames 2 to 6 are due in the
+%% window while it ran: keyframe 3 arrived 10 ms after it was due, and keyframe 6
+%% never did, so it counts until the call failed at 45 ms, 5 ms after it was due.
+%% Its keyframe 12 arrived but was due after the window. The second call's frames
+%% 0 to 4 are due in the window: keyframe 0 arrived 5 ms after it was due, and
+%% keyframe 3, due at 80 ms, never did, so it counts until the cutoff at 130 ms.
+%% The third call started after the window.
+video_keyframes_count_the_keyframes_due_in_the_window_arrived_or_not_test() ->
+    First = fun(I) -> {I * 10 - 10, I, I * 10 - 20} end,
+    Second = fun(I) -> {I * 10 + 55, I, I * 10 + 50} end,
+    Call = fun(Started, Ended, Arrivals) ->
+        #{started_us => Started * ?MS, ended_us => Ended, arrivals => arrivals(Arrivals)}
+    end,
+    Calls = [
+        Call(-20, 45 * ?MS, [First(I) || I <- [1, 3, 4, 5, 12]]),
+        Call(50, undefined, [Second(I) || I <- [0, 1, 2]]),
+        Call(150, undefined, [{151, 0, 150}])
+    ],
+    ?assertEqual(
+        {[10 * ?MS, 5 * ?MS, 5 * ?MS, 50 * ?MS], 2},
+        trevrpc_interop_live:keyframes(Calls, 3, {0, 100 * ?MS}, 130 * ?MS, 100.0)
     ).
 
 %%% Staleness

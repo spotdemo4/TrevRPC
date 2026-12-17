@@ -11,6 +11,7 @@ import { toBinary } from "@bufbuild/protobuf";
 
 import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.js";
 import { Echo, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
+import { LiveShed } from "../build/interop/gen/live_bench_pb.js";
 import { BenchRequestSchema } from "../build/interop/gen/validation_bench_pb.js";
 import { parseBenchArguments } from "../interop-browser/bench-cli.js";
 import {
@@ -25,7 +26,16 @@ import {
   validationOperations,
 } from "../interop-browser/bench.js";
 import { createJsonClient, jsonLines } from "../interop-browser/json-client.js";
-import { framesLost, measureCalls, stalenessSamples } from "../interop-browser/live.js";
+import {
+  decodable,
+  framesLost,
+  liveFrameSize,
+  liveRequest,
+  meanFrameSize,
+  measureCalls,
+  stalenessSamples,
+  videoGop,
+} from "../interop-browser/live.js";
 import { Records, newPayload } from "../interop-browser/records.js";
 import { createClient } from "../src/client.js";
 import { Code, TrevRpcError } from "../src/status.js";
@@ -831,7 +841,11 @@ function liveClock() {
  * window's start], then `error` thrown at `failAt` ms, or a wait for the call to be cancelled
  * (resolves drained once it waits). The window starts at LiveOrigin ms on the clock.
  */
-function liveSource(clock, script, { error, failAt, size = 4, rejectOnAbort = false } = {}) {
+function liveSource(
+  clock,
+  script,
+  { error, failAt, size = 4, sizeOf = () => size, rejectOnAbort = false } = {},
+) {
   let drain;
   const drained = new Promise((resolve) => (drain = resolve));
   const open = async function* (signal) {
@@ -841,7 +855,7 @@ function liveSource(clock, script, { error, failAt, size = 4, rejectOnAbort = fa
       yield {
         index: BigInt(index),
         dueUnixUs: BigInt(LiveOrigin * 1000 + due),
-        payload: new Uint8Array(size),
+        payload: new Uint8Array(sizeOf(index)),
       };
     }
     if (error !== undefined) {
@@ -1077,6 +1091,233 @@ test("the result line of a live scenario counts frames as operations, and has th
   );
 });
 
+/** A frame's arrival, [arrivedUs, dueUs, index]; the frames are due 10 ms apart, from 0. */
+const frameAt = (index, arrivedMs) => [arrivedMs * 1000, index * 10_000, index];
+
+test("a video frame counts once every frame it depends on has arrived", () => {
+  // Groups of 4: keyframes at 0 and 4, layer 0 deltas at 2 and 6, layer 1 deltas at 1, 3, 5 and 7.
+  const arrivals = [
+    // Frame 2 arrives before the keyframe it depends on: decodable when the keyframe arrives at
+    // 5 ms, and so is frame 3, which depends on 2.
+    frameAt(3, 4),
+    frameAt(2, 4),
+    frameAt(0, 5),
+    frameAt(1, 6),
+    // Frame 6 depends on 4, which never arrives: neither 6 nor 7 counts, nor does 5.
+    frameAt(5, 7),
+    frameAt(6, 8),
+    frameAt(7, 9),
+  ];
+  assert.deepEqual(
+    decodable(arrivals, 4).map(([at, , index]) => [index, at / 1000]),
+    [
+      [3, 5],
+      [2, 5],
+      [0, 5],
+      [1, 6],
+    ],
+  );
+  // A layer 1 frame does not hold up the layer 0 frames after it: frame 2 is decodable without
+  // frame 1, and frame 3 needs 2 but not 1.
+  assert.deepEqual(
+    decodable([frameAt(0, 1), frameAt(2, 3), frameAt(3, 4)], 4).map(([at, , index]) => [
+      index,
+      at / 1000,
+    ]),
+    [
+      [0, 1],
+      [2, 3],
+      [3, 4],
+    ],
+  );
+  // A layer 0 frame arriving late holds back the layer 0 and layer 1 frames after it only.
+  assert.deepEqual(
+    decodable([frameAt(0, 1), frameAt(2, 9), frameAt(1, 2), frameAt(3, 3)], 4).map(
+      ([at, , index]) => [index, at / 1000],
+    ),
+    [
+      [0, 1],
+      [1, 2],
+      [2, 9],
+      [3, 9],
+    ],
+  );
+  // Without a group, every frame stands on its own.
+  assert.equal(decodable(arrivals, 1).length, arrivals.length);
+});
+
+test("a video call's frames of the same index in another call have a group of their own", () => {
+  const first = { began: 0, ended: undefined, arrivals: [frameAt(2, 3), frameAt(3, 4)] };
+  const second = { began: 0, ended: undefined, arrivals: [frameAt(0, 5), frameAt(2, 6)] };
+  const measured = measureCalls([first, second], 100, 0, 20_000, 4);
+  // The first call's frames depend on a keyframe that never arrived.
+  assert.deepEqual(measured.arrived, [5000, 6000]);
+  // Keyframe 0 of the first call never arrived: it counts until the cutoff, the window's end.
+  assert.deepEqual(measured.keyframes, [20_000, 5000]);
+  assert.equal(measured.keyframesLost, 1);
+});
+
+test("a video call's frames count, and are lost, as they could be decoded", () => {
+  const window = 1_000_000;
+  const origin = window - 5000;
+  // Frames are due 10 ms apart in groups of 4, and the window holds frames 1 to 10.
+  const arrivals = [0, 1, 2, 3, 5, 6, 7, 8].map((index) => {
+    const due = origin + index * 10_000;
+    return [due + 100, due, index];
+  });
+  const call = { began: origin, ended: undefined, arrivals };
+  const measured = measureCalls([call], 100, window, window + 100_000, 4);
+  // The keyframe at 4 never arrived, so frames 5 to 7 cannot be decoded, and frames 9 and 10 never
+  // arrived: of frames 1 to 10, only 1 to 3 and 8 count.
+  assert.equal(measured.arrived.length, 4);
+  assert.equal(measured.lost, 6);
+  // Keyframes 4 and 8 are due in the window: 4 never arrived, due at 35 ms of the window.
+  assert.deepEqual(measured.keyframes, [65_000, 100]);
+  assert.equal(measured.keyframesLost, 1);
+});
+
+test("keyframes count the keyframes due inside the window, arrived or not", () => {
+  const ms = 1000;
+  // Groups of three frames at 100 frames a second, in a window of 100 ms. The first call's frames
+  // 2 to 6 are due in the window while it ran: keyframe 3 arrived 10 ms after it was due, and
+  // keyframe 6 never did, so it counts until the call failed at 45 ms, 5 ms after it was due. Its
+  // keyframe 12 arrived but was due after the window. The second call's frames 0 to 4 are due in
+  // the window: keyframe 0 arrived 5 ms after it was due, and keyframe 3, due at 80 ms, never did,
+  // so it counts until the cutoff at 130 ms. The third call started after the window.
+  const first = (index) => [index * 10 * ms - 10 * ms, index * 10 * ms - 20 * ms, index];
+  const second = (index) => [index * 10 * ms + 55 * ms, index * 10 * ms + 50 * ms, index];
+  const calls = [
+    { began: -20 * ms, ended: 45 * ms, arrivals: [1, 3, 4, 5, 12].map(first) },
+    { began: 50 * ms, ended: undefined, arrivals: [0, 1, 2].map(second) },
+    { began: 150 * ms, ended: undefined, arrivals: [[151 * ms, 150 * ms, 0]] },
+  ];
+  const measured = measureCalls(calls, 100, 0, 100 * ms, 3, 130 * ms);
+  assert.deepEqual(measured.keyframes, [10 * ms, 5 * ms, 5 * ms, 50 * ms]);
+  assert.equal(measured.keyframesLost, 2);
+});
+
+test("the video scenarios ask for a keyframe a second, four times as large", () => {
+  const request = (scenario) => liveRequest({ scenario, size: 16_384, rate: 60 });
+  assert.deepEqual(request("live-video"), {
+    size: 16_384,
+    rate: 60,
+    gop: 60,
+    keyframeSize: 65_536,
+    shed: LiveShed.KEYFRAMES,
+  });
+  assert.deepEqual(request("live-video-layers"), {
+    size: 16_384,
+    rate: 60,
+    gop: 60,
+    keyframeSize: 65_536,
+    shed: LiveShed.LAYERS,
+  });
+  assert.deepEqual(request("live-video-urgent"), {
+    size: 16_384,
+    rate: 60,
+    gop: 60,
+    keyframeSize: 65_536,
+    shed: LiveShed.LAYERS,
+    keyframeUrgency: 0,
+  });
+  // The other live scenarios' frames stand on their own.
+  assert.deepEqual(request("live-droppable"), { size: 16_384, rate: 60 });
+  assert.deepEqual(request("live"), { size: 16_384, rate: 60 });
+  assert.equal(videoGop(0.5), 1);
+  assert.equal(videoGop(59.5), 60);
+  assert.equal(
+    meanFrameSize({ scenario: "live-video", size: 16_384, rate: 60 }),
+    (16_384 * 63) / 60,
+  );
+  assert.equal(meanFrameSize({ scenario: "live-droppable", size: 16_384, rate: 60 }), 16_384);
+  assert.equal(liveFrameSize({ size: 3, gop: 2, keyframeSize: 8 }, 4), 8);
+  assert.equal(liveFrameSize({ size: 3, gop: 2, keyframeSize: 8 }, 5), 3);
+  assert.equal(liveFrameSize({ size: 3, keyframeSize: 8 }, 0), 3);
+});
+
+test("a video worker checks each frame's size by its place in the group, and counts decodable frames", async () => {
+  const clock = liveClock();
+  // Groups of 2: keyframes of 8 bytes at 0 and 2, delta frames of 4 at 1 and 3. Frame 3 is the
+  // wrong size for a delta frame, which fails the call.
+  const source = liveSource(
+    clock,
+    [
+      [1, 0, 0],
+      [11, 1, 10_000],
+    ],
+    { sizeOf: (index) => (index % 2 === 0 ? 8 : 4) },
+  );
+  const bad = liveSource(clock, [[2, 0, 0]], { sizeOf: () => 4 });
+  const sources = [bad, source];
+  const errors = [];
+  const run = measureLive({
+    workers: [(signal) => sources.shift().open(signal)],
+    size: 4,
+    rate: 100,
+    gop: 2,
+    keyframeSize: 8,
+    start: 0,
+    end: 50,
+    now: clock.now,
+    timeOrigin: LiveOrigin,
+    backoffMs: 0,
+    timer: clock.timer,
+    onError: (error) => errors.push(error.message),
+  });
+  await source.drained;
+  clock.time = 550;
+  clock.fire();
+  const measured = await run;
+  assert.deepEqual(errors, ["frame has 4 bytes, want 8"]);
+  assert.equal(measured.errors, 1);
+  assert.equal(measured.messages, 2);
+  // The failed call owed keyframe 0, due at the start and counted until it failed at 2 ms. The
+  // second call's keyframe 0 arrived at 1 ms; its keyframes 2 and 4, due at 20 and 40 ms, never
+  // did, and count until the call was cancelled, at 550 ms: the window's end and the drain.
+  assert.deepEqual(measured.keyframes, [2000, 1000, 530_000, 510_000]);
+  assert.equal(measured.keyframesLost, 3);
+});
+
+test("the result line of a video scenario has keyframe_us and the mean frame's bytes", () => {
+  const input = {
+    scenario: "live-video-layers",
+    transport: "webtransport",
+    rate: 20,
+    size: 1000,
+    metadataSize: 0,
+    concurrency: 1,
+    duration: 1,
+    payload: "repeat",
+    compression: "none",
+  };
+  const result = summarize(input, {
+    latencies: [1000, 2000],
+    messages: 10,
+    ops: 10,
+    errors: 0,
+    keyframes: [5000, 3000, 9000],
+    keyframesLost: 1,
+  });
+  assert.deepEqual(result.keyframe_us, { p50: 5000, p90: 9000, p99: 9000, p999: 9000 });
+  assert.equal(result.keyframes, 3);
+  assert.equal(result.keyframes_lost, 1);
+  // A group of 20 frames, one four times as large.
+  assert.equal(result.bytes_per_sec, 10 * 1000 * (23 / 20));
+  // No percentiles when no keyframe was due in the window, but the counts are there.
+  const none = summarize(input, { latencies: [1], messages: 1, errors: 0 });
+  assert.equal("keyframe_us" in none, false);
+  assert.equal(none.keyframes, 0);
+  assert.equal(none.keyframes_lost, 0);
+  const plain = summarize(
+    { ...input, scenario: "live-droppable" },
+    { latencies: [1], messages: 1, errors: 0, keyframes: [1] },
+  );
+  assert.equal("keyframe_us" in plain, false);
+  assert.equal("keyframes" in plain, false);
+  assert.equal("keyframes_lost" in plain, false);
+  assert.equal(plain.bytes_per_sec, 1000);
+});
+
 test("records messages are bench/payload.py's, byte for byte", () => {
   // GOLDEN_SHA256 of bench/payload.py: worker 0's messages of these sizes, in turn.
   const records = new Records(0);
@@ -1148,7 +1389,13 @@ test("the bench command validates its arguments before launching a browser", asy
   assert.equal(measuring.slowUs, 200000);
   assert.equal(measuring.timelineMs, 50);
   // The live scenarios run over the TrevRPC lanes, at a rate of frames per second.
-  for (const scenario of ["live", "live-droppable"]) {
+  for (const scenario of [
+    "live",
+    "live-droppable",
+    "live-video",
+    "live-video-layers",
+    "live-video-urgent",
+  ]) {
     for (const lane of [
       webtransport,
       webtransport.map((v) => (v === "webtransport" ? "websocket" : v)),
@@ -1158,6 +1405,16 @@ test("the bench command validates its arguments before launching a browser", asy
       assert.equal(live.rate, 60.5);
     }
   }
+
+  // A video scenario's keyframes are four times --size, up to 4 MiB; the other live ones take any.
+  const video = await parseBenchArguments([
+    ...webtransport,
+    "--scenario",
+    "live-video",
+    "--size",
+    "1048576",
+  ]);
+  assert.equal(video.size, 1048576);
 
   // burst-stream runs over the TrevRPC lanes, which leave --pause open to 0 and to fractions.
   for (const lane of [
@@ -1255,6 +1512,19 @@ test("the bench command validates its arguments before launching a browser", asy
       [...webtransport, "--scenario", "live", "--payload", "records"],
       /^the live scenario runs --payload repeat only/,
     ],
+    [
+      [...webtransport, "--scenario", "live-video", "--payload", "records"],
+      /^the live-video scenario runs --payload repeat only/,
+    ],
+    [
+      [...webtransport, "--scenario", "live-video-layers", "--size", "1048577"],
+      /^--size must be at most 1048576 for the live-video-layers scenario, whose keyframes are 4 times as large/,
+    ],
+    [
+      [...webtransport, "--scenario", "live-video-urgent", "--compression", "stream"],
+      /^--compression stream runs unary, client-stream, bidi/,
+    ],
+    [connect("connect-web", "--scenario", "live-video"), /^the connect-web lane runs/],
     [
       [...webtransport, "--scenario", "live-droppable", "--compression", "stream"],
       /^--compression stream runs unary, client-stream, bidi/,

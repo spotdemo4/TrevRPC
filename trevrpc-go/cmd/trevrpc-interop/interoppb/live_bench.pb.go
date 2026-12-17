@@ -22,15 +22,83 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// How DroppableFrames abandons frames when LiveRequest.gop is set. Every frame
+// is sent with its group and layer as message options either way.
+type LiveShed int32
+
+const (
+	// Supersede the groups before a keyframe's right before sending it, and
+	// nothing else: what a sender can do without layers.
+	LiveShed_LIVE_SHED_KEYFRAMES LiveShed = 0
+	// As LIVE_SHED_KEYFRAMES, and supersede layer 1 and above right before
+	// every delta frame, so the frames nothing depends on give way.
+	LiveShed_LIVE_SHED_LAYERS LiveShed = 1
+)
+
+// Enum value maps for LiveShed.
+var (
+	LiveShed_name = map[int32]string{
+		0: "LIVE_SHED_KEYFRAMES",
+		1: "LIVE_SHED_LAYERS",
+	}
+	LiveShed_value = map[string]int32{
+		"LIVE_SHED_KEYFRAMES": 0,
+		"LIVE_SHED_LAYERS":    1,
+	}
+)
+
+func (x LiveShed) Enum() *LiveShed {
+	p := new(LiveShed)
+	*p = x
+	return p
+}
+
+func (x LiveShed) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (LiveShed) Descriptor() protoreflect.EnumDescriptor {
+	return file_live_bench_proto_enumTypes[0].Descriptor()
+}
+
+func (LiveShed) Type() protoreflect.EnumType {
+	return &file_live_bench_proto_enumTypes[0]
+}
+
+func (x LiveShed) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use LiveShed.Descriptor instead.
+func (LiveShed) EnumDescriptor() ([]byte, []int) {
+	return file_live_bench_proto_rawDescGZIP(), []int{0}
+}
+
 type LiveRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The length of each frame's payload in bytes.
 	Size uint32 `protobuf:"varint,1,opt,name=size,proto3" json:"size,omitempty"`
 	// Frames per second, from 0.001 to 1,000,000. A server refuses a rate
 	// outside that range, or a size above 4 MiB, with INVALID_ARGUMENT.
-	Rate          float64 `protobuf:"fixed64,2,opt,name=rate,proto3" json:"rate,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Rate float64 `protobuf:"fixed64,2,opt,name=rate,proto3" json:"rate,omitempty"`
+	// Non-zero: video-shaped frames in groups of pictures of gop frames. Frame i
+	// is of group i / gop, the first frame of each group is a keyframe, and the
+	// others are delta frames of layer 1 at an odd position in the group, which
+	// nothing depends on, and of layer 0 at an even one, which depends on the
+	// layer 0 frames before it in the group. Zero: every frame stands on its
+	// own, and shed, keyframe_size and keyframe_urgency are ignored.
+	Gop uint32 `protobuf:"varint,3,opt,name=gop,proto3" json:"gop,omitempty"`
+	// How DroppableFrames abandons the frames still being written, when gop is
+	// set: see LiveShed. Frames ignores it.
+	Shed LiveShed `protobuf:"varint,4,opt,name=shed,proto3,enum=trevrpc.interop.v1.LiveShed" json:"shed,omitempty"`
+	// The length of a keyframe's payload in bytes when gop is set, or 0 for
+	// size. A server refuses one above 4 MiB with INVALID_ARGUMENT.
+	KeyframeSize uint32 `protobuf:"varint,5,opt,name=keyframe_size,json=keyframeSize,proto3" json:"keyframe_size,omitempty"`
+	// When gop is set and this is too, DroppableFrames sends keyframes with this
+	// urgency of their own (message options) instead of the call's priority.
+	KeyframeUrgency *uint32 `protobuf:"varint,6,opt,name=keyframe_urgency,json=keyframeUrgency,proto3,oneof" json:"keyframe_urgency,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *LiveRequest) Reset() {
@@ -73,6 +141,34 @@ func (x *LiveRequest) GetSize() uint32 {
 func (x *LiveRequest) GetRate() float64 {
 	if x != nil {
 		return x.Rate
+	}
+	return 0
+}
+
+func (x *LiveRequest) GetGop() uint32 {
+	if x != nil {
+		return x.Gop
+	}
+	return 0
+}
+
+func (x *LiveRequest) GetShed() LiveShed {
+	if x != nil {
+		return x.Shed
+	}
+	return LiveShed_LIVE_SHED_KEYFRAMES
+}
+
+func (x *LiveRequest) GetKeyframeSize() uint32 {
+	if x != nil {
+		return x.KeyframeSize
+	}
+	return 0
+}
+
+func (x *LiveRequest) GetKeyframeUrgency() uint32 {
+	if x != nil && x.KeyframeUrgency != nil {
+		return *x.KeyframeUrgency
 	}
 	return 0
 }
@@ -144,14 +240,22 @@ var File_live_bench_proto protoreflect.FileDescriptor
 
 const file_live_bench_proto_rawDesc = "" +
 	"\n" +
-	"\x10live_bench.proto\x12\x12trevrpc.interop.v1\x1a\x15trevrpc/options.proto\"5\n" +
+	"\x10live_bench.proto\x12\x12trevrpc.interop.v1\x1a\x15trevrpc/options.proto\"\xe3\x01\n" +
 	"\vLiveRequest\x12\x12\n" +
 	"\x04size\x18\x01 \x01(\rR\x04size\x12\x12\n" +
-	"\x04rate\x18\x02 \x01(\x01R\x04rate\"W\n" +
+	"\x04rate\x18\x02 \x01(\x01R\x04rate\x12\x10\n" +
+	"\x03gop\x18\x03 \x01(\rR\x03gop\x120\n" +
+	"\x04shed\x18\x04 \x01(\x0e2\x1c.trevrpc.interop.v1.LiveShedR\x04shed\x12#\n" +
+	"\rkeyframe_size\x18\x05 \x01(\rR\fkeyframeSize\x12.\n" +
+	"\x10keyframe_urgency\x18\x06 \x01(\rH\x00R\x0fkeyframeUrgency\x88\x01\x01B\x13\n" +
+	"\x11_keyframe_urgency\"W\n" +
 	"\x05Frame\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x1e\n" +
 	"\vdue_unix_us\x18\x02 \x01(\x03R\tdueUnixUs\x12\x18\n" +
-	"\apayload\x18\x03 \x01(\fR\apayload2\xac\x01\n" +
+	"\apayload\x18\x03 \x01(\fR\apayload*9\n" +
+	"\bLiveShed\x12\x17\n" +
+	"\x13LIVE_SHED_KEYFRAMES\x10\x00\x12\x14\n" +
+	"\x10LIVE_SHED_LAYERS\x10\x012\xac\x01\n" +
 	"\tLiveBench\x12F\n" +
 	"\x06Frames\x12\x1f.trevrpc.interop.v1.LiveRequest\x1a\x19.trevrpc.interop.v1.Frame0\x01\x12W\n" +
 	"\x0fDroppableFrames\x12\x1f.trevrpc.interop.v1.LiveRequest\x1a\x19.trevrpc.interop.v1.Frame\"\x06\xba\xb8\x1c\x02@\x010\x01b\x06proto3"
@@ -168,21 +272,24 @@ func file_live_bench_proto_rawDescGZIP() []byte {
 	return file_live_bench_proto_rawDescData
 }
 
+var file_live_bench_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_live_bench_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_live_bench_proto_goTypes = []any{
-	(*LiveRequest)(nil), // 0: trevrpc.interop.v1.LiveRequest
-	(*Frame)(nil),       // 1: trevrpc.interop.v1.Frame
+	(LiveShed)(0),       // 0: trevrpc.interop.v1.LiveShed
+	(*LiveRequest)(nil), // 1: trevrpc.interop.v1.LiveRequest
+	(*Frame)(nil),       // 2: trevrpc.interop.v1.Frame
 }
 var file_live_bench_proto_depIdxs = []int32{
-	0, // 0: trevrpc.interop.v1.LiveBench.Frames:input_type -> trevrpc.interop.v1.LiveRequest
-	0, // 1: trevrpc.interop.v1.LiveBench.DroppableFrames:input_type -> trevrpc.interop.v1.LiveRequest
-	1, // 2: trevrpc.interop.v1.LiveBench.Frames:output_type -> trevrpc.interop.v1.Frame
-	1, // 3: trevrpc.interop.v1.LiveBench.DroppableFrames:output_type -> trevrpc.interop.v1.Frame
-	2, // [2:4] is the sub-list for method output_type
-	0, // [0:2] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	0, // 0: trevrpc.interop.v1.LiveRequest.shed:type_name -> trevrpc.interop.v1.LiveShed
+	1, // 1: trevrpc.interop.v1.LiveBench.Frames:input_type -> trevrpc.interop.v1.LiveRequest
+	1, // 2: trevrpc.interop.v1.LiveBench.DroppableFrames:input_type -> trevrpc.interop.v1.LiveRequest
+	2, // 3: trevrpc.interop.v1.LiveBench.Frames:output_type -> trevrpc.interop.v1.Frame
+	2, // 4: trevrpc.interop.v1.LiveBench.DroppableFrames:output_type -> trevrpc.interop.v1.Frame
+	3, // [3:5] is the sub-list for method output_type
+	1, // [1:3] is the sub-list for method input_type
+	1, // [1:1] is the sub-list for extension type_name
+	1, // [1:1] is the sub-list for extension extendee
+	0, // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_live_bench_proto_init() }
@@ -190,18 +297,20 @@ func file_live_bench_proto_init() {
 	if File_live_bench_proto != nil {
 		return
 	}
+	file_live_bench_proto_msgTypes[0].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeFor[x]().PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_live_bench_proto_rawDesc), len(file_live_bench_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_live_bench_proto_goTypes,
 		DependencyIndexes: file_live_bench_proto_depIdxs,
+		EnumInfos:         file_live_bench_proto_enumTypes,
 		MessageInfos:      file_live_bench_proto_msgTypes,
 	}.Build()
 	File_live_bench_proto = out.File

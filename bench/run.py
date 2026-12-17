@@ -76,6 +76,9 @@ SCENARIOS = (
     "validation-client-stream",
     "live",
     "live-droppable",
+    "live-video",
+    "live-video-layers",
+    "live-video-urgent",
 )
 # The scenarios that send at a fixed rate per worker, once per rate in --rates.
 PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background")
@@ -83,7 +86,11 @@ PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background"
 # latency_us is the staleness of the newest frame, they report no wire_bytes_per_msg, and they run
 # only with the repeat payload and no compression, on one machine: the client and the server must
 # share a wall clock, so --remote refuses them. The baselines have no such service.
-LIVE_SCENARIOS = ("live", "live-droppable")
+LIVE_SCENARIOS = ("live", "live-droppable", "live-video", "live-video-layers", "live-video-urgent")
+# The live scenarios whose frames are video-shaped, on LiveBench.DroppableFrames: a keyframe a
+# second, four times the size of the delta frames, and frames that count only once they can be
+# decoded. Their clients also report keyframe_us, how long after it was due each keyframe arrived.
+VIDEO_SCENARIOS = ("live-video", "live-video-layers", "live-video-urgent")
 # The scenarios that run once per rate in --rates.
 RATED_SCENARIOS = (*PACED_SCENARIOS, *LIVE_SCENARIOS)
 # The scenarios whose workers leave their stream idle for --pause between bursts. Their
@@ -181,8 +188,8 @@ STARVED = "no operation completed"
 UNCONNECTED = "could not connect"
 COLUMNS = (
     "scenario", "size", "md", "conc", "conns", "rate", "rules", "transport", "compression",
-    "client", "server", "ops/s", "msgs/s", "MB/s", "p50us", "p99us", "wire_B/msg", "lost%",
-    "late%", "recov_ms", "spread%",
+    "client", "server", "ops/s", "msgs/s", "MB/s", "p50us", "p99us", "key_p99us", "key_lost%",
+    "wire_B/msg", "lost%", "late%", "recov_ms", "spread%",
 )  # fmt: skip
 # Over an emulated link, an operation, or a paced message, is late when it takes longer than this
 # many round trips of the link. Only the scenarios whose operation is one round trip count late
@@ -323,6 +330,21 @@ class Result:
     recovery_ms: float | None = None
     # Whether the client checked the requests too, for the validation scenarios.
     client_validation: str | None = None
+    # The 99th percentile of how long after it was due a keyframe arrived, for the video
+    # scenarios, in microseconds, counting one that never arrived at the end of its call.
+    keyframe_p99_us: float | None = None
+    # How many keyframes were due in the window, and how many of them never arrived, for the
+    # video scenarios.
+    keyframes: float | None = None
+    keyframes_lost: float | None = None
+
+    @property
+    def keyframe_lost_percent(self) -> float | None:
+        """The share of the keyframes due in the window that never arrived, for the video
+        scenarios whose window held a keyframe."""
+        if self.keyframes is None or self.keyframes_lost is None or self.keyframes <= 0:
+            return None
+        return self.keyframes_lost / self.keyframes * 100
 
     @property
     def late_percent(self) -> float | None:
@@ -361,6 +383,8 @@ class Result:
             hundredths(self.bytes_per_sec / 1e6),
             "-" if self.p50_us is None else str(math.floor(self.p50_us)),
             "-" if self.p99_us is None else str(math.floor(self.p99_us)),
+            "-" if self.keyframe_p99_us is None else str(math.floor(self.keyframe_p99_us)),
+            "-" if self.keyframe_lost_percent is None else hundredths(self.keyframe_lost_percent),
             "-" if self.wire_bytes_per_msg is None else str(math.floor(self.wire_bytes_per_msg)),
             hundredths(lost),
             "-" if late is None else hundredths(late),
@@ -463,6 +487,20 @@ def parse_result(
         percentiles = cast(dict[str, object], latency)
     else:
         raise ValueError("no valid 'latency_us'")
+    # A video result has keyframe latencies whenever a frame counted in its window: a keyframe a
+    # second arrives in a window of a second or more before the frames that depend on it. It also
+    # counts the keyframes due in the window and those of them that never arrived.
+    keyframes: dict[str, object] | None = None
+    keyframe_counts: tuple[float, float] | None = None
+    if scenario in VIDEO_SCENARIOS and number_field(record, "msgs", 0) > 0:
+        keyframe = record.get("keyframe_us")
+        if not isinstance(keyframe, dict):
+            raise ValueError("no valid 'keyframe_us'")
+        keyframes = cast(dict[str, object], keyframe)
+        due, lost = number_field(record, "keyframes"), number_field(record, "keyframes_lost")
+        if not 0 <= lost <= due:
+            raise ValueError(f"{lost:g} of {due:g} keyframes lost")
+        keyframe_counts = (due, lost)
     return Result(
         client=client,
         server=server,
@@ -496,6 +534,9 @@ def parse_result(
         record=record,
         ops=number_field(record, "ops", 0),
         slow=None if record.get("slow") is None else number_field(record, "slow"),
+        keyframe_p99_us=None if keyframes is None else number_field(keyframes, "p99"),
+        keyframes=None if keyframe_counts is None else keyframe_counts[0],
+        keyframes_lost=None if keyframe_counts is None else keyframe_counts[1],
     )
 
 

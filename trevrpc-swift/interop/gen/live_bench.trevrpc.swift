@@ -40,7 +40,8 @@ internal struct Trevrpc_Interop_V1_LiveBenchClient: Sendable {
     }
 
     /// Every frame on a message stream of its own; the server supersedes the
-    /// frames still being written before it sends each one.
+    /// frames still being written before it sends each one, or, for
+    /// video-shaped frames (LiveRequest.gop), as LiveRequest.shed says.
     internal func droppableFrames(_ request: Trevrpc_Interop_V1_LiveRequest, options: TrevRPC.CallOptions = TrevRPC.CallOptions()) -> TrevRPC.ServerStreamingCall<Trevrpc_Interop_V1_Frame> {
         channel.serverStream(Trevrpc_Interop_V1_LiveBench.droppableFrames, request, options: options)
     }

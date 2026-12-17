@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Literal, TYPE_CHECKING, TypeAlias
 
-from protobuf import Message
+from protobuf import Enum, Message
 from protobuf._codegen import file_desc
 
 from .trevrpc import options_pb
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from protobuf import DescFile
 
 
-_LiveRequestFields: TypeAlias = Literal["size", "rate"]
+_LiveRequestFields: TypeAlias = Literal["size", "rate", "gop", "shed", "keyframe_size", "keyframe_urgency"]
 
 class LiveRequest(Message[_LiveRequestFields]):
     """
@@ -42,9 +42,41 @@ class LiveRequest(Message[_LiveRequestFields]):
             ```proto
             double rate = 2;
             ```
+        gop:
+            Non-zero: video-shaped frames in groups of pictures of gop frames. Frame i
+            is of group i / gop, the first frame of each group is a keyframe, and the
+            others are delta frames of layer 1 at an odd position in the group, which
+            nothing depends on, and of layer 0 at an even one, which depends on the
+            layer 0 frames before it in the group. Zero: every frame stands on its
+            own, and shed, keyframe_size and keyframe_urgency are ignored.
+
+            ```proto
+            uint32 gop = 3;
+            ```
+        shed:
+            How DroppableFrames abandons the frames still being written, when gop is
+            set: see LiveShed. Frames ignores it.
+
+            ```proto
+            trevrpc.interop.v1.LiveShed shed = 4;
+            ```
+        keyframe_size:
+            The length of a keyframe's payload in bytes when gop is set, or 0 for
+            size. A server refuses one above 4 MiB with INVALID_ARGUMENT.
+
+            ```proto
+            uint32 keyframe_size = 5;
+            ```
+        keyframe_urgency:
+            When gop is set and this is too, DroppableFrames sends keyframes with this
+            urgency of their own (message options) instead of the call's priority.
+
+            ```proto
+            optional uint32 keyframe_urgency = 6;
+            ```
     """
 
-    __slots__ = ("size", "rate")
+    __slots__ = ("size", "rate", "gop", "shed", "keyframe_size", "keyframe_urgency")
 
     if TYPE_CHECKING:
 
@@ -53,11 +85,19 @@ class LiveRequest(Message[_LiveRequestFields]):
             *,
             size: int = 0,
             rate: float = 0,
+            gop: int = 0,
+            shed: LiveShed | None = None,
+            keyframe_size: int = 0,
+            keyframe_urgency: int | None = None,
         ) -> None:
             pass
 
         size: int
         rate: float
+        gop: int
+        shed: LiveShed
+        keyframe_size: int
+        keyframe_urgency: int
 
 _FrameFields: TypeAlias = Literal["index", "due_unix_us", "payload"]
 
@@ -104,15 +144,45 @@ class Frame(Message[_FrameFields]):
         due_unix_us: int
         payload: bytes
 
+class LiveShed(Enum):
+    """
+    How DroppableFrames abandons frames when LiveRequest.gop is set. Every frame
+    is sent with its group and layer as message options either way.
+
+    ```proto
+    enum trevrpc.interop.v1.LiveShed
+    ```
+
+    Attributes:
+        KEYFRAMES:
+            Supersede the groups before a keyframe's right before sending it, and
+            nothing else: what a sender can do without layers.
+
+            ```proto
+            LIVE_SHED_KEYFRAMES = 0
+            ```
+        LAYERS:
+            As LIVE_SHED_KEYFRAMES, and supersede layer 1 and above right before
+            every delta frame, so the frames nothing depends on give way.
+
+            ```proto
+            LIVE_SHED_LAYERS = 1
+            ```
+    """
+
+    KEYFRAMES = 0
+    LAYERS = 1
+
 
 _DESC = file_desc(
-    b'\n\x10live_bench.proto\x12\x12trevrpc.interop.v1\x1a\x15trevrpc/options.proto"5\n\x0bLiveRequest\x12\x12\n\x04size\x18\x01 \x01(\rR\x04size\x12\x12\n\x04rate\x18\x02 \x01(\x01R\x04rate"W\n\x05Frame\x12\x14\n\x05index\x18\x01 \x01(\x04R\x05index\x12\x1e\n\x0bdue_unix_us\x18\x02 \x01(\x03R\tdueUnixUs\x12\x18\n\x07payload\x18\x03 \x01(\x0cR\x07payload2\xac\x01\n\tLiveBench\x12F\n\x06Frames\x12\x1f.trevrpc.interop.v1.LiveRequest\x1a\x19.trevrpc.interop.v1.Frame0\x01\x12W\n\x0fDroppableFrames\x12\x1f.trevrpc.interop.v1.LiveRequest\x1a\x19.trevrpc.interop.v1.Frame"\x06\xba\xb8\x1c\x02@\x010\x01b\x06proto3',
+    b'\n\x10live_bench.proto\x12\x12trevrpc.interop.v1\x1a\x15trevrpc/options.proto"\xe3\x01\n\x0bLiveRequest\x12\x12\n\x04size\x18\x01 \x01(\rR\x04size\x12\x12\n\x04rate\x18\x02 \x01(\x01R\x04rate\x12\x10\n\x03gop\x18\x03 \x01(\rR\x03gop\x120\n\x04shed\x18\x04 \x01(\x0e2\x1c.trevrpc.interop.v1.LiveShedR\x04shed\x12#\n\rkeyframe_size\x18\x05 \x01(\rR\x0ckeyframeSize\x12.\n\x10keyframe_urgency\x18\x06 \x01(\rH\x00R\x0fkeyframeUrgency\x88\x01\x01B\x13\n\x11_keyframe_urgency"W\n\x05Frame\x12\x14\n\x05index\x18\x01 \x01(\x04R\x05index\x12\x1e\n\x0bdue_unix_us\x18\x02 \x01(\x03R\tdueUnixUs\x12\x18\n\x07payload\x18\x03 \x01(\x0cR\x07payload*9\n\x08LiveShed\x12\x17\n\x13LIVE_SHED_KEYFRAMES\x10\x00\x12\x14\n\x10LIVE_SHED_LAYERS\x10\x012\xac\x01\n\tLiveBench\x12F\n\x06Frames\x12\x1f.trevrpc.interop.v1.LiveRequest\x1a\x19.trevrpc.interop.v1.Frame0\x01\x12W\n\x0fDroppableFrames\x12\x1f.trevrpc.interop.v1.LiveRequest\x1a\x19.trevrpc.interop.v1.Frame"\x06\xba\xb8\x1c\x02@\x010\x01b\x06proto3',
     [
         options_pb.desc(),
     ],
     {
         "LiveRequest": LiveRequest,
         "Frame": Frame,
+        "LiveShed": LiveShed,
     },
 )
 

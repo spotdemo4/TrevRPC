@@ -1,11 +1,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	trevrpc "trev.zip/llc/trevrpc/trevrpc-go"
 	"trev.zip/llc/trevrpc/trevrpc-go/cmd/trevrpc-interop/interoppb"
 )
@@ -42,12 +46,85 @@ func openLive(call func(context.Context, *interoppb.LiveRequest, ...trevrpc.Call
 
 // live reports whether the scenario is one of the live ones.
 func (c *benchConfig) live() bool {
-	return c.scenario == "live" || c.scenario == "live-droppable"
+	return c.scenario == "live" || c.scenario == "live-droppable" || c.video()
 }
 
-// liveRequest returns the request of the live scenarios' calls.
+// video reports whether the scenario is one of the live ones whose frames are
+// video-shaped: live-video, live-video-layers and live-video-urgent.
+func (c *benchConfig) video() bool {
+	return strings.HasPrefix(c.scenario, "live-video")
+}
+
+// liveKeyframeScale is how many times as large as a delta frame (--size) a
+// keyframe of the video scenarios is.
+const liveKeyframeScale = 4
+
+// liveVideoGOP returns the frames of a group of pictures of the video
+// scenarios at rate frames per second: a keyframe a second, at least one.
+func liveVideoGOP(rate float64) uint32 {
+	return uint32(max(math.Round(rate), 1))
+}
+
+// liveRequest returns the request of the live scenarios' calls. The video
+// scenarios ask for a keyframe a second, liveKeyframeScale times as large as a
+// delta frame: live-video supersedes only the groups before each keyframe,
+// live-video-layers sheds layer 1 before each delta frame too, and
+// live-video-urgent also sends keyframes at urgency 0.
 func (c *benchConfig) liveRequest() *interoppb.LiveRequest {
-	return &interoppb.LiveRequest{Size: uint32(c.size), Rate: c.rate}
+	request := &interoppb.LiveRequest{Size: uint32(c.size), Rate: c.rate}
+	if !c.video() {
+		return request
+	}
+	request.Gop = liveVideoGOP(c.rate)
+	request.KeyframeSize = uint32(c.size * liveKeyframeScale)
+	if c.scenario != "live-video" {
+		request.Shed = interoppb.LiveShed_LIVE_SHED_LAYERS
+	}
+	if c.scenario == "live-video-urgent" {
+		request.KeyframeUrgency = proto.Uint32(0)
+	}
+	return request
+}
+
+// liveVideoWorkload is the workload of the video scenarios, on DroppableFrames.
+func liveVideoWorkload(clients benchClients, config benchConfig, _ benchPayload) benchWorkload {
+	return &liveWorkload{open: openLive(clients.live.DroppableFrames), options: config.callOptions(), request: config.liveRequest(), grace: liveGrace}
+}
+
+// meanFrameSize returns the mean payload of the scenario's messages: --size,
+// but for the video scenarios, whose keyframes are larger, the mean over a
+// group of pictures.
+func (c *benchConfig) meanFrameSize() float64 {
+	if !c.video() {
+		return float64(c.size)
+	}
+	gop := float64(liveVideoGOP(c.rate))
+	return float64(c.size) * (gop - 1 + liveKeyframeScale) / gop
+}
+
+// keyframeLatencies returns the percentiles of the sorted keyframe latencies of
+// a video scenario, and nil for any other scenario or none.
+func (c *benchConfig) keyframeLatencies(sorted []time.Duration) *benchLatency {
+	if !c.video() {
+		return nil
+	}
+	return latencyPercentiles(sorted)
+}
+
+// keyframeCount returns count for a video scenario, and nil for any other.
+func (c *benchConfig) keyframeCount(count uint64) *uint64 {
+	if !c.video() {
+		return nil
+	}
+	return &count
+}
+
+// liveFrameSize returns the payload length of frame index of request.
+func liveFrameSize(request *interoppb.LiveRequest, index uint64) int {
+	if request.Gop != 0 && request.KeyframeSize != 0 && index%uint64(request.Gop) == 0 {
+		return int(request.KeyframeSize)
+	}
+	return int(request.Size)
 }
 
 // liveArrival is one frame a worker received.
@@ -115,7 +192,86 @@ func (l *liveWorkload) work(ctx context.Context, w *benchWorker, start, end time
 			break
 		}
 	}
+	if gop := l.request.Gop; gop != 0 {
+		// Video-shaped frames count once they can be decoded.
+		arrivals = liveDecodable(arrivals, gop)
+		latencies, lost := liveKeyframes(arrivals, calls, gop, start, end, end.Add(l.grace), l.request.Rate)
+		w.keyframes = append(w.keyframes, latencies...)
+		w.keyframesLost += lost
+	}
 	w.recordLive(arrivals, calls, start, end, l.request.Rate)
+}
+
+// liveDecodable returns the arrivals of video-shaped frames in groups of
+// pictures of gop frames (see LiveRequest.gop) that can be decoded, in the
+// order they could be, each at the time it could be: when it and every frame
+// it depends on had arrived. A keyframe depends on nothing, a layer 0 delta
+// frame on the layer 0 frames before it in its group, back to the keyframe,
+// and a layer 1 one on those up to the layer 0 frame right before it.
+func liveDecodable(arrivals []liveArrival, gop uint32) []liveArrival {
+	type key struct {
+		call  int
+		index uint64
+	}
+	at := make(map[key]int64, len(arrivals))
+	for _, arrival := range arrivals {
+		at[key{arrival.call, arrival.index}] = arrival.at
+	}
+	decodable := make([]liveArrival, 0, len(arrivals))
+	for _, arrival := range arrivals {
+		position := arrival.index % uint64(gop)
+		first := arrival.index - position
+		ready, ok := arrival.at, true
+		// The layer 0 frames it depends on: every even position before its own.
+		for q := uint64(0); q < position && ok; q += 2 {
+			var depends int64
+			if depends, ok = at[key{arrival.call, first + q}]; ok {
+				ready = max(ready, depends)
+			}
+		}
+		if ok {
+			arrival.at = ready
+			decodable = append(decodable, arrival)
+		}
+	}
+	slices.SortStableFunc(decodable, func(a, b liveArrival) int { return cmp.Compare(a.at, b.at) })
+	return decodable
+}
+
+// liveKeyframes returns how long after it was due each keyframe of groups of
+// gop frames due in [start, end) arrived, from the decodable arrivals, and how
+// many of those keyframes never arrived. A keyframe that never arrived counts
+// at the end of its call less its due time, a lower bound: when the call
+// failed, or cutoff for the call the worker cancelled. Its frames are due as
+// liveDueRange says.
+func liveKeyframes(arrivals []liveArrival, calls []liveCall, gop uint32, start, end, cutoff time.Time, rate float64) (latencies []time.Duration, lost uint64) {
+	type key struct {
+		call  int
+		index uint64
+	}
+	arrived := make(map[key]int64)
+	for _, arrival := range arrivals {
+		if arrival.index%uint64(gop) == 0 {
+			arrived[key{arrival.call, arrival.index}] = arrival.at
+		}
+	}
+	for number, call := range calls {
+		origin, first, after := liveDueRange(arrivals, number, call, start, end, rate)
+		ended := cutoff.UnixNano()
+		if call.ended != 0 {
+			ended = call.ended * int64(time.Microsecond)
+		}
+		for index := (first + uint64(gop) - 1) / uint64(gop) * uint64(gop); index < after; index += uint64(gop) {
+			due := (origin + liveOffset(index, rate).Microseconds()) * int64(time.Microsecond)
+			at, ok := arrived[key{number, index}]
+			if !ok {
+				at = ended
+				lost++
+			}
+			latencies = append(latencies, time.Duration(at-due))
+		}
+	}
+	return latencies, lost
 }
 
 // receive makes one call and appends its frames to arrivals until it ends,
@@ -132,8 +288,8 @@ func (l *liveWorkload) receive(ctx context.Context, call int, now func() time.Ti
 		if err != nil {
 			return err
 		}
-		if len(frame.Payload) != int(l.request.Size) {
-			return fmt.Errorf("frame %d has %d bytes, want %d", frame.Index, len(frame.Payload), l.request.Size)
+		if want := liveFrameSize(l.request, frame.Index); len(frame.Payload) != want {
+			return fmt.Errorf("frame %d has %d bytes, want %d", frame.Index, len(frame.Payload), want)
 		}
 		*arrivals = append(*arrivals, liveArrival{at: at.UnixNano(), due: frame.DueUnixUs, index: frame.Index, call: call})
 	}
@@ -187,43 +343,44 @@ func liveStaleness(arrivals []liveArrival, start, end time.Time) []time.Duration
 
 // liveLost returns how many frames due inside [start, end) had not arrived
 // when the worker cancelled its last call, whether the server superseded or
-// reset them, or they were still queued behind others. Each call's frames are
-// numbered from 0 and due at its start plus index / rate, which any frame of
-// the call gives back, or the time the client started it if no frame arrived, so
-// the frames due in the window are a range of indices. A call that failed owes
-// only the frames due before it did: the time without a call shows in the
-// errors and the staleness.
+// reset them, or they were still queued behind others, with the frames due as
+// liveDueRange says: the time without a call shows in the errors and the
+// staleness.
 func liveLost(arrivals []liveArrival, calls []liveCall, start, end time.Time, rate float64) uint64 {
-	startUS, endUS := start.UnixMicro(), end.UnixMicro()
 	var lost uint64
 	for number, call := range calls {
-		var frames []liveArrival
-		for _, arrival := range arrivals {
-			if arrival.call == number {
-				frames = append(frames, arrival)
-			}
-		}
-		origin := call.started
-		if len(frames) > 0 {
-			origin = frames[0].due - liveOffset(frames[0].index, rate).Microseconds()
-		}
-		until := endUS
-		if call.ended != 0 {
-			until = min(until, call.ended)
-		}
-		first, after := liveDueBefore(startUS-origin, rate), liveDueBefore(until-origin, rate)
-		if after <= first {
-			continue
-		}
+		_, first, after := liveDueRange(arrivals, number, call, start, end, rate)
 		var received uint64
-		for _, frame := range frames {
-			if frame.index >= first && frame.index < after {
+		for _, arrival := range arrivals {
+			if arrival.call == number && arrival.index >= first && arrival.index < after {
 				received++
 			}
 		}
 		lost += after - first - received
 	}
 	return lost
+}
+
+// liveDueRange returns the start of call number of a worker's calls, in
+// microseconds since the Unix epoch, and the indices [first, after) of its
+// frames due inside [start, end). Each call's frames are numbered from 0 and
+// due at its start plus index / rate, which any frame of the call gives back,
+// or the time the client started it if no frame arrived. A call that failed
+// owes only the frames due before it did.
+func liveDueRange(arrivals []liveArrival, number int, call liveCall, start, end time.Time, rate float64) (origin int64, first, after uint64) {
+	origin = call.started
+	for _, arrival := range arrivals {
+		if arrival.call == number {
+			origin = arrival.due - liveOffset(arrival.index, rate).Microseconds()
+			break
+		}
+	}
+	until := end.UnixMicro()
+	if call.ended != 0 {
+		until = min(until, call.ended)
+	}
+	first, after = liveDueBefore(start.UnixMicro()-origin, rate), liveDueBefore(until-origin, rate)
+	return origin, first, max(after, first)
 }
 
 // liveDueBefore returns how many frames of a call at rate frames per second

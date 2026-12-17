@@ -25,6 +25,48 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
   typealias Version = _2
 }
 
+/// How DroppableFrames abandons frames when LiveRequest.gop is set. Every frame
+/// is sent with its group and layer as message options either way.
+nonisolated enum Trevrpc_Interop_V1_LiveShed: SwiftProtobuf.Enum, Swift.CaseIterable {
+  typealias RawValue = Int
+
+  /// Supersede the groups before a keyframe's right before sending it, and
+  /// nothing else: what a sender can do without layers.
+  case keyframes // = 0
+
+  /// As LIVE_SHED_KEYFRAMES, and supersede layer 1 and above right before
+  /// every delta frame, so the frames nothing depends on give way.
+  case layers // = 1
+  case UNRECOGNIZED(Int)
+
+  init() {
+    self = .keyframes
+  }
+
+  init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .keyframes
+    case 1: self = .layers
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  var rawValue: Int {
+    switch self {
+    case .keyframes: return 0
+    case .layers: return 1
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  static let allCases: [Trevrpc_Interop_V1_LiveShed] = [
+    .keyframes,
+    .layers,
+  ]
+
+}
+
 nonisolated struct Trevrpc_Interop_V1_LiveRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -37,9 +79,38 @@ nonisolated struct Trevrpc_Interop_V1_LiveRequest: Sendable {
   /// outside that range, or a size above 4 MiB, with INVALID_ARGUMENT.
   var rate: Double = 0
 
+  /// Non-zero: video-shaped frames in groups of pictures of gop frames. Frame i
+  /// is of group i / gop, the first frame of each group is a keyframe, and the
+  /// others are delta frames of layer 1 at an odd position in the group, which
+  /// nothing depends on, and of layer 0 at an even one, which depends on the
+  /// layer 0 frames before it in the group. Zero: every frame stands on its
+  /// own, and shed, keyframe_size and keyframe_urgency are ignored.
+  var gop: UInt32 = 0
+
+  /// How DroppableFrames abandons the frames still being written, when gop is
+  /// set: see LiveShed. Frames ignores it.
+  var shed: Trevrpc_Interop_V1_LiveShed = .keyframes
+
+  /// The length of a keyframe's payload in bytes when gop is set, or 0 for
+  /// size. A server refuses one above 4 MiB with INVALID_ARGUMENT.
+  var keyframeSize: UInt32 = 0
+
+  /// When gop is set and this is too, DroppableFrames sends keyframes with this
+  /// urgency of their own (message options) instead of the call's priority.
+  var keyframeUrgency: UInt32 {
+    get {_keyframeUrgency ?? 0}
+    set {_keyframeUrgency = newValue}
+  }
+  /// Returns true if `keyframeUrgency` has been explicitly set.
+  var hasKeyframeUrgency: Bool {self._keyframeUrgency != nil}
+  /// Clears the value of `keyframeUrgency`. Subsequent reads from it will return its default value.
+  mutating func clearKeyframeUrgency() {self._keyframeUrgency = nil}
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
+
+  fileprivate var _keyframeUrgency: UInt32? = nil
 }
 
 nonisolated struct Trevrpc_Interop_V1_Frame: Sendable {
@@ -65,9 +136,13 @@ nonisolated struct Trevrpc_Interop_V1_Frame: Sendable {
 
 fileprivate nonisolated let _protobuf_package = "trevrpc.interop.v1"
 
+nonisolated extension Trevrpc_Interop_V1_LiveShed: SwiftProtobuf._ProtoNameProviding {
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0LIVE_SHED_KEYFRAMES\0\u{1}LIVE_SHED_LAYERS\0")
+}
+
 nonisolated extension Trevrpc_Interop_V1_LiveRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".LiveRequest"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}size\0\u{1}rate\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}size\0\u{1}rate\0\u{1}gop\0\u{1}shed\0\u{3}keyframe_size\0\u{3}keyframe_urgency\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -77,24 +152,48 @@ nonisolated extension Trevrpc_Interop_V1_LiveRequest: SwiftProtobuf.Message, Swi
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularUInt32Field(value: &self.size) }()
       case 2: try { try decoder.decodeSingularDoubleField(value: &self.rate) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.gop) }()
+      case 4: try { try decoder.decodeSingularEnumField(value: &self.shed) }()
+      case 5: try { try decoder.decodeSingularUInt32Field(value: &self.keyframeSize) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self._keyframeUrgency) }()
       default: break
       }
     }
   }
 
   func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.size != 0 {
       try visitor.visitSingularUInt32Field(value: self.size, fieldNumber: 1)
     }
     if self.rate.bitPattern != 0 {
       try visitor.visitSingularDoubleField(value: self.rate, fieldNumber: 2)
     }
+    if self.gop != 0 {
+      try visitor.visitSingularUInt32Field(value: self.gop, fieldNumber: 3)
+    }
+    if self.shed != .keyframes {
+      try visitor.visitSingularEnumField(value: self.shed, fieldNumber: 4)
+    }
+    if self.keyframeSize != 0 {
+      try visitor.visitSingularUInt32Field(value: self.keyframeSize, fieldNumber: 5)
+    }
+    try { if let v = self._keyframeUrgency {
+      try visitor.visitSingularUInt32Field(value: v, fieldNumber: 6)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Trevrpc_Interop_V1_LiveRequest, rhs: Trevrpc_Interop_V1_LiveRequest) -> Bool {
     if lhs.size != rhs.size {return false}
     if lhs.rate != rhs.rate {return false}
+    if lhs.gop != rhs.gop {return false}
+    if lhs.shed != rhs.shed {return false}
+    if lhs.keyframeSize != rhs.keyframeSize {return false}
+    if lhs._keyframeUrgency != rhs._keyframeUrgency {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

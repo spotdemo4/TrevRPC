@@ -7,9 +7,13 @@
 %% the bucket's index (empty buckets are absent). A burst-stream worker also
 %% counts its bursts that finished inside the window, whose latencies are one
 %% per echo, and `busy`, the nanoseconds its successful bursts spent inside
-%% it.
+%% it. A video scenario's worker also has the latencies of its keyframes
+%% due inside the window, in nanoseconds, those that never arrived counted
+%% until the end of their call, and how many of them never arrived.
 -record(tally, {
     latencies = [] :: [non_neg_integer()],
+    keyframes = [] :: [integer()],
+    keyframes_lost = 0 :: non_neg_integer(),
     messages = 0 :: non_neg_integer(),
     lost = 0 :: non_neg_integer(),
     errors = 0 :: non_neg_integer(),

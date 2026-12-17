@@ -37,7 +37,7 @@ import trevrpc
 from gen.compressed_trevrpc import CompressedEchoClient
 from gen.interop_pb import EchoRequest, EchoResponse
 from gen.interop_trevrpc import EchoClient
-from gen.live_bench_pb import Frame, LiveRequest
+from gen.live_bench_pb import Frame, LiveRequest, LiveShed
 from gen.live_bench_trevrpc import LiveBenchClient
 from gen.unreliable_trevrpc import UnreliableEchoClient
 from gen.validation_bench_pb import BenchRequest, CelBenchRequest, StandardBenchRequest
@@ -70,6 +70,9 @@ SCENARIOS = (
     "validation-client-stream",
     "live",
     "live-droppable",
+    "live-video",
+    "live-video-layers",
+    "live-video-urgent",
 )
 # The scenarios each compression mode runs; None is every scenario. The stream modes call
 # CompressedEcho, whose streaming methods allow stream compression and whose Unary allows
@@ -93,7 +96,14 @@ BULK_MESSAGE_SIZE = 16 * 1024
 BULK_MESSAGES = 1 << 20
 BURST_SCENARIO = "burst-stream"
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
-LIVE_SCENARIOS = ("live", "live-droppable")
+# The live scenarios whose frames are video-shaped: groups of pictures of a keyframe and delta
+# frames of two layers, which count once they can be decoded.
+VIDEO_SCENARIOS = ("live-video", "live-video-layers", "live-video-urgent")
+LIVE_SCENARIOS = ("live", "live-droppable", *VIDEO_SCENARIOS)
+# How many times as large as a delta frame (--size) a keyframe of the video scenarios is.
+LIVE_KEYFRAME_SCALE = 4
+# The largest frame a server sends, and so the largest keyframe the video scenarios may ask for.
+LIVE_MAX_SIZE = 4 << 20
 # The interval of the staleness samples of the live scenarios, in microseconds: one per millisecond
 # of the measured window.
 LIVE_SAMPLE_US = 1000
@@ -263,6 +273,12 @@ class Worker:
     latencies: list[float] = field(default_factory=list[float])
     """Seconds: an operation's latency, a paced message's round trip, or for the live scenarios the
     newest frame's staleness at each millisecond of the window."""
+    keyframes: list[float] = field(default_factory=list[float])
+    """Seconds: how long after it was due each keyframe of a video scenario, due inside the window,
+    arrived, or for one that never did, how long until the end of its call (see
+    `keyframe_latencies`)."""
+    keyframes_lost: int = 0
+    """The keyframes of `keyframes` that never arrived."""
     messages: int = 0
     lost: int = 0
     errors: int = 0
@@ -370,6 +386,19 @@ class Config:
     @property
     def live(self) -> bool:
         return self.scenario in LIVE_SCENARIOS
+
+    @property
+    def video(self) -> bool:
+        return self.scenario in VIDEO_SCENARIOS
+
+    @property
+    def mean_frame_size(self) -> float:
+        """The mean payload of a message: --size, but for the video scenarios, whose keyframes are
+        larger, the mean over a group of pictures."""
+        if not self.video:
+            return float(self.size)
+        gop = live_video_gop(self.rate)
+        return self.size * (gop - 1 + LIVE_KEYFRAME_SCALE) / gop
 
     @property
     def burst(self) -> bool:
@@ -907,6 +936,80 @@ class LiveCall:
     arrivals: list[Arrival] = field(default_factory=list[Arrival])
 
 
+def live_video_gop(rate: float) -> int:
+    """The frames of a group of pictures of the video scenarios at `rate` frames per second: a
+    keyframe a second, at least one."""
+    return max(round(rate), 1)
+
+
+def live_request(config: Config) -> LiveRequest:
+    """The request of the live scenarios' calls. The video scenarios ask for a keyframe a second,
+    LIVE_KEYFRAME_SCALE times as large as a delta frame: live-video supersedes only the groups
+    before each keyframe, live-video-layers sheds layer 1 before each delta frame too, and
+    live-video-urgent also sends keyframes at urgency 0."""
+    request = LiveRequest(size=config.size, rate=config.rate)
+    if not config.video:
+        return request
+    request.gop = live_video_gop(config.rate)
+    request.keyframe_size = config.size * LIVE_KEYFRAME_SCALE
+    if config.scenario != "live-video":
+        request.shed = LiveShed.LAYERS
+    if config.scenario == "live-video-urgent":
+        request.keyframe_urgency = 0
+    return request
+
+
+def live_frame_size(request: LiveRequest, index: int) -> int:
+    """The payload length of frame `index` of a call with `request`."""
+    if request.gop != 0 and request.keyframe_size != 0 and index % request.gop == 0:
+        return request.keyframe_size
+    return request.size
+
+
+def decodable(arrivals: Iterable[Arrival], gop: int) -> list[Arrival]:
+    """The frames of one call's `arrivals`, of groups of pictures of `gop` frames (see
+    LiveRequest.gop), that can be decoded, in the order they could be, each at the time it could
+    be: when it and every frame it depends on had arrived. A keyframe depends on nothing, a layer 0
+    delta frame on the layer 0 frames before it in its group, back to the keyframe, and a layer 1
+    one on those up to the layer 0 frame right before it."""
+    at = {index: arrived for arrived, _, index in arrivals}
+    ready_frames: list[Arrival] = []
+    for arrived, due, index in arrivals:
+        first = index - index % gop
+        ready = arrived
+        # The layer 0 frames it depends on: every even position before its own.
+        for depends in range(first, index, 2):
+            if depends not in at:
+                break
+            ready = max(ready, at[depends])
+        else:
+            ready_frames.append((ready, due, index))
+    ready_frames.sort(key=lambda frame: frame[0])
+    return ready_frames
+
+
+def keyframe_latencies(
+    call: LiveCall, gop: int, rate: float, start_us: int, end_us: int, cutoff_us: int
+) -> tuple[list[int], int]:
+    """How long after it was due, in microseconds, each keyframe of groups of `gop` frames due
+    inside the window [start_us, end_us) arrived, from the decodable arrivals of `call`, and how
+    many of those keyframes never arrived. One that never arrived counts until the end of its call,
+    a lower bound: when it failed, or `cutoff_us` for the call the worker cancelled. Its frames are
+    due as `due_range` says."""
+    arrived = {index: at for at, _, index in call.arrivals if index % gop == 0}
+    origin, first, after = due_range(call, rate, start_us, end_us)
+    ended = cutoff_us if call.ended_us is None else min(call.ended_us, cutoff_us)
+    latencies: list[int] = []
+    lost = 0
+    for index in range(-(-first // gop) * gop, after, gop):
+        at = arrived.get(index)
+        if at is None:
+            at = ended
+            lost += 1
+        latencies.append(round(at - (origin + index * 1e6 / rate)))
+    return latencies, lost
+
+
 def staleness_samples(arrivals: Iterable[tuple[int, int]], start_us: int, end_us: int) -> list[int]:
     """The staleness in microseconds of the newest frame at every millisecond of the window
     [start_us, end_us): the instant `t` minus the largest due time among the frames that arrived by
@@ -926,24 +1029,28 @@ def staleness_samples(arrivals: Iterable[tuple[int, int]], start_us: int, end_us
     return samples
 
 
-def frames_lost(call: LiveCall, rate: float, start_us: int, end_us: int) -> int:
-    """The frames of `call` that were due inside the window [start_us, end_us) and never arrived.
-    Frame `i` was due `i / rate` seconds after the server started the call, which any frame that
-    arrived gives away (the call's own start, if none did); a call that ended early is held to the
-    frames due before it ended, since the frames a failed call would have sent are not the next
-    call's."""
+def due_range(call: LiveCall, rate: float, start_us: int, end_us: int) -> tuple[float, int, int]:
+    """The microsecond the server started `call` at, and the indices [first, after) of its frames
+    that were due inside the window [start_us, end_us). Frame `i` was due `i / rate` seconds after
+    the server started the call, which any frame that arrived gives away (the call's own start, if
+    none did); a call that ended early is held to the frames due before it ended, since the frames a
+    failed call would have sent are not the next call's."""
     if call.arrivals:
         _, due, index = call.arrivals[0]
         origin = due - index * 1e6 / rate
     else:
         origin = float(call.began_us)
     last = end_us if call.ended_us is None else min(end_us, call.ended_us)
-    first_due = max(math.ceil((start_us - origin) * rate / 1e6), 0)
-    after_last = math.ceil((last - origin) * rate / 1e6)
-    if after_last <= first_due:
-        return 0
-    received = {index for _, _, index in call.arrivals if first_due <= index < after_last}
-    return after_last - first_due - len(received)
+    first = max(math.ceil((start_us - origin) * rate / 1e6), 0)
+    return origin, first, max(math.ceil((last - origin) * rate / 1e6), first)
+
+
+def frames_lost(call: LiveCall, rate: float, start_us: int, end_us: int) -> int:
+    """The frames of `call` that were due inside the window [start_us, end_us), as `due_range`
+    says, and never arrived."""
+    _, first, after = due_range(call, rate, start_us, end_us)
+    received = {index for _, _, index in call.arrivals if first <= index < after}
+    return after - first - len(received)
 
 
 @dataclass(frozen=True)
@@ -954,16 +1061,39 @@ class LiveMeasure:
     arrived_us: list[int]
     """When each frame that arrived inside the window did."""
     lost: int
+    keyframes_us: list[int] = field(default_factory=list[int])
+    """How long after it was due each keyframe due inside the window arrived, or for one that never
+    did, until the end of its call, for video-shaped calls."""
+    keyframes_lost: int = 0
+    """The keyframes of `keyframes_us` that never arrived."""
 
 
-def measure_live(calls: list[LiveCall], rate: float, start_us: int, end_us: int) -> LiveMeasure:
+def measure_live(
+    calls: list[LiveCall], rate: float, start_us: int, end_us: int, gop: int = 0
+) -> LiveMeasure:
     """The staleness samples, the arrivals and the lost frames of one worker's calls, over the
-    window [start_us, end_us). Staleness follows the newest frame across the worker's calls."""
+    window [start_us, end_us). Staleness follows the newest frame across the worker's calls. With
+    `gop`, for video-shaped calls, a frame counts once it can be decoded (see `decodable`), and the
+    keyframes' latencies are measured too, a call still open ending LIVE_DRAIN after the window."""
+    keyframes: list[int] = []
+    keyframes_lost = 0
+    cutoff_us = end_us + round(LIVE_DRAIN * 1e6)
+    if gop != 0:
+        decoded = [
+            LiveCall(call.began_us, call.ended_us, decodable(call.arrivals, gop)) for call in calls
+        ]
+        for call in decoded:
+            latencies, lost = keyframe_latencies(call, gop, rate, start_us, end_us, cutoff_us)
+            keyframes.extend(latencies)
+            keyframes_lost += lost
+        calls = decoded
     arrivals = [(arrived, due) for call in calls for arrived, due, _ in call.arrivals]
     return LiveMeasure(
         staleness_samples(arrivals, start_us, end_us),
         sorted(arrived for arrived, _ in arrivals if start_us <= arrived < end_us),
         sum(frames_lost(call, rate, start_us, end_us) for call in calls),
+        keyframes,
+        keyframes_lost,
     )
 
 
@@ -1002,8 +1132,10 @@ class LiveWorkload:
                     call.ended_us = self.wall()
         finally:
             # Also when the run cancels a call that outlives the grace period: what arrived counts.
-            measured = measure_live(calls, self.rate, start_us, end_us)
+            measured = measure_live(calls, self.rate, start_us, end_us, self.request.gop)
             worker.latencies.extend(sample / 1e6 for sample in measured.samples_us)
+            worker.keyframes.extend(latency / 1e6 for latency in measured.keyframes_us)
+            worker.keyframes_lost += measured.keyframes_lost
             worker.messages += len(measured.arrived_us)
             worker.lost += measured.lost
             if worker.timeline is not None:
@@ -1014,14 +1146,16 @@ class LiveWorkload:
         """Receives the frames of one call until LIVE_DRAIN after the window ends, when it cancels
         the call, or the call fails."""
         loop = asyncio.get_running_loop()
-        size = self.request.size
         async with self.start_call(self.request, **self.options) as stream:
 
             async def receive() -> None:
                 async for frame in stream:
                     arrived = self.wall()
+                    size = live_frame_size(self.request, frame.index)
                     if len(frame.payload) != size:
-                        raise BenchError(f"frame has {len(frame.payload)} bytes, want {size}")
+                        raise BenchError(
+                            f"frame {frame.index} has {len(frame.payload)} bytes, want {size}"
+                        )
                     call.arrivals.append((arrived, frame.due_unix_us, frame.index))
                 raise BenchError("the call ended; the server sends frames until it is cancelled")
 
@@ -1127,14 +1261,11 @@ def workload(
                 payload,
                 config.messages,
             )
-        case "live" | "live-droppable":
+        case "live" | "live-droppable" | "live-video" | "live-video-layers" | "live-video-urgent":
             start_live = (
-                clients.live.droppable_frames
-                if scenario == "live-droppable"
-                else clients.live.frames
+                clients.live.frames if scenario == "live" else clients.live.droppable_frames
             )
-            request = LiveRequest(size=config.size, rate=config.rate)
-            return LiveWorkload(start_live, options, request, config.rate)
+            return LiveWorkload(start_live, options, live_request(config), config.rate)
         case _:
             raise AssertionError(scenario)
     return OperationLoop(operation, sampler)
@@ -1148,6 +1279,7 @@ def percentile_us(ordered: list[float], p: float) -> float:
 
 def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str, object]:
     latencies = sorted(latency for worker in workers for latency in worker.latencies)
+    keyframes = sorted(latency for worker in workers for latency in worker.keyframes)
     errors = sum(worker.errors for worker in workers)
     messages = sum(worker.messages for worker in workers)
     if not latencies and not messages:
@@ -1178,7 +1310,7 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         "errors": errors,
         "ops_per_sec": ops / config.duration,
         "msgs_per_sec": msgs_per_sec,
-        "bytes_per_sec": msgs_per_sec * config.size,
+        "bytes_per_sec": msgs_per_sec * config.mean_frame_size,
         "lost": sum(worker.lost for worker in workers),
         "payload": config.payload,
         "compression": config.compression,
@@ -1190,6 +1322,16 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
             "p99": percentile_us(latencies, 0.99),
             "p999": percentile_us(latencies, 0.999),
         }
+    if config.video:
+        result["keyframes"] = len(keyframes)
+        result["keyframes_lost"] = sum(worker.keyframes_lost for worker in workers)
+        if keyframes:
+            result["keyframe_us"] = {
+                "p50": percentile_us(keyframes, 0.50),
+                "p90": percentile_us(keyframes, 0.90),
+                "p99": percentile_us(keyframes, 0.99),
+                "p999": percentile_us(keyframes, 0.999),
+            }
     if config.scenario in PACED_SCENARIOS or config.live:
         result["rate"] = config.rate
     if config.burst:
@@ -1379,6 +1521,11 @@ def check(args: argparse.Namespace) -> str | None:
         return f"--payload {args.payload} does not run the {args.scenario} scenario"
     if args.size < 0:
         return "--size must not be negative"
+    if args.scenario in VIDEO_SCENARIOS and args.size * LIVE_KEYFRAME_SCALE > LIVE_MAX_SIZE:
+        return (
+            f"--size must be at most {LIVE_MAX_SIZE // LIVE_KEYFRAME_SCALE} for the "
+            f"{args.scenario} scenario, whose keyframes are {LIVE_KEYFRAME_SCALE} times as large"
+        )
     if not 0 <= args.metadata_size <= MAX_METADATA_SIZE:
         return f"--metadata-size must be between 0 and {MAX_METADATA_SIZE}"
     if args.concurrency < 1:

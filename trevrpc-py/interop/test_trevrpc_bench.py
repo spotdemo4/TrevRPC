@@ -17,7 +17,7 @@ from unittest import mock
 import trevrpc
 import trevrpc_bench
 from gen.interop_pb import EchoRequest, EchoResponse
-from gen.live_bench_pb import Frame, LiveRequest
+from gen.live_bench_pb import Frame, LiveRequest, LiveShed
 from gen.validation_bench_pb import BenchRequest, CelBenchRequest, StandardBenchRequest
 from trevrpc import Code, MessageValidator, TrevRpcError
 from trevrpc.protovalidate import RequestValidator
@@ -31,7 +31,12 @@ from trevrpc_bench import (
     RecordsPayload,
     WireSampler,
     Worker,
+    decodable,
     frames_lost,
+    keyframe_latencies,
+    live_frame_size,
+    live_request,
+    live_video_gop,
     measure_live,
     paced_message,
     paced_sequence,
@@ -43,6 +48,15 @@ from trevrpc_bench import (
 # bench/payload.py's GOLDEN_SHA256: the SHA-256 of the messages of sizes 64, 256, 1024 and 4096,
 # in that order, from the seed of worker 0.
 GOLDEN_SHA256 = "1414f2e3835a891eecc8579d6736157e456eee7f4f3547b5a326b48f625a8a98"
+
+
+LIVE_SCENARIO_NAMES = (
+    "live",
+    "live-droppable",
+    "live-video",
+    "live-video-layers",
+    "live-video-urgent",
+)
 
 
 def config(**fields: object) -> Config:
@@ -145,6 +159,39 @@ class SummaryTest(unittest.TestCase):
         self.assertNotIn("wire_bytes_per_msg", result)
         self.assertEqual(100.0, result["rate"])
         self.assertNotIn("rate", summarize(config(), "quic", [Worker(latencies=[1.0], messages=1)]))
+
+    def test_a_video_scenario_reports_the_keyframe_latencies_and_its_mean_frame(self) -> None:
+        workers = [
+            Worker(
+                latencies=[0.001],
+                keyframes=[0.010, 0.020, 0.030, 0.040],
+                keyframes_lost=1,
+                messages=10,
+            ),
+            Worker(keyframes=[0.050], keyframes_lost=1),
+        ]
+        result = summarize(config(scenario="live-video", size=1000, rate=20.0), "quic", workers)
+        keyframe = cast(dict[str, float], result["keyframe_us"])
+        self.assertEqual(
+            {"p50": 30_000.0, "p90": 50_000.0, "p99": 50_000.0, "p999": 50_000.0}, keyframe
+        )
+        self.assertEqual(5, result["keyframes"])
+        self.assertEqual(2, result["keyframes_lost"])
+        # A group of 20 frames, one of them four times as large.
+        self.assertEqual(10.0 * 1000 * 23 / 20, result["bytes_per_sec"])
+        self.assertEqual(20.0, result["rate"])
+
+    def test_no_keyframe_result_without_a_keyframe_or_for_the_other_live_scenarios(self) -> None:
+        workers = [Worker(latencies=[0.001], messages=1)]
+        result = summarize(config(scenario="live-video"), "quic", workers)
+        self.assertNotIn("keyframe_us", result)
+        self.assertEqual((0, 0), (result["keyframes"], result["keyframes_lost"]))
+        workers = [Worker(latencies=[0.001], keyframes=[0.001], messages=1)]
+        result = summarize(config(scenario="live-droppable", size=1000), "quic", workers)
+        self.assertNotIn("keyframe_us", result)
+        self.assertNotIn("keyframes", result)
+        self.assertNotIn("keyframes_lost", result)
+        self.assertEqual(1000.0, result["bytes_per_sec"])
 
     def test_no_live_frame_arrived(self) -> None:
         with self.assertRaisesRegex(BenchError, "no operation completed"):
@@ -323,6 +370,131 @@ class MeasureLiveTest(unittest.TestCase):
         call = live_call(0, [0, 1, 2, 3])
         measured = measure_live([call], 100.0, 10_000, 30_000)
         self.assertEqual([10_100, 20_100], measured.arrived_us)
+
+
+class DecodableTest(unittest.TestCase):
+    """The frames of a call whose groups have four frames: keyframes at 0 and 4, layer 0 deltas at
+    2 and 6, layer 1 deltas at 1, 3, 5 and 7. Times are in milliseconds."""
+
+    @staticmethod
+    def arrival(index: int, due: int, at: int) -> tuple[int, int, int]:
+        return at * 1000, due * 1000, index
+
+    def test_a_frame_counts_once_every_frame_it_depends_on_arrived(self) -> None:
+        arrivals = [
+            # Frame 2 arrives before the keyframe it depends on: decodable when the keyframe
+            # arrives at 5 ms, and frame 3, which depends on 2, too.
+            self.arrival(3, 3, 4),
+            self.arrival(2, 2, 4),
+            self.arrival(0, 0, 5),
+            self.arrival(1, 1, 6),
+            # Frame 6 depends on 4, which never arrives: neither 6 nor 7 counts, and nor does 5.
+            self.arrival(5, 5, 7),
+            self.arrival(6, 6, 8),
+            self.arrival(7, 7, 9),
+        ]
+        got = decodable(arrivals, 4)
+        self.assertEqual(
+            [
+                self.arrival(3, 3, 5),
+                self.arrival(2, 2, 5),
+                self.arrival(0, 0, 5),
+                self.arrival(1, 1, 6),
+            ],
+            got,
+        )
+
+    def test_a_layer_1_frame_does_not_wait_for_the_layer_1_frames_before_it(self) -> None:
+        arrivals = [self.arrival(0, 0, 1), self.arrival(2, 2, 2), self.arrival(3, 3, 3)]
+        # Frame 1 never arrives, and frame 3 depends only on 0 and 2.
+        self.assertEqual(arrivals, decodable(arrivals, 4))
+
+    def test_the_groups_are_told_apart_by_index(self) -> None:
+        arrivals = [self.arrival(4, 4, 10), self.arrival(5, 5, 11), self.arrival(6, 6, 12)]
+        self.assertEqual(arrivals, decodable(arrivals, 4))
+        # Frame 5 depends on 4, which is of the same group; without it neither 5 nor 6 counts.
+        self.assertEqual([], decodable(arrivals[1:], 4))
+
+    def test_without_a_group_every_frame_stands_on_its_own(self) -> None:
+        arrivals = [self.arrival(1, 1, 2), self.arrival(0, 0, 3), self.arrival(5, 5, 4)]
+        self.assertEqual(arrivals, decodable(arrivals, 1))
+
+
+class KeyframeLatencyTest(unittest.TestCase):
+    def test_the_keyframes_due_in_the_window_count_arrived_or_not(self) -> None:
+        """Works out by hand the keyframes of groups of three frames at 100 frames per second in a
+        window of 100 ms. The first call's frames 2 to 6 are due in the window while it ran:
+        keyframe 3 arrived 10 ms after it was due, and keyframe 6 never did, so it counts until the
+        call failed at 45 ms, 5 ms after it was due. Its keyframe 12 arrived but was due after the
+        window. The second call's frames 0 to 4 are due in the window: keyframe 0 arrived 5 ms
+        after it was due, and keyframe 3, due at 80 ms, never did, so it counts until the cutoff at
+        130 ms. The third call started after the window."""
+        ms = 1000
+
+        def first(index: int) -> tuple[int, int, int]:
+            return index * 10 * ms - 10 * ms, index * 10 * ms - 20 * ms, index
+
+        def second(index: int) -> tuple[int, int, int]:
+            return index * 10 * ms + 55 * ms, index * 10 * ms + 50 * ms, index
+
+        calls = [
+            LiveCall(-20 * ms, 45 * ms, [first(i) for i in (1, 3, 4, 5, 12)]),
+            LiveCall(50 * ms, None, [second(i) for i in (0, 1, 2)]),
+            LiveCall(150 * ms, None, [(151 * ms, 150 * ms, 0)]),
+        ]
+        latencies: list[int] = []
+        lost = 0
+        for call in calls:
+            got, missing = keyframe_latencies(call, 3, 100.0, 0, 100 * ms, 130 * ms)
+            latencies.extend(got)
+            lost += missing
+        self.assertEqual([10 * ms, 5 * ms, 5 * ms, 50 * ms], latencies)
+        self.assertEqual(2, lost)
+
+
+class LiveRequestTest(unittest.TestCase):
+    def test_the_video_scenarios_ask_for_a_keyframe_a_second_four_times_as_large(self) -> None:
+        for scenario, shed, urgency in (
+            ("live-video", LiveShed.KEYFRAMES, None),
+            ("live-video-layers", LiveShed.LAYERS, None),
+            ("live-video-urgent", LiveShed.LAYERS, 0),
+        ):
+            request = live_request(config(scenario=scenario, size=16384, rate=60.0))
+            self.assertEqual(
+                (16384, 60.0, 60, 65536, shed),
+                (request.size, request.rate, request.gop, request.keyframe_size, request.shed),
+                scenario,
+            )
+            self.assertEqual(urgency is not None, request.has_field("keyframe_urgency"), scenario)
+            self.assertEqual(urgency or 0, request.keyframe_urgency, scenario)
+
+    def test_the_other_live_scenarios_ask_for_independent_frames(self) -> None:
+        for scenario in ("live", "live-droppable"):
+            request = live_request(config(scenario=scenario, size=16384, rate=60.0))
+            self.assertEqual(
+                (16384, 60.0, 0, 0),
+                (request.size, request.rate, request.gop, request.keyframe_size),
+            )
+            self.assertFalse(request.has_field("keyframe_urgency"))
+
+    def test_a_group_is_the_rate_rounded_and_at_least_one_frame(self) -> None:
+        self.assertEqual(1, live_video_gop(0.5))
+        self.assertEqual(1, live_video_gop(0.001))
+        self.assertEqual(60, live_video_gop(59.6))
+        self.assertEqual(20, live_video_gop(20.0))
+
+    def test_a_keyframe_takes_its_own_size(self) -> None:
+        request = LiveRequest(size=3, rate=1.0, gop=2, keyframe_size=8)
+        self.assertEqual([8, 3, 8, 3], [live_frame_size(request, index) for index in range(4)])
+        # Without a gop, keyframe_size is ignored.
+        request = LiveRequest(size=3, rate=1.0, keyframe_size=8)
+        self.assertEqual(3, live_frame_size(request, 0))
+
+    def test_the_mean_frame_is_over_a_group(self) -> None:
+        self.assertEqual(
+            16384 * 63 / 60, config(scenario="live-video", size=16384, rate=60.0).mean_frame_size
+        )
+        self.assertEqual(16384.0, config(scenario="live", size=16384, rate=60.0).mean_frame_size)
 
 
 class FakeWall:
@@ -526,6 +698,73 @@ class LiveWorkloadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, worker.errors)
         self.assertEqual(0, worker.messages)
         self.assertEqual([], worker.latencies)
+
+
+class VideoWorkloadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_frames_count_once_decodable_and_keyframes_take_their_size(self) -> None:
+        window = 5_000_000
+        wall = FakeWall(window)
+        clock = LiveClock()
+        # A 100 ms window at 20 frames per second (a frame every 50 ms), in groups of 2: frames
+        # 0 and 2 are keyframes of 8 bytes, 1 and 3 delta frames of 4. Frame 1 arrives late, and
+        # frame 3 never.
+        call = FakeFrames(
+            wall,
+            clock,
+            [
+                (window + 300, frame(0, window, size=8)),
+                (window + 90_000, frame(2, window + 100_000, size=8)),
+            ],
+        )
+        request = LiveRequest(size=4, rate=20.0, gop=2, keyframe_size=8)
+        workload = trevrpc_bench.LiveWorkload(
+            lambda *_, **__: call,  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
+            {},
+            request,
+            20.0,
+            wall,
+            clock.clock,
+        )
+        worker = Worker()
+        task = asyncio.get_running_loop().create_task(workload.work(worker, 0.0, 0.1))
+        _ = await call.drained.wait()
+        clock.at = 0.6
+        wall.at = window + 600_000
+        clock.over.set()
+        await task
+
+        self.assertEqual(0, worker.errors)
+        self.assertEqual(2, worker.messages)
+        # Frames 0 and 1 are due in the window and 2 at its end: frame 1 and 2's due times are
+        # 50 ms and 100 ms, so only frame 1 is lost.
+        self.assertEqual(1, worker.lost)
+        # The keyframe of frame 0, due at the start of the window, arrived 300 us after.
+        self.assertEqual([300], [round(latency * 1e6) for latency in worker.keyframes])
+        self.assertEqual(0, worker.keyframes_lost)
+
+    async def test_a_keyframe_of_the_wrong_size_fails_the_call(self) -> None:
+        wall = FakeWall(1_000_000)
+        clock = LiveClock()
+        bad = FakeFrames(wall, clock, [(1_000_100, frame(0, 1_000_000, size=4))])
+        good = FakeFrames(wall, clock, [(1_000_300, frame(0, 1_000_200, size=8))])
+        calls = iter([bad, good])
+        workload = trevrpc_bench.LiveWorkload(
+            lambda *_, **__: next(calls),  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
+            {},
+            LiveRequest(size=4, rate=100.0, gop=2, keyframe_size=8),
+            100.0,
+            wall,
+            clock.clock,
+        )
+        worker = Worker()
+        task = asyncio.get_running_loop().create_task(workload.work(worker, 0.0, 0.01))
+        _ = await good.drained.wait()
+        clock.at = 0.01
+        wall.at = 1_010_000
+        clock.over.set()
+        await task
+
+        self.assertEqual(1, worker.errors)
 
 
 class FakeClock:
@@ -1131,11 +1370,19 @@ class CheckTest(unittest.TestCase):
             self.parse("--scenario", "validation-unary", "--client-validation", "yes")
 
     def test_live_scenarios(self) -> None:
-        for scenario in ("live", "live-droppable"):
+        for scenario in LIVE_SCENARIO_NAMES:
             self.assertIsNone(trevrpc_bench.check(self.parse("--scenario", scenario)))
 
+    def test_video_keyframes_must_fit_in_a_frame(self) -> None:
+        for scenario in LIVE_SCENARIO_NAMES[2:]:
+            self.assertIsNone(
+                trevrpc_bench.check(self.parse("--scenario", scenario, "--size", "1048576"))
+            )
+            args = self.parse("--scenario", scenario, "--size", "1048577")
+            self.assertIn("--size must be at most 1048576", trevrpc_bench.check(args) or "")
+
     def test_live_scenarios_run_only_the_repeat_payload_without_compression(self) -> None:
-        for scenario in ("live", "live-droppable"):
+        for scenario in LIVE_SCENARIO_NAMES:
             args = self.parse("--scenario", scenario, "--payload", "records")
             self.assertIn("--payload records", trevrpc_bench.check(args) or "")
             args = self.parse("--scenario", scenario, "--compression", "stream")

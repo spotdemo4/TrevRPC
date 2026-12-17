@@ -675,7 +675,11 @@ fn bench_rejects_unusable_flags() {
         // are at most 4 MiB.
         &["--scenario", "live", "--payload", "records"],
         &["--scenario", "live-droppable", "--compression", "stream"],
+        &["--scenario", "live-video", "--payload", "records"],
+        &["--scenario", "live-video-layers", "--compression", "stream"],
         &["--scenario", "live", "--size", "4194305"],
+        // The keyframes of the video scenarios are four times as large.
+        &["--scenario", "live-video-urgent", "--size", "1048577"],
         &["--scenario", "live", "--rate", "0"],
         &[
             "--scenario",
@@ -939,6 +943,69 @@ fn bench_runs_the_live_scenarios() {
         assert!(!json.contains("wire_bytes_per_msg"), "{json}");
         assert_close(number(json, "rate"), 100.0, 1e-9, json);
         assert!(json.contains(r#""bucket_ms":200"#), "{json}");
+    }
+    server.finish();
+}
+
+/// The video scenarios call `DroppableFrames` with groups of pictures over both transports, and
+/// report when each keyframe due in the window arrived next to the staleness, and how many never
+/// did: a keyframe a second at 20 frames per second, so the window of a second after a warmup of
+/// 0.1 s holds the one due at 1 s, which arrives, and `bytes_per_sec` counts the mean frame of the group, one of 20 four times as large.
+#[test]
+fn bench_runs_the_video_scenarios() {
+    let server = Server::start("bench-video");
+    let cells: Vec<Vec<&str>> = ["quic", "tcp"]
+        .into_iter()
+        .flat_map(|transport| {
+            ["live-video", "live-video-layers", "live-video-urgent"].map(|scenario| {
+                vec![
+                    "--transport",
+                    transport,
+                    "--scenario",
+                    scenario,
+                    "--size",
+                    "1000",
+                    "--rate",
+                    "20",
+                    "--duration",
+                    "1",
+                    "--warmup",
+                    "0.1",
+                ]
+            })
+        })
+        .collect();
+    for (flags, output) in cells.iter().zip(server.bench_each(&cells)) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flags:?} failed: {stderr}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json = stdout.lines().next().expect("one JSON line");
+        assert!(
+            json.contains(&format!("\"scenario\":\"{}\"", flags[3])),
+            "{json}"
+        );
+        assert_close(number(json, "errors"), 0.0, 1e-9, json);
+        let msgs = number(json, "msgs");
+        assert!((10.0..=25.0).contains(&msgs), "{json}");
+        assert_close(
+            number(json, "bytes_per_sec"),
+            number(json, "msgs_per_sec") * 1000.0 * 23.0 / 20.0,
+            0.05 * 1000.0 * 23.0 / 20.0,
+            json,
+        );
+        // The staleness, then the latency of the keyframe: `number` finds the first of each name.
+        let (latency, keyframe) = json
+            .split_once(r#""keyframe_us":"#)
+            .expect("a keyframe was due in the window");
+        assert!(number(latency, "p50") > 0.0, "{json}");
+        assert!(number(keyframe, "p50") > 0.0, "{json}");
+        assert!(
+            number(keyframe, "p999") >= number(keyframe, "p50"),
+            "{json}"
+        );
+        assert_close(number(keyframe, "keyframes"), 1.0, 1e-9, json);
+        assert_close(number(keyframe, "keyframes_lost"), 0.0, 1e-9, json);
+        assert!(!json.contains("wire_bytes_per_msg"), "{json}");
     }
     server.finish();
 }

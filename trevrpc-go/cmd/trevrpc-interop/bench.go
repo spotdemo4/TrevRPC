@@ -87,7 +87,7 @@ type benchConfig struct {
 
 func (c *benchConfig) register(flags *flag.FlagSet) {
 	c.connectionConfig.register(flags, "transport: quic or tcp (QMux over TLS)")
-	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, burst-stream, validation-unary, validation-client-stream, live or live-droppable")
+	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, burst-stream, validation-unary, validation-client-stream, live, live-droppable, live-video, live-video-layers or live-video-urgent")
 	flags.IntVar(&c.size, "size", 64, "length of EchoRequest.message in bytes")
 	flags.IntVar(&c.metadata, "metadata-size", 0, "bytes of the bench-pad request metadata entry sent with every call; 0 sends none")
 	flags.StringVar(&c.metadataScope, "metadata-scope", "call", "call (the bench-pad entry goes with every call) or connection (as connection metadata)")
@@ -167,6 +167,8 @@ func (c *benchConfig) validate() error {
 		return errors.New("bench: --size must not be negative")
 	case c.live() && c.size > liveMaxSize:
 		return fmt.Errorf("bench: --size must be at most %d for the %s scenario", liveMaxSize, c.scenario)
+	case c.video() && c.size*liveKeyframeScale > liveMaxSize:
+		return fmt.Errorf("bench: --size must be at most %d for the %s scenario, whose keyframes are %d times as large", liveMaxSize/liveKeyframeScale, c.scenario, liveKeyframeScale)
 	case c.live() && !(c.rate >= liveMinRate && c.rate <= liveMaxRate):
 		return fmt.Errorf("bench: --rate must be between %g and %g for the %s scenario", liveMinRate, liveMaxRate, c.scenario)
 	case c.metadata < 0 || c.metadata > benchMaxMetadataSize:
@@ -405,6 +407,9 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 	"live-droppable": func(clients benchClients, config benchConfig, _ benchPayload) benchWorkload {
 		return &liveWorkload{open: openLive(clients.live.DroppableFrames), options: config.callOptions(), request: config.liveRequest(), grace: liveGrace}
 	},
+	"live-video":        liveVideoWorkload,
+	"live-video-layers": liveVideoWorkload,
+	"live-video-urgent": liveVideoWorkload,
 }
 
 // unaryOperation makes one unary call with a request that request builds
@@ -995,9 +1000,15 @@ func (o *bidiOperation) close() {
 // and only delivered, which is atomic, is read while the worker runs.
 type benchWorker struct {
 	latencies []time.Duration
-	messages  uint64
-	lost      uint64
-	errors    uint64
+	// keyframes are the latencies of a video scenario's keyframes: from when
+	// each was due to when it arrived, or for one that never arrived to the
+	// end of its call (see liveKeyframes).
+	keyframes []time.Duration
+	// keyframesLost counts the keyframes that never arrived.
+	keyframesLost uint64
+	messages      uint64
+	lost          uint64
+	errors        uint64
 	// slowAfter is the latency above which a measured operation counts in
 	// slow, or 0 to count none.
 	slowAfter time.Duration
@@ -1188,8 +1199,16 @@ type benchResult struct {
 	BytesPerSec   float64 `json:"bytes_per_sec"`
 	// LatencyUS is nil when no operation finished inside the window, but
 	// messages moved there.
-	LatencyUS       *benchLatency `json:"latency_us,omitempty"`
-	WireBytesPerMsg *float64      `json:"wire_bytes_per_msg,omitempty"`
+	LatencyUS *benchLatency `json:"latency_us,omitempty"`
+	// KeyframeUS, for the video scenarios, are the percentiles of how long
+	// after it was due each keyframe due in the window arrived, counting one
+	// that never arrived at the end of its call, a lower bound.
+	KeyframeUS *benchLatency `json:"keyframe_us,omitempty"`
+	// Keyframes and KeyframesLost, for the video scenarios, count the
+	// keyframes due in the window and those of them that never arrived.
+	Keyframes       *uint64  `json:"keyframes,omitempty"`
+	KeyframesLost   *uint64  `json:"keyframes_lost,omitempty"`
+	WireBytesPerMsg *float64 `json:"wire_bytes_per_msg,omitempty"`
 	// Lost counts the messages sent but not delivered, which only the
 	// unreliable scenarios can have.
 	Lost uint64 `json:"lost"`
@@ -1447,13 +1466,15 @@ func connectedTransport(pinned string, kinds []trevrpc.TransportKind) (trevrpc.T
 
 // summarize turns what the workers measured into the result line.
 func summarize(config benchConfig, transport trevrpc.TransportKind, window time.Duration, workers []benchWorker) (benchResult, error) {
-	var latencies []time.Duration
-	var messages, lost, failures, slow, operations uint64
+	var latencies, keyframes []time.Duration
+	var messages, lost, keyframesLost, failures, slow, operations uint64
 	var busy time.Duration
 	var timeline *benchTimelineResult
 	for i := range workers {
 		w := &workers[i]
 		latencies = append(latencies, w.latencies...)
+		keyframes = append(keyframes, w.keyframes...)
+		keyframesLost += w.keyframesLost
 		slow += w.slow
 		if t := w.timeline; t != nil {
 			if timeline == nil {
@@ -1473,6 +1494,7 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		return benchResult{}, fmt.Errorf("no operation completed in the %s measured window (%d failed)", window, failures)
 	}
 	slices.Sort(latencies)
+	slices.Sort(keyframes)
 	seconds := window.Seconds()
 	// A live scenario's latencies are the staleness samples, one per millisecond
 	// of the window; its operations are the frames that arrived.
@@ -1530,8 +1552,11 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		Errors:           failures,
 		OpsPerSec:        float64(ops) / seconds,
 		MsgsPerSec:       msgsPerSec,
-		BytesPerSec:      msgsPerSec * float64(config.size),
+		BytesPerSec:      msgsPerSec * config.meanFrameSize(),
 		LatencyUS:        latencyPercentiles(latencies),
+		KeyframeUS:       config.keyframeLatencies(keyframes),
+		Keyframes:        config.keyframeCount(uint64(len(keyframes))),
+		KeyframesLost:    config.keyframeCount(keyframesLost),
 	}, nil
 }
 
