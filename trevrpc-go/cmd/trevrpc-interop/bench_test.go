@@ -72,7 +72,7 @@ const benchStarvedRetries = 2
 // complete no operation, paced echoes miss their deadline and the wire bytes
 // are counted over a shorter span than the operations. Four held up in race
 // runs on a machine at a load average of 60 to 100, where eight still ran a
-// window again. The baseline smoke tests (bench/baseline/smoke_test.go) have
+// window again. The baseline smoke tests (bench/baseline/go/smoke_test.go) have
 // the same bound for the same reason, duplicated because that module does not
 // depend on trevrpc-go; change both together.
 var benchSlots = make(chan struct{}, 4)

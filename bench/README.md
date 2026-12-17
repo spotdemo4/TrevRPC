@@ -1,8 +1,8 @@
 # Load benchmarks
 
 `bench/` measures end-to-end throughput and latency of every native client
-(Go, Rust, Erlang, Python and Swift) against every server over QUIC and QMux over TLS, plus grpc-go and connect-go
-baselines over HTTP/2, and the browser client in Chromium next to connect-web,
+(Go, Rust, Erlang, Python and Swift) against every server over QUIC and QMux over TLS, plus each
+of those languages' stock gRPC and Connect libraries over HTTP/2 as [baselines](baseline/README.md), and the browser client in Chromium next to connect-web,
 gRPC-Web and plain JSON over `fetch` ([Browsers](#browsers)). Per-function microbenchmarks live in each runtime (`go test -bench` in
 `trevrpc-go`, `cargo bench` in `trevrpc-rust`), which `bench/micro.py`
 (`nix run .#trevrpc-bench-micro`) runs and compares across commits with
@@ -18,7 +18,7 @@ nix run .#trevrpc-bench -- --table comparison --repeat 3 --tolerance 3
 nix run .#trevrpc-bench -- --scenarios unreliable-paced --concurrency 64 --rates 100,1000,10000
 nix run .#trevrpc-bench -- --table browser --repeat 3 --tolerance 3
 nix run .#trevrpc-bench -- --table validation --repeat 3 --tolerance 3
-bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline CMD] [--browser NAME...]
+bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...] [--browser NAME...]
              [--table NAME]
              [--scenarios LIST] [--sizes LIST] [--concurrency LIST] [--connections LIST]
              [--metadata-sizes LIST] [--metadata-scopes LIST] [--payload repeat|records]
@@ -32,9 +32,12 @@ bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-tri
 ```
 
 The packaged `trevrpc-bench` runs the packaged Go and Rust servers and clients,
-the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the baselines, and on Linux Chromium's lanes, unless the command line names any
-`--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. The baseline runs its gRPC client
-against its gRPC server and its Connect client against its Connect server.
+the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the Go, Rust, Python and Swift [baselines](baseline/README.md), and on Linux Chromium's lanes, unless the command line names any
+`--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. Each baseline runs its gRPC client
+against its gRPC server and its Connect client against its Connect server, and the Python and Swift baselines, which have
+no server, run against the Go baseline's, which `--baseline go=CMD` must then name. Baseline clients and servers are named
+after the protocol and the language, as `grpc-go` or `connect-rust`. The Erlang baseline (`trevrpc-bench-baseline-erlang`)
+is not packaged in either, so name it as `--baseline erlang=trevrpc-bench-baseline-erlang`.
 The Erlang interop executable (the `trevrpc-erlang-interop` package's
 `trevrpc-interop-erlang`) is not packaged in, so name it, as in
 `--server erlang=trevrpc-interop-erlang --client erlang=trevrpc-interop-erlang`. Its
@@ -87,9 +90,10 @@ flags still override them. The tables are in [`tables.py`](tables.py):
 `burst` runs `burst-stream` with `--pause 1` and `--messages 100`, for 20 s after 2 s of warmup
 (see [`burst-stream`](#client)).
 They refer to the packaged servers and clients
-by name (`go`, `rust`, `python`, `swift`, the baseline's `grpc` and `connect`, and `chromium`) and
-run each native TrevRPC client against its own runtime's server only, and the Python and Swift
-clients against the Go server. The Android client, `android` when named, also runs against
+by name (`go`, `rust`, `python`, `swift`, the baselines' `grpc-go`, `connect-go`, `grpc-rust` and so on, and
+`chromium`) and run each native TrevRPC client against its own runtime's server only, and the Python and Swift
+clients against the Go server, and the baselines likewise. `comparison` and `lossy` run every language's
+baselines, `link` Go's and Rust's, and the other tables Go's only. The Android client, `android` when named, also runs against
 the Go server, and only the cells it runs. Nothing in CI gates on these numbers: the flake
 check runs a very short matrix only to keep the tool working.
 
@@ -104,7 +108,7 @@ every cell once per compression mode, on the transports that have it:
 | ------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `none`              | all               | nothing                                                                                                                                                                                                                                                            |
 | `gzip`              | `grpc`, `connect` | each message on its own, with the library's gzip                                                                                                                                                                                                                   |
-| `zstd`              | `grpc`, `connect` | each message on its own, with zstd from a third-party codec (see [`baseline`](baseline/README.md))                                                                                                                                                                 |
+| `zstd`              | `grpc`, `connect` | each message on its own, with the library's zstd, or for Go a third-party codec (see [`baseline/go`](baseline/go/README.md))                                                                                                                                       |
 | `dictionary`        | TrevRPC           | each message on its own, with TrevRPC's [dictionary compression](../wiki/Compression.md) and a trained dictionary                                                                                                                                                  |
 | `stream`            | TrevRPC           | each streamed direction of a call with one zstd context ([stream compression](../wiki/Compression.md#stream-compression)), and every other message of 256 bytes or more on its own [without a dictionary](../wiki/Compression.md#compression-without-a-dictionary) |
 | `stream-dictionary` | TrevRPC           | stream compression, starting from the trained dictionary, and the other messages with it                                                                                                                                                                           |
@@ -115,7 +119,8 @@ stream compression and whose `Unary` allows compression without a dictionary.
 `server-stream` echoes one request message for every
 response, and the `unreliable-*` scenarios carry their messages as datagrams,
 so neither would show anything real. A mode never runs on a transport that
-lacks it. The TrevRPC transports are `quic`, `tcp`, and the browsers'
+lacks it, nor on a baseline client whose library lacks it (`tables.BASELINE_CLIENTS` lists each
+one's modes). The TrevRPC transports are `quic`, `tcp`, and the browsers'
 `webtransport` and `websocket` lanes.
 
 The trained dictionary comes from `payload.py`: `run.py` generates its training
@@ -482,15 +487,15 @@ tethered traffic apart from the phone's own, so note the plan.
 browser with Playwright, runs one cell there, and prints the [client](#client)
 result line. Its lanes, as the `transport` column names them:
 
-| Lane             | Client                         | Server                                  | Scenarios                                     |
-| ---------------- | ------------------------------ | --------------------------------------- | --------------------------------------------- |
-| `webtransport`   | trevrpc-js over WebTransport   | every TrevRPC server                    | the four Echo, burst-stream, live, validation |
-| `websocket`      | trevrpc-js, QMux on WebSocket  | every TrevRPC server                    | the four Echo, burst-stream, live, validation |
-| `connect-web`    | connect-web, HTTP/2            | the baseline's Connect server (connect) | unary, server-stream                          |
-| `connect-web-h3` | connect-web, HTTP/3            | the baseline's Connect server (connect) | unary, server-stream                          |
-| `grpc-web`       | connect-web's gRPC-Web, HTTP/2 | the baseline's Connect server (connect) | unary, server-stream                          |
-| `json`           | `fetch` and JSON, HTTP/2       | the baseline's JSON API (connect)       | unary, server-stream                          |
-| `json-h3`        | `fetch` and JSON, HTTP/3       | the baseline's JSON API (connect)       | unary, server-stream                          |
+| Lane             | Client                         | Server                                          | Scenarios                                     |
+| ---------------- | ------------------------------ | ----------------------------------------------- | --------------------------------------------- |
+| `webtransport`   | trevrpc-js over WebTransport   | every TrevRPC server                            | the four Echo, burst-stream, live, validation |
+| `websocket`      | trevrpc-js, QMux on WebSocket  | every TrevRPC server                            | the four Echo, burst-stream, live, validation |
+| `connect-web`    | connect-web, HTTP/2            | the Go baseline's Connect server (`connect-go`) | unary, server-stream                          |
+| `connect-web-h3` | connect-web, HTTP/3            | the Go baseline's Connect server (`connect-go`) | unary, server-stream                          |
+| `grpc-web`       | connect-web's gRPC-Web, HTTP/2 | the Go baseline's Connect server (`connect-go`) | unary, server-stream                          |
+| `json`           | `fetch` and JSON, HTTP/2       | the Go baseline's JSON API (`connect-go`)       | unary, server-stream                          |
+| `json-h3`        | `fetch` and JSON, HTTP/3       | the Go baseline's JSON API (`connect-go`)       | unary, server-stream                          |
 
 - The four Echo scenarios are `unary`, `server-stream`, `client-stream`, and
   `bidi`; the TrevRPC lanes also run `burst-stream`, the [live](#live-frames) scenarios and the
@@ -527,13 +532,12 @@ result line. Its lanes, as the `transport` column names them:
 Servers are the interop executables' `server` subcommand (see
 [`interop/README.md`](../interop/README.md)) serving `trevrpc.interop.v1.Echo`, `trevrpc.interop.v1.UnreliableEcho`, `trevrpc.interop.v1.CompressedEcho`, `trevrpc.interop.v1.ValidationBench` and `trevrpc.interop.v1.LiveBench`,
 started with `--dictionary` and the [trained dictionary](#compression).
-The baseline ([`bench/baseline`](baseline/README.md)) follows the same
-contract: it serves the same `Echo` service over gRPC with grpc-go and over the
-Connect protocol with connect-go (both HTTP/2 over TLS, on separate ports, and
-Connect also over HTTP/3 on the UDP port of the same number, for browsers),
-prints `{"grpc":<port>,"connect":<port>,"connect_h3":<port>}` once it is
-accepting, and exits when its stdin reaches EOF. It accepts gzip and zstd requests and compresses its
-responses with the encoding of the request.
+The [baselines](baseline/README.md) with a server, Go's, Rust's and Erlang's, follow the same
+contract: each serves the same `Echo` service over gRPC and, except Erlang's, over the Connect
+protocol (both HTTP/2 over TLS, on separate ports), prints its ports as `{"grpc":<port>,"connect":<port>}`
+once it is accepting, and exits when its stdin reaches EOF. It accepts its library's compressions and
+compresses its responses with the encoding of the request. Go's also serves Connect over HTTP/3 on the
+UDP port of the same number, which it reports as `connect_h3`, for browsers.
 
 Servers must not log per RPC while benchmarking, and must not cap the message
 count or cumulative size of a stream, since `bidi` workers keep one stream open
@@ -554,7 +558,7 @@ for the whole run.
 
 - `--transport quic` dials native QUIC at `--addr`. `--transport tcp` dials
   QMux over TLS at `--tcp-addr`. `--transport grpc` and `--transport connect`
-  are the baseline's gRPC and Connect clients at `--addr`. Every worker shares
+  are a baseline's gRPC and Connect clients at `--addr`. Every worker shares
   one channel, which uses one connection, except that a TrevRPC client uses
   its runtime's defaults: the Rust, Erlang and Swift channels spread QUIC
   calls over several connections (see the Rust guide).
@@ -586,7 +590,7 @@ for the whole run.
   many clients would. One connection measures what one connection carries:
   quic-go and the Go QMux session process each connection's packets on one
   goroutine. Several measure what the server carries. It must not exceed
-  `--concurrency`; the baseline takes only 1, and `run.py --connections`
+  `--concurrency`; the baselines take only 1, and `run.py --connections`
   runs other counts on the TrevRPC transports only.
 - `--warmup` (default 1) seconds run before measuring; `--duration` (default 5) seconds are measured. Durations accept fractions. An operation
   counts (`ops`, its latency, `errors`, `lost`, `slow`) when it finishes inside the
@@ -601,14 +605,14 @@ for the whole run.
   with other workers' do, all finishing together.
 - `--metadata-size` (default 0) adds one request metadata entry, `bench-pad`,
   with a value of that many bytes to every call, to measure the cost of
-  per-call metadata such as a bearer token. The baseline sends it as gRPC
+  per-call metadata such as a bearer token. The baselines send it as gRPC
   metadata or as a Connect request header. With `0`, calls carry no metadata. The maximum is 8192, the
   TrevRPC per-value metadata limit.
 - `--metadata-scope` (default `call`) says where `bench-pad` goes: with
   `connection`, a TrevRPC client sets it as the channel's
   [connection metadata](../wiki/Protocol-and-Wire-Format.md#connection-metadata),
   which crosses each connection in its first calls instead of in every call.
-  The baseline only takes `call`. `run.py --metadata-scopes` runs
+  The baselines only take `call`. `run.py --metadata-scopes` runs
   `connection` only for cells with metadata, on the TrevRPC transports, and
   marks their metadata size with a `c` in its summary.
 - `--messages` (default 100) is the number of messages per streaming call, and

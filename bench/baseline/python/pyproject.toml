@@ -1,0 +1,41 @@
+[project]
+name = "trevrpc-bench-baseline-python"
+version = "0.0.0"
+description = "grpcio and connect-py baselines for TrevRPC's load benchmarks"
+requires-python = ">=3.14"
+dependencies = [
+  # grpc.aio, on gRPC's C core.
+  "grpcio>=1.86",
+  # Google's protobuf runtime, which grpcio-tools generates for.
+  "protobuf>=7",
+  # connect-py's async client, on pyqwest's HTTP client.
+  "connectrpc>=0.14",
+  # connect-py's default protobuf runtime, which protoc-gen-py generates for.
+  "protobuf-py>=0.7",
+  # connect-py's zstd compression imports it.
+  "zstandard>=0.23",
+]
+
+[dependency-groups]
+# The generators of generate.sh.
+generate = ["grpcio-tools>=1.86", "protoc-gen-py>=0.7", "protoc-gen-connectrpc>=0.14"]
+# pytest, and the typeshed stubs of grpcio for pyrefly.
+dev = ["pytest>=9", "types-grpcio>=1.86"]
+
+[tool.uv]
+# Not a distribution: the package runs the script with the locked dependencies.
+package = false
+default-groups = ["generate", "dev"]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]
+
+[tool.pyrefly]
+project-includes = ["*.py"]
+# The generated bindings; grpcio's gRPC module is untyped.
+project-excludes = ["gen/**"]
+# The smoke test imports interop/'s harness.
+search-path = [".", "../../../interop"]
+python-version = "3.14"
+preset = "strict"

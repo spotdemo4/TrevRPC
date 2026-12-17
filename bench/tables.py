@@ -3,10 +3,13 @@
 A table names its options, which become the defaults of the command line (explicit flags still
 win), and a filter over the cells those options span. Tables refer to the packaged servers and
 clients by name: `go` and `rust` run against their own server only, `python` and `swift`, which
-have no server, against the Go server, and the baseline's clients are `grpc` and `connect`.
-Browsers are clients named after themselves, such as `chromium`, whose TrevRPC lanes run against
-every TrevRPC server and whose fetch lanes run against `connect`. The Erlang runtime, which the
-packaged runner leaves out, is `erlang` when named on the command line, and the Android client,
+have no server, against the Go server, and each language's baseline clients and servers are named
+after the protocol and the language, as `grpc-go`, `connect-rust` or `grpc-python` (see
+`baseline_client`). Browsers are clients named after themselves, such as `chromium`, whose TrevRPC
+lanes run against every TrevRPC server and whose fetch lanes run against `connect-go`. The Erlang
+runtime, which the
+packaged runner leaves out, is `erlang` when named on the command line, as is its baseline, and
+the Android client,
 which runs on a device against a `--remote` server or on an emulator the runner boots, is
 `android`, with the Go server as its home server.
 """
@@ -15,6 +18,21 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+
+# The gRPC and Connect protocols of the baselines (see baseline/README.md).
+BASELINE_TRANSPORTS = ("grpc", "connect")
+# Every baseline client, with the compression modes it has besides none. Erlang has no Connect
+# library, and connect-swift does not build on Linux, so neither has a Connect client.
+BASELINE_CLIENTS: dict[str, tuple[str, ...]] = {
+    "grpc-go": ("gzip", "zstd"),
+    "connect-go": ("gzip", "zstd"),
+    "grpc-rust": ("gzip", "zstd"),
+    "connect-rust": ("gzip", "zstd"),
+    "grpc-erlang": ("gzip",),
+    "grpc-python": ("gzip",),
+    "connect-python": ("gzip", "zstd"),
+    "grpc-swift": ("gzip",),
+}
 
 
 @dataclass(frozen=True)
@@ -54,7 +72,7 @@ class Table:
 
     def runs(self, cell: Cell) -> bool:
         """Whether the table runs a cell: it reads the cell, and the cell's client runs it."""
-        return self.keep(cell) and not refused(cell)
+        return self.keep(cell) and runs(cell)
 
 
 # The scenarios the Android client runs (trevrpc-kotlin/interop-android/bench.py): Cronet has no
@@ -83,12 +101,23 @@ CLIENT_VALIDATION_CLIENTS = (
 )
 
 
+def runs(cell: Cell) -> bool:
+    """Whether a client runs a cell, as it does every cell it does not refuse."""
+    return not refused(cell)
+
+
 def refused(cell: Cell) -> bool:
     """The cells a client refuses, which no table runs: only the clients of
-    CLIENT_VALIDATION_CLIENTS check requests themselves, and the Android client runs only
+    CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
+    BASELINE_CLIENTS, each compressing only with its modes, and the Android client runs only
     ANDROID_SCENARIOS, over one connection, with the repeat payload and without compression (see
     README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
+        return True
+    if baseline(cell.client) is not None and (
+        cell.client not in BASELINE_CLIENTS
+        or (cell.compression != "none" and cell.compression not in BASELINE_CLIENTS[cell.client])
+    ):
         return True
     if cell.client == "android":
         return (
@@ -100,14 +129,42 @@ def refused(cell: Cell) -> bool:
     return False
 
 
-# The server a client runs against when its runtime has none.
+# The server a client runs against when its runtime has none, and likewise the baseline server a
+# baseline client runs against when its language's baseline has none.
 HOME_SERVERS = {"python": "go", "swift": "go", "android": "go"}
+
+
+def baseline_client(transport: str, language: str) -> str:
+    """The name of a language's baseline client, or server, of a protocol, as `grpc-rust`."""
+    return f"{transport}-{language}"
+
+
+def baseline(name: str) -> tuple[str, str] | None:
+    """The protocol and the language of a baseline client or server's name, or None for another
+    client."""
+    transport, _, language = name.partition("-")
+    return (transport, language) if transport in BASELINE_TRANSPORTS and language else None
+
+
+def home_server(client: str) -> str:
+    """The server a client runs against in the tables: its own runtime's, or its home server."""
+    if (peer := baseline(client)) is not None:
+        transport, language = peer
+        return baseline_client(transport, HOME_SERVERS.get(language, language))
+    return HOME_SERVERS.get(client, client)
 
 
 def own_server(cell: Cell) -> bool:
     """TrevRPC clients against their own runtime's server, or for a client-only runtime, against
-    its home server; the baselines always are."""
-    return cell.server == HOME_SERVERS.get(cell.client, cell.client)
+    its home server, and likewise the baselines."""
+    return cell.server == home_server(cell.client)
+
+
+def go_or_trevrpc(cell: Cell) -> bool:
+    """Every cell but those of the other languages' baselines, which only the tables that compare
+    each runtime with its own language's libraries run: comparison, lossy and link."""
+    peer = baseline(cell.client)
+    return peer is None or peer[1] == "go"
 
 
 def comparison(cell: Cell) -> bool:
@@ -115,25 +172,32 @@ def comparison(cell: Cell) -> bool:
 
 
 def compression(cell: Cell) -> bool:
-    if not own_server(cell):
+    if not own_server(cell) or not go_or_trevrpc(cell):
         return False
     if cell.scenario == "bidi":
         # Wire bytes at every size for Go over QUIC and the baselines; throughput at 1 KiB.
-        every_size = cell.client in ("go", "grpc", "connect") and cell.transport != "tcp"
+        every_size = cell.client in ("go", "grpc-go", "connect-go") and cell.transport != "tcp"
         return every_size or cell.size == 1024
     if cell.size != 1024:
         return False
     if cell.scenario == "unary":
-        return cell.client in ("rust", "grpc") and cell.transport != "tcp"
-    return cell.client in ("rust", "grpc")
+        return cell.client in ("rust", "grpc-go") and cell.transport != "tcp"
+    return cell.client in ("rust", "grpc-go")
+
+
+# The gRPC and Connect clients the link table runs next to Rust's: Go's, and Rust's own.
+LINK_GRPC = ("grpc-go", "grpc-rust")
+LINK_CONNECT = ("connect-go", "connect-rust")
 
 
 def link(cell: Cell) -> bool:
     if not own_server(cell) or cell.transport == "tcp":
         return False
     if cell.scenario == "bidi":
-        return cell.size == 4096 and cell.client in ("rust", "grpc")
-    return cell.client in ("rust", "grpc") or (cell.client == "connect" and cell.size == 1024)
+        return cell.size == 4096 and cell.client in ("rust", *LINK_GRPC)
+    return cell.client in ("rust", *LINK_GRPC) or (
+        cell.client in LINK_CONNECT and cell.size == 1024
+    )
 
 
 def lossy(cell: Cell) -> bool:
@@ -200,7 +264,16 @@ def browser(cell: Cell) -> bool:
     client, each against its own server."""
     if cell.client == "chromium":
         return True
-    return own_server(cell) and (cell.transport == "quic" or cell.client == "connect")
+    return own_server(cell) and (cell.transport == "quic" or cell.client == "connect-go")
+
+
+def access(cell: Cell) -> bool:
+    """The cells of the lossy links, without the other languages' baselines."""
+    return lossy(cell) and go_or_trevrpc(cell)
+
+
+def own_server_go_or_trevrpc(cell: Cell) -> bool:
+    return own_server(cell) and go_or_trevrpc(cell)
 
 
 def browser_compression(cell: Cell) -> bool:
@@ -360,7 +433,7 @@ TABLES: dict[str, Table] = {
         },
         lossy,
     ),
-    "access": Table("Access networks", {**IMPAIRED, "netem": ACCESS}, lossy),
+    "access": Table("Access networks", {**IMPAIRED, "netem": ACCESS}, access),
     "coverage": Table(
         "Poor coverage",
         {
@@ -371,7 +444,7 @@ TABLES: dict[str, Table] = {
             "messages": 10,
             "netem": [COVERAGE],
         },
-        own_server,
+        own_server_go_or_trevrpc,
     ),
     "browser": Table(
         "Browsers",
@@ -417,7 +490,7 @@ TABLES: dict[str, Table] = {
             "metadata_scopes": ["call", "connection"],
             "concurrency": [1, 64],
         },
-        own_server,
+        own_server_go_or_trevrpc,
     ),
     "burst": Table(
         "Bursts after idle pauses",

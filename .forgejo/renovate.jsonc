@@ -80,14 +80,14 @@
         "trevrpc-go/go.mod",
         "trevrpc-go/go.sum",
         "trevrpc-go/gomod2nix.toml",
-        "bench/baseline/go.mod",
-        "bench/baseline/go.sum",
-        "bench/baseline/gomod2nix.toml",
+        "bench/baseline/go/go.mod",
+        "bench/baseline/go/go.sum",
+        "bench/baseline/go/gomod2nix.toml",
         "trevrpc-go/trevrpcpb/*.pb.go",
         "trevrpc-go/cmd/trevrpc-interop/interoppb/*.pb.go",
         "trevrpc-go/cmd/trevrpc-interop/interoppb/*.trevrpc.go",
-        "bench/baseline/echopb/*.pb.go",
-        "bench/baseline/echopb/echopbconnect/*.connect.go",
+        "bench/baseline/go/echopb/*.pb.go",
+        "bench/baseline/go/echopb/echopbconnect/*.connect.go",
         "trevrpc-js/package.json",
         "trevrpc-js/package-lock.json",
         "trevrpc-erlang/rebar.config",
@@ -103,7 +103,9 @@
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.config",
         "trevrpc-erlang/protoc-gen-trevrpc-elixir/rebar.lock",
         "trevrpc-erlang/interop/src/generated/*.erl",
-        "trevrpc-swift/Package.resolved"
+        "trevrpc-swift/Package.resolved",
+        "bench/baseline/swift/Package.resolved",
+        "bench/baseline/swift/Sources/BaselineBench/gen/*.swift"
       ],
       "executionMode": "branch"
     }
@@ -208,8 +210,8 @@
           "trevrpc-go/trevrpcpb/*.pb.go",
           "trevrpc-go/cmd/trevrpc-interop/interoppb/*.pb.go",
           "trevrpc-go/cmd/trevrpc-interop/interoppb/*.trevrpc.go",
-          "bench/baseline/echopb/*.pb.go",
-          "bench/baseline/echopb/echopbconnect/*.connect.go"
+          "bench/baseline/go/echopb/*.pb.go",
+          "bench/baseline/go/echopb/echopbconnect/*.connect.go"
         ],
         "executionMode": "branch"
       }
@@ -275,13 +277,18 @@
     },
 
     // update swift deps: renovate edits Package.swift and the updated packages' pins in
-    // Package.resolved, then update-swift-deps resolves their dependencies. The Nix package
+    // Package.resolved, then update-swift-deps resolves their dependencies, and regenerates the
+    // Swift baseline's bindings. The Nix package
     // fetches each pin by its commit, so updates of different packages don't conflict
     {
       "matchManagers": ["swift"],
       "postUpgradeTasks": {
         "commands": ["nix run .#update-swift-deps"],
-        "fileFilters": ["trevrpc-swift/Package.resolved"],
+        "fileFilters": [
+          "trevrpc-swift/Package.resolved",
+          "bench/baseline/swift/Package.resolved",
+          "bench/baseline/swift/Sources/BaselineBench/gen/*.swift"
+        ],
         "executionMode": "branch"
       }
     },

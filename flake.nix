@@ -266,14 +266,14 @@
               gomod2nix.packages.${system}.default
             ];
             script = ''
-              for module in trevrpc-go trevrpc-go/qmux trevrpc-go/oteltrevrpc trevrpc-go/protovalidatetrevrpc trevrpc-go/cmd/trevrpc-interop bench/baseline; do
+              for module in trevrpc-go trevrpc-go/qmux trevrpc-go/oteltrevrpc trevrpc-go/protovalidatetrevrpc trevrpc-go/cmd/trevrpc-interop bench/baseline/go; do
                 go -C "$module" mod tidy
                 gomod2nix generate --with-deps --dir "$module"
               done
 
               go -C trevrpc-go test ./trevrpcpb -run '^TestGeneratedCodeMatchesProto$' -update
               go -C trevrpc-go/cmd/trevrpc-interop test ./interoppb -run '^TestGeneratedCodeMatchesProto$' -update
-              go -C bench/baseline test ./echopb -run '^TestGeneratedCodeMatchesProto$' -update
+              go -C bench/baseline/go test ./echopb -run '^TestGeneratedCodeMatchesProto$' -update
             '';
           };
 
@@ -327,9 +327,14 @@
           # dependencies. With --update, as lock file maintenance runs it, every pin moves to the
           # newest version Package.swift allows. The Nix package fetches each pin by its commit, so
           # there is no hash to refresh.
+          #
+          # It does the same for the Swift baseline of the load benchmarks, and regenerates its
+          # committed bindings with the generators of the versions it resolved, whose output its
+          # generated check compares against.
           update-swift-deps = {
             packages = with pkgs; [
               git
+              protobuf
               swift
               swiftpm
             ];
@@ -345,7 +350,14 @@
 
               scratch=$(mktemp -d)
               trap 'rm -rf -- "$scratch"' EXIT
-              swift package --package-path trevrpc-swift --scratch-path "$scratch" "$command"
+              swift package --package-path trevrpc-swift --scratch-path "$scratch/trevrpc" "$command"
+
+              baseline=bench/baseline/swift
+              swift package --package-path "$baseline" --scratch-path "$scratch/baseline" "$command"
+              for plugin in protoc-gen-swift protoc-gen-grpc-swift-2; do
+                swift build --package-path "$baseline" --scratch-path "$scratch/baseline" --product "$plugin"
+              done
+              PATH="$scratch/baseline/debug:$PATH" "$baseline/generate.sh"
             '';
           };
 
@@ -513,7 +525,10 @@
             # nix run .#trevrpc-bench: the load benchmarks; see bench/README.md.
             trevrpc-bench = pkgs.callPackage ./bench {
               inherit (self.packages.${system})
-                trevrpc-bench-baseline
+                trevrpc-bench-baseline-go
+                trevrpc-bench-baseline-python
+                trevrpc-bench-baseline-rust
+                trevrpc-bench-baseline-swift
                 trevrpc-go-interop
                 trevrpc-js
                 trevrpc-py-interop
@@ -523,7 +538,19 @@
             };
             # nix run .#trevrpc-bench-micro: the Go and Rust microbenchmarks, from the checkout.
             trevrpc-bench-micro = pkgs.callPackage ./bench/micro.nix { };
-            trevrpc-bench-baseline = pkgs.callPackage ./bench/baseline { inherit interopProto; };
+            # Each runtime's stock gRPC and Connect libraries, which the load benchmarks compare
+            # TrevRPC with; see bench/baseline/README.md.
+            trevrpc-bench-baseline-go = pkgs.callPackage ./bench/baseline/go { inherit interopProto; };
+            trevrpc-bench-baseline-rust = pkgs.callPackage ./bench/baseline/rust { inherit interopProto; };
+            trevrpc-bench-baseline-erlang = erlang.callPackage ./bench/baseline/erlang {
+              inherit interopProto;
+            };
+            trevrpc-bench-baseline-python = pkgs.callPackage ./bench/baseline/python {
+              inherit interopProto;
+            };
+            trevrpc-bench-baseline-swift = pkgs.callPackage ./bench/baseline/swift {
+              inherit interopProto;
+            };
             # nix run .#trevrpc-cli -- generate ...: the code generator; see cli/README.md. Its static
             # executable is trevrpc-cli.x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl).
             trevrpc-cli = pkgs.callPackage ./cli { inherit licenseFile trevrpcProto interopProto; };
@@ -570,7 +597,11 @@
             trevrpc-py = callChecks ./trevrpc-py;
             trevrpc-rust = callChecks ./trevrpc-rust;
             trevrpc-swift = callChecks ./trevrpc-swift;
-            trevrpc-bench-baseline = callChecks ./bench/baseline;
+            trevrpc-bench-baseline-go = callChecks ./bench/baseline/go;
+            trevrpc-bench-baseline-rust = callChecks ./bench/baseline/rust;
+            trevrpc-bench-baseline-erlang = callChecks ./bench/baseline/erlang;
+            trevrpc-bench-baseline-python = callChecks ./bench/baseline/python;
+            trevrpc-bench-baseline-swift = callChecks ./bench/baseline/swift;
             trevrpc-cli = callChecks ./cli;
 
             bench = pkgs.callPackage ./bench/check.nix {
@@ -633,12 +664,14 @@
                 pyrefly
               ];
               # bench/ and trevrpc-kotlin/interop-android/ have their own configs, which pyrefly
-              # uses for the files it is given.
+              # uses for the files it is given. The Python baseline imports grpcio, connect-py and
+              # code it generates, which only its own package has, so its typecheck check checks it.
               script = ''
                 ruff check
                 ruff format --check
                 pyrefly check --min-severity warn
-                pyrefly check --min-severity warn bench trevrpc-kotlin/interop-android
+                pyrefly check --min-severity warn --project-excludes 'bench/baseline/python/**' \
+                  bench trevrpc-kotlin/interop-android
               '';
             };
 

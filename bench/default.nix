@@ -5,7 +5,10 @@
   iproute2,
   util-linux,
   zstd,
-  trevrpc-bench-baseline,
+  trevrpc-bench-baseline-go,
+  trevrpc-bench-baseline-python,
+  trevrpc-bench-baseline-rust,
+  trevrpc-bench-baseline-swift,
   trevrpc-go-interop,
   trevrpc-js,
   trevrpc-py-interop,
@@ -29,8 +32,9 @@ callPackage ../interop/runner.nix {
   ];
   # The traces that profiles name with `trace NAME`; see traces.nix.
   env.TREVRPC_BENCH_TRACES = "${callPackage ./traces.nix { }}";
-  # Every server and client (Python and Swift have a client only), plus the grpc-go and connect-go baselines, and on
-  # Linux Chromium, from the browsers playwright-driver ships.
+  # Every server and client (Python and Swift have a client only), plus the same languages' gRPC
+  # and Connect baselines (see baseline/README.md), and on Linux Chromium, from the browsers
+  # playwright-driver ships. The Erlang runtime and its baseline are named on the command line.
   defaults = {
     server = [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
@@ -42,7 +46,12 @@ callPackage ../interop/runner.nix {
       "python=${lib.getExe trevrpc-py-interop}"
       "swift=${lib.getExe' trevrpc-swift "trevrpc-interop-swift"}"
     ];
-    baseline = lib.getExe trevrpc-bench-baseline;
+    baseline = [
+      "go=${lib.getExe trevrpc-bench-baseline-go}"
+      "rust=${lib.getExe trevrpc-bench-baseline-rust}"
+      "python=${lib.getExe trevrpc-bench-baseline-python}"
+      "swift=${lib.getExe trevrpc-bench-baseline-swift}"
+    ];
     browser = lib.optionals stdenv.hostPlatform.isLinux [ "chromium" ];
   };
 }

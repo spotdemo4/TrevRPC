@@ -1,0 +1,13 @@
+--- a/src/chatterbox_h2_stream_set.erl
++++ b/src/chatterbox_h2_stream_set.erl
+@@ -1047,7 +1047,9 @@
+                     %% if we sent all these bytes the window would be less than 0
+                     %% we delved too deep, and too greedily
+                     %% try to roll things back
+-                    ets:insert(Streams#stream_set.table, StreamFun0(OldStream)),
++                    %% OldStream is what StreamFun0 returned, so applying
++                    %% StreamFun0 again would queue its body a second time.
++                    ets:insert(Streams#stream_set.table, OldStream),
+                     increment_socket_send_window(BytesSent, Streams);
+                 false ->
+                     %% ok, its now safe to apply these actions

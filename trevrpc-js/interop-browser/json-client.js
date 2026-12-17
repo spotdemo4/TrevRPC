@@ -1,4 +1,4 @@
-// The load benchmark's JSON client: the baseline's JSON API (bench/baseline/echo_json.go) called
+// The load benchmark's JSON client: the baseline's JSON API (bench/baseline/go/echo_json.go) called
 // with plain fetch, as most web apps call their server, with no RPC framework. Its methods match a
 // connect-web Echo client's, so the benchmark runs either the same way.
 

@@ -35,10 +35,11 @@ no-positional-arg-support = true
 command = "erlfmt"
 options = ["--write"]
 includes = ["*.erl", "*.hrl", "*.app.src", "rebar.config"]
-# Kept as protoc-gen-trevrpc-erlang, protoc-gen-trevrpc-gleam and protoc-gen-trevrpc-elixir generate
-# them, which checks compare against.
+# Kept as protoc-gen-trevrpc-erlang, protoc-gen-trevrpc-gleam, protoc-gen-trevrpc-elixir and gpb
+# generate them, which checks compare against.
 excludes = [
   "trevrpc-erlang/interop/src/generated/*",
+  "bench/baseline/erlang/src/generated/*",
   "cli/tests/erlang/expected/**",
   "cli/tests/elixir/expected/**",
   "cli/tests/gleam/expected/**",

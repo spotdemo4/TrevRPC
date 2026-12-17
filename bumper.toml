@@ -9,7 +9,17 @@ breaking-changes = false
 # [patch.crates-io] to take it. As a package of its own, its commits would release it to 0.18.0, and
 # bumper would rewrite crates.io's ring in cli/Cargo.lock too (llc/bumper#139). Its changes only
 # reach this workspace's own builds, never the published crates, so they release nothing.
-ignore-directories = ["trevrpc-rust/crates/ring-rind"]
+#
+# The benchmark baselines of the other languages (see bench/baseline/README.md) are never published
+# either, and their manifests' versions mean nothing; the Go one, which has no version in its
+# source, is in the group below.
+ignore-directories = [
+  "trevrpc-rust/crates/ring-rind",
+  "bench/baseline/erlang",
+  "bench/baseline/python",
+  "bench/baseline/rust",
+  "bench/baseline/swift",
+]
 
 # SwiftPM gives a package no version to build with, so protoc-gen-trevrpc-swift's --version takes
 # its own from this file, in which bumper replaces the old version with the new one when the trevrpc
@@ -27,7 +37,7 @@ paths = ["trevrpc-swift/Sources/protoc-gen-trevrpc-swift/Version.swift"]
 [groups.trevrpc]
 packages = [
   ".",
-  "bench/baseline",
+  "bench/baseline/go",
   "trevrpc-erlang",
   "trevrpc-erlang/interop",
   "trevrpc-erlang/protoc-gen-*",

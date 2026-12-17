@@ -1,0 +1,9 @@
+{application, trevrpc_bench_baseline, [
+    {description, "grpcbox baseline of TrevRPC's load benchmarks"},
+    {vsn, "0.0.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, ssl, grpcbox]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]}
+]}.

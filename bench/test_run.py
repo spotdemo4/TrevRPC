@@ -15,6 +15,7 @@ from typing import cast
 
 import run
 import tables
+from harness import NamedCommand
 
 RESULT = {
     "scenario": "unary",
@@ -210,7 +211,7 @@ class SummaryTest(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            [1, 1], [cell.connections for cell in matrix.cells("grpc", "grpc", "grpc", None)]
+            [1, 1], [cell.connections for cell in matrix.cells("grpc-go", "grpc-go", "grpc", None)]
         )
         result = run.parse_result("go", "go", json.dumps({**RESULT, "connections": 4}))
         self.assertEqual("4", result.row()[4])
@@ -307,7 +308,7 @@ class BrowserTest(unittest.TestCase):
 
         runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         flags = ["--browser", "chromium", "--url", "https://127.0.0.1:1"]
-        runner.run_matrix("chromium", "connect", run.BROWSER_COMMAND, "grpc-web", flags, None)
+        runner.run_matrix("chromium", "connect-go", run.BROWSER_COMMAND, "grpc-web", flags, None)
 
         self.assertEqual(
             [["trevrpc-interop-browser", "bench", *flags, "--transport", "grpc-web",
@@ -330,7 +331,7 @@ class BrowserTest(unittest.TestCase):
 
         runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
         runner.run_matrix("chromium", "go", run.BROWSER_COMMAND, "webtransport", [], None)
-        runner.run_matrix("chromium", "connect", run.BROWSER_COMMAND, "connect-web", [], None)
+        runner.run_matrix("chromium", "connect-go", run.BROWSER_COMMAND, "connect-web", [], None)
 
         self.assertEqual(1, len(commands))
         self.assertEqual(
@@ -418,10 +419,14 @@ class CompressionTest(unittest.TestCase):
 
     def test_compression_needs_the_records_payload(self) -> None:
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            _ = run.parse_args(["--baseline", "b", "--compressions", "none,zstd"])
+            _ = run.parse_args(["--baseline", "go=b", "--compressions", "none,zstd"])
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            _ = run.parse_args(["--baseline", "b", "--payload", "records", "--compressions", "lz4"])
-        args = run.parse_args(["--baseline", "b", "--payload", "records", "--compressions", "zstd"])
+            _ = run.parse_args(
+                ["--baseline", "go=b", "--payload", "records", "--compressions", "lz4"]
+            )
+        args = run.parse_args(
+            ["--baseline", "go=b", "--payload", "records", "--compressions", "zstd"]
+        )
         self.assertEqual(["zstd"], args.compressions)
 
     def test_the_dictionary_is_trained_the_same_way_every_time(self) -> None:
@@ -453,7 +458,7 @@ class MatrixTest(unittest.TestCase):
             [("unary", None), ("unreliable-paced", 100), ("unreliable-paced", 1000)],
             [(cell.scenario, cell.rate) for cell in cells],
         )
-        self.assertEqual([], matrix.cells("grpc", "grpc", "grpc", None)[1:])
+        self.assertEqual([], matrix.cells("grpc-go", "grpc-go", "grpc", None)[1:])
 
     def test_live_cells_run_once_per_rate_with_the_repeat_payload_on_trevrpc_only(self) -> None:
         matrix = run.Matrix(
@@ -467,12 +472,12 @@ class MatrixTest(unittest.TestCase):
              ("live-droppable", 60)],
             [(cell.scenario, cell.rate) for cell in cells],
         )  # fmt: skip
-        self.assertEqual(1, len(matrix.cells("grpc", "grpc", "grpc", None)))
-        self.assertEqual(1, len(matrix.cells("connect", "connect", "connect", None)))
+        self.assertEqual(1, len(matrix.cells("grpc-go", "grpc-go", "grpc", None)))
+        self.assertEqual(1, len(matrix.cells("connect-go", "connect-go", "connect", None)))
         # Both browser lanes run them, and the fetch lanes do not.
         self.assertEqual(5, len(matrix.cells("chromium", "go", "webtransport", None)))
         self.assertEqual(5, len(matrix.cells("chromium", "go", "websocket", None)))
-        self.assertEqual(1, len(matrix.cells("chromium", "connect", "json", None)))
+        self.assertEqual(1, len(matrix.cells("chromium", "connect-go", "json", None)))
         records = replace(matrix, payload="records")
         self.assertEqual(
             [("unary", None)],
@@ -531,7 +536,7 @@ class MatrixTest(unittest.TestCase):
             [(cell.scenario, cell.concurrency) for cell in cells],
         )  # fmt: skip
         # Nor does the default matrix run them at 64.
-        default = run.build_matrix(run.parse_args(["--baseline", "b"]))
+        default = run.build_matrix(run.parse_args(["--baseline", "go=b"]))
         self.assertEqual(
             [1],
             sorted({
@@ -553,17 +558,17 @@ class MatrixTest(unittest.TestCase):
             [("unary", None), ("validation-unary", "none"), ("validation-unary", "cel")],
             [(cell.scenario, cell.validation) for cell in cells],
         )
-        self.assertEqual(1, len(matrix.cells("grpc", "grpc", "grpc", None)))
+        self.assertEqual(1, len(matrix.cells("grpc-go", "grpc-go", "grpc", None)))
         # The browsers' TrevRPC lanes run them; their fetch lanes have no ValidationBench.
         for transport in run.TREVRPC_BROWSER_TRANSPORTS:
             self.assertEqual(3, len(matrix.cells("chromium", "go", transport, None)))
-        self.assertEqual(1, len(matrix.cells("chromium", "connect", "connect-web", None)))
+        self.assertEqual(1, len(matrix.cells("chromium", "connect-go", "connect-web", None)))
 
     def test_validations_must_be_known(self) -> None:
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            _ = run.parse_args(["--baseline", "b", "--validations", "none,all"])
+            _ = run.parse_args(["--baseline", "go=b", "--validations", "none,all"])
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            _ = run.parse_args(["--baseline", "b", "--client-validations", "off,yes"])
+            _ = run.parse_args(["--baseline", "go=b", "--client-validations", "off,yes"])
 
     def test_validation_cells_run_once_per_client_validation(self) -> None:
         matrix = run.Matrix(
@@ -649,21 +654,21 @@ class MatrixTest(unittest.TestCase):
             # A burst takes as long as its messages need, so no late count.
             self.assertNotIn("--slow-us", command)
         # The baselines have no burst client, and fetch cannot stream a request.
-        self.assertEqual(1, len(matrix.cells("grpc", "grpc", "grpc", None)))
-        self.assertEqual(1, len(matrix.cells("chromium", "connect", "connect-web", None)))
+        self.assertEqual(1, len(matrix.cells("grpc-go", "grpc-go", "grpc", None)))
+        self.assertEqual(1, len(matrix.cells("chromium", "connect-go", "connect-web", None)))
 
     def test_pause_defaults_to_a_second_and_must_not_be_negative(self) -> None:
-        self.assertEqual(1.0, run.build_matrix(run.parse_args(["--baseline", "b"])).pause)
-        args = run.parse_args(["--baseline", "b", "--pause", "0"])
+        self.assertEqual(1.0, run.build_matrix(run.parse_args(["--baseline", "go=b"])).pause)
+        args = run.parse_args(["--baseline", "go=b", "--pause", "0"])
         self.assertEqual(0.0, run.build_matrix(args).pause)
-        self.assertEqual(86400.0, run.parse_args(["--baseline", "b", "--pause", "86400"]).pause)
+        self.assertEqual(86400.0, run.parse_args(["--baseline", "go=b", "--pause", "86400"]).pause)
         for pause in ("-1", "inf", "soon", "86400.5"):
             with (
                 self.subTest(pause=pause),
                 self.assertRaises(SystemExit),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-                _ = run.parse_args(["--baseline", "b", "--pause", pause])
+                _ = run.parse_args(["--baseline", "go=b", "--pause", pause])
 
     def test_rates_must_be_positive(self) -> None:
         for rates in ("0", "10,-1", "fast"):
@@ -672,7 +677,7 @@ class MatrixTest(unittest.TestCase):
                 self.assertRaises(SystemExit),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-                _ = run.parse_args(["--baseline", "b", "--rates", rates])
+                _ = run.parse_args(["--baseline", "go=b", "--rates", rates])
 
 
 class TableTest(unittest.TestCase):
@@ -683,18 +688,18 @@ class TableTest(unittest.TestCase):
         for client in ("go", "rust")
         for server in ("go", "rust")
         for transport in ("quic", "tcp")
-    ] + [("grpc", "grpc", "grpc"), ("connect", "connect", "connect")]
+    ] + [("grpc-go", "grpc-go", "grpc"), ("connect-go", "connect-go", "connect")]
     # And a browser's lanes: TrevRPC against each TrevRPC server, fetch against Connect.
     BROWSER_PAIRS = [
         ("chromium", server, transport)
         for server in ("go", "rust")
         for transport in run.TREVRPC_BROWSER_TRANSPORTS
-    ] + [("chromium", "connect", transport) for transport in run.FETCH_TRANSPORTS]
+    ] + [("chromium", "connect-go", transport) for transport in run.FETCH_TRANSPORTS]
 
     def cells(self, table: str) -> dict[tuple[str, str], int]:
         args = run.parse_args(
             ["--table", table, "--server", "go=go", "--server", "rust=rust",
-             "--client", "go=go", "--client", "rust=rust", "--baseline", "baseline",
+             "--client", "go=go", "--client", "rust=rust", "--baseline", "go=baseline",
              "--browser", "chromium"]
         )  # fmt: skip
         matrix = run.build_matrix(args)
@@ -704,7 +709,7 @@ class TableTest(unittest.TestCase):
                 count = len(matrix.cells(client, server, transport, profile))
                 if count:
                     if client not in run.BROWSERS:
-                        self.assertEqual(client, server, (table, client, server))
+                        self.assertEqual(tables.home_server(client), server, (table, client))
                     key = (client, transport)
                     counts[key] = counts.get(key, 0) + count
         return counts
@@ -712,22 +717,22 @@ class TableTest(unittest.TestCase):
     def test_tables_run_only_the_cells_their_wiki_table_reads(self) -> None:
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 12, ("rust", "quic"): 12, ("rust", "tcp"): 12,
-             ("grpc", "grpc"): 12, ("connect", "connect"): 12},
+             ("grpc-go", "grpc"): 12, ("connect-go", "connect"): 12},
             self.cells("comparison"),
         )  # fmt: skip
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 4, ("rust", "quic"): 12, ("rust", "tcp"): 8,
-             ("grpc", "grpc"): 15, ("connect", "connect"): 9},
+             ("grpc-go", "grpc"): 15, ("connect-go", "connect"): 9},
             self.cells("compression"),
         )  # fmt: skip
         self.assertEqual(
-            {("rust", "quic"): 12, ("grpc", "grpc"): 9, ("connect", "connect"): 3},
+            {("rust", "quic"): 12, ("grpc-go", "grpc"): 9, ("connect-go", "connect"): 3},
             self.cells("link"),
         )
         # Six cells per profile for Go over QUIC, five over TCP, four for gRPC.
         self.assertEqual(18, self.cells("lossy")[("go", "quic")])
         self.assertEqual(15, self.cells("lossy")[("go", "tcp")])
-        self.assertEqual(12, self.cells("lossy")[("grpc", "grpc")])
+        self.assertEqual(12, self.cells("lossy")[("grpc-go", "grpc")])
         # The access networks run the same cells as the lossy links, over five profiles.
         lossy = self.cells("lossy")
         self.assertEqual(
@@ -740,14 +745,14 @@ class TableTest(unittest.TestCase):
         # Poor coverage: three scenarios with one and four workers, on every lane.
         self.assertEqual(
             {("go", "quic"): 6, ("go", "tcp"): 6, ("rust", "quic"): 6, ("rust", "tcp"): 6,
-             ("grpc", "grpc"): 6, ("connect", "connect"): 6},
+             ("grpc-go", "grpc"): 6, ("connect-go", "connect"): 6},
             self.cells("coverage"),
         )  # fmt: skip
         # Browsers run in their own tables, with the native clients over QUIC and connect-go's
         # for reference; their TrevRPC lanes run against both servers, and fetch has no client
         # streams.
         self.assertEqual(
-            {("go", "quic"): 16, ("rust", "quic"): 16, ("connect", "connect"): 16,
+            {("go", "quic"): 16, ("rust", "quic"): 16, ("connect-go", "connect"): 16,
              ("chromium", "webtransport"): 32, ("chromium", "websocket"): 32,
              ("chromium", "connect-web"): 8, ("chromium", "connect-web-h3"): 8,
              ("chromium", "grpc-web"): 8, ("chromium", "json"): 8, ("chromium", "json-h3"): 8},
@@ -790,15 +795,87 @@ class TableTest(unittest.TestCase):
         # Connection metadata runs with metadata, on TrevRPC only.
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 12, ("rust", "quic"): 12, ("rust", "tcp"): 12,
-             ("grpc", "grpc"): 8, ("connect", "connect"): 8},
+             ("grpc-go", "grpc"): 8, ("connect-go", "connect"): 8},
             self.cells("metadata"),
         )  # fmt: skip
+
+    def test_tables_run_each_languages_baselines_where_they_compare_runtimes(self) -> None:
+        # Each language's baselines, against their own server, or Python's and Swift's against
+        # Go's; Erlang and Swift have no Connect client.
+        peers = [
+            ("grpc-rust", "grpc-rust", "grpc"), ("connect-rust", "connect-rust", "connect"),
+            ("grpc-erlang", "grpc-erlang", "grpc"), ("connect-erlang", "connect-erlang", "connect"),
+            ("grpc-python", "grpc-go", "grpc"), ("connect-python", "connect-go", "connect"),
+            ("grpc-swift", "grpc-go", "grpc"), ("connect-swift", "connect-go", "connect"),
+        ]  # fmt: skip
+
+        def cells(table: str) -> dict[str, int]:
+            args = run.parse_args(["--table", table, "--baseline", "go=go"])
+            matrix = run.build_matrix(args)
+            counts = {
+                client: sum(
+                    len(matrix.cells(client, server, transport, profile))
+                    for profile in args.netem or [None]
+                )
+                for client, server, transport in peers
+            }
+            return {client: count for client, count in counts.items() if count}
+
+        # The comparison and lossy tables run every one of them as they run Go's.
+        grpc_go = self.cells("comparison")[("grpc-go", "grpc")]
+        self.assertEqual(
+            dict.fromkeys(
+                ["grpc-rust", "connect-rust", "grpc-erlang", "grpc-python", "connect-python",
+                 "grpc-swift"],
+                grpc_go,
+            ),
+            cells("comparison"),
+        )  # fmt: skip
+        self.assertEqual(self.cells("lossy")[("grpc-go", "grpc")], cells("lossy")["grpc-python"])
+        # The link table runs Rust's next to Go's, with the compression modes they have.
+        self.assertEqual({"grpc-rust": 9, "connect-rust": 3}, cells("link"))
+        # The other tables run Go's only.
+        for table in ("compression", "access", "coverage", "metadata", "browser"):
+            with self.subTest(table=table):
+                self.assertEqual({}, cells(table))
+
+    def test_baselines_run_against_their_own_server_or_their_home_one(self) -> None:
+        baselines = [
+            NamedCommand(name, [name]) for name in ("go", "rust", "erlang", "python", "swift")
+        ]
+
+        def runs(language: str, ports: dict[str, int]) -> list[tuple[str, str, str]]:
+            return [
+                (client, server, transport)
+                for client, server, _, transport in run.baseline_runs(
+                    language, PortsServer(ports), baselines
+                )
+            ]
+
+        self.assertEqual(
+            [("grpc-go", "grpc-go", "grpc"), ("connect-go", "connect-go", "connect"),
+             ("grpc-python", "grpc-go", "grpc"), ("connect-python", "connect-go", "connect"),
+             ("grpc-swift", "grpc-go", "grpc"), ("connect-swift", "connect-go", "connect")],
+            runs("go", {"grpc": 1, "connect": 2, "connect_h3": 2}),
+        )  # fmt: skip
+        self.assertEqual(
+            [("grpc-rust", "grpc-rust", "grpc"), ("connect-rust", "connect-rust", "connect")],
+            runs("rust", {"grpc": 1, "connect": 2}),
+        )
+        # A server runs only the protocols it reports.
+        self.assertEqual([("grpc-erlang", "grpc-erlang", "grpc")], runs("erlang", {"grpc": 1}))
+
+    def test_a_baseline_without_a_server_needs_its_home_baseline(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            _ = run.parse_args(["--baseline", "python=py"])
+        args = run.parse_args(["--baseline", "go=go", "--baseline", "python=py"])
+        self.assertEqual(["go", "python"], [baseline.name for baseline in args.baseline])
 
     def test_tables_run_the_erlang_client_against_its_own_server(self) -> None:
         def cells(table: str) -> dict[str, int]:
             args = run.parse_args(
                 ["--table", table, "--server", "erlang=erlang", "--client", "erlang=erlang",
-                 "--baseline", "baseline"]
+                 "--baseline", "go=baseline"]
             )  # fmt: skip
             matrix = run.build_matrix(args)
             return {
@@ -845,7 +922,7 @@ class TableTest(unittest.TestCase):
                 self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "live", "rust"))
 
     def test_the_live_table_runs_two_loads_not_their_cross_product_over_three_links(self) -> None:
-        args = run.parse_args(["--table", "live", "--baseline", "b"])
+        args = run.parse_args(["--table", "live", "--baseline", "go=b"])
 
         self.assertEqual(["live", "live-droppable"], args.scenarios)
         self.assertEqual([1], args.concurrency)
@@ -862,7 +939,7 @@ class TableTest(unittest.TestCase):
 
     def test_explicit_flags_override_the_table(self) -> None:
         args = run.parse_args(
-            ["--table", "lossy", "--netem", "delay 1ms", "--sizes", "64", "--baseline", "b"]
+            ["--table", "lossy", "--netem", "delay 1ms", "--sizes", "64", "--baseline", "go=b"]
         )
 
         self.assertEqual(["delay 1ms"], args.netem)
@@ -870,18 +947,18 @@ class TableTest(unittest.TestCase):
         self.assertEqual(20.0, args.duration)
 
     def test_impaired_tables_run_long_windows(self) -> None:
-        lossy = run.parse_args(["--table", "lossy", "--baseline", "b"])
-        access = run.parse_args(["--table", "access", "--baseline", "b"])
+        lossy = run.parse_args(["--table", "lossy", "--baseline", "go=b"])
+        access = run.parse_args(["--table", "access", "--baseline", "go=b"])
 
-        browser = run.parse_args(["--table", "browser-lossy", "--baseline", "b"])
-        live = run.parse_args(["--table", "live", "--baseline", "b"])
+        browser = run.parse_args(["--table", "browser-lossy", "--baseline", "go=b"])
+        live = run.parse_args(["--table", "live", "--baseline", "go=b"])
 
         # Burst loss, deep queues and outages every 5 s all need long windows.
         for table in (lossy, access, browser, live):
             self.assertEqual((20.0, 3.0), (table.duration, table.warmup))
 
     def test_the_burst_table_holds_about_twenty_bursts_of_a_worker_per_window(self) -> None:
-        burst = run.parse_args(["--table", "burst", "--baseline", "b"])
+        burst = run.parse_args(["--table", "burst", "--baseline", "go=b"])
 
         # A burst a second, and the warmup takes the first, which opens the stream.
         self.assertEqual(

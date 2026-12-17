@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Runs every load-benchmark client against every server over every native transport, plus the
-grpc-go and connect-go baselines and the browsers' lanes; see README.md.
+"""Runs every load-benchmark client against every server over every native transport, plus each
+language's gRPC and Connect baselines and the browsers' lanes; see README.md.
 
-    run.py --server NAME=CMD... --client NAME=CMD... [--baseline CMD] [--browser NAME...]
+    run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...]
+           [--browser NAME...]
            [--table NAME]
            [--scenarios LIST] [--sizes LIST] [--metadata-sizes LIST] [--metadata-scopes LIST]
            [--concurrency LIST] [--connections LIST]
@@ -49,7 +50,6 @@ from harness import (
     Server,
     Service,
     comma_list,
-    command_line,
     failure_details,
     failure_summary,
     generate_certificate,
@@ -105,14 +105,17 @@ VALIDATIONS = ("none", "standard", "cel")
 # them, as an application with client-side validation does, on top of the server's check. The
 # clients that do are tables.CLIENT_VALIDATION_CLIENTS.
 CLIENT_VALIDATIONS = ("off", "on")
-# The baseline's transports, each served on the port of the same name. They have no datagram
-# messages, so they skip the unreliable-* scenarios, and no paced, burst or live client.
-BASELINE_TRANSPORTS = ("grpc", "connect")
+# The baselines' transports, each served on the port of the same name (see tables.py). They have
+# no datagram messages, so they skip the unreliable-* scenarios, and no paced, burst or live client.
+BASELINE_TRANSPORTS = tables.BASELINE_TRANSPORTS
+# The baseline whose Connect server the browsers' fetch lanes call: the Go one, which also speaks
+# gRPC-Web, serves Connect over HTTP/3 and serves the JSON API.
+FETCH_BASELINE = "go"
 # The TrevRPC transports, as the clients' --transport names them.
 NATIVE_TRANSPORTS = ("quic", "tcp")
 # The browsers' lanes, as `trevrpc-interop-browser bench --transport` names them: TrevRPC over
 # WebTransport and over QMux on a WebSocket, against the TrevRPC servers, and connect-web,
-# gRPC-Web and plain JSON through fetch, over HTTP/2 or HTTP/3, against the baseline's Connect
+# gRPC-Web and plain JSON through fetch, over HTTP/2 or HTTP/3, against the Go baseline's Connect
 # server, which also serves the JSON API. Fetch cannot stream a request, so the fetch lanes run the
 # unary and server-streaming scenarios only.
 TREVRPC_BROWSER_TRANSPORTS = ("webtransport", "websocket")
@@ -949,6 +952,26 @@ def native_transports(server: Server, client: str, tls: list[str]) -> list[tuple
     return found
 
 
+def baseline_runs(
+    language: str, server: Server, baselines: list[NamedCommand]
+) -> list[tuple[str, str, list[str], str]]:
+    """The client, server and transport names and the client's command of every baseline run
+    against LANGUAGE's baseline server: its own client's, and those of the languages without a
+    server whose home it is (see tables.HOME_SERVERS), over each protocol the server serves."""
+    return [
+        (
+            tables.baseline_client(transport, client.name),
+            tables.baseline_client(transport, language),
+            client.command,
+            transport,
+        )
+        for client in baselines
+        if tables.HOME_SERVERS.get(client.name, client.name) == language
+        for transport in BASELINE_TRANSPORTS
+        if transport in server.ports
+    ]
+
+
 def browser_lanes(server: Server, cert_hash: str) -> dict[str, list[str]]:
     """The flags that point each of a browser's TrevRPC lanes at the server, for the lanes whose
     transport it serves; the others are skipped. --url is the WebTransport URL, which the browser
@@ -1059,9 +1082,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     table_name = cast(str | None, table_parser.parse_known_args(argv)[0].table)
     parser = argparse.ArgumentParser(
         prog="trevrpc-bench",
-        description="Runs every load-benchmark client against every server, plus the grpc-go and "
-        "connect-go baselines. Without --server, --client, or --baseline, the packaged runner "
-        "uses the packaged ones.",
+        description="Runs every load-benchmark client against every server, plus each language's "
+        "gRPC and Connect baselines. Without --server, --client, or --baseline, the packaged "
+        "runner uses the packaged ones.",
     )
     _ = parser.add_argument(
         "--server", type=named_command, action="append", default=[], metavar="NAME=CMD"
@@ -1070,7 +1093,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--client", type=named_command, action="append", default=[], metavar="NAME=CMD"
     )
     _ = parser.add_argument(
-        "--baseline", type=command_line, metavar="CMD", help="the grpc-go and connect-go baseline"
+        "--baseline",
+        type=named_command,
+        action="append",
+        default=[],
+        metavar="LANGUAGE=CMD",
+        help="a language's gRPC and Connect baseline (see baseline/README.md): its clients run "
+        "against its own server, or for a language without one, as Python's, against the Go "
+        "baseline's",
     )
     _ = parser.add_argument(
         "--browser",
@@ -1078,7 +1108,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="append",
         default=[],
         help="a browser whose lanes run: TrevRPC against every server, and connect-web, "
-        "gRPC-Web and plain JSON against the baseline's Connect server, through "
+        "gRPC-Web and plain JSON against the Go baseline's Connect server, through "
         "trevrpc-interop-browser",
     )
     _ = parser.add_argument(
@@ -1233,8 +1263,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             parser.error("--ca, --server-name and --round-trip-ms go with --remote")
         if not args.netem:
             args.netem = table_netem
-        if (not args.server or not (args.client or args.browser)) and args.baseline is None:
+        if (not args.server or not (args.client or args.browser)) and not args.baseline:
             parser.error("need at least one --server and one --client or --browser, or --baseline")
+        languages = {baseline.name for baseline in args.baseline}
+        for language in sorted(languages):
+            home = tables.HOME_SERVERS.get(language, language)
+            if home not in languages:
+                parser.error(
+                    f"--baseline {language} runs against --baseline {home}, which is missing"
+                )
     if unknown := set(args.metadata_scopes) - {"call", "connection"}:
         parser.error(f"unknown metadata scopes: {', '.join(sorted(unknown))}")
     if unknown := set(args.validations) - set(VALIDATIONS):
@@ -1252,7 +1289,7 @@ def check_remote(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     """Exits with a usage error unless the options make a run against a --remote server: it
     replaces the servers the runner starts, runs over the real network, and the server holds no
     dictionary the runner trained."""
-    if args.server or args.baseline is not None or args.browser:
+    if args.server or args.baseline or args.browser:
         parser.error("--remote replaces --server, --baseline and --browser")
     if args.netem:
         parser.error("--remote runs over the real network, without --netem")
@@ -1290,7 +1327,7 @@ def build_matrix(args: argparse.Namespace, dictionary: Path | None = None) -> Ma
         connections=tuple(args.connections),
         repeat=args.repeat,
         tolerance=args.tolerance,
-        keep=tables.TABLES[args.table].runs if args.table else (lambda _cell: True),
+        keep=tables.TABLES[args.table].runs if args.table else tables.runs,
         payload=args.payload,
         compressions=tuple(args.compressions),
         dictionary=dictionary,
@@ -1376,7 +1413,7 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
         return execute_remote(args, out)
     servers: list[NamedCommand] = args.server
     clients: list[NamedCommand] = args.client
-    baseline: list[str] | None = args.baseline
+    baselines: list[NamedCommand] = args.baseline
     browsers: list[str] = args.browser
     compressions: tuple[str, ...] = tuple(args.compressions)
     # Servers hold the trained dictionary only when a mode uses it, so zstd is needed only then.
@@ -1436,29 +1473,35 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
             finally:
                 runner.stop(server)
 
-        if baseline is not None:
-            server = Server("baseline", baseline, certificate, out)
+        for spec in baselines:
+            if spec.name in tables.HOME_SERVERS:
+                continue  # A client only, which runs against its home baseline's server.
+            server = Server(f"baseline-{spec.name}", spec.command, certificate, out)
             runner.server = server
             try:
                 if link is not None:
                     link.serve(server.ports.values())
                 for profile in profiles:
-                    for transport in BASELINE_TRANSPORTS:
+                    for client, server_name, command, transport in baseline_runs(
+                        spec.name, server, baselines
+                    ):
                         address = f"127.0.0.1:{server.port(transport)}"
                         runner.run_matrix(
-                            transport,
-                            transport,
-                            baseline,
+                            client,
+                            server_name,
+                            command,
                             transport,
                             ["--addr", address, *tls],
                             profile,
                         )
+                    if spec.name != FETCH_BASELINE:
+                        continue
                     for browser in browsers:
                         for transport in FETCH_TRANSPORTS:
                             url = f"https://127.0.0.1:{server.port(FETCH_PORTS[transport])}"
                             runner.run_matrix(
                                 browser,
-                                "connect",
+                                tables.baseline_client("connect", FETCH_BASELINE),
                                 BROWSER_COMMAND,
                                 transport,
                                 [
