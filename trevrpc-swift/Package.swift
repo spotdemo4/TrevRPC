@@ -33,11 +33,11 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-certificates", from: "1.22.0"),
         .package(url: "https://github.com/apple/swift-crypto", from: "5.2.0"),
         .package(url: "https://github.com/apple/swift-asn1", from: "1.7.6"),
-        .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.0"),
+        .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.1"),
         .package(url: "https://github.com/apple/swift-nio-quic-helpers", .upToNextMinor(from: "0.1.3")),
         // swift-nio-quic's QUIC implementation, whose connection stats TrevRPCNIOQUIC reads through
-        // its SPI, so pinned to the version swift-nio-quic 0.9.0 resolves.
-        .package(url: "https://github.com/apple/swift-network-evolution", exact: "0.8.0"),
+        // its SPI, so pinned to the version that the swift-nio-quic pin above resolves.
+        .package(url: "https://github.com/apple/swift-network-evolution", exact: "0.9.0"),
         // libzstd, built from the reference sources with their own SwiftPM manifest.
         .package(url: "https://github.com/meta/zstd", exact: "1.6.0"),
         // protovalidate for TrevRPCProtoValidate; pre-1.0, so within a minor version.
