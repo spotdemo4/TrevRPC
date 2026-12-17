@@ -19,11 +19,21 @@ pub fn dirs(current: &Path) -> Vec<&Path> {
 /// The directory of the nearest `file`, such as `go.mod`, in `dir` or above it, within its project.
 /// `dir` need not exist yet, as an output directory may not.
 pub fn nearest(dir: &Path, file: &str) -> Option<PathBuf> {
+    nearest_where(dir, |dir| dir.join(file).is_file())
+}
+
+/// The directory of the nearest `entry`, a file or a directory such as `node_modules`, in `dir` or
+/// above it, within its project. `dir` need not exist yet.
+pub fn nearest_entry(dir: &Path, entry: &str) -> Option<PathBuf> {
+    nearest_where(dir, |dir| dir.join(entry).exists())
+}
+
+fn nearest_where(dir: &Path, holds: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let dir = std::path::absolute(dir).ok()?;
     let existing = dir.ancestors().find(|ancestor| ancestor.is_dir())?;
     dirs(existing)
         .into_iter()
-        .find(|dir| dir.join(file).is_file())
+        .find(|dir| holds(dir))
         .map(Path::to_path_buf)
 }
 

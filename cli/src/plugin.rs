@@ -15,6 +15,8 @@ use prost_types::compiler::code_generator_response;
 use libprotoc::descriptor::{EDITION_2024, EDITION_PROTO2};
 use libprotoc::{EncodedFileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
 
+use crate::cache;
+use crate::cargo;
 use crate::compile::Schema;
 use crate::gleamtool;
 use crate::gotool;
@@ -22,8 +24,10 @@ use crate::install::{Install, Package};
 use crate::jar;
 use crate::output::{GeneratedFile, relative_path};
 use crate::project;
+use crate::runtime;
 use crate::scope::{self, Scope};
 use crate::swiftpm;
+use crate::version::{self, Version};
 
 /// What a built-in generator that supports no edition declares.
 const NO_EDITIONS: Support = Support {
@@ -132,6 +136,13 @@ pub struct Invocation {
     pub scope: Scope,
     /// How to install the generator, for the error when it can't be found and for `--install`.
     pub install: Option<Install>,
+    /// The language it generates for, or `None` for a `--plugin`.
+    pub language: Option<&'static str>,
+    /// Whether the generator is one of `TrevRPC`'s, which release at `TrevRPC`'s version.
+    pub trevrpc: bool,
+    /// The version `trevrpc.toml` pins, for one of `TrevRPC`'s generators, which is installed and
+    /// found at it.
+    pub version: Option<Version>,
     /// The options, which the generator gets joined with commas.
     pub options: Vec<String>,
     pub out: PathBuf,
@@ -145,13 +156,17 @@ pub struct Locator {
     overrides: BTreeMap<String, PathBuf>,
     current: Option<PathBuf>,
     dirs: Vec<PathBuf>,
-    /// The JARs in the cache whose checksums matched, by artifact, so that a run checks each one
-    /// once. Only those found are kept: a JAR installed during the run is found afterwards.
-    jars: Mutex<HashMap<&'static str, PathBuf>>,
+    /// The JARs in the cache whose checksums matched, by artifact and version, so that a run
+    /// checks each one once. Only those found are kept: a JAR installed during the run is found
+    /// afterwards.
+    jars: Mutex<HashMap<(&'static str, Option<Version>), PathBuf>>,
+    /// The versions of the generators' executables, as [`Self::version_of`] found them, until an
+    /// install, which may change them, forgets them.
+    versions: Mutex<HashMap<Executable, Option<Version>>>,
 }
 
 /// How to run a generator.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Executable {
     pub program: PathBuf,
     pub args: Vec<OsString>,
@@ -169,6 +184,16 @@ impl Executable {
             args: Vec::new(),
             dir: None,
             response_file: false,
+        }
+    }
+
+    /// Where it is, as messages name it: its path, or what runs it.
+    pub fn describe(&self) -> String {
+        match (self.args.as_slice(), &self.dir) {
+            ([flag, jar], _) if flag == "-jar" => Path::new(jar).display().to_string(),
+            ([tool, ..], Some(dir)) if tool == "tool" => format!("go tool in {}", dir.display()),
+            ([run, ..], Some(dir)) if run == "run" => format!("gleam run in {}", dir.display()),
+            _ => self.program.display().to_string(),
         }
     }
 }
@@ -195,6 +220,7 @@ impl Locator {
             current,
             dirs,
             jars: Mutex::new(HashMap::new()),
+            versions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -228,13 +254,15 @@ impl Locator {
     /// that runs as a module of a Gleam project's dependency, with `gleam run -m` in the Gleam
     /// project the files are generated into, or else that of the current directory, when it
     /// depends on its package; as [`Self::plugin`] finds it; or else, for one that `install`
-    /// downloads as a JAR, the newest one in the cache, with java, and for one that it builds with
-    /// `SwiftPM`, the newest build in the cache.
+    /// downloads as a JAR, the one of `version` in the cache, or else the newest, with java, for
+    /// one that it builds with `SwiftPM`, the build of `version` in the cache, or else the newest,
+    /// and for one that it builds with Cargo, the build of `version` in the cache.
     pub fn generator(
         &self,
         name: &str,
         out: &Path,
         install: Option<Install>,
+        version: Option<&Version>,
     ) -> Result<Option<Executable>, String> {
         if let (false, Some(Install::Package(Package::Gleam(tool)))) =
             (self.overrides.contains_key(name), install)
@@ -261,11 +289,16 @@ impl Locator {
         let jar = match install {
             Some(Install::Jar(jar)) => jar,
             Some(Install::SwiftPM(product)) => {
-                return Ok(swiftpm::cached(&product).map(Executable::at));
+                return Ok(swiftpm::cached(&product, version).map(Executable::at));
+            }
+            Some(Install::Cargo(krate)) => {
+                return Ok(version
+                    .and_then(|version| cargo::cached(krate, version))
+                    .map(Executable::at));
             }
             _ => return Ok(None),
         };
-        let Some(path) = self.cached_jar(&jar) else {
+        let Some(path) = self.cached_jar(&jar, version) else {
             return Ok(None);
         };
         let java = jar::java(|program| self.search(program)).ok_or_else(|| {
@@ -283,21 +316,57 @@ impl Locator {
         }))
     }
 
-    /// The newest JAR of `jar` in the cache whose checksum matches, checked once per run.
-    fn cached_jar(&self, jar: &jar::Jar) -> Option<PathBuf> {
+    /// The JAR of `jar` at `version`, or else the newest, in the cache whose checksum matches,
+    /// checked once per run.
+    fn cached_jar(&self, jar: &jar::Jar, version: Option<&Version>) -> Option<PathBuf> {
         let jars = || {
             self.jars
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let known = jars().get(jar.artifact).cloned();
+        let key = (jar.artifact, version.cloned());
+        let known = jars().get(&key).cloned();
         if known.is_some() {
             return known;
         }
         // Checked without the lock: two generators that run the same JAR check it at most twice.
-        let path = jar::cached(jar)?;
-        jars().insert(jar.artifact, path.clone());
+        let path = jar::cached(jar, version)?;
+        jars().insert(key, path.clone());
         Some(path)
+    }
+
+    /// The version of one of `TrevRPC`'s generators, `protoc-gen-<name>`, that runs as `executable`
+    /// and installs as `install`: that of the cache's directory it was built or downloaded into,
+    /// or else the one its `--version` prints, or else, for one that older releases without
+    /// `--version`, the one its package's metadata gives. Each executable's is found once, until
+    /// [`Self::forget_versions`].
+    pub fn version_of(
+        &self,
+        name: &str,
+        executable: &Executable,
+        install: Option<Install>,
+    ) -> Option<Version> {
+        let versions = || {
+            self.versions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(known) = versions().get(executable) {
+            return known.clone();
+        }
+        let version = cached_version(executable)
+            .or_else(|| asked_version(name, executable))
+            .or_else(|| metadata_version(executable, install));
+        versions().insert(executable.clone(), version.clone());
+        version
+    }
+
+    /// Forgets the versions [`Self::version_of`] found, after an install that may change them.
+    pub fn forget_versions(&self) {
+        self.versions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// The Gleam project holding `out`, or else the current directory, when it depends on `package`.
@@ -347,6 +416,99 @@ impl Locator {
                 is_executable(&path).then_some(path)
             })
         })
+    }
+}
+
+/// The version of a generator that trevrpc downloaded or built into the cache: that of the
+/// directory of the version it is in.
+fn cached_version(executable: &Executable) -> Option<Version> {
+    let root = cache::root()?;
+    // A JAR runs with java, whose argument it is.
+    let path = match executable.args.as_slice() {
+        [flag, jar] if flag == "-jar" => Path::new(jar),
+        _ => executable.program.as_path(),
+    };
+    let relative = path.strip_prefix(&root).ok()?;
+    relative
+        .ancestors()
+        .filter_map(|dir| dir.file_name()?.to_str())
+        .find_map(|name| Version::parse(name).ok())
+}
+
+/// The version the generator `protoc-gen-<name>` prints with `--version`, as `TrevRPC`'s do since
+/// they first took it. One from before prints none: it answers an empty request, as its standard
+/// input is empty, or fails.
+fn asked_version(name: &str, executable: &Executable) -> Option<Version> {
+    let mut command = Command::new(&executable.program);
+    command.args(&executable.args).arg("--version");
+    if let Some(dir) = &executable.dir {
+        command.current_dir(dir);
+    }
+    let output = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    version::from_version_output(
+        &String::from_utf8_lossy(&output.stdout),
+        &format!("protoc-gen-{name}"),
+    )
+}
+
+/// The version of a generator from its package's metadata, for one from before `--version`: the
+/// version `go.mod` requires of a Go tool's module, the `package.json` of an npm package, the
+/// `.dist-info` of a Python package in its virtual environment, or the `manifest.toml` of the Gleam
+/// project that runs it. Mix's escripts have none.
+fn metadata_version(executable: &Executable, install: Option<Install>) -> Option<Version> {
+    let only = |versions: Vec<String>| match versions.as_slice() {
+        [version] => Version::parse(version).ok(),
+        _ => None,
+    };
+    match install? {
+        Install::Package(Package::Go(command)) => {
+            let module = executable.dir.as_deref()?;
+            (executable.args.first()? == "tool")
+                .then(|| gotool::required(module, command))
+                .flatten()
+                .and_then(|version| Version::parse(&version).ok())
+        }
+        Install::Package(Package::Npm(package)) => {
+            // node_modules/.bin links to a file of its package, as a global install does.
+            let path = fs::canonicalize(&executable.program).ok()?;
+            path.ancestors().skip(1).find_map(|dir| {
+                let manifest = dir.join("package.json");
+                let json: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&manifest).ok()?).ok()?;
+                (json.get("name")?.as_str()? == package)
+                    .then(|| runtime::package_json_version(&manifest))
+                    .flatten()
+                    .and_then(|version| Version::parse(&version).ok())
+            })
+        }
+        Install::Package(Package::Python(package)) => {
+            // The executable is in the bin (or Scripts) of its virtual environment, as uv and
+            // pipx link to it.
+            let path = fs::canonicalize(&executable.program).ok()?;
+            let venv = path.parent()?.parent()?;
+            venv.join("pyvenv.cfg")
+                .is_file()
+                .then(|| only(runtime::python_dist_versions(venv, package)))
+                .flatten()
+        }
+        Install::Package(Package::Gleam(tool)) => {
+            let project = executable.dir.as_deref()?;
+            only(
+                runtime::Runtime::Hex(tool.package)
+                    .find(project, project)
+                    .into_iter()
+                    .map(|found| found.version.to_string())
+                    .collect(),
+            )
+        }
+        _ => None,
     }
 }
 
@@ -414,11 +576,13 @@ pub fn run(
             (builtin.generate)(&request()).map_err(|error| format!("{name}: {error}"))?
         }
         Runner::External => {
-            let Some(executable) = locator.generator(name, &invocation.out, invocation.install)?
+            let version = invocation.version.as_ref();
+            let Some(executable) =
+                locator.generator(name, &invocation.out, invocation.install, version)?
             else {
                 let install = invocation
                     .install
-                    .map(|install| format!("; {}", install.hint()))
+                    .map(|install| format!("; {}", install.hint(version)))
                     .unwrap_or_default();
                 return Err(format!(
                     "protoc-gen-{name} was not found{install}, or name it with --plugin-path \
@@ -765,6 +929,110 @@ fn generate_buffa(request: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn script(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A generator's `--version` gives its version; one from before it, which answers a request or
+    /// fails, gives none.
+    #[cfg(unix)]
+    #[test]
+    fn generators_are_asked_their_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let asked = |body: &str| {
+            let path = temp.path().join("protoc-gen-trevrpc-x");
+            let _ = fs::remove_file(&path);
+            script(&path, &format!("#!/bin/sh\n{body}\n"));
+            asked_version("trevrpc-x", &Executable::at(path))
+        };
+        assert_eq!(
+            asked("[ \"$1\" = --version ] && echo protoc-gen-trevrpc-x 1.2.3"),
+            Version::parse("1.2.3").ok()
+        );
+        assert_eq!(asked("cat > /dev/null; printf '\\020\\001'"), None);
+        assert_eq!(asked("exit 1"), None);
+        assert_eq!(asked("echo protoc-gen-trevrpc-x 1.2.3; exit 1"), None);
+    }
+
+    /// Without `--version`, an npm package's version is its `package.json`'s, and a Python
+    /// package's its `.dist-info`'s in its virtual environment.
+    #[cfg(unix)]
+    #[test]
+    fn package_metadata_gives_the_version_of_older_generators() {
+        let temp = tempfile::tempdir().unwrap();
+        let modules = temp.path().join("node_modules");
+        let package = modules.join("@scope/protoc-gen-x");
+        script(&package.join("bin/x.js"), "");
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@scope/protoc-gen-x","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(modules.join(".bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../@scope/protoc-gen-x/bin/x.js",
+            modules.join(".bin/protoc-gen-x"),
+        )
+        .unwrap();
+        let npm = Some(Install::Package(Package::Npm("@scope/protoc-gen-x")));
+        let at = |path: PathBuf| Executable::at(path);
+        assert_eq!(
+            metadata_version(&at(modules.join(".bin/protoc-gen-x")), npm),
+            Version::parse("1.2.3").ok()
+        );
+        // Another package's manifest doesn't count.
+        assert_eq!(
+            metadata_version(
+                &at(modules.join(".bin/protoc-gen-x")),
+                Some(Install::Package(Package::Npm("other")))
+            ),
+            None
+        );
+
+        let venv = temp.path().join(".venv");
+        script(&venv.join("bin/protoc-gen-x"), "");
+        fs::write(venv.join("pyvenv.cfg"), "").unwrap();
+        fs::create_dir_all(venv.join("lib/python3.14/site-packages/protoc_gen_x-1.4.0.dist-info"))
+            .unwrap();
+        let python = Some(Install::Package(Package::Python("protoc-gen-x")));
+        assert_eq!(
+            metadata_version(&at(venv.join("bin/protoc-gen-x")), python),
+            Version::parse("1.4.0").ok()
+        );
+        // Mix's escripts have none.
+        assert_eq!(
+            metadata_version(
+                &at(venv.join("bin/protoc-gen-x")),
+                Some(Install::Package(Package::Mix("protoc_gen_x")))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn executables_describe_where_they_are() {
+        let go = Executable {
+            program: PathBuf::from("/bin/go"),
+            args: vec![OsString::from("tool"), OsString::from("x")],
+            dir: Some(PathBuf::from("/app")),
+            response_file: false,
+        };
+        assert_eq!(go.describe(), "go tool in /app");
+        let jar = Executable {
+            program: PathBuf::from("/bin/java"),
+            args: vec![OsString::from("-jar"), OsString::from("/cache/x.jar")],
+            dir: None,
+            response_file: false,
+        };
+        assert_eq!(jar.describe(), "/cache/x.jar");
+        assert_eq!(Executable::at(PathBuf::from("/bin/x")).describe(), "/bin/x");
+    }
 
     #[test]
     fn nameless_files_continue_the_file_before_them() {

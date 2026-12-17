@@ -1,7 +1,9 @@
-//! Installs the generators that aren't found, with their language's package manager, for one that
-//! runs as a JAR, by downloading it from Maven Central, or for a Swift package's, by building it
-//! with `SwiftPM`: `trevrpc generate` offers to on a terminal, and `--install` does without asking.
-//! Generators that none of these installs keep their hint.
+//! Installs the generators that aren't found, or whose version isn't the one `trevrpc.toml` pins,
+//! with their language's package manager, for one that runs as a JAR, by downloading it from Maven
+//! Central, for a Swift package's, by building it with `SwiftPM`, or for a crate's, with `cargo
+//! install`: `trevrpc generate` offers to on a terminal, and `--install` does without asking.
+//! Generators that none of these installs keep their hint. `TrevRPC`'s generators are installed at
+//! the pinned version; the others, and `TrevRPC`'s without a pin, as each package manager chooses.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -9,12 +11,14 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::cargo::{self, Crate};
 use crate::gleamtool;
 use crate::gotool;
 use crate::jar::{self, Jar};
 use crate::plugin::{Invocation, Locator, Runner};
 use crate::project;
 use crate::swiftpm;
+use crate::version::Version;
 
 /// A generator's package, which its language's package manager installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,26 +36,51 @@ pub enum Package {
 }
 
 impl Package {
-    /// How to install it by hand, for the error when it can't be found.
-    pub fn hint(self) -> String {
+    /// How to install it at `version`, or as its package manager chooses, by hand, for the error
+    /// when it can't be found.
+    pub fn hint(self, version: Option<&Version>) -> String {
         let how = match self {
-            Self::Go(command) => format!(
-                "`go install {command}@latest`, or pin it in go.mod with `go get -tool {command}`"
-            ),
-            Self::Npm(package) => format!("`npm install --save-dev {package}`"),
-            Self::Python(package) => {
-                format!("`uv tool install {package}` or `pip install {package}`")
+            Self::Go(command) => {
+                let at =
+                    version.map_or_else(|| "latest".to_owned(), |version| format!("v{version}"));
+                let pinned = version.map_or_else(String::new, |version| format!("@v{version}"));
+                format!(
+                    "`go install {command}@{at}`, or pin it in go.mod with `go get -tool \
+                     {command}{pinned}`"
+                )
             }
-            Self::Mix(package) => format!("`mix escript.install hex {package}`"),
-            Self::Gleam(tool) => {
+            Self::Npm(_) => format!("`npm install --save-dev {}`", self.spec(version)),
+            Self::Python(_) => {
+                let spec = self.spec(version);
+                format!("`uv tool install {spec}` or `pip install {spec}`")
+            }
+            Self::Mix(_) => format!("`mix escript.install hex {}`", self.spec(version)),
+            Self::Gleam(_) => {
                 return format!(
                     "run again with --install in a Gleam project to add it as a dev dependency, \
                      or add it with `gleam add --dev {}`",
-                    tool.package
+                    self.spec(version)
                 );
             }
         };
         format!("run again with --install to install it, or install it with {how}")
+    }
+
+    /// The package, at `version` when one is given, as its package manager's install command
+    /// takes it.
+    fn spec(self, version: Option<&Version>) -> String {
+        let (name, separator) = match self {
+            Self::Go(command) => (command, "@v"),
+            Self::Npm(package) => (package, "@"),
+            Self::Python(package) => (package, "=="),
+            // mix escript.install hex PACKAGE VERSION
+            Self::Mix(package) => (package, " "),
+            Self::Gleam(tool) => (tool.package, "@"),
+        };
+        match version {
+            Some(version) => format!("{name}{separator}{version}"),
+            None => name.to_owned(),
+        }
     }
 }
 
@@ -64,17 +93,21 @@ pub enum Install {
     Jar(Jar),
     /// By building its Swift package's product with `SwiftPM` into the cache.
     SwiftPM(swiftpm::Product),
+    /// By building its crate at a pinned version with `cargo install` into the cache.
+    Cargo(Crate),
     /// By hand, as this says, such as "build it with ...".
     Hint(&'static str),
 }
 
 impl Install {
-    /// How to install it by hand, for the error when it can't be found.
-    pub fn hint(self) -> String {
+    /// How to install it at `version`, or as it chooses, by hand, for the error when it can't be
+    /// found.
+    pub fn hint(self, version: Option<&Version>) -> String {
         match self {
-            Self::Package(package) => package.hint(),
-            Self::Jar(jar) => jar.hint(),
-            Self::SwiftPM(product) => product.hint(),
+            Self::Package(package) => package.hint(version),
+            Self::Jar(jar) => jar.hint(version),
+            Self::SwiftPM(product) => product.hint(version),
+            Self::Cargo(krate) => krate.hint(version),
             Self::Hint(hint) => hint.to_owned(),
         }
     }
@@ -117,12 +150,14 @@ impl fmt::Display for Installer {
 }
 
 impl Installer {
-    /// The command that installs `package` for a generator that writes into `out`, where the
-    /// generators of `current`, the current directory, are found:
+    /// The command that installs `package` at `version`, or else as its package manager chooses,
+    /// for a generator that writes into `out`, where the generators of `current`, the current
+    /// directory, are found:
     ///
     /// - a Go command, with `go get -tool` into the module the files are generated into, or else
-    ///   that of `current`, as [`gotool::find`] finds its tools, at the version that module
-    ///   requires of the command's module, or else the latest, or else with `go install`;
+    ///   that of `current`, as [`gotool::find`] finds its tools, at `version`, or else the version
+    ///   that module requires of the command's module, or else the latest, or else with `go
+    ///   install`;
     /// - an npm package, as a dev dependency of the project of `current` with a `package.json`,
     ///   with the package manager its lockfile names, or else globally with npm;
     /// - a Python package, with `uv add --dev` into the uv project of `current`, or else with `uv
@@ -134,6 +169,7 @@ impl Installer {
     /// `program` finds a package manager.
     pub fn new(
         package: Package,
+        version: Option<&Version>,
         out: &Path,
         current: &Path,
         program: &dyn Fn(&str) -> Option<PathBuf>,
@@ -141,17 +177,23 @@ impl Installer {
         let find = |name: &str| {
             program(name).ok_or_else(|| format!("{name} was not found, which would install it"))
         };
+        let spec = package.spec(version);
         match package {
-            Package::Go(command) => Ok(Self::go(command, out, current, find("go")?)),
-            Package::Npm(package) => Self::npm(package, current, &find),
-            Package::Python(package) => Self::python(package, current, program),
-            // --force, as trevrpc has asked already, or was told to install.
-            Package::Mix(package) => Ok(Self::command(
-                find("mix")?,
-                &["escript.install", "hex", package, "--force"],
-                None,
-            )),
-            Package::Gleam(tool) => {
+            Package::Go(command) => Ok(Self::go(command, version, out, current, find("go")?)),
+            Package::Npm(_) => Self::npm(&spec, current, &find),
+            Package::Python(_) => Self::python(&spec, version.is_some(), current, program),
+            // --force, as trevrpc has asked already, or was told to install, and so that a
+            // pinned version replaces another.
+            Package::Mix(package) => {
+                let mut args = vec!["escript.install", "hex", package];
+                let version = version.map(Version::to_string);
+                if let Some(version) = &version {
+                    args.push(version);
+                }
+                args.push("--force");
+                Ok(Self::command(find("mix")?, &args, None))
+            }
+            Package::Gleam(_) => {
                 let project = gleamtool::project(out)
                     .or_else(|| gleamtool::project(current))
                     .ok_or_else(|| {
@@ -161,7 +203,7 @@ impl Installer {
                     })?;
                 Ok(Self::command(
                     find("gleam")?,
-                    &["add", "--dev", tool.package],
+                    &["add", "--dev", &spec],
                     Some(project),
                 ))
             }
@@ -185,10 +227,21 @@ impl Installer {
             .map(Path::to_path_buf)
     }
 
-    fn go(command: &str, out: &Path, current: &Path, go: PathBuf) -> Self {
+    fn go(
+        command: &str,
+        version: Option<&Version>,
+        out: &Path,
+        current: &Path,
+        go: PathBuf,
+    ) -> Self {
+        let pinned = version.map(|version| format!("{command}@v{version}"));
         let Some(module) = gotool::module(out).or_else(|| gotool::module(current)) else {
-            return Self::command(go, &["install", &format!("{command}@latest")], None);
+            let at = pinned.unwrap_or_else(|| format!("{command}@latest"));
+            return Self::command(go, &["install", &at], None);
         };
+        if let Some(pinned) = pinned {
+            return Self::command(go, &["get", "-tool", &pinned], Some(module));
+        }
         // At the version of the module the module already requires, such as the runtime the
         // generated code is for, rather than an upgrade of it.
         let required = gotool::required(&module, command);
@@ -239,8 +292,11 @@ impl Installer {
         Ok(Self::command(find(manager)?, &args, Some(dir)))
     }
 
+    /// `package` is the requirement, `pinned` whether it pins a version, which may replace
+    /// another that pipx installed, which it does only when forced.
     fn python(
         package: &str,
+        pinned: bool,
         current: &Path,
         program: &dyn Fn(&str) -> Option<PathBuf>,
     ) -> Result<Self, String> {
@@ -253,7 +309,14 @@ impl Installer {
                 Ok(Self::command(uv, &["add", "--dev", package], Some(dir)))
             }
             (_, Some(uv), _) => Ok(Self::command(uv, &["tool", "install", package], None)),
-            (_, None, Some(pipx)) => Ok(Self::command(pipx, &["install", package], None)),
+            (_, None, Some(pipx)) => {
+                let args: &[&str] = if pinned {
+                    &["install", "--force", package]
+                } else {
+                    &["install", package]
+                };
+                Ok(Self::command(pipx, args, None))
+            }
             (_, None, None) => {
                 Err("neither uv nor pipx was found, which would install it".to_owned())
             }
@@ -288,8 +351,9 @@ impl Installer {
 /// How a missing generator is installed.
 enum Action {
     Command(Installer),
-    Download(Jar),
-    Build(swiftpm::Product, swiftpm::Tools),
+    Download(Jar, Option<Version>),
+    Build(swiftpm::Product, swiftpm::Tools, Option<Version>),
+    Cargo(Crate, Version, PathBuf),
 }
 
 impl fmt::Display for Action {
@@ -297,24 +361,34 @@ impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Command(install) => write!(f, "with {install}"),
-            Self::Download(jar) => f.write_str(&jar.describe()),
-            Self::Build(product, _) => f.write_str(&product.describe()),
+            Self::Download(jar, version) => f.write_str(&jar.describe(version.as_ref())),
+            Self::Build(product, _, version) => f.write_str(&product.describe(version.as_ref())),
+            Self::Cargo(krate, version, _) => f.write_str(&krate.describe(version)),
         }
     }
 }
 
 impl Action {
-    /// What installs the generator, as `install` says, for output into `out` from `current`.
+    /// What installs the generator at `version`, or as it chooses, as `install` says, for output
+    /// into `out` from `current`.
     fn new(
         install: Install,
+        version: Option<&Version>,
         out: &Path,
         current: &Path,
         locator: &Locator,
     ) -> Result<Option<Self>, String> {
+        let find = |name: &str, does: &str| {
+            locator
+                .search(name)
+                .ok_or_else(|| format!("{name} was not found, which would {does} it"))
+        };
         match install {
             Install::Package(package) => {
-                Installer::new(package, out, current, &|program| locator.search(program))
-                    .map(|install| Some(Self::Command(install)))
+                Installer::new(package, version, out, current, &|program| {
+                    locator.search(program)
+                })
+                .map(|install| Some(Self::Command(install)))
             }
             Install::Jar(jar) => {
                 jar::java(|program| locator.search(program)).ok_or_else(|| {
@@ -322,20 +396,24 @@ impl Action {
                          on PATH"
                         .to_owned()
                 })?;
-                Ok(Some(Self::Download(jar)))
+                Ok(Some(Self::Download(jar, version.cloned())))
             }
             Install::SwiftPM(product) => {
-                let find = |name: &str| {
-                    locator
-                        .search(name)
-                        .ok_or_else(|| format!("{name} was not found, which would build it"))
-                };
                 let tools = swiftpm::Tools {
-                    git: find("git")?,
-                    swift: find("swift")?,
+                    git: find("git", "build")?,
+                    swift: find("swift", "build")?,
                 };
-                Ok(Some(Self::Build(product, tools)))
+                Ok(Some(Self::Build(product, tools, version.cloned())))
             }
+            // Only a pinned version, as one is built into trevrpc.
+            Install::Cargo(krate) => match version {
+                Some(version) => Ok(Some(Self::Cargo(
+                    krate,
+                    version.clone(),
+                    find("cargo", "build")?,
+                ))),
+                None => Ok(None),
+            },
             Install::Hint(_) => Ok(None),
         }
     }
@@ -343,8 +421,11 @@ impl Action {
     fn run(&self) -> Result<(), String> {
         match self {
             Self::Command(install) => install.run(),
-            Self::Download(jar) => jar::download(jar).map(drop),
-            Self::Build(product, tools) => swiftpm::build(product, tools).map(drop),
+            Self::Download(jar, version) => jar::download(jar, version.as_ref()).map(drop),
+            Self::Build(product, tools, version) => {
+                swiftpm::build(product, tools, version.as_ref()).map(drop)
+            }
+            Self::Cargo(krate, version, cargo) => cargo::install(*krate, version, cargo).map(drop),
         }
     }
 }
@@ -353,10 +434,19 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|&arg| arg.to_owned()).collect()
 }
 
-/// Installs the generators of `invocations` that `locator` doesn't find and a package manager or a
-/// download installs: each one, with `Mode::Always`, or each one the user agrees to on the
-/// terminal, with `Mode::Ask`, which asks nothing without one. The others are left for their
-/// errors.
+/// Why a generator is installed.
+enum Reason {
+    /// It wasn't found.
+    Missing,
+    /// It was found at another version than the pinned one.
+    Version { found: Version, pinned: Version },
+}
+
+/// Installs the generators of `invocations` that `locator` doesn't find, or, for `TrevRPC`'s with a
+/// pinned version, finds at another, and that a package manager, a download or a build installs:
+/// each one, with `Mode::Always`, or each one the user agrees to on the terminal, with
+/// `Mode::Ask`, which asks nothing without one. The others are left for their errors, or, at
+/// another version, for the warning of [`crate::sync`].
 pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Result<(), String> {
     let ask = match mode {
         Mode::Always => false,
@@ -371,14 +461,26 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
             continue;
         };
         let name = &invocation.name;
-        if !seen.insert(name)
-            || locator
-                .generator(name, &invocation.out, invocation.install)?
-                .is_some()
-        {
+        if !seen.insert(name) {
             continue;
         }
-        let action = match Action::new(install, &invocation.out, &current, locator) {
+        let version = invocation.version.as_ref();
+        let reason = match locator.generator(name, &invocation.out, Some(install), version)? {
+            None => Reason::Missing,
+            Some(executable) => match (
+                version,
+                locator.version_of(name, &executable, Some(install)),
+            ) {
+                (Some(pinned), Some(found)) if found != *pinned => Reason::Version {
+                    found,
+                    pinned: pinned.clone(),
+                },
+                // Any version, without a pin, or the pinned one, or one whose version is unknown,
+                // which the check of the versions warns of.
+                _ => continue,
+            },
+        };
+        let action = match Action::new(install, version, &invocation.out, &current, locator) {
             Ok(Some(action)) => action,
             Ok(None) => continue,
             // Its error says how to install it by hand.
@@ -386,24 +488,44 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
             Err(error) => return Err(format!("can't install protoc-gen-{name}: {error}")),
         };
         if ask {
-            let question = format!("protoc-gen-{name} was not found. Install it {action}?");
+            let question = match &reason {
+                Reason::Missing => format!("protoc-gen-{name} was not found. Install it {action}?"),
+                Reason::Version { found, pinned } => format!(
+                    "protoc-gen-{name} is {found}, but TrevRPC {pinned} is pinned. Install \
+                     {pinned} {action}?"
+                ),
+            };
             if !confirm(&question, &mut io::stdin().lock(), &mut io::stderr())? {
                 continue;
             }
         } else {
-            eprintln!("trevrpc: installing protoc-gen-{name} {action}");
+            match &reason {
+                Reason::Missing => eprintln!("trevrpc: installing protoc-gen-{name} {action}"),
+                Reason::Version { found, pinned } => eprintln!(
+                    "trevrpc: installing protoc-gen-{name} {pinned}, in place of {found}, {action}"
+                ),
+            }
         }
         action
             .run()
             .map_err(|error| format!("installing protoc-gen-{name}: {error}"))?;
-        if locator
-            .generator(name, &invocation.out, invocation.install)?
-            .is_none()
-        {
+        locator.forget_versions();
+        let Some(executable) = locator.generator(name, &invocation.out, Some(install), version)?
+        else {
             return Err(format!(
                 "protoc-gen-{name} was installed {action}, but it is in neither the project \
                  nor PATH: add the directory it went into to PATH, or name it with --plugin-path \
                  {name}=PATH"
+            ));
+        };
+        if let Some(pinned) = version
+            && let Some(found) = locator.version_of(name, &executable, Some(install))
+            && found != *pinned
+        {
+            return Err(format!(
+                "protoc-gen-{name} {pinned} was installed {action}, but the one found, {}, is \
+                 {found}: remove it, or name the one installed with --plugin-path {name}=PATH",
+                executable.program.display()
             ));
         }
     }
@@ -464,13 +586,32 @@ mod tests {
             current: &str,
             found: &[&str],
         ) -> Result<Installer, String> {
+            self.install_at(package, None, out, current, found)
+        }
+
+        /// The command that installs `package` at `version`, as [`Self::install`] does.
+        fn install_at(
+            &self,
+            package: Package,
+            version: Option<&str>,
+            out: &str,
+            current: &str,
+            found: &[&str],
+        ) -> Result<Installer, String> {
             let current = self.root.join(current);
             fs::create_dir_all(&current).unwrap();
-            Installer::new(package, &self.root.join(out), &current, &|name| {
-                found
-                    .contains(&name)
-                    .then(|| PathBuf::from(format!("/bin/{name}")))
-            })
+            let version = version.map(|version| Version::parse(version).unwrap());
+            Installer::new(
+                package,
+                version.as_ref(),
+                &self.root.join(out),
+                &current,
+                &|name| {
+                    found
+                        .contains(&name)
+                        .then(|| PathBuf::from(format!("/bin/{name}")))
+                },
+            )
         }
     }
 
@@ -626,6 +767,113 @@ mod tests {
         assert_eq!(
             project.install(PYTHON, "gen", "", &[]),
             Err("neither uv nor pipx was found, which would install it".to_owned())
+        );
+    }
+
+    /// A pinned version goes to every package manager, as each spells it, and wins over the
+    /// version go.mod requires.
+    #[test]
+    fn a_pinned_version_is_installed_with_every_package_manager() {
+        let project = Project::new();
+        project
+            .file(
+                "go.mod",
+                "module example.com/app\n\nrequire example.com v1.2.3\n",
+            )
+            .file("package.json", "{}")
+            .file("uv.lock", "")
+            .file("gleam.toml", "name = \"app\"\n");
+        let root = Some(project.root.clone());
+        let all = ["go", "npm", "uv", "pipx", "mix", "gleam"];
+        let at = |package| project.install_at(package, Some("1.14.1"), "gen", "", &all);
+        assert_eq!(
+            at(GO),
+            Ok(install(
+                "go",
+                &["get", "-tool", "example.com/cmd/protoc-gen-x@v1.14.1"],
+                root.clone()
+            ))
+        );
+        assert_eq!(
+            at(NPM),
+            Ok(install(
+                "npm",
+                &["install", "--save-dev", "@example/protoc-gen-x@1.14.1"],
+                root.clone()
+            ))
+        );
+        assert_eq!(
+            at(PYTHON),
+            Ok(install(
+                "uv",
+                &["add", "--dev", "protoc-gen-x==1.14.1"],
+                root.clone()
+            ))
+        );
+        assert_eq!(
+            at(Package::Mix("protoc_gen_x")),
+            Ok(install(
+                "mix",
+                &[
+                    "escript.install",
+                    "hex",
+                    "protoc_gen_x",
+                    "1.14.1",
+                    "--force"
+                ],
+                None
+            ))
+        );
+        assert_eq!(
+            at(Package::Gleam(gleamtool::Tool {
+                package: "protoc_gen_x",
+                module: "protoc_gen_x/run",
+            })),
+            Ok(install(
+                "gleam",
+                &["add", "--dev", "protoc_gen_x@1.14.1"],
+                root
+            ))
+        );
+        // Outside a project: installed for the user, pipx forced to replace another version.
+        let loose = Project::new();
+        assert_eq!(
+            loose.install_at(GO, Some("1.14.1"), "gen", "", &["go"]),
+            Ok(install(
+                "go",
+                &["install", "example.com/cmd/protoc-gen-x@v1.14.1"],
+                None
+            ))
+        );
+        assert_eq!(
+            loose.install_at(PYTHON, Some("1.14.1"), "gen", "", &["pipx"]),
+            Ok(install(
+                "pipx",
+                &["install", "--force", "protoc-gen-x==1.14.1"],
+                None
+            ))
+        );
+    }
+
+    #[test]
+    fn hints_name_the_pinned_version() {
+        let version = Version::parse("1.14.1").unwrap();
+        assert_eq!(
+            GO.hint(Some(&version)),
+            "run again with --install to install it, or install it with `go install \
+             example.com/cmd/protoc-gen-x@v1.14.1`, or pin it in go.mod with `go get -tool \
+             example.com/cmd/protoc-gen-x@v1.14.1`"
+        );
+        assert_eq!(
+            NPM.hint(Some(&version)),
+            "run again with --install to install it, or install it with `npm install --save-dev \
+             @example/protoc-gen-x@1.14.1`"
+        );
+        assert_eq!(
+            GO.hint(None),
+            "run again with --install to install it, or install it with `go install \
+             example.com/cmd/protoc-gen-x@latest`, or pin it in go.mod with `go get -tool \
+             example.com/cmd/protoc-gen-x`"
         );
     }
 

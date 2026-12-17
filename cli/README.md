@@ -15,6 +15,7 @@ Each input is a `.proto` file or a directory. Every `.proto` file under a direct
 A project can keep its settings in a `trevrpc.toml`, so that `trevrpc generate` alone regenerates everything. It holds what the command line does, and relative paths in it are relative to it:
 
 ```toml
+version = "1.14.1" # optional: the TrevRPC release, see Versions
 inputs = ["proto"]
 includes = ["vendor"]
 descriptor_set_out = "gen/schema.binpb" # optional
@@ -37,6 +38,44 @@ path = "bin/protoc-gen-trevrpc-go"
 ```
 
 `trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
+
+## Versions
+
+TrevRPC's runtimes and its generators (`protoc-gen-trevrpc-<language>`) release together, at one version, and the code a generator writes is for the runtime of the same version. `version` in `trevrpc.toml`, or `--trevrpc-version`, pins that version:
+
+- TrevRPC's generators are installed at it (see [Installing generators](#installing-generators)), and the Kotlin JAR and Swift build of that version are the ones that run from the cache;
+- a TrevRPC generator found at another version is installed at the pinned one, as a missing one is: on a terminal after asking, with `--install` without asking, and otherwise not, with a warning;
+- the Rust services' generator is built into `trevrpc`, at the version of the trevrpc-rust it is built with. A pin of another version builds that version of the `protoc-gen-trevrpc-rust` crate with `cargo install --locked` into the cache (`cargo/protoc-gen-trevrpc-rust/<version>`), where it runs from, as other installs do; the messages, from prost or buffa, are still built in.
+
+The other generators, such as `protoc-gen-go` and `protoc-gen-es`, release with their own protobuf runtimes, at versions of their own, and aren't pinned.
+
+`trevrpc validate` checks that TrevRPC's generators and runtimes are at one version. For each language that `trevrpc generate` would generate, with the same `trevrpc.toml` and options, it lists the version of TrevRPC's generator that would run and the version of the TrevRPC runtime that the project the code goes into depends on, and fails when any is at another version than the pinned one, or without a pin, than most of them:
+
+```console
+$ trevrpc validate
+TrevRPC 1.14.1, as pinned
+  go    protoc-gen-trevrpc-go            1.14.1    ok  go tool in /app
+  go    trev.zip/llc/trevrpc/trevrpc-go  1.14.0    expected 1.14.1  /app/go.mod
+  rust  protoc-gen-trevrpc-rust          1.14.1    ok  built in
+  rust  trevrpc                          1.14.1    ok  /app/Cargo.lock
+trevrpc: 1 generator or runtime is at another version
+```
+
+A generator's version is the one its `--version` prints, or for a release from before it took `--version`, the one its package's metadata gives: the version `go.mod` requires of a Go tool's module, the `package.json` of an npm package, the `.dist-info` of a Python package in its virtual environment, the Gleam project's `manifest.toml`, or the cache's directory of a JAR or a build. Mix's escripts from before `--version` have none, and are listed as unknown.
+
+A runtime's version comes from the lockfile, or else the manifest, of the project the code is generated into, the nearest in the output directory or above it, or else in the current directory or above it, up to the root of its Git repository:
+
+| Language              | Runtime                           | Read from                                                                    |
+| --------------------- | --------------------------------- | ---------------------------------------------------------------------------- |
+| Go                    | `trev.zip/llc/trevrpc/trevrpc-go` | `go.mod`                                                                     |
+| Rust                  | `trevrpc`                         | `Cargo.lock`                                                                 |
+| JavaScript            | `@trevrpc/trevrpc-js`             | `node_modules`, or else `package-lock.json`                                  |
+| Kotlin                | `zip.trev.trevrpc:core`           | `gradle.lockfile`, or else `gradle/libs.versions.toml`, `build.gradle(.kts)` |
+| Python                | `trevrpc`                         | `uv.lock`, or else `.venv`                                                   |
+| Swift                 | `trevrpc-swift`                   | `Package.resolved`                                                           |
+| Erlang, Gleam, Elixir | `trevrpc`                         | Gleam's `manifest.toml`, or else `mix.lock`, `rebar.lock`                    |
+
+Generators that aren't installed, and runtimes that aren't found, are listed, but don't fail it. `trevrpc generate` makes the same check before it runs the generators, and warns of each one at another version, and with a pin, of each generator whose version it can't tell.
 
 ## Dependencies
 
@@ -141,8 +180,9 @@ The Rust generators are built in. Others are found in this order:
 4. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
 5. `PATH`;
 6. the escripts `mix escript.install` installed, in `escripts` of Mix's home: `MIX_HOME`, or with `MIX_XDG` set, `mix` in `XDG_DATA_HOME` (or `~/.local/share`), or else `~/.mix`;
-7. for `protoc-gen-trevrpc-kotlin`, the newest JAR of `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin` in the cache (`TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory), which runs with `java -jar`, with `JAVA_HOME`'s java or else the one on `PATH`. A JAR whose checksum no longer matches the one written beside it is passed over;
-8. for `protoc-gen-trevrpc-swift`, the newest build of it in the cache, in `swift/protoc-gen-trevrpc-swift/<version>`.
+7. for `protoc-gen-trevrpc-kotlin`, the JAR of the pinned version (see [Versions](#versions)), or else the newest, of `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin` in the cache (`TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory), which runs with `java -jar`, with `JAVA_HOME`'s java or else the one on `PATH`. A JAR whose checksum no longer matches the one written beside it is passed over;
+8. for `protoc-gen-trevrpc-swift`, the build of the pinned version, or else the newest, in the cache, in `swift/protoc-gen-trevrpc-swift/<version>`;
+9. for `protoc-gen-trevrpc-rust` at a pinned version other than the built-in one's, its build in the cache, in `cargo/protoc-gen-trevrpc-rust/<version>`.
 
 Every generator runs, all at once, before anything is written: if one fails, nothing is. The files are then written to temporary files beside them, which replace them once all are written, so a failure to write one, such as a full disk, leaves them all as they were. A file whose content is unchanged is not rewritten, so build tools that compare modification times don't rebuild.
 
@@ -158,13 +198,13 @@ A generator that isn't found can be installed for the run:
 - the Kotlin generator by downloading the newest release of its JAR from Maven Central into the cache, checked against the SHA-1 checksum Maven Central publishes beside it, if java is found to run it. The checksum comes from the same server as the JAR, so it guards against a corrupted download, not a changed one: HTTPS is what vouches for the server. `TREVRPC_MAVEN_URL` replaces `https://repo1.maven.org/maven2`, for a mirror, and trevrpc warns when it isn't `https://`;
 - the Swift generator, which no package manager installs, by building it from source into the cache, if git and swift are found: trevrpc clones the newest release tag of trevrpc-swift's mirror, `https://github.com/trev-zip/trevrpc-swift`, and builds its `protoc-gen-trevrpc-swift` product with `swift build -c release`, which fetches its dependencies with SwiftPM. On a Mac that needs macOS 27, as trevrpc-swift does. `TREVRPC_SWIFT_GIT_URL` replaces the mirror's URL. A build runs in a `.trevrpc-*` directory beside the versions, and one that an interrupted build left there is removed by the next build once it is a day old. A Swift package or Xcode project needs neither: trevrpc-swift's `TrevRPCGenerator` build plugin generates its client as it builds.
 
-Only the Go generators are installed at the version the project already uses: the others are installed at their latest release, which may be newer than the runtime the project depends on, such as an older `@trevrpc/trevrpc`, `trevrpc-py` or `trevrpc`. Match them by hand, or upgrade the runtime. A Kotlin JAR, or a Swift build, stays in the cache until it is removed from it, and the newest one there runs.
+With a version pinned (see [Versions](#versions)), TrevRPC's generators are installed at it: `go get -tool <package>@v<version>`, `npm install --save-dev <package>@<version>` (or the project's package manager's), `uv add --dev <package>==<version>`, `mix escript.install hex <package> <version>`, `gleam add --dev <package>@<version>`, the JAR of that release, and the Swift build of its tag, `v<version>` or `<version>`. Without a pin, only the Go generators are installed at the version the project already uses: the others are installed at their latest release, which may be newer than the runtime the project depends on, such as an older `@trevrpc/trevrpc-js`, `trevrpc` (Python) or `trevrpc` (Hex), which `trevrpc validate` shows. A Kotlin JAR, or a Swift or Cargo build, stays in the cache until it is removed from it, and the one of the pinned version, or else the newest, runs.
 
 On a terminal, `trevrpc generate` asks before it installs each one, naming the command and the directory it runs in; `--install` installs them without asking, for scripts and CI. Without a terminal or `--install`, nothing is installed, and the error says how to install the generator.
 
 ## As a protoc plugin
 
-Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the binary is that plugin, so protoc and buf can run it too.
+Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the binary is that plugin, so protoc and buf can run it too. As the other TrevRPC generators do, it prints its version with `--version`: that of the trevrpc-rust it is built with.
 
 ## Compared with protoc
 

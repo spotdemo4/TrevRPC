@@ -1,7 +1,8 @@
 //! Generators that run as JARs from Maven Central with `java -jar`, such as the Kotlin generator,
-//! which no package manager installs as an executable. Installing one downloads its newest release
-//! into the cache, checked against the SHA-1 checksum Maven Central publishes beside it, and the
-//! newest JAR in the cache whose checksum still matches is the one that runs. `TREVRPC_MAVEN_URL`
+//! which no package manager installs as an executable. Installing one downloads the release that
+//! `trevrpc.toml` pins, or else its newest, into the cache, checked against the SHA-1 checksum
+//! Maven Central publishes beside it, and the JAR of the pinned release in the cache, or else the
+//! newest, whose checksum still matches is the one that runs. `TREVRPC_MAVEN_URL`
 //! replaces Maven Central's URL, for a mirror, and for the tests.
 
 use std::fs;
@@ -14,6 +15,7 @@ use sha1::{Digest, Sha1};
 use crate::cache;
 use crate::digest;
 use crate::http;
+use crate::version::Version;
 
 /// Maven Central's repository.
 const MAVEN_CENTRAL: &str = "https://repo1.maven.org/maven2";
@@ -47,24 +49,30 @@ impl Jar {
         )
     }
 
-    /// How to install it, for the error when it can't be found.
-    pub fn hint(&self) -> String {
+    /// How to install it at `version`, or the newest release, for the error when it can't be
+    /// found.
+    pub fn hint(&self, version: Option<&Version>) -> String {
         format!(
             "run again with --install to download the {} JAR from Maven Central, which runs \
              with `java -jar`, or {}",
-            self.coordinates("<version>"),
+            self.coordinates(version.map_or("<version>", Version::as_str)),
             self.otherwise
         )
     }
 
-    /// What installing it does, after "Install it" and "installing it".
-    pub fn describe(&self) -> String {
+    /// What installing it at `version`, or the newest release, does, after "Install it" and
+    /// "installing it".
+    pub fn describe(&self, version: Option<&Version>) -> String {
         let dir = cache::root().map_or_else(
             || "the cache".to_owned(),
             |root| self.dir(&root).display().to_string(),
         );
+        let release = match version {
+            Some(version) => format!("release {version}"),
+            None => "the newest release".to_owned(),
+        };
         format!(
-            "by downloading the newest release of {}:{} ({} JAR) from Maven Central into {dir}",
+            "by downloading {release} of {}:{} ({} JAR) from Maven Central into {dir}",
             self.group, self.artifact, self.classifier
         )
     }
@@ -94,13 +102,14 @@ impl Jar {
     }
 }
 
-/// The newest JAR of `jar` in the cache whose checksum matches the one written beside it.
-pub fn cached(jar: &Jar) -> Option<PathBuf> {
-    cached_in(jar, &cache::root()?)
+/// The JAR of `jar` at `version`, or else the newest, in the cache whose checksum matches the one
+/// written beside it.
+pub fn cached(jar: &Jar, version: Option<&Version>) -> Option<PathBuf> {
+    cached_in(jar, version, &cache::root()?)
 }
 
-fn cached_in(jar: &Jar, root: &Path) -> Option<PathBuf> {
-    cache::newest(&jar.dir(root), |dir, version| {
+fn cached_in(jar: &Jar, version: Option<&Version>, root: &Path) -> Option<PathBuf> {
+    cache::release(&jar.dir(root), version, |dir, version| {
         let path = dir.join(jar.file_name(version));
         let expected = fs::read_to_string(checksum_path(&path)).ok()?;
         let content = fs::read(&path).ok()?;
@@ -130,12 +139,13 @@ pub fn java(search: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
         .or_else(|| search("java"))
 }
 
-/// Downloads the newest release of `jar` into the cache, and returns its path.
-pub fn download(jar: &Jar) -> Result<PathBuf, String> {
-    download_into(jar, &cache::required()?)
+/// Downloads the release of `jar` at `version`, or else the newest, into the cache, and returns its
+/// path.
+pub fn download(jar: &Jar, version: Option<&Version>) -> Result<PathBuf, String> {
+    download_into(jar, version, &cache::required()?)
 }
 
-fn download_into(jar: &Jar, root: &Path) -> Result<PathBuf, String> {
+fn download_into(jar: &Jar, version: Option<&Version>, root: &Path) -> Result<PathBuf, String> {
     let base = jar.url("");
     if !base.starts_with("https://") {
         // The checksum comes from the same server as the JAR, so it guards against corruption,
@@ -167,13 +177,17 @@ fn download_into(jar: &Jar, root: &Path) -> Result<PathBuf, String> {
             .map_err(|error| format!("{url}: {error}"))
     };
 
-    let metadata = get(&jar.url("maven-metadata.xml"), METADATA_LIMIT)?;
-    let version = release(&String::from_utf8_lossy(&metadata)).ok_or_else(|| {
-        format!(
-            "{}: no release in its version metadata",
-            jar.url("maven-metadata.xml")
-        )
-    })?;
+    let version = if let Some(version) = version {
+        version.to_string()
+    } else {
+        let metadata = get(&jar.url("maven-metadata.xml"), METADATA_LIMIT)?;
+        release(&String::from_utf8_lossy(&metadata)).ok_or_else(|| {
+            format!(
+                "{}: no release in its version metadata",
+                jar.url("maven-metadata.xml")
+            )
+        })?
+    };
     let file_name = jar.file_name(&version);
     let url = jar.url(&format!("{version}/{file_name}"));
     let content = get(&url, JAR_LIMIT)?;
@@ -286,11 +300,15 @@ mod tests {
     fn the_newest_cached_jar_that_matches_its_checksum_runs() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        assert_eq!(cached_in(&JAR, root), None);
-        put(root, "1.9.0", b"old", None);
+        assert_eq!(cached_in(&JAR, None, root), None);
+        let old = put(root, "1.9.0", b"old", None);
         let newest = put(root, "1.10.0", b"new", None);
         fs::create_dir_all(JAR.dir(root).join(".trevrpc-partial")).unwrap();
-        assert_eq!(cached_in(&JAR, root), Some(newest.clone()));
+        assert_eq!(cached_in(&JAR, None, root), Some(newest.clone()));
+        // A pinned version runs its own JAR, or none.
+        let version = |text: &str| Version::parse(text).unwrap();
+        assert_eq!(cached_in(&JAR, Some(&version("1.9.0")), root), Some(old));
+        assert_eq!(cached_in(&JAR, Some(&version("1.8.0")), root), None);
         // A newer one that changed since it was written is passed over, as is one without a
         // checksum.
         put(root, "1.11.0", b"newer", Some(&sha1_hex(b"other")));
@@ -300,13 +318,19 @@ mod tests {
             "x",
         )
         .unwrap();
-        assert_eq!(cached_in(&JAR, root), Some(newest));
+        assert_eq!(cached_in(&JAR, None, root), Some(newest));
+        assert_eq!(cached_in(&JAR, Some(&version("1.11.0")), root), None);
     }
 
     #[test]
     fn hints_name_the_coordinates() {
         assert_eq!(
-            JAR.hint(),
+            JAR.hint(Some(&Version::parse("1.14.1").unwrap())),
+            "run again with --install to download the com.example:protoc-gen-x:1.14.1:jdk21 \
+             JAR from Maven Central, which runs with `java -jar`, or build it"
+        );
+        assert_eq!(
+            JAR.hint(None),
             "run again with --install to download the com.example:protoc-gen-x:<version>:jdk21 \
              JAR from Maven Central, which runs with `java -jar`, or build it"
         );

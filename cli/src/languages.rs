@@ -1,10 +1,12 @@
 //! The languages: the generators each runs, the files each of those generates, and which of
 //! them gets each of the language's options, since most generators refuse options they don't know.
 
+use crate::cargo::Crate;
 use crate::gleamtool;
 use crate::install::{Install, Package};
 use crate::jar::Jar;
 use crate::plugin::{self, Runner};
+use crate::runtime::Runtime;
 use crate::scope::Scope;
 use crate::swiftpm;
 
@@ -17,6 +19,9 @@ pub struct Plugin {
     pub scope: Scope,
     /// How to install it, for the error when it can't be found and for `--install`.
     pub install: Option<Install>,
+    /// Whether it is one of `TrevRPC`'s, which release with the runtimes at `TrevRPC`'s version, which
+    /// `version` in `trevrpc.toml` pins.
+    pub trevrpc: bool,
 }
 
 const fn external(name: &'static str, scope: Scope, install: Install) -> Plugin {
@@ -25,6 +30,15 @@ const fn external(name: &'static str, scope: Scope, install: Install) -> Plugin 
         runner: Runner::External,
         scope,
         install: Some(install),
+        trevrpc: false,
+    }
+}
+
+/// One of `TrevRPC`'s generators, which runs as its plugin.
+const fn trevrpc(name: &'static str, scope: Scope, install: Install) -> Plugin {
+    Plugin {
+        trevrpc: true,
+        ..external(name, scope, install)
     }
 }
 
@@ -34,6 +48,7 @@ const fn builtin(builtin: plugin::Builtin, scope: Scope) -> Plugin {
         runner: Runner::Builtin(builtin),
         scope,
         install: None,
+        trevrpc: false,
     }
 }
 
@@ -44,7 +59,7 @@ const GO: Plugin = external(
     Scope::Own,
     Install::Package(Package::Go("google.golang.org/protobuf/cmd/protoc-gen-go")),
 );
-const TREVRPC_GO: Plugin = external(
+const TREVRPC_GO: Plugin = trevrpc(
     "trevrpc-go",
     Scope::Own,
     Install::Package(Package::Go(
@@ -54,14 +69,22 @@ const TREVRPC_GO: Plugin = external(
 // Rust: the messages of every file whose messages the services use.
 const PROST: Plugin = builtin(plugin::PROST, Scope::Used);
 const BUFFA: Plugin = builtin(plugin::BUFFA, Scope::Used);
-const TREVRPC_RUST: Plugin = builtin(plugin::TREVRPC_RUST, Scope::Own);
+// Built in, at the version of the trevrpc-rust it is built with. Another that trevrpc.toml pins is
+// built from its crate.
+const TREVRPC_RUST: Plugin = Plugin {
+    install: Some(Install::Cargo(Crate {
+        name: "protoc-gen-trevrpc-rust",
+    })),
+    trevrpc: true,
+    ..builtin(plugin::TREVRPC_RUST, Scope::Own)
+};
 // JavaScript: protobuf-es files import the files of every import, trevrpc/options_pb included.
 const ES: Plugin = external(
     "es",
     Scope::Imports,
     Install::Package(Package::Npm("@bufbuild/protoc-gen-es")),
 );
-const TREVRPC_JS: Plugin = external(
+const TREVRPC_JS: Plugin = trevrpc(
     "trevrpc-js",
     Scope::Imports,
     Install::Package(Package::Npm("@trevrpc/protoc-gen-trevrpc-js")),
@@ -72,9 +95,10 @@ const JAVA: Plugin = Plugin {
     runner: Runner::Protoc,
     scope: Scope::Imports,
     install: None,
+    trevrpc: false,
 };
 // An executable JAR on Maven Central, which runs on JDK 21 or later.
-const TREVRPC_KOTLIN: Plugin = external(
+const TREVRPC_KOTLIN: Plugin = trevrpc(
     "trevrpc-kotlin",
     Scope::Own,
     Install::Jar(Jar {
@@ -90,7 +114,7 @@ const PY: Plugin = external(
     Scope::Used,
     Install::Package(Package::Python("protoc-gen-py")),
 );
-const TREVRPC_PY: Plugin = external(
+const TREVRPC_PY: Plugin = trevrpc(
     "trevrpc-py",
     Scope::Own,
     Install::Package(Package::Python("protoc-gen-trevrpc-py")),
@@ -105,7 +129,7 @@ const SWIFT: Plugin = external(
 );
 // Built from the trevrpc-swift package's mirror, which SwiftPM resolves it from. A Swift package or
 // Xcode project needs neither: trevrpc-swift's TrevRPCGenerator build plugin runs it as it builds.
-const TREVRPC_SWIFT: Plugin = external(
+const TREVRPC_SWIFT: Plugin = trevrpc(
     "trevrpc-swift",
     Scope::Own,
     Install::SwiftPM(swiftpm::Product {
@@ -118,19 +142,19 @@ const TREVRPC_SWIFT: Plugin = external(
 );
 // Erlang and Elixir: the message modules carry the messages they use from imported files. Their
 // Hex packages build escripts with Mix.
-const TREVRPC_ERLANG: Plugin = external(
+const TREVRPC_ERLANG: Plugin = trevrpc(
     "trevrpc-erlang",
     Scope::Own,
     Install::Package(Package::Mix("protoc_gen_trevrpc_erlang")),
 );
-const TREVRPC_ELIXIR: Plugin = external(
+const TREVRPC_ELIXIR: Plugin = trevrpc(
     "trevrpc-elixir",
     Scope::Own,
     Install::Package(Package::Mix("protoc_gen_trevrpc_elixir")),
 );
 // Gleam: the types of every imported file, the well-known types included. A Gleam project runs it
 // as a module of its dev dependency.
-const TREVRPC_GLEAM: Plugin = external(
+const TREVRPC_GLEAM: Plugin = trevrpc(
     "trevrpc-gleam",
     Scope::All,
     Install::Package(Package::Gleam(gleamtool::Tool {
@@ -150,6 +174,8 @@ pub struct Language {
     pub opt_flag: &'static str,
     pub help: &'static str,
     pub opt_help: &'static str,
+    /// The `TrevRPC` runtime the generated code runs on.
+    pub runtime: Runtime,
     plan: fn(&[String]) -> Result<Plan, String>,
 }
 
@@ -169,6 +195,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_help: "Go option: paths (source_relative unless module is given), module and \
                    M<file> go to both generators, runtime_import, file_suffix and service_prefix \
                    to protoc-gen-trevrpc-go, and the others to protoc-gen-go",
+        runtime: Runtime::Go("trev.zip/llc/trevrpc/trevrpc-go"),
         plan: |options| Ok(plan_go(options)),
     },
     Language {
@@ -179,6 +206,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_help: "Rust option: codec=buffa generates buffa messages instead of prost ones, \
                    which editions files need, extern_path goes to both generators, and the \
                    others, such as runtime_path, to the services'",
+        runtime: Runtime::Cargo("trevrpc"),
         plan: plan_rust,
     },
     Language {
@@ -189,6 +217,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_help: "JavaScript option, such as target=ts, which goes to every generator but \
                    json_types, valid_types and erasable_syntax, which go to protoc-gen-es; codecs \
                    also generates TrevRPC's message codecs with protoc-gen-trevrpc-js",
+        runtime: Runtime::Npm("@trevrpc/trevrpc-js"),
         plan: plan_js,
     },
     Language {
@@ -200,6 +229,10 @@ pub const LANGUAGES: [Language; 9] = [
         opt_help: "Kotlin option: runtime_package, file_suffix and paths go to \
                    protoc-gen-trevrpc-kotlin, and the others, such as lite, to protoc's Java \
                    generator",
+        runtime: Runtime::Maven {
+            group: "zip.trev.trevrpc",
+            artifact: "core",
+        },
         plan: |options| Ok(plan_kotlin(options)),
     },
     Language {
@@ -209,6 +242,7 @@ pub const LANGUAGES: [Language; 9] = [
         help: "Python: messages with protoc-gen-py and a client with protoc-gen-trevrpc-py",
         opt_help: "Python option: no_fmt_off, escape_module_with_hash and map_imports go to both \
                    generators, and the others to protoc-gen-py",
+        runtime: Runtime::Python("trevrpc"),
         plan: |options| Ok(plan_python(options)),
     },
     Language {
@@ -219,6 +253,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_help: "Swift option: Visibility, ProtoPathModuleMappings and FileNaming go to both \
                    generators, EmptyFiles to protoc-gen-trevrpc-swift, and the others to \
                    protoc-gen-swift",
+        runtime: Runtime::Swift("trevrpc-swift"),
         plan: |options| Ok(plan_swift(options)),
     },
     Language {
@@ -227,6 +262,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_flag: "erlang-opt",
         help: "Erlang: gpb's messages and services with protoc-gen-trevrpc-erlang",
         opt_help: "Erlang option, such as msg_format=records",
+        runtime: Runtime::Hex("trevrpc"),
         plan: |options| Ok(plan_erlang(options)),
     },
     Language {
@@ -235,6 +271,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_flag: "gleam-opt",
         help: "Gleam: types, shims, services and gpb's modules with protoc-gen-trevrpc-gleam",
         opt_help: "Gleam option, which protoc-gen-trevrpc-gleam takes none of",
+        runtime: Runtime::Hex("trevrpc"),
         plan: |options| Ok(plan_gleam(options)),
     },
     Language {
@@ -243,6 +280,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_flag: "elixir-opt",
         help: "Elixir: gpb's messages and services with protoc-gen-trevrpc-elixir",
         opt_help: "Elixir option, such as module_prefix=MyApp.Rpc",
+        runtime: Runtime::Hex("trevrpc"),
         plan: |options| Ok(plan_elixir(options)),
     },
 ];

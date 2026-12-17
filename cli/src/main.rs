@@ -5,6 +5,8 @@
 mod bsr;
 mod buflock;
 mod cache;
+mod cachebuild;
+mod cargo;
 mod cli;
 mod compile;
 mod config;
@@ -21,9 +23,12 @@ mod languages;
 mod output;
 mod plugin;
 mod project;
+mod runtime;
 mod scope;
 mod settings;
 mod swiftpm;
+mod sync;
+mod version;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -41,6 +46,13 @@ fn main() -> ExitCode {
         .and_then(|stem| stem.strip_prefix("protoc-gen-"))
         .and_then(plugin::builtin)
     {
+        // As TrevRPC's generators print their version, for `trevrpc validate`.
+        if plugin.name == plugin::TREVRPC_RUST.name
+            && args.get(1).is_some_and(|arg| arg == "--version")
+        {
+            println!("protoc-gen-{} {}", plugin.name, version::BUILTIN);
+            return ExitCode::SUCCESS;
+        }
         return serve_plugin(plugin);
     }
     cli::main(args)
