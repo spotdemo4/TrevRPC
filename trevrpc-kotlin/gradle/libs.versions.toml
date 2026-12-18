@@ -14,7 +14,7 @@ minimum-kotlin = "2.3.0"
 protobuf = "4.37.0"
 protovalidate = "1.4.0"
 # The runtime and the protoc plugin of one release, whose compiled rules' format is that release's own.
-protovalidate-javalite = "0.1.5"
+protovalidate-javalite = "0.1.6"
 zstd-jni = "1.6.0-2"
 
 [libraries]

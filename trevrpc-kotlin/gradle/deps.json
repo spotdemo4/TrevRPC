@@ -631,9 +631,9 @@
    "jar": "sha256-3WKRIXaZJxT47XSYkeUkEV7Dr4dD4nPCTENZuQuYFyQ=",
    "pom": "sha256-D87Sm+IKPPH2dXvksTbs7xR3PEln5ACm7WNIaJE+vvM="
   },
-  "dev/cel#runtime-android/0.15.0": {
-   "jar": "sha256-N08LYQxBN1n57ToFX+DUo6lVcMYlzR+eZDb7naq+H+U=",
-   "pom": "sha256-k8XslmBap/VI9T1L2sHBGoNWH58DOAZj4X8+TawxTeg="
+  "dev/cel#runtime-android/0.16.0": {
+   "jar": "sha256-XhEeMkZ1rAu1nLTrQcPVoQNsARF+QWiHpCOssS4X/wQ=",
+   "pom": "sha256-IdWMLvsTLzBcFVoxxHf7uUizH2Nfdi4SMucMOU9rn+E="
   },
   "dev/cel#runtime/0.15.0": {
    "jar": "sha256-rp0I7KtBpX8iPACO5eaqR6LNWglKobTCnAUfZTarcDU=",
@@ -1370,17 +1370,17 @@
    "jar": "sha256-LhlOukWmfe4ZpOJy9KBLGN6AVOn1mLCUOC9trgsOS14=",
    "pom": "sha256-Wei7/UPjVBwaPibxaMleyP7gB225Gs+k147elVCfJrQ="
   },
-  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.5": {
-   "module": "sha256-gSrTd6JVwRX9R6KkuxghbN7mzWLbFf48DsFhKyy6XIE=",
-   "pom": "sha256-7FOaqJNBz9ZpljRPCR6FRy+fnQN1vz6rK1RvY3QCvqg="
+  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.6": {
+   "module": "sha256-KMtV//bkyLYUiVF/hbOB+1Buh31CcYg7LPiH8IsRRkc=",
+   "pom": "sha256-jGroXJJv+3izv2tyrCk0awx2eK7K0niOgAC7b79DSeY="
   },
-  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.5/jdk17": {
-   "jar": "sha256-8Gd+RVlQ6Fs2qxZAHdcN2WV5oLLYshR3e83WicLYXQo="
+  "zip/trev/llc#protovalidate-javalite-protoc-plugin/0.1.6/jdk17": {
+   "jar": "sha256-RtnAaKP887JI6hhzJPmjBWcDxpD9b+i0vPgc8Q85Dzg="
   },
-  "zip/trev/llc#protovalidate-javalite-runtime/0.1.5": {
-   "jar": "sha256-UhEZpYxfplT5yIuUQ4orOHvZ3X7Iu4zmAPAWtBd3KfQ=",
-   "module": "sha256-13YctSy4AnXNLboPad/BAo1ZPzImq+Y0G2MC5Wrf9JI=",
-   "pom": "sha256-Nx5FY1sEYNSFmmA8gaiJKB4bpGTdfAA5CCijPwTD1yA="
+  "zip/trev/llc#protovalidate-javalite-runtime/0.1.6": {
+   "jar": "sha256-78c4oYcwjXWVIec9+QdVGdG1sZ8bN2N31xHFxj3s6go=",
+   "module": "sha256-CtFzz5z7EB1rszoTVbv4qeh8MsrGx10inw6cjgY4bAI=",
+   "pom": "sha256-9tsP6UIrl4KTT7qg8AEJQxHGJoSOb95ewvYhxAYN8dM="
   }
  }
 }
