@@ -351,6 +351,32 @@ async fn early_data_runs_only_opted_in_calls_before_the_handshake() -> TestResul
     server.stop(TEST_TIMEOUT).await
 }
 
+/// How many first connections [`a_first_connection_runs_no_call_from_early_data`] makes.
+const FIRST_CONNECTIONS: usize = 50;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_connection_runs_no_call_from_early_data() -> TestResult {
+    let (server, counts) = serve(true).await?;
+    for _ in 0..FIRST_CONNECTIONS {
+        // A client without a session sends nothing early: its call goes out with the packets
+        // that complete its handshake, which the relay holds back so that they arrive together.
+        let client = client(&server.cert)?;
+        let relay = Relay::start(server.udp).await?;
+        let channel = connect(relay.addr, &client).await?;
+        let call = tokio::spawn(call(channel.clone(), SAFE, true));
+        until("the call held back with the handshake", || {
+            relay.holds_1rtt()
+        })
+        .await?;
+        relay.release().await;
+        joined(call).await?;
+        channel.close();
+    }
+    // The server read each call with the packets that completed the handshake, never before.
+    ensure_eq!(counts.early(SAFE), [false; FIRST_CONNECTIONS]);
+    server.stop(TEST_TIMEOUT).await
+}
+
 #[tokio::test]
 async fn a_replayed_flight_runs_no_other_call() -> TestResult {
     let held = HeldCalls::default();
@@ -588,6 +614,14 @@ impl Relay {
         })
     }
 
+    /// Whether the relay holds back a datagram that carries a 1-RTT packet.
+    fn holds_1rtt(&self) -> bool {
+        self.held.try_lock().is_ok_and(|held| {
+            held.as_ref()
+                .is_some_and(|held| held.iter().any(|datagram| carries_1rtt(datagram)))
+        })
+    }
+
     /// Forwards the datagrams held back so far, and every later one at once.
     async fn release(&self) {
         let mut held = self.held.lock().await;
@@ -633,20 +667,48 @@ impl Drop for Relay {
     }
 }
 
+/// The kinds of QUIC version 1 packets a client sends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Packet {
+    Initial,
+    ZeroRtt,
+    Handshake,
+    OneRtt,
+}
+
 /// Whether a client datagram carries a Handshake or 1-RTT packet: the client's Finished, or what
-/// it sends once it has sent it. It reads the long headers of QUIC version 1 to find coalesced
-/// packets.
-fn advances_handshake(mut datagram: &[u8]) -> bool {
+/// it sends once it has sent it.
+fn advances_handshake(datagram: &[u8]) -> bool {
+    carries(datagram, |packet| {
+        matches!(packet, Packet::Handshake | Packet::OneRtt)
+    })
+}
+
+/// Whether a client datagram carries a 1-RTT packet.
+fn carries_1rtt(datagram: &[u8]) -> bool {
+    carries(datagram, |packet| packet == Packet::OneRtt)
+}
+
+/// Whether a client datagram carries a packet that `wanted` accepts. It reads the long headers of
+/// QUIC version 1 to find coalesced packets; a 1-RTT packet, with a short header, comes last.
+fn carries(mut datagram: &[u8], wanted: impl Fn(Packet) -> bool) -> bool {
     while datagram.iter().any(|&byte| byte != 0) {
         let Some(&first) = datagram.first() else {
             return false;
         };
         if first & 0x80 == 0 {
-            return true; // A short header: 1-RTT.
+            return wanted(Packet::OneRtt);
         }
         let packet_type = (first >> 4) & 0x3;
-        if packet_type == 2 {
-            return true; // Handshake.
+        let packet = match packet_type {
+            0 => Packet::Initial,
+            1 => Packet::ZeroRtt,
+            2 => Packet::Handshake,
+            // Retry, which only servers send.
+            _ => return false,
+        };
+        if wanted(packet) {
+            return true;
         }
         let Some(rest) = skip_long_header(datagram, packet_type) else {
             return false;

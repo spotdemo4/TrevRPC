@@ -248,7 +248,7 @@ async fn read_request<C: MuxConnection>(
     // the request.
     let mut early_data = false;
     let incoming = match (incoming, handshake) {
-        (Ok(incoming), Some(mut gate)) if !gate.is_completed() => {
+        (Ok(incoming), Some(gate)) if !gate.is_completed() => {
             if server.route_early_data(incoming.request.method.as_str()) {
                 // It runs from early data, before the handshake completed.
                 early_data = true;

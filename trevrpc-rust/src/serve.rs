@@ -229,7 +229,7 @@ impl Server {
                         let protocol = negotiated_protocol(&connection);
                         // Only native calls run from early data. The client behind a trusted
                         // proxy is looked up once the handshake completes.
-                        if let Some(gate) = handshake.as_mut()
+                        if let Some(gate) = handshake.as_ref()
                             && (protocol.as_deref() != Some(crate::ALPN) || clients.is_some())
                         {
                             if !matches!(
