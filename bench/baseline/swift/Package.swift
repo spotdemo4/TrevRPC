@@ -20,7 +20,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf", from: "1.44.0"),
         .package(url: "https://github.com/apple/swift-nio", from: "2.106.1"),
         // SHA-256 for the payload test, which grpc-swift's transport already depends on.
-        .package(url: "https://github.com/apple/swift-crypto", from: "5.3.0"),
+        .package(url: "https://github.com/apple/swift-crypto", from: "5.4.0"),
     ],
     targets: [
         .executableTarget(
