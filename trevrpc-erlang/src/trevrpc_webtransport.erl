@@ -15,9 +15,24 @@
 %% The client's unidirectional streams, which carry the message streams of its
 %% calls, are events of the session like the bidirectional ones: the
 %% connection process tells them apart by their IDs, and the session stops
-%% them at once when asked. The server opens none: erlang-webtransport 0.5.14
-%% does not tell a handler the ID of a stream it opened, so its responses on
-%% WebTransport stay on the calls' streams.
+%% them at once when asked.
+%%
+%% The server's own message streams, for the responses of droppable
+%% directions, are opened by the session's `{open_stream, uni, <<>>, nofin,
+%% Options}` action: `open_uni/2` hands the session the stream's priority,
+%% and the action's `tag`, the writer's alias, brings the stream's ID back in
+%% `handle_stream_opened/3`, which answers the writer, as does a failure of
+%% the action in `handle_action_failed/3`. The sender of the call then
+%% writes the message with `write_uni/3`, as it writes to a native QUIC
+%% stream, and hears at once whether the session took it. One it refuses
+%% for its send queue is not queued here: the stream stays open for the
+%% sender to write again after `notify_send_ready/1` tells the connection
+%% process when to try, or to reset, as `supersede` does. A refusal for
+%% stream credit ends with `handle_stream_credit/2`, which tells the
+%% connection process `{streams_available, uni}`, as a native QUIC
+%% connection does. The stream's type and the session's ID, a few bytes
+%% erlang-webtransport queues as it opens the stream, go out at the default
+%% urgency before the priority applies; the message follows at its own.
 %%
 %% == Flow control ==
 %%
@@ -64,11 +79,16 @@
     handle_stream_closed/3,
     handle_info/2,
     handle_action_failed/3,
+    handle_stream_opened/3,
+    handle_stream_credit/2,
     terminate/2
 ]).
 -export([
     send/5,
     send_async/4,
+    open_uni/2,
+    write_uni/3,
+    notify_send_ready/1,
     consume/3,
     forget/2,
     reset_stream/3,
@@ -100,7 +120,14 @@
     blocked = false :: boolean(),
     %% A stop deferred while the client may still read: its code, and the
     %% bytes dropped since.
-    stopping :: {non_neg_integer(), non_neg_integer()} | undefined
+    stopping :: {non_neg_integer(), non_neg_integer()} | undefined,
+    %% A message stream the server opened (see `open_uni/2`): its writes are
+    %% never queued here, as those of the calls' streams are. Its writer's
+    %% alias, while the answer to its write is still to come, and why the
+    %% session refused the write, if it did (see `write_uni/3`).
+    message = false :: boolean(),
+    writer :: reference() | undefined,
+    refusal :: send_queue_full | closed | undefined
 }).
 
 -record(state, {
@@ -150,6 +177,49 @@ send(Session, Id, Data, Fin, Timeout) ->
 -spec send_async(pid(), non_neg_integer(), iodata(), boolean()) -> ok.
 send_async(Session, Id, Data, Fin) ->
     Session ! {trevrpc_wt, {send, noack, Id, iolist_to_binary(Data), Fin}},
+    ok.
+
+-doc """
+Opens a unidirectional stream of `Session`, with `Priority` if there is one,
+and returns its ID: `{error, stream_limit}` when the peer's stream credit is
+used up, after which the connection process is told `{streams_available,
+uni}`, and `{error, closed}` when the stream cannot be opened any more.
+""".
+-spec open_uni(pid(), trevrpc_priority:priority() | undefined) ->
+    {ok, non_neg_integer()} | {error, stream_limit | closed}.
+open_uni(Session, Priority) ->
+    Alias = monitor(process, Session, [{alias, reply_demonitor}]),
+    Session ! {trevrpc_wt, {open_uni, Alias, Priority}},
+    await(Alias).
+
+-doc """
+Writes `Data` on stream `Id`, opened with `open_uni/2`, with its FIN, as
+one write, and returns once the session took it or refused it:
+`{error, send_queue_full}` when its send queue has no room, after which the
+stream is still open and `notify_send_ready/1` tells when to try again, and
+`{error, closed}` when the stream is gone.
+""".
+-spec write_uni(pid(), non_neg_integer(), iodata()) -> ok | {error, send_queue_full | closed}.
+write_uni(Session, Id, Data) ->
+    Alias = monitor(process, Session, [{alias, reply_demonitor}]),
+    Session ! {trevrpc_wt, {write_uni, Alias, Id, iolist_to_binary(Data)}},
+    await(Alias).
+
+await(Alias) ->
+    receive
+        {trevrpc_wt_sent, Alias, Result} ->
+            Result;
+        {'DOWN', Alias, process, _, _} ->
+            {error, closed}
+    end.
+
+-doc """
+Tells the session's connection process `send_ready` shortly: the writes
+the session's send queue refused may be tried again.
+""".
+-spec notify_send_ready(pid()) -> ok.
+notify_send_ready(Session) ->
+    _ = erlang:send_after(?RETRY_INTERVAL, Session, {trevrpc_wt, send_ready}),
     ok.
 
 -doc """
@@ -292,16 +362,68 @@ handle_info(_Message, State) ->
 
 %% A write the session refused for its full send queue waits for the
 %% retry, at the head of its stream's queue; its writer was told already.
-%% Any other failure means the stream is gone. erlang-webtransport 0.5.13
+%% Any other failure means the stream is gone. erlang-webtransport 0.5.17
 %% runs a callback's actions as soon as the callback returns, calling this
 %% for each that fails, before it handles another message: no later write
-%% of the stream can go out ahead of the refused one.
+%% of the stream can go out ahead of the refused one. Its `open(info, ...)`
+%% gives the message to `handle_info/2` and dispatches the actions in the
+%% same event (webtransport_session.erl:535-541, handle_actions/2 at
+%% :1917-1925, apply_do_result/3 at :2050-2053 and handle_action_failure/3
+%% at :2058-2063), so the failure of a write is known before the
+%% session's next message; but not that those next messages are none: the
+%% messages the handler sends itself queue behind the ones that came before.
+%% So what such a message needs to find, a message stream's refusal, is
+%% kept on its stream, by ID, not in a slot of the handler.
 -spec handle_action_failed(webtransport_handler:action(), term(), #state{}) -> {ok, #state{}}.
-handle_action_failed({send, Id, Data}, Reason, State) ->
-    {ok, refused(Id, Data, false, Reason, State)};
-handle_action_failed({send, Id, Data, fin}, Reason, State) ->
-    {ok, refused(Id, Data, true, Reason, State)};
+handle_action_failed({open_stream, uni, _Data, nofin, #{tag := Ack}}, Reason, State) ->
+    %% The session opened no stream, or reset it: the writer hears why.
+    reply(Ack, {error, open_error(Reason)}),
+    {ok, State};
+handle_action_failed({send, Id, _Data, fin} = Action, Reason, #state{streams = Streams} = State) ->
+    case Streams of
+        #{Id := #stream{message = true, writer = Writer} = Stream} when Writer =/= undefined ->
+            %% The write of a message stream: its writer hears why, once
+            %% `written` comes (see `op/2`). It is the writer's to try again,
+            %% so nothing is queued here, which would write the message twice.
+            {ok, store(Id, Stream#stream{refusal = open_error(Reason)}, State)};
+        #{Id := #stream{message = true}} ->
+            {ok, State};
+        #{} ->
+            handle_write_failed(Action, Reason, State)
+    end;
+handle_action_failed({send, _Id, _Data} = Action, Reason, State) ->
+    handle_write_failed(Action, Reason, State);
 handle_action_failed(_Action, _Reason, State) ->
+    {ok, State}.
+
+handle_write_failed({send, Id, Data}, Reason, State) ->
+    {ok, refused(Id, Data, false, Reason, State)};
+handle_write_failed({send, Id, Data, fin}, Reason, State) ->
+    {ok, refused(Id, Data, true, Reason, State)}.
+
+%% What a writer of a message stream hears of why the session refused it.
+open_error(Reason) when Reason =:= stream_limit_reached; Reason =:= stream_limit ->
+    stream_limit;
+open_error(Reason) when Reason =:= send_queue_full; Reason =:= send_buffer_full ->
+    send_queue_full;
+open_error(_Reason) ->
+    closed.
+
+%% A message stream is open, with its first bytes queued: its writer is
+%% told its ID, which the session's own actions for it need.
+-spec handle_stream_opened(reference(), non_neg_integer(), #state{}) -> {ok, #state{}}.
+handle_stream_opened(Ack, Id, State) ->
+    reply(Ack, {ok, Id}),
+    %% The client sends nothing on it.
+    {ok, store(Id, #stream{peer_done = true, message = true}, State)}.
+
+%% The peer granted more unidirectional streams, after a message stream was
+%% refused for the lack of them: the connection process tells its senders.
+-spec handle_stream_credit(bidi | uni, #state{}) -> {ok, #state{}}.
+handle_stream_credit(uni, #state{conn = Conn} = State) ->
+    Conn ! {trevrpc_wt, self(), {streams_available, uni}},
+    {ok, State};
+handle_stream_credit(_Type, State) ->
     {ok, State}.
 
 -spec terminate(term(), #state{}) -> ok.
@@ -368,6 +490,44 @@ op({send, Ack, Id, Data, Fin}, #state{streams = Streams} = State) ->
             reply(Ack, {error, closed}),
             {State, []}
     end;
+op({open_uni, Ack, Priority}, State) ->
+    Options = #{tag => Ack},
+    {State, [{open_stream, uni, <<>>, nofin, with_priority(Priority, Options)}]};
+op({write_uni, Ack, Id, Data}, #state{streams = Streams} = State) ->
+    case Streams of
+        #{Id := #stream{message = true, local_done = false, writer = undefined} = Stream} ->
+            %% erlang-webtransport runs the action as soon as this callback
+            %% returns (webtransport_session:open/3 gives the info message to
+            %% handle_info/2, whose actions handle_actions/2 dispatches in the
+            %% same event), and calls handle_action_failed/3 at once if it
+            %% fails, before it handles another message. The answer is
+            %% known by the time `written` comes, however many messages of
+            %% other writers come between, each kept on its own stream.
+            self() ! {trevrpc_wt, {written, Ack, Id}},
+            {store(Id, Stream#stream{writer = Ack}, State), [{send, Id, Data, fin}]};
+        #{} ->
+            %% No message stream of ours, or one that is written or being
+            %% written already.
+            reply(Ack, {error, closed}),
+            {State, []}
+    end;
+op({written, Ack, Id}, #state{streams = Streams} = State) ->
+    case Streams of
+        #{Id := #stream{writer = Ack, refusal = undefined} = Stream} ->
+            reply(Ack, ok),
+            {store(Id, sent(Id, true, Stream#stream{writer = undefined}), State), []};
+        #{Id := #stream{writer = Ack, refusal = Reason} = Stream} ->
+            %% The stream stays open for its writer to write again.
+            reply(Ack, {error, Reason}),
+            {store(Id, Stream#stream{writer = undefined, refusal = undefined}, State), []};
+        #{} ->
+            %% The stream is gone, with its writer's answer.
+            reply(Ack, {error, closed}),
+            {State, []}
+    end;
+op(send_ready, #state{conn = Conn} = State) ->
+    Conn ! {trevrpc_wt, self(), send_ready},
+    {State, []};
 op({forget, Id}, State) ->
     ok = settle_later(Id),
     {State, [{consume, Id, ?ALL}]};
@@ -406,6 +566,11 @@ op(flush, State) ->
     flush(State);
 op({settle, Id}, State) ->
     {settle(Id, State), []}.
+
+with_priority(undefined, Options) ->
+    Options;
+with_priority(#{urgency := Urgency, incremental := Incremental}, Options) ->
+    Options#{priority => {Urgency, Incremental}}.
 
 send_action(Id, Data, false) -> {send, Id, Data};
 send_action(Id, Data, true) -> {send, Id, Data, fin}.

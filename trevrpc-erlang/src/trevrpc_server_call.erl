@@ -727,8 +727,8 @@ prioritize(Stream, Priority) ->
 %% response datagrams if the route makes the responses `unreliable`, and
 %% response message streams if the route makes them `droppable` or
 %% `unreliable` and the client's REQUEST asked for message streams, on native
-%% QUIC, which alone opens them here; the datagrams of an unreliable route
-%% that do not fit go on them.
+%% QUIC and WebTransport, which alone open them here; the datagrams of an
+%% unreliable route that do not fit go on them.
 flow(undefined, _Call, Stream) ->
     {Stream, undefined, undefined, undefined};
 flow({Flow, Credit}, Call, Stream0) ->
@@ -739,7 +739,7 @@ flow({Flow, Credit}, Call, Stream0) ->
     MessageSender =
         case
             Apart andalso maps:get(client_streams, Call) andalso
-                element(1, trevrpc_stream:transport(Stream0)) =:= quic
+                trevrpc_transport:sends_uni_streams(trevrpc_stream:transport(Stream0))
         of
             true ->
                 trevrpc_message_stream_sender:new(Stream0, Flow, #{

@@ -35,7 +35,10 @@
     forget/2,
     notify_send_ready/1,
     open_stream/1,
-    open_uni_stream/1,
+    open_uni_stream/2,
+    send_message_stream/3,
+    sends_uni_streams/1,
+    reports_acked/1,
     notify_stream_acked/2,
     congestion_window/1,
     uni_streams/1,
@@ -344,7 +347,8 @@ forget(_Transport, _Id) ->
 -doc """
 Asks for a `send_ready` event once the send queue drained. Over
 HTTP/3 the writer that was refused is told itself, and HTTP/2 writers
-wait in `send_data/5`.
+wait in `send_data/5`. A WebTransport session cannot tell when its queue
+drained, and sends the event after a few milliseconds.
 """.
 -spec notify_send_ready(t()) -> ok.
 notify_send_ready({quic, Conn}) ->
@@ -352,6 +356,8 @@ notify_send_ready({quic, Conn}) ->
     ok;
 notify_send_ready({qmux, Session, _}) ->
     qmux:notify_send_ready(Session);
+notify_send_ready({wt, Session, _Quic, _Prefix}) ->
+    trevrpc_webtransport:notify_send_ready(Session);
 notify_send_ready(_Transport) ->
     ok.
 
@@ -362,23 +368,68 @@ open_stream(_Transport) -> {error, unsupported}.
 
 -doc """
 Opens a unidirectional stream, which carries the message of a
-droppable direction (see `m:trevrpc_message_stream`). `{error,
+droppable direction (see `m:trevrpc_message_stream`), with `Priority`, if
+there is one, which it has before its first write. `{error,
 stream_limit}` means the peer's stream credit is used up: erlang_quic
 then tells the connection's owner `{streams_available, uni}` once there
-is more. Only native QUIC opens them: a WebTransport session's
-unidirectional streams are opened by erlang-webtransport's session, which
-does not tell its handler the ID of the stream it opened.
+is more, and so does a WebTransport session.
 """.
--spec open_uni_stream(t()) -> {ok, non_neg_integer()} | {error, term()}.
-open_uni_stream({quic, Conn}) -> ?SAFE(quic:open_unidirectional_stream(Conn));
-open_uni_stream(_Transport) -> {error, unsupported}.
+-spec open_uni_stream(t(), trevrpc_priority:priority() | undefined) ->
+    {ok, non_neg_integer()} | {error, term()}.
+open_uni_stream({quic, Conn}, Priority) ->
+    case ?SAFE(quic:open_unidirectional_stream(Conn)) of
+        {ok, Id} = Opened ->
+            case Priority of
+                undefined -> ok;
+                _ -> ok = set_priority({quic, Conn}, Id, Priority)
+            end,
+            Opened;
+        {error, _} = Error ->
+            Error
+    end;
+open_uni_stream({wt, Session, _Quic, _Prefix}, Priority) ->
+    trevrpc_webtransport:open_uni(Session, Priority);
+open_uni_stream(_Transport, _Priority) ->
+    {error, unsupported}.
+
+-doc """
+Writes the whole message of a unidirectional stream opened with
+`open_uni_stream/2`, with the stream's FIN. A write that finds the send
+queue full is refused, `{error, send_queue_full}`, and the stream stays
+open and unwritten for the caller to retry or reset, over WebTransport as
+over native QUIC: `send_data/5` would queue it in the session's handler.
+""".
+-spec send_message_stream(t(), non_neg_integer(), iodata()) ->
+    ok | {error, send_queue_full | term()}.
+send_message_stream({wt, Session, _Quic, _Prefix}, Id, Data) ->
+    trevrpc_webtransport:write_uni(Session, Id, Data);
+send_message_stream(Transport, Id, Data) ->
+    send_data(Transport, Id, Data, true, infinity).
+
+-doc """
+Whether the connection sends message streams: native QUIC and WebTransport
+open unidirectional streams for them, which `open_uni_stream/2` does.
+""".
+-spec sends_uni_streams(t()) -> boolean().
+sends_uni_streams({quic, _}) -> true;
+sends_uni_streams({wt, _, _, _}) -> true;
+sends_uni_streams(_Transport) -> false.
+
+-doc """
+Whether `notify_stream_acked/2` can watch the connection's streams: only
+native QUIC. A WebTransport session's QUIC connection tells the session,
+not TrevRPC, so its message streams go unwatched.
+""".
+-spec reports_acked(t()) -> boolean().
+reports_acked({quic, _}) -> true;
+reports_acked(_Transport) -> false.
 
 -doc """
 Asks to be told when the peer has acknowledged all of the data of stream
 `Id`, up to its FIN: the connection's owner then gets `{quic, Conn,
 {stream_acked, Id}}`, once, and nothing for a stream that is reset. It
 comes before the FIN is written. Only native QUIC does it (TrevRPC's fork of
-erlang_quic, `trevrpc_quic`); the other transports open no message streams.
+erlang_quic, `trevrpc_quic`): see `reports_acked/1`.
 """.
 -spec notify_stream_acked(t(), non_neg_integer()) -> ok | {error, term()}.
 notify_stream_acked({quic, Conn}, Id) ->

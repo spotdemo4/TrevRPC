@@ -2,7 +2,8 @@
 %% native QUIC, where the messages of droppable directions travel on
 %% unidirectional streams of their own, and over QMux on TLS, where they stay
 %% on the call's stream. A raw QUIC connection plays the peer that sends what
-%% the client never does.
+%% the client never does, and erlang-webtransport's client stands in for a
+%% browser to read the server's message streams over WebTransport.
 -module(trevrpc_message_stream_e2e_tests).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -11,6 +12,8 @@
 -define(GATED, <<"/test.MessageStreams/Gated">>).
 -define(SINK, <<"/test.MessageStreams/Sink">>).
 -define(FLOOD, <<"/test.MessageStreams/Flood">>).
+-define(UNRELIABLE_FLOOD, <<"/test.MessageStreams/UnreliableFlood">>).
+-define(URGENCIES, <<"/test.MessageStreams/Urgencies">>).
 -define(MIXED, <<"/test.MessageStreams/Mixed">>).
 -define(UNARY, <<"/test.MessageStreams/Unary">>).
 -define(GATE, trevrpc_message_stream_gate).
@@ -40,6 +43,20 @@ routes() ->
         %% "<count>:<size>": sends `count` responses of `size` bytes.
         ?FLOOD => #{
             kind => server_streaming, handler => fun flood/2, delivery => #{responses => droppable}
+        },
+        %% Three responses: one that takes the call's priority, and two that
+        %% have an urgency of their own.
+        ?URGENCIES => #{
+            kind => server_streaming,
+            handler => fun urgencies/2,
+            delivery => #{responses => droppable}
+        },
+        %% The same, with unreliable responses: those that do not fit a
+        %% datagram go on message streams.
+        ?UNRELIABLE_FLOOD => #{
+            kind => server_streaming,
+            handler => fun flood/2,
+            delivery => #{responses => unreliable}
         },
         %% Echoes as ?BIDI does, with unreliable requests.
         ?MIXED => #{
@@ -89,6 +106,11 @@ flood(Request, Call) ->
         end,
         lists:seq(1, Count)
     ).
+
+urgencies(_Request, Call) ->
+    ok = trevrpc_call:send(Call, <<1:32>>),
+    ok = trevrpc_call:send(Call, <<2:32>>, #{urgency => 0}),
+    ok = trevrpc_call:send(Call, <<3:32>>, #{urgency => 6}).
 
 start_server(Credentials, Opts) ->
     %% The gated method waits for the test before its call goes on, which
@@ -424,6 +446,338 @@ unreliable_large_test(#{transport := Transport} = Env) ->
         quic -> ?assert(Streams >= 1 andalso Streams =< 2, Streams);
         tcp -> ?assertEqual(0, Streams)
     end.
+
+%%% WebTransport
+
+%% The server's message streams over WebTransport, read by erlang-webtransport's
+%% client in the two drafts a browser speaks: the responses of a call arrive
+%% on unidirectional streams of the session, each a whole message, and the
+%% call's STREAM_COUNT counts them.
+webtransport_test_() ->
+    Both = [latest, legacy_browser_compat],
+    {setup, fun setup_webtransport/0, fun cleanup_webtransport/1, fun(Env) ->
+        [
+            {
+                lists:flatten(io_lib:format("~s, ~s", [Name, Mode])),
+                {timeout, 60, fun() -> Test(Env, Mode) end}
+            }
+         || {Name, Test, Modes} <- [
+                {"droppable responses on message streams", fun wt_droppable_test/2, Both},
+                {"large unreliable responses on message streams", fun wt_unreliable_large_test/2,
+                    Both},
+                {"calls on one session send message streams at once", fun wt_concurrent_test/2,
+                    Both},
+                {"message streams take the call's priority or the message's urgency",
+                    fun wt_priority_test/2, Both},
+                %% Draft-02 has no WebTransport limit of its own to grant.
+                {"message streams wait for the client's stream credit", fun wt_credit_test/2, [
+                    latest
+                ]}
+            ],
+            Mode <- Modes
+        ]
+    end}.
+
+setup_webtransport() ->
+    {ok, _} = application:ensure_all_started(webtransport),
+    logger:set_primary_config(level, none),
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, #{
+        webtransport => true, webtransport_admission => fun(_) -> true end, tcp => false
+    }),
+    {ok, Port} = trevrpc_server:port(Server),
+    #{server => Server, port => Port}.
+
+cleanup_webtransport(#{server := Server}) ->
+    trevrpc_server:stop(Server),
+    logger:set_primary_config(level, notice).
+
+wt_droppable_test(#{port := Port}, Mode) ->
+    {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"20:100">>),
+    %% Nothing travels on the call's stream but its ANSWER and its STATUS.
+    ?assertEqual([], [Message || {message, Message} <- Frames]),
+    ?assertEqual(
+        lists:seq(1, 20), lists:sort([N || <<N:32, _/binary>> <- Messages])
+    ),
+    ?assertEqual(20, stream_count(Frames)).
+
+%% A response that does not fit a datagram goes on a message stream.
+wt_unreliable_large_test(#{port := Port}, Mode) ->
+    {Frames, Messages} = wt_call(Port, Mode, ?UNRELIABLE_FLOOD, <<"3:4096">>),
+    ?assertEqual([], [Message || {message, Message} <- Frames]),
+    ?assertEqual([1, 2, 3], lists:sort([N || <<N:32, _/binary>> <- Messages])),
+    ?assertEqual(3, stream_count(Frames)).
+
+%% A client that lets the server have two unidirectional streams open at
+%% once: the rest of the messages wait until it grants more.
+wt_credit_test(#{port := Port}, Mode) ->
+    %% The session tells the server's connection process when the client
+    %% granted more, after it refused a stream for the lack of credit.
+    {module, _} = code:ensure_loaded(trevrpc_webtransport),
+    Credit = {trevrpc_webtransport, handle_stream_credit, 2},
+    1 = erlang:trace_pattern(Credit, true, [local, call_count]),
+    try
+        {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"20:100">>, #{max_streams_uni => 2}),
+        ?assertEqual([], [Message || {message, Message} <- Frames]),
+        ?assertEqual(lists:seq(1, 20), lists:sort([N || <<N:32, _/binary>> <- Messages])),
+        ?assertEqual(20, stream_count(Frames)),
+        {call_count, Told} = erlang:trace_info(Credit, call_count),
+        ?assert(Told >= 1)
+    after
+        _ = erlang:trace_pattern(Credit, false, [local, call_count])
+    end.
+
+%% Each message stream has the priority of the call, or the urgency of its
+%% message with the call's incremental flag. The streams are gone from the
+%% server's QUIC connection by the time they are read, so the priorities are
+%% what the session set on it, which erlang-webtransport does before it queues
+%% the stream's data.
+wt_priority_test(#{port := Port}, Mode) ->
+    Tracer = spawn_link(fun() -> priorities(#{}) end),
+    Pattern = {quic, set_stream_priority, 4},
+    1 = erlang:trace_pattern(Pattern, true, [global]),
+    _ = erlang:trace(all, true, [call, {tracer, Tracer}]),
+    Result =
+        try
+            wt_call_full(
+                Port,
+                Mode,
+                ?URGENCIES,
+                <<>>,
+                #{},
+                #{priority => #{urgency => 5, incremental => false}}
+            )
+        after
+            _ = erlang:trace(all, false, [call]),
+            _ = erlang:trace_pattern(Pattern, false, [global])
+        end,
+    Tracer ! {done, self()},
+    Priorities =
+        receive
+            {priorities, Set} -> Set
+        end,
+    #{frames := Frames, streams := Streams} = Result,
+    ?assertEqual([], [Message || {message, Message} <- Frames]),
+    %% Each stream has one message, the number of which says which it is.
+    Of = fun(N) -> [Id || {Id, [<<M:32>>]} <- maps:to_list(Streams), M =:= N] end,
+    [Plain] = Of(1),
+    [Urgent] = Of(2),
+    [Low] = Of(3),
+    ?assertEqual(
+        [{5, false}, {0, false}, {6, false}],
+        [maps:get(Id, Priorities, none) || Id <- [Plain, Urgent, Low]]
+    ).
+
+%% The priority each stream was given, by ID.
+priorities(Set) ->
+    receive
+        {trace, _Pid, call, {quic, set_stream_priority, [_Conn, Id, Urgency, Incremental]}} ->
+            priorities(Set#{Id => {Urgency, Incremental}});
+        {done, Test} ->
+            Test ! {priorities, Set}
+    end.
+
+%% Several calls of one session, each on a flow of its own, send their
+%% responses at once: the session writes the streams of all of them, and each
+%% call gets its own, whole.
+wt_concurrent_test(#{port := Port}, Mode) ->
+    Flows = [1, 2, 3, 4],
+    {ok, Session} = webtransport:connect(
+        "127.0.0.1",
+        Port,
+        <<"/trevrpc">>,
+        #{transport => h3, verify => verify_none, timeout => 5000, compat_mode => Mode}
+    ),
+    try
+        Calls = [
+            begin
+                {ok, Stream} = webtransport:open_stream(Session, bidi),
+                Request = [
+                    trevrpc_frame:encode(
+                        request,
+                        trevrpc_wire:encode_request(#{
+                            method => ?FLOOD,
+                            kind => server_streaming,
+                            datagram_flow => Flow,
+                            message_streams => true
+                        })
+                    ),
+                    trevrpc_frame:encode(message, <<"20:100">>)
+                ],
+                ok = webtransport:send(Session, Stream, Request, fin),
+                {Flow, Stream}
+            end
+         || Flow <- Flows
+        ],
+        {Read, Uni} = wt_read_calls(Session, [Stream || {_, Stream} <- Calls], #{}, #{}),
+        Frames = maps:map(fun(_Id, {Received, _Reader}) -> Received end, Read),
+        Counts = [stream_count(maps:get(Stream, Frames)) || {_, Stream} <- Calls],
+        ?assertEqual([20 || _ <- Flows], Counts),
+        Ended = wt_ended(Session, lists:sum(Counts), Uni),
+        %% Nothing travels on the calls' streams but their ANSWERS and STATUSES.
+        ?assertEqual(
+            [],
+            [M || {_, Stream} <- Calls, {message, M} <- maps:get(Stream, Frames)]
+        ),
+        [
+            ?assertEqual(
+                lists:seq(1, 20),
+                lists:sort([
+                    N
+                 || Bin <- maps:values(Ended),
+                    {F, Message} <- [uni_flow_message(Bin)],
+                    F =:= Flow,
+                    <<N:32, _/binary>> <- [Message]
+                ])
+            )
+         || Flow <- Flows
+        ]
+    after
+        webtransport:close_session(Session)
+    end.
+
+%% The frames of each call's stream, and the unidirectional streams, until
+%% every call's stream ended.
+wt_read_calls(_Session, [], Frames, Uni) ->
+    {Frames, Uni};
+wt_read_calls(Session, Open, Frames, Uni) ->
+    receive
+        {webtransport, Session, {stream, Id, bidi, Data}} ->
+            wt_read_calls(Session, Open, wt_frames(Id, Data, Frames), Uni);
+        {webtransport, Session, {stream_fin, Id, bidi, Data}} ->
+            wt_read_calls(Session, Open -- [Id], wt_frames(Id, Data, Frames), Uni);
+        {webtransport, Session, {stream, Id, uni, Data}} ->
+            wt_read_calls(Session, Open, Frames, append(Id, Data, false, Uni));
+        {webtransport, Session, {stream_fin, Id, uni, Data}} ->
+            wt_read_calls(Session, Open, Frames, append(Id, Data, true, Uni));
+        {webtransport, Session, {stream_closed, Id, Reason}} ->
+            error({stream_closed, Id, Reason})
+    after 30000 -> error(no_response)
+    end.
+
+%% Each call's stream has a reader of its own, kept with its frames.
+wt_frames(Id, Data, Frames) ->
+    {Before, Reader} = maps:get(Id, Frames, {[], trevrpc_frame:reader(65536)}),
+    {ok, More, Next} = trevrpc_frame:feed(Data, Reader),
+    Frames#{Id => {Before ++ More, Next}}.
+
+%% The unidirectional streams, once `Count` of them ended.
+wt_ended(Session, Count, Uni) ->
+    Ended = maps:from_list([{Id, Bin} || {Id, {Bin, true}} <- maps:to_list(Uni)]),
+    case map_size(Ended) >= Count of
+        true ->
+            Ended;
+        false ->
+            receive
+                {webtransport, Session, {stream, Id, uni, Data}} ->
+                    wt_ended(Session, Count, append(Id, Data, false, Uni));
+                {webtransport, Session, {stream_fin, Id, uni, Data}} ->
+                    wt_ended(Session, Count, append(Id, Data, true, Uni))
+            after 10000 -> error({streams, map_size(Ended), Count})
+            end
+    end.
+
+%% The flow and the message of a message stream.
+uni_flow_message(<<0, Flow, Rest/binary>>) ->
+    {ok, [{message, Message}], _} = trevrpc_frame:feed(Rest, trevrpc_frame:reader(65536)),
+    {Flow, Message}.
+
+wt_call(Port, Mode, Method, Request) ->
+    wt_call(Port, Mode, Method, Request, #{}).
+
+%% Calls `Method` with one request on a session in `Mode`, and returns the
+%% frames of the call's stream and the messages of the unidirectional streams
+%% the server opened, once as many as the STREAM_COUNT says arrived.
+wt_call(Port, Mode, Method, Request, Opts) ->
+    #{frames := Frames, streams := Streams} =
+        wt_call_full(Port, Mode, Method, Request, Opts, #{}),
+    {Frames, [Message || Messages <- maps:values(Streams), Message <- Messages]}.
+
+%% The same, with `Fields` in the call's REQUEST, and each stream's messages.
+wt_call_full(Port, Mode, Method, Request, Opts, Fields) ->
+    {ok, Session} = webtransport:connect(
+        "127.0.0.1",
+        Port,
+        <<"/trevrpc">>,
+        Opts#{transport => h3, verify => verify_none, timeout => 5000, compat_mode => Mode}
+    ),
+    try
+        {ok, Stream} = webtransport:open_stream(Session, bidi),
+        Frames = [
+            trevrpc_frame:encode(
+                request,
+                trevrpc_wire:encode_request(Fields#{
+                    method => Method,
+                    kind => server_streaming,
+                    datagram_flow => 1,
+                    message_streams => true
+                })
+            ),
+            trevrpc_frame:encode(message, Request)
+        ],
+        ok = webtransport:send(Session, Stream, Frames, fin),
+        Read = wt_read(Session, Stream, trevrpc_frame:reader(65536), [], #{}),
+        {Call, Uni} = wt_streams(Session, Read),
+        #{frames => Call, streams => maps:map(fun(_Id, Bin) -> uni_messages(Bin) end, Uni)}
+    after
+        webtransport:close_session(Session)
+    end.
+
+%% Reads until the call's stream ended, keeping what the unidirectional
+%% streams carried.
+wt_read(Session, Stream, Reader, Acc, Uni) ->
+    receive
+        {webtransport, Session, {stream, Stream, bidi, Data}} ->
+            {ok, Frames, Next} = trevrpc_frame:feed(Data, Reader),
+            wt_read(Session, Stream, Next, Acc ++ Frames, Uni);
+        {webtransport, Session, {stream_fin, Stream, bidi, Data}} ->
+            {ok, Frames, _} = trevrpc_frame:feed(Data, Reader),
+            {Acc ++ Frames, Uni};
+        {webtransport, Session, {stream, Id, uni, Data}} ->
+            wt_read(Session, Stream, Reader, Acc, append(Id, Data, false, Uni));
+        {webtransport, Session, {stream_fin, Id, uni, Data}} ->
+            wt_read(Session, Stream, Reader, Acc, append(Id, Data, true, Uni));
+        {webtransport, Session, {stream_closed, Stream, Reason}} ->
+            error({stream_closed, Reason})
+    after 30000 -> error(no_response)
+    end.
+
+%% The bytes of a unidirectional stream so far, and whether it ended.
+append(Id, Data, Fin, Uni) ->
+    {Before, _} = maps:get(Id, Uni, {<<>>, false}),
+    Uni#{Id => {<<Before/binary, Data/binary>>, Fin}}.
+
+%% The unidirectional streams of the call, once as many ended as it counted.
+wt_streams(Session, {Frames, Uni}) ->
+    Count = stream_count(Frames),
+    case length([Id || {Id, {_, true}} <- maps:to_list(Uni)]) of
+        Count ->
+            {Frames, maps:from_list([{Id, Bin} || {Id, {Bin, true}} <- maps:to_list(Uni)])};
+        Ended when Ended < Count ->
+            receive
+                {webtransport, Session, {stream, Id, uni, Data}} ->
+                    wt_streams(Session, {Frames, append(Id, Data, false, Uni)});
+                {webtransport, Session, {stream_fin, Id, uni, Data}} ->
+                    wt_streams(Session, {Frames, append(Id, Data, true, Uni)})
+            after 10000 -> error({streams, Ended, Count})
+            end;
+        Ended ->
+            error({streams, Ended, Count})
+    end.
+
+stream_count(Frames) ->
+    case [Payload || {stream_count, Payload} <- Frames] of
+        [Payload] -> element(2, trevrpc_frame:decode_stream_count(Payload));
+        [] -> 0
+    end.
+
+%% The messages of a message stream: its type and flow, then a frame.
+uni_messages(Bin) ->
+    Prefix = iolist_to_binary(trevrpc_message_stream:encode(1, [])),
+    Size = byte_size(Prefix),
+    <<Prefix:Size/binary, Rest/binary>> = Bin,
+    {ok, Frames, _} = trevrpc_frame:feed(Rest, trevrpc_frame:reader(65536)),
+    [Message || {message, Message} <- Frames].
 
 %%% Helpers
 

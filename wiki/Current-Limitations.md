@@ -4,7 +4,7 @@ TrevRPC is early-stage and has no external users yet. This page lists the curren
 
 ## Scope
 
-- **Servers:** Go, Rust, and Erlang, with Gleam and Elixir on top of Erlang. The Erlang runtime lacks a few server features that wait on its QUIC and WebTransport libraries ([Not yet in Erlang](Erlang-Guide.md#not-yet-in-erlang)).
+- **Servers:** Go, Rust, and Erlang, with Gleam and Elixir on top of Erlang.
 - **Clients:** Go, Rust, Erlang, and Python (native QUIC, with QMux over TLS as the TCP fallback), browser JavaScript (WebTransport, with QMux over WebSocket as the fallback), and Android Kotlin (HTTP/3 through Cronet, with Cronet's HTTP/2 fallback). Each client speaks one primary transport and its own fallback; none speaks all of them.
 - **Not provided:** servers in other languages, and client transports beyond those listed (for example, the native QUIC clients have no HTTP/3, HTTP/2, or WebTransport transport).
 - **Generators:** Go, Rust, Erlang, Gleam, and Elixir have plugins that generate both servers and clients (the Erlang, Gleam, and Elixir ones generate messages through gpb as well); the Kotlin and Python plugins generate clients only, Python's for the messages protobuf-py generates. JavaScript's client takes the service descriptors protobuf-es generates; its TrevRPC plugin generates only message codecs, which make messages encode and decode faster. Its generated code covers proto3, proto2 and editions messages; messages with wrapper or `Struct` fields are left to protobuf-es.
@@ -54,8 +54,8 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 [Message streams](Protocol-and-Wire-Format.md#message-streams) carry droppable directions, and the messages of unreliable directions that do not fit a datagram, between Go, Rust and Erlang (Gleam, Elixir) peers and the JavaScript, Python and Swift clients, on native QUIC and WebTransport. Every runtime reads `request_delivery` and `response_delivery`, and calls work between all of them, reliably and in order on the call's stream wherever message streams are not used:
 
 - **JavaScript's Effect adapter** takes a call's requests as a `Stream` and has no `supersedeRequests`, so its calls cannot supersede their requests.
-- **Erlang over WebTransport** reads request message streams but sends its responses on the call's stream: erlang-webtransport's `{open_stream, uni}` action does not tell the handler the ID of the stream it opened ([#900](https://trev.zip/llc/TrevRPC/issues/900)).
 - **Kotlin:** Cronet has no unidirectional streams, so Android clients keep every message on the call's stream.
+- **Erlang over WebTransport** can abandon fewer stale messages under loss than over native QUIC: erlang-webtransport's session receives the QUIC connection's events, so the sender cannot hear when the browser has acknowledged a message stream, and does not hold later messages back until it has. erlang_quic takes each message stream whole, so a supersede abandons only the messages still waiting for stream credit or for the session's send queue.
 - **Order among a call's streams:** quinn, quic-go and erlang_quic schedule the message streams of one priority in turns (quic-go and erlang_quic send a non-incremental call's oldest first), a browser sends the streams of one `sendOrder` in an order of its choosing, and swift-nio-quic has no stream priorities at all, so Swift's message streams do not take the call's priority either: a call's older message streams do not always go first.
 
 [Datagram messages](Protocol-and-Wire-Format.md#datagram-messages) for unreliable directions are used only on native QUIC and WebTransport. Everywhere else the same calls work, reliably, over the stream:

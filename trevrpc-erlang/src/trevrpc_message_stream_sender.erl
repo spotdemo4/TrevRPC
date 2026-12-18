@@ -42,6 +42,11 @@
 %% counts towards the STREAM_COUNT that `finish/2` returns. So the count
 %% is exactly the streams the receiver can read to their end.
 %%
+%% A WebTransport session's streams work the same: the session opens the
+%% stream with its priority and tells the handler its ID, and a write its
+%% send queue refuses is reported and not queued, so the stream waits here,
+%% open, to be written or abandoned (see `m:trevrpc_webtransport`).
+%%
 %% The process asks the process that routes the connection's events (the
 %% `Router` of the call's stream, see `m:trevrpc_stream`) to tell it when
 %% the connection's send queue drained, as the writes of the call do, and when
@@ -567,7 +572,7 @@ write_open(Slot, Rest, Kept, #proc{ready_asked = true} = Proc) ->
 write_open(
     #slot{id = Id, data = Data} = Slot, Rest, Kept, #proc{transport = Transport} = Proc
 ) ->
-    case trevrpc_transport:send_data(Transport, Id, Data, true, infinity) of
+    case trevrpc_transport:send_message_stream(Transport, Id, Data) of
         ok ->
             atomics:add(Proc#proc.atomics, ?SENT, 1),
             write(Rest, Kept, written(Id, byte_size(Data), Proc));
@@ -586,8 +591,15 @@ gone(Id, Rest, Kept, #proc{transport = Transport} = Proc) ->
 
 %% The stream is written to its end: it counts against the budget until the
 %% peer acknowledges it, or stops it.
-written(Id, Size, #proc{unacked = Unacked, outstanding = Outstanding} = Proc) ->
-    Proc#proc{unacked = Unacked#{Id => Size}, outstanding = Outstanding + Size}.
+written(Id, Size, #proc{transport = Transport} = Proc) ->
+    case trevrpc_transport:reports_acked(Transport) of
+        true ->
+            #proc{unacked = Unacked, outstanding = Outstanding} = Proc,
+            Proc#proc{unacked = Unacked#{Id => Size}, outstanding = Outstanding + Size};
+        false ->
+            %% Nothing would release it.
+            Proc
+    end.
 
 %% The peer acknowledged stream `Id`, or stopped it: it no longer counts, and
 %% what the budget held back may go. A stream that is not written yet is
@@ -613,27 +625,36 @@ open(#slot{} = Slot, #proc{transport = Transport, credit = Credit} = Proc) ->
     %% The epoch is read before the open: an event that came after it is one
     %% this refusal, if there is one, can have been waiting for.
     Epoch = trevrpc_datagram_flows:uni_epoch(Credit),
-    case trevrpc_transport:open_uni_stream(Transport) of
+    Priority = stream_priority(Slot#slot.tag, Proc#proc.priority),
+    case trevrpc_transport:open_uni_stream(Transport, Priority) of
         {ok, Id} ->
-            case stream_priority(Slot#slot.tag, Proc#proc.priority) of
-                undefined -> ok;
-                Priority -> ok = trevrpc_transport:set_priority(Transport, Id, Priority)
-            end,
-            %% The router is told before the connection is, so that it knows the
-            %% stream when the connection says the peer acknowledged it.
-            Proc#proc.router ! {trevrpc_await_acked, self(), Proc#proc.ref, Id},
-            case trevrpc_transport:notify_stream_acked(Transport, Id) of
-                ok ->
-                    {ok, Slot#slot{id = Id}};
-                {error, _} ->
-                    _ = trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED),
-                    ok = cancel_acked([Id], Proc),
-                    failed
-            end;
+            watch_acked(Slot#slot{id = Id}, Proc);
         {error, stream_limit} ->
             {no_credit, Epoch};
         {error, _} ->
             failed
+    end.
+
+%% Has the connection tell the router when the peer has acknowledged the new
+%% stream, where it can: the router is told before the connection is, so
+%% that it knows the stream when the connection says the peer acknowledged
+%% it. A WebTransport session gets its QUIC connection's events itself, so
+%% its streams are not watched, and they do not count against the budget
+%% (see written/3).
+watch_acked(#slot{id = Id} = Slot, #proc{transport = Transport} = Proc) ->
+    case trevrpc_transport:reports_acked(Transport) of
+        false ->
+            {ok, Slot};
+        true ->
+            Proc#proc.router ! {trevrpc_await_acked, self(), Proc#proc.ref, Id},
+            case trevrpc_transport:notify_stream_acked(Transport, Id) of
+                ok ->
+                    {ok, Slot};
+                {error, _} ->
+                    _ = trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED),
+                    ok = cancel_acked([Id], Proc),
+                    failed
+            end
     end.
 
 %% The priority of a message's stream: the call's, or, for a message with an

@@ -339,8 +339,7 @@ WebTransport, since the server's ANSWER accepted message streams before the
 `first` response, which proves the request direction there. The response
 direction has no count of its own: the `last` responses, which the server sends
 after superseding, arrive only if STREAM_COUNT counted exactly the streams it
-ended. The Erlang server sends its responses on the call's stream over
-WebTransport (see [Current Limitations](../wiki/Current-Limitations.md#message-delivery)).
+ended.
 
 `droppable-tagged` is `droppable` with message options: it builds its large
 requests the same way, the key's with index 20 (`20` followed by 16382 digits).
