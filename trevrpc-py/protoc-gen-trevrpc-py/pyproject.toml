@@ -41,5 +41,5 @@ dev = ["protoc-gen-py>=0.7,<0.8", "pytest>=9"]
 testpaths = ["tests"]
 
 [build-system]
-requires = ["uv_build>=0.11,<0.14"]
+requires = ["uv_build>=0.14,<0.15"]
 build-backend = "uv_build"
