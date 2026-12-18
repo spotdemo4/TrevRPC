@@ -767,8 +767,6 @@ quic_event({stream_reset, Id, _Code}, #state{transport = Transport} = State) ->
     end;
 quic_event({stop_sending, Id, _Code}, State) ->
     maybe_close(abandoned(Id, State));
-quic_event({stream_overflow, Id}, State) ->
-    {noreply, overflowed(Id, State)};
 quic_event({send_ready, Id}, #state{transport = {h3, _, _}, pending = Pending} = State) ->
     case Pending of
         #{Id := Frame} ->
@@ -1156,17 +1154,17 @@ connect(Id, Target, Headers, #state{config = #{webtransport := WebTransport}} = 
 %% its connection process with it, which ends its entry here.
 accept_session(Id, Headers, #{session := SessionOpts}, State0) ->
     #state{transport = {h3, H3, Quic}, config = Config, sessions = Sessions} = State0,
-    #{max_frame_size := MaxFrame, max_streams_per_connection := MaxStreams} = Config,
     {Peer, State} = peer(State0),
     {ok, Conn} = gen_server:start(?MODULE, {undefined, Config, Peer, undefined}, []),
     Monitor = monitor(process, Conn),
     Opts = SessionOpts#{
         transport => h3,
+        %% Credit goes back to the client as calls read (see
+        %% trevrpc_webtransport).
+        flow_control => manual,
         handler => trevrpc_webtransport,
         handler_opts => #{
             conn => Conn,
-            window => trevrpc_quic:stream_window(MaxFrame),
-            connection_window => trevrpc_quic:connection_window(MaxFrame, 4 * MaxStreams),
             quic => Quic,
             session_id => Id
         }
@@ -1390,20 +1388,6 @@ abandoned(Id, #state{streams = Streams, transport = Transport} = State) ->
         _ ->
             %% A STATUS still waiting to be written goes with its stream.
             State#state{pending = maps:remove(Id, State#state.pending)}
-    end.
-
-%% A WebTransport stream ran too far ahead of its call, which its session
-%% could not hold back (see trevrpc_webtransport): the call ends with
-%% `resource_exhausted` once its process is gone.
-overflowed(Id, #state{streams = Streams} = State) ->
-    case Streams of
-        #{Id := #entry{state = Running} = Entry} when
-            Running =:= starting; Running =:= running
-        ->
-            Status = trevrpc_status:new(resource_exhausted, <<"requests read too slowly">>),
-            stop_call(Id, Entry, Status, State);
-        _ ->
-            State
     end.
 
 %% Stops the call's process, after which the call ends with `Status`, which

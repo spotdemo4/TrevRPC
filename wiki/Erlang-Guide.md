@@ -325,11 +325,7 @@ A WebSocket session needs a `GET` upgrade that offers the subprotocol `qmux-02.t
 
 An HTTP/3 connection carries one WebTransport session (a second `CONNECT` gets `503`), whose calls count against `max_streams_per_connection` as a connection's do, and WebSocket sessions count as connections. The server accepts Chrome's and Firefox's WebTransport draft, Safari's, and the latest drafts. The messages of unreliable directions travel as session datagrams. The server reads the [message streams](#message-streams) of requests, which the client opens as unidirectional streams of the session, but sends none: erlang-webtransport does not tell a handler the ID of a stream it opened, so a WebTransport call's responses stay on its stream. On shutdown a session is drained (`WT_DRAIN_SESSION`), its calls get the graceful shutdown timeout, and it is closed.
 
-A session that reads slowly behaves differently from the Go and Rust servers' WebTransport ([WebTransport](WebTransport.md#erlang-server)). erlang-webtransport 0.5.13 hands every chunk of a session's streams to one process, and returns a chunk's credit to the client once that process is done with it ([#609](https://trev.zip/llc/TrevRPC/issues/609)). To hold each stream to about a window ahead of its call, as over the other transports, a session waits while one of its calls is that far behind on reading, which holds up its other calls until that one catches up, its deadline passes, or a call sends. A session is therefore slower than a native QUIC connection when a call reads slowly, and while it waits:
-
-- A client reset or cancel is not seen.
-- Datagrams sent meanwhile are dropped.
-- Each send lets the waiting stream take one more chunk, so a stream can get four windows ahead of its call anyway (one more than a window ahead, while the session is four connection windows ahead), which fails its call with `resource_exhausted`. The Go and Rust servers hold such a client back however long its call takes to read.
+A session holds each stream to about a window ahead of its call, as the other transports do: erlang-webtransport returns a stream's credit to the client as the call reads it, so a call that reads slowly holds back its own client only, and the session's other calls go on. The window is the QUIC stream window, and the session's bytes count against the connection's window, as over native QUIC. A call that writes without reading is held back at its window and does not fail.
 
 ### HTTP fallback
 
@@ -909,8 +905,7 @@ Details:
 The runtime does not have these yet, which the Go and Rust runtimes do:
 
 - PROXY protocol headers over UDP (Go `TrustedUDPProxies`, Rust's trusted prefixes of `QuicEndpoint::server`), as erlang_quic reads the UDP socket itself and has no hook to see datagrams first; `trusted_tcp_proxies` reads them over TCP ([#821](https://trev.zip/llc/TrevRPC/issues/821)).
-- Response message streams on WebTransport, as erlang-webtransport's `{open_stream, uni}` action does not tell its handler the ID of the stream it opened, and `webtransport:open_stream/2` is a call into a session whose callback may be waiting on a call that waits for the answer (see [Browsers](#browsers)); the server reads request message streams there.
-- Holding each WebTransport stream to what its call has read, as erlang-webtransport has no manual stream credit ([#609](https://trev.zip/llc/TrevRPC/issues/609)); a session that reads slowly holds up its other streams instead ([Browsers](#browsers)).
+- Response message streams on WebTransport, as erlang-webtransport's `{open_stream, uni}` action does not tell its handler the ID of the stream it opened; the server reads request message streams there ([#900](https://trev.zip/llc/TrevRPC/issues/900)).
 
 ## Performance
 

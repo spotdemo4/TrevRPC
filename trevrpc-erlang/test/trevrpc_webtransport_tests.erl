@@ -1,6 +1,6 @@
 %% WebTransport over HTTP/3, against erlang-webtransport's client standing
 %% in for a browser: sessions, their refusals, and calls on them, among
-%% them those that 0.5.13's credit model could stall or deadlock (see
+%% them those that a session's shared process could stall or deadlock (see
 %% trevrpc_webtransport).
 -module(trevrpc_webtransport_tests).
 
@@ -9,6 +9,9 @@
 -define(UNARY, <<"/test.Echo/Unary">>).
 -define(BIDI, <<"/test.Echo/Bidi">>).
 -define(SLOW, <<"/test.Echo/Slow">>).
+-define(STALL, <<"/test.Echo/Stall">>).
+%% The name a test registers under to hear from the stalled call.
+-define(STALL_HOOK, trevrpc_webtransport_tests_stall).
 -define(FAIL, <<"/test.Echo/Fail">>).
 -define(STUCK, <<"/test.Echo/Stuck">>).
 -define(FLOOD, <<"/test.Echo/Flood">>).
@@ -41,11 +44,14 @@ webtransport_test_() ->
                 {"concurrent calls share a session", fun concurrent_test/1},
                 {"a session keeps connection metadata", fun connection_metadata_test/1},
                 {"a full-duplex call that writes as it reads finishes", fun duplex_test/1},
-                {"a slow reader holds its stream back, not the session forever",
-                    fun slow_reader_test/1},
+                {"a session returns stream credit as its calls read", fun manual_credit_test/1},
+                {"a slow reader holds back its own stream only", fun slow_reader_test/1},
                 {"a session holds about a window of a slow reader's stream", fun bounded_test/1},
-                {"a blocked call's deadline frees the session", fun deadline_test/1},
-                {"a call far behind on reading while it writes fails", fun overflow_test/1},
+                {"a call that reads nothing ends at its deadline, and holds nothing back",
+                    fun deadline_test/1},
+                {"a call that writes without reading is held back, not failed", fun flood_test/1},
+                {"streams whose calls left them unread leave the session",
+                    fun unread_streams_test/1},
                 {"a call knows the client's address", fun peer_test/1},
                 {"a call knows its transport", fun transport_test/1},
                 {"a call reads its connection's stats", fun stats_test/1},
@@ -84,6 +90,7 @@ setup() ->
             ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end},
             ?BIDI => #{kind => kind(?BIDI), handler => fun echo/1},
             ?SLOW => #{kind => kind(?SLOW), handler => fun slow/1},
+            ?STALL => #{kind => kind(?STALL), handler => fun stall/1},
             ?FAIL => #{kind => kind(?FAIL), handler => fun fail/1},
             ?STUCK => #{kind => kind(?STUCK), handler => fun(_Call) -> timer:sleep(infinity) end},
             ?FLOOD => #{kind => kind(?FLOOD), handler => fun flood/1},
@@ -126,6 +133,7 @@ setup() ->
 kind(?UNARY) -> unary;
 kind(?BIDI) -> bidirectional_streaming;
 kind(?SLOW) -> client_streaming;
+kind(?STALL) -> client_streaming;
 kind(?FAIL) -> bidirectional_streaming;
 kind(?STUCK) -> client_streaming;
 kind(?FLOOD) -> bidirectional_streaming;
@@ -138,10 +146,10 @@ kind(?STATS) -> unary;
 kind(?PRIORITY) -> unary.
 
 %% Tells the test registered as ?HOOKS, if any, how each call ended.
-interceptor(_Info) ->
+interceptor(#{method := Method}) ->
     case whereis(?HOOKS) of
         undefined -> ok;
-        Test -> {ok, fun(#{status := Status}) -> Test ! {finished, Status} end}
+        Test -> {ok, fun(#{status := Status}) -> Test ! {finished, Method, Status} end}
     end.
 
 cleanup(#{server := Server}) ->
@@ -160,15 +168,27 @@ echo(Call) ->
             {error, Status}
     end.
 
+%% Reads its first request and tells the test, which registered as
+%% ?STALL_HOOK, then reads nothing until the test sends `release`; it then
+%% answers with how many bytes it read, as `slow/1` does.
+stall(Call) ->
+    {ok, First} = trevrpc_call:recv(Call),
+    ?STALL_HOOK ! {stalled, self()},
+    receive
+        release -> ok
+    after 30000 -> exit(not_released)
+    end,
+    slow(Call, byte_size(First), 0).
+
 %% Takes 20 ms over each request, then answers with how many bytes it read.
 slow(Call) ->
-    slow(Call, 0).
+    slow(Call, 0, 20).
 
-slow(Call, Bytes) ->
+slow(Call, Bytes, Delay) ->
     case trevrpc_call:recv(Call) of
         {ok, Message} ->
-            timer:sleep(20),
-            slow(Call, Bytes + byte_size(Message));
+            timer:sleep(Delay),
+            slow(Call, Bytes + byte_size(Message), Delay);
         eof ->
             {ok, integer_to_binary(Bytes)};
         {error, Status} ->
@@ -289,31 +309,54 @@ duplex_test(#{port := Port}) ->
     ?assertEqual({ok, Messages}, call(Session, ?BIDI, Messages)),
     close(Session).
 
-%% A call that reads slowly holds the session's other calls back, but they
-%% finish once it read enough.
+%% The session hands the credit of a stream's bytes to the client when its
+%% call reads them, not when its handler returns.
+manual_credit_test(#{port := Port}) ->
+    #{session := Server} = session(Port),
+    ?assertMatch({ok, #{flow_control := manual}}, webtransport:session_info(Server)).
+
+%% A call that reads slowly holds back its own stream, not the session's
+%% other calls: a short call finishes while the slow one is stuck after its
+%% first request, with more than a window of the rest waiting.
 slow_reader_test(#{port := Port}) ->
-    #{client := Session, session := Server} = session(Port),
+    Session = connect(Port, #{compat_mode => legacy_browser_compat}),
     Self = self(),
     Chunk = binary:copy(<<1>>, ?CHUNK),
-    Slow = spawn_link(fun() ->
-        put(router, Self),
-        Self ! {self(), call(Session, ?SLOW, lists:duplicate(32, Chunk))}
-    end),
-    %% The events of the slow call's stream wait here meanwhile.
-    ok = wait_until(fun() -> blocked(Server) end),
-    Fast = spawn_link(fun() ->
-        put(router, Self),
-        Self ! {self(), call(Session, ?UNARY, [<<"hi">>])}
-    end),
-    Results = route(Session, [Slow, Fast], #{}),
-    ?assertEqual({ok, [integer_to_binary(32 * ?CHUNK)]}, maps:get(Slow, Results)),
-    ?assertEqual({ok, [<<"hi">>]}, maps:get(Fast, Results)),
+    true = register(?STALL_HOOK, Self),
+    try
+        Slow = spawn_link(fun() ->
+            put(router, Self),
+            Self ! {self(), call(Session, ?STALL, lists:duplicate(8, Chunk))}
+        end),
+        %% The handler of the slow call read its first request and waits.
+        Handler =
+            receive
+                {stalled, Pid} -> Pid
+            after 10000 -> error(no_stall)
+            end,
+        Fast = spawn_link(fun() ->
+            put(router, Self),
+            Self ! {self(), call(Session, ?UNARY, [<<"hi">>])}
+        end),
+        Fast1 = route(Session, [Fast], #{}),
+        ?assertEqual({ok, [<<"hi">>]}, maps:get(Fast, Fast1)),
+        %% The slow call is still stuck.
+        ?assert(is_process_alive(Handler)),
+        receive
+            {Slow, Early} -> error({slow_finished, Early})
+        after 0 -> ok
+        end,
+        Handler ! release,
+        Results = route(Session, [Slow], #{}),
+        ?assertEqual({ok, [integer_to_binary(8 * ?CHUNK)]}, maps:get(Slow, Results))
+    after
+        unregister(?STALL_HOOK)
+    end,
     close(Session).
 
-%% erlang-webtransport returns a chunk's credit when the session's handler
-%% returns, so a session that took every chunk at once would hold the whole
-%% upload of a client faster than its call; this one holds about a window
-%% beyond what the call read.
+%% erlang-webtransport returns a chunk's credit as the call reads it, so a
+%% session holds about a window beyond what the call read, not the whole
+%% upload of a client faster than its call.
 bounded_test(#{port := Port}) ->
     #{client := Session, session := Server, conns := Conns} = session(Port),
     Self = self(),
@@ -364,10 +407,10 @@ held(Pid) ->
         undefined -> 0
     end.
 
-%% A session that waits on a call whose handler reads nothing is freed by
-%% the call's deadline.
+%% A call whose handler reads nothing ends at its deadline, and the session's
+%% other calls do not wait for it.
 deadline_test(#{port := Port}) ->
-    #{client := Session, session := Server} = session(Port),
+    Session = connect(Port, #{compat_mode => legacy_browser_compat}),
     {ok, Stream} = webtransport:open_stream(Session, bidi),
     Request = trevrpc_frame:encode(
         request,
@@ -377,7 +420,6 @@ deadline_test(#{port := Port}) ->
     ),
     Chunk = trevrpc_frame:encode(message, binary:copy(<<1>>, ?CHUNK)),
     ok = send(Session, Stream, [Request | lists:duplicate(16, Chunk)], nofin),
-    ok = wait_until(fun() -> blocked(Server) end),
     Self = self(),
     Unary = spawn_link(fun() ->
         put(router, Self),
@@ -397,30 +439,103 @@ deadline_test(#{port := Port}) ->
     ?assertMatch({status, #{code := deadline_exceeded}}, maps:get(Stuck, Results)),
     close(Session).
 
-%% A call that writes without reading would let its stream run ahead
-%% without end, each write freeing the session for another chunk; it fails
-%% once its stream is four windows ahead.
-overflow_test(#{port := Port}) ->
-    Session = connect(Port, #{compat_mode => legacy_browser_compat}),
+%% A call that writes without reading keeps its client held at its window,
+%% as over native QUIC, and does not fail. The client queues a mebibyte and
+%% the server's call reads none of it: its session takes a stream window and
+%% no more, and the call writes 300 responses meanwhile: a session that let
+%% the stream run ahead of its call ended it with `resource_exhausted` after
+%% a few. Then a call on another stream of the session, the barrier, shows
+%% that what the session holds did not grow.
+flood_test(#{port := Port}) ->
+    #{client := Session, session := Server} = session(Port),
     {ok, Stream} = webtransport:open_stream(Session, bidi),
     Request = trevrpc_frame:encode(
         request, trevrpc_wire:encode_request(#{method => ?FLOOD, kind => kind(?FLOOD)})
     ),
     Chunk = trevrpc_frame:encode(message, binary:copy(<<1>>, ?CHUNK)),
+    Window = trevrpc_quic:stream_window(?MAX_FRAME),
+    Queued = 64 * (?CHUNK + 5),
     true = register(?HOOKS, self()),
     try
-        ok = send(Session, Stream, [Request | lists:duplicate(128, Chunk)], nofin),
-        Frames = response(Session, Stream, trevrpc_frame:reader(?MAX_FRAME), []),
-        ?assertMatch(#{code := resource_exhausted}, status(Frames)),
-        %% Its interceptor hears the same.
+        ok = send(Session, Stream, [Request | lists:duplicate(64, Chunk)], nofin),
+        %% The server's session has the whole window, less the few bytes
+        %% that its stream's header takes, with more to come.
+        ok = wait_until(fun() ->
+            {ok, #{bytes_received := Received}} = webtransport:session_info(Server),
+            Received > Window - 1024
+        end),
+        %% The call goes on writing, and has not ended: no status, no stop.
+        Frames = read_messages(Session, Stream, trevrpc_frame:reader(?MAX_FRAME), [], 300),
+        ?assertEqual([], [Status || {status, Status} <- Frames]),
+        ?assertEqual({ok, [<<"hi">>]}, call(Session, ?UNARY, [<<"hi">>])),
+        {ok, #{bytes_received := Received, bytes_consumed := Consumed}} =
+            webtransport:session_info(Server),
+        ?assert(Received < Queued),
+        %% What the flood call left unread is the window, and the unary
+        %% call's request, whose credit may still be on its way.
+        ?assert(Received - Consumed =< Window + 1024),
+        %% No end for its interceptor either.
         receive
-            {finished, Status} -> ?assertMatch(#{code := resource_exhausted}, Status)
-        after 5000 -> error(no_finish)
+            {finished, ?FLOOD, Status} -> error({call_ended, Status})
+        after 0 -> ok
         end
     after
         unregister(?HOOKS)
     end,
     close(Session).
+
+%% Reads the response stream's frames until `Count` of them are messages.
+read_messages(Session, Stream, Reader, Acc, Count) ->
+    case length([M || {message, M} <- Acc]) >= Count of
+        true ->
+            Acc;
+        false ->
+            receive
+                {webtransport, Session, {stream, Stream, bidi, Data}} ->
+                    {ok, Frames, Next} = trevrpc_frame:feed(Data, Reader),
+                    read_messages(Session, Stream, Next, Acc ++ Frames, Count);
+                {webtransport, Session, {stream_closed, Stream, Reason}} ->
+                    error({stream_closed, Reason})
+            after 30000 -> error(no_messages)
+            end
+    end.
+
+%% erlang-webtransport keeps a stream until its bytes are all consumed, so
+%% the requests no call read are consumed when the call is gone: one that
+%% ended at its deadline, its process killed with requests waiting for it,
+%% and one that failed at its first request, leave no stream in the session.
+unread_streams_test(#{port := Port}) ->
+    #{client := Session, session := Server} = session(Port),
+    Chunk = trevrpc_frame:encode(message, binary:copy(<<1>>, ?CHUNK)),
+    Run = fun(Method, Fields) ->
+        {ok, Stream} = webtransport:open_stream(Session, bidi),
+        Request = trevrpc_frame:encode(
+            request, trevrpc_wire:encode_request(Fields#{method => Method, kind => kind(Method)})
+        ),
+        ok = send(Session, Stream, [Request | lists:duplicate(3, Chunk)], fin),
+        status(response(Session, Stream, trevrpc_frame:reader(?MAX_FRAME), []))
+    end,
+    ?assertMatch(#{code := deadline_exceeded}, Run(?STUCK, #{timeout_nanos => 200000000})),
+    ?assertMatch(#{code := aborted}, Run(?FAIL, #{})),
+    ok = wait_until(fun() ->
+        {ok, #{stream_count := Count}} = webtransport:session_info(Server),
+        Count =:= 0
+    end),
+    %% Asking for the credit of a stream the session no longer has, and for
+    %% more than it ever held, changes nothing.
+    ok = trevrpc_webtransport:consume(Server, 0, 1 bsl 62),
+    ?assertEqual({ok, [<<"hi">>]}, call(Session, ?UNARY, [<<"hi">>])),
+    close(Session).
+
+%% A call can read after its session is gone: consuming is a cast, which
+%% neither waits for the session nor fails.
+consume_after_session_test() ->
+    {Dead, Monitor} = spawn_monitor(fun() -> ok end),
+    receive
+        {'DOWN', Monitor, process, Dead, _} -> ok
+    end,
+    ?assertEqual(ok, trevrpc_webtransport:consume(Dead, 4, 100)),
+    ?assertEqual(ok, trevrpc_webtransport:consume(Dead, 4, 1 bsl 62)).
 
 peer_test(#{port := Port}) ->
     Session = connect(Port, #{compat_mode => legacy_browser_compat}),
@@ -692,10 +807,6 @@ session(Port) ->
     [Conn] = [C || C <- Conns, element(1, element(2, sys:get_state(C))) =:= wt],
     #{client => Session, session => Server, conns => Conns, conn => Conn}.
 
-%% Whether the server's session waits for one of its calls to read.
-blocked(Session) ->
-    process_info(Session, current_function) =:= {current_function, {trevrpc_webtransport, wait, 2}}.
-
 wait_until(Condition) ->
     wait_until(Condition, 1000).
 
@@ -822,25 +933,15 @@ route(Session, Pids, Results) ->
 
 %%% The session's handler, called as erlang-webtransport would
 
-%% A handler whose connection process is this one, with stream windows of
-%% `Window` bytes and a connection window of `ConnectionWindow`.
-handler(Window, ConnectionWindow) ->
+%% A handler whose connection process is this one.
+handler() ->
     {ok, State} = trevrpc_webtransport:init(self(), #{}, #{
         conn => self(),
-        window => Window,
-        connection_window => ConnectionWindow,
         quic => self(),
         session_id => 0
     }),
     _ = mailbox(),
     State.
-
-%% Delivers `Bytes` bytes on stream `Id`. A flush the handler posts itself
-%% lets it go on if it would wait.
-deliver(Id, Bytes, State) ->
-    self() ! {trevrpc_wt, flush},
-    Result = trevrpc_webtransport:handle_stream(Id, bidi, binary:copy(<<0>>, Bytes), State),
-    {element(2, Result), mailbox()}.
 
 %% The messages waiting here, without the handler's own.
 mailbox() ->
@@ -851,35 +952,32 @@ mailbox() ->
     after 0 -> []
     end.
 
-overflow(Messages) ->
-    [Id || {trevrpc_wt, _, {stream_overflow, Id}} <- Messages].
+%% The handler returns at once, however much a stream's calls left unread:
+%% the session's other streams would wait behind it.
+handle_stream_returns_test_() ->
+    {timeout, 5, fun() ->
+        Data = binary:copy(<<0>>, 1048576),
+        {ok, State} = trevrpc_webtransport:handle_stream(0, bidi, Data, handler()),
+        ?assertMatch({ok, _}, trevrpc_webtransport:handle_stream(0, bidi, Data, State)),
+        ?assertMatch(
+            [{trevrpc_wt, _, {stream_opened, 0}}, {trevrpc_wt, _, {stream_data, 0, _, false}} | _],
+            mailbox()
+        )
+    end}.
 
-%% A stream four windows ahead of its call fails it.
-stream_overflow_test() ->
-    State = handler(10, 1000),
-    {State1, Before} = deliver(0, 40, State),
-    ?assertEqual([], overflow(Before)),
-    {_, After} = deliver(0, 1, State1),
-    ?assertEqual([0], overflow(After)).
-
-%% So does a stream a window ahead while the session is four connection
-%% windows ahead.
-connection_overflow_test() ->
-    {_, Overflowed} = lists:foldl(
-        fun(Id, {State, Acc}) ->
-            {Next, Messages} = deliver(Id, 15, State),
-            {Next, Acc ++ overflow(Messages)}
-        end,
-        {handler(10, 25), []},
-        [4 * N || N <- lists:seq(0, 7)]
-    ),
-    %% The seventh stream brings the session to 105 bytes, past 100; its
-    %% bytes no longer count, so the eighth brings it back to 105.
-    ?assertEqual([24, 28], Overflowed).
+%% A stream no call reads any more has the session consume what is left of
+%% it, whatever that is.
+forget_consumes_test() ->
+    {ok, State} = trevrpc_webtransport:handle_stream(0, bidi, <<"x">>, handler()),
+    ?assertMatch(
+        {ok, _, [{consume, 0, All}]} when All > 1 bsl 40,
+        trevrpc_webtransport:handle_info({trevrpc_wt, {forget, 0}}, State)
+    ).
 
 %% A write whose writer gave up waiting is dropped while it is queued.
 cancel_test() ->
-    {State, _} = deliver(0, 1, handler(1000, 100000)),
+    {ok, State} = trevrpc_webtransport:handle_stream(0, bidi, <<"x">>, handler()),
+    _ = mailbox(),
     {ok, Refused} = trevrpc_webtransport:handle_action_failed(
         {send, 0, <<"first">>}, send_queue_full, State
     ),
@@ -905,24 +1003,3 @@ cancel_test() ->
     after 0 -> ok
     end,
     unalias(Alias).
-
-%% A session that waits on a call drops the datagrams written meanwhile,
-%% and still takes a drain, a close, a reset or a stop.
-waiting_test_() ->
-    [
-        ?_assertEqual({ok, [drain_session]}, wait_with([{send_datagram, <<"d">>}, drain])),
-        ?_assertEqual({ok, [{close_session, 0, <<"server shutdown">>}]}, wait_with([close])),
-        ?_assertEqual({ok, [{reset_stream, 0, 1}]}, wait_with([{reset_stream, 0, 1}])),
-        %% A stop waits for the client to read; the session no longer does.
-        ?_assertEqual({ok, []}, wait_with([{stop_sending, 0, 1}]))
-    ].
-
-wait_with(Ops) ->
-    State = handler(10, 100000),
-    _ = [self() ! {trevrpc_wt, Op} || Op <- Ops],
-    Result = trevrpc_webtransport:handle_stream(0, bidi, binary:copy(<<0>>, 20), State),
-    _ = mailbox(),
-    case Result of
-        {ok, _, Actions} -> {ok, Actions};
-        {ok, _} -> {ok, []}
-    end.

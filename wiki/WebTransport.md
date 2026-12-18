@@ -85,7 +85,7 @@ The server's own origin is derived from the request's authority, which the brows
 - Each HTTP/3 connection carries at most one WebTransport session; a second CONNECT gets `503`.
 - The server accepts Chrome's and Firefox's draft, Safari's, and the latest drafts.
 - At shutdown it sends `WT_DRAIN_SESSION`, gives in-flight RPCs the graceful shutdown timeout, then closes the session.
-- erlang-webtransport 0.5.13 hands every chunk of a session's streams to one process and credits it once that process is done with it. To hold each stream to about a window ahead of its RPC, a session waits while one of its RPCs is that far behind on reading, which holds up the session's other RPCs meanwhile ([#609](https://trev.zip/llc/TrevRPC/issues/609)). A stream that still gets four windows ahead of its RPC, as when the RPCs keep sending, fails its RPC with `RESOURCE_EXHAUSTED`, where the Go and Rust servers hold the client back instead.
+- Each stream is held to about a window ahead of its RPC, as in the Go and Rust servers: the session returns a stream's credit to the client as its RPC reads, so an RPC that reads slowly holds back its own client and no other.
 
 ## Browser Client
 

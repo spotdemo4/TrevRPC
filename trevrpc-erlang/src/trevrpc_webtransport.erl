@@ -21,27 +21,20 @@
 %%
 %% == Flow control ==
 %%
-%% erlang-webtransport 0.5.13 returns a stream's receive credit when the
-%% handler's callback returns, and every stream of the session shares the
-%% session's process. So the callback blocks while its stream holds more
-%% than a stream window of bytes its call has not read (`consume/3`), or
-%% the session more than a connection window: that bounds what a session
-%% buffers, as on the other transports, but holds up the session's other
-%% streams meanwhile. Asking upstream for credit that
-%% follows the application's reads is tracked in TrevRPC #609.
+%% The session runs with `flow_control => manual`, so erlang-webtransport
+%% credits a stream's bytes to the client when the call reads them, as
+%% `consume/3` says, and not when the callback returns. The callback
+%% therefore never waits: every stream of the session shares its process,
+%% and a call that reads slowly holds back its own client only, one stream
+%% window ahead of what it read, as over native QUIC. Credit for the
+%% session as a whole follows the same reads. Nothing needs the session to
+%% be free to take a write either: writes are messages, handled by
+%% `handle_info/2` as the session's actions, so the call that writes as it
+%% reads cannot wait on the session while the session waits on it.
 %%
-%% Nothing the server does waits on the session while the callback blocks,
-%% or the two could wait on each other: writes are messages, handled by
-%% `handle_info/2` as the session's actions, never calls into the
-%% session. A writer waits for its write to be taken, so the callback also
-%% stops blocking as soon as a write arrives, and takes it, at the cost of
-%% one more chunk of credit for the stream it waited on. Writes could so
-%% let a stream run ahead of its call without end, so a stream four stream
-%% windows ahead, or one more than a window ahead while the session is four
-%% connection windows ahead, fails its call with `resource_exhausted`: the
-%% connection process gets `{stream_overflow, Id}`, and the stream's bytes
-%% no longer count. Datagrams written while the callback blocks are
-%% dropped, as when a QUIC connection's congestion window is full.
+%% erlang-webtransport keeps a stream until its bytes are all consumed. A
+%% call that ends without reading what was sent to it, or whose process was
+%% killed, has `forget/2` consume the rest.
 %%
 %% == Stopping a stream ==
 %%
@@ -87,24 +80,15 @@
 
 -export_type([options/0]).
 
-%% `conn`: the session's connection process; `window` and
-%% `connection_window`: the bytes a stream, and all of them, may hold unread
-%% before the session waits for their calls; `quic`: the QUIC connection;
+%% `conn`: the session's connection process; `quic`: the QUIC connection;
 %% `session_id`: the CONNECT stream's ID.
 -type options() :: #{
     conn := pid(),
-    window := pos_integer(),
-    connection_window := pos_integer(),
     quic := pid(),
     session_id := non_neg_integer()
 }.
 
 -record(stream, {
-    %% Bytes passed to the connection process and not read by the call yet.
-    unconsumed = 0 :: non_neg_integer(),
-    %% false once the connection process has forgotten the stream: its
-    %% bytes no longer hold the session back.
-    tracked = true :: boolean(),
     %% The peer finished or reset its side; we finished or reset ours.
     peer_done = false :: boolean(),
     local_done = false :: boolean(),
@@ -124,10 +108,6 @@
     %% How long a stopped stream is read before STOP_SENDING.
     stop_timeout :: non_neg_integer(),
     conn_monitor :: reference(),
-    window :: pos_integer(),
-    connection_window :: pos_integer(),
-    %% The unconsumed bytes of every stream.
-    unconsumed = 0 :: non_neg_integer(),
     streams = #{} :: #{non_neg_integer() => #stream{}},
     %% The timer of the next retry of refused writes.
     retry :: reference() | undefined
@@ -140,9 +120,9 @@
 %% STOP_SENDING.
 -define(STOP_TIMEOUT, 1000).
 -define(STOP_LIMIT, 1048576).
-%% How many windows a stream, and all of them, may run ahead of their calls
-%% before a stream's call fails.
--define(OVERFLOW, 4).
+%% More bytes than a stream can hold: `consume/3` takes no more than the
+%% stream was given and has not had consumed yet.
+-define(ALL, 16#3FFFFFFFFFFFFFFF).
 
 %%% Writing to a session
 
@@ -172,17 +152,19 @@ send_async(Session, Id, Data, Fin) ->
     Session ! {trevrpc_wt, {send, noack, Id, iolist_to_binary(Data), Fin}},
     ok.
 
--doc "The call read `Bytes` more of stream `Id`.".
+-doc """
+The call read `Bytes` more of stream `Id`: erlang-webtransport credits them
+to the client. A cast to the session, so it never waits.
+""".
 -spec consume(pid(), non_neg_integer(), non_neg_integer()) -> ok.
 consume(_Session, _Id, 0) ->
     ok;
 consume(Session, Id, Bytes) ->
-    Session ! {trevrpc_wt, {consume, Id, Bytes}},
-    ok.
+    webtransport:consume(Session, Id, Bytes).
 
 -doc """
-Nothing reads stream `Id` any more: what it holds no longer holds
-the session back.
+Nothing reads stream `Id` any more: the session consumes what it still
+holds for it, so that the stream's credit goes back to the client.
 """.
 -spec forget(pid(), non_neg_integer()) -> ok.
 forget(Session, Id) ->
@@ -226,14 +208,12 @@ close(Session) ->
 %%% webtransport_handler
 
 -spec init(pid(), map(), options()) -> {ok, #state{}}.
-init(Session, _Request, #{conn := Conn, window := Window} = Opts) ->
+init(Session, _Request, #{conn := Conn} = Opts) ->
     Transport = {wt, Session, maps:get(quic, Opts), quarter_size(maps:get(session_id, Opts))},
     Conn ! {trevrpc_wt, Session, {established, Transport}},
     {ok, #state{
         conn = Conn,
         conn_monitor = monitor(process, Conn),
-        window = Window,
-        connection_window = maps:get(connection_window, Opts),
         stop_timeout = application:get_env(trevrpc, webtransport_stop_timeout, ?STOP_TIMEOUT)
     }}.
 
@@ -350,39 +330,12 @@ deliver(Id, Type, Data, Fin, #state{conn = Conn, streams = Streams} = State) ->
         end,
     {Stopping, Actions} = dropped(Id, byte_size(Data), Fin, Stream#stream.stopping),
     Delivered = Stream#stream{
-        unconsumed = Stream#stream.unconsumed + byte_size(Data),
         peer_done = Stream#stream.peer_done orelse Fin,
         stopping = Stopping
     },
-    Unconsumed =
-        case Stream#stream.tracked of
-            true -> State#state.unconsumed + byte_size(Data);
-            false -> State#state.unconsumed
-        end,
-    Stored = store(Id, Delivered, State#state{unconsumed = Unconsumed}),
-    Waited =
-        case overflowed(Id, Stored) of
-            true ->
-                Conn ! {trevrpc_wt, self(), {stream_overflow, Id}},
-                {ok, untrack(Id, Stored)};
-            false ->
-                wait(Id, Stored)
-        end,
-    case Waited of
-        {ok, Next} when Actions =:= [] -> {ok, Next};
-        {ok, Next} -> {ok, Next, Actions};
-        {ok, Next, More} -> {ok, Next, Actions ++ More}
-    end.
-
-%% Whether stream `Id` ran too far ahead of its call.
-overflowed(Id, #state{streams = Streams, window = Window} = State) ->
-    case Streams of
-        #{Id := #stream{tracked = true, unconsumed = Unconsumed}} ->
-            Unconsumed > ?OVERFLOW * Window orelse
-                (Unconsumed > Window andalso
-                    State#state.unconsumed > ?OVERFLOW * State#state.connection_window);
-        #{} ->
-            false
+    case Actions of
+        [] -> {ok, store(Id, Delivered, State)};
+        _ -> {ok, store(Id, Delivered, State), Actions}
     end.
 
 %% Data on a stream whose stop is deferred: the client finished, or sent
@@ -395,57 +348,6 @@ dropped(Id, Bytes, false, {Code, Dropped}) when Dropped + Bytes > ?STOP_LIMIT ->
     {undefined, [{stop_sending, Id, Code}]};
 dropped(_Id, Bytes, false, {Code, Dropped}) ->
     {{Code, Dropped + Bytes}, []}.
-
-%% Returns once stream `Id` holds no more than a window unread and the
-%% session no more than a connection window, or some process may be waiting
-%% on the session: a writer, whose write it takes, or one whose write waits
-%% for the session's send queue.
-wait(Id, State) ->
-    case held(Id, State) of
-        false ->
-            {ok, State};
-        true ->
-            receive
-                {trevrpc_wt, {consume, _, _} = Op} ->
-                    wait(Id, element(1, op(Op, State)));
-                {trevrpc_wt, {forget, _} = Op} ->
-                    wait(Id, element(1, op(Op, State)));
-                {trevrpc_wt, {cancel, _} = Op} ->
-                    wait(Id, element(1, op(Op, State)));
-                {trevrpc_wt, {send_datagram, _}} ->
-                    %% Dropped: the session is busy.
-                    wait(Id, State);
-                {trevrpc_wt, {stop_sending, _, _} = Op} ->
-                    {Next, Actions} = op(Op, State),
-                    {ok, Next, Actions};
-                {trevrpc_wt, {reset_stream, _, _} = Op} ->
-                    {Next, Actions} = op(Op, State),
-                    {ok, Next, Actions};
-                {trevrpc_wt, Op} when Op =:= drain; Op =:= close ->
-                    {Next, Actions} = op(Op, State),
-                    {ok, Next, Actions};
-                {trevrpc_wt, {send, _, _, _, _} = Op} ->
-                    {Next, Actions} = op(Op, State),
-                    {ok, Next, Actions};
-                {trevrpc_wt, flush} ->
-                    {Next, Actions} = flush(State),
-                    {ok, Next, Actions};
-                {timeout, Timer, retry} when Timer =:= State#state.retry ->
-                    {ok, Next, Actions} = handle_info({timeout, Timer, retry}, State),
-                    {ok, Next, Actions};
-                {'DOWN', Monitor, process, _, _} = Down when Monitor =:= State#state.conn_monitor ->
-                    self() ! Down,
-                    {ok, State}
-            end
-    end.
-
-held(_Id, #state{unconsumed = Unconsumed, connection_window = Window}) when Unconsumed > Window ->
-    true;
-held(Id, #state{streams = Streams, window = Window}) ->
-    case Streams of
-        #{Id := #stream{tracked = true, unconsumed = Unconsumed}} -> Unconsumed > Window;
-        #{} -> false
-    end.
 
 %%% Operations
 
@@ -466,18 +368,9 @@ op({send, Ack, Id, Data, Fin}, #state{streams = Streams} = State) ->
             reply(Ack, {error, closed}),
             {State, []}
     end;
-op({consume, Id, Bytes}, #state{streams = Streams} = State) ->
-    case Streams of
-        #{Id := #stream{tracked = true, unconsumed = Unconsumed} = Stream} ->
-            Consumed = min(Bytes, Unconsumed),
-            Next = State#state{unconsumed = State#state.unconsumed - Consumed},
-            {store(Id, Stream#stream{unconsumed = Unconsumed - Consumed}, Next), []};
-        #{} ->
-            {State, []}
-    end;
 op({forget, Id}, State) ->
     ok = settle_later(Id),
-    {untrack(Id, State), []};
+    {State, [{consume, Id, ?ALL}]};
 op({cancel, Alias}, #state{streams = Streams} = State) ->
     Cancelled = maps:map(
         fun(_Id, #stream{queue = Queue} = Stream) ->
@@ -616,22 +509,10 @@ settle(Id, #state{streams = Streams} = State) ->
         #{Id := #stream{peer_done = true, local_done = true, blocked = false, queue = Queue}} ->
             case queue:is_empty(Queue) of
                 true ->
-                    Untracked = untrack(Id, State),
-                    Untracked#state{streams = maps:remove(Id, Streams)};
+                    State#state{streams = maps:remove(Id, Streams)};
                 false ->
                     State
             end;
-        #{} ->
-            State
-    end.
-
-%% What stream `Id` holds unread no longer counts.
-untrack(Id, #state{streams = Streams, unconsumed = Total} = State) ->
-    case Streams of
-        #{Id := #stream{tracked = true, unconsumed = Unconsumed} = Stream} ->
-            store(Id, Stream#stream{tracked = false, unconsumed = 0}, State#state{
-                unconsumed = Total - Unconsumed
-            });
         #{} ->
             State
     end.
