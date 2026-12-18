@@ -46,6 +46,7 @@ use crate::deps;
 use crate::git;
 use crate::languages::{Key, LANGUAGES, Value};
 use crate::project;
+use crate::scope::Scope;
 use crate::settings::{Dep, GitDep, Language, Plugin, Settings, split_options};
 use crate::version::Version;
 
@@ -85,6 +86,8 @@ struct PluginTable {
     #[serde(default)]
     opt: Vec<String>,
     path: Option<PathBuf>,
+    /// `--plugin-scope NAME=SCOPE`: the files it generates (see [`Scope`]).
+    scope: Option<String>,
 }
 
 /// The `trevrpc.toml` of the project of `current`, the nearest to it. Like generators, it is not
@@ -144,7 +147,17 @@ pub fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
                 add_path(&mut settings.generator_paths, &key, "protoc", path)?;
             }
             "plugin" => {
-                for plugin in field::<Vec<PluginTable>>(&key, value)? {
+                for (index, plugin) in field::<Vec<PluginTable>>(&key, value)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    let scope = plugin
+                        .scope
+                        .as_deref()
+                        .map(Scope::parse)
+                        .transpose()
+                        .map_err(|error| format!("plugin[{index}].scope: {error}"))?
+                        .unwrap_or(Scope::Own);
                     if let Some(path) = plugin.path {
                         add_path(
                             &mut settings.generator_paths,
@@ -157,6 +170,7 @@ pub fn parse(source: &str, dir: &Path) -> Result<Settings, String> {
                         name: plugin.name,
                         out: resolve(plugin.out),
                         options: split_options(plugin.opt.iter().map(String::as_str)),
+                        scope,
                     });
                 }
             }
@@ -505,6 +519,7 @@ name = "connect-go"
 out = "gen/go"
 opt = ["simple"]
 path = "bin/protoc-gen-connect-go"
+scope = "imports"
 "#,
             Path::new("/project"),
         )
@@ -557,6 +572,7 @@ path = "bin/protoc-gen-connect-go"
                     name: "connect-go".to_owned(),
                     out: path("/project/gen/go"),
                     options: vec!["simple".to_owned()],
+                    scope: Scope::Imports,
                 }],
                 generator_options: vec![(
                     "trevrpc-go".to_owned(),
@@ -689,6 +705,10 @@ path = "bin/protoc-gen-connect-go"
         assert!(error("[go.trevrpc-rust]\nopt = []").contains("go: unknown key \"trevrpc-rust\""));
         assert!(error("[go.trevrpc-go]\nopts = []").contains("go.trevrpc-go: unknown field"));
         assert!(error("[generators.trevrpc-go]\nopt = []").contains("unknown key \"generators\""));
+        assert_eq!(
+            error("[[plugin]]\nname = \"cpp\"\nout = \"x\"\nscope = \"every\""),
+            "plugin[0].scope: unknown scope \"every\": expected \"own\", \"used\", \"imports\", \"all\""
+        );
         assert!(
             error("protoc = \"a\"\n[[plugin]]\nname = \"protoc\"\nout = \"x\"\npath = \"b\"")
                 .contains("the path of \"protoc\" differs")

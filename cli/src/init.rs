@@ -32,6 +32,7 @@ use crate::fileoptions::FileOption;
 use crate::languages::{LANGUAGES, Language};
 use crate::plugin::Runner;
 use crate::runtime::Locked;
+use crate::scope::Scope;
 use crate::version::Version;
 use tree::Tree;
 
@@ -78,6 +79,7 @@ struct PluginEntry {
     out: PathBuf,
     options: Vec<String>,
     path: Option<PathBuf>,
+    scope: Scope,
     why: Vec<String>,
 }
 
@@ -285,6 +287,7 @@ fn other_plugin(plugin: &buf::Plugin, proposal: &mut Proposal) -> Result<(), Str
         out: plugin.out.clone(),
         options: plugin.options.clone(),
         path: plugin.path.clone(),
+        scope: plugin.scope,
         why,
     });
     Ok(())
@@ -834,6 +837,9 @@ fn render(proposal: &Proposal) -> Result<String, String> {
         options(&mut text, &plugin.options);
         if let Some(path) = &plugin.path {
             let _ = writeln!(text, "path = {}", string(&path_text(path)?));
+        }
+        if plugin.scope != Scope::Own {
+            let _ = writeln!(text, "scope = {}", string(plugin.scope.name()));
         }
     }
     Ok(text)

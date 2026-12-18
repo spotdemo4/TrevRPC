@@ -15,6 +15,7 @@ use crate::init;
 use crate::install;
 use crate::languages::LANGUAGES;
 use crate::plugin::Locator;
+use crate::scope::Scope;
 use crate::settings::{Plugin, Settings, split_options};
 use crate::sync::Report;
 use crate::version::Version;
@@ -306,7 +307,7 @@ fn language_args(mut generate: Command) -> Command {
     generate
 }
 
-/// `--plugin`, `--plugin-opt`, `--plugin-path` and `--protoc`.
+/// `--plugin`, `--plugin-opt`, `--plugin-path`, `--plugin-scope` and `--protoc`.
 fn plugin_args(generate: Command) -> Command {
     generate
         .arg(
@@ -338,6 +339,19 @@ fn plugin_args(generate: Command) -> Command {
                 .action(ArgAction::Append)
                 .help_heading("Plugins")
                 .help("The executable to run as protoc-gen-NAME, built-in generators included"),
+        )
+        .arg(
+            Arg::new("plugin-scope")
+                .long("plugin-scope")
+                .value_name("NAME=SCOPE")
+                .action(ArgAction::Append)
+                .help_heading("Plugins")
+                .help(
+                    "The files the --plugin NAME generates: own, the given files (the default), \
+                     used, those and the imported files whose messages and enums they use, \
+                     imports, those and every file they import, or all, the well-known types \
+                     too",
+                ),
         )
         .arg(
             Arg::new("protoc")
@@ -552,31 +566,8 @@ fn settings(matches: &ArgMatches) -> Result<Settings, String> {
         }
         settings.options.extend(options);
     }
-    // A plugin of the file that the command line names again goes into the command line's
-    // directory instead, as a language does; one it names more often runs more often.
-    let mut replaced = vec![false; settings.plugins.len()];
-    for value in values("plugin") {
-        let (name, out) = value
-            .split_once('=')
-            .filter(|(name, out)| !name.is_empty() && !out.is_empty())
-            .ok_or_else(|| format!("invalid --plugin {value:?}: expected NAME=DIR"))?;
-        // Only the file's plugins have a flag, so only they can be replaced.
-        let file_plugin = settings
-            .plugins
-            .iter_mut()
-            .zip(replaced.iter_mut())
-            .find(|(plugin, replaced)| !**replaced && plugin.name == name);
-        if let Some((plugin, replaced)) = file_plugin {
-            plugin.out = PathBuf::from(out);
-            *replaced = true;
-        } else {
-            settings.plugins.push(Plugin {
-                name: name.to_owned(),
-                out: PathBuf::from(out),
-                options: Vec::new(),
-            });
-        }
-    }
+    add_plugins(&values("plugin"), &mut settings)?;
+    set_plugin_scopes(&values("plugin-scope"), &mut settings)?;
     for value in values("plugin-opt") {
         let (name, options) = value
             .split_once(':')
@@ -599,6 +590,64 @@ fn settings(matches: &ArgMatches) -> Result<Settings, String> {
         settings.generator_paths.insert("protoc".to_owned(), protoc);
     }
     Ok(settings)
+}
+
+/// `--plugin NAME=DIR` for each of `values`. A plugin of the file that the command line names
+/// again goes into the command line's directory instead, as a language does; one it names more
+/// often runs more often.
+fn add_plugins(values: &[String], settings: &mut Settings) -> Result<(), String> {
+    let mut replaced = vec![false; settings.plugins.len()];
+    for value in values {
+        let (name, out) = value
+            .split_once('=')
+            .filter(|(name, out)| !name.is_empty() && !out.is_empty())
+            .ok_or_else(|| format!("invalid --plugin {value:?}: expected NAME=DIR"))?;
+        // Only the file's plugins have a flag, so only they can be replaced.
+        let file_plugin = settings
+            .plugins
+            .iter_mut()
+            .zip(replaced.iter_mut())
+            .find(|(plugin, replaced)| !**replaced && plugin.name == name);
+        if let Some((plugin, replaced)) = file_plugin {
+            plugin.out = PathBuf::from(out);
+            *replaced = true;
+        } else {
+            settings.plugins.push(Plugin {
+                name: name.to_owned(),
+                out: PathBuf::from(out),
+                options: Vec::new(),
+                scope: Scope::Own,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `--plugin-scope NAME=SCOPE` for each of `values`, which sets the scope of every plugin named
+/// `NAME`, the file's included.
+fn set_plugin_scopes(values: &[String], settings: &mut Settings) -> Result<(), String> {
+    for value in values {
+        let (name, scope) = value
+            .split_once('=')
+            .filter(|(name, _)| !name.is_empty())
+            .ok_or_else(|| format!("invalid --plugin-scope {value:?}: expected NAME=SCOPE"))?;
+        let scope = Scope::parse(scope).map_err(|error| format!("--plugin-scope: {error}"))?;
+        let mut found = false;
+        for plugin in settings
+            .plugins
+            .iter_mut()
+            .filter(|plugin| plugin.name == name)
+        {
+            plugin.scope = scope;
+            found = true;
+        }
+        if !found {
+            return Err(format!(
+                "--plugin-scope names {name}, which is no --plugin or [[plugin]] of the run"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -664,6 +713,7 @@ mod tests {
             name: "cpp".to_owned(),
             out,
             options: options.iter().map(|option| (*option).to_owned()).collect(),
+            scope: Scope::Own,
         };
         assert_eq!(
             plugins(&["--plugin", "cpp=other"]),
@@ -686,8 +736,44 @@ mod tests {
             [Plugin {
                 name: "cpp".to_owned(),
                 out: PathBuf::from("out,dir"),
-                options: Vec::new()
+                options: Vec::new(),
+                scope: Scope::Own,
             }]
+        );
+    }
+
+    /// `--plugin-scope` sets the files of each plugin of that name, the file's included.
+    #[test]
+    fn plugin_scope_names_the_files_of_a_plugin() {
+        let scopes = |args: &[&str]| -> Result<Vec<Scope>, String> {
+            let matches = command()
+                .try_get_matches_from(["trevrpc", "generate", "--no-config"].iter().chain(args))
+                .unwrap();
+            settings(matches.subcommand_matches("generate").unwrap())
+                .map(|settings| settings.plugins.iter().map(|plugin| plugin.scope).collect())
+        };
+        assert_eq!(
+            scopes(&[
+                "--plugin",
+                "cpp=a",
+                "--plugin",
+                "es=b",
+                "--plugin-scope",
+                "cpp=imports"
+            ]),
+            Ok(vec![Scope::Imports, Scope::Own])
+        );
+        assert_eq!(
+            scopes(&["--plugin-scope", "cpp=all"]),
+            Err(
+                "--plugin-scope names cpp, which is no --plugin or [[plugin]] of the run"
+                    .to_owned()
+            )
+        );
+        assert!(
+            scopes(&["--plugin", "cpp=a", "--plugin-scope", "cpp=every"])
+                .unwrap_err()
+                .starts_with("--plugin-scope: unknown scope \"every\": expected \"own\"")
         );
     }
 }

@@ -84,6 +84,8 @@ pub struct Plugin {
     pub name: String,
     pub out: PathBuf,
     pub options: Vec<String>,
+    /// The files it generates: the inputs, unless `scope` or `--plugin-scope` says otherwise.
+    pub scope: Scope,
 }
 
 /// Options as `key[=value]` entries: each value can hold several separated by commas, as protoc's
@@ -170,7 +172,7 @@ impl Settings {
             invocations.push(Invocation {
                 name: name.to_owned(),
                 runner,
-                scope: Scope::Own,
+                scope: extra.scope,
                 install: None,
                 language: None,
                 trevrpc: false,

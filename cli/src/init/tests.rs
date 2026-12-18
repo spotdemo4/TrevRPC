@@ -418,6 +418,11 @@ plugins:
     opt: [annotate_code, service_prefix=Api]
   - local: tools/protoc-gen-connect-go
     out: gen
+    include_imports: true
+  - protoc_builtin: cpp
+    out: gen/cpp
+    include_imports: true
+    include_wkt: true
 ",
         ),
     ]);
@@ -442,9 +447,20 @@ plugins:
         "[go.go]\nopt = [\"paths=import\"]\n\n[go.trevrpc-go]\nopt = [\"annotate_code\"]\n\
          path = \"tools/protoc-gen-trevrpc-go\"\n"
     ));
+    // include_imports and include_wkt become the plugin's scope.
     assert!(text.contains(
-        "[[plugin]]\nname = \"connect-go\"\nout = \"gen\"\npath = \"tools/protoc-gen-connect-go\"\n"
+        "[[plugin]]\nname = \"connect-go\"\nout = \"gen\"\npath = \"tools/protoc-gen-connect-go\"\n\
+         scope = \"imports\"\n"
     ));
+    let scopes: Vec<(&str, Scope)> = settings
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.name.as_str(), plugin.scope))
+        .collect();
+    assert_eq!(
+        scopes,
+        [("connect-go", Scope::Imports), ("cpp", Scope::All)]
+    );
     assert_eq!(
         settings.generator_paths,
         BTreeMap::from([

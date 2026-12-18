@@ -451,6 +451,80 @@ fn file_options_reach_the_languages_generators_in_their_requests() {
     assert_eq!(options(&plain, "acme/v1/a.proto").go_package, None);
 }
 
+/// A plugin generates the files its scope names: the inputs by default, the imports whose messages
+/// they use, every import, or every import and the well-known types.
+#[cfg(unix)]
+#[test]
+fn a_plugins_scope_names_the_files_it_generates() {
+    use prost_types::compiler::CodeGeneratorRequest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let protos = temp.path().join("proto");
+    let vendor = temp.path().join("vendor");
+    fs::create_dir_all(protos.join("app")).unwrap();
+    fs::create_dir_all(vendor.join("lib")).unwrap();
+    fs::write(
+        protos.join("app/app.proto"),
+        "syntax = \"proto3\";\npackage app;\nimport \"lib/used.proto\";\n\
+         import \"lib/unused.proto\";\nimport \"google/protobuf/timestamp.proto\";\n\
+         import \"trevrpc/options.proto\";\n\
+         message App { lib.Used used = 1; google.protobuf.Timestamp at = 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("lib/used.proto"),
+        "syntax = \"proto3\";\npackage lib;\nmessage Used {}\n",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("lib/unused.proto"),
+        "syntax = \"proto3\";\npackage lib;\nmessage Unused {}\n",
+    )
+    .unwrap();
+    let requests = temp.path().join("request.binpb");
+    let stub = stub_plugin(
+        &temp.path().join("bin"),
+        &requests,
+        PROTO3_OPTIONAL_RESPONSE,
+    );
+    let generated = |scope: Option<&str>| {
+        let mut command = trevrpc();
+        command
+            .current_dir(&protos)
+            .args(["generate", "-I"])
+            .arg(&vendor)
+            .arg("--plugin")
+            .arg(format!("stub={}", temp.path().join("out").display()))
+            .arg("--plugin-path")
+            .arg(format!("stub={}", stub.display()));
+        if let Some(scope) = scope {
+            command.arg("--plugin-scope").arg(format!("stub={scope}"));
+        }
+        run(command.arg("."));
+        CodeGeneratorRequest::decode(fs::read(&requests).unwrap().as_slice())
+            .unwrap()
+            .file_to_generate
+    };
+    assert_eq!(generated(None), ["app/app.proto"]);
+    assert_eq!(generated(Some("used")), ["lib/used.proto", "app/app.proto"]);
+    let imports = [
+        "lib/used.proto",
+        "lib/unused.proto",
+        "trevrpc/options.proto",
+        "app/app.proto",
+    ];
+    assert_eq!(generated(Some("imports")), imports);
+    let all = generated(Some("all"));
+    assert!(
+        imports.iter().all(|file| all.contains(&(*file).to_owned())),
+        "{all:?}"
+    );
+    assert!(
+        all.contains(&"google/protobuf/timestamp.proto".to_owned()),
+        "{all:?}"
+    );
+}
+
 /// protoc's Java generator, which reads the files through `--descriptor_set_in`, writes the classes
 /// that the file options a Kotlin option set give them: in edition 2023 as in proto3, a class of
 /// its own for each message, in the prefixed package.

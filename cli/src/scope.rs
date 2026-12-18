@@ -25,6 +25,39 @@ pub enum Scope {
     All,
 }
 
+impl Scope {
+    /// Every scope, by the name `scope` of `[[plugin]]` and `--plugin-scope` take.
+    pub const NAMES: [(&'static str, Self); 4] = [
+        ("own", Self::Own),
+        ("used", Self::Used),
+        ("imports", Self::Imports),
+        ("all", Self::All),
+    ];
+
+    /// The scope named `name`.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        Self::NAMES
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, scope)| *scope)
+            .ok_or_else(|| {
+                let names: Vec<String> = Self::NAMES
+                    .iter()
+                    .map(|(name, _)| format!("{name:?}"))
+                    .collect();
+                format!("unknown scope {name:?}: expected {}", names.join(", "))
+            })
+    }
+
+    /// The scope's name.
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, scope)| *scope == self)
+            .map_or("own", |(name, _)| name)
+    }
+}
+
 /// Whether `name` is one of the well-known types, which the protobuf runtimes ship.
 pub fn is_well_known(name: &str) -> bool {
     name.starts_with("google/protobuf/")

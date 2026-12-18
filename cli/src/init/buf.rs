@@ -14,6 +14,7 @@ use serde::Deserialize;
 use super::normalize;
 use super::tree::Tree;
 use crate::fileoptions;
+use crate::scope::Scope;
 use crate::settings::split_options;
 
 /// What a buf setup holds.
@@ -89,6 +90,9 @@ pub struct Plugin {
     pub remote: Option<String>,
     /// The `buf.gen.yaml` it comes from.
     pub file: PathBuf,
+    /// The files buf generated with it: the inputs, with `include_imports` every file they
+    /// import, and with `include_wkt` too, the well-known types.
+    pub scope: Scope,
 }
 
 /// `buf.yaml`.
@@ -206,6 +210,10 @@ struct GenPlugin {
     path: Option<OneOrMany>,
     out: Option<String>,
     opt: Option<OneOrMany>,
+    #[serde(default)]
+    include_imports: bool,
+    #[serde(default)]
+    include_wkt: bool,
 }
 
 /// An input of a v2 `buf.gen.yaml`; only directories are taken.
@@ -474,6 +482,11 @@ fn gen_plugin(plugin: GenPlugin, dir: &Path, file: &Path) -> Result<Plugin, Stri
     } else {
         return Err("no local, remote or protoc_builtin plugin".to_owned());
     };
+    let scope = match (plugin.include_imports, plugin.include_wkt) {
+        (false, _) => Scope::Own,
+        (true, false) => Scope::Imports,
+        (true, true) => Scope::All,
+    };
     Ok(Plugin {
         name,
         out: normalize(&dir.join(out)),
@@ -481,6 +494,7 @@ fn gen_plugin(plugin: GenPlugin, dir: &Path, file: &Path) -> Result<Plugin, Stri
         path,
         remote,
         file: file.to_path_buf(),
+        scope,
     })
 }
 
