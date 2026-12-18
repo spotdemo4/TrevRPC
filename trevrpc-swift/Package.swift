@@ -30,7 +30,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio", from: "2.106.1"),
         .package(url: "https://github.com/apple/swift-log", from: "1.18.0"),
         .package(url: "https://github.com/apple/swift-nio-ssl", from: "2.39.1"),
-        .package(url: "https://github.com/apple/swift-certificates", from: "1.23.0"),
+        .package(url: "https://github.com/apple/swift-certificates", from: "1.23.1"),
         .package(url: "https://github.com/apple/swift-crypto", from: "5.4.0"),
         .package(url: "https://github.com/apple/swift-asn1", from: "1.8.1"),
         .package(url: "https://github.com/apple/swift-nio-quic", exact: "0.9.1"),
