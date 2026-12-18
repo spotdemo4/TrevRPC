@@ -25,19 +25,19 @@ early_data_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun(_) ->
         [
             {"opted-in calls run before the handshake, others wait",
-                {timeout, 60, fun runs_only_opted_in_calls/0}},
+                {timeout, 60, fresh(fun runs_only_opted_in_calls/0)}},
             {"a server without early data holds every call",
-                {timeout, 60, fun server_without_early_data_holds_every_call/0}},
+                {timeout, 60, fresh(fun server_without_early_data_holds_every_call/0)}},
             {"calls the server rejected early are sent again",
-                {timeout, 60, fun rejected_calls_are_sent_again/0}},
+                {timeout, 60, fresh(fun rejected_calls_are_sent_again/0)}},
             {"a held open fails at its call's deadline",
-                {timeout, 60, fun held_open_fails_at_its_deadline/0}},
+                {timeout, 60, fresh(fun held_open_fails_at_its_deadline/0)}},
             {"held opens wait through the rest of the race",
-                {timeout, 60, fun held_opens_wait_through_the_race/0}},
+                {timeout, 60, fresh(fun held_opens_wait_through_the_race/0)}},
             {"the channel recovers from a resumed handshake that never completes",
-                {timeout, 60, fun recovers_from_a_handshake_that_never_completes/0}},
+                {timeout, 60, fresh(fun recovers_from_a_handshake_that_never_completes/0)}},
             {"the server drops a held call whose connection closes",
-                {timeout, 60, fun server_drops_a_held_call_whose_connection_closes/0}},
+                {timeout, 60, fresh(fun server_drops_a_held_call_whose_connection_closes/0)}},
             {"only unary and server-streaming routes take early data", fun route_validation/0}
         ]
     end}.
@@ -107,6 +107,23 @@ start_server(Credentials, EarlyData, Opts) ->
         },
         #{tcp => false}
     ).
+
+%% Runs the test `Test` after dropping what a test before it that failed left
+%% in the mailbox, its handlers' runs, the server's reports and the channel's
+%% test events, so that the failure cannot fail this test too.
+fresh(Test) ->
+    fun() ->
+        flush(),
+        Test()
+    end.
+
+flush() ->
+    receive
+        {ran, _} -> flush();
+        {held, _} -> flush();
+        {trevrpc_channel_early, _, _} -> flush()
+    after 0 -> ok
+    end.
 
 %% A channel with early data through `Relay`, once it holds a session ticket
 %% that allows early data. `Opts` adds to or replaces its options.

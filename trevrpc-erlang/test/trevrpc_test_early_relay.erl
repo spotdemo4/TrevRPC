@@ -3,9 +3,23 @@
 %% back every datagram of the server, so the client's handshake cannot
 %% complete and its connection stays in 0-RTT, and the client's datagrams
 %% that carry Handshake or 1-RTT packets, which would complete the server's,
-%% until release/1 sends them on in order; the client's Initial and 0-RTT
-%% packets always pass. retarget/2 sends what comes next to another server,
-%% as a load balancer may.
+%% until release/1 sends them on in order. The client's Initial packets
+%% always pass, and so do its 0-RTT packets, once the server has answered
+%% their connection's Initial (below). retarget/2 sends what comes next to
+%% another server, as a load balancer may.
+%%
+%% A client datagram that starts with a 0-RTT packet to the original DCID of
+%% a connection waits until the server has answered the connection's
+%% Initial. erlang_quic's listener drops a 0-RTT packet that it reads in the
+%% same receive as the Initial that starts the connection (#1181,
+%% benoitc/erlang_quic#669), as it often does on loopback: the data then
+%% reaches the server only by loss recovery, after the handshake that the
+%% relay holds back. The listener registers the connection's original DCID
+%% before it receives again, so it routes what the relay sends once the
+%% answer comes. If the server never answers, the connection's 0-RTT
+%% datagrams wait until blackhole/1 drops them or the relay stops: a test
+%% cannot expect 0-RTT data to arrive at a server that does not answer.
+%% Remove the wait once a quic release fixes #1181.
 -module(trevrpc_test_early_relay).
 
 -export([start/1, port/1, hold/1, release/1, retarget/2, blackhole/1, stop/1]).
@@ -16,6 +30,10 @@
 -opaque relay() :: {pid(), inet:port_number()}.
 
 -define(LOOPBACK, {127, 0, 0, 1}).
+
+%% The long header packet types of QUIC version 1 (RFC 9000 §17.2).
+-define(INITIAL, 0).
+-define(ZERO_RTT, 1).
 
 %% Starts a relay to the server's UDP port `ServerPort`, which passes
 %% everything until hold/1.
@@ -34,7 +52,16 @@ start(ServerPort) ->
             client => undefined,
             held => none,
             held_back => [],
-            blackhole => undefined
+            blackhole => undefined,
+            %% The original DCID of each connection the server has not
+            %% answered yet, by the client's SCID, which the server's
+            %% answer carries as its DCID.
+            initials => #{},
+            %% The original DCIDs of the connections the server answered.
+            answered => #{},
+            %% The 0-RTT datagrams waiting for the server's answer, newest
+            %% first, by the original DCID of each connection in `initials`.
+            early => #{}
         })
     end),
     receive
@@ -109,21 +136,40 @@ relay(#{front := Front, back := Back, held := Held, blackhole := Blackhole} = St
 relay(#{front := Front, back := Back, server_port := ServerPort, held := Held} = State) ->
     receive
         {udp, Front, IP, Port, Data} ->
-            case {Held, advances_handshake(Data)} of
-                {none, _} ->
-                    _ = gen_udp:send(Back, ?LOOPBACK, ServerPort, Data),
-                    relay(State#{client := {IP, Port}});
-                {Datagrams, true} ->
-                    relay(State#{client := {IP, Port}, held := [Data | Datagrams]});
-                {_, false} ->
-                    _ = gen_udp:send(Back, ?LOOPBACK, ServerPort, Data),
-                    relay(State#{client := {IP, Port}})
+            State1 = State#{client := {IP, Port}},
+            #{initials := Initials, answered := Answered, early := Early} = State1,
+            case long_header(Data) of
+                {?ZERO_RTT, Dcid, _Scid} when is_map_key(Dcid, Early) ->
+                    relay(State1#{early := Early#{Dcid := [Data | map_get(Dcid, Early)]}});
+                Header ->
+                    State2 =
+                        case Header of
+                            {?INITIAL, Dcid, Scid} when
+                                not is_map_key(Dcid, Answered), not is_map_key(Dcid, Early)
+                            ->
+                                State1#{
+                                    initials := Initials#{Scid => Dcid}, early := Early#{Dcid => []}
+                                };
+                            _ ->
+                                State1
+                        end,
+                    case {Held, advances_handshake(Data)} of
+                        {Datagrams, true} when Held =/= none ->
+                            relay(State2#{held := [Data | Datagrams]});
+                        _ ->
+                            _ = gen_udp:send(Back, ?LOOPBACK, ServerPort, Data),
+                            relay(State2)
+                    end
             end;
-        {udp, Back, _IP, _Port, Data} when Held =/= none ->
-            relay(State#{held_back := [Data | maps:get(held_back, State)]});
         {udp, Back, _IP, _Port, Data} ->
-            to_client(Data, State),
-            relay(State);
+            State1 = answered(Data, State),
+            case Held of
+                none ->
+                    to_client(Data, State1),
+                    relay(State1);
+                _ ->
+                    relay(State1#{held_back := [Data | maps:get(held_back, State1)]})
+            end;
         {hold, From, Ref} ->
             From ! {Ref, ok},
             relay(State#{held := [], held_back := []});
@@ -139,13 +185,37 @@ relay(#{front := Front, back := Back, server_port := ServerPort, held := Held} =
         {blackhole, From, Ref} ->
             From ! {Ref, ok},
             relay(State#{
-                held := none, held_back := [], blackhole := maps:get(client, State)
+                held := none,
+                held_back := [],
+                initials := #{},
+                early := #{},
+                blackhole := maps:get(client, State)
             });
         {{retarget, NewPort}, From, Ref} ->
             From ! {Ref, ok},
             relay(State#{server_port := NewPort});
         stop ->
             ok
+    end.
+
+%% When the server's datagram answers the Initial of a connection, sends the
+%% connection's 0-RTT datagrams that waited for it, in order: the server's
+%% listener knows the connection by then.
+answered(Data, #{initials := Initials} = State) ->
+    case long_header(Data) of
+        {?INITIAL, ClientCid, _ServerCid} when is_map_key(ClientCid, Initials) ->
+            #{
+                back := Back,
+                server_port := ServerPort,
+                answered := Answered,
+                early := Early
+            } = State,
+            {Dcid, Initials1} = maps:take(ClientCid, Initials),
+            {Datagrams, Early1} = maps:take(Dcid, Early),
+            _ = [gen_udp:send(Back, ?LOOPBACK, ServerPort, D) || D <- lists:reverse(Datagrams)],
+            State#{initials := Initials1, answered := Answered#{Dcid => true}, early := Early1};
+        _ ->
+            State
     end.
 
 to_client(Data, #{front := Front} = State) ->
@@ -206,6 +276,17 @@ skip_long_header(
     end;
 skip_long_header(_Datagram, _Type) ->
     error.
+
+%% The type, DCID and SCID of the QUIC version 1 long header packet that
+%% starts a datagram, or `none` for a short header.
+-spec long_header(binary()) -> {0..3, binary(), binary()} | none.
+long_header(
+    <<1:1, _Fixed:1, Type:2, _:4, 1:32, DcidLen, Dcid:DcidLen/binary, ScidLen, Scid:ScidLen/binary,
+        _/binary>>
+) ->
+    {Type, Dcid, Scid};
+long_header(_Datagram) ->
+    none.
 
 varint(<<0:2, V:6, Rest/binary>>) -> {ok, V, Rest};
 varint(<<1:2, V:14, Rest/binary>>) -> {ok, V, Rest};
