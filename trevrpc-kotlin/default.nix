@@ -20,6 +20,19 @@
   fieldsGolden,
 }:
 let
+  # The files outside trevrpc-kotlin/ that the Gradle build reads: the license it packages, the
+  # golden vectors core's tests and the interop app load, and the protos it generates code from.
+  # The interop app's update script runs core's tests as well, so both packages take this set.
+  sharedSources = lib.fileset.unions [
+    licenseFile
+    wireGolden
+    zstdGolden
+    fieldsGolden
+    interopHarness
+    interopProto
+    trevrpcProto
+  ];
+
   gradleWrapperLines = lib.splitString "\n" (
     builtins.readFile ./gradle/wrapper/gradle-wrapper.properties
   );
@@ -91,15 +104,7 @@ let
 
   # The interop app and its instrumented test, which the flake check builds.
   interopAndroidApks = callPackage ./interop-android {
-    inherit
-      interopHarness
-      interopProto
-      licenseFile
-      trevrpcProto
-      wireGolden
-      zstdGolden
-      ;
-    inherit androidSdk;
+    inherit androidSdk sharedSources;
     gradle_9 = gradle9;
   };
 
@@ -143,13 +148,7 @@ stdenvNoCC.mkDerivation (final: {
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
-      licenseFile
-      wireGolden
-      zstdGolden
-      fieldsGolden
-      interopHarness
-      interopProto
-      trevrpcProto
+      sharedSources
       # The flake's checks of the package, which the build doesn't read.
       (lib.fileset.difference ./. ./checks.nix)
     ];

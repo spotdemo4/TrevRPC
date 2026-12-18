@@ -1,19 +1,14 @@
 {
   androidSdk,
   gradle_9,
-  interopHarness,
-  interopProto,
   jdk25,
   lib,
-  licenseFile,
   openssl,
   protobuf,
   python3,
   runtimeShell,
+  sharedSources,
   stdenvNoCC,
-  trevrpcProto,
-  wireGolden,
-  zstdGolden,
 }:
 stdenvNoCC.mkDerivation (final: {
   pname = "trevrpc-kotlin-interop-android-apks";
@@ -22,12 +17,7 @@ stdenvNoCC.mkDerivation (final: {
   src = lib.fileset.toSource {
     root = ../../.;
     fileset = lib.fileset.unions [
-      licenseFile
-      wireGolden
-      zstdGolden
-      interopHarness
-      interopProto
-      trevrpcProto
+      sharedSources
       ../.
     ];
   };
