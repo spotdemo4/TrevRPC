@@ -28,6 +28,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::config;
 use crate::embedded;
+use crate::fileoptions::FileOption;
 use crate::languages::{LANGUAGES, Language};
 use crate::plugin::Runner;
 use crate::runtime::Locked;
@@ -161,8 +162,9 @@ fn propose(tree: &Tree) -> Result<Proposal, String> {
     }
     if let Some(managed) = &buf.managed {
         proposal.notes.push(format!(
-            "{} enables managed mode, which trevrpc has none of: the protos keep the file \
-             options they declare, but for the go_package that M options give them.",
+            "{} enables managed mode, of which trevrpc has go_package_prefix, \
+             java_package_prefix and java_multiple_files, for the protos that don't declare \
+             them: the protos keep the other file options they declare.",
             path_text(managed)?
         ));
     }
@@ -196,11 +198,7 @@ fn propose(tree: &Tree) -> Result<Proposal, String> {
             }
             let plugins: Vec<&buf::Plugin> = entries.iter().map(|(_, plugin)| *plugin).collect();
             let mut entry = from_buf(language, &plugins, &mut proposal.generators)?;
-            if language.name == "go"
-                && let Some(prefix) = &buf.go_package_prefix
-            {
-                managed_go_packages(prefix, &inputs, &mut entry)?;
-            }
+            managed_options(language, &buf, &inputs, &mut entry)?;
             entry
         };
         proposal.languages.push(entry);
@@ -424,10 +422,82 @@ fn from_buf(
     })
 }
 
+/// The options of `language` that give the protos the file options buf's managed mode gave them
+/// (see [`crate::fileoptions`]). A value that every input proto the option reaches gets, by a rule
+/// for every proto or for their paths, becomes the option, whatever managed mode's rules give other
+/// paths, such as vendored protos it leaves alone; when the input protos get different values, Go's
+/// become `M` options for each input proto without a `go_package`, and Kotlin's are left out.
+fn managed_options(
+    language: &Language,
+    buf: &buf::Buf,
+    inputs: &protos::Inputs,
+    entry: &mut LanguageEntry,
+) -> Result<(), String> {
+    let options: &[(FileOption, &Option<buf::ManagedOption>)] = &[
+        (FileOption::GoPackagePrefix, &buf.go_package_prefix),
+        (FileOption::JavaPackagePrefix, &buf.java_package_prefix),
+        (FileOption::JavaMultipleFiles, &buf.java_multiple_files),
+    ];
+    for (file_option, managed) in options {
+        let Some(managed) = managed
+            .as_ref()
+            .filter(|_| language.file_options.contains(file_option))
+        else {
+            continue;
+        };
+        let key = file_option.key();
+        let file = path_text(&managed.file)?;
+        // A go_package_prefix doesn't reach the protos that declare a go_package.
+        let mut reached = inputs
+            .files
+            .iter()
+            .filter(|input| *file_option != FileOption::GoPackagePrefix || !input.go_package);
+        // The value of the first input proto it reaches, or without any, of every proto.
+        let value = match reached.next() {
+            Some(first) => managed.value_at(&first.path),
+            None => managed.value.as_deref(),
+        };
+        match value {
+            Some(value) if reached.all(|input| managed.value_at(&input.path) == Some(value)) => {
+                let option = match file_option {
+                    FileOption::JavaMultipleFiles if value == "true" => key.to_owned(),
+                    // protoc's default.
+                    FileOption::JavaMultipleFiles => continue,
+                    _ => format!("{key}={value}"),
+                };
+                entry.options.push(option);
+                entry.why.push(format!(
+                    "{key} gives the protos without the option what managed mode's {key} of \
+                     {file} gave them."
+                ));
+            }
+            _ if *file_option == FileOption::GoPackagePrefix => {
+                managed_go_packages(managed, inputs, entry)?;
+            }
+            _ => {
+                let disabled = inputs
+                    .files
+                    .iter()
+                    .any(|input| managed.value_at(&input.path).is_none());
+                let why = if disabled {
+                    "leaves some of the protos alone with disable"
+                } else {
+                    "differs by path"
+                };
+                entry.why.push(format!(
+                    "Managed mode's {key} of {file} {why}, which {key} can't: set the option in \
+                     those protos instead."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `M` options that give each input proto without a `go_package` the import path buf's
-/// managed mode gave it.
+/// managed mode gave it, for a `go_package_prefix` that differs by path.
 fn managed_go_packages(
-    prefix: &buf::GoPackagePrefix,
+    prefix: &buf::ManagedOption,
     inputs: &protos::Inputs,
     entry: &mut LanguageEntry,
 ) -> Result<(), String> {

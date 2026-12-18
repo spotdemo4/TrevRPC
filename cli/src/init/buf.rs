@@ -2,9 +2,10 @@
 //! `buf.work.yaml`) are the inputs and its `deps` the deps, and the plugins of `buf.gen.yaml` say
 //! which languages to generate, where, and with which options.
 //!
-//! buf's files are read in versions v1beta1, v1 and v2, and only for those keys; the others, such
-//! as `lint`, `managed` or a plugin's `strategy`, have no counterpart, or none needed, as
-//! `trevrpc generate` picks the files each language needs as `include_imports` would.
+//! buf's files are read in versions v1beta1, v1 and v2, and only for those keys, and for the file
+//! options of managed mode that `trevrpc` sets too (see [`crate::fileoptions`]); the others, such
+//! as `lint`, managed mode's other options or a plugin's `strategy`, have no counterpart, or none
+//! needed, as `trevrpc generate` picks the files each language needs as `include_imports` would.
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,7 @@ use serde::Deserialize;
 
 use super::normalize;
 use super::tree::Tree;
+use crate::fileoptions;
 use crate::settings::split_options;
 
 /// What a buf setup holds.
@@ -28,58 +30,48 @@ pub struct Buf {
     pub unread: Vec<PathBuf>,
     /// The plugins of the `buf.gen*.yaml` files, in order.
     pub plugins: Vec<Plugin>,
-    /// The Go import paths that managed mode gives the protos without a `go_package`.
-    pub go_package_prefix: Option<GoPackagePrefix>,
+    /// Managed mode's `go_package_prefix`.
+    pub go_package_prefix: Option<ManagedOption>,
+    /// Managed mode's `java_package_prefix`, `com` unless it says otherwise.
+    pub java_package_prefix: Option<ManagedOption>,
+    /// Managed mode's `java_multiple_files`, `true` unless it says otherwise.
+    pub java_multiple_files: Option<ManagedOption>,
     /// The `buf.gen.yaml` that enables managed mode, which sets file options `trevrpc` doesn't.
     pub managed: Option<PathBuf>,
 }
 
-/// Managed mode's `go_package_prefix`: a proto without a `go_package` gets the prefix and its
-/// directory as its import path, as `<prefix>/<directory>`.
+/// The value managed mode gives a file option: that of every proto, and those of the protos under
+/// paths.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct GoPackagePrefix {
+pub struct ManagedOption {
     /// The `buf.gen.yaml` that sets it.
     pub file: PathBuf,
-    /// The prefix of every proto, if any.
-    pub prefix: Option<String>,
-    /// The prefixes of the protos under paths, from their roots, the last that matches winning;
+    /// The value of every proto, if any.
+    pub value: Option<String>,
+    /// The values of the protos under paths, from their roots, the last that matches winning;
     /// `None` for paths that managed mode leaves alone.
     pub paths: Vec<(PathBuf, Option<String>)>,
 }
 
-impl GoPackagePrefix {
-    /// The `go_package` managed mode gives the proto at `path`, from its root, of `package`: its
-    /// import path, and with a package, the Go package's name after a `;`, as buf names it: the
-    /// package's last part, or its last two, joined, when the last is a version, such as `v1`.
-    pub fn go_package(&self, path: &Path, package: Option<&str>) -> Option<String> {
-        let import_path = self.import_path(path)?;
-        let parts: Vec<&str> = package.unwrap_or_default().split('.').collect();
-        let name = match parts.as_slice() {
-            [.., parent, last] if is_version(last) => format!("{parent}{last}"),
-            [.., last] if !last.is_empty() => (*last).to_owned(),
-            _ => return Some(import_path),
-        };
-        Some(format!("{import_path};{name}"))
-    }
-
-    /// The import path managed mode gives the proto at `path`, from its root.
-    pub fn import_path(&self, path: &Path) -> Option<String> {
-        let prefix = self
-            .paths
+impl ManagedOption {
+    /// The value of the proto at `path`, from its root.
+    pub fn value_at(&self, path: &Path) -> Option<&str> {
+        self.paths
             .iter()
             .rev()
             .find(|(under, _)| path.starts_with(under))
-            .map_or(self.prefix.as_deref(), |(_, prefix)| prefix.as_deref())?;
-        let dir = path.parent().unwrap_or_else(|| Path::new(""));
-        let dir: Vec<&str> = dir
+            .map_or(self.value.as_deref(), |(_, value)| value.as_deref())
+    }
+
+    /// The `go_package` that a `go_package_prefix` gives the proto at `path`, from its root, of
+    /// `package` (see [`fileoptions::go_package`]).
+    pub fn go_package(&self, path: &Path, package: Option<&str>) -> Option<String> {
+        let prefix = self.value_at(path)?;
+        let name: Vec<&str> = path
             .components()
             .map(|component| component.as_os_str().to_str())
             .collect::<Option<_>>()?;
-        Some(if dir.is_empty() {
-            prefix.to_owned()
-        } else {
-            format!("{prefix}/{}", dir.join("/"))
-        })
+        Some(fileoptions::go_package(prefix, &name.join("/"), package))
     }
 }
 
@@ -140,8 +132,9 @@ struct BufGen {
     managed: Option<Managed>,
 }
 
-/// `managed` of `buf.gen.yaml`, for its `go_package_prefix`: v2 sets it in `override` and leaves
-/// paths alone with `disable`, and v1 sets it in `go_package_prefix`, with `except` for modules.
+/// `managed` of `buf.gen.yaml`, for the file options `trevrpc` sets too: v2 sets them in
+/// `override` and leaves paths alone with `disable`, and v1 sets them in keys of their own, with
+/// `except` for modules.
 #[derive(Deserialize)]
 struct Managed {
     #[serde(default)]
@@ -150,10 +143,12 @@ struct Managed {
     overrides: Option<Overrides>,
     #[serde(default)]
     disable: Vec<Rule>,
-    go_package_prefix: Option<GoPackagePrefixV1>,
+    go_package_prefix: Option<PrefixV1>,
+    java_package_prefix: Option<PrefixV1>,
+    java_multiple_files: Option<bool>,
 }
 
-/// v2's list of rules, or v1's table of other options, which has no `go_package_prefix`.
+/// v2's list of rules, or v1's table of other options, which sets none of those `trevrpc` does.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Overrides {
@@ -165,15 +160,38 @@ enum Overrides {
 #[derive(Deserialize)]
 struct Rule {
     file_option: Option<String>,
-    value: Option<String>,
+    value: Option<Scalar>,
     path: Option<String>,
     module: Option<String>,
+    /// For field options, such as `jstype`, which `trevrpc` sets none of.
+    field_option: Option<String>,
+    field: Option<String>,
 }
 
-/// v1's `go_package_prefix`.
+/// The value of a rule: a string, or a boolean, such as `java_multiple_files`'.
 #[derive(Deserialize)]
-struct GoPackagePrefixV1 {
-    default: Option<String>,
+#[serde(untagged)]
+enum Scalar {
+    Bool(bool),
+    Text(String),
+}
+
+/// v1's `go_package_prefix` and `java_package_prefix`: a table with the prefix in `default`, or
+/// for `java_package_prefix`, the prefix itself.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PrefixV1 {
+    Prefix(String),
+    Table { default: Option<String> },
+}
+
+impl PrefixV1 {
+    fn into_value(self) -> Option<String> {
+        match self {
+            Self::Prefix(prefix) => Some(prefix),
+            Self::Table { default } => default,
+        }
+    }
 }
 
 /// A plugin of `buf.gen.yaml`: v2 names it with `local`, `remote` or `protoc_builtin`, v1 with
@@ -264,8 +282,7 @@ pub fn read(tree: &Tree) -> Result<Buf, String> {
             buf.plugins.push(plugin);
         }
         if let Some(managed) = generate.managed.filter(|managed| managed.enabled) {
-            buf.go_package_prefix = go_package_prefix(managed, &file);
-            buf.managed = Some(file.clone());
+            read_managed(managed, &file, &mut buf);
         }
         if buf.config.is_none() {
             for input in generate.inputs {
@@ -286,63 +303,85 @@ pub fn read(tree: &Tree) -> Result<Buf, String> {
     Ok(buf)
 }
 
-/// Whether a package's part is a version, as buf's lint has them: `v1`, `v1beta1`, `v2alpha`,
-/// `v1test`.
-fn is_version(part: &str) -> bool {
-    let Some(rest) = part.strip_prefix('v') else {
-        return false;
-    };
-    let digits = rest
-        .len()
-        .saturating_sub(rest.trim_start_matches(|c: char| c.is_ascii_digit()).len());
-    let (major, stability) = rest.split_at(digits);
-    if major.is_empty() || major.starts_with('0') {
-        return false;
-    }
-    let stability = stability.trim_end_matches(|c: char| c.is_ascii_digit());
-    matches!(
-        stability,
-        "" | "alpha" | "beta" | "test" | "p1alpha" | "p1beta"
-    )
-}
-
-/// The `go_package_prefix` of managed mode, if it sets one. Rules for modules apply to deps, and
-/// are passed over: only the inputs are generated.
-fn go_package_prefix(managed: Managed, file: &Path) -> Option<GoPackagePrefix> {
-    let mut prefix = GoPackagePrefix {
-        file: file.to_path_buf(),
-        prefix: managed.go_package_prefix.and_then(|v1| v1.default),
-        paths: Vec::new(),
-    };
-    let applies = |rule: &Rule| {
-        rule.module.is_none()
-            && rule
-                .file_option
-                .as_deref()
-                .is_none_or(|option| option == "go_package_prefix")
-    };
-    let rules = match managed.overrides {
+/// The file options of managed mode that `trevrpc` sets too. Rules for modules apply to deps,
+/// whose files declare their packages when their code ships, and are passed over.
+fn read_managed(managed: Managed, file: &Path, buf: &mut Buf) {
+    let mut rules = match managed.overrides {
         Some(Overrides::V2(rules)) => rules,
         _ => Vec::new(),
     };
+    let for_files =
+        |rule: &Rule| rule.module.is_none() && rule.field_option.is_none() && rule.field.is_none();
+    rules.retain(for_files);
+    let disable: Vec<Rule> = managed.disable.into_iter().filter(for_files).collect();
+    let option = |key: &str, disabled_by: &[&str], value: Option<String>| {
+        managed_option(file, &rules, &disable, key, disabled_by, value)
+    };
+    buf.go_package_prefix = option(
+        "go_package_prefix",
+        &["go_package", "go_package_prefix"],
+        managed.go_package_prefix.and_then(PrefixV1::into_value),
+    );
+    buf.java_package_prefix = option(
+        "java_package_prefix",
+        &["java_package", "java_package_prefix"],
+        Some(
+            managed
+                .java_package_prefix
+                .and_then(PrefixV1::into_value)
+                .unwrap_or_else(|| "com".to_owned()),
+        ),
+    );
+    buf.java_multiple_files = option(
+        "java_multiple_files",
+        &["java_multiple_files"],
+        Some(managed.java_multiple_files.unwrap_or(true).to_string()),
+    );
+    buf.managed = Some(file.to_path_buf());
+}
+
+/// The value managed mode gives the file option `key`: `value`, then the `override` rules that set
+/// `key`, then the `disable` rules for any of `disabled_by` or for every option, which leave paths
+/// alone whatever the rules say. `None` when no proto gets one.
+fn managed_option(
+    file: &Path,
+    rules: &[Rule],
+    disable: &[Rule],
+    key: &str,
+    disabled_by: &[&str],
+    value: Option<String>,
+) -> Option<ManagedOption> {
+    let mut option = ManagedOption {
+        file: file.to_path_buf(),
+        value,
+        paths: Vec::new(),
+    };
     for rule in rules
-        .into_iter()
-        .filter(|rule| applies(rule) && rule.file_option.is_some())
+        .iter()
+        .filter(|rule| rule.file_option.as_deref() == Some(key))
     {
-        match rule.path {
-            Some(path) => prefix.paths.push((normalize(Path::new(&path)), rule.value)),
-            None => prefix.prefix = rule.value,
+        let value = match &rule.value {
+            Some(Scalar::Bool(value)) => Some(value.to_string()),
+            Some(Scalar::Text(text)) => Some(text.clone()),
+            None => None,
+        };
+        match &rule.path {
+            Some(path) => option.paths.push((normalize(Path::new(path)), value)),
+            None => option.value = value,
         }
     }
-    // Disabled paths are left alone whatever the rules say, so they go last.
-    for rule in managed.disable.into_iter().filter(applies) {
-        match rule.path {
-            Some(path) => prefix.paths.push((normalize(Path::new(&path)), None)),
-            None => prefix.prefix = None,
+    for rule in disable.iter().filter(|rule| {
+        rule.file_option
+            .as_deref()
+            .is_none_or(|option| disabled_by.contains(&option))
+    }) {
+        match &rule.path {
+            Some(path) => option.paths.push((normalize(Path::new(path)), None)),
+            None => option.value = None,
         }
     }
-    (prefix.prefix.is_some() || prefix.paths.iter().any(|(_, value)| value.is_some()))
-        .then_some(prefix)
+    (option.value.is_some() || option.paths.iter().any(|(_, value)| value.is_some()))
+        .then_some(option)
 }
 
 /// The inputs and deps of `config`, a `buf.work.yaml` or a `buf.yaml`.
@@ -706,40 +745,43 @@ managed:
       path: legacy
       value: example.com/legacy
     - file_option: java_package_prefix
-      value: com.example
+      value: net.example
+    - file_option: java_multiple_files
+      path: single
+      value: false
   disable:
     - file_option: go_package_prefix
       module: buf.build/trevrpc/trevrpc
     - path: vendored
+    - field_option: jstype
 plugins: []
 ",
         )]);
-        let prefix = read(&tree).unwrap().go_package_prefix.unwrap();
-        let import_path = |path: &str| prefix.import_path(Path::new(path));
+        let buf = read(&tree).unwrap();
+        let prefix = buf.go_package_prefix.unwrap();
+        let go_package = |path: &str| prefix.go_package(Path::new(path), Some("acme.v1"));
         assert_eq!(
-            import_path("acme/v1/a.proto").as_deref(),
-            Some("example.com/app/gen/acme/v1")
+            go_package("acme/v1/a.proto").as_deref(),
+            Some("example.com/app/gen/acme/v1;acmev1")
         );
         assert_eq!(
-            import_path("a.proto").as_deref(),
-            Some("example.com/app/gen")
+            go_package("a.proto").as_deref(),
+            Some("example.com/app/gen;acmev1")
         );
         assert_eq!(
-            import_path("legacy/x/b.proto").as_deref(),
-            Some("example.com/legacy/legacy/x")
+            go_package("legacy/x/b.proto").as_deref(),
+            Some("example.com/legacy/legacy/x;acmev1")
         );
-        assert_eq!(import_path("vendored/c.proto"), None);
-        let go_package = |package: Option<&str>| prefix.go_package(Path::new("a/b.proto"), package);
-        let path = "example.com/app/gen/a";
-        assert_eq!(go_package(Some("auth.v1")), Some(format!("{path};authv1")));
+        assert_eq!(go_package("vendored/c.proto"), None);
+        let java = buf.java_package_prefix.unwrap();
+        assert_eq!(java.value.as_deref(), Some("net.example"));
+        assert_eq!(java.value_at(Path::new("vendored/c.proto")), None);
+        let multiple = buf.java_multiple_files.unwrap();
+        assert_eq!(multiple.value.as_deref(), Some("true"));
         assert_eq!(
-            go_package(Some("acme.auth.v2beta1")),
-            Some(format!("{path};authv2beta1"))
+            multiple.value_at(Path::new("single/s.proto")),
+            Some("false")
         );
-        assert_eq!(go_package(Some("acme.auth")), Some(format!("{path};auth")));
-        assert_eq!(go_package(Some("v1")), Some(format!("{path};v1")));
-        assert_eq!(go_package(None), Some(path.to_owned()));
-        assert!(!is_version("v01") && !is_version("version") && !is_version("v"));
 
         let (_temp, tree) = tree_with(&[(
             "buf.gen.yaml",
@@ -749,23 +791,51 @@ managed:
   go_package_prefix:
     default: example.com/v1/gen
     except: [buf.build/googleapis/googleapis]
+  java_package_prefix: org
+  java_multiple_files: false
   override:
     JAVA_PACKAGE:
       acme/v1/a.proto: com.acme
 plugins: []
 ",
         )]);
-        let prefix = read(&tree).unwrap().go_package_prefix.unwrap();
+        let buf = read(&tree).unwrap();
         assert_eq!(
-            prefix.import_path(Path::new("acme/v1/a.proto")).as_deref(),
+            buf.go_package_prefix
+                .unwrap()
+                .go_package(Path::new("acme/v1/a.proto"), None)
+                .as_deref(),
             Some("example.com/v1/gen/acme/v1")
+        );
+        assert_eq!(
+            buf.java_package_prefix.unwrap().value.as_deref(),
+            Some("org")
+        );
+        assert_eq!(
+            buf.java_multiple_files.unwrap().value.as_deref(),
+            Some("false")
+        );
+
+        // Managed mode's Java defaults, which disable rules turn off.
+        let (_temp, tree) = tree_with(&[(
+            "buf.gen.yaml",
+            "version: v2\nmanaged:\n  enabled: true\n  disable:\n    - file_option: java_package\nplugins: []\n",
+        )]);
+        let buf = read(&tree).unwrap();
+        assert_eq!(buf.go_package_prefix, None);
+        assert_eq!(buf.java_package_prefix, None);
+        assert_eq!(
+            buf.java_multiple_files.unwrap().value.as_deref(),
+            Some("true")
         );
 
         let (_temp, tree) = tree_with(&[(
             "buf.gen.yaml",
             "version: v2\nmanaged:\n  enabled: false\n  override:\n    - file_option: go_package_prefix\n      value: x\nplugins: []\n",
         )]);
-        assert_eq!(read(&tree).unwrap().go_package_prefix, None);
+        let buf = read(&tree).unwrap();
+        assert_eq!(buf.go_package_prefix, None);
+        assert_eq!(buf.managed, None);
     }
 
     #[test]

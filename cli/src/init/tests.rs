@@ -232,10 +232,13 @@ plugins:
     ));
 
     assert!(text.contains("# protoc-gen-go and protoc-gen-trevrpc-go of buf.gen.yaml.\n"));
-    assert!(text.contains("#\n# buf.gen.yaml enables managed mode, which trevrpc has none of:"));
-    assert!(
-        text.contains("go_package_prefix of buf.gen.yaml gave them.\n[go]\nout = \"gen/go\"\n")
-    );
+    assert!(text.contains(
+        "#\n# buf.gen.yaml enables managed mode, of which trevrpc has go_package_prefix,"
+    ));
+    assert!(text.contains(
+        "# go_package_prefix gives the protos without the option what managed mode's \
+         go_package_prefix of\n# buf.gen.yaml gave them.\n[go]\nout = \"gen/go\"\n"
+    ));
     assert!(text.contains(
         "# buf ran it as the remote plugin buf.build/grpc/go: trevrpc runs protoc-gen-go-grpc from"
     ));
@@ -255,9 +258,7 @@ plugins:
                         "paths=source_relative".to_owned(),
                         "annotate_code".to_owned(),
                         "service_prefix=Api".to_owned(),
-                        "Macme/weather/v1/weather.proto=example.com/app/gen/go/acme/weather/v1;\
-                         weatherv1"
-                            .to_owned(),
+                        "go_package_prefix=example.com/app/gen/go".to_owned(),
                     ]
                 )
             ),
@@ -287,6 +288,116 @@ plugins:
         .collect();
     let (cpp, go_grpc) = (Path::new("/p/gen/cpp"), Path::new("/p/gen/go"));
     assert_eq!(plugins, [("cpp", cpp), ("go-grpc", go_grpc)]);
+}
+
+/// Managed mode's Java defaults reach Kotlin, and a Go prefix that differs by path becomes M options
+/// for the protos without a `go_package`.
+#[test]
+fn managed_mode_reaches_the_languages_that_take_its_options() {
+    let temp = repo(&[
+        ("proto/acme/weather/v1/weather.proto", WEATHER),
+        (
+            "proto/other/v1/other.proto",
+            "syntax = \"proto3\";\npackage other.v1;\nmessage Other {}\n",
+        ),
+        ("buf.yaml", "version: v2\nmodules:\n  - path: proto\n"),
+        (
+            "buf.gen.yaml",
+            "version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: example.com/gen
+    - file_option: go_package_prefix
+      path: acme
+      value: example.com/legacy
+    - file_option: java_package_prefix
+      path: acme
+      value: net
+plugins:
+  - remote: buf.build/protocolbuffers/go
+    out: gen/go
+    opt: paths=source_relative
+  - local: protoc-gen-trevrpc-go
+    out: gen/go
+    opt: paths=source_relative
+  - protoc_builtin: java
+    out: gen/java
+  - local: protoc-gen-trevrpc-kotlin
+    out: gen/java
+",
+        ),
+    ]);
+    let (text, settings) = init(temp.path());
+    let languages = languages(&settings);
+    assert_eq!(
+        languages["go"].1,
+        [
+            "paths=source_relative",
+            "Macme/weather/v1/weather.proto=example.com/legacy/acme/weather/v1;weatherv1",
+            "Mother/v1/other.proto=example.com/gen/other/v1;otherv1"
+        ]
+    );
+    assert_eq!(languages["kotlin"].1, ["java_multiple_files"]);
+    assert!(text.contains("Managed mode's java_package_prefix of buf.gen.yaml differs by path"));
+
+    // A value every input proto gets is the option, though a rule for their path gives it, and
+    // though paths that managed mode leaves alone, which hold no input proto, get none; those that
+    // do hold one are named as the cause.
+    let with_rules = |rules: &str| {
+        let temp = repo(&[
+            ("proto/acme/weather/v1/weather.proto", WEATHER),
+            ("buf.yaml", "version: v2\nmodules:\n  - path: proto\n"),
+            (
+                "buf.gen.yaml",
+                &format!(
+                    "version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: example.com/gen
+{rules}
+plugins:
+  - local: protoc-gen-trevrpc-go
+    out: gen/go
+  - local: protoc-gen-trevrpc-kotlin
+    out: gen/java
+"
+                ),
+            ),
+        ]);
+        init(temp.path())
+    };
+    let (_, settings) = with_rules(
+        "    - file_option: go_package_prefix
+      path: acme
+      value: example.com/legacy
+    - file_option: java_package_prefix
+      path: acme
+      value: net",
+    );
+    let options = self::languages(&settings);
+    assert_eq!(options["go"].1, ["go_package_prefix=example.com/legacy"]);
+    assert_eq!(
+        options["kotlin"].1,
+        ["java_package_prefix=net", "java_multiple_files"]
+    );
+    let (_, settings) = with_rules("  disable:\n    - path: vendored");
+    let options = self::languages(&settings);
+    assert_eq!(options["go"].1, ["go_package_prefix=example.com/gen"]);
+    assert_eq!(
+        options["kotlin"].1,
+        ["java_package_prefix=com", "java_multiple_files"]
+    );
+    let (text, settings) = with_rules("  disable:\n    - path: acme");
+    let options = self::languages(&settings);
+    assert_eq!(options["go"].1, Vec::<String>::new());
+    assert_eq!(options["kotlin"].1, Vec::<String>::new());
+    assert!(text.contains(
+        "Managed mode's java_package_prefix of buf.gen.yaml leaves some of the protos alone with"
+    ));
 }
 
 /// Every plugin gets the options buf gave it, those buf gave by default included: protoc-gen-go

@@ -26,7 +26,7 @@ pub enum Scope {
 }
 
 /// Whether `name` is one of the well-known types, which the protobuf runtimes ship.
-fn is_well_known(name: &str) -> bool {
+pub fn is_well_known(name: &str) -> bool {
     name.starts_with("google/protobuf/")
 }
 

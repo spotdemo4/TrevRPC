@@ -1,6 +1,7 @@
 //! The parts of `google/protobuf/descriptor.proto` that the CLI reads from the compiled files: the
-//! imports, the types each file defines and refers to, and the edition. Decoding only these
-//! keeps every file of every edition readable, whatever else it holds.
+//! imports, the types each file defines and refers to, the edition, and the file options that
+//! name the generated code's packages. Decoding only these keeps every file of every edition
+//! readable, whatever else it holds.
 
 use prost::Message;
 
@@ -30,6 +31,8 @@ pub struct File {
     pub service: Vec<Service>,
     #[prost(message, repeated, tag = "7")]
     pub extension: Vec<Field>,
+    #[prost(message, optional, tag = "8")]
+    pub options: Option<FileOptions>,
     #[prost(string, optional, tag = "12")]
     pub syntax: Option<String>,
     #[prost(int32, optional, tag = "14")]
@@ -37,6 +40,17 @@ pub struct File {
     /// The files imported with `import option`, only for their options.
     #[prost(string, repeated, tag = "15")]
     pub option_dependency: Vec<String>,
+}
+
+/// The `FileOptions` that name the packages of the generated code.
+#[derive(Clone, PartialEq, Message)]
+pub struct FileOptions {
+    #[prost(string, optional, tag = "1")]
+    pub java_package: Option<String>,
+    #[prost(bool, optional, tag = "10")]
+    pub java_multiple_files: Option<bool>,
+    #[prost(string, optional, tag = "11")]
+    pub go_package: Option<String>,
 }
 
 /// A `DescriptorProto`.

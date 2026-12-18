@@ -61,10 +61,17 @@ impl FileSet {
         if retained.len() != stripped.len() {
             return Err("libprotoc encoded the files differently".to_owned());
         }
-        let mut files = Vec::with_capacity(retained.len());
-        let mut index = HashMap::with_capacity(retained.len());
+        Self::from_encoded(retained.into_iter().zip(stripped))
+    }
+
+    /// The files of each `(retained, stripped)` encoding, in order.
+    fn from_encoded(
+        encoded: impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>)>,
+    ) -> Result<Self, String> {
+        let mut files = Vec::with_capacity(encoded.len());
+        let mut index = HashMap::with_capacity(encoded.len());
         let mut types = HashMap::new();
-        for (retained, stripped) in retained.into_iter().zip(stripped) {
+        for (retained, stripped) in encoded {
             let descriptor = descriptor::File::decode(retained.as_slice())
                 .map_err(|error| format!("failed to decode a compiled descriptor: {error}"))?;
             let name = descriptor.name().to_owned();
@@ -84,6 +91,29 @@ impl FileSet {
             index,
             types,
         })
+    }
+
+    /// A copy of the files with the encoded `FileDescriptorProto` fields that `fields` gives each
+    /// merged into it, both with and without its source-retention options, as a parser merges a
+    /// field that comes again: a later scalar replaces the earlier one, and a later message merges
+    /// into it. Fields that set an option, such as `go_package`, give the file that option as
+    /// though it declared it, for generators that should see one it doesn't declare.
+    ///
+    /// # Errors
+    ///
+    /// When a file no longer decodes, or `fields` gives two files the same name.
+    pub fn merged(&self, mut fields: impl FnMut(&File) -> Vec<u8>) -> Result<Self, String> {
+        let set = Self::from_encoded(self.files.iter().map(|file| {
+            let more = fields(file);
+            let (mut retained, mut stripped) = (file.retained.clone(), file.stripped.clone());
+            retained.extend_from_slice(&more);
+            stripped.extend_from_slice(&more);
+            (retained, stripped)
+        }))?;
+        if set.index.len() != set.files.len() {
+            return Err("two files have the same name".to_owned());
+        }
+        Ok(set)
     }
 
     /// The files, each after the files it imports.

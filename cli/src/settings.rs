@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fileoptions::Defaults;
 use crate::languages::LANGUAGES;
 use crate::plugin::{self, Invocation, Locator, Runner};
 use crate::scope::Scope;
@@ -119,7 +120,9 @@ impl Settings {
                     language.name, language.name, language.name
                 ));
             };
-            let plan = language.plan(&settings.options)?;
+            let (file_options, options) =
+                Defaults::take(language.name, language.file_options, &settings.options)?;
+            let plan = language.plan(&options)?;
             // A path for a built-in generator, or a go.mod that pins it, swaps it for that
             // executable, as does a pinned version of TrevRPC's built-in generator other than its
             // own, which is built from its crate.
@@ -147,6 +150,7 @@ impl Settings {
                     trevrpc: plugin.trevrpc,
                     version: self.version.clone().filter(|_| plugin.trevrpc),
                     options: options.clone(),
+                    file_options: file_options.clone(),
                     out: out.clone(),
                 });
             }
@@ -172,6 +176,7 @@ impl Settings {
                 trevrpc: false,
                 version: None,
                 options: extra.options.clone(),
+                file_options: Defaults::default(),
                 out: extra.out.clone(),
             });
         }

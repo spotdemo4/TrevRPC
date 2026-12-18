@@ -13,6 +13,7 @@ mod config;
 mod deps;
 mod digest;
 mod embedded;
+mod fileoptions;
 mod generate;
 mod git;
 mod gleamtool;

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::compile::{Schema, Trace, compile};
 use crate::deps;
+use crate::fileoptions::Applied;
 use crate::install;
 use crate::output::Output;
 use crate::plugin::{self, Invocation, Locator};
@@ -88,13 +89,24 @@ impl Plan {
     /// Runs every generator on `schema` and writes their files, all or none of them, returning
     /// how many changed.
     pub fn generate(&self, schema: &Schema) -> Result<usize, String> {
+        let applied = Applied::new(
+            &schema.files,
+            self.invocations
+                .iter()
+                .map(|invocation| &invocation.file_options),
+        )?;
         // Every generator runs at once: most are processes of their own.
         let results: Vec<_> = std::thread::scope(|scope| {
             // Collected, so that every generator is spawned before any is joined.
             let handles: Vec<_> = self
                 .invocations
                 .iter()
-                .map(|invocation| scope.spawn(|| plugin::run(invocation, schema, &self.locator)))
+                .map(|invocation| {
+                    scope.spawn(|| {
+                        let files = applied.files(&schema.files, &invocation.file_options);
+                        plugin::run(invocation, schema, files, &self.locator)
+                    })
+                })
                 .collect();
             handles
                 .into_iter()

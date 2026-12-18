@@ -180,6 +180,8 @@ inputs:
   - directory: proto
 ```
 
+[`trevrpc generate`](https://trev.zip/llc/TrevRPC/src/branch/main/cli#file-options) takes `go_package_prefix`, `java_package_prefix` and `java_multiple_files` as Go and Kotlin options, which it gives only the protos that don't declare them, so the TrevRPC module, which declares its own, needs no exclusion there.
+
 Kotlin and JavaScript also need the code for imported files: set `include_imports: true` on the `java` plugin alongside `protoc-gen-trevrpc-kotlin` (with `opt: lite`, only the files whose messages your schema uses are needed, since protobuf-javalite code does not refer to files imported only for their options), and on the `es` plugin, whose files import `trevrpc/options_pb` when your schema uses TrevRPC's options. Set it on `protoc-gen-trevrpc-js` as well, or messages of imported files are encoded by protobuf-es instead of a codec. Python's `py` plugin needs the files whose messages your schema uses: protobuf-py code imports the modules of the messages it refers to, not those of files imported only for their options. The Rust plugin needs only your own files. The Erlang and Elixir plugins' message modules already include the messages they use from imported files; the Gleam plugin needs every imported file generated too.
 
 ## 3. Serve

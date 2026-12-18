@@ -348,6 +348,163 @@ fn generators_get_the_request_protoc_sends() {
     assert!(by_trevrpc == by_protoc, "the request differs from protoc's");
 }
 
+/// The file options a language's options set reach its generators in the files that don't
+/// declare them, rather than as options, and every generator of the language gets the same.
+#[cfg(unix)]
+#[test]
+fn file_options_reach_the_languages_generators_in_their_requests() {
+    use prost_types::compiler::CodeGeneratorRequest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let protos = temp.path().join("proto");
+    fs::create_dir_all(protos.join("acme/v1")).unwrap();
+    fs::write(
+        protos.join("acme/v1/a.proto"),
+        "syntax = \"proto3\";\npackage acme.v1;\nimport \"own.proto\";\nmessage A { own.Own own = 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        protos.join("own.proto"),
+        "syntax = \"proto3\";\npackage own;\noption go_package = \"example.com/own\";\n\
+         option java_package = \"org.own\";\nmessage Own {}\n",
+    )
+    .unwrap();
+    let requests = |language: &str, generators: [&str; 2], options: &[&str]| {
+        let mut command = trevrpc();
+        command
+            .current_dir(&protos)
+            .arg("generate")
+            .arg(format!("--{language}"))
+            .arg(temp.path().join("out"));
+        for option in options {
+            command.arg(format!("--{language}-opt")).arg(option);
+        }
+        let paths = generators.map(|generator| {
+            let request = temp.path().join(format!("{generator}.binpb"));
+            let stub = stub_plugin(
+                &temp.path().join(generator),
+                &request,
+                PROTO3_OPTIONAL_RESPONSE,
+            );
+            command
+                .arg("--plugin-path")
+                .arg(format!("{generator}={}", stub.display()));
+            request
+        });
+        run(command.arg("."));
+        paths.map(|path| CodeGeneratorRequest::decode(fs::read(path).unwrap().as_slice()).unwrap())
+    };
+    let options = |request: &CodeGeneratorRequest, name: &str| {
+        request
+            .proto_file
+            .iter()
+            .find(|file| file.name() == name)
+            .unwrap()
+            .options
+            .clone()
+            .unwrap_or_default()
+    };
+
+    for request in requests(
+        "go",
+        ["go", "trevrpc-go"],
+        &["go_package_prefix=example.com/gen"],
+    ) {
+        assert_eq!(request.parameter(), "paths=source_relative");
+        assert_eq!(
+            options(&request, "acme/v1/a.proto").go_package(),
+            "example.com/gen/acme/v1;acmev1"
+        );
+        assert_eq!(
+            options(&request, "own.proto").go_package(),
+            "example.com/own"
+        );
+    }
+    for request in requests(
+        "kotlin",
+        ["java", "trevrpc-kotlin"],
+        &[
+            "java_package_prefix=com.acme",
+            "java_multiple_files",
+            "lite",
+        ],
+    ) {
+        let a = options(&request, "acme/v1/a.proto");
+        assert_eq!(a.java_package(), "com.acme.acme.v1");
+        assert_eq!(a.java_multiple_files, Some(true));
+        let own = options(&request, "own.proto");
+        assert_eq!(own.java_package(), "org.own");
+        assert_eq!(own.java_multiple_files, Some(true));
+        assert!(
+            !request.parameter().contains("java_"),
+            "{}",
+            request.parameter()
+        );
+    }
+
+    // Without the options, the files are as they declare them.
+    let [plain, _] = requests(
+        "go",
+        ["go", "trevrpc-go"],
+        &["Macme/v1/a.proto=example.com/a"],
+    );
+    assert_eq!(options(&plain, "acme/v1/a.proto").go_package, None);
+}
+
+/// protoc's Java generator, which reads the files through `--descriptor_set_in`, writes the classes
+/// that the file options a Kotlin option set give them: in edition 2023 as in proto3, a class of
+/// its own for each message, in the prefixed package.
+#[cfg(unix)]
+#[test]
+fn protocs_java_generator_reads_the_file_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let protos = temp.path().join("proto");
+    fs::create_dir_all(protos.join("acme")).unwrap();
+    fs::write(
+        protos.join("acme/old.proto"),
+        "syntax = \"proto3\";\npackage acme.old;\nmessage Old {}\n",
+    )
+    .unwrap();
+    fs::write(
+        protos.join("acme/new.proto"),
+        "edition = \"2023\";\npackage acme.edition;\nimport \"acme/old.proto\";\n\
+         message New { acme.old.Old old = 1; }\n",
+    )
+    .unwrap();
+    let stub = stub_plugin(
+        &temp.path().join("bin"),
+        &temp.path().join("request.binpb"),
+        "\\020\\003\\030\\346\\007\\040\\351\\007",
+    );
+    let out = temp.path().join("out");
+    run(trevrpc()
+        .current_dir(&protos)
+        .args(["generate", "--kotlin"])
+        .arg(&out)
+        .args([
+            "--kotlin-opt",
+            "java_package_prefix=com.example,java_multiple_files",
+            "--plugin-path",
+        ])
+        .arg(format!("trevrpc-kotlin={}", stub.display()))
+        .arg("."));
+    let files: Vec<String> = read_tree(&out)
+        .into_keys()
+        .map(|path| path.display().to_string())
+        .collect();
+    for class in [
+        "com/example/acme/old/Old.java",
+        "com/example/acme/old/OldOrBuilder.java",
+        "com/example/acme/edition/New.java",
+        "com/example/acme/edition/NewOrBuilder.java",
+    ] {
+        assert!(files.iter().any(|file| file == class), "{class}: {files:?}");
+    }
+    let new = fs::read_to_string(out.join("com/example/acme/edition/New.java")).unwrap();
+    assert!(new.contains("package com.example.acme.edition;"));
+    assert!(new.contains("com.example.acme.old.Old"));
+}
+
 /// An editions schema, whose file sets features and imports a message of a proto3 file.
 fn editions_schema(dir: &Path) -> PathBuf {
     let protos = dir.join("editions");

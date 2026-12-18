@@ -14,11 +14,12 @@ use prost::Message;
 use prost_types::compiler::code_generator_response;
 
 use libprotoc::descriptor::{EDITION_2024, EDITION_PROTO2};
-use libprotoc::{EncodedFileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
+use libprotoc::{EncodedFileSet, FileSet, Imports, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
 
 use crate::cache;
 use crate::cargo;
 use crate::compile::Schema;
+use crate::fileoptions::Defaults;
 use crate::gleamtool;
 use crate::gotool;
 use crate::install::{Install, Package};
@@ -153,6 +154,9 @@ pub struct Invocation {
     pub version: Option<Version>,
     /// The options, which the generator gets joined with commas.
     pub options: Vec<String>,
+    /// The file options its language's options give the files that don't declare them, which
+    /// the generator gets set in its request.
+    pub file_options: Defaults,
     pub out: PathBuf,
 }
 
@@ -575,26 +579,23 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// Runs `invocation` on `schema` and returns the files it generated.
+/// Runs `invocation` on `schema`, whose files are `file_set` with the invocation's file options
+/// given (see [`crate::fileoptions::Applied`]), and returns the files it generated.
 pub fn run(
     invocation: &Invocation,
     schema: &Schema,
+    file_set: &FileSet,
     locator: &Locator,
 ) -> Result<Vec<GeneratedFile>, String> {
     let name = &invocation.name;
     let files = scope::select(schema, invocation.scope);
     let parameter = (!invocation.options.is_empty()).then(|| invocation.options.join(","));
-    let request = || {
-        schema
-            .files
-            .code_generator_request(&files, parameter.as_deref())
-    };
+    let request = || file_set.code_generator_request(&files, parameter.as_deref());
 
     let response = match invocation.runner {
         Runner::Protoc => {
             // protoc's own generators read the files with every option, as protoc parsed them.
-            let proto_file = schema
-                .files
+            let proto_file = file_set
                 .closure(&files, Imports::WithOptionImports)
                 .into_iter()
                 .map(|file| file.retained.clone())
@@ -603,7 +604,7 @@ pub fn run(
         }
         Runner::Builtin(builtin) => {
             // Before it runs, so that a generator that can't read an edition never sees it.
-            schema.files.check_support(name, builtin.support, &files)?;
+            file_set.check_support(name, builtin.support, &files)?;
             (builtin.generate)(&request()).map_err(|error| format!("{name}: {error}"))?
         }
         Runner::External => {
@@ -634,7 +635,7 @@ pub fn run(
         minimum_edition: response.minimum_edition.unwrap_or(0),
         maximum_edition: response.maximum_edition.unwrap_or(0),
     };
-    schema.files.check_support(name, support, &files)?;
+    file_set.check_support(name, support, &files)?;
     response_files(name, response.file)
 }
 

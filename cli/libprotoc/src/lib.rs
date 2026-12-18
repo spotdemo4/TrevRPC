@@ -417,6 +417,70 @@ mod tests {
         assert_eq!(names(Imports::Regular), ["lib.proto", "app.proto"]);
     }
 
+    /// Merged fields set what the files don't declare, and keep everything else they encode.
+    #[test]
+    fn merged_fields_add_to_the_files() {
+        use prost::Message as _;
+
+        let output = Compiler::new()
+            .source(
+                "a.proto",
+                "syntax = \"proto3\";\npackage a;\noption java_package = \"com.a\";\nmessage A {}\n",
+            )
+            .source(
+                "b.proto",
+                "syntax = \"proto3\";\npackage b;\nimport \"a.proto\";\nmessage B { a.A a = 1; }\n",
+            )
+            .compile(&["b.proto"])
+            .unwrap();
+        let files = output.files().unwrap();
+        let go_package = |file: &File| {
+            descriptor::File {
+                options: Some(descriptor::FileOptions {
+                    go_package: Some(format!("example.com/{}", file.descriptor.package())),
+                    ..descriptor::FileOptions::default()
+                }),
+                ..descriptor::File::default()
+            }
+            .encode_to_vec()
+        };
+        let merged = files
+            .merged(|file| {
+                if file.name == "a.proto" {
+                    go_package(file)
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap();
+        let a = merged.file("a.proto").unwrap();
+        let options = a.descriptor.options.clone().unwrap();
+        assert_eq!(options.go_package.as_deref(), Some("example.com/a"));
+        assert_eq!(options.java_package.as_deref(), Some("com.a"));
+        let original = files.file("a.proto").unwrap();
+        assert!(a.retained.starts_with(&original.retained));
+        assert!(a.stripped.starts_with(&original.stripped));
+        assert_eq!(
+            merged.file("b.proto").unwrap().retained,
+            files.file("b.proto").unwrap().retained
+        );
+        assert!(
+            merged
+                .type_file(".a.A")
+                .is_some_and(|file| file.name == "a.proto")
+        );
+        assert_eq!(
+            merged
+                .merged(|_| descriptor::File {
+                    name: Some("same.proto".to_owned()),
+                    ..descriptor::File::default()
+                }
+                .encode_to_vec())
+                .unwrap_err(),
+            "two files have the same name"
+        );
+    }
+
     #[test]
     fn generators_get_what_they_support() {
         let output = Compiler::new()

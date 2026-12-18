@@ -2,6 +2,7 @@
 //! them gets each of the language's options, since most generators refuse options they don't know.
 
 use crate::cargo::Crate;
+use crate::fileoptions::FileOption;
 use crate::gleamtool;
 use crate::install::{Install, Package};
 use crate::jar::Jar;
@@ -181,6 +182,9 @@ pub struct Language {
     /// The options that make the language run a generator it doesn't run by default, by the
     /// generator's name: `codecs` for `trevrpc-js`, `codec=buffa` for `buffa`.
     pub enabling: &'static [(&'static str, &'static str)],
+    /// The file options its options set (see [`crate::fileoptions`]), which `trevrpc` takes
+    /// rather than passing them to the generators.
+    pub file_options: &'static [FileOption],
     plan: fn(&[String]) -> Result<Plan, String>,
 }
 
@@ -197,12 +201,14 @@ pub const LANGUAGES: [Language; 9] = [
         alias: None,
         opt_flag: "go-opt",
         help: "Go: messages with protoc-gen-go and services with protoc-gen-trevrpc-go",
-        opt_help: "Go option: paths (source_relative unless module is given), module and \
-                   M<file> go to both generators, runtime_import, file_suffix and service_prefix \
-                   to protoc-gen-trevrpc-go, and the others to protoc-gen-go",
+        opt_help: "Go option: go_package_prefix gives the protos without a go_package one under \
+                   it, paths (source_relative unless module is given), module and M<file> go to \
+                   both generators, runtime_import, file_suffix and service_prefix to \
+                   protoc-gen-trevrpc-go, and the others to protoc-gen-go",
         runtime: Runtime::Go("trev.zip/llc/trevrpc/trevrpc-go"),
         generators: &[GO, TREVRPC_GO],
         enabling: &[],
+        file_options: &[FileOption::GoPackagePrefix],
         plan: |options| Ok(plan_go(options)),
     },
     Language {
@@ -216,6 +222,7 @@ pub const LANGUAGES: [Language; 9] = [
         runtime: Runtime::Cargo("trevrpc"),
         generators: &[PROST, BUFFA, TREVRPC_RUST],
         enabling: &[("buffa", "codec=buffa")],
+        file_options: &[],
         plan: plan_rust,
     },
     Language {
@@ -229,6 +236,7 @@ pub const LANGUAGES: [Language; 9] = [
         runtime: Runtime::Npm("@trevrpc/trevrpc-js"),
         generators: &[ES, TREVRPC_JS],
         enabling: &[("trevrpc-js", "codecs")],
+        file_options: &[],
         plan: plan_js,
     },
     Language {
@@ -237,7 +245,8 @@ pub const LANGUAGES: [Language; 9] = [
         opt_flag: "kotlin-opt",
         help: "Kotlin: messages with protoc's Java generator and a client with \
                protoc-gen-trevrpc-kotlin",
-        opt_help: "Kotlin option: runtime_package, file_suffix and paths go to \
+        opt_help: "Kotlin option: java_package_prefix and java_multiple_files give the protos \
+                   without those options them, runtime_package, file_suffix and paths go to \
                    protoc-gen-trevrpc-kotlin, and the others, such as lite, to protoc's Java \
                    generator",
         runtime: Runtime::Maven {
@@ -246,6 +255,7 @@ pub const LANGUAGES: [Language; 9] = [
         },
         generators: &[JAVA, TREVRPC_KOTLIN],
         enabling: &[],
+        file_options: &[FileOption::JavaPackagePrefix, FileOption::JavaMultipleFiles],
         plan: |options| Ok(plan_kotlin(options)),
     },
     Language {
@@ -258,6 +268,7 @@ pub const LANGUAGES: [Language; 9] = [
         runtime: Runtime::Python("trevrpc"),
         generators: &[PY, TREVRPC_PY],
         enabling: &[],
+        file_options: &[],
         plan: |options| Ok(plan_python(options)),
     },
     Language {
@@ -271,6 +282,7 @@ pub const LANGUAGES: [Language; 9] = [
         runtime: Runtime::Swift("trevrpc-swift"),
         generators: &[SWIFT, TREVRPC_SWIFT],
         enabling: &[],
+        file_options: &[],
         plan: |options| Ok(plan_swift(options)),
     },
     Language {
@@ -282,6 +294,7 @@ pub const LANGUAGES: [Language; 9] = [
         runtime: Runtime::Hex("trevrpc"),
         generators: &[TREVRPC_ERLANG],
         enabling: &[],
+        file_options: &[],
         plan: |options| Ok(plan_erlang(options)),
     },
     Language {
@@ -293,6 +306,7 @@ pub const LANGUAGES: [Language; 9] = [
         runtime: Runtime::Hex("trevrpc"),
         generators: &[TREVRPC_GLEAM],
         enabling: &[],
+        file_options: &[],
         plan: |options| Ok(plan_gleam(options)),
     },
     Language {
@@ -304,6 +318,7 @@ pub const LANGUAGES: [Language; 9] = [
         runtime: Runtime::Hex("trevrpc"),
         generators: &[TREVRPC_ELIXIR],
         enabling: &[],
+        file_options: &[],
         plan: |options| Ok(plan_elixir(options)),
     },
 ];
