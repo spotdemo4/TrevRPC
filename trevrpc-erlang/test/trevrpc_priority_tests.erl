@@ -11,6 +11,8 @@
 -define(REPORT_UNARY, <<"/test.Priority/ReportUnary">>).
 -define(COLLECT, <<"/test.Priority/Collect">>).
 -define(PARK, <<"/test.Priority/Park">>).
+%% The stream error code of a cancelled call.
+-define(CANCELLED, 1).
 
 %%% Specs
 
@@ -703,22 +705,40 @@ client_update_invalid_test(#{channel := Channel}) ->
     finish(Call).
 
 %% A server stream writes its REQUEST and message without FIN, its update
-%% after them, and its FIN once it read the STATUS, without resetting
-%% anything.
+%% after them, and ends its request side once it read the STATUS: with its
+%% FIN, or, if the server's STOP_SENDING came first, with a reset (RFC 9000
+%% Section 3.5). The server stops the request side right after its STATUS,
+%% and QUIC does not keep the two in order (#1215), so the test follows what
+%% the call had seen when it ended the request side: its last look at
+%% whether the stream was stopped, and, if it was, the STOP_SENDING among
+%% its stream's events.
 client_fin_after_status_test(#{channel := Channel}) ->
-    {Id, Writes} = traced(fun() ->
+    {{Id, Ref}, Writes, Traces} = traced_with_events(fun() ->
         {ok, Call} = trevrpc_client:server_stream(Channel, ?WATCH, <<"2">>, ?UPDATES_OPTS),
         ?assertMatch({undefined, _}, next_report(Call)),
         ok = trevrpc_client:set_priority(Call, #{urgency => 5}),
         ?assertMatch({#{urgency := 5}, _}, next_report(Call)),
         Stream = trevrpc_client:stream(Call),
         ?assertMatch({eof, _}, trevrpc_client:recv(Call)),
-        trevrpc_stream:id(Stream)
+        {trevrpc_stream:id(Stream), trevrpc_stream:ref(Stream)}
     end),
     Update = iolist_to_binary(
         trevrpc_frame:encode_priority_update(#{urgency => 5, incremental => false})
     ),
-    ?assertMatch([{send, _, false}, {send, Update, false}, {send, <<>>, true}], Writes(Id)).
+    End =
+        case lists:last([Stopped || {stopped, Stopped} <- Traces]) of
+            false ->
+                {send, <<>>, true};
+            true ->
+                ?assertMatch(
+                    [_ | _], [
+                        Event
+                     || {received, R, {stop_sending, _} = Event} <- Traces, R =:= Ref
+                    ]
+                ),
+                {reset, ?CANCELLED}
+        end,
+    ?assertMatch([{send, _, false}, {send, Update, false}, End], Writes(Id)).
 
 %% A server stream without the `priority_updates` option writes its REQUEST
 %% and message with FIN, as before priority updates, and a change while it
@@ -746,14 +766,26 @@ client_no_updates_test(#{channel := Channel}) ->
 %% streams, and returns its result, and a function that gives those of
 %% stream `Id`, in order: `{send, Data, Fin}` and `{reset, Code}`.
 traced(Fun) ->
+    {Result, Writes, _Received} = traced_with_events(Fun),
+    {Result, Writes}.
+
+%% The same, with the calling process's view of its streams, in order:
+%% `{received, Ref, Event}` for each event of the stream with reference
+%% `Ref` it received, and `{stopped, Boolean}` for each answer of
+%% `trevrpc_stream:stopped/1`.
+traced_with_events(Fun) ->
     Self = self(),
     Collector = spawn_link(fun() -> collect_traces(Self, []) end),
-    Patterns = [{trevrpc_transport, send_data, 5}, {trevrpc_transport, reset_stream, 3}],
-    _ = [1 = erlang:trace_pattern(Pattern, true, [global]) || Pattern <- Patterns],
-    1 = erlang:trace(Self, true, [call, {tracer, Collector}]),
+    Patterns = [
+        {{trevrpc_transport, send_data, 5}, true},
+        {{trevrpc_transport, reset_stream, 3}, true},
+        {{trevrpc_stream, stopped, 1}, [{'_', [], [{return_trace}]}]}
+    ],
+    _ = [1 = erlang:trace_pattern(Pattern, Spec, [global]) || {Pattern, Spec} <- Patterns],
+    1 = erlang:trace(Self, true, [call, 'receive', {tracer, Collector}]),
     try Fun() of
         Result ->
-            _ = erlang:trace(Self, false, [call]),
+            _ = erlang:trace(Self, false, [call, 'receive']),
             Delivered = erlang:trace_delivered(Self),
             receive
                 {trace_delivered, Self, Delivered} -> ok
@@ -763,7 +795,7 @@ traced(Fun) ->
                 receive
                     {traces, Collector, Collected} -> Collected
                 end,
-            {Result, fun(Id) ->
+            Writes = fun(Id) ->
                 [
                     case Call of
                         {send_data, [_, _, Data, Fin, _]} -> {send, iolist_to_binary(Data), Fin};
@@ -773,13 +805,29 @@ traced(Fun) ->
                     Call <- [{Function, Args}],
                     lists:nth(2, Args) =:= Id
                 ]
-            end}
+            end,
+            {Result, Writes, seen(Traces)}
     after
-        _ = erlang:trace(Self, false, [call]),
-        _ = [erlang:trace_pattern(Pattern, false, [global]) || Pattern <- Patterns],
+        _ = erlang:trace(Self, false, [call, 'receive']),
+        _ = [erlang:trace_pattern(Pattern, false, [global]) || {Pattern, _} <- Patterns],
         unlink(Collector),
         exit(Collector, kill)
     end.
+
+%% The stream events received and the answers of trevrpc_stream:stopped/1,
+%% in the order they happened.
+seen(Traces) ->
+    lists:filtermap(
+        fun
+            ({trace, _, 'receive', {trevrpc_stream, Ref, Event}}) ->
+                {true, {received, Ref, Event}};
+            ({trace, _, return_from, {trevrpc_stream, stopped, 1}, Stopped}) ->
+                {true, {stopped, Stopped}};
+            (_) ->
+                false
+        end,
+        Traces
+    ).
 
 collect_traces(Test, Acc) ->
     receive
