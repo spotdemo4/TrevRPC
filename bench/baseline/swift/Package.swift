@@ -17,7 +17,7 @@ let package = Package(
         .package(url: "https://github.com/grpc/grpc-swift-2", from: "2.4.4"),
         .package(url: "https://github.com/grpc/grpc-swift-nio-transport", from: "2.13.3"),
         .package(url: "https://github.com/grpc/grpc-swift-protobuf", from: "2.5.0"),
-        .package(url: "https://github.com/apple/swift-protobuf", from: "1.43.0"),
+        .package(url: "https://github.com/apple/swift-protobuf", from: "1.44.0"),
         .package(url: "https://github.com/apple/swift-nio", from: "2.106.1"),
         // SHA-256 for the payload test, which grpc-swift's transport already depends on.
         .package(url: "https://github.com/apple/swift-crypto", from: "5.3.0"),
