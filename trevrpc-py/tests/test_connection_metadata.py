@@ -155,14 +155,14 @@ class ConnectionMetadataTest(unittest.IsolatedAsyncioTestCase):
         opened = 0
 
         async def replace_before_the_replay(
-            max_frame_size: int, priority: RpcPriority | None = None
+            max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
         ) -> Stream:
             nonlocal opened
             opened += 1
             if opened == 2:
                 # The refused call referred to set 1; it is replaced before the replay.
                 self.channel.set_connection_metadata({"suffix": "#"})
-            return await open_stream(max_frame_size, priority)
+            return await open_stream(max_frame_size, priority, early=early)
 
         with mock.patch.object(self.channel, "open_stream", replace_before_the_replay):
             call = self.channel.client_stream(REFUSE)

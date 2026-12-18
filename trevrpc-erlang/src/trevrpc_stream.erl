@@ -101,6 +101,8 @@ before the reader waits.
     | truncated
     | invalid_message_stream
     | {reset, non_neg_integer()}
+    %% The server rejected the 0-RTT early data that carried the stream.
+    | {reset, early_data_rejected}
     | closed
     | timeout.
 

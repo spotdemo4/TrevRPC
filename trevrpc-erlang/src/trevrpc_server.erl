@@ -87,8 +87,10 @@ address validation token (NEW_TOKEN) of an earlier connection to the
 address skips the round trip. It is off by default. Once a connection
 has completed its handshake, its address is proven either way, so the
 client's address in `t:call_info/0` is a sound key for per-client
-limits. Unlike the Go and Rust servers, the server cannot ask only once
-attempts arrive faster than a rate, which erlang_quic does not support.
+limits, except for the calls that run from 0-RTT early data
+(`early_data`), which a replay can send from any address. Unlike the Go
+and Rust servers, the server cannot ask only once attempts arrive faster
+than a rate, which erlang_quic does not support.
 
 With `trusted_tcp_proxies`, the networks of TCP load balancers that pass
 TLS through (`{Address, PrefixLength}`, or CIDR notation as
@@ -294,8 +296,12 @@ cooperates.
 %%
 %% `priority` (see `t:trevrpc_priority:spec/0`) is the default priority
 %% of the route's responses, for calls whose request carries none; a handler
-%% can change its call's with `trevrpc_call:set_priority/2`. Generated
-%% routes carry the method's schema options.
+%% can change its call's with `trevrpc_call:set_priority/2`.
+%%
+%% `early_data => true` lets the route's calls run from 0-RTT early data,
+%% where a replay can run them again, on a server with `early_data => true`;
+%% only unary and server-streaming routes can take it. Generated routes
+%% carry the method's schema options.
 -type route() :: #{
     kind := trevrpc_wire:kind(),
     handler := handler(),
@@ -304,7 +310,8 @@ cooperates.
     compression => trevrpc_zstd:directions(),
     codec => trevrpc_codec:codec(),
     delivery => trevrpc_datagram:directions(),
-    priority => trevrpc_priority:spec()
+    priority => trevrpc_priority:spec(),
+    early_data => boolean()
 }.
 
 %% What a TLS handshake tells of the certificate it wants: the server name
@@ -378,6 +385,16 @@ cooperates.
     %% where its routes allow stream compression and the client asked for it.
     %% Field compression shares the stream compression memory.
     field_compression => boolean(),
+    %% Whether native QUIC calls of routes with `early_data => true` run
+    %% as they arrive in 0-RTT early data, a round trip before the handshake
+    %% completes (off by default). erlang_quic accepts early data on every
+    %% resumed connection whatever this says, so the server holds every
+    %% other call until the handshake completes, which a replay never does.
+    %% A call that runs from early data can be replayed, from any source
+    %% address: do not key its rate limits or authorization on the peer in
+    %% `t:call_info/0`. erlang_quic sends no response before the handshake
+    %% completes, so the gain is the handler's run overlapping it.
+    early_data => boolean(),
     http => boolean(),
     http_admission => trevrpc_admission:admission(),
     webtransport => boolean(),
@@ -413,6 +430,8 @@ cooperates.
     %% on the whole server, and whether field compression is on.
     stream_budget := trevrpc_zstd_stream:budget() | undefined,
     field_compression := boolean(),
+    %% Whether routes marked early_data run from 0-RTT early data.
+    early_data := boolean(),
     %% The options of QMux sessions.
     qmux := qmux:options(),
     %% The HTTP mapping's options, unless HTTP is off.
@@ -615,6 +634,8 @@ check_hooks(Opts) ->
 
 check_field_compression(#{field_compression := Enabled}) when not is_boolean(Enabled) ->
     {error, {invalid_option, field_compression}};
+check_field_compression(#{early_data := Enabled}) when not is_boolean(Enabled) ->
+    {error, {invalid_option, early_data}};
 check_field_compression(_Opts) ->
     ok.
 
@@ -679,7 +700,18 @@ route_errors(Route) ->
             #{} ->
                 []
         end,
-    Directions ++ Types ++ Codec ++ Delivery ++ Priority.
+    EarlyData =
+        case Route of
+            #{early_data := false} ->
+                [];
+            #{early_data := true, kind := Kind} when Kind =:= unary; Kind =:= server_streaming ->
+                [];
+            #{early_data := Value} ->
+                [{invalid_early_data, Value}];
+            #{} ->
+                []
+        end,
+    Directions ++ Types ++ Codec ++ Delivery ++ Priority ++ EarlyData.
 
 %% erlang-webtransport finds the stream router of each HTTP/3 connection in
 %% a named table, which the first process that needs it creates, and which
@@ -985,6 +1017,7 @@ config(Opts, Compression, Validators) ->
             maps:get(stream_compression_memory, Opts, ?STREAM_COMPRESSION_MEMORY)
         ),
         field_compression => maps:get(field_compression, Opts, true),
+        early_data => maps:get(early_data, Opts, false),
         server => self(),
         routes => maps:map(
             fun(_Method, Route) -> priority_route(datagram_route(Route)) end,

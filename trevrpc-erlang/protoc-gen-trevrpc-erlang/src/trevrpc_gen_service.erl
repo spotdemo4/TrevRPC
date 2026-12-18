@@ -143,7 +143,6 @@ method_errors(Service, #{name := Name} = Method) ->
             trevrpc_gen_errors:format("~ts: priority urgency ~b is above 7", [Full, Urgency])
          || #{urgency := Urgency} <- [Priority], Urgency > 7
         ] ++
-        %% The Erlang runtime sends and serves no early data; the option is only checked.
         [
             trevrpc_gen_errors:format(
                 "~ts: early_data requires a unary or server-streaming method", [Full]
@@ -528,6 +527,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
         compression_field(Context, Method) ++
         delivery_field(Method) ++
         priority_field(Method) ++
+        early_data_field(Method) ++
         [
             [
                 "codec => #{\n",
@@ -538,8 +538,8 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}) ->
             ]
         ].
 
-%% The `compression`, `delivery` and `priority` fields of a method's route
-%% and calls, where they say anything.
+%% The `compression`, `delivery`, `priority` and `early_data` fields of a
+%% method's route and calls, where they say anything.
 compression_field(#{messages := Messages}, Method) ->
     case compression(Messages, Method) of
         none ->
@@ -590,6 +590,11 @@ priority_field(#{priority := #{urgency := Urgency, incremental := Incremental}})
             "}"
         ]
     ].
+
+early_data_field(#{early_data := true}) ->
+    [["early_data => true"]];
+early_data_field(#{}) ->
+    [].
 
 -doc """
 The `compression` of a method's routes and calls (see modes/2):

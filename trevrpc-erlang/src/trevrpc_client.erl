@@ -169,7 +169,13 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     max_response_messages => non_neg_integer() | infinity,
     max_response_stream_body_size => non_neg_integer() | infinity,
     stream_idle_timeout => non_neg_integer() | infinity,
-    message_timing => boolean()
+    message_timing => boolean(),
+    %% Whether the call may go as 0-RTT early data, on a channel with
+    %% `early_data => true` (see trevrpc_channel): generated code passes the
+    %% method's `early_data` schema option. Only unary and server-streaming
+    %% calls without datagram messages, message streams or priority updates
+    %% go early.
+    early_data => boolean()
 }.
 
 -record(client_call, {
@@ -279,7 +285,11 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     %% Whether the call reads when its response messages arrived, and the
     %% arrival of the message frame being handled.
     timed = false :: boolean(),
-    arrival :: trevrpc_arrival:arrival() | undefined
+    arrival :: trevrpc_arrival:arrival() | undefined,
+    %% What a call sent as 0-RTT early data wrote, its REQUEST and message,
+    %% which it sends again on a new stream should the server reject the
+    %% early data, which discards the stream before the server sees it.
+    zero_rtt :: iodata() | undefined
 }).
 
 -type terminal() :: {eof, trevrpc_metadata:metadata()} | {error, trevrpc_status:status()}.
@@ -353,10 +363,16 @@ start(Channel, Method, Kind, Opts, Request) ->
         Timed =
             maps:get(message_timing, Opts, false) =:= true andalso
                 trevrpc_wire:streams_responses(Kind),
+        Datagrams = datagrams(Unordered, Kind),
+        %% A call may go as early data when its request is complete when it
+        %% is sent, and nothing of it but its stream needs the handshake.
+        Early =
+            maps:get(early_data, Opts, false) =:= true andalso
+                (Kind =:= unary orelse Kind =:= server_streaming) andalso
+                Datagrams =:= undefined andalso
+                maps:get(priority_updates, Opts, false) =/= true,
         {ok, Info} ?=
-            open_stream(
-                Channel, Deadline, datagrams(Unordered, Kind), Kind =/= unary, Priority, Timed
-            ),
+            open_stream(Channel, Deadline, Datagrams, Kind =/= unary, Priority, Timed, Early),
         #{ref := Ref, max_frame_size := Max} = Info,
         #{compression := Compression, shared := Shared, generation := Generation} = Info,
         ConnectionSet = maps:get(connection_metadata, Info),
@@ -457,7 +473,12 @@ start(Channel, Method, Kind, Opts, Request) ->
             Kind =:= server_streaming andalso
                 maps:get(priority_updates, Opts, false) =:= true andalso
                 trevrpc_transport:priority_updates(trevrpc_stream:transport(Stream)),
-        put_state(Call, Encoded#cstate{send_closed = Fin, fin_held = Hold}),
+        ZeroRtt =
+            case Info of
+                #{early := true} -> Frames;
+                #{} -> undefined
+            end,
+        put_state(Call, Encoded#cstate{send_closed = Fin, fin_held = Hold, zero_rtt = ZeroRtt}),
         case write(Call, Frames, Fin andalso not Hold) of
             ok ->
                 {ok, Call};
@@ -483,10 +504,16 @@ connection_metadata({Id, Metadata}, _Info) ->
 %% gives it the call's priority before anything is written to it. A call
 %% without one leaves the stream at the transport's default, which ranks
 %% as urgency 3, incremental, and costs no message to the connection.
-open_stream(Channel, Deadline, Datagrams, Streaming, undefined, Timed) ->
-    trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming, Timed);
 open_stream(Channel, Deadline, Datagrams, Streaming, Priority, Timed) ->
-    case trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming, Timed) of
+    open_stream(Channel, Deadline, Datagrams, Streaming, Priority, Timed, false).
+
+%% A stream opened as 0-RTT early data takes no priority until its
+%% connection's handshake completes: erlang_quic refuses it, and the call
+%% runs at the default.
+open_stream(Channel, Deadline, Datagrams, Streaming, undefined, Timed, Early) ->
+    trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming, Timed, Early);
+open_stream(Channel, Deadline, Datagrams, Streaming, Priority, Timed, Early) ->
+    case trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming, Timed, Early) of
         {ok, #{transport := Transport, id := Id}} = Opened ->
             ok = trevrpc_transport:set_priority(Transport, Id, Priority),
             Opened;
@@ -2084,12 +2111,46 @@ read_failed(Call, truncated, State) ->
     protocol_error(Call, State, <<"response stream ended inside a frame">>);
 read_failed(Call, invalid_message_stream, State) ->
     protocol_error(Call, State, <<"malformed response message stream">>);
+read_failed(Call, {reset, early_data_rejected}, #cstate{zero_rtt = Frames} = State) when
+    Frames =/= undefined
+->
+    resend_early(Call, State);
 read_failed(_Call, {reset, _Code}, State) ->
     ended(trevrpc_status:new(unavailable, <<"stream reset by the server">>), State);
 read_failed(_Call, closed, State) ->
     ended(trevrpc_status:new(unavailable, <<"connection closed">>), State);
 read_failed(Call, Other, State) ->
     protocol_error(Call, State, iolist_to_binary(io_lib:format("~p", [Other]))).
+
+%% The server rejected the 0-RTT early data that carried the call, and
+%% erlang_quic discarded its stream before the server saw it: the call sends
+%% what it wrote again, once, on a new stream, which opens once the
+%% connection's handshake completed, and reads that stream's response.
+resend_early(#client_call{channel = Channel, deadline = Deadline, kind = Kind} = Call, State) ->
+    #cstate{stream = Old, zero_rtt = Frames, timed = Timed, request = Fields} = State,
+    trevrpc_stream:flush_events(trevrpc_stream:ref(Old)),
+    Priority = maps:get(priority, Fields),
+    case open_stream(Channel, Deadline, undefined, Kind =/= unary, Priority, Timed) of
+        {ok, Info} ->
+            Stream = new_stream(Info, Channel, Timed),
+            Resending = State#cstate{
+                stream = Stream, zero_rtt = undefined, generation = maps:get(generation, Info)
+            },
+            case trevrpc_stream:send(Stream, Frames, true, Deadline) of
+                {ok, Next} ->
+                    Resent = Resending#cstate{stream = Next},
+                    put_state(Call, Resent),
+                    read_event(Call, Resent);
+                {error, timeout, Next} ->
+                    TimedOut = Resending#cstate{stream = Next},
+                    ended(abort(Call, TimedOut, deadline_status()), TimedOut);
+                {error, _Reason, Next} ->
+                    %% Reading the new stream says how it failed.
+                    read_event(Call, Resending#cstate{stream = Next})
+            end;
+        {error, Status} ->
+            ended(Status, State#cstate{zero_rtt = undefined})
+    end.
 
 %% A response that breaks the protocol is an `internal` error, and the call
 %% is abandoned.

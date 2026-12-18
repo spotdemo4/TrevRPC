@@ -48,6 +48,11 @@ pub type Config {
     /// Checks the request messages of calls before they are sent: see
     /// `trevrpc/validator`.
     validator: Option(Validator),
+    /// Whether a QUIC connection that resumes a session sends the calls of
+    /// methods with the `early_data` option as 0-RTT early data, a round
+    /// trip before its handshake completes; see `trevrpc_channel`. Early
+    /// data can be replayed and is not forward secret. Off by default.
+    early_data: Bool,
   )
 }
 
@@ -68,6 +73,7 @@ pub fn config(host: String, port: Int) -> Config {
     max_quic_connections: None,
     connection_metadata: metadata.new(),
     validator: None,
+    early_data: False,
   )
 }
 

@@ -1,0 +1,479 @@
+%% 0-RTT early data over native QUIC: a channel that resumes a session sends
+%% the calls of methods that take early data before its handshake completes;
+%% the server runs them at once when it takes early data, and holds every
+%% other call until the handshake completes, which a replay never does; and
+%% a call the server rejected early is sent again, once.
+%%
+%% A relay between the channel and the server holds back the packets that
+%% complete the channel's handshake until the test releases them, so nothing
+%% here depends on how long anything takes: the tests wait for the server's
+%% handlers to run, for its `early_data_held` reports, and for the channel's
+%% own test events (see
+%% trevrpc_channel:early_state/1).
+-module(trevrpc_early_data_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+-export([log/2]).
+
+-define(SAFE, <<"/test.Early/Safe">>).
+-define(UNSAFE, <<"/test.Early/Unsafe">>).
+-define(WATCH, <<"/test.Early/Watch">>).
+-define(WAIT, 10000).
+
+early_data_test_() ->
+    {setup, fun setup/0, fun cleanup/1, fun(_) ->
+        [
+            {"opted-in calls run before the handshake, others wait",
+                {timeout, 60, fun runs_only_opted_in_calls/0}},
+            {"a server without early data holds every call",
+                {timeout, 60, fun server_without_early_data_holds_every_call/0}},
+            {"calls the server rejected early are sent again",
+                {timeout, 60, fun rejected_calls_are_sent_again/0}},
+            {"a held open fails at its call's deadline",
+                {timeout, 60, fun held_open_fails_at_its_deadline/0}},
+            {"held opens wait through the rest of the race",
+                {timeout, 60, fun held_opens_wait_through_the_race/0}},
+            {"the channel recovers from a resumed handshake that never completes",
+                {timeout, 60, fun recovers_from_a_handshake_that_never_completes/0}},
+            {"the server drops a held call whose connection closes",
+                {timeout, 60, fun server_drops_a_held_call_whose_connection_closes/0}},
+            {"only unary and server-streaming routes take early data", fun route_validation/0}
+        ]
+    end}.
+
+setup() ->
+    {ok, _} = application:ensure_all_started(quic),
+    %% The server's early_data_held reports are debug reports, which only
+    %% this module's handler takes.
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, debug),
+    Handlers = [
+        {Id, maps:get(level, Config, all)}
+     || #{id := Id} = Config <- logger:get_handler_config(), Id =/= ?MODULE
+    ],
+    _ = [logger:set_handler_config(Id, level, notice) || {Id, _} <- Handlers],
+    ok = logger:add_handler(?MODULE, ?MODULE, #{level => debug, config => #{pid => self()}}),
+    {Level, Handlers}.
+
+cleanup({Level, Handlers}) ->
+    _ = logger:remove_handler(?MODULE),
+    _ = [logger:set_handler_config(Id, level, HandlerLevel) || {Id, HandlerLevel} <- Handlers],
+    logger:set_primary_config(level, Level).
+
+%% The logger handler: tells the test process of each call the server held
+%% until the handshake completed.
+-doc false.
+log(#{msg := {report, #{phase := early_data_held, method := Method}}}, #{config := #{pid := Pid}}) ->
+    Pid ! {held, Method},
+    ok;
+log(_Event, _Config) ->
+    ok.
+
+%% A server whose handlers tell the test process when they run, as the
+%% logger handler tells it of the calls the server holds.
+start_server(Credentials, EarlyData) ->
+    start_server(Credentials, EarlyData, #{}).
+
+%% `Opts` adds to the server's options.
+start_server(Credentials, EarlyData, Opts) ->
+    Self = self(),
+    ok = logger:update_handler_config(?MODULE, config, #{pid => Self}),
+    Echo = fun(Name) ->
+        fun(Request, _Call) ->
+            Self ! {ran, Name},
+            {ok, Request}
+        end
+    end,
+    trevrpc_test_support:start_server(
+        Credentials,
+        Opts#{
+            early_data => EarlyData,
+            routes => #{
+                ?SAFE => #{kind => unary, handler => Echo(safe), early_data => true},
+                ?UNSAFE => #{kind => unary, handler => Echo(unsafe)},
+                ?WATCH => #{
+                    kind => server_streaming,
+                    early_data => true,
+                    handler => fun(Request, Call) ->
+                        Self ! {ran, watch},
+                        ok = trevrpc_call:send(Call, Request),
+                        ok = trevrpc_call:send(Call, Request)
+                    end
+                }
+            }
+        },
+        #{tcp => false}
+    ).
+
+%% A channel with early data through `Relay`, once it holds a session ticket
+%% that allows early data. `Opts` adds to or replaces its options.
+primed_channel(Credentials, Relay) ->
+    primed_channel(Credentials, Relay, #{}).
+
+primed_channel(Credentials, Relay, Opts) ->
+    persistent_term:put({trevrpc_channel, early_test}, self()),
+    {ok, Channel} = trevrpc_channel:start(
+        maps:merge(
+            #{
+                host => {127, 0, 0, 1},
+                port => trevrpc_test_early_relay:port(Relay),
+                transport => quic,
+                server_name => "localhost",
+                cacerts => maps:get(cacerts, Credentials),
+                early_data => true
+            },
+            Opts
+        )
+    ),
+    ok = trevrpc_channel:wait_until_ready(Channel, ?WAIT),
+    ?assertMatch({ok, <<"prime">>, _}, trevrpc_client:unary(Channel, ?SAFE, <<"prime">>, #{})),
+    ran(safe),
+    %% The ticket follows the handshake.
+    channel_event(Channel, ticket),
+    Channel.
+
+closed(Channel) ->
+    trevrpc_channel:close(Channel),
+    _ = persistent_term:erase({trevrpc_channel, early_test}),
+    ok.
+
+%% Closes the channel's connection, so that it reconnects through the relay,
+%% resuming the session, and waits until the resumed connection takes calls
+%% before its handshake completes.
+resume(Channel) ->
+    #{transport := {quic, Conn}} = trevrpc_channel:early_state(Channel),
+    ok = quic:close(Conn, normal),
+    channel_event(Channel, early).
+
+%% Waits for the channel's test event `Event`.
+channel_event(Channel, Event) ->
+    receive
+        {trevrpc_channel_early, Channel, Event} -> ok
+    after ?WAIT -> error({no_channel_event, Event})
+    end.
+
+%% Checks that no handler ran more often than the test waited for: a call
+%% made last runs after anything still on its way, whose runs the test
+%% process then holds.
+no_more_runs(Channel) ->
+    ?assertMatch({ok, <<"last">>, _}, trevrpc_client:unary(Channel, ?SAFE, <<"last">>, #{})),
+    ran(safe),
+    ?assertNot(ran_again()).
+
+%% Makes a call in a process of its own, which sends the test process its
+%% result, or how it failed.
+spawn_call(Channel, Method, Request, Opts) ->
+    Self = self(),
+    Ref = make_ref(),
+    spawn(fun() ->
+        Result =
+            try
+                case Method of
+                    ?WATCH ->
+                        watch(Channel, Request, Opts);
+                    _ ->
+                        trevrpc_client:unary(
+                            Channel, Method, Request, maps:merge(#{timeout => ?WAIT}, Opts)
+                        )
+                end
+            catch
+                Class:Reason -> {Class, Reason}
+            end,
+        Self ! {Ref, Result}
+    end),
+    Ref.
+
+watch(Channel, Request, Opts) ->
+    maybe
+        {ok, Call} ?=
+            trevrpc_client:server_stream(
+                Channel, ?WATCH, Request, maps:merge(#{timeout => ?WAIT}, Opts)
+            ),
+        {ok, First} ?= trevrpc_client:recv(Call),
+        {ok, Second} ?= trevrpc_client:recv(Call),
+        {ok, [First, Second], trevrpc_client:recv(Call)}
+    end.
+
+result(Ref) ->
+    receive
+        {Ref, Result} -> Result
+    after ?WAIT -> error(no_result)
+    end.
+
+ran(Name) ->
+    receive
+        {ran, Name} -> ok
+    after ?WAIT -> error({not_run, Name})
+    end.
+
+%% Whether a handler ran that the test did not wait for, among the runs that
+%% reached the test process (see no_more_runs/1).
+ran_again() ->
+    receive
+        {ran, _} -> true
+    after 0 -> false
+    end.
+
+%% Whether a message is waiting already, without waiting for one.
+waiting(Message) ->
+    receive
+        Message -> true
+    after 0 -> false
+    end.
+
+runs_only_opted_in_calls() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Safe = spawn_call(Channel, ?SAFE, <<"safe">>, #{early_data => true}),
+        Watch = spawn_call(Channel, ?WATCH, <<"watch">>, #{early_data => true}),
+        %% A client that marks a call for early data when its method does
+        %% not take it sends it early, but the server holds it.
+        Lying = spawn_call(Channel, ?UNSAFE, <<"lying">>, #{early_data => true}),
+        %% A call of a method that does not take early data waits for the
+        %% handshake in the channel.
+        Honest = spawn_call(Channel, ?UNSAFE, <<"honest">>, #{}),
+        %% The early-data calls run while the handshake is held back;
+        %% erlang_quic sends their responses once it completes.
+        ran(safe),
+        ran(watch),
+        receive
+            {held, ?UNSAFE} -> ok
+        after ?WAIT -> error(not_held)
+        end,
+        ?assertNot(waiting({ran, unsafe})),
+        ok = trevrpc_test_early_relay:release(Relay),
+        ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+        ?assertMatch({ok, [<<"watch">>, <<"watch">>], {eof, _}}, result(Watch)),
+        ?assertMatch({ok, <<"lying">>, _}, result(Lying)),
+        ?assertMatch({ok, <<"honest">>, _}, result(Honest)),
+        ran(unsafe),
+        ran(unsafe),
+        %% Each call ran once.
+        no_more_runs(Channel),
+        ?assertMatch(#{early := false, status := ready}, trevrpc_channel:early_state(Channel))
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+server_without_early_data_holds_every_call() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, false),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Safe = spawn_call(Channel, ?SAFE, <<"safe">>, #{early_data => true}),
+        %% erlang_quic accepts the early data, and the server holds the call.
+        receive
+            {held, ?SAFE} -> ok
+        after ?WAIT -> error(not_held)
+        end,
+        ?assertNot(waiting({ran, safe})),
+        ok = trevrpc_test_early_relay:release(Relay),
+        ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+        ran(safe)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+rejected_calls_are_sent_again() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    %% Another server with the same certificate, which knows nothing of the
+    %% session: it does a full handshake, rejecting the early data.
+    Other = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    {ok, OtherPort} = trevrpc_server:port(Other),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:retarget(Relay, OtherPort),
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Safe = spawn_call(Channel, ?SAFE, <<"safe">>, #{early_data => true}),
+        Watch = spawn_call(Channel, ?WATCH, <<"watch">>, #{early_data => true}),
+        ok = trevrpc_test_early_relay:release(Relay),
+        ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+        ?assertMatch({ok, [<<"watch">>, <<"watch">>], {eof, _}}, result(Watch)),
+        ran(safe),
+        ran(watch),
+        %% The connection serves calls as usual afterwards, and each call
+        %% ran once.
+        no_more_runs(Channel)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server),
+        trevrpc_server:stop(Other)
+    end.
+
+held_open_fails_at_its_deadline() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        %% A call that may not go early waits for the handshake, which the
+        %% relay holds back, but not past its deadline.
+        Short = spawn_call(Channel, ?UNSAFE, <<"short">>, #{timeout => 200}),
+        channel_event(Channel, held_open),
+        ?assertMatch({error, #{code := deadline_exceeded}}, result(Short)),
+        ok = trevrpc_test_early_relay:release(Relay),
+        ?assertMatch(
+            {ok, <<"after">>, _}, trevrpc_client:unary(Channel, ?UNSAFE, <<"after">>, #{})
+        ),
+        ran(unsafe)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+held_opens_wait_through_the_race() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay, #{connect_timeout => 1000}),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Held = spawn_call(Channel, ?UNSAFE, <<"held">>, #{}),
+        channel_event(Channel, held_open),
+        %% The resumed connection never completes its handshake: its attempt
+        %% fails at the connect timeout, and a fresh QUIC attempt, which
+        %% the relay lets through, wins the race. The held open waits for it.
+        ok = trevrpc_test_early_relay:blackhole(Relay),
+        ?assertMatch({ok, <<"held">>, _}, result(Held)),
+        ran(unsafe),
+        no_more_runs(Channel)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+recovers_from_a_handshake_that_never_completes() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay, #{connect_timeout => 500}),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Early = spawn_call(Channel, ?SAFE, <<"early">>, #{early_data => true}),
+        Held = spawn_call(Channel, ?UNSAFE, <<"held">>, #{}),
+        channel_event(Channel, held_open),
+        %% The server runs the early call, but nothing it sends reaches the
+        %% channel. The resumed attempt fails at the connect timeout, and so
+        %% does the fresh one: the race ends without a connection, so the
+        %% early call fails with its connection, and the held open fails.
+        ran(safe),
+        ?assertMatch({error, #{code := unavailable}}, result(Early)),
+        ?assertMatch({error, #{code := unavailable}}, result(Held)),
+        %% Once packets pass again, the channel reconnects.
+        ok = trevrpc_test_early_relay:release(Relay),
+        ok = trevrpc_channel:wait_until_ready(Channel, ?WAIT),
+        no_more_runs(Channel)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+server_drops_a_held_call_whose_connection_closes() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true, #{connection_idle_timeout => 1000}),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        _Lying = spawn_call(Channel, ?UNSAFE, <<"lying">>, #{early_data => true}),
+        receive
+            {held, ?UNSAFE} -> ok
+        after ?WAIT -> error(not_held)
+        end,
+        %% Nothing reaches the server any more, so its connection closes at
+        %% its idle timeout before the handshake completes, and ends the held
+        %% call without running it.
+        Conns = [
+            monitor(process, Pid)
+         || Pid <- processes(),
+            proc_lib:translate_initial_call(Pid) =:= {trevrpc_server_conn, init, 1}
+        ],
+        ?assertNotEqual([], Conns),
+        ok = trevrpc_test_early_relay:blackhole(Relay),
+        _ = [
+            receive
+                {'DOWN', Monitor, process, _, _} -> ok
+            after ?WAIT -> error(connection_not_closed)
+            end
+         || Monitor <- Conns
+        ],
+        ?assertNot(waiting({ran, unsafe}))
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+route_validation() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Handler = fun(_Call) -> {ok, <<>>} end,
+    lists:foreach(
+        fun(Kind) ->
+            ?assertMatch(
+                {error, {route, ?SAFE, {invalid_early_data, true}}},
+                trevrpc_server:start(#{
+                    ip => {127, 0, 0, 1},
+                    cert => maps:get(cert, Credentials),
+                    key => maps:get(key, Credentials),
+                    tcp => false,
+                    routes => #{?SAFE => #{kind => Kind, handler => Handler, early_data => true}}
+                })
+            )
+        end,
+        [client_streaming, bidirectional_streaming]
+    ),
+    ?assertMatch(
+        {error, {route, ?SAFE, {invalid_early_data, yes}}},
+        trevrpc_server:start(#{
+            ip => {127, 0, 0, 1},
+            cert => maps:get(cert, Credentials),
+            key => maps:get(key, Credentials),
+            tcp => false,
+            routes => #{
+                ?SAFE => #{kind => unary, handler => fun(_, _) -> {ok, <<>>} end, early_data => yes}
+            }
+        })
+    ),
+    ?assertMatch(
+        {error, {invalid_option, early_data}},
+        trevrpc_server:start(#{
+            ip => {127, 0, 0, 1},
+            cert => maps:get(cert, Credentials),
+            key => maps:get(key, Credentials),
+            tcp => false,
+            early_data => yes,
+            routes => #{}
+        })
+    ).

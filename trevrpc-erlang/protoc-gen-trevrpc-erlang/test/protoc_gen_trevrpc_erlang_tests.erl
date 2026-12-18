@@ -25,6 +25,7 @@ maps_test_() ->
             {"routes from a module", fun routes_from_module/0},
             {"compression", fun compression/0},
             {"priority", fun priority/0},
+            {"early data", fun early_data/0},
             {"route codecs", fun route_codecs/0},
             {"client functions", fun client_functions/0},
             {"behaviour", fun behaviour/0}
@@ -87,6 +88,7 @@ routes_from_funs() ->
             client_stream,
             compressed,
             droppable,
+            early,
             future_delivery,
             get_http_status,
             incremental,
@@ -102,7 +104,7 @@ routes_from_funs() ->
 
 routes_from_module() ->
     Routes = ?METHODS:routes(handler_module),
-    ?assertEqual(14, map_size(Routes)),
+    ?assertEqual(15, map_size(Routes)),
     Arity = fun(Path) ->
         #{handler := Handler} = maps:get(Path, Routes),
         {module, handler_module} = erlang:fun_info(Handler, module),
@@ -170,6 +172,16 @@ priority() ->
         {unary, channel, _, #{}, #{priority := #{urgency := 3, incremental := true}}},
         ?METHODS:incremental(channel, #{})
     ).
+
+%% A method with the early_data option has its routes' and calls'
+%% `early_data`; others have none.
+early_data() ->
+    Routes = ?METHODS:routes(handler_module),
+    ?assertMatch(#{early_data := true}, maps:get(?PATH("Early"), Routes)),
+    ?assertNot(is_map_key(early_data, maps:get(?PATH("Unary"), Routes))),
+    ?assertMatch({unary, channel, _, #{}, #{early_data := true}}, ?METHODS:early(channel, #{})),
+    {unary, channel, _, #{}, Plain} = ?METHODS:incremental(channel, #{}),
+    ?assertNot(is_map_key(early_data, Plain)).
 
 %% A route decodes requests and encodes replies.
 route_codecs() ->
@@ -244,6 +256,7 @@ behaviour() ->
             {future_delivery, 1},
             {background, 1},
             {incremental, 2},
+            {early, 2},
             {'receive', 2},
             {get_http_status, 2}
         ]),
@@ -517,6 +530,11 @@ errors_test_() ->
         ?_assertEqual(
             {error, <<"example.errors.PriorityUrgency.Unary: priority urgency 8 is above 7">>},
             generate(["errors/priority_urgency.proto"], <<>>)
+        ),
+        ?_assertEqual(
+            {error,
+                <<"example.errors.EarlyData.Upload: early_data requires a unary or server-streaming method">>},
+            generate(["errors/early_data.proto"], <<>>)
         ),
         ?_assertEqual(
             {error, <<"service Empty and the messages of empty.proto both require module empty">>},

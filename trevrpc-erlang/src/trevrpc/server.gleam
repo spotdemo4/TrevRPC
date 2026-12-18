@@ -224,6 +224,12 @@ pub type Config {
     /// that kept the address validation token of an earlier connection
     /// skips it. Off by default.
     validate_all_addresses: Bool,
+    /// Whether native QUIC calls of methods with the `early_data` option
+    /// run as they arrive in 0-RTT early data, a round trip before the
+    /// handshake completes, where a replay can run them again, from any
+    /// address. Every other call that arrives as early data waits until the
+    /// handshake completes. Off by default. See `trevrpc_server`.
+    early_data: Bool,
     max_frame_size: Option(Int),
     max_streams_per_connection: Option(Int),
     max_concurrent_requests: Option(Int),
@@ -274,6 +280,7 @@ pub fn config(
     http_fallback: None,
     misdirected_request_check: True,
     validate_all_addresses: False,
+    early_data: False,
     max_frame_size: None,
     max_streams_per_connection: None,
     max_concurrent_requests: None,

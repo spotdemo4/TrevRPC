@@ -42,7 +42,7 @@
 -type priority() :: {priority, integer(), boolean()}.
 -type method() ::
     {method, binary(), codec(), codec(), binary(), binary(), compression(), compression(),
-        delivery(), delivery(), option(priority())}.
+        delivery(), delivery(), option(priority()), boolean()}.
 -type call_options() :: {
     options,
     option(non_neg_integer()),
@@ -58,7 +58,7 @@
     {config, binary(), inet:port_number(), option(inet:port_number()), auto | quic | tcp,
         option(binary()), option(binary()), boolean(), option(pos_integer()), option(pos_integer()),
         option(pos_integer()), option(pos_integer()), option(pos_integer()),
-        trevrpc_metadata:metadata(), option(validator())}.
+        trevrpc_metadata:metadata(), option(validator()), boolean()}.
 %% A Gleam validator: the check of a request type's messages, if any, which
 %% answers `Nil` or a Gleam status.
 -type validator() :: fun((binary()) -> option(fun((term(), binary()) -> result(nil)))).
@@ -69,7 +69,7 @@
         [binary()], boolean(), boolean(), [binary()], option(trevrpc_http_request:handler()),
         boolean(), boolean(), option(pos_integer()), option(pos_integer()), option(pos_integer()),
         option(non_neg_integer()), option(pos_integer()), option(validator()),
-        option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
+        option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean(), boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() ::
     {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata(), transport()}.
@@ -90,7 +90,7 @@
 -spec connect(channel_config(), timeout()) -> result(pid()).
 connect(
     {config, Host, Port, TcpPort, Transport, ServerName, CaFile, Verify, MaxFrame, ConnectTimeout,
-        IdleTimeout, MinQuic, MaxQuic, ConnectionMetadata, Validator},
+        IdleTimeout, MinQuic, MaxQuic, ConnectionMetadata, Validator, EarlyData},
     Timeout
 ) ->
     Opts = options(
@@ -99,7 +99,8 @@ connect(
             port => Port,
             transport => Transport,
             verify => Verify,
-            connection_metadata => ConnectionMetadata
+            connection_metadata => ConnectionMetadata,
+            early_data => EarlyData
         },
         [
             {tcp_port, TcpPort},
@@ -135,7 +136,7 @@ close(Channel) ->
 
 -spec unary(pid(), method(), term(), call_options()) ->
     result({reply, term(), trevrpc_metadata:metadata(), trevrpc_metadata:metadata()}).
-unary(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
+unary(Channel, {method, Path, _, _, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
     case trevrpc_client:unary(Channel, Path, Request, call_options(Method, Options)) of
         {ok, Reply, #{headers := Headers, trailers := Trailers}} ->
             {ok, {reply, Reply, Headers, Trailers}};
@@ -144,15 +145,15 @@ unary(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Request, Opti
     end.
 
 -spec server_stream(pid(), method(), term(), call_options()) -> result(trevrpc_client:call()).
-server_stream(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
+server_stream(Channel, {method, Path, _, _, _, _, _, _, _, _, _, _} = Method, Request, Options) ->
     result(trevrpc_client:server_stream(Channel, Path, Request, call_options(Method, Options))).
 
 -spec client_stream(pid(), method(), call_options()) -> result(trevrpc_client:call()).
-client_stream(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Options) ->
+client_stream(Channel, {method, Path, _, _, _, _, _, _, _, _, _, _} = Method, Options) ->
     result(trevrpc_client:client_stream(Channel, Path, call_options(Method, Options))).
 
 -spec bidi(pid(), method(), call_options()) -> result(trevrpc_client:call()).
-bidi(Channel, {method, Path, _, _, _, _, _, _, _, _, _} = Method, Options) ->
+bidi(Channel, {method, Path, _, _, _, _, _, _, _, _, _, _} = Method, Options) ->
     result(trevrpc_client:bidi(Channel, Path, call_options(Method, Options))).
 
 -spec send(trevrpc_client:call(), term()) ->
@@ -342,7 +343,7 @@ call_options(
     Method,
     {options, Timeout, Metadata, MaxMessages, MaxBody, Idle, Priority, MessageTiming, Updates}
 ) ->
-    {method, _Path, Request, Response, _, _, _, _, _, _, _} = Method,
+    {method, _Path, Request, Response, _, _, _, _, _, _, _, _} = Method,
     options(
         (schema(Method))#{
             metadata => Metadata,
@@ -362,7 +363,7 @@ call_options(
 %%% Servers
 
 -spec route(kind(), method(), function()) -> {binary(), trevrpc_server:route()}.
-route(Kind, {method, Path, Request, Response, _, _, _, _, _, _, _} = Method, Handler) ->
+route(Kind, {method, Path, Request, Response, _, _, _, _, _, _, _, _} = Method, Handler) ->
     Route = (schema(Method))#{
         kind => kind(Kind),
         handler => handler(kind(Kind), Handler),
@@ -395,8 +396,8 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 start(
     {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Routes, Tcp, TcpPort,
         TrustedProxies, Http, WebTransport, Origins, Fallback, MisdirectedCheck, ValidateAll,
-        MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle, Validator, Authorizer, Interceptors,
-        Telemetry}
+        EarlyData, MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle, Validator, Authorizer,
+        Interceptors, Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
     Files = CertFile =/= <<>> orelse KeyFile =/= <<>>,
@@ -433,6 +434,7 @@ start(
                     webtransport_admission => trevrpc_admission:same_origin(Origins),
                     misdirected_request_check => MisdirectedCheck,
                     validate_all_addresses => ValidateAll,
+                    early_data => EarlyData,
                     acme_tls_alpn => AcmeTlsAlpn,
                     interceptors => Interceptors,
                     telemetry => Telemetry
@@ -811,12 +813,13 @@ sent({error, _}) -> {error, nil}.
 %% A method's schema options, as routes and calls take them.
 schema(
     {method, _Path, _, _, RequestType, ResponseType, RequestMode, ResponseMode, RequestDelivery,
-        ResponseDelivery, Priority}
+        ResponseDelivery, Priority, EarlyData}
 ) ->
     Options = maps:from_list(
         [{request_type, RequestType} || RequestType =/= <<>>] ++
             [{response_type, ResponseType} || ResponseType =/= <<>>] ++
-            [{priority, priority(P)} || {some, P} <- [Priority]]
+            [{priority, priority(P)} || {some, P} <- [Priority]] ++
+            [{early_data, true} || EarlyData]
     ),
     Options#{
         compression => #{requests => mode(RequestMode), responses => mode(ResponseMode)},

@@ -159,7 +159,9 @@ class FakeChannel:
         self.opening = 0
         self.opens_released = asyncio.Event()
 
-    async def open_stream(self, max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
+    async def open_stream(
+        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
+    ) -> Stream:
         if self.hold_opens:
             self.opening += 1
             self.transport.changed.notify()

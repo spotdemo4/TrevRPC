@@ -518,6 +518,7 @@ schema_options(Context, Method, {Input, InputOp}, {Output, OutputOp}, Indent) ->
         compression(trevrpc_gen_service:compression(Descriptors, Method)) ++
         delivery(trevrpc_gen_service:delivery(Method)) ++
         priority(Method) ++
+        early_data(Method) ++
         [
             [
                 "codec: %{\n",
@@ -571,6 +572,11 @@ priority(#{priority := #{urgency := Urgency, incremental := Incremental}}) ->
             "}"
         ]
     ].
+
+early_data(#{early_data := true}) ->
+    [["early_data: true"]];
+early_data(#{}) ->
+    [].
 
 %% The method path, `/package.Service/Method`, as a string literal.
 path(Service, #{name := Name}) ->

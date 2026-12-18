@@ -53,7 +53,12 @@ run(#{transport := Transport, id := Id, ref := Ref, router := Router, config := 
     Started = maps:get(started, Spec),
     Peer = maps:get(peer, Spec, undefined),
     TransportName = maps:get(transport_name, Spec),
-    case request(Stream, deadline(Initial), Config, Sets) of
+    Handshake =
+        case Spec of
+            #{handshake := pending} -> {pending, Router};
+            #{} -> complete
+        end,
+    case request(Stream, deadline(Initial), Config, {Sets, Handshake}) of
         {ok, Checked, Next} ->
             admit(
                 Checked#{
@@ -104,10 +109,10 @@ connection_sets(Transport, Router, Table) ->
 %% The stream's REQUEST, checked, within the initial request timeout. A
 %% stream the peer reset, or whose connection closed, is gone: the
 %% connection ends the call itself.
-request(Stream, Deadline, Config, Sets) ->
+request(Stream, Deadline, Config, Connection) ->
     case trevrpc_stream:next_frame(Stream, Deadline) of
         {ok, {request, Payload}, Next} ->
-            case check_request(Payload, Config, Sets) of
+            case check_request(Payload, Config, Connection) of
                 {ok, Checked} -> {ok, Checked, Next};
                 {error, Status} -> {invalid, Status, Next, Payload}
             end;
@@ -123,7 +128,7 @@ request(Stream, Deadline, Config, Sets) ->
                 Next};
         {datagram, _Messages, Next} ->
             %% Datagrams are read only once the call took its flow.
-            request(Next, Deadline, Config, Sets);
+            request(Next, Deadline, Config, Connection);
         {eof, Next} ->
             {error, invalid_status(<<"request stream ended before REQUEST">>), Next};
         {error, truncated, Next} ->
@@ -171,14 +176,17 @@ rejected_meta(Payload, #{routes := Routes}, Peer, Transport) ->
 
 %% Checks a REQUEST in the order the Go and Rust servers do, with their
 %% messages. Its route is looked up here, but a method the server does not
-%% have fails the call only once it was authorized.
-check_request(Payload, #{routes := Routes}, Sets) ->
+%% have fails the call only once it was authorized. A call that may have
+%% arrived as 0-RTT early data waits for the handshake first, unless its
+%% route takes early data.
+check_request(Payload, #{routes := Routes} = Config, {Sets, Handshake}) ->
     maybe
         {ok, Request} ?= decode_request(Payload),
         #{method := Method, kind := Kind, stream_compression := Compression} = Request,
         ok ?= check_method(Method),
         ok ?= check_kind(Kind),
         ok ?= check_stream_compression(Compression),
+        ok ?= hold(Method, Kind, Config, Handshake),
         {ok, Metadata, Confirmed} ?= merge_metadata(Request, Sets),
         ok ?= validate_metadata(Metadata),
         {ok, Timeout} ?= timeout(Request),
@@ -189,6 +197,41 @@ check_request(Payload, #{routes := Routes}, Sets) ->
             timeout => Timeout,
             connection_metadata => Confirmed
         }}
+    end.
+
+%% Holds a call that may have arrived as 0-RTT early data, which anyone on
+%% the path can replay, until the handshake of its connection completes,
+%% which a replay never does, unless the server takes early data and the
+%% call's route does. Nothing else runs for the call before: not even the
+%% connection metadata it offers is stored.
+hold(_Method, _Kind, _Config, complete) ->
+    ok;
+hold(Method, Kind, Config, {pending, Router}) ->
+    case early_route(Method, Kind, Config) of
+        true -> ok;
+        false -> held(Method, Router)
+    end.
+
+early_route(Method, Kind, #{early_data := true, routes := Routes}) ->
+    case Routes of
+        #{Method := #{kind := Kind, early_data := true}} -> true;
+        #{} -> false
+    end;
+early_route(_Method, _Kind, _Config) ->
+    false.
+
+held(Method, Router) ->
+    trevrpc_log:log(debug, server, early_data_held, #{method => Method}),
+    case trevrpc_server_conn:await_handshake(Router) of
+        ok ->
+            ok;
+        closed ->
+            %% The connection process kills its calls as it ends, so this is
+            %% only for one that ends without.
+            {error,
+                trevrpc_status:new(
+                    unavailable, <<"connection closed before its handshake completed">>
+                )}
     end.
 
 decode_request(Payload) ->

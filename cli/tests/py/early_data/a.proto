@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package early;
+
+import "trevrpc/options.proto";
+
+message Plain {}
+
+service Lookup {
+  rpc Get(Plain) returns (Plain) {
+    option (trevrpc.method) = {early_data: true};
+  }
+  rpc Watch(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {early_data: true};
+  }
+  rpc Put(Plain) returns (Plain);
+}

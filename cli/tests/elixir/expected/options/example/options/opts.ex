@@ -90,6 +90,14 @@ defmodule Example.Options.Opts do
   @callback empty_priority(:methods_pb."example.options.Plain"(), :trevrpc_call.call()) ::
               {:ok, :methods_pb."example.options.Plain"()} | {:error, :trevrpc_status.status()}
 
+  @doc "Handles `Early`."
+  @callback early(:methods_pb."example.options.Plain"(), :trevrpc_call.call()) ::
+              {:ok, :methods_pb."example.options.Plain"()} | {:error, :trevrpc_status.status()}
+
+  @doc "Handles `EarlyWatch`."
+  @callback early_watch(:methods_pb."example.options.Plain"(), :trevrpc_call.call()) ::
+              :ok | {:error, :trevrpc_status.status()}
+
   @doc "Handles `Everything`."
   @callback everything(:trevrpc_call.call()) ::
               :ok | {:error, :trevrpc_status.status()}
@@ -158,6 +166,12 @@ defmodule Example.Options.Opts do
               optional(:empty_priority) =>
                 (:methods_pb."example.options.Plain"(), :trevrpc_call.call() ->
                    {:ok, :methods_pb."example.options.Plain"()} | {:error, :trevrpc_status.status()}),
+              optional(:early) =>
+                (:methods_pb."example.options.Plain"(), :trevrpc_call.call() ->
+                   {:ok, :methods_pb."example.options.Plain"()} | {:error, :trevrpc_status.status()}),
+              optional(:early_watch) =>
+                (:methods_pb."example.options.Plain"(), :trevrpc_call.call() ->
+                   :ok | {:error, :trevrpc_status.status()}),
               optional(:everything) =>
                 (:trevrpc_call.call() ->
                    :ok | {:error, :trevrpc_status.status()})
@@ -194,6 +208,8 @@ defmodule Example.Options.Opts do
       incremental: &module.incremental/2,
       urgent: &module.urgent/2,
       empty_priority: &module.empty_priority/2,
+      early: &module.early/2,
+      early_watch: &module.early_watch/2,
       everything: &module.everything/1
     })
   end
@@ -429,6 +445,31 @@ defmodule Example.Options.Opts do
            request_type: "example.options.Plain",
            response_type: "example.options.Plain",
            priority: %{urgency: 3, incremental: false},
+           codec: %{
+             decode: &:methods_pb.decode_msg(&1, :"example.options.Plain"),
+             encode: &:methods_pb.encode_msg(&1, :"example.options.Plain")
+           }
+         }},
+      early:
+        {"/example.options.Opts/Early",
+         %{
+           kind: :unary,
+           request_type: "example.options.Plain",
+           response_type: "example.options.Plain",
+           early_data: true,
+           codec: %{
+             decode: &:methods_pb.decode_msg(&1, :"example.options.Plain"),
+             encode: &:methods_pb.encode_msg(&1, :"example.options.Plain")
+           }
+         }},
+      early_watch:
+        {"/example.options.Opts/EarlyWatch",
+         %{
+           kind: :server_streaming,
+           request_type: "example.options.Plain",
+           response_type: "example.options.Plain",
+           priority: %{urgency: 2, incremental: false},
+           early_data: true,
            codec: %{
              decode: &:methods_pb.decode_msg(&1, :"example.options.Plain"),
              encode: &:methods_pb.encode_msg(&1, :"example.options.Plain")
@@ -986,6 +1027,63 @@ defmodule Example.Options.Opts do
           request_type: "example.options.Plain",
           response_type: "example.options.Plain",
           priority: %{urgency: 3, incremental: false},
+          codec: %{
+            decode: &:methods_pb.decode_msg(&1, :"example.options.Plain"),
+            encode: &:methods_pb.encode_msg(&1, :"example.options.Plain")
+          }
+        },
+        options
+      )
+    )
+  end
+
+  @doc """
+  Calls `Early`.
+
+  `options` are those of `:trevrpc_client.unary/4`, and win over the schema's.
+  """
+  @spec early(pid(), :methods_pb."example.options.Plain"(), :trevrpc_client.options()) ::
+          {:ok, :methods_pb."example.options.Plain"(),
+           %{headers: :trevrpc_metadata.metadata(), trailers: :trevrpc_metadata.metadata()}}
+          | {:error, :trevrpc_status.status()}
+  def early(channel, request, options \\ %{}) do
+    :trevrpc_client.unary(
+      channel,
+      "/example.options.Opts/Early",
+      request,
+      Map.merge(
+        %{
+          request_type: "example.options.Plain",
+          response_type: "example.options.Plain",
+          early_data: true,
+          codec: %{
+            decode: &:methods_pb.decode_msg(&1, :"example.options.Plain"),
+            encode: &:methods_pb.encode_msg(&1, :"example.options.Plain")
+          }
+        },
+        options
+      )
+    )
+  end
+
+  @doc """
+  Calls `EarlyWatch`.
+
+  `options` are those of `:trevrpc_client.server_stream/4`, and win over the schema's.
+  """
+  @spec early_watch(pid(), :methods_pb."example.options.Plain"(), :trevrpc_client.options()) ::
+          {:ok, :trevrpc_client.call()} | {:error, :trevrpc_status.status()}
+  def early_watch(channel, request, options \\ %{}) do
+    :trevrpc_client.server_stream(
+      channel,
+      "/example.options.Opts/EarlyWatch",
+      request,
+      Map.merge(
+        %{
+          request_type: "example.options.Plain",
+          response_type: "example.options.Plain",
+          priority: %{urgency: 2, incremental: false},
+          early_data: true,
           codec: %{
             decode: &:methods_pb.decode_msg(&1, :"example.options.Plain"),
             encode: &:methods_pb.encode_msg(&1, :"example.options.Plain")

@@ -1015,6 +1015,7 @@ pub fn decode_failure_test() {
       request_delivery: schema.Reliable,
       response_delivery: schema.Reliable,
       priority: None,
+      early_data: False,
     )
   let assert Error(error) = client.unary(ch, typed, <<>>, client.options())
   error.code |> should.equal(status.Internal)

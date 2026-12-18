@@ -27,6 +27,7 @@ pub fn unary_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -43,6 +44,7 @@ pub fn client_stream_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -59,6 +61,7 @@ pub fn server_stream_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -75,6 +78,7 @@ pub fn bidi_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -91,6 +95,7 @@ pub fn nested_method() -> schema.Method(shapes.OuterInner, shapes.Outer) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -107,6 +112,7 @@ pub fn imported_method() -> schema.Method(messages.Note, empty.Empty) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -123,6 +129,7 @@ pub fn type_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -139,6 +146,7 @@ pub fn receive_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -155,6 +163,7 @@ pub fn get_http_status_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -171,6 +180,7 @@ pub fn get_v2_method() -> schema.Method(shapes.Request, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 

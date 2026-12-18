@@ -25,6 +25,7 @@ pub fn check_method() -> schema.Method(rules.Name, rules.Name) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 

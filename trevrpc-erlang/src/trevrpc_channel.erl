@@ -43,12 +43,29 @@ itself; see `m:trevrpc_client`. A calling process opens its streams
 on the connection itself too, once it knows the connection, and only
 registers them with the channel, so the channel, which every call goes
 through, never waits on the connection for them.
+
+With `early_data => true`, a QUIC connection that resumes a session
+sends calls as 0-RTT early data, a round trip before its handshake
+completes, when its server accepts it: the channel keeps the newest
+session ticket of its own QUIC connection and the address that
+connection reached, and dials that address with the ticket the next
+time it connects over QUIC, without racing the host's other addresses;
+should that attempt fail, a fresh QUIC attempt follows. Anyone on the path
+can replay early data, so only the calls the generated code marks with the
+method's `early_data` option (`trevrpc_client`'s `early_data` call
+option) go early, and only unary and server-streaming ones without
+datagram messages, message streams or priority updates; every other call
+made while the resumed connection's handshake runs waits for it. A call
+sent early whose server rejects 0-RTT is sent again once the handshake
+completes: the server never saw it. Early data is not forward secret, and
+that includes the connection metadata. QMux over TLS never sends early
+data.
 """.
 
 -behaviour(gen_server).
 
 -ifdef(TEST).
--export([tcp_opts/1, tls_opts/2, connect_tls/6]).
+-export([tcp_opts/1, tls_opts/2, connect_tls/6, early_state/1]).
 -endif.
 
 -export([
@@ -65,7 +82,7 @@ through, never waits on the connection for them.
     close/1,
     set_connection_metadata/2
 ]).
--export([open_stream/2, open_stream/3, open_stream/4, open_stream/5]).
+-export([open_stream/2, open_stream/3, open_stream/4, open_stream/5, open_stream/6]).
 -export([stream_done/3, learn/3, reserve/4, release/4, optimism/3, confirm_metadata/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -122,7 +139,10 @@ through, never waits on the connection for them.
     connection_metadata => trevrpc_metadata:metadata(),
     %% Checks the requests of calls before they are sent; see
     %% trevrpc_validator.
-    validator => trevrpc_validator:validator()
+    validator => trevrpc_validator:validator(),
+    %% Whether resumed QUIC connections send calls as 0-RTT early data (off
+    %% by default); see the module documentation.
+    early_data => boolean()
 }.
 
 %% What a calling process needs to use a stream it opened.
@@ -153,7 +173,10 @@ through, never waits on the connection for them.
     %% The channel's connection metadata set, and whether the stream's
     %% connection confirmed it.
     connection_metadata := connection_set() | undefined,
-    metadata_confirmed := boolean()
+    metadata_confirmed := boolean(),
+    %% Whether the stream opened as 0-RTT early data, before the handshake
+    %% completed; such a stream is never cached for reuse.
+    early => boolean()
 }.
 
 %% A version of the channel's connection metadata: its ID, which changes
@@ -173,8 +196,25 @@ through, never waits on the connection for them.
 %% bytes arrived (see opened/4).
 -type opener() :: {pid(), datagrams(), boolean(), boolean()}.
 
+%% A call into a QUIC connection that may have exited meanwhile.
+-define(SAFE_EARLY(Call),
+    try
+        Call
+    catch
+        exit:_ -> error
+    end
+).
 -define(INITIAL_DELAY, 100).
 -define(MAX_DELAY, 30000).
+
+%% What the tests of early data wait for: the channel tells the process
+%% they register (see early_state/1) when it keeps a session ticket, when a
+%% resumed connection takes early calls, and when it holds an open.
+-ifdef(TEST).
+-define(EARLY_TEST_EVENT(Event), early_test_event(Event)).
+-else.
+-define(EARLY_TEST_EVENT(Event), ok).
+-endif.
 -define(CANCELLED, 1).
 -define(STREAM_COMPRESSION_MEMORY, 67108864).
 -define(CALL_RATE, 5000).
@@ -201,7 +241,9 @@ through, never waits on the connection for them.
     kind := trevrpc_transport:kind(),
     transport := trevrpc_transport:t() | undefined,
     parent := pid() | undefined,
-    tcp => inet:socket()
+    tcp => inet:socket(),
+    %% A QUIC attempt that resumes a session with the channel's ticket.
+    resumed => boolean()
 }.
 
 -type extra() :: #{
@@ -336,7 +378,21 @@ through, never waits on the connection for them.
     confirmed = #{} :: #{pid() => pos_integer()},
     %% The TCP socket under the TLS of the last QMux session that won, by
     %% the session, which connection_stats/1 reads TCP_INFO from.
-    qmux_socket :: {pid(), inet:socket()} | undefined
+    qmux_socket :: {pid(), inet:socket()} | undefined,
+    %% 0-RTT early data (the `early_data` option): the newest session ticket
+    %% of the own QUIC connection, which a resumption uses up, and the
+    %% address that connection reached; the race's QUIC attempt that resumed
+    %% a session and holds 0-RTT keys, until it is ready or fails, and
+    %% whether its server rejected the early data; and the opens of calls
+    %% that wait for its handshake, with the timers of their deadlines,
+    %% which wait on through the rest of the race should it fail.
+    early_data = false :: boolean(),
+    ticket :: term() | undefined,
+    last_addr :: {inet:ip_address(), inet:port_number()} | undefined,
+    early :: #{ref := reference(), conn := pid(), rejected := boolean()} | undefined,
+    early_opens = [] :: [
+        {gen_server:from(), opener(), trevrpc_stream:deadline(), boolean(), reference()}
+    ]
 }).
 
 -doc """
@@ -536,6 +592,18 @@ open_stream(Channel, Deadline, Datagrams, Streaming) ->
 -spec open_stream(pid(), trevrpc_stream:deadline(), datagrams(), boolean(), boolean()) ->
     {ok, stream_info()} | {error, trevrpc_status:status()}.
 open_stream(Channel, Deadline, Datagrams, Streaming, Timed) ->
+    open_stream(Channel, Deadline, Datagrams, Streaming, Timed, false).
+
+%% Opens a stream as `open_stream/5` does, for a call that may go as 0-RTT
+%% early data if `Early` is set: while the channel's resumed QUIC connection
+%% holds 0-RTT keys, before its handshake completes, the stream opens on it
+%% at once, and its info has `early => true`. Any other open waits for that
+%% handshake. A stream opened early is not remembered for the caller's next
+%% opens, which go through the channel until it is ready.
+-doc false.
+-spec open_stream(pid(), trevrpc_stream:deadline(), datagrams(), boolean(), boolean(), boolean()) ->
+    {ok, stream_info()} | {error, trevrpc_status:status()}.
+open_stream(Channel, Deadline, Datagrams, Streaming, Timed, Early) ->
     Opener = {self(), Datagrams, Streaming, Timed},
     case get({?MODULE, Channel}) of
         {Generation, Version, Pool, Counters, {Limits, Wait}} ->
@@ -549,17 +617,17 @@ open_stream(Channel, Deadline, Datagrams, Streaming, Timed) ->
                             %% Crowded: the channel holds the open for the
                             %% connection the pool dials.
                             sample(Channel, Sample),
-                            channel_open(Channel, Deadline, Opener, true);
+                            channel_open(Channel, Deadline, Opener, true, Early);
                         {Transport, Grow, _Crowded, Sample} ->
                             sample(Channel, Sample),
                             grow(Channel, Counters, Grow),
                             own_open(Channel, Generation, Transport, Deadline, Opener)
                     end;
                 false ->
-                    channel_open(Channel, Deadline, Opener, false)
+                    channel_open(Channel, Deadline, Opener, false, Early)
             end;
         undefined ->
-            channel_open(Channel, Deadline, Opener, false)
+            channel_open(Channel, Deadline, Opener, false, Early)
     end.
 
 %% Asks the channel to measure its connections' bytes and round trips, once
@@ -601,10 +669,17 @@ own_open(Channel, Generation, Transport, Deadline, Opener) ->
 
 %% Has the channel open the stream, and remembers its connections. A
 %% channel that is gone is forgotten. Counted says whether the call was
-%% counted toward the pool's call rate already.
+%% counted toward the pool's call rate already, and Early whether the call
+%% may go as 0-RTT early data.
 channel_open(Channel, Deadline, Opener, Counted) ->
+    channel_open(Channel, Deadline, Opener, Counted, false).
+
+channel_open(Channel, Deadline, Opener, Counted, Early) ->
     _ = erase({?MODULE, Channel}),
-    try gen_server:call(Channel, {open_stream, Opener, Deadline, Counted}, infinity) of
+    try gen_server:call(Channel, {open_stream, Opener, Deadline, Counted, Early}, infinity) of
+        {ok, #{early := true}} = Opened ->
+            %% The connection is not ready: its pool is not known yet.
+            Opened;
         {ok, #{generation := Generation, pool := {Version, Pool, Limits}, counters := Counters}} =
                 Opened ->
             put({?MODULE, Channel}, {Generation, Version, Pool, Counters, Limits}),
@@ -702,6 +777,11 @@ init(Opts) ->
                 Enabled when is_boolean(Enabled) -> ok;
                 _ -> {error, {invalid_option, field_compression}}
             end,
+        ok ?=
+            case maps:get(early_data, Opts, false) of
+                Early when is_boolean(Early) -> ok;
+                _ -> {error, {invalid_option, early_data}}
+            end,
         {ok, State} = init(Opts, Compression),
         ok = trevrpc_validator:install(Validator),
         {ok, replace_metadata(ConnectionMetadata, State)}
@@ -760,7 +840,8 @@ init(Opts, Compression) ->
         stream_budget = trevrpc_zstd_stream:budget(
             maps:get(stream_compression_memory, Opts, ?STREAM_COMPRESSION_MEMORY)
         ),
-        field_compression = maps:get(field_compression, Opts, true)
+        field_compression = maps:get(field_compression, Opts, true),
+        early_data = maps:get(early_data, Opts, false)
     },
     {ok, race(State)}.
 
@@ -950,11 +1031,19 @@ handle_call(close, _From, State) ->
     {stop, normal, ok, State};
 handle_call({set_connection_metadata, Metadata}, _From, State) ->
     {reply, ok, replace_metadata(Metadata, State)};
-handle_call({open_stream, _Owner, _Deadline, _Counted}, _From, #state{status = connecting} = State) ->
+handle_call(
+    {open_stream, Owner, Deadline, Counted, Early},
+    From,
+    #state{status = connecting, early = #{} = Resumed} = State
+) ->
+    early_open(From, Owner, Deadline, Counted, Early, Resumed, State);
+handle_call(
+    {open_stream, _Owner, _Deadline, _Counted, _Early}, _From, #state{status = connecting} = State
+) ->
     {reply, {error, trevrpc_status:new(unavailable, <<"channel is reconnecting">>)}, State};
-handle_call({open_stream, Owner, Deadline, false}, From, State) ->
+handle_call({open_stream, Owner, Deadline, false, _Early}, From, State) ->
     open(From, Owner, Deadline, wait, State);
-handle_call({open_stream, Owner, Deadline, true}, From, State) ->
+handle_call({open_stream, Owner, Deadline, true, _Early}, From, State) ->
     open(From, Owner, Deadline, wait_counted, State);
 handle_call(
     {register_stream, Generation, Conn, Id, Opener},
@@ -1088,7 +1177,13 @@ handle_info({connect_result, Ref, {ok, Transport} = Result, Tcp}, State) ->
 handle_info({connect_result, Ref, Result}, #state{attempts = Attempts} = State) ->
     case {Attempts, Result} of
         {#{Ref := #{transport := undefined} = Attempt}, {ok, Transport}} ->
-            {noreply, State#state{attempts = Attempts#{Ref := Attempt#{transport := Transport}}}};
+            {noreply,
+                resumed(
+                    Ref,
+                    Attempt,
+                    Transport,
+                    State#state{attempts = Attempts#{Ref := Attempt#{transport := Transport}}}
+                )};
         {#{Ref := #{transport := Adopted}}, {ok, Transport}} when Adopted =/= Transport ->
             %% The attempt adopted another connection from its events.
             {noreply, retire(Transport, State)};
@@ -1180,6 +1275,8 @@ handle_info({timeout, Timer, {ready_timeout, From}}, #state{ready_waiters = Wait
         _ ->
             {noreply, State}
     end;
+handle_info({timeout, _Timer, {held_open_timeout, From}}, State) ->
+    {noreply, held_open_timeout(From, State)};
 handle_info({timeout, _Timer, {open_timeout, From}}, #state{pending_opens = Pending} = State) ->
     case lists:keytake(From, 1, Pending) of
         {value, _, Rest} ->
@@ -1308,17 +1405,57 @@ start_fallback(State) ->
 %% The connection is linked to the process that started it and stops when
 %% that process exits, so that process stays alive as its parent: it exits
 %% when told to, or with the channel, and takes the connection with it.
+%%
+%% With early data and a session ticket, the attempt dials the address the
+%% channel's last QUIC connection reached, with the ticket, which it uses
+%% up: quic:connect/4 returns at once for an address, so the connection
+%% can send 0-RTT data before its handshake completes, which racing a host
+%% name's addresses would wait for.
 quic_attempt(#state{connect_timeout = Timeout} = State) ->
     Ref = make_ref(),
-    Parent = quic_connect(connect_result, Ref, State),
+    {Parent, Resumed, Next} =
+        case resumption(State) of
+            {ok, {Host, Port}, Opts} ->
+                {quic_connect(connect_result, Ref, State, {Host, Port}, Opts), true, State#state{
+                    ticket = undefined
+                }};
+            none ->
+                {quic_connect(connect_result, Ref, State), false, State}
+        end,
     erlang:start_timer(Timeout, self(), {attempt_timeout, Ref}),
-    add_attempt(Ref, #{kind => quic, transport => undefined, parent => Parent}, State).
+    add_attempt(
+        Ref, #{kind => quic, transport => undefined, parent => Parent, resumed => Resumed}, Next
+    ).
+
+%% Where and with which options a QUIC attempt resumes the session of the
+%% channel's ticket. The ticket names the server it is for, which the
+%% connection sends as SNI: an attempt to the address keeps the host name.
+resumption(#state{
+    early_data = true,
+    ticket = Ticket,
+    last_addr = {_, _} = Addr,
+    host = Host,
+    quic_opts = Opts
+}) when Ticket =/= undefined ->
+    Named =
+        case {Opts, Host} of
+            {#{server_name := _}, _} -> Opts;
+            {#{}, _} when is_list(Host) -> Opts#{server_name => Host};
+            {#{}, _} -> Opts
+        end,
+    %% erlang_quic 3.4 leaves 0-RTT packets in the client's send batch until
+    %% the next flush, which before the handshake completes is the next
+    %% probe, a PTO later: the resumed connection sends without batching.
+    {ok, Addr, Named#{session_ticket => Ticket, batching => #{enabled => false}}};
+resumption(#state{}) ->
+    none.
 
 %% Dials a QUIC connection the channel owns, from a parent process that
 %% sends the channel `{Tag, Ref, Result}`.
-quic_connect(
-    Tag, Ref, #state{host = Host, port = Port, quic_opts = QuicOpts, connect_timeout = Timeout}
-) ->
+quic_connect(Tag, Ref, #state{host = Host, port = Port, quic_opts = QuicOpts} = State) ->
+    quic_connect(Tag, Ref, State, {Host, Port}, QuicOpts).
+
+quic_connect(Tag, Ref, #state{connect_timeout = Timeout}, {Host, Port}, QuicOpts) ->
     Self = self(),
     Opts = QuicOpts#{connect_timeout => Timeout},
     spawn_link(fun() ->
@@ -1446,14 +1583,162 @@ adopted(qmux, _Pid, _Event) -> undefined.
 attempt_event(Ref, {connected, Info}, #state{attempts = Attempts} = State) ->
     #{Ref := #{kind := Kind, transport := Transport}} = Attempts,
     case Kind =:= qmux orelse maps:get(alpn, Info, undefined) =:= trevrpc:alpn() of
-        true -> {noreply, won(Ref, Transport, Kind, State)};
+        true -> {noreply, open_held(won(Ref, Transport, Kind, State))};
         %% No or another application protocol: not a TrevRPC server.
         false -> {noreply, attempt_failed(Ref, State)}
     end;
 attempt_event(Ref, {Outcome, _Reason}, State) when Outcome =:= closed; Outcome =:= error ->
     {noreply, attempt_failed(Ref, State)};
+attempt_event(Ref, Event, #state{early = #{ref := Ref, conn := Conn}} = State) ->
+    early_event(Conn, Event, State);
 attempt_event(_Ref, _Event, State) ->
     {noreply, State}.
+
+%%% 0-RTT early data
+
+%% A resumed QUIC attempt's connection, once known: one that holds 0-RTT
+%% keys takes the calls that may go early until its handshake completes.
+resumed(Ref, #{kind := quic, resumed := true}, {quic, Conn}, #state{early = undefined} = State) ->
+    case ?SAFE_EARLY(quic:has_early_keys(Conn)) of
+        true ->
+            ?EARLY_TEST_EVENT(early),
+            State#state{early = #{ref => Ref, conn => Conn, rejected => false}};
+        _ ->
+            State
+    end;
+resumed(_Ref, _Attempt, _Transport, State) ->
+    State.
+
+%% Opens a stream on the resumed connection for a call that may go as early
+%% data, or holds the open until the connection's handshake completes: for
+%% any other call, once the server rejected the early data, and when the
+%% connection refuses a stream.
+early_open(From, Opener, Deadline, Counted, true, #{conn := Conn, rejected := false}, State) ->
+    Transport = {quic, Conn},
+    case trevrpc_transport:open_stream(Transport) of
+        {ok, Id} ->
+            ok = trevrpc_transport:manual_flow_control(Transport, Id),
+            {Info, Opened} = opened(Conn, Id, Opener, State),
+            {reply, {ok, Info#{generation := State#state.generation + 1, early => true}}, Opened};
+        {error, _} ->
+            hold_open(From, Opener, Deadline, Counted, State)
+    end;
+early_open(From, Opener, Deadline, Counted, _Early, _Resumed, State) ->
+    hold_open(From, Opener, Deadline, Counted, State).
+
+hold_open(From, Opener, Deadline, Counted, #state{early_opens = Held} = State) ->
+    Timer =
+        case Deadline of
+            infinity ->
+                make_ref();
+            _ ->
+                Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+                erlang:start_timer(Timeout, self(), {held_open_timeout, From})
+        end,
+    ?EARLY_TEST_EVENT(held_open),
+    {noreply, State#state{early_opens = Held ++ [{From, Opener, Deadline, Counted, Timer}]}}.
+
+%% A held open whose call's deadline passed before a connection was ready.
+held_open_timeout(From, #state{early_opens = Held} = State) ->
+    case lists:keytake(From, 1, Held) of
+        {value, _, Rest} ->
+            gen_server:reply(
+                From, {error, trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>)}
+            ),
+            State#state{early_opens = Rest};
+        false ->
+            State
+    end.
+
+%% Fails the held opens, once the race ended without a connection.
+fail_held(#state{early_opens = Held} = State) ->
+    _ = [
+        begin
+            cancel_held_timer(Timer),
+            gen_server:reply(
+                From, {error, trevrpc_status:new(unavailable, <<"channel is reconnecting">>)}
+            )
+        end
+     || {From, _Opener, _Deadline, _Counted, Timer} <- Held
+    ],
+    State#state{early_opens = []}.
+
+cancel_held_timer(Timer) ->
+    _ = erlang:cancel_timer(Timer, [{async, true}, {info, false}]),
+    ok.
+
+%% Events of the resumed connection before its handshake completes: the
+%% streams of the calls sent early, and the server's rejection of the early
+%% data, which erlang_quic reports with the streams it discarded. Their calls
+%% send their requests again once the handshake completes.
+early_event(Conn, {stream_data, Id, Bin, Fin}, State) ->
+    route(Conn, Id, {data, Bin, Fin}, State);
+early_event(Conn, {stream_reset, Id, Code}, State) ->
+    route(Conn, Id, {reset, Code}, State);
+early_event(Conn, {stop_sending, Id, Code}, State) ->
+    route(Conn, Id, {stop_sending, Code}, State);
+early_event(Conn, send_ready, State) ->
+    connection_event(Conn, send_ready, State);
+early_event(Conn, {early_data_rejected, Ids}, #state{early = Early} = State) ->
+    Rejected = lists:foldl(
+        fun(Id, Acc) ->
+            Key = {Conn, Id},
+            case Acc#state.streams of
+                #{Key := {Pid, Ref, Monitor, _Timed}} ->
+                    Pid ! {trevrpc_stream, Ref, {reset, early_data_rejected}},
+                    demonitor(Monitor, [flush]),
+                    forget(Key, Acc);
+                #{} ->
+                    Acc
+            end
+        end,
+        State,
+        Ids
+    ),
+    {noreply, Rejected#state{early = Early#{rejected := true}}};
+early_event(_Conn, _Event, State) ->
+    {noreply, State}.
+
+%% The opens held for the resumed connection's handshake, once the channel
+%% is ready: opened as any other.
+open_held(#state{early_opens = []} = State) ->
+    State;
+open_held(#state{early_opens = Held} = State0) ->
+    lists:foldl(
+        fun({From, Opener, Deadline, Counted, Timer}, State) ->
+            cancel_held_timer(Timer),
+            Wait =
+                case Counted of
+                    true -> wait_counted;
+                    false -> wait
+                end,
+            case open(From, Opener, Deadline, Wait, State) of
+                {reply, Reply, Opened} ->
+                    gen_server:reply(From, Reply),
+                    Opened;
+                {noreply, Holding} ->
+                    Holding
+            end
+        end,
+        State0#state{early_opens = []},
+        Held
+    ).
+
+%% The resumed attempt is gone before its handshake completed: the calls
+%% sent early on it fail, as calls on a connection that closed. The opens
+%% that waited for it wait on for the rest of the race, which a fresh QUIC
+%% attempt or QMux may win, until their deadlines; retry/1 fails them if it
+%% ends without a connection.
+early_lost(Conn, #state{early = #{conn := Conn}} = State) ->
+    fail_streams(fun(C) -> C =:= Conn end, State),
+    Forgotten = forget_streams(Conn, State),
+    Forgotten#state{
+        early = undefined,
+        loads = maps:remove(Conn, Forgotten#state.loads),
+        send_waiters = maps:remove(Conn, Forgotten#state.send_waiters)
+    };
+early_lost(_Conn, State) ->
+    State.
 
 %% The first ready connection becomes the generation; the race's other
 %% attempts close.
@@ -1477,36 +1762,69 @@ won(Ref, Transport, Kind, #state{attempts = Attempts} = State) ->
             {_, #{tcp := Tcp}} -> {Conn, Tcp};
             _ -> undefined
         end,
+    Early = carried(Conn, Stopped),
+    Addr =
+        case Kind of
+            quic ->
+                case ?SAFE_EARLY(quic:peername(Conn)) of
+                    {ok, {_, _} = Peer} -> Peer;
+                    _ -> State#state.last_addr
+                end;
+            qmux ->
+                State#state.last_addr
+        end,
     notify(
-        start_pool(Kind, Stopped#state{
-            pool_settling = true,
-            status = ready,
-            transport = Transport,
-            generation = State#state.generation + 1,
-            shared = undefined,
-            optimistic = true,
-            delay = ?INITIAL_DELAY,
-            round = undefined,
-            attempts = #{},
-            fallback_until = FallbackUntil,
-            conn_monitor = monitor(process, trevrpc_transport:pid(Transport)),
-            parent = Parent,
-            flows = trevrpc_datagram_flows:new(client, 0),
-            datagrams = undefined,
-            loads = (Stopped#state.loads)#{Conn => 0},
-            extra_delays = #{},
-            qmux_socket = QmuxSocket
-        })
+        carry(
+            Early,
+            start_pool(Kind, Stopped#state{
+                early = undefined,
+                last_addr = Addr,
+                pool_settling = true,
+                status = ready,
+                transport = Transport,
+                generation = State#state.generation + 1,
+                shared = undefined,
+                optimistic = true,
+                delay = ?INITIAL_DELAY,
+                round = undefined,
+                attempts = #{},
+                fallback_until = FallbackUntil,
+                conn_monitor = monitor(process, trevrpc_transport:pid(Transport)),
+                parent = Parent,
+                flows = trevrpc_datagram_flows:new(client, 0),
+                datagrams = undefined,
+                loads = (Stopped#state.loads)#{Conn => maps:get(Conn, Stopped#state.loads, 0)},
+                extra_delays = #{},
+                qmux_socket = QmuxSocket
+            })
+        )
     ).
+
+%% The calls in flight, and the streaming ones, that a connection carried
+%% before it was ready: those sent as early data.
+carried(Conn, #state{loads = Loads, streaming = Streaming}) ->
+    {maps:get(Conn, Loads, 0), length([Key || {C, _} = Key := true <- Streaming, C =:= Conn])}.
+
+%% Counts the calls sent early on the generation's own connection, which
+%% started its pool's counters afresh.
+carry({0, 0}, State) ->
+    State;
+carry({Load, Streams}, #state{counters = Counters} = State) ->
+    trevrpc_quic_pool:add_load(Counters, 1, Load),
+    trevrpc_quic_pool:add_streams(Counters, 1, Streams),
+    State.
 
 attempt_failed(Ref, #state{attempts = Attempts} = State) ->
     #{Ref := #{kind := Kind} = Attempt} = Attempts,
     Next = close_attempt(Attempt, State#state{attempts = maps:remove(Ref, Attempts)}),
-    %% QUIC failing starts the fallback at once.
+    %% QUIC failing starts the fallback at once; a QUIC attempt that
+    %% resumed a session at the last address is followed by a fresh one,
+    %% which races the host's addresses.
     Fallback =
-        case Kind of
-            quic -> start_fallback(Next);
-            qmux -> Next
+        case {Kind, Attempt} of
+            {quic, #{resumed := true}} -> quic_attempt(start_fallback(Next));
+            {quic, _} -> start_fallback(Next);
+            {qmux, _} -> Next
         end,
     case map_size(Fallback#state.attempts) of
         0 -> retry(Fallback);
@@ -1523,7 +1841,12 @@ close_attempt(#{transport := Transport, parent := Parent}, State) ->
             undefined -> ok;
             _ -> Parent ! stop
         end,
-    retire(Transport, State).
+    Lost =
+        case Transport of
+            {quic, Conn} -> early_lost(Conn, State);
+            _ -> State
+        end,
+    retire(Transport, Lost).
 
 %% Closes a connection, and ignores what it sends until it exits.
 retire(undefined, State) ->
@@ -1536,9 +1859,10 @@ retire(Transport, #state{retired = Retired} = State) ->
         #{} -> State#state{retired = Retired#{Pid => monitor(process, Pid)}}
     end.
 
-%% Schedules the next race after the backoff delay, with jitter.
+%% Schedules the next race after the backoff delay, with jitter. The opens
+%% held for a resumed attempt fail: this race found no connection.
 retry(#state{delay = Delay} = State0) ->
-    State = stop_attempts(State0),
+    State = fail_held(stop_attempts(State0)),
     Jittered = round(Delay * (0.8 + 0.4 * rand:uniform())),
     erlang:start_timer(Jittered, self(), reconnect),
     State#state{
@@ -1595,6 +1919,16 @@ connection_event(Conn, {datagram, Datagram}, #state{flows = Flows} = State) ->
         true ->
             Now = erlang:monotonic_time(millisecond),
             {noreply, State#state{flows = trevrpc_datagram_flows:dispatch(Datagram, Now, Flows)}};
+        false ->
+            {noreply, State}
+    end;
+connection_event(Conn, {session_ticket, Ticket}, #state{early_data = true} = State) ->
+    %% The newest ticket of the own connection, for the next connection to
+    %% resume with.
+    case own(Conn, State) of
+        true ->
+            ?EARLY_TEST_EVENT(ticket),
+            {noreply, State#state{ticket = Ticket}};
         false ->
             {noreply, State}
     end;
@@ -1986,6 +2320,8 @@ slot(Conn, #state{extras = Extras} = State) ->
     end.
 
 %% The connection Conn: the generation's own, an extra, or one that drains.
+conn_transport(Conn, #state{early = #{conn := Conn}}) ->
+    {quic, Conn};
 conn_transport(Conn, #state{extras = Extras, draining = Draining} = State) ->
     case {own(Conn, State), Extras, Draining} of
         {true, _, _} -> State#state.transport;
@@ -2451,3 +2787,29 @@ closed_status() ->
     trevrpc_status:new(unavailable, <<"channel is closed">>).
 
 now_ms() -> erlang:monotonic_time(millisecond).
+
+-ifdef(TEST).
+%% What the tests of early data watch: whether the channel holds a session
+%% ticket, whether a resumed connection takes early calls, and the
+%% connection of the ready generation.
+-spec early_state(pid()) -> #{atom() => term()}.
+early_state(Channel) ->
+    #state{ticket = Ticket, early = Early, transport = Transport, status = Status} =
+        sys:get_state(Channel),
+    #{
+        ticket => Ticket =/= undefined,
+        early => Early =/= undefined,
+        transport => Transport,
+        status => Status
+    }.
+
+%% Tells the process registered as `{trevrpc_channel, early_test}` in
+%% persistent_term, if any, of `Event`, as `{trevrpc_channel_early, Channel,
+%% Event}`.
+early_test_event(Event) ->
+    case persistent_term:get({?MODULE, early_test}, undefined) of
+        undefined -> ok;
+        Pid -> Pid ! {trevrpc_channel_early, self(), Event}
+    end,
+    ok.
+-endif.

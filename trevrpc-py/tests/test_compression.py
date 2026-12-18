@@ -352,12 +352,14 @@ class ReplayTest(CompressionTest):
         open_stream = channel.open_stream
         opened = 0
 
-        async def wrapped(max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
+        async def wrapped(
+            max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
+        ) -> Stream:
             nonlocal opened
             opened += 1
             if opened == 2:
                 await on_replay()
-            return await open_stream(max_frame_size, priority)
+            return await open_stream(max_frame_size, priority, early=early)
 
         return mock.patch.object(channel, "open_stream", wrapped)
 
@@ -366,9 +368,11 @@ class ReplayTest(CompressionTest):
         priorities: list[RpcPriority | None] = []
         open_stream = self.channel.open_stream
 
-        async def recorded(max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
+        async def recorded(
+            max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
+        ) -> Stream:
             priorities.append(priority)
-            return await open_stream(max_frame_size, priority)
+            return await open_stream(max_frame_size, priority, early=early)
 
         with mock.patch.object(self.channel, "open_stream", recorded):
             call = self.channel.client_stream(REFUSE, priority=trevrpc.Priority(1))

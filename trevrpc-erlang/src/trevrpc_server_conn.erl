@@ -67,7 +67,7 @@
 
 -export([start/2, start_qmux/5, start_http/5, serve_h3/4, shutdown/1, admit/4, finish/3, finish/4]).
 -export([reserve/4, release/4, intercepted/5, unsent/3, read_apart/4, fail/4]).
--export([store_connection_metadata/3, connection_metadata/2]).
+-export([store_connection_metadata/3, connection_metadata/2, await_handshake/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -record(entry, {
@@ -170,7 +170,11 @@
     websocket = false :: boolean(),
     %% The TCP socket under the TLS of a connection from the TCP listener,
     %% whose stats its calls read.
-    tcp :: inet:socket() | undefined
+    tcp :: inet:socket() | undefined,
+    %% Whether the handshake of a native QUIC connection has completed, and
+    %% until it has, the calls waiting for it (see await_handshake/1).
+    %% erlang_quic delivers the streams of 0-RTT early data before it does.
+    handshake = complete :: complete | {pending, [gen_server:from()]}
 }).
 
 -define(CANCELLED, 1).
@@ -258,6 +262,21 @@ server name the client sent, if any.
 -spec serve_h3(pid(), pid(), pid(), binary() | undefined) -> ok.
 serve_h3(Pid, H3, Quic, ServerName) ->
     gen_server:call(Pid, {h3, H3, Quic, ServerName}).
+
+-doc """
+Waits until the handshake of the connection owned by `Pid` completes,
+for a call that may have arrived as 0-RTT early data, which anyone on the
+path can replay: a replayed flight never completes the handshake. Returns
+at once on a connection whose handshake completed, and `closed` when the
+connection ends first.
+""".
+-spec await_handshake(pid()) -> ok | closed.
+await_handshake(Pid) ->
+    try
+        gen_server:call(Pid, await_handshake, infinity)
+    catch
+        exit:_ -> closed
+    end.
 
 -doc """
 Keeps `Finish`, a finish function that an interceptor of the call
@@ -442,9 +461,29 @@ init({Transport, Config, Peer, Tcp}) ->
     %% Exits with the server.
     monitor(process, maps:get(server, Config)),
     Flows = trevrpc_datagram_flows:new(server, 2 * maps:get(max_streams_per_connection, Config)),
-    {ok, #state{transport = Transport, config = Config, flows = Flows, peer = Peer, tcp = Tcp}}.
+    %% The owner of a QUIC connection is set before the connection sees its
+    %% first packet, so it gets the connected event once the handshake
+    %% completes; QMux and HTTP connections start after theirs.
+    Handshake =
+        case Transport of
+            {quic, _} -> {pending, []};
+            _ -> complete
+        end,
+    {ok, #state{
+        transport = Transport,
+        config = Config,
+        flows = Flows,
+        peer = Peer,
+        tcp = Tcp,
+        handshake = Handshake
+    }}.
 
--spec handle_call(term(), gen_server:from(), #state{}) -> {reply, term(), #state{}}.
+-spec handle_call(term(), gen_server:from(), #state{}) ->
+    {reply, term(), #state{}} | {noreply, #state{}}.
+handle_call(await_handshake, From, #state{handshake = {pending, Waiting}} = State) ->
+    {noreply, State#state{handshake = {pending, [From | Waiting]}}};
+handle_call(await_handshake, _From, State) ->
+    {reply, ok, State};
 handle_call({h3, H3, Quic, ServerName}, _From, #state{transport = {quic, Quic}} = State) ->
     {reply, ok, State#state{
         transport = {h3, H3, Quic}, server_name = checked_server_name(ServerName, State)
@@ -751,6 +790,9 @@ quic_event({datagram, Datagram}, #state{transport = Transport, flows = Flows} = 
 ->
     Now = erlang:monotonic_time(millisecond),
     {noreply, State#state{flows = trevrpc_datagram_flows:dispatch(Datagram, Now, Flows)}};
+quic_event({connected, _Info}, #state{handshake = {pending, Waiting}} = State) ->
+    _ = [gen_server:reply(From, ok) || From <- lists:reverse(Waiting)],
+    {noreply, State#state{handshake = complete}};
 quic_event({closed, _Reason}, State) ->
     {stop, normal, State};
 quic_event(_Event, State) ->
@@ -800,7 +842,8 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
         peer => Peer,
         transport_name => transport_name(State),
         stats => stats_source(State),
-        started => Started
+        started => Started,
+        handshake => handshake(State)
     }),
     Entry = #entry{ref = Ref, pid = Pid, monitor = Monitor, started = Started},
     State#state{
@@ -808,6 +851,11 @@ open_stream(Id, #state{active = Active, config = Config} = State0) ->
         monitors = (State#state.monitors)#{Monitor => Id},
         active = Active + 1
     }.
+
+%% Whether a call on the connection may have arrived as 0-RTT early data:
+%% only on native QUIC, before the handshake completed.
+handshake(#state{transport = {quic, _}, handshake = {pending, _}}) -> pending;
+handshake(#state{}) -> complete.
 
 %% Where the calls of the connection read its stats: the TCP socket of a
 %% connection from the TCP listener, or the QUIC connection under native

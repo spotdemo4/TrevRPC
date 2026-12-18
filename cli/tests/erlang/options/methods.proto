@@ -130,6 +130,15 @@ service Opts {
       priority: {}
     };
   }
+  rpc Early(Plain) returns (Plain) {
+    option (trevrpc.method) = {early_data: true};
+  }
+  rpc EarlyWatch(Plain) returns (stream Plain) {
+    option (trevrpc.method) = {
+      early_data: true
+      priority: {urgency: 2}
+    };
+  }
   rpc Everything(stream Plain) returns (stream Plain) {
     option (trevrpc.method) = {
       compression: COMPRESSION_STREAM

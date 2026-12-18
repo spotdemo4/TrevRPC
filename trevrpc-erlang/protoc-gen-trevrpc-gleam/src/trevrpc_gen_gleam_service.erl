@@ -171,8 +171,13 @@ method(Full, #{name := Name, input := Input, output := Output} = Method, Context
         delivery(proplists:get_value(responses, Delivery, reliable)),
         ",\n    priority: ",
         priority(Method),
+        ",\n    early_data: ",
+        early_data(Method),
         ",\n  )\n}\n\n"
     ].
+
+early_data(#{early_data := true}) -> <<"True">>;
+early_data(#{}) -> <<"False">>.
 
 priority(#{priority := undefined}) ->
     <<"option.None">>;

@@ -49,6 +49,10 @@ service Methods {
     };
   }
 
+  rpc Early(Request) returns (Reply) {
+    option (trevrpc.method) = {early_data: true};
+  }
+
   // A reserved word, and an acronym.
   rpc Receive(Request) returns (Reply);
   rpc GetHTTPStatus(Request) returns (Reply);

@@ -25,6 +25,7 @@ pub fn get_method() -> schema.Method(options.File, options.File) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 

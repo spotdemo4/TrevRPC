@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import datetime
 import ipaddress
 import ssl
@@ -104,6 +105,7 @@ from aioquic.asyncio.server import serve
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.exceptions import DatagramFrameCapacityError
+from aioquic.tls import SessionTicket
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -836,6 +838,7 @@ def _dispatch(
     """Starts a call: its connection metadata, its refusal or ANSWER at dispatch, then its
     handler."""
     server.calls.append(call)
+    server.changed.notify()
     call.wire = wire
     if not call.resolve_metadata(metadata_sets):
         call.refused = True
@@ -1385,12 +1388,16 @@ async def start_server(
     qmux_stream_window: int = 4 * 1024 * 1024 + 16,
     field_compression: bool = False,
     zstd_fields: bool = False,
+    session_tickets: bool = False,
+    early_data: bool = True,
 ) -> TestServer:
     """Starts the server on loopback ports; `max_streams` lowers how many bidirectional streams
     the client may have open at once (128 by default), `max_uni_streams` how many unidirectional
     streams it may (128 by default), and `qmux_stream_window` how much of a
     request stream the QMux server receives before it reads. `field_compression` and `zstd_fields`
-    set the server's options of those names."""
+    set the server's options of those names. With `session_tickets` the server issues session
+    tickets, each of which resumes one connection, with 0-RTT early data unless `early_data` is
+    false, which resumes it without."""
     directory = tempfile.TemporaryDirectory()
     cert, key = _certificate(Path(directory.name))
     test_server = TestServer(
@@ -1418,7 +1425,25 @@ async def start_server(
         test_server.connections.append(protocol)
         return protocol
 
-    quic = await serve("127.0.0.1", 0, configuration=configuration, create_protocol=create_protocol)
+    tickets: dict[bytes, SessionTicket] = {}
+
+    def fetch_ticket(label: bytes) -> SessionTicket | None:
+        ticket = tickets.pop(label, None)
+        if ticket is not None and not early_data:
+            ticket = dataclasses.replace(ticket, max_early_data_size=None)
+        return ticket
+
+    def keep_ticket(ticket: SessionTicket) -> None:
+        tickets[ticket.ticket] = ticket
+
+    quic = await serve(
+        "127.0.0.1",
+        0,
+        configuration=configuration,
+        create_protocol=create_protocol,
+        session_ticket_fetcher=fetch_ticket if session_tickets else None,
+        session_ticket_handler=keep_ticket if session_tickets else None,
+    )
     sockname = quic._transport.get_extra_info("sockname")  # pyrefly: ignore[missing-attribute]
     test_server.port = cast(tuple[str, int], sockname)[1]
 

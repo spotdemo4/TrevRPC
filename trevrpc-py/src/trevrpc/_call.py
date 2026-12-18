@@ -100,8 +100,22 @@ class StreamOpener(Protocol):
     validator: MessageValidator | None
 
     async def open_stream(
-        self, max_frame_size: int, priority: RpcPriority | None = None
+        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
     ) -> Stream: ...
+
+
+def _sends_early(method: Method[Message, Message], held: bool = False) -> bool:
+    """Whether a call of `method` may go as 0-RTT early data, which anyone on the path can replay:
+    its method takes early data, and it is a unary or server-streaming call whose request is
+    complete when it is sent, without datagram messages or message streams, which need the
+    handshake, and without priority updates (`held`)."""
+    return (
+        method.early_data
+        and method.kind in (MethodKind.UNARY, MethodKind.SERVER_STREAMING)
+        and method.request_delivery is Delivery.RELIABLE
+        and method.response_delivery is Delivery.RELIABLE
+        and not held
+    )
 
 
 def _priority(method: Method[Message, Message], options: CallOptions) -> RpcPriority | None:
@@ -431,7 +445,9 @@ async def unary_call[Req: Message, Resp: Message](
     compression: CallCompression | None = None
     try:
         async with asyncio.timeout_at(deadline):
-            stream = await channel.open_stream(max_frame_size, base.priority)
+            stream = await channel.open_stream(
+                max_frame_size, base.priority, early=_sends_early(method)
+            )
             compression, full = _negotiate(channel, stream, method, base, metadata)
             frame = _request_frame(full) + compression.encode(payload)
             try:
@@ -575,7 +591,9 @@ class _StreamingCall[Req: Message, Resp: Message]:
     async def _start(self, first: bytes | None) -> Stream:
         opened = self._priority
         try:
-            stream = await self._channel.open_stream(self._max_frame_size, opened)
+            stream = await self._channel.open_stream(
+                self._max_frame_size, opened, early=_sends_early(self._method, self._held)
+            )
         except TrevRpcError as error:
             self._fail(error)
             raise

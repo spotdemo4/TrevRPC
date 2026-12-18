@@ -150,8 +150,14 @@ class _CreditConnection(QuicConnection):
     recovery's `_pacer`), which the version bounds in pyproject.toml pin, and `test_quic` checks.
     """
 
-    def __init__(self, *, configuration: QuicConfiguration, stream_window: int) -> None:
-        super().__init__(configuration=configuration)
+    def __init__(
+        self,
+        *,
+        configuration: QuicConfiguration,
+        stream_window: int,
+        session_ticket_handler: Callable[[tls.SessionTicket], None] | None = None,
+    ) -> None:
+        super().__init__(configuration=configuration, session_ticket_handler=session_ticket_handler)
         self._loss._pacer = _Pacer(max_datagram_size=self._max_datagram_size)
         self._held: dict[int, int] = {}
         self._credit_due: set[int] = set()
@@ -618,18 +624,24 @@ class QuicTransport:
         address: tuple[str, int],
         *,
         max_frame_size: int,
+        session_ticket_handler: Callable[[tls.SessionTicket], None] | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         self._loop = loop
         self.max_frame_size = max_frame_size
         self._quic = _CreditConnection(
-            configuration=configuration, stream_window=configuration.max_stream_data
+            configuration=configuration,
+            stream_window=configuration.max_stream_data,
+            session_ticket_handler=session_ticket_handler,
         )
         self._sock: socket.socket | None = sock
         self._address = address
         self._send_queue: deque[bytes] = deque()
         self._streams: dict[int, Stream] = {}
         self._handshake: asyncio.Future[None] = loop.create_future()
+        self.early = False
+        """Whether the connection sends early data: it resumed a session that allows it, and was
+        handed out before its handshake completed."""
         self._timer: asyncio.TimerHandle | None = None
         self._timer_at: float | None = None
         self._transmit_scheduled = False
@@ -673,8 +685,18 @@ class QuicTransport:
         verify: bool,
         max_frame_size: int,
         idle_timeout: float,
+        session_ticket: tls.SessionTicket | None = None,
+        session_ticket_handler: Callable[[tls.SessionTicket], None] | None = None,
+        early_data: bool = False,
+        handshake_timeout: float | None = None,
     ) -> QuicTransport:
-        """Opens a connection and waits for its handshake."""
+        """Opens a connection and waits for its handshake. With `session_ticket` it resumes that
+        session, and `session_ticket_handler` gets the session tickets the server sends for later
+        connections. With `early_data` too, and a ticket that allows 0-RTT early data, it returns
+        before the handshake completes: the calls marked for early data go out at once, and the
+        others wait for the handshake (see `open_stream`). A handshake that has not completed
+        within `handshake_timeout` then fails the connection, as the caller's own bound on the
+        connection attempt no longer covers it."""
         loop = asyncio.get_running_loop()
         configuration = QuicConfiguration(
             is_client=True,
@@ -684,6 +706,7 @@ class QuicTransport:
             max_data=max(_CONNECTION_WINDOW, max_frame_size + MAX_FRAME_HEADER_SIZE),
             idle_timeout=idle_timeout,
             max_datagram_frame_size=MAX_DATAGRAM_FRAME_SIZE,
+            session_ticket=session_ticket,
         )
         if verify:
             configuration.verify_mode = ssl.CERT_REQUIRED
@@ -706,7 +729,13 @@ class QuicTransport:
             sock.setblocking(False)
             _grow_receive_buffer(sock)
             sock.connect(sockaddr)
-            protocol = cls(configuration, sock, address, max_frame_size=max_frame_size)
+            protocol = cls(
+                configuration,
+                sock,
+                address,
+                max_frame_size=max_frame_size,
+                session_ticket_handler=session_ticket_handler,
+            )
         except BaseException:
             sock.close()
             raise
@@ -720,16 +749,45 @@ class QuicTransport:
                 "such as asyncio's selector event loop",
             ) from None
         try:
-            await protocol.handshake(address)
+            await protocol.handshake(
+                address, early_data=early_data, handshake_timeout=handshake_timeout
+            )
         except BaseException:
             protocol.close()
             raise
         return protocol
 
-    async def handshake(self, address: Any) -> None:
+    async def handshake(
+        self, address: Any, *, early_data: bool = False, handshake_timeout: float | None = None
+    ) -> None:
+        """Starts the handshake and waits for it to complete, unless `early_data` lets the
+        connection send early data, which it can once it resumed a session that allows it. The
+        handshake of such a connection must then complete within `handshake_timeout`, or the
+        connection fails: a server that no longer answers over UDP, or that moved, would
+        otherwise leave it open until its idle timeout, with every call on it waiting."""
         self._quic.connect(address, now=self._loop.time())
         self._transmit()
+        if early_data and self._quic._cryptos[tls.Epoch.ZERO_RTT].send.is_valid():
+            self.early = True
+            if handshake_timeout is not None:
+                timer = self._loop.call_later(
+                    handshake_timeout, self._handshake_timed_out, handshake_timeout
+                )
+                self._handshake.add_done_callback(lambda _: timer.cancel())
+            return
         await asyncio.shield(self._handshake)
+
+    def _handshake_timed_out(self, timeout: float) -> None:
+        if self._handshake.done():
+            return
+        self._quic.close(reason_phrase="handshake timed out")
+        self._transmit()
+        self._terminated(
+            TrevRpcError(
+                Code.UNAVAILABLE,
+                f"transport unavailable: the QUIC handshake did not complete within {timeout:g}s",
+            )
+        )
 
     # The socket
 
@@ -832,12 +890,24 @@ class QuicTransport:
         self,
         max_frame_size: int,
         priority: RpcPriority | None = None,
+        *,
+        early: bool = False,
     ) -> Stream:
         """Opens a bidirectional stream; it reaches the peer with its first write. aioquic holds
         streams past the peer's stream limit until it grants more. The stream sends by
-        `priority`, its call's, or as urgency 3, incremental, without one."""
+        `priority`, its call's, or as urgency 3, incremental, without one.
+
+        On a connection that sends early data, a stream opens at once only for a call that may go
+        as early data (`early`): aioquic sends whatever is written before the handshake completes
+        as 0-RTT, which anyone on the path can replay, so every other call waits for the
+        handshake. When the server rejects 0-RTT, aioquic sends the early data again on the same
+        streams once the handshake completes, so a call goes out once either way."""
         if self.error is not None:
             raise self.error
+        if not early and not self._handshake.done():
+            await asyncio.shield(self._handshake)
+            if self.error is not None:
+                raise self.error
         stream_id = self._quic.get_next_available_stream_id()
         self._quic.prioritize(stream_id, priority)
         stream = Stream(self, stream_id, max_frame_size)
@@ -1027,7 +1097,9 @@ class QuicTransport:
                         receiver = self._flows.get(decoded[0])
                         if receiver is not None:
                             receiver.on_datagram(data[decoded[1] :])
-                case events.HandshakeCompleted():
+                case events.HandshakeCompleted(early_data_accepted=accepted):
+                    if self.early and not accepted:
+                        self._resend_early_data()
                     if not self._handshake.done():
                         self._handshake.set_result(None)
                 case events.ConnectionTerminated(error_code=code, reason_phrase=reason):
@@ -1041,6 +1113,27 @@ class QuicTransport:
                     self._terminated(error)
                 case _:
                     pass
+
+    def _resend_early_data(self) -> None:
+        """Sends the stream data of the 0-RTT packets again at once, now that the server rejected
+        them. aioquic would too, but only once loss detection declared them lost, about a probe
+        timeout after the handshake is confirmed, and as a loss that cuts the congestion window:
+        the server never processed them, which is no sign of congestion.
+
+        The server may have lowered the limits the session ticket remembered, such as how many
+        streams this side may open, since it issued the ticket: aioquic sends the data again
+        regardless, and a server that enforces the lower limits closes the connection."""
+        quic = self._quic
+        space = quic._spaces[tls.Epoch.ONE_RTT]
+        early = tuple(
+            packet
+            for packet in space.sent_packets.values()
+            if packet.packet_type == QuicPacketType.ZERO_RTT
+        )
+        if early:
+            quic._loss._on_packets_lost(
+                congestion_event=False, now=self._loop.time(), packets=early, space=space
+            )
 
     def _terminated(self, error: TrevRpcError) -> None:
         if self.error is not None:

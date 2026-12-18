@@ -71,3 +71,7 @@ class Method[Req: Message, Resp: Message]:
     compression: MethodCompression = MethodCompression.UNSPECIFIED
     priority: Priority | None = None
     """The default priority of the method's calls, which the `priority` call option overrides."""
+    early_data: bool = False
+    """Whether the method's unary and server-streaming calls may go as 0-RTT early data on a
+    channel with the `early_data` option, which anyone on the path can replay and which is not
+    forward secret (`(trevrpc.method).early_data`)."""

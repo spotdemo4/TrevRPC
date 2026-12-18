@@ -93,24 +93,25 @@ async with trevrpc.Channel("rpc.example.com:443") as channel:
 
 Channel options are keyword arguments of `Channel` and `connect`:
 
-| Option                      | Default          | Purpose                                                                                                                    |
-| --------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `server_name`               | the host         | The name the server's certificate must match                                                                               |
-| `ca`, `cadata`              | the system's CAs | A PEM file, or PEM or DER certificates, to trust instead                                                                   |
-| `verify`                    | `True`           | Whether to verify the server's certificate at all                                                                          |
-| `max_frame_size`            | 4 MiB            | The largest frame accepted or sent; it also sizes the connection's stream receive windows                                  |
-| `connect_timeout`           | 10 s             | How long one connection attempt may take                                                                                   |
-| `idle_timeout`              | 30 s             | How long the connection may stay silent before it closes                                                                   |
-| `tcp_user_timeout`          | `idle_timeout`   | How long data sent over QMux may stay unacknowledged before the kernel drops the connection; 0 leaves it to the kernel     |
-| `transport`                 | `"auto"`         | `"auto"`, `"quic"`, or `"tcp"` (QMux over TLS only); see [Transports](#transports)                                         |
-| `tcp_address`               | the address      | The `host:port` of the server's TCP listener                                                                               |
-| `fallback_delay`            | 0.3 s            | How long QUIC may take before QMux over TLS races it                                                                       |
-| `reprobe_interval`          | 300 s            | How long reconnects keep using QMux over TLS after it won, before QUIC is tried again                                      |
-| `compression`               | none             | `trevrpc.Compression` settings: dictionaries and the zstd level; see [Compressed messages](#compressed-messages)           |
-| `stream_compression_memory` | 64 MiB           | The memory stream compression may hold for the channel's calls; negative turns it off                                      |
-| `field_compression`         | `True`           | Whether stream compression also encodes messages field by field; see [Field Compression](Compression.md#field-compression) |
-| `connection_metadata`       | none             | Metadata for every call; see [Connection metadata](#connection-metadata)                                                   |
-| `validator`                 | none             | Checks every request before it is sent; see [Request validation](#request-validation)                                      |
+| Option                      | Default          | Purpose                                                                                                                                                                                         |
+| --------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `server_name`               | the host         | The name the server's certificate must match                                                                                                                                                    |
+| `ca`, `cadata`              | the system's CAs | A PEM file, or PEM or DER certificates, to trust instead                                                                                                                                        |
+| `verify`                    | `True`           | Whether to verify the server's certificate at all                                                                                                                                               |
+| `max_frame_size`            | 4 MiB            | The largest frame accepted or sent; it also sizes the connection's stream receive windows                                                                                                       |
+| `connect_timeout`           | 10 s             | How long one connection attempt may take                                                                                                                                                        |
+| `idle_timeout`              | 30 s             | How long the connection may stay silent before it closes                                                                                                                                        |
+| `tcp_user_timeout`          | `idle_timeout`   | How long data sent over QMux may stay unacknowledged before the kernel drops the connection; 0 leaves it to the kernel                                                                          |
+| `transport`                 | `"auto"`         | `"auto"`, `"quic"`, or `"tcp"` (QMux over TLS only); see [Transports](#transports)                                                                                                              |
+| `tcp_address`               | the address      | The `host:port` of the server's TCP listener                                                                                                                                                    |
+| `fallback_delay`            | 0.3 s            | How long QUIC may take before QMux over TLS races it                                                                                                                                            |
+| `reprobe_interval`          | 300 s            | How long reconnects keep using QMux over TLS after it won, before QUIC is tried again                                                                                                           |
+| `compression`               | none             | `trevrpc.Compression` settings: dictionaries and the zstd level; see [Compressed messages](#compressed-messages)                                                                                |
+| `stream_compression_memory` | 64 MiB           | The memory stream compression may hold for the channel's calls; negative turns it off                                                                                                           |
+| `field_compression`         | `True`           | Whether stream compression also encodes messages field by field; see [Field Compression](Compression.md#field-compression)                                                                      |
+| `connection_metadata`       | none             | Metadata for every call; see [Connection metadata](#connection-metadata)                                                                                                                        |
+| `early_data`                | `False`          | Send the calls of methods with the `early_data` method option as 0-RTT early data on resumed QUIC connections; see [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt) |
+| `validator`                 | none             | Checks every request before it is sent; see [Request validation](#request-validation)                                                                                                           |
 
 ### Ending a call early
 
@@ -283,6 +284,8 @@ Python stamps bytes as they arrive, on the event loop, whether or not the caller
 ### Transports
 
 With `transport="auto"`, the channel connects over QUIC and races QMux over TLS against it after `fallback_delay`, or at once when QUIC fails; the first to connect wins. After QMux wins, reconnects use it directly until `reprobe_interval` has passed. `channel.transport` reports the current connection's transport, `"quic"` or `"qmux"`, or `None` without one. `channel.connection_stats()` reads a snapshot of the [stats of the current connection](Connection-Lifecycle.md#connection-stats) as a `trevrpc.ConnectionStats`, or `None` without one; over QUIC it has only the RTTs and the congestion window, which it reads from aioquic's private loss recovery state. A call never moves between connections: one running when its connection ends fails with `UNAVAILABLE`.
+
+The channel keeps the newest session ticket a QUIC connection gets, and its next connection resumes that session. With `early_data=True`, a resumed connection that may send 0-RTT early data counts as connected at once: the unary and server-streaming calls of methods with the `early_data` method option, without datagram messages, message streams or priority updates, go out before its handshake completes, and every other call waits for the handshake, since aioquic sends whatever is written before it as early data. Such a connection skips the race with QMux over TLS, so one whose handshake does not complete within `connect_timeout` fails, with its calls, and the next connection starts afresh, without the session, racing QMux as usual. When the server rejects early data, aioquic sends it again on the same streams once the handshake completes, so each call still reaches the server once; the server may have lowered the limits the session ticket remembered since it issued it, and a server that enforces lower ones then closes the connection.
 
 ## Limitations
 

@@ -25,6 +25,7 @@ pub fn droppable_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Droppable,
     response_delivery: schema.Unreliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -41,6 +42,7 @@ pub fn both_unreliable_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Unreliable,
     response_delivery: schema.Unreliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -57,6 +59,7 @@ pub fn only_requests_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Unreliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -73,6 +76,7 @@ pub fn only_responses_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Droppable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -89,6 +93,7 @@ pub fn reliable_explicitly_method() -> schema.Method(methods.Plain, methods.Plai
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -105,6 +110,7 @@ pub fn future_delivery_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -121,6 +127,7 @@ pub fn compressed_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -137,6 +144,7 @@ pub fn stream_compressed_method() -> schema.Method(methods.Plain, methods.HoldsS
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -153,6 +161,7 @@ pub fn stream_both_method() -> schema.Method(methods.Plain, methods.RecursiveCle
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -169,6 +178,7 @@ pub fn stream_client_method() -> schema.Method(methods.Recursive, methods.Recurs
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -185,6 +195,7 @@ pub fn stream_server_method() -> schema.Method(methods.RecursiveClean, methods.R
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -201,6 +212,7 @@ pub fn stream_redacted_method() -> schema.Method(methods.RecursiveDeeper, method
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -217,6 +229,7 @@ pub fn message_redacted_method() -> schema.Method(methods.Secret, methods.OneofH
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -233,6 +246,7 @@ pub fn message_not_redacted_method() -> schema.Method(methods.NotRedacted, metho
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -249,6 +263,7 @@ pub fn uncompressed_redacted_method() -> schema.Method(methods.Secret, methods.S
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -265,6 +280,7 @@ pub fn explicit_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 
@@ -281,6 +297,7 @@ pub fn background_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.Some(schema.Priority(urgency: 6, incremental: False)),
+    early_data: False,
   )
 }
 
@@ -297,6 +314,7 @@ pub fn incremental_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.Some(schema.Priority(urgency: 3, incremental: True)),
+    early_data: False,
   )
 }
 
@@ -313,6 +331,7 @@ pub fn urgent_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.Some(schema.Priority(urgency: 0, incremental: False)),
+    early_data: False,
   )
 }
 
@@ -329,6 +348,41 @@ pub fn empty_priority_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.Some(schema.Priority(urgency: 3, incremental: False)),
+    early_data: False,
+  )
+}
+
+/// `example.options.v1.Opts.Early`, as `trevrpc/schema` describes it.
+pub fn early_method() -> schema.Method(methods.Plain, methods.Plain) {
+  schema.Method(
+    path: "/example.options.v1.Opts/Early",
+    request: schema.Codec(encode: methods.encode_plain, decode: methods.decode_plain),
+    response: schema.Codec(encode: methods.encode_plain, decode: methods.decode_plain),
+    request_type: "example.options.v1.Plain",
+    response_type: "example.options.v1.Plain",
+    request_compression: schema.NoCompression,
+    response_compression: schema.NoCompression,
+    request_delivery: schema.Reliable,
+    response_delivery: schema.Reliable,
+    priority: option.None,
+    early_data: True,
+  )
+}
+
+/// `example.options.v1.Opts.EarlyWatch`, as `trevrpc/schema` describes it.
+pub fn early_watch_method() -> schema.Method(methods.Plain, methods.Plain) {
+  schema.Method(
+    path: "/example.options.v1.Opts/EarlyWatch",
+    request: schema.Codec(encode: methods.encode_plain, decode: methods.decode_plain),
+    response: schema.Codec(encode: methods.encode_plain, decode: methods.decode_plain),
+    request_type: "example.options.v1.Plain",
+    response_type: "example.options.v1.Plain",
+    request_compression: schema.NoCompression,
+    response_compression: schema.NoCompression,
+    request_delivery: schema.Reliable,
+    response_delivery: schema.Reliable,
+    priority: option.Some(schema.Priority(urgency: 2, incremental: False)),
+    early_data: True,
   )
 }
 
@@ -345,6 +399,7 @@ pub fn everything_method() -> schema.Method(methods.Plain, methods.Plain) {
     request_delivery: schema.Droppable,
     response_delivery: schema.Unreliable,
     priority: option.Some(schema.Priority(urgency: 7, incremental: True)),
+    early_data: False,
   )
 }
 
@@ -371,6 +426,8 @@ pub type Handlers {
     incremental: fn(methods.Plain, handler.Call(methods.Plain, methods.Plain)) -> Result(methods.Plain, Status),
     urgent: fn(methods.Plain, handler.Call(methods.Plain, methods.Plain)) -> Result(Nil, Status),
     empty_priority: fn(methods.Plain, handler.Call(methods.Plain, methods.Plain)) -> Result(methods.Plain, Status),
+    early: fn(methods.Plain, handler.Call(methods.Plain, methods.Plain)) -> Result(methods.Plain, Status),
+    early_watch: fn(methods.Plain, handler.Call(methods.Plain, methods.Plain)) -> Result(Nil, Status),
     everything: fn(handler.Call(methods.Plain, methods.Plain)) -> Result(Nil, Status),
   )
 }
@@ -398,6 +455,8 @@ pub fn routes(handlers: Handlers) -> List(server.Route) {
     server.unary(incremental_method(), handlers.incremental),
     server.server_streaming(urgent_method(), handlers.urgent),
     server.unary(empty_priority_method(), handlers.empty_priority),
+    server.unary(early_method(), handlers.early),
+    server.server_streaming(early_watch_method(), handlers.early_watch),
     server.bidi(everything_method(), handlers.everything),
   ]
 }
@@ -560,6 +619,22 @@ pub fn empty_priority(
   options: client.Options,
 ) -> Result(client.Reply(methods.Plain), Status) {
   client.unary(channel, empty_priority_method(), request, options)
+}
+
+/// Calls `Early`.
+pub fn early(
+  channel: Channel, request: methods.Plain,
+  options: client.Options,
+) -> Result(client.Reply(methods.Plain), Status) {
+  client.unary(channel, early_method(), request, options)
+}
+
+/// Calls `EarlyWatch`.
+pub fn early_watch(
+  channel: Channel, request: methods.Plain,
+  options: client.Options,
+) -> Result(client.Call(methods.Plain, methods.Plain), Status) {
+  client.server_stream(channel, early_watch_method(), request, options)
 }
 
 /// Calls `Everything`.

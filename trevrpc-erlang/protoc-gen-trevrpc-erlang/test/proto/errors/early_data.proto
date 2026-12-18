@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package example.errors;
+
+import "trevrpc/options.proto";
+
+service EarlyData {
+  rpc Upload(stream Empty) returns (Empty) {
+    option (trevrpc.method) = {early_data: true};
+  }
+}
+
+message Empty {}

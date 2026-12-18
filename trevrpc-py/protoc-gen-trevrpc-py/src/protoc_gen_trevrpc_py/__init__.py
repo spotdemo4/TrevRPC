@@ -169,13 +169,14 @@ def _generate_descriptors(f: File, service: DescService) -> None:
                     _PRIORITY,
                     f"(urgency={urgency}, incremental={priority.incremental}),",
                 )
-            # The Python client sends no early data; the option is only checked.
-            if settings.early_data and method.method_kind in ("client_streaming", "bidi_streaming"):
-                msg = (
-                    f"{service.type_name}.{method.name}: early_data requires a unary or "
-                    "server-streaming method"
-                )
-                raise ValueError(msg)
+            if settings.early_data:
+                if method.method_kind in ("client_streaming", "bidi_streaming"):
+                    msg = (
+                        f"{service.type_name}.{method.name}: early_data requires a unary or "
+                        "server-streaming method"
+                    )
+                    raise ValueError(msg)
+                f.print("    early_data=True,")
         f.print(")")
         with f.doc():
             f.print(f"The {service.type_name}.{method.name} method.")

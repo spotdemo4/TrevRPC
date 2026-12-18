@@ -25,6 +25,7 @@ pub fn echo_method() -> schema.Method(shapes.Reply, shapes.Reply) {
     request_delivery: schema.Reliable,
     response_delivery: schema.Reliable,
     priority: option.None,
+    early_data: False,
   )
 }
 

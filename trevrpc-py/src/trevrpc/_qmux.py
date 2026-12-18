@@ -754,9 +754,12 @@ class QMuxSession:
 
     # Streams
 
-    async def open_stream(self, max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
+    async def open_stream(
+        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
+    ) -> Stream:
         """Opens a bidirectional stream, waiting for the peer's stream limit. The stream sends by
-        `priority`, its call's, or as urgency 3, incremental, without one."""
+        `priority`, its call's, or as urgency 3, incremental, without one. QMux over TLS sends no
+        early data, so `early` changes nothing."""
         while True:
             if self.error is not None:
                 raise self.error

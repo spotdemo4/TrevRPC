@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, TypedDict, Unpack
 
+from aioquic import tls
 from protobuf import Message
 
 from ._call import (
@@ -60,7 +61,7 @@ class _Connection(Protocol):
     def close(self) -> None: ...
 
     async def open_stream(
-        self, max_frame_size: int, priority: RpcPriority | None = None
+        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
     ) -> Stream: ...
 
 
@@ -117,6 +118,18 @@ class ChannelOptions(TypedDict, total=False):
     """Whether calls may also encode the messages of a stream-compressed direction field by field
     against its earlier messages, which needs no zstd and shares the stream compression memory;
     `True` by default."""
+    early_data: bool
+    """Whether a QUIC connection that resumes a session sends calls as 0-RTT early data, a round
+    trip before its handshake completes, when the server accepts it; `False` by default. Anyone on
+    the path can replay early data, so only the calls of methods with the `early_data` method
+    option go early, and only unary and server-streaming ones without datagram messages, message
+    streams or priority updates; the others wait for the handshake. A resumed connection counts
+    as ready once it can send early, so it skips the race with QMux over TLS; when its handshake
+    does not complete within `connect_timeout`, it fails with its calls, and the next connection
+    starts afresh, without the session, racing QMux. When the server rejects early data, aioquic
+    sends it again
+    once the handshake completes: the server never saw it. Early data is not forward secret, and
+    that includes the connection metadata. QMux over TLS never sends early data."""
     validator: Validator
     """Checks every request message before it is sent, such as
     `trevrpc.protovalidate.RequestValidator()` for `buf.validate` rules. A request it rejects is not
@@ -190,6 +203,9 @@ class Channel:
         self.connection_metadata = ConnectionMetadataSource(options.get("connection_metadata"))
         validator = options.get("validator")
         self.validator = MessageValidator(validator) if validator is not None else None
+        self._early_data = options.get("early_data", False)
+        self._session_ticket: tls.SessionTicket | None = None
+        """The newest session ticket a QUIC connection got, which the next one resumes, once."""
         self._quic_failed_at: float | None = None
         """When QMux last won a race, while reconnects skip QUIC."""
         self._connection: _Connection | None = None
@@ -331,6 +347,8 @@ class Channel:
             raise TrevRpcError(Code.UNAVAILABLE, f"transport unavailable: {error}") from error
 
     async def _dial_quic(self, host: str, port: int) -> _Connection:
+        # A ticket resumes one connection: the server sends the next ones new tickets.
+        ticket, self._session_ticket = self._session_ticket, None
         return await QuicTransport.connect(
             host,
             port,
@@ -340,7 +358,14 @@ class Channel:
             verify=self._verify,
             max_frame_size=self.max_frame_size,
             idle_timeout=self._idle_timeout,
+            session_ticket=ticket,
+            session_ticket_handler=self._keep_session_ticket,
+            early_data=self._early_data,
+            handshake_timeout=self._connect_timeout,
         )
+
+    def _keep_session_ticket(self, ticket: tls.SessionTicket) -> None:
+        self._session_ticket = ticket
 
     async def _dial_qmux(self, host: str, port: int) -> _Connection:
         return await QMuxSession.connect(
@@ -355,10 +380,14 @@ class Channel:
             tcp_user_timeout=self._tcp_user_timeout,
         )
 
-    async def open_stream(self, max_frame_size: int, priority: RpcPriority | None = None) -> Stream:
-        """Opens a stream for a call of `priority` on the current connection."""
+    async def open_stream(
+        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
+    ) -> Stream:
+        """Opens a stream for a call of `priority` on the current connection. A connection that
+        sends early data opens it before its handshake completes only for a call that may go as
+        early data (`early`)."""
         connection = await self._connected()
-        return await connection.open_stream(max_frame_size, priority)
+        return await connection.open_stream(max_frame_size, priority, early=early)
 
     # Calls, which generated clients make
 

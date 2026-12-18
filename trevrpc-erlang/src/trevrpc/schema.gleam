@@ -71,6 +71,12 @@ pub type Method(request, response) {
     /// The default priority of the method's calls, which a call's own
     /// overrides, and of its responses, for calls whose request carries none.
     priority: Option(Priority),
+    /// Whether the method's calls may run from 0-RTT early data, which can
+    /// be replayed: the method's `early_data` option. A channel with
+    /// `early_data` sends them early on a resumed connection, and a server
+    /// with `early_data` runs them as they arrive; only unary and
+    /// server-streaming methods can take it.
+    early_data: Bool,
   )
 }
 
@@ -88,5 +94,6 @@ pub fn raw(path: String) -> Method(BitArray, BitArray) {
     request_delivery: Reliable,
     response_delivery: Reliable,
     priority: None,
+    early_data: False,
   )
 }

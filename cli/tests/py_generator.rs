@@ -90,6 +90,7 @@ const CASES: &[Case] = &[
         ],
     ),
     Case::ok("editions", "editions", &[]),
+    Case::ok("early-data", "early_data", &[]),
     Case::fails(
         "error-request-delivery",
         "errors/request_delivery",

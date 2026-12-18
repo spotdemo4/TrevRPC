@@ -50,6 +50,10 @@ that calls it on a `m:trevrpc_channel`.
     urgent/3,
     empty_priority/2,
     empty_priority/3,
+    early/2,
+    early/3,
+    early_watch/2,
+    early_watch/3,
     everything/1,
     everything/2
 ]).
@@ -115,6 +119,12 @@ that calls it on a `m:trevrpc_channel`.
 
 -callback empty_priority(methods_pb:'example.options.Plain'(), trevrpc_call:call()) ->
     {ok, methods_pb:'example.options.Plain'()} | {error, trevrpc_status:status()}.
+
+-callback early(methods_pb:'example.options.Plain'(), trevrpc_call:call()) ->
+    {ok, methods_pb:'example.options.Plain'()} | {error, trevrpc_status:status()}.
+
+-callback early_watch(methods_pb:'example.options.Plain'(), trevrpc_call:call()) ->
+    ok | {error, trevrpc_status:status()}.
 
 -callback everything(trevrpc_call:call()) ->
     ok | {error, trevrpc_status:status()}.
@@ -203,6 +213,14 @@ that calls it on a `m:trevrpc_channel`.
             (methods_pb:'example.options.Plain'(), trevrpc_call:call()) ->
                 {ok, methods_pb:'example.options.Plain'()} | {error, trevrpc_status:status()}
         ),
+        early => fun(
+            (methods_pb:'example.options.Plain'(), trevrpc_call:call()) ->
+                {ok, methods_pb:'example.options.Plain'()} | {error, trevrpc_status:status()}
+        ),
+        early_watch => fun(
+            (methods_pb:'example.options.Plain'(), trevrpc_call:call()) ->
+                ok | {error, trevrpc_status:status()}
+        ),
         everything => fun(
             (trevrpc_call:call()) ->
                 ok | {error, trevrpc_status:status()}
@@ -239,6 +257,8 @@ routes(Module) when is_atom(Module) ->
         incremental => fun Module:incremental/2,
         urgent => fun Module:urgent/2,
         empty_priority => fun Module:empty_priority/2,
+        early => fun Module:early/2,
+        early_watch => fun Module:early_watch/2,
         everything => fun Module:everything/1
     });
 routes(Handlers) when is_map(Handlers) ->
@@ -452,6 +472,29 @@ routes(Handlers) when is_map(Handlers) ->
                 request_type => <<"example.options.Plain">>,
                 response_type => <<"example.options.Plain">>,
                 priority => #{urgency => 3, incremental => false},
+                codec => #{
+                    decode => fun(Bin) -> methods_pb:decode_msg(Bin, 'example.options.Plain') end,
+                    encode => fun(Message) -> methods_pb:encode_msg(Message, 'example.options.Plain') end
+                }
+            }},
+        early =>
+            {<<"/example.options.Opts/Early">>, #{
+                kind => unary,
+                request_type => <<"example.options.Plain">>,
+                response_type => <<"example.options.Plain">>,
+                early_data => true,
+                codec => #{
+                    decode => fun(Bin) -> methods_pb:decode_msg(Bin, 'example.options.Plain') end,
+                    encode => fun(Message) -> methods_pb:encode_msg(Message, 'example.options.Plain') end
+                }
+            }},
+        early_watch =>
+            {<<"/example.options.Opts/EarlyWatch">>, #{
+                kind => server_streaming,
+                request_type => <<"example.options.Plain">>,
+                response_type => <<"example.options.Plain">>,
+                priority => #{urgency => 2, incremental => false},
+                early_data => true,
                 codec => #{
                     decode => fun(Bin) -> methods_pb:decode_msg(Bin, 'example.options.Plain') end,
                     encode => fun(Message) -> methods_pb:encode_msg(Message, 'example.options.Plain') end
@@ -926,6 +969,55 @@ empty_priority(Channel, Request, Options) ->
         }
     },
     trevrpc_client:unary(Channel, <<"/example.options.Opts/EmptyPriority">>, Request, maps:merge(Schema, Options)).
+
+-doc "Calls Early with no call options.".
+-spec early(pid(), methods_pb:'example.options.Plain'()) ->
+    {ok, methods_pb:'example.options.Plain'(), #{
+        headers := trevrpc_metadata:metadata(), trailers := trevrpc_metadata:metadata()
+    }}
+    | {error, trevrpc_status:status()}.
+early(Channel, Request) ->
+    early(Channel, Request, #{}).
+
+-doc "Calls Early; see `trevrpc_client:unary/4` for `Options`.".
+-spec early(pid(), methods_pb:'example.options.Plain'(), trevrpc_client:options()) ->
+    {ok, methods_pb:'example.options.Plain'(), #{
+        headers := trevrpc_metadata:metadata(), trailers := trevrpc_metadata:metadata()
+    }}
+    | {error, trevrpc_status:status()}.
+early(Channel, Request, Options) ->
+    Schema = #{
+        request_type => <<"example.options.Plain">>,
+        response_type => <<"example.options.Plain">>,
+        early_data => true,
+        codec => #{
+            decode => fun(Bin) -> methods_pb:decode_msg(Bin, 'example.options.Plain') end,
+            encode => fun(Message) -> methods_pb:encode_msg(Message, 'example.options.Plain') end
+        }
+    },
+    trevrpc_client:unary(Channel, <<"/example.options.Opts/Early">>, Request, maps:merge(Schema, Options)).
+
+-doc "Calls EarlyWatch with no call options.".
+-spec early_watch(pid(), methods_pb:'example.options.Plain'()) ->
+    {ok, trevrpc_client:call()} | {error, trevrpc_status:status()}.
+early_watch(Channel, Request) ->
+    early_watch(Channel, Request, #{}).
+
+-doc "Calls EarlyWatch; see `trevrpc_client:server_stream/4` for `Options`.".
+-spec early_watch(pid(), methods_pb:'example.options.Plain'(), trevrpc_client:options()) ->
+    {ok, trevrpc_client:call()} | {error, trevrpc_status:status()}.
+early_watch(Channel, Request, Options) ->
+    Schema = #{
+        request_type => <<"example.options.Plain">>,
+        response_type => <<"example.options.Plain">>,
+        priority => #{urgency => 2, incremental => false},
+        early_data => true,
+        codec => #{
+            decode => fun(Bin) -> methods_pb:decode_msg(Bin, 'example.options.Plain') end,
+            encode => fun(Message) -> methods_pb:encode_msg(Message, 'example.options.Plain') end
+        }
+    },
+    trevrpc_client:server_stream(Channel, <<"/example.options.Opts/EarlyWatch">>, Request, maps:merge(Schema, Options)).
 
 -doc "Starts a call to Everything with no call options.".
 -spec everything(pid()) -> {ok, trevrpc_client:call()} | {error, trevrpc_status:status()}.
