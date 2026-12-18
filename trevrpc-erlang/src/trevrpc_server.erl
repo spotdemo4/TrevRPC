@@ -389,9 +389,13 @@ cooperates.
     field_compression => boolean(),
     %% Whether native QUIC calls of routes with `early_data => true` run
     %% as they arrive in 0-RTT early data, a round trip before the handshake
-    %% completes (off by default). erlang_quic accepts early data on every
-    %% resumed connection whatever this says, so the server holds every
-    %% other call until the handshake completes, which a replay never does.
+    %% completes (off by default). Off, the server's session tickets leave
+    %% 0-RTT out, so clients send nothing early, and early data a client
+    %% offers anyway, with a ticket from before, is rejected: the client
+    %% sends the calls again once the handshake completes. On, erlang_quic
+    %% accepts early data on every resumed connection, so the server holds
+    %% every call of a route without `early_data => true` until the
+    %% handshake completes, which a replay never does.
     %% A call that runs from early data can be replayed, from any source
     %% address: do not key its rate limits or authorization on the peer in
     %% `t:call_info/0`. erlang_quic sends no response before the handshake
@@ -491,9 +495,6 @@ cooperates.
 -define(STREAM_COMPRESSION_MEMORY, 268435456).
 -define(HTTP_PATH, <<"/trevrpc">>).
 -define(H3, <<"h3">>).
-%% Where a QUIC connection's process keeps the client's server name from
-%% the SNI hook to the ALPN hook.
--define(SERVER_NAME_KEY, {?MODULE, server_name}).
 %% How long a stopping server waits at most for its QUIC connections to
 %% drain before it closes the listener's socket; see close_quic/2.
 -define(QUIC_DRAIN_WAIT, 2000).
@@ -792,7 +793,11 @@ listen(Opts, Credentials, Compression, Validators) ->
         maps:merge(
             QuicOpts0#{
                 extra_socket_opts => [{ip, maps:get(ip, Opts, {0, 0, 0, 0})}],
-                address_validation => address_validation(Opts)
+                address_validation => address_validation(Opts),
+                %% Without early_data, the tickets the listener issues
+                %% leave 0-RTT out, and it rejects early data a client
+                %% offers anyway, still resuming the session.
+                early_data => maps:get(early_data, Config)
             },
             webtransport_quic(Config)
         ),
@@ -857,9 +862,24 @@ start_quic(N, Port, Opts) ->
                 {error, already_present} ->
                     start_quic(N + 1, Port, Opts);
                 {error, Reason} ->
-                    {error, Reason}
+                    case start_failure(Reason) of
+                        eaddrinuse -> {error, eaddrinuse};
+                        _ -> {error, Reason}
+                    end
             end
     end.
+
+%% Why erlang_quic's supervisors failed to start a listener: a port that
+%% another socket holds comes back as `eaddrinuse` inside a child start
+%% failure of each supervisor level.
+start_failure({{shutdown, _} = Shutdown, _Child}) ->
+    start_failure(Shutdown);
+start_failure({shutdown, {failed_to_start_child, _, Reason}}) ->
+    start_failure(Reason);
+start_failure({failed_to_start_child, _, Reason}) ->
+    start_failure(Reason);
+start_failure(Reason) ->
+    Reason.
 
 %% The QUIC options WebTransport needs (draft-ietf-webtrans-http3 Section
 %% 3.1): RESET_STREAM_AT, and resets that carry their stream's final size,
@@ -891,22 +911,17 @@ quic_handlers(Start, Credentials, Timeout, Config) ->
     #{
         alpn => [trevrpc:alpn(), ?H3],
         connection_handler => Start,
-        %% erlang_quic tells the ALPN hook nothing of the server name the
-        %% client sent, which HTTP/3 requests must name (see
-        %% trevrpc_http:misdirected/2). quic:server_name/1 asks the
-        %% connection process, which runs the hook and waits in it for the
-        %% owner, so neither can call it there. The SNI hook runs just
-        %% before it in the same connection process, so it leaves the name
-        %% there, and presents the server's certificate as without it.
+        %% The ALPN hook gets the server name the client sent, which HTTP/3
+        %% requests must name (see trevrpc_http:misdirected/2); it is left
+        %% out when the client sent none. The SNI hook only presents the
+        %% certificate for it.
         sni_callback => fun(ServerName) ->
-            _ = put(?SERVER_NAME_KEY, ServerName),
             trevrpc_quic:resolve(Credentials, quic_hello(ServerName), Timeout)
         end,
         alpn_handler => fun
-            (Conn, ?H3, Owner) ->
-                serve_h3(Conn, Owner, erase(?SERVER_NAME_KEY), Config);
-            (Conn, _Alpn, Owner) ->
-                _ = erase(?SERVER_NAME_KEY),
+            (Conn, ?H3, Owner, Info) ->
+                serve_h3(Conn, Owner, maps:get(server_name, Info, undefined), Config);
+            (Conn, _Alpn, Owner, _Info) ->
                 %% Every stream the client opens starts in manual flow
                 %% control (see trevrpc_transport:hold_streams/1).
                 ok = trevrpc_transport:hold_streams({quic, Conn}),

@@ -20,11 +20,9 @@ client also has a TCP fallback for networks that block UDP.
 The Erlang runtime serves native QUIC, QMux over TLS, WebTransport, QMux over WebSocket and the
 HTTP mapping over HTTP/3 and HTTP/2, and calls native QUIC and QMux over TLS, as the Go and Rust
 runtimes do. Browsers reach it over every lane, the app lanes' page coming from its HTTP fallback,
-and the Android client over HTTP/3 and HTTP/2. Its server runs every scenario but
-`editions` and `early-data`, `validation` included, with `trevrpc_protovalidate`, and its client
-runs every scenario but `editions`: gpb cannot represent editions files, so the Erlang generator
-refuses `editions.proto`, and erlang_quic drops some 0-RTT datagrams (see
-[Partial runtimes](#partial-runtimes)).
+and the Android client over HTTP/3 and HTTP/2. Its server and client run every scenario but
+`editions`, `validation` included, with `trevrpc_protovalidate`: gpb cannot represent editions
+files, so the Erlang generator refuses `editions.proto` (see [Partial runtimes](#partial-runtimes)).
 
 The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario.
@@ -84,17 +82,6 @@ other runtime, a scenario the server leaves out fails the run. Removing the exem
 deleting its entry in `harness.py`, once the Erlang runtime serves and calls `EditionsEcho`, and
 then putting `editions` back in `server_scenarios` of the Erlang server and replacing its
 client's `unsupported` entry with the scenario.
-
-A second exemption is narrower: Erlang servers, but not the Erlang client, may skip `early-data`.
-erlang_quic 3.4.0 drops a 0-RTT datagram that arrives right behind the connection's Initial
-([#1181](https://trev.zip/llc/TrevRPC/issues/1181)), as quic-go sends one now and then, so an early
-call can reach an Erlang server only after the handshake, and the cell fails at random. The Erlang
-server serves `EarlyDataEcho` but leaves `early-data` out of its readiness line, so every client
-skips it against that server, while the Erlang client runs it against the other servers. A
-readiness line lists scenarios for every lane at once, so this also skips the Erlang server's
-QMux, fallback, browser and Android cells, whose `late` call would pass. Removing
-the exemption takes a release of erlang_quic that fixes #1181, then deleting the entry in
-`harness.py` and putting `early-data` back in `server_scenarios` of the Erlang server.
 
 Every run that skipped
 anything ends with a summary of the skipped cells and of the passing cells that

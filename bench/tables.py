@@ -233,10 +233,8 @@ def datagrams(cell: Cell) -> bool:
 def priority(cell: Cell) -> bool:
     """Each runtime's client against its own server: paced messages of 64 bytes at 100 a second,
     which take the next turn even under round robin, and of 64 KiB at 10 a second, which a bulk call
-    of the same priority halves the bandwidth of. Erlang's paced-bulk over QUIC is left out: no
-    paced echo arrives in its window next to a bulk call of the same urgency (#893)."""
-    starved = cell.client == "erlang" and cell.transport == "quic" and cell.scenario == "paced-bulk"
-    return own_server(cell) and (cell.size, cell.rate) in ((64, 100), (65536, 10)) and not starved
+    of the same priority halves the bandwidth of."""
+    return own_server(cell) and (cell.size, cell.rate) in ((64, 100), (65536, 10))
 
 
 # The (size, rate) loads of the live table: 100 KiB frames at 10 a second and 16 KiB frames at 60,

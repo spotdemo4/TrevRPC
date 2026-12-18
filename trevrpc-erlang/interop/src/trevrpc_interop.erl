@@ -47,11 +47,8 @@ implement as skipped.
 -doc """
 The scenarios this server passes; clients skip the others. Every scenario of
 interop/README.md but `editions`, whose service the runtime cannot serve
-until gpb can represent editions files (see `m:trevrpc_interop_client`), and
-`early-data`: erlang_quic 3.4.0 drops a 0-RTT datagram that arrives right
-behind the connection's Initial, so an early call can reach this server only
-after the handshake (#1181). The server serves `EarlyDataEcho` all the same.
-`interop/harness.py` allows exactly these skips.
+until gpb can represent editions files (see `m:trevrpc_interop_client`).
+`interop/harness.py` allows exactly this skip.
 """.
 -spec server_scenarios() -> [binary()].
 server_scenarios() ->
@@ -79,7 +76,8 @@ server_scenarios() ->
         <<"validation">>,
         <<"transport">>,
         <<"priority">>,
-        <<"priority-update">>
+        <<"priority-update">>,
+        <<"early-data">>
     ].
 
 -doc "Runs the command line after `-extra`.".

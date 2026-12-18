@@ -3,11 +3,12 @@
 %% The calling process hands each MESSAGE or ZSTD_MESSAGE frame to a
 %% process of its own and goes on: that process packs the frames that are
 %% queued when it gets to them into as few datagrams as fit, in order,
-%% without waiting for more, as the protocol asks. erlang_quic puts each
-%% datagram in a packet of its own, through the one process of the
-%% connection, so a datagram per message would cost a packet per message;
-%% while one datagram is being sent the next messages queue, and a sender
-%% that keeps up still sends each message at once.
+%% without waiting for more, as the protocol asks. erlang_quic packs the
+%% datagrams of concurrent sends into shared packets, but each still goes
+%% through the one process of the connection, so a datagram per message would
+%% cost a call per message; while one datagram is being sent the next
+%% messages queue, and a sender that keeps up still sends each message at
+%% once.
 %%
 %% The two processes share an `atomics` array: the frames handed over and
 %% not sent yet, and their bytes, which bound the queue (a caller past 128

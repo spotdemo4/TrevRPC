@@ -1,8 +1,9 @@
 %% 0-RTT early data over native QUIC: a channel that resumes a session sends
 %% the calls of methods that take early data before its handshake completes;
 %% the server runs them at once when it takes early data, and holds every
-%% other call until the handshake completes, which a replay never does; and
-%% a call the server rejected early is sent again, once.
+%% other call until the handshake completes, which a replay never does; a
+%% server without early data rejects what a client offers anyway; and a call
+%% the server rejected early is sent again, once.
 %%
 %% A relay between the channel and the server holds back the packets that
 %% complete the channel's handshake until the test releases them, so nothing
@@ -13,12 +14,14 @@
 -module(trevrpc_early_data_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("quic/include/quic.hrl").
 
 -export([log/2]).
 
 -define(SAFE, <<"/test.Early/Safe">>).
 -define(UNSAFE, <<"/test.Early/Unsafe">>).
 -define(WATCH, <<"/test.Early/Watch">>).
+-define(HANG, <<"/test.Early/Hang">>).
 -define(WAIT, 10000).
 
 early_data_test_() ->
@@ -26,10 +29,16 @@ early_data_test_() ->
         [
             {"opted-in calls run before the handshake, others wait",
                 {timeout, 60, fresh(fun runs_only_opted_in_calls/0)}},
-            {"a server without early data holds every call",
-                {timeout, 60, fresh(fun server_without_early_data_holds_every_call/0)}},
+            {"a server without early data issues no 0-RTT tickets",
+                {timeout, 60, fresh(fun server_without_early_data_issues_no_early_tickets/0)}},
+            {"a server without early data rejects early calls, which are sent again",
+                {timeout, 60, fresh(fun server_without_early_data_rejects_early_calls/0)}},
             {"calls the server rejected early are sent again",
                 {timeout, 60, fresh(fun rejected_calls_are_sent_again/0)}},
+            {"an early call cancelled before the handshake completes is reset at the server",
+                {timeout, 60, fresh(fun early_call_cancelled_before_the_handshake/0)}},
+            {"a rejection gives back the stream slots of the early calls",
+                {timeout, 60, fresh(fun rejected_calls_give_back_their_stream_slots/0)}},
             {"a held open fails at its call's deadline",
                 {timeout, 60, fresh(fun held_open_fails_at_its_deadline/0)}},
             {"held opens wait through the rest of the race",
@@ -93,6 +102,18 @@ start_server(Credentials, EarlyData, Opts) ->
             routes => #{
                 ?SAFE => #{kind => unary, handler => Echo(safe), early_data => true},
                 ?UNSAFE => #{kind => unary, handler => Echo(unsafe)},
+                %% Tells the test its process, then waits for the server to
+                %% end it: when the client cancels the call.
+                ?HANG => #{
+                    kind => server_streaming,
+                    early_data => true,
+                    handler => fun(_Request, _Call) ->
+                        Self ! {hanging, self()},
+                        receive
+                            never -> ok
+                        end
+                    end
+                },
                 ?WATCH => #{
                     kind => server_streaming,
                     early_data => true,
@@ -301,32 +322,98 @@ runs_only_opted_in_calls() ->
         trevrpc_server:stop(Server)
     end.
 
-server_without_early_data_holds_every_call() ->
+%% The tickets of a server without early data leave 0-RTT out, so a channel
+%% that resumes with one sends everything after the handshake, and the
+%% server has no early call to hold.
+server_without_early_data_issues_no_early_tickets() ->
     Credentials = trevrpc_test_tls:credentials(),
     Server = start_server(Credentials, false),
     {ok, Port} = trevrpc_server:port(Server),
     Relay = trevrpc_test_early_relay:start(Port),
     Channel = primed_channel(Credentials, Relay),
     try
-        ok = trevrpc_test_early_relay:hold(Relay),
-        resume(Channel),
+        ?assertEqual(0, ticket_early_data(Channel)),
+        %% The resumed connection holds no 0-RTT keys, so a call that may go
+        %% early waits for the handshake like any other.
+        #{transport := {quic, Conn}} = trevrpc_channel:early_state(Channel),
+        ok = quic:close(Conn, normal),
+        ok = until_reconnected(Channel, Conn),
+        ?assertMatch(#{early := false}, trevrpc_channel:early_state(Channel)),
         Safe = spawn_call(Channel, ?SAFE, <<"safe">>, #{early_data => true}),
-        %% erlang_quic accepts the early data, and the server holds the call.
-        receive
-            {held, ?SAFE} -> ok
-        after ?WAIT -> error(not_held)
-        end,
-        ?assertNot(waiting({ran, safe})),
-        ok = trevrpc_test_early_relay:release(Relay),
         ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
         ran(safe),
-        %% The server held it, so it ran after the handshake.
-        ?assertEqual(false, early_flag(safe))
+        ?assertEqual(false, early_flag(safe)),
+        no_more_runs(Channel)
     after
         closed(Channel),
         trevrpc_test_early_relay:stop(Relay),
         trevrpc_server:stop(Server)
     end.
+
+%% Early data that a client offers a server without early data anyway, with a
+%% ticket that allows it, as one from before the server turned it off does,
+%% is rejected while the session resumes, and the channel sends the call
+%% again after the handshake. The server does not run it early, and its QUIC
+%% connection says the early data was not accepted. (A server that accepts
+%% early data and holds the call looks the same to the call, and a call of
+%% the client's first 1-RTT flight can be held for a moment as well, so the
+%% server's `early_data_held` reports tell nothing here.)
+server_without_early_data_rejects_early_calls() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, false),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        allow_early_data(Channel),
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Safe = spawn_call(Channel, ?SAFE, <<"safe">>, #{early_data => true}),
+        ?assertNot(waiting({ran, safe})),
+        ok = trevrpc_test_early_relay:release(Relay),
+        ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+        ran(safe),
+        ?assertEqual(false, early_flag(safe)),
+        #{transport := {quic, Resumed}} = trevrpc_channel:early_state(Channel),
+        ?assertEqual(false, quic:early_data_accepted(Resumed)),
+        no_more_runs(Channel)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% Waits until the channel has a ready connection other than `Old`, for at
+%% most ?WAIT ms. A connection without 0-RTT keys sends the channel's test
+%% process no event, so this asks the channel.
+until_reconnected(Channel, Old) ->
+    until_reconnected(Channel, Old, erlang:monotonic_time(millisecond) + ?WAIT).
+
+until_reconnected(Channel, Old, Deadline) ->
+    case trevrpc_channel:early_state(Channel) of
+        #{status := ready, transport := {quic, Conn}} when Conn =/= Old ->
+            ok;
+        State ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true ->
+                    timer:sleep(10),
+                    until_reconnected(Channel, Old, Deadline);
+                false ->
+                    error({not_reconnected, State})
+            end
+    end.
+
+%% The early data allowance of the channel's session ticket.
+ticket_early_data(Channel) ->
+    #session_ticket{max_early_data = MaxEarlyData} = trevrpc_channel:session_ticket(Channel),
+    MaxEarlyData.
+
+%% Gives the channel's session ticket the early data allowance of a ticket
+%% from a server that took early data.
+allow_early_data(Channel) ->
+    trevrpc_channel:update_session_ticket(Channel, fun(#session_ticket{} = Ticket) ->
+        Ticket#session_ticket{max_early_data = 16#ffffffff}
+    end).
 
 rejected_calls_are_sent_again() ->
     Credentials = trevrpc_test_tls:credentials(),
@@ -355,6 +442,86 @@ rejected_calls_are_sent_again() ->
         ?assertEqual(false, early_flag(watch)),
         %% The connection serves calls as usual afterwards, and each call
         %% ran once.
+        no_more_runs(Channel)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server),
+        trevrpc_server:stop(Other)
+    end.
+
+%% A call sent as early data takes its priority, and a client that cancels it
+%% resets its stream in 0-RTT packets too, so the server ends the handler
+%% before the handshake completes, which the relay holds back for the whole
+%% test.
+early_call_cancelled_before_the_handshake() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        {ok, Call} = trevrpc_client:server_stream(Channel, ?HANG, <<"hang">>, #{
+            timeout => ?WAIT, early_data => true, priority => #{urgency => 1, incremental => false}
+        }),
+        Handler =
+            receive
+                {hanging, Pid} -> Pid
+            after ?WAIT -> error(not_run)
+            end,
+        Monitor = monitor(process, Handler),
+        ok = trevrpc_client:cancel(Call),
+        receive
+            {'DOWN', Monitor, process, Handler, _} -> ok
+        after ?WAIT -> error(handler_not_ended)
+        end,
+        %% The handshake never completed: the stream was reset early.
+        ?assertMatch(#{early := true}, trevrpc_channel:early_state(Channel)),
+        ok = trevrpc_test_early_relay:release(Relay),
+        no_more_runs(Channel)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% A server that rejects early data never saw the streams of the calls sent
+%% early, and gives their stream slots back: the calls go again on the
+%% first stream ids, within the few streams the server allows, where they
+%% used to wait for stream credit that never came. The channel sent them on
+%% the limits of the server that issued its ticket, which allow more. The
+%% server may refuse a call for more concurrent calls than it allows, which
+%% is no stall. A slot the channel did not give back shows as a call that
+%% waits for stream credit until its timeout, which fails the test, since
+%% every call must end in a result or that refusal.
+rejected_calls_give_back_their_stream_slots() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    %% Two concurrent calls, so eight QUIC streams, for five calls sent early.
+    Other = start_server(Credentials, true, #{max_streams_per_connection => 2}),
+    {ok, Port} = trevrpc_server:port(Server),
+    {ok, OtherPort} = trevrpc_server:port(Other),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:retarget(Relay, OtherPort),
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Calls = [
+            spawn_call(Channel, ?SAFE, integer_to_binary(N), #{early_data => true})
+         || N <- lists:seq(1, 5)
+        ],
+        ok = trevrpc_test_early_relay:release(Relay),
+        Results = [result(Ref) || Ref <- Calls],
+        Refused = {error, #{code => unavailable, message => <<"too many concurrent RPCs">>}},
+        ?assertEqual([], [R || R <- Results, element(1, R) =/= ok, R =/= Refused]),
+        %% Two calls at a time fit, and ran after the handshake.
+        Ran = [R || {ok, _, _} = R <- Results],
+        ?assert(length(Ran) >= 2),
+        _ = [ran(safe) || _ <- Ran],
+        _ = [?assertEqual(false, early_flag(safe)) || _ <- Ran],
         no_more_runs(Channel)
     after
         closed(Channel),

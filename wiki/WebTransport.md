@@ -80,7 +80,7 @@ The server's own origin is derived from the request's authority, which the brows
 }).
 ```
 
-`webtransport => true` serves WebTransport over HTTP/3, through [erlang-webtransport](https://github.com/benoitc/erlang-webtransport), and QMux over WebSocket on the TCP listener, both at `http_path` (default `/trevrpc`); other paths go to the [HTTP fallback](HTTP3.md#serving-other-http-content), or get `404` without one. `webtransport_admission` decides both, as in Go: the default, `trevrpc_admission:no_origin/1`, refuses every request with an `Origin`, and `trevrpc_admission:same_origin/1` admits like Go's `SameOriginAdmission`. In Gleam, `webtransport` and `webtransport_origins` in `server.Config` do the same.
+`webtransport => true` serves WebTransport over HTTP/3, through TrevRPC's fork of [erlang-webtransport](https://trev.zip/forks/erlang-webtransport), and QMux over WebSocket on the TCP listener, both at `http_path` (default `/trevrpc`); other paths go to the [HTTP fallback](HTTP3.md#serving-other-http-content), or get `404` without one. `webtransport_admission` decides both, as in Go: the default, `trevrpc_admission:no_origin/1`, refuses every request with an `Origin`, and `trevrpc_admission:same_origin/1` admits like Go's `SameOriginAdmission`. In Gleam, `webtransport` and `webtransport_origins` in `server.Config` do the same.
 
 - Each HTTP/3 connection carries at most one WebTransport session; a second CONNECT gets `503`.
 - The server accepts Chrome's and Firefox's draft, Safari's, and the latest drafts.

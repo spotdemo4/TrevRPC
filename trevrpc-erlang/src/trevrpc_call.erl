@@ -363,8 +363,7 @@ send(Call, Response) ->
   updates: only the messages without one follow the call. Absent, the message
   takes the call's priority. It matters only to a message that goes on a
   message stream, over a transport that schedules streams by priority
-  (native QUIC, HTTP/3 and QMux; erlang_quic orders streams by urgency alone,
-  so it ignores the flag).
+  (native QUIC, HTTP/3 and QMux).
 
 `supersede/2` abandons the unfinished messages by the group and the layer.
 The options stay with the sender and are never sent, and matter only to a

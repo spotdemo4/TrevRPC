@@ -126,19 +126,7 @@ sending side.
 respond({h3, H3, _Quic}, Id, Status, Headers, Body) ->
     ?SAFE(quic_h3:respond(H3, Id, Status, Headers, iolist_to_binary(Body)));
 respond({h2, Conn}, Id, Status, Headers, Body) ->
-    Binary = iolist_to_binary(Body),
-    case ?SAFE(h2:respond(Conn, Id, Status, Headers, Binary)) of
-        %% erlang_h2 writes a body over 1 MiB, or over the peer's windows,
-        %% as a response head and then a non-blocking send_data/4, which
-        %% refuses, whole, a write over its 1 MiB send buffer. The head has
-        %% gone out by then and the body has not, so it goes out again with
-        %% the blocking write, which takes any size
-        %% (https://github.com/benoitc/erlang_h2/issues/59).
-        {error, send_buffer_full} ->
-            send_data({h2, Conn}, Id, Binary, true, infinity);
-        Result ->
-            Result
-    end;
+    ?SAFE(h2:respond(Conn, Id, Status, Headers, iolist_to_binary(Body)));
 respond({h1, Conn}, Id, Status, Headers, Body) ->
     Size = iolist_size(Body),
     Framed =

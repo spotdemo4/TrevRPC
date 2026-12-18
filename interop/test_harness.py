@@ -393,13 +393,16 @@ class ScenarioExemptionTest(unittest.TestCase):
             with self.subTest(client=client, server=server):
                 self.assertIsNone(harness.scenario_exemption("editions", client, server))
 
-    def test_erlang_is_exempt_from_early_data_only_as_a_server(self) -> None:
-        for client in ["go", "erlang", "chromium", "android", None]:
-            with self.subTest(client=client):
-                exemption = harness.scenario_exemption("early-data", client, "erlang")
-                assert exemption is not None
-                self.assertEqual("erlang servers", exemption.who)
-        for client, server in [("erlang", "go"), ("erlang", "rust"), ("erlang", None)]:
+    def test_no_runtime_is_exempt_from_early_data(self) -> None:
+        for client, server in [
+            ("go", "erlang"),
+            ("erlang", "erlang"),
+            ("chromium", "erlang"),
+            ("android", "erlang"),
+            ("erlang", "go"),
+            ("erlang", None),
+            (None, "erlang"),
+        ]:
             with self.subTest(client=client, server=server):
                 self.assertIsNone(harness.scenario_exemption("early-data", client, server))
 

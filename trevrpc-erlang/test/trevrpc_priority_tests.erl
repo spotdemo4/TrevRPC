@@ -303,8 +303,8 @@ call_priority_test(#{channel := Channel}) ->
     finish(Call).
 
 %% The client's stream, given no priority, keeps its transport's default:
-%% erlang_quic's urgency 3, not incremental (which erlang_quic ignores), or
-%% qmux's urgency 3, incremental.
+%% erlang_quic's urgency 3, not incremental, or qmux's urgency 3,
+%% incremental.
 route_default_test(#{channel := Channel, transport := Transport}) ->
     {ok, Call} = trevrpc_client:bidi(Channel, ?DEFAULTED, #{}),
     Default =

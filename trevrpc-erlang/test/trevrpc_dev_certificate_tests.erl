@@ -444,30 +444,73 @@ tcp_hash(Port) ->
 %% ends the stream before the client has sent it all, and the client then
 %% refuses the rest (#874); trevrpc_test_http:exchange/3 reads the refusal
 %% all the same. The body is also larger than the 1 MB erlang_h2 buffers
-%% past the window before it refuses a write that does not wait. The
-%% smallest frame size keeps the window to about one frame, so little of
-%% the body is in flight when the server resets the stream: over HTTP/2,
-%% erlang_h2 answers each late DATA frame with a reset and closes the
-%% connection past 100 of them a second (#884). Over HTTP/1.1
-%% the server closes the connection on a body it has not read, so the
-%% client may not get to read the refusal.
+%% past the window before it refuses a write that does not wait, and the
+%% window, at the default frame size, is big enough for far more than the
+%% 100 DATA frames a second of resets that closed the connection when
+%% erlang_h2 answered each frame the client had in flight with a reset of
+%% its own (#884): the follow-up request on the same connection must still
+%% get its answer. Over HTTP/2 the server's frames reach the client 50 ms
+%% late, so that the client has sent a window of the body by the time it
+%% reads the 405, as it has over a real network. The delay stands in for
+%% the network's latency; the test does not wait on it for anything.
 refused_body_test(Version, #{certificate := Certificate}) ->
     Server = start_server(#{
         development_certificate => Certificate,
         http => true,
-        http_path => <<"/api/rpc/">>,
-        max_frame_size => 16384
+        http_path => <<"/api/rpc/">>
     }),
     try
-        Client = connect(Version, Server),
-        Body = binary:copy(<<"x">>, 4 bsl 20),
-        {405, Refused, _} = exchange(
-            Client, request(<<"POST">>, <<"/api/rpc/certificate-hashes">>, []), Body
-        ),
-        ?assertEqual(<<"GET, HEAD">>, header(<<"allow">>, Refused)),
-        close(Client)
+        {Client, Proxy} = connect_late(Version, Server),
+        try
+            Body = binary:copy(<<"x">>, 16 bsl 20),
+            {405, Refused, _} = exchange(
+                Client, request(<<"POST">>, <<"/api/rpc/certificate-hashes">>, []), Body
+            ),
+            ?assertEqual(<<"GET, HEAD">>, header(<<"allow">>, Refused)),
+            [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),
+            {200, _, Hashes} = exchange(
+                Client, request(<<"GET">>, <<"/api/rpc/certificate-hashes">>, []), <<>>
+            ),
+            ?assertEqual(hashes_json(Current, Next), Hashes),
+            close(Client)
+        after
+            is_pid(Proxy) andalso exit(Proxy, kill)
+        end
     after
         trevrpc_server:stop(Server)
+    end.
+
+%% A client connected to the server over HTTP/2 through a proxy that delays
+%% the server's bytes by 50 ms; HTTP/3 connects directly.
+connect_late(h2, Server) ->
+    {ok, Port} = trevrpc_server:tcp_port(Server),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, ProxyPort} = inet:port(Listen),
+    Proxy = spawn(fun() ->
+        {ok, Front} = gen_tcp:accept(Listen),
+        {ok, Back} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
+        Self = self(),
+        _ = spawn_link(fun() -> pipe(Front, Back, 0, Self) end),
+        _ = spawn_link(fun() -> pipe(Back, Front, 50, Self) end),
+        receive
+            stop -> ok
+        end
+    end),
+    {trevrpc_test_http:connect(h2, ProxyPort), Proxy};
+connect_late(Version, Server) ->
+    {connect(Version, Server), undefined}.
+
+%% Copies the bytes of `From` to `To`, each chunk `Delay` ms after it came,
+%% in order.
+pipe(From, To, Delay, Owner) ->
+    case gen_tcp:recv(From, 0) of
+        {ok, Data} ->
+            Delay =:= 0 orelse timer:sleep(Delay),
+            _ = gen_tcp:send(To, Data),
+            pipe(From, To, Delay, Owner);
+        {error, _} ->
+            _ = gen_tcp:close(To),
+            ok
     end.
 
 published_test(Version, #{certificate := Certificate}) ->

@@ -3370,7 +3370,8 @@ listeners_test_() ->
                 {timeout, 30, fun() -> listeners_share_the_port(Credentials) end},
                 {timeout, 30, fun() -> default_listeners(Credentials) end},
                 {timeout, 60, fun() -> calls_over_listeners(Credentials) end},
-                fun() -> listeners_checked(Credentials) end
+                fun() -> listeners_checked(Credentials) end,
+                {timeout, 30, fun() -> port_in_use(Credentials) end}
             ]
         end}.
 
@@ -3401,6 +3402,36 @@ default_listeners(Credentials) ->
     try
         {_Name, Sup} = quic_listener(Server),
         ?assertEqual(Expected, length(quic_listener_sup:get_listeners(Sup)))
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+%% A server on the UDP port of a running one fails to start, whether either
+%% runs one listener or a pool, rather than sharing the port and taking part
+%% of the other's connections (#1208).
+port_in_use(Credentials) ->
+    _ = [port_in_use(Credentials, Listeners) || Listeners <- [1, 3]],
+    ok.
+
+port_in_use(Credentials, Listeners) ->
+    Server = start_server(Credentials, #{quic_listeners => Listeners}),
+    try
+        {ok, Port} = trevrpc_server:port(Server),
+        _ = [
+            ?assertEqual(
+                {error, eaddrinuse},
+                trevrpc_server:start(#{
+                    cert => maps:get(cert, Credentials),
+                    key => maps:get(key, Credentials),
+                    routes => routes(),
+                    port => Port,
+                    tcp => false,
+                    quic_listeners => Second
+                })
+            )
+         || Second <- [1, 3]
+        ],
+        ok
     after
         trevrpc_server:stop(Server)
     end.

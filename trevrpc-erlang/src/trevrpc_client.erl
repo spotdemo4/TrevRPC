@@ -507,9 +507,8 @@ connection_metadata({Id, Metadata}, _Info) ->
 open_stream(Channel, Deadline, Datagrams, Streaming, Priority, Timed) ->
     open_stream(Channel, Deadline, Datagrams, Streaming, Priority, Timed, false).
 
-%% A stream opened as 0-RTT early data takes no priority until its
-%% connection's handshake completes: erlang_quic refuses it, and the call
-%% runs at the default.
+%% A stream opened as 0-RTT early data takes its priority too: erlang_quic
+%% accepts it, and a reset or STOP_SENDING, before the handshake completes.
 open_stream(Channel, Deadline, Datagrams, Streaming, undefined, Timed, Early) ->
     trevrpc_channel:open_stream(Channel, Deadline, Datagrams, Streaming, Timed, Early);
 open_stream(Channel, Deadline, Datagrams, Streaming, Priority, Timed, Early) ->
@@ -787,8 +786,7 @@ send(Call, Request) ->
   when the call's priority changes, by `set_priority/2`: only the messages
   without one follow the call. Absent, the message takes the call's priority.
   It matters only to a message that goes on a message stream, over a transport
-  that schedules streams by priority (native QUIC, HTTP/3 and QMux;
-  erlang_quic orders streams by urgency alone, so it ignores the flag).
+  that schedules streams by priority (native QUIC, HTTP/3 and QMux).
 
 `supersede/2` abandons the unfinished messages by the group and the layer. The
 options stay with the sender and are never sent, and matter only to a message

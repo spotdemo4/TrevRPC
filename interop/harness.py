@@ -312,16 +312,6 @@ SCENARIO_EXEMPTIONS = (
         "EditionsEcho: its server leaves the scenario out of its readiness line and its client "
         "skips it (#1111)",
     ),
-    ScenarioExemption(
-        "erlang",
-        "early-data",
-        "erlang_quic 3.4.0 servers drop a 0-RTT datagram that arrives right behind the "
-        "connection's Initial, so an early call can reach the server only after the handshake: "
-        "the Erlang server leaves the scenario out of its readiness line until a release fixes "
-        "it (#1181), which also skips its QMux, fallback and browser cells, where the call "
-        "would report no early data and pass; the Erlang client runs it",
-        role="server",
-    ),
 )
 
 

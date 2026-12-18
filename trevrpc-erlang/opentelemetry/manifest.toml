@@ -11,17 +11,17 @@ packages = [
   { name = "erlang_ws", version = "0.7.0", build_tools = ["rebar3"], requirements = [], otp_app = "ws", source = "hex", outer_checksum = "9DDF680F01B64486724C204EBA82F9FD37D279D2671D5AC7D59412036FE510AD" },
   { name = "gleam_stdlib", version = "1.3.2", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "04442C1CCACFAB10349D5CC4FCA0CE6BEF23234731499BE2E24FDDFD0F9DFAF3" },
   { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
-  { name = "h2", version = "0.20.0", build_tools = ["rebar3"], requirements = [], otp_app = "h2", source = "hex", outer_checksum = "DC3EB643C5CEB690F106F069CDD77101E937A3CC33B8F310EDE02A94D0DA76C0" },
   { name = "idna", version = "8.0.0", build_tools = ["rebar3"], requirements = [], otp_app = "idna", source = "hex", outer_checksum = "E0C5CE7846F14515AF66142A55B8097D5F46D10DF9235E781F168BEF5622BCF9" },
   { name = "opentelemetry", version = "1.7.0", build_tools = ["rebar3"], requirements = ["opentelemetry_api"], otp_app = "opentelemetry", source = "hex", outer_checksum = "A9173B058C4549BF824CBC2F1D2FA2ADC5CDEDC22AA3F0F826951187BBD53131" },
   { name = "opentelemetry_api", version = "1.5.1", build_tools = ["rebar3", "mix"], requirements = [], otp_app = "opentelemetry_api", source = "hex", outer_checksum = "C9C5777BB00998927A5D8FAFAE7CD7825439B86880A5D1B8716E686BBC0F9043" },
   { name = "opentelemetry_api_experimental", version = "0.6.0", build_tools = ["rebar3", "mix"], requirements = ["opentelemetry_api"], otp_app = "opentelemetry_api_experimental", source = "hex", outer_checksum = "8A4D5902034E95A1EDA09575C4E9902245F16DAC1C08C7B0CC0B1F7C593CE56A" },
   { name = "opentelemetry_experimental", version = "0.6.0", build_tools = ["rebar3"], requirements = ["opentelemetry", "opentelemetry_api", "opentelemetry_api_experimental"], otp_app = "opentelemetry_experimental", source = "hex", outer_checksum = "01483C4DFC46044E8F2F3955A5D372765FD3E2584A9AD05AC81A8E495029919E" },
   { name = "qmux", version = "1.13.0", build_tools = ["gleam"], requirements = [], source = "local", path = "../qmux" },
-  { name = "quic", version = "3.4.0", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "9BDCA05EE269264A85FE7D2E8E155F9AE050243121CC15BF63D7079833A56958" },
   { name = "telemetry", version = "1.4.3", build_tools = ["rebar3"], requirements = [], otp_app = "telemetry", source = "hex", outer_checksum = "17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4" },
-  { name = "trevrpc", version = "1.14.1", build_tools = ["gleam"], requirements = ["erlang_h1", "erlang_ws", "gleam_stdlib", "h2", "qmux", "quic", "telemetry", "webtransport"], source = "local", path = ".." },
-  { name = "webtransport", version = "0.5.16", build_tools = ["rebar3"], requirements = ["h2", "quic"], otp_app = "webtransport", source = "hex", outer_checksum = "961951228CF8F0DCD8486DC8353F3EB23AB0AA3C79CEE3F0D18A0880985059FF" },
+  { name = "trevrpc", version = "1.14.1", build_tools = ["gleam"], requirements = ["erlang_h1", "erlang_ws", "gleam_stdlib", "qmux", "telemetry", "trevrpc_h2", "trevrpc_quic", "trevrpc_webtransport"], source = "local", path = ".." },
+  { name = "trevrpc_h2", version = "0.20.0", build_tools = ["rebar3"], requirements = [], otp_app = "h2", source = "hex", outer_checksum = "E62F3BEFC738C34A5A277FB9225AC1E838E83887582FB24D015CD5711F670D20" },
+  { name = "trevrpc_quic", version = "3.4.1", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "C653CE44A9BC777C37D35C2BB7D0AD49D9C409CCB45A505432F5B1180FCBBB58" },
+  { name = "trevrpc_webtransport", version = "0.5.16", build_tools = ["rebar3"], requirements = ["trevrpc_h2", "trevrpc_quic"], otp_app = "webtransport", source = "hex", outer_checksum = "F5D3ECE8627F0D724116AFB41FD85ABDFE949E0FAACAD2CD72EA06AAA81719B0" },
 ]
 
 [requirements]

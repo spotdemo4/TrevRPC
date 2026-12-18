@@ -18,8 +18,9 @@
 %%   every other collection a major one. The streaming benchmarks measure
 %%   what that gains.
 %% - Their disconnect timeout is the idle timeout, not erlang_quic's default
-%%   of 16 s, so a connection whose probes burst loss keeps dropping gets as
-%%   long to recover as with quic-go and quinn (#837).
+%%   of 16 s, so a connection that burst loss keeps from getting a probe and
+%%   its acknowledgement through gets as long to recover as with quic-go and
+%%   quinn (#837).
 transport_opts_test_() ->
     %% Longer than the handshake waits below, so a slow handshake fails with
     %% their errors rather than eunit's default 5 s timeout.

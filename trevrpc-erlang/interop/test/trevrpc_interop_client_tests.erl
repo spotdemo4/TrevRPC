@@ -46,8 +46,7 @@ scenarios(#{flags := Flags}, Transport) ->
 
 %% The editions scenario is the one skip interop/harness.py allows the Erlang
 %% client: it says why it does not run it, even when asked for it. Its server
-%% lists every other scenario but that one and early-data, the other skip
-%% interop/harness.py allows it.
+%% lists every other scenario.
 editions_unsupported(#{flags := Flags}) ->
     {Status, Output} = captured(fun() ->
         trevrpc_interop_client:run(Flags#{"scenarios" => "editions"})
@@ -60,7 +59,7 @@ editions_unsupported(#{flags := Flags}) ->
     Scenarios = trevrpc_interop:server_scenarios(),
     ?assertNot(lists:member(<<"editions">>, Scenarios)),
     ?assert(lists:member(<<"priority-update">>, Scenarios)),
-    ?assertNot(lists:member(<<"early-data">>, Scenarios)).
+    ?assert(lists:member(<<"early-data">>, Scenarios)).
 
 %% Without a PRIORITY_UPDATE the priority never reads the one
 %% interop-priority-update names: the second response comes once the wait

@@ -8,9 +8,9 @@ current connection. Every runtime reports the same fields (see the
 wiki's Connection Stats section).
 
 Native QUIC, HTTP/3 and WebTransport connections read their QUIC
-connection's stats from erlang_quic, which has the RTTs (in whole milliseconds), the
-congestion window and the packets sent, but neither the bytes sent nor
-any loss. The TCP fallbacks (QMux over TLS, HTTP/2 and QMux over
+connection's stats from erlang_quic, which has every field: the RTTs (in
+whole milliseconds), the congestion window, and the packets and bytes sent
+and lost. The TCP fallbacks (QMux over TLS, HTTP/2 and QMux over
 WebSocket) read the kernel's `TCP_INFO` on Linux, which has every field
 but the latest RTT; elsewhere, and once their socket has closed, they
 report only the transport.
@@ -99,8 +99,12 @@ quic_stats(Conn, Stats0) ->
                 Stats0
         end,
     case safe(fun() -> quic:get_stats(Conn) end) of
-        {ok, #{packets_sent := Packets}} -> Stats1#{packets_sent => Packets};
-        _ -> Stats1
+        {ok, Counts} when is_map(Counts) ->
+            maps:merge(
+                Stats1, maps:with([bytes_sent, packets_sent, bytes_lost, packets_lost], Counts)
+            );
+        _ ->
+            Stats1
     end.
 
 %% erlang_quic answers `{error, closed}` for a connection that ended, but

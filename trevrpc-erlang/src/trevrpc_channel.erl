@@ -66,6 +66,7 @@ data.
 
 -ifdef(TEST).
 -export([tcp_opts/1, tls_opts/2, connect_tls/6]).
+-export([session_ticket/1, update_session_ticket/2]).
 -endif.
 %% Read by the interop client's early-data scenario too.
 -export([early_state/1]).
@@ -1445,10 +1446,7 @@ resumption(#state{
             {#{}, _} when is_list(Host) -> Opts#{server_name => Host};
             {#{}, _} -> Opts
         end,
-    %% erlang_quic 3.4 leaves 0-RTT packets in the client's send batch until
-    %% the next flush, which before the handshake completes is the next
-    %% probe, a PTO later: the resumed connection sends without batching.
-    {ok, Addr, Named#{session_ticket => Ticket, batching => #{enabled => false}}};
+    {ok, Addr, Named#{session_ticket => Ticket}};
 resumption(#state{}) ->
     none.
 
@@ -2807,6 +2805,19 @@ early_state(Channel) ->
     }.
 
 -ifdef(TEST).
+%% The session ticket the channel holds for its next connection, or
+%% `undefined`.
+session_ticket(Channel) ->
+    #state{ticket = Ticket} = sys:get_state(Channel),
+    Ticket.
+
+%% Replaces the channel's session ticket with what `Fun` makes of it.
+update_session_ticket(Channel, Fun) ->
+    _ = sys:replace_state(Channel, fun(#state{ticket = Ticket} = State) ->
+        State#state{ticket = Fun(Ticket)}
+    end),
+    ok.
+
 %% Tells the process registered as `{trevrpc_channel, early_test}` in
 %% persistent_term, if any, of `Event`, as `{trevrpc_channel_early, Channel,
 %% Event}`.

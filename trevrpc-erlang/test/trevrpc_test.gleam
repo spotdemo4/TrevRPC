@@ -597,13 +597,13 @@ pub fn priority_test() {
 }
 
 /// Handlers and channels read the stats of their connection: erlang_quic's
-/// RTTs, congestion window and packets over QUIC, and TCP_INFO over QMux,
-/// where the platform has it.
+/// RTTs, congestion window, and packets and bytes sent and lost over QUIC,
+/// and TCP_INFO over QMux, where the platform has it.
 pub fn connection_stats_test() {
   use transport, ch <- both()
   let known = case transport, has_tcp_info() {
     channel.Quic, _ ->
-      "quic smoothed_rtt min_rtt latest_rtt rtt_variation congestion_window packets_sent"
+      "quic smoothed_rtt min_rtt latest_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
     _, True ->
       "qmux smoothed_rtt min_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
     _, False -> "qmux"

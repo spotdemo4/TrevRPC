@@ -943,8 +943,7 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 48, "tcp": 0}, cells("validation"))
         self.assertEqual({"quic": 12, "tcp": 12}, cells("metadata"))
         self.assertEqual({"quic": 4, "tcp": 4}, cells("burst"))
-        # Priority leaves out paced-bulk over QUIC, which completes nothing on Erlang (#893).
-        self.assertEqual({"quic": 4, "tcp": 6}, cells("priority"))
+        self.assertEqual({"quic": 6, "tcp": 6}, cells("priority"))
         self.assertEqual({"quic": 12, "tcp": 0}, cells("live"))
         self.assertEqual({"quic": 9, "tcp": 0}, cells("video"))
 

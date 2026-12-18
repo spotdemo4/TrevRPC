@@ -343,15 +343,14 @@ transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
     ConnectionWindow = connection_window(MaxFrameSize, Streams),
     %% erlang_quic also closes a connection whose data in flight has gone
     %% unacknowledged for its disconnect timeout, 16 s by default, while
-    %% quic-go and quinn wait for the idle timeout. Under burst loss a
-    %% connection can go that long without a probe and its acknowledgement
-    %% both getting through, as erlang_quic sends one probe at each probe
-    %% timeout where they send two, and then recover: on a 20 ms path with
-    %% about 3% loss in bursts, 10 in 80 runs of the benchmarks stalled until
-    %% the deadline (#837). The disconnect timeout is the idle timeout, so
-    %% such a connection gets as long to recover as with the other runtimes.
-    %% erlang_quic takes only values of at least a second; a shorter idle
-    %% timeout ends the connection first anyway.
+    %% quic-go and quinn wait for the idle timeout. It sends two probes at
+    %% each probe timeout like they do, which makes a stall rarer, but under
+    %% burst loss a connection can still go that long without a probe and its
+    %% acknowledgement both getting through, and then recover (#837). The
+    %% disconnect timeout is the idle timeout, so such a connection gets as
+    %% long to recover as with the other runtimes. erlang_quic takes only
+    %% values of at least a second; a shorter idle timeout ends the
+    %% connection first anyway.
     Idle =
         case IdleTimeout of
             infinity ->

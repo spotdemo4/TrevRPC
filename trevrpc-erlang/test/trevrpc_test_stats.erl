@@ -32,10 +32,20 @@ check(Stats, Transport) ->
     ],
     Stats.
 
-%% erlang_quic has no bytes sent and no loss; TCP_INFO has no latest RTT,
-%% and only Linux has it.
+%% erlang_quic has every field; TCP_INFO has no latest RTT, and only Linux
+%% has it.
 known(Transport) when Transport =:= quic; Transport =:= http3; Transport =:= webtransport ->
-    [smoothed_rtt, min_rtt, latest_rtt, rtt_variation, congestion_window, packets_sent];
+    [
+        smoothed_rtt,
+        min_rtt,
+        latest_rtt,
+        rtt_variation,
+        congestion_window,
+        bytes_sent,
+        packets_sent,
+        bytes_lost,
+        packets_lost
+    ];
 known(_TcpFallback) ->
     case os:type() of
         {unix, linux} ->
