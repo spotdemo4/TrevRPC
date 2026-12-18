@@ -1307,6 +1307,19 @@ handle_info(
     end;
 handle_info({trevrpc_cancel_uni_credit, Pid}, #state{uni = Uni} = State) ->
     {noreply, State#state{uni = trevrpc_message_streams:cancel_credit(Pid, Uni)}};
+handle_info(
+    {trevrpc_await_acked, Pid, Ref, Id}, #state{uni = Uni, refs = Refs} = State
+) ->
+    case Refs of
+        #{Ref := _} ->
+            {noreply, State#state{uni = trevrpc_message_streams:await_acked(Pid, Ref, Id, Uni)}};
+        #{} ->
+            %% Its stream is gone, with its connection.
+            Pid ! {trevrpc_stream, Ref, closed},
+            {noreply, State}
+    end;
+handle_info({trevrpc_cancel_acked, Pid, Ids}, #state{uni = Uni} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:cancel_acked(Pid, Ids, Uni)}};
 handle_info({trevrpc_send_ready, Pid, Ref}, #state{send_waiters = Waiters, refs = Refs} = State) ->
     case Refs of
         #{Ref := {Conn, _Id}} ->
@@ -1888,8 +1901,22 @@ connection_event(Conn, {stream_reset, Id, Code}, #state{flows = Flows, uni = Uni
         {true, false} -> {noreply, State};
         {false, _} -> route(Conn, Id, {reset, Code}, State)
     end;
-connection_event(Conn, {stop_sending, Id, Code}, State) ->
-    route(Conn, Id, {stop_sending, Code}, State);
+connection_event(Conn, {stop_sending, Id, Code}, #state{uni = Uni} = State) ->
+    case {trevrpc_message_streams:handles(Id, conn_transport(Conn, State)), own(Conn, State)} of
+        {true, true} ->
+            %% The peer stopped a message stream of ours, which erlang_quic
+            %% then resets and never reports as acknowledged.
+            {noreply, State#state{uni = trevrpc_message_streams:released(Id, Uni)}};
+        {true, false} ->
+            {noreply, State};
+        {false, _} ->
+            route(Conn, Id, {stop_sending, Code}, State)
+    end;
+connection_event(Conn, {stream_acked, Id}, #state{uni = Uni} = State) ->
+    case own(Conn, State) of
+        true -> {noreply, State#state{uni = trevrpc_message_streams:released(Id, Uni)}};
+        false -> {noreply, State}
+    end;
 connection_event(Conn, {stream_opened, Id}, State) when Id band 2 =/= 0 ->
     %% The server's message streams, which are routed as their bytes arrive
     %% to the calls of the own connection that read them; no other
@@ -2012,7 +2039,8 @@ fail_streams(Which, #state{streams = Streams} = State) ->
         Pid ! {trevrpc_stream, Ref, closed}
      || {Conn, _Id} := {Pid, Ref, _Monitor, _Timed} <- Streams, Which(Conn)
     ],
-    %% Writers waiting for stream credit wait on the own connection.
+    %% Writers waiting for stream credit or for acknowledgements wait on the
+    %% own connection.
     Own =
         case State#state.transport of
             undefined -> undefined;
@@ -2020,7 +2048,7 @@ fail_streams(Which, #state{streams = Streams} = State) ->
         end,
     _ = [
         Pid ! {trevrpc_stream, Ref, closed}
-     || {Pid, Ref} <- trevrpc_message_streams:credit_waiters(State#state.uni), Which(Own)
+     || {Pid, Ref} <- trevrpc_message_streams:waiters(State#state.uni), Which(Own)
     ],
     fail_send_waiters(Which, State).
 

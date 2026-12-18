@@ -1,9 +1,10 @@
 %% trevrpc_message_stream_sender against a stand-in for an erlang_quic
 %% connection, which answers its calls as each test scripts: the streams it
 %% opens and writes, the ones that wait for stream credit or for the send
-%% queue, what supersede resets, and the process's life. The test process is
-%% also the call's router, which the sender asks to say when stream credit or
-%% room in the send queue came.
+%% queue, the congestion window it reports, what supersede resets, and the
+%% process's life. The test process is also the call's router, which the
+%% sender asks to say when stream credit or room in the send queue came, and
+%% when the peer acknowledged a stream.
 -module(trevrpc_message_stream_sender_tests).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -15,14 +16,17 @@
 %%% The stand-in connection
 
 %% Answers open_unidirectional_stream with the next result of its open script
-%% (the next ID, 2, 6, 10 and so on, once the script runs out), and each write
-%% with the next of its write script (ok once it runs out), telling the test
-%% of every write, reset and priority.
+%% (the next ID, 2, 6, 10 and so on, once the script runs out), each write
+%% with the next of its write script (ok once it runs out), and each request
+%% to be told of an acknowledgement with the next of its notify script (ok
+%% once it runs out), telling the test of every write, reset, priority and
+%% request, and of every read of the congestion window, which is `cwnd`
+%% (large unless a test sets it).
 conn() ->
     trevrpc_test_support:flush(),
     Test = self(),
     spawn_link(fun() ->
-        conn_loop(#{test => Test, next => 2, opens => [], writes => []})
+        conn_loop(#{test => Test, next => 2, opens => [], writes => [], notifies => []})
     end).
 
 conn_loop(#{test := Test} = State) ->
@@ -43,6 +47,16 @@ conn_loop(#{test := Test} = State) ->
         {'$gen_call', From, {set_stream_priority, Id, Urgency, Incremental}} ->
             Test ! {priority, Id, Urgency, Incremental},
             gen:reply(From, ok),
+            conn_loop(State);
+        {'$gen_call', From, {notify_stream_acked, Id}} ->
+            {Result, Rest} = next(maps:get(notifies, State)),
+            Test ! {notify, Id, Result},
+            gen:reply(From, Result),
+            conn_loop(State#{notifies := Rest});
+        {'$gen_call', From, get_path_stats} ->
+            Cwnd = maps:get(cwnd, State, 1 bsl 40),
+            Test ! {cwnd, Cwnd},
+            gen:reply(From, {ok, #{cwnd => Cwnd}}),
             conn_loop(State);
         {set, Changes} ->
             conn_loop(maps:merge(State, Changes))
@@ -986,3 +1000,276 @@ the_sender_stops_when_the_connection_closes_test() ->
     ?assertMatch({2, [<<"waits">>], {error, send_queue_full}}, next_write()),
     pid(Sender) ! {trevrpc_stream, Ref, closed},
     await_exit(pid(Sender)).
+
+%%% The budget: what the peer has not acknowledged
+
+%% A frame of `Size` bytes, whose stream, with its prefix, is a few bytes more.
+big(Size) ->
+    binary:copy(<<"b">>, Size).
+
+%% The stream whose acknowledgement the sender asked the router to tell it of.
+registered(Pid, Ref) ->
+    receive
+        {trevrpc_await_acked, Pid, Ref, Id} -> Id
+    after 5000 -> erlang:error(no_acked_request)
+    end.
+
+%% Waits until the sender handled every message sent to it before this call,
+%% with the calls to the connection they led to: it handles its messages one
+%% at a time, in order, and answers the probe in its turn.
+sync(Pid) ->
+    Tag = make_ref(),
+    Pid ! {trevrpc_message_stream_sender, sync, self(), Tag},
+    receive
+        {Tag, synced} -> ok
+    after 5000 -> erlang:error(no_sync)
+    end.
+
+%% The next read of the congestion window.
+next_cwnd() ->
+    receive
+        {cwnd, Cwnd} -> Cwnd
+    after 5000 -> erlang:error(no_cwnd_read)
+    end.
+
+%% A message waits while the streams that the peer has not acknowledged, with
+%% it, exceed two congestion windows, with no stream opened for it, and goes
+%% once one is acknowledged. The first message goes without reading the
+%% window, as nothing is in flight.
+a_message_waits_while_the_unacknowledged_streams_exceed_the_budget_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 1000}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(800), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    receive
+        {cwnd, _} -> erlang:error(window_read_with_nothing_in_flight)
+    after 0 -> ok
+    end,
+    %% 800 bytes in flight, and 1300 more, are over 2 * 1000.
+    ok = send(big(1300), Sender),
+    ?assertEqual(1000, next_cwnd()),
+    ok = sync(Pid),
+    nothing_else(),
+    %% Messages that come meanwhile do not read the window again: nothing
+    %% changed it.
+    ok = send(<<"later">>, Sender),
+    ok = sync(Pid),
+    nothing_else(),
+    receive
+        {cwnd, _} -> erlang:error(window_read_again)
+    after 0 -> ok
+    end,
+    %% The peer acknowledged the first: the message goes, and then the next,
+    %% which fits what is in flight, 1300 + 5 bytes.
+    Pid ! {trevrpc_stream, Ref, {released, 2}},
+    ?assertMatch({6, [_], ok}, next_write()),
+    ?assertMatch({10, [<<"later">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(3)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A message larger than the budget goes when nothing is in flight, alone.
+a_message_larger_than_the_budget_goes_alone_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 100}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(5000), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    ok = send(<<"small">>, Sender),
+    ?assertEqual(100, next_cwnd()),
+    ok = sync(Pid),
+    nothing_else(),
+    Pid ! {trevrpc_stream, Ref, {released, 2}},
+    ?assertMatch({6, [<<"small">>], ok}, next_write()),
+    trevrpc_message_stream_sender:stop(Sender).
+
+%% A supersede drops the messages the budget holds back, with no stream opened
+%% or reset for them, and the newest message, sent after it, waits in turn.
+a_supersede_drops_the_messages_that_wait_for_the_budget_and_opens_no_stream_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 1000}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(1500), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    ok = send(big(600), Sender),
+    ok = send(<<"stale">>, Sender),
+    ?assertEqual(1000, next_cwnd()),
+    ok = sync(Pid),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ok = send(big(700), Sender),
+    ok = sync(Pid),
+    %% The stream that was written is not reset, and none was opened for the
+    %% messages dropped: the newest one gets the next ID, 6.
+    nothing_else(),
+    Pid ! {trevrpc_stream, Ref, {released, 2}},
+    ?assertMatch({6, [Newest], ok} when byte_size(Newest) =:= 700, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(2)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% The streams the budget holds back count nowhere: finish waits for them
+%% to be written, and a supersede drops them from its count.
+finish_waits_for_the_budget_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 1000}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(1900), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ok = send(big(200), Sender),
+    Owner = self(),
+    _ = spawn_link(fun() ->
+        Owner ! {finished, trevrpc_message_stream_sender:finish(infinity, Sender)}
+    end),
+    ok = sync(Pid),
+    receive
+        {finished, _} -> erlang:error(finished_before_the_message_was_written)
+    after 0 -> ok
+    end,
+    Pid ! {trevrpc_stream, Ref, {released, 2}},
+    ?assertMatch({6, [_], ok}, next_write()),
+    receive
+        {finished, Count} ->
+            ?assertEqual(
+                iolist_to_binary(trevrpc_frame:encode_stream_count(2)), iolist_to_binary(Count)
+            )
+    after 5000 -> erlang:error(no_finish)
+    end.
+
+%% A stream the peer stopped is released like an acknowledged one, and the
+%% message that waited for the budget goes.
+a_stopped_stream_releases_the_budget_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 1000}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(1900), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ok = send(big(200), Sender),
+    ?assertEqual(1000, next_cwnd()),
+    %% The router says the same of a stream the peer stopped.
+    Router = trevrpc_message_streams:new(),
+    Registered = trevrpc_message_streams:await_acked(Pid, Ref, 2, Router),
+    _ = trevrpc_message_streams:released(2, Registered),
+    ?assertMatch({6, [_], ok}, next_write()),
+    trevrpc_message_stream_sender:stop(Sender).
+
+%% The peer stopped a stream that waits for the send queue: it is reset
+%% and its message dropped, not written when the queue has room.
+a_stream_stopped_before_it_is_written_is_not_written_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(<<"stopped">>, Sender),
+    ?assertMatch({2, [<<"stopped">>], {error, send_queue_full}}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    Pid ! {trevrpc_stream, Ref, {released, 2}},
+    Pid ! {trevrpc_stream, Ref, send_ready},
+    ?assertEqual({2, ?CANCELLED}, next_reset()),
+    receive
+        {trevrpc_cancel_acked, Pid, [2]} -> ok
+    after 5000 -> erlang:error(no_cancel)
+    end,
+    ok = send(<<"next">>, Sender),
+    ?assertMatch({6, [<<"next">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A stream that supersede resets is forgotten by the router, which hears no
+%% acknowledgement of a reset stream.
+supersede_tells_the_router_to_forget_the_streams_it_resets_test() ->
+    Conn = conn(),
+    set(Conn, #{writes => [{error, send_queue_full}]}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(<<"1">>, Sender),
+    ok = send(<<"2">>, Sender),
+    ?assertMatch({2, [<<"1">>], {error, send_queue_full}}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    ?assertEqual(6, registered(Pid, Ref)),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ?assertEqual([{2, ?CANCELLED}, {6, ?CANCELLED}], lists:sort([next_reset(), next_reset()])),
+    receive
+        {trevrpc_cancel_acked, Pid, Ids} -> ?assertEqual([2, 6], lists:sort(Ids))
+    after 5000 -> erlang:error(no_cancel)
+    end,
+    trevrpc_message_stream_sender:stop(Sender).
+
+%% A sender that stops leaves nothing in the router: the streams it wrote and
+%% the peer has not acknowledged are forgotten.
+a_stopped_sender_leaves_the_router_test() ->
+    Conn = conn(),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(<<"1">>, Sender),
+    ?assertMatch({2, [<<"1">>], ok}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    ok = trevrpc_message_stream_sender:stop(Sender),
+    receive
+        {trevrpc_cancel_acked, Pid, all} -> ok
+    after 5000 -> erlang:error(no_cancel)
+    end,
+    await_exit(Pid).
+
+%% A connection that cannot tell the owner of the acknowledgement drops the
+%% message: its stream is reset, and the next one goes.
+a_stream_that_cannot_be_watched_is_dropped_test() ->
+    Conn = conn(),
+    set(Conn, #{notifies => [{error, unknown_stream}]}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(<<"lost">>, Sender),
+    ?assertEqual(2, registered(Pid, Ref)),
+    ?assertEqual({2, ?CANCELLED}, next_reset()),
+    receive
+        {trevrpc_cancel_acked, Pid, [2]} -> ok
+    after 5000 -> erlang:error(no_cancel)
+    end,
+    ok = send(<<"next">>, Sender),
+    ?assertMatch({6, [<<"next">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% The budget held back a message, which a supersede drops: a message sent
+%% after it that fits what is in flight goes at once, without waiting for an
+%% acknowledgement, as the budget is asked again.
+a_message_that_fits_goes_after_a_supersede_dropped_the_one_held_back_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 1000}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(1900), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    %% 1900 bytes in flight and 600 more do not fit 2 * 1000.
+    ok = send(big(600), Sender),
+    ?assertEqual(1000, next_cwnd()),
+    ok = sync(Pid),
+    nothing_else(),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    %% One that fits goes, though nothing was acknowledged.
+    ok = send(<<"small">>, Sender),
+    ?assertMatch({6, [<<"small">>], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(2)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().

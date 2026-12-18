@@ -1,6 +1,6 @@
 %% The sender of one direction of a call's message streams: each
 %% message goes on a unidirectional stream of its own, which is written, with
-%% its FIN, in one write.
+%% its FIN, in one write once the budget allows.
 %%
 %% Opening a stream waits for the peer's stream credit, and writing it for the
 %% connection's send queue, so both happen in a process of the sender's own,
@@ -8,10 +8,18 @@
 %% a message handed to `send/3` takes one of 16 slots, and the call
 %% waits for a free one, within its deadline, rather than fall back to the
 %% call's stream. A message lives in its slot until its stream is written,
-%% which is at once unless the peer's credit or the connection's send queue
-%% has no room. Those are the streams the application can abandon:
+%% which is at once unless the peer's credit, the connection's send queue or
+%% the budget has no room. The budget is what the peer may have in flight: a
+%% message waits for its stream while the call's streams that the peer has not
+%% acknowledged, with this one, exceed two congestion windows of the
+%% connection (the first goes whatever its size). erlang_quic queues a
+%% stream's data with its FIN at once, up to 16 MiB, and a stream it took
+%% can no longer be abandoned, so without the budget the messages that a loss
+%% holds up would all have been taken already, and a newer one would wait
+%% behind them. Those are the streams the application can abandon:
 %% `supersede/1` resets, with code 1, every stream that is still being written,
-%% and drops the messages that have not got a stream yet. A message keeps the
+%% and drops the messages that have not got a stream yet, those the budget holds
+%% back among them. A message keeps the
 %% tag it was sent with (`m:trevrpc_message_options`, never sent to the peer)
 %% while it has a slot, and `supersede/2` abandons only the messages whose tag
 %% its filters select, leaving the others in their slots, in their order. The
@@ -45,6 +53,16 @@
 %% came while nobody waited (see `trevrpc_message_streams:credit_await/3`),
 %% so one that came before the sender asked is not lost, and no timer is
 %% needed.
+%%
+%% It also registers each stream it opens with the router, with
+%% `{trevrpc_await_acked, Pid, Ref, Id}`, and asks the connection to tell its
+%% owner when the peer has acknowledged the stream
+%% (`trevrpc_transport:notify_stream_acked/2`). The router answers
+%% `{trevrpc_stream, Ref, {released, Id}}` when it hears that, or that the peer
+%% stopped the stream, after which erlang_quic never acknowledges it, and the
+%% stream stops counting against the budget. The process asks the router to
+%% forget the streams it resets, and all of them when it stops, with
+%% `{trevrpc_cancel_acked, Pid, Ids}`.
 %%
 %% The call's process owns the sender and is monitored: the sender resets
 %% what it is writing and stops once its owner is gone, at the call's
@@ -84,6 +102,9 @@
 -define(OFFERS, 64).
 -define(OFFER_BYTES, 65536).
 -define(CANCELLED, 1).
+%% How many congestion windows of the call's streams the peer may not have
+%% acknowledged yet before the next message waits (see within_budget/2).
+-define(BUDGET_WINDOWS, 2).
 
 %% The atomics slots.
 -define(ENABLED, 1).
@@ -103,7 +124,9 @@
     id :: non_neg_integer() | undefined,
     %% The tag of the message, which supersede selects the slots it abandons
     %% by.
-    tag :: trevrpc_message_options:tag()
+    tag :: trevrpc_message_options:tag(),
+    %% Whether the peer stopped the stream before it was written.
+    stopped = false :: boolean()
 }).
 
 -record(proc, {
@@ -123,6 +146,13 @@
     %% The highest group a supersede abandoned the groups below: a message of
     %% a lower group is dropped when the sender takes it.
     group_floor = 0 :: non_neg_integer(),
+    %% The streams written, with their FIN, that the peer has not acknowledged,
+    %% by ID with their bytes, and the sum of those. They are the budget's.
+    unacked = #{} :: #{non_neg_integer() => pos_integer()},
+    outstanding = 0 :: non_neg_integer(),
+    %% Whether the budget refused the next message: the sender asks again
+    %% when it hears that a stream was acknowledged.
+    blocked = false :: boolean(),
     %% The messages that have a slot, oldest first.
     slots = [] :: [#slot{}],
     %% Callers waiting for a slot, oldest first, each with the alias that
@@ -389,6 +419,8 @@ loop(#proc{ref = Ref, owner = Owner} = Proc) ->
             loop(advance(Proc#proc{credit_asked = false}));
         {trevrpc_stream, Ref, send_ready} ->
             loop(advance(Proc#proc{ready_asked = false}));
+        {trevrpc_stream, Ref, {released, Id}} ->
+            loop(advance(released(Id, Proc)));
         {trevrpc_stream, Ref, closed} ->
             abandon(Proc);
         {?MODULE, deadline} ->
@@ -397,6 +429,12 @@ loop(#proc{ref = Ref, owner = Owner} = Proc) ->
             abandon(Proc);
         {trevrpc_stream, Ref, _Late} ->
             %% A wake-up for a wait that ended.
+            loop(Proc);
+        {?MODULE, sync, From, Tag} ->
+            %% A probe, which tests send to know that the process handled every
+            %% message before it, with the calls to the connection they led to:
+            %% it handles its messages one at a time, in order.
+            From ! {Tag, synced},
             loop(Proc);
         _Other ->
             loop(Proc)
@@ -481,24 +519,49 @@ advance(Proc) ->
 write([], Kept, Proc) ->
     Proc#proc{slots = lists:reverse(Kept)};
 write([#slot{id = undefined} = Slot | Rest] = Slots, Kept, Proc) ->
-    case Proc#proc.credit_asked of
+    case Proc#proc.credit_asked orelse Proc#proc.blocked of
         true ->
             Proc#proc{slots = lists:reverse(Kept, Slots)};
         false ->
-            case open(Slot, Proc) of
-                {ok, Opened} ->
-                    write_open(Opened, Rest, Kept, Proc#proc{credit_asked = false});
-                {no_credit, Epoch} ->
-                    Asked = Proc#proc{credit_asked = ask_credit(Epoch, Proc)},
-                    Asked#proc{slots = lists:reverse(Kept, [Slot | Rest])};
-                failed ->
-                    write(Rest, Kept, Proc)
+            case within_budget(Slot, Proc) of
+                false ->
+                    Proc#proc{blocked = true, slots = lists:reverse(Kept, Slots)};
+                true ->
+                    open_and_write(Slot, Rest, Slots, Kept, Proc)
             end
     end;
 write([Slot | Rest], Kept, Proc) ->
     write_open(Slot, Rest, Kept, Proc).
 
-%% Writes a stream that is open, unless the send queue is known to be full.
+open_and_write(Slot, Rest, Slots, Kept, Proc) ->
+    case open(Slot, Proc) of
+        {ok, Opened} ->
+            write_open(Opened, Rest, Kept, Proc#proc{credit_asked = false});
+        {no_credit, Epoch} ->
+            Asked = Proc#proc{credit_asked = ask_credit(Epoch, Proc)},
+            Asked#proc{slots = lists:reverse(Kept, Slots)};
+        failed ->
+            write(Rest, Kept, Proc)
+    end.
+
+%% Whether the peer may have this stream in flight on top of the call's
+%% others: all of them within a few congestion windows (the connection's, and
+%% not the call's share of it, as the connection does not say which share).
+%% The first goes whatever its size, so that a message larger than the budget
+%% still goes, alone. The congestion window is read only when something is in
+%% flight, which is a call to the connection.
+within_budget(_Slot, #proc{outstanding = 0}) ->
+    true;
+within_budget(#slot{data = Data}, #proc{outstanding = Outstanding, transport = Transport}) ->
+    case trevrpc_transport:congestion_window(Transport) of
+        {ok, Cwnd} -> Outstanding + byte_size(Data) =< ?BUDGET_WINDOWS * Cwnd;
+        error -> true
+    end.
+
+%% Writes a stream that is open, unless the send queue is known to be full or
+%% the peer stopped it.
+write_open(#slot{stopped = true, id = Id}, Rest, Kept, Proc) ->
+    gone(Id, Rest, Kept, Proc);
 write_open(Slot, Rest, Kept, #proc{ready_asked = true} = Proc) ->
     write(Rest, [Slot | Kept], Proc);
 write_open(
@@ -507,15 +570,44 @@ write_open(
     case trevrpc_transport:send_data(Transport, Id, Data, true, infinity) of
         ok ->
             atomics:add(Proc#proc.atomics, ?SENT, 1),
-            write(Rest, Kept, Proc);
+            write(Rest, Kept, written(Id, byte_size(Data), Proc));
         {error, send_queue_full} ->
             write(Rest, [Slot | Kept], Proc#proc{ready_asked = ask_ready(Proc)});
         {error, _Gone} ->
-            %% The peer stopped it, or the connection is going: the message
-            %% is dropped, and the call has its own way to end.
-            _ = trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED),
-            write(Rest, Kept, Proc)
+            gone(Id, Rest, Kept, Proc)
     end.
+
+%% The peer stopped the stream, or the connection is going: the message is
+%% dropped, and the call has its own way to end.
+gone(Id, Rest, Kept, #proc{transport = Transport} = Proc) ->
+    _ = trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED),
+    ok = cancel_acked([Id], Proc),
+    write(Rest, Kept, Proc).
+
+%% The stream is written to its end: it counts against the budget until the
+%% peer acknowledges it, or stops it.
+written(Id, Size, #proc{unacked = Unacked, outstanding = Outstanding} = Proc) ->
+    Proc#proc{unacked = Unacked#{Id => Size}, outstanding = Outstanding + Size}.
+
+%% The peer acknowledged stream `Id`, or stopped it: it no longer counts, and
+%% what the budget held back may go. A stream that is not written yet is
+%% marked, so that it is not written.
+released(Id, #proc{unacked = Unacked, outstanding = Outstanding, slots = Slots} = Proc) ->
+    case maps:take(Id, Unacked) of
+        {Size, Rest} ->
+            Proc#proc{unacked = Rest, outstanding = Outstanding - Size, blocked = false};
+        error ->
+            Proc#proc{slots = [stop_slot(Id, Slot) || Slot <- Slots]}
+    end.
+
+stop_slot(Id, #slot{id = Id} = Slot) -> Slot#slot{stopped = true};
+stop_slot(_Id, Slot) -> Slot.
+
+%% The router need not tell this process that the streams `Ids` (or `all`)
+%% were acknowledged: they were reset, or the process leaves.
+cancel_acked(Ids, #proc{router = Router}) ->
+    Router ! {trevrpc_cancel_acked, self(), Ids},
+    ok.
 
 open(#slot{} = Slot, #proc{transport = Transport, credit = Credit} = Proc) ->
     %% The epoch is read before the open: an event that came after it is one
@@ -527,7 +619,17 @@ open(#slot{} = Slot, #proc{transport = Transport, credit = Credit} = Proc) ->
                 undefined -> ok;
                 Priority -> ok = trevrpc_transport:set_priority(Transport, Id, Priority)
             end,
-            {ok, Slot#slot{id = Id}};
+            %% The router is told before the connection is, so that it knows the
+            %% stream when the connection says the peer acknowledged it.
+            Proc#proc.router ! {trevrpc_await_acked, self(), Proc#proc.ref, Id},
+            case trevrpc_transport:notify_stream_acked(Transport, Id) of
+                ok ->
+                    {ok, Slot#slot{id = Id}};
+                {error, _} ->
+                    _ = trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED),
+                    ok = cancel_acked([Id], Proc),
+                    failed
+            end;
         {error, stream_limit} ->
             {no_credit, Epoch};
         {error, _} ->
@@ -584,10 +686,13 @@ superseded(Filters, #proc{slots = Slots, transport = Transport, waiting = Waitin
     Floor = Proc#proc.group_floor,
     Selected = fun(Tag) -> trevrpc_message_options:matches(Filters, Tag) end,
     {Abandoned, Kept} = lists:partition(fun(#slot{tag = Tag}) -> Selected(Tag) end, Slots),
-    _ = [
-        trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED)
-     || #slot{id = Id} <- Abandoned, Id =/= undefined
-    ],
+    Reset = [Id || #slot{id = Id} <- Abandoned, Id =/= undefined],
+    _ = [trevrpc_transport:reset_stream(Transport, Id, ?CANCELLED) || Id <- Reset],
+    ok =
+        case Reset of
+            [] -> ok;
+            _ -> cancel_acked(Reset, Proc)
+        end,
     Remaining = queue:filter(
         fun({Alias, _Frame, {Group, _Layer, _Urgency} = Tag}) ->
             case Alias =:= none of
@@ -603,7 +708,10 @@ superseded(Filters, #proc{slots = Slots, transport = Transport, waiting = Waitin
         Waiting
     ),
     Offered = [Frame || {none, Frame, _Tag} <- queue:to_list(Remaining)],
+    %% The budget refused the message at the head of the slots, which may be
+    %% the one dropped: the next write asks again, whatever is in flight.
     Proc#proc{
+        blocked = false,
         slots = Kept,
         waiting = Remaining,
         offers = length(Offered),
@@ -624,12 +732,18 @@ abandon(#proc{finishing = Finishing, waiting = Waiting} = Proc) ->
     atomics:put(Proc#proc.atomics, ?ENABLED, 0),
     leave(Proc).
 
-%% The router no longer needs to keep the writer that waited for credit.
-leave(#proc{credit_asked = true, router = Router}) ->
-    Router ! {trevrpc_cancel_uni_credit, self()},
-    ok;
-leave(_Proc) ->
-    ok.
+%% The router no longer needs to keep the writer that waited for credit, or
+%% for the acknowledgement of the streams it wrote.
+leave(#proc{credit_asked = Credit, unacked = Unacked, router = Router} = Proc) ->
+    _ =
+        case Credit of
+            true -> Router ! {trevrpc_cancel_uni_credit, self()};
+            false -> ok
+        end,
+    case map_size(Unacked) of
+        0 -> ok;
+        _ -> cancel_acked(all, Proc)
+    end.
 
 reply(none, _Reply) ->
     ok;

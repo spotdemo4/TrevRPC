@@ -215,9 +215,10 @@ response direction that has not been written to its end yet is reset
 (QUIC `RESET_STREAM`, code 1), so the client drops its message, and
 does not count towards the STREAM_COUNT that ends the responses. That is
 the messages the call sent while the connection had no room for another
-stream, or no stream credit; a stream the connection took, its FIN
-included, is not reset, even before the client acknowledged it, so its
-message still arrives. It affects only the messages `send/2` already
+stream, or no stream credit, or while the client had not acknowledged the
+streams before them, which are more than two congestion windows; a stream
+the connection took, its FIN included, is not reset, even before the client
+acknowledged it, so its message still arrives. It affects only the messages `send/2` already
 put on message streams, never those it sends afterwards (but see
 `{before_group, Group}` in `supersede/2`), and does nothing
 where the call has no message streams: on a route whose responses are not

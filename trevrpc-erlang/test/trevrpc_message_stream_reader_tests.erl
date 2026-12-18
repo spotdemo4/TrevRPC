@@ -391,6 +391,60 @@ credit_waiters_can_leave_test() ->
     Left = trevrpc_message_streams:cancel_credit(Waiting, Router2),
     ?assertMatch([{Pid, _}] when Pid =:= self(), trevrpc_message_streams:credit_waiters(Left)).
 
+%% A writer that registered a stream hears once that it was acknowledged, or
+%% stopped, which the router is told of in the same way; a stream nobody
+%% registered is ignored.
+a_registered_stream_is_released_once_test() ->
+    [A, B] = [make_ref(), make_ref()],
+    Router1 = trevrpc_message_streams:await_acked(self(), A, 2, trevrpc_message_streams:new()),
+    Router2 = trevrpc_message_streams:await_acked(self(), B, 6, Router1),
+    Router3 = trevrpc_message_streams:released(2, Router2),
+    ?assertEqual(released(A, 2), receive_released()),
+    ?assertEqual(Router3, trevrpc_message_streams:released(2, Router3)),
+    ?assertEqual(Router3, trevrpc_message_streams:released(10, Router3)),
+    ?assertEqual(none, receive_released()),
+    Router4 = trevrpc_message_streams:released(6, Router3),
+    ?assertEqual(released(B, 6), receive_released()),
+    ?assertEqual([], trevrpc_message_streams:waiters(Router4)).
+
+%% A writer that stopped, or reset some of its streams, is not told of them.
+a_writer_can_stop_waiting_for_streams_test() ->
+    Ref = make_ref(),
+    Gone = spawn(fun() -> ok end),
+    Router1 = trevrpc_message_streams:await_acked(self(), Ref, 2, trevrpc_message_streams:new()),
+    Router2 = trevrpc_message_streams:await_acked(self(), Ref, 6, Router1),
+    Router3 = trevrpc_message_streams:await_acked(Gone, make_ref(), 10, Router2),
+    ?assertEqual(2, length(trevrpc_message_streams:waiters(Router3))),
+    Router4 = trevrpc_message_streams:cancel_acked(self(), [2], Router3),
+    _ = trevrpc_message_streams:released(2, Router4),
+    ?assertEqual(none, receive_released()),
+    Router5 = trevrpc_message_streams:cancel_acked(self(), all, Router4),
+    _ = trevrpc_message_streams:released(6, Router5),
+    ?assertEqual(none, receive_released()),
+    %% The other writer's stream stays.
+    ?assertMatch([{Waiting, _}] when Waiting =:= Gone, trevrpc_message_streams:waiters(Router5)).
+
+%% The writers that a closing connection tells of it are those that wait for
+%% credit and those that wait for acknowledgements, each once.
+waiters_are_the_writers_of_credit_and_acknowledgements_test() ->
+    Credit = trevrpc_datagram_flows:credit(),
+    {_Flows, Router0} = router(Credit),
+    Ref = make_ref(),
+    Router1 = trevrpc_message_streams:await_credit(self(), Ref, Credit, 0, Router0),
+    Router2 = trevrpc_message_streams:await_acked(self(), Ref, 2, Router1),
+    Router3 = trevrpc_message_streams:await_acked(self(), Ref, 6, Router2),
+    ?assertEqual([{self(), Ref}], trevrpc_message_streams:waiters(Router3)),
+    ?assertEqual([{self(), Ref}], trevrpc_message_streams:credit_waiters(Router3)).
+
+released(Ref, Id) ->
+    {trevrpc_stream, Ref, {released, Id}}.
+
+receive_released() ->
+    receive
+        {trevrpc_stream, _Ref, {released, _Id}} = Released -> Released
+    after 50 -> none
+    end.
+
 %% A grant raises the epoch of every flow, which writers that ask later read.
 streams_available_raises_every_flows_epoch_test() ->
     [Credit1, Credit2] = [trevrpc_datagram_flows:credit(), trevrpc_datagram_flows:credit()],

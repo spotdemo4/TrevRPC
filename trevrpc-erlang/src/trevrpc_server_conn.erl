@@ -650,6 +650,10 @@ handle_info({trevrpc_await_uni_credit, Pid, Ref, Credit, Epoch}, #state{uni = Un
     {noreply, State#state{uni = trevrpc_message_streams:await_credit(Pid, Ref, Credit, Epoch, Uni)}};
 handle_info({trevrpc_cancel_uni_credit, Pid}, #state{uni = Uni} = State) ->
     {noreply, State#state{uni = trevrpc_message_streams:cancel_credit(Pid, Uni)}};
+handle_info({trevrpc_await_acked, Pid, Ref, Id}, #state{uni = Uni} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:await_acked(Pid, Ref, Id, Uni)}};
+handle_info({trevrpc_cancel_acked, Pid, Ids}, #state{uni = Uni} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:cancel_acked(Pid, Ids, Uni)}};
 handle_info(
     {trevrpc_send_ready, Pid, Ref}, #state{send_waiters = Waiters, transport = Transport} = State
 ) ->
@@ -716,7 +720,7 @@ terminate(_Reason, #state{streams = Streams, sessions = Sessions} = State) ->
         Pid ! {trevrpc_stream, Ref, closed}
      || {Pid, Ref} <-
             State#state.send_waiters ++
-                trevrpc_message_streams:credit_waiters(State#state.uni)
+                trevrpc_message_streams:waiters(State#state.uni)
     ],
     _ = [shutdown(Pid) || Pid <- maps:values(Sessions)],
     _ = [exit(Pid, kill) || #entry{pid = Pid} <- maps:values(Streams)],
@@ -765,8 +769,17 @@ quic_event({stream_reset, Id, _Code}, #state{transport = Transport} = State) ->
             %% The STATUS a stopping connection waited on may have gone with it.
             maybe_close(abandoned(Id, State))
     end;
-quic_event({stop_sending, Id, _Code}, State) ->
-    maybe_close(abandoned(Id, State));
+quic_event({stop_sending, Id, _Code}, #state{transport = Transport, uni = Uni} = State) ->
+    case trevrpc_message_streams:handles(Id, Transport) of
+        true ->
+            %% The client stopped a message stream of ours, which erlang_quic
+            %% then resets and never reports as acknowledged.
+            {noreply, State#state{uni = trevrpc_message_streams:released(Id, Uni)}};
+        false ->
+            maybe_close(abandoned(Id, State))
+    end;
+quic_event({stream_acked, Id}, #state{uni = Uni} = State) ->
+    {noreply, State#state{uni = trevrpc_message_streams:released(Id, Uni)}};
 quic_event({send_ready, Id}, #state{transport = {h3, _, _}, pending = Pending} = State) ->
     case Pending of
         #{Id := Frame} ->

@@ -36,6 +36,8 @@
     notify_send_ready/1,
     open_stream/1,
     open_uni_stream/1,
+    notify_stream_acked/2,
+    congestion_window/1,
     uni_streams/1,
     peer_uni_streams/1,
     set_priority/3,
@@ -370,6 +372,33 @@ does not tell its handler the ID of the stream it opened.
 -spec open_uni_stream(t()) -> {ok, non_neg_integer()} | {error, term()}.
 open_uni_stream({quic, Conn}) -> ?SAFE(quic:open_unidirectional_stream(Conn));
 open_uni_stream(_Transport) -> {error, unsupported}.
+
+-doc """
+Asks to be told when the peer has acknowledged all of the data of stream
+`Id`, up to its FIN: the connection's owner then gets `{quic, Conn,
+{stream_acked, Id}}`, once, and nothing for a stream that is reset. It
+comes before the FIN is written. Only native QUIC does it (TrevRPC's fork of
+erlang_quic, `trevrpc_quic`); the other transports open no message streams.
+""".
+-spec notify_stream_acked(t(), non_neg_integer()) -> ok | {error, term()}.
+notify_stream_acked({quic, Conn}, Id) ->
+    ?SAFE(quic:notify_stream_acked(Conn, Id));
+notify_stream_acked(_Transport, _Id) ->
+    {error, unsupported}.
+
+-doc """
+The congestion window of the connection's path, in bytes, which bounds how
+much the peer has not acknowledged yet. `error` where there is none to read:
+a transport that is not native QUIC, or a connection that is gone.
+""".
+-spec congestion_window(t()) -> {ok, pos_integer()} | error.
+congestion_window({quic, Conn}) ->
+    case ?SAFE(quic:get_path_stats(Conn)) of
+        {ok, #{cwnd := Cwnd}} when is_integer(Cwnd), Cwnd > 0 -> {ok, Cwnd};
+        _ -> error
+    end;
+congestion_window(_Transport) ->
+    error.
 
 -doc """
 Whether the peer lets this side open unidirectional streams: its

@@ -31,11 +31,20 @@
 %% reads it before it opens a stream, and asks with it after a refusal, and is
 %% answered at once if an event came since. Every event wakes every writer
 %% that waits.
+%%
+%% And the writers that wait for the peer to acknowledge the streams they
+%% wrote: a stream whose writer asked (`trevrpc_transport:notify_stream_acked/2`)
+%% is answered `{quic, Conn, {stream_acked, Id}}` once by the connection, or,
+%% if the peer stops it first, `{stop_sending, Id, Code}` and no more, and the
+%% router tells the writer that registered the stream, so that the stream
+%% stops counting against what the writer may have in flight (see
+%% `trevrpc_message_stream_sender`).
 -module(trevrpc_message_streams).
 -moduledoc false.
 
 -export([new/0, handles/2, data/6, reset/3]).
--export([await_credit/5, cancel_credit/2, streams_available/2, credit_waiters/1]).
+-export([await_credit/5, cancel_credit/2, streams_available/2, credit_waiters/1, waiters/1]).
+-export([await_acked/4, cancel_acked/3, released/2]).
 -export([discard/5]).
 
 -export_type([router/0]).
@@ -52,7 +61,10 @@
     streams = #{} :: #{non_neg_integer() => state()},
     %% The writers waiting for stream credit, and the reference their
     %% stream's events carry.
-    waiters = [] :: [{pid(), reference()}]
+    waiters = [] :: [{pid(), reference()}],
+    %% The streams a writer wrote and waits to see acknowledged, with the
+    %% writer and the reference its stream's events carry.
+    acked = #{} :: #{non_neg_integer() => {pid(), reference()}}
 }).
 
 -opaque router() :: #router{}.
@@ -239,7 +251,58 @@ streams_available(Flows, #router{waiters = Waiters} = Router) ->
     _ = [Pid ! {trevrpc_stream, Ref, uni_credit} || {Pid, Ref} <- Waiters],
     Router#router{waiters = []}.
 
--doc "The writers that wait.".
+-doc "The writers that wait for stream credit.".
 -spec credit_waiters(router()) -> [{pid(), reference()}].
 credit_waiters(#router{waiters = Waiters}) ->
     Waiters.
+
+-doc """
+The writers that wait for stream credit or for the peer to acknowledge a
+stream, each once: those a closing connection tells that it closed.
+""".
+-spec waiters(router()) -> [{pid(), reference()}].
+waiters(#router{waiters = Waiters, acked = Acked}) ->
+    lists:usort(Waiters ++ maps:values(Acked)).
+
+%%% Acknowledged streams
+
+-doc """
+The writer `Pid`, whose stream's events carry `Ref`, wrote stream `Id` and
+waits for the peer to acknowledge it: it hears `{trevrpc_stream, Ref,
+{released, Id}}` once the connection tells the router the stream was
+acknowledged or stopped. The writer registers before it writes, so that the
+event cannot come first.
+""".
+-spec await_acked(pid(), reference(), non_neg_integer(), router()) -> router().
+await_acked(Pid, Ref, Id, #router{acked = Acked} = Router) ->
+    Router#router{acked = Acked#{Id => {Pid, Ref}}}.
+
+-doc """
+The writer `Pid` stopped waiting for the streams `Ids`, or for all of
+them (`all`): it reset them, or it is gone.
+""".
+-spec cancel_acked(pid(), [non_neg_integer()] | all, router()) -> router().
+cancel_acked(Pid, all, #router{acked = Acked} = Router) ->
+    Router#router{acked = maps:filter(fun(_Id, {Waiting, _}) -> Waiting =/= Pid end, Acked)};
+cancel_acked(Pid, Ids, #router{acked = Acked} = Router) ->
+    Router#router{
+        acked = maps:filter(
+            fun(Id, {Waiting, _}) -> Waiting =/= Pid orelse not lists:member(Id, Ids) end, Acked
+        )
+    }.
+
+-doc """
+The connection told its owner that the peer acknowledged stream `Id`, or
+stopped it (`STOP_SENDING`, after which erlang_quic resets the stream and
+never acknowledges it): the writer that waits for it hears that the stream
+no longer counts.
+""".
+-spec released(non_neg_integer(), router()) -> router().
+released(Id, #router{acked = Acked} = Router) ->
+    case maps:take(Id, Acked) of
+        {{Pid, Ref}, Rest} ->
+            Pid ! {trevrpc_stream, Ref, {released, Id}},
+            Router#router{acked = Rest};
+        error ->
+            Router
+    end.

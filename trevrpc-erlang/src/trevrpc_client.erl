@@ -1390,9 +1390,10 @@ request direction that has not been written to its end yet is reset (QUIC
 `RESET_STREAM`, code 1), so the server drops its message, and does not
 count towards the STREAM_COUNT that ends the requests. That is the
 requests `send/2` handed over while the connection had no room for
-another stream, or no stream credit; a stream the connection took, its FIN
-included, is not reset, even before the server acknowledged it, so its
-message still arrives. It affects only the requests already put on message
+another stream, or no stream credit, or while the server had not
+acknowledged the streams before them, which are more than two congestion
+windows; a stream the connection took, its FIN included, is not reset, even
+before the server acknowledged it, so its message still arrives. It affects only the requests already put on message
 streams, never those sent afterwards (but see `{before_group, Group}` in
 `supersede/2`), and does nothing where the call has
 no message streams: when its `delivery` does not make the requests
