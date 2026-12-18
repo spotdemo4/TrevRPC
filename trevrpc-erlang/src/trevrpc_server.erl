@@ -116,9 +116,27 @@ valid header is closed and logged as `proxy_header_failed`, at warning
 level. Connections from anywhere else are never read for a header, so
 clients cannot claim another address. IPv4 networks also match the
 IPv4-mapped peers of a dual-stack socket. There are none by default.
-Unlike the Go and Rust servers, the server reads no header from UDP load
-balancers, as erlang_quic reads the UDP socket itself, so QUIC
-connections through one report its address.
+
+With `trusted_udp_proxies`, the networks (in the same notation) of UDP
+load balancers, every datagram from one of them must begin with a PROXY
+protocol header, version 2, as the Go and Rust servers read. The server
+strips it before QUIC reads the datagram, so QUIC keeps talking to the
+load balancer, whose address is where replies go, and the client the
+header names is the peer of the connection's calls, admission requests
+and fallback requests, like a TCP proxy's. The load balancer's address
+is kept for a minute after its last datagram, and up to 262144 of them.
+A datagram without a valid header, or from an address past that bound,
+is dropped, and the datagrams dropped are logged as `proxy_header_failed`
+at warning level, at most once every 10 seconds. A datagram with nothing
+after its header, as a health check sends, is dropped without a report,
+and the client it names is not kept, unlike in the Go and Rust servers.
+A `LOCAL` header, or one for another address family than UDP over IPv4
+or IPv6, leaves the load balancer's own address. Datagrams from anywhere
+else are never read for a header, so clients cannot claim another
+address. Every listener of the pool calls the filter of erlang_quic's
+`datagram_filter`, and under overload the listener no longer sheds the
+datagrams of unknown connections early, as it cannot tell which they are
+before the filter has run. There are none by default.
 
 An HTTP request whose host is another name than the TLS server name (SNI)
 its client sent for the connection is answered `421 Misdirected Request`,
@@ -168,7 +186,7 @@ cooperates.
 -behaviour(gen_server).
 
 -ifdef(TEST).
--export([tcp_listener_options/2]).
+-export([tcp_listener_options/2, proxy_clients/1]).
 -endif.
 
 -export([start_link/1, start/1, port/1, tcp_port/1, stop/1]).
@@ -367,6 +385,7 @@ cooperates.
     tcp => boolean(),
     tcp_port => inet:port_number(),
     trusted_tcp_proxies => [trevrpc_proxy_protocol:prefix()],
+    trusted_udp_proxies => [trevrpc_proxy_protocol:prefix()],
     tls_handshake_timeout => pos_integer(),
     max_tls_handshakes => pos_integer(),
     max_frame_size => pos_integer(),
@@ -468,6 +487,9 @@ cooperates.
             h3 := map()
         }
         | undefined,
+    %% The clients the PROXY headers of the datagrams of trusted UDP proxies
+    %% name, unless there are none.
+    udp_clients := trevrpc_udp_proxy:clients() | undefined,
     %% The HTTP path TrevRPC claims, while it serves the HTTP mapping or
     %% browsers: other paths go to the fallback.
     http_path := binary() | undefined,
@@ -663,9 +685,14 @@ check_listeners(Opts) ->
         #{validate_all_addresses := Enabled} when not is_boolean(Enabled) ->
             {error, {invalid_option, validate_all_addresses}};
         #{} ->
-            case trevrpc_proxy_protocol:prefixes(maps:get(trusted_tcp_proxies, Opts, [])) of
-                {ok, _} -> check_acme(Opts);
-                error -> {error, {invalid_option, trusted_tcp_proxies}}
+            Invalid = [
+                Option
+             || Option <- [trusted_tcp_proxies, trusted_udp_proxies],
+                trevrpc_proxy_protocol:prefixes(maps:get(Option, Opts, [])) =:= error
+            ],
+            case Invalid of
+                [] -> check_acme(Opts);
+                [Option | _] -> {error, {invalid_option, Option}}
             end
     end.
 
@@ -823,13 +850,17 @@ listen(Opts, Credentials, Compression, Validators) ->
             },
             webtransport_quic(Config)
         ),
-        quic_handlers(Start, Credentials, handshake_timeout(Opts), Config)
+        maps:merge(
+            quic_handlers(Start, Credentials, handshake_timeout(Opts), Config),
+            datagram_filter(Opts, Config)
+        )
     ),
     Listeners = trevrpc_quic:listeners(maps:get(quic_listeners, Opts, default)),
     case start_listeners(maps:get(port, Opts, 0), Listeners, QuicOpts) of
         {ok, Name} ->
             {ok, UdpPort} = quic:get_server_port(Name),
             State = #state{name = Name, config = alt_svc(Config, UdpPort), counters = Counters},
+            schedule_udp_sweep(Config),
             case listen_tcp(Opts, Credentials, State, MaxConnections) of
                 {ok, Tcp} ->
                     {ok, State#state{tcp = Tcp}};
@@ -869,6 +900,34 @@ retry_limiter(Rate, #{}) ->
 retry_limiter(Rate, #{}) ->
     trevrpc_retry_limiter:new(Rate).
 -endif.
+
+%% The clients of the UDP proxies in `trusted_udp_proxies`, which every
+%% QUIC listener of the pool learns from the PROXY headers of their datagrams
+%% (see trevrpc_udp_proxy), in a table the server's process owns; or none
+%% without proxies, and then the listeners are given no datagram filter, so
+%% their receive path does no extra work. check_listeners/1 checked them.
+udp_clients(Opts) ->
+    case maps:get(trusted_udp_proxies, Opts, []) of
+        [] -> undefined;
+        _ -> trevrpc_udp_proxy:new()
+    end.
+
+datagram_filter(Opts, #{udp_clients := Clients}) when Clients =/= undefined ->
+    #{
+        datagram_filter => trevrpc_udp_proxy:filter(
+            Clients, trusted_proxies(trusted_udp_proxies, Opts)
+        )
+    };
+datagram_filter(_Opts, #{}) ->
+    #{}.
+
+%% The server's process forgets the proxies' addresses whose datagrams
+%% stopped, now and then.
+schedule_udp_sweep(#{udp_clients := Clients}) when Clients =/= undefined ->
+    _ = erlang:send_after(trevrpc_udp_proxy:sweep_interval(), self(), sweep_udp_clients),
+    ok;
+schedule_udp_sweep(#{}) ->
+    ok.
 
 %% Starts `Listeners` QUIC listeners on `Port` (see
 %% trevrpc_quic:listeners/1). The listeners of erlang_quic's pool share one
@@ -1116,7 +1175,8 @@ config(Opts, Compression, Validators) ->
         misdirected_request_check => maps:get(misdirected_request_check, Opts, true),
         authorizer => maps:get(authorizer, Opts, undefined),
         interceptors => maps:get(interceptors, Opts, []),
-        telemetry => maps:get(telemetry, Opts, false)
+        telemetry => maps:get(telemetry, Opts, false),
+        udp_clients => udp_clients(Opts)
     }.
 
 http_options(#{http := true} = Opts) ->
@@ -1183,7 +1243,10 @@ tcp_listener_options(Opts, UdpPort) ->
 
 %% check_listeners/1 checked them.
 trusted_tcp_proxies(Opts) ->
-    {ok, Trusted} = trevrpc_proxy_protocol:prefixes(maps:get(trusted_tcp_proxies, Opts, [])),
+    trusted_proxies(trusted_tcp_proxies, Opts).
+
+trusted_proxies(Option, Opts) ->
+    {ok, Trusted} = trevrpc_proxy_protocol:prefixes(maps:get(Option, Opts, [])),
     Trusted.
 
 %% QMux sessions get the windows and limits of QUIC connections, and
@@ -1251,6 +1314,14 @@ handle_call(stop, _From, State) ->
 handle_call(Request, _From, State) ->
     {reply, listening_port(Request, State), State}.
 
+%% The table of the clients that UDP proxies' headers name, for the tests.
+-ifdef(TEST).
+-spec proxy_clients(pid()) -> trevrpc_udp_proxy:clients() | undefined.
+proxy_clients(Server) ->
+    #state{config = #{udp_clients := Clients}} = sys:get_state(Server),
+    Clients.
+-endif.
+
 listening_port(port, #state{name = Name}) ->
     quic:get_server_port(Name);
 listening_port(tcp_port, #state{tcp = undefined}) ->
@@ -1271,6 +1342,10 @@ handle_info({'DOWN', Monitor, process, _Pid, _Reason}, #state{connections = Conn
         error ->
             {noreply, State}
     end;
+handle_info(sweep_udp_clients, #state{config = #{udp_clients := Clients} = Config} = State) ->
+    ok = trevrpc_udp_proxy:sweep(Clients),
+    schedule_udp_sweep(Config),
+    {noreply, State};
 handle_info({'EXIT', Tcp, Reason}, #state{tcp = Tcp} = State) ->
     %% A server that silently stopped serving TCP would strand the clients
     %% QUIC cannot reach: stop it all instead.

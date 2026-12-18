@@ -66,11 +66,11 @@
 -type server_config() ::
     {config, inet:port_number(), binary(), binary(), option(pid()), option(gleam_resolver()),
         boolean(), [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()),
-        [binary()], boolean(), boolean(), [binary()], option(trevrpc_http_request:handler()),
-        boolean(), boolean(), option(pos_integer()), boolean(), option(pos_integer()),
-        option(pos_integer()), option(pos_integer()), option(non_neg_integer()),
-        option(pos_integer()), option(validator()), option(gleam_authorizer()),
-        [trevrpc_server:interceptor()], boolean()}.
+        [binary()], [binary()], boolean(), boolean(), [binary()],
+        option(trevrpc_http_request:handler()), boolean(), boolean(), option(pos_integer()),
+        boolean(), option(pos_integer()), option(pos_integer()), option(pos_integer()),
+        option(non_neg_integer()), option(pos_integer()), option(validator()),
+        option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() ::
     {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata(), transport()}.
@@ -396,9 +396,9 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 -spec start(server_config()) -> {ok, pid()} | {error, binary()}.
 start(
     {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Routes, Tcp, TcpPort,
-        TrustedProxies, Http, WebTransport, Origins, Fallback, MisdirectedCheck, ValidateAll,
-        ValidationRate, EarlyData, MaxFrame, MaxStreams, MaxRequests, Grace, StreamIdle, Validator,
-        Authorizer, Interceptors, Telemetry}
+        TrustedProxies, TrustedUdpProxies, Http, WebTransport, Origins, Fallback, MisdirectedCheck,
+        ValidateAll, ValidationRate, EarlyData, MaxFrame, MaxStreams, MaxRequests, Grace,
+        StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
     Files = CertFile =/= <<>> orelse KeyFile =/= <<>>,
@@ -430,6 +430,7 @@ start(
                     routes => maps:from_list(Routes),
                     tcp => Tcp,
                     trusted_tcp_proxies => TrustedProxies,
+                    trusted_udp_proxies => TrustedUdpProxies,
                     http => Http,
                     webtransport => WebTransport,
                     webtransport_admission => trevrpc_admission:same_origin(Origins),

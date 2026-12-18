@@ -1,5 +1,6 @@
 %% A UDP relay to a QUIC server on 127.0.0.1, for the tests of address
-%% validation, in Erlang and in Gleam. It relays one client at a time, and
+%% validation and of PROXY protocol headers (see set_header/2), in Erlang
+%% and in Gleam. It relays one client at a time, and
 %% sends to the server from one socket of its own, its back socket, so that
 %% the server sees one address for every connection, as it would a client
 %% host's, until rebind/1 moves it to a new port. After a watch/1, it keeps
@@ -9,7 +10,7 @@
 %% on, so once a call through it has an answer, seen/1 knows.
 -module(trevrpc_test_relay).
 
--export([start/1, port/1, watch/1, seen/1, rebind/1, stop/1]).
+-export([start/1, port/1, watch/1, seen/1, rebind/1, set_header/2, stop/1]).
 
 -export_type([relay/0, packet/0]).
 
@@ -31,6 +32,7 @@ start(ServerPort) ->
             back => back(),
             server_port => ServerPort,
             client => undefined,
+            header => <<>>,
             watching => false,
             seen => no_packet
         })
@@ -62,6 +64,13 @@ seen(Relay) ->
 rebind(Relay) ->
     request(Relay, rebind).
 
+%% Puts `Header`, such as a PROXY protocol header, in front of every
+%% datagram the relay sends to the server from the next one on, as a UDP
+%% load balancer does. None at first.
+-spec set_header(relay(), iodata()) -> ok.
+set_header(Relay, Header) ->
+    request(Relay, {header, Header}).
+
 -spec stop(relay()) -> ok.
 stop({Pid, _Port}) ->
     Pid ! stop,
@@ -88,7 +97,7 @@ back() ->
 relay(#{front := Front, back := Back, server_port := ServerPort} = State) ->
     receive
         {udp, Front, IP, Port, Data} ->
-            _ = gen_udp:send(Back, ?LOOPBACK, ServerPort, Data),
+            _ = gen_udp:send(Back, ?LOOPBACK, ServerPort, [maps:get(header, State), Data]),
             relay(State#{client := {IP, Port}});
         {udp, Back, _IP, _Port, Data} ->
             Seen =
@@ -112,6 +121,9 @@ relay(#{front := Front, back := Back, server_port := ServerPort} = State) ->
         {seen, From, Ref} ->
             From ! {Ref, maps:get(seen, State)},
             relay(State);
+        {{header, Header}, From, Ref} ->
+            From ! {Ref, ok},
+            relay(State#{header := Header});
         {rebind, From, Ref} ->
             ok = gen_udp:close(Back),
             From ! {Ref, ok},

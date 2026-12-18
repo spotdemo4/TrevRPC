@@ -470,6 +470,55 @@ pub fn address_validation_rate_test() {
   remove(dir)
 }
 
+/// `trusted_udp_proxies` reaches the server: datagrams from a trusted network
+/// must begin with a PROXY header, which the relay's do not unless it is told
+/// to, as a UDP load balancer would. trevrpc_e2e_tests tests the client the
+/// header names.
+pub fn trusted_udp_proxies_test() {
+  let #(cert, key, dir) = credentials()
+  let base = server.config(0, cert, key, greeter_trevrpc.routes(handlers()))
+  let assert Error(_) =
+    server.start(server.Config(..base, trusted_udp_proxies: ["10.0.0.0/33"]))
+  let assert Ok(srv) =
+    server.start(server.Config(..base, trusted_udp_proxies: ["127.0.0.0/8"]))
+  let assert Ok(port) = server.port(srv)
+  let relay = relay_start(port)
+  let config =
+    channel.Config(
+      ..channel.config("127.0.0.1", relay_port(relay)),
+      transport: channel.Quic,
+      server_name: Some("localhost"),
+      ca_file: Some(cert),
+      max_quic_connections: Some(1),
+    )
+  let assert Error(_) = channel.connect(config, 1000)
+  // A version 2 header for UDP over IPv4: 192.0.2.1:51234 to 127.0.0.1:443.
+  relay_set_header(relay, <<
+    "\r\n\r\n\u{0}\r\nQUIT\n":utf8,
+    0x21,
+    0x12,
+    12:16,
+    192,
+    0,
+    2,
+    1,
+    127,
+    0,
+    0,
+    1,
+    51_234:16,
+    443:16,
+  >>)
+  let assert Ok(ch) = channel.connect(config, 10_000)
+  let assert Ok(reply) =
+    greeter_trevrpc.say_hello(ch, hello("erin"), client.options())
+  reply.message |> should.equal(HelloReply(message: "hello erin", index: 0))
+  channel.close(ch)
+  relay_stop(relay)
+  server.stop(srv)
+  remove(dir)
+}
+
 /// A TCP connection from a trusted proxy must start with a PROXY header,
 /// which a client's does not; one from elsewhere is served as it is.
 pub fn trusted_tcp_proxies_test() {
@@ -525,6 +574,9 @@ fn relay_watch(relay: Relay) -> Nil
 
 @external(erlang, "trevrpc_test_relay", "seen")
 fn relay_seen(relay: Relay) -> Packet
+
+@external(erlang, "trevrpc_test_relay", "set_header")
+fn relay_set_header(relay: Relay, header: BitArray) -> Nil
 
 @external(erlang, "trevrpc_test_relay", "stop")
 fn relay_stop(relay: Relay) -> Nil

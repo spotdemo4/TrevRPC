@@ -4,6 +4,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+-export([log/2]).
+
 -define(UNARY, <<"/test.Echo/Unary">>).
 -define(CLIENT_STREAM, <<"/test.Echo/ClientStream">>).
 -define(SERVER_STREAM, <<"/test.Echo/ServerStream">>).
@@ -3647,14 +3649,7 @@ port(Server) ->
 %% the type of the first Initial or Retry packet the server sent it.
 relayed_call(Relay, Credentials) ->
     ok = trevrpc_test_relay:watch(Relay),
-    {ok, Channel} = trevrpc_channel:start(#{
-        host => {127, 0, 0, 1},
-        port => trevrpc_test_relay:port(Relay),
-        transport => quic,
-        server_name => "localhost",
-        cacerts => maps:get(cacerts, Credentials),
-        max_quic_connections => 1
-    }),
+    Channel = relayed_channel(Relay, Credentials),
     try
         ok = trevrpc_channel:wait_until_ready(Channel, 10000),
         ?assertMatch(
@@ -3665,6 +3660,18 @@ relayed_call(Relay, Credentials) ->
         trevrpc_channel:close(Channel)
     end,
     trevrpc_test_relay:seen(Relay).
+
+%% A QUIC channel to the server through `Relay`.
+relayed_channel(Relay, Credentials) ->
+    {ok, Channel} = trevrpc_channel:start(#{
+        host => {127, 0, 0, 1},
+        port => trevrpc_test_relay:port(Relay),
+        transport => quic,
+        server_name => "localhost",
+        cacerts => maps:get(cacerts, Credentials),
+        max_quic_connections => 1
+    }),
+    Channel.
 
 %%% PROXY protocol
 
@@ -3710,7 +3717,49 @@ proxy_protocol_test_() ->
                 {"other peers are never read for a header", fun() ->
                     untrusted_peer(Credentials)
                 end},
-                fun() -> trusted_tcp_proxies_checked(Credentials) end
+                fun() -> trusted_tcp_proxies_checked(Credentials) end,
+                {"a UDP header names the client of a QUIC connection", fun() ->
+                    udp_proxied_peer(
+                        Credentials,
+                        proxy_v2(1, 16#12, <<192, 0, 2, 1, 127, 0, 0, 1, 51234:16, 443:16>>),
+                        {{192, 0, 2, 1}, 51234}
+                    )
+                end},
+                {"a UDP header names an IPv6 client", fun() ->
+                    udp_proxied_peer(
+                        Credentials,
+                        proxy_v2(1, 16#22, V6),
+                        {{16#2001, 16#db8, 0, 0, 0, 0, 0, 7}, 50000}
+                    )
+                end},
+                {"a UDP LOCAL header leaves the proxy's address", fun() ->
+                    udp_proxied_peer(Credentials, proxy_v2(0, 0, <<>>), proxy)
+                end},
+                {"a header names the client of an HTTP/3 request", fun() ->
+                    udp_proxied_http3_peer(Credentials)
+                end},
+                {"a trusted UDP proxy's datagrams without a header are dropped", fun() ->
+                    udp_missing_proxy_header(Credentials)
+                end},
+                {"UDP peers outside the trusted networks are never read for a header", fun() ->
+                    udp_untrusted_peer(Credentials)
+                end},
+                {"a proxied connection moves a large request through the headers", fun() ->
+                    udp_proxied_large_call(Credentials)
+                end},
+                {"a header forged later does not move a connection to another client", fun() ->
+                    udp_forged_header_keeps_peer(Credentials)
+                end},
+                {"a header forged later does not move an HTTP/3 connection", fun() ->
+                    udp_forged_header_keeps_http3_peer(Credentials)
+                end},
+                {"a dual-stack socket's IPv4 proxies name their clients", fun() ->
+                    udp_dual_stack_peer(Credentials)
+                end},
+                {"the server's timer forgets the addresses of quiet UDP proxies", fun() ->
+                    udp_clients_swept(Credentials)
+                end},
+                fun() -> trusted_udp_proxies_checked(Credentials) end
             ]
         end}.
 
@@ -3821,6 +3870,290 @@ trusted_tcp_proxies_checked(Credentials) ->
      || Value <- [<<"10.0.0.0/8">>, [<<"10.0.0.0">>], [{{10, 0, 0, 0}, 33}], [{10, 0, 0, 0}]]
     ],
     ok.
+
+trusted_udp_proxies_checked(Credentials) ->
+    _ = [
+        ?assertEqual(
+            {error, {invalid_option, trusted_udp_proxies}},
+            trevrpc_server:start(#{
+                cert => maps:get(cert, Credentials),
+                key => maps:get(key, Credentials),
+                routes => routes(),
+                trusted_udp_proxies => Value
+            })
+        )
+     || Value <- [<<"10.0.0.0/8">>, [<<"10.0.0.0">>], [{{10, 0, 0, 0}, 33}], [{10, 0, 0, 0}]]
+    ],
+    ok.
+
+%% A QUIC call through a UDP load balancer that puts `Header` in front of
+%% every datagram gets the client `Peer` the header names, or with `proxy`
+%% the load balancer's own address.
+udp_proxied_peer(Credentials, Header, Peer) ->
+    Server = start_server(Credentials, #{
+        trusted_udp_proxies => [<<"127.0.0.0/8">>], authorizer => peer_reporter()
+    }),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    ok = trevrpc_test_relay:set_header(Relay, Header),
+    Channel = relayed_channel(Relay, Credentials),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch(
+            {ok, <<"hello">>, _},
+            trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => 5000})
+        ),
+        case Peer of
+            proxy -> ?assertMatch({{127, 0, 0, 1}, _}, reported_peer());
+            _ -> ?assertEqual(Peer, reported_peer())
+        end
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The HTTP fallback, over HTTP/3, gets the client the header names too.
+udp_proxied_http3_peer(Credentials) ->
+    Test = self(),
+    Fallback = fun(Request) -> Test ! {peer, trevrpc_http_request:peer(Request)} end,
+    Server = start_server(Credentials, #{
+        trusted_udp_proxies => [{{127, 0, 0, 0}, 8}], http_fallback => Fallback
+    }),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    ok = trevrpc_test_relay:set_header(
+        Relay, proxy_v2(1, 16#12, <<198, 51, 100, 9, 127, 0, 0, 1, 40000:16, 443:16>>)
+    ),
+    Client = trevrpc_test_http:connect(h3, trevrpc_test_relay:port(Relay)),
+    try
+        {Status, _, _} = trevrpc_test_http:exchange(
+            Client, trevrpc_test_http:request(<<"GET">>, <<"/">>, []), <<>>
+        ),
+        ?assertEqual(204, Status),
+        ?assertEqual({{198, 51, 100, 9}, 40000}, reported_peer())
+    after
+        trevrpc_test_http:close(Client),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% Datagrams from a trusted network that carry no header are dropped, so
+%% the client never connects. The server reports the first drop as soon as it
+%% happens, which the test waits for instead of a time.
+udp_missing_proxy_header(Credentials) ->
+    Server = start_server(Credentials, #{trusted_udp_proxies => [<<"127.0.0.1/32">>]}),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    Primary = logger:get_primary_config(),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{
+        config => self(),
+        level => all,
+        filters => [{trevrpc, {fun logger_filters:domain/2, {log, sub, [trevrpc]}}}],
+        filter_default => stop
+    }),
+    ok = logger:set_primary_config(level, all),
+    Channel = relayed_channel(Relay, Credentials),
+    try
+        receive
+            {report, #{phase := proxy_header_failed} = Report, Level} ->
+                ?assertEqual(warning, Level),
+                ?assertMatch(#{reason := invalid_header}, Report),
+                ?assertMatch(<<"127.0.0.1:", _/binary>>, maps:get(peer, Report))
+        after 10000 -> error(no_report)
+        end,
+        ?assertEqual(none, trevrpc_channel:transport(Channel))
+    after
+        ok = logger:remove_handler(?MODULE),
+        ok = logger:set_primary_config(Primary),
+        trevrpc_channel:close(Channel),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+log(#{level := Level, msg := {report, Report}}, #{config := Pid}) ->
+    Pid ! {report, Report, Level};
+log(_Event, _Config) ->
+    ok.
+
+%% Datagrams from outside the trusted networks are served as they are, with
+%% their own address.
+udp_untrusted_peer(Credentials) ->
+    Server = start_server(Credentials, #{
+        trusted_udp_proxies => [<<"10.0.0.0/8">>, <<"::1/128">>], authorizer => peer_reporter()
+    }),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    Channel = relayed_channel(Relay, Credentials),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch(
+            {ok, <<"hello">>, _},
+            trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => 5000})
+        ),
+        ?assertMatch({{127, 0, 0, 1}, _}, reported_peer())
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The client of a QUIC connection is the one that the datagrams named when a
+%% call first asked, and a header that names another client later, as a
+%% forged one could, does not move the connection: the table does take the
+%% new client, and a second call on the connection still sees the first.
+udp_forged_header_keeps_peer(Credentials) ->
+    Server = start_server(Credentials, #{
+        trusted_udp_proxies => [<<"127.0.0.0/8">>], authorizer => peer_reporter()
+    }),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    First = {{192, 0, 2, 1}, 51234},
+    Forged = {{198, 51, 100, 66}, 666},
+    ok = trevrpc_test_relay:set_header(Relay, udp_header(First)),
+    Channel = relayed_channel(Relay, Credentials),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch(
+            {ok, <<"one">>, _}, trevrpc_client:unary(Channel, ?UNARY, <<"one">>, #{timeout => 5000})
+        ),
+        ?assertEqual(First, reported_peer()),
+        ok = trevrpc_test_relay:set_header(Relay, udp_header(Forged)),
+        ?assertMatch(
+            {ok, <<"two">>, _}, trevrpc_client:unary(Channel, ?UNARY, <<"two">>, #{timeout => 5000})
+        ),
+        ?assertEqual(First, reported_peer()),
+        %% The datagrams of the second call did name the forged client.
+        ?assertMatch([{_, Forged, _}], ets:tab2list(trevrpc_server:proxy_clients(Server)))
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The same for the requests of an HTTP/3 connection, which the fallback
+%% handler sees.
+udp_forged_header_keeps_http3_peer(Credentials) ->
+    Test = self(),
+    Fallback = fun(Request) -> Test ! {peer, trevrpc_http_request:peer(Request)} end,
+    Server = start_server(Credentials, #{
+        trusted_udp_proxies => [{{127, 0, 0, 0}, 8}], http_fallback => Fallback
+    }),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    First = {{198, 51, 100, 9}, 40000},
+    Forged = {{198, 51, 100, 66}, 666},
+    ok = trevrpc_test_relay:set_header(Relay, udp_header(First)),
+    Client = trevrpc_test_http:connect(h3, trevrpc_test_relay:port(Relay)),
+    Get = fun() ->
+        {Status, _, _} = trevrpc_test_http:exchange(
+            Client, trevrpc_test_http:request(<<"GET">>, <<"/">>, []), <<>>
+        ),
+        ?assertEqual(204, Status)
+    end,
+    try
+        Get(),
+        ?assertEqual(First, reported_peer()),
+        ok = trevrpc_test_relay:set_header(Relay, udp_header(Forged)),
+        Get(),
+        ?assertEqual(First, reported_peer()),
+        ?assertMatch([{_, Forged, _}], ets:tab2list(trevrpc_server:proxy_clients(Server)))
+    after
+        trevrpc_test_http:close(Client),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% A server on a dual-stack `::` socket sees an IPv4 proxy's address as an
+%% IPv4-mapped IPv6 one, both in the datagram filter and in the connection's
+%% peername, so the table's key matches and the client the header names is
+%% found.
+udp_dual_stack_peer(Credentials) ->
+    Server = start_server(Credentials, #{
+        ip => {0, 0, 0, 0, 0, 0, 0, 0},
+        trusted_udp_proxies => [<<"127.0.0.0/8">>],
+        authorizer => peer_reporter()
+    }),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    Client = {{192, 0, 2, 1}, 51234},
+    ok = trevrpc_test_relay:set_header(Relay, udp_header(Client)),
+    Channel = relayed_channel(Relay, Credentials),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch(
+            {ok, <<"hello">>, _},
+            trevrpc_client:unary(Channel, ?UNARY, <<"hello">>, #{timeout => 5000})
+        ),
+        ?assertEqual(Client, reported_peer())
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The version 2 header of a UDP load balancer for `Client`.
+udp_header({{A, B, C, D}, Port}) ->
+    proxy_v2(1, 16#12, <<A, B, C, D, 127, 0, 0, 1, Port:16, 443:16>>).
+
+%% The server's process sweeps its table of proxy addresses when its timer
+%% fires, and arms it again after each sweep. The test lowers the interval,
+%% waits for the server to receive the timer's message, which it traces, and
+%% for the sweep after the next one to have removed a row it put in once the
+%% timer was known to be armed.
+udp_clients_swept(Credentials) ->
+    ok = application:set_env(trevrpc, udp_proxy_sweep_interval, 50),
+    Server = start_server(Credentials, #{trusted_udp_proxies => [<<"127.0.0.0/8">>]}),
+    try
+        Clients = trevrpc_server:proxy_clients(Server),
+        1 = erlang:trace(Server, true, ['receive']),
+        ok = await_sweep(Server),
+        Now = erlang:monotonic_time(second),
+        Quiet = {{127, 0, 0, 1}, 9},
+        Active = {{127, 0, 0, 1}, 10},
+        true = ets:insert(Clients, [
+            {Quiet, {{192, 0, 2, 1}, 1}, Now - 61}, {Active, {{192, 0, 2, 2}, 2}, Now - 20}
+        ]),
+        ok = await_swept(Server, Clients, Quiet),
+        ?assertMatch([_], ets:lookup(Clients, Active))
+    after
+        application:unset_env(trevrpc, udp_proxy_sweep_interval),
+        trevrpc_server:stop(Server)
+    end.
+
+%% Waits for the server to receive its sweep timer's message.
+await_sweep(Server) ->
+    receive
+        {trace, Server, 'receive', sweep_udp_clients} -> ok
+    after 10000 -> error(no_sweep)
+    end.
+
+%% Waits for sweeps until `Row` is gone from `Clients`: a sweep that ran
+%% before the row went in does not remove it, and a later one does.
+await_swept(Server, Clients, Row) ->
+    ok = await_sweep(Server),
+    %% The server has sweeped once it answers, as the sweep message was
+    %% received before the call's.
+    _ = sys:get_state(Server),
+    case ets:lookup(Clients, Row) of
+        [] -> ok;
+        [_] -> await_swept(Server, Clients, Row)
+    end.
+
+%% A request of a few hundred datagrams, every one with a header in front
+%% of it, arrives whole.
+udp_proxied_large_call(Credentials) ->
+    Server = start_server(Credentials, #{trusted_udp_proxies => [<<"127.0.0.0/8">>]}),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    ok = trevrpc_test_relay:set_header(
+        Relay, proxy_v2(1, 16#12, <<192, 0, 2, 1, 127, 0, 0, 1, 51234:16, 443:16>>)
+    ),
+    Channel = relayed_channel(Relay, Credentials),
+    Request = binary:copy(<<"0123456789abcdef">>, 32768),
+    try
+        ok = trevrpc_channel:wait_until_ready(Channel, 10000),
+        ?assertMatch(
+            {ok, Request, _},
+            trevrpc_client:unary(Channel, ?UNARY, Request, #{timeout => 20000})
+        )
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
 
 %% A QMux channel to the server through the TCP port `TcpPort`.
 tcp_channel(Server, TcpPort, Credentials) ->

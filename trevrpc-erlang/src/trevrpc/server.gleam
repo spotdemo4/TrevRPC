@@ -195,6 +195,14 @@ pub type Config {
     /// peer; one from anywhere else is never read for a header. None by
     /// default. See `trevrpc_server` for the details.
     trusted_tcp_proxies: List(String),
+    /// The networks, in CIDR notation, of UDP load balancers that put a
+    /// PROXY protocol header, version 2, in front of every datagram they
+    /// forward to the QUIC port. The server strips it, and the client it
+    /// names becomes the peer of the connection's calls; a datagram from
+    /// one of them without a valid header is dropped, and one from anywhere
+    /// else is never read for a header. None by default. See
+    /// `trevrpc_server` for the details.
+    trusted_udp_proxies: List(String),
     /// Whether to serve the HTTP mapping, over HTTP/3 and HTTP/2, which
     /// the Android client uses.
     http: Bool,
@@ -284,6 +292,7 @@ pub fn config(
     tcp: True,
     tcp_port: None,
     trusted_tcp_proxies: [],
+    trusted_udp_proxies: [],
     http: False,
     webtransport: False,
     webtransport_origins: [],

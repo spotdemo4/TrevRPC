@@ -1181,17 +1181,23 @@ accept_session(Id, Headers, #{session := SessionOpts}, State0) ->
 %% The client's address: from the socket over HTTP/2, HTTP/1.1 and QMux,
 %% from the QUIC connection over native QUIC and HTTP/3, the first time it
 %% is asked, and from the HTTP/3 connection for its WebTransport session.
-peer(#state{peer = undefined, transport = {Kind, Quic}} = State) when Kind =:= quic ->
-    peer(State#state{peer = quic_peer(Quic)});
-peer(#state{peer = undefined, transport = {h3, _H3, Quic}} = State) ->
-    peer(State#state{peer = quic_peer(Quic)});
+%% Behind a UDP load balancer in `trusted_udp_proxies`, the QUIC connection's
+%% address is the load balancer's, and the client is the one its datagrams'
+%% PROXY headers named.
+peer(#state{peer = undefined, transport = {Kind, Quic}, config = Config} = State) when
+    Kind =:= quic
+->
+    peer(State#state{peer = quic_peer(Quic, Config)});
+peer(#state{peer = undefined, transport = {h3, _H3, Quic}, config = Config} = State) ->
+    peer(State#state{peer = quic_peer(Quic, Config)});
 peer(#state{peer = Peer} = State) when is_tuple(Peer) ->
     {Peer, State};
 peer(State) ->
     {undefined, State}.
 
-quic_peer(Quic) ->
+quic_peer(Quic, #{udp_clients := Clients}) ->
     case quic:peername(Quic) of
+        {ok, Address} when Clients =/= undefined -> trevrpc_udp_proxy:client(Clients, Address);
         {ok, Address} -> Address;
         {error, _} -> unknown
     end.
