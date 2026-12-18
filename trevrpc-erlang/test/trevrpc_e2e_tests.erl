@@ -3501,6 +3501,9 @@ address_validation_test_() ->
                 {timeout, 30, fun() -> retries_unvalidated_addresses(Credentials) end},
                 {timeout, 60, fun() -> tokens_across_listeners(Credentials) end},
                 {timeout, 30, fun() -> no_retry_by_default(Credentials) end},
+                {timeout, 60, fun() -> retries_above_a_rate(Credentials) end},
+                {timeout, 60, fun() -> rate_shared_across_listeners(Credentials) end},
+                {timeout, 30, fun() -> validate_all_wins_over_rate(Credentials) end},
                 fun() -> address_validation_checked(Credentials) end
             ]
         end}.
@@ -3554,18 +3557,85 @@ no_retry_by_default(Credentials) ->
         trevrpc_server:stop(Server)
     end.
 
+%% With `address_validation_rate => 1`, the first attempt goes through
+%% with an Initial, and the next one, from another client, is answered with a
+%% Retry. A client that holds a token from its first connection never
+%% reaches the rate, so its second connection still gets an Initial. The
+%% limiter's clock is frozen, so the bucket never refills, however long the
+%% calls take.
+retries_above_a_rate(Credentials) ->
+    Server = start_server(Credentials, frozen_rate(#{address_validation_rate => 1})),
+    First = trevrpc_test_relay:start(port(Server)),
+    Second = trevrpc_test_relay:start(port(Server)),
+    try
+        ?assertEqual(initial, relayed_call(First, Credentials)),
+        ?assertEqual(retry, relayed_call(Second, Credentials)),
+        ?assertEqual(initial, relayed_call(First, Credentials))
+    after
+        trevrpc_test_relay:stop(First),
+        trevrpc_test_relay:stop(Second),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The listeners of a pool take their attempts from one bucket: each
+%% attempt after the first comes from a client of its own, which the kernel
+%% hashes to any of the 3 listeners, and gets a Retry. With a bucket per
+%% listener, the 6 would all hit the first one's in 1 run of 243.
+rate_shared_across_listeners(Credentials) ->
+    Server = start_server(
+        Credentials, frozen_rate(#{address_validation_rate => 1, quic_listeners => 3})
+    ),
+    Relays = [trevrpc_test_relay:start(port(Server)) || _ <- lists:seq(1, 7)],
+    try
+        ?assertEqual(
+            [initial | lists:duplicate(6, retry)],
+            [relayed_call(Relay, Credentials) || Relay <- Relays]
+        )
+    after
+        lists:foreach(fun trevrpc_test_relay:stop/1, Relays),
+        trevrpc_server:stop(Server)
+    end.
+
+%% Server options whose rate limiter never sees time pass, so that a token
+%% spent stays spent. The server takes `address_validation_clock` in test
+%% builds only.
+frozen_rate(Opts) ->
+    Opts#{address_validation_clock => fun() -> 0 end}.
+
+%% With both options, every attempt is asked, as in the Go server.
+validate_all_wins_over_rate(Credentials) ->
+    Server = start_server(Credentials, #{
+        validate_all_addresses => true, address_validation_rate => 100
+    }),
+    Relay = trevrpc_test_relay:start(port(Server)),
+    try
+        ?assertEqual(retry, relayed_call(Relay, Credentials))
+    after
+        trevrpc_test_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
 address_validation_checked(Credentials) ->
     _ = [
         ?assertEqual(
-            {error, {invalid_option, validate_all_addresses}},
+            {error, {invalid_option, Option}},
             trevrpc_server:start(#{
                 cert => maps:get(cert, Credentials),
                 key => maps:get(key, Credentials),
                 routes => routes(),
-                validate_all_addresses => Value
+                Option => Value
             })
         )
-     || Value <- [always, 1, <<"true">>]
+     || {Option, Values} <- [
+            {validate_all_addresses, [always, 1, <<"true">>]},
+            {address_validation_rate, [0, -1, 1000000001, 1.5, infinity, <<"10">>]}
+        ],
+        Value <- Values
+    ],
+    %% The rates at both ends of the range are accepted.
+    _ = [
+        trevrpc_server:stop(start_server(Credentials, #{address_validation_rate => Rate}))
+     || Rate <- [1, 1000000000]
     ],
     ok.
 

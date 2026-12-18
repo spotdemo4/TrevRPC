@@ -224,6 +224,16 @@ pub type Config {
     /// that kept the address validation token of an earlier connection
     /// skips it. Off by default.
     validate_all_addresses: Bool,
+    /// The number of QUIC connection attempts a second from addresses QUIC
+    /// has not validated that may go without a Retry, with bursts of up to
+    /// a second's worth: only the attempts past it must prove their address,
+    /// as `validate_all_addresses` makes every attempt do, which wins when
+    /// both are set. No client pays the round trip until a flood of
+    /// handshakes arrives. A client that kept the address validation token
+    /// of an earlier connection never counts. From 1 to 1,000,000,000; a
+    /// rate outside it fails the start. None by default. See
+    /// `trevrpc_server`.
+    address_validation_rate: Option(Int),
     /// Whether native QUIC calls of methods with the `early_data` option
     /// run as they arrive in 0-RTT early data, a round trip before the
     /// handshake completes, where a replay can run them again, from any
@@ -280,6 +290,7 @@ pub fn config(
     http_fallback: None,
     misdirected_request_check: True,
     validate_all_addresses: False,
+    address_validation_rate: None,
     early_data: False,
     max_frame_size: None,
     max_streams_per_connection: None,

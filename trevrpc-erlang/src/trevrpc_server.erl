@@ -88,9 +88,20 @@ address skips the round trip. It is off by default. Once a connection
 has completed its handshake, its address is proven either way, so the
 client's address in `t:call_info/0` is a sound key for per-client
 limits, except for the calls that run from 0-RTT early data
-(`early_data`), which a replay can send from any address. Unlike the Go
-and Rust servers, the server cannot ask only once attempts arrive faster
-than a rate, which erlang_quic does not support.
+(`early_data`), which a replay can send from any address.
+
+With `address_validation_rate => Rate`, as the Go and Rust servers have,
+only the attempts that arrive faster than that many a second must prove
+their address, so that no client pays the round trip while the server is
+not under a flood. The rate is a token bucket over the attempts from
+addresses that have not validated: the first `Rate` attempts of a second
+go through, and bursts of up to a second's worth, and the bucket refills
+at `Rate` a second. `Rate` is from 1 to 1,000,000,000. An attempt that carries a token of an earlier
+connection never takes one from it. The listeners of the pool share the
+bucket. `validate_all_addresses` wins when both are set. Neither is on by
+default, and `max_unvalidated_connections` of erlang_quic (1024) still
+forces a Retry while that many connections wait for their handshake, as
+it does with either.
 
 With `trusted_tcp_proxies`, the networks of TCP load balancers that pass
 TLS through (`{Address, PrefixLength}`, or CIDR notation as
@@ -362,6 +373,8 @@ cooperates.
     max_connections => pos_integer(),
     quic_listeners => pos_integer(),
     validate_all_addresses => boolean(),
+    %% 1 to 1,000,000,000.
+    address_validation_rate => pos_integer(),
     max_streams_per_connection => pos_integer(),
     max_concurrent_requests => pos_integer(),
     max_stream_messages => pos_integer() | infinity,
@@ -560,6 +573,7 @@ init(Opts) ->
         ok ?= check_hooks(Opts),
         ok ?= check_field_compression(Opts),
         ok ?= check_listeners(Opts),
+        ok ?= check_address_validation(Opts),
         ok ?= trevrpc_socket:check_user_timeout(Opts),
         {ok, Validators} ?= validators(Opts),
         ok = webtransport_routers(Opts),
@@ -654,6 +668,14 @@ check_listeners(Opts) ->
                 error -> {error, {invalid_option, trusted_tcp_proxies}}
             end
     end.
+
+check_address_validation(#{address_validation_rate := Rate}) ->
+    case trevrpc_retry_limiter:valid_rate(Rate) of
+        true -> ok;
+        false -> {error, {invalid_option, address_validation_rate}}
+    end;
+check_address_validation(#{}) ->
+    ok.
 
 check_acme(Opts) ->
     case Opts of
@@ -820,12 +842,33 @@ listen(Opts, Credentials, Compression, Validators) ->
     end.
 
 %% erlang_quic's policy for Initial packets without a valid address
-%% validation token: `always` answers each with a Retry. The tokens that
-%% Retry and NEW_TOKEN frames carry are keyed with the listener's stateless
-%% reset secret, which the listeners of a pool share, so a token one of
-%% them issued is accepted by the others.
-address_validation(#{validate_all_addresses := true}) -> always;
-address_validation(#{}) -> never.
+%% validation token: `always` answers each with a Retry, and a function
+%% answers per Initial, which the rate limit uses. The tokens that Retry and
+%% NEW_TOKEN frames carry are keyed with the listener's stateless reset
+%% secret, which the listeners of a pool share, so a token one of them
+%% issued is accepted by the others. The function's bucket is shared the
+%% same way: the listeners all call the one function.
+address_validation(#{validate_all_addresses := true}) ->
+    always;
+address_validation(#{address_validation_rate := Rate} = Opts) ->
+    trevrpc_retry_limiter:decision(retry_limiter(Rate, Opts));
+address_validation(#{}) ->
+    never.
+
+%% A test can freeze the limiter's clock with `address_validation_clock`, a
+%% function that returns nanoseconds, so that its bucket does not refill
+%% while calls take their time. Test builds only: other builds ignore the
+%% option, as they do every option they do not know, so it is not part of
+%% the server's options, its docs or its validation.
+-ifdef(TEST).
+retry_limiter(Rate, #{address_validation_clock := Clock}) ->
+    trevrpc_retry_limiter:new(Rate, Clock);
+retry_limiter(Rate, #{}) ->
+    trevrpc_retry_limiter:new(Rate).
+-else.
+retry_limiter(Rate, #{}) ->
+    trevrpc_retry_limiter:new(Rate).
+-endif.
 
 %% Starts `Listeners` QUIC listeners on `Port` (see
 %% trevrpc_quic:listeners/1). The listeners of erlang_quic's pool share one

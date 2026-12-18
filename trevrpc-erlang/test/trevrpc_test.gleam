@@ -450,6 +450,26 @@ pub fn validate_all_addresses_test() {
   })
 }
 
+/// `address_validation_rate` reaches the server, which checks it: a rate from
+/// 1 to 1,000,000,000 starts the server, and any other fails the start.
+/// trevrpc_e2e_tests tests the rate and the tokens.
+pub fn address_validation_rate_test() {
+  let #(cert, key, dir) = credentials()
+  let base = server.config(0, cert, key, greeter_trevrpc.routes(handlers()))
+  let with_rate = fn(rate) {
+    server.Config(..base, address_validation_rate: Some(rate))
+  }
+  list.each([0, -1, 1_000_000_001], fn(rate) {
+    let assert Error(message) = server.start(with_rate(rate))
+    string.contains(message, "address_validation_rate") |> should.be_true
+  })
+  list.each([1, 1_000_000_000], fn(rate) {
+    let assert Ok(srv) = server.start(with_rate(rate))
+    server.stop(srv)
+  })
+  remove(dir)
+}
+
 /// A TCP connection from a trusted proxy must start with a PROXY header,
 /// which a client's does not; one from elsewhere is served as it is.
 pub fn trusted_tcp_proxies_test() {
