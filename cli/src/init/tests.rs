@@ -18,11 +18,17 @@ fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
     temp
 }
 
-/// The `trevrpc.toml` of `dir`, and its settings as `trevrpc generate` reads them.
+/// The `trevrpc.toml` of `dir`, and its settings as `trevrpc generate` reads them. Every file
+/// `trevrpc init` writes points editors at the schema, which accepts it.
 fn init(dir: &Path) -> (String, Settings) {
     let tree = Tree::scan(dir).unwrap();
     let text = render(&propose(&tree).unwrap()).unwrap();
     let settings = config::parse(&text, Path::new("/p")).unwrap();
+    assert_eq!(text.lines().next(), Some(schema::directive().as_str()));
+    assert!(
+        crate::schema::tests::accepts(&crate::schema::tests::validator(), &text),
+        "the schema refuses:\n{text}"
+    );
     (text, settings)
 }
 
@@ -76,7 +82,8 @@ fn projects_that_use_the_runtimes_are_generated_where_their_tools_keep_sources()
     let (text, settings) = init(temp.path());
     assert_eq!(
         text,
-        "# Written by `trevrpc init` from what this directory holds: check it, then run `trevrpc generate`.
+        "#:schema https://trev.zip/llc/TrevRPC/raw/branch/main/cli/trevrpc.schema.json
+# Written by `trevrpc init` from what this directory holds: check it, then run `trevrpc generate`.
 # Relative paths are relative to this file. See
 # https://trev.zip/llc/TrevRPC/src/branch/main/cli#trevrpctoml
 

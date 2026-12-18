@@ -28,6 +28,7 @@ mod plugin;
 mod process;
 mod project;
 mod runtime;
+mod schema;
 mod scope;
 mod settings;
 mod swiftpm;

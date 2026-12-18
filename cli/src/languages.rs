@@ -177,6 +177,8 @@ pub struct Key {
     /// entry, such as Go's `M<file>=<import path>`.
     pub option: &'static str,
     pub value: Value,
+    /// What it does, which the schema of `trevrpc.toml` describes it with.
+    pub help: &'static str,
 }
 
 /// What a [`Key`] takes.
@@ -204,87 +206,260 @@ impl Key {
     }
 }
 
-const fn typed(name: &'static str, option: &'static str, value: Value) -> Key {
+const fn typed(name: &'static str, option: &'static str, value: Value, help: &'static str) -> Key {
     Key {
         name,
         option,
         value,
+        help,
     }
 }
 
 const PATHS: Value = Value::Choice(&["source_relative", "import"]);
 const GO_KEYS: &[Key] = &[
-    typed("module", "module", Value::Text),
-    typed("paths", "paths", PATHS),
-    typed("import_paths", "M", Value::Map),
-    typed("go_package_prefix", "go_package_prefix", Value::Text),
-    typed("runtime_import", "runtime_import", Value::Text),
-    typed("file_suffix", "file_suffix", Value::Text),
-    typed("service_prefix", "service_prefix", Value::Text),
+    typed(
+        "module",
+        "module",
+        Value::Text,
+        "The Go import path the generated files go under, which both generators leave out of \
+         their output paths",
+    ),
+    typed(
+        "paths",
+        "paths",
+        PATHS,
+        "Where both generators write each file: beside its proto (source_relative, the default \
+         without module) or under its Go import path",
+    ),
+    typed(
+        "import_paths",
+        "M",
+        Value::Map,
+        "The Go import path of each proto file, as M<file>=<import path> options, over its \
+         go_package",
+    ),
+    typed(
+        "go_package_prefix",
+        "go_package_prefix",
+        Value::Text,
+        "Gives each proto without a go_package <prefix>/<its directory>, as buf's managed mode \
+         does",
+    ),
+    typed(
+        "runtime_import",
+        "runtime_import",
+        Value::Text,
+        "The Go import path of the TrevRPC runtime the services use",
+    ),
+    typed(
+        "file_suffix",
+        "file_suffix",
+        Value::Text,
+        "The suffix of protoc-gen-trevrpc-go's files, .trevrpc.go by default",
+    ),
+    typed(
+        "service_prefix",
+        "service_prefix",
+        Value::Text,
+        "A prefix for the names the services declare",
+    ),
 ];
 const RUST_KEYS: &[Key] = &[
-    typed("codec", "codec", Value::Choice(&["prost", "buffa"])),
-    typed("extern_paths", "extern_path=", Value::Map),
-    typed("runtime_path", "runtime_path", Value::Text),
-    typed("file_suffix", "file_suffix", Value::Text),
-    typed("package_root", "package_root", Value::Text),
-    typed("validate", "validate", Value::Flag),
-    typed("views", "views", Value::Flag),
+    typed(
+        "codec",
+        "codec",
+        Value::Choice(&["prost", "buffa"]),
+        "The messages' library: prost (the default) or buffa, which editions files need",
+    ),
+    typed(
+        "extern_paths",
+        "extern_path=",
+        Value::Map,
+        "The Rust path of each protobuf package whose messages come from another crate",
+    ),
+    typed(
+        "runtime_path",
+        "runtime_path",
+        Value::Text,
+        "The Rust path of the TrevRPC runtime the services use",
+    ),
+    typed(
+        "file_suffix",
+        "file_suffix",
+        Value::Text,
+        "The suffix of the services' files",
+    ),
+    typed(
+        "package_root",
+        "package_root",
+        Value::Text,
+        "The Rust path the packages' modules are under",
+    ),
+    typed(
+        "validate",
+        "validate",
+        Value::Flag,
+        "Whether the services validate requests with protovalidate",
+    ),
+    typed(
+        "views",
+        "views",
+        Value::Flag,
+        "Whether the services take buffa's views of the requests, with codec = \"buffa\"",
+    ),
 ];
 const JS_KEYS: &[Key] = &[
-    typed("codecs", "codecs", Value::Flag),
-    typed("json_types", "json_types", Value::Flag),
-    typed("valid_types", "valid_types", Value::Text),
-    typed("erasable_syntax", "erasable_syntax", Value::Flag),
+    typed(
+        "codecs",
+        "codecs",
+        Value::Flag,
+        "Whether to also generate TrevRPC's message codecs with protoc-gen-trevrpc-js",
+    ),
+    typed(
+        "json_types",
+        "json_types",
+        Value::Flag,
+        "protoc-gen-es's json_types: types for the messages' JSON",
+    ),
+    typed(
+        "valid_types",
+        "valid_types",
+        Value::Text,
+        "protoc-gen-es's valid_types, such as legacy_required or protovalidate",
+    ),
+    typed(
+        "erasable_syntax",
+        "erasable_syntax",
+        Value::Flag,
+        "protoc-gen-es's erasable_syntax: TypeScript that erasing its types makes JavaScript",
+    ),
 ];
 const KOTLIN_KEYS: &[Key] = &[
-    typed("java_package_prefix", "java_package_prefix", Value::Text),
-    typed("java_multiple_files", "java_multiple_files", Value::Flag),
-    typed("runtime_package", "runtime_package", Value::Text),
-    typed("file_suffix", "file_suffix", Value::Text),
-    typed("paths", "paths", PATHS),
+    typed(
+        "java_package_prefix",
+        "java_package_prefix",
+        Value::Text,
+        "Gives each proto without a java_package <prefix>.<its package>, as buf's managed mode \
+         does",
+    ),
+    typed(
+        "java_multiple_files",
+        "java_multiple_files",
+        Value::Flag,
+        "Gives each proto without java_multiple_files this value, but in edition 2024",
+    ),
+    typed(
+        "runtime_package",
+        "runtime_package",
+        Value::Text,
+        "The Kotlin package of the TrevRPC runtime the client uses",
+    ),
+    typed(
+        "file_suffix",
+        "file_suffix",
+        Value::Text,
+        "The suffix of protoc-gen-trevrpc-kotlin's files",
+    ),
+    typed(
+        "paths",
+        "paths",
+        PATHS,
+        "Where protoc-gen-trevrpc-kotlin writes each file: under its Kotlin package (import, the \
+         default) or beside its proto",
+    ),
 ];
 const PYTHON_KEYS: &[Key] = &[
-    typed("no_fmt_off", "no_fmt_off", Value::Flag),
+    typed(
+        "no_fmt_off",
+        "no_fmt_off",
+        Value::Flag,
+        "Whether to leave the fmt: off comment out of the generated files",
+    ),
     typed(
         "escape_module_with_hash",
         "escape_module_with_hash",
         Value::Flag,
+        "Whether a module named from a path that isn't a Python identifier gets a hash, so that \
+         two can't collide",
     ),
-    typed("map_imports", "map_imports", Value::List),
+    typed(
+        "map_imports",
+        "map_imports",
+        Value::List,
+        "<glob>:<module> mappings of the messages' modules, the first that matches winning",
+    ),
 ];
 const SWIFT_KEYS: &[Key] = &[
     typed(
         "visibility",
         "Visibility",
         Value::Choice(&["Internal", "Public", "Package"]),
+        "The access level of what the generated files declare",
     ),
     typed(
         "proto_path_module_mappings",
         "ProtoPathModuleMappings",
         Value::Path,
+        "protoc-gen-swift's module mappings file, which names the modules of the messages",
     ),
     typed(
         "file_naming",
         "FileNaming",
         Value::Choice(&["FullPath", "PathToUnderscores", "DropPath"]),
+        "How the generated files are named from their protos' paths",
     ),
-    typed("empty_files", "EmptyFiles", Value::Flag),
+    typed(
+        "empty_files",
+        "EmptyFiles",
+        Value::Flag,
+        "Whether a proto without services gets a client file too, with no code",
+    ),
 ];
 const ERLANG_KEYS: &[Key] = &[
     typed(
         "msg_format",
         "msg_format",
         Value::Choice(&["maps", "records"]),
+        "Whether gpb's messages are maps (the default) or records",
     ),
-    typed("module_prefix", "module_prefix", Value::Text),
-    typed("pb_suffix", "pb_suffix", Value::Text),
-    typed("service_suffix", "service_suffix", Value::Text),
+    typed(
+        "module_prefix",
+        "module_prefix",
+        Value::Text,
+        "A prefix for the generated modules' names",
+    ),
+    typed(
+        "pb_suffix",
+        "pb_suffix",
+        Value::Text,
+        "The suffix of the messages' modules, _pb by default",
+    ),
+    typed(
+        "service_suffix",
+        "service_suffix",
+        Value::Text,
+        "The suffix of the services' modules",
+    ),
 ];
 const ELIXIR_KEYS: &[Key] = &[
-    typed("module_prefix", "module_prefix", Value::Text),
-    typed("pb_prefix", "pb_prefix", Value::Text),
-    typed("pb_suffix", "pb_suffix", Value::Text),
+    typed(
+        "module_prefix",
+        "module_prefix",
+        Value::Text,
+        "A prefix for the generated modules' names, such as MyApp.Rpc",
+    ),
+    typed(
+        "pb_prefix",
+        "pb_prefix",
+        Value::Text,
+        "A prefix for the messages' modules",
+    ),
+    typed(
+        "pb_suffix",
+        "pb_suffix",
+        Value::Text,
+        "The suffix of the messages' modules",
+    ),
 ];
 
 /// A language, which `--<name> DIR` generates.

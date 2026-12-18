@@ -15,6 +15,7 @@ Each input is a `.proto` file or a directory. Every `.proto` file under a direct
 A project can keep its settings in a `trevrpc.toml`, so that `trevrpc generate` alone regenerates everything. It holds what the command line does, and relative paths in it are relative to it:
 
 ```toml
+#:schema https://trev.zip/llc/TrevRPC/raw/branch/main/cli/trevrpc.schema.json
 version = "1.14.1" # optional: the TrevRPC release, see Versions
 inputs = ["proto"]
 includes = ["vendor"]
@@ -52,9 +53,11 @@ There are two kinds of tables that generate code:
 
 `trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
 
+[`trevrpc.schema.json`](trevrpc.schema.json) is the file's JSON Schema, which editors check it against and complete it from. Editors that read a `#:schema` comment at the top of the file, such as those with Taplo (Even Better TOML) or Tombi, find it from the line `trevrpc init` writes there, which names the schema on the main branch; `trevrpc schema` prints the schema of the `trevrpc` you run, for other editors, or offline.
+
 ### trevrpc init
 
-`trevrpc init` writes a `trevrpc.toml` for the current directory (or `DIR`), from what it holds, with a comment on each setting that says where it comes from. It doesn't replace a `trevrpc.toml` that is there without `--force`, and `--print` prints the file rather than writing it. In a Git repository, it reads the files Git lists, whatever their directories are called: those Git tracks, and the untracked ones that `.gitignore` doesn't ignore, so a repository that doesn't ignore `node_modules` or `build` has the protos under them read. Outside a repository, or when Git can't list the files, which it warns of, it walks the directory, passing over hidden directories and the languages' build and dependency directories by name (`node_modules`, `target`, `_build`, `build`, `dist`, `deps` and the like).
+`trevrpc init` writes a `trevrpc.toml` for the current directory (or `DIR`), from what it holds, with a comment on each setting that says where it comes from, and a `#:schema` line at the top that points editors at its [schema](#trevrpctoml). It doesn't replace a `trevrpc.toml` that is there without `--force`, and `--print` prints the file rather than writing it. In a Git repository, it reads the files Git lists, whatever their directories are called: those Git tracks, and the untracked ones that `.gitignore` doesn't ignore, so a repository that doesn't ignore `node_modules` or `build` has the protos under them read. Outside a repository, or when Git can't list the files, which it warns of, it walks the directory, passing over hidden directories and the languages' build and dependency directories by name (`node_modules`, `target`, `_build`, `build`, `dist`, `deps` and the like).
 
 ```sh
 trevrpc init

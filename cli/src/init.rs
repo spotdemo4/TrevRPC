@@ -32,6 +32,7 @@ use crate::fileoptions::FileOption;
 use crate::languages::{LANGUAGES, Language};
 use crate::plugin::Runner;
 use crate::runtime::Locked;
+use crate::schema;
 use crate::scope::Scope;
 use crate::version::Version;
 use tree::Tree;
@@ -744,7 +745,8 @@ fn pin(tree: &Tree, proposal: &mut Proposal) {
 
 /// The text of `proposal`, as `trevrpc.toml`.
 fn render(proposal: &Proposal) -> Result<String, String> {
-    let mut text = String::new();
+    // First, where editors look for it.
+    let mut text = format!("{}\n", schema::directive());
     comment(
         &mut text,
         "Written by `trevrpc init` from what this directory holds: check it, then run `trevrpc \

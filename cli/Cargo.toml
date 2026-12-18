@@ -79,6 +79,11 @@ ureq = { version = "3.6", default-features = false, features = [
 ] }
 notify = "9.0.0"
 
+[dev-dependencies]
+# The tests of trevrpc.toml's schema, which check that it accepts what the file's reader does and
+# refuses what it refuses: offline, as the schema refers only to itself.
+jsonschema = { version = "0.66", default-features = false }
+
 # The pseudo-terminal that the tests of the install offer, which trevrpc makes only on a terminal,
 # run it on.
 [target.'cfg(unix)'.dev-dependencies]

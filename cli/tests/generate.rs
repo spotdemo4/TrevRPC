@@ -2820,6 +2820,21 @@ fn trevrpc_toml_holds_the_settings_and_the_command_line_adds_to_them() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("nothing to generate"));
 }
 
+/// `trevrpc schema` prints the committed schema of `trevrpc.toml`, needing neither the file nor
+/// protos.
+#[test]
+fn schema_prints_the_committed_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run(trevrpc().current_dir(temp.path()).arg("schema"));
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let committed: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("trevrpc.schema.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(printed, committed);
+}
+
 #[test]
 fn a_mistake_in_trevrpc_toml_names_the_file_and_the_key() {
     let temp = tempfile::tempdir().unwrap();

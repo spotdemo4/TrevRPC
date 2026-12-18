@@ -15,6 +15,7 @@ use crate::init;
 use crate::install;
 use crate::languages::LANGUAGES;
 use crate::plugin::Locator;
+use crate::schema;
 use crate::scope::Scope;
 use crate::settings::{Plugin, Settings, split_options};
 use crate::sync::Report;
@@ -202,6 +203,16 @@ fn command() -> Command {
         .subcommand(watch)
         .subcommand(validate)
         .subcommand(dep)
+        .subcommand(
+            Command::new("schema")
+                .about("Print the JSON Schema of trevrpc.toml, which editors check it against")
+                .long_about(
+                    "Print the JSON Schema of trevrpc.toml, which editors check the file against \
+                     and complete it from. trevrpc init points editors that read a #:schema line, \
+                     such as Taplo's and Tombi's, at the schema on TrevRPC's main branch; this is \
+                     the schema of this trevrpc, for other editors or offline.",
+                ),
+        )
 }
 
 /// The arguments of `trevrpc generate`, which `trevrpc watch` takes too.
@@ -383,6 +394,10 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         Some(("generate", matches)) => generate(matches),
         Some(("watch", matches)) => watch(matches),
         Some(("validate", matches)) => validate(matches),
+        Some(("schema", _)) => {
+            print!("{}", schema::text());
+            Ok(())
+        }
         Some(("dep", matches)) => match matches.subcommand() {
             Some(("update", matches)) => dep_update(matches),
             _ => Err("unknown command".to_owned()),

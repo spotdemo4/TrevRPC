@@ -1,0 +1,651 @@
+{
+  "$id": "https://trev.zip/llc/TrevRPC/raw/branch/main/cli/trevrpc.schema.json",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "elixir": {
+      "additionalProperties": false,
+      "description": "Elixir: gpb's messages and services with protoc-gen-trevrpc-elixir",
+      "properties": {
+        "module_prefix": {
+          "description": "A prefix for the generated modules' names, such as MyApp.Rpc",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "opt": {
+          "description": "--elixir-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)module_prefix(=|,|$)|(^|,)pb_prefix(=|,|$)|(^|,)pb_suffix(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--elixir: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "pb_prefix": {
+          "description": "A prefix for the messages' modules",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "pb_suffix": {
+          "description": "The suffix of the messages' modules",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "trevrpc-elixir": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-elixir, one of the language's generators: options of its own and its executable"
+        }
+      },
+      "type": "object"
+    },
+    "erlang": {
+      "additionalProperties": false,
+      "description": "Erlang: gpb's messages and services with protoc-gen-trevrpc-erlang",
+      "properties": {
+        "module_prefix": {
+          "description": "A prefix for the generated modules' names",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "msg_format": {
+          "description": "Whether gpb's messages are maps (the default) or records",
+          "enum": ["maps", "records"]
+        },
+        "opt": {
+          "description": "--erlang-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)msg_format(=|,|$)|(^|,)module_prefix(=|,|$)|(^|,)pb_suffix(=|,|$)|(^|,)service_suffix(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--erlang: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "pb_suffix": {
+          "description": "The suffix of the messages' modules, _pb by default",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "service_suffix": {
+          "description": "The suffix of the services' modules",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "trevrpc-erlang": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-erlang, one of the language's generators: options of its own and its executable"
+        }
+      },
+      "type": "object"
+    },
+    "generator": {
+      "additionalProperties": false,
+      "properties": {
+        "opt": {
+          "description": "--plugin-opt: options for this generator alone, after the language's, as KEY[=VALUE]",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "--plugin-path: its executable, relative to trevrpc.toml",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "gleam": {
+      "additionalProperties": false,
+      "description": "Gleam: types, shims, services and gpb's modules with protoc-gen-trevrpc-gleam",
+      "properties": {
+        "opt": {
+          "description": "--gleam-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--gleam: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "trevrpc-gleam": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-gleam, one of the language's generators: options of its own and its executable"
+        }
+      },
+      "type": "object"
+    },
+    "go": {
+      "additionalProperties": false,
+      "description": "Go: messages with protoc-gen-go and services with protoc-gen-trevrpc-go",
+      "properties": {
+        "file_suffix": {
+          "description": "The suffix of protoc-gen-trevrpc-go's files, .trevrpc.go by default",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "go": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-go, one of the language's generators: options of its own and its executable"
+        },
+        "go_package_prefix": {
+          "description": "Gives each proto without a go_package <prefix>/<its directory>, as buf's managed mode does",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "import_paths": {
+          "additionalProperties": {
+            "pattern": "^[^,]*$",
+            "type": "string"
+          },
+          "description": "The Go import path of each proto file, as M<file>=<import path> options, over its go_package",
+          "propertyNames": {
+            "pattern": "^[^,]*$"
+          },
+          "type": "object"
+        },
+        "module": {
+          "description": "The Go import path the generated files go under, which both generators leave out of their output paths",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "opt": {
+          "description": "--go-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)module(=|,|$)|(^|,)paths(=|,|$)|(^|,)M|(^|,)go_package_prefix(=|,|$)|(^|,)runtime_import(=|,|$)|(^|,)file_suffix(=|,|$)|(^|,)service_prefix(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--go: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "paths": {
+          "description": "Where both generators write each file: beside its proto (source_relative, the default without module) or under its Go import path",
+          "enum": ["source_relative", "import"]
+        },
+        "runtime_import": {
+          "description": "The Go import path of the TrevRPC runtime the services use",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "service_prefix": {
+          "description": "A prefix for the names the services declare",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "trevrpc-go": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-go, one of the language's generators: options of its own and its executable"
+        }
+      },
+      "type": "object"
+    },
+    "js": {
+      "additionalProperties": false,
+      "description": "JavaScript and TypeScript: messages and service descriptors with protoc-gen-es",
+      "properties": {
+        "codecs": {
+          "description": "Whether to also generate TrevRPC's message codecs with protoc-gen-trevrpc-js",
+          "type": "boolean"
+        },
+        "erasable_syntax": {
+          "description": "protoc-gen-es's erasable_syntax: TypeScript that erasing its types makes JavaScript",
+          "type": "boolean"
+        },
+        "es": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-es, one of the language's generators: options of its own and its executable"
+        },
+        "json_types": {
+          "description": "protoc-gen-es's json_types: types for the messages' JSON",
+          "type": "boolean"
+        },
+        "opt": {
+          "description": "--js-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)codecs(=|,|$)|(^|,)json_types(=|,|$)|(^|,)valid_types(=|,|$)|(^|,)erasable_syntax(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--js: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "trevrpc-js": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-js, one of the language's generators: options of its own and its executable"
+        },
+        "valid_types": {
+          "description": "protoc-gen-es's valid_types, such as legacy_required or protovalidate",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "kotlin": {
+      "additionalProperties": false,
+      "description": "Kotlin: messages with protoc's Java generator and a client with protoc-gen-trevrpc-kotlin",
+      "properties": {
+        "file_suffix": {
+          "description": "The suffix of protoc-gen-trevrpc-kotlin's files",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "java": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-java, one of the language's generators: options of its own and its executable"
+        },
+        "java_multiple_files": {
+          "description": "Gives each proto without java_multiple_files this value, but in edition 2024",
+          "type": "boolean"
+        },
+        "java_package_prefix": {
+          "description": "Gives each proto without a java_package <prefix>.<its package>, as buf's managed mode does",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "opt": {
+          "description": "--kotlin-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)java_package_prefix(=|,|$)|(^|,)java_multiple_files(=|,|$)|(^|,)runtime_package(=|,|$)|(^|,)file_suffix(=|,|$)|(^|,)paths(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--kotlin: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "paths": {
+          "description": "Where protoc-gen-trevrpc-kotlin writes each file: under its Kotlin package (import, the default) or beside its proto",
+          "enum": ["source_relative", "import"]
+        },
+        "runtime_package": {
+          "description": "The Kotlin package of the TrevRPC runtime the client uses",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "trevrpc-kotlin": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-kotlin, one of the language's generators: options of its own and its executable"
+        }
+      },
+      "type": "object"
+    },
+    "python": {
+      "additionalProperties": false,
+      "description": "Python: messages with protoc-gen-py and a client with protoc-gen-trevrpc-py",
+      "properties": {
+        "escape_module_with_hash": {
+          "description": "Whether a module named from a path that isn't a Python identifier gets a hash, so that two can't collide",
+          "type": "boolean"
+        },
+        "map_imports": {
+          "description": "<glob>:<module> mappings of the messages' modules, the first that matches winning",
+          "items": {
+            "pattern": "^[^,]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "no_fmt_off": {
+          "description": "Whether to leave the fmt: off comment out of the generated files",
+          "type": "boolean"
+        },
+        "opt": {
+          "description": "--python-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)no_fmt_off(=|,|$)|(^|,)escape_module_with_hash(=|,|$)|(^|,)map_imports(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--python: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "py": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-py, one of the language's generators: options of its own and its executable"
+        },
+        "trevrpc-py": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-py, one of the language's generators: options of its own and its executable"
+        }
+      },
+      "type": "object"
+    },
+    "rust": {
+      "additionalProperties": false,
+      "description": "Rust: prost or buffa messages and TrevRPC services, built in",
+      "properties": {
+        "buffa": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-buffa, one of the language's generators: options of its own and its executable"
+        },
+        "codec": {
+          "description": "The messages' library: prost (the default) or buffa, which editions files need",
+          "enum": ["prost", "buffa"]
+        },
+        "extern_paths": {
+          "additionalProperties": {
+            "pattern": "^[^,]*$",
+            "type": "string"
+          },
+          "description": "The Rust path of each protobuf package whose messages come from another crate",
+          "propertyNames": {
+            "pattern": "^[^,]*$"
+          },
+          "type": "object"
+        },
+        "file_suffix": {
+          "description": "The suffix of the services' files",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "opt": {
+          "description": "--rust-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)codec(=|,|$)|(^|,)extern_path=|(^|,)runtime_path(=|,|$)|(^|,)file_suffix(=|,|$)|(^|,)package_root(=|,|$)|(^|,)validate(=|,|$)|(^|,)views(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--rust: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "package_root": {
+          "description": "The Rust path the packages' modules are under",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "prost": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-prost, one of the language's generators: options of its own and its executable"
+        },
+        "runtime_path": {
+          "description": "The Rust path of the TrevRPC runtime the services use",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "trevrpc-rust": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-rust, one of the language's generators: options of its own and its executable"
+        },
+        "validate": {
+          "description": "Whether the services validate requests with protovalidate",
+          "type": "boolean"
+        },
+        "views": {
+          "description": "Whether the services take buffa's views of the requests, with codec = \"buffa\"",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "swift": {
+      "additionalProperties": false,
+      "description": "Swift: messages with protoc-gen-swift and a client with protoc-gen-trevrpc-swift",
+      "properties": {
+        "empty_files": {
+          "description": "Whether a proto without services gets a client file too, with no code",
+          "type": "boolean"
+        },
+        "file_naming": {
+          "description": "How the generated files are named from their protos' paths",
+          "enum": ["FullPath", "PathToUnderscores", "DropPath"]
+        },
+        "opt": {
+          "description": "--swift-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "not": {
+              "pattern": "(^|,)Visibility(=|,|$)|(^|,)ProtoPathModuleMappings(=|,|$)|(^|,)FileNaming(=|,|$)|(^|,)EmptyFiles(=|,|$)"
+            },
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--swift: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "proto_path_module_mappings": {
+          "description": "protoc-gen-swift's module mappings file, which names the modules of the messages. A path, relative to trevrpc.toml",
+          "pattern": "^[^,]*$",
+          "type": "string"
+        },
+        "swift": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-swift, one of the language's generators: options of its own and its executable"
+        },
+        "trevrpc-swift": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-swift, one of the language's generators: options of its own and its executable"
+        },
+        "visibility": {
+          "description": "The access level of what the generated files declare",
+          "enum": ["Internal", "Public", "Package"]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "The settings of trevrpc generate, which trevrpc init writes. See https://trev.zip/llc/TrevRPC/src/branch/main/cli#trevrpctoml",
+  "properties": {
+    "deps": {
+      "description": "buf Schema Registry modules and git repositories whose files the inputs import, which trevrpc dep update locks in trevrpc.lock",
+      "items": {
+        "anyOf": [
+          {
+            "description": "A buf Schema Registry module, registry/owner/module, with a label or commit after a :",
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A git repository",
+            "properties": {
+              "git": {
+                "description": "The repository, as git takes it; a relative local path is relative to trevrpc.toml",
+                "type": "string"
+              },
+              "path": {
+                "description": "The directory of the repository that is an import root, its root by default",
+                "type": "string"
+              },
+              "ref": {
+                "description": "A tag, a branch or a full commit SHA",
+                "type": "string"
+              }
+            },
+            "required": ["git", "ref"],
+            "type": "object"
+          }
+        ]
+      },
+      "type": "array"
+    },
+    "descriptor_set_out": {
+      "description": "--descriptor-set-out: where to write the compiled files and every file they import as a FileDescriptorSet",
+      "type": "string"
+    },
+    "elixir": {
+      "$ref": "#/definitions/elixir"
+    },
+    "erlang": {
+      "$ref": "#/definitions/erlang"
+    },
+    "gleam": {
+      "$ref": "#/definitions/gleam"
+    },
+    "go": {
+      "$ref": "#/definitions/go"
+    },
+    "includes": {
+      "description": "Import roots whose files the inputs import but which aren't generated, relative to trevrpc.toml",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "inputs": {
+      "description": "The proto files and directories to generate, relative to trevrpc.toml; a directory is an import root",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "js": {
+      "$ref": "#/definitions/js"
+    },
+    "kotlin": {
+      "$ref": "#/definitions/kotlin"
+    },
+    "plugin": {
+      "description": "--plugin: generators of no language, each run on the inputs into its own directory",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The <name> of protoc-gen-<name>, or of protoc's built-in generator, such as cpp",
+            "type": "string"
+          },
+          "opt": {
+            "description": "--plugin-opt: its options, as KEY[=VALUE]",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "out": {
+            "description": "The directory it generates into, relative to trevrpc.toml",
+            "type": "string"
+          },
+          "path": {
+            "description": "--plugin-path: its executable, relative to trevrpc.toml",
+            "type": "string"
+          },
+          "scope": {
+            "description": "--plugin-scope: the files it generates: own, the inputs (the default); used, those and the imported files whose messages and enums they use; imports, those and every file they import; all, the well-known types too",
+            "enum": ["own", "used", "imports", "all"]
+          }
+        },
+        "required": ["name", "out"],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "protoc": {
+      "description": "--protoc: the protoc that runs protoc's built-in generators, such as Kotlin's Java messages, rather than the one on PATH",
+      "type": "string"
+    },
+    "py": {
+      "$ref": "#/definitions/python"
+    },
+    "python": {
+      "$ref": "#/definitions/python"
+    },
+    "rust": {
+      "$ref": "#/definitions/rust"
+    },
+    "swift": {
+      "$ref": "#/definitions/swift"
+    },
+    "version": {
+      "description": "The TrevRPC release that TrevRPC's generators are installed and found at, and that trevrpc validate checks them and the runtimes against, such as 1.14.1",
+      "pattern": "^v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "type": "string"
+    }
+  },
+  "title": "trevrpc.toml",
+  "type": "object"
+}
