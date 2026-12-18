@@ -45,7 +45,10 @@
 %% A WebTransport session's streams work the same: the session opens the
 %% stream with its priority and tells the handler its ID, and a write its
 %% send queue refuses is reported and not queued, so the stream waits here,
-%% open, to be written or abandoned (see `m:trevrpc_webtransport`).
+%% open, to be written or abandoned (see `m:trevrpc_webtransport`). Its streams
+%% are held to the budget too: the session asks as it opens a stream, and its
+%% handler passes on the acknowledgement, or the peer's STOP_SENDING, to the
+%% connection's owner, which tells the router as for native QUIC.
 %%
 %% The process asks the process that routes the connection's events (the
 %% `Router` of the call's stream, see `m:trevrpc_stream`) to tell it when
@@ -638,9 +641,7 @@ open(#slot{} = Slot, #proc{transport = Transport, credit = Credit} = Proc) ->
 %% Has the connection tell the router when the peer has acknowledged the new
 %% stream, where it can: the router is told before the connection is, so
 %% that it knows the stream when the connection says the peer acknowledged
-%% it. A WebTransport session gets its QUIC connection's events itself, so
-%% its streams are not watched, and they do not count against the budget
-%% (see written/3).
+%% it.
 watch_acked(#slot{id = Id} = Slot, #proc{transport = Transport} = Proc) ->
     case trevrpc_transport:reports_acked(Transport) of
         false ->

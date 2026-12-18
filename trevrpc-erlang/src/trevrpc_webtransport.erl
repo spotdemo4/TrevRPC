@@ -6,9 +6,9 @@
 %% The session's events go to the session's `trevrpc_server_conn` as
 %% `{trevrpc_wt, Session, Event}` messages, with the events of the other
 %% transports: `{stream_opened, Id}`, `{stream_data, Id, Data, Fin}`,
-%% `{stream_reset, Id, Code}`, `{stop_sending, Id, Code}` and
-%% `{datagram, Payload}`. The first message, `{established, Transport}`,
-%% tells the connection process its transport.
+%% `{stream_reset, Id, Code}`, `{stop_sending, Id, Code}`,
+%% `{stream_acked, Id}` and `{datagram, Payload}`. The first message,
+%% `{established, Transport}`, tells the connection process its transport.
 %%
 %% == Message streams ==
 %%
@@ -22,7 +22,13 @@
 %% Options}` action: `open_uni/2` hands the session the stream's priority,
 %% and the action's `tag`, the writer's alias, brings the stream's ID back in
 %% `handle_stream_opened/3`, which answers the writer, as does a failure of
-%% the action in `handle_action_failed/3`. The sender of the call then
+%% the action in `handle_action_failed/3`. The action's `notify_acked`
+%% option has the session tell the handler, in `handle_stream_acked/2`, when
+%% the client has acknowledged all of the stream, as the connection of a native
+%% QUIC call tells its owner, so that the stream counts against the sender's
+%% budget until then; the handler passes that on to the connection process as
+%% `{stream_acked, Id}`, like the `{stop_sending, Id, Code}` of a stream the
+%% client stopped, which ends the wait as well. The sender of the call then
 %% writes the message with `write_uni/3`, as it writes to a native QUIC
 %% stream, and hears at once whether the session took it. One it refuses
 %% for its send queue is not queued here: the stream stays open for the
@@ -80,6 +86,7 @@
     handle_info/2,
     handle_action_failed/3,
     handle_stream_opened/3,
+    handle_stream_acked/2,
     handle_stream_credit/2,
     terminate/2
 ]).
@@ -183,7 +190,9 @@ send_async(Session, Id, Data, Fin) ->
 Opens a unidirectional stream of `Session`, with `Priority` if there is one,
 and returns its ID: `{error, stream_limit}` when the peer's stream credit is
 used up, after which the connection process is told `{streams_available,
-uni}`, and `{error, closed}` when the stream cannot be opened any more.
+uni}`, and `{error, closed}` when the stream cannot be opened any more. The
+connection process is told `{stream_acked, Id}` once the peer has
+acknowledged all of the stream, up to its FIN, which `write_uni/3` writes.
 """.
 -spec open_uni(pid(), trevrpc_priority:priority() | undefined) ->
     {ok, non_neg_integer()} | {error, stream_limit | closed}.
@@ -362,14 +371,14 @@ handle_info(_Message, State) ->
 
 %% A write the session refused for its full send queue waits for the
 %% retry, at the head of its stream's queue; its writer was told already.
-%% Any other failure means the stream is gone. erlang-webtransport 0.5.17
+%% Any other failure means the stream is gone. erlang-webtransport 0.5.18
 %% runs a callback's actions as soon as the callback returns, calling this
 %% for each that fails, before it handles another message: no later write
 %% of the stream can go out ahead of the refused one. Its `open(info, ...)`
 %% gives the message to `handle_info/2` and dispatches the actions in the
-%% same event (webtransport_session.erl:535-541, handle_actions/2 at
-%% :1917-1925, apply_do_result/3 at :2050-2053 and handle_action_failure/3
-%% at :2058-2063), so the failure of a write is known before the
+%% same event (webtransport_session.erl:561-570, handle_actions/2 at
+%% :1983-1990, apply_do_result/3 at :2138-2141 and handle_action_failure/3
+%% at :2146-2152), so the failure of a write is known before the
 %% session's next message; but not that those next messages are none: the
 %% messages the handler sends itself queue behind the ones that came before.
 %% So what such a message needs to find, a message stream's refusal, is
@@ -416,6 +425,15 @@ handle_stream_opened(Ack, Id, State) ->
     reply(Ack, {ok, Id}),
     %% The client sends nothing on it.
     {ok, store(Id, #stream{peer_done = true, message = true}, State)}.
+
+%% The client acknowledged all of a message stream, FIN included: the
+%% connection process, whose call's sender waits for it, is told, as it is
+%% when a native QUIC connection reports it. The stream is no longer the
+%% handler's whether it is in its state or not.
+-spec handle_stream_acked(non_neg_integer(), #state{}) -> {ok, #state{}}.
+handle_stream_acked(Id, #state{conn = Conn} = State) ->
+    Conn ! {trevrpc_wt, self(), {stream_acked, Id}},
+    {ok, State}.
 
 %% The peer granted more unidirectional streams, after a message stream was
 %% refused for the lack of them: the connection process tells its senders.
@@ -491,7 +509,9 @@ op({send, Ack, Id, Data, Fin}, #state{streams = Streams} = State) ->
             {State, []}
     end;
 op({open_uni, Ack, Priority}, State) ->
-    Options = #{tag => Ack},
+    %% The session asks to be told of the acknowledgement before it queues
+    %% anything, so that no stream can be acknowledged first.
+    Options = #{tag => Ack, notify_acked => true},
     {State, [{open_stream, uni, <<>>, nofin, with_priority(Priority, Options)}]};
 op({write_uni, Ack, Id, Data}, #state{streams = Streams} = State) ->
     case Streams of

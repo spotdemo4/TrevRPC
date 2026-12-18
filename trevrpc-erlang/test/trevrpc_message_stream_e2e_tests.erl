@@ -469,6 +469,8 @@ webtransport_test_() ->
                     Both},
                 {"message streams take the call's priority or the message's urgency",
                     fun wt_priority_test/2, Both},
+                {"the client's acknowledgements release the message streams", fun wt_acked_test/2,
+                    Both},
                 %% Draft-02 has no WebTransport limit of its own to grant.
                 {"message streams wait for the client's stream credit", fun wt_credit_test/2, [
                     latest
@@ -510,21 +512,97 @@ wt_unreliable_large_test(#{port := Port}, Mode) ->
 
 %% A client that lets the server have two unidirectional streams open at
 %% once: the rest of the messages wait until it grants more.
+%%
+%% The client takes its stream credit back by hand and holds the streams'
+%% bytes until the server's session has refused it a stream, so the server
+%% always runs out of streams, however fast the client would have retired
+%% them: a finished stream counts against the limit until its bytes are
+%% consumed.
 wt_credit_test(#{port := Port}, Mode) ->
     %% The session tells the server's connection process when the client
     %% granted more, after it refused a stream for the lack of credit.
     {module, _} = code:ensure_loaded(trevrpc_webtransport),
     Credit = {trevrpc_webtransport, handle_stream_credit, 2},
+    Refused = {trevrpc_webtransport, handle_action_failed, 3},
     1 = erlang:trace_pattern(Credit, true, [local, call_count]),
+    1 = erlang:trace_pattern(Refused, true, [local]),
+    _ = erlang:trace(new_processes, true, [call, {tracer, self()}]),
     try
-        {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"20:100">>, #{max_streams_uni => 2}),
+        {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"20:100">>, #{
+            max_streams_uni => 2, flow_control => manual
+        }),
         ?assertEqual([], [Message || {message, Message} <- Frames]),
         ?assertEqual(lists:seq(1, 20), lists:sort([N || <<N:32, _/binary>> <- Messages])),
         ?assertEqual(20, stream_count(Frames)),
         {call_count, Told} = erlang:trace_info(Credit, call_count),
         ?assert(Told >= 1)
     after
-        _ = erlang:trace_pattern(Credit, false, [local, call_count])
+        _ = erlang:trace(new_processes, false, [call]),
+        _ = erlang:trace_pattern(Refused, false, [local]),
+        _ = erlang:trace_pattern(Credit, false, [local, call_count]),
+        flush_traces()
+    end.
+
+%% Drops the call traces left in the mailbox.
+flush_traces() ->
+    receive
+        {trace, _, call, _} -> flush_traces()
+    after 0 -> ok
+    end.
+
+%% A message stream waits for the client to acknowledge the streams before it,
+%% as over native QUIC: 30 responses of 40,000 bytes are more than the
+%% congestion window of a new connection takes, so the second goes only once the
+%% first was acknowledged, which the client's QUIC connection tells the session,
+%% the session the handler (`handle_stream_acked/2`), and the handler the
+%% connection process, whose router releases the stream. Every response
+%% arrives, the handler heard of acknowledgements of the server's streams, and
+%% the router released streams it heard of, which it never did before they
+%% were watched.
+wt_acked_test(#{port := Port}, Mode) ->
+    Release = {trevrpc_message_streams, released, 2},
+    Acked = {trevrpc_webtransport, handle_stream_acked, 2},
+    {module, _} = code:ensure_loaded(trevrpc_message_streams),
+    {module, _} = code:ensure_loaded(trevrpc_webtransport),
+    1 = erlang:trace_pattern(Release, true, [local]),
+    1 = erlang:trace_pattern(Acked, true, [local]),
+    _ = erlang:trace(new_processes, true, [call, {tracer, self()}]),
+    try
+        {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"30:40000">>),
+        ?assertEqual([], [Message || {message, Message} <- Frames]),
+        ?assertEqual(lists:seq(1, 30), lists:sort([N || <<N:32, _/binary>> <- Messages])),
+        ?assertEqual(30, stream_count(Frames)),
+        %% Every trace message generated so far is in the mailbox once this
+        %% answers; acknowledgements after the call's end may come later.
+        Delivered = erlang:trace_delivered(all),
+        receive
+            {trace_delivered, all, Delivered} -> ok
+        end,
+        {AckedIds, Released} = traced_streams([], []),
+        ?assertNotEqual([], AckedIds),
+        %% The server's unidirectional streams.
+        ?assertEqual([], [Id || Id <- AckedIds, Id band 3 =/= 3]),
+        ?assertNotEqual([], Released),
+        %% A release follows the acknowledgement the handler heard first.
+        ?assertEqual([], Released -- AckedIds)
+    after
+        _ = erlang:trace(new_processes, false, [call]),
+        _ = erlang:trace_pattern(Acked, false, [local]),
+        _ = erlang:trace_pattern(Release, false, [local]),
+        flush_traces()
+    end.
+
+%% The streams whose acknowledgement the WebTransport handler heard of, and
+%% the streams the router released, from the traces in the mailbox.
+traced_streams(Acked, Released) ->
+    receive
+        {trace, _Pid, call, {trevrpc_webtransport, handle_stream_acked, [Id, _State]}} ->
+            traced_streams([Id | Acked], Released);
+        {trace, _Pid, call, {trevrpc_message_streams, released, [Id, _Router]}} ->
+            traced_streams(Acked, [Id | Released]);
+        {trace, _, _, _} ->
+            traced_streams(Acked, Released)
+    after 0 -> {Acked, Released}
     end.
 
 %% Each message stream has the priority of the call, or the urgency of its
@@ -716,7 +794,12 @@ wt_call_full(Port, Mode, Method, Request, Opts, Fields) ->
             trevrpc_frame:encode(message, Request)
         ],
         ok = webtransport:send(Session, Stream, Frames, fin),
-        Read = wt_read(Session, Stream, trevrpc_frame:reader(65536), [], #{}),
+        Credit =
+            case Opts of
+                #{flow_control := manual} -> {held, []};
+                #{} -> auto
+            end,
+        Read = wt_read(Session, Stream, trevrpc_frame:reader(65536), [], #{}, Credit),
         {Call, Uni} = wt_streams(Session, Read),
         #{frames => Call, streams => maps:map(fun(_Id, Bin) -> uni_messages(Bin) end, Uni)}
     after
@@ -724,23 +807,66 @@ wt_call_full(Port, Mode, Method, Request, Opts, Fields) ->
     end.
 
 %% Reads until the call's stream ended, keeping what the unidirectional
-%% streams carried.
-wt_read(Session, Stream, Reader, Acc, Uni) ->
+%% streams carried. On a session with manual credit (`Credit` not `auto`),
+%% the unidirectional streams' bytes are held, `{held, Pending}`, until a
+%% call trace shows the server refused a stream for the lack of credit, and
+%% consumed as they come after that.
+wt_read(Session, Stream, Reader, Acc, Uni, Credit) ->
     receive
         {webtransport, Session, {stream, Stream, bidi, Data}} ->
+            ok = consume(Session, Stream, Data, Credit),
             {ok, Frames, Next} = trevrpc_frame:feed(Data, Reader),
-            wt_read(Session, Stream, Next, Acc ++ Frames, Uni);
+            wt_read(Session, Stream, Next, Acc ++ Frames, Uni, Credit);
         {webtransport, Session, {stream_fin, Stream, bidi, Data}} ->
+            ok = consume(Session, Stream, Data, Credit),
             {ok, Frames, _} = trevrpc_frame:feed(Data, Reader),
             {Acc ++ Frames, Uni};
         {webtransport, Session, {stream, Id, uni, Data}} ->
-            wt_read(Session, Stream, Reader, Acc, append(Id, Data, false, Uni));
+            wt_read(
+                Session,
+                Stream,
+                Reader,
+                Acc,
+                append(Id, Data, false, Uni),
+                hold(Session, Id, Data, Credit)
+            );
         {webtransport, Session, {stream_fin, Id, uni, Data}} ->
-            wt_read(Session, Stream, Reader, Acc, append(Id, Data, true, Uni));
+            wt_read(
+                Session,
+                Stream,
+                Reader,
+                Acc,
+                append(Id, Data, true, Uni),
+                hold(Session, Id, Data, Credit)
+            );
+        {trace, _, call,
+            {trevrpc_webtransport, handle_action_failed, [{open_stream, uni, _, _, _}, _, _]}} when
+            element(1, Credit) =:= held
+        ->
+            {held, Pending} = Credit,
+            _ = [ok = webtransport:consume(Session, Id, Bytes) || {Id, Bytes} <- Pending],
+            wt_read(Session, Stream, Reader, Acc, Uni, released);
         {webtransport, Session, {stream_closed, Stream, Reason}} ->
             error({stream_closed, Reason})
     after 30000 -> error(no_response)
     end.
+
+%% Gives back the credit of bytes read on the call's stream, on a session
+%% with manual credit.
+consume(_Session, _Id, _Data, auto) ->
+    ok;
+consume(Session, Id, Data, _Credit) ->
+    webtransport:consume(Session, Id, byte_size(Data)).
+
+%% Holds the credit of bytes read on a unidirectional stream until the server
+%% was refused a stream, and gives it back once it was.
+hold(_Session, _Id, _Data, auto) ->
+    auto;
+hold(_Session, Id, Data, {held, Pending}) ->
+    {held, [{Id, byte_size(Data)} | Pending]};
+hold(Session, Id, Data, released) ->
+    ok = webtransport:consume(Session, Id, byte_size(Data)),
+    released.
 
 %% The bytes of a unidirectional stream so far, and whether it ended.
 append(Id, Data, Fin, Uni) ->

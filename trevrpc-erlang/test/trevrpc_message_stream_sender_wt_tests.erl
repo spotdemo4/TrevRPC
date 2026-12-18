@@ -82,9 +82,15 @@ next_reset() ->
 sender(Session) ->
     sender(Session, #{}).
 
+%% With a congestion window too large for the budget to matter, which the
+%% tests of the budget do not use.
 sender(Session, Options) ->
+    sender(Session, quic(1 bsl 40), Options).
+
+%% A sender whose session runs on the QUIC connection `Quic`.
+sender(Session, Quic, Options) ->
     Stream = trevrpc_stream:new(
-        {wt, Session, self(), 1}, ?STREAM, make_ref(), self(), trevrpc_frame:reader(65536)
+        {wt, Session, Quic, 1}, ?STREAM, make_ref(), self(), trevrpc_frame:reader(65536)
     ),
     Sender = trevrpc_message_stream_sender:new(
         Stream,
@@ -224,3 +230,77 @@ a_write_to_a_gone_stream_drops_the_message_test() ->
     ?assertMatch({3, <<"1">>, {error, closed}}, next_write()),
     ?assertEqual({3, ?CANCELLED}, next_reset()),
     ?assertEqual([], trevrpc_message_stream_sender:finish(infinity, Sender)).
+
+%% The QUIC connection under the session, with the congestion window it was
+%% given.
+quic(Cwnd) ->
+    spawn_link(fun() -> quic_loop(Cwnd) end).
+
+quic_loop(Cwnd) ->
+    receive
+        {'$gen_call', From, get_path_stats} ->
+            gen:reply(From, {ok, #{cwnd => Cwnd}}),
+            quic_loop(Cwnd)
+    end.
+
+%% The sender has gone through its messages when it has handled everything
+%% sent to it, and the calls to the session they led to.
+sync(Sender) ->
+    Tag = make_ref(),
+    pid(Sender) ! {trevrpc_message_stream_sender, sync, self(), Tag},
+    receive
+        {Tag, synced} -> ok
+    after 5000 -> erlang:error(no_sync)
+    end.
+
+no_open() ->
+    receive
+        {open, _Priority, _Result} = Open -> erlang:error({opened, Open})
+    after 0 -> ok
+    end.
+
+%% A stream the session wrote counts against the sender's budget until the
+%% router says the peer acknowledged it, as a native QUIC stream does: the
+%% sender registers it with its router, and the next message, which with it
+%% exceeds two congestion windows of the QUIC connection under the session,
+%% waits without a stream, where a supersede can drop it.
+a_stream_counts_against_the_budget_until_acknowledged_test() ->
+    %% This process is the sender's router.
+    {Sender, Ref} = sender(session(), quic(1000), #{}),
+    Pid = pid(Sender),
+    Frame = binary:copy(<<"m">>, 1500),
+    ok = send(Frame, Sender),
+    ok = send(<<Frame/binary, "2">>, Sender),
+    ?assertMatch({undefined, {ok, 3}}, next_open()),
+    ?assertMatch({3, Frame, ok}, next_write()),
+    ok = sync(Sender),
+    receive
+        {trevrpc_await_acked, Pid, Ref, 3} -> ok
+    after 5000 -> erlang:error(stream_not_registered)
+    end,
+    %% Nothing is in flight but the first stream, which fills the budget.
+    ok = no_open(),
+    ?assertEqual(1, trevrpc_message_stream_sender:sent(Sender)),
+    Pid ! {trevrpc_stream, Ref, {released, 3}},
+    ?assertMatch({undefined, {ok, 7}}, next_open()),
+    ?assertMatch({7, <<Frame:1500/binary, "2">>, ok}, next_write()),
+    ?assertEqual(counted(2), count(Sender)).
+
+%% A supersede drops the message the budget holds back, with no stream to
+%% reset, as over native QUIC.
+supersede_drops_what_the_budget_holds_back_test() ->
+    {Sender, _Ref} = sender(session(), quic(1000), #{}),
+    Frame = binary:copy(<<"m">>, 1500),
+    [ok = send(Frame, Sender) || _ <- [1, 2, 3]],
+    ?assertMatch({undefined, {ok, 3}}, next_open()),
+    ?assertMatch({3, Frame, ok}, next_write()),
+    ok = sync(Sender),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ok = sync(Sender),
+    ok = no_open(),
+    receive
+        {reset, Id, _} -> erlang:error({reset, Id})
+    after 0 -> ok
+    end,
+    %% The stream the session took is counted, and the others are not.
+    ?assertEqual(counted(1), count(Sender)).

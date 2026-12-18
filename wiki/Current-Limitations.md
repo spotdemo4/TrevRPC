@@ -55,7 +55,6 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 - **JavaScript's Effect adapter** takes a call's requests as a `Stream` and has no `supersedeRequests`, so its calls cannot supersede their requests.
 - **Kotlin:** Cronet has no unidirectional streams, so Android clients keep every message on the call's stream.
-- **Erlang over WebTransport** can abandon fewer stale messages under loss than over native QUIC: erlang-webtransport's session receives the QUIC connection's events, so the sender cannot hear when the browser has acknowledged a message stream, and does not hold later messages back until it has. erlang_quic takes each message stream whole, so a supersede abandons only the messages still waiting for stream credit or for the session's send queue.
 - **Order among a call's streams:** quinn, quic-go and erlang_quic schedule the message streams of one priority in turns (quic-go and erlang_quic send a non-incremental call's oldest first), a browser sends the streams of one `sendOrder` in an order of its choosing, and swift-nio-quic has no stream priorities at all, so Swift's message streams do not take the call's priority either: a call's older message streams do not always go first.
 
 [Datagram messages](Protocol-and-Wire-Format.md#datagram-messages) for unreliable directions are used only on native QUIC and WebTransport. Everywhere else the same calls work, reliably, over the stream:

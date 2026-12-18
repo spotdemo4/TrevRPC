@@ -34,7 +34,9 @@
 %%
 %% And the writers that wait for the peer to acknowledge the streams they
 %% wrote: a stream whose writer asked (`trevrpc_transport:notify_stream_acked/2`)
-%% is answered `{quic, Conn, {stream_acked, Id}}` once by the connection, or,
+%% is answered `{quic, Conn, {stream_acked, Id}}` once by the connection (over
+%% WebTransport, `{trevrpc_wt, Session, {stream_acked, Id}}` by the session's
+%% handler, see `m:trevrpc_webtransport`), or,
 %% if the peer stops it first, `{stop_sending, Id, Code}` and no more, and the
 %% router tells the writer that registered the stream, so that the stream
 %% stops counting against what the writer may have in flight (see

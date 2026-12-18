@@ -83,15 +83,21 @@ write(Id, Data, Refusal, State) ->
     end.
 
 %% The action that opens a stream has the stream's priority and the writer's
-%% alias, and asks for no data and no FIN.
+%% alias, asks to be told when the client acknowledged the stream (the session
+%% asks before it queues anything, so that no stream can be acknowledged
+%% first), and asks for no data and no FIN.
 open_action_test_() ->
     State = handler(),
     {Alias, _, Action} = open_action(#{urgency => 2, incremental => false}, State),
     {_, _, Plain} = open_action(undefined, State),
     [
         ?_assertEqual(
-            {open_stream, uni, <<>>, nofin, #{tag => Alias, priority => {2, false}}}, Action
+            {open_stream, uni, <<>>, nofin, #{
+                tag => Alias, notify_acked => true, priority => {2, false}
+            }},
+            Action
         ),
+        ?_assertMatch({open_stream, uni, <<>>, nofin, #{notify_acked := true}}, Plain),
         ?_assertMatch({open_stream, uni, <<>>, nofin, #{tag := _}}, Plain),
         ?_assertNot(maps:is_key(priority, element(5, Plain)))
     ].
@@ -280,3 +286,44 @@ send_ready_test() ->
         end,
     {ok, State, []} = trevrpc_webtransport:handle_info(Ready, State),
     ?assertEqual([{trevrpc_wt, self(), send_ready}], mailbox()).
+
+%% The client acknowledged a message stream: the connection process, whose
+%% call's sender waits for it, is told, whether the handler still has the
+%% stream or has settled it already, as it has once the stream was written.
+an_acknowledgement_is_passed_on_test() ->
+    Opened = open(7, handler()),
+    _ = mailbox(),
+    ?assertEqual({ok, Opened}, trevrpc_webtransport:handle_stream_acked(7, Opened)),
+    ?assertEqual([{trevrpc_wt, self(), {stream_acked, 7}}], mailbox()),
+    ?assertEqual({ok, Opened}, trevrpc_webtransport:handle_stream_acked(11, Opened)),
+    ?assertEqual([{trevrpc_wt, self(), {stream_acked, 11}}], mailbox()).
+
+%% A stream the client stopped is told to the connection process too, which
+%% ends the sender's wait for it, as erlang_quic never acknowledges it.
+a_stop_is_passed_on_test() ->
+    Opened = open(7, handler()),
+    {ok, _} = trevrpc_webtransport:handle_stream_closed(7, {stop_sending, 3}, Opened),
+    ?assert(lists:member({trevrpc_wt, self(), {stop_sending, 7, 3}}, mailbox())).
+
+%% A WebTransport session's streams are watched for acknowledgements as native
+%% QUIC's are, and held to the budget of the congestion window of the QUIC
+%% connection under the session.
+transport_test_() ->
+    Quic = spawn_link(fun() -> quic_loop(24000) end),
+    Transport = {wt, self(), Quic, 1},
+    [
+        ?_assert(trevrpc_transport:reports_acked(Transport)),
+        ?_assertEqual(ok, trevrpc_transport:notify_stream_acked(Transport, 7)),
+        ?_assertEqual({ok, 24000}, trevrpc_transport:congestion_window(Transport)),
+        ?_assertEqual(
+            error, trevrpc_transport:congestion_window({wt, self(), spawn(fun() -> ok end), 1})
+        )
+    ].
+
+%% Stands in for the QUIC connection: it has the window it was given.
+quic_loop(Cwnd) ->
+    receive
+        {'$gen_call', From, get_path_stats} ->
+            gen:reply(From, {ok, #{cwnd => Cwnd}}),
+            quic_loop(Cwnd)
+    end.

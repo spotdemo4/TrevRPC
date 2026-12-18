@@ -416,40 +416,52 @@ sends_uni_streams({wt, _, _, _}) -> true;
 sends_uni_streams(_Transport) -> false.
 
 -doc """
-Whether `notify_stream_acked/2` can watch the connection's streams: only
-native QUIC. A WebTransport session's QUIC connection tells the session,
-not TrevRPC, so its message streams go unwatched.
+Whether `notify_stream_acked/2` can watch the connection's streams: native
+QUIC and WebTransport, whose session passes on what its QUIC connection
+reports (see `m:trevrpc_webtransport`).
 """.
 -spec reports_acked(t()) -> boolean().
 reports_acked({quic, _}) -> true;
+reports_acked({wt, _, _, _}) -> true;
 reports_acked(_Transport) -> false.
 
 -doc """
 Asks to be told when the peer has acknowledged all of the data of stream
-`Id`, up to its FIN: the connection's owner then gets `{quic, Conn,
-{stream_acked, Id}}`, once, and nothing for a stream that is reset. It
-comes before the FIN is written. Only native QUIC does it (TrevRPC's fork of
-erlang_quic, `trevrpc_quic`): see `reports_acked/1`.
+`Id`, up to its FIN, and nothing for a stream that is reset. It comes before
+the FIN is written. Native QUIC tells the connection's owner `{quic, Conn,
+{stream_acked, Id}}`, once (TrevRPC's fork of erlang_quic, `trevrpc_quic`).
+A WebTransport session asks as it opens the stream, with `open_uni_stream/2`,
+since the stream's writer cannot tell it apart from its own, so this has
+nothing left to ask there; the session's handler tells the connection's
+owner `{stream_acked, Id}` (`m:trevrpc_webtransport`). See `reports_acked/1`.
 """.
 -spec notify_stream_acked(t(), non_neg_integer()) -> ok | {error, term()}.
 notify_stream_acked({quic, Conn}, Id) ->
     ?SAFE(quic:notify_stream_acked(Conn, Id));
+notify_stream_acked({wt, _Session, _Quic, _Prefix}, _Id) ->
+    ok;
 notify_stream_acked(_Transport, _Id) ->
     {error, unsupported}.
 
 -doc """
 The congestion window of the connection's path, in bytes, which bounds how
-much the peer has not acknowledged yet. `error` where there is none to read:
-a transport that is not native QUIC, or a connection that is gone.
+much the peer has not acknowledged yet. A WebTransport session's is that of
+the QUIC connection it runs on. `error` where there is none to read: a
+transport that is not QUIC, or a connection that is gone.
 """.
 -spec congestion_window(t()) -> {ok, pos_integer()} | error.
 congestion_window({quic, Conn}) ->
+    path_window(Conn);
+congestion_window({wt, _Session, Conn, _Prefix}) ->
+    path_window(Conn);
+congestion_window(_Transport) ->
+    error.
+
+path_window(Conn) ->
     case ?SAFE(quic:get_path_stats(Conn)) of
         {ok, #{cwnd := Cwnd}} when is_integer(Cwnd), Cwnd > 0 -> {ok, Cwnd};
         _ -> error
-    end;
-congestion_window(_Transport) ->
-    error.
+    end.
 
 -doc """
 Whether the peer lets this side open unidirectional streams: its
